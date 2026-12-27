@@ -70,7 +70,7 @@ import {
   CAPABILITY_ERROR,
   type CapabilityErrorResult,
 } from '../../shared/capability-management.js';
-import { registerMcpToolDiscovery } from './mcp-tool-discovery.js';
+import { cloneExtraPreservingSymbols, registerMcpToolDiscovery } from './mcp-tool-discovery.js';
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-scope.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
@@ -490,7 +490,7 @@ function installMemoryMcpResourceGuard(
         const lease = daemonAdmissionEnabled && DAEMON_ADMISSION_ACCOUNTED_TOOLS.has(name)
           ? await observeDaemonTaskAdmission(name, caller, daemonAdmissionOwner)
           : null;
-        const nextExtra = { ...(rawExtra ?? {}), signal: guardSignal };
+        const nextExtra = cloneExtraPreservingSymbols(rawExtra, { signal: guardSignal });
         const nextArgs = hasInputSchema ? [args[0], nextExtra] : [nextExtra];
         try {
           return await callback(...nextArgs);

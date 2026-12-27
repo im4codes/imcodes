@@ -47,6 +47,45 @@ import logger from '../util/logger.js';
 import { IMCODES_MEMORY_MCP_BACKEND_ENV } from './mcp-stdio-lifecycle.js';
 
 const REMOTE_INVOCATION_LOCK_SYMBOL = Symbol('imcodesRemoteInvocationLock');
+const REMOTE_INVOCATION_LOCK_SKIP_SYMBOLS: ReadonlySet<symbol> = new Set([REMOTE_INVOCATION_LOCK_SYMBOL]);
+
+/**
+ * Clone an MCP handler `extra` object while preserving every own symbol property
+ * descriptor (including non-enumerable symbols such as invocation locks) without
+ * triggering getters on symbols or on an overridden `signal` property.
+ */
+export function cloneExtraPreservingSymbols(
+  rawExtra: unknown,
+  options: {
+    signal?: AbortSignal;
+    skipSymbols?: ReadonlySet<symbol>;
+  } = {},
+): Record<string, unknown> {
+  const nextExtra: Record<string, unknown> = {};
+  if (rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra)) {
+    const source = rawExtra as Record<PropertyKey, unknown>;
+    for (const key of Object.keys(source)) {
+      if (options.signal !== undefined && key === 'signal') continue;
+      nextExtra[key] = source[key];
+    }
+    for (const sym of Object.getOwnPropertySymbols(source)) {
+      if (options.skipSymbols?.has(sym)) continue;
+      const descriptor = Object.getOwnPropertyDescriptor(source, sym);
+      if (descriptor) {
+        Object.defineProperty(nextExtra, sym, descriptor);
+      }
+    }
+  }
+  if (options.signal !== undefined) {
+    Object.defineProperty(nextExtra, 'signal', {
+      value: options.signal,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return nextExtra;
+}
 
 interface RegisteredRemoteEntry {
   readonly tool: RegisteredTool;
@@ -422,9 +461,9 @@ export function registerMcpToolDiscovery(
   };
 
   const attachLockedInvocationExtra = (extra: unknown, lock: LockedRemoteInvocation): unknown => {
-    const base = extra && typeof extra === 'object' && !Array.isArray(extra)
-      ? { ...(extra as Record<string, unknown>) }
-      : {};
+    const base = cloneExtraPreservingSymbols(extra, {
+      skipSymbols: REMOTE_INVOCATION_LOCK_SKIP_SYMBOLS,
+    });
     Object.defineProperty(base, REMOTE_INVOCATION_LOCK_SYMBOL, {
       value: lock,
       enumerable: false,

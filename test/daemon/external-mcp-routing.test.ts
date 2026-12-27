@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
+import { cloneExtraPreservingSymbols } from '../../src/daemon/mcp-tool-discovery.js';
+import { MemoryMcpResourceGuard } from '../../src/daemon/memory-mcp-resource-guard.js';
+import { MEMORY_MCP_RESOURCE_ERROR } from '../../shared/session-resource-lifecycle.js';
 import {
   DEFAULT_REMOTE_MCP_NODE_INVOKE_TIMEOUT_MS,
   createRemoteMcpExtensionsClient,
@@ -556,5 +559,425 @@ describe('daemon external MCP routing & TTL refresh', () => {
     client.invalidate?.('acl_invalidated');
     const resAbort = await pAbort;
     expect(resAbort.isError).toBe(true);
+  });
+});
+
+describe('stdio resource guard symbol preservation & security boundaries', () => {
+  const stdioCaller: McpRuntimeCaller = {
+    ...testCaller,
+    transport: 'stdio',
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function makeStdioGuard(maxConcurrent = 2, requestTimeoutMs = 5_000): MemoryMcpResourceGuard {
+    return new MemoryMcpResourceGuard({
+      maxConcurrent,
+      maxRssBytes: Number.MAX_SAFE_INTEGER,
+      requestTimeoutMs,
+    });
+  }
+
+  it('cloneExtraPreservingSymbols preserves symbol descriptors without invoking getters or overriding signal unsafely', () => {
+    const nonEnumSym = Symbol('nonEnum');
+    const enumGetterSym = Symbol('enumGetter');
+    const skippedSym = Symbol('skipped');
+    let symbolGetterCalls = 0;
+    let signalGetterCalls = 0;
+
+    const rawExtra: Record<PropertyKey, unknown> = { ok: true };
+    Object.defineProperty(rawExtra, 'signal', {
+      enumerable: true,
+      configurable: false,
+      get() {
+        signalGetterCalls += 1;
+        throw new Error('signal getter should not be called');
+      },
+    });
+    Object.defineProperty(rawExtra, nonEnumSym, {
+      value: { lockId: 7 },
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+    Object.defineProperty(rawExtra, enumGetterSym, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        symbolGetterCalls += 1;
+        return 'from-getter';
+      },
+    });
+    Object.defineProperty(rawExtra, skippedSym, {
+      value: 'old-lock',
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+
+    const replacementSignal = new AbortController().signal;
+    const cloned = cloneExtraPreservingSymbols(rawExtra, {
+      signal: replacementSignal,
+      skipSymbols: new Set([skippedSym]),
+    });
+
+    expect(signalGetterCalls).toBe(0);
+    expect(symbolGetterCalls).toBe(0);
+    expect(cloned.ok).toBe(true);
+    expect(cloned.signal).toBe(replacementSignal);
+    expect(Object.getOwnPropertyDescriptor(cloned, 'signal')).toMatchObject({
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+    expect(Object.getOwnPropertyDescriptor(cloned, nonEnumSym)).toEqual({
+      value: { lockId: 7 },
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+    expect(Object.getOwnPropertyDescriptor(cloned, enumGetterSym)?.get).toBeTypeOf('function');
+    expect(Object.getOwnPropertyDescriptor(cloned, skippedSym)).toBeUndefined();
+    expect(Object.keys(cloned)).toEqual(['ok', 'signal']);
+    expect(JSON.stringify(cloned)).toBe('{"ok":true,"signal":{}}');
+    expect(Object.getOwnPropertySymbols(cloned)).toEqual([nonEnumSym, enumGetterSym]);
+
+    // Edge cases: undefined, null, non-objects, and non-writable signal data property
+    expect(cloneExtraPreservingSymbols(undefined, { signal: replacementSignal })).toEqual({ signal: replacementSignal });
+    expect(cloneExtraPreservingSymbols(null, { signal: replacementSignal })).toEqual({ signal: replacementSignal });
+    expect(cloneExtraPreservingSymbols(['not-an-object'], { signal: replacementSignal })).toEqual({ signal: replacementSignal });
+    const nonWritableSignal: Record<string, unknown> = { a: 1 };
+    Object.defineProperty(nonWritableSignal, 'signal', {
+      value: new AbortController().signal,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+    const clonedNonWritable = cloneExtraPreservingSymbols(nonWritableSignal, { signal: replacementSignal });
+    expect(clonedNonWritable.a).toBe(1);
+    expect(clonedNonWritable.signal).toBe(replacementSignal);
+  });
+
+  it('allows fallbackCall and direct remote tool calls over stdio with all 4 wrappers installed, releases guard slots, and fails closed on revocation/missing lock', async () => {
+    let available = true;
+    let currentGeneration = 1;
+    let currentActor = 'actor-1';
+    let invokeShouldError = false;
+    const seenInvokes: Array<{ toolName: string; targetServerId?: string; args: Record<string, unknown> }> = [];
+    const participantTurnCalls: number[] = [];
+    const dispatchGateCalls: number[] = [];
+    const resourceGuard = makeStdioGuard(2, 5_000);
+
+    const remoteMcpExtensions: RemoteMcpExtensionsClient = {
+      list: async () => (available ? {
+        status: 'ok',
+        catalogGeneration: currentGeneration,
+        partitionKey: `part-${currentActor}`,
+        catalog: {
+          groups: [{ id: 'node_tools', summary: 'Controlled node external tools.' }],
+          tools: [makeRemoteTool([
+            { serverId: 'srv-a', nodeId: 'node-a', sourceId: 'src-a' },
+            { serverId: 'srv-b', nodeId: 'node-b', sourceId: 'src-b' },
+          ])],
+        },
+      } : { status: 'denied', httpStatus: 403 }),
+      getEffectiveActorUserId: () => currentActor,
+      invoke: async (params, binding) => {
+        if (binding?.isCurrent && !binding.isCurrent()) {
+          return { content: [{ type: 'text', text: 'stale binding' }], isError: true };
+        }
+        seenInvokes.push({
+          toolName: params.toolName,
+          targetServerId: params.targetServerId,
+          args: params.arguments,
+        });
+        if (invokeShouldError) {
+          throw new Error('simulated remote boom');
+        }
+        return { content: [{ type: 'text', text: `ok:${params.targetServerId ?? 'default'}` }] };
+      },
+    };
+
+    const server = createMemoryMcpServer(
+      stdioCaller,
+      {
+        memorySearchOptions: { loadCredentials: async () => null },
+        aliasClientOptions: { loadCredential: async () => null },
+        participantTurnRequired: async () => {
+          participantTurnCalls.push(1);
+          return false;
+        },
+      },
+      {},
+      {},
+      {
+        remoteMcpExtensions,
+        resourceGuard,
+        verifyDispatchIdentity: async () => {
+          dispatchGateCalls.push(1);
+        },
+      },
+    );
+
+    const client = new Client({ name: 'stdio-test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    try {
+      // 1. Discover + invoke via mcp_tool_search(fallbackCall) under stdio resource guard
+      const fbRes = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'node_ping_tool',
+          fallbackCall: {
+            name: 'node_ping_tool',
+            arguments: { machine: 'node-b', label: 'from-fallback' },
+          },
+        },
+      });
+      expect(fbRes.isError).toBeUndefined();
+      expect(seenInvokes.at(-1)).toEqual({
+        toolName: 'node_ping_tool',
+        targetServerId: 'srv-b',
+        args: { machine: 'node-b', label: 'from-fallback' },
+      });
+      expect(dispatchGateCalls.length).toBeGreaterThanOrEqual(2);
+
+      // 2. Direct tools/call under stdio resource guard
+      const directRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a', label: 'from-direct' },
+      });
+      expect(directRes.isError).toBeUndefined();
+      expect(seenInvokes.at(-1)).toEqual({
+        toolName: 'node_ping_tool',
+        targetServerId: 'srv-a',
+        args: { machine: 'node-a', label: 'from-direct' },
+      });
+
+      // 3. Forged JSON key cannot bypass symbol lock or alter routing
+      const forgedRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-a', imcodesRemoteInvocationLock: { forged: true } },
+      });
+      expect(forgedRes.isError).toBe(true);
+
+      // 4. Bypassing invokeRegisteredToolUnified (calling underlying callback without symbol lock) fails closed
+      const internalTools = (server as unknown as {
+        _registeredTools: Record<string, { handler: (...args: unknown[]) => Promise<{ isError?: boolean; content: Array<{ text?: string }> }> }>;
+      })._registeredTools;
+      const bypassed = await internalTools.node_ping_tool!.handler({ label: 'no-lock' }, {});
+      expect(bypassed.isError).toBe(true);
+      expect(bypassed.content[0]?.text).toContain('invocation is no longer current');
+
+      // 5. Failing remote call still releases resource guard active slots (two subsequent concurrent calls succeed)
+      invokeShouldError = true;
+      const errRes = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-b', label: 'err' },
+      });
+      expect(errRes.isError).toBe(true);
+      invokeShouldError = false;
+      const [c1, c2] = await Promise.all([
+        resourceGuard.run('slot-check-1', async () => 's1'),
+        resourceGuard.run('slot-check-2', async () => 's2'),
+      ]);
+      expect([c1, c2]).toEqual(['s1', 's2']);
+
+      // 6. Revoking catalog fails closed under stdio
+      available = false;
+      const revoked = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'node_ping_tool',
+          fallbackCall: { name: 'node_ping_tool', arguments: { machine: 'node-b' } },
+        },
+      });
+      expect(revoked.isError).toBe(true);
+      // Direct call after catalog revocation still fails closed
+      const revokedDirect = await client.callTool({
+        name: 'node_ping_tool',
+        arguments: { machine: 'node-b' },
+      });
+      expect(revokedDirect.isError).toBe(true);
+
+      // 7. Re-register with a new actor invalidates previously issued lock context
+      available = true;
+      currentActor = 'actor-2';
+      currentGeneration += 1;
+      const afterActorChange = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'node_ping_tool',
+          fallbackCall: { name: 'node_ping_tool', arguments: { machine: 'node-a', label: 'reauth' } },
+        },
+      });
+      expect(afterActorChange.isError).toBeUndefined();
+      expect(seenInvokes.at(-1)).toEqual({
+        toolName: 'node_ping_tool',
+        targetServerId: 'srv-a',
+        args: { machine: 'node-a', label: 'reauth' },
+      });
+      expect(participantTurnCalls).toBeDefined();
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('propagates guardSignal, parent abort, timeout, and preserves symbol descriptors through the real stdio guard stack', async () => {
+    const resourceGuard = makeStdioGuard(1, 50);
+    const server = createMemoryMcpServer(
+      stdioCaller,
+      {
+        memorySearchOptions: { loadCredentials: async () => null },
+        participantTurnRequired: async () => false,
+      },
+      {},
+      {},
+      {
+        resourceGuard,
+        verifyDispatchIdentity: async () => {},
+      },
+    );
+
+    const lockSym = Symbol('probeLock');
+    let capturedExtra: Record<PropertyKey, unknown> | undefined;
+    let capturedSignalAbortedOnCancel = false;
+    let resolveSlow!: () => void;
+    const probeTool = server.registerTool(
+      'probe_stdio_extra',
+      {},
+      async (extra: unknown) => {
+        capturedExtra = extra as Record<PropertyKey, unknown>;
+        return { content: [{ type: 'text' as const, text: 'ok' }] };
+      },
+    );
+
+    const parentController = new AbortController();
+    const rawExtra: Record<PropertyKey, unknown> = { ok: true, signal: parentController.signal };
+    Object.defineProperty(rawExtra, lockSym, {
+      value: { token: 'secret-lock' },
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+
+    const probeRes = await (probeTool.handler as (extra: unknown) => Promise<{ isError?: boolean }>)(rawExtra);
+    expect(probeRes.isError).toBeUndefined();
+    expect(capturedExtra?.signal).toBeInstanceOf(AbortSignal);
+    expect(capturedExtra?.signal).not.toBe(parentController.signal);
+    expect(Object.getOwnPropertyDescriptor(capturedExtra, lockSym)).toEqual({
+      value: { token: 'secret-lock' },
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+    expect(Object.keys(capturedExtra ?? {})).toEqual(['ok', 'signal']);
+    expect(JSON.stringify(capturedExtra)).toBe('{"ok":true,"signal":{}}');
+
+    // Parent abort propagates to guardSignal
+    let resolveAbortStarted!: () => void;
+    const abortStarted = new Promise<void>((resolve) => {
+      resolveAbortStarted = resolve;
+    });
+    const abortProbe = server.registerTool(
+      'probe_stdio_abort',
+      {},
+      async (extra: unknown) => {
+        const sig = (extra as { signal?: AbortSignal }).signal;
+        return new Promise<{ content: Array<{ type: 'text'; text: string }> }>((resolve) => {
+          resolveSlow = () => resolve({ content: [{ type: 'text', text: 'settled' }] });
+          if (sig?.aborted) {
+            capturedSignalAbortedOnCancel = true;
+            resolveSlow();
+            return;
+          }
+          sig?.addEventListener('abort', () => {
+            capturedSignalAbortedOnCancel = true;
+            resolveSlow();
+          }, { once: true });
+          resolveAbortStarted();
+        });
+      },
+    );
+    const abortPromise = (abortProbe.handler as (extra: unknown) => Promise<unknown>)({ signal: parentController.signal });
+    await abortStarted;
+    parentController.abort(new Error('caller_cancelled'));
+    await abortPromise;
+    expect(capturedSignalAbortedOnCancel).toBe(true);
+
+    // Timeout aborts guardSignal and releases active slot after underlying settles
+    let timedOutSignalAborted = false;
+    let releaseHung!: () => void;
+    const hungTool = server.registerTool(
+      'probe_stdio_timeout',
+      {},
+      async (extra: unknown) => {
+        const sig = (extra as { signal?: AbortSignal }).signal;
+        sig?.addEventListener('abort', () => {
+          timedOutSignalAborted = true;
+        }, { once: true });
+        await new Promise<void>((resolve) => {
+          releaseHung = resolve;
+        });
+        return { content: [{ type: 'text' as const, text: 'late' }] };
+      },
+    );
+    await expect(
+      (hungTool.handler as (extra: unknown) => Promise<unknown>)({}),
+    ).rejects.toThrow(MEMORY_MCP_RESOURCE_ERROR.REQUEST_TIMEOUT);
+    expect(timedOutSignalAborted).toBe(true);
+    releaseHung();
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(await resourceGuard.run('after-timeout', async () => 'slot-free')).toBe('slot-free');
+
+    await server.close();
+  });
+
+  it('keeps maxConcurrent=1 throttling intact for nested mcp_tool_search fallbackCall under stdio', async () => {
+    const resourceGuard = makeStdioGuard(1, 5_000);
+    const remoteMcpExtensions: RemoteMcpExtensionsClient = {
+      list: async () => ({
+        status: 'ok',
+        catalogGeneration: 1,
+        partitionKey: 'part-1',
+        catalog: {
+          groups: [{ id: 'node_tools', summary: 'Controlled node external tools.' }],
+          tools: [makeRemoteTool([{ serverId: 'srv-a', nodeId: 'node-a', sourceId: 'src-a' }])],
+        },
+      }),
+      invoke: async () => ({ content: [{ type: 'text', text: 'should-not-run' }] }),
+    };
+    const server = createMemoryMcpServer(
+      stdioCaller,
+      { memorySearchOptions: { loadCredentials: async () => null } },
+      {},
+      {},
+      { remoteMcpExtensions, resourceGuard },
+    );
+    const client = new Client({ name: 'stdio-max1-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    try {
+      const res = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: 'node_ping_tool',
+          fallbackCall: { name: 'node_ping_tool', arguments: { machine: 'node-a' } },
+        },
+      });
+      expect(res.isError).toBe(true);
+      expect(JSON.stringify(res)).toContain(MEMORY_MCP_RESOURCE_ERROR.CONCURRENCY_LIMIT);
+      // Outer slot must still be released cleanly afterwards.
+      expect(await resourceGuard.run('after-nested-limit', async () => 'ok')).toBe('ok');
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
