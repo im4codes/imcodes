@@ -111,6 +111,8 @@ export function useCapabilityOperationController(serverId?: string | null) {
   const observedActiveByServerRef = useRef(new Map<string, Set<string>>());
   const retainedTerminalByServerRef = useRef(new Map<string, Map<string, CapabilityOperationView>>());
   const dismissedByServerRef = useRef(new Map<string, Map<string, number>>());
+  const discoverSeqByServerRef = useRef(new Map<string, number>());
+  const appliedDiscoverSeqByServerRef = useRef(new Map<string, number>());
 
   const getObservedActiveIds = useCallback((sid: string): Set<string> => {
     let set = observedActiveByServerRef.current.get(sid);
@@ -244,8 +246,15 @@ export function useCapabilityOperationController(serverId?: string | null) {
   const discover = useCallback(async () => {
     if (!serverId || !online) return;
     const sid = serverId;
+    const reqSeq = (discoverSeqByServerRef.current.get(sid) ?? 0) + 1;
+    discoverSeqByServerRef.current.set(sid, reqSeq);
+    const isStaleList = (): boolean => reqSeq < (appliedDiscoverSeqByServerRef.current.get(sid) ?? 0);
     try {
       const response = await listCapabilities(sid);
+      // Drop out-of-order full-page list responses once a newer list has been
+      // applied, before touching store, observedActive, or recovery pointers.
+      if (isStaleList()) return;
+      appliedDiscoverSeqByServerRef.current.set(sid, reqSeq);
       let acceptedList = getCapabilityOperationSnapshots(sid);
       if (response.operations) {
         // Normalize against BOTH store and retained terminals before replacing
@@ -279,9 +288,11 @@ export function useCapabilityOperationController(serverId?: string | null) {
       if (unverified && !isOperationTerminal(unverified)) {
         try {
           const verified = await getCapabilityOperation(unverified.id, sid);
+          if (isStaleList()) return;
           const accepted = publishFor(sid, verified);
           if (accepted) verifiedOperationIdsRef.current.add(accepted.id);
         } catch {
+          if (isStaleList()) return;
           publishFor(sid, null);
           safeRemoveItem(storageKey(sid));
         }
@@ -292,18 +303,22 @@ export function useCapabilityOperationController(serverId?: string | null) {
         if (savedId) {
           try {
             const restored = await getCapabilityOperation(savedId, sid);
+            if (isStaleList()) return;
             const accepted = publishFor(sid, restored);
             if (accepted) verifiedOperationIdsRef.current.add(accepted.id);
             if (!accepted || isOperationTerminal(accepted)) {
               if (safeGetItem(storageKey(sid)) === savedId) safeRemoveItem(storageKey(sid));
             }
           } catch {
+            if (isStaleList()) return;
             safeRemoveItem(storageKey(sid));
           }
         }
       }
+      if (isStaleList()) return;
       setErrorState((prev) => (prev && prev.serverId === sid && prev.operationId === null ? null : prev));
     } catch {
+      if (isStaleList()) return;
       setErrorState({ serverId: sid, operationId: null, code: 'load' });
     }
   }, [getObservedActiveIds, getRetainedTerminals, highestKnownOperation, online, publishFor, retainIfSessionTerminal, serverId]);

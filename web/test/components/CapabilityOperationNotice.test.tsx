@@ -621,11 +621,78 @@ describe('CapabilityOperationNotice', () => {
     resolveDelayedList({ items: [], operations: [opAQueued] });
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
 
-    // Store & UI MUST stay at cancelled rev 2, and localStorage recovery pointer MUST stay empty!
-    expect(getCapabilityOperationSnapshot('server-1')).toMatchObject({ id: opAQueued.id, state: 'cancelled', revision: 2 });
+    // Delayed stale list MUST be dropped (store keeps newer list, never regresses A to queued rev 1),
+    // while UI keeps displaying retained cancelled rev 2 and localStorage pointer stays empty!
+    expect(getCapabilityOperationSnapshot('server-1')).toMatchObject({ id: 'op-hist-late-12', state: 'cancelled', revision: 3 });
     expect(screen.getByText('Op A stale test')).toBeDefined();
     expect(screen.getByText('capabilities.state.cancelled')).toBeDefined();
     expect(screen.queryByRole('button', { name: 'common.cancel' })).toBeNull();
     expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+  });
+
+  it('drops a delayed initial list response after newer discovery polls evicted an unobserved historical terminal op', async () => {
+    vi.useFakeTimers();
+    const staleQueued: CapabilityOperation = {
+      ...queued,
+      id: 'op-hist-evicted-race',
+      displayName: 'Unobserved historical op',
+      state: 'queued',
+      revision: 1,
+      terminal: false,
+      updatedAt: 1,
+    };
+    const histCancelled: CapabilityOperation = {
+      ...staleQueued,
+      state: 'cancelled',
+      revision: 2,
+      terminal: true,
+      updatedAt: 2,
+    };
+    const twelveNewerHistorical: CapabilityOperation[] = Array.from({ length: 12 }, (_, idx) => ({
+      ...queued,
+      id: `op-newer-hist-${idx + 1}`,
+      displayName: `Newer Historical ${idx + 1}`,
+      state: 'cancelled' as const,
+      revision: 3,
+      terminal: true,
+      updatedAt: 300 + idx,
+    }));
+
+    let resolveInitialList!: (value: { items: unknown[]; operations: CapabilityOperation[] }) => void;
+    let callIdx = 0;
+    capabilityApi.list.mockImplementation(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise((resolve) => { resolveInitialList = resolve; });
+      }
+      if (callIdx === 2) {
+        return Promise.resolve({ items: [], operations: [histCancelled] });
+      }
+      return Promise.resolve({ items: [], operations: twelveNewerHistorical });
+    });
+    capabilityApi.getOperation.mockResolvedValue(histCancelled);
+
+    render(<CapabilityOperationNotice serverId="server-1" />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByText('Unobserved historical op')).toBeNull();
+
+    // 4s poll (#2): returns historical cancelled rev 2 -> hidden.
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.queryByText('Unobserved historical op')).toBeNull();
+
+    // 8s poll (#3): returns 12 newer historical terminals omitting histCancelled -> evicted from store.
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    expect(screen.queryByText('Unobserved historical op')).toBeNull();
+
+    // Delayed initial list (#1) finally resolves with stale queued rev 1 -> MUST be dropped!
+    resolveInitialList({ items: [], operations: [staleQueued] });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.queryByText('Unobserved historical op')).toBeNull();
+    expect(localStorage.getItem(`${LAST_OP_PREFIX}server-1`)).toBeNull();
+
+    // Even after another 2s status poll window, the stale op MUST NOT pop up as historical cancelled!
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(screen.queryByText('Unobserved historical op')).toBeNull();
+    expect(capabilityApi.getOperation).not.toHaveBeenCalledWith(staleQueued.id, 'server-1');
   });
 });
