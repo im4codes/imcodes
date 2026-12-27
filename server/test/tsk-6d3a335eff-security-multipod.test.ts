@@ -250,58 +250,83 @@ describe('tsk_6d3a335eff security, sticky routing, multi-pod & guest WS fixes', 
       await expect(dispatchPromise).resolves.toBe(true);
     });
 
-    it('fails closed in endSignedShellPrivacy when END command cannot reach any owning pod', async () => {
+    it('fails closed in endSignedShellPrivacy when END command cannot reach any owning pod, then safely redelivers on retry from ENDING', async () => {
+      const baseRow = {
+        host_id: 'host-1',
+        epoch_id: 'epoch-1',
+        revision: 3,
+        admission_open: false,
+        presentation_source: REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL,
+        initiating_session_hash: 'h',
+        execution_server_id: 'srv-owner',
+        daemon_generation: 7,
+        worker_generation: 2,
+        route_snapshot: [{ routeId: 'r1', routeGeneration: 1 }],
+        acknowledged_routes: [{ routeId: 'r1', routeGeneration: 1 }],
+        lease_expires_at: 99999,
+        deadline: 99999,
+        recovery_reason: null,
+        fresh_frame_generation: null,
+        updated_at: 1000,
+      };
+      const endingRow = { ...baseRow, phase: REMOTE_DESKTOP_PRIVACY_PHASE.ENDING, updated_at: 1001 };
       const tx = {
         queryOne: vi.fn()
-          .mockResolvedValueOnce({
-            host_id: 'host-1',
-            epoch_id: 'epoch-1',
-            revision: 3,
-            phase: REMOTE_DESKTOP_PRIVACY_PHASE.ACTIVE,
-            admission_open: false,
-            presentation_source: REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL,
-            initiating_session_hash: 'h',
-            execution_server_id: 'srv-missing',
-            daemon_generation: 7,
-            worker_generation: 2,
-            route_snapshot: [{ routeId: 'r1', routeGeneration: 1 }],
-            acknowledged_routes: [{ routeId: 'r1', routeGeneration: 1 }],
-            lease_expires_at: 99999,
-            deadline: 99999,
-            recovery_reason: null,
-            fresh_frame_generation: null,
-            updated_at: 1000,
-          })
-          .mockResolvedValueOnce({
-            host_id: 'host-1',
-            epoch_id: 'epoch-1',
-            revision: 3,
-            phase: REMOTE_DESKTOP_PRIVACY_PHASE.ENDING,
-            admission_open: false,
-            presentation_source: REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL,
-            initiating_session_hash: 'h',
-            execution_server_id: 'srv-missing',
-            daemon_generation: 7,
-            worker_generation: 2,
-            route_snapshot: [{ routeId: 'r1', routeGeneration: 1 }],
-            acknowledged_routes: [{ routeId: 'r1', routeGeneration: 1 }],
-            lease_expires_at: 99999,
-            deadline: 99999,
-            recovery_reason: null,
-            fresh_frame_generation: null,
-            updated_at: 1001,
-          }),
+          .mockResolvedValueOnce({ ...baseRow, phase: REMOTE_DESKTOP_PRIVACY_PHASE.ACTIVE })
+          .mockResolvedValueOnce(endingRow)
+          .mockResolvedValueOnce(endingRow)
+          .mockResolvedValueOnce(endingRow)
+          .mockResolvedValueOnce({ ...endingRow, presentation_source: REMOTE_DESKTOP_PRESENTATION_SOURCE.MANAGEMENT_WEB }),
       };
       const db = {
         transaction: vi.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)),
       };
-      setRemoteDesktopManagementPrivacyDispatcher(async () => false);
+      const sent: unknown[] = [];
+      setRemoteDesktopManagementPrivacyDispatcher(async (cmd) => {
+        sent.push(cmd);
+        return sent.length >= 2;
+      });
+
+      // Attempt 1: commits ENDING fail-closed, dispatch fails -> WRONG_POD.
       await expect(endSignedShellPrivacy(db as never, {
         hostId: 'host-1',
         epochId: 'epoch-1',
         revision: 3,
         now: 1001,
       })).rejects.toBeInstanceOf(PrivacyBarrierError);
+      expect(sent).toHaveLength(1);
+
+      // Attempt 2: mismatched expectedExecutionServerId on ENDING is rejected before dispatch.
+      await expect(endSignedShellPrivacy(db as never, {
+        hostId: 'host-1',
+        epochId: 'epoch-1',
+        revision: 3,
+        expectedExecutionServerId: 'srv-other',
+        now: 1002,
+      })).rejects.toBeInstanceOf(PrivacyBarrierError);
+      expect(sent).toHaveLength(1);
+
+      // Attempt 3: owning pod recovered -> retry on ENDING redelivers exact END command and succeeds.
+      const retried = await endSignedShellPrivacy(db as never, {
+        hostId: 'host-1',
+        epochId: 'epoch-1',
+        revision: 3,
+        expectedExecutionServerId: 'srv-owner',
+        now: 1003,
+      });
+      expect(retried.phase).toBe(REMOTE_DESKTOP_PRIVACY_PHASE.ENDING);
+      expect(retried.admissionOpen).toBe(false);
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toEqual(sent[0]);
+
+      // Attempt 4: non-SIGNED_SHELL source on ENDING is still rejected.
+      await expect(endSignedShellPrivacy(db as never, {
+        hostId: 'host-1',
+        epochId: 'epoch-1',
+        revision: 3,
+        now: 1004,
+      })).rejects.toBeInstanceOf(PrivacyBarrierError);
+      expect(sent).toHaveLength(2);
     });
   });
 

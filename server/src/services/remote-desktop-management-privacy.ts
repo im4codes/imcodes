@@ -1264,9 +1264,15 @@ export async function endSignedShellPrivacy(
     if (input.expectedExecutionServerId && row.execution_server_id !== input.expectedExecutionServerId) {
       throw new PrivacyBarrierError(PRIVACY_REFUSAL.WRONG_POD);
     }
-    if (row.phase !== PHASE.ACTIVE
+    if ((row.phase !== PHASE.ACTIVE && row.phase !== PHASE.ENDING)
       || row.presentation_source !== REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL) {
       throw new PrivacyBarrierError(PRIVACY_REFUSAL.NOT_SHIELDED);
+    }
+    if (row.phase === PHASE.ENDING) {
+      // Idempotent redelivery of END for the exact same persisted epoch/revision
+      // after a transient non-owning pod / delivery failure while keeping the
+      // durable admission gate fail-closed.
+      return { state: toState(row), dispatch: true };
     }
     const routes = parseRoutes(row.route_snapshot);
     if (routes.length === 0 && row.worker_generation === null) {
