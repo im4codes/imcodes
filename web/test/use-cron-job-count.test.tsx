@@ -14,10 +14,19 @@ import {
 } from '../src/hooks/useCronJobCount.js';
 
 const apiFetch = vi.fn();
+const relayApiFetch = vi.fn();
 
 vi.mock('../src/api.js', () => ({
   apiFetch: (...args: unknown[]) => apiFetch(...args),
 }));
+
+vi.mock('../src/multi-relay.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/multi-relay.js')>('../src/multi-relay.js');
+  return {
+    ...actual,
+    relayApiFetch: (...args: unknown[]) => relayApiFetch(...args),
+  };
+});
 
 function makeMockWs() {
   const listeners = new Set<(msg: any) => void>();
@@ -157,5 +166,66 @@ describe('useCronJobCount', () => {
     // WS reconnect triggers silent refresh
     view.rerender(<Probe enabled serverId="srv-2" projectName="proj2" ws={ws} connected={true} />);
     await waitFor(() => expect(view.getByTestId('cron-count').textContent).toBe('3'));
+  });
+
+  it('forwards explicit accountUserId (string and null), routes externalRelayOrigin via relayApiFetch, and discards stale scope responses', async () => {
+    const ws = makeMockWs();
+    let resolveSlowAccountA!: (v: { jobs: unknown[] }) => void;
+    let resolveSlowNull!: (v: { jobs: unknown[] }) => void;
+    apiFetch
+      .mockImplementationOnce(() => new Promise((r) => { resolveSlowAccountA = r; }))
+      .mockResolvedValueOnce({ jobs: [{ id: 'b-1' }, { id: 'b-2' }] })
+      .mockImplementationOnce(() => new Promise((r) => { resolveSlowNull = r; }));
+    relayApiFetch.mockResolvedValueOnce({ jobs: [{ id: 'r-1' }] });
+
+    const view = render(
+      <Probe enabled serverId="srv-1" projectName="cd" ws={ws} connected accountUserId="user-a" />,
+    );
+    expect(apiFetch).toHaveBeenCalledWith('/api/cron?serverId=srv-1&projectName=cd', { accountUserId: 'user-a' });
+
+    // Switch accountUserId before user-a resolves: stale response must be discarded
+    view.rerender(
+      <Probe enabled serverId="srv-1" projectName="cd" ws={ws} connected accountUserId="user-b" />,
+    );
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/cron?serverId=srv-1&projectName=cd', { accountUserId: 'user-b' });
+    await waitFor(() => expect(view.getByTestId('cron-count').textContent).toBe('2'));
+
+    await act(async () => {
+      resolveSlowAccountA({ jobs: Array.from({ length: 7 }, (_, i) => ({ id: String(i) })) });
+    });
+    expect(view.getByTestId('cron-count').textContent).toBe('2');
+
+    // Explicit null accountUserId must still forward { accountUserId: null } and reset count while pending
+    view.rerender(
+      <Probe enabled serverId="srv-1" projectName="cd" ws={ws} connected accountUserId={null} />,
+    );
+    expect(apiFetch).toHaveBeenLastCalledWith('/api/cron?serverId=srv-1&projectName=cd', { accountUserId: null });
+    expect(view.getByTestId('cron-count').textContent).toBe('0');
+
+    // Switching to externalRelayOrigin must route via relayApiFetch without calling apiFetch again
+    const apiCallsBeforeRelay = apiFetch.mock.calls.length;
+    view.rerender(
+      <Probe
+        enabled
+        serverId="srv-1"
+        projectName="cd"
+        ws={ws}
+        connected
+        accountUserId="user-b"
+        externalRelayOrigin="https://relay.example.com/"
+      />,
+    );
+    expect(apiFetch).toHaveBeenCalledTimes(apiCallsBeforeRelay);
+    expect(relayApiFetch).toHaveBeenCalledWith(
+      'https://relay.example.com',
+      '/api/cron?serverId=srv-1&projectName=cd',
+    );
+    await waitFor(() => expect(view.getByTestId('cron-count').textContent).toBe('1'));
+
+    // Late null-scope response must be discarded after relay scope change
+    await act(async () => {
+      resolveSlowNull({ jobs: Array.from({ length: 5 }, (_, i) => ({ id: String(i) })) });
+    });
+    expect(view.getByTestId('cron-count').textContent).toBe('1');
   });
 });

@@ -121,7 +121,9 @@ export function useCronJobCount({
     try {
       const res = resolvedRelayOrigin
         ? await relayApiFetch<{ jobs?: unknown[] }>(resolvedRelayOrigin, url)
-        : await apiFetch<{ jobs?: unknown[] }>(url, effectiveAccountUserId !== undefined ? { accountUserId: effectiveAccountUserId } : undefined);
+        : effectiveAccountUserId !== undefined
+          ? await apiFetch<{ jobs?: unknown[] }>(url, { accountUserId: effectiveAccountUserId })
+          : await apiFetch<{ jobs?: unknown[] }>(url);
       if (requestId !== requestIdRef.current) return;
       const nextCount = Array.isArray(res?.jobs) ? res.jobs.length : 0;
       setCount(nextCount);
