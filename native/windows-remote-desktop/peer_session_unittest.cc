@@ -356,6 +356,16 @@ class PeerSessionTestAccessor {
   static bool HasActiveExternalInputTarget(const PeerSession& session) {
     return session.active_external_input_target_.has_value();
   }
+
+  static std::optional<std::string> PendingExternalDisplayId(
+      const PeerSession& session) {
+    return session.pending_external_display_id_;
+  }
+
+  static bool SelectDisplayForTest(PeerSession& session,
+                                   const std::string& id) {
+    return session.SelectDisplay(id);
+  }
 };
 
 namespace {
@@ -2721,10 +2731,14 @@ TEST(PeerSessionTest, ExternalDisplayAutoRecoversOnPidRestartResizeSlotCapAndRes
   std::vector<std::string> acquired_keys;
   std::vector<std::string> released_keys;
   bool simulate_slot_cap_once = false;
+  bool simulate_fail_all_acquires = false;
   std::optional<DisplayInfo> spoofed_display;
 
   auto acquire_cb = [&](const common::DisplayTopology& requested)
       -> webrtc::scoped_refptr<DxgiDesktopSource> {
+    if (simulate_fail_all_acquires) {
+      return nullptr;
+    }
     if (simulate_slot_cap_once) {
       simulate_slot_cap_once = false;
       return nullptr;
@@ -2857,14 +2871,64 @@ TEST(PeerSessionTest, ExternalDisplayAutoRecoversOnPidRestartResizeSlotCapAndRes
                           DisplaySourceKey(make_ext(9999, 1440, 2560))),
                 released_keys.end());
 
-      // (f) User explicitly selects primary while external is gone -> returning
-      // external display must NOT hijack selection away from primary.
+      // (f) Double Acquire failure releases stale source, preserves pending
+      // external display_id across one or more missing topology ticks without
+      // churning layout_revision_, and auto-recovers the returning external
+      // display instead of switching to primary.
+      const DisplayInfo ext_pid6 = make_ext(6006, 1440, 2560);
+      live_displays = {primary, ext_pid6};
+      simulate_fail_all_acquires = true;
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session), "");
+      EXPECT_TRUE(PeerSessionTestAccessor::SelectionRequired(*session));
+      EXPECT_EQ(PeerSessionTestAccessor::PendingExternalDisplayId(*session),
+                std::optional<std::string>("ext_panel_1"));
+
+      // External display transiently vanishes for two consecutive ticks.
+      live_displays = {primary};
+      sent_frames.clear();
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_TRUE(PeerSessionTestAccessor::SelectionRequired(*session));
+      EXPECT_EQ(PeerSessionTestAccessor::PendingExternalDisplayId(*session),
+                std::optional<std::string>("ext_panel_1"));
+      const int rev_while_missing =
+          PeerSessionTestAccessor::LayoutRevision(*session);
+      sent_frames.clear();
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_EQ(PeerSessionTestAccessor::LayoutRevision(*session),
+                rev_while_missing);
+      EXPECT_FALSE(std::any_of(
+          sent_frames.begin(), sent_frames.end(), [](const Json::Value& f) {
+            return f["type"].asString() == kTopologyType;
+          }));
+
+      // External display returns with a new PID -> must auto-recover external,
+      // NOT primary.
+      simulate_fail_all_acquires = false;
+      live_displays = {primary, ext_pid6};
+      ASSERT_TRUE(session->RefreshDisplays(live_displays));
+      EXPECT_FALSE(PeerSessionTestAccessor::SelectionRequired(*session));
+      EXPECT_EQ(PeerSessionTestAccessor::PendingExternalDisplayId(*session),
+                std::nullopt);
+      EXPECT_EQ(PeerSessionTestAccessor::SelectedDisplayIndex(*session), 1u);
+      EXPECT_EQ(PeerSessionTestAccessor::CurrentSourceIdentity(*session),
+                DisplaySourceKey(ext_pid6));
+      EXPECT_EQ(PeerSessionTestAccessor::ActiveExternalTarget(*session)
+                    .expected_pid,
+                6006u);
+
+      // (g) User explicitly selects primary while external is gone -> clears
+      // pending external display_id and returning external display must NOT
+      // hijack selection away from primary.
       live_displays = {primary};
       ASSERT_TRUE(session->RefreshDisplays(live_displays));
       EXPECT_TRUE(PeerSessionTestAccessor::SelectionRequired(*session));
-      ASSERT_TRUE(session->SelectDisplay(primary.id));
+      ASSERT_TRUE(
+          PeerSessionTestAccessor::SelectDisplayForTest(*session, primary.id));
       EXPECT_EQ(PeerSessionTestAccessor::SelectedDisplayIndex(*session), 0u);
       EXPECT_FALSE(PeerSessionTestAccessor::SelectionRequired(*session));
+      EXPECT_EQ(PeerSessionTestAccessor::PendingExternalDisplayId(*session),
+                std::nullopt);
       live_displays = {primary, ext_resized};
       ASSERT_TRUE(session->RefreshDisplays(live_displays));
       EXPECT_EQ(PeerSessionTestAccessor::SelectedDisplayIndex(*session), 0u);

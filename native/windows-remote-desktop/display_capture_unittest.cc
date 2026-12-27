@@ -1291,5 +1291,50 @@ TEST(DxgiDesktopSourceTest, ExternalDisplayKeyAndPrivacyShieldEnforcedAtBroadcas
   source->RemoveSink(&sink);
 }
 
+TEST(DxgiDesktopSourceTest,
+     ExternalInitialFrameControllerWaitsOnlyAfterFirstBroadcast) {
+  ExternalInitialFrameController controller;
+  EXPECT_FALSE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kWaitFrameEvent);
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/false),
+            ExternalCaptureWaitAction::kSleepRetry);
+  EXPECT_FALSE(controller.ShouldSleepAfterFailure());
+
+  // Opening a new shared texture must bypass waiting on an unsignaled
+  // frame_event so static screens emit their first frame immediately.
+  controller.OnTextureOpened();
+  EXPECT_TRUE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/false),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+
+  // Initial WAIT_TIMEOUT / pool saturation / readback failure must sleep to
+  // rate-limit retries while keeping needs_initial_frame armed.
+  EXPECT_TRUE(controller.ShouldSleepAfterFailure());
+  EXPECT_TRUE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+
+  // Once the first frame is broadcast, normal frame_event waiting resumes.
+  controller.OnFrameBroadcast();
+  EXPECT_FALSE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kWaitFrameEvent);
+  EXPECT_FALSE(controller.ShouldSleepAfterFailure());
+
+  // Reopening a texture re-arms the immediate first-frame grab, and reset
+  // clears it cleanly.
+  controller.OnTextureOpened();
+  EXPECT_TRUE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+  controller.OnReset();
+  EXPECT_FALSE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kWaitFrameEvent);
+}
+
 }  // namespace
 }  // namespace imcodes::rd

@@ -1300,6 +1300,7 @@ void PeerSession::CloseTransport() noexcept {
   track_ = nullptr;
   audio_track_ = nullptr;
   source_.reset();
+  pending_external_display_id_.reset();
   if (peer_) peer_->Close();
   peer_ = nullptr;
   answer_observer_ = nullptr;
@@ -1552,7 +1553,9 @@ bool PeerSession::RefreshDisplays(std::vector<DisplayInfo> displays) {
   if (source_ && SameTopology(displays_, displays)) return true;
   const std::string previous_id =
       source_ ? std::string(source_->display_id())
-              : displays_[selected_display_].id;
+              : (pending_external_display_id_.has_value()
+                     ? *pending_external_display_id_
+                     : displays_[selected_display_].id);
   std::vector<DisplaySelectionCandidate> candidates;
   candidates.reserve(displays.size());
   for (const auto& display : displays) {
@@ -1560,6 +1563,9 @@ bool PeerSession::RefreshDisplays(std::vector<DisplayInfo> displays) {
                           display.imcodes_virtual});
   }
   if (DisplaySelectionRequiresExplicitChoice(candidates, previous_id)) {
+    if (selection_required_ && SameTopology(displays_, displays)) {
+      return true;
+    }
     // Never silently retarget pointer/keyboard input when the selected monitor
     // disappears. Keep the old track only as a bounded visual handoff until
     // the controller explicitly chooses one of the new opaque display ids.
@@ -1602,7 +1608,8 @@ bool PeerSession::RefreshDisplays(std::vector<DisplayInfo> displays) {
     if (!video_sender) return true;
     bool released_stale_external = false;
     const auto remember_released_target = [&]() {
-      if (released_stale_external) {
+      if (released_stale_external || !source_) {
+        pending_external_display_id_ = selected->id;
         selected_display_ = selected_index;
         displays_ = std::move(displays);
         selection_required_ = true;
@@ -1627,6 +1634,7 @@ bool PeerSession::RefreshDisplays(std::vector<DisplayInfo> displays) {
       // At the 4-source capture cap, Acquire-before-Release rejects a new
       // PID/geometry key for this same external display. Release the stale
       // source first to free its slot, then retry once.
+      pending_external_display_id_ = selected->id;
       source_.reset();
       released_stale_external = true;
       next_source = acquire_matching();
@@ -1653,6 +1661,7 @@ bool PeerSession::RefreshDisplays(std::vector<DisplayInfo> displays) {
     ResetMediaProgressWatchdog();
   }
   selected_display_ = static_cast<size_t>(selected - displays.begin());
+  pending_external_display_id_.reset();
   selection_required_ = false;
   displays_ = std::move(displays);
   ++layout_revision_;
@@ -2856,6 +2865,7 @@ bool PeerSession::SelectDisplay(const std::string& id) {
   }
   auto previous_source = std::move(source_);
   selected_display_ = index;
+  pending_external_display_id_.reset();
   selection_required_ = false;
   source_ = std::move(next_source);
   track_ = std::move(next_track);

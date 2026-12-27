@@ -291,6 +291,7 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   webrtc::scoped_refptr<webrtc::AudioTrackInterface> audio_track_;
   bool audio_enabled_ = false;
   std::unique_ptr<common::NativeVideoSourceLease> source_;
+  std::optional<std::string> pending_external_display_id_;
   size_t selected_display_ = 0;
   bool selection_required_ = false;
   int layout_revision_ = 1;
