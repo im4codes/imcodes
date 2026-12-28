@@ -159,7 +159,7 @@ import {
   readTransportConfigUiLocale,
   type SessionSupervisionSnapshot,
 } from '../../shared/supervision-config.js';
-import { matchUiLocale } from '../../shared/ui-locale.js';
+import { normalizeStrictUiLocaleTag } from '../../shared/ui-locale.js';
 import { clampUserSessionText } from '../../shared/user-session-text-caps.js';
 import { resolveRuntimeAuthoredContext, getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
 import {
@@ -2153,9 +2153,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         const rawTopLevel = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
           ? cfg[TRANSPORT_CONFIG_UI_LOCALE_KEY]
           : undefined;
-        const normalized = matchUiLocale(readTransportConfigUiLocale(cfg))
-          ?? matchUiLocale(rawTopLevel)
-          ?? matchUiLocale(extractSessionSupervisionSnapshot(cfg)?.uiLocale);
+        const normalized = normalizeStrictUiLocaleTag(readTransportConfigUiLocale(cfg))
+          ?? normalizeStrictUiLocaleTag(rawTopLevel)
+          ?? normalizeStrictUiLocaleTag(extractSessionSupervisionSnapshot(cfg)?.uiLocale);
         if (normalized) return normalized;
         currentKey = record.parentSession?.trim() || undefined;
       }
@@ -7678,6 +7678,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           ? { plainIdentityPrompt: this._identityPlainPrompt ?? null }
           : {}),
         suppressMcpMemorySearchGuidance: false,
+        ...(isTrueSlashControl ? { suppressCronJobNameLanguageRule: true } : {}),
         suppressAgentProgressGuidance: false,
         suppressFilePathReportingGuidance: false,
         attachments,

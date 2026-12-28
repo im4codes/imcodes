@@ -102,7 +102,22 @@ describe('scheduled task naming-language system contract', () => {
     const baseline = buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain');
     expect(baseline).not.toContain('User UI language');
 
-    for (const invalid of [undefined, null, '', '   ', 'fr', 'de-DE', 'klingon']) {
+    for (const invalid of [
+      undefined,
+      null,
+      '',
+      '   ',
+      'fr',
+      'de-DE',
+      'klingon',
+      'en-@@@',
+      'zh-not a locale',
+      'zh-not-a-locale',
+      'ja-\nINVALID',
+      'en\n',
+      'zh-12',
+      'en--US',
+    ]) {
       expect(buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain', invalid)).toBe(baseline);
     }
 
@@ -110,8 +125,12 @@ describe('scheduled task naming-language system contract', () => {
       .toContain('- User UI language: zh-CN (use this language for user-facing task titles and scheduled task names)');
     expect(buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain', 'zh-Hans-CN'))
       .toContain('- User UI language: zh-CN ');
+    expect(buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain', 'zh_CN'))
+      .toContain('- User UI language: zh-CN ');
     expect(buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain', 'zh-Hant-HK'))
       .toContain('- User UI language: zh-TW ');
+    expect(buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain', 'es-419'))
+      .toContain('- User UI language: es ');
     expect(buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain', 'ja'))
       .toContain('- User UI language: ja ');
     expect(buildTransportImcodesIdentityPrompt('deck_app_brain', 'App', 'brain', 'en'))

@@ -41,7 +41,7 @@ import { IMCODES_SESSION_ENV } from './imcodes-send.js';
 import { SSH_TARGET_ROUTING_GUIDANCE } from './ssh-target-guidance.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { VERIFICATION_MACHINE_MCP_TOOLS } from './verification-machine.js';
-import { matchUiLocale } from './ui-locale.js';
+import { normalizeStrictUiLocaleTag } from './ui-locale.js';
 import {
   FILE_OUTPUT_CONTRACT_ID,
   buildCloudDocOutputContract,
@@ -92,7 +92,7 @@ export function buildTransportImcodesIdentityPrompt(
   uiLocale?: string | null,
 ): string {
   const displayLabel = label?.trim() || sessionName;
-  const normalizedUiLocale = uiLocale ? matchUiLocale(uiLocale) : null;
+  const normalizedUiLocale = normalizeStrictUiLocaleTag(uiLocale);
   return [
     'IM.codes session identity:',
     `- Exact session name: ${sessionName}`,

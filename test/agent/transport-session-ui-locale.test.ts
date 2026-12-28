@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '../../shared/agent-message.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
+import {
+  CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+  CRON_JOB_NAME_LANGUAGE_RULE,
+} from '../../shared/cron-types.js';
 import type { TransportProvider } from '../../src/agent/transport-provider.js';
 
 const sessionRecords = vi.hoisted(() => new Map<string, SessionRecord>());
@@ -205,6 +209,61 @@ describe('TransportSessionRuntime uiLocale plumbing & cache-preserving refresh',
       expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).not.toContain('User UI language:');
     } finally {
       await cycRuntime.kill();
+    }
+  });
+
+  it('ignores malformed prefix-matching child uiLocale tags and inherits valid parent uiLocale', async () => {
+    const { provider, payloads } = makeProvider();
+    sessionRecords.set('deck_proj_brain', makeSessionRecord('deck_proj_brain', {
+      transportConfig: { uiLocale: 'zh-TW' },
+    }));
+    for (const malformed of ['en-@@@', 'zh-not a locale', 'ja-\nINVALID', 'zh-not-a-locale']) {
+      const childKey = `deck_sub_bad_${Math.random().toString(36).slice(2, 8)}`;
+      sessionRecords.set(childKey, makeSessionRecord(childKey, {
+        parentSession: 'deck_proj_brain',
+        role: 'w1',
+        transportConfig: { uiLocale: malformed as never },
+      }));
+      const runtime = new TransportSessionRuntime(provider, childKey);
+      try {
+        await runtime.initialize({
+          sessionKey: childKey,
+          sessionName: childKey,
+          label: 'Child',
+        });
+        await runtime.send('hello');
+        await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+        expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).toContain('- User UI language: zh-TW ');
+      } finally {
+        await runtime.kill();
+      }
+    }
+  });
+
+  it('suppresses CRON_JOB_NAME_LANGUAGE_RULE on real runtime.send("/compact") while preserving raw command and existing system prompts', async () => {
+    const { provider, payloads } = makeProvider();
+    sessionRecords.set('deck_proj_brain', makeSessionRecord('deck_proj_brain', {
+      transportConfig: { uiLocale: 'zh-CN' },
+    }));
+    const runtime = new TransportSessionRuntime(provider, 'deck_proj_brain');
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_proj_brain',
+        sessionName: 'deck_proj_brain',
+        label: 'Brain',
+      });
+      await runtime.send('ordinary turn');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+      expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).toContain(CRON_JOB_NAME_LANGUAGE_RULE);
+
+      await runtime.send('/compact');
+      await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+      const compactPayload = payloads[payloads.length - 1]!;
+      expect(compactPayload.userMessage).toBe('/compact');
+      expect(String(compactPayload.sessionSystemText ?? '')).not.toContain(CRON_JOB_NAME_LANGUAGE_RULE);
+      expect(String(compactPayload.sessionSystemText ?? '')).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+    } finally {
+      await runtime.kill();
     }
   });
 });

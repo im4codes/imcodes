@@ -51,6 +51,23 @@ export function matchUiLocale(tag: unknown): UiLocale | null {
   }
 }
 
+// Strict RFC 5646 langtag syntax (language ["-" script] ["-" region] *("-" variant)).
+// Rejects malformed values that happen to start with a supported prefix such as
+// `en-@@@`, `zh-not a locale`, or `ja-\nINVALID`, while keeping valid tags like
+// `zh-Hans-CN`, `zh-Hant-HK`, `es-419`, and `zh_CN`.
+const STRICT_BCP47_TAG_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?(?:-(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*$/;
+
+/** Strictly validate a raw BCP-47 locale tag before mapping to a supported UiLocale. */
+export function normalizeStrictUiLocaleTag(value: unknown): UiLocale | null {
+  if (typeof value !== 'string') return null;
+  if (/[\r\n]/u.test(value)) return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  const canonical = trimmed.replace(/_/gu, '-');
+  if (!STRICT_BCP47_TAG_RE.test(canonical)) return null;
+  return matchUiLocale(canonical);
+}
+
 /**
  * The system language, from a preference-ordered list such as
  * `navigator.languages`: the first entry that is one of ours wins, and a
