@@ -177,7 +177,10 @@ function WorkPlanDetailDrawerBody({
   const activeFeedback = dispatchFeedback && dispatchFeedback.planId === plan.id
     ? dispatchFeedback
     : null;
-  const activeRetry = pendingRetry && pendingRetry.planId === plan.id
+  const activeRetry = pendingRetry
+    && pendingRetry.planId === plan.id
+    && (plan.serverId ?? '').trim() === pendingRetry.serverId
+    && (plan.sessionName ?? '').trim() === pendingRetry.sessionName
     ? pendingRetry
     : null;
 

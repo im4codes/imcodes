@@ -140,9 +140,11 @@ export function WorkPlansView({
 
   const reqSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const detailInFlightRef = useRef<{ planId: string; seq: number } | null>(null);
   const mountedRef = useRef(true);
   const pendingRetryRef = useRef<WorkPlanPendingRetry | null>(null);
   const deletedPlanIdsRef = useRef<Set<string>>(new Set());
+  const planBindingEpochRef = useRef<Map<string, number>>(new Map());
   const selectedPlanIdRef = useRef<string | null>(null);
   const tRef = useRef(t);
   tRef.current = t;
@@ -150,12 +152,33 @@ export function WorkPlansView({
   selectedPlanIdRef.current = selectedPlan?.id ?? null;
   const pageSize = WORK_PLAN_LIMITS.DEFAULT_PAGE_SIZE;
 
+  const findKnownPlan = useCallback((planId: string): WorkPlanRecord | null => {
+    if (selectedPlanIdRef.current === planId && selectedPlan) return selectedPlan;
+    return items.find((it) => it.id === planId) ?? null;
+  }, [items, selectedPlan]);
+
+  const bumpPlanBindingEpoch = useCallback((planId: string) => {
+    const next = (planBindingEpochRef.current.get(planId) ?? 0) + 1;
+    planBindingEpochRef.current.set(planId, next);
+    return next;
+  }, []);
+
+  const clearRetryForPlan = useCallback((planId: string) => {
+    if (pendingRetryRef.current?.planId === planId) {
+      pendingRetryRef.current = null;
+      setPendingRetry(null);
+    }
+    setDispatchFeedback((prev) => (prev?.planId === planId ? null : prev));
+    setNotice((prev) => (prev?.planId === planId ? null : prev));
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       reqSeqRef.current += 1;
       detailSeqRef.current += 1;
+      detailInFlightRef.current = null;
     };
   }, []);
 
@@ -173,6 +196,7 @@ export function WorkPlansView({
 
   const closePlanDrawer = useCallback(() => {
     detailSeqRef.current += 1;
+    detailInFlightRef.current = null;
     selectedPlanIdRef.current = null;
     setSelectedPlan(null);
     setFeedbackReports([]);
@@ -260,9 +284,14 @@ export function WorkPlansView({
     planId: string,
     options?: { fallbackPlan?: WorkPlanRecord | null; silent?: boolean },
   ) => {
-    const seq = ++detailSeqRef.current;
-    const storeEpoch = getWorkReportsStoreEpoch();
     const silent = options?.silent === true;
+    // Do not let a silent poll/visibility refresh preempt an already in-flight GET for the same plan.
+    if (silent && detailInFlightRef.current?.planId === planId) {
+      return;
+    }
+    const seq = ++detailSeqRef.current;
+    detailInFlightRef.current = { planId, seq };
+    const storeEpoch = getWorkReportsStoreEpoch();
     if (options?.fallbackPlan) {
       selectedPlanIdRef.current = options.fallbackPlan.id;
       setSelectedPlan(options.fallbackPlan);
@@ -287,10 +316,14 @@ export function WorkPlansView({
       const msg = err instanceof Error && err.message ? err.message : tRef.current('workPlans.loadFailed');
       setFeedbackError(msg);
       if (!options?.fallbackPlan && !selectedPlanIdRef.current) {
-        setNotice({ kind: 'error', text: msg });
+        setNotice({ kind: 'error', text: msg, planId });
       }
     } finally {
-      if (mountedRef.current && detailSeqRef.current === seq && !silent) {
+      if (detailInFlightRef.current?.seq === seq) {
+        detailInFlightRef.current = null;
+      }
+      // Always clear loading for the active winning request (even if it started silently).
+      if (mountedRef.current && detailSeqRef.current === seq) {
         setFeedbackLoading(false);
       }
     }
@@ -382,12 +415,7 @@ export function WorkPlansView({
         if (selectedPlanIdRef.current === id) {
           closePlanDrawer();
         }
-        if (pendingRetryRef.current?.planId === id) {
-          pendingRetryRef.current = null;
-          setPendingRetry(null);
-        }
-        setDispatchFeedback((prev) => (prev?.planId === id ? null : prev));
-        setNotice((prev) => (prev?.planId === id ? null : prev));
+        clearRetryForPlan(id);
         triggerReload();
       }
       return ok;
@@ -424,6 +452,7 @@ export function WorkPlansView({
     }
 
     const startEpoch = getWorkReportsStoreEpoch();
+    const startBindingEpoch = planBindingEpochRef.current.get(plan.id) ?? 0;
     setDispatching(true);
     setNotice(null);
     setDispatchFeedback((prev) => (prev?.planId === plan.id ? null : prev));
@@ -440,10 +469,13 @@ export function WorkPlansView({
       });
       if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return false;
       if (deletedPlanIdsRef.current.has(plan.id)) return false;
+      const bindingChangedInFlight = (planBindingEpochRef.current.get(plan.id) ?? 0) !== startBindingEpoch;
 
       if (res.ok) {
         const text = tRef.current('workPlans.executeSent', { session: res.targetSessionName });
-        replacePlanLocal(res.plan);
+        if (!bindingChangedInFlight) {
+          replacePlanLocal(res.plan);
+        }
         setNotice({ kind: 'ok', text, planId: plan.id });
         setDispatchFeedback({ planId: plan.id, kind: 'ok', text });
         triggerReload();
@@ -460,8 +492,9 @@ export function WorkPlansView({
         return false;
       }
 
-      if (res.plan) replacePlanLocal(res.plan);
-      if (res.executionPrompt && res.targetServerId && res.targetSessionName) {
+      if (!bindingChangedInFlight && res.plan) replacePlanLocal(res.plan);
+      // Do not resurrect a retry handle targeting an old session if the plan was rebound/unbound mid-flight.
+      if (!bindingChangedInFlight && res.executionPrompt && res.targetServerId && res.targetSessionName) {
         const retry: WorkPlanPendingRetry = {
           planId: plan.id,
           serverId: res.targetServerId,
@@ -491,7 +524,19 @@ export function WorkPlansView({
   const handleRetryPendingSend = useCallback(async () => {
     const retry = pendingRetryRef.current;
     if (!retry || dispatching || deletedPlanIdsRef.current.has(retry.planId)) return;
+    const currentPlan = findKnownPlan(retry.planId);
+    if (
+      currentPlan
+      && (
+        (currentPlan.serverId ?? '').trim() !== retry.serverId
+        || (currentPlan.sessionName ?? '').trim() !== retry.sessionName
+      )
+    ) {
+      clearRetryForPlan(retry.planId);
+      return;
+    }
     const startEpoch = getWorkReportsStoreEpoch();
+    const startBindingEpoch = planBindingEpochRef.current.get(retry.planId) ?? 0;
     setDispatching(true);
     try {
       await sendWorkPlanExecutionPrompt(
@@ -501,6 +546,7 @@ export function WorkPlansView({
       );
       if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return;
       if (deletedPlanIdsRef.current.has(retry.planId)) return;
+      if ((planBindingEpochRef.current.get(retry.planId) ?? 0) !== startBindingEpoch) return;
       const okText = tRef.current('workPlans.executeSent', { session: retry.sessionName });
       pendingRetryRef.current = null;
       setPendingRetry(null);
@@ -508,6 +554,8 @@ export function WorkPlansView({
       setDispatchFeedback({ planId: retry.planId, kind: 'ok', text: okText });
     } catch (err) {
       if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return;
+      if (deletedPlanIdsRef.current.has(retry.planId)) return;
+      if ((planBindingEpochRef.current.get(retry.planId) ?? 0) !== startBindingEpoch) return;
       const msg = err instanceof Error && err.message ? err.message : tRef.current('workPlans.actionFailed');
       const errText = tRef.current('workPlans.executeSendFailed', { error: msg });
       const updatedRetry = { ...retry, error: msg };
@@ -518,7 +566,7 @@ export function WorkPlansView({
     } finally {
       if (mountedRef.current) setDispatching(false);
     }
-  }, [dispatching]);
+  }, [clearRetryForPlan, dispatching, findKnownPlan]);
 
   const toggleKpi = (kind: 'proposed' | 'active' | 'completed' | 'draftOrPaused') => {
     setPage(1);
@@ -741,7 +789,7 @@ export function WorkPlansView({
         >
           <span>{notice.text}</span>
           <div class="work-reports-notice-actions">
-            {pendingRetry && (!notice.planId || notice.planId === pendingRetry.planId) && (
+            {notice.kind === 'error' && pendingRetry && notice.planId === pendingRetry.planId && (
               <button
                 type="button"
                 class="work-report-btn is-primary"
@@ -957,6 +1005,20 @@ export function WorkPlansView({
         onClose={() => setEditorState({ open: false, mode: 'create', plan: null })}
         onSaved={(savedPlan, savedMode) => {
           if (savedMode === 'edit') {
+            const prevPlan = findKnownPlan(savedPlan.id);
+            const prevServerId = (prevPlan?.serverId ?? '').trim();
+            const prevSessionName = (prevPlan?.sessionName ?? '').trim();
+            const nextServerId = (savedPlan.serverId ?? '').trim();
+            const nextSessionName = (savedPlan.sessionName ?? '').trim();
+            const bindingChanged = prevServerId !== nextServerId || prevSessionName !== nextSessionName;
+            const retryMismatch = pendingRetryRef.current?.planId === savedPlan.id && (
+              pendingRetryRef.current.serverId !== nextServerId
+              || pendingRetryRef.current.sessionName !== nextSessionName
+            );
+            if (bindingChanged || retryMismatch) {
+              bumpPlanBindingEpoch(savedPlan.id);
+              clearRetryForPlan(savedPlan.id);
+            }
             replacePlanLocal(savedPlan);
           } else {
             selectedPlanIdRef.current = savedPlan.id;
@@ -967,6 +1029,7 @@ export function WorkPlansView({
           setNotice({
             kind: 'ok',
             text: savedMode === 'edit' ? t('workPlans.planUpdated') : t('workPlans.planCreated'),
+            planId: savedPlan.id,
           });
           triggerReload();
         }}
