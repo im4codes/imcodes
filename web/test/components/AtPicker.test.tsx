@@ -1020,4 +1020,77 @@ describe('AtPicker', () => {
     expect(picker!.querySelectorAll(':scope > [role="option"]')).toHaveLength(7);
     expect(picker!.querySelector('[data-testid="at-picker-quick-collab-row"]')).not.toBeNull();
   });
+
+  it('expands quick-collab + button with cross-project/session/server label when empty, stays compact when populated, and has 7-locale parity', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+
+    // Empty state: expanded pill with explanatory label and updated aria/title
+    const { unmount } = renderPicker();
+    const emptyAddBtn = screen.getByTestId('at-picker-quick-add-btn');
+    expect(emptyAddBtn.classList.contains('is-expanded')).toBe(true);
+    expect(emptyAddBtn.getAttribute('aria-label')).toBe('picker_add_aria');
+    expect(emptyAddBtn.getAttribute('title')).toBe('picker_add_aria');
+    expect(emptyAddBtn.querySelector('.quick-collab-strip-add-plus')?.textContent).toBe('+');
+    expect(emptyAddBtn.querySelector('.quick-collab-strip-add-label')?.textContent).toBe('picker_add_empty_label');
+    // Keyboard navigation still enters lower categories cleanly from empty expanded button
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(emptyAddBtn.getAttribute('data-quick-hl')).toBeNull();
+    unmount();
+
+    // Populated state: compact + circle without inline label, retains descriptive aria/title
+    render(
+      <AtPicker
+        query=""
+        sessions={[]}
+        rootSession="deck_app_brain"
+        wsClient={{ connected: true, send: vi.fn(), onMessage: () => () => {} } as any}
+        quickCollabAgents={[
+          {
+            id: 'qca_1',
+            ownerUserId: 'u1',
+            serverId: 'srv-1',
+            serverName: 'Server 1',
+            targetKind: 'main',
+            targetSessionKey: 'deck_alpha_brain',
+            displayName: 'Alpha',
+            effectiveAlias: 'Alpha',
+            alias: 'Alpha',
+            source: 'user',
+            missing: false,
+            online: true,
+            wakeOnMention: false,
+            createdAt: 1,
+            updatedAt: 1,
+          } as any,
+        ]}
+        onSelectQuickCollabAgent={vi.fn()}
+        onOpenQuickCollabManager={vi.fn()}
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onClose={vi.fn()}
+        visible={true}
+      />,
+    );
+    const compactAddBtn = screen.getByTestId('at-picker-quick-add-btn');
+    expect(compactAddBtn.classList.contains('is-expanded')).toBe(false);
+    expect(compactAddBtn.querySelector('.quick-collab-strip-add-plus')?.textContent).toBe('+');
+    expect(compactAddBtn.querySelector('.quick-collab-strip-add-label')).toBeNull();
+    expect(compactAddBtn.getAttribute('aria-label')).toBe('picker_add_aria');
+    expect(compactAddBtn.getAttribute('title')).toBe('picker_add_aria');
+
+    // 7-locale parity check
+    const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    for (const locale of locales) {
+      const jsonPath = path.resolve(__dirname, `../../src/i18n/locales/${locale}.json`);
+      const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
+        quick_collab?: Record<string, string>;
+      };
+      expect(typeof data.quick_collab?.picker_add_empty_label, `${locale} picker_add_empty_label`).toBe('string');
+      expect((data.quick_collab?.picker_add_empty_label ?? '').length, `${locale} non-empty label`).toBeGreaterThan(5);
+      expect(typeof data.quick_collab?.picker_add_aria, `${locale} picker_add_aria`).toBe('string');
+      expect((data.quick_collab?.picker_add_aria ?? '').length, `${locale} non-empty aria`).toBeGreaterThan(5);
+    }
+  });
 });

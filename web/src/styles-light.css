@@ -1923,6 +1923,18 @@ html[data-theme="light"] .quick-collab-strip-chip.is-all.is-active {
   color: #0c4a6e;
 }
 
+html[data-theme="light"] .quick-collab-strip-add {
+  border-color: rgba(100, 116, 139, 0.45);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-strip-add.is-active,
+html[data-theme="light"] .quick-collab-strip-add:hover {
+  border-color: #7c3aed;
+  background: rgba(139, 92, 246, 0.16);
+  color: #4c1d95;
+}
+
 /* Inline Task-Pair event cards, status panel & hover preview */
 html[data-theme="light"] .task-pair-event-card,
 html[data-theme="light"] .task-pair-status-panel,

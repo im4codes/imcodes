@@ -707,6 +707,7 @@ export function AtPicker({
   // ── Category chooser + top horizontal quick-collab strip ──
   if (category === 'choose') {
     const isQuickZone = showQuickCollabStrip && focusZone === 'quick_agents';
+    const showExpandedAddHint = quickCollabAgents.length === 0;
     return (
       <div ref={containerRef} class="at-picker" role="listbox" aria-label="@" style={containerStyle}>
         {showQuickCollabStrip && (
@@ -774,7 +775,7 @@ export function AtPicker({
             aria-selected={isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? 'true' : 'false'}
             data-quick-hl={isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? 'true' : undefined}
             data-testid="at-picker-quick-add-btn"
-            class={`quick-collab-strip-add${isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? ' is-active' : ''}`}
+            class={`quick-collab-strip-add${showExpandedAddHint ? ' is-expanded' : ''}${isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? ' is-active' : ''}`}
             aria-label={t('quick_collab.picker_add_aria')}
             title={t('quick_collab.picker_add_aria')}
             onMouseDown={(e) => e.preventDefault()}
@@ -784,7 +785,10 @@ export function AtPicker({
             }}
             onClick={() => onOpenQuickCollabManager?.()}
           >
-            +
+            <span class="quick-collab-strip-add-plus" aria-hidden="true">+</span>
+            {showExpandedAddHint && (
+              <span class="quick-collab-strip-add-label">{t('quick_collab.picker_add_empty_label')}</span>
+            )}
           </button>
         </div>
         <div class="quick-collab-strip-divider" aria-hidden="true" />

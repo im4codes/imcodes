@@ -18420,6 +18420,25 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   background: rgba(139, 92, 246, 0.24);
   color: #f5f3ff;
 }
+.quick-collab-strip-add.is-expanded {
+  width: auto;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 10px;
+  gap: 5px;
+  font-size: 12px;
+}
+.quick-collab-strip-add-plus {
+  font-size: 15px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.quick-collab-strip-add-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
 .quick-collab-strip-divider {
   height: 1px;
   margin: 2px 8px 4px;
