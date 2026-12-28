@@ -121,6 +121,88 @@ export function hasPotentialLocalAttachmentRefs(message: string, files?: readonl
     || scanned.unclosed.some((ref) => isLikelyLocalAttachmentPath(ref.rawPath));
 }
 
+/**
+ * Format host/same-server message text by validating explicit `files[]`, deduplicating
+ * against already-tagged `#N:(path)` references in `message` (reusing the same
+ * scanner and `explicitPaths` disambiguation as cross-machine relays), and prepending
+ * sequential `#K:(<canonicalPath>)` tags for unreferenced files. Performs zero transfers.
+ */
+export async function buildLocalMessageWithFiles(
+  message: string,
+  files: readonly string[] | undefined,
+  allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>,
+  maxFiles = COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE,
+): Promise<{ message: string; failed: CollabFailedAttachment[] }> {
+  const rawFiles = Array.isArray(files)
+    ? files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map((entry) => entry.trim())
+    : [];
+  if (rawFiles.length === 0) {
+    return { message, failed: [] };
+  }
+  const checkFile = allowedFileCheck ?? defaultAllowedFileCheck;
+  const scanned = scanTaggedAttachmentReferences(message, { explicitPaths: rawFiles });
+  let maxSeq = 0;
+  for (const ref of scanned.refs) {
+    if (ref.sequence > maxSeq) maxSeq = ref.sequence;
+  }
+  for (const ref of scanned.unclosed) {
+    if (ref.sequence > maxSeq) maxSeq = ref.sequence;
+  }
+
+  const seenCanonical = new Set<string>();
+  const registerCanonical = async (rawPath: string): Promise<{ path: string | null; reason: string | null }> => {
+    const expanded = expandFilePreviewPath(rawPath.trim());
+    try {
+      const checked = await checkFile(expanded);
+      if (typeof checked === 'string' && checked.trim()) return { path: checked.trim(), reason: null };
+      if (checked && typeof checked === 'object' && typeof checked.path === 'string' && checked.path.trim()) {
+        return { path: checked.path.trim(), reason: null };
+      }
+      return { path: null, reason: 'file_not_allowed' };
+    } catch (err) {
+      return { path: null, reason: sanitizeFailureReason(err) };
+    }
+  };
+
+  for (const ref of scanned.refs) {
+    if (!isLikelyLocalAttachmentPath(ref.rawPath)) continue;
+    const checked = await registerCanonical(ref.rawPath);
+    if (checked.path) seenCanonical.add(checked.path);
+  }
+
+  const failed: CollabFailedAttachment[] = [];
+  const prependedTags: string[] = [];
+  let acceptedCount = seenCanonical.size;
+  for (const rawFile of rawFiles) {
+    const checked = await registerCanonical(rawFile);
+    if (!checked.path) {
+      failed.push({ sourcePath: rawFile, reason: checked.reason ?? 'file_unavailable' });
+      continue;
+    }
+    if (seenCanonical.has(checked.path)) continue;
+    if (acceptedCount >= maxFiles) {
+      failed.push({ sourcePath: rawFile, reason: 'max_files_exceeded' });
+      continue;
+    }
+    if (UNREPRESENTABLE_TAG_CHARS_RE.test(checked.path)) {
+      failed.push({ sourcePath: rawFile, reason: 'local_path_unrepresentable' });
+      continue;
+    }
+    seenCanonical.add(checked.path);
+    acceptedCount += 1;
+    maxSeq += 1;
+    prependedTags.push(`#${maxSeq}:(${checked.path})`);
+  }
+
+  if (prependedTags.length === 0) {
+    return { message, failed };
+  }
+  return {
+    message: message ? `${prependedTags.join('\n')}\n\n${message}` : prependedTags.join('\n'),
+    failed,
+  };
+}
+
 export async function resolveCollabTargetServerId(
   targetServer: string,
   options: ResolveCollabTargetServerIdOptions = {},

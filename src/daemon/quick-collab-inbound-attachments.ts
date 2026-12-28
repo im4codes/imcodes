@@ -240,7 +240,11 @@ export async function materializeQuickCollabInboundAttachments(
   }
 
   // Rewrite matching `#N:(<originPath>)` tags inside the inbound body to the landed local paths.
-  const scanned = scanTaggedAttachmentReferences(input.body);
+  // Supply known origin paths as `explicitPaths` so legal filenames containing unbalanced
+  // parentheses + spaces (e.g. `shot) 1.png`) match unambiguously instead of duplicating `#N:`.
+  const scanned = scanTaggedAttachmentReferences(input.body, {
+    explicitPaths: toPull.map((att) => att.path),
+  });
   const replacedOriginPaths = new Set<string>();
   let rewritten = input.body;
   if (scanned.refs.length > 0) {

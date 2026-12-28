@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -339,5 +339,217 @@ describe('machine-file-client Tier 2 R2 relay & allowHttpRelay guard', () => {
 
     expect(urls.filter((u) => u.endsWith('/machine-file-handle'))).toHaveLength(0);
     expect(urls.filter((u) => /\/uploads\/[^/]+\/download$/.test(u))).toHaveLength(0);
+  });
+
+  it('sendFileToMachine fails closed immediately on 403 from R2 single PUT (zero retries, zero /upload)', async () => {
+    const calls: Array<{ url: string; method: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method });
+      if (url.endsWith('/api/server/srv-b/r2-relay/uploads')) {
+        return jsonResponse({ id: 'upl_single_403', url: 'https://r2.example.invalid/put/single-403' });
+      }
+      if (url === 'https://r2.example.invalid/put/single-403' && method === 'PUT') {
+        return new Response('<Error><Code>AccessDenied</Code></Error>', {
+          status: 403,
+          headers: { 'content-type': 'application/xml' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    await expect(sendFileToMachine({
+      serverUrl: 'https://srv.example.invalid',
+      sourceServerId: 'srv-a',
+      sourceToken: 'tok-a',
+      targetServerId: 'srv-b',
+      sourcePath: sourceFile,
+      fetchImpl,
+    })).rejects.toThrow(/403|forbidden|rejected/i);
+
+    expect(calls.filter((c) => c.url === 'https://r2.example.invalid/put/single-403')).toHaveLength(1);
+    expect(calls.some((c) => c.url.endsWith('/commit'))).toBe(false);
+    expect(calls.some((c) => c.url.endsWith('/upload'))).toBe(false);
+  });
+
+  it('sendFileToMachine fails closed immediately on 403 from R2 multipart part PUT (zero retries, aborts remaining parts, zero /commit or /upload)', async () => {
+    const bigFile = join(dir, 'big.bin');
+    const totalSize = 16 * 1024 * 1024;
+    const partSize = 5 * 1024 * 1024;
+    await writeFile(bigFile, '');
+    await truncate(bigFile, totalSize);
+
+    const calls: Array<{ url: string; method: string }> = [];
+    const partPutAttempts = new Map<number, number>();
+    let releaseOtherParts: (() => void) | null = null;
+    const othersStarted = new Promise<void>((resolve) => {
+      releaseOtherParts = resolve;
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method });
+      if (url.endsWith('/api/server/srv-b/r2-relay/uploads')) {
+        return jsonResponse({
+          id: 'upl_mp_403',
+          mode: 'multipart',
+          partSize,
+          totalParts: 4,
+          uploadedParts: [],
+          resumed: false,
+        });
+      }
+      if (url.endsWith('/api/server/srv-b/r2-relay/uploads/upl_mp_403/parts')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { partNumbers: number[] };
+        return jsonResponse({
+          parts: body.partNumbers.map((partNumber) => ({
+            partNumber,
+            url: `https://r2.example.invalid/put/part-${partNumber}`,
+            contentLength: partNumber < 4 ? partSize : totalSize - partSize * 3,
+          })),
+        });
+      }
+      const partMatch = url.match(/\/put\/part-(\d+)$/);
+      if (partMatch && method === 'PUT') {
+        const partNumber = Number(partMatch[1]);
+        partPutAttempts.set(partNumber, (partPutAttempts.get(partNumber) ?? 0) + 1);
+        if (partNumber === 1) {
+          await othersStarted;
+          return new Response('<Error><Code>AccessDenied</Code></Error>', {
+            status: 403,
+            headers: { 'content-type': 'application/xml' },
+          });
+        }
+        if (partNumber === 2 || partNumber === 3) {
+          if (partPutAttempts.has(2) && partPutAttempts.has(3)) {
+            releaseOtherParts?.();
+          }
+          // Wait until sibling 403 aborts signal.
+          await new Promise<void>((_resolve, reject) => {
+            if (init?.signal?.aborted) {
+              reject(init.signal.reason ?? new Error('aborted'));
+              return;
+            }
+            init?.signal?.addEventListener('abort', () => {
+              reject(init.signal?.reason ?? new Error('aborted'));
+            }, { once: true });
+          });
+        }
+        return new Response(null, { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    await expect(sendFileToMachine({
+      serverUrl: 'https://srv.example.invalid',
+      sourceServerId: 'srv-a',
+      sourceToken: 'tok-a',
+      targetServerId: 'srv-b',
+      sourcePath: bigFile,
+      fetchImpl,
+    })).rejects.toThrow(/403|forbidden|rejected/i);
+
+    expect(partPutAttempts.get(1)).toBe(1);
+    expect(partPutAttempts.get(2)).toBe(1);
+    expect(partPutAttempts.get(3)).toBe(1);
+    expect(partPutAttempts.get(4)).toBeUndefined();
+    expect(calls.some((c) => c.url.endsWith('/commit'))).toBe(false);
+    expect(calls.some((c) => c.url.endsWith('/upload'))).toBe(false);
+  });
+
+  it('fetchFileFromMachine fails closed immediately on 403 from presigned R2 GET (sourceAttachmentId fast path, zero fallback, cleans temp file)', async () => {
+    const dest = join(dir, 'forbidden-fast.txt');
+    const calls: Array<{ url: string; method: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method });
+      if (url.endsWith('/api/server/srv-a/r2-relay/downloads/att_get_403')) {
+        return ndjsonResponse([
+          { phase: 'ready', url: 'https://r2.example.invalid/get/obj-403' },
+        ]);
+      }
+      if (url === 'https://r2.example.invalid/get/obj-403' && method === 'GET') {
+        return new Response('<Error><Code>AccessDenied</Code></Error>', {
+          status: 403,
+          headers: { 'content-type': 'application/xml' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    await expect(fetchFileFromMachine({
+      serverUrl: 'https://srv.example.invalid',
+      sourceServerId: 'srv-b',
+      sourceToken: 'tok-b',
+      targetServerId: 'srv-a',
+      sourcePath: '/host/uploads/att_get_403/secret.txt',
+      sourceAttachmentId: 'att_get_403',
+      destinationPath: dest,
+      fetchImpl,
+    })).rejects.toThrow(/403|forbidden|rejected/i);
+
+    expect(calls.filter((c) => c.url === 'https://r2.example.invalid/get/obj-403')).toHaveLength(1);
+    expect(calls.some((c) => c.url.endsWith('/machine-file-handle'))).toBe(false);
+    expect(calls.some((c) => /\/uploads\/[^/]+\/download$/.test(c.url))).toBe(false);
+    await expect(access(dest)).rejects.toThrow();
+    await expect(access(`${dest}.part`)).rejects.toThrow();
+  });
+
+  it('fetchFileFromMachine fails closed immediately on 403 from presigned R2 GET (handle path, zero /uploads/:id/download fallback, cleans temp file)', async () => {
+    const dest = join(dir, 'forbidden-handle.txt');
+    const calls: Array<{ url: string; method: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method });
+      if (url.endsWith('/api/server/srv-a/machine-file-handle')) {
+        return jsonResponse({
+          ok: true,
+          attachment: {
+            id: 'att_handle_403',
+            source: 'local',
+            serverId: 'srv-a',
+            daemonPath: '/host/uploads/secret.txt',
+            originalName: 'secret.txt',
+            size: 5,
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            downloadable: true,
+          },
+          sourceIdentity: { size: 5, mtimeMs: 1234, device: '1', inode: '2' },
+        });
+      }
+      if (url.endsWith('/api/server/srv-a/r2-relay/downloads/att_handle_403')) {
+        return ndjsonResponse([
+          { phase: 'ready', url: 'https://r2.example.invalid/get/handle-403' },
+        ]);
+      }
+      if (url === 'https://r2.example.invalid/get/handle-403' && method === 'GET') {
+        return new Response('<Error><Code>AccessDenied</Code></Error>', {
+          status: 403,
+          headers: { 'content-type': 'application/xml' },
+        });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    await expect(fetchFileFromMachine({
+      serverUrl: 'https://srv.example.invalid',
+      sourceServerId: 'srv-b',
+      sourceToken: 'tok-b',
+      targetServerId: 'srv-a',
+      sourcePath: '/host/uploads/secret.txt',
+      destinationPath: dest,
+      fetchImpl,
+    })).rejects.toThrow(/403|forbidden|rejected/i);
+
+    expect(calls.filter((c) => c.url === 'https://r2.example.invalid/get/handle-403')).toHaveLength(1);
+    expect(calls.filter((c) => c.url.endsWith('/machine-file-handle'))).toHaveLength(1);
+    expect(calls.some((c) => /\/uploads\/[^/]+\/download$/.test(c.url))).toBe(false);
+    await expect(access(dest)).rejects.toThrow();
+    await expect(access(`${dest}.part`)).rejects.toThrow();
   });
 });

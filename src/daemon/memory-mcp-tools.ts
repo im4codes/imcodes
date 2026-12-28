@@ -59,6 +59,7 @@ import {
 import { loadDaemonCredential } from './machine-mcp-deps.js';
 import type { sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
 import {
+  buildLocalMessageWithFiles,
   createConcurrencyLimiter,
   hasPotentialLocalAttachmentRefs,
   relayCollabSendAttachments,
@@ -8940,6 +8941,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           }
           try {
             const daemonDeps = { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() };
+            let hostMessage = message;
             let bodyByServer: Record<string, string> | undefined;
             let snapshotTargets: Array<{ serverId: string; sessionKey: string; alias?: string }> | undefined;
             let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
@@ -8953,13 +8955,17 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 const listFn = deps.quickCollabDeps?.list ?? clientQuickCollabList;
                 const listed = await listFn({ hostSessionKey: caller.sessionName }, daemonDeps);
                 const liveMembers = listed.agents.filter((a) => !a.missing);
-                if (liveMembers.length > 0) {
-                  snapshotTargets = liveMembers.map((a) => ({
-                    serverId: a.targetServerId,
-                    sessionKey: a.targetSessionKey,
-                    ...(a.effectiveAlias ? { alias: a.effectiveAlias } : {}),
-                  }));
+                if (liveMembers.length === 0) {
+                  return error(
+                    MCP_ERROR_REASONS.MACHINE_NOT_FOUND,
+                    'No active quick-collab members found in this window roster',
+                  );
                 }
+                snapshotTargets = liveMembers.map((a) => ({
+                  serverId: a.targetServerId,
+                  sessionKey: a.targetSessionKey,
+                  ...(a.effectiveAlias ? { alias: a.effectiveAlias } : {}),
+                }));
                 for (const agent of liveMembers) {
                   if (agent.targetServerId && (!selfServerId || agent.targetServerId !== selfServerId)) {
                     remoteServerIds.add(agent.targetServerId);
@@ -8967,6 +8973,23 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 }
               } else if (targetServerId && (!selfServerId || targetServerId !== selfServerId)) {
                 remoteServerIds.add(targetServerId);
+              }
+              if (files && files.length > 0) {
+                const localRes = await buildLocalMessageWithFiles(
+                  message,
+                  files,
+                  daemonDeps.allowedFileCheck,
+                );
+                if (collabUtf8ByteLength(localRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                  return error(
+                    MCP_ERROR_REASONS.VALIDATION_FAILED,
+                    `message with attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
+                  );
+                }
+                hostMessage = localRes.message;
+                if (remoteServerIds.size === 0 && localRes.failed.length > 0) {
+                  failedAttachments = localRes.failed;
+                }
               }
               if (remoteServerIds.size > 0) {
                 const nextBodyByServer: Record<string, string> = {};
@@ -9013,7 +9036,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 hostSessionKey: caller.sessionName,
                 ...(targetServerId ? { targetServerId } : {}),
                 ...(targetSessionKey ? { targetSessionKey } : {}),
-                ...(message ? { message } : {}),
+                ...(hostMessage ? { message: hostMessage } : {}),
                 ...(bodyByServer ? { bodyByServer } : {}),
                 ...(snapshotTargets ? { targets: snapshotTargets } : {}),
                 ...(alias ? { alias } : {}),

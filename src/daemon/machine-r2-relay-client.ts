@@ -95,6 +95,10 @@ function isForbiddenResponse(res: Response): boolean {
   return res.status === 403;
 }
 
+function isForbiddenControlError(err: unknown): boolean {
+  return err instanceof MachineControlPlaneError && err.kind === 'http_status' && err.details?.status === 403;
+}
+
 function buildForbiddenError(prefix: string, body: unknown, res: Response): MachineControlPlaneError {
   const headerInvalidated = res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
   const details = extractHttpErrorDetailsFromObject(body, res.status, headerInvalidated);
@@ -145,7 +149,13 @@ async function uploadMultipartPartsToR2(params: {
     if (!done.has(p)) pending.push(p);
   }
   const headers = r2AuthHeaders(params.auth);
+  const batchAbort = new AbortController();
+  const combinedSignal = params.auth.signal
+    ? AbortSignal.any([params.auth.signal, batchAbort.signal])
+    : batchAbort.signal;
+  let forbiddenError: MachineControlPlaneError | null = null;
   for (let i = 0; i < pending.length; i += R2_RELAY_LIMITS.MULTIPART_PART_BATCH_MAX) {
+    if (forbiddenError) throw forbiddenError;
     const batch = pending.slice(i, i + R2_RELAY_LIMITS.MULTIPART_PART_BATCH_MAX);
     const partsRes = await params.auth.fetchImpl(
       `${params.base}/api/server/${encodeURIComponent(params.auth.targetServerId)}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/${encodeURIComponent(params.uploadId)}/parts`,
@@ -153,7 +163,7 @@ async function uploadMultipartPartsToR2(params: {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({ partNumbers: batch }),
-        signal: makeBoundedSignal(params.auth.signal, params.auth.timeoutMs),
+        signal: makeBoundedSignal(combinedSignal, params.auth.timeoutMs),
       },
     );
     if (isForbiddenResponse(partsRes)) {
@@ -172,6 +182,7 @@ async function uploadMultipartPartsToR2(params: {
       { length: Math.min(R2_RELAY_LIMITS.MULTIPART_CONCURRENCY, parts.length) },
       async () => {
         for (;;) {
+          if (forbiddenError) return;
           const idx = cursor++;
           if (idx >= parts.length) return;
           const part = parts[idx]!;
@@ -181,30 +192,50 @@ async function uploadMultipartPartsToR2(params: {
           let uploaded = false;
           let lastErr: unknown;
           for (let attempt = 0; attempt <= R2_RELAY_LIMITS.PART_MAX_RETRIES; attempt += 1) {
+            if (forbiddenError) return;
             try {
               const putRes = await putBlobToR2(
                 params.auth.fetchImpl,
                 part.url,
                 slice,
                 part.contentLength,
-                makeBoundedSignal(params.auth.signal, Math.max(params.auth.timeoutMs, R2_RELAY_LIMITS.PART_STALL_TIMEOUT_MS)),
+                makeBoundedSignal(combinedSignal, Math.max(params.auth.timeoutMs, R2_RELAY_LIMITS.PART_STALL_TIMEOUT_MS)),
               );
               if (putRes.ok) {
                 uploaded = true;
                 break;
               }
+              if (isForbiddenResponse(putRes)) {
+                const err = buildForbiddenError('r2 relay part PUT rejected: ', await readJsonSafe(putRes), putRes);
+                forbiddenError = err;
+                batchAbort.abort(err);
+                throw err;
+              }
               lastErr = new Error(`r2_part_put_http_${putRes.status}`);
             } catch (err) {
+              if (isForbiddenControlError(err)) {
+                forbiddenError = err as MachineControlPlaneError;
+                batchAbort.abort(err);
+                throw err;
+              }
+              if (forbiddenError) return;
               lastErr = err;
             }
           }
           if (!uploaded) {
+            if (forbiddenError) return;
             throw lastErr instanceof Error ? lastErr : new Error('r2_part_put_failed');
           }
         }
       },
     );
-    await Promise.all(workers);
+    try {
+      await Promise.all(workers);
+    } catch (err) {
+      if (forbiddenError) throw forbiddenError;
+      throw err;
+    }
+    if (forbiddenError) throw forbiddenError;
   }
 }
 
@@ -291,6 +322,9 @@ export async function trySendFileViaR2Relay(params: {
         params.size,
         makeBoundedSignal(auth.signal, Math.max(auth.timeoutMs, R2_RELAY_LIMITS.PART_STALL_TIMEOUT_MS)),
       );
+      if (isForbiddenResponse(putRes)) {
+        throw buildForbiddenError('r2 relay PUT rejected: ', await readJsonSafe(putRes), putRes);
+      }
       if (!putRes.ok) {
         return { kind: 'failed', reason: `r2 relay PUT failed: http_${putRes.status}` };
       }
@@ -329,7 +363,7 @@ export async function trySendFileViaR2Relay(params: {
       },
     };
   } catch (err) {
-    if (err instanceof MachineControlPlaneError && err.kind === 'http_status' && err.details?.status === 403) {
+    if (isForbiddenControlError(err)) {
       throw err;
     }
     return { kind: 'failed', reason: `r2 relay upload failed: ${r2ErrorDetail(err)}` };
@@ -414,6 +448,9 @@ async function streamR2UrlToTempFile(params: {
     method: 'GET',
     signal: makeBoundedSignal(params.signal, params.timeoutMs),
   });
+  if (isForbiddenResponse(res)) {
+    throw buildForbiddenError('r2 relay GET rejected: ', await readJsonSafe(res), res);
+  }
   if (!res.ok || !res.body) {
     throw new Error(`r2_get_http_${res.status}`);
   }
@@ -517,6 +554,9 @@ export async function tryFetchFileViaR2Relay(params: {
       return { kind: 'ok', size, attachmentId };
     } catch (err) {
       await safeUnlinkTemp(params.tempPath);
+      if (isForbiddenControlError(err)) {
+        throw err;
+      }
       return { kind: 'failed', reason: `r2 relay GET failed: ${r2ErrorDetail(err)}` };
     }
   };

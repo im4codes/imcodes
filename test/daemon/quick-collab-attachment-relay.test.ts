@@ -10,6 +10,8 @@ import {
   registerWaitingQuickCollabMirror,
 } from '../../src/daemon/quick-collab.js';
 import { materializeQuickCollabInboundAttachments } from '../../src/daemon/quick-collab-inbound-attachments.js';
+import { QUICK_COLLAB_LIMITS } from '../../shared/quick-collab-agents.js';
+import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 
 function makeCred(serverId = 'srv-host') {
@@ -147,6 +149,7 @@ describe('quick-collab cross-machine attachments (allowHttpRelay=false)', () => 
     expect(seenAllowHttpRelay).toHaveLength(18);
     expect(seenSendCalls).toHaveLength(1);
     const call = seenSendCalls[0]!;
+    expect(call.message).toBe('#1:(/host/f1.png)\n#2:(/host/f2.png)\n#3:(/host/f3.png)\n\nPlease review');
     expect(call.wakeHostOnReply).toBe(false);
     const targets = call.targets as Array<{ serverId: string }>;
     expect(targets).toHaveLength(6);
@@ -350,5 +353,260 @@ describe('quick-collab cross-machine attachments (allowHttpRelay=false)', () => 
     expect(outcome).toBe('delivered');
     expect(dispatchedTexts).toHaveLength(1);
     expect(dispatchedTexts[0]).toContain('please check');
+  });
+
+  it('materializeQuickCollabInboundAttachments rewrites unbalanced paren + space filename in-place without duplicating #1:', async () => {
+    const res = await materializeQuickCollabInboundAttachments({
+      body: '#1:(/host/uploads/abc/shot) 1.png) inspect',
+      messageId: 'qcm_in_paren',
+      originServerId: 'srv-host',
+      selfServerId: 'srv-b',
+      targetSessionName: 'deck_b_brain',
+      originAttachments: [{
+        seq: 1,
+        path: '/host/uploads/abc/shot) 1.png',
+        name: 'shot) 1.png',
+        attachmentId: 'att_paren_1',
+      }],
+      loadCredential: async () => makeCred('srv-b'),
+      prepareDestination: async (safeName, storageId) => `/local/uploads/${storageId}/${safeName}`,
+      fetchFileFromMachine: async (opts) => ({
+        size: 512,
+        attachmentId: 'att_paren_1',
+        transport: 'r2_relay',
+        destinationPath: opts.destinationPath,
+      }),
+      finalizeUploadedFile: async (params) => ({
+        id: params.filename,
+        source: 'upload',
+        serverId: 'srv-b',
+        daemonPath: params.resolved,
+        originalName: params.originalName,
+        size: params.size,
+        createdAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        downloadable: true,
+      }),
+    });
+
+    expect(res.failed).toEqual([]);
+    expect(res.pulled).toHaveLength(1);
+    expect(res.body.match(/#1:\(/g)).toHaveLength(1);
+    expect(res.body).toBe(`#1:(${res.pulled[0]!.localPath}) inspect`);
+  });
+
+  it('quick_collab_send includes MCP files[] in same-server host message with zero transfers and surfaces validation failures', async () => {
+    const seenSendCalls: Array<Record<string, unknown>> = [];
+    const seenTransfers: number[] = [];
+    const handlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_app_brain', role: 'brain' },
+      {
+        quickCollabDeps: {
+          send: async (params) => {
+            seenSendCalls.push(params as unknown as Record<string, unknown>);
+            return { correlationId: 'qcc_local_1', deliveryStatus: 'delivered' };
+          },
+          daemonDeps: {
+            loadCredential: async () => makeCred('srv-host'),
+            allowedFileCheck: async (p) => ({ path: p }),
+            sendFileToMachine: async () => {
+              seenTransfers.push(1);
+              throw new Error('must_not_transfer_same_server');
+            },
+          },
+        },
+      },
+    );
+
+    const res = await handlers.quick_collab_send({
+      targetServerId: 'srv-host',
+      targetSessionKey: 'deck_peer_brain',
+      message: 'look',
+      files: ['/host/f1.png'],
+    }) as Record<string, unknown>;
+
+    expect(res.status).toBe('ok');
+    expect(seenTransfers).toHaveLength(0);
+    expect(seenSendCalls).toHaveLength(1);
+    expect(seenSendCalls[0]?.message).toBe('#1:(/host/f1.png)\n\nlook');
+    expect(seenSendCalls[0]?.bodyByServer).toBeUndefined();
+
+    const failHandlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_app_brain', role: 'brain' },
+      {
+        quickCollabDeps: {
+          send: async (params) => {
+            seenSendCalls.push(params as unknown as Record<string, unknown>);
+            return { correlationId: 'qcc_local_2', deliveryStatus: 'delivered' };
+          },
+          daemonDeps: {
+            loadCredential: async () => makeCred('srv-host'),
+            allowedFileCheck: async () => null,
+          },
+        },
+      },
+    );
+    const failRes = await failHandlers.quick_collab_send({
+      targetServerId: 'srv-host',
+      targetSessionKey: 'deck_peer_brain',
+      message: 'look',
+      files: ['/host/denied.png'],
+    }) as Record<string, unknown>;
+
+    expect(failRes.status).toBe('ok');
+    expect(failRes.failedAttachments).toEqual([
+      { sourcePath: '/host/denied.png', reason: 'file_not_allowed' },
+    ]);
+    expect(seenSendCalls[1]?.message).toBe('look');
+  });
+
+  it('quick_collab_send populates host message and remote bodyByServer separately on mixed broadcast with deduplication and byte-limit guard', async () => {
+    const seenSendCalls: Array<Record<string, unknown>> = [];
+    const handlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_app_brain', role: 'brain' },
+      {
+        quickCollabDeps: {
+          list: async () => ({
+            agents: [
+              {
+                id: 'local-1',
+                hostServerId: 'srv-host',
+                hostSessionKey: 'deck_app_brain',
+                targetServerId: 'srv-host',
+                targetSessionKey: 'deck_local_brain',
+                targetKind: 'main' as const,
+                effectiveAlias: 'local',
+                defaultName: 'local',
+                serverName: 'host',
+                online: true,
+                missing: false,
+                sortOrder: 0,
+              },
+              {
+                id: 'remote-1',
+                hostServerId: 'srv-host',
+                hostSessionKey: 'deck_app_brain',
+                targetServerId: 'srv-r1',
+                targetSessionKey: 'deck_r1_brain',
+                targetKind: 'main' as const,
+                effectiveAlias: 'r1',
+                defaultName: 'r1',
+                serverName: 'r1',
+                online: true,
+                missing: false,
+                sortOrder: 1,
+              },
+            ],
+          }),
+          send: async (params) => {
+            seenSendCalls.push(params as unknown as Record<string, unknown>);
+            return { correlationId: 'qcc_mixed_1', deliveryStatus: 'delivered' };
+          },
+          daemonDeps: {
+            loadCredential: async () => makeCred('srv-host'),
+            allowedFileCheck: async (p) => ({ path: p }),
+            sendFileToMachine: async (opts) => ({
+              size: 12,
+              attachmentId: `att_${opts.sourcePath.split('/').pop()}`,
+              transport: 'r2_relay',
+              remotePath: `/remote/${opts.sourcePath.split('/').pop()}`,
+            }),
+          },
+        },
+      },
+    );
+
+    const res = await handlers.quick_collab_send({
+      all: true,
+      message: '#1:(/host/f1.png) Please review',
+      files: ['/host/f1.png', '/host/f2.png'],
+    }) as Record<string, unknown>;
+
+    expect(res.status).toBe('ok');
+    expect(seenSendCalls).toHaveLength(1);
+    const call = seenSendCalls[0]!;
+    expect(call.message).toBe('#2:(/host/f2.png)\n\n#1:(/host/f1.png) Please review');
+    expect((call.message as string).match(/\/host\/f1\.png/g)).toHaveLength(1);
+    const remoteBody = (call.bodyByServer as Record<string, string>)['srv-r1']!;
+    expect(remoteBody).toContain('#1:(/remote/f1.png)');
+    expect(remoteBody).toContain('#2:(/remote/f2.png)');
+    expect(remoteBody).not.toContain('/host/f1.png');
+    expect(remoteBody).not.toContain('/host/f2.png');
+
+    // Byte-limit guard when prepending host attachment paths pushes hostMessage over MAX_BODY_BYTES.
+    const nearLimit = 'x'.repeat(QUICK_COLLAB_LIMITS.MAX_BODY_BYTES - 4);
+    const tooBigRes = await handlers.quick_collab_send({
+      all: true,
+      message: nearLimit,
+      files: ['/host/f1.png'],
+    }) as Record<string, unknown>;
+
+    expect(tooBigRes.status).toBe('error');
+    expect(tooBigRes.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+    expect(seenSendCalls).toHaveLength(1);
+  });
+
+  it('quick_collab_send rejects all=true attachment broadcasts when roster is empty or all members are missing', async () => {
+    const emptySend = vi.fn(async () => ({ correlationId: 'should-not-run', deliveryStatus: 'delivered' as const }));
+    const emptyHandlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_app_brain', role: 'brain' },
+      {
+        quickCollabDeps: {
+          list: async () => ({ agents: [] }),
+          send: emptySend,
+          daemonDeps: {
+            loadCredential: async () => makeCred('srv-host'),
+            allowedFileCheck: async (p) => ({ path: p }),
+          },
+        },
+      },
+    );
+
+    const emptyRes = await emptyHandlers.quick_collab_send({
+      all: true,
+      message: 'review',
+      files: ['/host/a.png'],
+    }) as Record<string, unknown>;
+    expect(emptyRes.status).toBe('error');
+    expect(emptyRes.reason).toBe(MCP_ERROR_REASONS.MACHINE_NOT_FOUND);
+    expect(emptySend).not.toHaveBeenCalled();
+
+    const missingSend = vi.fn(async () => ({ correlationId: 'should-not-run', deliveryStatus: 'delivered' as const }));
+    const missingHandlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_app_brain', role: 'brain' },
+      {
+        quickCollabDeps: {
+          list: async () => ({
+            agents: [{
+              id: 'dead-1',
+              hostServerId: 'srv-host',
+              hostSessionKey: 'deck_app_brain',
+              targetServerId: 'srv-dead',
+              targetSessionKey: 'deck_dead_brain',
+              targetKind: 'main' as const,
+              effectiveAlias: 'dead',
+              defaultName: 'dead',
+              serverName: 'dead',
+              online: false,
+              missing: true,
+              sortOrder: 0,
+            }],
+          }),
+          send: missingSend,
+          daemonDeps: {
+            loadCredential: async () => makeCred('srv-host'),
+            allowedFileCheck: async (p) => ({ path: p }),
+          },
+        },
+      },
+    );
+
+    const missingRes = await missingHandlers.quick_collab_send({
+      all: true,
+      message: '#1:(/host/a.png) review',
+    }) as Record<string, unknown>;
+    expect(missingRes.status).toBe('error');
+    expect(missingRes.reason).toBe(MCP_ERROR_REASONS.MACHINE_NOT_FOUND);
+    expect(missingSend).not.toHaveBeenCalled();
   });
 });
