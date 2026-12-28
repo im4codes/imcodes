@@ -38,9 +38,10 @@
 @import "./styles/14-global-task-mode-part2.css";
 @import "./styles/14-global-task-mode-part3.css";
 @import "./styles/14-global-task-mode-part4.css";
+@import "./styles/17-work-reports.css";
+@import "./styles/18-work-plans.css";
+/* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";
 @import "./styles/15-node-terminal-mobile-part2.css";
 @import "./styles/16-mobile-chrome-tabs-part1.css";
 @import "./styles/16-mobile-chrome-tabs-part2.css";
-@import "./styles/17-work-reports.css";
-@import "./styles/18-work-plans.css";
