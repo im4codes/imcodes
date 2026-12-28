@@ -2,6 +2,10 @@ import {
   WORK_REPORTS_API_PATH,
   WORK_REPORT_EXPORT_FORMATS,
   WORK_REPORT_LIMITS,
+  WORK_REPORT_OUTCOMES,
+  WORK_REPORT_VIEW_SCOPES,
+  computeLocalDayStartMs,
+  sanitizeWorkReportExportFilename,
   type BatchMarkWorkReportsReadInput,
   type ExportWorkReportsCloudDocInput,
   type ExportWorkReportsCloudDocResult,
@@ -13,7 +17,7 @@ import {
   type WorkReportRecord,
 } from '@shared/work-reports.js';
 import { SESSION_SEND_DELIVERY_MODES } from '@shared/session-send-delivery.js';
-import { apiFetch, getApiBaseUrl, sendSessionViaHttp } from '../api.js';
+import { apiFetch, getApiBaseUrl, getApiKey, sendSessionViaHttp } from '../api.js';
 
 export type WorkReportExportFilter = Omit<WorkReportListFilter, 'page' | 'pageSize' | 'starredFirst'>;
 
@@ -79,6 +83,83 @@ export async function listWorkReports(filter: WorkReportListFilter = {}): Promis
   });
   const qs = query.toString();
   return apiFetch<WorkReportListResponse>(qs ? `${WORK_REPORTS_API_PATH}?${qs}` : WORK_REPORTS_API_PATH);
+}
+
+async function fetchOutcomeUpTo(
+  baseFilter: WorkReportListFilter,
+  outcome: typeof WORK_REPORT_OUTCOMES.SUCCESS | typeof WORK_REPORT_OUTCOMES.PARTIAL,
+  needed: number,
+): Promise<{ items: WorkReportRecord[]; total: number; counts: WorkReportListResponse['counts']; groups: WorkReportListResponse['groups'] }> {
+  const collected: WorkReportRecord[] = [];
+  let page = 1;
+  let total = 0;
+  let firstRes: WorkReportListResponse | null = null;
+  while (collected.length < needed) {
+    const batchSize = Math.min(WORK_REPORT_LIMITS.MAX_PAGE_SIZE, Math.max(1, needed - collected.length));
+    const res = await listWorkReports({
+      ...baseFilter,
+      outcome,
+      page,
+      pageSize: batchSize,
+    });
+    if (!firstRes) firstRes = res;
+    total = res.total;
+    collected.push(...res.items);
+    if (res.items.length < batchSize || collected.length >= res.total) break;
+    page += 1;
+  }
+  return {
+    items: collected,
+    total,
+    counts: firstRes!.counts,
+    groups: firstRes!.groups,
+  };
+}
+
+/**
+ * Matches server-side `counts.todayDone` semantics exactly:
+ * `reportedAt >= localDayStart` AND `outcome IN ('success', 'partial')`,
+ * sorted by `reportedAt DESC, id DESC` with accurate merged pagination.
+ */
+export async function listTodayDoneWorkReports(
+  filter: WorkReportExportFilter,
+  page: number,
+  pageSize: number,
+): Promise<WorkReportListResponse> {
+  const tzOffsetMinutes = filter.tzOffsetMinutes ?? getLocalTzOffsetMinutes();
+  const dayStartMs = computeLocalDayStartMs(Date.now(), tzOffsetMinutes);
+  const safePage = Math.max(1, Math.trunc(page));
+  const safePageSize = Math.min(WORK_REPORT_LIMITS.MAX_PAGE_SIZE, Math.max(1, Math.trunc(pageSize)));
+  const needed = safePage * safePageSize;
+
+  const baseFilter: WorkReportListFilter = {
+    ...filter,
+    fromTs: dayStartMs,
+    tzOffsetMinutes,
+  };
+  delete baseFilter.outcome;
+
+  const [successRes, partialRes] = await Promise.all([
+    fetchOutcomeUpTo(baseFilter, WORK_REPORT_OUTCOMES.SUCCESS, needed),
+    fetchOutcomeUpTo(baseFilter, WORK_REPORT_OUTCOMES.PARTIAL, needed),
+  ]);
+
+  const byId = new Map<string, WorkReportRecord>();
+  for (const item of [...successRes.items, ...partialRes.items]) {
+    if (!byId.has(item.id)) byId.set(item.id, item);
+  }
+  const merged = [...byId.values()].sort((a, b) => (
+    b.reportedAt !== a.reportedAt ? b.reportedAt - a.reportedAt : b.id.localeCompare(a.id)
+  ));
+  const start = (safePage - 1) * safePageSize;
+  return {
+    items: merged.slice(start, start + safePageSize),
+    total: successRes.total + partialRes.total,
+    page: safePage,
+    pageSize: safePageSize,
+    counts: successRes.counts,
+    groups: successRes.groups,
+  };
 }
 
 export async function getWorkReport(id: string): Promise<WorkReportRecord> {
@@ -151,12 +232,17 @@ export async function generateWorkReportDigest(
 export function buildWorkReportsExportUrl(params: WorkReportExportUrlParams = {}): string {
   const query = new URLSearchParams();
   query.set('format', WORK_REPORT_EXPORT_FORMATS.MARKDOWN);
-  appendFilterParams(query, {
+  const hasExplicitIds = Boolean(params.ids && params.ids.length > 0);
+  const effectiveFilter: WorkReportExportFilter = {
     ...(params.filter ?? {}),
+    // Explicit id exports (including single-report viewer exports) must query `scope=all`
+    // because the server defaults to `scope=mine` and would otherwise drop viewer rows.
+    scope: params.filter?.scope ?? (hasExplicitIds ? WORK_REPORT_VIEW_SCOPES.ALL : undefined),
     tzOffsetMinutes: params.filter?.tzOffsetMinutes ?? getLocalTzOffsetMinutes(),
-  });
-  if (params.ids && params.ids.length > 0) {
-    query.set('ids', params.ids.slice(0, WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS).join(','));
+  };
+  appendFilterParams(query, effectiveFilter);
+  if (hasExplicitIds) {
+    query.set('ids', params.ids!.slice(0, WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS).join(','));
   }
   const title = params.title?.trim();
   if (title) query.set('title', title);
@@ -164,6 +250,64 @@ export function buildWorkReportsExportUrl(params: WorkReportExportUrlParams = {}
   if (filename) query.set('filename', filename);
   const base = getApiBaseUrl();
   return `${base}${WORK_REPORTS_API_PATH}/export?${query.toString()}`;
+}
+
+function parseFilenameFromDisposition(header: string | null): string | null {
+  if (!header) return null;
+  const match = /filename="([^"]+)"|filename=([^;\s]+)/i.exec(header);
+  const raw = (match?.[1] ?? match?.[2] ?? '').trim();
+  return raw || null;
+}
+
+/**
+ * Authenticated Markdown export download: carries Bearer auth on native/API-key
+ * runtimes and session cookies on web, then triggers a Blob download.
+ */
+export async function downloadWorkReportsMarkdown(
+  params: WorkReportExportUrlParams = {},
+): Promise<{ filename: string; content: string }> {
+  const url = buildWorkReportsExportUrl(params);
+  const bearer = getApiKey()?.trim() || '';
+  const headers = new Headers();
+  if (bearer) {
+    headers.set('Authorization', `Bearer ${bearer}`);
+  }
+  const response = await fetch(url, {
+    method: 'GET',
+    headers,
+    credentials: bearer ? 'omit' : 'include',
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    throw new Error(`work_reports_export_failed_${response.status}`);
+  }
+  const content = await response.text();
+  const fallbackName = params.filename || params.title || 'work-reports.md';
+  const filename = sanitizeWorkReportExportFilename(
+    parseFilenameFromDisposition(response.headers.get('Content-Disposition')) || fallbackName,
+  );
+  if (
+    typeof document !== 'undefined'
+    && typeof URL !== 'undefined'
+    && typeof URL.createObjectURL === 'function'
+  ) {
+    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      if (typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+  }
+  return { filename, content };
 }
 
 export async function exportWorkReportsToCloudDoc(

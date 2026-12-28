@@ -48,7 +48,11 @@ import { WorkReportsView } from '../src/components/WorkReportsView.js';
 import {
   applyWorkReportCounts,
   clearWorkReportsStore,
+  getWorkReportsBadgeState,
+  setWorkReportsAuthScope,
 } from '../src/work-reports-store.js';
+import { configureApiKey } from '../src/api.js';
+import { subscribeDeliverableOpenRemote } from '../src/deliverable-navigation.js';
 
 function makeCounts(overrides: Partial<WorkReportListResponse['counts']> = {}): WorkReportListResponse['counts'] {
   return {
@@ -183,6 +187,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  configureApiKey('');
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -369,10 +374,34 @@ describe('Work Reports Center', () => {
     expect(screen.queryByTestId('work-report-reply-footer')).toBeNull();
     expect(screen.queryByTestId('work-report-drawer-delete')).toBeNull();
     expect(screen.queryByTestId('work-report-drawer-toggle-read')).toBeNull();
-    // Single-report Markdown export stays available for viewers.
-    expect((screen.getByTestId('work-report-drawer-export-md') as HTMLAnchorElement).href).toContain(
-      `${WORK_REPORTS_API_PATH}/export?format=markdown`,
-    );
+    // Single-report Markdown export stays available for viewers and sends scope=all with Bearer auth.
+    configureApiKey('native-token-123');
+    const exportCalls: Array<{ url: string; auth: string | null; credentials: RequestCredentials | undefined }> = [];
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/export?')) {
+        const hdrs = new Headers(init?.headers);
+        exportCalls.push({ url, auth: hdrs.get('Authorization'), credentials: init?.credentials });
+        return new Response('# Shared nightly report\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/markdown; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="shared.md"',
+          },
+        });
+      }
+      return origFetch(input, init);
+    }));
+    fireEvent.click(screen.getByTestId('work-report-drawer-export-md'));
+    await waitFor(() => {
+      expect(exportCalls).toHaveLength(1);
+    });
+    expect(exportCalls[0]!.url).toContain(`${WORK_REPORTS_API_PATH}/export?format=markdown`);
+    expect(exportCalls[0]!.url).toContain('scope=all');
+    expect(exportCalls[0]!.url).toContain('ids=wr_viewer');
+    expect(exportCalls[0]!.auth).toBe('Bearer native-token-123');
+    expect(exportCalls[0]!.credentials).toBe('omit');
   });
 
   it('supports detail 4-section view, deliverable open/XSS guard, note save, Phase 2 reply, delete confirm, and Phase 3 digest/export', async () => {
@@ -492,10 +521,13 @@ describe('Work Reports Center', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.getByTestId('work-report-detail-drawer').getAttribute('aria-hidden')).toBe('true');
 
-    // Phase 3: Daily digest + Markdown export URL + Cloud Doc export + Open button.
-    expect((screen.getByTestId('work-reports-export-md') as HTMLAnchorElement).href).toContain(
-      `${WORK_REPORTS_API_PATH}/export?format=markdown`,
-    );
+    // Phase 3: Daily digest + authenticated Markdown export + Cloud Doc export + Open button.
+    configureApiKey('native-token-bulk');
+    const bulkExportBtn = screen.getByTestId('work-reports-export-md');
+    fireEvent.click(bulkExportBtn);
+    await waitFor(() => {
+      expect(fetchCalls.some((c) => c.method === 'GET' && c.url.includes(`${WORK_REPORTS_API_PATH}/export?format=markdown`))).toBe(true);
+    });
 
     fireEvent.click(screen.getByTestId('work-reports-digest-daily'));
     await waitFor(() => {
@@ -508,6 +540,184 @@ describe('Work Reports Center', () => {
     });
     fireEvent.click(screen.getByTestId('work-reports-open-cloud-doc'));
     expect(onOpenCloudDoc).toHaveBeenCalledWith('cdoc_exp_1');
+  });
+
+  it('closes overlay when opening local file deliverables from card or drawer so preview is visible', async () => {
+    const localReport = makeReport({
+      id: 'wr_local',
+      linkedDeliverables: [
+        {
+          ...makeReport().linkedDeliverables[0]!,
+          items: [
+            {
+              id: 'di_local_file',
+              kind: 'local_file',
+              name: 'output.mp4',
+              serverId: 'srv-1',
+              targetPath: '/tmp/output.mp4',
+            },
+          ],
+        },
+      ],
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      items: [localReport],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      counts: makeCounts(),
+      groups: [],
+    } satisfies WorkReportListResponse)));
+
+    const onClose = vi.fn();
+    const openEvents: unknown[] = [];
+    const unsubscribe = subscribeDeliverableOpenRemote((req) => openEvents.push(req));
+    try {
+      render(<WorkReportsView onClose={onClose} />);
+      fireEvent.click(await screen.findByTestId('work-report-card-del-chip-di_local_file'));
+      expect(openEvents).toHaveLength(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByTestId('work-report-card-wr_local'));
+      fireEvent.click(screen.getByTestId('work-report-deliverable-item-di_local_file'));
+      expect(openEvents).toHaveLength(2);
+      expect(onClose).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('isolates per-report drafts against delayed reply responses and keeps unsent reply draft when saving note', async () => {
+    const reportA = makeReport({ id: 'wr_a', title: 'Report A', userNote: 'Initial A' });
+    const reportB = makeReport({ id: 'wr_b', title: 'Report B', userNote: 'Initial B' });
+    let resolveReplyA!: (res: Response) => void;
+    const replyADeferred = new Promise<Response>((resolve) => {
+      resolveReplyA = resolve;
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/session/send') && method === 'POST') {
+        return replyADeferred;
+      }
+      if (url.includes(`${WORK_REPORTS_API_PATH}/wr_a`) && method === 'PATCH') {
+        return jsonResponse({ report: { ...reportA, userNote: 'A-note-after-reply' } });
+      }
+      if (url.includes(`${WORK_REPORTS_API_PATH}/wr_b`) && method === 'PATCH') {
+        const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+        return jsonResponse({ report: { ...reportB, ...parsed } });
+      }
+      return jsonResponse({
+        items: [reportA, reportB],
+        total: 2,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts(),
+        groups: [],
+      } satisfies WorkReportListResponse);
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} />);
+    await screen.findByTestId('work-report-card-wr_a');
+
+    // Start delayed reply on report A.
+    fireEvent.click(screen.getByTestId('work-report-card-wr_a'));
+    fireEvent.input(screen.getByTestId('work-report-reply-input'), { target: { value: 'Reply to A' } });
+    fireEvent.click(screen.getByTestId('work-report-reply-send'));
+
+    // Close A, open B, type both note draft and unsent reply draft.
+    fireEvent.click(screen.getByTestId('work-report-drawer-close'));
+    fireEvent.click(screen.getByTestId('work-report-card-wr_b'));
+    fireEvent.input(screen.getByTestId('work-report-note-input'), { target: { value: 'Note for B' } });
+    fireEvent.input(screen.getByTestId('work-report-reply-input'), { target: { value: 'Draft reply B' } });
+
+    // Resolve A's delayed reply AFTER B is active.
+    await act(async () => {
+      resolveReplyA(jsonResponse({ ok: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect((screen.getByTestId('work-report-note-input') as HTMLTextAreaElement).value).toBe('Note for B');
+    expect((screen.getByTestId('work-report-reply-input') as HTMLTextAreaElement).value).toBe('Draft reply B');
+
+    // Saving B's note must NOT wipe B's unsent reply draft.
+    fireEvent.click(screen.getByTestId('work-report-note-save'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-note-save').hasAttribute('disabled')).toBe(true);
+    });
+    expect((screen.getByTestId('work-report-reply-input') as HTMLTextAreaElement).value).toBe('Draft reply B');
+  });
+
+  it('matches todayDone KPI filter strictly to success and partial outcomes (excludes same-day failed)', async () => {
+    const now = Date.now();
+    const okRow = makeReport({ id: 'wr_ok', title: 'Today Success', outcome: WORK_REPORT_OUTCOMES.SUCCESS, reportedAt: now - 10_000 });
+    const partialRow = makeReport({ id: 'wr_part', title: 'Today Partial', outcome: WORK_REPORT_OUTCOMES.PARTIAL, reportedAt: now - 5_000 });
+    const failedRow = makeReport({ id: 'wr_fail', title: 'Today Failed', outcome: WORK_REPORT_OUTCOMES.FAILED, reportedAt: now - 1_000 });
+    const urls: string[] = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes('outcome=success')) {
+        return jsonResponse({ items: [okRow], total: 1, page: 1, pageSize: 20, counts: makeCounts(), groups: [] });
+      }
+      if (url.includes('outcome=partial')) {
+        return jsonResponse({ items: [partialRow], total: 1, page: 1, pageSize: 20, counts: makeCounts(), groups: [] });
+      }
+      return jsonResponse({
+        items: [failedRow, partialRow, okRow],
+        total: 3,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts({ todayDone: 2 }),
+        groups: [],
+      });
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} />);
+    await screen.findByTestId('work-report-card-wr_fail');
+
+    fireEvent.click(screen.getByTestId('work-reports-kpi-todayDone'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-card-wr_part')).toBeTruthy();
+      expect(screen.getByTestId('work-report-card-wr_ok')).toBeTruthy();
+      expect(screen.queryByTestId('work-report-card-wr_fail')).toBeNull();
+    });
+    expect(urls.some((u) => u.includes('outcome=success') && u.includes('fromTs='))).toBe(true);
+    expect(urls.some((u) => u.includes('outcome=partial') && u.includes('fromTs='))).toBe(true);
+  });
+
+  it('drops stale in-flight mine responses so they never overwrite a new account badge or newer list', async () => {
+    setWorkReportsAuthScope({ userId: 'u1', baseUrl: 'http://localhost' });
+    let resolveStale!: (res: Response) => void;
+    const stalePromise = new Promise<Response>((resolve) => {
+      resolveStale = resolve;
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => stalePromise));
+
+    const { unmount } = render(<WorkReportsView onClose={vi.fn()} />);
+    // Account switch + unmount while old `mine` request is still in flight.
+    setWorkReportsAuthScope({ userId: 'u2', baseUrl: 'http://localhost' });
+    unmount();
+
+    await act(async () => {
+      resolveStale(jsonResponse({
+        items: [makeReport({ id: 'wr_stale' })],
+        total: 1,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts({ unread: 99, needsDecision: 42 }),
+        groups: [],
+      }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(getWorkReportsBadgeState().unread).toBe(0);
+    expect(getWorkReportsBadgeState().needsDecision).toBe(0);
   });
 
   it('renders empty and error states with retry recovery', async () => {

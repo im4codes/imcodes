@@ -25,17 +25,24 @@ import {
 } from '@shared/deliverables.js';
 import {
   batchMarkWorkReportsRead,
-  buildWorkReportsExportUrl,
   deleteWorkReport,
+  downloadWorkReportsMarkdown,
   exportWorkReportsToCloudDoc,
   generateWorkReportDigest,
   getLocalTzOffsetMinutes,
+  listTodayDoneWorkReports,
   listWorkReports,
   updateWorkReport,
 } from '../api/work-reports.js';
-import { applyWorkReportCounts, notifyWorkReportsChanged } from '../work-reports-store.js';
-import { requestDeliverableOpenRemote } from '../deliverable-navigation.js';
-import { WorkReportDetailDrawer } from './WorkReportDetailDrawer.js';
+import {
+  applyWorkReportCounts,
+  getWorkReportsStoreEpoch,
+  notifyWorkReportsChanged,
+} from '../work-reports-store.js';
+import {
+  WorkReportDetailDrawer,
+  openWorkReportDeliverableItem,
+} from './WorkReportDetailDrawer.js';
 import { WorkReportsGlyphIcon } from './WorkReportsEntryButton.js';
 
 export type WorkReportsViewMode = 'timeline' | 'by_project' | 'compact';
@@ -45,6 +52,7 @@ export interface WorkReportsViewProps {
   onClose: () => void;
   onJumpToSession?: (serverId: string, sessionName: string, title?: string) => void;
   onOpenCloudDoc?: (docId: string) => void;
+  onOpenLocalDeliverable?: (item: DeliverableItem, deliverable: DeliverableRecord) => void;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -83,6 +91,7 @@ export function WorkReportsView({
   onClose,
   onJumpToSession,
   onOpenCloudDoc,
+  onOpenLocalDeliverable,
 }: WorkReportsViewProps) {
   const { t } = useTranslation();
 
@@ -97,8 +106,10 @@ export function WorkReportsView({
   const [starredOnly, setStarredOnly] = useState(false);
   const [needsDecisionOnly, setNeedsDecisionOnly] = useState(false);
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const [todayDoneOnly, setTodayDoneOnly] = useState(false);
   const [failedOrAttentionOnly, setFailedOrAttentionOnly] = useState(false);
   const [page, setPage] = useState(1);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   const [items, setItems] = useState<WorkReportRecord[]>([]);
   const [total, setTotal] = useState(0);
@@ -111,7 +122,20 @@ export function WorkReportsView({
   const [selectedReport, setSelectedReport] = useState<WorkReportRecord | null>(null);
 
   const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const queryVersionRef = useRef(0);
+  const tRef = useRef(t);
+  tRef.current = t;
   const pageSize = WORK_REPORT_LIMITS.DEFAULT_PAGE_SIZE;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+      queryVersionRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -150,7 +174,9 @@ export function WorkReportsView({
     if (needsDecisionOnly) filter.needsDecisionOnly = true;
     if (failedOrAttentionOnly) filter.failedOrAttentionOnly = true;
     if (unreadOnly) filter.reviewStatus = WORK_REPORT_REVIEW_STATUSES.UNREAD;
-    if (dateRange !== 'all') {
+    if (todayDoneOnly) {
+      filter.fromTs = computeLocalDayStartMs(Date.now(), getLocalTzOffsetMinutes());
+    } else if (dateRange !== 'all') {
       const now = Date.now();
       const tz = getLocalTzOffsetMinutes();
       if (dateRange === 'today') {
@@ -172,39 +198,55 @@ export function WorkReportsView({
     scope,
     selectedGroupId,
     starredOnly,
+    todayDoneOnly,
     unreadOnly,
   ]);
 
-  const loadReports = useCallback(async () => {
+  // Single authoritative data-load effect: invalidates prior requests on any
+  // filter/scope/refreshTick change and on unmount, and binds badge updates to
+  // the store epoch captured before issuing the request.
+  useEffect(() => {
+    let active = true;
     const seq = ++reqSeqRef.current;
+    const storeEpoch = getWorkReportsStoreEpoch();
+    queryVersionRef.current += 1;
     setLoading(true);
     setError(null);
-    try {
-      const filter = buildActiveFilter();
-      const res = await listWorkReports({ ...filter, page, pageSize });
-      if (reqSeqRef.current !== seq) return;
-      setItems(res.items);
-      setTotal(res.total);
-      setCounts(res.counts);
-      setGroups(res.groups ?? []);
-      if (scope === WORK_REPORT_VIEW_SCOPES.MINE) {
-        applyWorkReportCounts(res.counts);
-      }
-      setSelectedReport((prev) => {
-        if (!prev) return null;
-        return res.items.find((it) => it.id === prev.id) ?? prev;
-      });
-    } catch (err) {
-      if (reqSeqRef.current !== seq) return;
-      setError(err instanceof Error && err.message ? err.message : t('workReports.loadFailed'));
-    } finally {
-      if (reqSeqRef.current === seq) setLoading(false);
-    }
-  }, [buildActiveFilter, page, pageSize, scope, t]);
+    const filter = buildActiveFilter();
+    const requestPromise = todayDoneOnly
+      ? listTodayDoneWorkReports(filter, page, pageSize)
+      : listWorkReports({ ...filter, page, pageSize });
 
-  useEffect(() => {
-    void loadReports();
-  }, [loadReports]);
+    void requestPromise
+      .then((res) => {
+        if (!active || !mountedRef.current || reqSeqRef.current !== seq) return;
+        setItems(res.items);
+        setTotal(res.total);
+        setCounts(res.counts);
+        setGroups(res.groups ?? []);
+        if (scope === WORK_REPORT_VIEW_SCOPES.MINE) {
+          applyWorkReportCounts(res.counts, storeEpoch);
+        }
+        setSelectedReport((prev) => {
+          if (!prev) return null;
+          return res.items.find((it) => it.id === prev.id) ?? prev;
+        });
+      })
+      .catch((err) => {
+        if (!active || !mountedRef.current || reqSeqRef.current !== seq) return;
+        setError(err instanceof Error && err.message ? err.message : tRef.current('workReports.loadFailed'));
+      })
+      .finally(() => {
+        if (active && mountedRef.current && reqSeqRef.current === seq) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+      reqSeqRef.current += 1;
+    };
+  }, [buildActiveFilter, page, pageSize, refreshTick, scope, todayDoneOnly]);
 
   const hasActiveFilters = Boolean(
     searchInput.trim()
@@ -214,6 +256,7 @@ export function WorkReportsView({
     || starredOnly
     || needsDecisionOnly
     || unreadOnly
+    || todayDoneOnly
     || failedOrAttentionOnly,
   );
 
@@ -226,6 +269,7 @@ export function WorkReportsView({
     setStarredOnly(false);
     setNeedsDecisionOnly(false);
     setUnreadOnly(false);
+    setTodayDoneOnly(false);
     setFailedOrAttentionOnly(false);
     setPage(1);
   };
@@ -235,17 +279,19 @@ export function WorkReportsView({
     if (kind === 'needsDecision') {
       setNeedsDecisionOnly((prev) => !prev);
       setUnreadOnly(false);
+      setTodayDoneOnly(false);
       setFailedOrAttentionOnly(false);
       return;
     }
     if (kind === 'unread') {
       setUnreadOnly((prev) => !prev);
       setNeedsDecisionOnly(false);
+      setTodayDoneOnly(false);
       setFailedOrAttentionOnly(false);
       return;
     }
     if (kind === 'todayDone') {
-      setDateRange((prev) => (prev === 'today' ? 'all' : 'today'));
+      setTodayDoneOnly((prev) => !prev);
       setNeedsDecisionOnly(false);
       setUnreadOnly(false);
       setFailedOrAttentionOnly(false);
@@ -254,6 +300,7 @@ export function WorkReportsView({
     setFailedOrAttentionOnly((prev) => !prev);
     setNeedsDecisionOnly(false);
     setUnreadOnly(false);
+    setTodayDoneOnly(false);
   };
 
   const replaceReportLocal = useCallback((updated: WorkReportRecord) => {
@@ -261,70 +308,87 @@ export function WorkReportsView({
     setSelectedReport((prev) => (prev?.id === updated.id ? updated : prev));
   }, []);
 
+  const triggerReload = useCallback(() => {
+    if (mountedRef.current) setRefreshTick((n) => n + 1);
+  }, []);
+
   const handleUpdateReport = useCallback(async (
     id: string,
     patch: { reviewStatus?: WorkReportRecord['reviewStatus']; starred?: boolean; userNote?: string },
   ): Promise<WorkReportRecord | null> => {
+    const startStoreEpoch = getWorkReportsStoreEpoch();
     setActionBusy(true);
     try {
       const updated = await updateWorkReport(id, patch);
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return null;
       replaceReportLocal(updated);
       notifyWorkReportsChanged();
-      void loadReports();
+      triggerReload();
       return updated;
     } catch (err) {
-      setNotice({
-        kind: 'error',
-        text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
-      });
+      if (mountedRef.current && getWorkReportsStoreEpoch() === startStoreEpoch) {
+        setNotice({
+          kind: 'error',
+          text: err instanceof Error && err.message ? err.message : tRef.current('workReports.actionFailed'),
+        });
+      }
       return null;
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setActionBusy(false);
     }
-  }, [loadReports, replaceReportLocal, t]);
+  }, [replaceReportLocal, triggerReload]);
 
   const handleDeleteReport = useCallback(async (id: string): Promise<boolean> => {
+    const startStoreEpoch = getWorkReportsStoreEpoch();
     setActionBusy(true);
     try {
       const ok = await deleteWorkReport(id);
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return false;
       if (ok) {
         setItems((prev) => prev.filter((it) => it.id !== id));
         setSelectedReport((prev) => (prev?.id === id ? null : prev));
         notifyWorkReportsChanged();
-        void loadReports();
+        triggerReload();
       }
       return ok;
     } catch (err) {
-      setNotice({
-        kind: 'error',
-        text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
-      });
+      if (mountedRef.current && getWorkReportsStoreEpoch() === startStoreEpoch) {
+        setNotice({
+          kind: 'error',
+          text: err instanceof Error && err.message ? err.message : tRef.current('workReports.actionFailed'),
+        });
+      }
       return false;
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setActionBusy(false);
     }
-  }, [loadReports, t]);
+  }, [triggerReload]);
 
   const handleBatchMarkRead = async () => {
+    const startStoreEpoch = getWorkReportsStoreEpoch();
     setActionBusy(true);
     setNotice(null);
     try {
       const filter = buildActiveFilter();
       const res = await batchMarkWorkReportsRead({ filter });
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
       setNotice({ kind: 'ok', text: t('workReports.batchReadDone', { count: res.updatedCount }) });
       notifyWorkReportsChanged();
-      void loadReports();
+      triggerReload();
     } catch (err) {
-      setNotice({
-        kind: 'error',
-        text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
-      });
+      if (mountedRef.current && getWorkReportsStoreEpoch() === startStoreEpoch) {
+        setNotice({
+          kind: 'error',
+          text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
+        });
+      }
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setActionBusy(false);
     }
   };
 
   const handleGenerateDigest = async (period: WorkReportDigestPeriod) => {
+    const startStoreEpoch = getWorkReportsStoreEpoch();
     setActionBusy(true);
     setNotice(null);
     try {
@@ -334,68 +398,87 @@ export function WorkReportsView({
         ...(scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId ? { groupId: selectedGroupId } : {}),
         ...(projectName ? { projectName } : {}),
       });
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
       setNotice({
         kind: 'ok',
         text: t('workReports.digestGenerated', { count: res.sourceCount, title: res.report.title }),
       });
       setSelectedReport(res.report);
       notifyWorkReportsChanged();
-      void loadReports();
+      triggerReload();
     } catch (err) {
-      setNotice({
-        kind: 'error',
-        text: err instanceof Error && err.message ? err.message : t('workReports.digestFailed'),
-      });
+      if (mountedRef.current && getWorkReportsStoreEpoch() === startStoreEpoch) {
+        setNotice({
+          kind: 'error',
+          text: err instanceof Error && err.message ? err.message : t('workReports.digestFailed'),
+        });
+      }
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setActionBusy(false);
+    }
+  };
+
+  const resolveExportPayload = async () => {
+    const filter = buildActiveFilter();
+    if (!todayDoneOnly) {
+      return { filter };
+    }
+    const res = await listTodayDoneWorkReports(filter, 1, WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS);
+    return {
+      filter: { scope: filter.scope, ...(filter.groupId ? { groupId: filter.groupId } : {}) },
+      ids: res.items.map((it) => it.id),
+    };
+  };
+
+  const handleExportMarkdown = async () => {
+    const startStoreEpoch = getWorkReportsStoreEpoch();
+    setActionBusy(true);
+    setNotice(null);
+    try {
+      const payload = await resolveExportPayload();
+      await downloadWorkReportsMarkdown({
+        filter: payload.filter,
+        ...(payload.ids ? { ids: payload.ids } : {}),
+      });
+    } catch (err) {
+      if (mountedRef.current && getWorkReportsStoreEpoch() === startStoreEpoch) {
+        setNotice({
+          kind: 'error',
+          text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
+        });
+      }
+    } finally {
+      if (mountedRef.current) setActionBusy(false);
     }
   };
 
   const handleExportCloudDoc = async () => {
+    const startStoreEpoch = getWorkReportsStoreEpoch();
     setActionBusy(true);
     setNotice(null);
     try {
-      const filter = buildActiveFilter();
-      const res = await exportWorkReportsToCloudDoc({ filter });
+      const payload = await resolveExportPayload();
+      const res = await exportWorkReportsToCloudDoc({
+        filter: payload.filter,
+        ...(payload.ids ? { reportIds: payload.ids } : {}),
+      });
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
       setNotice({
         kind: 'ok',
         text: t('workReports.cloudDocExported', { name: res.name, count: res.reportCount }),
         docId: res.docId,
       });
     } catch (err) {
-      setNotice({
-        kind: 'error',
-        text: err instanceof Error && err.message ? err.message : t('workReports.cloudDocExportFailed'),
-      });
+      if (mountedRef.current && getWorkReportsStoreEpoch() === startStoreEpoch) {
+        setNotice({
+          kind: 'error',
+          text: err instanceof Error && err.message ? err.message : t('workReports.cloudDocExportFailed'),
+        });
+      }
     } finally {
-      setActionBusy(false);
+      if (mountedRef.current) setActionBusy(false);
     }
   };
-
-  const handleOpenDeliverableChip = (item: DeliverableItem, deliverable: DeliverableRecord) => {
-    if (item.kind === DELIVERABLE_ITEM_KINDS.URL) {
-      const url = item.targetUrl?.trim() ?? '';
-      if (!isSafeDeliverableUrl(url)) return;
-      window.open(url, '_blank', 'noopener,noreferrer');
-      return;
-    }
-    if (item.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC) {
-      if (item.cloudDocId) onOpenCloudDoc?.(item.cloudDocId);
-      return;
-    }
-    if (!item.serverId || !item.targetPath?.trim()) return;
-    requestDeliverableOpenRemote({
-      serverId: item.serverId,
-      item,
-      deliverable,
-      mode: 'preview',
-    });
-  };
-
-  const exportMarkdownUrl = useMemo(() => {
-    const filter = buildActiveFilter();
-    return buildWorkReportsExportUrl({ filter });
-  }, [buildActiveFilter]);
 
   const groupedByProject = useMemo(() => {
     const map = new Map<string, WorkReportRecord[]>();
@@ -487,8 +570,13 @@ export function WorkReportsView({
                   key={`${del.id}-${item.id}`}
                   type="button"
                   class="work-report-card-del-chip"
+                  data-testid={`work-report-card-del-chip-${item.id}`}
                   disabled={disabled}
-                  onClick={() => handleOpenDeliverableChip(item, del)}
+                  onClick={() => openWorkReportDeliverableItem(item, del, {
+                    onOpenCloudDoc,
+                    onOpenLocalDeliverable,
+                    onDismissOverlay: onClose,
+                  })}
                 >
                   {item.name}
                 </button>
@@ -594,15 +682,15 @@ export function WorkReportsView({
           >
             {t('workReports.generateWeeklyDigest')}
           </button>
-          <a
+          <button
+            type="button"
             class="work-report-btn"
             data-testid="work-reports-export-md"
-            href={exportMarkdownUrl}
-            download
-            rel="noopener noreferrer"
+            disabled={actionBusy}
+            onClick={() => { void handleExportMarkdown(); }}
           >
             {t('workReports.exportMarkdown')}
-          </a>
+          </button>
           <button
             type="button"
             class="work-report-btn is-primary"
@@ -698,7 +786,7 @@ export function WorkReportsView({
         </button>
         <button
           type="button"
-          class={`work-reports-kpi-card is-positive${dateRange === 'today' ? ' is-active' : ''}`}
+          class={`work-reports-kpi-card is-positive${todayDoneOnly ? ' is-active' : ''}`}
           data-testid="work-reports-kpi-todayDone"
           onClick={() => toggleKpiFilter('todayDone')}
         >
@@ -724,7 +812,7 @@ export function WorkReportsView({
           data-testid="work-reports-search"
           placeholder={t('workReports.searchPlaceholder')}
           value={searchInput}
-          onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
+          onInput={(e) => setSearchInput((e.currentTarget as HTMLInputElement).value)}
         />
         <div class="work-reports-date-pills">
           {(['today', '7d', '30d', 'all'] as const).map((range) => (
@@ -732,8 +820,9 @@ export function WorkReportsView({
               key={range}
               type="button"
               data-testid={`work-reports-date-${range}`}
-              class={`work-reports-seg-btn${dateRange === range ? ' is-active' : ''}`}
+              class={`work-reports-seg-btn${!todayDoneOnly && dateRange === range ? ' is-active' : ''}`}
               onClick={() => {
+                setTodayDoneOnly(false);
                 setDateRange(range);
                 setPage(1);
               }}
@@ -844,7 +933,7 @@ export function WorkReportsView({
         ) : error ? (
           <div class="work-reports-state is-error" data-testid="work-reports-error">
             <span>{error}</span>
-            <button type="button" class="work-report-btn" onClick={() => { void loadReports(); }}>
+            <button type="button" class="work-report-btn" onClick={triggerReload}>
               {t('workReports.retry')}
             </button>
           </div>
@@ -903,6 +992,7 @@ export function WorkReportsView({
         report={selectedReport}
         busy={actionBusy}
         onClose={() => setSelectedReport(null)}
+        onDismissOverlay={onClose}
         onUpdate={handleUpdateReport}
         onDelete={handleDeleteReport}
         onReportReplaced={(next) => {
@@ -911,6 +1001,7 @@ export function WorkReportsView({
         }}
         onJumpToSession={onJumpToSession}
         onOpenCloudDoc={onOpenCloudDoc}
+        onOpenLocalDeliverable={onOpenLocalDeliverable}
       />
     </div>
   );

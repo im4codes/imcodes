@@ -64,6 +64,10 @@ export function getWorkReportsBadgeState(): WorkReportsBadgeState {
   return state;
 }
 
+export function getWorkReportsStoreEpoch(): number {
+  return epoch;
+}
+
 export function subscribeWorkReportsStore(listener: Listener): () => void {
   ensureCleanupRegistered();
   listeners.add(listener);
@@ -101,7 +105,8 @@ export function setWorkReportsAuthScope(scope: WorkReportsAuthScope | null | und
   authScopeKey = nextKey;
 }
 
-export function applyWorkReportCounts(counts: WorkReportCounts): void {
+export function applyWorkReportCounts(counts: WorkReportCounts, expectedEpoch?: number): void {
+  if (expectedEpoch !== undefined && expectedEpoch !== epoch) return;
   const unread = Math.max(0, counts.unread | 0);
   const needsDecision = Math.max(0, counts.needsDecision | 0);
   const failedOrAttention = Math.max(0, counts.failedOrAttention | 0);

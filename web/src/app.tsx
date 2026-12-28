@@ -174,6 +174,7 @@ import { GlobalTaskModeEntryButton, GlobalTaskModeView } from './components/Glob
 import { WorkReportsEntryButton } from './components/WorkReportsEntryButton.js';
 import { WorkReportsView } from './components/WorkReportsView.js';
 import { setWorkReportsAuthScope } from './work-reports-store.js';
+import { requestDeliverableOpenRemote } from './deliverable-navigation.js';
 import {
   brainKey,
   clearGlobalTaskModeSessionState,
@@ -30393,6 +30394,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onOpenCloudDoc={(docId) => {
               setShowWorkReports(false);
               openCloudDocPreview(docId);
+            }}
+            onOpenLocalDeliverable={(item, deliverable) => {
+              if (!item.serverId || !item.targetPath?.trim()) return;
+              setShowWorkReports(false);
+              requestDeliverableOpenRemote({
+                serverId: item.serverId,
+                item,
+                deliverable,
+                mode: 'preview',
+              });
             }}
           />
         </div>
