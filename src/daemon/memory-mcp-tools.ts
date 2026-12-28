@@ -8843,7 +8843,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const message = stringArg(args, 'message');
           const alias = stringArg(args, 'alias');
           const all = args.all === true;
-          const wakeHostOnReply = args.wakeHostOnReply === true;
+          const wakeHostOnReply = typeof args.wakeHostOnReply === 'boolean' ? args.wakeHostOnReply : undefined;
           const threadId = stringArg(args, 'threadId');
           const closeThread = args.closeThread === true;
           if (closeThread) {
@@ -8867,7 +8867,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 ...(message ? { message } : {}),
                 ...(alias ? { alias } : {}),
                 ...(all ? { all: true } : {}),
-                ...(wakeHostOnReply ? { wakeHostOnReply: true } : {}),
+                ...(wakeHostOnReply !== undefined ? { wakeHostOnReply } : {}),
                 ...(threadId ? { threadId } : {}),
                 ...(closeThread ? { closeThread: true } : {}),
               },

@@ -81,8 +81,8 @@ interface DrainCursor {
 
 // Waiting mirrors keyed by exact deterministic dispatchMessageId (queued, turn not started yet).
 const waitingMirrorsByDispatchId = new Map<string, PendingMirrorEntry>();
-// Currently executing turn per session (at most one active mirror bound to that exact turn's dispatchMessageId).
-const activeMirrorBySession = new Map<string, PendingMirrorEntry>();
+// Currently executing quick-collab mirror entries per session (supports back-to-back/coalesced deliveries in one turn).
+const activeMirrorsBySession = new Map<string, PendingMirrorEntry[]>();
 // Accepted deliveries (ACK allowed on replay).
 const seenDeliveries = new Map<string, number>();
 // Deliveries currently awaiting dispatchMessage() settlement (replay must NOT ACK yet).
@@ -178,14 +178,25 @@ function pruneSeen(now: number): void {
   }
 }
 
+function countActiveMirrors(): number {
+  let count = 0;
+  for (const list of activeMirrorsBySession.values()) count += list.length;
+  return count;
+}
+
 function prunePendingMirrors(now: number): void {
   for (const [dispatchId, entry] of waitingMirrorsByDispatchId) {
     if (entry.expiresAt <= now) waitingMirrorsByDispatchId.delete(dispatchId);
   }
-  for (const [sessionKey, entry] of activeMirrorBySession) {
-    if (entry.expiresAt <= now) activeMirrorBySession.delete(sessionKey);
+  for (const [sessionKey, list] of activeMirrorsBySession) {
+    const alive = list.filter((entry) => entry.expiresAt > now);
+    if (alive.length === 0) {
+      activeMirrorsBySession.delete(sessionKey);
+    } else if (alive.length !== list.length) {
+      activeMirrorsBySession.set(sessionKey, alive);
+    }
   }
-  let total = waitingMirrorsByDispatchId.size + activeMirrorBySession.size;
+  let total = waitingMirrorsByDispatchId.size + countActiveMirrors();
   while (total > QUICK_COLLAB_LIMITS.MAX_PENDING_MIRRORS) {
     let oldestWaitingKey: string | null = null;
     let oldestWaitingTs = Infinity;
@@ -200,23 +211,31 @@ function prunePendingMirrors(now: number): void {
       total -= 1;
       continue;
     }
-    let oldestActiveKey: string | null = null;
+    let oldestActiveSession: string | null = null;
+    let oldestActiveIdx = -1;
     let oldestActiveTs = Infinity;
-    for (const [sessionKey, entry] of activeMirrorBySession) {
-      if (entry.enqueuedAt < oldestActiveTs) {
-        oldestActiveTs = entry.enqueuedAt;
-        oldestActiveKey = sessionKey;
+    for (const [sessionKey, list] of activeMirrorsBySession) {
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i]!;
+        if (entry.enqueuedAt < oldestActiveTs) {
+          oldestActiveTs = entry.enqueuedAt;
+          oldestActiveSession = sessionKey;
+          oldestActiveIdx = i;
+        }
       }
     }
-    if (!oldestActiveKey) break;
-    activeMirrorBySession.delete(oldestActiveKey);
+    if (!oldestActiveSession || oldestActiveIdx < 0) break;
+    const list = activeMirrorsBySession.get(oldestActiveSession);
+    if (!list) break;
+    list.splice(oldestActiveIdx, 1);
+    if (list.length === 0) activeMirrorsBySession.delete(oldestActiveSession);
     total -= 1;
   }
 }
 
 export function __resetQuickCollabDaemonStateForTests(): void {
   waitingMirrorsByDispatchId.clear();
-  activeMirrorBySession.clear();
+  activeMirrorsBySession.clear();
   seenDeliveries.clear();
   inFlightDeliveries.clear();
   closedThreadIds.clear();
@@ -431,7 +450,7 @@ export function registerWaitingQuickCollabMirror(
   prunePendingMirrors(now);
   if (
     waitingMirrorsByDispatchId.has(dispatchMessageId)
-    || activeMirrorBySession.get(sessionKey)?.dispatchMessageId === dispatchMessageId
+    || activeMirrorsBySession.get(sessionKey)?.some((e) => e.dispatchMessageId === dispatchMessageId)
   ) {
     return;
   }
@@ -467,8 +486,8 @@ export function activateQuickCollabMirrorTurn(
 ): boolean {
   if (!sessionKey || !dispatchMessageId) return false;
   prunePendingMirrors(now);
-  const currentActive = activeMirrorBySession.get(sessionKey);
-  if (currentActive?.dispatchMessageId === dispatchMessageId) {
+  const currentActive = activeMirrorsBySession.get(sessionKey);
+  if (currentActive?.some((e) => e.dispatchMessageId === dispatchMessageId)) {
     return true;
   }
   const waiting = waitingMirrorsByDispatchId.get(dispatchMessageId);
@@ -476,7 +495,11 @@ export function activateQuickCollabMirrorTurn(
     return false;
   }
   waitingMirrorsByDispatchId.delete(dispatchMessageId);
-  activeMirrorBySession.set(sessionKey, waiting);
+  if (currentActive) {
+    currentActive.push(waiting);
+  } else {
+    activeMirrorsBySession.set(sessionKey, [waiting]);
+  }
   return true;
 }
 
@@ -487,17 +510,23 @@ export function cancelWaitingQuickCollabMirror(
 ): void {
   waitingMirrorsByDispatchId.delete(dispatchMessageId);
   if (alsoClearActive && sessionKey) {
-    if (activeMirrorBySession.get(sessionKey)?.dispatchMessageId === dispatchMessageId) {
-      activeMirrorBySession.delete(sessionKey);
+    const list = activeMirrorsBySession.get(sessionKey);
+    if (list) {
+      const next = list.filter((e) => e.dispatchMessageId !== dispatchMessageId);
+      if (next.length === 0) {
+        activeMirrorsBySession.delete(sessionKey);
+      } else if (next.length !== list.length) {
+        activeMirrorsBySession.set(sessionKey, next);
+      }
     }
   }
 }
 
 export function getPendingQuickCollabMirrorCount(sessionKey?: string): number {
   if (!sessionKey) {
-    return waitingMirrorsByDispatchId.size + activeMirrorBySession.size;
+    return waitingMirrorsByDispatchId.size + countActiveMirrors();
   }
-  let total = activeMirrorBySession.has(sessionKey) ? 1 : 0;
+  let total = activeMirrorsBySession.get(sessionKey)?.length ?? 0;
   for (const entry of waitingMirrorsByDispatchId.values()) {
     if (entry.targetSessionKey === sessionKey) total += 1;
   }
@@ -586,17 +615,17 @@ export function handleQuickCollabTimelineEvent(
       return;
     }
     // An unrelated user/automation message started a new turn on this session:
-    // retire any stale active mirror so its reply cannot leak, while leaving
+    // retire any stale active mirrors so their replies cannot leak, while leaving
     // queued waiting quick-collab entries untouched until their own turn starts.
-    const active = activeMirrorBySession.get(event.sessionId);
-    if (active && active.dispatchMessageId !== msgId) {
-      activeMirrorBySession.delete(event.sessionId);
+    const activeList = activeMirrorsBySession.get(event.sessionId);
+    if (activeList && !activeList.some((e) => e.dispatchMessageId === msgId)) {
+      activeMirrorsBySession.delete(event.sessionId);
     }
     return;
   }
 
-  const active = activeMirrorBySession.get(event.sessionId);
-  if (!active) return;
+  const activeList = activeMirrorsBySession.get(event.sessionId);
+  if (!activeList || activeList.length === 0) return;
 
   if (event.type === 'assistant.text') {
     const payload = event.payload as Record<string, unknown> | undefined;
@@ -604,7 +633,9 @@ export function handleQuickCollabTimelineEvent(
     if (payload.streaming === true || payload.automation === true || payload.memoryExcluded === true) return;
     const text = typeof payload.text === 'string' ? payload.text.trim() : '';
     if (text) {
-      active.latestReplyText = text;
+      for (const entry of activeList) {
+        entry.latestReplyText = text;
+      }
     }
     return;
   }
@@ -626,12 +657,14 @@ export function handleQuickCollabTimelineEvent(
           return;
         }
       }
-      activeMirrorBySession.delete(event.sessionId);
-      if (active.latestReplyText) {
-        void sendMirrorReplyAsync(active, active.latestReplyText, deps);
+      activeMirrorsBySession.delete(event.sessionId);
+      for (const entry of activeList) {
+        if (entry.latestReplyText) {
+          void sendMirrorReplyAsync(entry, entry.latestReplyText, deps);
+        }
       }
     } else if (state === 'error' || state === 'stopped') {
-      activeMirrorBySession.delete(event.sessionId);
+      activeMirrorsBySession.delete(event.sessionId);
     }
   }
 }

@@ -779,7 +779,7 @@ function createFakeQuickCollabDb() {
         s.includes('ON CONFLICT DO NOTHING')
         && row.thread_id
         && row.batch_id
-        && (row.batch_id.startsWith('fanin:') || row.batch_id.startsWith('wakeup:'))
+        && (row.batch_id.startsWith('fanin:') || row.batch_id.startsWith('wakeup:') || row.batch_id.startsWith('host-relay:'))
       ) {
         const dup = messages.some(
           (m) => m.thread_id === row.thread_id
@@ -1938,6 +1938,8 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(peerAllWakeups).toHaveLength(0);
 
     // 3. Explicit peer-to-peer wakeup chain passes 10 turns (>8) with NO arbitrary hop cap
+    // Opt out of initial turn-1 fan-in so turn 1 verifies peer wakeup handoff cleanly;
+    // turns 2..10 are peer-to-peer wakeup: rows and also deliver loop-free host-relay: to Host.
     const chainSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
       method: 'POST',
       headers: userHeaders(user1Jwt),
@@ -1945,6 +1947,7 @@ describe('Quick-Collab @Agent server routes', () => {
         hostServerId: 'srv-1',
         hostSessionKey: 'deck_cd_brain',
         body: 'start chain',
+        wakeHostOnReply: false,
         targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_b1', alias: 'bot1' }],
       }),
     });
@@ -1955,7 +1958,8 @@ describe('Quick-Collab @Agent server routes', () => {
       const nextIdx = (turn % 2) + 1;
       const nextAlias = `bot${nextIdx}`;
       const nextKey = `deck_sub_b${nextIdx}`;
-      const beforeCount = (framesByServer.get('srv-1') ?? []).filter((f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER).length;
+      const beforeDelivers = (framesByServer.get('srv-1') ?? []).filter((f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER);
+      const beforeCount = beforeDelivers.length;
       const replyRes = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
         method: 'POST',
         headers: daemonHeaders('srv-1', 'tok-srv-1'),
@@ -1972,15 +1976,24 @@ describe('Quick-Collab @Agent server routes', () => {
       });
       expect(replyRes.status).toBe(200);
       const replyJson = (await replyRes.json()) as any;
-      expect(replyJson.wokeTargets).toEqual([nextAlias]);
       const deliveries = (framesByServer.get('srv-1') ?? []).filter((f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER) as any[];
-      expect(deliveries.length).toBe(beforeCount + 1);
-      const latest = deliveries[deliveries.length - 1]!.message;
-      expect(latest.turnSeq).toBe(turn + 1);
+      const added = deliveries.slice(beforeCount).map((d) => d.message);
+      const peerWakeup = added.find((m) => String(m.batchId ?? '').startsWith('wakeup:'));
+      expect(peerWakeup).toBeTruthy();
+      if (turn === 1) {
+        expect(replyJson.wokeTargets).toEqual([nextAlias]);
+        expect(deliveries.length).toBe(beforeCount + 1);
+      } else {
+        expect(replyJson.wokeTargets).toEqual([nextAlias, 'mini:CD-Brain']);
+        expect(deliveries.length).toBe(beforeCount + 2);
+        const hostRelay = added.find((m) => m.batchId === `host-relay:${currentMsgId}`);
+        expect(hostRelay).toMatchObject({ targetSessionKey: 'deck_cd_brain', isWakeup: true });
+      }
+      expect(peerWakeup.turnSeq).toBe(turn + 1);
       // Peer relay rows stay anchored to host window so host timeline receives every reply
-      expect(latest.originServerId).toBe('srv-1');
-      expect(latest.originSessionKey).toBe('deck_cd_brain');
-      currentMsgId = latest.messageId;
+      expect(peerWakeup.originServerId).toBe('srv-1');
+      expect(peerWakeup.originSessionKey).toBe('deck_cd_brain');
+      currentMsgId = peerWakeup.messageId;
       currentFrom = nextKey;
     }
 
@@ -2700,5 +2713,307 @@ describe('Quick-Collab @Agent server routes', () => {
       .filter((f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER)
       .map((f) => (f as any).message.targetSessionKey);
     expect(deliveredKeys).toEqual(['deck_sub_sub1']);
+  });
+
+  it('defaults wakeHostOnReply to true on /send and /mcp/send, preserves full single-reply fan-in, relays peer replies to host without double-wake/loop, and honors explicit false', async () => {
+    // Pin two peers: sub1 (alpha) and main2 on srv-2 (beta)
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        customAlias: 'alpha',
+      }),
+    })).status).toBe(201);
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-2',
+        targetSessionKey: 'deck_web_brain',
+        customAlias: 'beta',
+      }),
+    })).status).toBe(201);
+
+    // 1. /send omitting wakeHostOnReply defaults to true; single-target >1200 char reply preserved
+    framesByServer.clear();
+    const longReply = `HEAD_${'x'.repeat(2_500)}_TAIL`;
+    const defaultSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'give full report',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' }],
+      }),
+    });
+    expect(defaultSend.status).toBe(200);
+    const defaultSendJson = (await defaultSend.json()) as any;
+    expect(defaultSendJson.wakeHostOnReply).toBe(true);
+    expect(defaultSendJson.batchId).toBeTruthy();
+
+    framesByServer.clear();
+    const singleReplyRes = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: defaultSendJson.results[0].messageId,
+        correlationId: defaultSendJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: longReply,
+        hopCount: 1,
+      }),
+    });
+    expect(singleReplyRes.status).toBe(200);
+    const fanInFrames = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.batchId === `fanin:${defaultSendJson.batchId}`,
+    ) as any[];
+    expect(fanInFrames).toHaveLength(1);
+    expect(fanInFrames[0].message.isWakeup).toBe(true);
+    expect(fanInFrames[0].message.targetSessionKey).toBe('deck_cd_brain');
+    expect(fanInFrames[0].message.body).toContain(longReply);
+
+    // 2. /mcp/send omitting wakeHostOnReply defaults to true
+    framesByServer.clear();
+    const mcpDefaultSend = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/send`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        message: 'mcp default fan-in',
+      }),
+    });
+    expect(mcpDefaultSend.status).toBe(200);
+    const mcpDefaultJson = (await mcpDefaultSend.json()) as any;
+    expect(mcpDefaultJson.batchId).toBeTruthy();
+
+    // 3. Explicit wakeHostOnReply: false on /send and /mcp/send is still honored
+    framesByServer.clear();
+    const optOutSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'quiet send',
+        wakeHostOnReply: false,
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' }],
+      }),
+    });
+    expect(optOutSend.status).toBe(200);
+    const optOutJson = (await optOutSend.json()) as any;
+    expect(optOutJson.batchId).toBeUndefined();
+    expect(optOutJson.wakeHostOnReply).toBeUndefined();
+
+    framesByServer.clear();
+    const optOutReply = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: optOutJson.results[0].messageId,
+        correlationId: optOutJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: 'quiet reply',
+        hopCount: 1,
+      }),
+    });
+    expect(optOutReply.status).toBe(200);
+    const optOutHostDelivers = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_cd_brain',
+    );
+    expect(optOutHostDelivers).toHaveLength(0);
+
+    const optOutMcp = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/send`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        message: 'quiet mcp send',
+        wakeHostOnReply: false,
+      }),
+    });
+    expect(optOutMcp.status).toBe(200);
+    expect(((await optOutMcp.json()) as any).batchId).toBeUndefined();
+
+    // 4. Peer-to-peer wakeup: reply WITHOUT @host delivers ONCE to host via host-relay:
+    framesByServer.clear();
+    const p2pStart = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'alpha talk to beta',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' }],
+      }),
+    });
+    const p2pStartJson = (await p2pStart.json()) as any;
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: p2pStartJson.results[0].messageId,
+        correlationId: p2pStartJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: '@beta please review this diff',
+        hopCount: 1,
+      }),
+    });
+    const betaWakeup = (framesByServer.get('srv-2') ?? []).find(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && String((f as any).message.batchId ?? '').startsWith('wakeup:'),
+    ) as any;
+    expect(betaWakeup).toBeTruthy();
+
+    // Beta replies WITHOUT mentioning Host -> Host receives host-relay: ONCE (isWakeup=true)
+    framesByServer.clear();
+    const betaReplyRes = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({
+        messageId: betaWakeup.message.messageId,
+        correlationId: betaWakeup.message.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_web_brain',
+        replyText: 'diff looks great, no blockers',
+        hopCount: 1,
+      }),
+    });
+    expect(betaReplyRes.status).toBe(200);
+    const hostRelayDelivers = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_cd_brain',
+    ) as any[];
+    expect(hostRelayDelivers).toHaveLength(1);
+    expect(hostRelayDelivers[0].message.batchId).toBe(`host-relay:${betaWakeup.message.messageId}`);
+    expect(hostRelayDelivers[0].message.isWakeup).toBe(true);
+    expect(hostRelayDelivers[0].message.body).toBe('diff looks great, no blockers');
+
+    // Host responding to host-relay: does NOT emit another host-relay (zero loop)
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: hostRelayDelivers[0].message.messageId,
+        correlationId: hostRelayDelivers[0].message.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_cd_brain',
+        replyText: 'Thanks both, noted.',
+        hopCount: 1,
+      }),
+    });
+    const hostLoopDelivers = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_cd_brain',
+    );
+    expect(hostLoopDelivers).toHaveLength(0);
+
+    // 5. Peer-to-peer wakeup reply WITH explicit @host does NOT double-wake Host
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: mcpDefaultJson.messageId,
+        correlationId: mcpDefaultJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: '@beta check this too',
+        hopCount: 1,
+      }),
+    });
+    const betaWakeup2 = (framesByServer.get('srv-2') ?? []).find(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && String((f as any).message.batchId ?? '').startsWith('wakeup:'),
+    ) as any;
+    expect(betaWakeup2).toBeTruthy();
+
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({
+        messageId: betaWakeup2.message.messageId,
+        correlationId: betaWakeup2.message.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_web_brain',
+        replyText: '@mini:CD-Brain all clear here',
+        hopCount: 1,
+      }),
+    });
+    const hostMentionDelivers = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_cd_brain',
+    ) as any[];
+    expect(hostMentionDelivers).toHaveLength(1);
+    expect(hostMentionDelivers[0].message.batchId).toBe(`wakeup:${betaWakeup2.message.messageId}`);
+
+    // 6. Closed thread dispatches no host-relay
+    const closeRes = await app.request(`${QUICK_COLLAB_API_PATH}/threads/${p2pStartJson.threadId}/close?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ closedReason: 'done' }),
+    });
+    expect(closeRes.status).toBe(200);
+    // Insert a pending peer wakeup in the closed thread indirectly by closing before reply:
+    const p2pClosed = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'closed test',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' }],
+      }),
+    });
+    const p2pClosedJson = (await p2pClosed.json()) as any;
+    await app.request(`${QUICK_COLLAB_API_PATH}/threads/${p2pClosedJson.threadId}/close?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ closedReason: 'done' }),
+    });
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: p2pClosedJson.results[0].messageId,
+        correlationId: p2pClosedJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: 'late reply after close',
+        hopCount: 1,
+      }),
+    });
+    const closedDelivers = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_cd_brain',
+    );
+    expect(closedDelivers).toHaveLength(0);
   });
 });

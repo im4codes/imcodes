@@ -4212,7 +4212,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
 
 export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, pinExcludesPairs = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, quickCollabOpenNonce, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const [quickCollabModalOpen, setQuickCollabModalOpen] = useState(false);
-  const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(false);
+  const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(true);
   const [quickCollabHasLeadingTargets, setQuickCollabHasLeadingTargets] = useState(false);
   const quickCollabInFlightKeysRef = useRef<Set<string>>(new Set());
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
@@ -11339,7 +11339,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               body: parsedLead.body,
               displayText: parsedLead.displayText,
               ...(parsedLead.isAll ? { all: true } : {}),
-              ...(sentWakeHost ? { wakeHostOnReply: true } : {}),
+              wakeHostOnReply: sentWakeHost,
               targets: parsedLead.isAll
                 ? []
                 : parsedLead.targets.map((tgt) => ({
@@ -11360,7 +11360,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               lastComposerSelectionRef.current = null;
               hasTextRef.current = false;
               setHasText(false);
-              setQuickCollabWakeHost(false);
               publishComposerText('');
               if (sentDraftKey) safeSessionStorageRemoveItem(sentDraftKey);
             }

@@ -1065,7 +1065,10 @@ async function enrichQuickCollabAgents(
 }
 
 function isWakeupBatchId(batchId: string | null | undefined): boolean {
-  return Boolean(batchId && (batchId.startsWith('fanin:') || batchId.startsWith('wakeup:')));
+  return Boolean(
+    batchId
+    && (batchId.startsWith('fanin:') || batchId.startsWith('wakeup:') || batchId.startsWith('host-relay:')),
+  );
 }
 
 function buildDeliverPayloadFromRow(
@@ -1656,11 +1659,17 @@ async function flushFanInBatch(
 
     const first = rows[0]!;
     const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
+    const perMemberLimit = replied.length === 1 && rows.length === 1
+      ? QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS
+      : Math.min(
+          QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS,
+          Math.max(1_200, Math.floor((QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS - 256) / replied.length)),
+        );
     const summaryLines = [
       reason === 'timeout'
         ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
         : `Fan-in summary (all ${replied.length} replied):`,
-      ...replied.map((r) => `- @${r.target_alias}: ${clampUtf8Chars(r.reply_text!.trim(), 1_200)}`),
+      ...replied.map((r) => `- @${r.target_alias}: ${clampUtf8Chars(r.reply_text!.trim(), perMemberLimit)}`),
     ];
     if (pending.length > 0) {
       summaryLines.push(`- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`);
@@ -2642,7 +2651,7 @@ quickCollabRoutes.post('/send', requireAuth(), async (c) => {
     ? body.displayText.trim()
     : undefined;
   const all = body.all === true;
-  const wakeHostOnReply = body.wakeHostOnReply === true;
+  const wakeHostOnReply = body.wakeHostOnReply !== false;
   const requestedThreadId = typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined;
   const rawTargets = Array.isArray(body.targets) ? body.targets : undefined;
 
@@ -3333,44 +3342,82 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
     }
 
     // Explicit @-mention wakeup (host or group peer; zero arbitrary hop cap; self & @all ignored).
+    const hasFanInBatch = Boolean(updated.wake_host_on_reply && updated.batch_id);
+    const isFromHost = updated.target_server_id === threadCtx.thread.host_server_id
+      && updated.target_session_key === threadCtx.thread.host_session_key;
+    const isPeerRelayRow = Boolean(updated.batch_id && updated.batch_id.startsWith('wakeup:'));
+    const hostKey = `${threadCtx.thread.host_server_id}\0${threadCtx.thread.host_session_key}`;
+
     const excludeKeys = new Set<string>([`${updated.target_server_id}\0${updated.target_session_key}`]);
-    if (updated.wake_host_on_reply && updated.batch_id) {
+    if (hasFanInBatch) {
       // Avoid double-waking the host when this message is part of an active fan-in batch.
-      excludeKeys.add(`${threadCtx.thread.host_server_id}\0${threadCtx.thread.host_session_key}`);
+      excludeKeys.add(hostKey);
     }
     const mentioned = parseQuickCollabWakeupMentions(replyText, threadCtx.roster, excludeKeys);
-    if (mentioned.length > 0) {
+    const hostMentioned = mentioned.some((m) => `${m.serverId}\0${m.sessionKey}` === hostKey);
+    const shouldHostRelay = !isFromHost && isPeerRelayRow && !hasFanInBatch && !hostMentioned;
+
+    if (mentioned.length > 0 || shouldHostRelay) {
       const fromServer = await c.env.DB.queryOne<{ name: string }>(
         'SELECT name FROM servers WHERE id = $1 LIMIT 1',
         [updated.target_server_id],
       );
+      const fromServerName = fromServer?.name ?? updated.target_server_id;
       const nextTurnSeq = (toNum(updated.turn_seq) || 1) + 1;
-      const wakeupBatchId = `wakeup:${updated.id}`;
-      await runWithConcurrency(mentioned, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async (member) => {
-        // Anchor ALL thread relay rows' origin to thread.host_* so every peer reply
-        // mirrors directly onto the host window timeline (live, /pending, and session_history),
-        // while preserving speaker attribution in originServerName/originAlias.
-        const res = await dispatchWakeupRow(c.env.DB, {
-          userId: threadCtx.thread!.user_id,
+
+      if (mentioned.length > 0) {
+        const wakeupBatchId = `wakeup:${updated.id}`;
+        await runWithConcurrency(mentioned, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async (member) => {
+          // Anchor ALL thread relay rows' origin to thread.host_* so every peer reply
+          // mirrors directly onto the host window timeline (live, /pending, and session_history),
+          // while preserving speaker attribution in originServerName/originAlias.
+          const res = await dispatchWakeupRow(c.env.DB, {
+            userId: threadCtx.thread!.user_id,
+            correlationId: updated.correlation_id,
+            threadId: threadCtx.thread!.thread_id,
+            batchId: wakeupBatchId,
+            turnSeq: nextTurnSeq,
+            originServerId: threadCtx.thread!.host_server_id,
+            originServerName: fromServerName,
+            originSessionKey: threadCtx.thread!.host_session_key,
+            originAlias: updated.target_alias,
+            targetServerId: member.serverId,
+            targetSessionKey: member.sessionKey,
+            targetKind: member.kind,
+            targetAlias: member.alias,
+            body: replyText,
+            now,
+          });
+          if (res.inserted) {
+            wokeTargets.push(member.alias);
+          }
+        });
+      }
+
+      if (shouldHostRelay) {
+        const hostRelayRes = await dispatchWakeupRow(c.env.DB, {
+          userId: threadCtx.thread.user_id,
           correlationId: updated.correlation_id,
-          threadId: threadCtx.thread!.thread_id,
-          batchId: wakeupBatchId,
+          threadId: threadCtx.thread.thread_id,
+          batchId: `host-relay:${updated.id}`,
           turnSeq: nextTurnSeq,
-          originServerId: threadCtx.thread!.host_server_id,
-          originServerName: fromServer?.name ?? updated.target_server_id,
-          originSessionKey: threadCtx.thread!.host_session_key,
+          originServerId: threadCtx.thread.host_server_id,
+          originServerName: fromServerName,
+          originSessionKey: threadCtx.thread.host_session_key,
           originAlias: updated.target_alias,
-          targetServerId: member.serverId,
-          targetSessionKey: member.sessionKey,
-          targetKind: member.kind,
-          targetAlias: member.alias,
+          targetServerId: threadCtx.thread.host_server_id,
+          targetSessionKey: threadCtx.thread.host_session_key,
+          targetKind: isQuickCollabSubSessionKey(threadCtx.thread.host_session_key)
+            ? QUICK_COLLAB_TARGET_KINDS.SUB
+            : QUICK_COLLAB_TARGET_KINDS.MAIN,
+          targetAlias: threadCtx.hostLabel,
           body: replyText,
           now,
         });
-        if (res.inserted) {
-          wokeTargets.push(member.alias);
+        if (hostRelayRes.inserted) {
+          wokeTargets.push(threadCtx.hostLabel);
         }
-      });
+      }
     }
   }
 
@@ -3665,7 +3712,7 @@ quickCollabRoutes.post('/mcp/send', async (c) => {
   }
 
   const all = body.all === true;
-  const wakeHostOnReply = body.wakeHostOnReply === true;
+  const wakeHostOnReply = body.wakeHostOnReply !== false;
   const messageBody = typeof body.message === 'string' ? body.message.trim() : '';
   const targetSessionKey = typeof body.targetSessionKey === 'string' ? body.targetSessionKey.trim() : '';
   const targetServerId = typeof body.targetServerId === 'string' && body.targetServerId.trim()

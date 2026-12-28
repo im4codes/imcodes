@@ -204,9 +204,11 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     const input = view.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
     expect(input).not.toBeNull();
 
-    // 1. Leading-@ group send
+    // 1. Leading-@ group send defaults wakeHostOnReply=true and stays true after send
     input.textContent = '@ApiBot check build status';
     fireEvent.input(input);
+    const wakeToggle = view.getByTestId('quick-collab-wake-host-toggle');
+    expect(wakeToggle.getAttribute('aria-pressed')).toBe('true');
     fireEvent.keyDown(input, { key: 'Enter' });
 
     await waitFor(() => {
@@ -216,8 +218,27 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
         expect.objectContaining({ method: 'POST' }),
       );
     });
+    const firstSendCall = relayApiFetchMock.mock.calls.find((c) => String(c[1]).includes('/send?'));
+    expect(JSON.parse(String(firstSendCall?.[2]?.body ?? '{}')).wakeHostOnReply).toBe(true);
     expect(ws.sendSessionMessage).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(readComposerElementText(input).trim()).toBe('');
+    });
+    // Re-type leading @ and confirm wakeHostOnReply stayed ON (true)
+    input.textContent = '@ApiBot follow up';
+    fireEvent.input(input);
+    expect(view.getByTestId('quick-collab-wake-host-toggle').getAttribute('aria-pressed')).toBe('true');
+    // Explicit opt-out sends wakeHostOnReply: false
+    fireEvent.click(view.getByTestId('quick-collab-wake-host-toggle'));
+    expect(view.getByTestId('quick-collab-wake-host-toggle').getAttribute('aria-pressed')).toBe('false');
+    relayApiFetchMock.mockClear();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => {
+      const optOutCall = relayApiFetchMock.mock.calls.find((c) => String(c[1]).includes('/send?'));
+      expect(optOutCall).toBeTruthy();
+      expect(JSON.parse(String(optOutCall?.[2]?.body ?? '{}')).wakeHostOnReply).toBe(false);
+    });
     await waitFor(() => {
       expect(readComposerElementText(input).trim()).toBe('');
     });
