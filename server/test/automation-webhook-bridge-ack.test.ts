@@ -1,8 +1,10 @@
 /**
- * Cross-pod ack tests for `WsBridge.dispatchInboundRouteClusterWithAck`:
- * - Confirms `true` ONLY when a pod actually holds a connected daemon WebSocket and acks.
- * - Returns `false` (`daemon_offline`) when no pod holds the target daemon, even though
- *   `bus.publish` itself succeeds.
+ * Cross-pod ack tests for `WsBridge.dispatchInboundRouteClusterWithAck` exercising
+ * the ACTUAL production `BOT_INBOUND_ROUTE_CLUSTER_CHANNEL` subscriber handler:
+ * - Local `sendToDaemon` returning `true` / `false`
+ * - Remote subscriber when `sendToDaemon` returns `true` (sends positive ACK)
+ * - Remote subscriber when `sendToDaemon` returns `false` (does NOT send positive ACK)
+ * - Bus publish succeeds when no pod holds the target daemon (returns `false`)
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
@@ -12,9 +14,9 @@ import {
 } from '../src/ws/bridge.js';
 import type { ClusterPubSubBus } from '../src/ws/cluster-pubsub.js';
 
-function getBridgeInstancesMap(): Map<string, { isDaemonConnected: () => boolean; sendToDaemon: (msg: string) => void }> {
+function getBridgeInstancesMap(): Map<string, { isDaemonConnected: () => boolean; sendToDaemon: (msg: string) => boolean }> {
   return (WsBridge as unknown as {
-    instances: Map<string, { isDaemonConnected: () => boolean; sendToDaemon: (msg: string) => void }>;
+    instances: Map<string, { isDaemonConnected: () => boolean; sendToDaemon: (msg: string) => boolean }>;
   }).instances;
 }
 
@@ -50,6 +52,18 @@ describe('WsBridge.dispatchInboundRouteClusterWithAck', () => {
     await WsBridge.startRemoteDesktopControlCluster({ bus: null, podId: 'pod-reset' });
   });
 
+  it('returns false locally when sendToDaemon returns false', async () => {
+    const sendToDaemon = vi.fn(() => false);
+    getBridgeInstancesMap().set('srv-local-fail', {
+      isDaemonConnected: () => true,
+      sendToDaemon,
+    });
+
+    const ok = await WsBridge.dispatchInboundRouteClusterWithAck('srv-local-fail', '{"type":"session.send"}', 80);
+    expect(ok).toBe(false);
+    expect(sendToDaemon).toHaveBeenCalledTimes(1);
+  });
+
   it('returns false when bus publish succeeds but no pod holds a connected daemon', async () => {
     const { bus, published } = makeFakeBus();
     await WsBridge.startRemoteDesktopControlCluster({ bus, podId: 'pod-origin' });
@@ -60,26 +74,43 @@ describe('WsBridge.dispatchInboundRouteClusterWithAck', () => {
     expect(published.some((p) => p.channel === REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL)).toBe(false);
   });
 
-  it('returns true when a peer pod holds the connected daemon, forwards payload, and sends ack', async () => {
-    const { bus } = makeFakeBus();
-    await WsBridge.startRemoteDesktopControlCluster({ bus, podId: 'pod-origin' });
+  it('production inbound subscriber sends ack ONLY when sendToDaemon returns true', async () => {
+    const { bus, published, subs } = makeFakeBus();
+    await WsBridge.startRemoteDesktopControlCluster({ bus, podId: 'pod-peer' });
 
-    // Simulate a second pod listening on the same bus that owns `srv-remote`.
-    const sendToDaemon = vi.fn();
-    await bus.subscribe(BOT_INBOUND_ROUTE_CLUSTER_CHANNEL, (raw) => {
-      const env = JSON.parse(raw) as { originPodId: string; serverId: string; payload: string; requestId?: string };
-      if (env.originPodId !== 'pod-peer' && env.serverId === 'srv-remote' && env.requestId) {
-        sendToDaemon(env.payload);
-        void bus.publish(
-          REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL,
-          JSON.stringify({ originPodId: 'pod-peer', requestId: env.requestId, ok: true }),
-        );
-      }
+    // Capture the real production subscriber handler registered by startRemoteDesktopControlCluster.
+    const handlers = Array.from(subs.get(BOT_INBOUND_ROUTE_CLUSTER_CHANNEL) ?? []);
+    expect(handlers.length).toBeGreaterThanOrEqual(1);
+    const prodHandler = handlers[0]!;
+
+    // Case 1: sendToDaemon returns false -> NO positive ACK published.
+    const sendFail = vi.fn(() => false);
+    getBridgeInstancesMap().set('srv-remote', { isDaemonConnected: () => true, sendToDaemon: sendFail });
+    prodHandler(JSON.stringify({
+      originPodId: 'pod-origin',
+      serverId: 'srv-remote',
+      requestId: 'req-fail-1',
+      payload: '{"type":"session.send","text":"drop"}',
+    }));
+    expect(sendFail).toHaveBeenCalledTimes(1);
+    expect(published.some((p) => p.channel === REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL)).toBe(false);
+
+    // Case 2: sendToDaemon returns true -> positive ACK published for req-ok-1.
+    const sendOk = vi.fn(() => true);
+    getBridgeInstancesMap().set('srv-remote', { isDaemonConnected: () => true, sendToDaemon: sendOk });
+    prodHandler(JSON.stringify({
+      originPodId: 'pod-origin',
+      serverId: 'srv-remote',
+      requestId: 'req-ok-1',
+      payload: '{"type":"session.send","text":"hi"}',
+    }));
+    expect(sendOk).toHaveBeenCalledWith('{"type":"session.send","text":"hi"}');
+    const ackEntry = published.find((p) => p.channel === REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL);
+    expect(ackEntry).toBeTruthy();
+    expect(JSON.parse(ackEntry!.payload)).toMatchObject({
+      originPodId: 'pod-peer',
+      requestId: 'req-ok-1',
+      ok: true,
     });
-
-    const wire = JSON.stringify({ type: 'session.send', session: 'deck_app_brain', text: 'hi' });
-    const ok = await WsBridge.dispatchInboundRouteClusterWithAck('srv-remote', wire, 300);
-    expect(ok).toBe(true);
-    expect(sendToDaemon).toHaveBeenCalledWith(wire);
   });
 });

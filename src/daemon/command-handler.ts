@@ -7073,7 +7073,15 @@ async function handleSendBound(
   // Skill markers are kept in the user-facing timeline, while the daemon
   // reads only known ~/.agents/skills/<name>/SKILL.md files for the provider
   // copy. Unknown or malformed references remain literal and recoverable.
-  const skillExpansion = await expandAgentSkillReferences(displayText, undefined, { projectDir: record.projectDir });
+  if (skipInlineRouting && (record.agentType === 'shell' || record.agentType === 'script')) {
+    logger.warn({ sessionName, agentType: record.agentType, commandId: effectiveId }, 'session.send: refusing external webhook delivery to raw executor session');
+    timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status: 'error', error: 'unsupported_target_session' });
+    emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'unsupported_target_session' });
+    return;
+  }
+  const skillExpansion = skipInlineRouting
+    ? { text: displayText, matched: [], expanded: [] }
+    : await expandAgentSkillReferences(displayText, undefined, { projectDir: record.projectDir });
   const skillProviderText = skillExpansion.text !== displayText ? skillExpansion.text : undefined;
   // Alias quick-insert expansion (A′) — pure/synchronous, computed ONCE here and
   // reused by every dispatch branch below. The timeline ALWAYS uses `displayText`
@@ -7085,7 +7093,9 @@ async function handleSendBound(
   // `aliasProviderText` is set only when the agent-bound text actually differs, so
   // the no-alias path stays byte-identical. Values are never logged.
   const aliasMode = aliasExpansionModeFor(record.agentType ?? '');
-  const aliasExpansion = expandForAgent(skillProviderText ?? displayText, resolvedAliases, aliasMode, resolvedAliasNotes);
+  const aliasExpansion = skipInlineRouting
+    ? { deliver: true as const, text: displayText, usedNames: [], unresolved: [] as string[] }
+    : expandForAgent(skillProviderText ?? displayText, resolvedAliases, aliasMode, resolvedAliasNotes);
   // ── Alias fail-closed guard (A′, CRITICAL) ─────────────────────────────────
   // `deliver === false` ONLY for a raw executor (inline mode: shell/script, or an
   // unknown agent type that defaults to inline) with an UNRESOLVED `;;(name)`

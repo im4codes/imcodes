@@ -119,9 +119,19 @@ function createFakeDb(servers: Array<{ id: string; user_id: string }> = [
   const rows = new Map<string, StoredRow>();
   const deliveries = new Map<string, DeliveryRow>();
   const db = {
+    // Execute production DB mock queries for raw-executor target rejection.
     queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM servers WHERE id = $1 AND user_id = $2')) {
         return servers.find((s) => s.id === params[0] && s.user_id === params[1]) ?? null;
+      }
+      if (sql.includes('FROM sessions WHERE server_id = $1 AND name = $2')) {
+        if (params[1] === 'deck_shell_brain') return { agent_type: 'shell' };
+        if (params[1] === 'deck_script_brain') return { agent_type: 'script' };
+        return null;
+      }
+      if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND id = $2')) {
+        if (params[1] === 'sh1') return { type: 'shell' };
+        return null;
       }
       if (sql.includes('INSERT INTO automation_webhook_deliveries')) {
         const [trigger_id, delivery_id, expires_at, now] = params;
@@ -418,6 +428,71 @@ describe('automation-webhooks shared helpers', () => {
     await bus.publish('bot.inbound_route', envelopeJson);
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
+
+  it('trims oversized metadata-only CJK/escaped payloads to stay strictly under PG NOTIFY limit', async () => {
+    const heavy = '中文"引号"\\反斜杠'.repeat(60);
+    const built = buildBoundedAutomationWebhookDaemonPayload({
+      serverId: 'srv-1',
+      sessionName: 'deck_app_brain',
+      commandId: 'auto_wh_meta_only_1',
+      prompt: {
+        triggerId: 'awh_meta',
+        triggerName: heavy.slice(0, 120),
+        provider: 'generic',
+        sessionName: 'deck_app_brain',
+        deliveryId: heavy.slice(0, 180),
+        event: {
+          event: heavy.slice(0, 100),
+          action: heavy.slice(0, 64),
+          conclusion: heavy.slice(0, 64),
+          repository: heavy.slice(0, 200),
+          branch: heavy.slice(0, 200),
+          commitSha: heavy.slice(0, 64),
+          workflowName: heavy.slice(0, 200),
+          title: heavy.slice(0, 300),
+          author: heavy.slice(0, 100),
+          labels: Array.from({ length: 40 }, () => heavy.slice(0, 100)),
+          runUrl: `https://example.com/${'a'.repeat(450)}`,
+        },
+      },
+    });
+    expect(built.envelopeBytes).toBeLessThanOrEqual(AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES);
+    expect(built.envelopeBytes).toBeLessThanOrEqual(PG_CLUSTER_PUBSUB_MAX_PAYLOAD_BYTES);
+
+    const executeMock = vi.fn(async () => ({ changes: 1 }));
+    const bus = new PostgresClusterPubSubBus({ execute: executeMock } as unknown as Database, 'pod-a');
+    await bus.publish(
+      'bot.inbound_route',
+      JSON.stringify({ originPodId: 'pod-a', serverId: 'srv-1', requestId: '12345678-1234-1234-1234-123456789012', payload: built.payload }),
+    );
+    expect(executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('scrubs auth tokens from opening tag attributes and neutralizes inline markers for legacy daemons', () => {
+    const triggerSecret = 'whsec_attr_secret_12345';
+    const prompt = formatAutomationWebhookPrompt({
+      triggerId: 'awh_attr',
+      triggerName: `Name Bearer SYNTH_ATTR_BEARER_999 ${triggerSecret}`,
+      provider: 'generic',
+      sessionName: 'deck_app_brain',
+      deliveryId: 'd?access_token=SYNTH_ATTR_TOK_888',
+      event: {
+        event: 'Bearer SYNTH_EVT_BEARER_777',
+        title: 'Docs @@discuss(deck_other, audit) @@all(review) $$(review) ;;(prod) ^^(123) ::(srv)',
+      },
+      knownSecrets: [triggerSecret],
+    });
+    expect(prompt).not.toContain(triggerSecret);
+    expect(prompt).not.toContain('SYNTH_ATTR_BEARER_999');
+    expect(prompt).not.toContain('SYNTH_ATTR_TOK_888');
+    expect(prompt).not.toContain('SYNTH_EVT_BEARER_777');
+    expect(prompt).not.toContain('@@discuss(');
+    expect(prompt).not.toContain('@@all(');
+    expect(prompt).not.toContain('$$(');
+    expect(prompt).not.toContain(';;(');
+    expect(prompt).not.toContain('^^(');
+    expect(prompt).not.toContain('::(');
+  });
 });
 
 describe('automation-webhooks migration lint', () => {
@@ -456,6 +531,17 @@ describe('automation-webhooks API & inbound routes', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ serverId: 'srv-1', sessionName: 'not_a_deck_session', name: 'Bad', provider: 'github' }),
     })).status).toBe(400);
+
+    // Reject shell/script main sessions and shell sub-sessions.
+    for (const badTarget of ['deck_shell_brain', 'deck_script_brain', 'deck_sub_sh1']) {
+      const badRes = await app.request(AUTOMATION_WEBHOOK_API_PATH, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ serverId: 'srv-1', sessionName: badTarget, name: 'Bad target', provider: 'github' }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(await badRes.json()).toEqual({ error: 'unsupported_target_session' });
+    }
 
     const createRes = await app.request(AUTOMATION_WEBHOOK_API_PATH, {
       method: 'POST',
@@ -690,11 +776,10 @@ describe('automation-webhooks API & inbound routes', () => {
     expect(String(wire.text)).not.toContain(secret);
     expect(String(wire.text).match(/<\/imcodes-webhook-trigger>/gi)?.length).toBe(1);
 
-    // After TTL expiry, same delivery ID can be reclaimed.
+    // Same delivery ID equal to persisted last_delivery_id stays duplicate even after short-term row expires.
     const claimKey = `${trigger.id}:d-race-1`;
     deliveries.get(claimKey)!.expires_at = Date.now() - AUTOMATION_WEBHOOK_DELIVERY_TTL_MS;
-    mockDispatchClusterWithAck.mockResolvedValueOnce(false);
-    const offlineRes = await podB.request(webhookPath, {
+    const stillDupRes = await podB.request(webhookPath, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -704,8 +789,40 @@ describe('automation-webhooks API & inbound routes', () => {
       },
       body: failBody,
     });
-    expect(offlineRes.status).toBe(202);
-    expect(await offlineRes.json()).toEqual({ ok: true, dispatched: false, status: AUTOMATION_WEBHOOK_STATUS.DAEMON_OFFLINE });
+    expect(stillDupRes.status).toBe(200);
+    expect(await stillDupRes.json()).toEqual({ ok: true, duplicate: true });
+    expect(mockDispatchClusterWithAck).toHaveBeenCalledTimes(1);
+    expect(rows.get(trigger.id)?.trigger_count).toBe(1);
+
+    // A newer delivery ID advances last_delivery_id; daemon_offline status is preserved.
+    mockDispatchClusterWithAck.mockResolvedValueOnce(false);
+    const newerRes = await podB.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITHUB_EVENT]: 'workflow_run',
+        [AUTOMATION_WEBHOOK_HEADERS.GITHUB_DELIVERY]: 'd-race-2',
+        [AUTOMATION_WEBHOOK_HEADERS.GITHUB_SIGNATURE_256]: signSha256(failBody, secret),
+      },
+      body: failBody,
+    });
+    expect(newerRes.status).toBe(202);
+    expect(await newerRes.json()).toEqual({ ok: true, dispatched: false, status: AUTOMATION_WEBHOOK_STATUS.DAEMON_OFFLINE });
+    expect(rows.get(trigger.id)?.last_delivery_id).toBe('d-race-2');
+
+    // Now the older delivery ID ('d-race-1') is both expired AND no longer last_delivery_id -> reclaimable.
+    const reclaimedRes = await podA.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITHUB_EVENT]: 'workflow_run',
+        [AUTOMATION_WEBHOOK_HEADERS.GITHUB_DELIVERY]: 'd-race-1',
+        [AUTOMATION_WEBHOOK_HEADERS.GITHUB_SIGNATURE_256]: signSha256(failBody, secret),
+      },
+      body: failBody,
+    });
+    expect(reclaimedRes.status).toBe(202);
+    expect(rows.get(trigger.id)?.trigger_count).toBe(3);
   });
 
   it('supports generic HMAC-SHA256 and Bearer auth, rejects wrong secrets, and enforces rate limits', async () => {

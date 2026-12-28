@@ -76,9 +76,11 @@ const filtersSchema = z.object({
   labels: filterListSchema.optional(),
 }).strict();
 
+const AUTOMATION_WEBHOOK_MAX_SESSION_NAME_CHARS = 128;
+
 const createWebhookSchema = z.object({
   serverId: z.string().trim().min(1).max(128),
-  sessionName: z.string().trim().regex(AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN),
+  sessionName: z.string().trim().max(AUTOMATION_WEBHOOK_MAX_SESSION_NAME_CHARS).regex(AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN),
   name: z.string().trim().min(1).max(AUTOMATION_WEBHOOK_MAX_NAME_CHARS),
   provider: z.enum(AUTOMATION_WEBHOOK_PROVIDER_VALUES),
   filters: filtersSchema.optional(),
@@ -87,12 +89,34 @@ const createWebhookSchema = z.object({
 }).strict();
 
 const updateWebhookSchema = z.object({
-  sessionName: z.string().trim().regex(AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN).optional(),
+  sessionName: z.string().trim().max(AUTOMATION_WEBHOOK_MAX_SESSION_NAME_CHARS).regex(AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN).optional(),
   name: z.string().trim().min(1).max(AUTOMATION_WEBHOOK_MAX_NAME_CHARS).optional(),
   filters: filtersSchema.optional(),
   promptTemplate: z.string().max(AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS).optional(),
   enabled: z.boolean().optional(),
 }).strict();
+
+const RAW_EXECUTOR_AGENT_TYPES = new Set(['shell', 'script']);
+
+async function isUnsupportedRawExecutorTarget(
+  db: Env['DB'],
+  serverId: string,
+  sessionName: string,
+): Promise<boolean> {
+  if (sessionName.startsWith('deck_sub_')) {
+    const subId = sessionName.slice('deck_sub_'.length);
+    const subRow = await db.queryOne<{ type: string }>(
+      'SELECT type FROM sub_sessions WHERE server_id = $1 AND id = $2',
+      [serverId, subId],
+    );
+    if (subRow && RAW_EXECUTOR_AGENT_TYPES.has(subRow.type)) return true;
+  }
+  const row = await db.queryOne<{ agent_type: string }>(
+    'SELECT agent_type FROM sessions WHERE server_id = $1 AND name = $2',
+    [serverId, sessionName],
+  );
+  return Boolean(row && RAW_EXECUTOR_AGENT_TYPES.has(row.agent_type));
+}
 
 function automationWebhookSecretAad(userId: string, triggerId: string): string {
   return `automation_webhooks:v1:${userId}:${triggerId}`;
@@ -289,6 +313,9 @@ automationWebhookApiRoutes.post('/', async (c) => {
   if (!serverRow) {
     return c.json({ error: 'server_not_found' }, 404);
   }
+  if (await isUnsupportedRawExecutorTarget(c.env.DB, serverId, sessionName)) {
+    return c.json({ error: 'unsupported_target_session' }, 400);
+  }
 
   const id = `awh_${randomHex(16)}`;
   const secret = randomHex(32);
@@ -381,6 +408,16 @@ automationWebhookApiRoutes.patch('/:id', async (c) => {
   };
 
   if (parsed.data.sessionName !== undefined) {
+    const owned = await c.env.DB.queryOne<{ server_id: string }>(
+      'SELECT server_id FROM automation_webhooks WHERE id = $1 AND user_id = $2',
+      [triggerId, userId],
+    );
+    if (!owned) {
+      return c.json({ error: 'webhook_not_found' }, 404);
+    }
+    if (await isUnsupportedRawExecutorTarget(c.env.DB, owned.server_id, parsed.data.sessionName)) {
+      return c.json({ error: 'unsupported_target_session' }, 400);
+    }
     setClauses.push(`session_name = ${pushParam(parsed.data.sessionName)}`);
   }
   if (parsed.data.name !== undefined) {
@@ -592,6 +629,11 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
 
   const now = Date.now();
   if (deliveryId) {
+    // Keep persisted last_delivery_id deduplicating even after the short-term
+    // delivery row expires, while the atomic claim table handles concurrent pods.
+    if (row.last_delivery_id === deliveryId) {
+      return c.json({ ok: true, duplicate: true });
+    }
     const claimed = await claimDeliveryAtomically(c.env.DB, row.id, deliveryId, now);
     if (!claimed) {
       return c.json({ ok: true, duplicate: true });
@@ -611,6 +653,10 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
       [AUTOMATION_WEBHOOK_STATUS.FILTERED, deliveryId ?? null, now, row.id],
     );
     return c.json({ ok: true, ignored: true, reason: AUTOMATION_WEBHOOK_STATUS.FILTERED });
+  }
+
+  if (await isUnsupportedRawExecutorTarget(c.env.DB, row.server_id, row.session_name)) {
+    return c.json({ error: 'unsupported_target_session' }, 400);
   }
 
   const commandId = `auto_wh_${row.id}_${deliveryId ? sha256Hex(deliveryId).slice(0, 16) : randomHex(8)}`;

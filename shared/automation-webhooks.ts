@@ -513,27 +513,44 @@ function stripKnownSecrets(value: string, knownSecrets?: readonly string[]): str
   return out;
 }
 
+const INLINE_TRIGGER_MARKER_RE = /(@@(?:discuss|all|p2p-config)\()|(\$\$|;;|\^\^|::)\(/gi;
+
+export function neutralizeInlineTriggerMarkers(value: string): string {
+  return value.replace(INLINE_TRIGGER_MARKER_RE, (match, p2p?: string, prefix?: string) => {
+    if (p2p) return `@@\u2060${p2p.slice(2)}`;
+    if (prefix) return `${prefix}\u2060(`;
+    return match;
+  });
+}
+
 export function sanitizeWebhookTagContent(
   value: string,
   maxChars = AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
   knownSecrets?: readonly string[],
+  neutralizeMarkers = false,
 ): string {
   const scrubbed = stripKnownSecrets(scrubWebhookFreeText(value), knownSecrets);
   const escaped = scrubbed.replace(TRIGGER_OPEN_CLOSE_TAG_RE, (match) =>
     match.replace('<', '\u2039'),
   );
-  return truncateText(escaped, maxChars);
+  const neutralized = neutralizeMarkers ? neutralizeInlineTriggerMarkers(escaped) : escaped;
+  return truncateText(neutralized, maxChars);
 }
 
 /**
  * Sanitize an XML-like attribute value placed inside the opening wrapper tag.
+ * Applies the same secret/auth scrubbing pipeline as tag content before stripping
+ * quotes, angle brackets, and control characters.
  */
 export function sanitizeWebhookTagAttr(
   value: string,
   maxChars = 200,
   knownSecrets?: readonly string[],
 ): string {
-  const scrubbed = stripKnownSecrets(value, knownSecrets);
+  const scrubbed = stripKnownSecrets(
+    isSensitiveValue(value) ? REDACTED : scrubWebhookFreeText(value),
+    knownSecrets,
+  );
   const cleaned = scrubbed
     .replace(/[\r\n\t\0-\x1f\x7f]/g, ' ')
     .replace(/["<>]/g, '')
@@ -573,7 +590,7 @@ export function formatAutomationWebhookPrompt(input: FormatAutomationWebhookProm
   if (template) {
     lines.push('');
     lines.push('Configured Trigger Instructions:');
-    lines.push(sanitizeWebhookTagContent(template, AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS, secrets));
+    lines.push(sanitizeWebhookTagContent(template, AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS, secrets, false));
   }
 
   lines.push('');
@@ -594,15 +611,15 @@ export function formatAutomationWebhookPrompt(input: FormatAutomationWebhookProm
   ];
   for (const [k, v] of metaPairs) {
     if (!v) continue;
-    lines.push(`- ${k}: ${sanitizeWebhookTagContent(v, 500, secrets)}`);
+    lines.push(`- ${k}: ${sanitizeWebhookTagContent(v, 500, secrets, true)}`);
   }
   if (input.event.summary) {
-    lines.push(`- summary: ${sanitizeWebhookTagContent(input.event.summary, 1000, secrets)}`);
+    lines.push(`- summary: ${sanitizeWebhookTagContent(input.event.summary, 1000, secrets, true)}`);
   }
   if (input.event.excerpt) {
     lines.push('');
     lines.push('Payload Excerpt (untrusted, truncated):');
-    lines.push(sanitizeWebhookTagContent(input.event.excerpt, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS, secrets));
+    lines.push(sanitizeWebhookTagContent(input.event.excerpt, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS, secrets, true));
   }
   lines.push(`</${AUTOMATION_WEBHOOK_TRIGGER_TAG}>`);
   return stripKnownSecrets(lines.join('\n'), secrets);
@@ -727,6 +744,109 @@ export function buildBoundedAutomationWebhookDaemonPayload(input: {
       }
     }
     if (best) return best;
+  }
+
+  // Step 4: if metadata fields alone still exceed the UTF-8 cluster NOTIFY budget
+  // (e.g. heavy CJK/quotes/backslashes across title, labels, repository, branch, etc.),
+  // trim non-essential metadata fields until the real serialized envelope fits.
+  // Keep outer wrapper, event key, and runUrl intact as long as possible.
+  if (attempt.envelopeBytes > maxBytes) {
+    const workingPrompt: FormatAutomationWebhookPromptInput = {
+      ...input.prompt,
+      promptTemplate: '',
+      event: { ...input.prompt.event, excerpt: undefined, summary: undefined },
+    };
+    const shrinkOrder: Array<() => number> = [
+      () => {
+        if (!workingPrompt.event.labels || workingPrompt.event.labels.length === 0) return 0;
+        const len = workingPrompt.event.labels.length;
+        workingPrompt.event = { ...workingPrompt.event, labels: len > 1 ? workingPrompt.event.labels.slice(0, Math.floor(len / 2)) : undefined };
+        return len;
+      },
+      () => {
+        const cur = workingPrompt.event.title;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, title: cur.length > 32 ? truncateText(cur, Math.floor(cur.length / 2)) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.workflowName;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, workflowName: cur.length > 32 ? truncateText(cur, Math.floor(cur.length / 2)) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.repository;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, repository: cur.length > 32 ? truncateText(cur, Math.floor(cur.length / 2)) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.branch;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, branch: cur.length > 32 ? truncateText(cur, Math.floor(cur.length / 2)) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.author;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, author: cur.length > 16 ? truncateText(cur, Math.floor(cur.length / 2)) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.commitSha;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, commitSha: cur.length > 12 ? cur.slice(0, 12) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.action;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, action: cur.length > 16 ? truncateText(cur, 16) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.conclusion;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, conclusion: cur.length > 16 ? truncateText(cur, 16) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.triggerName;
+        if (cur.length <= 16) return 0;
+        workingPrompt.triggerName = truncateText(cur, Math.max(16, Math.floor(cur.length / 2)));
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.deliveryId;
+        if (!cur) return 0;
+        workingPrompt.deliveryId = cur.length > 24 ? cur.slice(0, 24) : undefined;
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.runUrl;
+        if (!cur) return 0;
+        workingPrompt.event = { ...workingPrompt.event, runUrl: cur.length > 64 ? truncateText(cur, Math.floor(cur.length / 2)) : undefined };
+        return cur.length;
+      },
+      () => {
+        const cur = workingPrompt.event.event;
+        if (cur.length <= 24) return 0;
+        workingPrompt.event = { ...workingPrompt.event, event: truncateText(cur, Math.max(24, Math.floor(cur.length / 2))) };
+        return cur.length;
+      },
+    ];
+    for (let round = 0; round < 64 && attempt.envelopeBytes > maxBytes; round++) {
+      let shrank = false;
+      for (const step of shrinkOrder) {
+        if (step() > 0) {
+          shrank = true;
+          attempt = encodeEnvelope(workingPrompt);
+          if (attempt.envelopeBytes <= maxBytes) break;
+        }
+      }
+      if (!shrank) break;
+    }
   }
 
   return attempt;

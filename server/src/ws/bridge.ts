@@ -5721,8 +5721,7 @@ export class WsBridge {
   static async dispatchInboundRouteCluster(serverId: string, payload: string): Promise<boolean> {
     const localBridge = WsBridge.find(serverId);
     if (localBridge?.isDaemonConnected()) {
-      localBridge.sendToDaemon(payload);
-      return true;
+      return localBridge.sendToDaemon(payload) === true;
     }
     const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
     if (!bus) {
@@ -5753,8 +5752,7 @@ export class WsBridge {
   ): Promise<boolean> {
     const localBridge = WsBridge.find(serverId);
     if (localBridge?.isDaemonConnected()) {
-      localBridge.sendToDaemon(payload);
-      return true;
+      return localBridge.sendToDaemon(payload) === true;
     }
     const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
     if (!bus || WsBridge.remoteDesktopControlAckUnsub === null) {
@@ -25600,8 +25598,8 @@ export class WsBridge {
         if (!env || typeof env !== 'object' || env.originPodId === podId || !env.serverId || typeof env.payload !== 'string') return;
         const bridge = WsBridge.find(env.serverId);
         if (bridge?.isDaemonConnected()) {
-          bridge.sendToDaemon(env.payload);
-          if (env.requestId && env.originPodId) {
+          const sent = bridge.sendToDaemon(env.payload) === true;
+          if (sent && env.requestId && env.originPodId) {
             sendAck(env.originPodId, { originPodId: podId, requestId: env.requestId, ok: true });
           }
         }
