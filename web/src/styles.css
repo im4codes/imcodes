@@ -18323,10 +18323,18 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .quick-collab-strip-chip.is-missing {
   opacity: 0.65;
 }
-.quick-collab-strip-chip.is-all,
 .chat-quick-collab-chip.is-all {
   border-color: rgba(56, 189, 248, 0.48);
   background: rgba(14, 165, 233, 0.16);
+}
+.quick-collab-strip-chip.is-all {
+  border-color: rgba(56, 189, 248, 0.36);
+  background: rgba(14, 165, 233, 0.12);
+}
+.quick-collab-strip-chip.is-all.is-active {
+  border-color: #38bdf8;
+  background: rgba(14, 165, 233, 0.34);
+  color: #f0f9ff;
 }
 .quick-collab-wake-toggle {
   display: inline-flex;

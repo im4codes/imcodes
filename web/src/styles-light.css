@@ -1905,6 +1905,24 @@ html[data-theme="light"] .quick-collab-identity-sub {
   color: var(--light-text-secondary);
 }
 
+html[data-theme="light"] .quick-collab-strip-chip.is-active {
+  border-color: #7c3aed;
+  background: rgba(139, 92, 246, 0.22);
+  color: #4c1d95;
+}
+
+html[data-theme="light"] .quick-collab-strip-chip.is-all {
+  border-color: rgba(2, 132, 199, 0.32);
+  background: rgba(14, 165, 233, 0.08);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-strip-chip.is-all.is-active {
+  border-color: #0284c7;
+  background: rgba(14, 165, 233, 0.24);
+  color: #0c4a6e;
+}
+
 /* Inline Task-Pair event cards, status panel & hover preview */
 html[data-theme="light"] .task-pair-event-card,
 html[data-theme="light"] .task-pair-status-panel,

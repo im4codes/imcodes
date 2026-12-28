@@ -767,4 +767,106 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     expect(userWrapper.getAttribute('data-message-origin')).toBe('user');
     expect(userWrapper.querySelector('.chat-quick-collab-inbound-card')).toBeNull();
   });
+
+  it('gives @all quick-collab strip chip distinct focused vs unfocused styles in dark/light CSS and toggles is-active on focus move', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const { AtPicker } = await import('../src/components/AtPicker.js');
+
+    const darkCss = fs.readFileSync(path.resolve(__dirname, '../src/styles.css'), 'utf8');
+    const lightCss = fs.readFileSync(path.resolve(__dirname, '../src/styles-light.css'), 'utf8');
+
+    // Preserve .chat-quick-collab-chip.is-all styling
+    expect(darkCss).toContain('.chat-quick-collab-chip.is-all {');
+
+    const darkAllIdx = darkCss.indexOf('.quick-collab-strip-chip.is-all {');
+    const darkAllActiveIdx = darkCss.indexOf('.quick-collab-strip-chip.is-all.is-active {');
+    expect(darkAllIdx).toBeGreaterThan(-1);
+    expect(darkAllActiveIdx).toBeGreaterThan(darkAllIdx);
+
+    const darkAllBlock = darkCss.slice(darkAllIdx, darkCss.indexOf('}', darkAllIdx) + 1);
+    const darkAllActiveBlock = darkCss.slice(darkAllActiveIdx, darkCss.indexOf('}', darkAllActiveIdx) + 1);
+    expect(darkAllActiveBlock).toContain('border-color: #38bdf8');
+    expect(darkAllActiveBlock).toContain('background: rgba(14, 165, 233, 0.34)');
+    expect(darkAllActiveBlock).toContain('color: #f0f9ff');
+    expect(darkAllActiveBlock).not.toBe(darkAllBlock);
+
+    const lightActiveIdx = lightCss.indexOf('html[data-theme="light"] .quick-collab-strip-chip.is-active {');
+    const lightAllIdx = lightCss.indexOf('html[data-theme="light"] .quick-collab-strip-chip.is-all {');
+    const lightAllActiveIdx = lightCss.indexOf('html[data-theme="light"] .quick-collab-strip-chip.is-all.is-active {');
+    expect(lightActiveIdx).toBeGreaterThan(-1);
+    expect(lightAllIdx).toBeGreaterThan(-1);
+    expect(lightAllActiveIdx).toBeGreaterThan(lightAllIdx);
+
+    const lightAllActiveBlock = lightCss.slice(lightAllActiveIdx, lightCss.indexOf('}', lightAllActiveIdx) + 1);
+    expect(lightAllActiveBlock).toContain('border-color: #0284c7');
+    expect(lightAllActiveBlock).toContain('background: rgba(14, 165, 233, 0.24)');
+    expect(lightAllActiveBlock).toContain('color: #0c4a6e');
+
+    // DOM focus/blur class toggle via ArrowRight and ArrowDown
+    const makeAgent = (id: string, alias: string): QuickCollabAgentDto => ({
+      id,
+      ownerUserId: 'u1',
+      serverId: 'srv-1',
+      serverName: 'Server 1',
+      targetKind: 'main',
+      targetSessionKey: `deck_${id}_brain`,
+      displayName: alias,
+      effectiveAlias: alias,
+      alias,
+      source: 'user',
+      missing: false,
+      wakeOnMention: false,
+      createdAt: 1,
+      updatedAt: 1,
+    } as unknown as QuickCollabAgentDto);
+
+    const ws = { connected: true, send: vi.fn(), onMessage: () => () => {} };
+    render(
+      <AtPicker
+        query=""
+        sessions={[]}
+        rootSession="deck_app_brain"
+        wsClient={ws as any}
+        quickCollabAgents={[makeAgent('alpha', 'Alpha'), makeAgent('beta', 'Beta')]}
+        onSelectQuickCollabAgent={vi.fn()}
+        onSelectQuickCollabAll={vi.fn()}
+        onOpenQuickCollabManager={vi.fn()}
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onClose={vi.fn()}
+        visible={true}
+      />,
+    );
+
+    const allChip = screen.getByTestId('at-picker-quick-all-chip');
+    const alphaChip = screen.getByTestId('at-picker-quick-agent-alpha');
+    expect(allChip.classList.contains('is-active')).toBe(true);
+    expect(allChip.getAttribute('aria-selected')).toBe('true');
+
+    fireEvent.mouseEnter(alphaChip);
+    expect(allChip.classList.contains('is-active')).toBe(false);
+    expect(allChip.getAttribute('aria-selected')).toBe('false');
+    expect(alphaChip.classList.contains('is-active')).toBe(true);
+    expect(alphaChip.getAttribute('aria-selected')).toBe('true');
+
+    fireEvent.mouseEnter(allChip);
+    expect(allChip.classList.contains('is-active')).toBe(true);
+    expect(allChip.getAttribute('aria-selected')).toBe('true');
+
+    // Keyboard ArrowRight moves highlight off @all to Alpha
+    fireEvent.keyDown(document, { key: 'ArrowRight' });
+    expect(allChip.classList.contains('is-active')).toBe(false);
+    expect(allChip.getAttribute('aria-selected')).toBe('false');
+    expect(alphaChip.classList.contains('is-active')).toBe(true);
+    expect(alphaChip.getAttribute('aria-selected')).toBe('true');
+
+    // Back to @all, then ArrowDown moves focus out of the quick-collab strip
+    fireEvent.keyDown(document, { key: 'ArrowLeft' });
+    expect(allChip.classList.contains('is-active')).toBe(true);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(allChip.classList.contains('is-active')).toBe(false);
+    expect(allChip.getAttribute('aria-selected')).toBe('false');
+  });
 });
