@@ -43,6 +43,24 @@ export const DESKTOP_IMAGE_CACHE_BACKGROUND_TRIM_LIMIT = 64;
 export const DESKTOP_IMAGE_CACHE_MEMORY_WARNING_LIMIT = 24;
 
 /**
+ * Move any ids from `idsToTouch` that are already present in `retained` to the
+ * MRU tail of a new Set. Never inserts cold/unretained ids.
+ */
+export function touchExistingRetainedIds(
+  retained: ReadonlySet<string>,
+  idsToTouch?: Iterable<string>,
+): Set<string> {
+  const next = new Set(retained);
+  if (!idsToTouch) return next;
+  for (const id of idsToTouch) {
+    if (next.delete(id)) {
+      next.add(id);
+    }
+  }
+  return next;
+}
+
+/**
  * Bound hidden (non-open) entries in an insertion-ordered retained-window Set
  * using LRU order (tail entries are most recently used).
  * Always preserves every id in `openIds`, and returns `retained` unchanged when

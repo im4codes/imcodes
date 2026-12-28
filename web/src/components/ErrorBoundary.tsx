@@ -109,7 +109,7 @@ export class ErrorBoundary extends Component<Props, State> {
                 gap: 12,
                 padding: 24,
                 fontSize: 13,
-                background: 'var(--bg, #0a0e1a)',
+                background: 'var(--light-bg, #0a0e1a)',
                 color: 'var(--light-danger, #ef4444)',
                 textAlign: 'center',
               }
@@ -127,7 +127,7 @@ export class ErrorBoundary extends Component<Props, State> {
               </button>
               <button
                 style={chunkLoadFailure
-                  ? { ...buttonStyle, borderColor: 'var(--accent, #0ea5e9)', color: 'var(--text, #e2e8f0)', fontWeight: 600 }
+                  ? { ...buttonStyle, borderColor: 'var(--chrome-accent, #0ea5e9)', color: 'var(--light-text, #e2e8f0)', fontWeight: 600 }
                   : buttonStyle}
                 onClick={() => window.location.reload()}
               >

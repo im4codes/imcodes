@@ -19,6 +19,7 @@ import {
   classifyBrowserMemoryPressure,
   installBrowserMemoryWatchdog,
   pruneHiddenRetainedIds,
+  touchExistingRetainedIds,
   updateRecentPaneKeys,
 } from '../src/desktop-memory-budget.js';
 import {
@@ -93,6 +94,22 @@ describe('desktop-memory-budget helpers and watchdog', () => {
 
     // Cap 0 drops every hidden entry while preserving every open id.
     expect([...pruneHiddenRetainedIds(retained, openIds, 0)]).toEqual(['o1', 'o2']);
+  });
+
+  it('touchExistingRetainedIds refreshes active-tab suppressed retained ids to MRU tail without inserting cold ids', () => {
+    // Oldest tab A had sub-1, inc-a1; later tab B had sub-b1, sub-b3, sub-b2 (total 5 hidden > cap 4).
+    const retained = new Set(['sub-1', 'inc-a1', 'sub-b1', 'sub-b3', 'sub-b2']);
+    const touched = touchExistingRetainedIds(retained, ['sub-1', 'inc-a1', 'cold-unretained']);
+    expect([...touched]).toEqual(['sub-b1', 'sub-b3', 'sub-b2', 'sub-1', 'inc-a1']);
+    expect(touched.has('cold-unretained')).toBe(false);
+
+    // Pruning to DESKTOP_MAX_HIDDEN_RETAINED_SUB_WINDOWS (4) evicts oldest inactive sub-b1, keeping sub-1 & inc-a1.
+    const pruned = pruneHiddenRetainedIds(touched, new Set(), DESKTOP_MAX_HIDDEN_RETAINED_SUB_WINDOWS);
+    expect([...pruned]).toEqual(['sub-b3', 'sub-b2', 'sub-1', 'inc-a1']);
+    expect(pruned.size).toBe(DESKTOP_MAX_HIDDEN_RETAINED_SUB_WINDOWS);
+
+    // memory-warning still prunes all hidden windows to 0.
+    expect([...pruneHiddenRetainedIds(pruned, new Set(), 0)]).toEqual([]);
   });
 
   it('updateRecentPaneKeys maintains oldest-to-newest LRU order with referential stability', () => {

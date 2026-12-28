@@ -856,6 +856,7 @@ import {
   DESKTOP_MAX_SAME_SERVER_KEEPALIVE_PANES,
   DESKTOP_PREWARM_TARGET_LIMIT,
   pruneHiddenRetainedIds,
+  touchExistingRetainedIds,
   updateRecentPaneKeys,
 } from './desktop-memory-budget.js';
 import {
@@ -7032,6 +7033,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       autoRestored?: boolean;
       manualIds?: Iterable<string>;
       dropSuppressedIds?: Iterable<string>;
+      touchRetainedIds?: Iterable<string>;
     },
   ) => {
     // Resolve functional updates against the synchronous ref. Several window
@@ -7068,7 +7070,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     setRetainedOpenSubIds((retained) => {
-      const updated = new Set(retained);
+      const updated = touchExistingRetainedIds(retained, options?.touchRetainedIds);
       // Ordinary window actions replace the active tab's retained membership
       // (so minimize/close really unmounts it). A main-tab switch instead keeps
       // the previous tab mounted and only adds the target tab's restored set.
@@ -10019,7 +10021,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           else suppressedOpenSubIdsRef.current.delete(targetScopeKey);
         }
         autoRestoredSubIdsRef.current.clear();
-        setOpenSubIds(new Set(), { retainPrevious: true, skipPersist: suppressSubAutoOpen });
+        setOpenSubIds(new Set(), {
+          retainPrevious: true,
+          skipPersist: suppressSubAutoOpen,
+          touchRetainedIds: savedForTarget,
+        });
       }
     }
     // scroll chat to bottom on session switch (rAF + onChatScrollFn registration handles async mount)
@@ -14592,7 +14598,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             if (next.delete(id)) changed = true;
           }
           return changed ? next : prev;
-        }, { retainPrevious: true, skipPersist: true });
+        }, { retainPrevious: true, skipPersist: true, touchRetainedIds: toClose });
       }
     };
     syncDesktopSidebar();
