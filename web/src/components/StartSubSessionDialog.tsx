@@ -47,6 +47,7 @@ import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { DOUBAO_CLI_PROVIDER_ID, isDoubaoCliProviderId } from '@shared/doubao-cli.js';
 import { TRAE_CLI_PROVIDER_ID, isTraeCliProviderId } from '@shared/trae-cli.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { COPILOT_FALLBACK_MODEL_IDS } from '@shared/copilot-models.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { SESSION_INCOGNITO_CAPABILITY, supportsSessionIncognito } from '@shared/session-incognito-types.js';
 import { IncognitoCreateOption } from './IncognitoCreateOption.js';
@@ -55,7 +56,7 @@ import { CopyValueButton } from './CopyValueButton.js';
 /** Upper bound on how many identical sub-sessions one launch can request at once. */
 const MAX_SUB_SESSION_LAUNCH_COUNT = 20;
 const CURSOR_HEADLESS_MODEL_SUGGESTIONS = [...CURSOR_HEADLESS_MODEL_IDS] as const;
-const COPILOT_SDK_MODEL_SUGGESTIONS = ['gpt-5.4', 'gpt-5.4-mini'] as const;
+const COPILOT_SDK_MODEL_SUGGESTIONS = [...COPILOT_FALLBACK_MODEL_IDS] as const;
 const CODEX_SDK_MODEL_SUGGESTIONS = [...CODEX_MODEL_IDS] as const;
 const MUSE_SDK_MODEL_SUGGESTIONS = ['muse-spark-1.3', 'muse-spark', 'muse-wonder', 'muse-fast'] as const;
 const AGY_SDK_MODEL_SUGGESTIONS = [...AGY_MODEL_IDS] as const;

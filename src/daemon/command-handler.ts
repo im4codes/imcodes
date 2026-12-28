@@ -7215,6 +7215,68 @@ async function handleSendBound(
   }
   record = liveBeforeTransportDispatch;
   transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+  const offlineModelMatch = trimmedText.match(/^\/model\s+(\S+)(?:\s+.*)?$/);
+  const offlineEffortMatch = trimmedText.match(/^\/(?:thinking|effort)\s+(\S+)\s*$/);
+  const canHandleOfflineModelSwitch = Boolean(
+    isTransportSession && record && offlineModelMatch && isModelSwitchAgent(record.agentType),
+  );
+  const canHandleOfflineEffortSwitch = Boolean(
+    isTransportSession && record && offlineEffortMatch
+      && (record.agentType === 'qoder-sdk' || supportsEffort(record.agentType)),
+  );
+  if (!transportRuntime && (canHandleOfflineModelSwitch || canHandleOfflineEffortSwitch)) {
+    const release = await getMutex(sessionName).acquire();
+    let liveAfterMutex: SessionRecord | undefined;
+    let runtimeAfterMutex: TransportSessionRuntime | undefined;
+    try {
+      liveAfterMutex = getSession(sessionName);
+      if (!isSameLogicalSessionInstance(liveAfterMutex, capturedInstanceId, capturedCreatedAt)) {
+        logger.warn({ sessionName, commandId: effectiveId }, 'handleSend: session replaced or deleted before offline control switch');
+        emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+        return;
+      }
+      runtimeAfterMutex = getTransportRuntime(sessionName);
+      if (!runtimeAfterMutex) {
+        if (offlineModelMatch && isModelSwitchAgent(liveAfterMutex.agentType)) {
+          emitTransportUserMessage(text);
+          const result = await applyTransportModelSwitch(liveAfterMutex, undefined, offlineModelMatch[1], serverLink);
+          const status = result.ok ? (isLegacy ? 'accepted_legacy' : 'accepted') : 'error';
+          const failure = result.ok ? {} : { error: result.error };
+          timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status, ...failure });
+          emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status, ...failure });
+          return;
+        }
+        if (liveAfterMutex.agentType === 'qoder-sdk' && offlineEffortMatch) {
+          const nextEffort = offlineEffortMatch[1];
+          const errMsg = `Qoder thinking/effort controls are proof-gated in IM.codes v1: ${nextEffort}`;
+          emitTransportUserMessage(text);
+          timelineEmitter.emit(sessionName, 'assistant.text', {
+            ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.THINKING_LEVEL_UNSUPPORTED, `⚠️ ${errMsg}`, { level: nextEffort }),
+            streaming: false,
+            automation: true,
+            memoryExcluded: true,
+          }, { source: 'daemon', confidence: 'high' });
+          timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status: 'error', error: errMsg });
+          emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: errMsg });
+          return;
+        }
+        if (supportsEffort(liveAfterMutex.agentType) && offlineEffortMatch) {
+          emitTransportUserMessage(text);
+          const result = await applyTransportEffortSwitch(liveAfterMutex, undefined, offlineEffortMatch[1], serverLink);
+          const status = result.ok ? (isLegacy ? 'accepted_legacy' : 'accepted') : 'error';
+          timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status, ...(!result.ok ? { error: result.error } : {}) });
+          emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status, ...(!result.ok ? { error: result.error } : {}) });
+          return;
+        }
+      }
+    } finally {
+      release();
+    }
+    if (runtimeAfterMutex && liveAfterMutex) {
+      transportRuntime = runtimeAfterMutex;
+      record = liveAfterMutex;
+    }
+  }
   if (!transportRuntime && isTransportSession) {
     const currentEnqueueRecord = record;
     // No runtime — provider is still (re)connecting. Queue the message for

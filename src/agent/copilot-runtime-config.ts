@@ -3,6 +3,7 @@ import { access, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { CopilotClientOptions, Model } from '@microsoft/copilot-sdk';
+import { COPILOT_FALLBACK_MODEL_IDS } from '../../shared/copilot-models.js';
 import { normalizeSupportedEffortLevels, type TransportEffortLevel } from '../../shared/effort-levels.js';
 import { resolveCopilotRuntimePlatform } from '../node/cli-install-helpers.js';
 import { ensureLinuxOomWrapperExecutable, type LinuxOomWrapperExecutableOptions } from '../util/linux-oom-score.js';
@@ -197,16 +198,6 @@ export interface CopilotRuntimeConfig {
 
 let cached: { expiresAt: number; value: CopilotRuntimeConfig } | null = null;
 
-/** Best-known Copilot model IDs used as a fallback when the SDK probe fails.
- *  Keep in sync with the official Copilot CLI docs — these are only used when
- *  we truly can't reach the SDK, so offline devs still have a working list. */
-const FALLBACK_COPILOT_MODEL_IDS = [
-  'gpt-5.4',
-  'gpt-5.4-mini',
-  'claude-sonnet-4.6',
-  'claude-opus-4.6',
-];
-
 // ── Singleton CopilotClient ──────────────────────────────────────────────────
 //
 // The `@microsoft/copilot-sdk` CopilotClient hosts the native Copilot runtime
@@ -219,7 +210,10 @@ const FALLBACK_COPILOT_MODEL_IDS = [
 // racing through the cache-miss branch await the same init, instead of each
 // starting its own runtime.
 
+const CLIENT_RECYCLE_STOP_TIMEOUT_MS = 2_000;
+
 let clientPromise: Promise<unknown> | null = null;
+let lastProbeDegraded = false;
 let inFlightProbe: Promise<CopilotRuntimeConfig> | null = null;
 
 export type CopilotRuntimeConfigOptions = boolean | {
@@ -242,11 +236,47 @@ function normalizeOptions(options: CopilotRuntimeConfigOptions): { force: boolea
 
 function fallbackRuntimeConfig(): CopilotRuntimeConfig {
   return {
-    availableModels: [...FALLBACK_COPILOT_MODEL_IDS],
-    models: FALLBACK_COPILOT_MODEL_IDS.map((id) => ({ id })),
+    availableModels: [...COPILOT_FALLBACK_MODEL_IDS],
+    models: COPILOT_FALLBACK_MODEL_IDS.map((id) => ({ id })),
     isAuthenticated: false,
     isColdFallback: true,
   };
+}
+
+async function recycleCopilotClient(): Promise<void> {
+  const prev = clientPromise;
+  clientPromise = null;
+  lastProbeDegraded = false;
+  if (!prev) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const client = await Promise.race([
+      prev.catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), CLIENT_RECYCLE_STOP_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (client && typeof (client as { stop?: () => unknown }).stop === 'function') {
+      await Promise.race([
+        Promise.resolve()
+          .then(() => (client as { stop: () => unknown }).stop())
+          .catch((err) => {
+            logger.debug({ err }, 'Copilot recycled client stop failed');
+          }),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, CLIENT_RECYCLE_STOP_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function getCopilotClient(): Promise<unknown> {
@@ -285,6 +315,7 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
       logger.debug({ err }, 'Copilot getAuthStatus probe failed');
     }
     const models: CopilotModelInfo[] = [];
+    let listModelsFailed = false;
     try {
       const raw = await client.listModels() as Model[] | unknown;
       if (Array.isArray(raw)) {
@@ -302,11 +333,13 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
         }
       }
     } catch (err) {
+      listModelsFailed = true;
       logger.warn({ err }, 'Copilot listModels probe failed — falling back to defaults');
     }
+    lastProbeDegraded = !isAuthenticated || listModelsFailed || models.length === 0;
     const availableModels = models.length > 0
       ? [...new Set(models.map((m) => m.id))]
-      : [...FALLBACK_COPILOT_MODEL_IDS];
+      : [...COPILOT_FALLBACK_MODEL_IDS];
     return {
       availableModels,
       models: models.length > 0 ? models : availableModels.map((id) => ({ id })),
@@ -314,11 +347,12 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
       ...(cliVersion ? { cliVersion } : {}),
     };
   } catch (err) {
+    lastProbeDegraded = true;
     const message = err instanceof Error ? err.message : String(err);
     logger.warn({ err }, 'Copilot SDK probe failed — returning fallback config');
     return {
-      availableModels: [...FALLBACK_COPILOT_MODEL_IDS],
-      models: FALLBACK_COPILOT_MODEL_IDS.map((id) => ({ id })),
+      availableModels: [...COPILOT_FALLBACK_MODEL_IDS],
+      models: COPILOT_FALLBACK_MODEL_IDS.map((id) => ({ id })),
       isAuthenticated: false,
       probeError: message,
     };
@@ -337,6 +371,9 @@ export async function getCopilotRuntimeConfig(optionsArg: CopilotRuntimeConfigOp
   if (inFlightProbe) return inFlightProbe;
   inFlightProbe = (async () => {
     try {
+      if (options.force && lastProbeDegraded && clientPromise) {
+        await recycleCopilotClient();
+      }
       const value = await probeCopilotSdk();
       cached = { expiresAt: Date.now() + CACHE_TTL_MS, value };
       return value;
@@ -347,7 +384,7 @@ export async function getCopilotRuntimeConfig(optionsArg: CopilotRuntimeConfigOp
   return inFlightProbe;
 }
 
-export const COPILOT_FALLBACK_MODEL_IDS = FALLBACK_COPILOT_MODEL_IDS;
+export { COPILOT_FALLBACK_MODEL_IDS };
 
 /** Exposed for tests. */
 export const __copilotRuntimeConfigInternals = {
@@ -355,5 +392,6 @@ export const __copilotRuntimeConfigInternals = {
     cached = null;
     inFlightProbe = null;
     clientPromise = null;
+    lastProbeDegraded = false;
   },
 };

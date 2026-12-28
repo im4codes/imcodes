@@ -38,6 +38,7 @@ import {
   resolveCopilotExplicitBinaryPathSync,
   resolveCopilotStandaloneBinaryPathSync,
 } from '../copilot-runtime-config.js';
+import { isCopilotAutoModel } from '../../../shared/copilot-models.js';
 import { type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import {
@@ -237,6 +238,14 @@ function mapEffortToCopilot(effort: TransportEffortLevel | undefined): 'low' | '
     case 'max': return 'xhigh';
     default: return undefined;
   }
+}
+
+function mapEffortForCopilotModel(
+  model: string | undefined,
+  effort: TransportEffortLevel | undefined,
+): 'low' | 'medium' | 'high' | 'xhigh' | undefined {
+  if (isCopilotAutoModel(model)) return undefined;
+  return mapEffortToCopilot(effort);
 }
 
 function isCompatibleCopilotCliVersion(version: string | undefined): boolean {
@@ -828,8 +837,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     if (!state) return;
     state.model = agentId;
     this.emitSessionInfo(state.routeId, { resumeId: state.sessionId, model: agentId });
+    const mappedEffort = mapEffortForCopilotModel(agentId, state.effort);
     void state.session.setModel(agentId, {
-      ...(mapEffortToCopilot(state.effort) ? { reasoningEffort: mapEffortToCopilot(state.effort) } : {}),
+      ...(mappedEffort ? { reasoningEffort: mappedEffort } : {}),
     }).catch((error) => {
       logger.warn({ err: error, provider: this.id, sessionId: state.routeId }, 'Failed to update Copilot session model');
     });
@@ -841,8 +851,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     state.effort = effort;
     this.emitSessionInfo(state.routeId, { resumeId: state.sessionId, effort });
     if (!state.model) return;
+    const mappedEffort = mapEffortForCopilotModel(state.model, effort);
     void state.session.setModel(state.model, {
-      ...(mapEffortToCopilot(effort) ? { reasoningEffort: mapEffortToCopilot(effort) } : {}),
+      ...(mappedEffort ? { reasoningEffort: mappedEffort } : {}),
     }).catch((error) => {
       logger.warn({ err: error, provider: this.id, sessionId: state.routeId }, 'Failed to update Copilot session effort');
     });
@@ -886,8 +897,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     state.sessionSystemTextPending = includeSessionSystemText ? sessionSystemText : undefined;
     try {
       if (state.model) {
+        const mappedEffort = mapEffortForCopilotModel(state.model, state.effort);
         await state.session.setModel(state.model, {
-          ...(mapEffortToCopilot(state.effort) ? { reasoningEffort: mapEffortToCopilot(state.effort) } : {}),
+          ...(mappedEffort ? { reasoningEffort: mappedEffort } : {}),
         });
       }
       const outboundPayload = rematerializeOutboundPayload(payload);
@@ -1214,7 +1226,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     effort?: TransportEffortLevel,
   ): CreateSessionOptions & ResumeSessionOptions {
     const routeId = config.bindExistingKey ?? config.sessionKey;
-    const mappedEffort = mapEffortToCopilot(effort);
+    const mappedEffort = mapEffortForCopilotModel(model, effort);
     const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, config.settings);
     return {
       workingDirectory: config.cwd,

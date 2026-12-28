@@ -354,6 +354,7 @@ import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { isDoubaoCliProviderId } from '@shared/doubao-cli.js';
 import { isTraeCliProviderId } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { COPILOT_FALLBACK_MODEL_IDS } from '@shared/copilot-models.js';
 import {
   buildAgentDelegationOrchestrationPrompt,
   isDelegationUnsupportedControlText,
@@ -3632,7 +3633,7 @@ const MODEL_STORAGE_KEY = 'imcodes-model';
 const QWEN_MODEL_STORAGE_KEY = 'imcodes-qwen-model';
 const CODEX_MODELS: CodexModelChoice[] = [...CODEX_MODEL_IDS];
 const CURSOR_HEADLESS_MODEL_SUGGESTIONS = [...CURSOR_HEADLESS_MODEL_IDS] as const;
-const COPILOT_SDK_MODEL_SUGGESTIONS = ['gpt-5.4', 'gpt-5.4-mini'] as const;
+const COPILOT_SDK_MODEL_SUGGESTIONS = [...COPILOT_FALLBACK_MODEL_IDS] as const;
 const MUSE_SDK_MODEL_SUGGESTIONS = ['muse-spark-1.3', 'muse-spark', 'muse-wonder', 'muse-fast'] as const;
 const AGY_SDK_MODEL_SUGGESTIONS = [...AGY_MODEL_IDS] as const;
 const P2P_BASE_MODES = ['solo', 'audit', 'review', 'plan', 'brainstorm', 'discuss', P2P_CONFIG_MODE] as const;

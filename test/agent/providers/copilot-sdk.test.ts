@@ -850,6 +850,79 @@ describe('CopilotSdkProvider', () => {
     });
   });
 
+  it('omits reasoningEffort for auto model (case/whitespace-insensitive) across create, resume, switches, and send while preserving it for non-auto and undefined models', async () => {
+    const harness = createCopilotHarness({ version: '1.0.129', protocolVersion: 4 });
+    const provider = new CopilotSdkProvider();
+    copilotSdkRuntimeHooks.loadSdk = async () => ({
+      CopilotClient: harness.FakeClient,
+    }) as unknown as typeof import('@microsoft/copilot-sdk');
+
+    await provider.connect({ binaryPath: 'copilot' });
+
+    // createSession with 'auto' + 'high' omits inference
+    const autoRouteId = await provider.createSession({
+      sessionKey: 'route-auto',
+      cwd: '/tmp/project',
+      agentId: 'auto',
+      effort: 'high',
+    });
+    expect(harness.createdConfigs[0]).toMatchObject({ model: 'auto' });
+    expect(harness.createdConfigs[0]?.inference).toBeUndefined();
+
+    // resumeSession with ' AUTO ' + 'high' omits inference
+    await provider.createSession({
+      sessionKey: 'route-auto-resumed',
+      cwd: '/tmp/project',
+      agentId: ' AUTO ',
+      effort: 'high',
+      resumeId: 'session-1',
+      skipCreate: true,
+    });
+    expect(harness.resumedConfigs[0]?.config).toMatchObject({ model: ' AUTO ' });
+    expect(harness.resumedConfigs[0]?.config?.inference).toBeUndefined();
+
+    // createSession with undefined model + 'high' preserves inference.reasoningEffort
+    await provider.createSession({
+      sessionKey: 'route-undef-model',
+      cwd: '/tmp/project',
+      effort: 'high',
+    });
+    expect(harness.createdConfigs[1]?.model).toBeUndefined();
+    expect(harness.createdConfigs[1]?.inference).toEqual({ reasoningEffort: 'high' });
+
+    // createSession with 'auto-foo' + 'high' preserves inference.reasoningEffort
+    await provider.createSession({
+      sessionKey: 'route-auto-foo',
+      cwd: '/tmp/project',
+      agentId: 'auto-foo',
+      effort: 'high',
+    });
+    expect(harness.createdConfigs[2]?.inference).toEqual({ reasoningEffort: 'high' });
+
+    const autoSession = harness.sessions.get('session-1');
+    autoSession?.setModel.mockClear();
+
+    // setSessionEffort / send on 'auto' omit reasoningEffort
+    provider.setSessionEffort(autoRouteId, 'low');
+    expect(autoSession?.setModel).toHaveBeenLastCalledWith('auto', {});
+
+    await provider.send(autoRouteId, 'hello auto');
+    expect(autoSession?.setModel).toHaveBeenLastCalledWith('auto', {});
+
+    // Switching gpt-5.4 -> 'AUTO' -> gpt-5.4 omits on 'AUTO' and restores on 'gpt-5.4'
+    provider.setSessionAgentId(autoRouteId, 'gpt-5.4');
+    expect(autoSession?.setModel).toHaveBeenLastCalledWith('gpt-5.4', { reasoningEffort: 'low' });
+
+    provider.setSessionAgentId(autoRouteId, 'AUTO');
+    expect(autoSession?.setModel).toHaveBeenLastCalledWith('AUTO', {});
+
+    provider.setSessionEffort(autoRouteId, 'high');
+    expect(autoSession?.setModel).toHaveBeenLastCalledWith('AUTO', {});
+
+    provider.setSessionAgentId(autoRouteId, 'gpt-5.4');
+    expect(autoSession?.setModel).toHaveBeenLastCalledWith('gpt-5.4', { reasoningEffort: 'high' });
+  });
+
   it('uses mode=coding-agent by default and RuntimeConnection.forSpawnedStdio when an explicit absolute binaryPath is given', async () => {
     const harness = createCopilotHarness({ version: '1.0.117', protocolVersion: 4 });
     const clientCtors: unknown[] = [];
