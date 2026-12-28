@@ -158,10 +158,44 @@ export async function getWorkPlan(id: string): Promise<WorkPlanDetailResponse> {
   );
 }
 
+export function encodeWorkPlanTarget(serverId: string, sessionName: string): string {
+  return JSON.stringify([serverId, sessionName]);
+}
+
+export function decodeWorkPlanTarget(value: string): { serverId: string; sessionName: string } | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed) || parsed.length !== 2) return null;
+    const serverId = typeof parsed[0] === 'string' ? parsed[0].trim() : '';
+    const sessionName = typeof parsed[1] === 'string' ? parsed[1].trim() : '';
+    if (!serverId || !sessionName) return null;
+    return { serverId, sessionName };
+  } catch {
+    return null;
+  }
+}
+
+export function generateStableStepId(existingIds: Iterable<string> = []): string {
+  const taken = new Set<string>(existingIds);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const raw = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `step_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
+      : `step_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const id = raw.slice(0, WORK_PLAN_LIMITS.MAX_STEP_ID_CHARS);
+    if (!taken.has(id)) return id;
+  }
+  return `step_${Date.now().toString(36)}_${Math.floor(Math.random() * 1_000_000)}`.slice(
+    0,
+    WORK_PLAN_LIMITS.MAX_STEP_ID_CHARS,
+  );
+}
+
 export async function submitWorkPlan(
   input: SubmitWorkPlanInput,
+  routingServerIdOverride?: string | null,
 ): Promise<{ plan: WorkPlanRecord; created: boolean; updated: boolean }> {
-  const routingServerId = input.serverId?.trim();
+  const routingServerId = (input.serverId ?? routingServerIdOverride ?? '').trim();
   const path = routingServerId
     ? `${WORK_PLANS_API_PATH}?serverId=${encodeURIComponent(routingServerId)}`
     : WORK_PLANS_API_PATH;

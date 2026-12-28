@@ -9,6 +9,7 @@ import {
   WORK_PLAN_STATUS_LIST,
   WORK_PLAN_STEP_STATUSES,
   WORK_PLAN_STEP_STATUS_LIST,
+  type UpdateWorkPlanInput,
   type WorkPlanRecord,
   type WorkPlanStatus,
   type WorkPlanStep,
@@ -21,8 +22,10 @@ import {
   type DeliverableRecord,
 } from '@shared/deliverables.js';
 import {
-  executeWorkPlanInSession,
-  sendWorkPlanExecutionPrompt,
+  decodeWorkPlanTarget,
+  encodeWorkPlanTarget,
+  generateStableStepId,
+  type ExecuteWorkPlanInSessionOptions,
   type WorkPlanSessionOption,
 } from '../api/work-plans.js';
 import { openWorkReportDeliverableItem } from './WorkReportDetailDrawer.js';
@@ -36,40 +39,39 @@ export interface WorkPlanPendingRetry {
   error: string;
 }
 
+export interface WorkPlanDispatchFeedback {
+  planId: string;
+  kind: 'ok' | 'warn' | 'error';
+  text: string;
+}
+
 export interface WorkPlanDetailDrawerProps {
   open: boolean;
   plan: WorkPlanRecord | null;
   feedbackReports: WorkReportRecord[];
   feedbackLoading?: boolean;
+  feedbackError?: string | null;
+  onRetryFeedback?: () => void;
   busy?: boolean;
+  dispatching?: boolean;
+  dispatchFeedback?: WorkPlanDispatchFeedback | null;
   availableSessions?: WorkPlanSessionOption[];
   pendingRetry?: WorkPlanPendingRetry | null;
-  onClearPendingRetry?: () => void;
+  onExecute: (plan: WorkPlanRecord, options?: ExecuteWorkPlanInSessionOptions) => Promise<boolean>;
+  onRetrySend: () => Promise<void>;
   onClose: () => void;
   onDismissOverlay?: () => void;
   onEdit: (plan: WorkPlanRecord) => void;
-  onUpdate: (id: string, patch: Parameters<typeof import('../api/work-plans.js').updateWorkPlan>[1]) => Promise<WorkPlanRecord | null>;
+  onUpdate: (id: string, patch: UpdateWorkPlanInput) => Promise<WorkPlanRecord | null>;
   onDelete: (id: string) => Promise<boolean>;
-  onPlanReplaced: (plan: WorkPlanRecord) => void;
   onOpenReport: (report: WorkReportRecord) => void;
   onJumpToSession?: (serverId: string, sessionName: string, title?: string) => void;
   onOpenCloudDoc?: (docId: string) => void;
   onOpenLocalDeliverable?: (item: DeliverableItem, deliverable: DeliverableRecord) => void;
 }
 
-function makeTargetValue(serverId: string, sessionName: string): string {
-  return `${serverId}\u0000${sessionName}`;
-}
-
-function parseTargetValue(value: string): { serverId: string; sessionName: string } | null {
-  if (!value) return null;
-  const idx = value.indexOf('\u0000');
-  if (idx <= 0) return null;
-  const serverId = value.slice(0, idx).trim();
-  const sessionName = value.slice(idx + 1).trim();
-  if (!serverId || !sessionName) return null;
-  return { serverId, sessionName };
-}
+const makeTargetValue = encodeWorkPlanTarget;
+const parseTargetValue = decodeWorkPlanTarget;
 
 function formatFullTimestamp(ts: number): string {
   try {
@@ -83,16 +85,20 @@ interface WorkPlanDetailDrawerBodyProps {
   plan: WorkPlanRecord;
   feedbackReports: WorkReportRecord[];
   feedbackLoading: boolean;
+  feedbackError: string | null;
+  onRetryFeedback?: () => void;
   busy: boolean;
+  dispatching: boolean;
+  dispatchFeedback: WorkPlanDispatchFeedback | null;
   availableSessions: WorkPlanSessionOption[];
-  initialPendingRetry: WorkPlanPendingRetry | null;
-  onClearPendingRetry?: () => void;
+  pendingRetry: WorkPlanPendingRetry | null;
+  onExecute: WorkPlanDetailDrawerProps['onExecute'];
+  onRetrySend: WorkPlanDetailDrawerProps['onRetrySend'];
   onClose: () => void;
   onDismissOverlay?: () => void;
   onEdit: (plan: WorkPlanRecord) => void;
   onUpdate: WorkPlanDetailDrawerProps['onUpdate'];
   onDelete: WorkPlanDetailDrawerProps['onDelete'];
-  onPlanReplaced: (plan: WorkPlanRecord) => void;
   onOpenReport: (report: WorkReportRecord) => void;
   onJumpToSession?: WorkPlanDetailDrawerProps['onJumpToSession'];
   onOpenCloudDoc?: WorkPlanDetailDrawerProps['onOpenCloudDoc'];
@@ -103,16 +109,20 @@ function WorkPlanDetailDrawerBody({
   plan,
   feedbackReports,
   feedbackLoading,
+  feedbackError,
+  onRetryFeedback,
   busy,
+  dispatching,
+  dispatchFeedback,
   availableSessions,
-  initialPendingRetry,
-  onClearPendingRetry,
+  pendingRetry,
+  onExecute,
+  onRetrySend,
   onClose,
   onDismissOverlay,
   onEdit,
   onUpdate,
   onDelete,
-  onPlanReplaced,
   onOpenReport,
   onJumpToSession,
   onOpenCloudDoc,
@@ -124,11 +134,7 @@ function WorkPlanDetailDrawerBody({
 
   const [instruction, setInstruction] = useState('');
   const [selectedTarget, setSelectedTarget] = useState('');
-  const [dispatching, setDispatching] = useState(false);
-  const [dispatchNotice, setDispatchNotice] = useState<{ kind: 'ok' | 'warn' | 'error'; text: string } | null>(null);
-  const [pendingRetry, setPendingRetry] = useState<WorkPlanPendingRetry | null>(
-    initialPendingRetry && initialPendingRetry.planId === plan.id ? initialPendingRetry : null,
-  );
+  const [localTargetNotice, setLocalTargetNotice] = useState<string | null>(null);
   const [newStepTitle, setNewStepTitle] = useState('');
   const [newStepDetail, setNewStepDetail] = useState('');
   const [stepBusy, setStepBusy] = useState(false);
@@ -141,6 +147,7 @@ function WorkPlanDetailDrawerBody({
   const noteDirtyRef = useRef(false);
   const noteDraftRef = useRef(noteDraft);
   noteDraftRef.current = noteDraft;
+  const reservedStepIdsRef = useRef<Set<string>>(new Set(plan.steps.map((s) => s.id)));
 
   useEffect(() => {
     mountedRef.current = true;
@@ -150,22 +157,29 @@ function WorkPlanDetailDrawerBody({
   }, []);
 
   useEffect(() => {
+    for (const s of plan.steps) {
+      reservedStepIdsRef.current.add(s.id);
+    }
+  }, [plan.steps]);
+
+  useEffect(() => {
     if (!noteDirtyRef.current) {
       setNoteDraft(plan.userNote ?? '');
     }
   }, [plan.userNote]);
-
-  useEffect(() => {
-    if (initialPendingRetry && initialPendingRetry.planId === plan.id) {
-      setPendingRetry(initialPendingRetry);
-    }
-  }, [initialPendingRetry, plan.id]);
 
   const originParts = [plan.serverName, plan.projectName, plan.sessionLabel || plan.sessionName]
     .filter(Boolean);
   const progressPct = plan.stepCounts.total > 0
     ? Math.round((plan.stepCounts.done / plan.stepCounts.total) * 100)
     : 0;
+
+  const activeFeedback = dispatchFeedback && dispatchFeedback.planId === plan.id
+    ? dispatchFeedback
+    : null;
+  const activeRetry = pendingRetry && pendingRetry.planId === plan.id
+    ? pendingRetry
+    : null;
 
   const resolveDispatchTarget = (): { serverId: string; sessionName: string } | null => {
     if (plan.serverId?.trim() && plan.sessionName?.trim()) {
@@ -178,92 +192,22 @@ function WorkPlanDetailDrawerBody({
     if (!isOwner || dispatching) return;
     const target = resolveDispatchTarget();
     if (!target) {
-      setDispatchNotice({
-        kind: 'warn',
-        text: availableSessions.length > 0
+      setLocalTargetNotice(
+        availableSessions.length > 0
           ? t('workPlans.selectTargetBeforeExecute')
           : t('workPlans.missingTargetHint'),
-      });
+      );
       return;
     }
-
-    setDispatching(true);
-    setDispatchNotice(null);
-    setPendingRetry(null);
-    onClearPendingRetry?.();
-    try {
-      const res = await executeWorkPlanInSession(plan, {
-        stepId,
-        instruction,
-        serverId: target.serverId,
-        sessionName: target.sessionName,
-      });
-      if (!mountedRef.current) return;
-      if (res.ok) {
-        onPlanReplaced(res.plan);
-        setInstruction('');
-        setDispatchNotice({
-          kind: 'ok',
-          text: t('workPlans.executeSent', { session: res.targetSessionName }),
-        });
-        return;
-      }
-      if (res.stage === 'missing_target') {
-        setDispatchNotice({ kind: 'warn', text: t('workPlans.missingTargetHint') });
-        return;
-      }
-      if (res.plan) onPlanReplaced(res.plan);
-      if (res.executionPrompt && res.targetServerId && res.targetSessionName) {
-        setPendingRetry({
-          planId: plan.id,
-          serverId: res.targetServerId,
-          sessionName: res.targetSessionName,
-          executionPrompt: res.executionPrompt,
-          error: res.error,
-        });
-      }
-      setDispatchNotice({
-        kind: 'error',
-        text: t('workPlans.executeSendFailed', { error: res.error }),
-      });
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setDispatchNotice({
-        kind: 'error',
-        text: err instanceof Error && err.message ? err.message : t('workPlans.actionFailed'),
-      });
-    } finally {
-      if (mountedRef.current) setDispatching(false);
-    }
-  };
-
-  const handleRetrySend = async () => {
-    if (!pendingRetry || dispatching) return;
-    setDispatching(true);
-    setDispatchNotice(null);
-    try {
-      await sendWorkPlanExecutionPrompt(
-        pendingRetry.serverId,
-        pendingRetry.sessionName,
-        pendingRetry.executionPrompt,
-      );
-      if (!mountedRef.current) return;
-      setDispatchNotice({
-        kind: 'ok',
-        text: t('workPlans.executeSent', { session: pendingRetry.sessionName }),
-      });
-      setPendingRetry(null);
-      onClearPendingRetry?.();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      const msg = err instanceof Error && err.message ? err.message : t('workPlans.actionFailed');
-      setPendingRetry((prev) => (prev ? { ...prev, error: msg } : prev));
-      setDispatchNotice({
-        kind: 'error',
-        text: t('workPlans.executeSendFailed', { error: msg }),
-      });
-    } finally {
-      if (mountedRef.current) setDispatching(false);
+    setLocalTargetNotice(null);
+    const ok = await onExecute(plan, {
+      stepId,
+      instruction,
+      serverId: target.serverId,
+      sessionName: target.sessionName,
+    });
+    if (ok && mountedRef.current) {
+      setInstruction('');
     }
   };
 
@@ -283,7 +227,14 @@ function WorkPlanDetailDrawerBody({
     if (!isOwner || stepBusy) return;
     setStepBusy(true);
     try {
-      const nextSteps = plan.steps.filter((s) => s.id !== stepId);
+      // Omit `status` and `note` so surviving steps keep any concurrent execution progress.
+      const nextSteps = plan.steps
+        .filter((s) => s.id !== stepId)
+        .map((s) => ({
+          id: s.id,
+          title: s.title,
+          ...(s.detail !== undefined ? { detail: s.detail } : {}),
+        }));
       await onUpdate(plan.id, { steps: nextSteps });
     } finally {
       if (mountedRef.current) setStepBusy(false);
@@ -296,21 +247,19 @@ function WorkPlanDetailDrawerBody({
     const title = newStepTitle.trim();
     if (!title) return;
     if (plan.steps.length >= WORK_PLAN_LIMITS.MAX_STEPS) return;
-    const usedIds = new Set(plan.steps.map((s) => s.id));
-    let n = plan.steps.length + 1;
-    while (usedIds.has(`step-${n}`)) n += 1;
-    const nextSteps = [
-      ...plan.steps,
-      {
-        id: `step-${n}`,
-        title,
-        ...(newStepDetail.trim() ? { detail: newStepDetail.trim() } : {}),
-        status: WORK_PLAN_STEP_STATUSES.PENDING,
-      },
-    ];
+    const stableId = generateStableStepId(reservedStepIdsRef.current);
+    reservedStepIdsRef.current.add(stableId);
+    const detail = newStepDetail.trim();
     setStepBusy(true);
     try {
-      const updated = await onUpdate(plan.id, { steps: nextSteps });
+      // Atomic single-step insert via `stepPatch` never overwrites existing steps' status/note.
+      const updated = await onUpdate(plan.id, {
+        stepPatch: {
+          stepId: stableId,
+          title,
+          ...(detail ? { detail } : {}),
+        },
+      });
       if (updated && mountedRef.current) {
         setNewStepTitle('');
         setNewStepDetail('');
@@ -353,7 +302,6 @@ function WorkPlanDetailDrawerBody({
     const deleted = await onDelete(plan.id);
     if (deleted && mountedRef.current) {
       setConfirmDelete(false);
-      onClose();
     }
   };
 
@@ -451,7 +399,6 @@ function WorkPlanDetailDrawerBody({
       </div>
 
       <div class="work-report-drawer-body">
-        {/* Goal & Progress */}
         <section class="work-report-section" data-testid="work-plan-section-goal">
           <h3 class="work-report-section-title">{t('workPlans.sectionGoal')}</h3>
           {plan.goal.trim() ? (
@@ -469,7 +416,6 @@ function WorkPlanDetailDrawerBody({
           </div>
         </section>
 
-        {/* Primary Execute Panel (owner only) */}
         {isOwner && (
           <section class="work-report-section" data-testid="work-plan-dispatch-panel">
             <h3 class="work-report-section-title">{t('workPlans.sectionExecute')}</h3>
@@ -488,7 +434,10 @@ function WorkPlanDetailDrawerBody({
                       data-testid="work-plan-drawer-target-select"
                       aria-label={t('workPlans.fieldTargetSession')}
                       value={selectedTarget}
-                      onChange={(e) => setSelectedTarget((e.currentTarget as HTMLSelectElement).value)}
+                      onChange={(e) => {
+                        setSelectedTarget((e.currentTarget as HTMLSelectElement).value);
+                        setLocalTargetNotice(null);
+                      }}
                     >
                       <option value="">{t('workPlans.selectTargetPlaceholder')}</option>
                       {availableSessions.map((opt) => {
@@ -529,24 +478,30 @@ function WorkPlanDetailDrawerBody({
                 </button>
               </div>
 
-              {dispatchNotice && (
-                <div
-                  class={`work-report-reply-feedback is-${dispatchNotice.kind}`}
-                  data-testid="work-plan-dispatch-notice"
-                  role="status"
-                >
-                  {dispatchNotice.text}
+              {localTargetNotice && (
+                <div class="work-report-reply-feedback is-warn" data-testid="work-plan-dispatch-notice" role="status">
+                  {localTargetNotice}
                 </div>
               )}
 
-              {pendingRetry && (
+              {!localTargetNotice && activeFeedback && (
+                <div
+                  class={`work-report-reply-feedback is-${activeFeedback.kind}`}
+                  data-testid="work-plan-dispatch-notice"
+                  role="status"
+                >
+                  {activeFeedback.text}
+                </div>
+              )}
+
+              {activeRetry && (
                 <div class="work-plan-retry-row" data-testid="work-plan-drawer-retry-banner">
                   <button
                     type="button"
                     class="work-report-btn is-primary"
                     data-testid="work-plan-drawer-retry-send"
                     disabled={dispatching}
-                    onClick={() => { void handleRetrySend(); }}
+                    onClick={() => { void onRetrySend(); }}
                   >
                     {t('workPlans.retrySend')}
                   </button>
@@ -556,7 +511,6 @@ function WorkPlanDetailDrawerBody({
           </section>
         )}
 
-        {/* Interactive Step Checklist */}
         <section class="work-report-section" data-testid="work-plan-section-steps">
           <h3 class="work-report-section-title">{t('workPlans.sectionSteps')}</h3>
           {plan.steps.length === 0 ? (
@@ -682,7 +636,6 @@ function WorkPlanDetailDrawerBody({
           )}
         </section>
 
-        {/* Linked Deliverables */}
         {plan.linkedDeliverables.length > 0 && (
           <section class="work-report-section" data-testid="work-plan-section-deliverables">
             <h3 class="work-report-section-title">{t('workReports.linkedDeliverables')}</h3>
@@ -721,17 +674,33 @@ function WorkPlanDetailDrawerBody({
           </section>
         )}
 
-        {/* Live Execution Feedback Feed */}
         <section class="work-report-section" data-testid="work-plan-section-feedback">
           <h3 class="work-report-section-title">
             {t('workPlans.sectionFeedback', { count: Math.max(plan.feedbackSummary.reportCount, feedbackReports.length) })}
           </h3>
+          {feedbackError && (
+            <div class="work-reports-notice is-error" data-testid="work-plan-feedback-error" role="alert">
+              <span>{feedbackError}</span>
+              {onRetryFeedback && (
+                <button
+                  type="button"
+                  class="work-report-btn"
+                  data-testid="work-plan-feedback-retry"
+                  onClick={onRetryFeedback}
+                >
+                  {t('workReports.retry')}
+                </button>
+              )}
+            </div>
+          )}
           {feedbackLoading ? (
             <p class="work-report-muted">{t('common.loading')}</p>
           ) : feedbackReports.length === 0 ? (
-            <p class="work-report-muted" data-testid="work-plan-feedback-empty">
-              {t('workPlans.noFeedbackReports')}
-            </p>
+            !feedbackError && (
+              <p class="work-report-muted" data-testid="work-plan-feedback-empty">
+                {t('workPlans.noFeedbackReports')}
+              </p>
+            )
           ) : (
             <div class="work-plan-feedback-list" data-testid="work-plan-feedback-list">
               {feedbackReports.map((rep) => {
@@ -771,7 +740,6 @@ function WorkPlanDetailDrawerBody({
           )}
         </section>
 
-        {/* Tags */}
         {plan.tags.length > 0 && (
           <section class="work-report-section">
             <div class="work-report-tags">
@@ -782,7 +750,6 @@ function WorkPlanDetailDrawerBody({
           </section>
         )}
 
-        {/* Owner Note Editor (hidden for viewer) */}
         {isOwner ? (
           <section class="work-report-section" data-testid="work-plan-note-section">
             <h3 class="work-report-section-title">{t('workReports.personalNote')}</h3>
@@ -835,16 +802,20 @@ export function WorkPlanDetailDrawer({
   plan,
   feedbackReports,
   feedbackLoading = false,
+  feedbackError = null,
+  onRetryFeedback,
   busy = false,
+  dispatching = false,
+  dispatchFeedback = null,
   availableSessions = [],
   pendingRetry = null,
-  onClearPendingRetry,
+  onExecute,
+  onRetrySend,
   onClose,
   onDismissOverlay,
   onEdit,
   onUpdate,
   onDelete,
-  onPlanReplaced,
   onOpenReport,
   onJumpToSession,
   onOpenCloudDoc,
@@ -874,16 +845,20 @@ export function WorkPlanDetailDrawer({
             plan={plan}
             feedbackReports={feedbackReports}
             feedbackLoading={feedbackLoading}
+            feedbackError={feedbackError}
+            onRetryFeedback={onRetryFeedback}
             busy={busy}
+            dispatching={dispatching}
+            dispatchFeedback={dispatchFeedback}
             availableSessions={availableSessions}
-            initialPendingRetry={pendingRetry}
-            onClearPendingRetry={onClearPendingRetry}
+            pendingRetry={pendingRetry}
+            onExecute={onExecute}
+            onRetrySend={onRetrySend}
             onClose={onClose}
             onDismissOverlay={onDismissOverlay}
             onEdit={onEdit}
             onUpdate={onUpdate}
             onDelete={onDelete}
-            onPlanReplaced={onPlanReplaced}
             onOpenReport={onOpenReport}
             onJumpToSession={onJumpToSession}
             onOpenCloudDoc={onOpenCloudDoc}

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import {
   WORK_PLANS_API_PATH,
   WORK_PLAN_CADENCES,
@@ -54,6 +54,8 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => stableUseTranslationResult,
 }));
 
+import { WORK_PLAN_DETAIL_POLL_MS } from '../src/components/WorkPlansView.js';
+import { encodeWorkPlanTarget } from '../src/api/work-plans.js';
 import { WorkReportsView } from '../src/components/WorkReportsView.js';
 import { configureApiKey } from '../src/api.js';
 import { clearWorkReportsStore, setWorkReportsAuthScope } from '../src/work-reports-store.js';
@@ -352,11 +354,11 @@ describe('WorkPlans closed-loop UI', () => {
         serverId: 'srv-9',
         sessionName: 'deck_ops_brain',
         projectName: 'Ops',
-        steps: [{ id: 'step-1', title: 'Add alert rule', detail: 'CPU > 80%' }],
+        steps: [{ id: expect.stringMatching(/^step_/), title: 'Add alert rule', detail: 'CPU > 80%' }],
       });
     });
 
-    // Newly created plan opens in detail drawer; edit it and verify PATCH preserves step id & status.
+    // Newly created plan opens in detail drawer; edit ONLY title -> PATCH omits `steps` so concurrent progress is untouched.
     await waitFor(() => {
       expect(screen.getByTestId('work-plan-drawer-edit')).toBeTruthy();
     });
@@ -367,10 +369,415 @@ describe('WorkPlans closed-loop UI', () => {
     await waitFor(() => {
       const patchReq = requests.find((r) => r.method === 'PATCH' && r.url.includes('/wp_new'));
       expect(patchReq).toBeTruthy();
-      expect(patchReq!.body).toMatchObject({
-        title: 'Rollout monitoring v2',
-        steps: [{ id: 'step-1', title: 'Add alert rule', detail: 'CPU > 80%', status: 'pending' }],
+      expect(patchReq!.body).toEqual({ title: 'Rollout monitoring v2' });
+    });
+  });
+
+  it('keeps step IDs stable on delete/insert/reorder and omits status/note to avoid overwriting concurrent progress', async () => {
+    const plan = makePlan({
+      id: 'wp_steps',
+      steps: [
+        { id: 'step-1', title: 'Old first done', status: WORK_PLAN_STEP_STATUSES.DONE, note: 'done note' },
+        { id: 'step-2', title: 'Second step', detail: 'keep detail', status: WORK_PLAN_STEP_STATUSES.IN_PROGRESS, note: 'live note' },
+      ],
+      stepCounts: { total: 2, pending: 0, inProgress: 1, done: 1, blocked: 0, skipped: 0 },
+    });
+    const patches: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PATCH' && url.includes('/wp_steps')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        patches.push(body);
+        return jsonResponse({ plan });
+      }
+      if (url.includes(`${WORK_PLANS_API_PATH}/wp_steps`)) {
+        return jsonResponse({ plan, feedbackReports: [] } satisfies WorkPlanDetailResponse);
+      }
+      if (url.includes(WORK_PLANS_API_PATH)) {
+        return jsonResponse(makePlanListResponse([plan]));
+      }
+      return jsonResponse(makeReportListResponse([]));
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} initialTab="plans" />);
+    fireEvent.click(await screen.findByTestId('work-plan-card-wp_steps'));
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-edit'));
+
+    // Delete completed `step-1`, add a new step, then move the new step to index 0 (ahead of `step-2`).
+    fireEvent.click(screen.getByTestId('work-plan-editor-remove-step-0'));
+    fireEvent.click(screen.getByTestId('work-plan-editor-add-step'));
+    fireEvent.input(screen.getByTestId('work-plan-editor-step-title-1'), { target: { value: 'Brand new first step' } });
+    fireEvent.click(screen.getByTestId('work-plan-editor-move-up-1'));
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+
+    await waitFor(() => {
+      expect(patches.length).toBe(1);
+    });
+    const submittedSteps = patches[0].steps as Array<Record<string, unknown>>;
+    expect(submittedSteps).toHaveLength(2);
+    // New step MUST NOT reuse deleted `step-1` or hijack surviving `step-2`.
+    expect(submittedSteps[0].id).not.toBe('step-1');
+    expect(submittedSteps[0].id).not.toBe('step-2');
+    expect(submittedSteps[0].title).toBe('Brand new first step');
+    expect(submittedSteps[0].status).toBeUndefined();
+    expect(submittedSteps[0].note).toBeUndefined();
+    // Surviving step keeps `step-2` and omits `status`/`note` (and unchanged `detail`).
+    expect(submittedSteps[1]).toEqual({ id: 'step-2', title: 'Second step' });
+
+    // Drawer add step uses atomic `stepPatch` with a unique ID; remove omits `status`/`note`.
+    fireEvent.input(screen.getByTestId('work-plan-add-step-title'), { target: { value: 'Drawer step' } });
+    fireEvent.click(screen.getByTestId('work-plan-add-step-submit'));
+    await waitFor(() => {
+      expect(patches.length).toBe(2);
+    });
+    const addPatch = patches[1].stepPatch as Record<string, unknown>;
+    expect(addPatch).toBeTruthy();
+    expect(addPatch.stepId).not.toBe('step-1');
+    expect(addPatch.stepId).not.toBe('step-2');
+    expect(addPatch.title).toBe('Drawer step');
+    expect(patches[1].steps).toBeUndefined();
+
+    await waitFor(() => {
+      expect((screen.getByTestId('work-plan-step-remove-step-1') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId('work-plan-step-remove-step-1'));
+    await waitFor(() => {
+      expect(patches.length).toBe(3);
+    });
+    expect(patches[2].steps).toEqual([{ id: 'step-2', title: 'Second step', detail: 'keep detail' }]);
+  });
+
+  it('rebinds and unbinds target session while editing a plan via POST upsert', async () => {
+    let currentPlan = makePlan({
+      id: 'wp_bind',
+      serverId: null,
+      serverName: null,
+      sessionName: null,
+      sessionLabel: null,
+      projectName: null,
+    });
+    const requests: Array<{ url: string; method: string; body: Record<string, unknown> | null }> = [];
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+      requests.push({ url, method, body });
+
+      if (url.includes(WORK_PLANS_API_PATH) && method === 'POST' && !url.includes('/mark-executed')) {
+        currentPlan = {
+          ...currentPlan,
+          serverId: (body?.serverId as string | null) ?? null,
+          serverName: (body?.serverName as string | null) ?? null,
+          sessionName: (body?.sessionName as string | null) ?? null,
+          sessionLabel: (body?.sessionLabel as string | null) ?? null,
+          projectName: (body?.projectName as string | null) ?? null,
+        };
+        return jsonResponse({ plan: currentPlan, created: false, updated: true });
+      }
+      if (url.includes('/mark-executed')) {
+        return jsonResponse({ plan: { ...currentPlan, status: WORK_PLAN_STATUSES.ACTIVE }, executionPrompt: 'Run it' });
+      }
+      if (url.includes('/session/send')) {
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes(`${WORK_PLANS_API_PATH}/wp_bind`)) {
+        return jsonResponse({ plan: currentPlan, feedbackReports: [] });
+      }
+      if (url.includes(WORK_PLANS_API_PATH)) {
+        return jsonResponse(makePlanListResponse([currentPlan]));
+      }
+      return jsonResponse(makeReportListResponse([]));
+    }));
+
+    render(
+      <WorkReportsView
+        onClose={vi.fn()}
+        initialTab="plans"
+        availableSessions={[{
+          serverId: 'srv-2',
+          serverName: 'Server Two',
+          sessionName: 'deck_beta_brain',
+          sessionLabel: 'Beta Brain',
+          projectName: 'Beta',
+        }]}
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId('work-plan-card-wp_bind'));
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-edit'));
+
+    // Bind unbound plan to srv-2 / deck_beta_brain.
+    fireEvent.change(screen.getByTestId('work-plan-editor-target'), {
+      target: { value: encodeWorkPlanTarget('srv-2', 'deck_beta_brain') },
+    });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-editor-modal').getAttribute('aria-hidden')).toBe('true');
+      const upsert = requests.find((r) => r.method === 'POST' && r.url.includes(WORK_PLANS_API_PATH) && !r.url.includes('mark-executed'));
+      expect(upsert).toBeTruthy();
+      expect(upsert!.url).toContain('serverId=srv-2');
+      expect(upsert!.body).toMatchObject({
+        planId: 'wp_bind',
+        serverId: 'srv-2',
+        sessionName: 'deck_beta_brain',
+        projectName: 'Beta',
       });
+    });
+
+    // Closing drawer and clicking card quick-execute dispatches to the newly bound server!
+    fireEvent.click(screen.getByTestId('work-plan-drawer-close'));
+    fireEvent.click(await screen.findByTestId('work-plan-exec-btn-wp_bind'));
+    await waitFor(() => {
+      expect(requests.some((r) => r.url.includes('/api/server/srv-2/session/send'))).toBe(true);
+    });
+
+    // Re-open edit and explicitly unbind target.
+    fireEvent.click(await screen.findByTestId('work-plan-card-wp_bind'));
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-edit'));
+    fireEvent.change(screen.getByTestId('work-plan-editor-target'), { target: { value: '' } });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+
+    await waitFor(() => {
+      const unbindReq = requests.filter((r) => r.method === 'POST' && r.url.includes(WORK_PLANS_API_PATH) && !r.url.includes('mark-executed')).pop();
+      expect(unbindReq?.body).toMatchObject({
+        planId: 'wp_bind',
+        serverId: null,
+        sessionName: null,
+      });
+    });
+  });
+
+  it('refreshes delayed feedback while preserving drafts and surfaces detail load errors with retry', async () => {
+    const plan = makePlan({ id: 'wp_live' });
+    const delayedReport = makeReport({ id: 'wr_delayed', subjectId: 'wp_live', title: 'Delayed MCP report' });
+    let detailCall = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(`${WORK_PLANS_API_PATH}/wp_live`)) {
+        detailCall += 1;
+        if (detailCall === 1) {
+          return jsonResponse({ error: 'temporary_detail_error' }, 500);
+        }
+        if (detailCall === 2) {
+          return jsonResponse({ plan, feedbackReports: [] } satisfies WorkPlanDetailResponse);
+        }
+        return jsonResponse({
+          plan: {
+            ...plan,
+            feedbackSummary: { ...plan.feedbackSummary, reportCount: 2, latestReportTitle: 'Delayed MCP report' },
+          },
+          feedbackReports: [delayedReport],
+        } satisfies WorkPlanDetailResponse);
+      }
+      if (url.includes(WORK_PLANS_API_PATH)) {
+        return jsonResponse(makePlanListResponse([plan]));
+      }
+      return jsonResponse(makeReportListResponse([]));
+    }));
+
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      render(<WorkReportsView onClose={vi.fn()} initialTab="plans" />);
+
+      fireEvent.click(await screen.findByTestId('work-plan-card-wp_live'));
+      // Even with fallbackPlan displayed, detail failure MUST surface error + retry (never fake empty).
+      await waitFor(() => {
+        expect(screen.getByTestId('work-plan-feedback-error')).toBeTruthy();
+      });
+      expect(screen.queryByTestId('work-plan-feedback-empty')).toBeNull();
+
+      // User types local drafts before retrying / polling.
+      fireEvent.input(screen.getByTestId('work-plan-note-input'), { target: { value: 'Unsaved note draft' } });
+      fireEvent.input(screen.getByTestId('work-plan-execute-instruction'), { target: { value: 'Keep this instruction' } });
+
+      fireEvent.click(screen.getByTestId('work-plan-feedback-retry'));
+      await waitFor(() => {
+        expect(screen.getByTestId('work-plan-feedback-empty')).toBeTruthy();
+      });
+
+      // Advance poll interval -> delayed MCP feedback appears while drafts stay intact!
+      await act(async () => {
+        vi.advanceTimersByTime(WORK_PLAN_DETAIL_POLL_MS);
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('work-plan-feedback-report-wr_delayed')).toBeTruthy();
+      });
+      expect((screen.getByTestId('work-plan-note-input') as HTMLTextAreaElement).value).toBe('Unsaved note draft');
+      expect((screen.getByTestId('work-plan-execute-instruction') as HTMLInputElement).value).toBe('Keep this instruction');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores late detail GET after close, clears jump request across tab switches, and layers Escape', async () => {
+    const plan = makePlan({ id: 'wp_race' });
+    const fbReport = makeReport({ id: 'wr_nested', subjectKind: WORK_PLAN_SUBJECT_KIND, subjectId: 'wp_race' });
+    let resolveLateGet!: (r: Response) => void;
+    let firstDetail = true;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(`${WORK_PLANS_API_PATH}/wp_race`)) {
+        if (firstDetail) {
+          firstDetail = false;
+          return new Promise<Response>((resolve) => {
+            resolveLateGet = resolve;
+          });
+        }
+        return jsonResponse({ plan, feedbackReports: [fbReport] } satisfies WorkPlanDetailResponse);
+      }
+      if (url.includes(WORK_PLANS_API_PATH)) {
+        return jsonResponse(makePlanListResponse([plan]));
+      }
+      return jsonResponse(makeReportListResponse([fbReport]));
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} />);
+
+    // Jump from report card -> Plans tab (triggers delayed GET).
+    fireEvent.click(await screen.findByTestId('work-report-open-plan-wr_nested'));
+    await waitFor(() => {
+      expect(typeof resolveLateGet).toBe('function');
+    });
+
+    // Switch back to Reports and then back to Plans: old jump request MUST NOT replay!
+    fireEvent.click(screen.getByTestId('work-reports-tab-reports'));
+    fireEvent.click(screen.getByTestId('work-reports-tab-plans'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-card-wp_race')).toBeTruthy();
+    });
+    expect(screen.getByTestId('work-plan-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+
+    // Resolving the stale GET from before the tab switch MUST NOT reopen the drawer.
+    await act(async () => {
+      resolveLateGet(jsonResponse({ plan, feedbackReports: [fbReport] } satisfies WorkPlanDetailResponse));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('work-plan-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+
+    // Nested Escape: open plan -> open linked report drawer -> Escape closes ONLY report drawer first.
+    fireEvent.click(screen.getByTestId('work-plan-card-wp_race'));
+    fireEvent.click(await screen.findByTestId('work-plan-feedback-report-wr_nested'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-detail-drawer').classList.contains('is-open')).toBe(true);
+    });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+    });
+    expect(screen.getByTestId('work-plan-detail-drawer').classList.contains('is-open')).toBe(true);
+
+    // Second Escape closes the plan drawer.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+    });
+  });
+
+  it('preserves send_failed retry when drawer closes mid-dispatch and clears retry when plan is deleted', async () => {
+    const plan = makePlan({ id: 'wp_retry', serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
+    let rejectSend!: (err: unknown) => void;
+    let sendCalls = 0;
+    let markCalls = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/mark-executed')) {
+        markCalls += 1;
+        return jsonResponse({ plan: { ...plan, status: WORK_PLAN_STATUSES.ACTIVE }, executionPrompt: 'Run wp_retry' });
+      }
+      if (url.includes('/session/send')) {
+        sendCalls += 1;
+        if (sendCalls === 1) {
+          return new Promise<Response>((_, reject) => {
+            rejectSend = reject;
+          });
+        }
+        return jsonResponse({ ok: true });
+      }
+      if (method === 'DELETE' && url.includes('/wp_retry')) {
+        return jsonResponse({ ok: true, deleted: true });
+      }
+      if (url.includes(`${WORK_PLANS_API_PATH}/wp_retry`)) {
+        return jsonResponse({ plan, feedbackReports: [] });
+      }
+      if (url.includes(WORK_PLANS_API_PATH)) {
+        return jsonResponse(makePlanListResponse([plan]));
+      }
+      return jsonResponse(makeReportListResponse([]));
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} initialTab="plans" />);
+
+    fireEvent.click(await screen.findByTestId('work-plan-card-wp_retry'));
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-execute'));
+    await waitFor(() => {
+      expect(typeof rejectSend).toBe('function');
+    });
+
+    // Close drawer while send is in flight!
+    fireEvent.click(screen.getByTestId('work-plan-drawer-close'));
+    await act(async () => {
+      rejectSend(new Error('daemon_offline'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Retry banner MUST still appear at the top of Plans view.
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plans-retry-send')).toBeTruthy();
+    });
+
+    // Retrying sends prompt WITHOUT re-calling mark-executed.
+    fireEvent.click(screen.getByTestId('work-plans-retry-send'));
+    await waitFor(() => {
+      expect(sendCalls).toBe(2);
+    });
+    expect(markCalls).toBe(1);
+
+    // Deleting a plan clears any pending retry belonging to that plan.
+    sendCalls = 0;
+    markCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/mark-executed')) {
+        markCalls += 1;
+        return jsonResponse({ plan: { ...plan, status: WORK_PLAN_STATUSES.ACTIVE }, executionPrompt: 'Run again' });
+      }
+      if (url.includes('/session/send')) {
+        sendCalls += 1;
+        return jsonResponse({ error: 'offline' }, 503);
+      }
+      if (method === 'DELETE' && url.includes('/wp_retry')) {
+        return jsonResponse({ ok: true, deleted: true });
+      }
+      if (url.includes(`${WORK_PLANS_API_PATH}/wp_retry`)) {
+        return jsonResponse({ plan, feedbackReports: [] });
+      }
+      if (url.includes(WORK_PLANS_API_PATH)) {
+        return jsonResponse(makePlanListResponse([plan]));
+      }
+      return jsonResponse(makeReportListResponse([]));
+    }));
+
+    fireEvent.click(await screen.findByTestId('work-plan-exec-btn-wp_retry'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plans-retry-send')).toBeTruthy();
+    });
+    fireEvent.click(await screen.findByTestId('work-plan-card-wp_retry'));
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-delete'));
+    fireEvent.click(screen.getByTestId('work-plan-drawer-delete'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('work-plans-retry-send')).toBeNull();
     });
   });
 

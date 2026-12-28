@@ -180,6 +180,10 @@ export function WorkReportsView({
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [activeTab, onClose, plansDrawerOpen, selectedReport]);
 
+  const handleConsumeOpenPlanRequest = useCallback((seq: number) => {
+    setOpenPlanRequest((prev) => (prev?.seq === seq ? null : prev));
+  }, []);
+
   const handleOpenWorkPlan = useCallback((planId: string) => {
     const trimmed = planId.trim();
     if (!trimmed) return;
@@ -859,7 +863,9 @@ export function WorkReportsView({
           availableSessions={availableSessions}
           defaultTarget={defaultTarget}
           openPlanRequest={openPlanRequest}
+          onConsumeOpenPlanRequest={handleConsumeOpenPlanRequest}
           externalRefreshTick={plansExternalRefreshTick}
+          reportDrawerOpen={Boolean(selectedReport)}
           onProposedCountChange={setProposedPlansCount}
           onOpenReport={(rep) => setSelectedReport(rep)}
           onDismissOverlay={onClose}

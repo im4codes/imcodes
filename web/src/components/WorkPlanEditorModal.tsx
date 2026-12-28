@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   WORK_PLAN_CADENCES,
@@ -6,12 +6,17 @@ import {
   WORK_PLAN_LIMITS,
   WORK_PLAN_STATUSES,
   WORK_PLAN_STATUS_LIST,
+  type SubmitWorkPlanInput,
+  type UpdateWorkPlanInput,
   type WorkPlanCadence,
   type WorkPlanRecord,
   type WorkPlanStatus,
   type WorkPlanStepInput,
 } from '@shared/work-plans.js';
 import {
+  decodeWorkPlanTarget,
+  encodeWorkPlanTarget,
+  generateStableStepId,
   submitWorkPlan,
   updateWorkPlan,
   type WorkPlanSessionOption,
@@ -29,11 +34,10 @@ export interface WorkPlanEditorModalProps {
 
 interface EditableStepRow {
   localKey: string;
-  id?: string;
+  id: string;
+  isExisting: boolean;
   title: string;
   detail: string;
-  status?: WorkPlanStepInput['status'];
-  note?: string;
 }
 
 const CREATE_STATUS_OPTIONS: readonly WorkPlanStatus[] = [
@@ -42,19 +46,8 @@ const CREATE_STATUS_OPTIONS: readonly WorkPlanStatus[] = [
   WORK_PLAN_STATUSES.ACTIVE,
 ];
 
-function makeTargetValue(serverId: string, sessionName: string): string {
-  return `${serverId}\u0000${sessionName}`;
-}
-
-function parseTargetValue(value: string): { serverId: string; sessionName: string } | null {
-  if (!value) return null;
-  const idx = value.indexOf('\u0000');
-  if (idx <= 0) return null;
-  const serverId = value.slice(0, idx).trim();
-  const sessionName = value.slice(idx + 1).trim();
-  if (!serverId || !sessionName) return null;
-  return { serverId, sessionName };
-}
+const makeTargetValue = encodeWorkPlanTarget;
+const parseTargetValue = decodeWorkPlanTarget;
 
 function parseTagsInput(raw: string): string[] {
   const seen = new Set<string>();
@@ -67,6 +60,14 @@ function parseTagsInput(raw: string): string[] {
     if (out.length >= WORK_PLAN_LIMITS.MAX_TAGS) break;
   }
   return out;
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 interface WorkPlanEditorModalBodyProps {
@@ -97,9 +98,19 @@ function WorkPlanEditorModalBody({
   const { t } = useTranslation();
   const isEdit = mode === 'edit' && Boolean(editingPlan);
 
-  const initialTarget = !isEdit && defaultTarget?.serverId && defaultTarget?.sessionName
-    ? makeTargetValue(defaultTarget.serverId, defaultTarget.sessionName)
-    : '';
+  const initialTarget = isEdit
+    ? (editingPlan!.serverId && editingPlan!.sessionName
+        ? makeTargetValue(editingPlan!.serverId, editingPlan!.sessionName)
+        : '')
+    : (defaultTarget?.serverId && defaultTarget?.sessionName
+        ? makeTargetValue(defaultTarget.serverId, defaultTarget.sessionName)
+        : '');
+
+  // Track every step ID that ever existed in this edit session (including deleted ones)
+  // so newly added steps can NEVER reuse a deleted step's ID and inherit stale progress.
+  const reservedStepIdsRef = useRef<Set<string>>(
+    new Set(isEdit ? editingPlan!.steps.map((s) => s.id) : []),
+  );
 
   const [title, setTitle] = useState(isEdit ? editingPlan!.title : '');
   const [goal, setGoal] = useState(isEdit ? editingPlan!.goal : '');
@@ -119,10 +130,9 @@ function WorkPlanEditorModalBody({
     return editingPlan!.steps.map((s) => ({
       localKey: makeLocalStepKey(),
       id: s.id,
+      isExisting: true,
       title: s.title,
       detail: s.detail ?? '',
-      status: s.status,
-      note: s.note,
     }));
   });
   const [saving, setSaving] = useState(false);
@@ -130,35 +140,48 @@ function WorkPlanEditorModalBody({
 
   const statusOptions = isEdit ? WORK_PLAN_STATUS_LIST : CREATE_STATUS_OPTIONS;
 
-  const findSessionOption = (value: string): WorkPlanSessionOption | undefined => {
-    const parsed = parseTargetValue(value);
-    if (!parsed) return undefined;
-    return availableSessions.find(
-      (opt) => opt.serverId === parsed.serverId && opt.sessionName === parsed.sessionName,
-    ) ?? (
-      defaultTarget
-      && defaultTarget.serverId === parsed.serverId
-      && defaultTarget.sessionName === parsed.sessionName
-        ? defaultTarget
-        : undefined
-    );
-  };
-
-  // Ensure the default target appears in the dropdown even if absent from `availableSessions`.
+  // Preserve both the editing plan's existing binding and defaultTarget in the dropdown
+  // even when absent from `availableSessions`.
   const mergedSessionOptions = (() => {
     const out: WorkPlanSessionOption[] = [...availableSessions];
-    if (defaultTarget?.serverId && defaultTarget?.sessionName) {
+    const pushIfMissing = (opt: WorkPlanSessionOption | null | undefined) => {
+      if (!opt?.serverId || !opt?.sessionName) return;
       const exists = out.some(
-        (s) => s.serverId === defaultTarget.serverId && s.sessionName === defaultTarget.sessionName,
+        (s) => s.serverId === opt.serverId && s.sessionName === opt.sessionName,
       );
-      if (!exists) out.unshift(defaultTarget);
+      if (!exists) out.unshift(opt);
+    };
+    if (isEdit && editingPlan?.serverId && editingPlan?.sessionName) {
+      pushIfMissing({
+        serverId: editingPlan.serverId,
+        serverName: editingPlan.serverName,
+        sessionName: editingPlan.sessionName,
+        sessionLabel: editingPlan.sessionLabel,
+        projectName: editingPlan.projectName,
+        projectDir: editingPlan.projectDir,
+      });
+    } else {
+      pushIfMissing(defaultTarget);
     }
     return out;
   })();
 
+  const findSessionOption = (value: string): WorkPlanSessionOption | undefined => {
+    const parsed = parseTargetValue(value);
+    if (!parsed) return undefined;
+    return mergedSessionOptions.find(
+      (opt) => opt.serverId === parsed.serverId && opt.sessionName === parsed.sessionName,
+    );
+  };
+
   const handleAddStep = () => {
     if (steps.length >= WORK_PLAN_LIMITS.MAX_STEPS) return;
-    setSteps((prev) => [...prev, { localKey: makeLocalStepKey(), title: '', detail: '' }]);
+    const stableId = generateStableStepId(reservedStepIdsRef.current);
+    reservedStepIdsRef.current.add(stableId);
+    setSteps((prev) => [
+      ...prev,
+      { localKey: makeLocalStepKey(), id: stableId, isExisting: false, title: '', detail: '' },
+    ]);
   };
 
   const handleUpdateStep = (localKey: string, patch: Partial<Pick<EditableStepRow, 'title' | 'detail'>>) => {
@@ -190,10 +213,8 @@ function WorkPlanEditorModalBody({
       return;
     }
 
-    const usedIds = new Set<string>();
     const normalizedSteps: WorkPlanStepInput[] = [];
-    for (let i = 0; i < steps.length; i += 1) {
-      const row = steps[i];
+    for (const row of steps) {
       const stepTitle = row.title.trim();
       const stepDetail = row.detail.trim();
       if (!stepTitle) {
@@ -203,42 +224,101 @@ function WorkPlanEditorModalBody({
         }
         continue;
       }
-      let stepId = row.id?.trim() || '';
-      if (!stepId || usedIds.has(stepId)) {
-        let candidate = i + 1;
-        while (usedIds.has(`step-${candidate}`)) candidate += 1;
-        stepId = `step-${candidate}`;
+      // Strictly preserve each row's stable `id` and omit `status`/`note` so backend
+      // `mergeWorkPlanSteps` retains live execution progress submitted concurrently.
+      if (row.isExisting) {
+        const orig = editingPlan?.steps.find((s) => s.id === row.id);
+        const origDetail = orig?.detail ?? '';
+        const stepInput: WorkPlanStepInput = { id: row.id, title: stepTitle };
+        if (stepDetail !== origDetail) {
+          stepInput.detail = stepDetail;
+        }
+        normalizedSteps.push(stepInput);
+      } else {
+        normalizedSteps.push({
+          id: row.id,
+          title: stepTitle,
+          ...(stepDetail ? { detail: stepDetail } : {}),
+        });
       }
-      usedIds.add(stepId);
-      normalizedSteps.push({
-        id: stepId,
-        title: stepTitle,
-        detail: stepDetail,
-        ...(row.status ? { status: row.status } : {}),
-        ...(row.note !== undefined ? { note: row.note } : {}),
-      });
     }
 
     const tags = parseTagsInput(tagsText);
+    const trimmedGoal = goal.trim();
+    const trimmedProjectName = projectName.trim();
+    const parsedTarget = parseTargetValue(targetValue);
+    const sessionMeta = findSessionOption(targetValue);
+
     setSaving(true);
     setError(null);
     try {
       if (isEdit && editingPlan) {
-        const updated = await updateWorkPlan(editingPlan.id, {
-          title: trimmedTitle,
-          goal: goal.trim(),
-          cadence,
-          status,
-          steps: normalizedSteps,
-          tags,
-        });
-        onSaved(updated, 'edit');
+        const stepsChanged = (
+          normalizedSteps.length !== editingPlan.steps.length
+          || normalizedSteps.some((inc, idx) => {
+            const orig = editingPlan.steps[idx];
+            if (!orig) return true;
+            if (inc.id !== orig.id || inc.title !== orig.title) return true;
+            return inc.detail !== undefined && inc.detail !== (orig.detail ?? '');
+          })
+        );
+
+        const nextServerId = parsedTarget ? parsedTarget.serverId : null;
+        const nextSessionName = parsedTarget ? parsedTarget.sessionName : null;
+        const nextProjectName = trimmedProjectName || null;
+        const origServerId = editingPlan.serverId ?? null;
+        const origSessionName = editingPlan.sessionName ?? null;
+        const origProjectName = editingPlan.projectName ?? null;
+        const bindingChanged = (
+          nextServerId !== origServerId
+          || nextSessionName !== origSessionName
+          || nextProjectName !== origProjectName
+        );
+
+        const titleChanged = trimmedTitle !== editingPlan.title;
+        const goalChanged = trimmedGoal !== editingPlan.goal;
+        const cadenceChanged = cadence !== editingPlan.cadence;
+        const statusChanged = status !== editingPlan.status;
+        const tagsChanged = !sameStringArray(tags, editingPlan.tags);
+
+        if (bindingChanged) {
+          const payload: SubmitWorkPlanInput = {
+            planId: editingPlan.id,
+            ...(titleChanged ? { title: trimmedTitle } : {}),
+            ...(goalChanged ? { goal: trimmedGoal } : {}),
+            ...(cadenceChanged ? { cadence } : {}),
+            ...(statusChanged ? { status } : {}),
+            ...(tagsChanged ? { tags } : {}),
+            ...(stepsChanged ? { steps: normalizedSteps } : {}),
+            serverId: nextServerId,
+            serverName: parsedTarget ? (sessionMeta?.serverName ?? null) : null,
+            sessionName: nextSessionName,
+            sessionLabel: parsedTarget ? (sessionMeta?.sessionLabel ?? sessionMeta?.sessionName ?? null) : null,
+            projectDir: parsedTarget ? (sessionMeta?.projectDir ?? null) : null,
+            projectName: nextProjectName,
+          };
+          const res = await submitWorkPlan(payload, editingPlan.serverId);
+          onSaved(res.plan, 'edit');
+        } else {
+          const patch: UpdateWorkPlanInput = {
+            ...(titleChanged ? { title: trimmedTitle } : {}),
+            ...(goalChanged ? { goal: trimmedGoal } : {}),
+            ...(cadenceChanged ? { cadence } : {}),
+            ...(statusChanged ? { status } : {}),
+            ...(tagsChanged ? { tags } : {}),
+            ...(stepsChanged ? { steps: normalizedSteps } : {}),
+          };
+          if (Object.keys(patch).length === 0) {
+            onClose();
+            return;
+          }
+          const updated = await updateWorkPlan(editingPlan.id, patch);
+          onSaved(updated, 'edit');
+        }
       } else {
-        const parsedTarget = parseTargetValue(targetValue);
-        const sessionMeta = findSessionOption(targetValue);
         const res = await submitWorkPlan({
           title: trimmedTitle,
-          goal: goal.trim(),
+          goal: trimmedGoal,
           cadence,
           status,
           steps: normalizedSteps,
@@ -252,7 +332,7 @@ function WorkPlanEditorModalBody({
                 projectDir: sessionMeta?.projectDir ?? null,
               }
             : {}),
-          ...(projectName.trim() ? { projectName: projectName.trim() } : {}),
+          ...(trimmedProjectName ? { projectName: trimmedProjectName } : {}),
         });
         onSaved(res.plan, 'create');
       }
@@ -347,61 +427,58 @@ function WorkPlanEditorModalBody({
           </label>
         </div>
 
-        {!isEdit ? (
-          <div class="work-plan-field-row">
-            <label class="work-plan-field">
-              <span class="work-plan-field-label">{t('workPlans.fieldTargetSession')}</span>
-              <select
-                class="work-reports-select"
-                data-testid="work-plan-editor-target"
-                value={targetValue}
-                onChange={(e) => {
-                  const next = (e.currentTarget as HTMLSelectElement).value;
-                  setTargetValue(next);
-                  const meta = findSessionOption(next);
-                  if (meta?.projectName) {
-                    setProjectName(meta.projectName);
-                  }
-                }}
-              >
-                <option value="">{t('workPlans.targetUnbound')}</option>
-                {mergedSessionOptions.map((opt) => {
-                  const val = makeTargetValue(opt.serverId, opt.sessionName);
-                  const labelParts = [
-                    opt.serverName || opt.serverId,
-                    opt.projectName,
-                    opt.sessionLabel || opt.sessionName,
-                  ].filter(Boolean);
-                  return (
-                    <option key={val} value={val}>{labelParts.join(' · ')}</option>
-                  );
-                })}
-              </select>
-            </label>
-
-            <label class="work-plan-field">
-              <span class="work-plan-field-label">{t('workPlans.fieldProject')}</span>
-              <input
-                type="text"
-                class="work-reports-search"
-                data-testid="work-plan-editor-project"
-                maxLength={WORK_PLAN_LIMITS.MAX_PROJECT_NAME_CHARS}
-                placeholder={t('workPlans.fieldProjectPlaceholder')}
-                value={projectName}
-                onInput={(e) => setProjectName((e.currentTarget as HTMLInputElement).value)}
-              />
-            </label>
-          </div>
-        ) : (
-          <div class="work-plan-field">
+        <div class="work-plan-field-row">
+          <label class="work-plan-field">
             <span class="work-plan-field-label">{t('workPlans.fieldTargetSession')}</span>
-            <div class="work-report-muted">
-              {[editingPlan?.serverName || editingPlan?.serverId, editingPlan?.projectName, editingPlan?.sessionLabel || editingPlan?.sessionName]
-                .filter(Boolean)
-                .join(' · ') || t('workPlans.targetUnbound')}
-            </div>
-          </div>
-        )}
+            <select
+              class="work-reports-select"
+              data-testid="work-plan-editor-target"
+              value={targetValue}
+              onInput={(e) => {
+                const next = (e.currentTarget as HTMLSelectElement).value;
+                setTargetValue(next);
+                const meta = findSessionOption(next);
+                if (meta?.projectName && (!isEdit || !projectName.trim())) {
+                  setProjectName(meta.projectName);
+                }
+              }}
+              onChange={(e) => {
+                const next = (e.currentTarget as HTMLSelectElement).value;
+                setTargetValue(next);
+                const meta = findSessionOption(next);
+                if (meta?.projectName && (!isEdit || !projectName.trim())) {
+                  setProjectName(meta.projectName);
+                }
+              }}
+            >
+              <option value="">{t('workPlans.targetUnbound')}</option>
+              {mergedSessionOptions.map((opt) => {
+                const val = makeTargetValue(opt.serverId, opt.sessionName);
+                const labelParts = [
+                  opt.serverName || opt.serverId,
+                  opt.projectName,
+                  opt.sessionLabel || opt.sessionName,
+                ].filter(Boolean);
+                return (
+                  <option key={val} value={val}>{labelParts.join(' · ')}</option>
+                );
+              })}
+            </select>
+          </label>
+
+          <label class="work-plan-field">
+            <span class="work-plan-field-label">{t('workPlans.fieldProject')}</span>
+            <input
+              type="text"
+              class="work-reports-search"
+              data-testid="work-plan-editor-project"
+              maxLength={WORK_PLAN_LIMITS.MAX_PROJECT_NAME_CHARS}
+              placeholder={t('workPlans.fieldProjectPlaceholder')}
+              value={projectName}
+              onInput={(e) => setProjectName((e.currentTarget as HTMLInputElement).value)}
+            />
+          </label>
+        </div>
 
         <div class="work-plan-field">
           <div class="work-plan-feedback-item-head">
@@ -437,6 +514,7 @@ function WorkPlanEditorModalBody({
                     <button
                       type="button"
                       class="work-report-mini-btn"
+                      data-testid={`work-plan-editor-move-up-${idx}`}
                       disabled={idx === 0}
                       aria-label={t('workPlans.moveStepUp')}
                       onClick={() => handleMoveStep(idx, -1)}
@@ -446,6 +524,7 @@ function WorkPlanEditorModalBody({
                     <button
                       type="button"
                       class="work-report-mini-btn"
+                      data-testid={`work-plan-editor-move-down-${idx}`}
                       disabled={idx === steps.length - 1}
                       aria-label={t('workPlans.moveStepDown')}
                       onClick={() => handleMoveStep(idx, 1)}
@@ -524,12 +603,6 @@ export function WorkPlanEditorModal({
   onClose,
   onSaved,
 }: WorkPlanEditorModalProps) {
-  const [openKey, setOpenKey] = useState(0);
-
-  useEffect(() => {
-    if (open) setOpenKey((n) => n + 1);
-  }, [open, mode, editingPlan?.id]);
-
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -553,7 +626,7 @@ export function WorkPlanEditorModal({
     >
       {open && (
         <WorkPlanEditorModalBody
-          key={`${mode}-${editingPlan?.id ?? 'new'}-${openKey}`}
+          key={`${mode}-${editingPlan?.id ?? 'new'}`}
           mode={mode}
           editingPlan={editingPlan}
           availableSessions={availableSessions}

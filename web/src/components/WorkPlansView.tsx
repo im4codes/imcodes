@@ -27,11 +27,13 @@ import {
   listWorkPlans,
   sendWorkPlanExecutionPrompt,
   updateWorkPlan,
+  type ExecuteWorkPlanInSessionOptions,
   type WorkPlanSessionOption,
 } from '../api/work-plans.js';
 import { getWorkReportsStoreEpoch } from '../work-reports-store.js';
 import {
   WorkPlanDetailDrawer,
+  type WorkPlanDispatchFeedback,
   type WorkPlanPendingRetry,
 } from './WorkPlanDetailDrawer.js';
 import { WorkPlanEditorModal } from './WorkPlanEditorModal.js';
@@ -40,7 +42,9 @@ export interface WorkPlansViewProps {
   availableSessions?: WorkPlanSessionOption[];
   defaultTarget?: WorkPlanSessionOption | null;
   openPlanRequest?: { planId: string; seq: number } | null;
+  onConsumeOpenPlanRequest?: (seq: number) => void;
   externalRefreshTick?: number;
+  reportDrawerOpen?: boolean;
   onProposedCountChange?: (count: number) => void;
   onOpenReport: (report: WorkReportRecord) => void;
   onDismissOverlay?: () => void;
@@ -51,6 +55,7 @@ export interface WorkPlansViewProps {
 }
 
 const SEARCH_DEBOUNCE_MS = 250;
+export const WORK_PLAN_DETAIL_POLL_MS = 10_000;
 
 function emptyCounts(): WorkPlanCounts {
   return {
@@ -86,7 +91,9 @@ export function WorkPlansView({
   availableSessions = [],
   defaultTarget = null,
   openPlanRequest = null,
+  onConsumeOpenPlanRequest,
   externalRefreshTick = 0,
+  reportDrawerOpen = false,
   onProposedCountChange,
   onOpenReport,
   onDismissOverlay,
@@ -116,12 +123,15 @@ export function WorkPlansView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
-  const [notice, setNotice] = useState<{ kind: 'ok' | 'warn' | 'error'; text: string } | null>(null);
+  const [dispatching, setDispatching] = useState(false);
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'warn' | 'error'; text: string; planId?: string } | null>(null);
+  const [dispatchFeedback, setDispatchFeedback] = useState<WorkPlanDispatchFeedback | null>(null);
   const [pendingRetry, setPendingRetry] = useState<WorkPlanPendingRetry | null>(null);
 
   const [selectedPlan, setSelectedPlan] = useState<WorkPlanRecord | null>(null);
   const [feedbackReports, setFeedbackReports] = useState<WorkReportRecord[]>([]);
   const [feedbackLoading, setFeedbackLoading] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [editorState, setEditorState] = useState<{ open: boolean; mode: 'create' | 'edit'; plan: WorkPlanRecord | null }>({
     open: false,
     mode: 'create',
@@ -131,8 +141,13 @@ export function WorkPlansView({
   const reqSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const pendingRetryRef = useRef<WorkPlanPendingRetry | null>(null);
+  const deletedPlanIdsRef = useRef<Set<string>>(new Set());
+  const selectedPlanIdRef = useRef<string | null>(null);
   const tRef = useRef(t);
   tRef.current = t;
+  pendingRetryRef.current = pendingRetry;
+  selectedPlanIdRef.current = selectedPlan?.id ?? null;
   const pageSize = WORK_PLAN_LIMITS.DEFAULT_PAGE_SIZE;
 
   useEffect(() => {
@@ -156,20 +171,29 @@ export function WorkPlansView({
     return () => clearTimeout(timer);
   }, [searchInput]);
 
+  const closePlanDrawer = useCallback(() => {
+    detailSeqRef.current += 1;
+    selectedPlanIdRef.current = null;
+    setSelectedPlan(null);
+    setFeedbackReports([]);
+    setFeedbackLoading(false);
+    setFeedbackError(null);
+  }, []);
+
+  // Nested Escape layering: EditorModal > WorkReportDetailDrawer > WorkPlanDetailDrawer > Overlay.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (editorState.open) return;
+      if (editorState.open || reportDrawerOpen) return;
       if (selectedPlan) {
         e.preventDefault();
         e.stopPropagation();
-        setSelectedPlan(null);
-        setFeedbackReports([]);
+        closePlanDrawer();
       }
     };
     document.addEventListener('keydown', onKeyDown, true);
     return () => document.removeEventListener('keydown', onKeyDown, true);
-  }, [editorState.open, selectedPlan]);
+  }, [closePlanDrawer, editorState.open, reportDrawerOpen, selectedPlan]);
 
   const buildFilter = useCallback((): Omit<WorkPlanListFilter, 'page' | 'pageSize'> => {
     const filter: Omit<WorkPlanListFilter, 'page' | 'pageSize'> = { scope };
@@ -227,57 +251,95 @@ export function WorkPlansView({
     };
   }, [buildFilter, draftOrPausedOnly, externalRefreshTick, onProposedCountChange, page, pageSize, refreshTick, scope]);
 
-  const loadPlanDetail = useCallback(async (planId: string, fallbackPlan?: WorkPlanRecord | null) => {
+  const replacePlanLocal = useCallback((updated: WorkPlanRecord) => {
+    setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+    setSelectedPlan((prev) => (prev?.id === updated.id ? updated : prev));
+  }, []);
+
+  const loadPlanDetail = useCallback(async (
+    planId: string,
+    options?: { fallbackPlan?: WorkPlanRecord | null; silent?: boolean },
+  ) => {
     const seq = ++detailSeqRef.current;
     const storeEpoch = getWorkReportsStoreEpoch();
-    if (fallbackPlan) {
-      setSelectedPlan(fallbackPlan);
+    const silent = options?.silent === true;
+    if (options?.fallbackPlan) {
+      selectedPlanIdRef.current = options.fallbackPlan.id;
+      setSelectedPlan(options.fallbackPlan);
     }
-    setFeedbackLoading(true);
+    if (!silent) {
+      setFeedbackLoading(true);
+    }
+    setFeedbackError(null);
     try {
       const detail = await getWorkPlan(planId);
       if (!mountedRef.current || detailSeqRef.current !== seq) return;
       if (getWorkReportsStoreEpoch() !== storeEpoch) return;
+      if (deletedPlanIdsRef.current.has(planId)) return;
+      selectedPlanIdRef.current = detail.plan.id;
       setSelectedPlan(detail.plan);
+      setItems((prev) => prev.map((it) => (it.id === detail.plan.id ? detail.plan : it)));
       setFeedbackReports(detail.feedbackReports ?? []);
+      setFeedbackError(null);
     } catch (err) {
       if (!mountedRef.current || detailSeqRef.current !== seq) return;
-      if (!fallbackPlan) {
-        setNotice({
-          kind: 'error',
-          text: err instanceof Error && err.message ? err.message : tRef.current('workPlans.loadFailed'),
-        });
+      if (getWorkReportsStoreEpoch() !== storeEpoch) return;
+      const msg = err instanceof Error && err.message ? err.message : tRef.current('workPlans.loadFailed');
+      setFeedbackError(msg);
+      if (!options?.fallbackPlan && !selectedPlanIdRef.current) {
+        setNotice({ kind: 'error', text: msg });
       }
     } finally {
-      if (mountedRef.current && detailSeqRef.current === seq) {
+      if (mountedRef.current && detailSeqRef.current === seq && !silent) {
         setFeedbackLoading(false);
       }
     }
   }, []);
 
-  // Jump directly into a plan detail drawer (e.g. from a WorkReport's "View Plan" pill).
-  const lastOpenReqSeqRef = useRef<number | null>(null);
+  // Consume jump request in parent immediately so switching tabs never replays an old jump.
   useEffect(() => {
-    if (!openPlanRequest || openPlanRequest.seq === lastOpenReqSeqRef.current) return;
-    lastOpenReqSeqRef.current = openPlanRequest.seq;
-    const existing = items.find((it) => it.id === openPlanRequest.planId) ?? null;
-    void loadPlanDetail(openPlanRequest.planId, existing);
-  }, [items, loadPlanDetail, openPlanRequest]);
+    if (!openPlanRequest) return;
+    const { planId, seq } = openPlanRequest;
+    onConsumeOpenPlanRequest?.(seq);
+    const existing = items.find((it) => it.id === planId) ?? null;
+    void loadPlanDetail(planId, { fallbackPlan: existing });
+  }, [items, loadPlanDetail, onConsumeOpenPlanRequest, openPlanRequest]);
 
-  // Refresh open plan's feedback reports when reports change externally (e.g. deleted/edited inside drawer).
+  // Refresh open plan's feedback reports when reports change externally (e.g. edited/deleted inside report drawer).
   const lastExtRefreshRef = useRef(externalRefreshTick);
   useEffect(() => {
     if (externalRefreshTick === lastExtRefreshRef.current) return;
     lastExtRefreshRef.current = externalRefreshTick;
-    if (selectedPlan) {
-      void loadPlanDetail(selectedPlan.id, selectedPlan);
+    if (selectedPlanIdRef.current) {
+      void loadPlanDetail(selectedPlanIdRef.current, { silent: true });
     }
-  }, [externalRefreshTick, loadPlanDetail, selectedPlan]);
+  }, [externalRefreshTick, loadPlanDetail]);
 
-  const replacePlanLocal = useCallback((updated: WorkPlanRecord) => {
-    setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
-    setSelectedPlan((prev) => (prev?.id === updated.id ? updated : prev));
-  }, []);
+  // Keep open plan drawer live with delayed MCP feedback reports while page is visible.
+  const openPlanId = selectedPlan?.id ?? null;
+  useEffect(() => {
+    if (!openPlanId) return;
+    const pollIfVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!mountedRef.current || selectedPlanIdRef.current !== openPlanId) return;
+      void loadPlanDetail(openPlanId, { silent: true });
+    };
+    const timer = setInterval(pollIfVisible, WORK_PLAN_DETAIL_POLL_MS);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        pollIfVisible();
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [loadPlanDetail, openPlanId]);
 
   const triggerReload = useCallback(() => {
     if (mountedRef.current) setRefreshTick((n) => n + 1);
@@ -315,9 +377,17 @@ export function WorkPlansView({
       const ok = await deleteWorkPlan(id);
       if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return false;
       if (ok) {
+        deletedPlanIdsRef.current.add(id);
         setItems((prev) => prev.filter((it) => it.id !== id));
-        setSelectedPlan((prev) => (prev?.id === id ? null : prev));
-        setFeedbackReports([]);
+        if (selectedPlanIdRef.current === id) {
+          closePlanDrawer();
+        }
+        if (pendingRetryRef.current?.planId === id) {
+          pendingRetryRef.current = null;
+          setPendingRetry(null);
+        }
+        setDispatchFeedback((prev) => (prev?.planId === id ? null : prev));
+        setNotice((prev) => (prev?.planId === id ? null : prev));
         triggerReload();
       }
       return ok;
@@ -332,85 +402,123 @@ export function WorkPlansView({
     } finally {
       if (mountedRef.current) setActionBusy(false);
     }
-  }, [triggerReload]);
+  }, [closePlanDrawer, triggerReload]);
 
-  const handleQuickExecute = async (plan: WorkPlanRecord) => {
-    if (plan.accessRole !== WORK_REPORT_ACCESS_ROLES.OWNER) return;
-    if (!plan.serverId?.trim() || !plan.sessionName?.trim()) {
-      setNotice({ kind: 'warn', text: t('workPlans.selectTargetBeforeExecute') });
-      void loadPlanDetail(plan.id, plan);
-      return;
+  // Unified dispatch handler owned by WorkPlansView so closing the drawer mid-request
+  // never drops a `send_failed` error or its retry handle.
+  const handleExecutePlan = useCallback(async (
+    plan: WorkPlanRecord,
+    options: ExecuteWorkPlanInSessionOptions = {},
+  ): Promise<boolean> => {
+    if (plan.accessRole !== WORK_REPORT_ACCESS_ROLES.OWNER) return false;
+    const effectiveServerId = (options.serverId ?? plan.serverId ?? '').trim();
+    const effectiveSessionName = (options.sessionName ?? plan.sessionName ?? '').trim();
+    if (!effectiveServerId || !effectiveSessionName) {
+      const msg = tRef.current('workPlans.selectTargetBeforeExecute');
+      setNotice({ kind: 'warn', text: msg, planId: plan.id });
+      setDispatchFeedback({ planId: plan.id, kind: 'warn', text: msg });
+      if (selectedPlanIdRef.current !== plan.id) {
+        void loadPlanDetail(plan.id, { fallbackPlan: plan });
+      }
+      return false;
     }
-    setActionBusy(true);
+
+    const startEpoch = getWorkReportsStoreEpoch();
+    setDispatching(true);
     setNotice(null);
-    setPendingRetry(null);
+    setDispatchFeedback((prev) => (prev?.planId === plan.id ? null : prev));
+    if (pendingRetryRef.current?.planId === plan.id) {
+      pendingRetryRef.current = null;
+      setPendingRetry(null);
+    }
+
     try {
-      const res = await executeWorkPlanInSession(plan);
-      if (!mountedRef.current) return;
+      const res = await executeWorkPlanInSession(plan, {
+        ...options,
+        serverId: effectiveServerId,
+        sessionName: effectiveSessionName,
+      });
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return false;
+      if (deletedPlanIdsRef.current.has(plan.id)) return false;
+
       if (res.ok) {
+        const text = tRef.current('workPlans.executeSent', { session: res.targetSessionName });
         replacePlanLocal(res.plan);
-        setNotice({
-          kind: 'ok',
-          text: t('workPlans.executeSent', { session: res.targetSessionName }),
-        });
+        setNotice({ kind: 'ok', text, planId: plan.id });
+        setDispatchFeedback({ planId: plan.id, kind: 'ok', text });
         triggerReload();
-        return;
+        return true;
       }
+
       if (res.stage === 'missing_target') {
-        setNotice({ kind: 'warn', text: t('workPlans.selectTargetBeforeExecute') });
-        void loadPlanDetail(plan.id, plan);
-        return;
+        const text = tRef.current('workPlans.selectTargetBeforeExecute');
+        setNotice({ kind: 'warn', text, planId: plan.id });
+        setDispatchFeedback({ planId: plan.id, kind: 'warn', text });
+        if (selectedPlanIdRef.current !== plan.id) {
+          void loadPlanDetail(plan.id, { fallbackPlan: plan });
+        }
+        return false;
       }
+
       if (res.plan) replacePlanLocal(res.plan);
       if (res.executionPrompt && res.targetServerId && res.targetSessionName) {
-        setPendingRetry({
+        const retry: WorkPlanPendingRetry = {
           planId: plan.id,
           serverId: res.targetServerId,
           sessionName: res.targetSessionName,
           executionPrompt: res.executionPrompt,
           error: res.error,
-        });
+        };
+        pendingRetryRef.current = retry;
+        setPendingRetry(retry);
       }
-      setNotice({
-        kind: 'error',
-        text: t('workPlans.executeSendFailed', { error: res.error }),
-      });
+      const errText = tRef.current('workPlans.executeSendFailed', { error: res.error });
+      setNotice({ kind: 'error', text: errText, planId: plan.id });
+      setDispatchFeedback({ planId: plan.id, kind: 'error', text: errText });
       triggerReload();
+      return false;
     } catch (err) {
-      if (!mountedRef.current) return;
-      setNotice({
-        kind: 'error',
-        text: err instanceof Error && err.message ? err.message : t('workPlans.actionFailed'),
-      });
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return false;
+      const errText = err instanceof Error && err.message ? err.message : tRef.current('workPlans.actionFailed');
+      setNotice({ kind: 'error', text: errText, planId: plan.id });
+      setDispatchFeedback({ planId: plan.id, kind: 'error', text: errText });
+      return false;
     } finally {
-      if (mountedRef.current) setActionBusy(false);
+      if (mountedRef.current) setDispatching(false);
     }
-  };
+  }, [loadPlanDetail, replacePlanLocal, triggerReload]);
 
-  const handleRetryPendingSend = async () => {
-    if (!pendingRetry || actionBusy) return;
-    setActionBusy(true);
+  const handleRetryPendingSend = useCallback(async () => {
+    const retry = pendingRetryRef.current;
+    if (!retry || dispatching || deletedPlanIdsRef.current.has(retry.planId)) return;
+    const startEpoch = getWorkReportsStoreEpoch();
+    setDispatching(true);
     try {
       await sendWorkPlanExecutionPrompt(
-        pendingRetry.serverId,
-        pendingRetry.sessionName,
-        pendingRetry.executionPrompt,
+        retry.serverId,
+        retry.sessionName,
+        retry.executionPrompt,
       );
-      if (!mountedRef.current) return;
-      setNotice({
-        kind: 'ok',
-        text: t('workPlans.executeSent', { session: pendingRetry.sessionName }),
-      });
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return;
+      if (deletedPlanIdsRef.current.has(retry.planId)) return;
+      const okText = tRef.current('workPlans.executeSent', { session: retry.sessionName });
+      pendingRetryRef.current = null;
       setPendingRetry(null);
+      setNotice({ kind: 'ok', text: okText, planId: retry.planId });
+      setDispatchFeedback({ planId: retry.planId, kind: 'ok', text: okText });
     } catch (err) {
-      if (!mountedRef.current) return;
-      const msg = err instanceof Error && err.message ? err.message : t('workPlans.actionFailed');
-      setPendingRetry((prev) => (prev ? { ...prev, error: msg } : prev));
-      setNotice({ kind: 'error', text: t('workPlans.executeSendFailed', { error: msg }) });
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return;
+      const msg = err instanceof Error && err.message ? err.message : tRef.current('workPlans.actionFailed');
+      const errText = tRef.current('workPlans.executeSendFailed', { error: msg });
+      const updatedRetry = { ...retry, error: msg };
+      pendingRetryRef.current = updatedRetry;
+      setPendingRetry(updatedRetry);
+      setNotice({ kind: 'error', text: errText, planId: retry.planId });
+      setDispatchFeedback({ planId: retry.planId, kind: 'error', text: errText });
     } finally {
-      if (mountedRef.current) setActionBusy(false);
+      if (mountedRef.current) setDispatching(false);
     }
-  };
+  }, [dispatching]);
 
   const toggleKpi = (kind: 'proposed' | 'active' | 'completed' | 'draftOrPaused') => {
     setPage(1);
@@ -447,7 +555,6 @@ export function WorkPlansView({
 
   return (
     <div class="work-plans-panel" data-testid="work-plans-view">
-      {/* Neutral optional group-scope bar — rendered ONLY when groups are returned */}
       {groups.length > 0 && (
         <div class="work-reports-scope-bar" data-testid="work-plans-scope-bar" role="tablist">
           <button
@@ -499,7 +606,6 @@ export function WorkPlansView({
         </div>
       )}
 
-      {/* Top 4 clickable KPI summary cards */}
       <div class="work-plan-kpi-grid" data-testid="work-plans-kpi-grid">
         <button
           type="button"
@@ -539,7 +645,6 @@ export function WorkPlansView({
         </button>
       </div>
 
-      {/* Action & filter bar */}
       <div class="work-reports-filter-bar" data-testid="work-plans-filter-bar">
         <button
           type="button"
@@ -636,12 +741,12 @@ export function WorkPlansView({
         >
           <span>{notice.text}</span>
           <div class="work-reports-notice-actions">
-            {pendingRetry && (
+            {pendingRetry && (!notice.planId || notice.planId === pendingRetry.planId) && (
               <button
                 type="button"
                 class="work-report-btn is-primary"
                 data-testid="work-plans-retry-send"
-                disabled={actionBusy}
+                disabled={dispatching}
                 onClick={() => { void handleRetryPendingSend(); }}
               >
                 {t('workPlans.retrySend')}
@@ -651,7 +756,14 @@ export function WorkPlansView({
               type="button"
               class="work-report-icon-btn"
               aria-label={t('common.close')}
-              onClick={() => setNotice(null)}
+              onClick={() => {
+                if (notice.planId && pendingRetryRef.current?.planId === notice.planId) {
+                  pendingRetryRef.current = null;
+                  setPendingRetry(null);
+                  setDispatchFeedback((prev) => (prev?.planId === notice.planId ? null : prev));
+                }
+                setNotice(null);
+              }}
             >
               ✕
             </button>
@@ -659,7 +771,6 @@ export function WorkPlansView({
         </div>
       )}
 
-      {/* Main list */}
       <div class="work-reports-content">
         {loading ? (
           <div class="work-reports-state" data-testid="work-plans-loading">
@@ -692,7 +803,7 @@ export function WorkPlansView({
                   key={plan.id}
                   class="work-report-card"
                   data-testid={`work-plan-card-${plan.id}`}
-                  onClick={() => { void loadPlanDetail(plan.id, plan); }}
+                  onClick={() => { void loadPlanDetail(plan.id, { fallbackPlan: plan }); }}
                 >
                   <div class="work-report-card-top">
                     <div class="work-report-badges-row">
@@ -749,8 +860,8 @@ export function WorkPlansView({
                         type="button"
                         class="work-plan-execute-btn"
                         data-testid={`work-plan-exec-btn-${plan.id}`}
-                        disabled={actionBusy}
-                        onClick={() => { void handleQuickExecute(plan); }}
+                        disabled={dispatching}
+                        onClick={() => { void handleExecutePlan(plan); }}
                       >
                         {t('workPlans.putIntoExecution')}
                       </button>
@@ -813,22 +924,24 @@ export function WorkPlansView({
         plan={selectedPlan}
         feedbackReports={feedbackReports}
         feedbackLoading={feedbackLoading}
+        feedbackError={feedbackError}
+        onRetryFeedback={() => {
+          if (selectedPlanIdRef.current) {
+            void loadPlanDetail(selectedPlanIdRef.current);
+          }
+        }}
         busy={actionBusy}
+        dispatching={dispatching}
+        dispatchFeedback={dispatchFeedback}
         availableSessions={availableSessions}
         pendingRetry={pendingRetry}
-        onClearPendingRetry={() => setPendingRetry(null)}
-        onClose={() => {
-          setSelectedPlan(null);
-          setFeedbackReports([]);
-        }}
+        onExecute={handleExecutePlan}
+        onRetrySend={handleRetryPendingSend}
+        onClose={closePlanDrawer}
         onDismissOverlay={onDismissOverlay}
         onEdit={(plan) => setEditorState({ open: true, mode: 'edit', plan })}
         onUpdate={handleUpdatePlan}
         onDelete={handleDeletePlan}
-        onPlanReplaced={(next) => {
-          replacePlanLocal(next);
-          triggerReload();
-        }}
         onOpenReport={onOpenReport}
         onJumpToSession={onJumpToSession}
         onOpenCloudDoc={onOpenCloudDoc}
@@ -846,8 +959,10 @@ export function WorkPlansView({
           if (savedMode === 'edit') {
             replacePlanLocal(savedPlan);
           } else {
+            selectedPlanIdRef.current = savedPlan.id;
             setSelectedPlan(savedPlan);
             setFeedbackReports([]);
+            setFeedbackError(null);
           }
           setNotice({
             kind: 'ok',
