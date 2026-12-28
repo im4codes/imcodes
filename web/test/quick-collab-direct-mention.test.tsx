@@ -662,5 +662,56 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
     });
     const afterNoSpaceRef = readComposerElementText(input);
     expect(afterNoSpaceRef).toBe(`${existingFirst} ${ref2} `);
+
+    // 8. Direct open from 👥 preserves consecutive <br><br> blank lines
+    input.innerHTML = 'Before<br><br>After';
+    fireEvent.input(input);
+    fireEvent.click(view.getByTestId('quick-collab-trigger-desktop'));
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-tab-sameServer')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
+    fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_ops_brain'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('quick-collab-modal')).toBeNull();
+    });
+    expect(readComposerElementText(input, { preserveEditingLines: true })).toBe(`Before\n\nAfter ${ref2} `);
+
+    // 9. Direct open from 👥 preserves trailing empty block newline (<div><br></div>)
+    input.innerHTML = 'Before<div><br></div>';
+    fireEvent.input(input);
+    fireEvent.click(view.getByTestId('quick-collab-trigger-desktop'));
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-tab-sameServer')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
+    fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_ops_brain'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('quick-collab-modal')).toBeNull();
+    });
+    expect(readComposerElementText(input, { preserveEditingLines: true })).toBe(`Before\n${ref2} `);
+
+    // 10. Stale AtPicker '+' fallback preserves consecutive <br><br> and trailing empty block
+    input.textContent = '@';
+    setCaretEnd(input);
+    fireEvent.input(input);
+    input.textContent = '@op';
+    setCaretEnd(input);
+    fireEvent.input(input);
+    await waitFor(() => {
+      expect(view.getByTestId('mock-at-picker-open-manager')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('mock-at-picker-open-manager'));
+    input.innerHTML = 'Before<br><br>After<div><br></div>';
+    fireEvent.input(input);
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-tab-sameServer')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
+    fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_ops_brain'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('quick-collab-modal')).toBeNull();
+    });
+    expect(readComposerElementText(input, { preserveEditingLines: true })).toBe(`Before\n\nAfter\n${ref2} `);
   });
 });

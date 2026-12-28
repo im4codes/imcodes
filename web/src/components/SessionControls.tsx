@@ -11268,7 +11268,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return applyButtonPickerInsertion(marker, options.savedButtonSelection);
     }
     const el = divRef.current;
-    const text = el ? readComposerElementText(el) : '';
+    const text = el
+      ? readComposerElementText(el, options?.preserveTrailingText ? { preserveEditingLines: true } : undefined)
+      : '';
     const before = options?.preserveTrailingText ? text : text.replace(TRAILING_AT_TRIGGER_RE, '');
     const nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
     if (el) {
