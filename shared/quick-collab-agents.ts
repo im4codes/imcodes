@@ -1225,7 +1225,9 @@ export interface ParsedQuickCollabInboundMessage {
 const QC_FROM_LINE_RE = /^From:\s+(.+?)\s+\/\s+(.+?)\s+\(serverId=([^,\s)]+),\s*session=([^)\s]+)\)$/;
 const QC_TO_LINE_RE = /^To:\s+@(.+?)\s+\(([^)]+)\)$/;
 const QC_HOST_LINE_RE = /^Host:\s+@?(.+?)\s+\(serverId=([^,\s)]+),\s*session=([^)\s]+)\)$/;
+const QC_LEGACY_MIRROR_LINE = 'Your final reply for this turn will be mirrored back to the origin window automatically. Answer directly and concisely; do not manually echo the same reply back unless explicitly asked.';
 const QC_CONTRACT_HEADER_PREFIX = `[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`;
+const QC_RESERVED_TAG_PREFIX_RE = /^(?:<\/?imcodes-(?:quick-collab-inbound|group-roster|group-recent-context)(?=[\s>]|$)|<\/imcodes-)/;
 
 function parseQuickCollabToMeta(metaRaw: string): {
   correlationId: string;
@@ -1260,7 +1262,8 @@ function parseQuickCollabToMeta(metaRaw: string): {
 /**
  * Parse both slim and legacy verbose `<imcodes-quick-collab-inbound>` envelopes.
  * Fails closed (`null`) if the wrapper is not anchored at the start, lacks a
- * valid closing tag, or is missing structured `From:` / `To:` metadata.
+ * valid closing tag, contains unknown/unclosed/nested protocol tags inside the
+ * metadata area, or is missing structured `From:` / `To:` metadata.
  */
 export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabInboundMessage | null {
   if (typeof text !== 'string' || !text.includes(QUICK_COLLAB_INBOUND_OPEN_TAG)) return null;
@@ -1271,6 +1274,8 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
   const closeNeedle = `\n${QUICK_COLLAB_INBOUND_CLOSE_TAG}`;
   const closeIdx = trimmedStart.indexOf(closeNeedle, QUICK_COLLAB_INBOUND_OPEN_TAG.length);
   if (closeIdx === -1) return null;
+  const afterClose = closeIdx + closeNeedle.length;
+  if (afterClose < trimmedStart.length && trimmedStart[afterClose] !== '\n') return null;
 
   const innerLines = trimmedStart
     .slice(QUICK_COLLAB_INBOUND_OPEN_TAG.length + 1, closeIdx)
@@ -1287,44 +1292,73 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
   let hostAlias: string | undefined;
   let hostServerId: string | undefined;
   let hostSessionKey: string | undefined;
+  let sawLegacyMirror = false;
   for (let i = 2; i < innerLines.length; i += 1) {
     const line = innerLines[i]!.trim();
     if (!line) continue;
+    if (line === QC_LEGACY_MIRROR_LINE) {
+      if (sawLegacyMirror) return null;
+      sawLegacyMirror = true;
+      continue;
+    }
     const hostMatch = QC_HOST_LINE_RE.exec(line);
-    if (hostMatch) {
+    if (hostMatch && !hostServerId) {
       hostAlias = hostMatch[1]!.trim();
       hostServerId = hostMatch[2]!.trim();
       hostSessionKey = hostMatch[3]!.trim();
+      continue;
     }
+    // Fail closed on any unknown, unclosed, or nested tag/line in the metadata block.
+    return null;
   }
 
-  let cursor = closeIdx + closeNeedle.length;
+  let cursor = afterClose;
   let rosterLines: string[] | undefined;
   let recentContextLines: string[] | undefined;
 
   const consumeOptionalBlock = (
-    openPrefix: string,
+    tagName: 'imcodes-group-roster' | 'imcodes-group-recent-context',
     closeTag: string,
-  ): string[] | undefined => {
+  ): { matched: false } | { matched: true; invalid: true } | { matched: true; invalid: false; lines: string[] } => {
     const probe = trimmedStart.slice(cursor);
-    if (!probe.startsWith('\n')) return undefined;
+    if (!probe.startsWith('\n')) return { matched: false };
     const afterNl = probe.slice(1);
-    if (!afterNl.startsWith(openPrefix)) return undefined;
+    const openPrefix = `<${tagName}`;
+    if (!afterNl.startsWith(openPrefix)) return { matched: false };
+    const boundaryChar = afterNl[openPrefix.length];
+    // Require exact tag-name boundary (`>` or whitespace) — reject `<imcodes-group-rosterfoo>`.
+    if (boundaryChar !== '>' && boundaryChar !== ' ' && boundaryChar !== '\t') {
+      return { matched: true, invalid: true };
+    }
     const openEnd = afterNl.indexOf('>');
-    if (openEnd === -1) return undefined;
+    const firstNewline = afterNl.indexOf('\n');
+    if (openEnd === -1 || (firstNewline !== -1 && openEnd > firstNewline)) {
+      return { matched: true, invalid: true };
+    }
     const closeTagIdx = afterNl.indexOf(`\n${closeTag}`, openEnd + 1);
-    if (closeTagIdx === -1) return undefined;
-    const bodyLines = afterNl
-      .slice(openEnd + 1, closeTagIdx)
+    if (closeTagIdx === -1) return { matched: true, invalid: true };
+    const afterBlockClose = closeTagIdx + 1 + closeTag.length;
+    if (afterBlockClose < afterNl.length && afterNl[afterBlockClose] !== '\n') {
+      return { matched: true, invalid: true };
+    }
+    const rawBlockBody = afterNl.slice(openEnd + 1, closeTagIdx);
+    if (rawBlockBody.includes('<imcodes-') || rawBlockBody.includes('</imcodes-')) {
+      return { matched: true, invalid: true };
+    }
+    const bodyLines = rawBlockBody
       .split('\n')
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
-    cursor += 1 + closeTagIdx + 1 + closeTag.length;
-    return bodyLines;
+    cursor += 1 + afterBlockClose;
+    return { matched: true, invalid: false, lines: bodyLines };
   };
 
   // Optional <imcodes-group-roster[ ...]>...</imcodes-group-roster>
-  rosterLines = consumeOptionalBlock('<imcodes-group-roster', QUICK_COLLAB_ROSTER_CLOSE_TAG);
+  const rosterBlock = consumeOptionalBlock('imcodes-group-roster', QUICK_COLLAB_ROSTER_CLOSE_TAG);
+  if (rosterBlock.matched) {
+    if (rosterBlock.invalid) return null;
+    rosterLines = rosterBlock.lines;
+  }
 
   // Optional legacy [Contract: quick_collab_group_v1] block (ends before blank line or next XML block).
   {
@@ -1334,6 +1368,11 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
       const len = probe.length;
       while (pos < len) {
         const nl = probe.indexOf('\n', pos);
+        const lineEnd = nl === -1 ? len : nl;
+        const line = probe.slice(pos, lineEnd);
+        if (line.includes('<imcodes-') || line.includes('</imcodes-')) {
+          return null;
+        }
         if (nl === -1) {
           pos = len;
           break;
@@ -1350,25 +1389,26 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
   }
 
   // Optional <imcodes-group-recent-context ...>...</imcodes-group-recent-context>
-  recentContextLines = consumeOptionalBlock('<imcodes-group-recent-context', QUICK_COLLAB_RECENT_CONTEXT_CLOSE_TAG);
+  const recentBlock = consumeOptionalBlock('imcodes-group-recent-context', QUICK_COLLAB_RECENT_CONTEXT_CLOSE_TAG);
+  if (recentBlock.matched) {
+    if (recentBlock.invalid) return null;
+    recentContextLines = recentBlock.lines;
+  }
 
   // Envelope must end cleanly at EOF or blank-line separator `\n\n`.
   const rest = trimmedStart.slice(cursor);
   let body = '';
-  let rawEnvelope = trimmedStart.slice(0, cursor);
-  if (rest.length === 0) {
+  const rawEnvelope = trimmedStart.slice(0, cursor);
+  if (rest.length === 0 || rest === '\n') {
     body = '';
   } else if (rest.startsWith('\n\n')) {
     body = rest.slice(2);
-  } else if (rest === '\n') {
-    body = '';
-  } else {
-    // Allow legacy single-newline separation only if no unparsed trailing wrapper follows;
-    // otherwise fail closed on malformed envelopes.
-    if (rest.startsWith('\n<imcodes-')) return null;
-    if (!rest.startsWith('\n')) return null;
+  } else if (rest.startsWith('\n')) {
+    const firstBodyLine = rest.slice(1).split('\n', 1)[0] ?? '';
+    if (QC_RESERVED_TAG_PREFIX_RE.test(firstBodyLine.trimStart())) return null;
     body = rest.slice(1);
-    rawEnvelope = trimmedStart.slice(0, cursor);
+  } else {
+    return null;
   }
 
   return {

@@ -999,6 +999,13 @@ function isSkillsOnlyStartupArtifact(artifact: TransportMemoryRecallArtifact | n
   return artifact.items.length > 0 && artifact.items.every((item) => item.id.startsWith('skill:'));
 }
 
+let quickCollabRosterInvalidator: ((sessionKey: string) => void) | null = null;
+
+/** Register daemon Quick-Collab change-only roster invalidator (avoids import cycles). */
+export function setQuickCollabRosterInvalidator(fn: ((sessionKey: string) => void) | null): void {
+  quickCollabRosterInvalidator = fn;
+}
+
 export class TransportSessionRuntime implements SessionRuntime {
   private incognito = false;
   readonly type = RUNTIME_TYPES.TRANSPORT;
@@ -4238,6 +4245,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._brainContractRegisteredVariant = null;
       this._lastDispatchedNonDeveloperMode = undefined;
       this._registeredSystemContractSignatures.clear();
+      quickCollabRosterInvalidator?.(this.sessionKey);
     } finally {
       this._initializingProviderSessionId = null;
     }
@@ -8330,6 +8338,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._brainContractRegisteredVariant = null;
     this._lastDispatchedNonDeveloperMode = undefined;
     this._registeredSystemContractSignatures.clear();
+    quickCollabRosterInvalidator?.(this.sessionKey);
   }
 
   private effectiveCompactCapability(): ProviderCapabilities['compact'] {

@@ -56,6 +56,7 @@ import {
   handleQuickCollabThreadClosedFrame,
   handleQuickCollabTimelineEvent,
   invalidateQuickCollabRosterFingerprints,
+  prepareQuickCollabHostRosterPreamble,
   quickCollabDispatchMessageId,
   updateQuickCollabHostRosterCache,
 } from '../../src/daemon/quick-collab.js';
@@ -1586,32 +1587,71 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     const memberA = { serverId: 'srv-2', sessionKey: 'deck_sub_a', kind: 'sub' as const, alias: 'alpha', online: true };
     const memberB = { serverId: 'srv-2', sessionKey: 'deck_sub_b', kind: 'sub' as const, alias: 'beta', online: true };
 
-    // Host change-only preamble
+    // Host change-only preamble: peek MUST NOT commit until caller invokes commit()
     updateQuickCollabHostRosterCache('deck_host_1', {
       serverId: 'srv-1',
       hostLabel: 'Host',
       members: [memberA],
       activeThreadId: 'qct_h1',
     }, 1_000);
+    // Read-only peek & uncommitted prepare preserve roster for retry on same runtimeEpoch
     expect(getCachedQuickCollabHostRosterPreamble('deck_host_1', 'ep-1')).toContain('<imcodes-group-roster threadId=qct_h1 role=host>');
+    const uncommitted = prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-1');
+    expect(uncommitted?.text).toContain('<imcodes-group-roster threadId=qct_h1 role=host>');
+    const retryAfterReject = prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-1');
+    expect(retryAfterReject?.text).toContain('<imcodes-group-roster threadId=qct_h1 role=host>');
+    // Once accepted/enqueued, commit() suppresses unchanged subsequent turns
+    retryAfterReject!.commit();
+    expect(prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-1')).toBeUndefined();
     expect(getCachedQuickCollabHostRosterPreamble('deck_host_1', 'ep-1')).toBeUndefined();
     // Runtime restart (new epoch) re-sends
-    expect(getCachedQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')).toContain('<imcodes-group-roster');
-    expect(getCachedQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')).toBeUndefined();
+    const ep2 = prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-2');
+    expect(ep2?.text).toContain('<imcodes-group-roster');
+    ep2!.commit();
+    expect(prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')).toBeUndefined();
     // Member status change re-sends
     updateQuickCollabHostRosterCache('deck_host_1', {
       serverId: 'srv-1',
       members: [{ ...memberA, online: false }],
     }, 2_000);
-    expect(getCachedQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')).toContain('status=offline');
+    const offline = prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-2');
+    expect(offline?.text).toContain('status=offline');
+    offline!.commit();
     // Clearing to count=0 resets host fingerprint so re-adding identical member re-sends
     handleQuickCollabAgentsUpdatedFrame({ type: 'quick_collab.agents_updated', hostServerId: 'srv-1', hostSessionKey: 'deck_host_1', count: 0 });
-    expect(getCachedQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')).toBeUndefined();
+    expect(prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')).toBeUndefined();
     updateQuickCollabHostRosterCache('deck_host_1', {
       serverId: 'srv-1',
       members: [{ ...memberA, online: false }],
     }, 3_000);
-    expect(getCachedQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')).toContain('status=offline');
+    const readded = prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-2');
+    expect(readded?.text).toContain('status=offline');
+    readded!.commit();
+
+    // Production compaction hook in TransportSessionRuntime invalidates BOTH host and target
+    // fingerprints even when runtimeEpoch stays identical!
+    const fakeProvider = {
+      id: 'claude-code-sdk',
+      capabilities: {},
+      connect: async () => {},
+      disconnect: async () => {},
+      send: async () => {},
+      cancel: async () => {},
+      respondApproval: async () => {},
+      endSession: async () => {},
+      createSession: async () => 'ps-1',
+      refreshSessionSystemText: () => {},
+      onDelta: () => () => undefined,
+      onComplete: () => () => undefined,
+      onError: () => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: () => () => undefined,
+      onUsage: () => () => undefined,
+      onToolCall: () => () => undefined,
+    } as unknown as TransportProvider;
+    const hostRt = new TransportSessionRuntime(fakeProvider, 'deck_host_1');
+    (hostRt as unknown as { reinjectAfterCompaction: (reason: 'compaction') => void }).reinjectAfterCompaction('compaction');
+    expect(prepareQuickCollabHostRosterPreamble('deck_host_1', 'ep-2')?.text).toContain('<imcodes-group-roster threadId=qct_h1 role=host>');
 
     // Target delivery change-only roster
     const sentTexts: string[] = [];
@@ -1670,10 +1710,16 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(await deliverQuickCollabPayload({ ...basePayload, messageId: 'qcm_ro_5', threadId: 'qct_ro_2', roster: [memberA, memberB], body: 'msg 5' }, deps)).toBe('delivered');
     expect(sentTexts[4]).toContain('<imcodes-group-roster threadId=qct_ro_2>');
 
-    // Explicit invalidation re-sends
-    invalidateQuickCollabRosterFingerprints('deck_sub_target');
+    // Explicit invalidation via real TransportSessionRuntime compaction hook re-sends target roster on same epoch
+    const targetRt = new TransportSessionRuntime(fakeProvider, 'deck_sub_target');
+    (targetRt as unknown as { reinjectAfterCompaction: (reason: 'compaction') => void }).reinjectAfterCompaction('compaction');
     expect(await deliverQuickCollabPayload({ ...basePayload, messageId: 'qcm_ro_6', threadId: 'qct_ro_2', roster: [memberA, memberB], body: 'msg 6' }, deps)).toBe('delivered');
     expect(sentTexts[5]).toContain('<imcodes-group-roster threadId=qct_ro_2>');
+
+    // Explicit helper invalidation also re-sends
+    invalidateQuickCollabRosterFingerprints('deck_sub_target');
+    expect(await deliverQuickCollabPayload({ ...basePayload, messageId: 'qcm_ro_7', threadId: 'qct_ro_2', roster: [memberA, memberB], body: 'msg 7' }, deps)).toBe('delivered');
+    expect(sentTexts[6]).toContain('<imcodes-group-roster threadId=qct_ro_2>');
 
     // Host display label prefers label -> projectName -> extracted project, never raw deck_cd_brain
     updateQuickCollabHostRosterCache('deck_cd_brain', {
@@ -1758,11 +1804,84 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(parsedLegacy?.body).not.toContain(QUICK_COLLAB_GROUP_CONTRACT_ID);
     expect(classifyUserMessageOrigin({ text: legacyVerbose })).toBe(CHAT_MESSAGE_ORIGINS.AGENT);
 
-    // Fail-closed cases
+    // Fail-closed cases (all malformed / unclosed / nested tag variants)
     const quotedMidMessage = `User asking about ${QUICK_COLLAB_INBOUND_OPEN_TAG}\nFrom: a / b (serverId=s1, session=deck_x)\nTo: @c (correlationId=q1)\n${QUICK_COLLAB_INBOUND_CLOSE_TAG}\n\nbody`;
     expect(parseQuickCollabInboundMessage(quotedMidMessage)).toBeNull();
     expect(classifyUserMessageOrigin({ text: quotedMidMessage })).toBe(CHAT_MESSAGE_ORIGINS.USER);
     expect(parseQuickCollabInboundMessage(`${QUICK_COLLAB_INBOUND_OPEN_TAG}\nFrom: a / b (serverId=s1, session=deck_x)`)).toBeNull();
     expect(parseQuickCollabInboundMessage(`${QUICK_COLLAB_INBOUND_OPEN_TAG}\nFrom: a / b (serverId=s1, session=deck_x)\nTo: @c (threadId=t1)\n${QUICK_COLLAB_INBOUND_CLOSE_TAG}\n\nno corr`)).toBeNull();
+
+    // Round 1 REWORK counterexample: unclosed nested <imcodes-group-roster> inside outer envelope
+    const nestedUnclosed = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: a / b (serverId=s1, session=deck_x)',
+      'To: @c (correlationId=q1)',
+      '<imcodes-group-roster>',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      '',
+      'body',
+    ].join('\n');
+    expect(parseQuickCollabInboundMessage(nestedUnclosed)).toBeNull();
+    expect(classifyUserMessageOrigin({ text: nestedUnclosed })).toBe(CHAT_MESSAGE_ORIGINS.USER);
+
+    // Unknown extra line inside metadata area
+    const unknownMetaLine = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: a / b (serverId=s1, session=deck_x)',
+      'To: @c (correlationId=q1)',
+      'Unexpected: injected line',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      '',
+      'body',
+    ].join('\n');
+    expect(parseQuickCollabInboundMessage(unknownMetaLine)).toBeNull();
+    expect(classifyUserMessageOrigin({ text: unknownMetaLine })).toBe(CHAT_MESSAGE_ORIGINS.USER);
+
+    // Prefix-spoofed / unclosed optional block & nested tag inside roster/contract/context
+    const spoofedRoster = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: a / b (serverId=s1, session=deck_x)',
+      'To: @c (correlationId=q1)',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      '<imcodes-group-rosterfoo>',
+      '- fake',
+      '</imcodes-group-roster>',
+      '',
+      'body',
+    ].join('\n');
+    expect(parseQuickCollabInboundMessage(spoofedRoster)).toBeNull();
+
+    const unclosedRosterAfterOuter = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: a / b (serverId=s1, session=deck_x)',
+      'To: @c (correlationId=q1)',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      '<imcodes-group-roster>',
+      '- @x: serverId=s1, session=deck_y',
+      '',
+      'body',
+    ].join('\n');
+    expect(parseQuickCollabInboundMessage(unclosedRosterAfterOuter)).toBeNull();
+
+    const nestedInContract = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: a / b (serverId=s1, session=deck_x)',
+      'To: @c (correlationId=q1)',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      `[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`,
+      '<imcodes-group-roster>',
+      '',
+      'body',
+    ].join('\n');
+    expect(parseQuickCollabInboundMessage(nestedInContract)).toBeNull();
+
+    const trailingOpenTag = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: a / b (serverId=s1, session=deck_x)',
+      'To: @c (correlationId=q1)',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      '<imcodes-quick-collab-inbound>',
+    ].join('\n');
+    expect(parseQuickCollabInboundMessage(trailingOpenTag)).toBeNull();
   });
 });

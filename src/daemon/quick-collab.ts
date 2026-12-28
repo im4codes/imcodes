@@ -35,6 +35,7 @@ import {
   type SessionDispatchMessageResult,
 } from './session-dispatch.js';
 import { setQuickCollabResendRestoreHook } from './transport-resend-queue.js';
+import { setQuickCollabRosterInvalidator } from '../agent/transport-session-runtime.js';
 import {
   readProcessSharedMachineActivityEpoch,
   readTimelineEventActivityEpoch,
@@ -160,6 +161,12 @@ export function invalidateQuickCollabRosterFingerprints(sessionKey?: string): vo
   clearFingerprintsForSession(lastSentTargetRosterFingerprint, sessionKey);
 }
 
+// Register immediately so in-place compaction / reset / restart inside
+// TransportSessionRuntime invalidates both host and target roster fingerprints.
+setQuickCollabRosterInvalidator((sessionKey) => {
+  invalidateQuickCollabRosterFingerprints(sessionKey);
+});
+
 function pruneSeen(now: number): void {
   for (const [id, exp] of seenDeliveries) {
     if (exp <= now) seenDeliveries.delete(id);
@@ -253,11 +260,21 @@ export function getActiveQuickCollabThreadId(sessionKey: string): string | undef
   return hostRosterCache.get(sessionKey)?.activeThreadId;
 }
 
-export function getCachedQuickCollabHostRosterPreamble(
+export interface PreparedQuickCollabHostRosterPreamble {
+  text: string;
+  /** Call ONLY after the message carrying `text` is confirmed accepted/enqueued/delivered. */
+  commit: () => void;
+}
+
+/**
+ * Prepare a change-only host `<imcodes-group-roster>` preamble WITHOUT marking
+ * it as sent yet. Callers must invoke `commit()` only once the send/enqueue succeeds.
+ */
+export function prepareQuickCollabHostRosterPreamble(
   sessionKey: string,
   runtimeEpoch?: string,
   displayOverride?: { label?: string | null; projectName?: string | null },
-): string | undefined {
+): PreparedQuickCollabHostRosterPreamble | undefined {
   const entry = hostRosterCache.get(sessionKey);
   if (!entry || entry.members.length === 0 || !entry.serverId) return undefined;
   const hostInfo = {
@@ -273,8 +290,21 @@ export function getCachedQuickCollabHostRosterPreamble(
   const fp = computeQuickCollabRosterFingerprint(hostInfo, entry.members, opts);
   const fpKey = `${sessionKey}\0${runtimeEpoch ?? ''}`;
   if (lastSentHostRosterFingerprint.get(fpKey) === fp) return undefined;
-  setBoundedFingerprint(lastSentHostRosterFingerprint, fpKey, fp);
-  return buildQuickCollabGroupRosterPreamble(hostInfo, entry.members, opts);
+  return {
+    text: buildQuickCollabGroupRosterPreamble(hostInfo, entry.members, opts),
+    commit: () => {
+      setBoundedFingerprint(lastSentHostRosterFingerprint, fpKey, fp);
+    },
+  };
+}
+
+/** Read-only peek of the change-only host roster preamble (does not commit fingerprint). */
+export function getCachedQuickCollabHostRosterPreamble(
+  sessionKey: string,
+  runtimeEpoch?: string,
+  displayOverride?: { label?: string | null; projectName?: string | null },
+): string | undefined {
+  return prepareQuickCollabHostRosterPreamble(sessionKey, runtimeEpoch, displayOverride)?.text;
 }
 
 /** Refresh a host window's cached group roster asynchronously (never blocks session.send). */

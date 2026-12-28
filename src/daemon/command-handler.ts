@@ -141,7 +141,7 @@ import {
 import {
   closeQuickCollabThreadHttp,
   getActiveQuickCollabThreadId,
-  getCachedQuickCollabHostRosterPreamble,
+  prepareQuickCollabHostRosterPreamble,
 } from './quick-collab.js';
 import {
   recordFsWorkerMetric,
@@ -7116,12 +7116,13 @@ async function handleSendBound(
         sanitizeResolvedQuickCollabAgents((cmd as Record<string, unknown>)[QUICK_COLLAB_SEND_FIELD]),
         preferenceServerId,
       );
-  const hostGroupRosterPreamble = isControlOrVerbatimCommand
+  const hostGroupRoster = isControlOrVerbatimCommand
     ? undefined
-    : getCachedQuickCollabHostRosterPreamble(sessionName, record?.runtimeEpoch, {
+    : prepareQuickCollabHostRosterPreamble(sessionName, record?.runtimeEpoch, {
         label: record?.label,
         projectName: record?.projectName,
       });
+  const hostGroupRosterPreamble = hostGroupRoster?.text;
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;
@@ -7263,6 +7264,7 @@ async function handleSendBound(
       }
       return;
     }
+    hostGroupRoster?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface a user-visible warning when
     // the resend queue overflow drops the oldest entry. Previously the
@@ -7394,6 +7396,7 @@ async function handleSendBound(
       }
       return;
     }
+    hostGroupRoster?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface droppedOldest the same way as
     // the no-runtime branch above.
@@ -7641,6 +7644,7 @@ async function handleSendBound(
             : (sendMetadata
                 ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
                 : transportRuntime.send(displayText, effectiveId)));
+      hostGroupRoster?.commit();
       authorityBinding.dispatchOutcome = result === 'queued' ? 'queued' : 'sent';
       if (shouldTrackSupervisionTaskRun && supervisionSnapshot) {
         // A busy-turn Append is an extension of the task already being
@@ -7790,7 +7794,10 @@ async function handleSendBound(
         }
       : undefined;
     await sendProcessSessionMessage(sessionName, finalText, attachments, {
-      onTyped: () => authorityBinding.current?.typed(),
+      onTyped: () => {
+        authorityBinding.current?.typed();
+        if (!isVerbatimRequested) hostGroupRoster?.commit();
+      },
       originalText: displayText,
       ...((processAgentPreamble && !isVerbatimRequested) ? { agentMessagePreamble: processAgentPreamble } : {}),
       commandId: effectiveId,
