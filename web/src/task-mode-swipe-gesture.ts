@@ -1,6 +1,14 @@
 import { useEffect, useRef } from 'preact/hooks';
 import { isMobileNavigationGestureActive, isSwipeBackEdgeTouch } from './mobile-navigation-gestures.js';
 import {
+  PRIMARY_SURFACES,
+  resolvePrimarySurfaceOverlaySelector,
+  resolvePrimarySurfaceSwipeDirection,
+  resolvePrimarySurfaceSwipeTarget,
+  type PrimarySurface,
+  type PrimarySurfaceSwipeDirection,
+} from './primary-surface-navigation.js';
+import {
   collectTouchTargets,
   hasPinchBlockingOverlay,
   isPinchTaskModeEligibleTarget,
@@ -21,8 +29,10 @@ export const SWIPE_VIEWPORT_DISTANCE_RATIO = 0.28;
 
 export interface SwipeGestureProgress {
   active: boolean;
-  direction: 'enter' | 'exit';
+  direction: PrimarySurfaceSwipeDirection;
   swipeSign?: 1 | -1;
+  fromSurface?: PrimarySurface;
+  targetSurface?: PrimarySurface;
   progress: number;
   armed: boolean;
   triggered: boolean;
@@ -104,13 +114,14 @@ function resolveSwipeViewportWidth(doc?: Document, explicitWidth?: number): numb
 export interface TaskModeSwipeReservationOptions {
   enabled: boolean;
   inTaskMode: boolean;
+  activeSurface?: PrimarySurface;
   document?: Document;
   viewportWidth?: number;
 }
 
 /**
  * Shared arbitration predicate determining whether a 1-finger touchstart sequence should be
- * reserved exclusively for the Task Mode edge-swipe / overlay-exit recognizer instead of
+ * reserved exclusively for the 3-surface circular swipe recognizer instead of
  * mobile workspace tab/server navigation or in-card cancel gestures.
  */
 export function canReserveTaskModeSwipeStart(
@@ -127,8 +138,10 @@ export function canReserveTaskModeSwipeStart(
   const touchTarget = touch.target ?? target ?? null;
 
   const viewportWidth = resolveSwipeViewportWidth(doc, options.viewportWidth);
+  const currentSurface: PrimarySurface = options.activeSurface
+    ?? (options.inTaskMode ? PRIMARY_SURFACES.TASK_MODE : PRIMARY_SURFACES.WORKSPACE);
 
-  if (!options.inTaskMode) {
+  if (currentSurface === PRIMARY_SURFACES.WORKSPACE) {
     const inLeftEdge = Number.isFinite(touch.clientX)
       && touch.clientX >= 0
       && touch.clientX <= SWIPE_LEFT_EDGE_ZONE_PX;
@@ -157,8 +170,9 @@ export function canReserveTaskModeSwipeStart(
     return false;
   }
 
+  const overlaySelector = resolvePrimarySurfaceOverlaySelector(currentSurface);
   const el = resolveTouchElement(touchTarget) ?? resolveTouchElement(target);
-  const overlayEl = el?.closest('.global-task-mode-overlay') ?? null;
+  const overlayEl = overlaySelector ? (el?.closest(overlaySelector) ?? null) : null;
   if (!overlayEl) return false;
   if (hasHorizontallyScrollableAncestor(touchTarget, overlayEl)) return false;
 
@@ -178,38 +192,48 @@ export function canReserveTaskModeSwipeStart(
 
 export interface UseTaskModeSwipeGestureOptions {
   enabled: boolean;
-  showTaskMode: boolean;
-  onToggleTaskMode: () => void;
+  showTaskMode?: boolean;
+  activeSurface?: PrimarySurface;
+  onToggleTaskMode?: () => void;
+  onSwitchSurface?: (target: PrimarySurface) => void;
   onSwipeProgress?: (state: SwipeGestureProgress | null) => void;
 }
 
 /**
- * Listen for single-finger Task Mode circular swipe gestures on `document`:
- * - When outside Task Mode: inward drag starting inside either horizontal edge zone (<= 44px from left or right edge).
- * - When inside Task Mode: horizontal drag in either direction (left or right) inside `.global-task-mode-overlay`
- *   (yielding to horizontal scrollers and non-edge swipeable card swipes).
+ * Listen for single-finger 3-surface circular swipe gestures on `document`:
+ * - From `workspace`: left edge swipe right (1) -> `task_mode`, right edge swipe left (-1) -> `work_reports`.
+ * - From `task_mode`: swipe left (-1) -> `workspace`, swipe right (1) -> `work_reports`.
+ * - From `work_reports`: swipe right (1) -> `workspace`, swipe left (-1) -> `task_mode`.
  * Vertical scrolling is never prevented (`preventDefault` is called only after horizontal intent locks).
  */
 export function useTaskModeSwipeGesture({
   enabled,
-  showTaskMode,
+  showTaskMode = false,
+  activeSurface,
   onToggleTaskMode,
+  onSwitchSurface,
   onSwipeProgress,
 }: UseTaskModeSwipeGestureOptions): void {
   const enabledRef = useRef(enabled);
   const showTaskModeRef = useRef(showTaskMode);
+  const activeSurfaceRef = useRef<PrimarySurface | undefined>(activeSurface);
   const onToggleRef = useRef(onToggleTaskMode);
+  const onSwitchSurfaceRef = useRef(onSwitchSurface);
   const onSwipeProgressRef = useRef(onSwipeProgress);
   const hasActiveProgressRef = useRef(false);
 
   enabledRef.current = enabled;
   showTaskModeRef.current = showTaskMode;
+  activeSurfaceRef.current = activeSurface;
   onToggleRef.current = onToggleTaskMode;
+  onSwitchSurfaceRef.current = onSwitchSurface;
   onSwipeProgressRef.current = onSwipeProgress;
 
   const gestureRef = useRef<{
     identifier: number | undefined;
-    direction: 'enter' | 'exit';
+    fromSurface: PrimarySurface;
+    threeSurfaceMode: boolean;
+    direction: PrimarySurfaceSwipeDirection;
     swipeSign: 1 | -1 | null;
     startX: number;
     startY: number;
@@ -269,21 +293,47 @@ export function useTaskModeSwipeGesture({
       clearProgress();
     };
 
+    const buildProgressPayload = (
+      gesture: NonNullable<typeof gestureRef.current>,
+      swipeSign: 1 | -1,
+      fields: { active: boolean; progress: number; armed: boolean; triggered: boolean },
+    ): SwipeGestureProgress => {
+      if (gesture.threeSurfaceMode) {
+        const targetSurface = resolvePrimarySurfaceSwipeTarget(gesture.fromSurface, swipeSign);
+        const direction = resolvePrimarySurfaceSwipeDirection(gesture.fromSurface, targetSurface);
+        return {
+          ...fields,
+          direction,
+          swipeSign,
+          fromSurface: gesture.fromSurface,
+          targetSurface,
+        };
+      }
+      return {
+        ...fields,
+        direction: gesture.direction,
+        swipeSign,
+      };
+    };
+
     const commitArmedSwipe = (gesture: NonNullable<typeof gestureRef.current>) => {
       gesture.triggered = true;
       gesture.armed = false;
       hasActiveProgressRef.current = false;
       triggerHaptic('success', 18);
       const swipeSign: 1 | -1 = gesture.swipeSign ?? (gesture.direction === 'enter' ? 1 : -1);
-      onSwipeProgressRef.current?.({
+      const payload = buildProgressPayload(gesture, swipeSign, {
         active: false,
-        direction: gesture.direction,
-        swipeSign,
         progress: 1,
         armed: true,
         triggered: true,
       });
-      onToggleRef.current();
+      onSwipeProgressRef.current?.(payload);
+      if (onSwitchSurfaceRef.current) {
+        onSwitchSurfaceRef.current(resolvePrimarySurfaceSwipeTarget(gesture.fromSurface, swipeSign));
+      } else {
+        onToggleRef.current?.();
+      }
     };
 
     const handleTouchCancel = (e: TouchEvent) => {
@@ -324,10 +374,14 @@ export function useTaskModeSwipeGesture({
         resetSequence();
       }
 
+      const threeSurfaceMode = activeSurfaceRef.current !== undefined || onSwitchSurfaceRef.current !== undefined;
+      const fromSurface: PrimarySurface = activeSurfaceRef.current
+        ?? (showTaskModeRef.current ? PRIMARY_SURFACES.TASK_MODE : PRIMARY_SURFACES.WORKSPACE);
       if (
         !canReserveTaskModeSwipeStart(e.target, e.touches, {
           enabled: enabledRef.current,
-          inTaskMode: showTaskModeRef.current,
+          inTaskMode: fromSurface !== PRIMARY_SURFACES.WORKSPACE,
+          activeSurface: fromSurface,
           document,
         })
       ) {
@@ -339,10 +393,10 @@ export function useTaskModeSwipeGesture({
 
       const touch = e.touches[0];
       if (!touch) return;
-      const inTaskMode = showTaskModeRef.current;
+      const inOverlay = fromSurface !== PRIMARY_SURFACES.WORKSPACE;
       const viewportWidth = resolveSwipeViewportWidth(document);
       let initialSwipeSign: 1 | -1 | null = null;
-      if (!inTaskMode) {
+      if (!inOverlay) {
         const inLeftEdge = touch.clientX <= SWIPE_LEFT_EDGE_ZONE_PX;
         const inRightEdge = touch.clientX >= Math.max(0, viewportWidth - SWIPE_RIGHT_EDGE_ZONE_PX);
         initialSwipeSign = inLeftEdge && (!inRightEdge || touch.clientX <= viewportWidth / 2) ? 1 : -1;
@@ -351,7 +405,9 @@ export function useTaskModeSwipeGesture({
       trackTargetReleases(e);
       gestureRef.current = {
         identifier: touch.identifier,
-        direction: inTaskMode ? 'exit' : 'enter',
+        fromSurface,
+        threeSurfaceMode,
+        direction: inOverlay ? 'exit' : 'enter',
         swipeSign: initialSwipeSign,
         startX: touch.clientX,
         startY: touch.clientY,
@@ -430,14 +486,12 @@ export function useTaskModeSwipeGesture({
         triggerHaptic('light', 10);
       }
 
-      emitProgress({
+      emitProgress(buildProgressPayload(gesture, swipeSign, {
         active: true,
-        direction: gesture.direction,
-        swipeSign,
         progress: gesture.armed ? 1 : rawProgress,
         armed: gesture.armed,
         triggered: false,
-      });
+      }));
     };
 
     document.addEventListener('touchstart', handleTouchStart, { capture: true, passive: true });

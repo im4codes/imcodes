@@ -2,6 +2,11 @@ import { forwardRef, memo } from 'preact/compat';
 import { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { RefObject } from 'preact';
+import {
+  PRIMARY_SURFACES,
+  type PrimarySurface,
+  type PrimarySurfaceSwipeDirection,
+} from '../primary-surface-navigation.js';
 import type { PinchGestureProgress } from '../task-mode-pinch-gesture.js';
 import type { SwipeGestureProgress } from '../task-mode-swipe-gesture.js';
 
@@ -16,9 +21,10 @@ export interface TaskModeGestureHudHandle {
 export interface TaskModeGestureHudProps {
   layoutRef: RefObject<HTMLDivElement>;
   showTaskMode: boolean;
+  activeSurface?: PrimarySurface;
   onPinchStart?: () => void;
   onPinchTrigger?: (state: PinchGestureProgress) => void;
-  onSwipeStart?: (direction: 'enter' | 'exit', swipeSign: 1 | -1) => void;
+  onSwipeStart?: (direction: PrimarySurfaceSwipeDirection, swipeSign: 1 | -1, targetSurface?: PrimarySurface) => void;
   onSwipeTrigger?: (state: SwipeGestureProgress, swipeSign: 1 | -1) => void;
 }
 
@@ -27,17 +33,20 @@ type HudState =
     kind: 'pinch';
     armed: boolean;
     inTaskMode: boolean;
+    activeSurface?: PrimarySurface;
   }
   | {
     kind: 'swipe';
-    direction: 'enter' | 'exit';
+    direction: PrimarySurfaceSwipeDirection;
     swipeSign: 1 | -1;
     armed: boolean;
     inTaskMode: boolean;
+    fromSurface?: PrimarySurface;
+    targetSurface?: PrimarySurface;
   };
 
 /**
- * Isolated Task Mode pinch/swipe HUD + rAF-coalesced DOM CSS variable controller.
+ * Isolated 3-surface pinch/swipe HUD + rAF-coalesced DOM CSS variable controller.
  * Keeps 60/120Hz `touchmove` progress updates completely out of root `App` state so
  * active drags never re-render the workspace or overlay subtrees.
  */
@@ -46,6 +55,7 @@ export const TaskModeGestureHud = memo(
     {
       layoutRef,
       showTaskMode,
+      activeSurface,
       onPinchStart,
       onPinchTrigger,
       onSwipeStart,
@@ -57,12 +67,14 @@ export const TaskModeGestureHud = memo(
     const [hudState, setHudState] = useState<HudState | null>(null);
     const hudStateRef = useRef<HudState | null>(null);
     const showTaskModeRef = useRef(showTaskMode);
+    const activeSurfaceRef = useRef<PrimarySurface | undefined>(activeSurface);
     const onPinchStartRef = useRef(onPinchStart);
     const onPinchTriggerRef = useRef(onPinchTrigger);
     const onSwipeStartRef = useRef(onSwipeStart);
     const onSwipeTriggerRef = useRef(onSwipeTrigger);
 
     showTaskModeRef.current = showTaskMode;
+    activeSurfaceRef.current = activeSurface;
     onPinchStartRef.current = onPinchStart;
     onPinchTriggerRef.current = onPinchTrigger;
     onSwipeStartRef.current = onSwipeStart;
@@ -132,7 +144,12 @@ export const TaskModeGestureHud = memo(
     const clearSwipeLayoutVars = useCallback(() => {
       const el = layoutRef.current;
       if (!el) return;
-      el.classList.remove('is-swiping-task-mode', 'is-swiping-task-mode-enter', 'is-swiping-task-mode-exit');
+      el.classList.remove(
+        'is-swiping-task-mode',
+        'is-swiping-task-mode-enter',
+        'is-swiping-task-mode-exit',
+        'is-swiping-task-mode-switch',
+      );
       el.style.removeProperty('--swipe-task-progress');
       el.style.removeProperty('--swipe-task-sign');
     }, [layoutRef]);
@@ -181,7 +198,10 @@ export const TaskModeGestureHud = memo(
       }
 
       const prev = hudStateRef.current;
-      const inTaskMode = showTaskModeRef.current;
+      const currentSurface = activeSurfaceRef.current;
+      const inTaskMode = currentSurface
+        ? currentSurface !== PRIMARY_SURFACES.WORKSPACE
+        : showTaskModeRef.current;
       if (prev?.kind !== 'pinch') {
         clearSwipeLayoutVars();
         onPinchStartRef.current?.();
@@ -202,11 +222,17 @@ export const TaskModeGestureHud = memo(
       const clampedProgress = Math.min(1, Math.max(0, state.progress));
       scheduleProgressApply('pinch', clampedProgress);
 
-      if (prev?.kind !== 'pinch' || prev.armed !== state.armed || prev.inTaskMode !== inTaskMode) {
+      if (
+        prev?.kind !== 'pinch'
+        || prev.armed !== state.armed
+        || prev.inTaskMode !== inTaskMode
+        || prev.activeSurface !== currentSurface
+      ) {
         const nextHud: HudState = {
           kind: 'pinch',
           armed: state.armed,
           inTaskMode,
+          ...(currentSurface !== undefined ? { activeSurface: currentSurface } : {}),
         };
         hudStateRef.current = nextHud;
         setHudState(nextHud);
@@ -239,15 +265,23 @@ export const TaskModeGestureHud = memo(
       }
 
       const prev = hudStateRef.current;
-      const inTaskMode = showTaskModeRef.current;
+      const currentSurface = state.fromSurface ?? activeSurfaceRef.current;
+      const inTaskMode = currentSurface
+        ? currentSurface !== PRIMARY_SURFACES.WORKSPACE
+        : showTaskModeRef.current;
       if (prev?.kind !== 'swipe') {
         clearPinchLayoutVars();
-        onSwipeStartRef.current?.(state.direction, swipeSign);
+        if (state.targetSurface !== undefined) {
+          onSwipeStartRef.current?.(state.direction, swipeSign, state.targetSurface);
+        } else {
+          onSwipeStartRef.current?.(state.direction, swipeSign);
+        }
       }
       if (el) {
         el.classList.add('is-swiping-task-mode');
         el.classList.toggle('is-swiping-task-mode-enter', state.direction === 'enter');
         el.classList.toggle('is-swiping-task-mode-exit', state.direction === 'exit');
+        el.classList.toggle('is-swiping-task-mode-switch', state.direction === 'switch');
         if (prev?.kind !== 'swipe' || prev.swipeSign !== swipeSign) {
           el.style.setProperty('--swipe-task-sign', String(swipeSign));
         }
@@ -262,6 +296,8 @@ export const TaskModeGestureHud = memo(
         || prev.swipeSign !== swipeSign
         || prev.armed !== state.armed
         || prev.inTaskMode !== inTaskMode
+        || prev.fromSurface !== state.fromSurface
+        || prev.targetSurface !== state.targetSurface
       ) {
         const nextHud: HudState = {
           kind: 'swipe',
@@ -269,6 +305,8 @@ export const TaskModeGestureHud = memo(
           swipeSign,
           armed: state.armed,
           inTaskMode,
+          ...(state.fromSurface !== undefined ? { fromSurface: state.fromSurface } : {}),
+          ...(state.targetSurface !== undefined ? { targetSurface: state.targetSurface } : {}),
         };
         hudStateRef.current = nextHud;
         setHudState(nextHud);
@@ -288,15 +326,30 @@ export const TaskModeGestureHud = memo(
     if (!hudState) return null;
 
     const isSwipe = hudState.kind === 'swipe';
-    const label = isSwipe
-      ? (hudState.inTaskMode
-        ? t(hudState.armed ? 'taskMode.swipe_exit_release' : 'taskMode.swipe_exit_keep')
-        : t(hudState.armed ? 'taskMode.swipe_release_to_switch' : 'taskMode.swipe_keep_swiping'))
-      : (hudState.inTaskMode
+    let label: string;
+    if (isSwipe) {
+      if (hudState.targetSurface === PRIMARY_SURFACES.TASK_MODE) {
+        label = t(hudState.armed ? 'taskMode.swipe_to_task_mode_release' : 'taskMode.swipe_to_task_mode_keep');
+      } else if (hudState.targetSurface === PRIMARY_SURFACES.WORK_REPORTS) {
+        label = t(hudState.armed ? 'taskMode.swipe_to_work_reports_release' : 'taskMode.swipe_to_work_reports_keep');
+      } else if (hudState.targetSurface === PRIMARY_SURFACES.WORKSPACE) {
+        label = t(hudState.armed ? 'taskMode.swipe_to_workspace_release' : 'taskMode.swipe_to_workspace_keep');
+      } else {
+        label = hudState.inTaskMode
+          ? t(hudState.armed ? 'taskMode.swipe_exit_release' : 'taskMode.swipe_exit_keep')
+          : t(hudState.armed ? 'taskMode.swipe_release_to_switch' : 'taskMode.swipe_keep_swiping');
+      }
+    } else {
+      const pinchExiting = hudState.activeSurface
+        ? hudState.activeSurface !== PRIMARY_SURFACES.WORKSPACE
+        : hudState.inTaskMode;
+      label = pinchExiting
         ? t(hudState.armed ? 'taskMode.pinch_exit_release' : 'taskMode.pinch_exit_keep')
-        : t(hudState.armed ? 'taskMode.pinch_release_to_switch' : 'taskMode.pinch_keep_pinching'));
+        : t(hudState.armed ? 'taskMode.pinch_release_to_switch' : 'taskMode.pinch_keep_pinching');
+    }
 
     const initialDashOffset = (RING_CIRCUMFERENCE * (1 - latestProgressRef.current)).toFixed(2);
+    const showPreview = isSwipe && (hudState.direction === 'enter' || hudState.direction === 'switch');
 
     return (
       <>
@@ -305,15 +358,17 @@ export const TaskModeGestureHud = memo(
             class={`task-mode-swipe-scrim is-${hudState.direction}${hudState.armed ? ' is-armed' : ''}`}
             data-testid="task-mode-swipe-scrim"
             data-swipe-sign={String(hudState.swipeSign)}
+            data-target-surface={hudState.targetSurface}
             aria-hidden="true"
           />
         )}
 
-        {isSwipe && !hudState.inTaskMode && hudState.direction === 'enter' && (
+        {showPreview && (
           <div
             class={`task-mode-swipe-preview${hudState.swipeSign < 0 ? ' is-from-right' : ' is-from-left'}${hudState.armed ? ' is-armed' : ''}`}
             data-testid="task-mode-swipe-preview"
             data-swipe-sign={String(hudState.swipeSign)}
+            data-target-surface={hudState.targetSurface}
             aria-hidden="true"
           />
         )}
@@ -323,6 +378,7 @@ export const TaskModeGestureHud = memo(
           data-testid="pinch-task-mode-indicator"
           data-gesture={isSwipe ? 'swipe' : 'pinch'}
           data-armed={hudState.armed ? 'true' : 'false'}
+          data-target-surface={isSwipe ? hudState.targetSurface : undefined}
           role="status"
           aria-live="polite"
         >

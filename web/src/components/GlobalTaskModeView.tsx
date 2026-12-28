@@ -118,6 +118,7 @@ export interface GlobalTaskModeViewProps {
   tabOrder?: readonly string[];
   proUnlocked?: boolean;
   initialGroupId?: string | null;
+  onSwitchToWorkReports?: () => void;
 }
 
 type SelectedGroupScope = 'all' | 'mine' | { groupId: string };

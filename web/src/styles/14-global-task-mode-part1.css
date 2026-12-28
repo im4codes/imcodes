@@ -279,16 +279,24 @@
   will-change: transform, opacity;
 }
 
-.global-task-mode-overlay.is-swipe-enter {
+.global-task-mode-overlay.is-swipe-enter,
+.work-reports-overlay.is-swipe-enter {
   animation: global-task-mode-swipe-in 320ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
-.global-task-mode-overlay.is-transition-settled {
+.work-reports-overlay {
+  transform-origin: var(--task-mode-pinch-origin-x, 50%) var(--task-mode-pinch-origin-y, 50%);
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease;
+}
+
+.global-task-mode-overlay.is-transition-settled,
+.work-reports-overlay.is-transition-settled {
   animation: none;
   will-change: auto;
 }
 
-.layout.is-pinching-task-mode .global-task-mode-overlay {
+.layout.is-pinching-task-mode .global-task-mode-overlay,
+.layout.is-pinching-task-mode .work-reports-overlay {
   transition: none;
   transform-origin: var(--pinch-origin-x, 50%) var(--pinch-origin-y, 50%);
   transform: scale(calc(1 - var(--pinch-task-progress, 0) * 0.56));
@@ -296,7 +304,10 @@
   will-change: transform, opacity;
 }
 
-.layout.is-swiping-task-mode-exit .global-task-mode-overlay {
+.layout.is-swiping-task-mode-exit .global-task-mode-overlay,
+.layout.is-swiping-task-mode-exit .work-reports-overlay,
+.layout.is-swiping-task-mode-switch .global-task-mode-overlay,
+.layout.is-swiping-task-mode-switch .work-reports-overlay {
   animation: none;
   transition: none;
   transform: translate3d(calc(var(--swipe-task-progress, 0) * var(--swipe-task-sign, -1) * 100%), 0, 0);
@@ -304,7 +315,8 @@
   will-change: transform, opacity;
 }
 
-.global-task-mode-overlay.is-swipe-exiting {
+.global-task-mode-overlay.is-swipe-exiting,
+.work-reports-overlay.is-swipe-exiting {
   animation: none;
   pointer-events: none;
   transform: translate3d(calc(var(--task-mode-swipe-exit-sign, -1) * 100%), 0, 0);
@@ -328,7 +340,8 @@
   background: rgba(4, 24, 28, 0.78);
 }
 
-.task-mode-swipe-scrim.is-exit {
+.task-mode-swipe-scrim.is-exit,
+.task-mode-swipe-scrim.is-switch {
   z-index: 9988;
   background: rgba(2, 6, 23, 0.72);
   opacity: calc((1 - var(--swipe-task-progress, 0)) * 0.84);
@@ -455,6 +468,9 @@
   .global-task-mode-overlay,
   .global-task-mode-overlay.is-swipe-enter,
   .global-task-mode-overlay.is-swipe-exiting,
+  .work-reports-overlay,
+  .work-reports-overlay.is-swipe-enter,
+  .work-reports-overlay.is-swipe-exiting,
   .layout > .main,
   .layout > .sidebar,
   .layout > .server-icon-bar,
@@ -471,9 +487,14 @@
   .layout.is-swiping-task-mode-exit > .server-icon-bar,
   .layout.is-swipe-returning-task-mode > .main,
   .layout.is-pinching-task-mode .global-task-mode-overlay,
+  .layout.is-pinching-task-mode .work-reports-overlay,
   .layout.is-swiping-task-mode-exit .global-task-mode-overlay,
+  .layout.is-swiping-task-mode-exit .work-reports-overlay,
+  .layout.is-swiping-task-mode-switch .global-task-mode-overlay,
+  .layout.is-swiping-task-mode-switch .work-reports-overlay,
   .task-mode-swipe-scrim,
   .task-mode-swipe-scrim.is-exit,
+  .task-mode-swipe-scrim.is-switch,
   .task-mode-swipe-preview,
   .pinch-task-mode-indicator,
   .pinch-task-mode-indicator.is-armed,

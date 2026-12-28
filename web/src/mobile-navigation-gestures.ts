@@ -194,6 +194,9 @@ const MOBILE_GESTURE_BLOCKING_DOM_SELECTOR = [
   '.modal-backdrop',
   '.daemon-details-backdrop',
   '.global-task-mode-overlay',
+  '.work-reports-overlay',
+  '.work-report-drawer-backdrop.is-open',
+  '.work-plan-modal-backdrop.is-open',
 ].join(', ');
 
 const MOBILE_GESTURE_BOTTOM_CONTROL_SELECTOR = [

@@ -1,6 +1,11 @@
 import { useEffect, useRef } from 'preact/hooks';
-import { hasDomBlockingOverlay } from './keyboard-shortcuts.js';
+import { hasDomBlockingOverlay, hasVisibleDomMatch } from './keyboard-shortcuts.js';
 import { isMobileDevice } from './mobile-device.js';
+import {
+  PRIMARY_SURFACES,
+  resolvePrimarySurfacePinchTarget,
+  type PrimarySurface,
+} from './primary-surface-navigation.js';
 import { triggerHaptic } from './util/haptics.js';
 
 export const PINCH_TASK_MODE_HINT_USED_KEY = 'imcodes_pinch_task_mode_hint_used_v1';
@@ -49,6 +54,8 @@ const EXCLUDED_PINCH_CORE_SELECTORS = [
   '.global-task-composer-dialog',
   '.global-task-brief-hud-backdrop',
   '.global-task-brief-modal',
+  '.work-report-drawer-backdrop.is-open',
+  '.work-plan-modal-backdrop.is-open',
 ].join(', ');
 
 const EXCLUDED_TERMINAL_SELECTORS = '.xterm, .xterm-helper-textarea';
@@ -58,6 +65,8 @@ const PINCH_BLOCKING_DOM_SELECTOR = [
   '.global-task-composer-dialog',
   '.global-task-brief-hud-backdrop',
   '.global-task-brief-modal',
+  '.work-report-drawer-backdrop.is-open',
+  '.work-plan-modal-backdrop.is-open',
   '.ask-dialog-overlay',
   '.fb-lightbox',
   '.image-lightbox-overlay',
@@ -93,7 +102,7 @@ export function hasPinchBlockingOverlay(
 ): boolean {
   if (!doc) return false;
   if (hasDomBlockingOverlay(doc)) return true;
-  return Boolean(doc.querySelector(PINCH_BLOCKING_DOM_SELECTOR));
+  return hasVisibleDomMatch(doc, PINCH_BLOCKING_DOM_SELECTOR);
 }
 
 /**
@@ -237,36 +246,45 @@ export function collectTouchTargets(e: TouchEvent): EventTarget[] {
 
 export interface UseTaskModePinchGestureOptions {
   enabled: boolean;
-  showTaskMode: boolean;
-  onToggleTaskMode: () => void;
+  showTaskMode?: boolean;
+  activeSurface?: PrimarySurface;
+  onToggleTaskMode?: () => void;
+  onSwitchSurface?: (target: PrimarySurface) => void;
   onPinchUsed?: () => void;
   onPinchProgress?: (state: PinchGestureProgress | null) => void;
 }
 
 /**
- * Listen for a two-finger pinch-in gesture on `document` and toggle Task Mode once per gesture.
+ * Listen for a two-finger pinch-in gesture on `document` and toggle Task Mode once per gesture
+ * (or return to Workspace when currently inside Work Reports).
  * Direct `touchend`/`touchcancel` listeners are bound to active touch targets so unmounting the
- * gesture surface mid-pinch (e.g. closing `.global-task-mode-overlay`) still releases the latch,
- * and fresh touchstarts with zero prior fingers reset any stale latch safely.
+ * gesture surface mid-pinch (e.g. closing `.global-task-mode-overlay` or `.work-reports-overlay`)
+ * still releases the latch, and fresh touchstarts with zero prior fingers reset any stale latch safely.
  * Never calls `preventDefault()` on single-finger touches so native vertical/horizontal scrolling is unaffected.
  */
 export function useTaskModePinchGesture({
   enabled,
-  showTaskMode,
+  showTaskMode = false,
+  activeSurface,
   onToggleTaskMode,
+  onSwitchSurface,
   onPinchUsed,
   onPinchProgress,
 }: UseTaskModePinchGestureOptions): void {
   const enabledRef = useRef(enabled);
   const showTaskModeRef = useRef(showTaskMode);
+  const activeSurfaceRef = useRef<PrimarySurface | undefined>(activeSurface);
   const onToggleRef = useRef(onToggleTaskMode);
+  const onSwitchSurfaceRef = useRef(onSwitchSurface);
   const onPinchUsedRef = useRef(onPinchUsed);
   const onPinchProgressRef = useRef(onPinchProgress);
   const hasActiveProgressRef = useRef(false);
 
   enabledRef.current = enabled;
   showTaskModeRef.current = showTaskMode;
+  activeSurfaceRef.current = activeSurface;
   onToggleRef.current = onToggleTaskMode;
+  onSwitchSurfaceRef.current = onSwitchSurface;
   onPinchUsedRef.current = onPinchUsed;
   onPinchProgressRef.current = onPinchProgress;
 
@@ -321,7 +339,13 @@ export function useTaskModePinchGesture({
         centerYPercent: gesture.lastCenterYPercent,
         triggered: true,
       });
-      onToggleRef.current();
+      const currentSurface: PrimarySurface = activeSurfaceRef.current
+        ?? (showTaskModeRef.current ? PRIMARY_SURFACES.TASK_MODE : PRIMARY_SURFACES.WORKSPACE);
+      if (onSwitchSurfaceRef.current) {
+        onSwitchSurfaceRef.current(resolvePrimarySurfacePinchTarget(currentSurface));
+      } else {
+        onToggleRef.current?.();
+      }
       onPinchUsedRef.current?.();
     };
 
@@ -409,7 +433,9 @@ export function useTaskModePinchGesture({
       }
       const first = e.touches[0];
       const second = e.touches[1];
-      const inTaskMode = showTaskModeRef.current;
+      const currentSurface: PrimarySurface = activeSurfaceRef.current
+        ?? (showTaskModeRef.current ? PRIMARY_SURFACES.TASK_MODE : PRIMARY_SURFACES.WORKSPACE);
+      const inTaskMode = currentSurface !== PRIMARY_SURFACES.WORKSPACE;
       if (
         !isPinchTaskModeEligibleTarget(e.target, { inTaskMode })
         || !isPinchTaskModeEligibleTarget(first?.target ?? null, { inTaskMode })
