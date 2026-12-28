@@ -12,6 +12,7 @@ import { NODE_ROLE, NODE_ROLE_REFUSAL } from '../../shared/remote-exec.js';
 import { COOKIE_SESSION } from '../../shared/cookie-names.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { PUSH_PLATFORM_IOS } from '../../shared/push-notifications.js';
+import { R2_RELAY_API } from '../../shared/r2-relay.js';
 
 import { environment as rawEnvironment, token, key, signingKey, headers } from './helpers/daemon-token-env.js';
 function environment(role: string | null = null, revoked: number | null = null) {
@@ -155,6 +156,25 @@ describe('daemon credentials are admitted only on explicitly called routes', () 
     }
     expect(() => daemonApiUrl('https://example.invalid', 'DELETE', '/api/machines')).toThrow(DAEMON_TOKEN_ROUTE_NOT_ALLOWED);
     expect(matchDaemonTokenRoute('GET', '/api/aliases', NODE_ROLE.CONTROLLED)).toBeUndefined();
+  });
+
+  it('admits only FULL POST on daemon R2 relay routes and denies CONTROLLED and non-POST methods', () => {
+    const base = `/api/server/srv-1/${R2_RELAY_API.ROOT}`;
+    const uploads = `${base}/${R2_RELAY_API.UPLOADS}`;
+    const download = `${base}/${R2_RELAY_API.DOWNLOADS}/att-1`;
+    const allowedPostPaths = [
+      uploads,
+      `${uploads}/up-1/parts`,
+      `${uploads}/up-1/commit`,
+      download,
+    ];
+    for (const path of allowedPostPaths) {
+      expect(matchDaemonTokenRoute('POST', path, NODE_ROLE.FULL)).toBeDefined();
+      expect(matchDaemonTokenRoute('POST', path, NODE_ROLE.CONTROLLED)).toBeUndefined();
+      expect(matchDaemonTokenRoute('GET', path, NODE_ROLE.FULL)).toBeUndefined();
+      expect(matchDaemonTokenRoute('DELETE', path, NODE_ROLE.FULL)).toBeUndefined();
+    }
+    expect(matchDaemonTokenRoute('DELETE', `${uploads}/up-1`, NODE_ROLE.FULL)).toBeUndefined();
   });
 
   it('controlled heartbeat probeOnly authenticates without updating DB status/heartbeat and rejects revoked tokens', async () => {

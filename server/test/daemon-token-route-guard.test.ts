@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { buildApp } from '../src/index.js';
 import { DAEMON_TOKEN_ROUTES, matchDaemonTokenRoute } from '../../shared/daemon-token-routes.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
+import { R2_RELAY_API } from '../../shared/r2-relay.js';
 import { scanApiPaths, scanImportedApiPaths, sourceFiles, isNonDaemonApiUse } from '../../test/helpers/daemon-route-inventory.js';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -53,5 +54,20 @@ describe('daemon route inventory guards', () => {
     // Loopback /api/daemon/logs is admitted only under src/node/, never outside it.
     expect(isNonDaemonApiUse({ file: 'src/node/local-panel-page.ts', path: '/api/daemon/logs' })).toBe(true);
     expect(isNonDaemonApiUse({ file: 'src/daemon/other.ts', path: '/api/daemon/logs' })).toBe(false);
+    // R2_RELAY_API template segments resolve statically rather than degrading to :param.
+    expect(scanApiPaths(
+      'src/daemon/machine-r2-relay-client.ts',
+      [
+        'fetch(`${base}/api/server/${id}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`, { method: "POST" });',
+        'fetch(`${base}/api/server/${id}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/${up}/parts`, { method: "POST" });',
+        'fetch(`${base}/api/server/${id}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/${up}/commit`, { method: "POST" });',
+        'fetch(`${base}/api/server/${id}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/${att}`, { method: "POST" });',
+      ].join('\n'),
+    ).map((u) => u.path)).toEqual([
+      `/api/server/:param/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`,
+      `/api/server/:param/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:param/parts`,
+      `/api/server/:param/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:param/commit`,
+      `/api/server/:param/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:param`,
+    ]);
   });
 });

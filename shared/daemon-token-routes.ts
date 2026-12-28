@@ -34,6 +34,7 @@ import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-e
 import { COLLAB_API_PATH } from './cross-server-collab.js';
 import { QUICK_COLLAB_API_PATH } from './quick-collab-agents.js';
 import { QUICK_COLLAB_VOTE_API_PATH } from './quick-collab-votes.js';
+import { R2_RELAY_API } from './r2-relay.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
@@ -145,6 +146,10 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   { method: 'GET', path: `${server}/health/daemon`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'POST', path: '/api/qr-auth/create', roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   full('POST', `${server}/machine-direct-upload`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId/parts`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId/commit`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:attachmentId`),
   full('POST', `${server}/machine-direct-fetch`),
   full('POST', `${server}/machine-file-handle`),
   full('POST', `${server}/upload`),
