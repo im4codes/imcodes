@@ -47,7 +47,7 @@ export const SHARED_WORKTREE_EXCLUDE_BLOCK_END = '# END IMCODES WORKTREE SHARED 
 
 const DEFAULT_MAX_DEPTH = 2;
 const GIT_TIMEOUT_MS = 10_000;
-const LOCK_MAX_ATTEMPTS = 50;
+const LOCK_MAX_ATTEMPTS = 100;
 const LOCK_RETRY_DELAY_MS = 20;
 
 export type WorktreeDepsSkipReason =
@@ -356,12 +356,11 @@ async function writeFileAtomically(dir: string, targetPath: string, content: str
   }
 }
 
-async function ensureInfoExcludeEntry(
+async function withExcludeLock<T>(
   worktreePath: string,
-  relNodeModules: string,
   resolveCommonGitDir: (wtPath: string) => Promise<string | undefined>,
-  checkIgnored: (worktreePath: string, relPath: string) => Promise<boolean | undefined>,
-): Promise<{ ok: true } | { ok: false; reason: 'exclude_failed' | 'not_ignored'; detail?: string }> {
+  fn: (ctx: { infoDir: string; excludePath: string }) => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; reason: 'exclude_failed' }> {
   const commonDir = await resolveCommonGitDir(worktreePath);
   if (!commonDir) return { ok: false, reason: 'exclude_failed' };
   const infoDir = join(commonDir, 'info');
@@ -374,11 +373,25 @@ async function ensureInfoExcludeEntry(
   if (!infoDirStat || infoDirStat.isSymbolicLink() || !infoDirStat.isDirectory()) {
     return { ok: false, reason: 'exclude_failed' };
   }
-
   const excludePath = join(infoDir, 'exclude');
   const lockPath = join(infoDir, 'exclude.imcodes.lock');
   const lock = await acquireExcludeLock(lockPath);
   if (!lock) return { ok: false, reason: 'exclude_failed' };
+  try {
+    const value = await fn({ infoDir, excludePath });
+    return { ok: true, value };
+  } finally {
+    await releaseExcludeLock(lockPath, lock);
+  }
+}
+
+async function ensureInfoExcludeEntryLocked(
+  infoDir: string,
+  excludePath: string,
+  worktreePath: string,
+  relNodeModules: string,
+  checkIgnored: (worktreePath: string, relPath: string) => Promise<boolean | undefined>,
+): Promise<{ ok: true } | { ok: false; reason: 'exclude_failed' | 'not_ignored'; detail?: string }> {
   try {
     const existingStat = await lstat(excludePath).catch((error: unknown) => {
       if (errorCode(error) === 'ENOENT') return null;
@@ -418,8 +431,6 @@ async function ensureInfoExcludeEntry(
     return { ok: true };
   } catch {
     return { ok: false, reason: 'exclude_failed' };
-  } finally {
-    await releaseExcludeLock(lockPath, lock);
   }
 }
 
@@ -503,84 +514,96 @@ export async function linkSharedWorktreeDependencies(
       result.skipped.push({ rel, reason: 'tracked_files' });
       continue;
     }
-    const dirIgnored = await checkIgnored(worktreeReal, `${relNodeModules}/`);
-    if (dirIgnored !== true) {
-      result.skipped.push({ rel, reason: 'not_ignored' });
-      continue;
-    }
-
-    const linkIgnored = await checkIgnored(worktreeReal, relNodeModules);
-    if (linkIgnored === undefined) {
-      result.skipped.push({ rel, reason: 'not_ignored', detail: 'check_ignore_failed' });
-      continue;
-    }
-    if (!linkIgnored) {
-      const excluded = await ensureInfoExcludeEntry(
-        worktreeReal,
-        relNodeModules,
-        resolveCommonGitDir,
-        checkIgnored,
-      );
-      if (!excluded.ok) {
-        result.skipped.push({
-          rel,
-          reason: excluded.reason,
-          ...(excluded.detail ? { detail: excluded.detail } : {}),
-        });
-        continue;
+    // Hold the per-repo exclude lock across ignore verification, speculative
+    // `info/exclude` update/rollback, TOCTOU identity re-check, and symlink
+    // creation so no concurrent worktree can observe a rule that is later rolled back.
+    const locked = await withExcludeLock(worktreeReal, resolveCommonGitDir, async ({ infoDir, excludePath }) => {
+      const dirIgnored = await checkIgnored(worktreeReal, `${relNodeModules}/`);
+      if (dirIgnored !== true) {
+        return { linked: false as const, reason: 'not_ignored' as const };
       }
-    }
 
-    // Re-verify both source and target parent realpaths & directory identities
-    // immediately before creating the symlink to close TOCTOU swaps during async checks.
-    const [srcNmStatNow, srcNmRealNow, wtPkgNow] = await Promise.all([
-      lstat(srcNodeModules).catch(() => undefined),
-      realpath(srcNodeModules).catch(() => undefined),
-      resolveRealWorktreePkgDir(worktreeReal, rel),
-    ]);
-    if (
-      !srcNmStatNow
-      || srcNmStatNow.isSymbolicLink()
-      || !srcNmStatNow.isDirectory()
-      || !srcNmRealNow
-      || srcNmRealNow !== srcNmReal
-      || !isWithin(projectReal, srcNmRealNow)
-      || srcNmStatNow.dev !== srcNmStat.dev
-      || srcNmStatNow.ino !== srcNmStat.ino
-    ) {
-      result.skipped.push({ rel, reason: 'source_not_dir' });
-      continue;
-    }
-    if (
-      !wtPkgNow.ok
-      || wtPkgNow.path !== wtPkg.path
-      || wtPkgNow.dev !== wtPkg.dev
-      || wtPkgNow.ino !== wtPkg.ino
-    ) {
+      const linkIgnored = await checkIgnored(worktreeReal, relNodeModules);
+      if (linkIgnored === undefined) {
+        return { linked: false as const, reason: 'not_ignored' as const, detail: 'check_ignore_failed' };
+      }
+      if (!linkIgnored) {
+        const excluded = await ensureInfoExcludeEntryLocked(
+          infoDir,
+          excludePath,
+          worktreeReal,
+          relNodeModules,
+          checkIgnored,
+        );
+        if (!excluded.ok) {
+          return {
+            linked: false as const,
+            reason: excluded.reason,
+            ...(excluded.detail ? { detail: excluded.detail } : {}),
+          };
+        }
+      }
+
+      // Re-verify both source and target parent realpaths & directory identities
+      // immediately before creating the symlink to close TOCTOU swaps during async checks.
+      const [srcNmStatNow, srcNmRealNow, wtPkgNow] = await Promise.all([
+        lstat(srcNodeModules).catch(() => undefined),
+        realpath(srcNodeModules).catch(() => undefined),
+        resolveRealWorktreePkgDir(worktreeReal, rel),
+      ]);
+      if (
+        !srcNmStatNow
+        || srcNmStatNow.isSymbolicLink()
+        || !srcNmStatNow.isDirectory()
+        || !srcNmRealNow
+        || srcNmRealNow !== srcNmReal
+        || !isWithin(projectReal, srcNmRealNow)
+        || srcNmStatNow.dev !== srcNmStat.dev
+        || srcNmStatNow.ino !== srcNmStat.ino
+      ) {
+        return { linked: false as const, reason: 'source_not_dir' as const };
+      }
+      if (
+        !wtPkgNow.ok
+        || wtPkgNow.path !== wtPkg.path
+        || wtPkgNow.dev !== wtPkg.dev
+        || wtPkgNow.ino !== wtPkg.ino
+      ) {
+        return {
+          linked: false as const,
+          reason: wtPkgNow.ok ? 'worktree_symlink_escape' as const : wtPkgNow.reason,
+        };
+      }
+      const wtNodeModulesNow = join(wtPkgNow.path, 'node_modules');
+      const existingWtNmNow = await lstat(wtNodeModulesNow).catch((error: unknown) => {
+        if (errorCode(error) === 'ENOENT') return null;
+        return error;
+      });
+      if (existingWtNmNow !== null) {
+        const reason = existingWtNmNow instanceof Error || (typeof existingWtNmNow === 'object' && 'code' in existingWtNmNow)
+          ? 'link_error' as const
+          : 'already_exists' as const;
+        return { linked: false as const, reason };
+      }
+
+      try {
+        await linkFn(srcNmRealNow, wtNodeModulesNow, linkType);
+        return { linked: true as const };
+      } catch (error) {
+        return { linked: false as const, reason: 'link_error' as const, detail: errorCode(error) ?? String(error) };
+      }
+    });
+
+    if (!locked.ok) {
+      result.skipped.push({ rel, reason: locked.reason });
+    } else if (locked.value.linked) {
+      result.linked.push(rel);
+    } else {
       result.skipped.push({
         rel,
-        reason: wtPkgNow.ok ? 'worktree_symlink_escape' : wtPkgNow.reason,
+        reason: locked.value.reason,
+        ...(locked.value.detail ? { detail: locked.value.detail } : {}),
       });
-      continue;
-    }
-    const wtNodeModulesNow = join(wtPkgNow.path, 'node_modules');
-    const existingWtNmNow = await lstat(wtNodeModulesNow).catch((error: unknown) => {
-      if (errorCode(error) === 'ENOENT') return null;
-      return error;
-    });
-    if (existingWtNmNow !== null) {
-      const reason = existingWtNmNow instanceof Error || (typeof existingWtNmNow === 'object' && 'code' in existingWtNmNow)
-        ? 'link_error'
-        : 'already_exists';
-      result.skipped.push({ rel, reason });
-      continue;
-    }
-
-    try {
-      await linkFn(srcNmRealNow, wtNodeModulesNow, linkType);
-      result.linked.push(rel);
-    } catch (error) {
-      result.skipped.push({ rel, reason: 'link_error', detail: errorCode(error) ?? String(error) });
     }
   }
 

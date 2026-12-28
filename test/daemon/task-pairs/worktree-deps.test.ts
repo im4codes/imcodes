@@ -630,4 +630,78 @@ describe('linkSharedWorktreeDependencies', () => {
     ]));
     expect(existsSync(join(outside, 'node_modules'))).toBe(false);
   });
+
+  it('serializes concurrent worktrees so one cannot link against a speculative exclude rule rolled back by another', async () => {
+    const base = makeTempDir();
+    const project = join(base, 'project');
+    mkdirSync(project);
+
+    const normalRev = initRepo(project, {
+      '.gitignore': 'node_modules/\n',
+      'package.json': '{"name":"root"}',
+      'package-lock.json': '{"lockfileVersion":3}',
+    });
+    git(project, ['checkout', '-b', 'negated']);
+    writeFileSync(join(project, '.gitignore'), '!/node_modules\nnode_modules/\n', 'utf8');
+    git(project, ['add', '.gitignore']);
+    git(project, ['commit', '-m', 'negate node_modules symlink']);
+    const negatedRev = git(project, ['rev-parse', 'HEAD']);
+    git(project, ['checkout', 'main']);
+    writeFakeNodeModules(project, 'root');
+
+    const wtA = addWorktree(project, join(base, 'wt-negated'), negatedRev);
+    const wtB = addWorktree(project, join(base, 'wt-normal'), normalRev);
+    const excludePath = join(project, '.git', 'info', 'exclude');
+    const realCheckIgnored = (wtPath: string, relPath: string): Promise<boolean | undefined> => new Promise((resolvePromise) => {
+      try {
+        execFileSync('git', ['--no-optional-locks', '-C', wtPath, 'check-ignore', '-q', '--', relPath]);
+        resolvePromise(true);
+      } catch (error) {
+        const status = (error as { status?: number }).status;
+        resolvePromise(status === 1 ? false : undefined);
+      }
+    });
+
+    let bStarted = false;
+    let bRanDuringSpeculativeWrite = false;
+    let aSpeculativeActive = false;
+    let promiseB: Promise<Awaited<ReturnType<typeof linkSharedWorktreeDependencies>>> | undefined;
+
+    const resA = await linkSharedWorktreeDependencies(project, wtA, {
+      checkIgnored: async (wtPath, relPath) => {
+        const ignored = await realCheckIgnored(wtPath, relPath);
+        if (
+          !bStarted
+          && relPath === 'node_modules'
+          && existsSync(excludePath)
+          && readFileSync(excludePath, 'utf8').includes('/node_modules')
+        ) {
+          bStarted = true;
+          aSpeculativeActive = true;
+          promiseB = linkSharedWorktreeDependencies(project, wtB, {
+            checkIgnored: async (bWt, bRel) => {
+              if (aSpeculativeActive) bRanDuringSpeculativeWrite = true;
+              return realCheckIgnored(bWt, bRel);
+            },
+          });
+          // Give B time to contend on the lock while A still holds its speculative write.
+          await new Promise((r) => setTimeout(r, 80));
+          aSpeculativeActive = false;
+        }
+        return ignored;
+      },
+    });
+
+    expect(bStarted).toBe(true);
+    const resB = await promiseB!;
+    expect(bRanDuringSpeculativeWrite).toBe(false);
+    expect(resA.linked).toEqual([]);
+    expect(resA.skipped).toEqual([{ rel: '.', reason: 'not_ignored', detail: 'negated_by_ignore_rule' }]);
+    expect(resB.linked).toEqual(['.']);
+    expect(existsSync(join(wtA, 'node_modules'))).toBe(false);
+    expect(lstatSync(join(wtB, 'node_modules')).isSymbolicLink()).toBe(true);
+    // Both worktrees must remain completely clean after A's rollback and B's commit.
+    expect(git(wtA, ['status', '--porcelain'])).toBe('');
+    expect(git(wtB, ['status', '--porcelain'])).toBe('');
+  });
 });
