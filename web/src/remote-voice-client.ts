@@ -66,6 +66,10 @@ export const REMOTE_VOICE_CLIENT_PONG_TIMEOUT_MS = 10_000;
 export const REMOTE_VOICE_CLIENT_SEND_STALL_TIMEOUT_MS = 5_000;
 export const REMOTE_VOICE_CLIENT_MAX_BUFFERED_BYTES = 256 * 1024;
 export const REMOTE_VOICE_FRESHNESS_TIMEOUT_MS = 2_000;
+export const REMOTE_MIC_RESOLVE_TIMEOUT_MS = 400;
+export const REMOTE_MIC_STARTUP_WATCHDOG_MS = 2_500;
+export const REMOTE_MIC_UNHEALTHY_COOLDOWN_MS = 60_000;
+export const REMOTE_MIC_UNMATCHED_CACHE_TTL_MS = 60_000;
 export const REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS = 10_000;
 export const REMOTE_VOICE_NATIVE_CAPTURE_STOP_TIMEOUT_MS = 3_000;
 export const NATIVE_RAW_PCM_START_TIMEOUT_ERROR = 'native_raw_pcm_start_timeout';
@@ -374,9 +378,63 @@ let _observedWebPermissionHandler: (() => void) | null = null;
 let _preferredBuiltInMicDeviceId: string | null = null;
 let _resolvedPcAppMicUid: string | null = null;
 let _micDeviceCacheEpoch = 0;
+let _micDeviceEnumEpoch = 0;
 let _micDeviceResolvedEpoch = -1;
+let _micDeviceResolvedAt = 0;
+let _observedMediaDevices: MediaDevices | null = null;
+let _observedDeviceChangeHandler: (() => void) | null = null;
+const _unhealthyMicDeviceUntil = new Map<string, number>();
 let _pendingMicDeviceWrite: Promise<unknown> | null = null;
-let _inFlightMicDeviceRefresh: { epoch: number; uid: string | null; promise: Promise<string | undefined> } | null = null;
+
+function detachMicDeviceChangeListener(): void {
+  if (_observedMediaDevices && _observedDeviceChangeHandler) {
+    try {
+      _observedMediaDevices.removeEventListener?.('devicechange', _observedDeviceChangeHandler);
+    } catch { /* ignore */ }
+  }
+  _observedMediaDevices = null;
+  _observedDeviceChangeHandler = null;
+}
+
+function attachMicDeviceChangeListener(mediaDevices: MediaDevices | undefined): void {
+  if (!mediaDevices || typeof mediaDevices.addEventListener !== 'function') {
+    detachMicDeviceChangeListener();
+    return;
+  }
+  if (_observedMediaDevices === mediaDevices) return;
+  detachMicDeviceChangeListener();
+  const handler = () => {
+    _micDeviceEnumEpoch += 1;
+    _micDeviceResolvedEpoch = -1;
+    _micDeviceResolvedAt = 0;
+    _preferredBuiltInMicDeviceId = null;
+    _resolvedPcAppMicUid = null;
+    _unhealthyMicDeviceUntil.clear();
+    _inFlightMicDeviceRefresh = null;
+  };
+  try {
+    mediaDevices.addEventListener('devicechange', handler);
+    _observedMediaDevices = mediaDevices;
+    _observedDeviceChangeHandler = handler;
+  } catch { /* ignore */ }
+}
+
+function isMicDeviceUnhealthy(deviceId: string | undefined, now = Date.now()): boolean {
+  if (!deviceId) return false;
+  const until = _unhealthyMicDeviceUntil.get(deviceId);
+  if (until === undefined) return false;
+  if (until <= now) {
+    _unhealthyMicDeviceUntil.delete(deviceId);
+    return false;
+  }
+  return true;
+}
+
+function markMicDeviceUnhealthy(deviceId: string | null | undefined, now = Date.now()): void {
+  if (!deviceId) return;
+  _unhealthyMicDeviceUntil.set(deviceId, now + REMOTE_MIC_UNHEALTHY_COOLDOWN_MS);
+}
+let _inFlightMicDeviceRefresh: { epoch: number; enumEpoch: number; uid: string | null; promise: Promise<string | undefined> } | null = null;
 let _primedCapture: PrimedRemoteVoiceCapture | null = null;
 let _pendingNativeRawPcmStopPromise: Promise<void> | null = null;
 let _nativeStopBarrierEpoch = 0;
@@ -652,9 +710,12 @@ export function invalidateRemoteMicPermissionCache(): void {
 
 export function invalidateRemoteMicDeviceCache(pendingWrite?: Promise<unknown>): void {
   _micDeviceCacheEpoch += 1;
+  _micDeviceEnumEpoch += 1;
   _micDeviceResolvedEpoch = -1;
+  _micDeviceResolvedAt = 0;
   _preferredBuiltInMicDeviceId = null;
   _resolvedPcAppMicUid = null;
+  _unhealthyMicDeviceUntil.clear();
   _inFlightMicDeviceRefresh = null;
   if (pendingWrite) {
     const tracked: Promise<unknown> = pendingWrite
@@ -677,6 +738,7 @@ export function resetRemoteVoiceClientState(next?: Partial<RemoteVoiceClientStat
   _highestObservedNativeRawPcmOwner = 0;
   resetNativeRawPcmCaptureSupportForTesting();
   detachObservedWebPermissionStatus();
+  detachMicDeviceChangeListener();
   invalidateRemoteMicPermissionCache();
   _pendingMicDeviceWrite = null;
   invalidateRemoteMicDeviceCache();
@@ -1252,6 +1314,8 @@ export interface ActiveRemoteVoiceSessionHandle {
   stop: (abort?: boolean) => Promise<void>;
   /** Stop local mic / native capture immediately while preserving buffered PCM for drain/fallback. */
   stopCapture?: () => Promise<void>;
+  /** Consume any buffered pre-fallback PCM queued on this session before transitioning to local fallback. */
+  consumeFallbackPcm?: () => Int16Array | undefined;
   /** Resolves as soon as local microphone / native capture hardware is released (before remote WS drain finishes). */
   micReleased?: Promise<void>;
 }
@@ -1350,6 +1414,7 @@ interface RemoteAudioGraph {
   processorNode: ScriptProcessorNode;
   gainNode: GainNode;
   resampler: StreamingPcmResampler | null;
+  cleanupStartupWatchdog?: () => void;
 }
 
 interface AudioFrameSink {
@@ -1480,6 +1545,11 @@ interface PrimedRemoteVoiceCapture {
   onError: ((reason: string, isPermissionDenied?: boolean) => void) | null;
   onAdoptedReady: ((prime: PrimedRemoteVoiceCapture) => void) | null;
   onAdoptedError: ((reason: string) => void) | null;
+  fallbackGraphPending: boolean;
+  isFallbackTargetActive: ((stalledGraph: RemoteAudioGraph | null) => boolean) | null;
+  clearFallbackGraph: ((stalledGraph: RemoteAudioGraph) => void) | null;
+  onFallbackGraphReady: ((graph: RemoteAudioGraph) => boolean) | null;
+  onFallbackGraphError: ((reason: string) => void) | null;
   micPromise: Promise<MediaStream | null>;
 }
 
@@ -1510,26 +1580,160 @@ function isDesktopMicEnvironment(): boolean {
   return /Macintosh|Mac OS X|Windows|Linux|X11|CrOS/i.test(ua);
 }
 
+const RESTRICTED_PC_APP_MIC_TRANSPORTS = new Set(['continuity', 'airplay', 'virtual']);
+
+export function resolvePcAppPhysicalFallbackDeviceId(
+  excludedBrowserDeviceId: string,
+  excludedPcUid: string,
+  pcDevices: ReadonlyArray<{ uid: string; name: string; transport?: string; isPhysical?: boolean; isDefault?: boolean; clamshellClosed?: boolean }>,
+  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+): string | undefined {
+  const candidates = pcDevices
+    .filter((d) => {
+      if (!d.uid || d.uid === excludedPcUid) return false;
+      if (!d.isPhysical) return false;
+      const transport = (d.transport ?? '').trim().toLowerCase();
+      if (RESTRICTED_PC_APP_MIC_TRANSPORTS.has(transport)) return false;
+      if (transport === 'builtin' && d.clamshellClosed === true) return false;
+      return true;
+    })
+    .sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+  for (const candidate of candidates) {
+    const matched = matchPcAppMicDeviceId(candidate.uid, pcDevices, mediaDevicesList);
+    if (!matched || matched === excludedBrowserDeviceId) continue;
+    if (isMicDeviceUnhealthy(matched)) continue;
+    return matched;
+  }
+  return undefined;
+}
+
+async function withBoundedMicPromise<T>(promise: Promise<T>, timeoutMs: number, timeoutError: string): Promise<T> {
+  void promise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutError)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+type PcAppMicMatchResult =
+  | { status: 'matched'; deviceId: string }
+  | { status: 'ambiguous' }
+  | { status: 'unmatched' };
+
+function matchPcAppMicDeviceDetailed(
+  selectedUid: string | null | undefined,
+  pcDevices: ReadonlyArray<{ uid: string; name: string }>,
+  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+): PcAppMicMatchResult {
+  const trimmed = typeof selectedUid === 'string' ? selectedUid.trim() : '';
+  if (!trimmed || trimmed === 'auto') return { status: 'unmatched' };
+  const matchedPc = pcDevices.find((d) => d.uid === trimmed);
+  const targetName = (matchedPc?.name ?? trimmed).trim().toLowerCase();
+  if (!targetName) return { status: 'unmatched' };
+  const inputs = mediaDevicesList.filter(
+    (d) =>
+      d.kind === 'audioinput'
+      && typeof d.deviceId === 'string'
+      && d.deviceId.trim().length > 0
+      && d.deviceId !== 'communications'
+      && d.deviceId !== 'default',
+  );
+  if (inputs.length === 0) return { status: 'unmatched' };
+  // Multiple distinct CoreAudio UIDs sharing the same display name cannot be disambiguated by Chromium labels alone.
+  const sameNamePcCount = matchedPc
+    ? pcDevices.filter((d) => d.name.trim().toLowerCase() === targetName).length
+    : 1;
+  const exactMatches = inputs.filter((d) => (d.label ?? '').trim().toLowerCase() === targetName);
+  if (exactMatches.length > 0) {
+    if (sameNamePcCount > 1 || exactMatches.length > 1) return { status: 'ambiguous' };
+    return { status: 'matched', deviceId: exactMatches[0]!.deviceId };
+  }
+  const partialMatches = inputs.filter((d) => {
+    const label = (d.label ?? '').trim().toLowerCase();
+    return label.length > 0 && (label.includes(targetName) || targetName.includes(label));
+  });
+  if (partialMatches.length === 0) return { status: 'unmatched' };
+  if (sameNamePcCount > 1 || partialMatches.length > 1) return { status: 'ambiguous' };
+  const candidate = partialMatches[0]!;
+  const candidateLabel = (candidate.label ?? '').trim().toLowerCase();
+  // Reverse ownership check against ALL native devices (including Continuity/AirPlay/Virtual):
+  // never let a physical device's substring match steal a browser label owned by another UID.
+  if (matchedPc) {
+    const exactOwners = pcDevices.filter((d) => d.name.trim().toLowerCase() === candidateLabel);
+    if (exactOwners.some((d) => d.uid !== trimmed)) {
+      return { status: 'unmatched' };
+    }
+    const partialOwners = pcDevices.filter((d) => {
+      const name = d.name.trim().toLowerCase();
+      return name.length > 0 && (candidateLabel.includes(name) || name.includes(candidateLabel));
+    });
+    if (partialOwners.some((d) => d.uid !== trimmed)) {
+      return { status: 'ambiguous' };
+    }
+  }
+  return { status: 'matched', deviceId: candidate.deviceId };
+}
+
+async function acquireStalledMicFallbackStream(
+  mediaDevices: MediaDevices,
+  stalledDeviceId: string,
+  selectedPcUid: string | null,
+  isStillActive: () => boolean,
+): Promise<{ stream: MediaStream; deviceId: string | null }> {
+  if (!isPcAppDesktop() || !selectedPcUid || selectedPcUid === 'auto') {
+    const stream = await acquireRemoteMicStream(mediaDevices, null, isStillActive);
+    return { stream, deviceId: null };
+  }
+  const voice = getPcAppBridge()?.voice;
+  const [pcDevices, browserDevices] = await withBoundedMicPromise(
+    Promise.all([
+      voice?.getInputDevices ? voice.getInputDevices().catch(() => []) : Promise.resolve([]),
+      typeof mediaDevices.enumerateDevices === 'function'
+        ? mediaDevices.enumerateDevices().catch(() => [])
+        : Promise.resolve([]),
+    ]),
+    REMOTE_MIC_RESOLVE_TIMEOUT_MS,
+    `mic_unavailable:${selectedPcUid}`,
+  );
+  if (!isStillActive()) {
+    throw new Error('mic_cancelled');
+  }
+  const safePcDevices = Array.isArray(pcDevices) ? pcDevices : [];
+  const safeBrowserDevices = Array.isArray(browserDevices) ? browserDevices : [];
+  const fallbackDeviceId = resolvePcAppPhysicalFallbackDeviceId(
+    stalledDeviceId,
+    selectedPcUid,
+    safePcDevices,
+    safeBrowserDevices,
+  );
+  if (!fallbackDeviceId) {
+    const selectedMatch = matchPcAppMicDeviceDetailed(selectedPcUid, safePcDevices, safeBrowserDevices);
+    if (selectedMatch.status === 'ambiguous') {
+      throw new Error(`mic_ambiguous:${selectedPcUid}`);
+    }
+    throw new Error(stalledDeviceId ? `mic_stalled:${selectedPcUid}` : `mic_unavailable:${selectedPcUid}`);
+  }
+  if (!isStillActive()) {
+    throw new Error('mic_cancelled');
+  }
+  const stream = await acquireRemoteMicStream(mediaDevices, fallbackDeviceId, isStillActive, false, true);
+  return { stream, deviceId: fallbackDeviceId };
+}
+
 export function matchPcAppMicDeviceId(
   selectedUid: string | null | undefined,
   pcDevices: ReadonlyArray<{ uid: string; name: string }>,
   mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
 ): string | undefined {
-  const trimmed = typeof selectedUid === 'string' ? selectedUid.trim() : '';
-  if (!trimmed || trimmed === 'auto') return undefined;
-  const targetName = (pcDevices.find((d) => d.uid === trimmed)?.name ?? trimmed).trim().toLowerCase();
-  if (!targetName) return undefined;
-  const inputs = mediaDevicesList.filter(
-    (d) => d.kind === 'audioinput' && typeof d.deviceId === 'string' && d.deviceId.trim().length > 0 && d.deviceId !== 'communications',
-  );
-  if (inputs.length === 0) return undefined;
-  const exact = inputs.find((d) => (d.label ?? '').trim().toLowerCase() === targetName);
-  if (exact) return exact.deviceId;
-  const partial = inputs.find((d) => {
-    const label = (d.label ?? '').trim().toLowerCase();
-    return label.length > 0 && (label.includes(targetName) || targetName.includes(label));
-  });
-  return partial?.deviceId;
+  const res = matchPcAppMicDeviceDetailed(selectedUid, pcDevices, mediaDevicesList);
+  return res.status === 'matched' ? res.deviceId : undefined;
 }
 
 export function selectPreferredBuiltInMicDeviceId(
@@ -1562,28 +1766,33 @@ function normalizePcAppMicUid(raw: unknown): string {
 async function refreshPreferredBuiltInMicDeviceId(
   expectedEpoch = _micDeviceCacheEpoch,
   knownPcUid?: string,
+  expectedEnumEpoch = _micDeviceEnumEpoch,
 ): Promise<string | undefined> {
   const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+  attachMicDeviceChangeListener(mediaDevices);
+  const canCommit = () => expectedEpoch === _micDeviceCacheEpoch && expectedEnumEpoch === _micDeviceEnumEpoch;
   if (isPcAppDesktop()) {
     const voice = getPcAppBridge()?.voice;
     const readSelected = voice?.getInputDevice ?? voice?.getSelectedInputDevice;
     if (!readSelected || !mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') {
-      if (expectedEpoch === _micDeviceCacheEpoch) {
+      if (canCommit()) {
         _resolvedPcAppMicUid = knownPcUid ?? 'auto';
         _preferredBuiltInMicDeviceId = null;
         _micDeviceResolvedEpoch = expectedEpoch;
+        _micDeviceResolvedAt = Date.now();
       }
       return undefined;
     }
     try {
       const selectedUid = knownPcUid !== undefined
         ? knownPcUid
-        : normalizePcAppMicUid(await readSelected().catch(() => 'auto'));
+        : normalizePcAppMicUid(await readSelected());
       if (selectedUid === 'auto') {
-        if (expectedEpoch === _micDeviceCacheEpoch) {
+        if (canCommit()) {
           _resolvedPcAppMicUid = 'auto';
           _preferredBuiltInMicDeviceId = null;
           _micDeviceResolvedEpoch = expectedEpoch;
+          _micDeviceResolvedAt = Date.now();
         }
         return undefined;
       }
@@ -1594,25 +1803,27 @@ async function refreshPreferredBuiltInMicDeviceId(
       const matched = Array.isArray(devices)
         ? matchPcAppMicDeviceId(selectedUid, Array.isArray(pcDevices) ? pcDevices : [], devices)
         : undefined;
-      if (expectedEpoch === _micDeviceCacheEpoch) {
+      if (canCommit()) {
         _resolvedPcAppMicUid = selectedUid;
         _preferredBuiltInMicDeviceId = matched ?? null;
         _micDeviceResolvedEpoch = expectedEpoch;
+        _micDeviceResolvedAt = Date.now();
         return matched;
       }
       return undefined;
     } catch {
-      if (expectedEpoch === _micDeviceCacheEpoch) {
+      if (canCommit()) {
         _resolvedPcAppMicUid = knownPcUid ?? null;
         _preferredBuiltInMicDeviceId = null;
         _micDeviceResolvedEpoch = expectedEpoch;
+        _micDeviceResolvedAt = 0;
       }
       return undefined;
     }
   }
   if (isDesktopMicEnvironment()) {
     // Desktop browsers must follow the OS default input (never force a clamshell-muted built-in mic).
-    if (expectedEpoch === _micDeviceCacheEpoch) {
+    if (canCommit()) {
       _preferredBuiltInMicDeviceId = null;
       _micDeviceResolvedEpoch = expectedEpoch;
     }
@@ -1622,7 +1833,7 @@ async function refreshPreferredBuiltInMicDeviceId(
   try {
     const devices = await mediaDevices.enumerateDevices();
     const selected = Array.isArray(devices) ? selectPreferredBuiltInMicDeviceId(devices) : undefined;
-    if (expectedEpoch === _micDeviceCacheEpoch) {
+    if (canCommit()) {
       _preferredBuiltInMicDeviceId = selected ?? null;
       _micDeviceResolvedEpoch = expectedEpoch;
       return selected;
@@ -1633,53 +1844,126 @@ async function refreshPreferredBuiltInMicDeviceId(
   }
 }
 
-async function ensureRemoteMicDeviceResolved(): Promise<{ deviceId: string | undefined; epoch: number }> {
+type PcAppMicSelectionState = 'auto' | 'explicit' | 'unknown';
+
+async function ensureRemoteMicDeviceResolved(
+  timeoutMs?: number,
+): Promise<{ deviceId: string | undefined; epoch: number; pcUid: string | null; selectionState: PcAppMicSelectionState }> {
   if (!isPcAppDesktop()) {
     if (_preferredBuiltInMicDeviceId === null) {
       void refreshPreferredBuiltInMicDeviceId();
     }
-    return { deviceId: _preferredBuiltInMicDeviceId ?? undefined, epoch: _micDeviceCacheEpoch };
+    return { deviceId: _preferredBuiltInMicDeviceId ?? undefined, epoch: _micDeviceCacheEpoch, pcUid: 'auto', selectionState: 'auto' };
   }
-  while (true) {
-    while (_pendingMicDeviceWrite) {
-      await _pendingMicDeviceWrite;
-    }
-    const epoch = _micDeviceCacheEpoch;
-    const voice = getPcAppBridge()?.voice;
-    const readSelected = voice?.getInputDevice ?? voice?.getSelectedInputDevice;
-    const liveUid = readSelected
-      ? normalizePcAppMicUid(await readSelected().catch(() => 'auto'))
-      : 'auto';
-    if (epoch !== _micDeviceCacheEpoch || _pendingMicDeviceWrite) {
-      continue;
-    }
-    if (
-      _micDeviceResolvedEpoch === epoch
-      && _resolvedPcAppMicUid === liveUid
-      && (liveUid === 'auto' || _preferredBuiltInMicDeviceId !== null)
-    ) {
-      return { deviceId: _preferredBuiltInMicDeviceId ?? undefined, epoch };
-    }
-    let inflight = _inFlightMicDeviceRefresh;
-    if (!inflight || inflight.epoch !== epoch || inflight.uid !== liveUid) {
-      const promise = refreshPreferredBuiltInMicDeviceId(epoch, liveUid).finally(() => {
-        if (_inFlightMicDeviceRefresh?.promise === promise) {
-          _inFlightMicDeviceRefresh = null;
+  let observedUid: string | null = null;
+  let observedState: PcAppMicSelectionState = 'unknown';
+  let observedEpoch: number | null = null;
+  let observedEnumEpoch: number | null = null;
+  const resolveLoop = async (): Promise<{ deviceId: string | undefined; epoch: number; pcUid: string | null; selectionState: PcAppMicSelectionState }> => {
+    while (true) {
+      while (_pendingMicDeviceWrite) {
+        await _pendingMicDeviceWrite;
+      }
+      const epoch = _micDeviceCacheEpoch;
+      const enumEpoch = _micDeviceEnumEpoch;
+      const voice = getPcAppBridge()?.voice;
+      const readSelected = voice?.getInputDevice ?? voice?.getSelectedInputDevice;
+      let liveUid: string;
+      if (!readSelected) {
+        liveUid = 'auto';
+      } else {
+        try {
+          liveUid = normalizePcAppMicUid(await readSelected());
+        } catch {
+          return { deviceId: undefined, epoch, pcUid: null, selectionState: 'unknown' };
         }
-      });
-      inflight = { epoch, uid: liveUid, promise };
-      _inFlightMicDeviceRefresh = inflight;
+      }
+      if (epoch !== _micDeviceCacheEpoch || enumEpoch !== _micDeviceEnumEpoch || _pendingMicDeviceWrite) {
+        continue;
+      }
+      observedUid = liveUid;
+      observedState = liveUid === 'auto' ? 'auto' : 'explicit';
+      observedEpoch = epoch;
+      observedEnumEpoch = enumEpoch;
+      if (_resolvedPcAppMicUid !== null && _resolvedPcAppMicUid !== liveUid) {
+        _unhealthyMicDeviceUntil.clear();
+        _micDeviceResolvedAt = 0;
+      }
+      const unmatchedStillFresh = _preferredBuiltInMicDeviceId === null
+        && _micDeviceResolvedAt > 0
+        && (Date.now() - _micDeviceResolvedAt) < REMOTE_MIC_UNMATCHED_CACHE_TTL_MS;
+      if (
+        _micDeviceResolvedEpoch === epoch
+        && _resolvedPcAppMicUid === liveUid
+        && (liveUid === 'auto' || _preferredBuiltInMicDeviceId !== null || unmatchedStillFresh)
+      ) {
+        const cached = _preferredBuiltInMicDeviceId ?? undefined;
+        // Explicit user-selected hardware devices must always be retried on a fresh manual start.
+        return {
+          deviceId: (liveUid !== 'auto' || !isMicDeviceUnhealthy(cached)) ? cached : undefined,
+          epoch,
+          pcUid: liveUid,
+          selectionState: observedState,
+        };
+      }
+      let inflight = _inFlightMicDeviceRefresh;
+      if (!inflight || inflight.epoch !== epoch || inflight.enumEpoch !== enumEpoch || inflight.uid !== liveUid) {
+        const promise = refreshPreferredBuiltInMicDeviceId(epoch, liveUid, enumEpoch).finally(() => {
+          if (_inFlightMicDeviceRefresh?.promise === promise) {
+            _inFlightMicDeviceRefresh = null;
+          }
+        });
+        inflight = { epoch, enumEpoch, uid: liveUid, promise };
+        _inFlightMicDeviceRefresh = inflight;
+      }
+      const resolved = await inflight.promise;
+      if (
+        epoch === _micDeviceCacheEpoch
+        && enumEpoch === _micDeviceEnumEpoch
+        && !_pendingMicDeviceWrite
+        && _resolvedPcAppMicUid === liveUid
+      ) {
+        return {
+          deviceId: (liveUid !== 'auto' || !isMicDeviceUnhealthy(resolved)) ? resolved : undefined,
+          epoch,
+          pcUid: liveUid,
+          selectionState: observedState,
+        };
+      }
     }
-    const resolved = await inflight.promise;
-    if (epoch === _micDeviceCacheEpoch && !_pendingMicDeviceWrite && _resolvedPcAppMicUid === liveUid) {
-      return { deviceId: resolved, epoch };
-    }
+  };
+  const resolution = resolveLoop();
+  if (timeoutMs === undefined || timeoutMs <= 0) {
+    return resolution;
+  }
+  void resolution.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      resolution,
+      new Promise<{ deviceId: string | undefined; epoch: number; pcUid: string | null; selectionState: PcAppMicSelectionState }>((resolve) => {
+        timer = setTimeout(() => {
+          if (
+            !_pendingMicDeviceWrite
+            && observedState !== 'unknown'
+            && observedEpoch === _micDeviceCacheEpoch
+            && observedEnumEpoch === _micDeviceEnumEpoch
+          ) {
+            resolve({ deviceId: undefined, epoch: observedEpoch, pcUid: observedUid, selectionState: observedState });
+            return;
+          }
+          resolve({ deviceId: undefined, epoch: _micDeviceCacheEpoch, pcUid: null, selectionState: 'unknown' });
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 
-function buildMicConstraints(deviceId?: string | null): MediaTrackConstraints {
+function buildMicConstraints(deviceId?: string | null, exact = false): MediaTrackConstraints {
   return deviceId
-    ? { ...REMOTE_MIC_AUDIO_CONSTRAINTS, deviceId: { ideal: deviceId } }
+    ? { ...REMOTE_MIC_AUDIO_CONSTRAINTS, deviceId: exact ? { exact: deviceId } : { ideal: deviceId } }
     : REMOTE_MIC_AUDIO_CONSTRAINTS;
 }
 
@@ -1931,11 +2215,13 @@ export async function acquireRemoteMicStream(
   mediaDevices: Pick<MediaDevices, 'getUserMedia'>,
   deviceId?: string | null,
   canRetry: () => boolean = () => true,
+  allowUnconstrainedFallback = true,
+  exactDeviceId = false,
 ): Promise<MediaStream> {
   try {
-    return await mediaDevices.getUserMedia({ audio: buildMicConstraints(deviceId) });
+    return await mediaDevices.getUserMedia({ audio: buildMicConstraints(deviceId, exactDeviceId) });
   } catch (err) {
-    if (isMicPermissionDeniedError(err) || !canRetry()) {
+    if (!allowUnconstrainedFallback || isMicPermissionDeniedError(err) || !canRetry()) {
       throw err;
     }
     return mediaDevices.getUserMedia({ audio: true });
@@ -1954,6 +2240,8 @@ function teardownRemoteAudioGraph(
   flushResampler: boolean,
   onFlushSamples?: (samples: Int16Array) => void,
 ): void {
+  graph.cleanupStartupWatchdog?.();
+  graph.cleanupStartupWatchdog = undefined;
   if (graph.resampler) {
     if (flushResampler) {
       onFlushSamples?.(graph.resampler.flush());
@@ -1970,15 +2258,22 @@ function teardownRemoteAudioGraph(
   stopMediaStreamTracks(graph.stream);
 }
 
+interface RemoteAudioStartupWatchdog {
+  timeoutMs: number;
+  onStalled: (reason: 'zero_callbacks' | 'track_ended') => void;
+}
+
 function buildRemoteAudioGraph(
   AC: new (options?: AudioContextOptions) => AudioContext,
   micStream: MediaStream,
   sink: AudioFrameSink,
+  startupWatchdog?: RemoteAudioStartupWatchdog,
 ): RemoteAudioGraph {
   let ctx: AudioContext | null = null;
   let sourceNode: MediaStreamAudioSourceNode | null = null;
   let processorNode: ScriptProcessorNode | null = null;
   let gainNode: GainNode | null = null;
+  let cleanupWatchdog: (() => void) | undefined;
   try {
     try {
       ctx = new AC({ sampleRate: REMOTE_VOICE_SAMPLE_RATE });
@@ -2005,8 +2300,52 @@ function buildRemoteAudioGraph(
       resampler,
     };
 
+    let sawAudioProcess = false;
+    if (startupWatchdog) {
+      let cleaned = false;
+      let stalled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const tracks = typeof micStream.getAudioTracks === 'function'
+        ? micStream.getAudioTracks()
+        : (typeof micStream.getTracks === 'function' ? micStream.getTracks() : []);
+      const onTrackEnded = () => {
+        triggerStall('track_ended');
+      };
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        for (const track of tracks) {
+          try { track.removeEventListener?.('ended', onTrackEnded); } catch { /* ignore */ }
+        }
+      };
+      const triggerStall = (reason: 'zero_callbacks' | 'track_ended') => {
+        if (cleaned || stalled || sawAudioProcess || !sink.active) return;
+        stalled = true;
+        cleanup();
+        startupWatchdog.onStalled(reason);
+      };
+      for (const track of tracks) {
+        try { track.addEventListener?.('ended', onTrackEnded); } catch { /* ignore */ }
+      }
+      if (tracks.some((track) => track.readyState === 'ended')) {
+        queueMicrotask(() => triggerStall('track_ended'));
+      } else {
+        timer = setTimeout(() => triggerStall('zero_callbacks'), startupWatchdog.timeoutMs);
+      }
+      cleanupWatchdog = cleanup;
+      graph.cleanupStartupWatchdog = cleanup;
+    }
+
     processorNode.onaudioprocess = (ev: AudioProcessingEvent) => {
       if (!sink.active) return;
+      if (!sawAudioProcess) {
+        sawAudioProcess = true;
+        cleanupWatchdog?.();
+      }
       const input = ev.inputBuffer.getChannelData(0);
       let sum = 0;
       for (let i = 0; i < input.length; i += 1) {
@@ -2024,6 +2363,7 @@ function buildRemoteAudioGraph(
     gainNode.connect(ctx.destination);
     return graph;
   } catch (err) {
+    cleanupWatchdog?.();
     try {
       if (processorNode) {
         processorNode.onaudioprocess = null;
@@ -2236,6 +2576,11 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
     onError: options?.onError ?? null,
     onAdoptedReady: null,
     onAdoptedError: null,
+    fallbackGraphPending: false,
+    isFallbackTargetActive: null,
+    clearFallbackGraph: null,
+    onFallbackGraphReady: null,
+    onFallbackGraphError: null,
     micPromise: Promise.resolve(null),
   };
   _primedCapture = prime;
@@ -2245,23 +2590,30 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
       if (prime.cancelled || prime.stopOnReady) {
         return Promise.resolve(null);
       }
-      const acquireWithDevice = (deviceId: string | null, epoch: number): Promise<MediaStream | null> => {
+      const acquireWithDevice = (
+        deviceId: string | null,
+        epoch: number,
+        selectedPcUid: string | null,
+        selectionState: PcAppMicSelectionState,
+      ): Promise<MediaStream | null> => {
         if (prime.cancelled || prime.stopOnReady) {
           return Promise.resolve(null);
         }
         if (isPcAppDesktop() && epoch !== _micDeviceCacheEpoch) {
           return startWithAcquiredMic();
         }
+        if (isPcAppDesktop() && selectionState === 'unknown') {
+          prime.webAttempted = true;
+          return Promise.reject(new Error('mic_selection_unavailable'));
+        }
+        const isExplicitPcMic = isPcAppDesktop() && selectionState === 'explicit' && Boolean(selectedPcUid);
+        const isActive = () => !prime.cancelled && !prime.stopOnReady && (!isPcAppDesktop() || epoch === _micDeviceCacheEpoch);
+        const allowUnconstrainedFallback = !isExplicitPcMic;
         prime.micDeviceEpoch = epoch;
         prime.webAttempted = true;
         const mayPromptWeb = _observedWebPermissionStatus?.state === 'prompt' && typeof performance !== 'undefined';
         const webPromptStart = mayPromptWeb ? performance.now() : 0;
-        return acquireRemoteMicStream(
-          nav!.mediaDevices,
-          deviceId,
-          () => !prime.cancelled && !prime.stopOnReady && (!isPcAppDesktop() || epoch === _micDeviceCacheEpoch),
-        )
-          .then((acquired) => {
+        const onAcquired = (acquired: MediaStream, effectiveDeviceId: string | null): MediaStream | null => {
             if (mayPromptWeb && typeof performance !== 'undefined') {
               primePromptMs += Math.max(0, performance.now() - webPromptStart);
             }
@@ -2285,7 +2637,10 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
                 }
                 return null;
               }
-              return startWithAcquiredMic();
+              if (!prime.cancelled) {
+                throw new Error('mic_selection_unavailable');
+              }
+              return null;
             }
             if (prime.stopOnReady) {
               stopMediaStreamTracks(acquired);
@@ -2297,7 +2652,128 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
               }
               return null;
             }
-            const audioGraph = buildRemoteAudioGraph(AC!, acquired, prime.sink);
+            const usedDirectFallback = isExplicitPcMic && deviceId === null;
+            let audioGraph!: RemoteAudioGraph;
+            const handleGraphFailure = (reason: string, permissionDenied: boolean) => {
+              if (prime.adopted) {
+                prime.onFallbackGraphError?.(reason);
+              } else {
+                prime.failedReason = reason;
+                prime.failedPermission = permissionDenied;
+                if (_primedCapture === prime) {
+                  _primedCapture = null;
+                }
+                prime.onError?.(reason, permissionDenied);
+              }
+            };
+            const startupWatchdog: RemoteAudioStartupWatchdog | undefined = effectiveDeviceId !== null
+              ? {
+                  timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
+                  onStalled: () => {
+                    const isSessionActive = () => prime.adopted
+                      ? Boolean(prime.isFallbackTargetActive?.(null))
+                      : (
+                          !prime.cancelled
+                          && !prime.stopOnReady
+                          && !prime.captureEnded
+                          && prime.sink.active
+                        );
+                    const isEpochCurrent = () => !isPcAppDesktop() || epoch === _micDeviceCacheEpoch;
+                    const isStillActive = () => isSessionActive() && isEpochCurrent();
+                    const matchesStalled = prime.adopted
+                      ? Boolean(prime.isFallbackTargetActive?.(audioGraph))
+                      : (isSessionActive() && prime.graph === audioGraph);
+                    if (!matchesStalled) return;
+                    if (!isEpochCurrent()) {
+                      if (prime.adopted) {
+                        prime.clearFallbackGraph?.(audioGraph);
+                      } else if (prime.graph === audioGraph) {
+                        prime.graph = null;
+                      }
+                      teardownRemoteAudioGraph(audioGraph, false);
+                      handleGraphFailure('mic_selection_unavailable', false);
+                      return;
+                    }
+                    markMicDeviceUnhealthy(effectiveDeviceId);
+                    if (prime.adopted) {
+                      prime.clearFallbackGraph?.(audioGraph);
+                    } else if (prime.graph === audioGraph) {
+                      prime.graph = null;
+                    }
+                    teardownRemoteAudioGraph(audioGraph, false);
+                    if (usedDirectFallback) {
+                      handleGraphFailure(`mic_stalled:${effectiveDeviceId}`, false);
+                      return;
+                    }
+                    prime.fallbackGraphPending = true;
+                    void acquireStalledMicFallbackStream(nav!.mediaDevices, effectiveDeviceId, selectedPcUid, isStillActive)
+                      .then(({ stream: fallbackStream, deviceId: fallbackDeviceId }) => {
+                        if (!isStillActive()) {
+                          stopMediaStreamTracks(fallbackStream);
+                          if (isSessionActive() && !isEpochCurrent()) {
+                            handleGraphFailure('mic_selection_unavailable', false);
+                          }
+                          return;
+                        }
+                        let fallbackGraph!: RemoteAudioGraph;
+                        const fallbackWatchdog: RemoteAudioStartupWatchdog | undefined = fallbackDeviceId !== null
+                          ? {
+                              timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
+                              onStalled: () => {
+                                const matchesFallback = prime.adopted
+                                  ? Boolean(prime.isFallbackTargetActive?.(fallbackGraph))
+                                  : (isSessionActive() && prime.graph === fallbackGraph);
+                                if (!matchesFallback) return;
+                                if (!isEpochCurrent()) {
+                                  if (prime.adopted) {
+                                    prime.clearFallbackGraph?.(fallbackGraph);
+                                  } else if (prime.graph === fallbackGraph) {
+                                    prime.graph = null;
+                                  }
+                                  teardownRemoteAudioGraph(fallbackGraph, false);
+                                  handleGraphFailure('mic_selection_unavailable', false);
+                                  return;
+                                }
+                                markMicDeviceUnhealthy(fallbackDeviceId);
+                                if (prime.adopted) {
+                                  prime.clearFallbackGraph?.(fallbackGraph);
+                                } else if (prime.graph === fallbackGraph) {
+                                  prime.graph = null;
+                                }
+                                teardownRemoteAudioGraph(fallbackGraph, false);
+                                handleGraphFailure(`mic_stalled:${fallbackDeviceId}`, false);
+                              },
+                            }
+                          : undefined;
+                        fallbackGraph = buildRemoteAudioGraph(AC!, fallbackStream, prime.sink, fallbackWatchdog);
+                        if (prime.adopted) {
+                          const accepted = prime.onFallbackGraphReady?.(fallbackGraph) ?? false;
+                          if (!accepted) {
+                            teardownRemoteAudioGraph(fallbackGraph, false);
+                          }
+                        } else {
+                          prime.graph = fallbackGraph;
+                        }
+                      })
+                      .catch((err) => {
+                        if (isSessionActive() && !isEpochCurrent()) {
+                          handleGraphFailure('mic_selection_unavailable', false);
+                          return;
+                        }
+                        if (!isStillActive()) return;
+                        const permissionDenied = isMicPermissionDeniedError(err);
+                        if (permissionDenied) {
+                          markWebMicPermissionKnownGranted(false);
+                        }
+                        handleGraphFailure(formatMicCaptureErrorReason(err), permissionDenied);
+                      })
+                      .finally(() => {
+                        prime.fallbackGraphPending = false;
+                      });
+                  },
+                }
+              : undefined;
+            audioGraph = buildRemoteAudioGraph(AC!, acquired, prime.sink, startupWatchdog);
             prime.graph = audioGraph;
             prime.captureReady = true;
             if (prime.adopted) {
@@ -2309,11 +2785,35 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
               }
             }
             return acquired;
-          });
+        };
+        if (isExplicitPcMic && deviceId === null) {
+          return acquireStalledMicFallbackStream(nav!.mediaDevices, '', selectedPcUid, isActive)
+            .then(({ stream, deviceId: effectiveDeviceId }) => onAcquired(stream, effectiveDeviceId))
+            .catch((err) => {
+              if (!prime.cancelled && !prime.stopOnReady && isPcAppDesktop() && epoch !== _micDeviceCacheEpoch) {
+                throw new Error('mic_selection_unavailable');
+              }
+              throw err;
+            });
+        }
+        return acquireRemoteMicStream(
+          nav!.mediaDevices,
+          deviceId,
+          isActive,
+          allowUnconstrainedFallback,
+          isExplicitPcMic && deviceId !== null,
+        ).then((acquired) => {
+          if (isPcAppDesktop() && epoch !== _micDeviceCacheEpoch && !prime.cancelled && !prime.stopOnReady) {
+            stopMediaStreamTracks(acquired);
+            return startWithAcquiredMic();
+          }
+          return onAcquired(acquired, deviceId);
+        });
       };
       const run = isPcAppDesktop()
-        ? ensureRemoteMicDeviceResolved().then(({ deviceId, epoch }) => acquireWithDevice(deviceId ?? null, epoch))
-        : acquireWithDevice(_preferredBuiltInMicDeviceId, _micDeviceCacheEpoch);
+        ? ensureRemoteMicDeviceResolved(REMOTE_MIC_RESOLVE_TIMEOUT_MS).then(({ deviceId, epoch, pcUid, selectionState }) =>
+            acquireWithDevice(deviceId ?? null, epoch, pcUid, selectionState))
+        : acquireWithDevice(_preferredBuiltInMicDeviceId, _micDeviceCacheEpoch, 'auto', 'auto');
       return run.catch((err) => {
           const permissionDenied = isMicPermissionDeniedError(err);
           if (permissionDenied) {
@@ -2657,6 +3157,11 @@ export function cancelRemoteVoiceCapturePrime(expectedOwnerToken?: symbol): void
   if (expectedOwnerToken !== undefined && prime.ownerToken !== expectedOwnerToken) return;
   _primedCapture = null;
   prime.cancelled = true;
+  prime.fallbackGraphPending = false;
+  prime.isFallbackTargetActive = null;
+  prime.clearFallbackGraph = null;
+  prime.onFallbackGraphReady = null;
+  prime.onFallbackGraphError = null;
   prime.onCaptureStarted = null;
   prime.onLevel = null;
   prime.onValidAudioFrame = null;
@@ -2835,6 +3340,11 @@ export async function startRemoteVoiceSession(
       }
       if (adoptedPrime) {
         adoptedPrime.cancelled = true;
+        adoptedPrime.fallbackGraphPending = false;
+        adoptedPrime.isFallbackTargetActive = null;
+        adoptedPrime.clearFallbackGraph = null;
+        adoptedPrime.onFallbackGraphReady = null;
+        adoptedPrime.onFallbackGraphError = null;
         adoptedPrime.sink.active = false;
         adoptedPrime.pcmQueue.length = 0;
         adoptedPrime.onAdoptedReady = null;
@@ -2891,6 +3401,11 @@ export async function startRemoteVoiceSession(
       }
       prime.cancelled = true;
       prime.stopOnReady = true;
+      prime.fallbackGraphPending = false;
+      prime.isFallbackTargetActive = null;
+      prime.clearFallbackGraph = null;
+      prime.onFallbackGraphReady = null;
+      prime.onFallbackGraphError = null;
       prime.sink.active = false;
       prime.pcmQueue.length = 0;
       prime.onAdoptedReady = null;
@@ -2975,6 +3490,11 @@ export async function startRemoteVoiceSession(
           appendBoundedSamples(fallbackPcmQueue, primeSamples, MAX_FALLBACK_PCM_SAMPLES);
         }
         activePrimeRef.cancelled = true;
+        activePrimeRef.fallbackGraphPending = false;
+        activePrimeRef.isFallbackTargetActive = null;
+        activePrimeRef.clearFallbackGraph = null;
+        activePrimeRef.onFallbackGraphReady = null;
+        activePrimeRef.onFallbackGraphError = null;
         activePrimeRef.sink.active = false;
         activePrimeRef.pcmQueue.length = 0;
         activePrimeRef.onAdoptedReady = null;
@@ -3302,6 +3822,7 @@ export async function startRemoteVoiceSession(
 
   const handle: ActiveRemoteVoiceSessionHandle = {
     micReleased: micReleasedPromise,
+    consumeFallbackPcm,
     stopCapture: async () => {
       stoppedByCaller = true;
       await stopCaptureBeforeDrain();
@@ -3448,12 +3969,91 @@ export async function startRemoteVoiceSession(
       });
     };
 
-    const startCapturePipeline = (micStream: MediaStream, sink: AudioFrameSink): boolean => {
+    const startCapturePipeline = (
+      micStream: MediaStream,
+      sink: AudioFrameSink,
+      requestedDeviceId: string | null = null,
+      selectedPcUid: string | null = null,
+      usedDirectFallback = false,
+      micDeviceEpoch?: number,
+    ): boolean => {
       if (cancelled || terminated || setupFailed || stoppedByCaller) {
         stopMediaStreamTracks(micStream);
         return false;
       }
-      const builtGraph = buildRemoteAudioGraph(AC!, micStream, sink);
+      let builtGraph!: RemoteAudioGraph;
+      const startupWatchdog: RemoteAudioStartupWatchdog | undefined = requestedDeviceId !== null
+        ? {
+            timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
+            onStalled: () => {
+              const isSessionActive = () => (
+                !cancelled && !terminated && !setupFailed && !stoppedByCaller && activeSink === sink
+              );
+              const isEpochCurrent = () => (
+                !isPcAppDesktop() || micDeviceEpoch === undefined || micDeviceEpoch === _micDeviceCacheEpoch
+              );
+              const isStillActive = () => isSessionActive() && isEpochCurrent();
+              if (!isSessionActive() || graph !== builtGraph) return;
+              if (!isEpochCurrent()) {
+                graph = null;
+                teardownRemoteAudioGraph(builtGraph, false);
+                failAudioSetup('mic_selection_unavailable');
+                return;
+              }
+              markMicDeviceUnhealthy(requestedDeviceId);
+              graph = null;
+              teardownRemoteAudioGraph(builtGraph, false);
+              if (usedDirectFallback) {
+                failAudioSetup(`mic_stalled:${requestedDeviceId}`);
+                return;
+              }
+              void acquireStalledMicFallbackStream(nav!.mediaDevices, requestedDeviceId, selectedPcUid, isStillActive)
+                .then(({ stream: fallbackStream, deviceId: fallbackDeviceId }) => {
+                  if (!isStillActive()) {
+                    stopMediaStreamTracks(fallbackStream);
+                    if (isSessionActive() && !isEpochCurrent()) {
+                      failAudioSetup('mic_selection_unavailable');
+                    }
+                    return;
+                  }
+                  let fallbackGraph!: RemoteAudioGraph;
+                  const fallbackWatchdog: RemoteAudioStartupWatchdog | undefined = fallbackDeviceId !== null
+                    ? {
+                        timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
+                        onStalled: () => {
+                          if (!isSessionActive() || graph !== fallbackGraph) return;
+                          if (!isEpochCurrent()) {
+                            graph = null;
+                            teardownRemoteAudioGraph(fallbackGraph, false);
+                            failAudioSetup('mic_selection_unavailable');
+                            return;
+                          }
+                          markMicDeviceUnhealthy(fallbackDeviceId);
+                          graph = null;
+                          teardownRemoteAudioGraph(fallbackGraph, false);
+                          failAudioSetup(`mic_stalled:${fallbackDeviceId}`);
+                        },
+                      }
+                    : undefined;
+                  fallbackGraph = buildRemoteAudioGraph(AC!, fallbackStream, sink, fallbackWatchdog);
+                  graph = fallbackGraph;
+                })
+                .catch((err) => {
+                  if (isMicPermissionDeniedError(err)) {
+                    markWebMicPermissionKnownGranted(false);
+                  }
+                  if (isSessionActive() && !isEpochCurrent()) {
+                    failAudioSetup('mic_selection_unavailable');
+                    return;
+                  }
+                  if (isStillActive()) {
+                    failAudioSetup(formatMicCaptureErrorReason(err));
+                  }
+                });
+            },
+          }
+        : undefined;
+      builtGraph = buildRemoteAudioGraph(AC!, micStream, sink, startupWatchdog);
       activeSink = sink;
       graph = builtGraph;
       opts.onCaptureStarted?.(handle);
@@ -3470,19 +4070,59 @@ export async function startRemoteVoiceSession(
       };
       const mayPromptWeb = _observedWebPermissionStatus?.state === 'prompt' && typeof performance !== 'undefined';
       const webPromptStart = mayPromptWeb ? performance.now() : 0;
-      const runAcquire = (deviceId: string | null) => acquireRemoteMicStream(
-        nav.mediaDevices,
-        deviceId,
-        () => !cancelled && !terminated && !setupFailed && !stoppedByCaller,
-      );
+      const isActive = () => !cancelled && !terminated && !setupFailed && !stoppedByCaller;
+      const runAcquire = (deviceId: string | null, epoch: number, selectedPcUid: string | null, selectionState: PcAppMicSelectionState) => {
+        if (!isActive()) {
+          return Promise.resolve(null);
+        }
+        if (isPcAppDesktop() && (epoch !== _micDeviceCacheEpoch || selectionState === 'unknown')) {
+          return Promise.reject(new Error('mic_selection_unavailable'));
+        }
+        const isActiveForEpoch = () => isActive() && (!isPcAppDesktop() || epoch === _micDeviceCacheEpoch);
+        const isExplicitPcMic = isPcAppDesktop() && selectionState === 'explicit' && Boolean(selectedPcUid);
+        const allowUnconstrainedFallback = !isExplicitPcMic;
+        if (isExplicitPcMic && deviceId === null) {
+          return acquireStalledMicFallbackStream(nav.mediaDevices, '', selectedPcUid, isActiveForEpoch)
+            .then(({ stream: acquired, deviceId: effectiveDeviceId }) => ({
+              acquired,
+              deviceId: effectiveDeviceId,
+              selectedPcUid,
+              epoch,
+              usedDirectFallback: true,
+            }))
+            .catch((err) => {
+              if (isActive() && isPcAppDesktop() && epoch !== _micDeviceCacheEpoch) {
+                throw new Error('mic_selection_unavailable');
+              }
+              throw err;
+            });
+        }
+        return acquireRemoteMicStream(
+          nav.mediaDevices,
+          deviceId,
+          isActiveForEpoch,
+          allowUnconstrainedFallback,
+          isExplicitPcMic && deviceId !== null,
+        ).then((acquired) => ({ acquired, deviceId, selectedPcUid, epoch, usedDirectFallback: false }));
+      };
       if (!isPcAppDesktop() && _preferredBuiltInMicDeviceId === null) {
         void refreshPreferredBuiltInMicDeviceId();
       }
       const acquirePromise = isPcAppDesktop()
-        ? ensureRemoteMicDeviceResolved().then(({ deviceId }) => runAcquire(deviceId ?? null))
-        : runAcquire(_preferredBuiltInMicDeviceId);
+        ? ensureRemoteMicDeviceResolved(REMOTE_MIC_RESOLVE_TIMEOUT_MS).then(({ deviceId, epoch, pcUid, selectionState }) =>
+            runAcquire(deviceId ?? null, epoch, pcUid, selectionState))
+        : runAcquire(_preferredBuiltInMicDeviceId, _micDeviceCacheEpoch, 'auto', 'auto');
       return acquirePromise
-        .then((acquired) => {
+        .then((res) => {
+          if (!res) return null;
+          const { acquired, deviceId, selectedPcUid, epoch, usedDirectFallback } = res;
+          if (isPcAppDesktop() && epoch !== _micDeviceCacheEpoch) {
+            stopMediaStreamTracks(acquired);
+            if (isActive()) {
+              failAudioSetup('mic_selection_unavailable');
+            }
+            return null;
+          }
           if (mayPromptWeb && typeof performance !== 'undefined') {
             directWebPromptMs += Math.max(0, performance.now() - webPromptStart);
           }
@@ -3491,7 +4131,7 @@ export async function startRemoteVoiceSession(
           if (!isPcAppDesktop() && _preferredBuiltInMicDeviceId === null) {
             void refreshPreferredBuiltInMicDeviceId();
           }
-          if (!startCapturePipeline(acquired, directSink)) return null;
+          if (!startCapturePipeline(acquired, directSink, deviceId, selectedPcUid, usedDirectFallback, epoch)) return null;
           return acquired;
         })
         .catch((err) => {
@@ -3545,7 +4185,7 @@ export async function startRemoteVoiceSession(
         }
         return;
       }
-      if (!prime.graph && !prime.native && !prime.captureEnded) return;
+      if (!prime.graph && !prime.native && !prime.captureEnded && !prime.fallbackGraphPending) return;
       if (prime.graph) {
         graph = prime.graph;
         prime.graph = null;
@@ -3554,9 +4194,34 @@ export async function startRemoteVoiceSession(
         activeNative = prime.native;
         prime.native = null;
       }
-      adoptedPrime = null;
+      if (!prime.fallbackGraphPending) {
+        adoptedPrime = null;
+      }
       if (!prime.captureEnded) {
         activeSink = prime.sink;
+        prime.isFallbackTargetActive = (stalled) => (
+          !cancelled && !terminated && !setupFailed && !stoppedByCaller && activeSink === prime.sink
+          && (stalled === null || graph === stalled)
+        );
+        prime.clearFallbackGraph = (stalled) => {
+          if (graph === stalled) graph = null;
+        };
+        prime.onFallbackGraphReady = (fallbackGraph) => {
+          if (adoptedPrime === prime) {
+            adoptedPrime = null;
+          }
+          if (cancelled || terminated || setupFailed || stoppedByCaller || activeSink !== prime.sink) {
+            return false;
+          }
+          graph = fallbackGraph;
+          return true;
+        };
+        prime.onFallbackGraphError = (reason) => {
+          if (adoptedPrime === prime) {
+            adoptedPrime = null;
+          }
+          failAudioSetup(reason);
+        };
       }
       if (prime.pcmQueue.length > 0) {
         const primeSamples = Int16Array.from(prime.pcmQueue);
@@ -3600,7 +4265,7 @@ export async function startRemoteVoiceSession(
       candidatePrime.adopted = true;
       _primedCapture = null;
       adoptedPrime = candidatePrime;
-      if (candidatePrime.captureReady && (candidatePrime.graph || candidatePrime.native || candidatePrime.captureEnded)) {
+      if (candidatePrime.captureReady && (candidatePrime.graph || candidatePrime.native || candidatePrime.captureEnded || candidatePrime.fallbackGraphPending)) {
         if (candidatePrime.firstValidFrameReported) {
           sessionFirstValidFrameReported = true;
         }

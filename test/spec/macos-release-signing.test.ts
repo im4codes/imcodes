@@ -16,6 +16,7 @@ import {
   isMacosMetadataEntryName,
   isTransientCodesignTimestampFailure,
   MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS,
+  MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS,
   MACOS_RELEASE_SIGNING_TOOLS,
   macosArtifactCanBeSubmittedDirectly,
   macosArtifactSupportsStapling,
@@ -30,6 +31,7 @@ import {
   resolveMacosReleaseKeychainPath,
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
+  signInstallerPackage,
   stripMacosMetadataFiles,
   withKeychainSearchListLock,
 } from '../../scripts/macos-release-signing.mjs';
@@ -757,6 +759,7 @@ describe('notarizeExecutableAsync', () => {
       writeFileSync(binaryPath, 'binary-bytes');
       let submitCalls = 0;
       const removedRetry: string[] = [];
+      const sleepDelays: number[] = [];
       const accepted = await notarizeExecutableAsync(
         {
           artifactPath: binaryPath,
@@ -776,12 +779,16 @@ describe('notarizeExecutableAsync', () => {
             }
             return JSON.stringify({ id: 'sub-async-2', status: 'Accepted' });
           },
+          sleepAsync: async (seconds: number) => {
+            sleepDelays.push(seconds);
+          },
           rm: async (path: string) => {
             removedRetry.push(path);
           },
         },
       );
       expect(submitCalls).toBe(2);
+      expect(sleepDelays).toEqual([MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS[0]]);
       expect(accepted.submissionId).toBe('sub-async-2');
       expect(removedRetry).toEqual([`${binaryPath}.notarize.zip`]);
 
@@ -2183,5 +2190,672 @@ describe('macOS AppleDouble/metadata defense and automatic notarytool log summar
     }
 
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('macOS notarytool submit bounded backoff retry', () => {
+  const TLS_ERROR_STDERR =
+    'Error: HTTPClientError.connectionLost — Error Domain=NSURLErrorDomain Code=-1200 '
+    + '"An SSL error has occurred and a secure connection to the server cannot be made." '
+    + 'UserInfo={_kCFStreamErrorCodeKey=-9816, _kCFStreamErrorDomainKey=3}';
+
+  it('exports bounded default backoff delays', () => {
+    expect(MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS).toEqual([5, 15, 30]);
+    expect(Object.isFrozen(MACOS_NOTARY_SUBMIT_RETRY_DELAYS_SECONDS)).toBe(true);
+  });
+
+  it('retries NSURLErrorDomain Code=-1200/-9816 with bounded backoff in async path and succeeds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-backoff-async-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      let submitCalls = 0;
+
+      const record = await notarizeExecutableAsync(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+          submissionAttempts: 3,
+        },
+        {
+          runAsync: async (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            submitCalls += 1;
+            if (submitCalls < 3) {
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = TLS_ERROR_STDERR;
+              throw err;
+            }
+            return JSON.stringify({ id: 'sub-tls-recovered', status: 'Accepted' });
+          },
+          sleepAsync: async (seconds: number) => {
+            sleeps.push(seconds);
+          },
+          rm: async () => {},
+        },
+      );
+
+      expect(submitCalls).toBe(3);
+      expect(sleeps).toEqual([5, 15]);
+      expect(record.submissionId).toBe('sub-tls-recovered');
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('exhausts default bounded retries on persistent TLS failure and cleans up upload zip (async)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-exhaust-async-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      const removed: string[] = [];
+      let submitCalls = 0;
+
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+          },
+          {
+            runAsync: async (tool: string) => {
+              if (tool.endsWith('ditto')) return '';
+              submitCalls += 1;
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = TLS_ERROR_STDERR;
+              throw err;
+            },
+            sleepAsync: async (seconds: number) => {
+              sleeps.push(seconds);
+            },
+            rm: async (path: string) => {
+              removed.push(path);
+            },
+          },
+        ),
+      ).rejects.toThrow(/notarytool submit failed/u);
+
+      expect(submitCalls).toBe(4);
+      expect(sleeps).toEqual([5, 15, 30]);
+      expect(removed).toEqual([`${binaryPath}.notarize.zip`]);
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('honors input.attempts when submissionAttempts is omitted and rejects attempts=0', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-attempts-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      let submitCalls = 0;
+
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+            attempts: 2,
+            notarySubmitRetryDelaysSeconds: [3, 9],
+          },
+          {
+            runAsync: async (tool: string) => {
+              if (tool.endsWith('ditto')) return '';
+              submitCalls += 1;
+              const err = new Error('tls blip') as Error & { stderr?: string };
+              err.stderr = 'NSURLErrorDomain Code=-1200';
+              throw err;
+            },
+            sleepAsync: async (seconds: number) => {
+              sleeps.push(seconds);
+            },
+            rm: async () => {},
+          },
+        ),
+      ).rejects.toThrow(/tls blip/u);
+
+      expect(submitCalls).toBe(2);
+      expect(sleeps).toEqual([3]);
+
+      await expect(
+        notarizeExecutableAsync(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+            attempts: 0,
+          },
+          { runAsync: async () => '' },
+        ),
+      ).rejects.toThrow(/submissionAttempts must be a positive integer/u);
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never sleeps or retries on Apple Invalid rejection or auth error (async + sync)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-no-retry-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+
+      for (const mode of ['invalid', 'auth'] as const) {
+        const asyncSleeps: number[] = [];
+        let asyncSubmits = 0;
+        await expect(
+          notarizeExecutableAsync(
+            {
+              artifactPath: binaryPath,
+              apiKeyPath: '/tmp/key.p8',
+              apiKeyId: 'KEY1234567',
+              apiIssuer: '00000000-0000-0000-0000-000000000000',
+            },
+            {
+              runAsync: async (tool: string, args: string[]) => {
+                if (tool.endsWith('ditto')) return '';
+                if (args[0] === 'notarytool' && args[1] === 'log') return JSON.stringify({ status: 'Invalid', issues: [] });
+                asyncSubmits += 1;
+                if (mode === 'invalid') return JSON.stringify({ id: 'sub-inv', status: 'Invalid' });
+                const err = new Error('HTTP status code: 401. Invalid credentials.') as Error & { stderr?: string };
+                err.stderr = 'Error: HTTP status code: 401. Invalid credentials.';
+                throw err;
+              },
+              sleepAsync: async (seconds: number) => {
+                asyncSleeps.push(seconds);
+              },
+              rm: async () => {},
+            },
+          ),
+        ).rejects.toThrow(mode === 'invalid' ? /submissionId=sub-inv/u : /401\. Invalid credentials/u);
+        expect(asyncSubmits, `async ${mode}`).toBe(1);
+        expect(asyncSleeps, `async ${mode} sleeps`).toEqual([]);
+
+        const syncSleeps: number[] = [];
+        let syncSubmits = 0;
+        expect(() => notarizeExecutable(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+          },
+          {
+            run: (tool: string, args: string[]) => {
+              if (tool.endsWith('ditto')) return '';
+              if (args[0] === 'notarytool' && args[1] === 'log') return JSON.stringify({ status: 'Invalid', issues: [] });
+              syncSubmits += 1;
+              if (mode === 'invalid') return JSON.stringify({ id: 'sub-inv-sync', status: 'Invalid' });
+              const err = new Error('HTTP status code: 401. Invalid credentials.') as Error & { stderr?: string };
+              err.stderr = 'Error: HTTP status code: 401. Invalid credentials.';
+              throw err;
+            },
+            sleepSeconds: (seconds: number) => {
+              syncSleeps.push(seconds);
+            },
+            rm: () => {},
+          },
+        )).toThrow(mode === 'invalid' ? /submissionId=sub-inv-sync/u : /401\. Invalid credentials/u);
+        expect(syncSubmits, `sync ${mode}`).toBe(1);
+        expect(syncSleeps, `sync ${mode} sleeps`).toEqual([]);
+      }
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries NSURLErrorDomain Code=-1200/-9816 with bounded backoff in sync path and supports custom empty delays', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-backoff-sync-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const sleeps: number[] = [];
+      let submitCalls = 0;
+
+      const record = notarizeExecutable(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+        },
+        {
+          run: (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            submitCalls += 1;
+            if (submitCalls <= 2) {
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = TLS_ERROR_STDERR;
+              throw err;
+            }
+            return JSON.stringify({ id: 'sub-sync-tls-ok', status: 'Accepted' });
+          },
+          sleepSeconds: (seconds: number) => {
+            sleeps.push(seconds);
+          },
+          rm: () => {},
+        },
+      );
+
+      expect(submitCalls).toBe(3);
+      expect(sleeps).toEqual([5, 15]);
+      expect(record.submissionId).toBe('sub-sync-tls-ok');
+
+      const noDelaySleeps: number[] = [];
+      let noDelayCalls = 0;
+      expect(() => notarizeExecutable(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+          notarySubmitRetryDelaysSeconds: [],
+        },
+        {
+          run: (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            noDelayCalls += 1;
+            const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+            err.stderr = TLS_ERROR_STDERR;
+            throw err;
+          },
+          sleepSeconds: (seconds: number) => {
+            noDelaySleeps.push(seconds);
+          },
+          rm: () => {},
+        },
+      )).toThrow(/notarytool submit failed/u);
+      expect(noDelayCalls).toBe(1);
+      expect(noDelaySleeps).toEqual([]);
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never retries or sleeps on NSURLErrorDomain auth codes or HTTP 401/403 wrapped with transport wording (async + sync)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-notary-nsurl-auth-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const binaryPath = join(dir, 'worker');
+      writeFileSync(binaryPath, 'binary-bytes');
+      const authCases = [
+        {
+          label: 'NSURLErrorDomain -1013',
+          stderr: 'Error Domain=NSURLErrorDomain Code=-1013 "User authentication required."',
+          match: /Code=-1013/u,
+        },
+        {
+          label: 'NSURLErrorDomain -1012',
+          stderr: 'Error Domain=NSURLErrorDomain Code=-1012 "User cancelled authentication."',
+          match: /Code=-1012/u,
+        },
+        {
+          label: 'multiline NSURLErrorDomain -1013',
+          stderr: 'domain: NSURLErrorDomain\ncode: -1013\nlocalizedDescription: Authentication failed',
+          match: /code: -1013/u,
+        },
+        {
+          label: 'NSURLErrorDomain wrapping HTTP 401',
+          stderr: 'Error: HTTPClientError.connectionLost — Error Domain=NSURLErrorDomain Code=-1005 "HTTP status code: 401. Invalid credentials."',
+          match: /401\. Invalid credentials/u,
+        },
+        {
+          label: 'connectTimeout wrapping HTTP 403',
+          stderr: 'Error: HTTPClientError.connectTimeout — HTTP status code: 403. Forbidden.',
+          match: /403\. Forbidden/u,
+        },
+        {
+          label: 'NSURLErrorDomain -1200 mixed with -1013',
+          stderr: 'Error Domain=NSURLErrorDomain Code=-1200; nested Error Domain=NSURLErrorDomain Code=-1013',
+          match: /Code=-1013/u,
+        },
+      ];
+
+      for (const tc of authCases) {
+        const asyncSleeps: number[] = [];
+        const asyncRemoved: string[] = [];
+        let asyncSubmits = 0;
+        await expect(
+          notarizeExecutableAsync(
+            {
+              artifactPath: binaryPath,
+              apiKeyPath: '/tmp/key.p8',
+              apiKeyId: 'KEY1234567',
+              apiIssuer: '00000000-0000-0000-0000-000000000000',
+            },
+            {
+              runAsync: async (tool: string) => {
+                if (tool.endsWith('ditto')) return '';
+                asyncSubmits += 1;
+                const err = new Error(tc.stderr) as Error & { stderr?: string };
+                err.stderr = tc.stderr;
+                throw err;
+              },
+              sleepAsync: async (seconds: number) => {
+                asyncSleeps.push(seconds);
+              },
+              rm: async (path: string) => {
+                asyncRemoved.push(path);
+              },
+            },
+          ),
+        ).rejects.toThrow(tc.match);
+        expect(asyncSubmits, `async ${tc.label}`).toBe(1);
+        expect(asyncSleeps, `async ${tc.label} sleeps`).toEqual([]);
+        expect(asyncRemoved, `async ${tc.label} cleanup`).toEqual([`${binaryPath}.notarize.zip`]);
+
+        const syncSleeps: number[] = [];
+        const syncRemoved: string[] = [];
+        let syncSubmits = 0;
+        expect(() => notarizeExecutable(
+          {
+            artifactPath: binaryPath,
+            apiKeyPath: '/tmp/key.p8',
+            apiKeyId: 'KEY1234567',
+            apiIssuer: '00000000-0000-0000-0000-000000000000',
+          },
+          {
+            run: (tool: string) => {
+              if (tool.endsWith('ditto')) return '';
+              syncSubmits += 1;
+              const err = new Error(tc.stderr) as Error & { stderr?: string };
+              err.stderr = tc.stderr;
+              throw err;
+            },
+            sleepSeconds: (seconds: number) => {
+              syncSleeps.push(seconds);
+            },
+            rm: (path: string) => {
+              syncRemoved.push(path);
+            },
+          },
+        )).toThrow(tc.match);
+        expect(syncSubmits, `sync ${tc.label}`).toBe(1);
+        expect(syncSleeps, `sync ${tc.label} sleeps`).toEqual([]);
+        expect(syncRemoved, `sync ${tc.label} cleanup`).toEqual([`${binaryPath}.notarize.zip`]);
+      }
+
+      // Positive control: TLS key-exchange wording under NSURLErrorDomain -1200 must still retry
+      const tlsKeySleeps: number[] = [];
+      let tlsKeySubmits = 0;
+      const tlsKeyRecord = await notarizeExecutableAsync(
+        {
+          artifactPath: binaryPath,
+          apiKeyPath: '/tmp/key.p8',
+          apiKeyId: 'KEY1234567',
+          apiIssuer: '00000000-0000-0000-0000-000000000000',
+        },
+        {
+          runAsync: async (tool: string) => {
+            if (tool.endsWith('ditto')) return '';
+            tlsKeySubmits += 1;
+            if (tlsKeySubmits <= 2) {
+              const err = new Error('notarytool submit failed') as Error & { stderr?: string };
+              err.stderr = 'Error: HTTPClientError.connectionLost — Error Domain=NSURLErrorDomain Code=-1200 "TLS key exchange failed"';
+              throw err;
+            }
+            return JSON.stringify({ id: 'sub-tls-key-ok', status: 'Accepted' });
+          },
+          sleepAsync: async (seconds: number) => {
+            tlsKeySleeps.push(seconds);
+          },
+          rm: async () => {},
+        },
+      );
+      expect(tlsKeySubmits).toBe(3);
+      expect(tlsKeySleeps).toEqual([5, 15]);
+      expect(tlsKeyRecord.submissionId).toBe('sub-tls-key-ok');
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('signInstallerPackage transient TSA retry', () => {
+  const CI_8560_STDERR = [
+    '2026-12-28 12:00:22.344 productsign[87580:3441881] CMS signature encoding failed: The timestamp service is not available. (-67885)',
+    'Error signing data.',
+    'productsign: error: Failed to sign the product.',
+  ].join('\n');
+
+  const VALID_PKGUTIL_OUTPUT = 'Package "installer.pkg":\n   Status: signed by a developer certificate issued by Apple\n';
+
+  it('classifies the exact CI #8560 productsign -67885 output across string stderr, Buffer stderr, and message-only errors', () => {
+    const strErr = Object.assign(new Error('productsign failed'), { stderr: CI_8560_STDERR });
+    const bufErr = Object.assign(new Error('productsign failed'), { stderr: Buffer.from(CI_8560_STDERR, 'utf8') });
+    const msgErr = new Error(CI_8560_STDERR);
+    expect(isTransientCodesignTimestampFailure(strErr)).toBe(true);
+    expect(isTransientCodesignTimestampFailure(bufErr)).toBe(true);
+    expect(isTransientCodesignTimestampFailure(msgErr)).toBe(true);
+  });
+
+  it('retries the exact CI #8560 transient TSA error, cleans partial staged output, verifies pkgutil, and renames in place', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-productsign-retry-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const pkgPath = join(dir, 'imcodes-desktop.pkg');
+      const stagedOut = `${pkgPath}.signed.tmp.pkg`;
+      writeFileSync(pkgPath, 'unsigned-pkg');
+      const calls: string[] = [];
+      const sleeps: number[] = [];
+      const removed: string[] = [];
+      const renamed: Array<[string, string]> = [];
+      let signCalls = 0;
+
+      const result = signInstallerPackage(
+        { pkgPath, identitySha1: 'A'.repeat(40), keychainPath: '/tmp/ci.keychain-db' },
+        {
+          run: (tool: string, args: string[]) => {
+            calls.push(tool);
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.productsign) {
+              expect(args).toEqual(['--sign', 'A'.repeat(40), '--keychain', '/tmp/ci.keychain-db', pkgPath, stagedOut]);
+              signCalls += 1;
+              if (signCalls === 1) {
+                writeFileSync(stagedOut, 'partial-pkg');
+                throw Object.assign(new Error('productsign failed'), { stderr: Buffer.from(CI_8560_STDERR, 'utf8') });
+              }
+              expect(existsSync(stagedOut)).toBe(false);
+              writeFileSync(stagedOut, 'signed-pkg');
+              return '';
+            }
+            expect(tool).toBe(MACOS_RELEASE_SIGNING_TOOLS.pkgutil);
+            expect(args).toEqual(['--check-signature', stagedOut]);
+            return VALID_PKGUTIL_OUTPUT;
+          },
+          sleep: (seconds: number) => {
+            sleeps.push(seconds);
+          },
+          rename: (from: string, to: string) => {
+            renamed.push([from, to]);
+          },
+          rm: (target: string) => {
+            removed.push(target);
+            rmSync(target, { force: true });
+          },
+        },
+      );
+
+      expect(signCalls).toBe(2);
+      expect(calls).toEqual([
+        MACOS_RELEASE_SIGNING_TOOLS.productsign,
+        MACOS_RELEASE_SIGNING_TOOLS.productsign,
+        MACOS_RELEASE_SIGNING_TOOLS.pkgutil,
+      ]);
+      expect(sleeps).toEqual([MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[0]]);
+      expect(removed).toEqual([stagedOut, stagedOut]);
+      expect(renamed).toEqual([[stagedOut, pkgPath]]);
+      expect(result).toEqual({ pkgPath, signatureReport: VALID_PKGUTIL_OUTPUT.trim() });
+      expect(stderrSpy).toHaveBeenCalledWith(
+        `[macOS productsign] transient TSA failure; retry 2/${MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS.length + 1} in ${MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[0]}s\n`,
+      );
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports explicit outPath, exhausts configured retries, cleans stagedOut, and rethrows last error', () => {
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const pkgPath = '/tmp/in.pkg';
+      const outPath = '/tmp/out.pkg';
+      const stagedOut = `${outPath}.signed.tmp.pkg`;
+      const sleeps: number[] = [];
+      const removed: string[] = [];
+      let signCalls = 0;
+
+      expect(() => signInstallerPackage(
+        { pkgPath, outPath, identitySha1: 'B'.repeat(40) },
+        {
+          retryDelaysSeconds: [1, 3],
+          run: () => {
+            signCalls += 1;
+            throw new Error(`attempt-${signCalls}: ${CI_8560_STDERR}`);
+          },
+          sleep: (seconds: number) => sleeps.push(seconds),
+          rm: (target: string) => removed.push(target),
+        },
+      )).toThrow(/attempt-3:/u);
+
+      expect(signCalls).toBe(3);
+      expect(sleeps).toEqual([1, 3]);
+      expect(removed).toEqual([stagedOut, stagedOut, stagedOut, stagedOut]);
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('fails immediately without retrying on permanent productsign errors, mixed permanent+TSA diagnostics, empty delays, or invalid attempts', () => {
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const permanentCases = [
+        'productsign: error: Could not find appropriate signing identity for "A".',
+        'productsign: error: User interaction is not allowed.',
+        'productsign: error: errSecInternalComponent',
+        'productsign: error: No such file or directory',
+        `productsign: error: Could not find appropriate signing identity.\n${CI_8560_STDERR}`,
+      ];
+
+      for (const stderr of permanentCases) {
+        const pkgPath = '/tmp/perm.pkg';
+        const stagedOut = `${pkgPath}.signed.tmp.pkg`;
+        let signCalls = 0;
+        const sleeps: number[] = [];
+        const removed: string[] = [];
+        expect(() => signInstallerPackage(
+          { pkgPath, identitySha1: 'C'.repeat(40) },
+          {
+            run: () => {
+              signCalls += 1;
+              throw Object.assign(new Error('productsign failed'), { stderr });
+            },
+            sleep: (seconds: number) => sleeps.push(seconds),
+            rm: (target: string) => removed.push(target),
+          },
+        )).toThrow(/productsign failed/u);
+        expect(signCalls, stderr).toBe(1);
+        expect(sleeps, stderr).toEqual([]);
+        expect(removed, stderr).toEqual([stagedOut, stagedOut]);
+      }
+
+      // Empty retryDelaysSeconds and attempts: 1 fail without sleeping
+      for (const deps of [{ retryDelaysSeconds: [] as number[] }, { attempts: 1 }]) {
+        let signCalls = 0;
+        const sleeps: number[] = [];
+        expect(() => signInstallerPackage(
+          { pkgPath: '/tmp/once.pkg', identitySha1: 'D'.repeat(40) },
+          {
+            ...deps,
+            run: () => {
+              signCalls += 1;
+              throw Object.assign(new Error('tsa'), { stderr: CI_8560_STDERR });
+            },
+            sleep: (seconds: number) => sleeps.push(seconds),
+            rm: () => {},
+          },
+        )).toThrow(/tsa/u);
+        expect(signCalls).toBe(1);
+        expect(sleeps).toEqual([]);
+      }
+
+      // Invalid attempts fail fast instead of skipping signing or looping forever
+      for (const badAttempts of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const runSpy = vi.fn();
+        expect(() => signInstallerPackage(
+          { pkgPath: '/tmp/bad.pkg', identitySha1: 'E'.repeat(40) },
+          { attempts: badAttempts, run: runSpy, rm: () => {} },
+        )).toThrow(RangeError);
+        expect(runSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('never retries pkgutil verification failures (exit non-zero or missing developer signature) and cleans stagedOut', () => {
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const pkgPath = '/tmp/verify.pkg';
+      const stagedOut = `${pkgPath}.signed.tmp.pkg`;
+
+      // Case A: pkgutil throws even with TSA-like wording
+      const callsA: string[] = [];
+      const sleepsA: number[] = [];
+      const removedA: string[] = [];
+      expect(() => signInstallerPackage(
+        { pkgPath, identitySha1: 'F'.repeat(40) },
+        {
+          run: (tool: string) => {
+            callsA.push(tool);
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.productsign) return '';
+            throw Object.assign(new Error('pkgutil failed'), { stderr: CI_8560_STDERR });
+          },
+          sleep: (seconds: number) => sleepsA.push(seconds),
+          rm: (target: string) => removedA.push(target),
+        },
+      )).toThrow(/pkgutil failed/u);
+      expect(callsA).toEqual([MACOS_RELEASE_SIGNING_TOOLS.productsign, MACOS_RELEASE_SIGNING_TOOLS.pkgutil]);
+      expect(sleepsA).toEqual([]);
+      expect(removedA).toEqual([stagedOut, stagedOut]);
+
+      // Case B: pkgutil succeeds without developer signature line
+      const callsB: string[] = [];
+      const removedB: string[] = [];
+      expect(() => signInstallerPackage(
+        { pkgPath, identitySha1: 'F'.repeat(40) },
+        {
+          run: (tool: string) => {
+            callsB.push(tool);
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.productsign) return '';
+            return 'Status: unsigned package';
+          },
+          rm: (target: string) => removedB.push(target),
+        },
+      )).toThrow(/did not verify developer signature/u);
+      expect(callsB).toEqual([MACOS_RELEASE_SIGNING_TOOLS.productsign, MACOS_RELEASE_SIGNING_TOOLS.pkgutil]);
+      expect(removedB).toEqual([stagedOut, stagedOut]);
+    } finally {
+      stderrSpy.mockRestore();
+    }
   });
 });

@@ -41,6 +41,13 @@ import {
   buildAliasMarker,
   splitTextByAliasReferences,
 } from '@shared/alias-types.js';
+import {
+  buildQuickCollabComposerReference,
+  isQuickCollabAllMarker,
+  splitTextByQuickCollabReferences,
+} from '@shared/quick-collab-agents.js';
+import { dispatchOpenQuickCollabManager } from './hooks/useQuickCollabAgents.js';
+import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { splitTextByHttpUrls } from './link-detection.js';
 import { formatCopyReference } from './util/dom-to-text.js';
 import {
@@ -939,6 +946,127 @@ export function renderAliasRefAction(options: ChatAliasRefActionOptions): h.JSX.
   return <ChatAliasRefChip key={key} {...rest} />;
 }
 
+export interface ChatQuickCollabRefActionOptions {
+  key: string | number;
+  serverId: string;
+  sessionKey: string;
+  alias?: string;
+  raw?: string;
+  onCollabJump?: (target: CollabJumpTarget) => void;
+  onQuote?: (text: string) => void;
+  labels?: ChatRemoteDesktopActionLabels;
+}
+
+function AtSignIcon({ class: className }: { class?: string }) {
+  return (
+    <svg
+      class={className}
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.85"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <circle cx="12" cy="12" r="4" />
+      <path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8" />
+    </svg>
+  );
+}
+
+export interface ChatQuickCollabHostContextValue {
+  serverId?: string;
+  sessionName?: string;
+  externalRelayOrigin?: string | null;
+  onOpenManager?: () => void;
+}
+
+export const ChatQuickCollabHostContext = createContext<ChatQuickCollabHostContextValue | null>(null);
+
+function ChatQuickCollabRefChip({
+  serverId,
+  sessionKey,
+  alias,
+  raw,
+  onCollabJump,
+  onQuote,
+  labels,
+}: Omit<ChatQuickCollabRefActionOptions, 'key'>) {
+  const { t } = useTranslation();
+  const host = useContext(ChatQuickCollabHostContext);
+  const displayAlias = alias?.trim() || sessionKey;
+  const isAllCapsule = isQuickCollabAllMarker(serverId, sessionKey);
+  const rawMarker = raw ?? buildQuickCollabComposerReference(serverId, sessionKey, displayAlias);
+  const canJump = isAllCapsule || Boolean(onCollabJump && serverId && sessionKey);
+  const titleText = isAllCapsule
+    ? t('quick_collab.all_capsule_title')
+    : canJump
+      ? t('quick_collab.jump_title', { target: displayAlias })
+      : `${displayAlias} (${serverId}/${sessionKey})`;
+
+  return (
+    <span class="chat-remote-desktop-actions-wrap">
+      <button
+        type="button"
+        class={`chat-quick-collab-chip${isAllCapsule ? ' is-all' : ''}`}
+        data-testid={isAllCapsule ? 'chat-quick-collab-all-chip' : 'chat-quick-collab-chip'}
+        data-quick-collab-server-id={serverId}
+        data-quick-collab-session-key={sessionKey}
+        data-quick-collab-alias={displayAlias}
+        data-copy-text={rawMarker}
+        disabled={!canJump}
+        aria-disabled={canJump ? undefined : 'true'}
+        title={titleText}
+        aria-label={titleText}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (isAllCapsule) {
+            if (host?.onOpenManager) {
+              host.onOpenManager();
+              return;
+            }
+            dispatchOpenQuickCollabManager(
+              host && (host.serverId || host.sessionName || host.externalRelayOrigin !== undefined)
+                ? {
+                    ...(host.serverId ? { serverId: host.serverId } : {}),
+                    ...(host.sessionName ? { sessionName: host.sessionName } : {}),
+                    ...(host.externalRelayOrigin !== undefined ? { externalRelayOrigin: host.externalRelayOrigin } : {}),
+                  }
+                : undefined,
+            );
+            return;
+          }
+          if (canJump) {
+            onCollabJump?.({ serverId, sessionName: sessionKey, requireOnline: true });
+          }
+        }}
+      >
+        <AtSignIcon class="chat-quick-collab-chip-icon" />
+        <span class="chat-quick-collab-chip-label">{displayAlias}</span>
+      </button>
+      {onQuote && (
+        <ChatInlineRefTrailingActions
+          copyText={rawMarker}
+          onQuote={onQuote}
+          labels={labels}
+          copyTestId="chat-quick-collab-copy-btn"
+          quoteTestId="chat-quick-collab-quote-btn"
+        />
+      )}
+    </span>
+  );
+}
+
+/** Render a clickable `@<alias>` capsule pill for canonical `@(<serverId>/<sessionKey>)-(<alias>)` markers. */
+export function renderQuickCollabRefAction(options: ChatQuickCollabRefActionOptions): h.JSX.Element {
+  const { key, ...rest } = options;
+  return <ChatQuickCollabRefChip key={key} {...rest} />;
+}
+
 /**
  * Split plain text by Cloud Doc quote tags, Remote Desktop citation tags,
  * agent skill markers (`$$(...)`), server references (`::(...)`), alias
@@ -1026,6 +1154,7 @@ export function splitTextWithCloudDocsAndUrls(
     onCloudDocClick?: (docId: string) => void;
     onRemoteDesktopClick?: (targetId: string) => void;
     onRemoteDesktopQuote?: (text: string) => void;
+    onCollabJump?: (target: CollabJumpTarget) => void;
     remoteDesktopLabels?: ChatRemoteDesktopActionLabels;
     skillLabels?: ChatSkillActionLabels;
     disableSkillChips?: boolean;
@@ -1097,44 +1226,61 @@ export function splitTextWithCloudDocsAndUrls(
             continue;
           }
 
-          for (const seg of splitTextByUrlsAndAliasReferences(serverSeg.value)) {
-            const segBaseOffset = serverBase + seg.start;
-            if (seg.type === 'url') {
-              parts.push(
-                <ChatLoopbackLink
-                  key={`u${segBaseOffset}`}
-                  href={seg.href}
-                  onOpenLocalWebPreview={options.onOpenLocalWebPreview}
-                  onUrlClick={options.onUrlClick}
-                >
-                  {seg.value}
-                </ChatLoopbackLink>,
-              );
-              continue;
-            }
-            if (seg.type === 'alias') {
-              parts.push(renderAliasRefAction({
-                key: `al${segBaseOffset}`,
-                name: seg.name,
-                raw: seg.value,
+          for (const qcSeg of splitTextByQuickCollabReferences(serverSeg.value)) {
+            const qcBase = serverBase + qcSeg.start;
+            if (qcSeg.type === 'quick_collab_ref' && qcSeg.serverId && qcSeg.sessionKey) {
+              parts.push(renderQuickCollabRefAction({
+                key: `qc${qcBase}`,
+                serverId: qcSeg.serverId,
+                sessionKey: qcSeg.sessionKey,
+                alias: qcSeg.alias,
+                raw: qcSeg.value,
+                onCollabJump: options.onCollabJump,
                 onQuote: options.onRemoteDesktopQuote,
                 labels: actionLabels,
               }));
               continue;
             }
 
-            for (const idSeg of splitPlainTextByCloudDocIds(seg.value)) {
-              const segBase = segBaseOffset + idSeg.start;
-              if (idSeg.type === 'cloud_doc' && idSeg.docId) {
-                parts.push(renderCloudDocAction({
-                  key: `cd${segBase}`,
-                  docId: idSeg.docId,
-                  content: idSeg.label ?? idSeg.value,
-                  kind: idSeg.kind ?? 'id',
-                  onCloudDocClick: options.onCloudDocClick,
+            for (const seg of splitTextByUrlsAndAliasReferences(qcSeg.value)) {
+              const segBaseOffset = qcBase + seg.start;
+              if (seg.type === 'url') {
+                parts.push(
+                  <ChatLoopbackLink
+                    key={`u${segBaseOffset}`}
+                    href={seg.href}
+                    onOpenLocalWebPreview={options.onOpenLocalWebPreview}
+                    onUrlClick={options.onUrlClick}
+                  >
+                    {seg.value}
+                  </ChatLoopbackLink>,
+                );
+                continue;
+              }
+              if (seg.type === 'alias') {
+                parts.push(renderAliasRefAction({
+                  key: `al${segBaseOffset}`,
+                  name: seg.name,
+                  raw: seg.value,
+                  onQuote: options.onRemoteDesktopQuote,
+                  labels: actionLabels,
                 }));
-              } else {
-                parts.push(...options.renderPlainText(idSeg.value, segBase));
+                continue;
+              }
+
+              for (const idSeg of splitPlainTextByCloudDocIds(seg.value)) {
+                const segBase = segBaseOffset + idSeg.start;
+                if (idSeg.type === 'cloud_doc' && idSeg.docId) {
+                  parts.push(renderCloudDocAction({
+                    key: `cd${segBase}`,
+                    docId: idSeg.docId,
+                    content: idSeg.label ?? idSeg.value,
+                    kind: idSeg.kind ?? 'id',
+                    onCloudDocClick: options.onCloudDocClick,
+                  }));
+                } else {
+                  parts.push(...options.renderPlainText(idSeg.value, segBase));
+                }
               }
             }
           }

@@ -35,10 +35,12 @@ vi.mock('@microsoft/copilot-sdk', () => ({
 
 import {
   getCopilotRuntimeConfig,
+  getCopilotRawModelCapabilitiesForConfig,
   normalizeCopilotSupportedEfforts,
   __copilotRuntimeConfigInternals,
   COPILOT_FALLBACK_MODEL_IDS,
 } from '../../src/agent/copilot-runtime-config.js';
+import { COPILOT_AUTO_MODEL_ID, isCopilotAutoModel } from '../../shared/copilot-models.js';
 import { CopilotSdkProvider } from '../../src/agent/providers/copilot-sdk.js';
 
 describe('getCopilotRuntimeConfig', () => {
@@ -246,5 +248,280 @@ describe('getCopilotRuntimeConfig', () => {
       else process.env.COPILOT_CLI_PATH = orig;
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('defaults fallback model list to auto and classifies auto case-insensitively', () => {
+    expect(COPILOT_FALLBACK_MODEL_IDS[0]).toBe(COPILOT_AUTO_MODEL_ID);
+    expect(isCopilotAutoModel('auto')).toBe(true);
+    expect(isCopilotAutoModel('AUTO')).toBe(true);
+    expect(isCopilotAutoModel(' auto ')).toBe(true);
+    expect(isCopilotAutoModel('auto-foo')).toBe(false);
+    expect(isCopilotAutoModel('gpt-5.4')).toBe(false);
+    expect(isCopilotAutoModel(undefined)).toBe(false);
+    expect(isCopilotAutoModel(null)).toBe(false);
+  });
+
+  it('keeps singleton client on healthy force=true, recycles degraded/unauthenticated client with dedupe and bounded stop timeout', async () => {
+    const healthyStop = vi.fn().mockResolvedValue(undefined);
+    const staleStop = vi.fn().mockResolvedValue(undefined);
+    const freshStop = vi.fn().mockResolvedValue(undefined);
+    let callIdx = 0;
+    sdkMock.clientFactory.mockImplementation(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          stop: healthyStop,
+          getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+          getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+          listModels: vi.fn().mockResolvedValue([{ id: 'gpt-5.4' }]),
+        };
+      }
+      if (callIdx === 2) {
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          stop: staleStop,
+          getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+          getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: false }),
+          listModels: vi.fn().mockResolvedValue([]),
+        };
+      }
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        stop: freshStop,
+        getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+        getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+        listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+      };
+    });
+
+    // Healthy probe + forced refresh keeps the same singleton without stop()
+    await getCopilotRuntimeConfig(true);
+    await getCopilotRuntimeConfig(true);
+    expect(sdkMock.clientFactory).toHaveBeenCalledTimes(1);
+    expect(healthyStop).not.toHaveBeenCalled();
+
+    // Simulate degraded unauthenticated client
+    __copilotRuntimeConfigInternals.clearCache();
+    callIdx = 1; // next client will be #2 (unauthenticated + empty models)
+    const degraded = await getCopilotRuntimeConfig(true);
+    expect(degraded.isAuthenticated).toBe(false);
+    expect(degraded.availableModels).toEqual([...COPILOT_FALLBACK_MODEL_IDS]);
+    expect(sdkMock.clientFactory).toHaveBeenCalledTimes(2);
+
+    // Concurrent force=true calls share one recycle + replacement client
+    const [r1, r2] = await Promise.all([
+      getCopilotRuntimeConfig(true),
+      getCopilotRuntimeConfig(true),
+    ]);
+    expect(staleStop).toHaveBeenCalledTimes(1);
+    expect(sdkMock.clientFactory).toHaveBeenCalledTimes(3);
+    expect(r1).toBe(r2);
+    expect(r1.isAuthenticated).toBe(true);
+    expect(r1.availableModels).toEqual(['auto']);
+    expect(freshStop).not.toHaveBeenCalled();
+  });
+
+  it('bounds stop() wait when recycling a degraded client whose stop hangs', async () => {
+    vi.useFakeTimers();
+    try {
+      const hangingStop = vi.fn(() => new Promise<void>(() => {}));
+      let callIdx = 0;
+      sdkMock.clientFactory.mockImplementation(() => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return {
+            start: vi.fn().mockResolvedValue(undefined),
+            stop: hangingStop,
+            getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+            getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+            listModels: vi.fn().mockRejectedValue(new Error('temporary failure')),
+          };
+        }
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(undefined),
+          getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+          getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+          listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+        };
+      });
+
+      const first = await getCopilotRuntimeConfig(true);
+      expect(first.availableModels).toEqual([...COPILOT_FALLBACK_MODEL_IDS]);
+
+      const refreshPromise = getCopilotRuntimeConfig(true);
+      await vi.advanceTimersByTimeAsync(2_050);
+      const refreshed = await refreshPromise;
+      expect(hangingStop).toHaveBeenCalledTimes(1);
+      expect(refreshed.isAuthenticated).toBe(true);
+      expect(refreshed.availableModels).toEqual(['auto']);
+      expect(sdkMock.clientFactory).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let an in-flight ordinary probe swallow force=true recycle of a degraded client', async () => {
+    let releaseOrdinaryAuth!: () => void;
+    let authCalls = 0;
+    const staleStop = vi.fn().mockResolvedValue(undefined);
+    const freshStop = vi.fn().mockResolvedValue(undefined);
+    let clientCount = 0;
+
+    sdkMock.clientFactory.mockImplementation(() => {
+      clientCount += 1;
+      if (clientCount === 1) {
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          stop: staleStop,
+          getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+          getAuthStatus: vi.fn(async () => {
+            authCalls += 1;
+            if (authCalls === 2) {
+              await new Promise<void>((resolve) => { releaseOrdinaryAuth = resolve; });
+            }
+            return { isAuthenticated: false };
+          }),
+          listModels: vi.fn().mockResolvedValue([]),
+        };
+      }
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        stop: freshStop,
+        getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+        getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+        listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+      };
+    });
+
+    // Establish degraded client (call 1)
+    const initial = await getCopilotRuntimeConfig(true);
+    expect(initial.isAuthenticated).toBe(false);
+    expect(sdkMock.clientFactory).toHaveBeenCalledTimes(1);
+
+    // Expire cache so an ordinary probe starts against the stale unauthenticated client
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+    try {
+      const ordinaryPromise = getCopilotRuntimeConfig(false);
+      // Let ordinary probe enter getAuthStatus (authCalls === 2)
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.waitFor(() => expect(authCalls).toBe(2));
+
+      // Two concurrent force=true calls arrive while ordinary probe is in flight
+      const force1 = getCopilotRuntimeConfig(true);
+      const force2 = getCopilotRuntimeConfig(true);
+
+      releaseOrdinaryAuth();
+      const [ordinaryRes, force1Res, force2Res] = await Promise.all([ordinaryPromise, force1, force2]);
+
+      expect(ordinaryRes.isAuthenticated).toBe(false);
+      expect(force1Res.isAuthenticated).toBe(true);
+      expect(force1Res.availableModels).toEqual(['auto']);
+      expect(force2Res).toBe(force1Res);
+      expect(staleStop).toHaveBeenCalledTimes(1);
+      expect(freshStop).not.toHaveBeenCalled();
+      expect(sdkMock.clientFactory).toHaveBeenCalledTimes(2);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it('does not recycle when an in-flight ordinary probe finishes healthy before concurrent force=true', async () => {
+    let releaseAuth!: () => void;
+    let authCalls = 0;
+    const stop = vi.fn().mockResolvedValue(undefined);
+
+    sdkMock.clientFactory.mockImplementation(() => ({
+      start: vi.fn().mockResolvedValue(undefined),
+      stop,
+      getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+      getAuthStatus: vi.fn(async () => {
+        authCalls += 1;
+        if (authCalls === 2) {
+          await new Promise<void>((resolve) => { releaseAuth = resolve; });
+        }
+        return { isAuthenticated: true };
+      }),
+      listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+    }));
+
+    await getCopilotRuntimeConfig(true);
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+    try {
+      const ordinaryPromise = getCopilotRuntimeConfig(false);
+      await vi.waitFor(() => expect(authCalls).toBe(2));
+      const forcePromise = getCopilotRuntimeConfig(true);
+      releaseAuth();
+      const [o, f] = await Promise.all([ordinaryPromise, forcePromise]);
+      expect(o.isAuthenticated).toBe(true);
+      expect(f).toBe(o);
+      expect(stop).not.toHaveBeenCalled();
+      expect(sdkMock.clientFactory).toHaveBeenCalledTimes(1);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it('binds raw model capabilities to each CopilotRuntimeConfig instance so overlapping reads never mix catalogs', async () => {
+    let clientIdx = 0;
+    let releaseForceListModels!: (models: unknown[]) => void;
+    sdkMock.clientFactory.mockImplementation(() => {
+      clientIdx += 1;
+      if (clientIdx === 1) {
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(undefined),
+          getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+          getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: false }),
+          listModels: vi.fn().mockResolvedValue([
+            { id: 'gemini-helium', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'high'] },
+          ]),
+        };
+      }
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        stop: vi.fn().mockResolvedValue(undefined),
+        getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+        getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+        listModels: vi.fn(() => new Promise<unknown[]>((resolve) => { releaseForceListModels = resolve; })),
+      };
+    });
+
+    const oldCfg = await getCopilotRuntimeConfig(true);
+    expect(getCopilotRawModelCapabilitiesForConfig(oldCfg).get('gemini-helium')).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['low', 'high'],
+    });
+
+    // Start overlapping forced refresh while old cache is still valid
+    const forcePromise = getCopilotRuntimeConfig(true);
+    await vi.waitFor(() => expect(releaseForceListModels).toBeDefined());
+
+    // Ordinary read during in-flight force refresh still sees oldCfg with its OWN raw capabilities
+    const concurrentOldCfg = await getCopilotRuntimeConfig(false);
+    expect(concurrentOldCfg).toBe(oldCfg);
+
+    releaseForceListModels([
+      { id: 'claude-haiku-4.5', capabilities: { supports: { reasoningEffort: false } } },
+      { id: 'kimi-k3.1-pro', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'high', 'max'] },
+      { id: 'gemini-helium', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] },
+      { id: 'gpt-5.3-codex', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+    ]);
+    const newCfg = await forcePromise;
+
+    // Each config retains strictly its own raw capability map (no cross-talk)
+    expect(getCopilotRawModelCapabilitiesForConfig(oldCfg).get('gemini-helium')).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['low', 'high'],
+    });
+    const newCaps = getCopilotRawModelCapabilitiesForConfig(newCfg);
+    expect(newCaps.get('claude-haiku-4.5')).toEqual({ supportsReasoningEffort: false });
+    expect(newCaps.get('kimi-k3.1-pro')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'high', 'max'] });
+    expect(newCaps.get('gemini-helium')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] });
+    expect(newCaps.get('gpt-5.3-codex')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] });
+    expect(getCopilotRawModelCapabilitiesForConfig(undefined).size).toBe(0);
   });
 });

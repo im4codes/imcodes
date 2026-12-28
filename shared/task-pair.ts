@@ -26,6 +26,7 @@ import {
   type AuditSeverity,
 } from './audit-convergence.js';
 import { SSH_TARGET_ROUTING_GUIDANCE } from './ssh-target-guidance.js';
+import { TASK_PAIR_ANTI_ROT_RULE, TASK_PAIR_ANTI_ROT_TOKEN } from './anti-rot-contract.js';
 import { advanceMarkdownFence, type MarkdownFenceState } from './markdown-fence.js';
 import { parseTaskPairChecklist, updateTaskPairChecklist } from './task-pair-checklist.js';
 import {
@@ -42,6 +43,8 @@ import {
   type TaskPairWorkspaceRequest,
 } from './task-pair-workspace.js';
 export {
+  TASK_PAIR_ANTI_ROT_RULE,
+  TASK_PAIR_ANTI_ROT_TOKEN,
   TASK_PAIR_WORKSPACE_KINDS,
   TASK_PAIR_WORKSPACE_NONE,
   TASK_PAIR_WORKSPACE_REQUESTS,
@@ -3588,6 +3591,7 @@ export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolea
     TASK_PAIR_BOUNDARY_AUDIT_RULE,
     TASK_PAIR_MERGE_VERIFICATION_RULE,
     TASK_PAIR_EXECUTION_DISCIPLINE_RULE,
+    TASK_PAIR_ANTI_ROT_RULE,
     TASK_PAIR_READY_SELF_CHECK_RULE,
     TASK_PAIR_SELF_SUFFICIENCY_RULE,
     TASK_PAIR_SCOPE_DECISION_RULE,

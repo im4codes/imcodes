@@ -6,6 +6,7 @@
 
 import { resolveLocaleDefaultServers, type LocaleDefaultServerRule } from '@shared/locale-default-servers.js';
 import { isUiLocale } from '@shared/ui-locale.js';
+import { loadCapacitorPreferences } from './biometric-auth-storage.js';
 import { detectUiLanguage } from './i18n/detect-language.js';
 import { raceWithTimeout } from './util/async-timeout.js';
 import { isValidServerUrl, normalizeServerUrl } from './util/server-url.js';
@@ -96,7 +97,7 @@ export async function getServerUrlWithStatus(
 ): Promise<{ status: 'ok'; url: string | null } | { status: 'unavailable' }> {
   if (!isNative()) return { status: 'ok', url: getCurrentOrigin() };
   try {
-    const { Preferences } = await import('@capacitor/preferences');
+    const { Preferences } = await loadCapacitorPreferences();
     const res = await raceWithTimeout<{ value: string | null } | typeof PREFS_URL_TIMEOUT_SENTINEL>(
       Preferences.get({ key: PREFS_SERVER_URL_KEY }),
       timeoutMs,
@@ -137,7 +138,7 @@ async function readPersistedServerList(): Promise<string[]> {
   let persistedList: string | null = null;
   let persistedCurrent: string | null = null;
   try {
-    const { Preferences } = await import('@capacitor/preferences');
+    const { Preferences } = await loadCapacitorPreferences();
     persistedList = (await raceWithTimeout(
       Preferences.get({ key: PREFS_SERVER_LIST_KEY }),
       NATIVE_PREFS_TIMEOUT_MS,
@@ -178,7 +179,7 @@ export async function addServerToList(url: string): Promise<void> {
   const list = mergeServerUrlList([...(await readPersistedServerList()), normalized]);
   persistServerListMirror(list);
   if (!isNative()) return;
-  const { Preferences } = await import('@capacitor/preferences');
+  const { Preferences } = await loadCapacitorPreferences();
   await raceWithTimeout(
     Preferences.set({ key: PREFS_SERVER_LIST_KEY, value: JSON.stringify(list) }).then(() => undefined),
     NATIVE_PREFS_TIMEOUT_MS,
@@ -193,7 +194,7 @@ export async function removeServerFromList(url: string, locale?: string): Promis
   const updated = (await readPersistedServerList()).filter((u) => u !== normalized);
   persistServerListMirror(updated);
   if (!isNative()) return;
-  const { Preferences } = await import('@capacitor/preferences');
+  const { Preferences } = await loadCapacitorPreferences();
   await raceWithTimeout(
     Preferences.set({ key: PREFS_SERVER_LIST_KEY, value: JSON.stringify(updated) }).then(() => undefined),
     NATIVE_PREFS_TIMEOUT_MS,
@@ -208,7 +209,7 @@ export async function setServerUrl(url: string): Promise<void> {
   writeLocalStorageValue(PREFS_SERVER_URL_KEY, normalized);
   await addServerToList(normalized);
   if (!isNative()) return;
-  const { Preferences } = await import('@capacitor/preferences');
+  const { Preferences } = await loadCapacitorPreferences();
   await raceWithTimeout(
     Preferences.set({ key: PREFS_SERVER_URL_KEY, value: normalized }).then(() => undefined),
     NATIVE_PREFS_TIMEOUT_MS,
@@ -219,7 +220,7 @@ export async function setServerUrl(url: string): Promise<void> {
 export async function clearServerUrl(): Promise<void> {
   removeLocalStorageValue(PREFS_SERVER_URL_KEY);
   if (!isNative()) return;
-  const { Preferences } = await import('@capacitor/preferences');
+  const { Preferences } = await loadCapacitorPreferences();
   await raceWithTimeout(
     Preferences.remove({ key: PREFS_SERVER_URL_KEY }).then(() => undefined),
     NATIVE_PREFS_TIMEOUT_MS,

@@ -58,9 +58,29 @@ import logger from '../util/logger.js';
 import {
   loadRuntimeServerAsrServices,
   requestHttpAsrTranscription,
+  type HttpAsrRequestResult,
   type RuntimeServerAsrService,
   type ServerAsrEnvInput,
 } from './remote-voice-asr.js';
+
+const HTTP_ASR_TRANSIENT_FAST_FAIL_NO_TEXT = 2;
+const HTTP_ASR_TRANSIENT_FAST_FAIL_WITH_TEXT = 3;
+const HTTP_ASR_STOP_RETRY_AFTER_ZERO_TEXT_FAILURE_MS = 4_000;
+
+function isDeterministicHttpAsrFailure(res: Extract<HttpAsrRequestResult, { ok: false }>): boolean {
+  if (res.reason === 'invalid_endpoint' || res.reason === 'timeout') {
+    return true;
+  }
+  return res.reason === 'http_error'
+    && res.status !== undefined
+    && res.status >= 400
+    && res.status < 500
+    && res.status !== 429;
+}
+
+function getHttpAsrFullText(session: ActiveVoiceSession): string {
+  return joinRemoteVoiceTranscriptSegments(session.committedText ?? '', session.activeText ?? '');
+}
 
 export interface OwnerServerMachineEntry {
   id: string;
@@ -234,6 +254,8 @@ interface ActiveVoiceSession {
   lastNonEmptyText?: string;
   stopping?: boolean;
   abortController?: AbortController;
+  httpAsrConsecutivePartialFailures?: number;
+  httpAsrHadZeroTextFailure?: boolean;
 }
 
 export interface RemoteVoiceHubOptions {
@@ -1198,6 +1220,8 @@ export class RemoteVoiceHub {
         decodeInFlight: false,
         stopping: false,
         abortController: new AbortController(),
+        httpAsrConsecutivePartialFailures: 0,
+        httpAsrHadZeroTextFailure: false,
       };
       this.sessions.set(frame.sessionId, session);
       this.resetIdleTimer(session);
@@ -1498,6 +1522,98 @@ export class RemoteVoiceHub {
     }
   }
 
+  private getHttpAsrAttemptTimeoutMs(session: ActiveVoiceSession): number {
+    return session.stopping && session.httpAsrHadZeroTextFailure && !getHttpAsrFullText(session)
+      ? Math.min(this.httpAsrTimeoutMs, HTTP_ASR_STOP_RETRY_AFTER_ZERO_TEXT_FAILURE_MS)
+      : this.httpAsrTimeoutMs;
+  }
+
+  private emitPreservedHttpAsrPartial(session: ActiveVoiceSession, fullText: string): void {
+    if (fullText.length > 0 && fullText !== session.lastEmittedText) {
+      session.lastEmittedText = fullText;
+      safeSendWs(session.clientWs, {
+        type: 'voice.session.result',
+        sessionId: session.sessionId,
+        text: fullText,
+        isFinal: false,
+      });
+    }
+  }
+
+  private handleHttpAsrRequestFailure(
+    session: ActiveVoiceSession,
+    serviceId: string,
+    res: Extract<HttpAsrRequestResult, { ok: false }>,
+    phase: 'rollover' | 'stop' | 'partial',
+    options?: { noMoreAudio?: boolean; codecLabel?: 'PCM' | 'Opus' },
+  ): boolean {
+    const failures = (session.httpAsrConsecutivePartialFailures ?? 0) + 1;
+    session.httpAsrConsecutivePartialFailures = failures;
+    const fullText = getHttpAsrFullText(session);
+    const hasText = fullText.length > 0;
+    if (!hasText) {
+      session.httpAsrHadZeroTextFailure = true;
+    }
+    const message = res.reason === 'timeout'
+      ? 'Speech recognition upstream timeout'
+      : 'Speech recognition upstream error';
+    const codecLabel = options?.codecLabel ?? 'PCM';
+
+    if (
+      phase === 'stop'
+      || (phase === 'rollover' && session.stopping)
+      || (phase === 'partial' && session.stopping && options?.noMoreAudio)
+    ) {
+      // Preserve any streamed text as non-final and emit UPSTREAM_ERROR so the client keeps
+      // buffered PCM intact to recover the unrecognized tail locally.
+      this.emitPreservedHttpAsrPartial(session, fullText);
+      logger.warn(
+        { sessionId: session.sessionId, serviceId, codecLabel, phase, reason: res.reason, status: res.status, hasText },
+        'HTTP ASR final decode failed during stop; failing for client tail recovery',
+      );
+      this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+      return true;
+    }
+
+    const deterministic = isDeterministicHttpAsrFailure(res);
+    const shouldFastFail = !hasText
+      ? (deterministic || failures >= HTTP_ASR_TRANSIENT_FAST_FAIL_NO_TEXT)
+      : (res.reason === 'timeout' || failures >= HTTP_ASR_TRANSIENT_FAST_FAIL_WITH_TEXT);
+
+    if (phase === 'rollover') {
+      if (shouldFastFail) {
+        this.emitPreservedHttpAsrPartial(session, fullText);
+        logger.warn(
+          { sessionId: session.sessionId, serviceId, codecLabel, reason: res.reason, status: res.status, failures, hasText },
+          'HTTP ASR segment commit fast-failing session for local fallback',
+        );
+        this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+        return true;
+      }
+      this.emitPreservedHttpAsrPartial(session, fullText);
+      logger.warn(
+        { sessionId: session.sessionId, serviceId, codecLabel, reason: res.reason, status: res.status, failures, hasText },
+        'HTTP ASR segment commit failed transiently; preserving segment audio for retry',
+      );
+      return false;
+    }
+
+    if (!session.stopping && shouldFastFail) {
+      this.emitPreservedHttpAsrPartial(session, fullText);
+      logger.warn(
+        { sessionId: session.sessionId, serviceId, codecLabel, reason: res.reason, status: res.status, failures, hasText },
+        'HTTP ASR partial decode fast-failing session for local fallback',
+      );
+      this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+      return true;
+    }
+    logger.warn(
+      { sessionId: session.sessionId, serviceId, codecLabel, reason: res.reason, status: res.status, failures },
+      'HTTP ASR partial decode failed; keeping session alive',
+    );
+    return false;
+  }
+
   private emitHttpAsrFinalAndCleanup(session: ActiveVoiceSession, text: string): void {
     if (this.sessions.get(session.sessionId) !== session) return;
     if (text.length > 0) {
@@ -1556,6 +1672,11 @@ export class RemoteVoiceHub {
           if (!hasAnySpeech) {
             segmentText = '';
           } else if (newBytes > 0 && hasTailSpeech) {
+            if (session.stopping && session.httpAsrHadZeroTextFailure && !getHttpAsrFullText(session)
+              && (session.httpAsrConsecutivePartialFailures ?? 0) >= HTTP_ASR_TRANSIENT_FAST_FAIL_NO_TEXT) {
+              this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream error');
+              return;
+            }
             session.inFlightDecodedBytes = activeBytes;
             const res = await requestHttpAsrTranscription({
               fetchFn: this.fetchFn,
@@ -1564,7 +1685,7 @@ export class RemoteVoiceHub {
               sampleRate,
               locale: session.locale,
               hotwords: session.hotwords,
-              timeoutMs: this.httpAsrTimeoutMs,
+              timeoutMs: this.getHttpAsrAttemptTimeoutMs(session),
               signals: [session.abortController?.signal],
             });
             if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
@@ -1572,18 +1693,13 @@ export class RemoteVoiceHub {
             }
             if (!res.ok) {
               if (res.reason === 'aborted') return;
-              if (segmentText.length === 0) {
-                const message = res.reason === 'timeout'
-                  ? 'Speech recognition upstream timeout'
-                  : 'Speech recognition upstream error';
-                this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+              if (this.handleHttpAsrRequestFailure(session, svc.id, res, 'rollover', { codecLabel: 'PCM' })) {
                 return;
               }
-              logger.warn(
-                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-                'HTTP ASR segment commit failed; keeping best partial text',
-              );
+              continue;
             } else {
+              session.httpAsrConsecutivePartialFailures = 0;
+              session.httpAsrHadZeroTextFailure = false;
               const sanitized = sanitizeVoiceTranscriptWithHotwords(res.text, session.hotwords);
               const trusted = session.hotwords && session.hotwords.length > 0
                 ? stripVoiceHotwordHallucination(sanitized, session.hotwords, { silentAudio: true })
@@ -1638,7 +1754,16 @@ export class RemoteVoiceHub {
             this.emitHttpAsrFinalAndCleanup(session, finalCombined);
             return;
           }
+          if (session.httpAsrHadZeroTextFailure && !committed && !activeText) {
+            if ((session.httpAsrConsecutivePartialFailures ?? 0) >= HTTP_ASR_TRANSIENT_FAST_FAIL_NO_TEXT) {
+              this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream error');
+              return;
+            }
+          }
 
+          const finalTimeoutMs = session.httpAsrHadZeroTextFailure && !committed && !activeText
+            ? Math.min(this.httpAsrTimeoutMs, HTTP_ASR_STOP_RETRY_AFTER_ZERO_TEXT_FAILURE_MS)
+            : this.httpAsrTimeoutMs;
           session.inFlightDecodedBytes = activeBytes;
           const res = await requestHttpAsrTranscription({
             fetchFn: this.fetchFn,
@@ -1647,7 +1772,7 @@ export class RemoteVoiceHub {
             sampleRate,
             locale: session.locale,
             hotwords: session.hotwords,
-            timeoutMs: this.httpAsrTimeoutMs,
+            timeoutMs: finalTimeoutMs,
             signals: [session.abortController?.signal],
           });
           if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
@@ -1655,19 +1780,7 @@ export class RemoteVoiceHub {
           }
           if (!res.ok) {
             if (res.reason === 'aborted') return;
-            const fallback = joinRemoteVoiceTranscriptSegments(committed, activeText);
-            if (fallback.length > 0) {
-              logger.warn(
-                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-                'HTTP ASR final decode failed; emitting preserved streaming text',
-              );
-              this.emitHttpAsrFinalAndCleanup(session, fallback);
-              return;
-            }
-            const message = res.reason === 'timeout'
-              ? 'Speech recognition upstream timeout'
-              : 'Speech recognition upstream error';
-            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+            this.handleHttpAsrRequestFailure(session, svc.id, res, 'stop', { codecLabel: 'PCM' });
             return;
           }
 
@@ -1722,29 +1835,14 @@ export class RemoteVoiceHub {
           // pinned to the last confirmed decode/silence so stop/rollover never drops speech.
           session.lastAttemptedSegmentBytes = activeBytes;
           const noMoreAudio = (session.activeSegmentBytes ?? 0) === activeBytes && (session.pendingAudioBytes ?? 0) === 0;
-          if (session.stopping && noMoreAudio) {
-            const fallback = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', session.activeText ?? '');
-            if (fallback.length > 0) {
-              logger.warn(
-                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-                'HTTP ASR final partial failed during stop; emitting preserved streaming text',
-              );
-              this.emitHttpAsrFinalAndCleanup(session, fallback);
-              return;
-            }
-            const message = res.reason === 'timeout'
-              ? 'Speech recognition upstream timeout'
-              : 'Speech recognition upstream error';
-            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+          if (this.handleHttpAsrRequestFailure(session, svc.id, res, 'partial', { noMoreAudio, codecLabel: 'PCM' })) {
             return;
           }
-          logger.warn(
-            { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-            'HTTP ASR partial decode failed; keeping session alive',
-          );
           continue;
         }
 
+        session.httpAsrConsecutivePartialFailures = 0;
+        session.httpAsrHadZeroTextFailure = false;
         session.lastDecodedSegmentBytes = activeBytes;
         session.lastAttemptedSegmentBytes = activeBytes;
         const resolved = resolveSessionTranscriptResult(
@@ -1806,6 +1904,11 @@ export class RemoteVoiceHub {
         if (isFullWithPending) {
           let segmentText = session.activeText ?? '';
           if (newMs > 0 && activePackets.length > 0) {
+            if (session.stopping && session.httpAsrHadZeroTextFailure && !getHttpAsrFullText(session)
+              && (session.httpAsrConsecutivePartialFailures ?? 0) >= HTTP_ASR_TRANSIENT_FAST_FAIL_NO_TEXT) {
+              this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream error');
+              return;
+            }
             const snapshot = activePackets.slice();
             session.opusInFlightDecodedDurationMs = activeMs;
             const res = await requestHttpAsrTranscription({
@@ -1816,7 +1919,7 @@ export class RemoteVoiceHub {
               sampleRate,
               locale: session.locale,
               hotwords: session.hotwords,
-              timeoutMs: this.httpAsrTimeoutMs,
+              timeoutMs: this.getHttpAsrAttemptTimeoutMs(session),
               signals: [session.abortController?.signal],
             });
             if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
@@ -1824,18 +1927,13 @@ export class RemoteVoiceHub {
             }
             if (!res.ok) {
               if (res.reason === 'aborted') return;
-              if (segmentText.length === 0) {
-                const message = res.reason === 'timeout'
-                  ? 'Speech recognition upstream timeout'
-                  : 'Speech recognition upstream error';
-                this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+              if (this.handleHttpAsrRequestFailure(session, svc.id, res, 'rollover', { codecLabel: 'Opus' })) {
                 return;
               }
-              logger.warn(
-                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-                'HTTP ASR Opus segment commit failed; keeping best partial text',
-              );
+              continue;
             } else {
+              session.httpAsrConsecutivePartialFailures = 0;
+              session.httpAsrHadZeroTextFailure = false;
               const sanitized = sanitizeVoiceTranscriptWithHotwords(res.text, session.hotwords);
               const trusted = session.hotwords && session.hotwords.length > 0
                 ? stripVoiceHotwordHallucination(sanitized, session.hotwords, { silentAudio: true })
@@ -1878,7 +1976,14 @@ export class RemoteVoiceHub {
             this.emitHttpAsrFinalAndCleanup(session, finalCombined);
             return;
           }
+          if (session.httpAsrHadZeroTextFailure && !committed && !activeText) {
+            if ((session.httpAsrConsecutivePartialFailures ?? 0) >= HTTP_ASR_TRANSIENT_FAST_FAIL_NO_TEXT) {
+              this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, 'Speech recognition upstream error');
+              return;
+            }
+          }
 
+          const finalOpusTimeoutMs = this.getHttpAsrAttemptTimeoutMs(session);
           const snapshot = activePackets.slice();
           session.opusInFlightDecodedDurationMs = activeMs;
           const res = await requestHttpAsrTranscription({
@@ -1889,7 +1994,7 @@ export class RemoteVoiceHub {
             sampleRate,
             locale: session.locale,
             hotwords: session.hotwords,
-            timeoutMs: this.httpAsrTimeoutMs,
+            timeoutMs: finalOpusTimeoutMs,
             signals: [session.abortController?.signal],
           });
           if (this.sessions.get(session.sessionId) !== session || session.abortController?.signal.aborted) {
@@ -1897,19 +2002,7 @@ export class RemoteVoiceHub {
           }
           if (!res.ok) {
             if (res.reason === 'aborted') return;
-            const fallback = joinRemoteVoiceTranscriptSegments(committed, activeText);
-            if (fallback.length > 0) {
-              logger.warn(
-                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-                'HTTP ASR Opus final decode failed; emitting preserved streaming text',
-              );
-              this.emitHttpAsrFinalAndCleanup(session, fallback);
-              return;
-            }
-            const message = res.reason === 'timeout'
-              ? 'Speech recognition upstream timeout'
-              : 'Speech recognition upstream error';
-            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+            this.handleHttpAsrRequestFailure(session, svc.id, res, 'stop', { codecLabel: 'Opus' });
             return;
           }
 
@@ -1952,29 +2045,14 @@ export class RemoteVoiceHub {
           }
           session.opusLastAttemptedDurationMs = activeMs;
           const noMoreAudio = (session.opusActiveDurationMs ?? 0) === activeMs && (session.pendingOpusDurationMs ?? 0) === 0;
-          if (session.stopping && noMoreAudio) {
-            const fallback = joinRemoteVoiceTranscriptSegments(session.committedText ?? '', session.activeText ?? '');
-            if (fallback.length > 0) {
-              logger.warn(
-                { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-                'HTTP ASR Opus final partial failed during stop; emitting preserved streaming text',
-              );
-              this.emitHttpAsrFinalAndCleanup(session, fallback);
-              return;
-            }
-            const message = res.reason === 'timeout'
-              ? 'Speech recognition upstream timeout'
-              : 'Speech recognition upstream error';
-            this.failSession(session.sessionId, REMOTE_VOICE_ERROR_CODES.UPSTREAM_ERROR, message);
+          if (this.handleHttpAsrRequestFailure(session, svc.id, res, 'partial', { noMoreAudio, codecLabel: 'Opus' })) {
             return;
           }
-          logger.warn(
-            { sessionId: session.sessionId, serviceId: svc.id, reason: res.reason },
-            'HTTP ASR Opus partial decode failed; keeping session alive',
-          );
           continue;
         }
 
+        session.httpAsrConsecutivePartialFailures = 0;
+        session.httpAsrHadZeroTextFailure = false;
         session.opusLastDecodedDurationMs = activeMs;
         session.opusLastAttemptedDurationMs = activeMs;
         const resolved = resolveSessionTranscriptResult(

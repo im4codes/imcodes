@@ -589,7 +589,7 @@ describe('Server switch & timeline cache preservation', () => {
 
   it('App server icon click & externalRoute hash navigation switch between Server A and Server B with zero blanking frame even when REST is still pending', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_cd_brain');
     writeServerSession('srv-b', 'deck_cd_brain');
@@ -753,7 +753,7 @@ describe('Server switch & timeline cache preservation', () => {
 
   it('commits direct click and externalRoute hash switches immediately without waiting on slow destination IDB, hydrates concurrently, and ignores stale switches', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     for (const id of ['srv-a', 'srv-b', 'srv-c', 'srv-empty']) {
       writeServerSession(id, 'deck_cd_brain');
@@ -921,7 +921,7 @@ describe('Server switch & timeline cache preservation', () => {
 
   it('switches immediately while slow IDB hydrates in background, ignores signal-only RAM as seed, and hydrates uncached remembered tabs', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     for (const id of ['srv-a', 'srv-b']) {
       writeServerSession(id, 'deck_cd_brain');
@@ -1023,7 +1023,7 @@ describe('Server switch & timeline cache preservation', () => {
 
   it('commits companion account server switches after IDB hydration and aborts in-flight async switch when auth expires/mutates', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     for (const id of ['srv-a', 'srv-comp', 'srv-late']) {
       writeServerSession(id, 'deck_cd_brain');
@@ -1112,7 +1112,7 @@ describe('Server switch & timeline cache preservation', () => {
 
   it('commits immediately on uncached destination directory without blocking on slow REST (click and externalRoute), prewarms IDB, and hydrates once REST arrives', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_cd_brain');
     writeCachedServerSessions('srv-a', [{ name: 'deck_cd_brain', project: 'srv-a', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any]);
@@ -1215,7 +1215,7 @@ describe('Server switch & timeline cache preservation', () => {
     Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
     try {
       history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
-      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
       localStorage.setItem('rcc_server', 'srv-a');
       writeServerSession('srv-a', 'deck_cd_brain');
       writeCachedServerSessions('srv-a', [{ name: 'deck_cd_brain', project: 'srv-a', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any]);
@@ -1301,7 +1301,7 @@ describe('Server switch & timeline cache preservation', () => {
 
   it('reclaims timeline quota and restores user-selected tabs across multi-server switches when Android localStorage is saturated', async () => {
     history.replaceState(null, '', '/#/srv-124/deck_w_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-124');
     // Simulate pre-quota shorter remembered tabs before localStorage became saturated
     writeServerSession('srv-124', 'deck_w_brain');

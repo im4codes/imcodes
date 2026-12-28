@@ -1146,22 +1146,36 @@ describe('Multi-account Round 3 P0 causal counterexamples (#2, #3, #4)', () => {
     expect(retainedAfter500.map((t) => t.token)).toEqual(['tok-real-e2e']);
 
     // 3. Inject DB error on DELETE /api/push/unregister -> real pushRoutes returns 500 -> switch A->B aborts cleanly keeping Alice & DB row.
+    const deleteExecuteCallsBeforeStep3 = mockDb.execute.mock.calls.filter(
+      ([sql]) => typeof sql === 'string' && sql.includes('DELETE FROM push_tokens'),
+    ).length;
     failDelete = true;
     fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
     await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+    await waitFor(() => {
+      const count = mockDb.execute.mock.calls.filter(
+        ([sql]) => typeof sql === 'string' && sql.includes('DELETE FROM push_tokens'),
+      ).length;
+      expect(count).toBeGreaterThan(deleteExecuteCallsBeforeStep3);
+    });
     await waitFor(async () => {
       expect(await bio.getActiveAccountId('https://native.example')).toBe('user-a');
     });
     expect(pushTokens.has('user-a:tok-real-e2e')).toBe(true);
     fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
-    await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThan(0));
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert').map((el) => el.textContent ?? '');
+      expect(alerts.some((text) => !text.includes('android_app_update.'))).toBe(true);
+    });
 
     // 4. DB recovers -> retry switch A->B -> real DELETE returns 200, DB row & local target cleared, Bob commits.
     failDelete = false;
     await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
     fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
-    await waitFor(() => expect(screen.getAllByText('Bob').length).toBeGreaterThan(0));
+    await waitFor(() => {
+      expect(screen.getAllByTestId('account-switcher-trigger')[0]?.textContent ?? '').toContain('Bob');
+    });
     expect(pushTokens.has('user-a:tok-real-e2e')).toBe(false);
     expect(await bio.getActiveAccountId('https://native.example')).toBe('user-b');
     expect(await registryMod.getRegisteredPushTargets('https://native.example', 'user-a')).toEqual([]);

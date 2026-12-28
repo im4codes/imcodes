@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -892,12 +892,34 @@ describe('createPcAppGlobalVoice', () => {
     expect(PC_APP_VOICE_CHANNELS.setActiveTarget).toBe(GLOBAL_VOICE_IPC_CHANNELS.setActiveTarget);
     expect(PC_APP_VOICE_CHANNELS.sendToActive).toBe(GLOBAL_VOICE_IPC_CHANNELS.sendToActive);
     expect(PC_APP_VOICE_CHANNELS.ackSendToActive).toBe(GLOBAL_VOICE_IPC_CHANNELS.ackSendToActive);
+    expect(PC_APP_VOICE_CHANNELS.setEnginePreference).toBe(GLOBAL_VOICE_IPC_CHANNELS.setEnginePreference);
+    expect(PC_APP_VOICE_CHANNELS.globalDictationCommand).toBe(GLOBAL_VOICE_IPC_CHANNELS.globalDictationCommand);
+    expect(PC_APP_VOICE_CHANNELS.globalDictationEvent).toBe(GLOBAL_VOICE_IPC_CHANNELS.globalDictationEvent);
+    expect(PC_APP_VOICE_CHANNELS.ackGlobalDictation).toBe(GLOBAL_VOICE_IPC_CHANNELS.ackGlobalDictation);
 
     const testDir = dirname(fileURLToPath(import.meta.url));
     const preload = readFileSync(resolve(testDir, '../src/preload.cts'), 'utf8');
     expect(preload).toContain(PC_APP_VOICE_CHANNELS.setActiveTarget);
     expect(preload).toContain(PC_APP_VOICE_CHANNELS.sendToActive);
     expect(preload).toContain(PC_APP_VOICE_CHANNELS.ackSendToActive);
+    // New delegation channels live canonically in shared/pc-voice-global.ts and are injected into dist/src/preload.cjs at build time.
+    expect(preload).not.toContain(GLOBAL_VOICE_IPC_CHANNELS.setEnginePreference);
+    expect(preload).not.toContain(GLOBAL_VOICE_IPC_CHANNELS.globalDictationCommand);
+    expect(preload).not.toContain(GLOBAL_VOICE_IPC_CHANNELS.globalDictationEvent);
+    expect(preload).not.toContain(GLOBAL_VOICE_IPC_CHANNELS.ackGlobalDictation);
+    expect(preload).toContain('__IMCODES_SHARED_GLOBAL_VOICE_SET_ENGINE_PREFERENCE__');
+    expect(preload).toContain('__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_COMMAND__');
+    expect(preload).toContain('__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_EVENT__');
+    expect(preload).toContain('__IMCODES_SHARED_GLOBAL_VOICE_ACK_GLOBAL_DICTATION__');
+    const builtPreloadPath = resolve(testDir, '../dist/src/preload.cjs');
+    if (existsSync(builtPreloadPath)) {
+      const builtPreload = readFileSync(builtPreloadPath, 'utf8');
+      expect(builtPreload).toContain(GLOBAL_VOICE_IPC_CHANNELS.setEnginePreference);
+      expect(builtPreload).toContain(GLOBAL_VOICE_IPC_CHANNELS.globalDictationCommand);
+      expect(builtPreload).toContain(GLOBAL_VOICE_IPC_CHANNELS.globalDictationEvent);
+      expect(builtPreload).toContain(GLOBAL_VOICE_IPC_CHANNELS.ackGlobalDictation);
+      expect(builtPreload).not.toContain('__IMCODES_SHARED_GLOBAL_VOICE_');
+    }
 
     const ultraLongCjk = '测试超长连续中文语音输入无空格不断行也不截断显示内容'.repeat(30);
     const workArea = { x: 0, y: 0, width: 1440, height: 900 };
@@ -2374,6 +2396,303 @@ describe('createPcAppGlobalVoice', () => {
       await controller.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('shows voiceHud.starting instead of voiceHud.loading when resident local model is ready, and switches to loading only when cold or on ev.loading', async () => {
+    const userDataDir = makeTempDir('imcodes-gv-hud-starting-');
+    const helpers: FakeHelperProcess[] = [];
+    let modelReady = true;
+    let capturedOnEvent: ((ev: PcAppVoiceEvent) => void) | undefined;
+    let resolveStart: ((v: { ok: boolean }) => void) | undefined;
+    const controller = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir,
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => true }),
+      getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+      voice: {
+        isLocalModelReadySync: () => modelReady,
+        startListening: vi.fn((opts) => {
+          capturedOnEvent = opts?.onEvent;
+          return new Promise<{ ok: boolean }>((resolve) => { resolveStart = resolve; });
+        }),
+        stopListening: vi.fn(async () => {
+          capturedOnEvent?.({ type: 'end' });
+        }),
+      },
+      spawnHelper: () => {
+        const h = createFakeHelper();
+        helpers.push(h);
+        return h.proc;
+      },
+    });
+    controller.setActiveTarget({
+      serverId: 'srv-1',
+      serverName: 'MainSrv',
+      sessionName: 'deck_cd_brain',
+      label: 'cd',
+      state: 'running',
+      isSub: false,
+      recentMessages: [],
+    });
+    controller.start();
+
+    // 1. Warm ready model -> shows voiceHud.starting, never voiceHud.loading
+    const p1 = controller.toggleDictation();
+    const overlay = helpers[1]!;
+    let show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.state).toBe('loading');
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.starting'));
+    expect(show.title).not.toBe(tPcApp('zh-CN', 'voiceHud.loading'));
+
+    // Re-render during starting (e.g. Tab preview toggle) preserves voiceHud.starting
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Tab', code: 'Tab' })).toBe(true);
+    show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.starting'));
+
+    // If backend emits explicit loading event, HUD switches to voiceHud.loading
+    capturedOnEvent?.({ type: 'loading' });
+    show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.loading'));
+
+    resolveStart?.({ ok: true });
+    await p1;
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 2. Cold model -> shows voiceHud.loading immediately
+    modelReady = false;
+    const p2 = controller.toggleDictation();
+    show = JSON.parse(overlay.stdinLines[overlay.stdinLines.length - 1]!);
+    expect(show.title).toBe(tPcApp('zh-CN', 'voiceHud.loading'));
+    resolveStart?.({ ok: true });
+    await p2;
+
+    await controller.dispose();
+  });
+
+  it('routes global dictation to remote engine when selected, preserves voiceHud.starting, falls back to local when unavailable, and routes stop/abort cleanly', async () => {
+    const dir = makeTempDir('imcodes-gv-remote-');
+    const helpers: FakeHelperProcess[] = [];
+    let localStarts = 0;
+    let localStops = 0;
+    const remoteStops: Array<{ sessionId: string; abort?: boolean }> = [];
+    const pasted: string[] = [];
+    let remoteOnEvent: ((ev: PcAppVoiceEvent) => void) | null = null;
+    let remoteMode: 'ok' | 'fallback' | 'in_app_busy' = 'ok';
+    let preferredEngine: { mode: 'local' } | { mode: 'remote'; providerId: string } = {
+      mode: 'remote',
+      providerId: 'official-asr',
+    };
+
+    const controller = createPcAppGlobalVoice({
+      platform: 'darwin',
+      userDataDir: dir,
+      iconPath: null,
+      getLocale: () => 'zh-CN',
+      getMainWindow: () => ({ isFocused: () => false, isDestroyed: () => false }),
+      getSpeechHelperPath: () => '/fake/imcodes-speech',
+      voice: {
+        isLocalModelReadySync: () => true,
+        startListening: async (opts) => {
+          localStarts += 1;
+          opts?.onEvent?.({ type: 'start' });
+          opts?.onEvent?.({ type: 'result', text: '本地回退内容', isFinal: true });
+          return { ok: true, target: 'speech' };
+        },
+        stopListening: async () => {
+          localStops += 1;
+        },
+      },
+      remoteDictation: {
+        getPreferredEngine: () => preferredEngine,
+        start: async ({ onEvent }) => {
+          if (remoteMode === 'fallback') {
+            return { ok: false, fallbackLocal: true, error: 'renderer_unavailable' };
+          }
+          if (remoteMode === 'in_app_busy') {
+            return { ok: false, error: 'in_app_voice_active' };
+          }
+          remoteOnEvent = onEvent;
+          onEvent({ type: 'start' });
+          return { ok: true };
+        },
+        stop: async (opts) => {
+          remoteStops.push(opts);
+          if (!opts.abort) {
+            remoteOnEvent?.({ type: 'result', text: '官方识别结果', isFinal: true });
+            remoteOnEvent?.({ type: 'end' });
+          }
+        },
+      },
+      spawnHelper: () => {
+        const h = createFakeHelper();
+        helpers.push(h);
+        return h.proc;
+      },
+      runPasteHelper: async (_bin, _args, text) => {
+        pasted.push(text);
+        return 'ok';
+      },
+    });
+    await controller.setEnabled(true);
+
+    // 1. Remote engine selected -> uses remoteDictation, shows voiceHud.starting (NOT loading), pastes final text, never calls local
+    expect(controller.isActive()).toBe(false);
+    await controller.toggleDictation();
+    expect(controller.isActive()).toBe(true);
+    const overlay = helpers.find((h) => h.stdinLines.length > 0)!;
+    const firstShow = JSON.parse(overlay.stdinLines[0]!);
+    expect(firstShow.title).toBe(tPcApp('zh-CN', 'voiceHud.starting'));
+    expect(localStarts).toBe(0);
+    remoteOnEvent?.({ type: 'level', value: 0.4 });
+    remoteOnEvent?.({ type: 'result', text: '官方识别', isFinal: false });
+    await controller.toggleDictation();
+    expect(controller.isActive()).toBe(false);
+    expect(remoteStops).toHaveLength(1);
+    expect(remoteStops[0]?.abort).toBeUndefined();
+    expect(localStops).toBe(0);
+    expect(pasted).toEqual(['官方识别结果']);
+
+    // 2. Remote unavailable (fallbackLocal: true) -> seamlessly falls back to local native voice
+    remoteMode = 'fallback';
+    await controller.toggleDictation();
+    expect(localStarts).toBe(1);
+    await controller.toggleDictation();
+    expect(localStops).toBe(1);
+    expect(pasted).toEqual(['官方识别结果', '本地回退内容']);
+
+    // 3. In-app voice active -> hides overlay cleanly without hijacking or falling back to local
+    remoteMode = 'in_app_busy';
+    await controller.toggleDictation();
+    expect(controller.isActive()).toBe(false);
+    expect(localStarts).toBe(1);
+
+    // 4. Local selected -> goes directly to local without invoking remoteDictation.start
+    preferredEngine = { mode: 'local' };
+    await controller.toggleDictation();
+    expect(localStarts).toBe(2);
+    await controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(controller.isActive()).toBe(false);
+
+    // 5. Cancel during remote dictation aborts the remote session (not local)
+    preferredEngine = { mode: 'remote', providerId: 'official-asr' };
+    remoteMode = 'ok';
+    await controller.toggleDictation();
+    expect(controller.handleForegroundKeyInput({ type: 'keyDown', key: 'Escape', code: 'Escape' })).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(remoteStops[remoteStops.length - 1]?.abort).toBe(true);
+    expect(controller.isActive()).toBe(false);
+
+    await controller.dispose();
+  });
+
+  it('cancels sendToActive if server, relayOrigin, accountUserId, sessionName, or active target changes during draining', async () => {
+    const cases: Array<{
+      label: string;
+      initial: GlobalVoiceActiveTarget;
+      nextDuringDrain: GlobalVoiceActiveTarget | null;
+    }> = [
+      {
+        label: 'switch serverId',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-2', serverName: 'S2', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'switch relayOrigin',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-b.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'switch accountUserId',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-a.example', accountUserId: 'u2', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'switch sessionName',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_b', label: 'B', isSub: false, state: 'idle', recentMessages: [] },
+      },
+      {
+        label: 'clear target',
+        initial: { relayOrigin: 'https://relay-a.example', accountUserId: 'u1', serverId: 'srv-1', serverName: 'S1', sessionName: 'deck_a', label: 'A', isSub: false, state: 'idle', recentMessages: [] },
+        nextDuringDrain: null,
+      },
+    ];
+
+    for (const tc of cases) {
+      const userDataDir = makeTempDir('imcodes-gv-drain-switch-');
+      const helpers: FakeHelperProcess[] = [];
+      let capturedOnEvent: ((event: PcAppVoiceEvent) => void) | undefined;
+      let releaseStop!: () => void;
+      let markStopStarted!: () => void;
+      const stopStartedP = new Promise<void>((r) => { markStopStarted = r; });
+      const stopGate = new Promise<void>((r) => { releaseStop = r; });
+      const sendToActiveSession = vi.fn(async () => ({ ok: true, sessionLabel: 'A' }));
+      const onSendToActiveFallback = vi.fn();
+
+      let clock = 50_000;
+      const controller = createPcAppGlobalVoice({
+        platform: 'darwin',
+        userDataDir,
+        iconPath: null,
+        getLocale: () => 'en',
+        getMainWindow: () => ({ isDestroyed: () => false, isFocused: () => false }),
+        getSpeechHelperPath: () => '/usr/local/bin/imcodes-speech',
+        voice: {
+          startListening: async (opts) => {
+            capturedOnEvent = opts?.onEvent;
+            return { ok: true };
+          },
+          stopListening: async () => {
+            markStopStarted();
+            await stopGate;
+            capturedOnEvent?.({ type: 'end' });
+          },
+        },
+        spawnHelper: () => {
+          const h = createFakeHelper();
+          helpers.push(h);
+          return h.proc;
+        },
+        runPasteHelper: async () => '{"type":"ok"}\n',
+        sendToActiveSession,
+        onSendToActiveFallback,
+        now: () => clock,
+      });
+
+      controller.setActiveTarget(tc.initial);
+      controller.start();
+      const hotkey = helpers[0]!;
+      hotkey.stdout.write('{"type":"double_tap"}\n');
+      await new Promise((r) => setTimeout(r, 10));
+      capturedOnEvent?.({ type: 'start' });
+      capturedOnEvent?.({ type: 'result', text: 'old dictation text', isFinal: false });
+
+      // Double-Tab to enter draining -> send_active
+      clock += 500;
+      hotkey.stdout.write('{"type":"tab_press"}\n');
+      await new Promise((r) => setTimeout(r, 10));
+      clock += GLOBAL_VOICE_TAB_DOUBLE_TAP_MS - 50;
+      hotkey.stdout.write('{"type":"tab_press"}\n');
+      await stopStartedP;
+
+      // Switch target during draining before stopListening settles
+      controller.setActiveTarget(tc.nextDuringDrain);
+      releaseStop();
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(sendToActiveSession, tc.label).not.toHaveBeenCalled();
+      expect(onSendToActiveFallback, tc.label).toHaveBeenCalledWith(
+        'old dictation text',
+        'no_active_session',
+        undefined,
+        'target_changed',
+      );
+      await controller.dispose();
     }
   });
 });

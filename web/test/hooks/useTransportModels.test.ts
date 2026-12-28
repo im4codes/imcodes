@@ -66,6 +66,7 @@ import {
   __clearTransportModelCacheForTests,
 } from '../../src/hooks/useTransportModels.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
+import { getCurrentAuthScopeKey } from '../../src/stores/auth-scope.js';
 import type { WsClient } from '../../src/ws-client.js';
 
 describe('useTransportModels caching and fallbacks', () => {
@@ -267,14 +268,14 @@ describe('useTransportModels caching and fallbacks', () => {
   });
 
   it.each(['cached-session\0agy-sdk\0', '\0agy-sdk\0'])('ignores persisted blank catalogs at %s and falls back immediately', (key) => {
-    window.sessionStorage.setItem('imcodes:transport-models:' + key, JSON.stringify({ models: [{ id: '' }, { id: '  ' }] }));
+    window.sessionStorage.setItem(`imcodes:transport-models:${getCurrentAuthScopeKey()}\0${key}`, JSON.stringify({ models: [{ id: '' }, { id: '  ' }] }));
     const { result } = renderHook(() => useTransportModels(null, AGY_SDK_PROVIDER_ID, null, 'cached-session'));
     expect(result.current.models.length).toBeGreaterThan(0);
     expect(result.current.models.every((model) => model.id.trim().length > 0)).toBe(true);
   });
 
   it('preserves a valid catalog default even when the AGY fallback is also available', () => {
-    window.sessionStorage.setItem('imcodes:transport-models:old-session\0agy-sdk\0', JSON.stringify({
+    window.sessionStorage.setItem(`imcodes:transport-models:${getCurrentAuthScopeKey()}\0old-session\0agy-sdk\0`, JSON.stringify({
       models: [{ id: 'gemini-4-argon-medium' }, { id: 'gemini-3.8-flash-high' }],
       defaultModel: 'gemini-4-argon-medium',
     }));
@@ -294,7 +295,7 @@ describe('useTransportModels caching and fallbacks', () => {
     act(() => listener?.({ type: TRANSPORT_MSG.MODELS_RESPONSE, agentType: AGY_SDK_PROVIDER_ID, requestId: 'replace-request', models: fresh, defaultModel: 'gemini-3.8-flash-high', isAuthenticated: true }));
     expect(result.current.models).toEqual(fresh);
     expect(readCachedTransportModels(key, AGY_SDK_PROVIDER_ID)?.models).toEqual(fresh);
-    expect(JSON.parse(window.sessionStorage.getItem('imcodes:transport-models:' + key)!).models).toEqual(fresh);
+    expect(JSON.parse(window.sessionStorage.getItem(`imcodes:transport-models:${getCurrentAuthScopeKey()}\0${key}`)!).models).toEqual(fresh);
     act(() => listener?.({ type: TRANSPORT_MSG.MODELS_RESPONSE, agentType: AGY_SDK_PROVIDER_ID, requestId: 'replace-request', models: [], error: 'probe failed' }));
     expect(result.current.models).toEqual(fresh);
     unmount();
@@ -309,7 +310,7 @@ describe('useTransportModels caching and fallbacks', () => {
       { id: 'gemini-helium-high', name: 'Gemini Helium (High)' },
       { id: 'gemini-4-argon-high', name: 'Gemini 4 Argon (High)' },
     ];
-    window.sessionStorage.setItem('imcodes:transport-models:carbon-session\0agy-sdk\0', JSON.stringify({
+    window.sessionStorage.setItem(`imcodes:transport-models:${getCurrentAuthScopeKey()}\0carbon-session\0agy-sdk\0`, JSON.stringify({
       models: upstreamModels,
       defaultModel: 'gemini-4-carbon-medium',
     }));

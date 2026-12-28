@@ -5540,6 +5540,8 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   // whenever the provider stays the same, while never inheriting a foreign
   // provider's model ID on cross-provider switches.
   const clearingCcPreset = opts.ccPreset === null && Boolean(existing?.ccPreset);
+  const capturedExistingRequestedModel = existing?.requestedModel;
+  const capturedExistingEffort = existing?.effort;
   const storedRequestedModel = !clearingCcPreset && (existing?.providerId ?? existing?.agentType) === agentType
     ? existing?.requestedModel
     : undefined;
@@ -6083,6 +6085,48 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   if (providerSid) registerProviderRoute(providerSid, name);
 
   const liveExistingBeforeRecord = getSession(name) ?? existing;
+  const sameLiveLaunchInstance = Boolean(
+    existing
+    && liveExistingBeforeRecord
+    && liveExistingBeforeRecord.agentType === agentType
+    && (liveExistingBeforeRecord.providerId ?? liveExistingBeforeRecord.agentType) === agentType
+    && liveExistingBeforeRecord.sessionInstanceId === existing.sessionInstanceId
+    && liveExistingBeforeRecord.createdAt === existing.createdAt,
+  );
+  let resolvedRecordModel = requestedTransportModel;
+  let resolvedRecordActiveModel = agentType === HERMES_AGENT_PROVIDER_ID && effectiveCcPreset
+    ? (latestSessionInfo?.model ?? (!opts.fresh ? existing?.activeModel : undefined))
+    : requestedTransportModel;
+  let resolvedRecordModelDisplay = agentType === HERMES_AGENT_PROVIDER_ID && effectiveCcPreset
+    ? (latestSessionInfo?.model ?? (!opts.fresh ? (existing?.modelDisplay ?? existing?.activeModel) : undefined))
+    : requestedTransportModel;
+  let resolvedRecordEffort = effectiveEffort;
+  if (sameLiveLaunchInstance && liveExistingBeforeRecord) {
+    const liveModel = liveExistingBeforeRecord.requestedModel;
+    if (liveModel !== undefined && liveModel !== capturedExistingRequestedModel) {
+      let normalizedLiveModel: string | undefined = liveModel;
+      if (agentType === 'codex-sdk') {
+        normalizedLiveModel = sanitizeCodexSdkStartupModel(normalizedLiveModel);
+      } else if (isClaudeCodeSdkAgentType(agentType) && normalizedLiveModel) {
+        normalizedLiveModel = normalizeClaudeSdkModelForProvider(normalizedLiveModel);
+      } else if (agentType === AGY_SDK_PROVIDER_ID) {
+        normalizedLiveModel = sanitizeAgyStartupModel(normalizedLiveModel);
+      }
+      if (normalizedLiveModel && normalizedLiveModel !== requestedTransportModel) {
+        resolvedRecordModel = normalizedLiveModel;
+        resolvedRecordActiveModel = liveExistingBeforeRecord.activeModel ?? normalizedLiveModel;
+        resolvedRecordModelDisplay = liveExistingBeforeRecord.modelDisplay ?? normalizedLiveModel;
+        // Reconcile runtime with the newer offline /model switch confirmed during initialize.
+        runtime.setAgentId(normalizedLiveModel);
+      }
+    }
+    const liveEffort = liveExistingBeforeRecord.effort;
+    if (liveEffort !== undefined && liveEffort !== capturedExistingEffort && liveEffort !== effectiveEffort) {
+      resolvedRecordEffort = liveEffort;
+      // Reconcile runtime with the newer offline /effort switch confirmed during initialize.
+      runtime.setEffort(liveEffort);
+    }
+  }
   const effectiveRecordTransportConfig = opts.transportConfig !== undefined
     ? opts.transportConfig
     : liveExistingBeforeRecord?.transportConfig;
@@ -6122,13 +6166,9 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
         contextLocalProcessedFreshness: contextBootstrap.localProcessedFreshness,
         contextRetryExhausted: contextBootstrap.retryExhausted,
         contextSharedPolicyOverride: contextBootstrap.sharedPolicyOverride,
-        requestedModel: requestedTransportModel,
-        activeModel: agentType === HERMES_AGENT_PROVIDER_ID && effectiveCcPreset
-          ? (latestSessionInfo?.model ?? (!opts.fresh ? existing?.activeModel : undefined))
-          : requestedTransportModel,
-        modelDisplay: agentType === HERMES_AGENT_PROVIDER_ID && effectiveCcPreset
-          ? (latestSessionInfo?.model ?? (!opts.fresh ? (existing?.modelDisplay ?? existing?.activeModel) : undefined))
-          : requestedTransportModel,
+        requestedModel: resolvedRecordModel,
+        activeModel: resolvedRecordActiveModel,
+        modelDisplay: resolvedRecordModelDisplay,
         // Only write transportConfig when we actually have one — avoid writing `{}`
         // which would clobber a concurrently-set supervision config on the next
         // load cycle. The existing config is already carried via effectiveTransportConfig.
@@ -6146,18 +6186,18 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
         ...(effectiveRecordTransportConfigVersion !== undefined
           ? { transportConfigVersion: effectiveRecordTransportConfigVersion }
           : {}),
-        ...(requestedTransportModel && agentType === 'qwen' ? { qwenModel: requestedTransportModel } : {}),
+        ...(resolvedRecordModel && agentType === 'qwen' ? { qwenModel: resolvedRecordModel } : {}),
         ...(qwenAuthType ? { qwenAuthType } : {}),
         ...(qwenAuthLimit ? { qwenAuthLimit } : {}),
         ...(availableQwenModels?.length ? { qwenAvailableModels: availableQwenModels } : {}),
         ...getQwenDisplayMetadata({
-          model: requestedTransportModel,
+          model: resolvedRecordModel,
           authType: qwenAuthType,
           authLimit: qwenAuthLimit,
           quotaUsageLabel: qwenAuthType === 'qwen-oauth' ? getQwenOAuthQuotaUsageLabel() : undefined,
         }),
         ...(sdkDisplay ?? {}),
-        ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        ...(resolvedRecordEffort ? { effort: resolvedRecordEffort } : {}),
         description,
         appliedIdentityHash: identityPromptHash(finalIdentityPrompt),
         ...(effectiveCcPreset ? { ccPreset: effectiveCcPreset } : {}),

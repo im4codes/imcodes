@@ -3,6 +3,7 @@ import {
   GLOBAL_TASK_SNAPSHOT_PATH,
   GLOBAL_TASK_TICKET_PATH,
   GLOBAL_TASK_WS_PATH,
+  hasDirectGlobalTaskSessionShare,
   isGlobalTaskAttentionNeeded,
   isGlobalTaskServerSessionScoped,
   isGlobalTaskTerminalStatus,
@@ -40,11 +41,15 @@ import type { MachineRef } from '@shared/machine-reference.js';
 import { buildAliasSendExtra } from './util/alias-send.js';
 import { buildMachineSendExtra } from './util/machine-send.js';
 import { triggerGlobalTaskRowsPrewarmIfUnlocked } from './task-pro-summary.js';
+import { registerAuthScopedCleanup } from './stores/auth-scope.js';
+import {
+  GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY,
+  GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY,
+} from './stores/auth-storage-keys.js';
 
 export const GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY = 'imcodes.global-task-mode.muted-servers';
 export const GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY = 'imcodes.global-task-mode.muted-projects';
-export const GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY = 'imcodes.global-task-mode.pinned-brains';
-export const GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY = 'imcodes.global-task-mode.recent-brains';
+export { GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY };
 export const TASK_MODE_OPEN_STORAGE_KEY = 'imcodes:task-mode-open';
 export const RELOAD_INTENT_STORAGE_KEY = 'imcodes:reload-intent';
 export const MAX_RECENT_BRAINS = 8;
@@ -189,6 +194,32 @@ function mutedProjectsStorageKeyForScope(scopeKey: string | null): string {
     : GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY;
 }
 
+function pinnedBrainsStorageKeyForScope(scopeKey: string | null): string {
+  return scopeKey
+    ? `${GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY}.v2:${encodeURIComponent(scopeKey)}`
+    : GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY;
+}
+
+function recentBrainsStorageKeyForScope(scopeKey: string | null): string {
+  return scopeKey
+    ? `${GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY}.v2:${encodeURIComponent(scopeKey)}`
+    : GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY;
+}
+
+function clearPinnedAndRecentStorageForScope(scopeKey: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (scopeKey) {
+      localStorage.removeItem(pinnedBrainsStorageKeyForScope(scopeKey));
+      localStorage.removeItem(recentBrainsStorageKeyForScope(scopeKey));
+    }
+    localStorage.removeItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY);
+    localStorage.removeItem(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function readStorageJson<T>(key: string, fallback: T): T {
   try {
     if (typeof localStorage === 'undefined') return fallback;
@@ -266,8 +297,8 @@ function isDirectSharedServer(server: GlobalTaskServerSummary): boolean {
 
 /**
  * Compute default muted server IDs when the user has not explicitly customized the Task Mode server filter.
- * Defaults to showing workspace-pinned servers plus direct collaborator shares (`server_share` / `session_share` / `participant`),
- * falling back to all servers when no servers match `pinnedServerIds`.
+ * Defaults to showing workspace-pinned servers plus direct collaborator shares (`server_share` / `session_share` / `participant`)
+ * and `org_oversight` servers, falling back to all servers when no servers match `pinnedServerIds`.
  */
 export function computeDefaultMutedServerIds(
   servers: readonly GlobalTaskServerSummary[],
@@ -281,7 +312,7 @@ export function computeDefaultMutedServerIds(
     return [];
   }
   return servers
-    .filter((s) => !pinnedServerIds.has(s.id) && !isDirectSharedServer(s))
+    .filter((s) => !pinnedServerIds.has(s.id) && !isDirectSharedServer(s) && s.accessScope !== 'org_oversight')
     .map((s) => s.id);
 }
 
@@ -335,10 +366,10 @@ function parsePinnedBrainsLocalValue(rawText: string | null): SyncedPreferencePa
   return null;
 }
 
-function readLocalPinnedBrainsPayload(): SyncedPreferencePayload<GlobalTaskPinnedBrain[]> | null {
+function readLocalPinnedBrainsPayload(scopeKey: string | null = null): SyncedPreferencePayload<GlobalTaskPinnedBrain[]> | null {
   try {
     if (typeof localStorage === 'undefined') return null;
-    return parsePinnedBrainsLocalValue(localStorage.getItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY));
+    return parsePinnedBrainsLocalValue(localStorage.getItem(pinnedBrainsStorageKeyForScope(scopeKey)));
   } catch {
     return null;
   }
@@ -353,8 +384,8 @@ function samePinnedBrains(a: readonly GlobalTaskPinnedBrain[], b: readonly Globa
   }
 }
 
-function loadRecentBrains(): GlobalTaskRecentBrain[] {
-  const raw = readStorageJson<unknown>(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY, []);
+function loadRecentBrains(scopeKey: string | null = null): GlobalTaskRecentBrain[] {
+  const raw = readStorageJson<unknown>(recentBrainsStorageKeyForScope(scopeKey), []);
   if (!Array.isArray(raw)) return [];
   const out: GlobalTaskRecentBrain[] = [];
   const seen = new Set<string>();
@@ -440,8 +471,11 @@ function buildSnapshotAclSignature(
       const overrideKeys = Object.keys(srv.sessionRoles).sort();
       sessionsDesc = overrideKeys.map((k) => `${k}:${srv.sessionRoles![k]}`).join(',');
     }
+    const directSharedDesc = Array.isArray(srv.directSharedBrainSessions)
+      ? [...srv.directSharedBrainSessions].sort().join(',')
+      : '';
     parts.push(
-      `${srv.id}|${scoped ? 'sessions' : 'full'}|${srv.accessScope ?? 'owner'}|${srv.shareRole ?? 'owner'}|${srv.hasDirectShare ? '1' : '0'}|${sessionsDesc}`,
+      `${srv.id}|${scoped ? 'sessions' : 'full'}|${srv.accessScope ?? 'owner'}|${srv.shareRole ?? 'owner'}|${srv.hasDirectShare ? '1' : '0'}|${srv.hasDirectServerShare ? '1' : '0'}|${srv.hasOrgOversight ? '1' : '0'}|${directSharedDesc}|${sessionsDesc}`,
     );
   }
   return parts.join('||');
@@ -1083,14 +1117,15 @@ export class GlobalTaskModeStore {
   };
 
   private readonly handleStorageEvent = (event: StorageEvent): void => {
-    if (!this.running || event.key !== GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY) return;
+    const pinnedKey = pinnedBrainsStorageKeyForScope(this.authScopeKey);
+    if (!this.running || event.key !== pinnedKey) return;
     const incoming = parsePinnedBrainsLocalValue(event.newValue);
     const local = this.readLatestPinnedPayload();
     if (incoming && (!local || incoming.t >= local.t)) {
       this.pinnedLocalWriteSeq += 1;
       this.applySyncedPinnedPayload(incoming, false);
     } else if (local && incoming && incoming.t < local.t) {
-      writeStorageJson(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, local);
+      writeStorageJson(pinnedKey, local);
     }
   };
 
@@ -1121,7 +1156,7 @@ export class GlobalTaskModeStore {
   }
 
   private readLatestPinnedPayload(): SyncedPreferencePayload<GlobalTaskPinnedBrain[]> | null {
-    const disk = readLocalPinnedBrainsPayload();
+    const disk = readLocalPinnedBrainsPayload(this.authScopeKey);
     const memory = this.pinnedBrainsPayload;
     return disk && (!memory || disk.t > memory.t) ? disk : memory;
   }
@@ -1129,7 +1164,7 @@ export class GlobalTaskModeStore {
   private applySyncedPinnedPayload(payload: SyncedPreferencePayload<GlobalTaskPinnedBrain[]>, writeDisk: boolean): void {
     this.pinnedBrainsPayload = payload;
     if (writeDisk) {
-      writeStorageJson(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, payload);
+      writeStorageJson(pinnedBrainsStorageKeyForScope(this.authScopeKey), payload);
     }
     if (!samePinnedBrains(this.state.pinnedBrains, payload.v)) {
       this.setState({ pinnedBrains: payload.v });
@@ -1360,13 +1395,31 @@ export class GlobalTaskModeStore {
   }
 
   setAuthScope(scope: GlobalTaskModeAuthScope | null, options?: { sync?: boolean }): void {
+    const prevScopeKey = this.authScopeKey;
     const nextScopeKey = buildStoreAuthScopeKey(scope);
-    if (nextScopeKey === this.authScopeKey) return;
+    if (nextScopeKey === prevScopeKey) return;
+    if (prevScopeKey !== null) {
+      // Logout (A -> null), account switch (A -> B), or signed-in origin switch
+      // (origin1|A -> origin2|A): clear previous scope's pinned/recent storage
+      // while preserving muted server/project filters per P0-6.
+      clearPinnedAndRecentStorageForScope(prevScopeKey);
+    }
     this.authScopeKey = nextScopeKey;
+    this.pinnedLocalWriteSeq += 1;
+    this.pinnedSaveEpoch += 1;
+    this.pinnedSaveToken += 1;
+    this.pinnedSaveInFlight = false;
+    this.pinnedSaveQueued = false;
+    this.seenBrainEventIds.clear();
+    this.seenNotificationEventIds.clear();
+    this.brainStateEventSeq = 0;
+    this.brainStateEvents.clear();
+    this.brainTextOrder = [];
     this.filterRevision += 1;
     this.aclRevision += 1;
     this.lastAcceptedAclSignature = null;
     this.wsFilterSentForRevision = false;
+    this.wsSnapshotGeneration += 1;
     if (this.httpSnapshotAbort) {
       this.httpSnapshotAbort.abort();
       this.httpSnapshotAbort = null;
@@ -1376,9 +1429,21 @@ export class GlobalTaskModeStore {
       this.hasExplicitMutedFilter = hasStoredMutedServerFilter(nextScopeKey);
       const nextMutedServers = loadMutedServerIds(nextScopeKey);
       const nextMutedProjects = loadMutedProjectKeys(nextScopeKey);
+      const nextPinnedPayload = readLocalPinnedBrainsPayload(nextScopeKey);
+      this.pinnedBrainsPayload = nextPinnedPayload;
+      const nextRecentBrains = loadRecentBrains(nextScopeKey);
       this.setState({
+        tasks: [],
+        brains: [],
+        servers: [],
+        stats: null,
+        latestBrainTexts: {},
+        lastSyncedAt: null,
+        snapshotSeq: 0,
         mutedServerIds: nextMutedServers,
         mutedProjectKeys: nextMutedProjects,
+        pinnedBrains: nextPinnedPayload?.v ?? [],
+        recentBrains: nextRecentBrains,
       });
       if (options?.sync !== false) {
         this.syncFilterWithFallback();
@@ -1387,9 +1452,19 @@ export class GlobalTaskModeStore {
       this.hasExplicitMutedFilter = hasStoredMutedServerFilter(null);
       const nextMutedServers = loadMutedServerIds(null);
       const nextMutedProjects = loadMutedProjectKeys(null);
+      this.pinnedBrainsPayload = null;
       this.setState({
+        tasks: [],
+        brains: [],
+        servers: [],
+        stats: null,
+        latestBrainTexts: {},
+        lastSyncedAt: null,
+        snapshotSeq: 0,
         mutedServerIds: nextMutedServers,
         mutedProjectKeys: nextMutedProjects,
+        pinnedBrains: [],
+        recentBrains: [],
       });
     }
   }
@@ -1446,6 +1521,15 @@ export class GlobalTaskModeStore {
       ? this.state.mutedServerIds.filter((id) => id !== trimmed)
       : [...this.state.mutedServerIds, trimmed];
     this.setMutedServerIds(next);
+  }
+
+  unmuteServers(serverIds: readonly string[]): boolean {
+    const toUnmute = new Set(serverIds.map((id) => id.trim()).filter(Boolean));
+    if (toUnmute.size === 0) return false;
+    const next = this.state.mutedServerIds.filter((id) => !toUnmute.has(id));
+    if (next.length === this.state.mutedServerIds.length) return false;
+    this.setMutedServerIds(next);
+    return true;
   }
 
   setMutedProjectKeys(projectKeys: readonly string[]): void {
@@ -1512,7 +1596,7 @@ export class GlobalTaskModeStore {
     };
     this.pinnedLocalWriteSeq += 1;
     this.pinnedBrainsPayload = payload;
-    writeStorageJson(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY, payload);
+    writeStorageJson(pinnedBrainsStorageKeyForScope(this.authScopeKey), payload);
     this.setState({ pinnedBrains: next });
     void this.flushPinnedSaveQueue();
   }
@@ -1534,7 +1618,7 @@ export class GlobalTaskModeStore {
       nextEntry,
       ...this.state.recentBrains.filter((r) => brainKey(r.serverId, r.sessionName) !== key),
     ].slice(0, MAX_RECENT_BRAINS);
-    writeStorageJson(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY, next);
+    writeStorageJson(recentBrainsStorageKeyForScope(this.authScopeKey), next);
     this.setState({ recentBrains: next });
   }
 
@@ -1647,19 +1731,17 @@ export class GlobalTaskModeStore {
     this.hasExplicitMutedFilter = false;
     this.sentProjectFilter = false;
     const hadAuthScope = this.authScopeKey !== null;
+    const prevScopeKey = this.authScopeKey;
     this.authScopeKey = null;
     try {
-      if (typeof localStorage !== 'undefined') {
-        if (!hadAuthScope) {
-          localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
-          localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
-        }
-        localStorage.removeItem(GLOBAL_TASK_PINNED_BRAINS_STORAGE_KEY);
-        localStorage.removeItem(GLOBAL_TASK_RECENT_BRAINS_STORAGE_KEY);
+      if (typeof localStorage !== 'undefined' && !hadAuthScope) {
+        localStorage.removeItem(GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY);
+        localStorage.removeItem(GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY);
       }
     } catch {
       // ignore storage errors
     }
+    clearPinnedAndRecentStorageForScope(prevScopeKey);
     this.state = {
       connected: false,
       connecting: false,
@@ -1678,6 +1760,21 @@ export class GlobalTaskModeStore {
       lastSyncedAt: null,
     };
     this.emit();
+  }
+
+  clearPinnedAndRecentState(): void {
+    this.pinnedLocalWriteSeq += 1;
+    this.pinnedSaveEpoch += 1;
+    this.pinnedSaveToken += 1;
+    this.pinnedSaveInFlight = false;
+    this.pinnedSaveQueued = false;
+    this.pinnedBrainsPayload = null;
+    clearPinnedAndRecentStorageForScope(this.authScopeKey);
+    if (this.state.pinnedBrains.length === 0 && this.state.recentBrains.length === 0) return;
+    this.setState({
+      pinnedBrains: [],
+      recentBrains: [],
+    });
   }
 
   private clearTimers(): void {
@@ -1894,7 +1991,15 @@ export class GlobalTaskModeStore {
 
     const nextBrains = this.state.brains
       .filter((b) => isAllowedExistingSession(b.serverId, b.sessionName))
-      .map(({ parentGroupId: _oldParentId, parentGroupName: _oldParentName, ...b }) => {
+      .map(({
+        groupId: _oldGroupId,
+        groupName: _oldGroupName,
+        parentGroupId: _oldParentId,
+        parentGroupName: _oldParentName,
+        groupAncestors: _oldGroupAncestors,
+        ownerLabel: _oldOwnerLabel,
+        ...b
+      }) => {
         const snapBrain = snapshotBrainsByKey.get(brainKey(b.serverId, b.sessionName));
         const srv = allowedServerById.get(b.serverId)!;
         const effectiveRole = snapBrain?.shareRole ?? srv.sessionRoles?.[b.sessionName] ?? srv.shareRole;
@@ -1911,7 +2016,7 @@ export class GlobalTaskModeStore {
       nextBrains
         .filter((b) => {
           const srv = allowedServerById.get(b.serverId);
-          return b.accessScope !== 'org_oversight' && !(srv?.accessScope === 'org_oversight' && !srv.sessionRoles?.[b.sessionName]);
+          return hasDirectGlobalTaskSessionShare(srv, b.sessionName, b.accessScope);
         })
         .map((b) => brainKey(b.serverId, b.sessionName)),
     );
@@ -1921,7 +2026,15 @@ export class GlobalTaskModeStore {
 
     const nextTasks = this.state.tasks
       .filter((t) => isAllowedExistingSession(t.serverId, t.brainSession))
-      .map(({ parentGroupId: _oldParentId, parentGroupName: _oldParentName, ...t }) => {
+      .map(({
+        groupId: _oldGroupId,
+        groupName: _oldGroupName,
+        parentGroupId: _oldParentId,
+        parentGroupName: _oldParentName,
+        groupAncestors: _oldGroupAncestors,
+        ownerLabel: _oldOwnerLabel,
+        ...t
+      }) => {
         const snapTask = aclChanged ? snapshotTaskByKey.get(taskKey(t.serverId, t.taskId)) : undefined;
         const snapBrain = snapshotBrainsByKey.get(brainKey(t.serverId, t.brainSession));
         const srv = allowedServerById.get(t.serverId)!;
@@ -2125,7 +2238,7 @@ export class GlobalTaskModeStore {
       if (this.state.mutedProjectKeys.includes(key)) return;
       if (!this.isSessionAuthorizedForFrame(serverId, sessionName)) return;
       const srv = this.state.servers.find((s) => s.id === serverId);
-      if (srv?.accessScope === 'org_oversight' && !srv.sessionRoles?.[sessionName]) return;
+      if (!hasDirectGlobalTaskSessionShare(srv, sessionName)) return;
       const prev = this.brainStateEvents.get(key);
       if (prev !== undefined && ts < prev.ts) return;
       this.brainStateEventSeq += 1;
@@ -2134,7 +2247,7 @@ export class GlobalTaskModeStore {
       let changed = false;
       const nextBrains = this.state.brains.map((b) => {
         if (b.serverId !== serverId || b.sessionName !== sessionName) return b;
-        if (b.accessScope === 'org_oversight') return b;
+        if (!hasDirectGlobalTaskSessionShare(srv, b.sessionName, b.accessScope)) return b;
         if (b.state === nextState) return b;
         changed = true;
         return { ...b, state: nextState };
@@ -2277,7 +2390,7 @@ export class GlobalTaskModeStore {
         if (mutedProjectSet.has(k)) return b;
         const srv = allowedServerById.get(b.serverId);
         if (!srv) return b;
-        if (b.accessScope === 'org_oversight' || (srv.accessScope === 'org_oversight' && !srv.sessionRoles?.[b.sessionName])) {
+        if (!hasDirectGlobalTaskSessionShare(srv, b.sessionName, b.accessScope)) {
           return b;
         }
         if (Array.isArray(srv.allowedBrainSessions) && !srv.allowedBrainSessions.includes(b.sessionName)) {
@@ -2374,6 +2487,9 @@ export class GlobalTaskModeStore {
 }
 
 export const globalTaskModeStore = new GlobalTaskModeStore();
+registerAuthScopedCleanup(() => {
+  globalTaskModeStore.clearPinnedAndRecentState();
+}, { scope: 'storage' });
 
 export function setGlobalTaskModeAuthScope(
   scope: GlobalTaskModeAuthScope | null,

@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_ACCESS_MODE, REMOTE_DESKTOP_STATE } from '@shared/remote-desktop.js';
 import { RemoteDesktopWallTile } from '../src/components/RemoteDesktopWallTile.js';
@@ -790,6 +790,140 @@ describe('RemoteDesktopWallTile', () => {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerW });
       Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerH });
       applyUiScale(100);
+    }
+  });
+
+  it('closes portaled context menu when wallVisible becomes false (RD-P1-7) and cleans up video on unmount (RD-P2-11)', () => {
+    const stream = {} as MediaStream;
+    let emit!: (next: RemoteDesktopSnapshot) => void;
+    let value = initial();
+    const manager = new RemoteDesktopConnectionManager({
+      createClient: (_serverId, hooks) => {
+        emit = (next) => { value = next; hooks.onSnapshot(next); };
+        return {
+          current: () => value,
+          start: async () => {},
+          setMode: vi.fn(), selectDisplay: () => true, setDisplayMode: () => true,
+          setDisplayScale: () => true, requestUnlock: () => true,
+          requestRemoteClipboard: async () => null, acknowledgePresentedFrame: () => true,
+          pointerMove: vi.fn(), pointerButton: () => true,
+          pointerClick: () => true, wheel: () => true, key: () => true, text: () => true,
+          releaseAll: vi.fn(), releasePointerButtons: vi.fn(), stop: vi.fn(),
+        };
+      },
+    });
+    const host = {
+      hostId: 'host-1', remoteDesktopHostId: 'host-1', serverId: 'server-1',
+      refName: 'h1', displayName: 'H1', online: true, execEnabled: true, accessRole: 'owner' as const,
+    };
+    const view = render(
+      <RemoteDesktopWallTile
+        host={host}
+        manager={manager}
+        wallVisible
+        onOpen={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+    const tile = view.container.querySelector('.remote-desktop-wall-tile') as HTMLElement;
+    const video = view.container.querySelector('video') as HTMLVideoElement & { pause: ReturnType<typeof vi.fn>; play: ReturnType<typeof vi.fn> };
+    const pauseSpy = vi.fn();
+    video.pause = pauseSpy;
+    video.play = vi.fn(() => Promise.resolve());
+    Object.defineProperty(video, 'videoWidth', { value: 1280, configurable: true });
+    Object.defineProperty(video, 'videoHeight', { value: 720, configurable: true });
+
+    act(() => {
+      emit({ ...initial(), state: REMOTE_DESKTOP_STATE.DIRECT, stream });
+    });
+
+    fireEvent.contextMenu(tile, { clientX: 50, clientY: 50 });
+    expect(document.body.querySelector('.remote-desktop-wall-context-menu')).not.toBeNull();
+
+    // Minimizing / hiding wall closes the body-portaled context menu.
+    view.rerender(
+      <RemoteDesktopWallTile
+        host={host}
+        manager={manager}
+        wallVisible={false}
+        onOpen={() => {}}
+        onRemove={() => {}}
+      />,
+    );
+    expect(document.body.querySelector('.remote-desktop-wall-context-menu')).toBeNull();
+
+    // Unmount pauses and detaches srcObject on the video element.
+    pauseSpy.mockClear();
+    view.unmount();
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(video.srcObject).toBeNull();
+  });
+
+  it('refreshes frame timestamp on unpause so tile does not briefly flash stale (RD-P2-11)', () => {
+    vi.useFakeTimers();
+    try {
+      const stream = {} as MediaStream;
+      let emit!: (next: RemoteDesktopSnapshot) => void;
+      let value = initial();
+      const manager = new RemoteDesktopConnectionManager({
+        createClient: (_serverId, hooks) => {
+          emit = (next) => { value = next; hooks.onSnapshot(next); };
+          return {
+            current: () => value,
+            start: async () => {},
+            setMode: vi.fn(), selectDisplay: () => true, setDisplayMode: () => true,
+            setDisplayScale: () => true, requestUnlock: () => true,
+            requestRemoteClipboard: async () => null, acknowledgePresentedFrame: () => true,
+            pointerMove: vi.fn(), pointerButton: () => true,
+            pointerClick: () => true, wheel: () => true, key: () => true, text: () => true,
+            releaseAll: vi.fn(), releasePointerButtons: vi.fn(), stop: vi.fn(),
+          };
+        },
+      });
+      const host = {
+        hostId: 'host-1', remoteDesktopHostId: 'host-1', serverId: 'server-1',
+        refName: 'h1', displayName: 'H1', online: true, execEnabled: true, accessRole: 'owner' as const,
+      };
+      const view = render(
+        <RemoteDesktopWallTile
+          host={host}
+          manager={manager}
+          wallVisible
+          onOpen={() => {}}
+          onRemove={() => {}}
+        />,
+      );
+      const video = view.container.querySelector('video') as HTMLVideoElement;
+      video.pause = vi.fn();
+      video.play = vi.fn(() => Promise.resolve());
+      Object.defineProperty(video, 'videoWidth', { value: 1280, configurable: true });
+      Object.defineProperty(video, 'videoHeight', { value: 720, configurable: true });
+
+      act(() => {
+        emit({ ...initial(), state: REMOTE_DESKTOP_STATE.DIRECT, stream });
+      });
+      act(() => {
+        video.dispatchEvent(new Event('loadeddata'));
+      });
+      expect(view.container.querySelector('.remote-desktop-wall-tile')?.getAttribute('data-health')).toBe('live');
+
+      // Pause while time advances past FRESH_FRAME_MS (3s).
+      view.rerender(
+        <RemoteDesktopWallTile host={host} manager={manager} wallVisible={false} onOpen={() => {}} onRemove={() => {}} />,
+      );
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(view.container.querySelector('.remote-desktop-wall-tile')?.getAttribute('data-health')).toBe('paused');
+
+      // Unpause must transition to live, not stale.
+      view.rerender(
+        <RemoteDesktopWallTile host={host} manager={manager} wallVisible onOpen={() => {}} onRemove={() => {}} />,
+      );
+      expect(view.container.querySelector('.remote-desktop-wall-tile')?.getAttribute('data-health')).toBe('live');
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

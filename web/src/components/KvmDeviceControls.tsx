@@ -25,6 +25,7 @@ import {
 } from '../direct-file-transfer.js';
 import { isHttpFileRelayDisabledError } from '../upload-error.js';
 import type { WsClient } from '../ws-client.js';
+import { doesWsMatchRemoteDesktopHost } from '../ws-target-guard.js';
 import { formatByteSize } from '../util/byte-size.js';
 
 export const KVM_MSD_IMAGE_ACCEPT = '.iso,.img,.bin,.ima,.vhd,.vhdx,.raw';
@@ -208,6 +209,7 @@ export interface KvmMsdActionParams {
 
 export interface UseKvmDeviceControlsOptions {
   serverId: string;
+  accountUserId?: string | null;
   ws?: WsClient | null;
   msdAllowedByDevice: boolean;
   atxAllowedByDevice: boolean;
@@ -221,6 +223,7 @@ export interface UseKvmDeviceControlsOptions {
 
 export function useKvmDeviceControls({
   serverId,
+  accountUserId = null,
   ws = null,
   msdAllowedByDevice,
   atxAllowedByDevice,
@@ -255,6 +258,7 @@ export function useKvmDeviceControls({
   latestMsdStateRef.current = msdState;
   const latestCtxRef = useRef({
     serverId,
+    accountUserId,
     ws,
     connectionGeneration,
     sendMsdAction,
@@ -262,6 +266,7 @@ export function useKvmDeviceControls({
   });
   latestCtxRef.current = {
     serverId,
+    accountUserId,
     ws,
     connectionGeneration,
     sendMsdAction,
@@ -542,9 +547,16 @@ export function useKvmDeviceControls({
     });
     try {
       const activeWs = latestCtxRef.current.ws;
+      const initiatedAccountUserId = latestCtxRef.current.accountUserId?.trim() || null;
       await uploadFileWithDirectFallback({
-        ws: activeWs?.targetsServer(expectedServerId) ? activeWs : null,
+        ws: doesWsMatchRemoteDesktopHost(
+          activeWs,
+          expectedServerId,
+          initiatedAccountUserId,
+          null,
+        ) ? activeWs : null,
         serverId: expectedServerId,
+        accountUserId: initiatedAccountUserId,
         file,
         destinationDirectory,
         signal: controller.signal,

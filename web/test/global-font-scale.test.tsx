@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spyOnStorageSetItem } from './storage-spy.js';
 import {
   applyGlobalFontDelta,
   CHAT_FONT_SIZE_VAR,
@@ -178,13 +179,17 @@ describe('global font scaling', () => {
   });
 
   it('handles storage errors safely when writing delta', () => {
-    const spy = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+    const spy = spyOnStorageSetItem(localStorage, () => {
       throw new Error('quota');
     });
-    const next = writeGlobalFontDelta(3);
-    expect(next).toBe(3);
-    expect(document.documentElement.style.getPropertyValue(GLOBAL_FONT_DELTA_VAR)).toBe('3px');
-    spy.mockRestore();
+    try {
+      const next = writeGlobalFontDelta(3);
+      expect(next).toBe(3);
+      expect(spy).toHaveBeenCalled();
+      expect(document.documentElement.style.getPropertyValue(GLOBAL_FONT_DELTA_VAR)).toBe('3px');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('transforms CSS px and rem font-size declarations globally without breaking em/inherit/comments/clamp', () => {
@@ -387,6 +392,11 @@ describe('global font scaling', () => {
       value: MockResizeObserver,
     });
 
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 800 });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 600 });
+
     try {
       function TermHarness() {
         const [, setDelta] = useGlobalFontDelta();
@@ -413,6 +423,10 @@ describe('global font scaling', () => {
       fireEvent.click(screen.getByRole('button', { name: 'step-down' }));
       await waitFor(() => expect(term.options.fontSize).toBe(12));
     } finally {
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight);
+      else delete (HTMLElement.prototype as { clientHeight?: unknown }).clientHeight;
       Object.defineProperty(globalThis, 'ResizeObserver', {
         configurable: true,
         writable: true,

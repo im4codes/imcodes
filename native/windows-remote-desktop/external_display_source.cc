@@ -1,5 +1,9 @@
 #include "third_party/imcodes_remote_desktop/external_display_source.h"
 
+#include <objbase.h>
+#include <shlobj.h>
+#include <wtsapi32.h>
+
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
@@ -11,6 +15,27 @@
 
 namespace imcodes::rd {
 namespace {
+
+constexpr uint32_t kInvalidSessionId = 0xFFFFFFFFu;
+
+struct ScopedWinHandle {
+  HANDLE handle = nullptr;
+  explicit ScopedWinHandle(HANDLE h = nullptr) noexcept : handle(h) {}
+  ~ScopedWinHandle() {
+    if (handle && handle != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle);
+    }
+  }
+  ScopedWinHandle(const ScopedWinHandle&) = delete;
+  ScopedWinHandle& operator=(const ScopedWinHandle&) = delete;
+  bool valid() const noexcept {
+    return handle != nullptr && handle != INVALID_HANDLE_VALUE;
+  }
+};
+
+bool IsInteractiveSessionId(uint32_t session_id) noexcept {
+  return session_id != 0 && session_id != kInvalidSessionId;
+}
 
 std::wstring WidenAscii(std::string_view value) {
   std::wstring out;
@@ -63,17 +88,62 @@ bool IsFiniteUnitCoord(double value) noexcept {
   return std::isfinite(value) && value >= 0.0 && value <= 1.0;
 }
 
-bool QueryTokenUserSidBuffer(HANDLE token, std::vector<uint8_t>* out) {
+struct TokenUserBuffer {
+  static constexpr size_t kCapacity = sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE;
+  alignas(TOKEN_USER) uint8_t bytes[kCapacity]{};
+  const TOKEN_USER* get() const noexcept {
+    return reinterpret_cast<const TOKEN_USER*>(bytes);
+  }
+};
+
+bool QueryTokenUserSidBuffer(HANDLE token, TokenUserBuffer* out) noexcept {
   if (!token || !out) return false;
   DWORD needed = 0;
-  GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
-  if (needed < sizeof(TOKEN_USER)) return false;
-  out->assign(needed, 0);
-  if (!GetTokenInformation(token, TokenUser, out->data(), needed, &needed)) {
-    out->clear();
+  if (GetTokenInformation(token, TokenUser, out->bytes,
+                          static_cast<DWORD>(TokenUserBuffer::kCapacity),
+                          &needed) == FALSE) {
     return false;
   }
-  return true;
+  return needed >= sizeof(TOKEN_USER) && out->get()->User.Sid != nullptr;
+}
+
+std::optional<std::wstring> QuerySessionUserLocalAppData(uint32_t session_id) {
+  if (!IsInteractiveSessionId(session_id)) return std::nullopt;
+  HANDLE raw_user_token = nullptr;
+  if (WTSQueryUserToken(static_cast<ULONG>(session_id), &raw_user_token) ==
+          FALSE ||
+      !raw_user_token) {
+    return std::nullopt;
+  }
+  ScopedWinHandle user_token(raw_user_token);
+  PWSTR known_path = nullptr;
+  const HRESULT hr = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0,
+                                          user_token.handle, &known_path);
+  std::optional<std::wstring> result;
+  if (SUCCEEDED(hr) && known_path != nullptr && *known_path != L'\0') {
+    result = std::wstring(known_path);
+  }
+  if (known_path != nullptr) {
+    CoTaskMemFree(known_path);
+  }
+  return result;
+}
+
+bool IsCurrentProcessLocalSystem(uint32_t* out_session_id) {
+  DWORD session_id = 0;
+  if (ProcessIdToSessionId(GetCurrentProcessId(), &session_id) == FALSE) {
+    return false;
+  }
+  if (out_session_id) *out_session_id = static_cast<uint32_t>(session_id);
+  HANDLE raw_token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_token) == FALSE ||
+      !raw_token) {
+    return false;
+  }
+  ScopedWinHandle self_token(raw_token);
+  TokenUserBuffer self_buf;
+  if (!QueryTokenUserSidBuffer(self_token.handle, &self_buf)) return false;
+  return IsWellKnownSid(self_buf.get()->User.Sid, WinLocalSystemSid) != FALSE;
 }
 
 std::string ReadBoundedDescriptorFile(const std::wstring& path) {
@@ -287,39 +357,111 @@ std::optional<ExternalDisplayDescriptor> ParseExternalDisplayDescriptor(
   return descriptor;
 }
 
+bool IsAuthorizedExternalDisplayOwner(
+    bool self_is_local_system,
+    uint32_t self_session_id,
+    uint32_t target_session_id,
+    bool self_sid_matches_target,
+    bool session_user_sid_matches_target) noexcept {
+  if (target_session_id != self_session_id) return false;
+  if (self_sid_matches_target) return true;
+  return self_is_local_system && IsInteractiveSessionId(self_session_id) &&
+         session_user_sid_matches_target;
+}
+
+std::wstring ResolveExternalDisplaysDirectory(
+    std::optional<std::wstring_view> env_override,
+    std::optional<std::wstring_view> session_user_local_app_data,
+    std::optional<std::wstring_view> process_local_app_data) {
+  if (env_override.has_value()) {
+    return std::wstring(*env_override);
+  }
+  std::wstring_view base;
+  if (session_user_local_app_data.has_value() &&
+      !session_user_local_app_data->empty()) {
+    base = *session_user_local_app_data;
+  } else if (process_local_app_data.has_value() &&
+             !process_local_app_data->empty()) {
+    base = *process_local_app_data;
+  } else {
+    return {};
+  }
+  std::wstring resolved(base);
+  if (resolved.back() != L'\\' && resolved.back() != L'/') {
+    resolved.push_back(L'\\');
+  }
+  resolved.append(L"imcodes\\external-displays");
+  return resolved;
+}
+
 bool VerifySameUserProcessAlive(uint32_t pid) noexcept {
   if (pid == 0) return false;
-  HANDLE target =
-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
-  if (!target) return false;
+  ScopedWinHandle target(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                     static_cast<DWORD>(pid)));
+  if (!target.valid()) return false;
 
-  bool matched = false;
   DWORD exit_code = 0;
-  if (GetExitCodeProcess(target, &exit_code) && exit_code == STILL_ACTIVE) {
-    HANDLE self_token = nullptr;
-    HANDLE target_token = nullptr;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self_token) &&
-        OpenProcessToken(target, TOKEN_QUERY, &target_token)) {
-      std::vector<uint8_t> self_buf;
-      std::vector<uint8_t> target_buf;
-      if (QueryTokenUserSidBuffer(self_token, &self_buf) &&
-          QueryTokenUserSidBuffer(target_token, &target_buf)) {
-        const auto* self_user =
-            reinterpret_cast<const TOKEN_USER*>(self_buf.data());
-        const auto* target_user =
-            reinterpret_cast<const TOKEN_USER*>(target_buf.data());
-        if (self_user->User.Sid && target_user->User.Sid &&
-            EqualSid(self_user->User.Sid, target_user->User.Sid) != FALSE) {
-          matched = true;
-        }
-      }
-    }
-    if (target_token) CloseHandle(target_token);
-    if (self_token) CloseHandle(self_token);
+  if (GetExitCodeProcess(target.handle, &exit_code) == FALSE ||
+      exit_code != STILL_ACTIVE) {
+    return false;
   }
 
-  CloseHandle(target);
-  return matched;
+  DWORD self_session_id = 0;
+  DWORD target_session_id = 0;
+  if (ProcessIdToSessionId(GetCurrentProcessId(), &self_session_id) == FALSE ||
+      ProcessIdToSessionId(static_cast<DWORD>(pid), &target_session_id) ==
+          FALSE) {
+    return false;
+  }
+  if (target_session_id != self_session_id) return false;
+
+  HANDLE raw_self_token = nullptr;
+  HANDLE raw_target_token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw_self_token) ==
+          FALSE ||
+      !raw_self_token) {
+    return false;
+  }
+  ScopedWinHandle self_token(raw_self_token);
+  if (OpenProcessToken(target.handle, TOKEN_QUERY, &raw_target_token) ==
+          FALSE ||
+      !raw_target_token) {
+    return false;
+  }
+  ScopedWinHandle target_token(raw_target_token);
+
+  TokenUserBuffer self_buf;
+  TokenUserBuffer target_buf;
+  if (!QueryTokenUserSidBuffer(self_token.handle, &self_buf) ||
+      !QueryTokenUserSidBuffer(target_token.handle, &target_buf)) {
+    return false;
+  }
+
+  const bool self_sid_matches =
+      EqualSid(self_buf.get()->User.Sid, target_buf.get()->User.Sid) != FALSE;
+  const bool self_is_local_system =
+      IsWellKnownSid(self_buf.get()->User.Sid, WinLocalSystemSid) != FALSE;
+  bool session_user_sid_matches = false;
+  if (!self_sid_matches && self_is_local_system &&
+      IsInteractiveSessionId(static_cast<uint32_t>(self_session_id))) {
+    HANDLE raw_session_token = nullptr;
+    if (WTSQueryUserToken(static_cast<ULONG>(self_session_id),
+                          &raw_session_token) != FALSE &&
+        raw_session_token) {
+      ScopedWinHandle session_user_token(raw_session_token);
+      TokenUserBuffer session_buf;
+      if (QueryTokenUserSidBuffer(session_user_token.handle, &session_buf)) {
+        session_user_sid_matches =
+            EqualSid(session_buf.get()->User.Sid, target_buf.get()->User.Sid) !=
+            FALSE;
+      }
+    }
+  }
+
+  return IsAuthorizedExternalDisplayOwner(
+      self_is_local_system, static_cast<uint32_t>(self_session_id),
+      static_cast<uint32_t>(target_session_id), self_sid_matches,
+      session_user_sid_matches);
 }
 
 bool VerifyNamedPipeServerSameUser(
@@ -344,22 +486,39 @@ std::wstring DefaultExternalDisplaysDirectory() {
   bool env_set = false;
   std::wstring override_dir =
       ReadEnvVar(kExternalDisplayEnvDirOverride, &env_set);
-  if (env_set) return override_dir;
+  if (env_set) {
+    return ResolveExternalDisplaysDirectory(override_dir, std::nullopt,
+                                            std::nullopt);
+  }
+
+  std::optional<std::wstring> session_user_local_app_data;
+  uint32_t self_session_id = 0;
+  if (IsCurrentProcessLocalSystem(&self_session_id) &&
+      IsInteractiveSessionId(self_session_id)) {
+    session_user_local_app_data = QuerySessionUserLocalAppData(self_session_id);
+  }
 
   bool local_set = false;
-  std::wstring local_app_data = ReadEnvVar(L"LOCALAPPDATA", &local_set);
-  if (!local_set || local_app_data.empty()) return {};
-  if (local_app_data.back() != L'\\' && local_app_data.back() != L'/') {
-    local_app_data.push_back(L'\\');
-  }
-  local_app_data.append(L"imcodes\\external-displays");
-  return local_app_data;
+  std::wstring process_local_app_data = ReadEnvVar(L"LOCALAPPDATA", &local_set);
+  return ResolveExternalDisplaysDirectory(
+      std::nullopt,
+      session_user_local_app_data
+          ? std::optional<std::wstring_view>(*session_user_local_app_data)
+          : std::nullopt,
+      local_set ? std::optional<std::wstring_view>(process_local_app_data)
+                : std::nullopt);
 }
 
 std::vector<ExternalDisplayDescriptor> DiscoverExternalDisplays(
     const std::wstring& directory,
     ExternalDisplayPidVerifier pid_verifier) {
   if (directory.empty()) return {};
+  const DWORD dir_attrs = GetFileAttributesW(directory.c_str());
+  if (dir_attrs == INVALID_FILE_ATTRIBUTES ||
+      (dir_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return {};
+  }
   std::wstring pattern = directory;
   if (pattern.back() != L'\\' && pattern.back() != L'/') {
     pattern.push_back(L'\\');

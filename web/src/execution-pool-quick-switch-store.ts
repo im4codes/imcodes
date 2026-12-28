@@ -97,6 +97,8 @@ const EMPTY_SNAPSHOT: ExecutionPoolQuickSwitchScopeSnapshot = Object.freeze({
   completedEvents: Object.freeze([]),
 });
 
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+
 const scopeSnapshots = new Map<string, ExecutionPoolQuickSwitchScopeSnapshot>();
 const scopeListeners = new Map<string, Set<() => void>>();
 // Tracks in-flight concurrent PUT promises per (scopeKey, taskKey) so a projected
@@ -105,11 +107,35 @@ const pendingPreCommits = new Map<string, Map<string, Set<Promise<void>>>>();
 // Serializes full-defaults PUT writes per scopeKey in FIFO order so an older snapshot
 // cannot commit after a newer snapshot and roll back already-confirmed switches.
 const scopeSaveQueues = new Map<string, Promise<void>>();
+let quickSwitchGeneration = 0;
+let authCleanupRegistered = false;
 
-export function buildExecutionPoolQuickSwitchScopeKey(serverId: string, sessionName: string): string {
+export function clearExecutionPoolQuickSwitchStore(): void {
+  quickSwitchGeneration += 1;
+  scopeSnapshots.clear();
+  pendingPreCommits.clear();
+  scopeSaveQueues.clear();
+  for (const listeners of scopeListeners.values()) {
+    for (const listener of [...listeners]) listener();
+  }
+}
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearExecutionPoolQuickSwitchStore);
+}
+
+export function buildExecutionPoolQuickSwitchScopeKey(
+  serverId: string,
+  sessionName: string,
+  scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+): string {
+  ensureAuthCleanup();
   const s = serverId.trim();
   const n = sessionName.trim();
-  return s && n ? `${s}\0${n}` : '';
+  if (!s || !n) return '';
+  return `${getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId)}\0${s}\0${n}`;
 }
 
 export function buildQuickSwitchTaskKey(
@@ -561,6 +587,7 @@ export function startExecutionPoolQuickSwitch(
     },
   }));
 
+  const startGeneration = quickSwitchGeneration;
   const run = async (): Promise<void> => {
     let effectiveScope = params.scope;
     let draftSaved = false;
@@ -569,6 +596,7 @@ export function startExecutionPoolQuickSwitch(
     try {
       if (params.saveDraft) {
         const saved = await params.saveDraft();
+        if (quickSwitchGeneration !== startGeneration) return;
         draftSaved = true;
         effectiveScope = saved.effectiveScope;
         if (saved.accountUpdateFailed) {
@@ -662,6 +690,7 @@ export function startExecutionPoolQuickSwitch(
         }
       }
 
+      if (quickSwitchGeneration !== startGeneration) return;
       const liveScopeBeforeComplete = getSnapshot(scopeKey).inFlightByKey[taskKey]?.scope;
       if (liveScopeBeforeComplete) {
         effectiveScope = liveScopeBeforeComplete;
@@ -702,6 +731,7 @@ export function startExecutionPoolQuickSwitch(
         };
       });
     } catch (err) {
+      if (quickSwitchGeneration !== startGeneration) return;
       const message = err instanceof Error ? err.message : String(err);
       updateSnapshot(scopeKey, (prev) => {
         const nextInFlight = { ...prev.inFlightByKey };
@@ -739,6 +769,7 @@ export function startExecutionPoolQuickSwitch(
 }
 
 export function resetExecutionPoolQuickSwitchStoreForTests(): void {
+  quickSwitchGeneration += 1;
   scopeSnapshots.clear();
   scopeListeners.clear();
   pendingPreCommits.clear();

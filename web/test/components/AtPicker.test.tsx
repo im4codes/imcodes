@@ -100,14 +100,18 @@ describe('AtPicker', () => {
     return render(pickerWithQuery(query));
   }
 
-  it('defaults to files in category chooser', () => {
+  it('defaults focus to quick-collab strip while keeping files and legacy Sub-window categories visible', () => {
     renderPicker();
 
+    const quickRow = screen.getByTestId('at-picker-quick-collab-row');
+    const addBtn = screen.getByTestId('at-picker-quick-add-btn');
     const filesLabel = screen.getByText('files');
     const agentsLabel = screen.getByText('agents');
+    expect(quickRow).toBeDefined();
+    expect(addBtn.getAttribute('data-quick-hl')).toBe('true');
     expect(filesLabel).toBeDefined();
     expect(agentsLabel).toBeDefined();
-    expect(filesLabel.closest('div')?.getAttribute('data-hl')).toBe('true');
+    expect(filesLabel.closest('div')?.getAttribute('data-hl')).toBeNull();
     expect(agentsLabel.closest('div')?.getAttribute('data-hl')).toBeNull();
     expect(screen.getByText('search_project_files')).toBeDefined();
     expect(screen.getByText('delegate_to_agent')).toBeDefined();
@@ -116,13 +120,13 @@ describe('AtPicker', () => {
   it('does not handle picker keyboard shortcuts while IME composition is active', () => {
     renderPicker();
 
+    const addBtn = screen.getByTestId('at-picker-quick-add-btn');
     const filesLabel = screen.getByText('files');
-    const agentsLabel = screen.getByText('agents');
 
     fireEvent.keyDown(document, { key: 'ArrowDown', isComposing: true, keyCode: 229 });
 
-    expect(filesLabel.closest('div')?.getAttribute('data-hl')).toBe('true');
-    expect(agentsLabel.closest('div')?.getAttribute('data-hl')).toBeNull();
+    expect(addBtn.getAttribute('data-quick-hl')).toBe('true');
+    expect(filesLabel.closest('div')?.getAttribute('data-hl')).toBeNull();
   });
 
   it('keeps one synchronous keyboard listener while rapid navigation updates the highlight', () => {
@@ -131,11 +135,13 @@ describe('AtPicker', () => {
     try {
       renderPicker();
 
+      // ArrowDown moves from top quick-collab strip into files(0), then team(1), then agents(2)
+      fireEvent.keyDown(document, { key: 'ArrowDown' });
       fireEvent.keyDown(document, { key: 'ArrowDown' });
       fireEvent.keyDown(document, { key: 'ArrowDown' });
       fireEvent.keyDown(document, { key: 'Enter' });
 
-      expect(screen.getByText('brain')).toBeDefined();
+      expect(screen.getByText('proj')).toBeDefined();
       expect(addSpy.mock.calls.filter(([type]) => type === 'keydown')).toHaveLength(1);
 
       cleanup();
@@ -147,7 +153,7 @@ describe('AtPicker', () => {
   });
 
   it.each([
-    ['ArrowDown', 'team'],
+    ['ArrowDown', 'files'],
     ['ArrowUp', '🌐'],
   ])('applies the first %s pressed immediately after the picker mounts', (keyName, highlightedText) => {
     const wsClient = {
@@ -177,12 +183,13 @@ describe('AtPicker', () => {
     expect(container.querySelector('[data-hl="true"]')?.textContent).toContain(highlightedText);
   });
 
-  it('applies Enter when it is the first key pressed after mount', () => {
+  it('opens quick-collab manager when Enter is pressed on default empty quick-collab strip', () => {
     const wsClient = {
       connected: true,
       send: vi.fn(),
       onMessage: vi.fn(() => () => {}),
     };
+    const onOpenQuickCollabManager = vi.fn();
 
     render(
       <>
@@ -195,6 +202,7 @@ describe('AtPicker', () => {
           onSelectFile={vi.fn()}
           onSelectAgent={vi.fn()}
           onSelectDelegateAgent={vi.fn()}
+          onOpenQuickCollabManager={onOpenQuickCollabManager}
           onClose={vi.fn()}
           visible
         />
@@ -202,8 +210,7 @@ describe('AtPicker', () => {
       </>,
     );
 
-    expect(screen.queryByText('team')).toBeNull();
-    expect(screen.getByText(/type_to_search/)).toBeDefined();
+    expect(onOpenQuickCollabManager).toHaveBeenCalledTimes(1);
   });
 
   it('shows the current session but greys it out (cannot delegate to self)', () => {
@@ -211,10 +218,10 @@ describe('AtPicker', () => {
 
     fireEvent.click(screen.getByText('agents'));
 
-    // The active session ("brain", isSelf) stays visible but disabled — a greyed
+    // The active session ("proj", isSelf) stays visible but disabled — a greyed
     // row is clearer than silently dropping it, and it must be non-selectable.
-    expect(screen.getByText('brain')).toBeDefined();
-    expect(screen.getByText('brain').closest('div')?.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByText('proj')).toBeDefined();
+    expect(screen.getByText('proj').closest('div')?.getAttribute('aria-disabled')).toBe('true');
     expect(screen.getByText('worker1')).toBeDefined();
     expect(screen.getByText('worker2')).toBeDefined();
     expect(screen.queryByText('other9')).toBeNull();
@@ -257,7 +264,7 @@ describe('AtPicker', () => {
     fireEvent.keyDown(document, { key: 'Home' });
     fireEvent.keyDown(document, { key: 'ArrowUp' });
     expect(screen.getByText('worker10').closest('div')?.getAttribute('data-hl')).toBe('true');
-    expect(screen.getByText('brain').closest('div')?.getAttribute('data-hl')).toBeNull();
+    expect(screen.getByText('proj').closest('div')?.getAttribute('data-hl')).toBeNull();
     fireEvent.keyDown(document, { key: 'ArrowDown' });
     expect(screen.getByText('worker1').closest('div')?.getAttribute('data-hl')).toBe('true');
   });
@@ -290,7 +297,7 @@ describe('AtPicker', () => {
     fireEvent.click(screen.getByText('agents'));
 
     expect(screen.getByText('worker1')).toBeDefined();
-    expect(screen.getByText('brain').closest('div')?.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByText('proj').closest('div')?.getAttribute('aria-disabled')).toBe('true');
     expect(screen.queryByText('shell')).toBeNull();
     fireEvent.keyDown(document, { key: 'Enter' });
     expect(onSelectDelegateAgent).toHaveBeenCalledWith('deck_sub_worker1');
@@ -352,7 +359,7 @@ describe('AtPicker', () => {
     renderPicker();
 
     fireEvent.click(screen.getByText('agents'));
-    expect(screen.getByText('brain')).toBeDefined();
+    expect(screen.getByText('proj')).toBeDefined();
 
     fireEvent.keyDown(document, { key: 'Escape' });
 
@@ -594,14 +601,12 @@ describe('AtPicker', () => {
 
     expect(onLaunchTeam).toHaveBeenCalledWith('audit>discuss', 1);
   });
-  it('drops straight into file search when a query is typed after @', () => {
-    // The chooser only disambiguates an EMPTY query. Requiring the user to
-    // select "files" before searching cost a keystroke on the most common path.
+  it('filters quick-collab strip inline when query is typed after @ without auto-jumping to files', () => {
     renderPicker('src/index');
 
-    // The chooser rows are gone — we are in the files category, searching.
-    expect(screen.queryByText('agents')).toBeNull();
-    expect(screen.queryByText('alias.category')).toBeNull();
+    expect(screen.getByTestId('at-picker-quick-collab-row')).toBeDefined();
+    expect(screen.getByText('agents')).toBeDefined();
+    expect(screen.getByText('files')).toBeDefined();
   });
 
   it('scopes shared-session file search without exposing an absolute project path', async () => {
@@ -621,6 +626,7 @@ describe('AtPicker', () => {
         visible
       />,
     );
+    fireEvent.click(screen.getByText('files'));
 
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -687,10 +693,10 @@ describe('AtPicker', () => {
     const { rerender } = renderPicker('');
 
     fireEvent.click(screen.getByText('agents'));
-    expect(screen.getByText('brain')).toBeDefined();
+    expect(screen.getByText('proj')).toBeDefined();
 
     // The user filters inside agents — the composer forwards the query.
-    rerender(pickerWithQuery('bra'));
+    rerender(pickerWithQuery('pro'));
     fireEvent.keyDown(document, { key: 'Escape' });
 
     // Chooser, not a file search for "bra".
@@ -698,13 +704,13 @@ describe('AtPicker', () => {
     expect(screen.getByText('agents')).toBeDefined();
   });
 
-  it('still auto-enters file search on the first typed character', () => {
-    // The one-shot guard must not disable the feature it guards.
+  it('stays in chooser with quick-collab filter on first typed character instead of auto-entering files', () => {
     const { rerender } = renderPicker('');
     expect(screen.getByText('agents')).toBeDefined();
 
     rerender(pickerWithQuery('src/index'));
-    expect(screen.queryByText('agents')).toBeNull();
+    expect(screen.getByText('agents')).toBeDefined();
+    expect(screen.getByTestId('at-picker-quick-collab-row')).toBeDefined();
   });
 
   it('renders semantic <button type="button"> back buttons that prevent blur and return to chooser across all 7 sub-categories', async () => {
@@ -782,11 +788,14 @@ describe('AtPicker', () => {
       />,
     );
 
-    // 1. Chooser: role="listbox" with ArrowDown/ArrowUp updating aria-selected
+    // 1. Chooser: role="listbox" with default focus on quick-collab strip, ArrowDown entering categories
     const chooserListbox = container.querySelector('[role="listbox"]') as HTMLElement;
     expect(chooserListbox).not.toBeNull();
-    let options = Array.from(chooserListbox.querySelectorAll('[role="option"]'));
+    let options = Array.from(chooserListbox.querySelectorAll(':scope > [role="option"]'));
     expect(options).toHaveLength(7);
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'false', 'false', 'false', 'false', 'false', 'false']);
+    expect(screen.getByTestId('at-picker-quick-add-btn').getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
     expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false', 'false', 'false', 'false']);
     fireEvent.keyDown(document, { key: 'ArrowDown' });
     expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false', 'false', 'false', 'false', 'false']);
@@ -864,6 +873,7 @@ describe('AtPicker', () => {
         visible
       />,
     );
+    fireEvent.click(screen.getByText('files'));
     expect(screen.getByText('no_files_found').getAttribute('role')).toBeNull();
     expect(container.querySelectorAll('[role="option"]')).toHaveLength(0);
 
@@ -966,7 +976,7 @@ describe('AtPicker', () => {
     expect(screen.getByText('writer')).toBeDefined();
     assertFocusedBackPreservesKeys('category');
 
-    // 4. Populated Files
+    // 4. Populated Files (click files category since typing filters quick-collab strip inline)
     rerender(
       <AtPicker
         query="app"
@@ -984,6 +994,7 @@ describe('AtPicker', () => {
         visible
       />,
     );
+    fireEvent.click(screen.getByText('files'));
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 250));
     });
@@ -1006,6 +1017,80 @@ describe('AtPicker', () => {
     expect(picker!.getAttribute('style') ?? '').toContain('min(360px, max(96px, calc(var(--vvh, var(--imcodes-ui-dvh, 100vh)) - var(--sat, 0px) - 120px)))');
     expect(picker!.getAttribute('style') ?? '').not.toContain('280');
     expect(picker!.style.overflowY).toBe('auto');
-    expect(picker!.querySelectorAll('[role="option"]')).toHaveLength(7);
+    expect(picker!.querySelectorAll(':scope > [role="option"]')).toHaveLength(7);
+    expect(picker!.querySelector('[data-testid="at-picker-quick-collab-row"]')).not.toBeNull();
+  });
+
+  it('expands quick-collab + button with cross-project/session/server label when empty, stays compact when populated, and has 7-locale parity', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+
+    // Empty state: expanded pill with explanatory label and updated aria/title
+    const { unmount } = renderPicker();
+    const emptyAddBtn = screen.getByTestId('at-picker-quick-add-btn');
+    expect(emptyAddBtn.classList.contains('is-expanded')).toBe(true);
+    expect(emptyAddBtn.getAttribute('aria-label')).toBe('picker_add_aria');
+    expect(emptyAddBtn.getAttribute('title')).toBe('picker_add_aria');
+    expect(emptyAddBtn.querySelector('.quick-collab-strip-add-plus')?.textContent).toBe('+');
+    expect(emptyAddBtn.querySelector('.quick-collab-strip-add-label')?.textContent).toBe('picker_add_empty_label');
+    // Keyboard navigation still enters lower categories cleanly from empty expanded button
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(emptyAddBtn.getAttribute('data-quick-hl')).toBeNull();
+    unmount();
+
+    // Populated state: compact + circle without inline label, retains descriptive aria/title
+    render(
+      <AtPicker
+        query=""
+        sessions={[]}
+        rootSession="deck_app_brain"
+        wsClient={{ connected: true, send: vi.fn(), onMessage: () => () => {} } as any}
+        quickCollabAgents={[
+          {
+            id: 'qca_1',
+            ownerUserId: 'u1',
+            serverId: 'srv-1',
+            serverName: 'Server 1',
+            targetKind: 'main',
+            targetSessionKey: 'deck_alpha_brain',
+            displayName: 'Alpha',
+            effectiveAlias: 'Alpha',
+            alias: 'Alpha',
+            source: 'user',
+            missing: false,
+            online: true,
+            wakeOnMention: false,
+            createdAt: 1,
+            updatedAt: 1,
+          } as any,
+        ]}
+        onSelectQuickCollabAgent={vi.fn()}
+        onOpenQuickCollabManager={vi.fn()}
+        onSelectFile={vi.fn()}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={vi.fn()}
+        onClose={vi.fn()}
+        visible={true}
+      />,
+    );
+    const compactAddBtn = screen.getByTestId('at-picker-quick-add-btn');
+    expect(compactAddBtn.classList.contains('is-expanded')).toBe(false);
+    expect(compactAddBtn.querySelector('.quick-collab-strip-add-plus')?.textContent).toBe('+');
+    expect(compactAddBtn.querySelector('.quick-collab-strip-add-label')).toBeNull();
+    expect(compactAddBtn.getAttribute('aria-label')).toBe('picker_add_aria');
+    expect(compactAddBtn.getAttribute('title')).toBe('picker_add_aria');
+
+    // 7-locale parity check
+    const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    for (const locale of locales) {
+      const jsonPath = path.resolve(__dirname, `../../src/i18n/locales/${locale}.json`);
+      const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
+        quick_collab?: Record<string, string>;
+      };
+      expect(typeof data.quick_collab?.picker_add_empty_label, `${locale} picker_add_empty_label`).toBe('string');
+      expect((data.quick_collab?.picker_add_empty_label ?? '').length, `${locale} non-empty label`).toBeGreaterThan(5);
+      expect(typeof data.quick_collab?.picker_add_aria, `${locale} picker_add_aria`).toBe('string');
+      expect((data.quick_collab?.picker_add_aria ?? '').length, `${locale} non-empty aria`).toBeGreaterThan(5);
+    }
   });
 });

@@ -40,12 +40,22 @@ import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDe
 import { handleWebCommand, handoffSessionConversation, getSessionHandoffStopGeneration, isSessionResetTokenCurrent, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions, type WatchdogHandoffOutcome } from './command-handler.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
+import { QUICK_COLLAB_WS_MSG } from '../../shared/quick-collab-agents.js';
 import {
   cancelPendingCollabDrainRetry,
   drainPendingCollabOnReconnect,
   handleCollabDeliverFrame,
   handleCollabHistoryRequestFrame,
 } from './collab-inbound.js';
+import {
+  drainPendingQuickCollabMessages,
+  handleQuickCollabAgentsUpdatedFrame,
+  handleQuickCollabDeliverFrame,
+  handleQuickCollabMirrorReplyFrame,
+  handleQuickCollabOutboundFrame,
+  handleQuickCollabThreadClosedFrame,
+  handleQuickCollabTimelineEvent,
+} from './quick-collab.js';
 import { dispatchSessionMessageByName } from './session-dispatch.js';
 import { dispatchReadyAuditSweep } from './send-tool.js';
 import { initFileTransfer, startCleanupTimer } from './file-transfer-handler.js';
@@ -1419,6 +1429,26 @@ export async function startup(): Promise<DaemonContext> {
         void handleCollabHistoryRequestFrame(msg, serverLink!);
         return;
       }
+      if (type === QUICK_COLLAB_WS_MSG.DELIVER) {
+        void handleQuickCollabDeliverFrame(msg, serverLink!);
+        return;
+      }
+      if (type === QUICK_COLLAB_WS_MSG.OUTBOUND) {
+        handleQuickCollabOutboundFrame(msg);
+        return;
+      }
+      if (type === QUICK_COLLAB_WS_MSG.MIRROR_REPLY) {
+        handleQuickCollabMirrorReplyFrame(msg);
+        return;
+      }
+      if (type === QUICK_COLLAB_WS_MSG.AGENTS_UPDATED) {
+        handleQuickCollabAgentsUpdatedFrame(msg);
+        return;
+      }
+      if (type === QUICK_COLLAB_WS_MSG.THREAD_CLOSED) {
+        handleQuickCollabThreadClosedFrame(msg);
+        return;
+      }
       handleWebCommand(msg, serverLink!);
     });
     serverLink.onBinaryMessage((data) => {
@@ -1459,6 +1489,7 @@ export async function startup(): Promise<DaemonContext> {
           try { serverLink.send({ type: 'p2p.run_save', run: serializeP2pRun(run) }); } catch { /* ignore */ }
         }
         void drainPendingCollabOnReconnect(serverLink ?? null);
+        void drainPendingQuickCollabMessages();
         // Re-sync all sub-sessions (including idle ones) so server DB and
         // frontend stay in sync. The previous `state === 'running'` filter
         // left idle sub-sessions with `state: 'unknown'` in the web sidebar
@@ -1587,25 +1618,37 @@ export async function startup(): Promise<DaemonContext> {
     // days and flooding the user with notifications. Remote consumers still get
     // the event; local listeners must ignore it.
     if (e.type === 'session.state' && isServerLinkResyncStatePayload(e.payload)) return;
+    // Reject stale process activityEpoch idle transitions BEFORE quick-collab
+    // observes them, so a delayed idle from an earlier turn can never close a
+    // newly started quick-collab turn or emit a partial reply.
+    let staleProcessIdle = false;
+    let resolvedExpectedEpoch: number | null | undefined = undefined;
+    if (e.type === 'session.state' && (e.payload as Record<string, unknown>).state === 'idle') {
+      const trackedEpoch = readTimelineEventActivityEpoch(e);
+      const payloadObj = e.payload as { activityEpoch?: unknown } | undefined;
+      const hasPayloadEpoch = payloadObj !== undefined
+        && Object.prototype.hasOwnProperty.call(payloadObj, 'activityEpoch')
+        && (typeof payloadObj.activityEpoch === 'number' || payloadObj.activityEpoch === null);
+      if (trackedEpoch !== undefined || hasPayloadEpoch) {
+        resolvedExpectedEpoch = trackedEpoch !== undefined
+          ? trackedEpoch
+          : (payloadObj?.activityEpoch as number | null);
+        staleProcessIdle = readProcessSharedMachineActivityEpoch(e.sessionId) !== resolvedExpectedEpoch;
+      }
+    }
+    if (!staleProcessIdle) {
+      handleQuickCollabTimelineEvent(e);
+    }
     liveContextIngestion.handleTimelineEvent(e);
     if (e.type === 'session.state') {
       const state = (e.payload as Record<string, unknown>).state;
       if (state === 'idle') {
-        const trackedEpoch = readTimelineEventActivityEpoch(e);
-        const payloadObj = e.payload as { activityEpoch?: unknown } | undefined;
-        const hasPayloadEpoch = payloadObj !== undefined
-          && Object.prototype.hasOwnProperty.call(payloadObj, 'activityEpoch')
-          && (typeof payloadObj.activityEpoch === 'number' || payloadObj.activityEpoch === null);
-        const hasExplicitEpoch = trackedEpoch !== undefined || hasPayloadEpoch;
-        if (hasExplicitEpoch) {
-          const expectedEpoch = trackedEpoch !== undefined
-            ? trackedEpoch
-            : (payloadObj?.activityEpoch as number | null);
-          if (readProcessSharedMachineActivityEpoch(e.sessionId) !== expectedEpoch) {
+        if (resolvedExpectedEpoch !== undefined) {
+          if (staleProcessIdle) {
             return;
           }
           notifySessionIdle(e.sessionId);
-          releaseProcessSharedMachineAuthority(e.sessionId, { expectedActivityEpoch: expectedEpoch });
+          releaseProcessSharedMachineAuthority(e.sessionId, { expectedActivityEpoch: resolvedExpectedEpoch });
         } else {
           notifySessionIdle(e.sessionId);
           // The turn is over: a participant's machine-authority window on a process session ends here.

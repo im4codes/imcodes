@@ -2622,4 +2622,185 @@ describe('watch projection store', () => {
       commandReceipts: [{ commandId: 'c1', status: 'delivered' }],
     })).toBe(false);
   });
+
+  it('skips WatchApplicationContext serialization when no Watch is paired (default sync path) and flushes when paired later', async () => {
+    let paired = false;
+    const store = createWatchProjectionStore({
+      debounceMs: 25,
+      isWatchPaired: () => paired,
+    });
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    const getSnapshotSpy = vi.spyOn(store, 'getSnapshot');
+
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'Server One', status: 'online' },
+      [{ name: 'deck_a_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'running' }],
+      [],
+    );
+    await vi.advanceTimersByTimeAsync(60);
+
+    expect(getSnapshotSpy).not.toHaveBeenCalled();
+    expect(stringifySpy.mock.calls.filter((c) => {
+      const arg = c[0] as { schemaVersion?: unknown; servers?: unknown } | null;
+      return Boolean(arg && typeof arg === 'object' && 'servers' in arg);
+    }).length).toBe(0);
+
+    // Pairing later flushes the pending dirty snapshot.
+    paired = true;
+    store.maybePush(true);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(getSnapshotSpy).toHaveBeenCalled();
+    store.dispose();
+  });
+
+  it('skips getSnapshot and JSON.stringify on paired Watch when setGlobalTasks receives equivalent exported task data', async () => {
+    const { store, pushes } = makeSnapshotStore();
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'Server One', status: 'online' },
+      [{ name: 'deck_a_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code-sdk', state: 'running' }],
+      [],
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pushes.length).toBe(1);
+
+    const taskBase = {
+      taskId: 'tsk_1',
+      title: 'Optimize WebView',
+      status: 'working',
+      project: 'Alpha',
+      serverId: 'srv-1',
+      serverName: 'Server One',
+      coordinatorSessionName: 'deck_a_brain',
+      isTerminal: false,
+      needsAttention: false,
+      flags: [],
+      updatedAt: 1000,
+    } as Parameters<typeof store.setGlobalTasks>[0][number];
+    store.setGlobalTasks([taskBase]);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pushes.length).toBe(2);
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    const getSnapshotSpy = vi.spyOn(store, 'getSnapshot');
+    // New array/object references with only non-exported fields changed -> zero serialization!
+    store.setGlobalTasks([{ ...taskBase, executorLabel: 'changed-non-exported' } as typeof taskBase]);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(getSnapshotSpy).not.toHaveBeenCalled();
+    expect(stringifySpy).not.toHaveBeenCalled();
+    expect(pushes.length).toBe(2);
+
+    // Changing an exported Watch field triggers a fresh push.
+    store.setGlobalTasks([{ ...taskBase, needsAttention: true }]);
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(pushes.length).toBe(3);
+    store.dispose();
+  });
+
+  it('resetAccountState clears prefListCache, lastComparableSnapshot, and lastExportedSignature so a new account re-pushes identical data (P2-04)', async () => {
+    vi.useFakeTimers();
+    const pushes: WatchApplicationContext[] = [];
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        pushes.push(snapshot);
+      },
+    });
+    try {
+      localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_a_brain']));
+      const server = { id: 'srv-1', name: 'Main', baseUrl: 'https://srv.example' };
+      const sessions = [
+        { name: 'deck_a_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code', state: 'idle' },
+      ];
+      store.setServers([server]);
+      store.setCurrentServerId('srv-1');
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(pushes.length).toBe(1);
+
+      store.resetAccountState();
+      await vi.advanceTimersByTimeAsync(50);
+      const afterResetCount = pushes.length;
+      expect(afterResetCount).toBeGreaterThanOrEqual(2);
+
+      // Re-seeding identical server/session rows after resetAccountState must push fresh snapshot
+      // rather than being suppressed by stale lastComparableSnapshot/lastExportedSignature.
+      localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify(['deck_b_brain']));
+      store.setServers([server]);
+      store.setCurrentServerId('srv-1');
+      store.updateFromSessionListWithSubs(server, sessions, []);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(pushes.length).toBeGreaterThan(afterResetCount);
+      expect(pushes[pushes.length - 1]?.sessions.map((s) => s.sessionName)).toEqual(['deck_a_brain']);
+      expect((store as unknown as { prefListCache: Map<string, unknown> }).prefListCache.size).toBeGreaterThanOrEqual(1);
+      localStorage.removeItem('rcc_sync_tab_pinned');
+      const pushedBeforeSecondReset = pushes.length;
+      store.resetAccountState();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(pushes.length).toBeGreaterThan(pushedBeforeSecondReset);
+      const cachedPinned = (store as unknown as { prefListCache: Map<string, { value: string[] }> }).prefListCache.get('rcc_sync_tab_pinned');
+      expect(cachedPinned?.value ?? []).toEqual([]);
+    } finally {
+      localStorage.removeItem('rcc_sync_tab_pinned');
+      store.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('isolates colliding serverId across primary and external relays on switch and drops late events (P0 #5)', () => {
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+    });
+    try {
+      const primaryScope = { externalRelayOrigin: null, accountUserId: 'user-a' };
+      const relayBScope = { externalRelayOrigin: 'https://relay-b.example', accountUserId: null };
+      const server = { id: 'srv-same', name: 'Colliding', baseUrl: 'https://primary.example' };
+
+      store.setCurrentServerId('srv-same', primaryScope);
+      store.updateFromSessionListWithSubs(
+        server,
+        [{ name: 'deck_cd_brain', project: 'Primary', role: 'brain', agentType: 'claude-code', state: 'idle' }],
+        [],
+        primaryScope,
+      );
+      expect(store.getSnapshot().sessions.map((s) => s.sessionName)).toEqual(['deck_cd_brain']);
+
+      // Switching to external relay with the SAME serverId must clear old primary rows
+      store.setCurrentServerId('srv-same', relayBScope);
+      expect(store.getSnapshot().sessions).toEqual([]);
+
+      // Late updates/events from primary colliding serverId must be dropped
+      store.updateFromSessionListWithSubs(
+        server,
+        [{ name: 'deck_primary_ghost', project: 'Primary', role: 'brain', agentType: 'claude-code', state: 'running' }],
+        [],
+        primaryScope,
+      );
+      expect(store.getSnapshot().sessions).toEqual([]);
+      expect(store.updateSessionState('deck_cd_brain', 'running', true, 51_000, 'srv-same', primaryScope)).toBe(false);
+      expect(store.onSessionIdle('deck_cd_brain', 52_000, 'srv-same', primaryScope)).toBe(false);
+      expect(store.handleTimelineEvent({
+        eventId: 'ev-stale',
+        sessionId: 'deck_cd_brain',
+        ts: 53_000,
+        seq: 1,
+        epoch: 1,
+        type: 'assistant.text',
+        payload: { text: 'stale primary text', streaming: false },
+      }, 'srv-same', primaryScope)).toBe(false);
+
+      // Matching relay B updates succeed normally
+      store.updateFromSessionListWithSubs(
+        { id: 'srv-same', name: 'Relay B', baseUrl: 'https://relay-b.example' },
+        [{ name: 'deck_relay_b_brain', project: 'RelayB', role: 'brain', agentType: 'codex-sdk', state: 'running' }],
+        [],
+        relayBScope,
+      );
+      expect(store.getSnapshot().sessions.map((s) => s.sessionName)).toEqual(['deck_relay_b_brain']);
+    } finally {
+      store.dispose();
+    }
+  });
 });

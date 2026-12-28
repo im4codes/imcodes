@@ -11,6 +11,7 @@ import {
   DEFAULT_CLAUDE_CODE_MODEL_ID,
 } from '../../../src/shared/models/options.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '../../../shared/agy-agent.js';
+import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
 import { __clearTransportModelCacheForTests } from '../../src/hooks/useTransportModels.js';
 import { resetExecutionPoolQuickSwitchStoreForTests } from '../../src/execution-pool-quick-switch-store.js';
 import {
@@ -2325,7 +2326,7 @@ describe('SessionSettingsDialog supervision', () => {
     await waitFor(() => expect(patchSessionMock).toHaveBeenCalledWith('srv-1', 'deck_proj_brain', {
       agentType: AGY_SDK_PROVIDER_ID, requestedModel: 'manual-choice', activeModel: null,
     }));
-    expect(localStorage.getItem('imcodes-agy-model')).toBe('manual-choice');
+    expect(loadAgyModelPreference()).toBe('manual-choice');
   });
 
   it.each([

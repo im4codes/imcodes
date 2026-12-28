@@ -21,6 +21,21 @@ export interface RemoteDesktopUnavailableInfo {
   machine?: MachineListItem;
 }
 
+export interface OpenRemoteDesktopReferenceOptions {
+  displayId?: string;
+}
+
+export type OpenRemoteDesktopReferenceResult =
+  | 'workspace'
+  | 'machine'
+  | 'terminal'
+  | 'daemon'
+  | 'guest'
+  | 'nodes'
+  | 'offline'
+  | 'unavailable'
+  | 'ignored';
+
 export interface OpenRemoteDesktopReferenceDeps {
   workspace: RemoteDesktopWorkspaceState;
   machines: readonly MachineListItem[];
@@ -28,7 +43,7 @@ export interface OpenRemoteDesktopReferenceDeps {
   servers?: readonly RemoteDesktopServerCandidate[];
   selectedServerId?: string | null;
   selectedServerCapabilities?: readonly string[];
-  openRemoteDesktop: (machine: MachineListItem) => void;
+  openRemoteDesktop: (machine: MachineListItem, options?: { preferredDisplayId?: string }) => void;
   openMachineTerminal?: (machine: MachineListItem) => void;
   terminalOnly?: boolean;
   openRemoteDesktopById: (initialPublicNodeId?: string) => void;
@@ -104,14 +119,25 @@ export function resolveMachineReferenceMachine(
   return alias?.kind === 'match' ? alias.machine : null;
 }
 
+function openOptionsForDisplay(options?: OpenRemoteDesktopReferenceOptions): { preferredDisplayId?: string } | undefined {
+  const displayId = typeof options?.displayId === 'string' ? options.displayId.trim() : '';
+  return displayId ? { preferredDisplayId: displayId } : undefined;
+}
+
 function resolveMatchedMachine(
   match: ExplicitMachineMatch,
   id: string,
   deps: OpenRemoteDesktopReferenceDeps,
   openResult: 'workspace' | 'machine' = 'machine',
+  options?: OpenRemoteDesktopReferenceOptions,
 ): 'workspace' | 'machine' | 'terminal' | 'nodes' | 'offline' | 'unavailable' {
   if (match.openable && !deps.terminalOnly) {
-    deps.openRemoteDesktop(match.machine);
+    const openOpts = openOptionsForDisplay(options);
+    if (openOpts) {
+      deps.openRemoteDesktop(match.machine, openOpts);
+    } else {
+      deps.openRemoteDesktop(match.machine);
+    }
     return openResult;
   }
   const displayName = match.machine.displayName || match.machine.refName || id;
@@ -149,15 +175,21 @@ function resolveMatchedMachine(
 export async function openRemoteDesktopReference(
   rawId: string,
   deps: OpenRemoteDesktopReferenceDeps,
-): Promise<'workspace' | 'machine' | 'terminal' | 'daemon' | 'guest' | 'nodes' | 'offline' | 'unavailable' | 'ignored'> {
+  options?: OpenRemoteDesktopReferenceOptions,
+): Promise<OpenRemoteDesktopReferenceResult> {
   const id = sanitizeRemoteDesktopCitationId(rawId);
   if (!id) return 'ignored';
+  const openOpts = openOptionsForDisplay(options);
 
   // 1. Check already-open workspace hosts by explicit identity first (zero-fetch focus).
   const openMachines = Object.values(deps.workspace.hosts).map((entry) => entry.machine);
   const openExplicit = matchExplicitMachineByRefId(openMachines, id);
   if (!deps.terminalOnly && openExplicit && deps.workspace.hosts[remoteDesktopHostKey(openExplicit.machine)]) {
-    deps.openRemoteDesktop(openExplicit.machine);
+    if (openOpts) {
+      deps.openRemoteDesktop(openExplicit.machine, openOpts);
+    } else {
+      deps.openRemoteDesktop(openExplicit.machine);
+    }
     return 'workspace';
   }
 
@@ -177,7 +209,7 @@ export async function openRemoteDesktopReference(
   }
 
   if (explicitMatch) {
-    return resolveMatchedMachine(explicitMatch, id, deps, 'machine');
+    return resolveMatchedMachine(explicitMatch, id, deps, 'machine', options);
   }
 
   // 3. Check FULL daemon servers matching `id` by serverId (precedes legacy alias fallback).
@@ -196,9 +228,12 @@ export async function openRemoteDesktopReference(
       });
       return 'offline';
     }
-    deps.openRemoteDesktop(
-      daemonRemoteDesktopMachine(id, matchedServer?.name ?? null),
-    );
+    const daemonMachine = daemonRemoteDesktopMachine(id, matchedServer?.name ?? null);
+    if (openOpts) {
+      deps.openRemoteDesktop(daemonMachine, openOpts);
+    } else {
+      deps.openRemoteDesktop(daemonMachine);
+    }
     return 'daemon';
   }
 
@@ -220,7 +255,7 @@ export async function openRemoteDesktopReference(
   }
   if (aliasMatch?.kind === 'match') {
     const isAlreadyOpen = Boolean(deps.workspace.hosts[remoteDesktopHostKey(aliasMatch.machine)]);
-    return resolveMatchedMachine(aliasMatch, id, deps, isAlreadyOpen ? 'workspace' : 'machine');
+    return resolveMatchedMachine(aliasMatch, id, deps, isAlreadyOpen ? 'workspace' : 'machine', options);
   }
 
   if (deps.terminalOnly) {

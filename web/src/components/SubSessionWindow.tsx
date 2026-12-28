@@ -7,7 +7,7 @@ import { useState, useRef, useCallback, useEffect, useLayoutEffect, useMemo } fr
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
-import { recordCost } from '../cost-tracker.js';
+import { recordCost, type CostTrackerScope } from '../cost-tracker.js';
 import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import { formatLabel } from '../format-label.js';
 import { TerminalView } from './TerminalView.js';
@@ -35,6 +35,9 @@ import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
 import { useQuickData } from './QuickInputPanel.js';
 import { useSharedGitChangesCount } from '../git-status-store.js';
 import type { WsClient } from '../ws-client.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
+import { buildTargetAccountKey, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import type { TerminalDiff, SessionInfo } from '../types.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
@@ -181,6 +184,7 @@ interface Props {
     executionTemplateIneligibleReason?: string;
   }>;
   serverId?: string;
+  externalRelayOrigin?: string | null;
   pendingPrefillText?: string | null;
   onPendingPrefillApplied?: () => void;
   pendingTaskQuote?: PendingTaskQuotePayload | null;
@@ -356,9 +360,18 @@ function saveLocal(id: string, geom: WindowGeometry, viewMode: ViewMode) {
 }
 
 export function SubSessionWindow({
-  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onErrorToast, onSuccessToast, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
+  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onErrorToast, onSuccessToast, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
 }: Props) {
   recordPerfRender(visible ? 'SubSessionWindow:visible' : 'SubSessionWindow:hidden');
+  const effectiveCostServerId = serverId ?? sub.serverId ?? null;
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const matchedWs = ws && doesWsMatchTarget(ws, effectiveCostServerId ?? undefined, normalizedPropRelayOrigin) ? ws : null;
+  const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
+  const handleOpenQuickCollabManager = useCallback(() => {
+    setQuickCollabOpenNonce((n) => n + 1);
+  }, []);
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(sharedState);
   const { t } = useTranslation();
   const activeIdleFlashToken = useIdleFlashPlayback(idleFlashToken, visible);
@@ -371,7 +384,7 @@ export function SubSessionWindow({
   // When no FileBrowser list consumer is mounted, sends lightweight summaryOnly
   // count requests; when cwd matches FileBrowser, shares/reuses its updates.
   // Gated on `visible` so hidden/minimized retained windows don't poll every 30s.
-  const gitChangesCount = useSharedGitChangesCount(ws, visible ? (sub.cwd ?? null) : null, { serverId });
+  const gitChangesCount = useSharedGitChangesCount(matchedWs, visible ? (sub.cwd ?? null) : null, { serverId });
 
   // Always pass sessionName + ws so useTimeline keeps its cache warm.
   // active flag is only for rendering — timeline state should persist across minimize/restore.
@@ -391,6 +404,7 @@ export function SubSessionWindow({
     loadMessageContext,
     loadedTimelineRanges,
   } = useTimeline(sub.sessionName, ws, serverId, {
+    ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
     // Exactly one focused/topmost window owns opportunistic recovery. Other
     // visible windows stay subscribed and cache-warm, but must not all launch
     // HTTP/IDB work together when the browser resumes after sleep.
@@ -558,7 +572,7 @@ export function SubSessionWindow({
         commandId: newCommandId,
       }, (err) => {
         markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -567,7 +581,7 @@ export function SubSessionWindow({
       ...(attachmentsFromFailure ? { attachments: attachmentsFromFailure } : {}),
       ...(resendExtra ? { resendExtra } : {}),
     });
-  }, [markOptimisticFailed, retryOptimisticMessage, serverId, sub.sessionName, ws]);
+  }, [markOptimisticFailed, normalizedPropRelayOrigin, retryOptimisticMessage, serverId, sub.sessionName, ws]);
 
   const isShell = sub.type === 'shell' || sub.type === 'script';
   /** Transport-backed sessions have no tmux terminal — chat only */
@@ -580,6 +594,7 @@ export function SubSessionWindow({
     if (isMobile) return;
     const handler = (e: Event) => {
       const detail = (e as CustomEvent).detail;
+      if (detail?.serverId && serverId && detail.serverId !== serverId) return;
       if (detail?.subId === sub.id && detail?.geom) {
         setGeom(clampDesktopGeom(detail.geom, {
           minW: Math.min(MIN_W, Math.max(200, detail.geom.w)),
@@ -589,7 +604,7 @@ export function SubSessionWindow({
     };
     window.addEventListener('deck:subsession-geom', handler);
     return () => window.removeEventListener('deck:subsession-geom', handler);
-  }, [isMobile, sub.id]);
+  }, [isMobile, serverId, sub.id]);
   const [viewMode, setViewMode] = useState<ViewMode>(isShell ? 'terminal' : isTransport ? 'chat' : initial.viewMode);
   useLayoutEffect(() => {
     onViewModeChange?.(sub.sessionName, viewMode);
@@ -755,14 +770,14 @@ export function SubSessionWindow({
     if (viewMode === 'terminal') {
       const frame = requestAnimationFrame(() => {
         termFitFnRef.current?.();
-        if (ws && connected && active) {
-          try { ws.sendSnapshotRequest(sub.sessionName); } catch { /* ignore */ }
+        if (matchedWs && connected && active) {
+          try { matchedWs.sendSnapshotRequest(sub.sessionName); } catch { /* ignore */ }
         }
       });
       return () => cancelAnimationFrame(frame);
     }
     return undefined;
-  }, [viewMode, ws, connected, active, sub.sessionName, visible]);
+  }, [viewMode, matchedWs, connected, active, sub.sessionName, visible]);
 
   // Shell/script window: hold the raw PTY stream for the window's ENTIRE
   // visible lifetime — NOT just while focused. Users often keep one at the
@@ -771,13 +786,13 @@ export function SubSessionWindow({
   // (Previously this bailed with
   // `if (isShell && !active) return` and unsubscribed on focus loss, which froze
   // an open-but-unfocused shell window.) Ref-counted hold — see useTerminalRawHold.
-  useTerminalRawHold(ws, connected, visible && isShell && !isTransport, sub.sessionName);
+  useTerminalRawHold(matchedWs, connected, visible && isShell && !isTransport, sub.sessionName);
   const [ptyResetGen, setPtyResetGen] = useState(0);
   const shellTransport = useMemo(
-    () => (isShell && !isTransport && ws
-      ? createWsTerminalTransport(ws, sub.sessionName, () => setPtyResetGen((g) => g + 1))
+    () => (isShell && !isTransport && matchedWs
+      ? createWsTerminalTransport(matchedWs, sub.sessionName, () => setPtyResetGen((g) => g + 1))
       : undefined),
-    [isShell, isTransport, sub.sessionName, ws],
+    [isShell, isTransport, sub.sessionName, matchedWs],
   );
 
   // These arrive from app.tsx as inline arrows and would otherwise change
@@ -794,14 +809,15 @@ export function SubSessionWindow({
   // unfocused it falls back to the passive (non-raw) subscription app.tsx keeps.
   // Re-subscribe on mount/restore so the server sends a fresh snapshot.
   useEffect(() => {
-    if (!visible || !ws || !connected || isTransport || isShell) return;
+    if (!visible || !matchedWs || !connected || isTransport || isShell) return;
     const raw = active;
-    try { ws.subscribeTerminal(sub.sessionName, raw); } catch { /* ignore */ }
+    try { matchedWs.subscribeTerminal(sub.sessionName, raw); } catch { /* ignore */ }
     if (!raw) return;
     return () => {
-      try { ws.subscribeTerminal(sub.sessionName, false); } catch { /* ignore */ }
+      if (!doesWsMatchTarget(matchedWs, serverId, normalizedPropRelayOrigin)) return;
+      try { matchedWs.subscribeTerminal(sub.sessionName, false); } catch { /* ignore */ }
     };
-  }, [ws, connected, sub.sessionName, active, visible, isTransport, isShell]);
+  }, [matchedWs, connected, sub.sessionName, active, visible, isTransport, isShell, serverId, normalizedPropRelayOrigin]);
 
   const scrollToBottom = useCallback(() => {
     setTimeout(() => {
@@ -1016,18 +1032,45 @@ export function SubSessionWindow({
   const lastCostEvent = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       if (events[i].type === 'usage.update' && events[i].payload.costUsd) {
-        return events[i].payload as { costUsd: number };
+        return {
+          eventId: events[i].eventId,
+          costUsd: (events[i].payload as { costUsd: number }).costUsd,
+        };
       }
     }
     return null;
   }, [events]);
 
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
+  const costTargetKey = buildTargetAccountKey(resolvedExternalRelayOrigin, effectiveCostServerId, sub.sessionName);
+  const lastMatchedCostAccountRef = useRef<StickyTargetAccountEntry | null>(null);
+  const lastRecordedCostKeyRef = useRef<string>('');
+  const {
+    accountUserId: resolvedAccountUserId,
+    resolved: costAccountResolved,
+  } = resolveStickyTargetAccountUserId(lastMatchedCostAccountRef, {
+    targetKey: costTargetKey,
+    ws,
+    matchedWs,
+  });
+  const costScope = useMemo<CostTrackerScope>(() => ({
+    serverId: effectiveCostServerId,
+    externalRelayOrigin: resolvedExternalRelayOrigin,
+    ...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {}),
+  }), [effectiveCostServerId, resolvedAccountUserId, resolvedExternalRelayOrigin]);
+
   // Record cost delta to ledger whenever costUsd increases
   useEffect(() => {
-    if (lastCostEvent?.costUsd) {
-      recordCost(sub.sessionName, lastCostEvent.costUsd);
-    }
-  }, [lastCostEvent?.costUsd, sub.sessionName]);
+    if (!lastCostEvent?.costUsd) return;
+    if (!costAccountResolved) return;
+    if (ws && !matchedWs) return;
+    const dedupeKey = `${costTargetKey}\0${resolvedAccountUserId ?? '__primary__'}\0${lastCostEvent.eventId}\0${lastCostEvent.costUsd}`;
+    if (lastRecordedCostKeyRef.current === dedupeKey) return;
+    lastRecordedCostKeyRef.current = dedupeKey;
+    recordCost(sub.sessionName, lastCostEvent.costUsd, costScope);
+  }, [costAccountResolved, costScope, costTargetKey, lastCostEvent?.costUsd, lastCostEvent?.eventId, matchedWs, resolvedAccountUserId, sub.sessionName, ws]);
 
   const [vvh, setVvh] = useState(() => window.visualViewport?.height ?? window.innerHeight);
   const [, setUiZoomTick] = useState(0);
@@ -1352,10 +1395,13 @@ export function SubSessionWindow({
               <TerminalView
                 key={`term-view-${ptyResetGen}`}
                 sessionName={sub.sessionName}
-                ws={ws}
+                ws={matchedWs}
                 connected={connected}
+                serverId={serverId}
+                {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
                 transport={shellTransport}
-                active={(isShell || active) && viewMode === 'terminal'}
+                active={visible && viewMode === 'terminal'}
+                focused={active && viewMode === 'terminal'}
                 autoFocus={active && viewMode === 'terminal'}
                 onDiff={(apply) => onDiff(sub.sessionName, apply)}
                 onHistory={(apply) => onHistory(sub.sessionName, apply)}
@@ -1396,6 +1442,8 @@ export function SubSessionWindow({
             onRemoteDesktopClick={onRemoteDesktopClick ? stableOnRemoteDesktopClick : undefined}
             onCollabJump={onCollabJump ? stableOnCollabJump : undefined}
             serverId={serverId}
+            {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
+            onOpenQuickCollabManager={handleOpenQuickCollabManager}
             scopeTaskPairs={showTaskPairPanel}
             hideTaskPairPanel={!showTaskPairPanel}
             taskPairPanelVisitKey={taskPairPanelVisitKey}
@@ -1416,6 +1464,9 @@ export function SubSessionWindow({
         <UsageFooter
           usage={lastUsage ?? { inputTokens: 0, cacheTokens: 0, contextWindow: 0 }}
           sessionName={sub.sessionName}
+          serverId={effectiveCostServerId}
+          externalRelayOrigin={resolvedExternalRelayOrigin}
+          {...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {})}
           sessionState={liveSessionState}
           agentType={sessionInfo?.agentType}
           wsClient={ws}
@@ -1427,7 +1478,7 @@ export function SubSessionWindow({
           quotaMeta={sessionInfo?.quotaMeta}
           codexCreditsBalance={sessionInfo?.codexCreditsBalance}
           codexCreditsUnlimited={sessionInfo?.codexCreditsUnlimited}
-          showCost={!!lastCostEvent}
+          showCost={Boolean(lastCostEvent) && costAccountResolved}
           activeThinkingTs={activeThinkingTs}
           statusText={statusText}
           activeToolCall={activeToolCall}
@@ -1463,11 +1514,13 @@ export function SubSessionWindow({
       {visible ? <SessionControls
         ws={ws}
         connected={connected}
+        {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
         activeSession={controlsSessionInfo}
         inputRef={inputRef}
         quickData={quickData}
         hideShortcuts={false}
         keyboardActive={active}
+        quickCollabOpenNonce={quickCollabOpenNonce}
         onSend={(_name, text, meta) => {
           // Inject the optimistic "sending" bubble so the user sees the
           // message with a spinner immediately, instead of waiting for the
@@ -1532,6 +1585,7 @@ export function SubSessionWindow({
         onPendingVoiceOpenConsumed={onPendingVoiceOpenConsumed}
         onVersionSensitiveAction={onVersionSensitiveAction}
         onComposerTextChange={setComposerText}
+        onCollabJump={onCollabJump ? stableOnCollabJump : undefined}
       /> : null}
       </div>
 

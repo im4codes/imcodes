@@ -3985,15 +3985,15 @@ describe('RemoteDesktopClient translated shortcuts and paste', () => {
       expect(baseline[0]).toMatchObject({ keys: '', buttons: '', inputEpoch: 1 });
     });
 
-    it('recovers a transient control-channel close in place; the held set is not replayed', async () => {
-      const { client, control, declarations, ack, peer } = await heldReadyClient();
+    it('fails with peer_failed when an active control channel closes so the manager replaces the peer cleanly; the held set is not replayed (RD-P1-2)', async () => {
+      const { client, control, declarations, ack } = await heldReadyClient();
       client.key('ShiftLeft', 'Shift', true, false, { control: false, alt: false });
       ack();
       vi.advanceTimersByTime(REMOTE_DESKTOP_HELD_INPUT.SETTLE_MS);
       const before = declarations().length;
       control.close();
-      await vi.waitFor(() => expect(peer.offerOptions.at(-1)).toEqual({ iceRestart: true }));
-      expect(client.current().state).not.toBe(REMOTE_DESKTOP_STATE.FAILED);
+      expect(client.current().state).toBe(REMOTE_DESKTOP_STATE.FAILED);
+      expect(client.current().terminalReason).toBe(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
       vi.advanceTimersByTime(REMOTE_DESKTOP_HELD_INPUT.REFRESH_MS * 10);
       expect(declarations()).toHaveLength(before);
     });
@@ -4732,12 +4732,6 @@ describe('remote desktop transport traffic', () => {
     const diagEvents = readRemoteDesktopBrowserDiagnostics('audio-mac').map((e) => e.type);
     expect(diagEvents).toEqual([REMOTE_DESKTOP_BROWSER_DIAGNOSTIC_EVENT.TRACK]);
 
-    // Channel close & reopen re-syncs desired audio state.
-    control.close();
-    control.open();
-    expect(audioMsgs()).toHaveLength(2);
-    expect(audioMsgs()[1]).toMatchObject({ enabled: true, inputEpoch: 1 });
-
     // RENEGOTIATE replaces the control channel with a new instance (same sessionId/epoch=1);
     // old channel close is ignored by design, yet opening the new channel MUST re-send set_audio.
     socket.receive({
@@ -4749,11 +4743,20 @@ describe('remote desktop transport traffic', () => {
     const secondAudioMsgs = () => secondControl.sent
       .map((raw) => JSON.parse(raw) as { type: string; kind?: string; enabled?: boolean; inputEpoch?: number })
       .filter((msg) => msg.type === REMOTE_DESKTOP_DATA_MSG.CONTROL && msg.kind === REMOTE_DESKTOP_CONTROL_KIND.SET_AUDIO);
+    // Stale old control channel events must be ignored after replacement (RD-P1-2).
+    control.open();
+    expect(audioMsgs()).toHaveLength(1);
+    control.close();
+    expect(client.current().state).not.toBe(REMOTE_DESKTOP_STATE.FAILED);
+
     secondControl.open();
     expect(secondAudioMsgs()).toHaveLength(1);
     expect(secondAudioMsgs()[0]).toMatchObject({ enabled: true, inputEpoch: 1 });
 
-    client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    // Closing the active control channel fails with PEER_FAILED so the manager replaces the peer cleanly (RD-P1-2).
+    secondControl.close();
+    expect(client.current().state).toBe(REMOTE_DESKTOP_STATE.FAILED);
+    expect(client.current().terminalReason).toBe(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
     expect(client.current().audioStream).toBeNull();
     expect(client.current().audioEnabled).toBe(false);
   });
@@ -6614,5 +6617,379 @@ describe('remote desktop transport traffic', () => {
         .filter((m) => m.kind === REMOTE_DESKTOP_CONTROL_KIND.FRAME_PRESENTED),
     ).toHaveLength(2);
     client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+  });
+
+  it('restores state and cancels layoutTransitionTimer on rejected display/mode/scale changes (RD-P1-1)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { socket, peer, client, auth, snapshot } = await setupAuthorizedControlSession('reject-layout', 'session_reject_layout_1');
+      const control = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+      peer.connect();
+      control.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!.open();
+
+      control.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: auth.sessionId,
+        sequence: 1,
+        layoutRevision: 1,
+        selectedDisplayId: 'd1',
+        displays: [
+          { id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 },
+          { id: 'd2', label: 'D2', primary: false, available: true, width: 1280, height: 720, dpiScale: 1, rotation: 0 },
+        ],
+      });
+      client.noteFirstFramePresented(1920, 1080, 1);
+      client.acknowledgePresentedFrame(1920, 1080);
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        ...auth,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        selectedDisplayId: 'd1',
+        layoutRevision: 1,
+        inputEnabled: true,
+        viewerCount: 1,
+        controllerCount: 1,
+      });
+      expect(snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.DIRECT);
+      expect(snapshot()?.inputEnabled).toBe(true);
+
+      // Rejected selectDisplay restores DIRECT + inputEnabled and must not kill the session after 20s.
+      expect(client.selectDisplay('d2')).toBe(true);
+      expect(snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY);
+      expect(snapshot()?.inputEnabled).toBe(false);
+      control.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.CONTROL_REJECTED,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: auth.sessionId,
+        sequence: 2,
+        kind: REMOTE_DESKTOP_CONTROL_KIND.SELECT_DISPLAY,
+        reason: REMOTE_DESKTOP_CONTROL_REJECTION.DISPLAY_UNAVAILABLE,
+        displayId: 'd2',
+      });
+      expect(snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.DIRECT);
+      expect(snapshot()?.inputEnabled).toBe(true);
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.DIRECT);
+
+      // Rejected setDisplayScale also restores state and clears the 20s timer.
+      expect(client.setDisplayScale('d1', 150)).toBe(true);
+      expect(snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY);
+      control.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.CONTROL_REJECTED,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: auth.sessionId,
+        sequence: 3,
+        kind: REMOTE_DESKTOP_CONTROL_KIND.SET_DISPLAY_SCALE,
+        reason: REMOTE_DESKTOP_CONTROL_REJECTION.SCALE_CHANGE_FAILED,
+        displayId: 'd1',
+      });
+      expect(snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.DIRECT);
+      expect(snapshot()?.inputEnabled).toBe(true);
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(snapshot()?.state).toBe(REMOTE_DESKTOP_STATE.DIRECT);
+
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tracks inbound-rtp stream baseline so frozen old stream respects grace window and replacement stream starting lower stays healthy past 30s (RD-P1-3)', async () => {
+    vi.useFakeTimers();
+    try {
+      let socket!: FakeSocket;
+      let peer!: FakePeer;
+      let lastSnapshot: RemoteDesktopSnapshot | null = null;
+      const startNow = 20_000;
+      vi.setSystemTime(startNow);
+      const client = new RemoteDesktopClient('baseline-bytes', {
+        onSnapshot: (snap) => { lastSnapshot = snap; },
+      }, {
+        now: () => Date.now(),
+        isDocumentVisible: () => true,
+        fetchTicket: async () => 'ticket-baseline-bytes',
+        createSocket: () => {
+          socket = new FakeSocket();
+          queueMicrotask(() => socket.open());
+          return socket as unknown as WebSocket;
+        },
+        createPeer: (configuration) => {
+          peer = new FakePeer(configuration);
+          return peer as unknown as RTCPeerConnection;
+        },
+      });
+      await client.start();
+      const startMsg = JSON.parse(socket.sent[0]!) as { requestId: string };
+      const auth = {
+        requestId: startMsg.requestId,
+        sessionId: 'session_baseline_bytes_1',
+        capability: 'c'.repeat(43),
+      };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth,
+        expiresAt: startNow + 600_000,
+        leaseExpiresAt: startNow + 150_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: [],
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+      await vi.waitFor(() => expect(socket.sent.map((raw) => JSON.parse(raw).type)).toContain(REMOTE_DESKTOP_MSG.OFFER));
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(peer.remoteDescription?.sdp).toBe('v=0\r\n'));
+      const control = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+      peer.connect();
+      control.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!.open();
+      control.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: auth.sessionId,
+        sequence: 1,
+        layoutRevision: 1,
+        selectedDisplayId: 'd1',
+        displays: [
+          { id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 },
+          { id: 'd2', label: 'D2', primary: false, available: true, width: 1280, height: 720, dpiScale: 1, rotation: 0 },
+        ],
+      });
+      client.noteFirstFramePresented(1920, 1080, 1);
+      client.acknowledgePresentedFrame(1920, 1080);
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        ...auth,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        selectedDisplayId: 'd1',
+        layoutRevision: 1,
+        inputEnabled: true,
+        viewerCount: 1,
+        controllerCount: 1,
+      });
+
+      // Establish cumulative bytesReceived = 50_000 on rtp-1.
+      peer.stats = [{ id: 'rtp-1', ssrc: 101, type: 'inbound-rtp', kind: 'video', bytesReceived: 50_000, timestamp: Date.now() }];
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(peer.offerOptions.filter((o) => o?.iceRestart)).toHaveLength(0);
+
+      // Switch display: old stream rtp-1 stays frozen at 50_000 for 12s (> 10s stall timer, < 20s layout budget).
+      expect(client.selectDisplay('d2')).toBe(true);
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(peer.offerOptions.filter((o) => o?.iceRestart)).toHaveLength(0);
+      expect(lastSnapshot?.state).toBe(REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY);
+
+      // Revision 2 arrives with replacement stream rtp-2 starting at low bytes (2_000 -> 42_000 over 40s).
+      control.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: auth.sessionId,
+        sequence: 2,
+        layoutRevision: 2,
+        selectedDisplayId: 'd2',
+        displays: [
+          { id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 },
+          { id: 'd2', label: 'D2', primary: false, available: true, width: 1280, height: 720, dpiScale: 1, rotation: 0 },
+        ],
+      });
+      client.acknowledgePresentedFrame(1280, 720);
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        ...auth,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        selectedDisplayId: 'd2',
+        layoutRevision: 2,
+        inputEnabled: true,
+        viewerCount: 1,
+        controllerCount: 1,
+      });
+
+      let newBytes = 2_000;
+      for (let sec = 0; sec < 40; sec += 1) {
+        peer.stats = [{ id: 'rtp-2', ssrc: 202, type: 'inbound-rtp', kind: 'video', bytesReceived: newBytes, timestamp: Date.now() }];
+        newBytes += 1_000;
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(lastSnapshot?.terminalReason).not.toBe(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
+      expect(client.current().state).toBe(REMOTE_DESKTOP_STATE.DIRECT);
+
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('resumes stats polling idempotently on RENEGOTIATE -> ANSWER while peer stays connected (RD-P1-3/4)', async () => {
+    vi.useFakeTimers();
+    const runScenario = async (hostId: string, freezeAfterAnswer: boolean) => {
+      let socket!: FakeSocket;
+      let peer!: FakePeer;
+      let lastSnapshot: RemoteDesktopSnapshot | null = null;
+      const startNow = 50_000;
+      vi.setSystemTime(startNow);
+      const client = new RemoteDesktopClient(hostId, {
+        onSnapshot: (snap) => { lastSnapshot = snap; },
+      }, {
+        now: () => Date.now(),
+        isDocumentVisible: () => true,
+        fetchTicket: async () => `ticket-${hostId}`,
+        createSocket: () => {
+          socket = new FakeSocket();
+          queueMicrotask(() => socket.open());
+          return socket as unknown as WebSocket;
+        },
+        createPeer: (configuration) => {
+          peer = new FakePeer(configuration);
+          return peer as unknown as RTCPeerConnection;
+        },
+      });
+      await client.start();
+      const startMsg = JSON.parse(socket.sent[0]!) as { requestId: string };
+      const auth = {
+        requestId: startMsg.requestId,
+        sessionId: `session_${hostId}`,
+        capability: 'c'.repeat(43),
+      };
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.AUTHORIZED,
+        ...auth,
+        expiresAt: startNow + 600_000,
+        leaseExpiresAt: startNow + 150_000,
+        daemonGeneration: 1,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        iceServers: [],
+      });
+      await vi.waitFor(() => expect(peer).toBeDefined());
+      await vi.waitFor(() => expect(socket.sent.map((raw) => JSON.parse(raw).type)).toContain(REMOTE_DESKTOP_MSG.OFFER));
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\n' });
+      await vi.waitFor(() => expect(peer.remoteDescription?.sdp).toBe('v=0\r\n'));
+      const getStatsSpy = vi.spyOn(peer, 'getStats');
+      peer.connect();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!.open();
+      peer.stats = [{ id: 'rtp-1', ssrc: 11, type: 'inbound-rtp', kind: 'video', bytesReceived: 10_000, timestamp: Date.now() }];
+      await vi.advanceTimersByTimeAsync(1_100);
+
+      // RENEGOTIATE stops statsTimer; peer remains `connected` throughout (no new connectionstatechange edge).
+      socket.receive({ type: REMOTE_DESKTOP_MSG.RENEGOTIATE, ...auth });
+      await vi.waitFor(() => {
+        const offers = socket.sent
+          .map((raw) => JSON.parse(raw) as { type: string })
+          .filter((msg) => msg.type === REMOTE_DESKTOP_MSG.OFFER);
+        expect(offers).toHaveLength(2);
+      });
+      getStatsSpy.mockClear();
+      socket.receive({ type: REMOTE_DESKTOP_MSG.ANSWER, ...auth, sdp: 'v=0\r\nanswer\r\n' });
+      await vi.advanceTimersByTimeAsync(0);
+      // Immediate initial tick after ANSWER, then exactly 1 tick per second (no duplicate timer).
+      const afterImmediate = getStatsSpy.mock.calls.length;
+      expect(afterImmediate).toBe(1);
+      peer.stats = [{ id: 'rtp-1', ssrc: 11, type: 'inbound-rtp', kind: 'video', bytesReceived: 10_000, timestamp: Date.now() }];
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(getStatsSpy.mock.calls.length).toBe(2);
+
+      if (freezeAfterAnswer) {
+        // Frozen inbound-rtp after RENEGOTIATE -> ANSWER must hit FIRST_MEDIA_TIMEOUT_MS (30s).
+        await vi.advanceTimersByTimeAsync(31_000);
+        expect(client.current().state).toBe(REMOTE_DESKTOP_STATE.FAILED);
+        expect(lastSnapshot?.terminalReason).toBe(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
+      } else {
+        // Advancing stream must stay healthy past 125s START_TIMEOUT_MS.
+        let bytes = 12_000;
+        for (let sec = 0; sec < 130; sec += 1) {
+          peer.stats = [{ id: 'rtp-2', ssrc: 22, type: 'inbound-rtp', kind: 'video', bytesReceived: bytes, timestamp: Date.now() }];
+          bytes += 1_000;
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        expect(client.current().state).not.toBe(REMOTE_DESKTOP_STATE.FAILED);
+        expect(lastSnapshot?.terminalReason).not.toBe(REMOTE_DESKTOP_TERMINAL_REASON.NEGOTIATION_TIMEOUT);
+        client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+      }
+    };
+
+    try {
+      await runScenario('reneg-healthy', false);
+      await runScenario('reneg-frozen', true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears the 125s startTimer when ANSWER arrives on an already-connected peer (RD-P1-4)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { socket, peer, client, auth, snapshot } = await setupAuthorizedControlSession('answer-timer', 'session_answer_timer_1');
+      const control = peer.channels.get(REMOTE_DESKTOP_CHANNEL.CONTROL)!;
+      peer.connect();
+      control.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.KEYBOARD)!.open();
+      peer.channels.get(REMOTE_DESKTOP_CHANNEL.POINTER)!.open();
+      control.receive({
+        type: REMOTE_DESKTOP_DATA_MSG.DISPLAY_TOPOLOGY,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        sessionId: auth.sessionId,
+        sequence: 1,
+        layoutRevision: 1,
+        selectedDisplayId: 'd1',
+        displays: [
+          { id: 'd1', label: 'D1', primary: true, available: true, width: 1920, height: 1080, dpiScale: 1, rotation: 0 },
+        ],
+      });
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.STATUS,
+        ...auth,
+        mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+        inputEpoch: 1,
+        state: REMOTE_DESKTOP_STATE.DIRECT,
+        route: 'direct',
+        selectedDisplayId: 'd1',
+        layoutRevision: 1,
+        inputEnabled: true,
+        viewerCount: 1,
+        controllerCount: 1,
+      });
+
+      // Trigger silent ICE restart while peer remains `connected` (no subsequent STATUS emitted).
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ICE_SERVERS_UPDATE,
+        ...auth,
+        iceServers: [],
+        restartIce: true,
+      });
+      // Wait until restartIce() has actually sent the OFFER and armed startTimer.
+      await vi.waitFor(() => {
+        const offers = socket.sent
+          .map((raw) => JSON.parse(raw) as { type: string })
+          .filter((msg) => msg.type === REMOTE_DESKTOP_MSG.OFFER);
+        expect(offers).toHaveLength(2);
+      });
+      socket.receive({
+        type: REMOTE_DESKTOP_MSG.ANSWER,
+        ...auth,
+        sdp: 'v=0\r\nanswer\r\n',
+      });
+      await vi.advanceTimersByTimeAsync(130_000);
+      expect(snapshot()?.terminalReason).not.toBe(REMOTE_DESKTOP_TERMINAL_REASON.NEGOTIATION_TIMEOUT);
+      expect(client.current().state).not.toBe(REMOTE_DESKTOP_STATE.FAILED);
+
+      client.stop(REMOTE_DESKTOP_STOP_ORIGIN.USER_CLOSE);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

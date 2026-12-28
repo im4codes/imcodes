@@ -7,6 +7,7 @@ import logger from '../util/logger.js';
 import { WsBridge } from './bridge.js';
 import { abandonAllForTarget } from './machine-exec-registry.js';
 import { abandonAllComputerUseForTarget } from './computer-use-registry.js';
+import { abandonAllExternalMcpForTarget } from './external-mcp-registry.js';
 import { abandonAllCollabHistoryForTarget } from './collab-history-registry.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from '../../../shared/remote-desktop.js';
@@ -28,6 +29,11 @@ import {
   type CollabPgNotifyPayload,
   type CollabRpcNotifyPayload,
 } from '../../../shared/cross-server-collab.js';
+import {
+  QUICK_COLLAB_NOTIFY_CHANNEL,
+  QUICK_COLLAB_NOTIFY_KINDS,
+  type QuickCollabNotifyKind,
+} from '../../../shared/quick-collab-agents.js';
 
 /** PostgreSQL NOTIFY/LISTEN channel carrying daemon WS rebalance hints across pods. */
 export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
@@ -76,6 +82,7 @@ const REBALANCER_NOTIFY_CHANNELS = [
   MACHINE_ADMISSION_CACHE_NOTIFY_CHANNEL,
   CROSS_SERVER_COLLAB_NOTIFY_CHANNEL,
   CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL,
+  QUICK_COLLAB_NOTIFY_CHANNEL,
 ] as const;
 
 const DEFAULT_ACL_POLL_MS = 1_000;
@@ -202,6 +209,7 @@ export interface SupervisionDefaultsPushPodNotification {
   sourceServerId?: string;
   includeDeviceOverrideServers?: boolean;
   broadcastNonDeveloperModePref?: boolean;
+  broadcastUiTreeBlocklistPref?: boolean;
 }
 
 export interface CloudDocAutoSummaryPodNotification {
@@ -287,8 +295,26 @@ let defaultCliControlPolicyPushHandler: CliControlPolicyPushPodHandler | null = 
 let defaultSupervisionDefaultsPushHandler: SupervisionDefaultsPushPodHandler | null = null;
 let defaultCloudDocAutoSummaryHandler: CloudDocAutoSummaryPodHandler | null = null;
 let defaultClaimStatePushHandler: ClaimStatePushPodHandler | null = null;
+export type QuickCollabNotifyPodHandler = (
+  db: Database,
+  payload: {
+    originPodId: string;
+    ts: number;
+    kind: QuickCollabNotifyKind;
+    messageId: string;
+    serverId: string;
+    correlationId?: string;
+    threadId?: string;
+    hostSessionKey?: string;
+    count?: number;
+    closedBy?: string | null;
+    closedReason?: string | null;
+  },
+) => Promise<void> | void;
+
 let defaultCollabNotifyHandler: CollabNotifyPodHandler | null = null;
 let defaultCollabRpcHandler: CollabRpcPodHandler | null = null;
+let defaultQuickCollabNotifyHandler: QuickCollabNotifyPodHandler | null = null;
 
 export function setDefaultCollabNotifyHandler(handler: CollabNotifyPodHandler | null): void {
   defaultCollabNotifyHandler = handler;
@@ -296,6 +322,10 @@ export function setDefaultCollabNotifyHandler(handler: CollabNotifyPodHandler | 
 
 export function setDefaultCollabRpcHandler(handler: CollabRpcPodHandler | null): void {
   defaultCollabRpcHandler = handler;
+}
+
+export function setDefaultQuickCollabNotifyHandler(handler: QuickCollabNotifyPodHandler | null): void {
+  defaultQuickCollabNotifyHandler = handler;
 }
 
 export function setDefaultClaimStatePushHandler(handler: ClaimStatePushPodHandler | null): void {
@@ -675,6 +705,7 @@ export class DaemonPodRebalancer {
   private stopMachineExecutionLocally(serverId: string, revoke: boolean): void {
     abandonAllForTarget(serverId);
     abandonAllComputerUseForTarget(serverId);
+    abandonAllExternalMcpForTarget(serverId);
     abandonAllCollabHistoryForTarget(serverId);
     const stopReason = revoke
       ? MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED
@@ -703,6 +734,21 @@ export class DaemonPodRebalancer {
         serverIds: ids,
         reason: revoke ? 'machine_revoked' : 'exec_enabled',
       });
+      if (revoke) {
+        try {
+          await (db as Database).query(
+            `UPDATE servers
+                SET external_mcp_catalog = NULL,
+                    external_mcp_catalog_owner = NULL,
+                    external_mcp_catalog_epoch = GREATEST(COALESCE(external_mcp_catalog_epoch, 0), 0) + 1
+              WHERE id = ANY($1::text[])
+                AND node_role = $2`,
+            [ids, NODE_ROLE.CONTROLLED],
+          );
+        } catch (err) {
+          logger.warn({ err, serverIds: ids }, 'Failed to clear external_mcp_catalog on revoke');
+        }
+      }
     }
     for (const id of ids) {
       this.applyMachineStop(id, revoke);
@@ -1160,10 +1206,16 @@ export class DaemonPodRebalancer {
       sourceServerId?: string;
       includeDeviceOverrideServers?: boolean;
       broadcastNonDeveloperModePref?: boolean;
+      broadcastUiTreeBlocklistPref?: boolean;
     },
   ): Promise<boolean> {
     const serverIds = [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))];
-    if (!input.userId.trim() || (serverIds.length === 0 && !input.broadcastNonDeveloperModePref)) return false;
+    if (
+      !input.userId.trim()
+      || (serverIds.length === 0 && !input.broadcastNonDeveloperModePref && !input.broadcastUiTreeBlocklistPref)
+    ) {
+      return false;
+    }
     const envelope: SupervisionDefaultsPushPodNotification = {
       originPodId: this.getPodId(),
       ts: this.getNow(),
@@ -1172,6 +1224,7 @@ export class DaemonPodRebalancer {
       ...(input.sourceServerId?.trim() ? { sourceServerId: input.sourceServerId.trim() } : {}),
       ...(input.includeDeviceOverrideServers ? { includeDeviceOverrideServers: true } : {}),
       ...(input.broadcastNonDeveloperModePref ? { broadcastNonDeveloperModePref: true } : {}),
+      ...(input.broadcastUiTreeBlocklistPref ? { broadcastUiTreeBlocklistPref: true } : {}),
     };
     return this.publishChannelMessage(
       db,
@@ -1468,7 +1521,11 @@ export class DaemonPodRebalancer {
     const handler = defaultSupervisionDefaultsPushHandler;
     if (!db || !handler) return false;
     const serverIds = candidate.serverIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
-    if (serverIds.length === 0 && candidate.broadcastNonDeveloperModePref !== true) return false;
+    if (
+      serverIds.length === 0
+      && candidate.broadcastNonDeveloperModePref !== true
+      && candidate.broadcastUiTreeBlocklistPref !== true
+    ) return false;
     await handler(
       db,
       {
@@ -1484,6 +1541,9 @@ export class DaemonPodRebalancer {
           : {}),
         ...(candidate.broadcastNonDeveloperModePref === true
           ? { broadcastNonDeveloperModePref: true }
+          : {}),
+        ...(candidate.broadcastUiTreeBlocklistPref === true
+          ? { broadcastUiTreeBlocklistPref: true }
           : {}),
       },
       this.findBridge,
@@ -1614,6 +1674,108 @@ export class DaemonPodRebalancer {
       ts: candidate.ts,
       messageId: candidate.messageId,
       toServerId: candidate.toServerId,
+    });
+    return true;
+  }
+
+  /** Publish a compact cross-pod wake hint for quick-collab deliver/outbound/mirror_reply/agents_updated/thread_closed (< 8 KiB). */
+  async publishQuickCollabNotify(
+    db: QueryableDb | null | undefined,
+    input: {
+      kind: QuickCollabNotifyKind;
+      messageId: string;
+      serverId: string;
+      correlationId?: string;
+      threadId?: string;
+      hostSessionKey?: string;
+      count?: number;
+      closedBy?: string | null;
+      closedReason?: string | null;
+    },
+  ): Promise<boolean> {
+    if (!input.messageId || !input.serverId) return false;
+    const envelope = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      kind: input.kind,
+      messageId: input.messageId,
+      serverId: input.serverId,
+      ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.hostSessionKey ? { hostSessionKey: input.hostSessionKey } : {}),
+      ...(typeof input.count === 'number' ? { count: input.count } : {}),
+      ...(input.closedBy ? { closedBy: input.closedBy } : {}),
+      ...(input.closedReason ? { closedReason: input.closedReason } : {}),
+    };
+    return this.publishChannelMessage(
+      db,
+      QUICK_COLLAB_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ messageId: input.messageId, kind: input.kind, err }, 'Failed to publish quick-collab notify'),
+    );
+  }
+
+  async handleQuickCollabNotifyPayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Record<string, unknown>;
+    const validKind = candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.DELIVER
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.OUTBOUND
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.MIRROR_REPLY
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.AGENTS_UPDATED
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.THREAD_CLOSED;
+    if (
+      !validKind
+      || typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.messageId !== 'string'
+      || candidate.messageId.length === 0
+      || candidate.messageId.length > COLLAB_LIMITS.MAX_ID_CHARS
+      || typeof candidate.serverId !== 'string'
+      || candidate.serverId.length === 0
+      || candidate.serverId.length > COLLAB_LIMITS.MAX_SERVER_CHARS
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = defaultQuickCollabNotifyHandler;
+    if (!db || !handler) return false;
+    await handler(db, {
+      originPodId: candidate.originPodId,
+      ts: candidate.ts,
+      kind: candidate.kind as QuickCollabNotifyKind,
+      messageId: candidate.messageId,
+      serverId: candidate.serverId,
+      ...(typeof candidate.correlationId === 'string' && candidate.correlationId.length <= COLLAB_LIMITS.MAX_ID_CHARS
+        ? { correlationId: candidate.correlationId }
+        : {}),
+      ...(typeof candidate.threadId === 'string' && candidate.threadId.length <= COLLAB_LIMITS.MAX_ID_CHARS
+        ? { threadId: candidate.threadId }
+        : {}),
+      ...(typeof candidate.hostSessionKey === 'string' && candidate.hostSessionKey.length <= COLLAB_LIMITS.MAX_SESSION_CHARS
+        ? { hostSessionKey: candidate.hostSessionKey }
+        : {}),
+      ...(typeof candidate.count === 'number' && Number.isFinite(candidate.count) && candidate.count >= 0
+        ? { count: Math.floor(candidate.count) }
+        : {}),
+      ...(typeof candidate.closedBy === 'string' && candidate.closedBy.length <= COLLAB_LIMITS.MAX_ID_CHARS
+        ? { closedBy: candidate.closedBy }
+        : {}),
+      ...(typeof candidate.closedReason === 'string' && candidate.closedReason.length <= 256
+        ? { closedReason: candidate.closedReason }
+        : {}),
     });
     return true;
   }
@@ -1920,6 +2082,10 @@ export class DaemonPodRebalancer {
       void this.handleCollabRpcPayload(payload).catch((err) => {
         logger.warn({ err }, `Cross-server collab RPC ${sourceLabel} dispatch failed`);
       });
+    } else if (channel === QUICK_COLLAB_NOTIFY_CHANNEL) {
+      void this.handleQuickCollabNotifyPayload(payload).catch((err) => {
+        logger.warn({ err }, `Quick-collab ${sourceLabel} dispatch failed`);
+      });
     }
   }
 
@@ -2083,6 +2249,16 @@ export class DaemonPodRebalancer {
         client.query(`LISTEN ${CROSS_SERVER_COLLAB_RPC_NOTIFY_CHANNEL}`),
         this.listenTimeoutMs,
         'cross_server_collab_rpc_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${QUICK_COLLAB_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'quick_collab_pg_listen_timeout',
       );
       if (!this.isActiveClient(gen, client)) {
         await this.retireClient(client);

@@ -15,6 +15,7 @@ import {
   safeLocalStorageRemoveItem,
 } from './local-storage-quota.js';
 import { isSubSessionName, isWorkerSessionName } from './session-list-merge.js';
+import { isMultiRelayClientSupported, normalizeRelayOrigin } from './multi-relay.js';
 import {
   filterActiveSharedEntriesForServer,
   hasWholeServerShareGrant,
@@ -31,6 +32,8 @@ export {
 export interface WorkspaceAggregateItem {
   serverId: string;
   sessionName: string;
+  relayUrl?: string;
+  relayLabel?: string;
   serverName?: string;
   label?: string;
   project?: string;
@@ -46,6 +49,8 @@ export interface WorkspaceAggregatePreference {
 export interface WorkspaceAggregateItemInput {
   serverId: string;
   sessionName: string;
+  relayUrl?: string | null;
+  relayLabel?: string | null;
   serverName?: string | null;
   label?: string | null;
   project?: string | null;
@@ -56,18 +61,24 @@ export interface WorkspaceAggregateItemInput {
 export interface WorkspaceAggregateKey {
   serverId: string;
   sessionName: string;
+  relayUrl?: string;
 }
 
 export interface WorkspaceAggregateSessionMatch {
   serverId: string;
   mainSessionName: string;
   subSessionName: string | null;
+  relayUrl?: string;
 }
 
 export interface ResolvedWorkspaceAggregateTab {
   tabId: string;
   serverId: string;
   sessionName: string;
+  relayUrl?: string;
+  relayLabel?: string;
+  isExternalRelay: boolean;
+  externalRelayUnsupported?: boolean;
   serverName: string;
   serverOnline: boolean;
   serverMissing: boolean;
@@ -89,9 +100,35 @@ export const DEFAULT_WORKSPACE_AGGREGATE_PREFERENCE: WorkspaceAggregatePreferenc
   items: [],
 };
 
-/** Composite key helper ensuring identical session names across distinct servers never collide. */
-export function workspaceAggregateItemKey(serverId: string, sessionName: string): string {
-  return `${serverId}\0${sessionName}`;
+/**
+ * Normalize an optional relay URL for aggregate items.
+ * Returns `undefined` when absent, invalid, or matching `primaryRelayUrl`.
+ */
+export function normalizeWorkspaceAggregateRelayUrl(
+  raw: string | null | undefined,
+  primaryRelayUrl?: string | null,
+): string | undefined {
+  const normalized = normalizeRelayOrigin(raw);
+  if (!normalized) return undefined;
+  const normalizedPrimary = primaryRelayUrl ? normalizeRelayOrigin(primaryRelayUrl) : null;
+  if (normalizedPrimary && normalized === normalizedPrimary) return undefined;
+  return normalized;
+}
+
+/** Cache key helper for `externalRelayCachedSessions` maps (`${relayOrigin}\0${serverId}`). */
+export function workspaceAggregateExternalServerKey(relayUrl: string, serverId: string): string {
+  return `${normalizeRelayOrigin(relayUrl) ?? relayUrl.trim()}\0${serverId}`;
+}
+
+/** Composite key helper ensuring identical session names across distinct servers and relays never collide. */
+export function workspaceAggregateItemKey(
+  serverId: string,
+  sessionName: string,
+  relayUrl?: string | null,
+  primaryRelayUrl?: string | null,
+): string {
+  const normalizedRelay = normalizeWorkspaceAggregateRelayUrl(relayUrl, primaryRelayUrl);
+  return normalizedRelay ? `relay:${normalizedRelay}\0${serverId}\0${sessionName}` : `${serverId}\0${sessionName}`;
 }
 
 /** Returns true when a Workspace Aggregate tab cannot be selected or delivered to for sharing. */
@@ -100,6 +137,7 @@ export function isWorkspaceAggregateTabUnavailableForShare(
   failedTarget?: { serverId: string; sessionName: string } | null,
 ): boolean {
   if (!tab) return true;
+  if (tab.externalRelayUnsupported || tab.isExternalRelay) return true;
   if (tab.serverMissing || tab.sessionMissing) return true;
   if (
     failedTarget
@@ -112,11 +150,34 @@ export function isWorkspaceAggregateTabUnavailableForShare(
 }
 
 /** Reversible DOM-safe composite tab identifier for aggregate tab rendering & pointer drag. */
-export function encodeWorkspaceAggregateTabId(serverId: string, sessionName: string): string {
+export function encodeWorkspaceAggregateTabId(
+  serverId: string,
+  sessionName: string,
+  relayUrl?: string | null,
+  primaryRelayUrl?: string | null,
+): string {
+  const normalizedRelay = normalizeWorkspaceAggregateRelayUrl(relayUrl, primaryRelayUrl);
+  if (normalizedRelay) {
+    return `relay::${encodeURIComponent(normalizedRelay)}::${encodeURIComponent(serverId)}::${encodeURIComponent(sessionName)}`;
+  }
   return `${encodeURIComponent(serverId)}::${encodeURIComponent(sessionName)}`;
 }
 
 export function decodeWorkspaceAggregateTabId(tabId: string): WorkspaceAggregateKey | null {
+  if (tabId.startsWith('relay::')) {
+    const rest = tabId.slice('relay::'.length);
+    const parts = rest.split('::');
+    if (parts.length !== 3) return null;
+    try {
+      const relayUrl = normalizeWorkspaceAggregateRelayUrl(decodeURIComponent(parts[0]!));
+      const serverId = decodeURIComponent(parts[1]!);
+      const sessionName = decodeURIComponent(parts[2]!);
+      if (!relayUrl || !serverId || !sessionName) return null;
+      return { relayUrl, serverId, sessionName };
+    } catch {
+      return null;
+    }
+  }
   const sep = tabId.indexOf('::');
   if (sep <= 0) return null;
   try {
@@ -142,7 +203,25 @@ function normalizeOptionalString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-export function normalizeWorkspaceAggregateItems(raw: unknown): WorkspaceAggregateItem[] {
+function itemsMatchKey(
+  item: { serverId: string; sessionName: string; relayUrl?: string | null },
+  serverId: string,
+  sessionName: string,
+  relayUrl?: string | null,
+  primaryRelayUrl?: string | null,
+): boolean {
+  return (
+    item.serverId === serverId
+    && item.sessionName === sessionName
+    && normalizeWorkspaceAggregateRelayUrl(item.relayUrl, primaryRelayUrl)
+      === normalizeWorkspaceAggregateRelayUrl(relayUrl, primaryRelayUrl)
+  );
+}
+
+export function normalizeWorkspaceAggregateItems(
+  raw: unknown,
+  primaryRelayUrl?: string | null,
+): WorkspaceAggregateItem[] {
   const list = Array.isArray(raw)
     ? raw
     : (raw && typeof raw === 'object' && Array.isArray((raw as { items?: unknown }).items))
@@ -156,9 +235,14 @@ export function normalizeWorkspaceAggregateItems(raw: unknown): WorkspaceAggrega
     const serverId = typeof obj.serverId === 'string' ? obj.serverId.trim() : '';
     const sessionName = typeof obj.sessionName === 'string' ? obj.sessionName.trim() : '';
     if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) continue;
-    const key = workspaceAggregateItemKey(serverId, sessionName);
+    const relayUrl = normalizeWorkspaceAggregateRelayUrl(
+      typeof obj.relayUrl === 'string' ? obj.relayUrl : undefined,
+      primaryRelayUrl,
+    );
+    const key = workspaceAggregateItemKey(serverId, sessionName, relayUrl, primaryRelayUrl);
     if (seen.has(key)) continue;
     seen.add(key);
+    const relayLabel = relayUrl ? normalizeOptionalString(obj.relayLabel) : undefined;
     const serverName = normalizeOptionalString(obj.serverName);
     const label = normalizeOptionalString(obj.label);
     const project = normalizeOptionalString(obj.project);
@@ -169,6 +253,8 @@ export function normalizeWorkspaceAggregateItems(raw: unknown): WorkspaceAggrega
     out.push({
       serverId,
       sessionName,
+      ...(relayUrl ? { relayUrl } : {}),
+      ...(relayLabel ? { relayLabel } : {}),
       ...(serverName ? { serverName } : {}),
       ...(label ? { label } : {}),
       ...(project ? { project } : {}),
@@ -180,10 +266,13 @@ export function normalizeWorkspaceAggregateItems(raw: unknown): WorkspaceAggrega
   return out;
 }
 
-export function normalizeWorkspaceAggregatePreference(raw: unknown): WorkspaceAggregatePreference {
+export function normalizeWorkspaceAggregatePreference(
+  raw: unknown,
+  primaryRelayUrl?: string | null,
+): WorkspaceAggregatePreference {
   return {
     version: 1,
-    items: normalizeWorkspaceAggregateItems(raw),
+    items: normalizeWorkspaceAggregateItems(raw, primaryRelayUrl),
   };
 }
 
@@ -191,9 +280,11 @@ export function hasWorkspaceAggregateItem(
   items: readonly WorkspaceAggregateItem[],
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
+  relayUrl?: string | null,
+  primaryRelayUrl?: string | null,
 ): boolean {
   if (!serverId || !sessionName) return false;
-  return items.some((item) => item.serverId === serverId && item.sessionName === sessionName);
+  return items.some((item) => itemsMatchKey(item, serverId, sessionName, relayUrl, primaryRelayUrl));
 }
 
 /**
@@ -252,6 +343,8 @@ export function resolveWorkspaceAggregateNavigationTarget(params: {
   inAggregateView: boolean;
   activeMainSessionName?: string | null;
   preferWorkspaceAggregate?: boolean;
+  /** When true, never attach a parentless/legacy sub-session to the active aggregate tab. */
+  requirePinnedParent?: boolean;
 }): WorkspaceAggregateSessionMatch | null {
   if (!params.preferWorkspaceAggregate) return null;
   const direct = resolveWorkspaceAggregateTargetForSession(
@@ -261,6 +354,7 @@ export function resolveWorkspaceAggregateNavigationTarget(params: {
     params.subSessions,
   );
   if (direct) return direct;
+  if (params.requirePinnedParent) return null;
   const sid = typeof params.serverId === 'string' ? params.serverId.trim() : '';
   const target = typeof params.sessionName === 'string' ? params.sessionName.trim() : '';
   const activeMain = typeof params.activeMainSessionName === 'string' ? params.activeMainSessionName.trim() : '';
@@ -286,14 +380,17 @@ export function resolveWorkspaceAggregateNavigationTarget(params: {
 export function addWorkspaceAggregateItem(
   items: readonly WorkspaceAggregateItem[],
   input: WorkspaceAggregateItemInput,
+  primaryRelayUrl?: string | null,
 ): WorkspaceAggregateItem[] {
   const serverId = input.serverId.trim();
   const sessionName = input.sessionName.trim();
   if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) {
-    return normalizeWorkspaceAggregateItems(items);
+    return normalizeWorkspaceAggregateItems(items, primaryRelayUrl);
   }
-  const normalized = normalizeWorkspaceAggregateItems(items);
-  const existingIdx = normalized.findIndex((it) => it.serverId === serverId && it.sessionName === sessionName);
+  const normalized = normalizeWorkspaceAggregateItems(items, primaryRelayUrl);
+  const relayUrl = normalizeWorkspaceAggregateRelayUrl(input.relayUrl, primaryRelayUrl);
+  const existingIdx = normalized.findIndex((it) => itemsMatchKey(it, serverId, sessionName, relayUrl, primaryRelayUrl));
+  const relayLabel = relayUrl ? normalizeOptionalString(input.relayLabel) : undefined;
   const serverName = normalizeOptionalString(input.serverName);
   const label = normalizeOptionalString(input.label);
   const project = normalizeOptionalString(input.project);
@@ -302,13 +399,17 @@ export function addWorkspaceAggregateItem(
     const existing = normalized[existingIdx]!;
     const merged: WorkspaceAggregateItem = {
       ...existing,
+      ...(relayUrl ? { relayUrl } : {}),
+      ...(relayLabel ? { relayLabel } : {}),
       ...(serverName ? { serverName } : {}),
       ...(label ? { label } : {}),
       ...(project ? { project } : {}),
       ...(agentType ? { agentType } : {}),
     };
     if (
-      merged.serverName === existing.serverName
+      merged.relayUrl === existing.relayUrl
+      && merged.relayLabel === existing.relayLabel
+      && merged.serverName === existing.serverName
       && merged.label === existing.label
       && merged.project === existing.project
       && merged.agentType === existing.agentType
@@ -328,6 +429,8 @@ export function addWorkspaceAggregateItem(
     {
       serverId,
       sessionName,
+      ...(relayUrl ? { relayUrl } : {}),
+      ...(relayLabel ? { relayLabel } : {}),
       ...(serverName ? { serverName } : {}),
       ...(label ? { label } : {}),
       ...(project ? { project } : {}),
@@ -341,24 +444,27 @@ export function removeWorkspaceAggregateItem(
   items: readonly WorkspaceAggregateItem[],
   serverId: string,
   sessionName: string,
+  relayUrl?: string | null,
+  primaryRelayUrl?: string | null,
 ): WorkspaceAggregateItem[] {
-  const normalized = normalizeWorkspaceAggregateItems(items);
-  const filtered = normalized.filter((it) => !(it.serverId === serverId && it.sessionName === sessionName));
+  const normalized = normalizeWorkspaceAggregateItems(items, primaryRelayUrl);
+  const filtered = normalized.filter((it) => !itemsMatchKey(it, serverId, sessionName, relayUrl, primaryRelayUrl));
   return filtered.length === normalized.length ? normalized : filtered;
 }
 
 export function toggleWorkspaceAggregateItem(
   items: readonly WorkspaceAggregateItem[],
   input: WorkspaceAggregateItemInput,
+  primaryRelayUrl?: string | null,
 ): { items: WorkspaceAggregateItem[]; added: boolean } {
-  if (hasWorkspaceAggregateItem(items, input.serverId, input.sessionName)) {
+  if (hasWorkspaceAggregateItem(items, input.serverId, input.sessionName, input.relayUrl, primaryRelayUrl)) {
     return {
-      items: removeWorkspaceAggregateItem(items, input.serverId, input.sessionName),
+      items: removeWorkspaceAggregateItem(items, input.serverId, input.sessionName, input.relayUrl, primaryRelayUrl),
       added: false,
     };
   }
   return {
-    items: addWorkspaceAggregateItem(items, input),
+    items: addWorkspaceAggregateItem(items, input, primaryRelayUrl),
     added: true,
   };
 }
@@ -368,11 +474,12 @@ export function reorderWorkspaceAggregateItems(
   from: WorkspaceAggregateKey,
   to: WorkspaceAggregateKey,
   insertAfter: boolean,
+  primaryRelayUrl?: string | null,
 ): WorkspaceAggregateItem[] {
-  const normalized = normalizeWorkspaceAggregateItems(items);
-  if (from.serverId === to.serverId && from.sessionName === to.sessionName) return normalized;
-  const fromIdx = normalized.findIndex((it) => it.serverId === from.serverId && it.sessionName === from.sessionName);
-  const toIdx = normalized.findIndex((it) => it.serverId === to.serverId && it.sessionName === to.sessionName);
+  const normalized = normalizeWorkspaceAggregateItems(items, primaryRelayUrl);
+  if (itemsMatchKey(from, to.serverId, to.sessionName, to.relayUrl, primaryRelayUrl)) return normalized;
+  const fromIdx = normalized.findIndex((it) => itemsMatchKey(it, from.serverId, from.sessionName, from.relayUrl, primaryRelayUrl));
+  const toIdx = normalized.findIndex((it) => itemsMatchKey(it, to.serverId, to.sessionName, to.relayUrl, primaryRelayUrl));
   if (fromIdx === -1 || toIdx === -1) return normalized;
   const next = [...normalized];
   const [moved] = next.splice(fromIdx, 1);
@@ -451,6 +558,10 @@ export function resolveWorkspaceAggregateTabs(params: {
   activeServerSessions: readonly SessionInfo[];
   activeServerSessionsLoaded?: boolean;
   cachedServerSessions?: ReadonlyMap<string, readonly SessionInfo[]>;
+  externalRelayServers?: ReadonlyMap<string, readonly UnifiedServerItem[]>;
+  externalRelayCachedSessions?: ReadonlyMap<string, readonly SessionInfo[]>;
+  primaryRelayUrl?: string | null;
+  multiRelaySupported?: boolean;
   sharedEntries?: readonly SharedEntrySummary[];
   sharedEntriesLoaded?: boolean;
   deniedSharedEntryIds?: ReadonlySet<string>;
@@ -465,6 +576,10 @@ export function resolveWorkspaceAggregateTabs(params: {
     activeServerSessions,
     activeServerSessionsLoaded = false,
     cachedServerSessions,
+    externalRelayServers,
+    externalRelayCachedSessions,
+    primaryRelayUrl,
+    multiRelaySupported = isMultiRelayClientSupported(),
     sharedEntries,
     sharedEntriesLoaded = false,
     deniedSharedEntryIds,
@@ -507,7 +622,77 @@ export function resolveWorkspaceAggregateTabs(params: {
   return items
     .filter((item) => isWorkspaceAggregateEligibleSessionName(item.sessionName))
     .map((item) => {
-    const tabId = encodeWorkspaceAggregateTabId(item.serverId, item.sessionName);
+    const relayUrl = normalizeWorkspaceAggregateRelayUrl(item.relayUrl, primaryRelayUrl);
+    const isExternalRelay = Boolean(relayUrl);
+    const tabId = encodeWorkspaceAggregateTabId(item.serverId, item.sessionName, relayUrl, primaryRelayUrl);
+
+    if (isExternalRelay && relayUrl) {
+      const relayLabel = normalizeOptionalString(item.relayLabel);
+      if (!multiRelaySupported) {
+        const project = item.project || item.sessionName;
+        return {
+          tabId,
+          serverId: item.serverId,
+          sessionName: item.sessionName,
+          relayUrl,
+          ...(relayLabel ? { relayLabel } : {}),
+          isExternalRelay: true,
+          externalRelayUnsupported: true,
+          serverName: item.serverName || relayLabel || relayUrl,
+          serverOnline: false,
+          serverMissing: true,
+          sessionMissing: true,
+          isSharedIn: false,
+          displayLabel: deriveAggregateDisplayLabel({
+            label: item.label || null,
+            project,
+            sessionName: item.sessionName,
+          }),
+          project,
+          agentType: item.agentType || 'worker',
+          state: 'unknown' as const,
+        };
+      }
+
+      const relayCatalog = externalRelayServers?.get(relayUrl);
+      const extServer = relayCatalog?.find((s) => s.id === item.serverId);
+      const serverMissing = Boolean(relayCatalog && !extServer);
+      const serverOnline = extServer ? getServerPresence(extServer) === 'online' : false;
+      const serverName = extServer?.name || item.serverName || relayLabel || item.serverId;
+      const extCached = !serverMissing
+        ? externalRelayCachedSessions?.get(workspaceAggregateExternalServerKey(relayUrl, item.serverId))?.find((s) => s.name === item.sessionName)
+        : undefined;
+      const project = extCached?.project || item.project || item.sessionName;
+      const rawLabel = extCached?.label || item.label || null;
+      const agentType = extCached?.agentType || item.agentType || 'worker';
+      const state: SessionInfo['state'] = serverMissing || !serverOnline
+        ? 'stopped'
+        : (extCached ? extCached.state : 'unknown');
+      return {
+        tabId,
+        serverId: item.serverId,
+        sessionName: item.sessionName,
+        relayUrl,
+        ...(relayLabel ? { relayLabel } : {}),
+        isExternalRelay: true,
+        serverName,
+        serverOnline,
+        serverMissing,
+        sessionMissing: serverMissing,
+        isSharedIn: Boolean(extServer?.isSharedIn),
+        displayLabel: deriveAggregateDisplayLabel({
+          label: rawLabel,
+          project,
+          sessionName: item.sessionName,
+        }),
+        project,
+        agentType,
+        state,
+        ...(extCached?.runtimeType ? { runtimeType: extCached.runtimeType } : {}),
+        ...(extCached?.error ? { error: extCached.error } : {}),
+      };
+    }
+
     const server = serverById.get(item.serverId);
 
     const serverMissing = serversLoaded && !server;
@@ -596,6 +781,7 @@ export function resolveWorkspaceAggregateTabs(params: {
       tabId,
       serverId: item.serverId,
       sessionName: item.sessionName,
+      isExternalRelay: false,
       serverName,
       serverOnline,
       serverMissing,
@@ -631,6 +817,7 @@ export function readWorkspaceAggregateViewActive(scope: string): boolean {
 export interface WorkspaceAggregateTarget {
   serverId: string;
   sessionName: string;
+  relayUrl?: string;
 }
 
 function lastTargetStorageKey(scope: string): string {
@@ -647,7 +834,10 @@ export function readWorkspaceAggregateLastTarget(scope: string): WorkspaceAggreg
     if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) {
       return null;
     }
-    return { serverId, sessionName };
+    const relayUrl = normalizeWorkspaceAggregateRelayUrl(
+      typeof parsed?.relayUrl === 'string' ? parsed.relayUrl : undefined,
+    );
+    return { serverId, sessionName, ...(relayUrl ? { relayUrl } : {}) };
   } catch {
     return null;
   }
@@ -667,9 +857,10 @@ export function writeWorkspaceAggregateLastTarget(
   if (!serverId || !isWorkspaceAggregateEligibleSessionName(sessionName)) {
     return;
   }
+  const relayUrl = normalizeWorkspaceAggregateRelayUrl(target.relayUrl);
   safeCriticalLocalStorageSetItem(
     key,
-    JSON.stringify({ serverId, sessionName }),
+    JSON.stringify({ serverId, sessionName, ...(relayUrl ? { relayUrl } : {}) }),
     { preferredServerId: serverId },
   );
 }
@@ -694,7 +885,7 @@ export function shouldHoldWorkspaceAggregateTargetForDiscovery(params: {
     blockedTargetKeys,
     failedTarget,
   } = params;
-  if (!tab) return false;
+  if (!tab || tab.externalRelayUnsupported || tab.isExternalRelay) return false;
   const targetKey = workspaceAggregateItemKey(tab.serverId, tab.sessionName);
   if (blockedTargetKeys?.has(targetKey)) return false;
   if (failedTarget && failedTarget.serverId === tab.serverId && failedTarget.sessionName === tab.sessionName) {

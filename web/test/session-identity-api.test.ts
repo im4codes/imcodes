@@ -59,4 +59,46 @@ describe('session identity API routing', () => {
       expect.objectContaining({ cache: 'no-store' }),
     );
   });
+
+  it('forwards explicit accountUserId on fetch, save, and clear requests', async () => {
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({ profile: null }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        profile: {
+          scope: 'session', scopeKey: 'srv-2:deck_sub_a', content: 'Companion identity',
+          contentHash: 'h1', revision: 1, updatedAt: 1, source: 'web',
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ deleted: true }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      }));
+    const {
+      clearSessionIdentityProfile,
+      fetchSessionIdentityProfile,
+      saveSessionIdentityProfile,
+      setCompanionTokenEntries,
+    } = await import('../src/api.js');
+    setCompanionTokenEntries([{
+      userId: 'user-companion',
+      token: 'tok-companion',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    }], { replace: true });
+    const context = { serverId: 'srv-2', sessionName: 'deck_sub_a', accountUserId: 'user-companion' };
+
+    await fetchSessionIdentityProfile('session', 'srv-2:deck_sub_a', context);
+    await saveSessionIdentityProfile({
+      scope: 'session', scopeKey: 'srv-2:deck_sub_a', content: 'Companion identity',
+    }, context);
+    await clearSessionIdentityProfile('session', 'srv-2:deck_sub_a', context);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (let i = 0; i < 3; i += 1) {
+      const [, init] = fetchMock.mock.calls[i]!;
+      const headers = new Headers(init?.headers);
+      expect(headers.get('Authorization')).toBe('Bearer tok-companion');
+    }
+  });
 });

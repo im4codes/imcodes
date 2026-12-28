@@ -1,4 +1,4 @@
-import { useCallback, useState, useEffect, useRef } from 'preact/hooks';
+import { useCallback, useState, useEffect, useLayoutEffect, useRef } from 'preact/hooks';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
 import {
   isOAuthGithubPlacement,
@@ -36,7 +36,7 @@ import {
 import { QR_AUTH_STATUS } from '@shared/anonymous-qr-auth.js';
 import { buildQrMatrixPath } from '../util/qr-svg.js';
 import { isNative } from '../native.js';
-import { getPcAppBridge, type PcAppAuthBridge } from '../native-platform.js';
+import { getPcAppBridge, markFirstContentReady, type PcAppAuthBridge } from '../native-platform.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
 import {
@@ -111,6 +111,10 @@ interface Props {
   quickSwitchError?: string | null;
   /** Called right before reloading or redirecting for a web add-account completion. */
   onBeforeWebComplete?: () => void;
+  /** Reports whether the user is actively interacting with auth flows (non-buttons mode, loading, passkey prompt, etc.). */
+  onInteractiveStateChange?: (busy: boolean) => void;
+  /** Reports synchronously in layout phase whether the login page is currently mounted. */
+  onMountedChange?: (mounted: boolean) => void;
 }
 
 type LoginMode = LoginAuthMode;
@@ -185,6 +189,8 @@ export function LoginPage({
   onQuickSwitchAccount,
   quickSwitchError = null,
   onBeforeWebComplete,
+  onInteractiveStateChange,
+  onMountedChange,
 }: Props) {
   const { t, i18n } = useTranslation();
   const tRef = useRef(t);
@@ -195,6 +201,22 @@ export function LoginPage({
   completionModeRef.current = completionMode;
   const onBeforeWebCompleteRef = useRef(onBeforeWebComplete);
   onBeforeWebCompleteRef.current = onBeforeWebComplete;
+  const onInteractiveStateChangeRef = useRef(onInteractiveStateChange);
+  onInteractiveStateChangeRef.current = onInteractiveStateChange;
+  const onMountedChangeRef = useRef(onMountedChange);
+  onMountedChangeRef.current = onMountedChange;
+  const interactiveBusyRef = useRef(Boolean(initialMode !== 'buttons'));
+  const publishInteractiveBusy = useCallback((busy: boolean) => {
+    if (interactiveBusyRef.current === busy) return;
+    interactiveBusyRef.current = busy;
+    onInteractiveStateChangeRef.current?.(busy);
+  }, []);
+  useLayoutEffect(() => {
+    onMountedChangeRef.current?.(true);
+    return () => {
+      onMountedChangeRef.current?.(false);
+    };
+  }, []);
   const onCommitNativeLoginRef = useRef(onCommitNativeLogin);
   onCommitNativeLoginRef.current = onCommitNativeLogin;
   const onLoginSuccessRef = useRef(onLoginSuccess);
@@ -209,7 +231,13 @@ export function LoginPage({
     }
     window.location.reload();
   }, []);
-  const [mode, setMode] = useState<LoginMode>(initialMode);
+  const [mode, setModeState] = useState<LoginMode>(initialMode);
+  const setMode = useCallback((next: LoginMode) => {
+    if (next !== 'buttons') {
+      publishInteractiveBusy(true);
+    }
+    setModeState(next);
+  }, [publishInteractiveBusy]);
   const [oauthProviders, setOauthProviders] = useState<ResolvedOAuthProvidersState>(() => ({
     github: oauthProvidersProp?.github ?? true,
     google: oauthProvidersProp?.google ?? true,
@@ -227,6 +255,7 @@ export function LoginPage({
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
+    markFirstContentReady();
     return () => {
       mountedRef.current = false;
     };
@@ -262,7 +291,13 @@ export function LoginPage({
     keyId: string;
     userId: string;
   } | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoadingState] = useState(false);
+  const setLoading = useCallback((next: boolean) => {
+    if (next) {
+      publishInteractiveBusy(true);
+    }
+    setLoadingState(next);
+  }, [publishInteractiveBusy]);
   const [error, setError] = useState<string | null>(null);
   const [qrSession, setQrSession] = useState<CreateQrAuthSessionResponse | null>(null);
   const [qrLoading, setQrLoading] = useState(false);
@@ -327,7 +362,24 @@ export function LoginPage({
     () => (isNative() || getPcAppAuthBridge()) ? null : checkBrowserWebAuthnSupport(),
   );
   const [passkeySlowNotice, setPasskeySlowNotice] = useState<string | null>(null);
-  const [passkeyPromptPending, setPasskeyPromptPending] = useState(false);
+  const [passkeyPromptPending, setPasskeyPromptPendingState] = useState(false);
+  const setPasskeyPromptPending = useCallback((next: boolean) => {
+    if (next) {
+      publishInteractiveBusy(true);
+    }
+    setPasskeyPromptPendingState(next);
+  }, [publishInteractiveBusy]);
+  const loginInteractiveBusy = Boolean(
+    mode !== 'buttons' || loading || passkeyPromptPending || emailSending || qrConfirming,
+  );
+  useLayoutEffect(() => {
+    interactiveBusyRef.current = loginInteractiveBusy;
+    onInteractiveStateChangeRef.current?.(loginInteractiveBusy);
+  }, [loginInteractiveBusy]);
+  useLayoutEffect(() => () => {
+    interactiveBusyRef.current = false;
+    onInteractiveStateChangeRef.current?.(false);
+  }, []);
   const passkeySlowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const passkeySlowTimerOwnerRef = useRef<object | null>(null);
   const pendingPasskeyRef = useRef<{ attempt: LoginAuthAttempt & { cancel: () => void } } | null>(null);

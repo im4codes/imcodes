@@ -65,6 +65,7 @@ import {
 } from './delegation-reply-authority.js';
 import type { TimelineEvent } from './timeline-event.js';
 import type { QueueSupervisionReference } from '../../shared/transport-queue-types.js';
+import type { QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
 
 export interface SessionDispatchRuntimeCaller {
   userId: string;
@@ -77,6 +78,8 @@ export interface SessionDispatchMessageOptions {
   dispatchId: SendDispatchId;
   messageId: SendMessageId;
   collabMessageId?: string;
+  /** Durable 1-hop quick-collab reply mirror context persisted across restarts when queued. */
+  quickCollabMirror?: QuickCollabMirrorContext;
   sharedActor?: SharedActorEnvelope;
   /**
    * Server-minted participant authority carried with a participant-stamped message (sender's turn was started by a share participant):
@@ -443,6 +446,7 @@ export async function dispatchSessionMessage(
         commandId: options.messageId,
         clientMessageId: options.messageId,
         ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
+        ...(options.quickCollabMirror ? { quickCollabMirror: options.quickCollabMirror } : {}),
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),
@@ -490,6 +494,7 @@ export async function dispatchSessionMessage(
         commandId: options.messageId,
         clientMessageId: options.messageId,
         ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
+        ...(options.quickCollabMirror ? { quickCollabMirror: options.quickCollabMirror } : {}),
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),

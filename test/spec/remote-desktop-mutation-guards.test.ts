@@ -1102,7 +1102,7 @@ const contracts: Contract[] = [
     guards: [
       {
         path: 'web/src/remote-desktop-client.ts',
-        needle: 'if (inbound.bytesReceived > 0) this.mediaStarted = true;',
+        needle: 'if (inbound.bytesReceived > this.mediaBaselineBytesReceived) this.mediaStarted = true;',
       },
       {
         path: 'web/src/remote-desktop-client.ts',
@@ -1829,7 +1829,7 @@ const mutations: Mutation[] = [
     name: 'apply the stall rule before media has started',
     contract: 'media that has not started is not treated as media that stalled',
     path: 'web/src/remote-desktop-client.ts',
-    needle: 'if (inbound.bytesReceived > 0) this.mediaStarted = true;',
+    needle: 'if (inbound.bytesReceived > this.mediaBaselineBytesReceived) this.mediaStarted = true;',
   },
   {
     name: 'send the picture before the input channels are up',
@@ -2232,9 +2232,18 @@ describe('remote desktop load-bearing mutation guards', () => {
     );
     expect(refresh).not.toContain('SetTrack(nullptr)');
     expect(refresh).toContain('if (!video_sender) return true;');
-    expect(refresh).toContain('if (!next_source) return true;');
-    expect(refresh.indexOf('auto next_source = acquire_source_(*selected);'))
-      .toBeLessThan(refresh.indexOf('video_sender->SetTrack(next_track.get())'));
+    const helperStart = refresh.indexOf('const auto remember_released_target');
+    const helperEnd = refresh.indexOf('const std::string expected_key');
+    expect(helperStart).toBeGreaterThan(-1);
+    expect(helperEnd).toBeGreaterThan(helperStart);
+    const helper = refresh.slice(helperStart, helperEnd);
+    expect(helper).toContain('return true;');
+    expect(refresh).toContain('if (!next_source) return remember_released_target();');
+    const acquireIndex = refresh.indexOf('auto next_source = acquire_matching();');
+    const setTrackIndex = refresh.indexOf('video_sender->SetTrack(next_track.get())');
+    expect(acquireIndex).toBeGreaterThan(-1);
+    expect(setTrackIndex).toBeGreaterThan(-1);
+    expect(acquireIndex).toBeLessThan(setTrackIndex);
   });
 
   it('keeps raw blocking pipe I/O out of the worker signalling path', () => {

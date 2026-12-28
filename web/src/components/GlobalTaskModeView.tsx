@@ -6,6 +6,7 @@ import { parseAliasMarkers } from '@shared/alias-types.js';
 import {
   cleanGlobalTaskCardSummary,
   computeGlobalTaskCompletionStats,
+  hasDirectGlobalTaskSessionShare,
   isGlobalTaskServerSessionScoped,
   isNoAuditorSentinel,
   type GlobalTaskAccessScope,
@@ -39,6 +40,7 @@ import {
   type NativeProTaskSummaryArgs,
 } from '../pro-extension.js';
 import { ProAiSummaryBadge, ProCrownGlyph, ProPrestigeButton } from './ProBadge.js';
+import { markFirstContentReady } from '../native-platform.js';
 import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
 import { isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import {
@@ -95,7 +97,11 @@ import { canReserveTaskModeSwipeStart } from '../task-mode-swipe-gesture.js';
 import { GlobalTaskBriefModal, type GlobalTaskBriefTab } from './GlobalTaskBriefModal.js';
 import { TaskAuditVerdictStrip } from './TaskAuditVerdictStrip.js';
 import { TaskModeQuickCiteBar, insertCitationIntoTextarea } from './TaskModeQuickCiteBar.js';
-import { buildGlobalTaskGroupRows } from '../global-task-groups.js';
+import {
+  buildGlobalTaskGroupRows,
+  buildGlobalTaskGroupTree,
+  resolveGroupAncestorChain,
+} from '../global-task-groups.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { useMachines } from '../hooks/useMachines.js';
 
@@ -111,7 +117,10 @@ export interface GlobalTaskModeViewProps {
   serverOrder?: readonly string[];
   tabOrder?: readonly string[];
   proUnlocked?: boolean;
+  initialGroupId?: string | null;
 }
+
+type SelectedGroupScope = 'all' | 'mine' | { groupId: string };
 
 interface TaskModeTargetSnapshot {
   serverId: string;
@@ -333,6 +342,86 @@ export function TaskModeGlyphIcon({ size = 16, className }: { size?: number; cla
       <circle cx="6.25" cy="18.5" r="1.75" />
       <path d="M12.5 18.5h6.5" />
     </svg>
+  );
+}
+
+/**
+ * Leaf subscriber button for the Task Mode entry badge so `global_tasks.*`
+ * updates only re-render this button when attention/active counts change,
+ * never the root `App()` component tree.
+ */
+export function GlobalTaskModeEntryButton({
+  className,
+  testId,
+  badgeTestId,
+  active,
+  title,
+  ariaLabel,
+  onClick,
+}: {
+  className: string;
+  testId: string;
+  badgeTestId: string;
+  active: boolean;
+  title: string;
+  ariaLabel: string;
+  onClick: () => void;
+}) {
+  const [summary, setSummary] = useState<{ attentionCount: number; activeCount: number }>(() => {
+    const tasks = globalTaskModeStore.getState().tasks;
+    let attentionCount = 0;
+    let activeCount = 0;
+    for (const t of tasks) {
+      if (t.isTerminal) continue;
+      activeCount += 1;
+      if (t.needsAttention) attentionCount += 1;
+    }
+    return { attentionCount, activeCount };
+  });
+  useEffect(() => {
+    let prevTasks = globalTaskModeStore.getState().tasks;
+    const sync = (tasks: readonly GlobalTaskSummaryRow[]) => {
+      prevTasks = tasks as GlobalTaskSummaryRow[];
+      let attentionCount = 0;
+      let activeCount = 0;
+      for (const t of tasks) {
+        if (t.isTerminal) continue;
+        activeCount += 1;
+        if (t.needsAttention) attentionCount += 1;
+      }
+      setSummary((prev) => (
+        prev.attentionCount === attentionCount && prev.activeCount === activeCount
+          ? prev
+          : { attentionCount, activeCount }
+      ));
+    };
+    const unsubscribe = globalTaskModeStore.subscribe((next) => {
+      if (next.tasks === prevTasks) return;
+      sync(next.tasks);
+    });
+    const currentTasks = globalTaskModeStore.getState().tasks;
+    if (currentTasks !== prevTasks) sync(currentTasks);
+    return unsubscribe;
+  }, []);
+  const hasAttention = summary.attentionCount > 0;
+  const badgeCount = hasAttention ? summary.attentionCount : summary.activeCount;
+  return (
+    <button
+      type="button"
+      class={`${className}${hasAttention ? ' is-attention' : ''}`}
+      data-testid={testId}
+      onClick={onClick}
+      title={title}
+      aria-label={ariaLabel}
+      aria-pressed={active}
+    >
+      <TaskModeGlyphIcon size={16} />
+      {badgeCount > 0 && (
+        <span class="global-task-mode-badge" data-testid={badgeTestId}>
+          {badgeCount}
+        </span>
+      )}
+    </button>
   );
 }
 
@@ -1171,6 +1260,7 @@ export function GlobalTaskModeView({
   serverOrder,
   tabOrder,
   proUnlocked: proUnlockedProp,
+  initialGroupId,
 }: GlobalTaskModeViewProps) {
   const { t, i18n } = useTranslation();
   const locale = i18n?.resolvedLanguage || i18n?.language || (typeof document !== 'undefined' ? document.documentElement?.lang : '') || 'en';
@@ -1188,7 +1278,26 @@ export function GlobalTaskModeView({
   });
 
   const [state, setState] = useState<GlobalTaskModeState>(() => globalTaskModeStore.getState());
+  useEffect(() => {
+    if (!state.loading || state.tasks.length > 0 || state.error !== null) {
+      markFirstContentReady();
+    }
+  }, [state.loading, state.tasks.length, state.error]);
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
+  const [selectedGroupScope, setSelectedGroupScope] = useState<SelectedGroupScope>(() => {
+    const init = initialGroupId?.trim();
+    return init ? { groupId: init } : 'all';
+  });
+  const prevInitialGroupIdRef = useRef<string | null | undefined>(initialGroupId);
+  const pendingInitialGroupUnmuteRef = useRef<string | null>(initialGroupId?.trim() || null);
+  useEffect(() => {
+    if (prevInitialGroupIdRef.current !== initialGroupId) {
+      prevInitialGroupIdRef.current = initialGroupId;
+      const init = initialGroupId?.trim();
+      pendingInitialGroupUnmuteRef.current = init || null;
+      setSelectedGroupScope(init ? { groupId: init } : 'all');
+    }
+  }, [initialGroupId]);
   const [finishedExpanded, setFinishedExpanded] = useState(true);
   const [proSummaries, setProSummaries] = useState<Record<string, string>>({});
   const [retainedProSummariesBySlot, setRetainedProSummariesBySlot] = useState<Record<string, RetainedSlotSummary>>({});
@@ -1643,7 +1752,47 @@ export function GlobalTaskModeView({
     [sortedServers, mutedSet],
   );
   const serverGroups = useMemo(() => buildGlobalTaskGroupRows(sortedServers, mutedSet), [mutedSet, sortedServers]);
+  const groupTree = useMemo(() => buildGlobalTaskGroupTree(sortedServers), [sortedServers]);
   const hasGroupHierarchy = serverGroups.some((group) => group.depth > 0);
+  const hasMineServers = useMemo(
+    () => state.servers.some((s) => (
+      s.accessScope !== 'org_oversight'
+      || Boolean(s.hasDirectShare)
+      || Boolean(s.hasDirectServerShare)
+      || Boolean(s.directSharedBrainSessions?.length)
+    )),
+    [state.servers],
+  );
+  const hasOversightServers = useMemo(
+    () => state.servers.some((s) => s.accessScope === 'org_oversight' || Boolean(s.hasOrgOversight)),
+    [state.servers],
+  );
+  const showMineGroupTab = hasMineServers && hasOversightServers;
+  useEffect(() => {
+    const pendingGroupId = pendingInitialGroupUnmuteRef.current;
+    if (pendingGroupId && groupTree.nodes.has(pendingGroupId)) {
+      pendingInitialGroupUnmuteRef.current = null;
+      const node = groupTree.nodes.get(pendingGroupId)!;
+      const liveMuted = globalTaskModeStore.getState().mutedServerIds;
+      if (liveMuted.some((id) => node.subtreeServerIds.includes(id))) {
+        globalTaskModeStore.unmuteServers(node.subtreeServerIds);
+      }
+    }
+    if (typeof selectedGroupScope === 'object') {
+      const hasLoadedServers = state.servers.length > 0 || (state.snapshotSeq > 0 && !state.loading) || state.lastSyncedAt !== null;
+      if (hasLoadedServers && !groupTree.nodes.has(selectedGroupScope.groupId)) {
+        if (pendingInitialGroupUnmuteRef.current === selectedGroupScope.groupId) {
+          pendingInitialGroupUnmuteRef.current = null;
+        }
+        setSelectedGroupScope('all');
+      }
+    } else if (selectedGroupScope === 'mine') {
+      const hasLoadedServers = state.servers.length > 0 || (state.snapshotSeq > 0 && !state.loading) || state.lastSyncedAt !== null;
+      if (hasLoadedServers && !showMineGroupTab) {
+        setSelectedGroupScope('all');
+      }
+    }
+  }, [groupTree.nodes, selectedGroupScope, showMineGroupTab, state.lastSyncedAt, state.loading, state.servers.length, state.snapshotSeq]);
   const pinnedBrainKeys = useMemo(
     () => new Set(state.pinnedBrains.map((p) => brainKey(p.serverId, p.sessionName))),
     [state.pinnedBrains],
@@ -1804,9 +1953,71 @@ export function GlobalTaskModeView({
     }
   }, [addModalOpen, addServerId, addSessionName, sendableServers, serversById, sortedServers, state.brains, unmutedServers]);
 
-  const visibleTasks = useMemo(
+  const isTaskInMineScope = useCallback((row: GlobalTaskSummaryRow): boolean => {
+    const srv = serversById.get(row.serverId);
+    const brain = brainsByKey.get(brainKey(row.serverId, row.brainSession));
+    const effectiveScope = brain?.accessScope ?? row.accessScope ?? srv?.accessScope ?? 'owner';
+    return hasDirectGlobalTaskSessionShare(srv, row.brainSession, effectiveScope);
+  }, [brainsByKey, serversById]);
+
+  const canOpenTaskSession = useCallback((task: GlobalTaskSummaryRow): boolean => {
+    const serverMeta = serversById.get(task.serverId);
+    const brainMeta = brainsByKey.get(brainKey(task.serverId, task.brainSession));
+    const effectiveScope: GlobalTaskAccessScope = brainMeta?.accessScope ?? task.accessScope ?? serverMeta?.accessScope ?? 'owner';
+    return hasDirectGlobalTaskSessionShare(serverMeta, task.brainSession, effectiveScope);
+  }, [brainsByKey, serversById]);
+
+  const unmutedTasks = useMemo(
     () => state.tasks.filter((row) => !mutedSet.has(row.serverId) && !mutedProjectSet.has(brainKey(row.serverId, row.brainSession))),
     [mutedProjectSet, mutedSet, state.tasks],
+  );
+
+  const selectedGroupServerIdSet = useMemo(() => {
+    if (typeof selectedGroupScope !== 'object') return null;
+    const node = groupTree.nodes.get(selectedGroupScope.groupId);
+    if (!node) return null;
+    return new Set(node.subtreeServerIds);
+  }, [groupTree.nodes, selectedGroupScope]);
+
+  const visibleTasks = useMemo(() => {
+    if (selectedGroupScope === 'all') return unmutedTasks;
+    if (selectedGroupScope === 'mine') return unmutedTasks.filter(isTaskInMineScope);
+    if (!selectedGroupServerIdSet) return unmutedTasks;
+    return unmutedTasks.filter((row) => selectedGroupServerIdSet.has(row.serverId));
+  }, [isTaskInMineScope, selectedGroupScope, selectedGroupServerIdSet, unmutedTasks]);
+
+  const groupTabCounts = useMemo(() => {
+    let allActive = 0;
+    let mineActive = 0;
+    const byServer = new Map<string, number>();
+    for (const row of unmutedTasks) {
+      if (row.isTerminal) continue;
+      allActive += 1;
+      if (isTaskInMineScope(row)) mineActive += 1;
+      byServer.set(row.serverId, (byServer.get(row.serverId) ?? 0) + 1);
+    }
+    const byGroup = new Map<string, number>();
+    for (const [gid, node] of groupTree.nodes) {
+      let total = 0;
+      for (const sid of node.subtreeServerIds) {
+        total += byServer.get(sid) ?? 0;
+      }
+      byGroup.set(gid, total);
+    }
+    return { allActive, mineActive, byGroup };
+  }, [groupTree.nodes, isTaskInMineScope, unmutedTasks]);
+
+  const activeGroupNode = typeof selectedGroupScope === 'object'
+    ? groupTree.nodes.get(selectedGroupScope.groupId) ?? null
+    : null;
+  const activeGroupAncestors = useMemo(
+    () => (activeGroupNode ? resolveGroupAncestorChain(groupTree, activeGroupNode.id) : []),
+    [activeGroupNode, groupTree],
+  );
+  const activeRootGroupId = activeGroupAncestors[0]?.id ?? null;
+  const activeGroupChildren = useMemo(
+    () => (activeGroupNode ? activeGroupNode.childIds.map((id) => groupTree.nodes.get(id)).filter((n): n is NonNullable<typeof n> => Boolean(n)) : []),
+    [activeGroupNode, groupTree.nodes],
   );
 
   const counts = useMemo(() => {
@@ -2959,8 +3170,10 @@ export function GlobalTaskModeView({
     [t],
   );
   const completionStats = useMemo<GlobalTaskCompletionStats>(
-    () => state.stats ?? computeGlobalTaskCompletionStats(terminalTasks, now),
-    [state.stats, terminalTasks, now],
+    () => (selectedGroupScope === 'all' && state.stats)
+      ? state.stats
+      : computeGlobalTaskCompletionStats(visibleTasks.filter((t) => t.isTerminal), now),
+    [selectedGroupScope, state.stats, visibleTasks, now],
   );
   const statsItems = useMemo(
     () => STATS_WINDOW_LABELS.map(({ key, label }) => ({
@@ -3494,23 +3707,30 @@ export function GlobalTaskModeView({
     const effectiveRole = resolveEffectiveShareRole(cardBrainMeta?.shareRole ?? task.shareRole, cardServerMeta?.shareRole);
     const effectiveScope: GlobalTaskAccessScope = cardBrainMeta?.accessScope ?? task.accessScope ?? cardServerMeta?.accessScope ?? 'owner';
     const effectiveGroupName = cardBrainMeta?.groupName ?? task.groupName ?? cardServerMeta?.groupName;
+    const effectiveOwnerLabel = cardBrainMeta?.ownerLabel ?? task.ownerLabel ?? cardServerMeta?.ownerLabel;
     const canSendTask = canSendWithShareRole(effectiveRole);
     const canCloseTask = canCloseWithShareRole(effectiveRole);
+    const canOpenSession = canOpenTaskSession(task);
     const isSharedCard = effectiveScope !== 'owner' || effectiveRole !== 'owner';
+    const showScopeBadge = isSharedCard || Boolean(effectiveGroupName);
     const sharedScopeBadgeText = effectiveGroupName
       ? effectiveGroupName
       : (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
         ? t('taskMode.scope_shared_project', 'Shared project')
         : t('taskMode.scope_shared_server', 'Shared');
-    const sharedScopeTitle = [
-      (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
-        ? t('taskMode.scope_shared_project', 'Shared project')
-        : t('taskMode.scope_shared_server', 'Shared'),
-      effectiveGroupName,
-      effectiveRole === 'viewer'
-        ? t('taskMode.role_viewer', 'Read-only')
-        : t('taskMode.role_participant', 'Participant'),
-    ].filter(Boolean).join(' · ');
+    const sharedScopeTitle = effectiveScope === 'owner' && effectiveRole === 'owner' && effectiveGroupName
+      ? effectiveGroupName
+      : [
+          (effectiveScope === 'session_share' || (effectiveScope === 'org_oversight' && isGlobalTaskServerSessionScoped(cardServerMeta)))
+            ? t('taskMode.scope_shared_project', 'Shared project')
+            : t('taskMode.scope_shared_server', 'Shared'),
+          effectiveGroupName,
+          effectiveRole === 'viewer'
+            ? t('taskMode.role_viewer', 'Read-only')
+            : effectiveRole === 'participant'
+              ? t('taskMode.role_participant', 'Participant')
+              : null,
+        ].filter(Boolean).join(' · ');
 
     const swipeOffset = (!task.isTerminal && canCloseTask)
       ? (draggingSwipe?.key === key ? draggingSwipe.offset : (revealedSwipeKey === key ? SWIPE_REVEAL_OFFSET_PX : 0))
@@ -3543,21 +3763,23 @@ export function GlobalTaskModeView({
             <span aria-hidden="true">◈</span>
             {t('taskMode.view_brief_progress', 'Brief & Progress')}
           </button>
-          <button
-            type="button"
-            class={`global-task-jump-btn${compact ? ' is-compact' : ''}`}
-            data-testid={compact ? `task-mode-running-jump-${task.taskId}` : `task-mode-jump-${task.taskId}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              onJumpToSession(task.serverId, task.brainSession, {
-                taskId: task.taskId,
-                title: task.title,
-                status: task.status,
-              });
-            }}
-          >
-            {t('taskMode.enter_session', 'Open session')}
-          </button>
+          {canOpenSession && (
+            <button
+              type="button"
+              class={`global-task-jump-btn${compact ? ' is-compact' : ''}`}
+              data-testid={compact ? `task-mode-running-jump-${task.taskId}` : `task-mode-jump-${task.taskId}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onJumpToSession(task.serverId, task.brainSession, {
+                  taskId: task.taskId,
+                  title: task.title,
+                  status: task.status,
+                });
+              }}
+            >
+              {t('taskMode.enter_session', 'Open session')}
+            </button>
+          )}
         </>
       );
     };
@@ -3655,13 +3877,22 @@ export function GlobalTaskModeView({
                   {modelDisplay.label}
                 </span>
               )}
-              {isSharedCard && (
+              {showScopeBadge && (
                 <span
                   class="global-task-share-badge"
                   data-testid={`task-mode-share-scope-${task.taskId}`}
                   title={sharedScopeTitle}
                 >
                   {sharedScopeBadgeText}
+                </span>
+              )}
+              {effectiveOwnerLabel && (
+                <span
+                  class="global-task-owner-tag"
+                  data-testid={`task-mode-owner-${task.taskId}`}
+                  title={t('taskMode.owner_label', { owner: effectiveOwnerLabel, defaultValue: `Owner: ${effectiveOwnerLabel}` })}
+                >
+                  {effectiveOwnerLabel}
                 </span>
               )}
               <div class="global-task-card-quick-actions">
@@ -4145,8 +4376,14 @@ export function GlobalTaskModeView({
                                   onChange={() => globalTaskModeStore.toggleMutedServer(server.id)}
                                 />
                                 <span class={`global-task-dot${server.online ? ' is-online' : ' is-offline'}`} aria-hidden="true" />
-                                <span class="global-task-server-filter-name" title={server.groupName ? `${server.name} (${server.groupName})` : server.name}>
+                                <span
+                                  class="global-task-server-filter-name"
+                                  title={`${server.groupName ? `${server.name} (${server.groupName})` : server.name}${server.ownerLabel ? ` · ${server.ownerLabel}` : ''}`}
+                                >
                                   {server.name}
+                                  {server.ownerLabel && (
+                                    <span class="global-task-server-filter-owner"> · {server.ownerLabel}</span>
+                                  )}
                                 </span>
                                 {scopeTag && (
                                   <span class="global-task-filter-tag">{scopeTag}</span>
@@ -4242,6 +4479,106 @@ export function GlobalTaskModeView({
           </div>
         </div>
       </header>
+
+      {serverGroups.length > 0 && (
+        <div class="global-task-group-bar-wrap">
+          <nav
+            class="global-task-group-bar"
+            data-testid="task-mode-group-bar"
+            aria-label={t('taskMode.group_bar_label', 'Groups')}
+          >
+            <button
+              type="button"
+              class={`global-task-group-pill${selectedGroupScope === 'all' ? ' is-active' : ''}`}
+              data-testid="task-mode-group-tab-all"
+              aria-pressed={selectedGroupScope === 'all'}
+              onClick={() => setSelectedGroupScope('all')}
+            >
+              <span class="global-task-group-pill-label">{t('taskMode.group_all', 'All')}</span>
+              <span class="global-task-group-pill-count">{groupTabCounts.allActive}</span>
+            </button>
+            {showMineGroupTab && (
+              <button
+                type="button"
+                class={`global-task-group-pill${selectedGroupScope === 'mine' ? ' is-active' : ''}`}
+                data-testid="task-mode-group-tab-mine"
+                aria-pressed={selectedGroupScope === 'mine'}
+                onClick={() => setSelectedGroupScope('mine')}
+              >
+                <span class="global-task-group-pill-label">{t('taskMode.group_mine', 'Mine')}</span>
+                <span class="global-task-group-pill-count">{groupTabCounts.mineActive}</span>
+              </button>
+            )}
+            {groupTree.rootIds.map((rootId) => {
+              const root = groupTree.nodes.get(rootId);
+              if (!root) return null;
+              const isSelected = activeRootGroupId === root.id;
+              return (
+                <button
+                  key={root.id}
+                  type="button"
+                  class={`global-task-group-pill${isSelected ? ' is-active' : ''}`}
+                  data-testid={`task-mode-group-tab-${root.id}`}
+                  aria-pressed={isSelected}
+                  onClick={() => setSelectedGroupScope({ groupId: root.id })}
+                >
+                  <span class="global-task-group-pill-label">{root.name}</span>
+                  <span class="global-task-group-pill-count">{groupTabCounts.byGroup.get(root.id) ?? 0}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {activeGroupNode && (activeGroupAncestors.length > 1 || activeGroupChildren.length > 0) && (
+            <nav
+              class="global-task-subgroup-bar"
+              data-testid="task-mode-subgroup-bar"
+              aria-label={t('taskMode.group_subgroups_label', 'Subgroups')}
+            >
+              {activeGroupAncestors.length > 1 && (
+                <div class="global-task-group-breadcrumbs">
+                  {activeGroupAncestors.map((crumb, idx) => {
+                    const isCurrent = idx === activeGroupAncestors.length - 1;
+                    return (
+                      <Fragment key={crumb.id}>
+                        {idx > 0 && <span class="global-task-group-breadcrumb-sep" aria-hidden="true">/</span>}
+                        <button
+                          type="button"
+                          class={`global-task-group-breadcrumb${isCurrent ? ' is-active' : ''}`}
+                          aria-current={isCurrent ? 'page' : undefined}
+                          onClick={() => setSelectedGroupScope({ groupId: crumb.id })}
+                        >
+                          {crumb.name}
+                        </button>
+                      </Fragment>
+                    );
+                  })}
+                </div>
+              )}
+              {activeGroupChildren.length > 0 && (
+                <div class="global-task-subgroup-pills">
+                  {activeGroupChildren.map((child) => {
+                    const isSelected = activeGroupNode.id === child.id;
+                    return (
+                      <button
+                        key={child.id}
+                        type="button"
+                        class={`global-task-group-pill is-subgroup${isSelected ? ' is-active' : ''}`}
+                        data-testid={`task-mode-group-tab-${child.id}`}
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedGroupScope({ groupId: child.id })}
+                      >
+                        <span class="global-task-group-pill-label">{child.name}</span>
+                        <span class="global-task-group-pill-count">{groupTabCounts.byGroup.get(child.id) ?? 0}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </nav>
+          )}
+        </div>
+      )}
 
       {/* Auto-expanding Pro Overview Slot (mounted outside scrollable body so content never gets clipped inside list) */}
       {overviewSlotVisible && (
@@ -4786,6 +5123,7 @@ export function GlobalTaskModeView({
         );
         const ctxCanSend = isBrainSendable(ctxTask.serverId, ctxTask.brainSession) && canSendWithShareRole(ctxRole);
         const ctxCanClose = isTaskCloseable(ctxTask) && canCloseWithShareRole(ctxRole);
+        const ctxCanOpenSession = canOpenTaskSession(ctxTask);
         const ctxReplySnapshot: TaskModeTargetSnapshot = {
           serverId: ctxTask.serverId,
           serverName: ctxTask.serverName,
@@ -4821,16 +5159,18 @@ export function GlobalTaskModeView({
           testId: `task-mode-ctx-brief-${ctxTask.taskId}`,
           onSelect: () => openBriefModal(ctxTask, ctxTask.checklist.total > 0 ? 'checklist' : 'brief'),
         });
-        items.push({
-          id: 'open-session',
-          label: t('taskMode.enter_session', 'Open session'),
-          testId: `task-mode-ctx-open-${ctxTask.taskId}`,
-          onSelect: () => onJumpToSession(ctxTask.serverId, ctxTask.brainSession, {
-            taskId: ctxTask.taskId,
-            title: ctxTask.title,
-            status: ctxTask.status,
-          }),
-        });
+        if (ctxCanOpenSession) {
+          items.push({
+            id: 'open-session',
+            label: t('taskMode.enter_session', 'Open session'),
+            testId: `task-mode-ctx-open-${ctxTask.taskId}`,
+            onSelect: () => onJumpToSession(ctxTask.serverId, ctxTask.brainSession, {
+              taskId: ctxTask.taskId,
+              title: ctxTask.title,
+              status: ctxTask.status,
+            }),
+          });
+        }
         if (ctxCanSend) {
           items.push({
             id: 'reply',
@@ -4876,6 +5216,7 @@ export function GlobalTaskModeView({
             statusLabel={statusLabel}
             executorDisplay={executorDisplay}
             auditorDisplay={auditorDisplay}
+            canOpenSession={canOpenTaskSession(liveTask)}
             onClose={() => setBriefModalState(null)}
             onJumpToSession={onJumpToSession}
           />

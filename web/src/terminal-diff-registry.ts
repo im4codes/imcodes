@@ -53,4 +53,9 @@ export class TerminalDiffRegistry {
   size(sessionName: string): number {
     return this.bySession.get(sessionName)?.size ?? 0;
   }
+
+  /** Remove all registered handlers across all sessions (account reset / logout). */
+  clear(): void {
+    this.bySession.clear();
+  }
 }

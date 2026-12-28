@@ -28,6 +28,7 @@ import {
   type TtsResponseFormat,
 } from '@shared/tts-config.js';
 import { isNative } from '../native.js';
+import { UiTreeBlocklistSection } from '../components/UiTreeBlocklistSection.js';
 import { hasNativeProPlugin, openNativeProSettings, setNativeProLiveActivityPreferences } from '../pro-extension.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
@@ -2582,6 +2583,8 @@ export function SettingsPage({
                   onPasskeyStatusChanged?.(hasAny);
                 }}
               />
+
+              <UiTreeBlocklistSection />
             </div>
           )}
 

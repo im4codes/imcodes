@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & General Discussion
+    url: https://github.com/im4codes/imcodes/discussions
+    about: Ask questions, share tips, or discuss ideas in GitHub Discussions.

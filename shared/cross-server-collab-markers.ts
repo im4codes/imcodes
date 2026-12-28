@@ -39,6 +39,8 @@ export interface CollabJumpTarget {
   serverName?: string | null;
   sessionName?: string | null;
   project?: string | null;
+  /** When true, known-but-offline servers emit the unavailable notification instead of navigating. */
+  requireOnline?: boolean;
 }
 
 const HEADER_PREFIX = '[From machine: ';

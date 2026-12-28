@@ -33,10 +33,12 @@ import {
   workspaceAggregateItemKey,
   WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE,
   hashWorkspaceServerId,
+  isWorkspaceAggregateTabUnavailableForShare,
   resolveWorkspaceAggregateServerColors,
   toggleWorkspaceAggregateItem,
   writeWorkspaceAggregateLastTarget,
   writeWorkspaceAggregateViewActive,
+  workspaceAggregateExternalServerKey,
 } from '../src/workspace-aggregate.js';
 
 function makeServer(overrides: Partial<UnifiedServerItem> & { id: string; name: string }): UnifiedServerItem {
@@ -1063,5 +1065,171 @@ describe('resolveWorkspaceAggregateNavigationTarget', () => {
       isKnownSharedServer: true,
       failedTarget: { serverId: 'srv-shared', sessionName: 'deck_shared_b' },
     })).toBe(false);
+  });
+
+  it('supports multi-relay composite keys, tab IDs, backwards compatibility, and externalRelayUnsupported on plain web', () => {
+    const primaryRelay = 'https://relay-primary.example';
+    const extRelay = 'https://relay-b.example';
+
+    // Primary format stays byte-for-byte identical
+    expect(workspaceAggregateItemKey('srv-1', 'deck_cd_brain')).toBe('srv-1\0deck_cd_brain');
+    expect(workspaceAggregateItemKey('srv-1', 'deck_cd_brain', primaryRelay, primaryRelay)).toBe('srv-1\0deck_cd_brain');
+    expect(encodeWorkspaceAggregateTabId('srv-1', 'deck_cd_brain', primaryRelay, primaryRelay)).toBe('srv-1::deck_cd_brain');
+    expect(decodeWorkspaceAggregateTabId('srv-1::deck_cd_brain')).toEqual({ serverId: 'srv-1', sessionName: 'deck_cd_brain' });
+
+    // External format never collides with same serverId/sessionName
+    const extKey = workspaceAggregateItemKey('srv-1', 'deck_cd_brain', extRelay, primaryRelay);
+    expect(extKey).toBe('relay:https://relay-b.example\0srv-1\0deck_cd_brain');
+    const extTabId = encodeWorkspaceAggregateTabId('srv-1', 'deck_cd_brain', extRelay, primaryRelay);
+    expect(extTabId).toBe(`relay::${encodeURIComponent(extRelay)}::srv-1::deck_cd_brain`);
+    expect(decodeWorkspaceAggregateTabId(extTabId)).toEqual({
+      relayUrl: extRelay,
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+    });
+    expect(decodeWorkspaceAggregateTabId('relay::only-two-parts::x')).toBeNull();
+
+    let items = normalizeWorkspaceAggregateItems([
+      { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: primaryRelay, label: 'Primary' },
+      { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: extRelay, relayLabel: 'Relay B', label: 'External' },
+    ], primaryRelay);
+    expect(items).toHaveLength(2);
+    expect(items[0]?.relayUrl).toBeUndefined();
+    expect(items[1]).toMatchObject({ relayUrl: extRelay, relayLabel: 'Relay B' });
+
+    expect(hasWorkspaceAggregateItem(items, 'srv-1', 'deck_cd_brain', undefined, primaryRelay)).toBe(true);
+    expect(hasWorkspaceAggregateItem(items, 'srv-1', 'deck_cd_brain', extRelay, primaryRelay)).toBe(true);
+    expect(hasWorkspaceAggregateItem(items, 'srv-1', 'deck_cd_brain', 'https://relay-c.example', primaryRelay)).toBe(false);
+
+    // Toggling/removing external item leaves primary intact
+    const toggled = toggleWorkspaceAggregateItem(items, {
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      relayUrl: extRelay,
+    }, primaryRelay);
+    expect(toggled.added).toBe(false);
+    expect(toggled.items).toHaveLength(1);
+    expect(toggled.items[0]?.label).toBe('Primary');
+
+    // Reordering external + primary items
+    items = reorderWorkspaceAggregateItems(
+      items,
+      { serverId: 'srv-1', sessionName: 'deck_cd_brain', relayUrl: extRelay },
+      { serverId: 'srv-1', sessionName: 'deck_cd_brain' },
+      false,
+      primaryRelay,
+    );
+    expect(items[0]?.relayUrl).toBe(extRelay);
+
+    // Plain web browser flags external tab gracefully as unsupported
+    const primaryServer = makeServer({ id: 'srv-1', name: 'Local Srv' });
+    const webTabs = resolveWorkspaceAggregateTabs({
+      items,
+      servers: [primaryServer],
+      brains: [],
+      activeServerId: 'srv-1',
+      activeServerSessions: [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'claude-code', state: 'running' } as SessionInfo],
+      activeServerSessionsLoaded: true,
+      primaryRelayUrl: primaryRelay,
+      multiRelaySupported: false,
+    });
+    expect(webTabs[0]).toMatchObject({
+      relayUrl: extRelay,
+      isExternalRelay: true,
+      externalRelayUnsupported: true,
+      serverOnline: false,
+      serverMissing: true,
+      sessionMissing: true,
+      state: 'unknown',
+    });
+    expect(isWorkspaceAggregateTabUnavailableForShare(webTabs[0])).toBe(true);
+    expect(shouldHoldWorkspaceAggregateTargetForDiscovery({
+      tab: webTabs[0],
+      sharedEntriesLoaded: false,
+      sharedDiscoveryRetryPending: true,
+      isKnownSharedServer: true,
+    })).toBe(false);
+    expect(webTabs[1]).toMatchObject({
+      isExternalRelay: false,
+      state: 'running',
+    });
+
+    // Supported client resolves external server + cached session without leaking primary activeServerSessions
+    const extTabs = resolveWorkspaceAggregateTabs({
+      items,
+      servers: [primaryServer],
+      brains: [],
+      activeServerId: 'srv-1',
+      activeServerSessions: [{ name: 'deck_cd_brain', project: 'cd', role: 'brain', agentType: 'claude-code', state: 'running' } as SessionInfo],
+      activeServerSessionsLoaded: true,
+      externalRelayServers: new Map([[extRelay, [makeServer({ id: 'srv-1', name: 'Ext Srv' })]]]),
+      externalRelayCachedSessions: new Map([[
+        workspaceAggregateExternalServerKey(extRelay, 'srv-1'),
+        [{ name: 'deck_cd_brain', project: 'ext-proj', role: 'brain', agentType: 'codex-sdk', state: 'idle' } as SessionInfo],
+      ]]),
+      primaryRelayUrl: primaryRelay,
+      multiRelaySupported: true,
+    });
+    expect(extTabs[0]).toMatchObject({
+      isExternalRelay: true,
+      serverName: 'Ext Srv',
+      serverOnline: true,
+      project: 'ext-proj',
+      agentType: 'codex-sdk',
+      state: 'idle',
+    });
+  });
+
+  it('rejects parentless legacy sub-sessions when requirePinnedParent is true while keeping default deck:navigate attachment', () => {
+    const items = [
+      { serverId: 'srv-1', sessionName: 'deck_alpha_brain', addedAt: 1 },
+    ];
+    const subSessions = [
+      { id: 'orphan1', sessionName: 'deck_sub_orphan1', parentSession: null },
+      { id: 'pinned1', sessionName: 'deck_sub_pinned1', parentSession: 'deck_alpha_brain' },
+    ];
+
+    // Default behavior preserved (attaches parentless sub-session to active pinned main tab)
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_orphan1',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+    })).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: 'deck_sub_orphan1',
+    });
+
+    // Collab jump with requirePinnedParent: true rejects parentless sub-session
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_orphan1',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+      requirePinnedParent: true,
+    })).toBeNull();
+
+    // Explicit pinned parent still matches under requirePinnedParent: true
+    expect(resolveWorkspaceAggregateNavigationTarget({
+      items,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_pinned1',
+      subSessions,
+      inAggregateView: true,
+      activeMainSessionName: 'deck_alpha_brain',
+      preferWorkspaceAggregate: true,
+      requirePinnedParent: true,
+    })).toEqual({
+      serverId: 'srv-1',
+      mainSessionName: 'deck_alpha_brain',
+      subSessionName: 'deck_sub_pinned1',
+    });
   });
 });

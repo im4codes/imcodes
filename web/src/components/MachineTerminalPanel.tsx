@@ -229,6 +229,8 @@ export function MachineTerminalSession({
   const [mobileKeyboardMaxHeight, setMobileKeyboardMaxHeight] = useState<number | null>(null);
   const [standaloneCompactKeyboard, setStandaloneCompactKeyboard] = useState(false);
   const sessionRootRef = useRef<HTMLDivElement>(null);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
   const mobileKeyboardOpenRef = useRef(false);
   mobileKeyboardOpenRef.current = mobileKeyboardOpen;
 
@@ -253,20 +255,20 @@ export function MachineTerminalSession({
     skipClueForKeyRef.current?.key === shellKey
     && skipClueForKeyRef.current?.generation === generation;
 
-  const initialClue = useMemo(() => {
-    if (!reattachCapable || shouldSkipClue) return null;
-    return readMachineTerminalRecoveryClue({
-      recoveryKey,
-      serverId: machine.serverId,
-      accountScope,
-      shell,
-    });
+  const { initialClue, terminalId } = useMemo(() => {
+    const clue = reattachCapable && !shouldSkipClue
+      ? readMachineTerminalRecoveryClue({
+          recoveryKey,
+          serverId: machine.serverId,
+          accountScope,
+          shell,
+        })
+      : null;
+    return {
+      initialClue: clue,
+      terminalId: clue?.terminalId ?? createMachineTerminalId(),
+    };
   }, [accountScope, generation, machine.serverId, reattachCapable, recoveryKey, shell, shouldSkipClue]);
-
-  const terminalId = useMemo(
-    () => initialClue?.terminalId ?? createMachineTerminalId(),
-    [machine.serverId, shell, generation], // eslint-disable-line react-hooks/exhaustive-deps
-  );
 
   const wsRef = useRef<WsClient | null>(null);
   const statusRef = useRef<MachineTerminalStatus>(status);
@@ -333,7 +335,10 @@ export function MachineTerminalSession({
     const clamped = clampMachineTerminalDims(dims.cols, dims.rows);
     const requestId = `req_${terminalId}`;
 
-    const isPendingResumableOpen = resumableRequestedRef.current && openSentRef.current && statusRef.current === 'reconnecting';
+    const isPendingResumableOpen =
+      resumableRequestedRef.current
+      && openSentRef.current
+      && statusRef.current === 'reconnecting';
     if ((resumableRef.current || isPendingResumableOpen) && (sessionIdRef.current || openedOnceRef.current || isPendingResumableOpen)) {
       if (attachInFlightRef.current && !forceSnapshot) return;
       if (typeof ws.attachMachineTerminal !== 'function') return;
@@ -1009,12 +1014,18 @@ export function MachineTerminalSession({
       }
     }, 500);
 
-    const handlePageHide = () => {
+    let windowClosedSent = false;
+    const handlePageHide = (event: PageTransitionEvent) => {
       if (gen !== activeGenRef.current) return;
-      if (resumableRef.current || (reattachCapable && !legacyOpenFallbackRef.current)) {
+      const isResumableSession = resumableRef.current || (reattachCapable && !legacyOpenFallbackRef.current);
+      if (isResumableSession) {
         unloadingRef.current = true;
         return;
       }
+      if (event.persisted) return;
+      unloadingRef.current = true;
+      if (windowClosedSent) return;
+      windowClosedSent = true;
       closedManuallyRef.current = true;
       ws.closeMachineTerminal(terminalId, 'window_closed');
     };
@@ -1027,7 +1038,6 @@ export function MachineTerminalSession({
       }
     };
     window.addEventListener('pagehide', handlePageHide);
-    window.addEventListener('beforeunload', handlePageHide);
     window.addEventListener('pageshow', handlePageShow);
 
     ws.connect();
@@ -1044,7 +1054,6 @@ export function MachineTerminalSession({
       triggerAttachRef.current = null;
       resetSessionActionRef.current = null;
       window.removeEventListener('pagehide', handlePageHide);
-      window.removeEventListener('beforeunload', handlePageHide);
       window.removeEventListener('pageshow', handlePageShow);
       closedManuallyRef.current = true;
       openedRef.current = false;
@@ -1104,10 +1113,10 @@ export function MachineTerminalSession({
   const targetPlatform = resolveRemoteDesktopTargetPlatform(machine.os);
 
   useEffect(() => {
-    if (!isMobile || readOnly) {
+    if (!isMobile || status === 'exited' || status === 'error' || !wsConnected) {
       setMobileKeyboardOpen(false);
     }
-  }, [isMobile, readOnly]);
+  }, [isMobile, status, wsConnected]);
 
   useLayoutEffect(() => {
     if (!showMobileKeyboard) {
@@ -1225,7 +1234,7 @@ export function MachineTerminalSession({
       ...(reattachCapable
         ? {
             requestSnapshot: () => {
-              if (!isActiveSession() || closedManuallyRef.current) return;
+              if (!isActiveSession() || !isActiveRef.current || closedManuallyRef.current) return;
               if (statusRef.current === 'open') {
                 triggerAttachRef.current?.(true);
               }
@@ -1257,15 +1266,32 @@ export function MachineTerminalSession({
 
   const handleReconnect = useCallback(() => {
     recoveryGuardRef.current = { key: shellKey, openTried: false, retriedSessions: new Set() };
+    const isResumableInFlight = resumableRef.current || (resumableRequestedRef.current && openSentRef.current);
     if (
-      statusRef.current === 'reconnecting'
-      && (resumableRef.current || (resumableRequestedRef.current && openSentRef.current))
+      isResumableInFlight
+      && (
+        statusRef.current === 'reconnecting'
+        || statusRef.current === 'opening'
+        || (statusRef.current === 'connecting' && resumableRef.current)
+      )
     ) {
       if (wsRef.current?.connected) {
+        if (statusRef.current === 'opening') {
+          statusRef.current = 'reconnecting';
+          setStatus('reconnecting');
+        }
         triggerAttachRef.current?.(false);
       } else {
         wsRef.current?.connect();
       }
+      return;
+    }
+    if (
+      (statusRef.current === 'connecting' || statusRef.current === 'opening')
+      && reattachCapable
+      && !legacyOpenFallbackRef.current
+    ) {
+      resetSessionActionRef.current?.();
       return;
     }
     clearMachineTerminalRecoveryClue({
@@ -1277,7 +1303,7 @@ export function MachineTerminalSession({
     skipClueForKeyRef.current = { key: shellKey, generation: generation + 1 };
     statusRef.current = 'connecting';
     setGeneration((g) => g + 1);
-  }, [accountScope, generation, machine.serverId, recoveryKey, shell, shellKey]);
+  }, [accountScope, generation, machine.serverId, reattachCapable, recoveryKey, shell, shellKey]);
 
   const handleResetSession = useCallback(() => {
     resetSessionActionRef.current?.();
@@ -1498,6 +1524,7 @@ export function MachineTerminalSession({
           active={true}
           autoFocus={!isMobile && isActive}
           mobileInput={false}
+          desktopPasteShortcut={!isMobile && !readOnly}
           onMobileTap={isMobile && !readOnly && !showMobileKeyboard ? handleOpenMobileKeyboard : undefined}
           readOnly={readOnly}
           onFocusFn={(fn) => { focusTerminalRef.current = fn; }}

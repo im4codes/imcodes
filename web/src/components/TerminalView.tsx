@@ -14,6 +14,8 @@ import { useUiScale } from '../ui-scale.js';
 import { resolveTerminalTheme, useAppTheme } from '../theme.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { applyDiffToRows, fullFrameWriteFromDiff, isRenderableLineIndex, resolveDiffRows } from '../terminal-frame.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 import { hasDomBlockingOverlay, matchesDesktopTerminalPasteShortcut, matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
 
 export interface TerminalTransport {
@@ -31,10 +33,16 @@ interface Props {
   sessionName: string;
   ws: WsClient | null;
   connected?: boolean;
+  /** Optional server scope used for defense-in-depth WS target checks. */
+  serverId?: string;
+  /** Optional external relay origin used for defense-in-depth WS target checks. */
+  externalRelayOrigin?: string | null;
   /** Optional custom transport (used for controlled-node machine PTYs instead of tmux session). */
   transport?: TerminalTransport;
   /** When false, keep the terminal mounted but pause expensive live work. */
   active?: boolean;
+  /** When false, keep live diff/raw rendering active while gating input, paste, resize, and auto-focus. Defaults to `active`. */
+  focused?: boolean;
   /** When false, do not auto-focus the terminal on desktop mount (for previews/pinned/background views). */
   autoFocus?: boolean;
   /** Optimize for embedded preview cards: coalesce raw writes and reduce idle work. */
@@ -118,7 +126,15 @@ export function joinWrappedTerminalSelection(selection: string, continuationRows
   return joined;
 }
 
-export function TerminalView({ sessionName, ws, connected, transport, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, onMobileTap, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
+export function TerminalView({ sessionName, ws, connected, serverId, externalRelayOrigin: externalRelayOriginProp, transport, active = true, focused: focusedProp, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, onMobileTap, desktopPasteShortcut = false, readOnly = false, readOnlyHint, onRestart }: Props) {
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const matchedWs = ws && (!serverId && normalizedPropRelayOrigin === undefined
+    ? true
+    : doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin))
+    ? ws
+    : null;
   const { t } = useTranslation();
   const { resolved: resolvedTheme } = useAppTheme();
   const resolvedThemeRef = useRef(resolvedTheme);
@@ -127,12 +143,15 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const linesRef = useRef<string[]>([]);
-  const wsRef = useRef(ws);
-  wsRef.current = ws;
+  const wsRef = useRef(matchedWs);
+  wsRef.current = matchedWs;
   const transportRef = useRef(transport);
   transportRef.current = transport;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const focused = focusedProp ?? active;
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
   const autoFocusRef = useRef(autoFocus);
   autoFocusRef.current = autoFocus;
   const previewRef = useRef(preview);
@@ -151,6 +170,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       isMobileRef.current
       || previewRef.current
       || !activeRef.current
+      || !focusedRef.current
       || autoFocusRef.current === false
       || readOnlyRef.current
       || !el
@@ -242,6 +262,15 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   const globalFontDeltaRef = useRef(globalFontDelta);
   globalFontDeltaRef.current = globalFontDelta;
 
+  const fitIfVisible = useCallback((): boolean => {
+    if (!activeRef.current) return false;
+    const fit = fitRef.current;
+    const el = containerRef.current;
+    if (!fit || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return false;
+    fit.fit();
+    return true;
+  }, []);
+
   useEffect(() => {
     let rafId = 0;
     const syncPlatform = () => {
@@ -256,9 +285,9 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
         term.options.lineHeight = nextScale ? 1.45 : 1.4;
         term.options.scrollback = nextMobile ? (previewRef.current ? 400 : 1200) : (previewRef.current ? 2000 : 5000);
         term.options.disableStdin = Boolean(readOnlyRef.current) || (nextMobile && !mobileInput);
-        fitRef.current?.fit();
+        fitIfVisible();
         cancelAnimationFrame(rafId);
-        rafId = requestAnimationFrame(() => fitRef.current?.fit());
+        rafId = requestAnimationFrame(() => { fitIfVisible(); });
       }
     };
     syncPlatform();
@@ -267,7 +296,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       cancelAnimationFrame(rafId);
       unsubscribe();
     };
-  }, [mobileInput, readOnly, globalFontDelta, uiScale]);
+  }, [fitIfVisible, mobileInput, readOnly, globalFontDelta, uiScale]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -532,12 +561,14 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
         doFit();
         if (!fitDone) requestFrame(() => { doFit(); });
       });
-      // Fallback: force a fit after 400ms for slow mobile renders
+      // Fallback: fit only if container is visible with positive dimensions,
+      // while still firing onReady so hidden transports do not stall.
       fitTimer = setTimeout(() => {
         if (!activeRef.current) return;
         if (!fitDone) {
-          fitAddon.fit();
-          fitDone = true;
+          if (fitIfVisible()) {
+            fitDone = true;
+          }
           notifyReadyOnce();
         }
       }, 400);
@@ -550,7 +581,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     // This prevents keys from going to the terminal in chat mode even if
     // xterm's hidden textarea still has focus.
     term.onData((data) => {
-      if (!data || readOnlyRef.current) return;
+      if (!data || readOnlyRef.current || !activeRef.current || !focusedRef.current) return;
       const el = containerRef.current;
       if (el && el.clientWidth === 0 && el.clientHeight === 0) return;
       if (transportRef.current) {
@@ -563,6 +594,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     const handlePaste = (ev: ClipboardEvent) => {
       const el = containerRef.current;
       if (!el || (el.clientWidth === 0 && el.clientHeight === 0)) return;
+      if (!activeRef.current || !focusedRef.current) return;
       ev.preventDefault();
       ev.stopPropagation();
       if (readOnlyRef.current) return;
@@ -582,6 +614,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     // to keep tmux uncramped. Sending xterm's tiny hidden-container dimensions
     // would override that and shrink the tmux session.
     term.onResize(({ cols, rows }) => {
+      if (!activeRef.current || !focusedRef.current) return;
       const el = containerRef.current;
       if (!el || el.clientWidth === 0 || el.clientHeight === 0) return; // hidden
       if (transportRef.current) {
@@ -848,6 +881,10 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       if (testWindow.__imcShellTerminal === term) delete testWindow.__imcShellTerminal;
       if (testWindow.__imcShellTerminals?.[sessionName] === term) delete testWindow.__imcShellTerminals[sessionName];
       if (fitTimer) clearTimeout(fitTimer);
+      if (scrollHideTimerRef.current) {
+        clearTimeout(scrollHideTimerRef.current);
+        scrollHideTimerRef.current = null;
+      }
       cancelPendingFit();
       discardPendingRaw();
       containerRef.current?.removeEventListener('paste', handlePaste, { capture: true });
@@ -873,14 +910,14 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     const el = containerRef.current;
     const hidden = !el || el.clientWidth === 0 || el.clientHeight === 0; // hidden (chat mode)
     const term = termRef.current;
-    const ws = wsRef.current;
+    const currentWs = wsRef.current;
     const t = transportRef.current;
-    if (term && (t || ws)) {
-      // Dimensions only when visible: a hidden container reports 0x0 and the
-      // parent pins its own fallback size meanwhile.
-      if (!hidden) {
+    if (term && (t || currentWs)) {
+      // Dimensions only when visible and focused: a hidden container reports 0x0
+      // and an unfocused visible window must not fight the active viewer's size.
+      if (!hidden && focusedRef.current) {
         if (t) t.sendResize(term.cols, term.rows);
-        else ws?.sendResize(sessionName, term.cols, term.rows);
+        else currentWs?.sendResize(sessionName, term.cols, term.rows);
       }
       // The snapshot is requested either way. A view that is (re)mounted while
       // hidden used to skip it, and nothing else repaints it: a re-mount inside
@@ -890,26 +927,51 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       // or stale until the next byte happened to redraw it.
       try {
         if (t) t.requestSnapshot?.();
-        else ws?.sendSnapshotRequest(sessionName);
+        else currentWs?.sendSnapshotRequest(sessionName);
       } catch { /* ignore */ }
     }
-  }, [active, connected, sessionName, transport]);
+  }, [active, connected, sessionName, transport, matchedWs]);
 
-  // Restore desktop xterm focus whenever this view becomes active + autoFocus (initial mount,
+  // When a visible unfocused terminal regains focus, sync its current visible
+  // dimensions back to tmux/PTY so the remote size matches this focused viewer.
+  const prevFocusedRef = useRef(focused);
+  useEffect(() => {
+    const regainedFocus = !prevFocusedRef.current && focused;
+    prevFocusedRef.current = focused;
+    if (!regainedFocus || !connected || !active) return;
+    const el = containerRef.current;
+    const term = termRef.current;
+    if (!term || !el || el.clientWidth <= 0 || el.clientHeight <= 0) return;
+    const t = transportRef.current;
+    const currentWs = wsRef.current;
+    if (!t && !currentWs) return;
+    fitIfVisible();
+    if (t) t.sendResize(term.cols, term.rows);
+    else currentWs?.sendResize(sessionName, term.cols, term.rows);
+  }, [active, connected, fitIfVisible, focused, sessionName, transport, matchedWs]);
+
+  // Restore desktop xterm focus whenever this view becomes active + focused + autoFocus (initial mount,
   // retained SubSessionWindow reactivation, or viewMode switch), without stealing focus from
   // a modal dialog or an active composer inside the same window/pane.
   useEffect(() => {
-    if (isMobile || preview || readOnly || !active || autoFocus === false) return;
-    requestFrame(() => {
+    if (isMobile || preview || readOnly || !active || !focused || autoFocus === false) return;
+    const handle = requestFrame(() => {
       focusTerminalIfEligible();
     });
-  }, [active, autoFocus, focusTerminalIfEligible, isMobile, preview, readOnly, sessionName]);
+    return () => {
+      if (typeof cancelAnimationFrame === 'function' && typeof handle === 'number') {
+        cancelAnimationFrame(handle);
+      } else {
+        clearTimeout(handle as ReturnType<typeof setTimeout>);
+      }
+    };
+  }, [active, autoFocus, focused, focusTerminalIfEligible, isMobile, preview, readOnly, sessionName]);
 
   // Raw PTY bytes: feed directly into xterm.js.
   // Use useEffect so cleanup properly unsubscribes this specific handler instance,
   // allowing multiple TerminalViews for the same session (e.g. preview card + window).
   useEffect(() => {
-    if ((!transport && !ws) || !active) return;
+    if ((!transport && !matchedWs) || !active) return;
     streamTruncatedRef.current = false;
     const generation = ++rawSubscriptionGenerationRef.current;
     const guardedRawWrite = (data: Uint8Array) => {
@@ -918,13 +980,13 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     };
     const unsub = transport
       ? transport.onRawOutput(guardedRawWrite)
-      : ws!.onTerminalRaw(sessionName, guardedRawWrite);
+      : matchedWs!.onTerminalRaw(sessionName, guardedRawWrite);
     const unsubReplay = transport?.onRawReplay
       ? transport.onRawReplay((data) => {
           if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
           writeTerminal(data, true, true, true);
         })
-      : ws?.onTerminalRawReplay?.(sessionName, (data) => {
+      : matchedWs?.onTerminalRawReplay?.(sessionName, (data) => {
           if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
           writeTerminal(data, true, true, true);
         });
@@ -935,13 +997,13 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       streamTruncatedRef.current = false;
       discardPendingRaw();
     };
-  }, [active, discardPendingRaw, enqueueRawWrite, writeTerminal, ws, sessionName, transport]);
+  }, [active, discardPendingRaw, enqueueRawWrite, writeTerminal, matchedWs, sessionName, transport]);
 
   // Handle terminal.stream_reset — reset xterm state so stale ANSI doesn't corrupt (Task 5.4)
   useEffect(() => {
-    if (!ws || !active || typeof ws.onMessage !== 'function') return;
+    if (!matchedWs || !active || typeof matchedWs.onMessage !== 'function') return;
     const generation = ++controlSubscriptionGenerationRef.current;
-    const unsub = ws.onMessage((msg) => {
+    const unsub = matchedWs.onMessage((msg) => {
       if (generation !== controlSubscriptionGenerationRef.current || !activeRef.current) return;
       if (msg.type === TERMINAL_CONTROL.RECOVERY_EXHAUSTED && msg.session === sessionName) {
         setRecoveryError(true);
@@ -949,6 +1011,8 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       }
       if (msg.type === TERMINAL_CONTROL.STREAM_RESET && msg.session === sessionName) {
         discardPendingRaw();
+        writeGenerationRef.current += 1;
+        terminalWriteInFlightRef.current = false;
         termRef.current?.reset();
         linesRef.current = [];
         // The picture can no longer be trusted. Painting the raw bytes that keep
@@ -962,7 +1026,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       unsub();
       if (controlSubscriptionGenerationRef.current === generation) controlSubscriptionGenerationRef.current++;
     };
-  }, [active, beginResync, discardPendingRaw, ws, sessionName]);
+  }, [active, beginResync, discardPendingRaw, matchedWs, sessionName]);
 
   const applyDiff = useCallback((diff: TerminalDiff) => {
     if (!activeRef.current) return;
@@ -1102,8 +1166,8 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
           if (!readOnly) termRef.current?.focus();
         }}
         onClick={isMobile ? undefined : () => {
-          fitRef.current?.fit();
-          if (!readOnly) termRef.current?.focus();
+          fitIfVisible();
+          if (!readOnly && focusedRef.current) termRef.current?.focus();
         }}
         onTouchStart={isMobile ? (e) => {
           isTouchingRef.current = true;

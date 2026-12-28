@@ -5,6 +5,7 @@ import {
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
   type GlobalTaskServerFrame,
 } from '../../shared/global-task-mode.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
 import type { Database } from '../src/db/client.js';
 import {
   getGlobalTaskSummaryForServerTask,
@@ -2433,35 +2434,41 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
     const snap = await listGlobalTaskSnapshotForUser(db, 'member-proj-part');
     const byId = new Map(snap.servers.map((s) => [s.id, s]));
 
-    // 1. Full org_oversight + participant session_share: keeps scope=full, accessScope=org_oversight, shareRole=viewer, per-session role, and sets hasDirectShare=true
+    // 1. Full org_oversight + participant session_share: keeps scope=full, accessScope=org_oversight, shareRole=viewer, per-session role, and sets hasDirectShare=true + provenance
     expect(byId.get('srv-mixed-part')).toMatchObject({
       id: 'srv-mixed-part',
       scope: 'full',
       accessScope: 'org_oversight',
       shareRole: 'viewer',
       hasDirectShare: true,
+      hasOrgOversight: true,
+      directSharedBrainSessions: ['deck_projA_brain'],
       sessionRoles: { deck_projA_brain: 'participant' },
     });
     expect(byId.get('srv-mixed-part')?.allowedBrainSessions).toBeUndefined();
 
-    // 2. Full org_oversight + equal-level viewer session_share: still preserves hasDirectShare=true without changing scope/shareRole
+    // 2. Full org_oversight + equal-level viewer session_share: preserves hasDirectShare=true and directSharedBrainSessions without changing scope/shareRole
     expect(byId.get('srv-mixed-view')).toMatchObject({
       id: 'srv-mixed-view',
       scope: 'full',
       accessScope: 'org_oversight',
       shareRole: 'viewer',
       hasDirectShare: true,
+      hasOrgOversight: true,
+      directSharedBrainSessions: ['deck_viewA_brain'],
     });
     expect(byId.get('srv-mixed-view')?.sessionRoles).toBeUndefined();
 
-    // 3. Pure org_oversight: hasDirectShare remains absent
+    // 3. Pure org_oversight: hasDirectShare remains absent, hasOrgOversight=true
     expect(byId.get('srv-org-only')).toMatchObject({
       id: 'srv-org-only',
       scope: 'full',
       accessScope: 'org_oversight',
       shareRole: 'viewer',
+      hasOrgOversight: true,
     });
     expect(byId.get('srv-org-only')?.hasDirectShare).toBeUndefined();
+    expect(byId.get('srv-org-only')?.directSharedBrainSessions).toBeUndefined();
 
     // Sibling project on srv-mixed-part MUST NOT be elevated to participant
     const tasksById = new Map(snap.tasks.map((t) => [t.taskId, t]));
@@ -2702,6 +2709,307 @@ describe('global-task-mode shared participant/viewer & enterprise plugin seam', 
       expect(sentFrames.get('member-proj-part')).toHaveLength(0);
       expect(sentFrames.get('admin-1')).toHaveLength(0);
       expect(sentFrames.get('outsider-1')).toHaveLength(0);
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+      await hub.stop();
+    }
+  });
+
+  it('sanitizes groupAncestors, tags owner servers without ownerLabel, resolves users fallback ownerLabel, and propagates metadata via hub', async () => {
+    const now = Date.now();
+    const servers = new Map([
+      ['srv-own', { id: 'srv-own', name: 'Own Host', user_id: 'viewer-1', status: 'online', node_role: NODE_ROLE.FULL, revoked_at: null }],
+      ['srv-other', { id: 'srv-other', name: 'Other Host', user_id: 'owner-2', status: 'online', node_role: NODE_ROLE.FULL, revoked_at: null }],
+      ['srv-plugin-owner', { id: 'srv-plugin-owner', name: 'Plugin Host', user_id: 'owner-3', status: 'online', node_role: NODE_ROLE.FULL, revoked_at: null }],
+    ]);
+    const users = new Map([
+      ['viewer-1', { id: 'viewer-1', status: 'active', display_name: 'Viewer Self', username: 'viewer1' }],
+      ['owner-2', { id: 'owner-2', status: 'active', display_name: 'Alice Chen', username: 'alice' }],
+      ['owner-3', { id: 'owner-3', status: 'active', display_name: 'Bob DB', username: 'bob' }],
+    ]);
+    const db = {
+      query: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM servers WHERE user_id = $1')) {
+          return [...servers.values()].filter((s) => s.user_id === String(params[0])) as T[];
+        }
+        if (sql.includes('FROM servers WHERE id = ANY($1::text[])')) {
+          const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+          return ids.map((id) => servers.get(id)).filter(Boolean) as T[];
+        }
+        if (sql.includes('FROM users') && sql.includes('ANY($1::text[])')) {
+          const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+          return ids.map((id) => users.get(id)).filter(Boolean) as T[];
+        }
+        return [] as T[];
+      },
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM users WHERE id = $1')) {
+          return (users.get(String(params[0])) ?? null) as T | null;
+        }
+        return null as T | null;
+      },
+      execute: async () => ({ changes: 0 }),
+    } as unknown as Database;
+
+    const manyAncestors = [
+      { id: ' root ', name: ' Company ' },
+      { id: 'root', name: 'Dup Root' },
+      { id: 'grp-pay', name: 'Self Skip' },
+      ...Array.from({ length: 20 }, (_, i) => ({ id: `lvl-${i}`, name: i === 0 ? '  ' : `Level ${i}` })),
+    ];
+
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-meta',
+      resolveGlobalTaskExtraAccess: async () => [
+        {
+          serverId: 'srv-own',
+          scope: 'full',
+          groupId: 'grp-own',
+          groupName: 'Personal',
+          ownerLabel: 'Should Not Appear',
+        },
+        {
+          serverId: 'srv-other',
+          scope: 'full',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: manyAncestors,
+        },
+        {
+          serverId: 'srv-plugin-owner',
+          scope: 'full',
+          groupId: 'grp-ops',
+          groupName: 'Ops',
+          ownerLabel: 'Plugin Owner',
+        },
+      ],
+    } as never);
+
+    try {
+      const snap = await listGlobalTaskSnapshotForUser(db, 'viewer-1');
+      const byId = new Map(snap.servers.map((s) => [s.id, s]));
+
+      expect(byId.get('srv-own')?.groupId).toBe('grp-own');
+      expect(byId.get('srv-own')?.groupName).toBe('Personal');
+      expect(byId.get('srv-own')?.ownerLabel).toBeUndefined();
+
+      const other = byId.get('srv-other')!;
+      expect(other.ownerLabel).toBe('Alice Chen');
+      expect(other.groupAncestors).toHaveLength(16);
+      expect(other.groupAncestors?.[0]).toEqual({ id: 'root', name: 'Company' });
+      expect(other.groupAncestors?.[1]).toEqual({ id: 'lvl-0', name: 'lvl-0' });
+      expect(other.groupAncestors?.some((a) => a.id === 'grp-pay')).toBe(false);
+
+      expect(byId.get('srv-plugin-owner')?.ownerLabel).toBe('Plugin Owner');
+
+      const hub = new GlobalTaskHub();
+      const sent: Array<Record<string, unknown>> = [];
+      const ws = {
+        readyState: 1,
+        bufferedAmount: 0,
+        send: (raw: string) => { sent.push(JSON.parse(raw)); },
+        close: vi.fn(),
+        on: vi.fn(),
+      } as unknown as WebSocket;
+      try {
+        await hub.handleConnection(ws, 'viewer-1', db);
+        sent.length = 0;
+        await hub.notifyTaskUpdated(db, 'srv-other', 'tsk_meta_1', {
+          serverId: 'srv-other',
+          serverName: 'Other Host',
+          serverOnline: true,
+          projectName: 'pay',
+          brainSession: 'deck_pay_brain',
+          brainLabel: 'Pay',
+          taskId: 'tsk_meta_1',
+          title: 'Meta propagation',
+          status: 'working',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now,
+          updatedAt: now,
+          isTerminal: false,
+          needsAttention: false,
+        });
+        expect(sent).toHaveLength(1);
+        expect((sent[0] as { task?: { ownerLabel?: string; groupAncestors?: Array<{ id: string }> } }).task?.ownerLabel).toBe('Alice Chen');
+        expect((sent[0] as { task?: { groupAncestors?: Array<{ id: string }> } }).task?.groupAncestors).toHaveLength(16);
+      } finally {
+        await hub.stop();
+      }
+    } finally {
+      __setLoadedEnterpriseServerPluginForTests(null);
+    }
+  });
+
+  it('enforces per-session direct-share provenance on BRAIN_STATE and ASK_ANSWER_RESOLVED for mixed, scoped-oversight, and equal-role viewer shares', async () => {
+    const now = Date.now();
+    memDb.servers.set('srv-live-mix', {
+      id: 'srv-live-mix',
+      user_id: 'owner-1',
+      team_id: null,
+      name: 'Live Mix Box',
+      token_hash: 'h',
+      last_heartbeat_at: now,
+      status: 'online',
+      daemon_version: '1.0.0',
+      bound_with_key_id: null,
+      created_at: 1,
+      node_role: 'full',
+      revoked_at: null,
+    });
+    memDb.sessions.push(
+      {
+        id: 'lm-a',
+        server_id: 'srv-live-mix',
+        name: 'deck_projA_brain',
+        project_name: 'projA',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/a',
+        state: 'running',
+        label: 'Proj A',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: 1,
+      },
+      {
+        id: 'lm-b',
+        server_id: 'srv-live-mix',
+        name: 'deck_projB_brain',
+        project_name: 'projB',
+        role: 'brain',
+        agent_type: 'claude-code',
+        agent_version: null,
+        project_dir: '/b',
+        state: 'running',
+        label: 'Proj B',
+        runtime_type: 'transport',
+        provider_id: null,
+        provider_session_id: null,
+        description: null,
+        created_at: 2,
+      },
+    );
+    memDb.users.set('srv-share-user', { id: 'srv-share-user', username: 'srvshare', status: 'active', sessions_valid_after: 0 });
+    memDb.users.set('ovs-scoped-only', { id: 'ovs-scoped-only', username: 'ovsscoped', status: 'active', sessions_valid_after: 0 });
+    memDb.users.set('mixed-scoped', { id: 'mixed-scoped', username: 'mixscoped', status: 'active', sessions_valid_after: 0 });
+    memDb.users.set('mixed-full-view', { id: 'mixed-full-view', username: 'mixfullview', status: 'active', sessions_valid_after: 0 });
+
+    memDb.serverShares.push({
+      id: 'lm-shr-srv',
+      server_id: 'srv-live-mix',
+      target_user_id: 'srv-share-user',
+      role: 'viewer',
+      created_by: 'owner-1',
+      created_at: now - 1000,
+      expires_at: null,
+      revoked_at: null,
+    });
+    memDb.sessionShares.push(
+      {
+        id: 'lm-shr-mix-a',
+        server_id: 'srv-live-mix',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'mixed-scoped',
+        role: 'participant',
+        created_by: 'owner-1',
+        created_at: now - 1000,
+        expires_at: null,
+        revoked_at: null,
+      },
+      {
+        id: 'lm-shr-fv-a',
+        server_id: 'srv-live-mix',
+        session_name: 'deck_projA_brain',
+        target_user_id: 'mixed-full-view',
+        role: 'viewer',
+        created_by: 'owner-1',
+        created_at: now - 1000,
+        expires_at: null,
+        revoked_at: null,
+      },
+    );
+
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-live-provenance',
+      resolveGlobalTaskExtraAccess: async (_db, userId) => {
+        if (userId === 'ovs-scoped-only' || userId === 'mixed-scoped') {
+          return [{ serverId: 'srv-live-mix', scope: 'sessions', allowedBrainSessions: ['deck_projB_brain'] }];
+        }
+        if (userId === 'mixed-full-view') {
+          return [{ serverId: 'srv-live-mix', scope: 'full' }];
+        }
+        return [];
+      },
+    } as never);
+
+    const hub = new GlobalTaskHub();
+    const sentFrames = new Map<string, Array<Record<string, unknown>>>();
+    const makeClient = (userId: string) => {
+      const frames: Array<Record<string, unknown>> = [];
+      sentFrames.set(userId, frames);
+      return {
+        readyState: 1,
+        bufferedAmount: 0,
+        send: (raw: string) => { frames.push(JSON.parse(raw)); },
+        close: vi.fn(),
+        on: vi.fn(),
+      } as unknown as WebSocket;
+    };
+
+    const userIds = ['owner-1', 'srv-share-user', 'ovs-scoped-only', 'mixed-scoped', 'mixed-full-view'];
+    try {
+      for (const uid of userIds) {
+        await hub.handleConnection(makeClient(uid), uid, db);
+      }
+
+      const reset = () => { for (const f of sentFrames.values()) f.length = 0; };
+      const countFor = (uid: string, type: string) => (sentFrames.get(uid) ?? []).filter((f) => f.type === type).length;
+
+      // 1) Session A (direct share for mixed-scoped AND equal-level viewer direct share for mixed-full-view)
+      reset();
+      await hub.notifyBrainState(db, { serverId: 'srv-live-mix', sessionName: 'deck_projA_brain', state: 'idle', ts: now });
+      await hub.notifyAskAnswerResolved(db, {
+        serverId: 'srv-live-mix',
+        item: { sessionName: 'deck_projA_brain', toolUseId: 'tu-a', eventId: 'ev-a', disposition: 'answered', resolvedAt: now },
+      });
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+
+      // 2) Session B (oversight-only for ovs-scoped-only, mixed-scoped, and mixed-full-view)
+      reset();
+      await hub.notifyBrainState(db, { serverId: 'srv-live-mix', sessionName: 'deck_projB_brain', state: 'idle', ts: now + 1 });
+      await hub.notifyAskAnswerResolved(db, {
+        serverId: 'srv-live-mix',
+        item: { sessionName: 'deck_projB_brain', toolUseId: 'tu-b', eventId: 'ev-b', disposition: 'answered', resolvedAt: now + 1 },
+      });
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.BRAIN_STATE)).toBe(0);
+
+      expect(countFor('owner-1', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('srv-share-user', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(1);
+      expect(countFor('ovs-scoped-only', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
+      expect(countFor('mixed-scoped', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
+      expect(countFor('mixed-full-view', GLOBAL_TASK_MODE_MSG.ASK_ANSWER_RESOLVED)).toBe(0);
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
       await hub.stop();

@@ -567,6 +567,8 @@ export interface CollabHistoryRequestFrame {
   kind: SessionHistoryKind;
   limit: number;
   userId?: string;
+  /** Authorized by server exclusively for `collab_session_history` reads of `deck_sub_*` sub-sessions. */
+  includeSubSessions?: boolean;
 }
 
 export interface CollabHistoryResponseFrame {

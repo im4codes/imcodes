@@ -17,6 +17,11 @@ import {
   patchSubSession,
   type SubSessionData,
 } from '../api.js';
+import {
+  fetchExternalRelaySubSessions,
+  normalizeRelayOrigin,
+  relayApiFetch,
+} from '../multi-relay.js';
 import type { WsClient } from '../ws-client.js';
 import { isRunningTimelineEvent } from '../timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
@@ -41,6 +46,7 @@ import { TRANSPORT_QUEUE_DELIVERY_EVENT_TYPE, type QueueEvent } from '@shared/tr
 import { isValidTransportQueueWireEvent } from '@shared/transport-queue-wire.js';
 import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from '../session-live-status.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
+import { SESSION_CONTROL_RPC_MSG } from '@shared/session-mcp-control.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '@shared/session-incognito-types.js';
 import { forgetIncognitoTimelineSessions, registerIncognitoTimelineSession } from './useTimeline.js';
 
@@ -198,16 +204,26 @@ export function useSubSessions(
   activeSession?: string | null,
   disableHttpLoad = false,
   onCreateError?: (message: string) => void,
+  externalRelayOrigin: string | null = null,
 ) {
+  const normalizedRelayOrigin = externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null;
+  const cacheScopeKeyFor = useCallback((sid: string, relayOrigin: string | null = normalizedRelayOrigin): string => (
+    relayOrigin ? `relay:${relayOrigin}\0${sid}` : sid
+  ), [normalizedRelayOrigin]);
   const [subSessions, setSubSessionsRaw] = useState<SubSession[]>([]);
   const [loadedServerId, setLoadedServerId] = useState<string | null>(null);
-  const [authoritativeHttpScope, setAuthoritativeHttpScope] = useState<{ serverId: string; epoch: number } | null>(null);
+  const [loadedRelayOrigin, setLoadedRelayOrigin] = useState<string | null>(null);
+  const [authoritativeHttpScope, setAuthoritativeHttpScope] = useState<{ serverId: string; relayOrigin: string | null; epoch: number } | null>(null);
   const [hydratedSharedScope, setHydratedSharedScope] = useState<{ serverId: string; epoch: number } | null>(null);
   const loadedServerIdRef = useRef<string | null>(loadedServerId);
   loadedServerIdRef.current = loadedServerId;
+  const loadedRelayOriginRef = useRef<string | null>(loadedRelayOrigin);
+  loadedRelayOriginRef.current = loadedRelayOrigin;
   const rebuiltRef = useRef(false);
   const serverIdRef = useRef<string | null>(serverId);
   serverIdRef.current = serverId;
+  const relayOriginRef = useRef<string | null>(normalizedRelayOrigin);
+  relayOriginRef.current = normalizedRelayOrigin;
   const connectedRef = useRef<boolean>(connected);
   connectedRef.current = connected;
   const cachedByServerRef = useRef<Map<string, SubSession[]>>(new Map());
@@ -249,19 +265,21 @@ export function useSubSessions(
   const onCreateErrorRef = useRef(onCreateError);
   onCreateErrorRef.current = onCreateError;
   const prevDisableHttpLoadRef = useRef(disableHttpLoad);
-  const prevScopeInputsRef = useRef<{ serverId: string | null; connected: boolean; disableHttpLoad: boolean }>({
+  const prevScopeInputsRef = useRef<{ serverId: string | null; relayOrigin: string | null; connected: boolean; disableHttpLoad: boolean }>({
     serverId,
+    relayOrigin: normalizedRelayOrigin,
     connected,
     disableHttpLoad,
   });
   const scopeEpochRef = useRef(0);
   if (
     prevScopeInputsRef.current.serverId !== serverId
+    || prevScopeInputsRef.current.relayOrigin !== normalizedRelayOrigin
     || prevScopeInputsRef.current.connected !== connected
     || prevScopeInputsRef.current.disableHttpLoad !== disableHttpLoad
   ) {
     scopeEpochRef.current += 1;
-    prevScopeInputsRef.current = { serverId, connected, disableHttpLoad };
+    prevScopeInputsRef.current = { serverId, relayOrigin: normalizedRelayOrigin, connected, disableHttpLoad };
     if (!disableHttpLoad) {
       hydratedSharedRef.current = null;
     }
@@ -271,6 +289,7 @@ export function useSubSessions(
     && connected
     && !disableHttpLoad
     && authoritativeHttpScope?.serverId === serverId
+    && authoritativeHttpScope?.relayOrigin === normalizedRelayOrigin
     && authoritativeHttpScope?.epoch === currentScopeEpoch;
   const authoritativeSharedLoaded = Boolean(serverId)
     && disableHttpLoad
@@ -283,6 +302,7 @@ export function useSubSessions(
       : null;
   const pendingIncognitoCreateIdsByServerRef = useRef<Map<string, Set<string>>>(new Map());
   const prevServerIdForEffectRef = useRef<string | null>(serverId);
+  const prevRelayOriginForEffectRef = useRef<string | null>(normalizedRelayOrigin);
   const getPendingIncognitoSet = useCallback((targetServerId: string | null | undefined): Set<string> | null => {
     if (!targetServerId) return null;
     let set = pendingIncognitoCreateIdsByServerRef.current.get(targetServerId);
@@ -292,12 +312,13 @@ export function useSubSessions(
     }
     return set;
   }, []);
-  const syncIncognitoStore = useCallback((targetServerId: string | null | undefined, list: readonly SubSession[]) => {
+  const syncIncognitoStore = useCallback((targetServerId: string | null | undefined, list: readonly SubSession[], relayOrigin: string | null = relayOriginRef.current) => {
     if (!targetServerId) return;
+    const key = cacheScopeKeyFor(targetServerId, relayOrigin);
     const incognitoOnly = list.filter((s) => s.incognito === true);
-    if (incognitoOnly.length > 0) incognitoByServerRef.current.set(targetServerId, incognitoOnly);
-    else incognitoByServerRef.current.delete(targetServerId);
-  }, []);
+    if (incognitoOnly.length > 0) incognitoByServerRef.current.set(key, incognitoOnly);
+    else incognitoByServerRef.current.delete(key);
+  }, [cacheScopeKeyFor]);
   const setSubSessions = useCallback((
     updater: SubSession[] | ((prev: SubSession[]) => SubSession[]),
     explicitServerId?: string | null,
@@ -310,13 +331,14 @@ export function useSubSessions(
       }
       return;
     }
+    const targetKey = cacheScopeKeyFor(targetServerId, relayOriginRef.current);
     if (explicitServerId !== undefined && serverIdRef.current !== targetServerId) {
       if (!disableHttpLoadRef.current) {
-        const cached = cachedByServerRef.current.get(targetServerId);
+        const cached = cachedByServerRef.current.get(targetKey);
         if (cached) {
           const next = typeof updater === 'function' ? updater(cached) : updater;
           syncIncognitoStore(targetServerId, next);
-          cachedByServerRef.current.set(targetServerId, next);
+          cachedByServerRef.current.set(targetKey, next);
         }
       }
       return;
@@ -332,20 +354,22 @@ export function useSubSessions(
         } else {
           syncIncognitoStore(targetServerId, next);
           if (markCacheAuthoritative || loadedServerIdRef.current === targetServerId) {
-            cachedByServerRef.current.set(targetServerId, next);
+            cachedByServerRef.current.set(targetKey, next);
           }
         }
       }
       return next;
     });
-  }, [syncIncognitoStore]);
+  }, [syncIncognitoStore, cacheScopeKeyFor]);
   // Load from PG — retries indefinitely with backoff until successful.
   // Re-triggers when serverId changes or the WS performs a real reconnect.
   const loadGenRef = useRef(0);
   const loadedGenRef = useRef(0);
   useEffect(() => {
-    const serverChanged = prevServerIdForEffectRef.current !== serverId;
+    const serverChanged = prevServerIdForEffectRef.current !== serverId
+      || prevRelayOriginForEffectRef.current !== normalizedRelayOrigin;
     prevServerIdForEffectRef.current = serverId;
+    prevRelayOriginForEffectRef.current = normalizedRelayOrigin;
     const sharedModeEntered = !prevDisableHttpLoadRef.current && disableHttpLoad;
     prevDisableHttpLoadRef.current = disableHttpLoad;
     if (!disableHttpLoad) {
@@ -355,9 +379,11 @@ export function useSubSessions(
     if (!serverId) {
       loadGenRef.current += 1;
       loadedServerIdRef.current = null;
+      loadedRelayOriginRef.current = null;
       latestActivityGenerationByIdRef.current.clear();
       setSubSessionsRaw([]);
       setLoadedServerId(null);
+      setLoadedRelayOrigin(null);
       setAuthoritativeHttpScope(null);
       setHydratedSharedScope(null);
       return;
@@ -385,31 +411,38 @@ export function useSubSessions(
       const gen = ++loadGenRef.current;
       loadedGenRef.current = gen;
       loadedServerIdRef.current = serverId;
+      loadedRelayOriginRef.current = normalizedRelayOrigin;
       setLoadedServerId(serverId);
+      setLoadedRelayOrigin(normalizedRelayOrigin);
       if (shared) {
         setHydratedSharedScope({ serverId, epoch: currentScopeEpoch });
       }
       rebuiltRef.current = false;
       return;
     }
-    const savedIncognito = incognitoByServerRef.current.get(serverId) ?? [];
+    const effectScopeKey = cacheScopeKeyFor(serverId, normalizedRelayOrigin);
+    const savedIncognito = incognitoByServerRef.current.get(effectScopeKey) ?? [];
     if (serverChanged) {
       latestActivityGenerationByIdRef.current.clear();
       setAuthoritativeHttpScope(null);
-      const cached = cachedByServerRef.current.get(serverId);
+      const cached = cachedByServerRef.current.get(effectScopeKey);
       if (cached) {
         const nonIncognito = cached.filter((s) => !s.incognito);
         const mergedIncognito = mergeIncognitoSubSessions(savedIncognito, cached);
         const seeded = mergedIncognito.length > 0 ? [...nonIncognito, ...mergedIncognito] : [...nonIncognito];
         loadedServerIdRef.current = serverId;
+        loadedRelayOriginRef.current = normalizedRelayOrigin;
         setSubSessionsRaw(seeded);
         setLoadedServerId(serverId);
+        setLoadedRelayOrigin(normalizedRelayOrigin);
       } else {
         // Seed preserved in-memory incognito sub-sessions for this server immediately
         // without clearing or touching other servers' incognito entries.
         setSubSessionsRaw(savedIncognito);
         loadedServerIdRef.current = null;
+        loadedRelayOriginRef.current = null;
         setLoadedServerId(null);
+        setLoadedRelayOrigin(null);
       }
     }
     if (!connected) {
@@ -421,16 +454,32 @@ export function useSubSessions(
     setAuthoritativeHttpScope(null);
     rebuiltRef.current = false;
     const effectServerId = serverId;
+    const effectRelayOrigin = normalizedRelayOrigin;
     const effectScopeEpoch = currentScopeEpoch;
     const gen = ++loadGenRef.current;
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     function load() {
-      if (gen !== loadGenRef.current || serverIdRef.current !== effectServerId || !connectedRef.current || disableHttpLoadRef.current) return; // stale
-      listSubSessions(effectServerId)
+      if (
+        gen !== loadGenRef.current
+        || serverIdRef.current !== effectServerId
+        || relayOriginRef.current !== effectRelayOrigin
+        || !connectedRef.current
+        || disableHttpLoadRef.current
+      ) return; // stale
+      const loader = effectRelayOrigin
+        ? fetchExternalRelaySubSessions(effectRelayOrigin, effectServerId)
+        : listSubSessions(effectServerId);
+      loader
         .then((list) => {
-          if (gen !== loadGenRef.current || serverIdRef.current !== effectServerId || !connectedRef.current || disableHttpLoadRef.current) return;
+          if (
+            gen !== loadGenRef.current
+            || serverIdRef.current !== effectServerId
+            || relayOriginRef.current !== effectRelayOrigin
+            || !connectedRef.current
+            || disableHttpLoadRef.current
+          ) return;
           console.warn(`[sub-sessions] loaded ${list.length} for server ${effectServerId}`);
           loadedGenRef.current = gen;
           setSubSessions((prev) => {
@@ -439,7 +488,7 @@ export function useSubSessions(
             const loadedIds = new Set(loaded.map((s) => s.id));
             const preservedIncognito = mergeIncognitoSubSessions(
               prev,
-              incognitoByServerRef.current.get(effectServerId) ?? [],
+              incognitoByServerRef.current.get(effectScopeKey) ?? [],
             ).filter((s) => !loadedIds.has(s.id));
             const nextList = preservedIncognito.length > 0 ? [...loaded, ...preservedIncognito] : loaded;
             const retainedIds = new Set(nextList.map((s) => s.id));
@@ -449,11 +498,19 @@ export function useSubSessions(
             return nextList;
           }, effectServerId, true);
           loadedServerIdRef.current = effectServerId;
+          loadedRelayOriginRef.current = effectRelayOrigin;
           setLoadedServerId(effectServerId);
-          setAuthoritativeHttpScope({ serverId: effectServerId, epoch: effectScopeEpoch });
+          setLoadedRelayOrigin(effectRelayOrigin);
+          setAuthoritativeHttpScope({ serverId: effectServerId, relayOrigin: effectRelayOrigin, epoch: effectScopeEpoch });
         })
         .catch((err) => {
-          if (gen !== loadGenRef.current || serverIdRef.current !== effectServerId || !connectedRef.current || disableHttpLoadRef.current) return;
+          if (
+            gen !== loadGenRef.current
+            || serverIdRef.current !== effectServerId
+            || relayOriginRef.current !== effectRelayOrigin
+            || !connectedRef.current
+            || disableHttpLoadRef.current
+          ) return;
           attempt++;
           // Backoff: 1s, 2s, 3s, then cap at 5s
           const delay = Math.min(attempt * 1000, 5000);
@@ -467,7 +524,7 @@ export function useSubSessions(
       loadGenRef.current += 1;
       if (timer) clearTimeout(timer);
     };
-  }, [serverId, connected, disableHttpLoad, currentScopeEpoch]);
+  }, [serverId, normalizedRelayOrigin, connected, disableHttpLoad, currentScopeEpoch, cacheScopeKeyFor]);
 
   const hydrateShared = useCallback((serverIdForShare: string, list: Array<{
     subSessionId: string;
@@ -661,7 +718,7 @@ export function useSubSessions(
                   ...(m.sessionInstanceId !== undefined && { sessionInstanceId: m.sessionInstanceId }),
                   ...(m.runtimeEpoch !== undefined && { runtimeEpoch: m.runtimeEpoch }),
                   ...(m.cwd != null && { cwd: m.cwd }),
-                  ...(m.label != null && { label: m.label }),
+                  ...(m.label !== undefined && { label: m.label ?? null }),
                   ...(m.ccPresetId !== undefined && { ccPresetId: m.ccPresetId }),
                   ...(m.modelDisplay != null && { modelDisplay: m.modelDisplay }),
                   ...(m.requestedModel !== undefined && { requestedModel: m.requestedModel }),
@@ -747,6 +804,21 @@ export function useSubSessions(
             return cloned ? next : prev;
           });
         }
+        return;
+      }
+
+      // Targeted label-only update from confirmed remote session_rename (never creates a placeholder row).
+      if (msg.type === SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED) {
+        const m = msg as { id?: unknown; label?: unknown };
+        const targetId = typeof m.id === 'string' ? m.id : '';
+        if (!targetId) return;
+        const nextLabel = typeof m.label === 'string' ? m.label : null;
+        setSubSessions((prev) => {
+          const idx = prev.findIndex((s) => s.id === targetId);
+          if (idx === -1) return prev;
+          if ((prev[idx].label ?? null) === nextLabel) return prev;
+          return replaceAtIfChanged(prev, idx, { ...prev[idx], label: nextLabel, updatedAt: Date.now() });
+        });
         return;
       }
 
@@ -1098,7 +1170,8 @@ export function useSubSessions(
             Object.entries(extra).filter(([key]) => key !== 'autoBootstrap' && key !== 'rethrowRetryable'),
           )
         : undefined;
-      const res = await apiCreate(requestServerId, {
+      const requestRelayOrigin = relayOriginRef.current;
+      const createBody = {
         type,
         shellBin,
         cwd,
@@ -1113,12 +1186,20 @@ export function useSubSessions(
         transportConfig: transportConfig ?? null,
         ...(incognito ? { incognito: true } : {}),
         ...(autoBootstrap ? { autoBootstrap: true } : {}),
-      });
+      };
+      const res = requestRelayOrigin
+        ? await relayApiFetch<Awaited<ReturnType<typeof apiCreate>>>(
+            requestRelayOrigin,
+            `/api/server/${encodeURIComponent(requestServerId)}/sub-sessions`,
+            { method: 'POST', body: JSON.stringify(createBody) },
+          )
+        : await apiCreate(requestServerId, createBody);
       const responseServerId = res.subSession.serverId || requestServerId;
       if (responseServerId !== requestServerId) {
         return null;
       }
       const stillSameContext = serverIdRef.current === requestServerId
+        && relayOriginRef.current === requestRelayOrigin
         && disableHttpLoadRef.current === requestDisableHttpLoad;
 
       if (res.reused === true) {
@@ -1267,7 +1348,16 @@ export function useSubSessions(
       const targetWs = ws && (!ws.targetsServer || ws.targetsServer(targetServerId)) ? ws : null;
       targetWs?.send({ type: 'subsession.rename', sessionName: sub.sessionName, label });
     } else {
-      await patchSubSession(targetServerId, id, { label }).catch(() => {});
+      const targetRelayOrigin = relayOriginRef.current;
+      if (targetRelayOrigin) {
+        await relayApiFetch(
+          targetRelayOrigin,
+          `/api/server/${encodeURIComponent(targetServerId)}/sub-sessions/${encodeURIComponent(id)}`,
+          { method: 'PATCH', body: JSON.stringify({ label }) },
+        ).catch(() => {});
+      } else {
+        await patchSubSession(targetServerId, id, { label }).catch(() => {});
+      }
     }
     setSubSessions((prev) => prev.map((s) =>
       s.id === id ? { ...s, label } : s,
@@ -1353,23 +1443,27 @@ export function useSubSessions(
    * hot pool on cross-server switch) so the first frame shows real sub-sessions
    * before background HTTP reconciliation finishes.
    */
-  const seedServerSnapshot = useCallback((targetServerId: string, items: readonly SubSession[]): SubSession[] => {
+  const seedServerSnapshot = useCallback((targetServerId: string, items: readonly SubSession[], targetRelayOrigin: string | null = null): SubSession[] => {
     const copy = [...items];
-    syncIncognitoStore(targetServerId, copy);
-    cachedByServerRef.current.set(targetServerId, copy);
-    if (serverIdRef.current === targetServerId) {
+    const normRelay = targetRelayOrigin ? normalizeRelayOrigin(targetRelayOrigin) : null;
+    const key = cacheScopeKeyFor(targetServerId, normRelay);
+    syncIncognitoStore(targetServerId, copy, normRelay);
+    cachedByServerRef.current.set(key, copy);
+    if (serverIdRef.current === targetServerId && relayOriginRef.current === normRelay) {
       rawSubSessionsSnapshotRef.current = copy;
       loadedServerIdRef.current = targetServerId;
+      loadedRelayOriginRef.current = normRelay;
       setSubSessionsRaw(copy);
       setLoadedServerId(targetServerId);
+      setLoadedRelayOrigin(normRelay);
     }
     return copy;
-  }, [syncIncognitoStore]);
+  }, [syncIncognitoStore, cacheScopeKeyFor]);
 
   const getSnapshotById = useCallback(
     (id: string) => rawSubSessionsSnapshotRef.current.find((s) => s.id === id),
     [],
   );
 
-  return { subSessions: effectiveSubSessions, visibleSubSessions, loadedServerId: effectiveLoadedServerId, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, seedServerSnapshot, getSnapshotById };
+  return { subSessions: effectiveSubSessions, visibleSubSessions, loadedServerId: effectiveLoadedServerId, loadedRelayOrigin, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, seedServerSnapshot, getSnapshotById };
 }

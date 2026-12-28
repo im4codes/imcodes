@@ -10,6 +10,13 @@ import {
 } from '../../../shared/non-developer-mode.js';
 import { WsBridge } from '../ws/bridge.js';
 import {
+  COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+  COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY,
+  parseStoredUiTreeBlocklistPref,
+  serializeUiTreeBlocklistPref,
+  type UiTreeBlocklistPrefPayload,
+} from '../../../shared/computer-use.js';
+import {
   parseSupervisorDefaultsJson,
   parseSupervisorServerOverrideJson,
   resolveEffectiveSupervisorDefaults,
@@ -28,6 +35,29 @@ import {
 import logger from './logger.js';
 
 const ownerPrefsQueues = new Map<string, Promise<void>>();
+const ownerUiTreeBlocklistQueues = new Map<string, Promise<void>>();
+
+async function runKeyedSerial<T>(
+  queues: Map<string, Promise<void>>,
+  ownerUserId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = ownerUserId.trim() || ownerUserId;
+  const prev = queues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const queued = prev.then(() => gate, () => gate);
+  queues.set(key, queued);
+  await prev.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (queues.get(key) === queued) {
+      queues.delete(key);
+    }
+  }
+}
 
 /**
  * Serialize supervision preference read-modify-write + revision allocation per
@@ -39,21 +69,96 @@ export async function withOwnerSupervisionPrefsLock<T>(
   ownerUserId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const key = ownerUserId.trim() || ownerUserId;
-  const prev = ownerPrefsQueues.get(key) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const queued = prev.then(() => gate, () => gate);
-  ownerPrefsQueues.set(key, queued);
-  await prev.catch(() => undefined);
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (ownerPrefsQueues.get(key) === queued) {
-      ownerPrefsQueues.delete(key);
-    }
+  return runKeyedSerial(ownerPrefsQueues, ownerUserId, fn);
+}
+
+/** Serialize UI-tree blocklist mutations and browser broadcasts per owner in-process. */
+export async function withOwnerUiTreeBlocklistLock<T>(
+  ownerUserId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return runKeyedSerial(ownerUiTreeBlocklistQueues, ownerUserId, fn);
+}
+
+/** Execute a UI-tree blocklist DB operation under the owner advisory lock when transactions are available. */
+export async function withOwnerUiTreeBlocklistTransaction<T>(
+  db: Database,
+  ownerUserId: string,
+  fn: (tx: Database) => Promise<T>,
+): Promise<T> {
+  if (!db || typeof db.transaction !== 'function') {
+    return fn(db);
   }
+  return db.transaction(async (tx) => {
+    const scopedDb = tx && typeof tx.queryOne === 'function' ? tx : db;
+    try {
+      await scopedDb.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
+        JSON.stringify([ownerUserId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY]),
+      ]);
+    } catch {
+      // Non-Postgres or mock DB without pg_advisory_xact_lock falls back to in-process lock + tx.
+    }
+    return fn(scopedDb);
+  });
+}
+
+function parseMonotonicRevision(raw: string | null | undefined): number | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export async function readUiTreeBlocklistRevision(
+  tx: Database,
+  ownerUserId: string,
+): Promise<number | undefined> {
+  try {
+    const raw = await getUserPref(tx, ownerUserId, COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY);
+    return parseMonotonicRevision(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read the UI-tree blocklist apps and monotonic revision in a SINGLE SQL statement
+ * so concurrent commits can never pair old apps with a newer revision.
+ */
+export async function readUiTreeBlocklistSnapshot(
+  db: Database,
+  ownerUserId: string,
+): Promise<{ apps: string[]; payload: UiTreeBlocklistPrefPayload; revision: number | undefined }> {
+  const rows = typeof db.query === 'function'
+    ? await db.query<{ key: string; value: string }>(
+        'SELECT key, value FROM user_preferences WHERE user_id = $1 AND key IN ($2, $3)',
+        [ownerUserId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY, COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY],
+      )
+    : [];
+  let rawBlocklist: string | null = null;
+  let rawRevision: string | null = null;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row?.key === COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY) rawBlocklist = row.value ?? null;
+    if (row?.key === COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY) rawRevision = row.value ?? null;
+  }
+  const apps = parseStoredUiTreeBlocklistPref(rawBlocklist);
+  const revision = parseMonotonicRevision(rawRevision);
+  return {
+    apps,
+    payload: serializeUiTreeBlocklistPref(apps),
+    revision,
+  };
+}
+
+export async function allocateUiTreeBlocklistRevision(
+  tx: Database,
+  ownerUserId: string,
+): Promise<number> {
+  const current = (await readUiTreeBlocklistRevision(tx, ownerUserId)) ?? 0;
+  const next = current + 1;
+  await setUserPref(tx, ownerUserId, COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY, String(next));
+  return next;
 }
 
 export async function withOwnerSupervisionPrefsTransaction<T>(
@@ -332,7 +437,7 @@ export async function deliverSupervisionDefaultsPushLocally(
   db: Database,
   notification: Pick<
     SupervisionDefaultsPushPodNotification,
-    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers' | 'broadcastNonDeveloperModePref'
+    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers' | 'broadcastNonDeveloperModePref' | 'broadcastUiTreeBlocklistPref'
   >,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
 ): Promise<number> {
@@ -351,6 +456,21 @@ export async function deliverSupervisionDefaultsPushLocally(
       );
     } catch (err) {
       logger.warn({ err, userId: notification.userId }, 'Failed cross-pod nonDeveloperMode browser pref broadcast');
+    }
+  }
+  if (notification.broadcastUiTreeBlocklistPref) {
+    try {
+      await withOwnerUiTreeBlocklistLock(notification.userId, async () => {
+        const { payload, revision } = await readUiTreeBlocklistSnapshot(db, notification.userId);
+        broadcastUserPrefChangedToBrowsers(
+          notification.userId,
+          COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+          payload,
+          revision,
+        );
+      });
+    } catch (err) {
+      logger.warn({ err, userId: notification.userId }, 'Failed cross-pod UI-tree blocklist browser pref broadcast');
     }
   }
   for (const serverId of notification.serverIds) {

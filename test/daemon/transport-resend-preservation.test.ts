@@ -464,4 +464,44 @@ describe('preserveTransportRuntimeQueuesToResend', () => {
     expect(getResendEntries(sessionName).map((e) => e.clientMessageId)).toContain('exist-0');
     expect(getResendEntries(sessionName).map((e) => e.clientMessageId)).not.toContain('overflow-1');
   });
+
+  it('preserves restoreAppendAfterAsk alongside askQuestionBlocked across resend preservation and delivery metadata', async () => {
+    const sessionName = 'deck_test_preserve_restore_append';
+    clearAllResend();
+    const runtime = {
+      activeDispatchEntriesForResend: [],
+      pendingEntriesForResend: [
+        {
+          clientMessageId: 'ra-1',
+          text: 'human deferred append',
+          askQuestionBlocked: true as const,
+          restoreAppendAfterAsk: true as const,
+        },
+      ],
+    } as unknown as TransportSessionRuntime;
+
+    preserveTransportRuntimeQueuesToResend(sessionName, runtime);
+    const preserved = getResendEntries(sessionName);
+    expect(preserved).toHaveLength(1);
+    expect(preserved[0]).toMatchObject({
+      clientMessageId: 'ra-1',
+      askQuestionBlocked: true,
+      restoreAppendAfterAsk: true,
+    });
+
+    const sendCalls: Array<unknown[]> = [];
+    const fakeRuntime = {
+      appendExternalMessageToActiveTurn: async () => 'unsupported' as const,
+      send: (...args: unknown[]) => {
+        sendCalls.push(args);
+        return 'queued' as const;
+      },
+    };
+    const outcome = await deliverTransportResendEntry(fakeRuntime, preserved[0]!);
+    expect(outcome).toBe('queued');
+    expect(sendCalls[0]?.[4]).toMatchObject({
+      askQuestionBlocked: true,
+      restoreAppendAfterAsk: true,
+    });
+  });
 });

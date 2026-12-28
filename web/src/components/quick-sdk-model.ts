@@ -5,6 +5,7 @@ import {
 } from '@shared/agent-types.js';
 import type { AgentAvailabilityMap } from '@shared/agent-availability.js';
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { COPILOT_FALLBACK_MODEL_IDS } from '@shared/copilot-models.js';
 import {
   CUSTOM_PROVIDER_SDK_AGENT_TYPES,
   getCcPresetAvailableModelIds,
@@ -44,7 +45,7 @@ import {
 } from './session-agent-options.js';
 
 export const QUICK_CURSOR_HEADLESS_MODEL_SUGGESTIONS = [...CURSOR_HEADLESS_MODEL_IDS] as const;
-export const QUICK_COPILOT_SDK_MODEL_SUGGESTIONS = ['gpt-5.4', 'gpt-5.4-mini'] as const;
+export const QUICK_COPILOT_SDK_MODEL_SUGGESTIONS = [...COPILOT_FALLBACK_MODEL_IDS] as const;
 export const QUICK_MUSE_SDK_MODEL_SUGGESTIONS = ['muse-spark-1.3', 'muse-spark', 'muse-wonder', 'muse-fast'] as const;
 export const QUICK_AGY_SDK_MODEL_SUGGESTIONS = [...AGY_MODEL_IDS] as const;
 

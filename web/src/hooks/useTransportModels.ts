@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { TRANSPORT_MSG } from '@shared/transport-events.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
+import { TRANSPORT_MODELS_STORAGE_PREFIX } from '../stores/auth-storage-keys.js';
 import type { WsClient } from '../ws-client.js';
 import {
   CODEBUDDY_CHINA_DEFAULT_MODEL,
@@ -60,6 +62,69 @@ export interface CachedTransportModelCatalog {
 
 const memoryModelCatalogCache = new Map<string, CachedTransportModelCatalog>();
 const providerAuthSuccessListeners = new Set<(agentId: string) => void>();
+let catalogCacheGeneration = 0;
+let authCleanupRegistered = false;
+
+function clearTransportModelMemoryCache(): void {
+  catalogCacheGeneration += 1;
+  memoryModelCatalogCache.clear();
+}
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearTransportModelMemoryCache, { scope: 'memory' });
+  registerAuthScopedCleanup(clearTransportModelCache, { scope: 'storage' });
+}
+ensureAuthCleanup();
+
+function isAuthPrefixedScope(scope: string): boolean {
+  const firstSeg = scope.split('\0', 1)[0] ?? '';
+  if (!firstSeg.includes('|')) return false;
+  if (firstSeg === getCurrentAuthScopeKey()) return true;
+  return /^https?%3A%2F%2F/i.test(firstSeg);
+}
+
+function extractAuthScopeAndNodeFlag(explicitTargetScope?: string | null): { authScope: string; hasNodeTargetScope: boolean } {
+  const scope = explicitTargetScope?.trim() ?? '';
+  if (!scope) {
+    return { authScope: getCurrentAuthScopeKey(), hasNodeTargetScope: false };
+  }
+  if (isAuthPrefixedScope(scope)) {
+    const sepIdx = scope.indexOf('\0');
+    return {
+      authScope: sepIdx >= 0 ? scope.slice(0, sepIdx) : scope,
+      hasNodeTargetScope: sepIdx >= 0 && scope.slice(sepIdx + 1).trim().length > 0,
+    };
+  }
+  return { authScope: getCurrentAuthScopeKey(), hasNodeTargetScope: true };
+}
+
+function getScopedStorageKey(rawKey: string, explicitTargetScope?: string | null): string {
+  const scope = explicitTargetScope?.trim() ?? '';
+  if (scope && isAuthPrefixedScope(scope) && rawKey.startsWith(`${scope}\0`)) {
+    return rawKey;
+  }
+  const { authScope } = extractAuthScopeAndNodeFlag(scope);
+  if (rawKey.startsWith(`${authScope}\0`)) return rawKey;
+  return `${authScope}\0${rawKey}`;
+}
+
+export function clearTransportModelCache(): void {
+  catalogCacheGeneration += 1;
+  memoryModelCatalogCache.clear();
+  const storage = getSessionStorage();
+  if (storage) {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < storage.length; i++) {
+        const k = storage.key(i);
+        if (k && k.startsWith(STORAGE_PREFIX)) keysToRemove.push(k);
+      }
+      for (const k of keysToRemove) storage.removeItem(k);
+    } catch { /* ignore */ }
+  }
+}
 
 /** Clear cached model catalogs for an agent (or all agents) and trigger live refresh on active pickers. */
 export function notifyProviderAuthSucceeded(agentType?: string): void {
@@ -86,7 +151,7 @@ export function notifyProviderAuthSucceeded(agentType?: string): void {
     }
   }
 }
-const STORAGE_PREFIX = 'imcodes:transport-models:';
+const STORAGE_PREFIX = TRANSPORT_MODELS_STORAGE_PREFIX;
 
 function getSessionStorage(): Storage | null {
   try {
@@ -96,18 +161,7 @@ function getSessionStorage(): Storage | null {
 }
 
 export function __clearTransportModelCacheForTests(): void {
-  memoryModelCatalogCache.clear();
-  const storage = getSessionStorage();
-  if (storage) {
-    try {
-      const keysToRemove: string[] = [];
-      for (let i = 0; i < storage.length; i++) {
-        const k = storage.key(i);
-        if (k && k.startsWith(STORAGE_PREFIX)) keysToRemove.push(k);
-      }
-      for (const k of keysToRemove) storage.removeItem(k);
-    } catch { /* ignore */ }
-  }
+  clearTransportModelCache();
 }
 
 export function getStaticFallbackModels(agentType: string | undefined | null): TransportModelState | null {
@@ -207,34 +261,46 @@ export function buildTransportModelCatalogIdentity(options: {
   return scope ? `${scope}\0${baseIdentity}` : baseIdentity;
 }
 
+function readStoredCatalogEntry(
+  key: string,
+  agentType: string | undefined | null,
+  storage: Storage | null,
+): CachedTransportModelCatalog | null {
+  const cached = memoryModelCatalogCache.get(key);
+  if (cached) return cached;
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(STORAGE_PREFIX + key);
+    const parsed = raw ? normalizeCatalog(JSON.parse(raw), agentType) : null;
+    if (parsed) {
+      memoryModelCatalogCache.set(key, parsed);
+      return parsed;
+    }
+  } catch { /* corrupt or inaccessible storage: fall through */ }
+  return null;
+}
+
 export function readCachedTransportModels(
   catalogIdentity: string,
   agentType?: string | null,
   targetScope?: string | null,
 ): CachedTransportModelCatalog | null {
+  ensureAuthCleanup();
   const storage = getSessionStorage();
-  const hasTargetScope = Boolean(targetScope?.trim());
   const hasPreset = hasNonEmptyPresetSuffix(catalogIdentity);
-  // Creation dialogs pass an explicit targetScope so preset and non-preset
-  // routes stay strictly isolated under the full catalogIdentity. Unscoped
-  // callers preserve the existing session -> provider cache precedence ONLY when
-  // no custom preset is active so preset catalogs never poison first-party reads.
-  const keys = !hasTargetScope && !hasPreset && agentType
-    ? [catalogIdentity, `\0${agentType}\0`]
-    : [catalogIdentity];
-  for (const key of keys) {
-    // Entries enter this map only after normalization; renders get an O(1) hit.
-    const cached = memoryModelCatalogCache.get(key);
-    if (cached) return { ...cached, hasLiveCatalog: true };
-    if (storage) {
-      try {
-        const raw = storage.getItem(STORAGE_PREFIX + key);
-        const parsed = raw ? normalizeCatalog(JSON.parse(raw), agentType) : null;
-        if (parsed) {
-          memoryModelCatalogCache.set(key, parsed);
-          return { ...parsed, hasLiveCatalog: true };
-        }
-      } catch { /* corrupt or inaccessible storage: use the next cache or fallback */ }
+  const { authScope, hasNodeTargetScope } = extractAuthScopeAndNodeFlag(targetScope);
+  // Always isolate catalogs strictly by full catalogIdentity scoped to the
+  // active auth identity (never read/write a global unscoped key).
+  const key = getScopedStorageKey(catalogIdentity, targetScope);
+  const exact = readStoredCatalogEntry(key, agentType, storage);
+  if (exact) return { ...exact, hasLiveCatalog: true };
+  // Preserve auth-scoped same-provider fallback for unscoped non-preset sessions
+  // (e.g. `\0agy-sdk\0` written under the same authScope) without crossing accounts or nodes.
+  if (!hasNodeTargetScope && !hasPreset && agentType) {
+    const fallbackKey = `${authScope}\0\0${agentType}\0`;
+    if (fallbackKey !== key) {
+      const providerFallback = readStoredCatalogEntry(fallbackKey, agentType, storage);
+      if (providerFallback) return { ...providerFallback, hasLiveCatalog: true };
     }
   }
   // Custom presets resolve their own third-party endpoints and model IDs from
@@ -254,22 +320,15 @@ export function writeCachedTransportModels(
   entry: CachedTransportModelCatalog,
   targetScope?: string | null,
 ): void {
+  ensureAuthCleanup();
   const catalog = normalizeCatalog(entry, agentType);
   if (!catalog) return;
-  const hasTargetScope = Boolean(targetScope?.trim());
-  const hasPreset = hasNonEmptyPresetSuffix(catalogIdentity);
-  memoryModelCatalogCache.set(catalogIdentity, catalog);
-  if (!hasTargetScope && !hasPreset && agentType) {
-    memoryModelCatalogCache.set(`\0${agentType}\0`, catalog);
-  }
+  const key = getScopedStorageKey(catalogIdentity, targetScope);
+  memoryModelCatalogCache.set(key, catalog);
   const storage = getSessionStorage();
   if (storage) {
     try {
-      const serialized = JSON.stringify(catalog);
-      storage.setItem(STORAGE_PREFIX + catalogIdentity, serialized);
-      if (!hasTargetScope && !hasPreset && agentType) {
-        storage.setItem(STORAGE_PREFIX + `\0${agentType}\0`, serialized);
-      }
+      storage.setItem(STORAGE_PREFIX + key, JSON.stringify(catalog));
     } catch { /* quota exceeded or storage disabled */ }
   }
 }
@@ -314,11 +373,16 @@ export function useTransportModels(
   sessionName?: string | null,
   targetScope?: string | null,
 ): TransportModelState & { refresh: () => void } {
+  ensureAuthCleanup();
   // Session scope (and optional creation-dialog targetScope) are part of
   // catalogue identity: two nodes or shared owner machines can resolve to
   // completely different providers and model sets. Never retain or fall back
   // to another node's entries while switching targets.
-  const scope = targetScope?.trim() ?? '';
+  const explicitRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
+  const explicitAccountUserId = ws?.getExplicitAccountUserId?.();
+  const baseTargetScope = targetScope?.trim() ?? '';
+  const authScope = getCurrentAuthScopeKey(explicitRelayOrigin, explicitAccountUserId);
+  const scope = baseTargetScope ? `${authScope}\0${baseTargetScope}` : authScope;
   const catalogIdentity = buildTransportModelCatalogIdentity({
     agentType,
     ccPreset,
@@ -422,9 +486,11 @@ export function useTransportModels(
       return;
     }
 
+    const startCatalogGen = catalogCacheGeneration;
     const unsub = typeof ws.onMessage === 'function'
       ? ws.onMessage((msg) => {
           if (currentCatalogIdentity.current !== catalogIdentity) return;
+          if (catalogCacheGeneration !== startCatalogGen) return;
           const raw = msg as unknown as Record<string, unknown>;
           if (raw.type === DAEMON_MSG.RECONNECTED) {
             fetchModels(false);

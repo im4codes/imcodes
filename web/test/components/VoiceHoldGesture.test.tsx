@@ -3412,16 +3412,21 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(document.activeElement).toBe(input);
     expect(input.getAttribute('contenteditable')).toBe('true');
+    const endTextNode = input.lastChild as Text;
+    expect(endTextNode?.nodeType).toBe(Node.TEXT_NODE);
+    expect(input.contains(endTextNode)).toBe(true);
+    expect(endTextNode.data).toBe('hello world');
     const selAfterTap = window.getSelection();
     expect(selAfterTap?.isCollapsed).toBe(true);
-    expect(selAfterTap?.focusNode).toBe(input);
-    expect(selAfterTap?.focusOffset).toBe(input.childNodes.length);
+    expect(selAfterTap?.focusNode).toBe(endTextNode);
+    expect(selAfterTap?.focusOffset).toBe(endTextNode.data.length);
 
     const compatMouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
     input.dispatchEvent(compatMouseDown);
     expect(compatMouseDown.defaultPrevented).toBe(true);
-    expect(window.getSelection()?.focusNode).toBe(input);
-    expect(window.getSelection()?.focusOffset).toBe(input.childNodes.length);
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    expect(window.getSelection()?.focusNode).toBe(endTextNode);
+    expect(window.getSelection()?.focusOffset).toBe(endTextNode.data.length);
 
     // 2. While already focused, user moves caret into middle of text and taps -> caret stays at offset 3 (NOT reset to end)
     const range = document.createRange();
@@ -3497,8 +3502,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect(document.activeElement).toBe(input);
-    expect(window.getSelection()?.focusNode).toBe(input);
-    expect(window.getSelection()?.focusOffset).toBe(input.childNodes.length);
+    expect(textNode.nodeType).toBe(Node.TEXT_NODE);
+    expect(input.contains(textNode)).toBe(true);
+    expect(window.getSelection()?.isCollapsed).toBe(true);
+    expect(window.getSelection()?.focusNode).toBe(textNode);
+    expect(window.getSelection()?.focusOffset).toBe(textNode.data.length);
 
     // 2. Subsequent tap while already focused keeps tapped middle offset (e.g. 5) intact
     const midRange = document.createRange();
@@ -4322,7 +4330,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(document.querySelector('.voice-hold-hud')).toBeNull();
     expect(document.body.textContent).toContain('upload.uploading');
     expect(input.textContent).toBe('上传期间语音');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_upload_voice')).toBe('上传期间语音');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_upload_voice')).toBe('上传期间语音');
     expect(onComposerTextChange).toHaveBeenLastCalledWith('上传期间语音');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
@@ -4390,7 +4398,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain('upload.send_blocked_failed');
     expect(input.textContent).toBe('现有前缀 追加指令');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_upload_voice')).toBe('现有前缀 追加指令');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_upload_voice')).toBe('现有前缀 追加指令');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
@@ -4519,7 +4527,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
 
     expect(document.body.textContent).not.toContain('p2p.combo_send_confirm_title');
     expect(input.textContent).toBe('@@all(audit>review>plan) 团队语音任务');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_combo_voice')).toBe('@@all(audit>review>plan) 团队语音任务');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_combo_voice')).toBe('@@all(audit>review>plan) 团队语音任务');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
@@ -4561,7 +4569,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain('upload.uploading');
     expect(input.textContent).toBe('@@all(audit>review>plan) 确认失败语音');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_combo_voice')).toBe('@@all(audit>review>plan) 确认失败语音');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_combo_voice')).toBe('@@all(audit>review>plan) 确认失败语音');
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 

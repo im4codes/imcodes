@@ -45,6 +45,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
 
     const baseBarSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/SubSessionBar.tsx');
     const baseCardSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/SubSessionCard.tsx');
+    const currentOpenSpecSrc = readFileSync(resolve(webDir, 'src/components/OpenSpecAutoDeliver.tsx'), 'utf8');
     const baseCss = tryReadGitFile(repoRoot, BASE_REF, 'web/src/styles.css');
 
     const harnessEntry = `
@@ -110,6 +111,11 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
               }));
               pluginBuild.onLoad({ filter: /SubSessionCard\.tsx$/ }, () => ({
                 contents: baseCardSrc,
+                loader: 'tsx',
+                resolveDir: resolve(webDir, 'src/components'),
+              }));
+              pluginBuild.onLoad({ filter: /OpenSpecAutoDeliver\.tsx$/ }, () => ({
+                contents: `${currentOpenSpecSrc}\nexport function OpenSpecAutoDeliverRunBar() { return null; }\n`,
                 loader: 'tsx',
                 resolveDir: resolve(webDir, 'src/components'),
               }));
@@ -241,7 +247,8 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
               barHeight: br.height,
               toolbarPaddingTop: tbStyle.paddingTop,
               toolbarPaddingBottom: tbStyle.paddingBottom,
-              toolbarGap: tbStyle.gap,
+              toolbarColumnGap: tbStyle.columnGap,
+              toolbarRowGap: tbStyle.rowGap,
               rowBottom: rr?.bottom ?? null,
               subBarBottom: sbr?.bottom ?? null,
               seqMaxBottom,
@@ -288,7 +295,8 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
           expect(geom.badgeRight).toBeLessThan(geom.verLeft);
           expect(geom.toolbarPaddingTop, `${item.name} sab=${sab} compact toolbar top`).toBe('0px');
           expect(geom.toolbarPaddingBottom, `${item.name} sab=${sab} compact toolbar bottom`).toBe('0px');
-          expect(geom.toolbarGap, `${item.name} sab=${sab} compact toolbar gap`).toBe(item.inline ? '2px' : '6px');
+          expect(geom.toolbarColumnGap, `${item.name} sab=${sab} compact toolbar columnGap`).toBe(item.inline ? '2px' : '6px');
+          expect(geom.toolbarRowGap, `${item.name} sab=${sab} compact toolbar rowGap`).toBe('0px');
           expect(geom.barHeight, `${item.name} sab=${sab} height`).toBeLessThanOrEqual(baseHeight + 0.01);
           const expectedCenterX = item.inline ? geom.slotCenterX : geom.barCenterX;
           expect(Math.abs(geom.groupCenterX - expectedCenterX), `${item.name} sab=${sab} centered`).toBeLessThanOrEqual(2);

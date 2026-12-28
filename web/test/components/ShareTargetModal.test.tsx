@@ -933,7 +933,7 @@ describe('ShareTargetModal & shared session attachment upload', () => {
     };
 
     // Pre-populate existing draft for the target session to verify shared text appends without clobbering
-    sessionStorage.setItem('rcc_draft_session:deck_gamma_brain', 'Existing draft');
+    sessionStorage.setItem('rcc_draft_srv-2:session:deck_gamma_brain', 'Existing draft');
 
     const { rerender, container } = render(
       <SessionControls
@@ -1085,8 +1085,8 @@ describe('ShareTargetModal & shared session attachment upload', () => {
 
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
-    sessionStorage.setItem('rcc_draft_session:deck_alpha_brain', 'Existing alpha draft');
-    sessionStorage.setItem('rcc_draft_session:deck_gamma_brain', 'Existing gamma draft');
+    sessionStorage.setItem('rcc_draft_srv-1:session:deck_alpha_brain', 'Existing alpha draft');
+    sessionStorage.setItem('rcc_draft_srv-2:session:deck_gamma_brain', 'Existing gamma draft');
 
     const { container } = render(<App />);
 
@@ -1182,8 +1182,8 @@ describe('ShareTargetModal & shared session attachment upload', () => {
     });
 
     // Existing drafts on both sessions were preserved with shared text appended, and nothing was auto-sent
-    expect(sessionStorage.getItem('rcc_draft_session:deck_alpha_brain')).toBe('Existing alpha draft\nsecond caption');
-    expect(sessionStorage.getItem('rcc_draft_session:deck_gamma_brain')).toBe('Existing gamma draft\nthird caption');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_alpha_brain')).toBe('Existing alpha draft\nsecond caption');
+    expect(sessionStorage.getItem('rcc_draft_srv-2:session:deck_gamma_brain')).toBe('Existing gamma draft\nthird caption');
 
     const activeInputEl = container.querySelector('[data-onboarding="chat-input"]') as HTMLDivElement;
     expect(activeInputEl).not.toBeNull();
@@ -1858,7 +1858,7 @@ describe('ShareTargetModal & shared session attachment upload', () => {
       serverId: 'srv-shared-x',
       file: sharedFile,
     });
-    expect(sessionStorage.getItem('rcc_draft_session:deck_x_brain')).toBe('hello shared ws');
+    expect(sessionStorage.getItem('rcc_draft_srv-shared-x:session:deck_x_brain')).toBe('hello shared ws');
     expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
     expect(readServerSession('srv-1')).toBe('deck_alpha_single');
   });
@@ -2352,7 +2352,7 @@ describe('ShareTargetModal & shared session attachment upload', () => {
       serverId: 'srv-1',
       file: firstFile,
     });
-    expect(sessionStorage.getItem('rcc_draft_session:deck_alpha_brain')).toBe('alpha recovered');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_alpha_brain')).toBe('alpha recovered');
     expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBe('1');
   });
 
@@ -2437,7 +2437,7 @@ describe('ShareTargetModal & shared session attachment upload', () => {
     expect(uploadFileWithDirectFallbackMock.mock.calls[0]?.[0]).toMatchObject({ serverId: 'srv-1', file: srvFile1 });
     expect(screen.getByTestId('desktop-task-mode-btn').getAttribute('aria-pressed')).toBe('false');
     expect(localStorage.getItem('rcc_workspace_aggregate_active_v1:user-1')).toBeNull();
-    expect(sessionStorage.getItem('rcc_draft_session:deck_alpha_brain')).toBe('single from tm');
+    expect(sessionStorage.getItem('rcc_draft_srv-1:session:deck_alpha_brain')).toBe('single from tm');
 
     // 2. Queued single-server replay while Task Mode is reopened before hydration releases
     composerHydrationGate.ready = false;

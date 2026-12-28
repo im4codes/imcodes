@@ -887,11 +887,14 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     expect(usageFooterCode).toMatch(/useNowTicker\s*\(\s*visible\s*&&\s*nowOverride\s*===\s*undefined\s*\)/);
     expect(chatViewCode).toContain('getContainedDurationWidth');
 
-    // Every 1Hz ticking text leaf must own contain: strict, font-relative width/height, tabular-nums, and translateZ(0).
+    // Every 1Hz ticking text leaf must own contain: strict, font-relative width/height, tabular-nums, translateZ(0),
+    // and flex/inline-flex display (in iOS 27 WebKit, inline-block/block with contain: strict + translateZ(0) still
+    // invalidates the full-screen position: fixed <html> layer on every 1Hz text update).
     const blocks = parseCssBlocks(STYLES_CSS, 'base');
     for (const sel of ['.session-live-status-thinking-sec', '.daemon-details-clock', '.chat-tool-duration.is-running']) {
       const bodies = findRuleBodies(blocks, sel);
       expect(bodies.length, `${sel} CSS rule must exist`).toBeGreaterThan(0);
+      expect(getDeclarationValues(bodies, 'display').some((v) => /^(?:inline-)?flex$/i.test(v.trim())), `${sel} must use inline-flex/flex so iOS WebKit does not repaint root <html> on 1Hz ticks`).toBe(true);
       expect(getDeclarationValues(bodies, 'contain').some(isStrictContain), `${sel} must use contain: strict`).toBe(true);
       expect(getDeclarationValues(bodies, 'transform').some((v) => /translateZ\s*\(\s*0(?:px)?\s*\)|translate3d\s*\(/i.test(v)), `${sel} must use translateZ(0)`).toBe(true);
       expect(getDeclarationValues(bodies, 'font-variant-numeric').some((v) => /\btabular-nums\b/i.test(v)), `${sel} must use tabular-nums`).toBe(true);
@@ -922,5 +925,27 @@ describe('iOS WKWebView render & animation isolation guard', () => {
     const toolRowBody = chatViewCode.slice(toolRowStart, toolRowEnd);
     expect(toolRowBody).not.toMatch(/\buseNowTicker\s*\(/);
     expect(toolRowBody).toContain('<LiveToolActivityDuration');
+  });
+
+  it('prevents root globalTask/liveActivityHint churn, unpaired 175KB Watch serialization, ChatView rope revisions, and workspace overlap bloat', () => {
+    const appCode = stripJsComments(APP_TSX);
+    expect(appCode).not.toMatch(/const\s*\[\s*globalTaskSnapshot\s*,[^\]]*\]\s*=\s*useState\b/);
+    expect(appCode).not.toMatch(/const\s*\[\s*watchLiveActivityHintVersion\s*,[^\]]*\]\s*=\s*useState\b/);
+    expect(appCode).toContain('<GlobalTaskModeEntryButton');
+
+    const watchCode = stripJsComments(WATCH_PROJECTION_TS);
+    expect(watchCode).toMatch(/!this\.hasCustomSyncSnapshot\s*&&\s*!this\.isWatchPairedFn\(\)/);
+
+    const chatCode = stripJsComments(CHAT_VIEW_TSX);
+    const revStart = chatCode.indexOf('function getRenderedViewRevision(');
+    expect(revStart).toBeGreaterThan(-1);
+    const revBlock = chatCode.slice(revStart, revStart + 500);
+    expect(revBlock).not.toMatch(/\.join\s*\(/);
+
+    const blocks = parseCssBlocks(STYLES_CSS);
+    const workspaceBodies = findRuleBodies(blocks, '[data-testid="desktop-workspace-bounds"]');
+    expect(workspaceBodies.length).toBeGreaterThan(0);
+    expect(getDeclarationValues(workspaceBodies, 'contain').some(isPaintIsolatedContain)).toBe(true);
+    expect(getDeclarationValues(workspaceBodies, 'isolation').some((v) => /\bisolate\b/i.test(v))).toBe(true);
   });
 });

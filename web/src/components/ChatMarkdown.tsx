@@ -30,6 +30,7 @@ import {
   renderAliasRefAction,
   renderChatPathActions,
   renderCloudDocAction,
+  renderQuickCollabRefAction,
   renderRemoteDesktopAction,
   renderServerRefAction,
   isImagePreviewPath,
@@ -53,6 +54,12 @@ import {
   scanAliasReferenceAt,
   splitTextByAliasReferences,
 } from '@shared/alias-types.js';
+import {
+  QUICK_COLLAB_MARKER_PREFIX,
+  scanQuickCollabReferenceAt,
+  splitTextByQuickCollabReferences,
+} from '@shared/quick-collab-agents.js';
+import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { CLOUD_DOC_CITATION_PREFIX } from '@shared/cloud-docs.js';
 import {
   extractCloudDocIdToken,
@@ -88,6 +95,7 @@ interface Props {
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
   onRemoteDesktopQuote?: (text: string) => void;
+  onCollabJump?: (target: CollabJumpTarget) => void;
   onUrlClick?: (url: string) => void;
   /** Called to download a file path. Only shown for paths with extensions. */
   onDownload?: ChatPathDownloadHandler;
@@ -101,6 +109,7 @@ interface RenderContext {
   onCloudDocClick?: (docId: string) => void;
   onRemoteDesktopClick?: (targetId: string) => void;
   onRemoteDesktopQuote?: (text: string) => void;
+  onCollabJump?: (target: CollabJumpTarget) => void;
   onUrlClick?: (url: string) => void;
   onDownload?: ChatPathDownloadHandler;
   onHtmlPreview?: (path: string) => void;
@@ -311,6 +320,21 @@ function renderToken(
         serverId: t.serverId,
         label: t.label,
         raw: t.raw,
+        onQuote: ctx.onRemoteDesktopQuote,
+        labels: ctx.remoteDesktopLabels,
+      });
+    }
+
+    case 'quickCollabRef': {
+      const t = token as unknown as { raw: string; serverId: string; sessionKey: string; alias?: string };
+      if (inLink) return <span key={key}>{t.raw}</span>;
+      return renderQuickCollabRefAction({
+        key,
+        serverId: t.serverId,
+        sessionKey: t.sessionKey,
+        alias: t.alias,
+        raw: t.raw,
+        onCollabJump: ctx.onCollabJump,
         onQuote: ctx.onRemoteDesktopQuote,
         labels: ctx.remoteDesktopLabels,
       });
@@ -680,6 +704,7 @@ function splitPathsAndUrlsInternal(
   const hasCloudDocText = text.includes('cdoc_') || text.includes(CLOUD_DOC_CITATION_PREFIX);
   const hasRemoteDesktopText = text.includes(REMOTE_DESKTOP_CITATION_PREFIX) || text.includes(MACHINE_MARKER_PREFIX);
   const hasServerRefText = text.includes(SERVER_MARKER_PREFIX);
+  const hasQuickCollabText = text.includes(QUICK_COLLAB_MARKER_PREFIX);
   const hasAliasRefText = text.includes(ALIAS_MARKER_PREFIX);
   const hasAnyHandler = Boolean(
     ctx.onPathClick
@@ -688,10 +713,12 @@ function splitPathsAndUrlsInternal(
     || ctx.onOpenLocalWebPreview
     || ctx.onCloudDocClick
     || ctx.onRemoteDesktopClick
+    || ctx.onCollabJump
     || ctx.trailingCloudDocId
     || hasCloudDocText
     || hasRemoteDesktopText
     || hasServerRefText
+    || hasQuickCollabText
     || hasAliasRefText,
   );
   if (!hasAnyHandler && (!text.includes('.') || !splitTextByHttpUrls(text).some((chunk) => chunk.type === 'url'))) {
@@ -702,7 +729,7 @@ function splitPathsAndUrlsInternal(
   // so preserve spaces and Unicode instead of letting the inline regex stop at
   // the first space. Prose containing a path still follows the conservative
   // token scanner below.
-  if (!hasCloudDocText && !hasRemoteDesktopText && !hasServerRefText && !hasAliasRefText) {
+  if (!hasCloudDocText && !hasRemoteDesktopText && !hasServerRefText && !hasQuickCollabText && !hasAliasRefText) {
     const standaloneRaw = text.trim();
     const standaloneMatches = findChatFileReferencesInText(standaloneRaw);
     const standaloneMatch = standaloneMatches.length === 1
@@ -745,6 +772,7 @@ function splitPathsAndUrlsInternal(
     onCloudDocClick: ctx.onCloudDocClick,
     onRemoteDesktopClick: ctx.onRemoteDesktopClick,
     onRemoteDesktopQuote: ctx.onRemoteDesktopQuote,
+    onCollabJump: ctx.onCollabJump,
     remoteDesktopLabels: ctx.remoteDesktopLabels,
     disableSkillChips: true,
     onUrlClick: ctx.onUrlClick,
@@ -834,7 +862,7 @@ export function __getChatMarkdownCacheSizeForTests(): number {
 // plain text instead of wedging the main thread.
 const MAX_FAILED_INLINE_SCAN_CHARS = 250_000;
 let activeFailedInlineScanBudget = { remaining: MAX_FAILED_INLINE_SCAN_CHARS };
-let activeRemoteDesktopScanFlags = { cloudDocQuoteRef: false, rdCitation: false, machineRef: false, agentSkillRef: false, serverRef: false, aliasRef: false };
+let activeRemoteDesktopScanFlags = { cloudDocQuoteRef: false, rdCitation: false, machineRef: false, agentSkillRef: false, serverRef: false, quickCollabRef: false, aliasRef: false };
 
 /**
  * Mirrors marked's opening-delimiter guard so O(1) rejections (closing delimiters,
@@ -886,6 +914,7 @@ function protectCitationPipesInTableLine(line: string): string {
     && !line.includes(MACHINE_MARKER_PREFIX)
     && !line.includes(AGENT_SKILL_REFERENCE_MARKER)
     && !line.includes(SERVER_MARKER_PREFIX)
+    && !line.includes(QUICK_COLLAB_MARKER_PREFIX)
     && !line.includes(ALIAS_MARKER_PREFIX)
   ) {
     return line;
@@ -919,10 +948,18 @@ function protectCitationPipesInTableLine(line: string): string {
               : serverSeg.value;
             continue;
           }
-          for (const aliasSeg of splitTextByAliasReferences(serverSeg.value)) {
-            out += aliasSeg.type === 'alias' && isSingleLinePipeToken(aliasSeg.value)
-              ? escapeUnescapedPipes(aliasSeg.value)
-              : aliasSeg.value;
+          for (const qcSeg of splitTextByQuickCollabReferences(serverSeg.value)) {
+            if (qcSeg.type === "quick_collab_ref") {
+              out += isSingleLineSinglePipeToken(qcSeg.value)
+                ? escapeUnescapedPipes(qcSeg.value)
+                : qcSeg.value;
+              continue;
+            }
+            for (const aliasSeg of splitTextByAliasReferences(qcSeg.value)) {
+              out += aliasSeg.type === "alias" && isSingleLineSinglePipeToken(aliasSeg.value)
+                ? escapeUnescapedPipes(aliasSeg.value)
+                : aliasSeg.value;
+            }
           }
         }
       }
@@ -938,6 +975,7 @@ function protectCitationPipesInTableText(text: string): string {
     && !text.includes(MACHINE_MARKER_PREFIX)
     && !text.includes(AGENT_SKILL_REFERENCE_MARKER)
     && !text.includes(SERVER_MARKER_PREFIX)
+    && !text.includes(QUICK_COLLAB_MARKER_PREFIX)
     && !text.includes(ALIAS_MARKER_PREFIX)
   ) {
     return text;
@@ -1505,6 +1543,29 @@ const chatMarkdownLexer = new Marked({
       },
     },
     {
+      name: 'quickCollabRef',
+      level: 'inline',
+      start(src) {
+        if (!activeRemoteDesktopScanFlags.quickCollabRef) return undefined;
+        const idx = src.indexOf(QUICK_COLLAB_MARKER_PREFIX);
+        return idx === -1 ? undefined : idx;
+      },
+      tokenizer(src) {
+        if (!activeRemoteDesktopScanFlags.quickCollabRef || !src.startsWith(QUICK_COLLAB_MARKER_PREFIX)) {
+          return undefined;
+        }
+        const match = scanQuickCollabReferenceAt(src, 0);
+        if (!match.matched) return undefined;
+        return {
+          type: 'quickCollabRef',
+          raw: src.slice(0, match.end),
+          serverId: match.serverId,
+          sessionKey: match.sessionKey,
+          ...(match.alias ? { alias: match.alias } : {}),
+        };
+      },
+    },
+    {
       name: 'aliasRef',
       level: 'inline',
       start(src) {
@@ -1588,6 +1649,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
     machineRef: normalized.includes(MACHINE_MARKER_PREFIX),
     agentSkillRef: normalized.includes(AGENT_SKILL_REFERENCE_MARKER),
     serverRef: normalized.includes(SERVER_MARKER_PREFIX),
+    quickCollabRef: normalized.includes(QUICK_COLLAB_MARKER_PREFIX),
     aliasRef: normalized.includes(ALIAS_MARKER_PREFIX),
   };
   let tokens: Token[];
@@ -1606,7 +1668,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
   return tokens;
 }
 
-export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview }: Props) {
+export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onCollabJump, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview }: Props) {
   const { t } = useTranslation();
   // A streaming block re-parses at most every STREAMING_MARKDOWN_REFRESH_MS
   // (a THROTTLE with a trailing update: a steady stream can never starve it, and
@@ -1658,6 +1720,7 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
     onCloudDocClick,
     onRemoteDesktopClick,
     onRemoteDesktopQuote,
+    onCollabJump,
     onUrlClick,
     onDownload,
     onHtmlPreview,
@@ -1670,7 +1733,7 @@ export function ChatMarkdown({ text, cacheKey, streaming = false, onPathClick, o
       copied: t('common.copied'),
       quote: t('common.quote'),
     },
-  }), [onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview, t]);
+  }), [onPathClick, onCloudDocClick, onRemoteDesktopClick, onRemoteDesktopQuote, onCollabJump, onUrlClick, onDownload, onHtmlPreview, onImagePreview, onOpenLocalWebPreview, t]);
 
   if (skipRichTextEnhancement) {
     return (

@@ -77,6 +77,7 @@ import { HERMES_AGENT_PROVIDER_ID } from "@shared/hermes-agent.js";
 import { DOUBAO_CLI_PROVIDER_ID, isDoubaoCliProviderId } from "@shared/doubao-cli.js";
 import { TRAE_CLI_PROVIDER_ID, isTraeCliProviderId } from "@shared/trae-cli.js";
 import { AGY_DEFAULT_MODEL_ID, AGY_SDK_PROVIDER_ID } from "@shared/agy-agent.js";
+import { COPILOT_FALLBACK_MODEL_IDS } from "@shared/copilot-models.js";
 import { SESSION_IDENTITY_SCOPES, normalizeSessionIdentityContent } from '@shared/session-identity.js';
 import {
   SUPERVISION_MODE,
@@ -99,7 +100,7 @@ import {
 // Fallback suggestions used only when the daemon probe returns an empty list
 // (offline/unauthenticated). The live list comes from the dynamic models hook.
 const CURSOR_HEADLESS_MODEL_FALLBACK = [...CURSOR_HEADLESS_MODEL_IDS] as const;
-const COPILOT_SDK_MODEL_FALLBACK = ["gpt-5.4", "gpt-5.4-mini"] as const;
+const COPILOT_SDK_MODEL_FALLBACK = [...COPILOT_FALLBACK_MODEL_IDS] as const;
 const CODEX_SDK_MODEL_FALLBACK = [...CODEX_MODEL_IDS] as const;
 const MUSE_SDK_MODEL_FALLBACK = ["muse-spark-1.3", "muse-spark", "muse-wonder", "muse-fast", "wander"] as const;
 const AGY_SDK_MODEL_FALLBACK = [...AGY_MODEL_IDS] as const;
@@ -597,6 +598,7 @@ export function NewSessionDialog({
   useEffect(() => {
     if (!ws || typeof ws.onMessage !== "function") return;
     const finishStart = (sessionName: string) => {
+      const finishOwner = currentOwnerRef.current;
       pendingStartRef.current = null;
       setError("");
       setStarting(false);
@@ -609,11 +611,14 @@ export function NewSessionDialog({
               content: normalizeSessionIdentityContent(pendingSessionIdentity),
               ...(pendingSessionIdentitySourceFile ? { sourceFile: pendingSessionIdentitySourceFile } : {}),
             }, { serverId, sessionName });
+            if (!isSameConnectionOwner(currentOwnerRef.current, finishOwner)) return;
             await requestSessionIdentityRefresh(ws, sessionName);
           } catch {
+            if (!isSameConnectionOwner(currentOwnerRef.current, finishOwner)) return;
             onToast?.(t('session.identityCreateApplyFailed'));
           }
         }
+        if (!isSameConnectionOwner(currentOwnerRef.current, finishOwner)) return;
         if (incognito) {
           setIncognitoTimelineKeyActive(scopeIncognitoTimelineCacheKey(serverId, sessionName), true);
         }

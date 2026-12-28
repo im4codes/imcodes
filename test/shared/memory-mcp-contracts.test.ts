@@ -120,6 +120,8 @@ describe('memory MCP shared contracts', () => {
       'session_restart',
       'session_close',
       'session_model',
+      'session_rename',
+      'session_create',
       'send_message',
       'send_im_message',
       'pair_task_get',
@@ -149,6 +151,8 @@ describe('memory MCP shared contracts', () => {
       'fetch_file_from_machine',
       'computer_use_docs',
       'computer_use_call',
+      'ui_tree_blocklist_get',
+      'ui_tree_blocklist_set',
       'cloud_docs',
       'port_forward_open',
       'port_forward_list',
@@ -164,6 +168,10 @@ describe('memory MCP shared contracts', () => {
       'collab_get_task',
       'collab_send',
       'collab_session_history',
+      'quick_collab_list',
+      'quick_collab_add',
+      'quick_collab_remove',
+      'quick_collab_send',
     ]);
     expect(VOICE_HOTWORDS_MCP_TOOL_CONTRACTS.voice_hotwords_get.inputSchema.properties?.scope?.enum).toEqual([
       'all', 'project', 'user',

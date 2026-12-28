@@ -1,6 +1,17 @@
 import { R2_RELAY_MSG } from '../../shared/r2-relay.js';
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
+import {
+  SESSION_CONTROL_RPC_MSG,
+  SESSION_CREATE_ERROR,
+  SESSION_RENAME_ERROR,
+  normalizeSessionLabelInput,
+  type SessionCreateResult,
+  type SessionRenameResult,
+} from '../../shared/session-mcp-control.js';
+import { isSubSessionName } from '../../shared/session-scope.js';
+import { finalizeRemoteLabelOnDaemon, renameSessionOnDaemon } from './session-rename.js';
+import { getActiveServerLink } from './active-server-link.js';
 import { TASK_PAIR_DECISION_MSG } from '../../shared/task-pair-decision.js';
 import {
   SUPERVISION_AUTO_RESOLVE_ERROR,
@@ -122,6 +133,16 @@ import {
   buildReferencedServersPreamble,
   sanitizeResolvedServers,
 } from '../../shared/server-reference.js';
+import {
+  QUICK_COLLAB_SEND_FIELD,
+  buildReferencedQuickCollabAgentsPreamble,
+  sanitizeResolvedQuickCollabAgents,
+} from '../../shared/quick-collab-agents.js';
+import {
+  closeQuickCollabThreadHttp,
+  getActiveQuickCollabThreadId,
+  prepareQuickCollabHostRosterPreamble,
+} from './quick-collab.js';
 import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
@@ -497,6 +518,7 @@ import {
   isKnownTestProjectName,
   isKnownTestSessionLike,
   isKnownTestSessionName,
+  isTestSessionGuardedEnvironment,
 } from '../../shared/test-session-guard.js';
 import {
   buildAutoFallbackCompressionTiers,
@@ -736,6 +758,7 @@ const processRecallRepositoryIdentityService = new GitOriginRepositoryIdentitySe
 const processPreferenceContextSignatures = new Map<string, string>();
 const TAGGED_ATTACHMENT_REFERENCE_RE = /#(\d+):\(([^)\r\n]+)\)/g;
 const pendingSessionRelaunches = new Map<string, Promise<void>>();
+const activeMainSessionStarts = new Set<string>();
 const pendingMcpSessionRestarts = new Map<string, { reset: boolean; result: Promise<boolean> }>();
 const shellBootstrapRecoveryAttempts = new Map<string, number[]>();
 const SHELL_BOOTSTRAP_RECOVERY_WINDOW_MS = 60_000;
@@ -2439,15 +2462,37 @@ async function resolveSupportedEffortLevels(
   }
 }
 
+function isSameModelControlInstance(
+  current: SessionRecord | null | undefined,
+  captured: SessionRecord,
+): current is SessionRecord {
+  if (!current || current.agentType !== captured.agentType) return false;
+  return captured.sessionInstanceId
+    ? current.sessionInstanceId === captured.sessionInstanceId
+    : !current.sessionInstanceId && current.createdAt === captured.createdAt;
+}
+
 async function applyTransportEffortSwitch(
   record: SessionRecord,
   transportRuntime: TransportSessionRuntime | undefined,
   requested: string,
   serverLink?: ServerLink,
 ): Promise<SessionThinkingSwitchResult> {
+  const capturedRecord = record;
   const sessionName = record.name;
   const agentType = record.agentType ?? '';
   const allowed = await resolveSupportedEffortLevels(record, agentType);
+  const currentRecord = getSession(sessionName);
+  if (!isSameModelControlInstance(currentRecord, capturedRecord)) {
+    return {
+      ok: false,
+      sessionName,
+      code: SESSION_MODEL_CONTROL_ERROR.SESSION_CHANGED,
+      error: 'Session changed while switching thinking level; retry against the current session',
+    };
+  }
+  record = currentRecord;
+  transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
   if (!allowed.length) {
     return { ok: false, sessionName, code: SESSION_MODEL_CONTROL_ERROR.THINKING_UNSUPPORTED, error: `Thinking control is not available for ${agentType || 'this session'}` };
   }
@@ -3427,16 +3472,13 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
         ? null
         : (typeof cmd.label === 'string' ? cmd.label : undefined);
       if (sName && label !== undefined) {
-        const record = getSession(sName);
-        if (record) {
-          const nextLabel = label ?? undefined;
-          upsertSession({ ...record, label: nextLabel, updatedAt: Date.now() });
-          logger.info({ sessionName: sName, label }, 'subsession.rename: label updated');
-          const id = sName.replace(/^deck_sub_/, '');
-          void sendSubSessionSync(serverLink, id, { label: nextLabel }, getSubSessionSyncOptions(sName)).catch(() => {
-            // not connected
-          });
-        }
+        void renameSessionOnDaemon(
+          { target: sName, label, bypassCallerAuth: true },
+          {
+            serverLink,
+            getSubSessionSyncOptions: (name) => getSubSessionSyncOptions(name) as Record<string, unknown> | undefined,
+          },
+        );
       }
       break;
     }
@@ -3465,18 +3507,20 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
         ? null
         : (typeof cmd.label === 'string' ? cmd.label : undefined);
       if (sessionName && label !== undefined) {
-        const record = getSession(sessionName);
-        if (record) {
-          upsertSession({ ...record, label: label ?? undefined, updatedAt: Date.now() });
-          logger.info({ sessionName, label }, 'session.relabel: label updated');
-          void buildSessionList().then((sessions) => {
-            try {
-              serverLink.send({ type: 'session_list', daemonVersion: serverLink.daemonVersion, sessions });
-            } catch {
-              // not connected
-            }
-          });
-        }
+        void renameSessionOnDaemon(
+          { target: sessionName, label, bypassCallerAuth: true },
+          {
+            serverLink,
+            syncMainSessionLabel: async () => {
+              const sessions = await buildSessionList();
+              try {
+                serverLink.send({ type: 'session_list', daemonVersion: serverLink.daemonVersion, sessions });
+              } catch {
+                // not connected
+              }
+            },
+          },
+        );
       }
       break;
     }
@@ -3586,6 +3630,15 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case TASK_PAIR_BRIEF_MSG.REQUEST:
       void handleTaskPairBriefRequest(cmd, serverLink);
+      break;
+    case SESSION_CONTROL_RPC_MSG.RENAME_REQUEST:
+      void handleCollabSessionRenameRequest(cmd, serverLink);
+      break;
+    case SESSION_CONTROL_RPC_MSG.RENAME_FINALIZE:
+      handleCollabSessionRenameFinalize(cmd, serverLink);
+      break;
+    case SESSION_CONTROL_RPC_MSG.CREATE_REQUEST:
+      void handleCollabSessionCreateRequest(cmd, serverLink);
       break;
     case SUPERVISION_AUTO_RESOLVE_MSG.REQUEST:
       void handleSupervisionAutoResolveRequest(cmd, serverLink);
@@ -3913,6 +3966,210 @@ async function handleTaskPairCloseRequest(cmd: Record<string, unknown>, serverLi
   }
 }
 
+async function handleCollabSessionRenameRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  if (!requestId) return;
+  const targetSession = typeof cmd.targetSession === 'string' ? cmd.targetSession.trim() : '';
+  if (!targetSession || !('label' in cmd)) {
+    serverLink?.send({
+      type: SESSION_CONTROL_RPC_MSG.RENAME_RESPONSE,
+      requestId,
+      ok: false,
+      error: SESSION_RENAME_ERROR.INVALID_REQUEST,
+      message: 'targetSession and label are required',
+    });
+    return;
+  }
+  const phase = cmd.phase === 'commit' ? 'commit' : 'prepare';
+  const rawVer = cmd.labelVersion as { epoch?: unknown; seq?: unknown } | undefined;
+  const labelVersion = rawVer && typeof rawVer === 'object' && typeof rawVer.epoch === 'string' && typeof rawVer.seq === 'number' && Number.isFinite(rawVer.seq)
+    ? { epoch: rawVer.epoch, seq: rawVer.seq }
+    : undefined;
+  const result = await renameSessionOnDaemon(
+    {
+      target: targetSession,
+      label: cmd.label,
+      ...(typeof cmd.callerSessionName === 'string' && cmd.callerSessionName.trim()
+        ? { callerName: cmd.callerSessionName.trim(), bypassCallerAuth: cmd.enforceLocalCallerAuth !== true }
+        : { bypassCallerAuth: true }),
+      skipServerSync: true,
+      phase,
+      ...(labelVersion ? { labelVersion } : {}),
+      ...('expectedSessionInstanceId' in cmd ? { expectedSessionInstanceId: typeof cmd.expectedSessionInstanceId === 'string' ? cmd.expectedSessionInstanceId : null } : {}),
+    },
+    {
+      serverLink,
+      getSubSessionSyncOptions: (name) => getSubSessionSyncOptions(name) as Record<string, unknown> | undefined,
+    },
+  );
+  serverLink?.send({
+    type: SESSION_CONTROL_RPC_MSG.RENAME_RESPONSE,
+    requestId,
+    ...result,
+  });
+}
+
+function handleCollabSessionRenameFinalize(cmd: Record<string, unknown>, serverLink: ServerLink): void {
+  const targetSession = typeof cmd.targetSession === 'string' ? cmd.targetSession.trim() : '';
+  if (!targetSession || typeof cmd.committed !== 'boolean') return;
+  const rawVer = cmd.labelVersion as { epoch?: unknown; seq?: unknown } | undefined;
+  const labelVersion = rawVer && typeof rawVer === 'object' && typeof rawVer.epoch === 'string' && typeof rawVer.seq === 'number' && Number.isFinite(rawVer.seq)
+    ? { epoch: rawVer.epoch, seq: rawVer.seq }
+    : undefined;
+  const hasLabel = 'label' in cmd && (cmd.label === null || typeof cmd.label === 'string');
+  const hasInstanceId = 'sessionInstanceId' in cmd;
+  const expectedSessionInstanceId = hasInstanceId
+    ? (typeof cmd.sessionInstanceId === 'string' && cmd.sessionInstanceId ? cmd.sessionInstanceId : null)
+    : undefined;
+  try {
+    const finalized = finalizeRemoteLabelOnDaemon({
+      target: targetSession,
+      ...(hasLabel ? { label: cmd.label as string | null } : {}),
+      labelVersion,
+      ...(hasInstanceId ? { expectedSessionInstanceId } : {}),
+      committed: cmd.committed,
+    });
+    // Push refreshed session_list strictly AFTER daemon SQLite has persisted the confirmed main-session label.
+    if (cmd.committed && finalized && !isSubSessionName(targetSession)) {
+      void handleGetSessions(serverLink);
+    }
+  } catch (err) {
+    logger.warn({ err, targetSession, committed: cmd.committed }, 'Failed to finalize remote session rename');
+  }
+}
+
+async function handleCollabSessionCreateRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
+  if (!requestId) return;
+  const result = await createMainSessionFromMcp(
+    {
+      bypassCallerAuth: true,
+      project: typeof cmd.project === 'string' ? cmd.project : '',
+      ...(cmd.dir !== undefined ? { dir: typeof cmd.dir === 'string' ? cmd.dir : '' } : {}),
+      ...(typeof cmd.agentType === 'string' ? { agentType: cmd.agentType } : {}),
+      ...('label' in cmd ? { label: cmd.label as string | null } : {}),
+      ...(typeof cmd.model === 'string' ? { model: cmd.model } : {}),
+      ...(typeof cmd.effort === 'string' ? { effort: cmd.effort } : {}),
+    },
+    serverLink,
+  );
+  serverLink?.send({
+    type: SESSION_CONTROL_RPC_MSG.CREATE_RESPONSE,
+    requestId,
+    ...result,
+  });
+}
+
+export async function renameSessionFromMcp(input: {
+  callerName: string;
+  target?: string;
+  label: unknown;
+}): Promise<SessionRenameResult> {
+  const link = getActiveServerLink() as ServerLink | null;
+  const target = (typeof input.target === 'string' && input.target.trim()) ? input.target.trim() : input.callerName;
+  return renameSessionOnDaemon(
+    {
+      callerName: input.callerName,
+      target,
+      label: input.label,
+      bypassCallerAuth: false,
+    },
+    {
+      serverLink: link,
+      getSubSessionSyncOptions: (name) => getSubSessionSyncOptions(name) as Record<string, unknown> | undefined,
+      syncMainSessionLabel: async (sessionName, label, labelVersion) => {
+        if (!link) return;
+        try {
+          link.send({
+            type: SESSION_CONTROL_RPC_MSG.RELABEL_SYNC,
+            sessionName,
+            label,
+            labelVersion,
+          });
+        } catch {
+          // not connected
+        }
+        try {
+          const sessions = await buildSessionList();
+          link.send({ type: 'session_list', daemonVersion: link.daemonVersion, sessions });
+        } catch {
+          // not connected
+        }
+      },
+    },
+  );
+}
+
+export async function createMainSessionFromMcp(
+  input: {
+    callerName?: string;
+    bypassCallerAuth?: boolean;
+    project: string;
+    dir?: string;
+    agentType?: string;
+    label?: string | null;
+    model?: string;
+    effort?: string;
+  },
+  serverLinkOverride?: ServerLink | null,
+): Promise<SessionCreateResult> {
+  let callerAgentType: string | undefined;
+  if (!input.bypassCallerAuth) {
+    const callerName = typeof input.callerName === 'string' ? input.callerName.trim() : '';
+    const caller = callerName ? getSession(callerName) : undefined;
+    if (!caller || caller.state === 'stopped' || isSubSessionRecord(caller)) {
+      return {
+        ok: false,
+        error: SESSION_CREATE_ERROR.SCOPE_FORBIDDEN,
+        message: 'Only main (Brain) sessions may create new main sessions',
+      };
+    }
+    if (caller.agentType && isSessionAgentType(caller.agentType)) {
+      callerAgentType = caller.agentType;
+    }
+  }
+  const rawProject = typeof input.project === 'string' ? input.project.trim() : '';
+  if (!rawProject) {
+    return {
+      ok: false,
+      error: SESSION_CREATE_ERROR.INVALID_REQUEST,
+      message: 'project is required',
+    };
+  }
+  const sanitizedProject = sanitizeProjectName(rawProject);
+  const rawDir = input.dir;
+  if (rawDir !== undefined && (typeof rawDir !== 'string' || rawDir.includes('\0'))) {
+    return {
+      ok: false,
+      error: SESSION_CREATE_ERROR.INVALID_REQUEST,
+      message: 'dir must be a valid path string',
+    };
+  }
+  const resolvedDir = (typeof rawDir === 'string' && rawDir.trim())
+    ? rawDir.trim()
+    : `~/.imcodes/projects/${sanitizedProject}`;
+  const rawAgentType = typeof input.agentType === 'string' && input.agentType.trim()
+    ? input.agentType.trim()
+    : (callerAgentType ?? 'claude-code');
+  if (!isSessionAgentType(rawAgentType)) {
+    return {
+      ok: false,
+      error: SESSION_CREATE_ERROR.UNSUPPORTED_AGENT_TYPE,
+      message: unsupportedAgentTypeError(rawAgentType).message,
+    };
+  }
+  const cmd: Record<string, unknown> = {
+    project: rawProject,
+    dir: resolvedDir,
+    agentType: rawAgentType,
+    ...('label' in input && input.label !== undefined ? { label: input.label } : {}),
+    ...(input.model ? { model: input.model } : {}),
+    ...(input.effort ? { effort: input.effort } : {}),
+  };
+  const link = serverLinkOverride !== undefined ? serverLinkOverride : (getActiveServerLink() as ServerLink | null);
+  return startMainSessionOnDaemon(cmd, link, { strictAgentType: true, strictTestDirGuard: true });
+}
+
 async function handleTaskPairBriefRequest(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : undefined;
   const taskId = typeof cmd.taskId === 'string' ? cmd.taskId.trim() : '';
@@ -4171,22 +4428,44 @@ async function handleInbound(cmd: Record<string, unknown>): Promise<void> {
 // sanitizeProjectName moved to shared/sanitize-project-name.ts
 
 async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+  const result = await startMainSessionOnDaemon(cmd, serverLink);
+  if (!result.ok) {
+    // startMainSessionOnDaemon already sent session.error when serverLink is present.
+    return;
+  }
+}
+
+export async function startMainSessionOnDaemon(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink | null,
+  options: { strictAgentType?: boolean; strictTestDirGuard?: boolean } = {},
+): Promise<SessionCreateResult> {
   const rawProject = cmd.project as string | undefined;
   const agentType = (cmd.agentType as string) || 'claude-code';
-  const requestedDir = expandTilde((cmd.dir as string) || '~');
+  if (options.strictAgentType && !isSessionAgentType(agentType)) {
+    const message = unsupportedAgentTypeError(agentType).message;
+    return { ok: false, error: SESSION_CREATE_ERROR.UNSUPPORTED_AGENT_TYPE, message };
+  }
+  const rawDir = typeof cmd.dir === 'string' ? cmd.dir : '';
+  if (rawDir.includes('\0')) {
+    const message = 'session.start: invalid dir path';
+    try { serverLink?.send({ type: 'session.error', project: rawProject, message }); } catch { /* ignore */ }
+    return { ok: false, error: SESSION_CREATE_ERROR.INVALID_REQUEST, message };
+  }
+  const requestedDir = expandTilde(rawDir || '~');
   const ccPresetName = cmd.ccPreset as string | undefined;
   const ccInitPrompt = cmd.ccInitPrompt as string | undefined;
   const requestedModel = (cmd.requestedModel as string | undefined) ?? (cmd.model as string | undefined);
   const requestedEffort: unknown = cmd.thinking ?? cmd.effort;
-  if (cmd.incognito === true && (!supportsSessionIncognito(agentType) || !serverLink.supportsIncognitoSessions())) {
-    serverLink.send({ type: 'session.error', project: rawProject, message: SESSION_INCOGNITO_UNSUPPORTED });
-    return;
+  if (cmd.incognito === true && (!supportsSessionIncognito(agentType) || !serverLink?.supportsIncognitoSessions())) {
+    try { serverLink?.send({ type: 'session.error', project: rawProject, message: SESSION_INCOGNITO_UNSUPPORTED }); } catch { /* ignore */ }
+    return { ok: false, error: SESSION_CREATE_ERROR.INVALID_REQUEST, message: SESSION_INCOGNITO_UNSUPPORTED };
   }
 
 
   if (!rawProject) {
     logger.warn('session.start: missing project name');
-    return;
+    return { ok: false, error: SESSION_CREATE_ERROR.INVALID_REQUEST, message: 'project is required' };
   }
   const project = sanitizeProjectName(rawProject);
   const rawIdentityPrompt = cmd.identityPrompt;
@@ -4196,8 +4475,8 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
   )) {
     const message = 'session.start: invalid Agent identity';
     logger.warn({ project, agentType }, message);
-    try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
-    return;
+    try { serverLink?.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    return { ok: false, error: SESSION_CREATE_ERROR.INVALID_REQUEST, message };
   }
   const identityPrompt = typeof rawIdentityPrompt === 'string'
     ? normalizeSessionIdentityContent(rawIdentityPrompt)
@@ -4210,13 +4489,28 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
   const effort = isTransportEffortLevel(requestedEffort)
     ? requestedEffort
     : existingMain?.effort ?? getDefaultThinkingLevel(agentType);
-  // Preserve original name as label when sanitization changes it (e.g. Chinese characters)
-  const label = project !== rawProject.trim().toLowerCase() ? rawProject.trim() : undefined;
-  if (isKnownTestSessionName(sessionName) || isKnownTestProjectName(rawProject)) {
+  // Honor explicit label if supplied; otherwise preserve original name when sanitization changes it (e.g. Chinese characters)
+  let label: string | undefined;
+  if ('label' in cmd && cmd.label !== undefined) {
+    const normalizedLabel = normalizeSessionLabelInput(cmd.label);
+    if (!normalizedLabel.ok) {
+      try { serverLink?.send({ type: 'session.error', project, message: normalizedLabel.error }); } catch { /* ignore */ }
+      return { ok: false, error: SESSION_CREATE_ERROR.INVALID_REQUEST, message: normalizedLabel.error };
+    }
+    label = normalizedLabel.label ?? undefined;
+  } else {
+    label = project !== rawProject.trim().toLowerCase() ? rawProject.trim() : undefined;
+  }
+  const enforceTestDirGuard = !isTestSessionGuardedEnvironment() || options.strictTestDirGuard === true;
+  if (
+    isKnownTestSessionName(sessionName)
+    || isKnownTestProjectName(rawProject)
+    || (enforceTestDirGuard && isKnownTestSessionLike({ name: sessionName, projectName: rawProject, projectDir: requestedDir }))
+  ) {
     const message = `Refusing to start known test session pattern: ${sessionName}`;
     logger.warn({ rawProject, project, dir: requestedDir, agentType }, 'session.start rejected by test-session guard');
-    try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
-    return;
+    try { serverLink?.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    return { ok: false, error: SESSION_CREATE_ERROR.TEST_SESSION_BLOCKED, message };
   }
 
   const incognito = cmd.incognito === true;
@@ -4226,8 +4520,8 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
   if (rawInitialTransportConfig && hasInvalidSessionSupervisionSnapshot(rawInitialTransportConfig)) {
     const message = 'session.start: invalid supervision configuration';
     logger.warn({ project, agentType }, message);
-    try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
-    return;
+    try { serverLink?.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    return { ok: false, error: SESSION_CREATE_ERROR.INVALID_REQUEST, message };
   }
   const rawInitialSupervision = rawInitialTransportConfig
     ? extractSessionSupervisionSnapshot(rawInitialTransportConfig)
@@ -4242,13 +4536,31 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       const poolGate = evaluateAutomaticSupervisionEnablement(initialSupervision);
       if (!poolGate.ok) {
         logger.warn({ project, agentType, reason: poolGate.reason }, 'session.start rejected: unconfigured supervision execution pool');
-        try { serverLink.send({ type: 'session.error', project, message: poolGate.guidance }); } catch { /* ignore */ }
-        return;
+        try { serverLink?.send({ type: 'session.error', project, message: poolGate.guidance }); } catch { /* ignore */ }
+        return { ok: false, error: SESSION_CREATE_ERROR.INVALID_REQUEST, message: poolGate.guidance };
       }
     }
   }
 
+  if (activeMainSessionStarts.has(sessionName)) {
+    const message = `Session creation is already in progress for project ${project}.`;
+    logger.warn({ project, dir: requestedDir, agentType }, 'session.start rejected: concurrent start in progress');
+    try { serverLink?.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+    return { ok: false, error: SESSION_CREATE_ERROR.DUPLICATE_ACTIVE_SESSION, message };
+  }
+  activeMainSessionStarts.add(sessionName);
+
   try {
+    // Reject duplicate main-session starts before any async preset resolution,
+    // incognito reset, directory preparation, or stale-record cleanup.
+    const existingByProject = listSessions(project).filter((s) => s.role === 'brain' && s.state !== 'stopped');
+    if (existingByProject.length > 0) {
+      const message = `Session already exists for project ${project}. Stop or restart it instead of starting a duplicate.`;
+      logger.warn({ project, dir: requestedDir, agentType, existing: existingByProject.map((s) => s.name) }, 'session.start rejected because project already has an active main session');
+      try { serverLink?.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
+      return { ok: false, error: SESSION_CREATE_ERROR.DUPLICATE_ACTIVE_SESSION, message };
+    }
+
     // Resolve CC env preset if specified
     let extraEnv: Record<string, string> | undefined;
     if (ccPresetName && (agentType === 'claude-code' || agentType === 'claude-code-sdk' || isClaudeCodeSdkAgentType(agentType) || agentType === 'codex' || agentType === 'codex-sdk')) {
@@ -4263,24 +4575,17 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       extraEnv = await resolvePresetEnv(ccPresetName, undefined, requestedModel);
     }
 
-    // Reject duplicate main-session starts for an existing project/session namespace.
-    const existingByProject = listSessions(project).filter((s) => s.role === 'brain' && s.state !== 'stopped');
-    if (existingByProject.length > 0) {
-      const message = `Session already exists for project ${project}. Stop or restart it instead of starting a duplicate.`;
-      logger.warn({ project, dir: requestedDir, agentType, existing: existingByProject.map((s) => s.name) }, 'session.start rejected because project already has an active main session');
-      try { serverLink.send({ type: 'session.error', project, message }); } catch { /* ignore */ }
-      return;
-    }
-
     // Only after the duplicate-active-session guard passes can a replacement start
     // reset any closed-session privacy tombstone for this session name.
     setSessionIncognito(sessionName, incognito);
+    let resolvedProjectDir = requestedDir;
     await withSessionPrivacy(sessionName, incognito, async () => {
     const hasGitRemote = Boolean(normalizeOptionalGitRemoteUrl(cmd.gitRemoteUrl));
     const dir = await maybeCloneGitRemoteToDirectory({
       gitRemoteUrl: cmd.gitRemoteUrl,
       targetDir: requestedDir,
     });
+    resolvedProjectDir = dir;
     if (!hasGitRemote) {
       await ensureSessionWorkingDirectory(dir);
     }
@@ -4406,7 +4711,9 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       supervisionAutomation.applySnapshotUpdate(sessionName, initialSupervision);
     }
     logger.info({ project }, 'Session started via web');
-    await handleGetSessions(serverLink);
+    if (serverLink) {
+      await handleGetSessions(serverLink);
+    }
 
     // Inject optional custom ccInitPrompt after session starts (preset init guidance is delivered in launchSession)
     if ((agentType === 'claude-code' || agentType === 'codex') && ccInitPrompt?.trim()) {
@@ -4417,12 +4724,25 @@ async function handleStart(cmd: Record<string, unknown>, serverLink: ServerLink)
       }, 5000);
     }
     });
+    return {
+      ok: true,
+      sessionName,
+      projectName: project,
+      projectDir: resolvedProjectDir,
+      agentType,
+      label: label ?? null,
+      model: requestedModel ?? null,
+      effort: effort ?? null,
+    };
   } catch (err) {
     logger.error({ project, err }, 'session.start failed');
     const message = describeTransportSendError(err);
     const errorCode = extractErrorCode(err);
-    try { serverLink.send({ type: 'session.error', project, message, ...(errorCode ? { errorCode } : {}) }); } catch { /* ignore */ }
+    try { serverLink?.send({ type: 'session.error', project, message, ...(errorCode ? { errorCode } : {}) }); } catch { /* ignore */ }
     maybeStartAutoAuthForCommandError(agentType, errorCode, sessionName);
+    return { ok: false, error: errorCode ?? SESSION_CREATE_ERROR.INTERNAL_ERROR, message };
+  } finally {
+    activeMainSessionStarts.delete(sessionName);
   }
 }
 
@@ -4801,14 +5121,27 @@ async function applyTransportModelSwitch(
   let deferred = false;
   let applied: typeof SESSION_MODEL_APPLIED[keyof typeof SESSION_MODEL_APPLIED] = SESSION_MODEL_APPLIED.LIVE;
 
+  const capturedRecord = record;
   const validated = await resolveValidatedModelList(record);
   const requiresConfirmedOwner = agentType === AGY_SDK_PROVIDER_ID
     || (agentType === HERMES_AGENT_PROVIDER_ID && Boolean(record.ccPreset));
-  if (requiresConfirmedOwner) {
-    if (!currentOwner()) return modelOwnerChanged(sessionName);
-    // Validation yielded. Preserve native-start/info/queue updates from the
-    // current owner rather than writing back the pre-await record snapshot.
-    record = getSession(sessionName)!;
+  const rebindBeforeCommit = (): boolean => {
+    if (requiresConfirmedOwner) {
+      if (!currentOwner()) return false;
+      const latest = getSession(sessionName);
+      if (!latest) return false;
+      record = latest;
+      transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+      return true;
+    }
+    const currentRecord = getSession(sessionName);
+    if (!isSameModelControlInstance(currentRecord, capturedRecord)) return false;
+    record = currentRecord;
+    transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+    return true;
+  };
+  if (!rebindBeforeCommit()) {
+    return modelOwnerChanged(sessionName);
   }
   if (agentType === 'qwen') {
     const runtimeConfig = validated?.qwenRuntime ?? null;
@@ -4827,13 +5160,16 @@ async function applyTransportModelSwitch(
       );
     }
     let presetContextWindow = record.presetContextWindow;
+    let presetSystemPrompt: string | undefined;
     if (record.ccPreset) {
       const { getQwenPresetTransportConfig } = await import('./cc-presets.js');
       const presetConfig = await getQwenPresetTransportConfig(record.ccPreset, requestedModel);
       presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-      if (presetConfig.systemPrompt) {
-        transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
-      }
+      presetSystemPrompt = presetConfig.systemPrompt;
+      if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+    }
+    if (presetSystemPrompt) {
+      transportRuntime?.setSystemPrompt?.(presetSystemPrompt);
     }
     transportRuntime?.setAgentId(requestedModel);
     // Merge runtime models INTO the session's list (union) so preset models
@@ -4860,6 +5196,8 @@ async function applyTransportModelSwitch(
     ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(presetContextWindow, requestedModel));
   } else if (isClaudeCodeSdkAgentType(agentType)) {
     let presetContextWindow = record.presetContextWindow;
+    let presetSystemPrompt: string | undefined;
+    let hasPresetSystemPrompt = false;
     let selectedModel: string | undefined;
     const presetModels = validated?.models ?? [];
     if (record.ccPreset) {
@@ -4868,7 +5206,8 @@ async function applyTransportModelSwitch(
       if (selectedModel) {
         const presetOverrides = await getPresetTransportOverrides(record.ccPreset, selectedModel);
         presetContextWindow = presetOverrides.contextWindow ?? presetContextWindow;
-        transportRuntime?.setSystemPrompt?.(presetOverrides.systemPrompt ?? '');
+        presetSystemPrompt = presetOverrides.systemPrompt ?? '';
+        hasPresetSystemPrompt = true;
       }
     } else {
       const { resolveClaudeExecutionModelForSwitch } = await import('../../shared/supervision-execution-pool.js');
@@ -4882,8 +5221,12 @@ async function applyTransportModelSwitch(
         presetModels,
       );
     }
-    transportRuntime?.setAgentId(normalizeClaudeSdkModelForProvider(selectedModel));
     const sdkDisplay = await getClaudeSdkRuntimeConfig(true).catch(() => ({}) as import('../agent/sdk-runtime-config.js').SdkRuntimeConfig);
+    if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+    if (hasPresetSystemPrompt) {
+      transportRuntime?.setSystemPrompt?.(presetSystemPrompt ?? '');
+    }
+    transportRuntime?.setAgentId(normalizeClaudeSdkModelForProvider(selectedModel));
     nextRecord = {
       ...record,
       requestedModel: selectedModel,
@@ -4898,7 +5241,6 @@ async function applyTransportModelSwitch(
   } else if (agentType === 'codex-sdk') {
     let presetContextWindow = record.presetContextWindow;
     const sdkRuntime = await getCodexRuntimeConfig(true).catch(() => ({}) as import('../agent/codex-runtime-config.js').CodexRuntimeConfig);
-    const sdkDisplay = mergeCodexDisplayMetadata(sdkRuntime, record);
     const availableModels = validated?.models ?? [];
     if (!availableModels.includes(requestedModel) && (Boolean(record.ccPreset) || !looksLikeCodexModelId(requestedModel))) {
       return refuse(
@@ -4908,15 +5250,19 @@ async function applyTransportModelSwitch(
         availableModels,
       );
     }
-    transportRuntime?.setAgentId(requestedModel);
+    let presetSystemPrompt: string | undefined;
     if (record.ccPreset) {
       const { getPresetTransportOverrides } = await import('./cc-presets.js');
       const presetOverrides = await getPresetTransportOverrides(record.ccPreset, requestedModel);
       presetContextWindow = presetOverrides.contextWindow ?? presetContextWindow;
-      if (presetOverrides.systemPrompt) {
-        transportRuntime?.setSystemPrompt?.(presetOverrides.systemPrompt);
-      }
+      presetSystemPrompt = presetOverrides.systemPrompt;
     }
+    if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+    const sdkDisplay = mergeCodexDisplayMetadata(sdkRuntime, record);
+    if (presetSystemPrompt) {
+      transportRuntime?.setSystemPrompt?.(presetSystemPrompt);
+    }
+    transportRuntime?.setAgentId(requestedModel);
     nextRecord = {
       ...record,
       ...sdkDisplay,
@@ -5063,25 +5409,25 @@ async function applyTransportModelSwitch(
       }
     }
     let effectiveModel = requestedModel;
+    let genericSystemPrompt: string | undefined;
     if (record.ccPreset) {
       if (agentType === 'deepseek-harness') {
         const { getDshPresetTransportConfig } = await import('./cc-presets.js');
         const presetConfig = await getDshPresetTransportConfig(record.ccPreset, requestedModel);
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+        genericSystemPrompt = presetConfig.systemPrompt;
       } else if (agentType === 'pi') {
         const { getPiPresetTransportConfig } = await import('./cc-presets.js');
         const presetConfig = await getPiPresetTransportConfig(record.ccPreset, requestedModel);
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+        genericSystemPrompt = presetConfig.systemPrompt;
       } else if (agentType === 'kimi-sdk') {
         const { getKimiPresetTransportConfig } = await import('./cc-presets.js');
         const presetConfig = await getKimiPresetTransportConfig(record.ccPreset, requestedModel);
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+        genericSystemPrompt = presetConfig.systemPrompt;
       } else if (agentType === OPENCODE_SDK_AGENT_TYPE) {
         const { buildOpencodeRuntimeFactsPrompt, getOpencodePresetTransportConfig } = await import('./cc-presets.js');
-        const boundPreset = transportRuntime?.getOpencodePreset?.();
         let diskConfig: Awaited<ReturnType<typeof getOpencodePresetTransportConfig>> | null = null;
         let diskError: unknown = null;
         try {
@@ -5089,6 +5435,8 @@ async function applyTransportModelSwitch(
         } catch (err) {
           diskError = err;
         }
+        if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+        const boundPreset = transportRuntime?.getOpencodePreset?.();
 
         if (boundPreset) {
           const prefix = `${boundPreset.providerId}/`;
@@ -5112,12 +5460,12 @@ async function applyTransportModelSwitch(
             effectiveModel = canonicalInBound;
             presetContextWindow = boundPreset.contextWindow ?? presetContextWindow;
             if (boundPreset.presetName && boundPreset.baseUrl) {
-              transportRuntime?.setSystemPrompt?.(buildOpencodeRuntimeFactsPrompt({
+              genericSystemPrompt = buildOpencodeRuntimeFactsPrompt({
                 presetName: boundPreset.presetName,
                 baseUrl: boundPreset.baseUrl,
                 bareModel: bareRequested,
                 canonicalModel: effectiveModel,
-              }));
+              });
             }
           } else {
             const msg = diskError instanceof Error && diskError.message
@@ -5144,10 +5492,12 @@ async function applyTransportModelSwitch(
           }
           effectiveModel = diskConfig.model;
           presetContextWindow = diskConfig.contextWindow ?? presetContextWindow;
-          if (diskConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(diskConfig.systemPrompt);
+          genericSystemPrompt = diskConfig.systemPrompt;
         }
       }
+      if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
     }
+    if (genericSystemPrompt) transportRuntime?.setSystemPrompt?.(genericSystemPrompt);
     transportRuntime?.setAgentId(effectiveModel);
     nextRecord = {
       ...record,
@@ -5977,7 +6327,9 @@ async function handleSendBound(
   // the session-dispatch boundary, whose omission default is append.
   const requestedDeliveryMode = cmd.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
     ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-    : undefined;
+    : cmd.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+      ? MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+      : undefined;
   const inboundClientMessageId = typeof cmd.clientMessageId === 'string' && cmd.clientMessageId.trim()
     ? cmd.clientMessageId.trim()
     : undefined;
@@ -6245,6 +6597,10 @@ async function handleSendBound(
   }
 
   if (trimmedText === '/stop') {
+    const activeThreadId = getActiveQuickCollabThreadId(sessionName);
+    if (activeThreadId) {
+      void closeQuickCollabThreadHttp(activeThreadId, 'user_stop', undefined, sessionName);
+    }
     if (cancelTransportTurnNow(sessionName, effectiveId, serverLink)) {
       receiptAcked = true;
       return;
@@ -6805,12 +7161,28 @@ async function handleSendBound(
         sanitizeResolvedServers((cmd as Record<string, unknown>)[SERVER_SEND_FIELD]),
         preferenceServerId,
       );
+  const referencedQuickCollabPreamble = isControlOrVerbatimCommand
+    ? undefined
+    : buildReferencedQuickCollabAgentsPreamble(
+        displayText,
+        sanitizeResolvedQuickCollabAgents((cmd as Record<string, unknown>)[QUICK_COLLAB_SEND_FIELD]),
+        preferenceServerId,
+      );
+  const hostGroupRoster = isControlOrVerbatimCommand
+    ? undefined
+    : prepareQuickCollabHostRosterPreamble(sessionName, record?.runtimeEpoch, {
+        label: record?.label,
+        projectName: record?.projectName,
+      });
+  const hostGroupRosterPreamble = hostGroupRoster?.text;
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;
   const processAgentPreamble = mergeAgentMessagePreambles(
     targetMachinePreamble,
     referencedServersPreamble,
+    referencedQuickCollabPreamble,
+    hostGroupRosterPreamble,
     attachmentRetentionPreamble,
   );
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
@@ -6847,6 +7219,8 @@ async function handleSendBound(
   const agentMessagePreamble = mergeAgentMessagePreambles(
     targetMachinePreamble,
     referencedServersPreamble,
+    referencedQuickCollabPreamble,
+    hostGroupRosterPreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot
@@ -6893,6 +7267,68 @@ async function handleSendBound(
   }
   record = liveBeforeTransportDispatch;
   transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+  const offlineModelMatch = trimmedText.match(/^\/model\s+(\S+)(?:\s+.*)?$/);
+  const offlineEffortMatch = trimmedText.match(/^\/(?:thinking|effort)\s+(\S+)\s*$/);
+  const canHandleOfflineModelSwitch = Boolean(
+    isTransportSession && record && offlineModelMatch && isModelSwitchAgent(record.agentType),
+  );
+  const canHandleOfflineEffortSwitch = Boolean(
+    isTransportSession && record && offlineEffortMatch
+      && (record.agentType === 'qoder-sdk' || supportsEffort(record.agentType)),
+  );
+  if (!transportRuntime && (canHandleOfflineModelSwitch || canHandleOfflineEffortSwitch)) {
+    const release = await getMutex(sessionName).acquire();
+    let liveAfterMutex: SessionRecord | undefined;
+    let runtimeAfterMutex: TransportSessionRuntime | undefined;
+    try {
+      liveAfterMutex = getSession(sessionName);
+      if (!isSameLogicalSessionInstance(liveAfterMutex, capturedInstanceId, capturedCreatedAt)) {
+        logger.warn({ sessionName, commandId: effectiveId }, 'handleSend: session replaced or deleted before offline control switch');
+        emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'session_missing' });
+        return;
+      }
+      runtimeAfterMutex = getTransportRuntime(sessionName);
+      if (!runtimeAfterMutex) {
+        if (offlineModelMatch && isModelSwitchAgent(liveAfterMutex.agentType)) {
+          emitTransportUserMessage(text);
+          const result = await applyTransportModelSwitch(liveAfterMutex, undefined, offlineModelMatch[1], serverLink);
+          const status = result.ok ? (isLegacy ? 'accepted_legacy' : 'accepted') : 'error';
+          const failure = result.ok ? {} : { error: result.error };
+          timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status, ...failure });
+          emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status, ...failure });
+          return;
+        }
+        if (liveAfterMutex.agentType === 'qoder-sdk' && offlineEffortMatch) {
+          const nextEffort = offlineEffortMatch[1];
+          const errMsg = `Qoder thinking/effort controls are proof-gated in IM.codes v1: ${nextEffort}`;
+          emitTransportUserMessage(text);
+          timelineEmitter.emit(sessionName, 'assistant.text', {
+            ...attachDaemonUserNotice(DAEMON_USER_NOTICE_CODE.THINKING_LEVEL_UNSUPPORTED, `⚠️ ${errMsg}`, { level: nextEffort }),
+            streaming: false,
+            automation: true,
+            memoryExcluded: true,
+          }, { source: 'daemon', confidence: 'high' });
+          timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status: 'error', error: errMsg });
+          emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: errMsg });
+          return;
+        }
+        if (supportsEffort(liveAfterMutex.agentType) && offlineEffortMatch) {
+          emitTransportUserMessage(text);
+          const result = await applyTransportEffortSwitch(liveAfterMutex, undefined, offlineEffortMatch[1], serverLink);
+          const status = result.ok ? (isLegacy ? 'accepted_legacy' : 'accepted') : 'error';
+          timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status, ...(!result.ok ? { error: result.error } : {}) });
+          emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status, ...(!result.ok ? { error: result.error } : {}) });
+          return;
+        }
+      }
+    } finally {
+      release();
+    }
+    if (runtimeAfterMutex && liveAfterMutex) {
+      transportRuntime = runtimeAfterMutex;
+      record = liveAfterMutex;
+    }
+  }
   if (!transportRuntime && isTransportSession) {
     const currentEnqueueRecord = record;
     // No runtime — provider is still (re)connecting. Queue the message for
@@ -6942,6 +7378,7 @@ async function handleSendBound(
       }
       return;
     }
+    hostGroupRoster?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface a user-visible warning when
     // the resend queue overflow drops the oldest entry. Previously the
@@ -7073,6 +7510,7 @@ async function handleSendBound(
       }
       return;
     }
+    hostGroupRoster?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface droppedOldest the same way as
     // the no-runtime branch above.
@@ -7320,6 +7758,7 @@ async function handleSendBound(
             : (sendMetadata
                 ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
                 : transportRuntime.send(displayText, effectiveId)));
+      hostGroupRoster?.commit();
       authorityBinding.dispatchOutcome = result === 'queued' ? 'queued' : 'sent';
       if (shouldTrackSupervisionTaskRun && supervisionSnapshot) {
         // A busy-turn Append is an extension of the task already being
@@ -7469,7 +7908,10 @@ async function handleSendBound(
         }
       : undefined;
     await sendProcessSessionMessage(sessionName, finalText, attachments, {
-      onTyped: () => authorityBinding.current?.typed(),
+      onTyped: () => {
+        authorityBinding.current?.typed();
+        if (!isVerbatimRequested) hostGroupRoster?.commit();
+      },
       originalText: displayText,
       ...((processAgentPreamble && !isVerbatimRequested) ? { agentMessagePreamble: processAgentPreamble } : {}),
       commandId: effectiveId,
@@ -11313,8 +11755,8 @@ async function deliverAskAnswer(
       // user.message ourselves so the chat visibly records what the user picked
       // (confirming the answer was received) and persists it across a refresh.
       emitTransportUserMessageEvent(sessionName, answer, echoExtra);
-      (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: () => void } | undefined)
-        ?.resumeDeferredAppendsAfterAskAnswer?.();
+      (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: (toolUseId?: string) => void } | undefined)
+        ?.resumeDeferredAppendsAfterAskAnswer?.(toolUseId);
       return ASK_ANSWER_DELIVERY.IN_PLACE;
     }
     if (runtime?.providerSessionId) {
@@ -11341,6 +11783,8 @@ async function deliverAskAnswer(
       if (result === 'sent') {
         transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);
+        (getTransportRuntime(sessionName) as { resumeDeferredAppendsAfterAskAnswer?: (toolUseId?: string) => void } | undefined)
+          ?.resumeDeferredAppendsAfterAskAnswer?.(toolUseId);
         return ASK_ANSWER_DELIVERY.SENT;
       }
       transportRelay.markBlockingAskQuestionAnswered?.(sessionName, toolUseId);

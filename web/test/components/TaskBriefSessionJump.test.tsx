@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskPairStatusPanel, TaskPairStatusPanelHost } from '../../src/components/TaskPairStatusPanel.js';
+import { setShareCancelActiveContextGetter } from '../../src/share-cancel-feedback.js';
 import { clearGlobalTaskBriefCache } from '../../src/components/GlobalTaskBriefModal.js';
 import { globalTaskModeStore, formatTaskJumpQuote } from '../../src/global-task-mode-store.js';
 import {
@@ -786,5 +787,61 @@ describe('Task Brief Modal Open Session jump and panel collapse', () => {
 
     const quoteEn = formatTaskJumpQuote('Fix login retry issue', 'en');
     expect(quoteEn).toBe('[Regarding task "Fix login retry issue"]');
+  });
+
+  it('snapshots owning target scope at render time instead of reading mutated global active context on click', () => {
+    let activeCtx: { serverId: string; externalRelayOrigin: string | null; accountUserId: string | null } = {
+      serverId: 'srv-1',
+      externalRelayOrigin: null,
+      accountUserId: 'user-a',
+    };
+    const unregister = setShareCancelActiveContextGetter(() => activeCtx);
+    const navEvents: CustomEvent[] = [];
+    const onNavigate = (e: Event) => navEvents.push(e as CustomEvent);
+    window.addEventListener('deck:navigate', onNavigate);
+    try {
+      const { container } = render(
+        <TaskPairStatusPanel
+          serverId="srv-1"
+          events={[{
+            eventId: 'ev-pair-snapshot',
+            sessionId: 'deck_brain',
+            ts: 1000,
+            seq: 1,
+            epoch: 1,
+            type: 'task_pair.event',
+            payload: {
+              taskId: 'tsk_snapshot',
+              title: 'Snapshot scope test',
+              toStatus: 'working',
+              executor: 'deck_sub_exec',
+              auditor: 'deck_sub_audit',
+              startedAt: 1000,
+              updatedAt: 1000,
+            },
+          }] as never[]}
+        />,
+      );
+      ensureExpanded(container);
+      // Simulate switching global active context to colliding external relay on same serverId
+      activeCtx = {
+        serverId: 'srv-1',
+        externalRelayOrigin: 'https://relay-b.example',
+        accountUserId: null,
+      };
+      const sessionBtn = container.querySelector('.task-pair-status-session[data-session-name="deck_sub_exec"]') as HTMLButtonElement;
+      expect(sessionBtn).toBeTruthy();
+      fireEvent.click(sessionBtn);
+      expect(navEvents).toHaveLength(1);
+      expect(navEvents[0]!.detail).toMatchObject({
+        serverId: 'srv-1',
+        session: 'deck_sub_exec',
+        externalRelayOrigin: null,
+        accountUserId: 'user-a',
+      });
+    } finally {
+      window.removeEventListener('deck:navigate', onNavigate);
+      unregister();
+    }
   });
 });

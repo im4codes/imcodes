@@ -19,10 +19,20 @@ export interface OpenControlledNodesOptions {
   onClose?: () => void;
 }
 
+export interface OpenRemoteDesktopOptions {
+  displayId?: string;
+}
+
+export interface OpenTaskModeOptions {
+  initialGroupId?: string;
+}
+
 export interface EnterpriseConsoleProps {
   onBack: () => void;
   me: ClientUserMeResponse;
   onOpenControlledNodes?: (options?: OpenControlledNodesOptions) => void;
+  onOpenRemoteDesktop?: (targetId: string, options?: OpenRemoteDesktopOptions) => void;
+  onOpenTaskMode?: (options?: OpenTaskModeOptions) => void;
 }
 
 export interface EnterpriseProThemeSyncParams {
@@ -92,6 +102,7 @@ export interface EnterpriseWebPlugin {
   readonly panelLabelKey?: string;
   registerI18n?: (i18n: I18nRegistryLike) => void;
   canAccessPanel?: (me: ClientUserMeResponse | null) => boolean;
+  shouldAutoOpenConsole?: (location: Pick<Location, 'hash' | 'search' | 'pathname'>) => boolean;
   resolveAccountBadge?: (
     account: SavedAccountInfo | CompanionAccountInfo,
     trans: (key: string, options?: { defaultValue?: string }) => string,

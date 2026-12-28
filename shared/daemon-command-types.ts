@@ -19,6 +19,8 @@ export const DAEMON_COMMAND_TYPES = {
   MACHINE_EXEC_STOP: 'machine.exec_stop',
   /** Server → controlled node: invoke one typed Computer Use tool locally. */
   COMPUTER_USE: 'computer.use',
+  /** Server → controlled node: invoke one published local external MCP tool. */
+  EXTERNAL_MCP_INVOKE: 'external_mcp.invoke',
   /**
    * Server → controlled node: store or clear the node's sign-in secret. The
    * secret only ever travels in this direction and is never read back.

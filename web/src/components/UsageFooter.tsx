@@ -80,6 +80,12 @@ interface Props {
   wsClient?: WsClient | null;
   connected?: boolean;
   isMobile?: boolean;
+  /** Target server ID for scoped cost-ledger lookups. */
+  serverId?: string | null;
+  /** Target external relay origin (`null` for primary relay) for scoped cost-ledger lookups. */
+  externalRelayOrigin?: string | null;
+  /** Target explicit account user ID for scoped cost-ledger lookups. */
+  accountUserId?: string | null;
 }
 
 // Keep execution-clone plumbing intact while removing only this compact
@@ -145,7 +151,7 @@ const LiveThinkingStatusText = memo(function LiveThinkingStatusText({
   );
 });
 
-function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOverride, planLabel, quotaLabel, quotaUsageLabel, quotaMeta, codexCreditsBalance, codexCreditsUnlimited, showCost, activeThinkingTs, statusText, activeToolCall, activeTimelineTurn, pendingUserSend, transportActivityDetail, sessionError, now, visible = true, onRunExecutionClones, runExecutionClonesBusy, runExecutionClonesDisabled, runExecutionClonesTitle, runExecutionClonesCount, runExecutionClonesFeedback, wsClient, connected, isMobile }: Props) {
+function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOverride, planLabel, quotaLabel, quotaUsageLabel, quotaMeta, codexCreditsBalance, codexCreditsUnlimited, showCost, activeThinkingTs, statusText, activeToolCall, activeTimelineTurn, pendingUserSend, transportActivityDetail, sessionError, now, visible = true, onRunExecutionClones, runExecutionClonesBusy, runExecutionClonesDisabled, runExecutionClonesTitle, runExecutionClonesCount, runExecutionClonesFeedback, wsClient, connected, isMobile, serverId, externalRelayOrigin, accountUserId }: Props) {
   recordPerfRender('UsageFooter');
   const { t } = useTranslation();
 
@@ -255,9 +261,17 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
     return () => window.clearTimeout(timeoutId);
   }, [cachePct, ctx, hasContextInfo, newPct, total]);
 
-  const sessionCost = showCost ? getSessionCost(sessionName) : 0;
-  const weeklyCost = sessionCost > 0 ? getWeeklyCost() : 0;
-  const monthlyCost = sessionCost > 0 ? getMonthlyCost() : 0;
+  const costScope = useMemo(
+    () => ({
+      ...(serverId !== undefined ? { serverId } : {}),
+      ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
+      ...(accountUserId !== undefined ? { accountUserId } : {}),
+    }),
+    [accountUserId, externalRelayOrigin, serverId],
+  );
+  const sessionCost = showCost ? getSessionCost(sessionName, costScope) : 0;
+  const weeklyCost = sessionCost > 0 ? getWeeklyCost(costScope) : 0;
+  const monthlyCost = sessionCost > 0 ? getMonthlyCost(costScope) : 0;
   const inlineQuotaText = displayQuotaLabel;
   const liveStatusMode = liveStatus.visualMode;
   const isLiveThinking = !isAgentless
@@ -575,4 +589,7 @@ export const UsageFooter = memo(UsageFooterImpl, (prev, next) => (
   && prev.runExecutionClonesFeedback === next.runExecutionClonesFeedback
   && prev.wsClient === next.wsClient
   && prev.connected === next.connected
+  && prev.serverId === next.serverId
+  && prev.externalRelayOrigin === next.externalRelayOrigin
+  && prev.accountUserId === next.accountUserId
 ));

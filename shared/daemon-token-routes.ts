@@ -22,6 +22,7 @@ import {
 } from './cloud-docs.js';
 import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from './worker-session-snapshot.js';
 import { CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH } from './controlled-node-artifacts.js';
+import { COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH } from './computer-use.js';
 import { USAGE_INGEST_ROUTE_SUFFIX } from './usage-analytics.js';
 import { PORT_FORWARD_API_PATH } from './port-forward.js';
 import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
@@ -29,6 +30,8 @@ import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
 import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
 import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
 import { COLLAB_API_PATH } from './cross-server-collab.js';
+import { QUICK_COLLAB_API_PATH } from './quick-collab-agents.js';
+import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -96,6 +99,8 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', '/api/machine/exec/list'),
   full('POST', '/api/machine/exec/stop'),
   full('POST', '/api/machine/computer-use'),
+  full('GET', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH),
+  full('PUT', COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH),
   full('POST', PORT_FORWARD_API_PATH),
   full('GET', PORT_FORWARD_API_PATH),
   full('DELETE', PORT_FORWARD_API_PATH),
@@ -108,6 +113,17 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', `${COLLAB_API_PATH}/messages/pending`),
   full('POST', `${COLLAB_API_PATH}/messages/:messageId/redeem`),
   full('POST', `${COLLAB_API_PATH}/messages/:messageId/ack`),
+  full('GET', `${QUICK_COLLAB_API_PATH}/pending`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/ack`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/mirror-reply`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/mirror-ack`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/mcp/list`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/mcp/add`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/mcp/remove`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/mcp/send`),
+  full('POST', `${QUICK_COLLAB_API_PATH}/threads/:threadId/close`),
+  full('POST', `${COLLAB_API_PATH}${SESSION_CONTROL_COLLAB_PATHS.RENAME}`),
+  full('POST', `${COLLAB_API_PATH}${SESSION_CONTROL_COLLAB_PATHS.CREATE}`),
   { method: 'POST', path: `${server}/heartbeat`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'GET', path: `${server}/health/daemon`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'POST', path: '/api/qr-auth/create', roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },

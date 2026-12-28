@@ -288,6 +288,77 @@ TEST(ExternalDisplaySourceTest, DiscoversSortedCappedSameUserDescriptorsOnly) {
   EXPECT_TRUE(DiscoverExternalDisplays(L"").empty());
 }
 
+TEST(ExternalDisplaySourceTest, EnforcesSameSessionAndLocalSystemOwnerPolicy) {
+  // Same user in same session is always allowed (both standard and LocalSystem).
+  EXPECT_TRUE(IsAuthorizedExternalDisplayOwner(false, 1, 1, true, false));
+  EXPECT_TRUE(IsAuthorizedExternalDisplayOwner(true, 0, 0, true, false));
+  EXPECT_TRUE(IsAuthorizedExternalDisplayOwner(true, 1, 1, true, false));
+
+  // Cross-session is ALWAYS rejected, even for matching SID or LocalSystem.
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(false, 1, 2, true, true));
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(true, 0, 1, true, true));
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(true, 1, 2, true, true));
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(true, 1, 0, true, true));
+
+  // Non-LocalSystem cannot authorize another user even if session_user_sid matches.
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(false, 1, 1, false, false));
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(false, 1, 1, false, true));
+
+  // LocalSystem in a valid non-zero interactive session authorizes ONLY that
+  // session's active interactive user SID.
+  EXPECT_TRUE(IsAuthorizedExternalDisplayOwner(true, 1, 1, false, true));
+  EXPECT_TRUE(IsAuthorizedExternalDisplayOwner(true, 2, 2, false, true));
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(true, 1, 1, false, false));
+
+  // LocalSystem in Session 0 or invalid session ID fails closed for non-SYSTEM PIDs.
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(true, 0, 0, false, true));
+  EXPECT_FALSE(IsAuthorizedExternalDisplayOwner(true, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                                                false, true));
+}
+
+TEST(ExternalDisplaySourceTest, ResolvesExternalDisplaysDirectoryWithPrecedence) {
+  // Explicit override wins verbatim (including empty string to disable discovery).
+  EXPECT_EQ(
+      ResolveExternalDisplaysDirectory(
+          L"D:\\custom\\displays", L"C:\\Users\\alice\\AppData\\Local",
+          L"C:\\Windows\\System32\\config\\systemprofile\\AppData\\Local"),
+      L"D:\\custom\\displays");
+  EXPECT_EQ(
+      ResolveExternalDisplaysDirectory(
+          L"", L"C:\\Users\\alice\\AppData\\Local",
+          L"C:\\Windows\\System32\\config\\systemprofile\\AppData\\Local"),
+      L"");
+
+  // Interactive session user's LocalAppData overrides process LocalAppData.
+  EXPECT_EQ(
+      ResolveExternalDisplaysDirectory(
+          std::nullopt, L"C:\\Users\\alice\\AppData\\Local",
+          L"C:\\Windows\\System32\\config\\systemprofile\\AppData\\Local"),
+      L"C:\\Users\\alice\\AppData\\Local\\imcodes\\external-displays");
+
+  // Trailing slash normalization (both backslash and forward slash).
+  EXPECT_EQ(ResolveExternalDisplaysDirectory(
+                std::nullopt, L"C:\\Users\\alice\\AppData\\Local\\", std::nullopt),
+            L"C:\\Users\\alice\\AppData\\Local\\imcodes\\external-displays");
+  EXPECT_EQ(ResolveExternalDisplaysDirectory(
+                std::nullopt, L"C:/Users/alice/AppData/Local/", std::nullopt),
+            L"C:/Users/alice/AppData/Local/imcodes\\external-displays");
+
+  // Falls back to process LocalAppData when session user path is missing or empty.
+  EXPECT_EQ(ResolveExternalDisplaysDirectory(
+                std::nullopt, std::nullopt, L"C:\\Users\\bob\\AppData\\Local"),
+            L"C:\\Users\\bob\\AppData\\Local\\imcodes\\external-displays");
+  EXPECT_EQ(ResolveExternalDisplaysDirectory(
+                std::nullopt, L"", L"C:\\Users\\bob\\AppData\\Local"),
+            L"C:\\Users\\bob\\AppData\\Local\\imcodes\\external-displays");
+
+  // Missing or empty inputs yield empty string.
+  EXPECT_EQ(ResolveExternalDisplaysDirectory(std::nullopt, std::nullopt,
+                                             std::nullopt),
+            L"");
+  EXPECT_EQ(ResolveExternalDisplaysDirectory(std::nullopt, L"", L""), L"");
+}
+
 TEST(ExternalDisplaySourceTest, RejectsCrossUserOrDeadPid) {
   EXPECT_TRUE(VerifySameUserProcessAlive(static_cast<uint32_t>(GetCurrentProcessId())));
   EXPECT_FALSE(VerifySameUserProcessAlive(0));

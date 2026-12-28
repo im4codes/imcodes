@@ -209,6 +209,47 @@ private func audioDeviceStringProperty(_ deviceID: AudioDeviceID, selector: Audi
     return cfStr as String
 }
 
+private let transportTypeContinuityCaptureWired: UInt32 = 0x63637764 // 'ccwd'
+private let transportTypeContinuityCaptureWireless: UInt32 = 0x6363776C // 'ccwl'
+private let transportTypeAirPlay: UInt32 = 0x61697270 // 'airp'
+
+func isRestrictedAudioTransport(_ transport: UInt32?) -> Bool {
+    guard let transport else { return false }
+    return transport == kAudioDeviceTransportTypeVirtual
+        || transport == transportTypeContinuityCaptureWired
+        || transport == transportTypeContinuityCaptureWireless
+        || transport == transportTypeAirPlay
+}
+
+func isContinuityAudioDevice(
+    uid: String,
+    modelUID: String?,
+    transport: UInt32?,
+    isPhysical: Bool,
+    isContinuityCameraType: Bool = false
+) -> Bool {
+    if transport == transportTypeContinuityCaptureWired || transport == transportTypeContinuityCaptureWireless {
+        return true
+    }
+    if isContinuityCameraType {
+        return true
+    }
+    if !isPhysical, let model = modelUID?.lowercased() {
+        if model.contains("continuity") || model.contains("iphone") || model.contains("ipad") {
+            return true
+        }
+    }
+    _ = uid
+    return false
+}
+
+private func isContinuityCameraCaptureDevice(uid: String) -> Bool {
+    if #available(macOS 14.0, *) {
+        return AVCaptureDevice(uniqueID: uid)?.deviceType == .continuityCamera
+    }
+    return false
+}
+
 private func transportTypeName(_ transport: UInt32?) -> String {
     guard let transport else { return "other" }
     switch transport {
@@ -218,6 +259,10 @@ private func transportTypeName(_ transport: UInt32?) -> String {
         return "usb"
     case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
         return "bluetooth"
+    case transportTypeContinuityCaptureWired, transportTypeContinuityCaptureWireless:
+        return "continuity"
+    case transportTypeAirPlay:
+        return "airplay"
     case kAudioDeviceTransportTypeThunderbolt:
         return "thunderbolt"
     case kAudioDeviceTransportTypeDisplayPort:
@@ -277,6 +322,7 @@ private func defaultInputDeviceID() -> AudioDeviceID {
 
 func listAliveInputDevices() -> [[String: Any]] {
     let defaultID = defaultInputDeviceID()
+    let clamshellClosed = isMacBookClamshellClosed()
     var result: [[String: Any]] = []
     for deviceID in allAudioDeviceIDs() {
         guard deviceID != kAudioObjectUnknown,
@@ -289,28 +335,332 @@ func listAliveInputDevices() -> [[String: Any]] {
         }
         let name = audioDeviceStringProperty(deviceID, selector: kAudioObjectPropertyName)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelUID = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyModelUID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let transport = audioDeviceTransportType(deviceID)
         let isPhysical = transport.flatMap(physicalTransportPriority) != nil
+        let isContinuity = isContinuityAudioDevice(
+            uid: uid,
+            modelUID: modelUID,
+            transport: transport,
+            isPhysical: isPhysical,
+            isContinuityCameraType: isContinuityCameraCaptureDevice(uid: uid)
+        )
+        let transportName = isContinuity ? "continuity" : transportTypeName(transport)
         result.append([
             "uid": uid,
             "name": (name?.isEmpty == false ? name! : uid),
-            "transport": transportTypeName(transport),
+            "transport": transportName,
             "isDefault": deviceID == defaultID,
-            "isPhysical": isPhysical,
+            "isPhysical": isPhysical && !isContinuity && !isRestrictedAudioTransport(transport),
+            "clamshellClosed": clamshellClosed,
         ])
     }
     return result
 }
 
-func resolveCaptureDevice(deviceUID: String?, clamshellClosed: Bool = isMacBookClamshellClosed()) -> AVCaptureDevice? {
-    if let targetInputID = resolveInputDeviceID(deviceUID: deviceUID, clamshellClosed: clamshellClosed),
-       let uid = audioDeviceStringProperty(targetInputID, selector: kAudioDevicePropertyDeviceUID)?
-         .trimmingCharacters(in: .whitespacesAndNewlines),
-       !uid.isEmpty,
-       let matched = AVCaptureDevice(uniqueID: uid) {
-        return matched
+struct CaptureDeviceCandidate: Equatable {
+    let uid: String
+    let name: String
+    let transport: UInt32?
+    let isDefault: Bool
+    let isPhysical: Bool
+    let isVirtual: Bool
+    let isBuiltIn: Bool
+    let isContinuity: Bool
+    let isAirPlay: Bool
+
+    init(
+        uid: String,
+        name: String,
+        transport: UInt32?,
+        isDefault: Bool,
+        isPhysical: Bool,
+        isVirtual: Bool,
+        isBuiltIn: Bool,
+        isContinuity: Bool = false,
+        isAirPlay: Bool = false
+    ) {
+        self.uid = uid
+        self.name = name
+        self.transport = transport
+        self.isDefault = isDefault
+        self.isPhysical = isPhysical
+        self.isVirtual = isVirtual
+        self.isBuiltIn = isBuiltIn
+        self.isContinuity = isContinuity
+        self.isAirPlay = isAirPlay
     }
-    return AVCaptureDevice.default(for: .audio)
+}
+
+private func isRestrictedAutoOrFallback(_ candidate: CaptureDeviceCandidate) -> Bool {
+    return candidate.isVirtual
+        || candidate.isContinuity
+        || candidate.isAirPlay
+        || isRestrictedAudioTransport(candidate.transport)
+}
+
+private func isBluetoothTransport(_ transport: UInt32?) -> Bool {
+    return transport == kAudioDeviceTransportTypeBluetooth
+        || transport == kAudioDeviceTransportTypeBluetoothLE
+}
+
+let captureStartupNoBufferWatchdogSeconds: TimeInterval = 2.8
+let captureDeviceUnhealthyCooldownSeconds: TimeInterval = 60.0
+
+final class CaptureDeviceHealthTracker {
+    private let lock = NSLock()
+    private let cooldownSeconds: TimeInterval
+    private var unhealthyUntilByUID: [String: Date] = [:]
+    private var lastRequestedUID: String?
+
+    init(cooldownSeconds: TimeInterval = captureDeviceUnhealthyCooldownSeconds) {
+        self.cooldownSeconds = cooldownSeconds
+    }
+
+    func prepareForRequest(requestedUID: String?, now: Date = Date()) -> Set<String> {
+        let normalized = requestedUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitUID: String? = (normalized?.isEmpty == false && normalized!.lowercased() != "auto")
+            ? normalized
+            : nil
+        let key = explicitUID?.lowercased() ?? "auto"
+        lock.lock()
+        defer { lock.unlock() }
+        if let prev = lastRequestedUID, prev != key {
+            unhealthyUntilByUID.removeAll()
+        }
+        lastRequestedUID = key
+        unhealthyUntilByUID = unhealthyUntilByUID.filter { $0.value > now }
+        var excluded = Set(unhealthyUntilByUID.keys)
+        if let explicitUID {
+            // Never skip a device explicitly selected by the user because of a prior cooldown.
+            excluded = excluded.filter { $0.caseInsensitiveCompare(explicitUID) != .orderedSame }
+        }
+        return excluded
+    }
+
+    func markUnhealthy(uid: String, now: Date = Date()) {
+        guard !uid.isEmpty else { return }
+        lock.lock()
+        unhealthyUntilByUID[uid] = now.addingTimeInterval(cooldownSeconds)
+        lock.unlock()
+    }
+
+    func clearAll() {
+        lock.lock()
+        unhealthyUntilByUID.removeAll()
+        lock.unlock()
+    }
+}
+
+func normalizeExplicitDeviceUID(_ requestedUID: String?) -> String? {
+    let normalized = requestedUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let normalized, !normalized.isEmpty, normalized.lowercased() != "auto" else {
+        return nil
+    }
+    return normalized
+}
+
+func resolveMissingCandidatesMessage(requestedUID: String, devices: [CaptureDeviceCandidate]) -> String {
+    let label = devices.first(where: { $0.uid == requestedUID })?.name ?? requestedUID
+    return "\(label): requested audio input device unavailable"
+}
+
+func formatExhaustedCaptureFailureMessage(
+    explicitUID: String?,
+    explicitFailureReason: String?,
+    lastFailureReason: String?
+) -> String {
+    let fallback = lastFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let nonEmptyFallback = (fallback?.isEmpty == false) ? fallback : nil
+    if let explicitReason = explicitFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !explicitReason.isEmpty {
+        if let nonEmptyFallback, nonEmptyFallback != explicitReason {
+            return "\(explicitReason); fallback failed: \(nonEmptyFallback)"
+        }
+        return explicitReason
+    }
+    if let explicitUID = normalizeExplicitDeviceUID(explicitUID) {
+        let base = "\(explicitUID): requested audio input device unavailable"
+        if let nonEmptyFallback, nonEmptyFallback != base {
+            return "\(base); fallback failed: \(nonEmptyFallback)"
+        }
+        return base
+    }
+    return nonEmptyFallback ?? "Audio capture session failed to start"
+}
+
+func orderCaptureDeviceCandidates(
+    _ devices: [CaptureDeviceCandidate],
+    requestedUID: String?,
+    clamshellClosed: Bool,
+    excludingUIDs: Set<String> = []
+) -> [CaptureDeviceCandidate] {
+    let explicitUID = normalizeExplicitDeviceUID(requestedUID)
+
+    var seen = Set<String>()
+    var ordered: [CaptureDeviceCandidate] = []
+    func appendUnique(_ candidate: CaptureDeviceCandidate, allowExcluded: Bool = false) {
+        guard !candidate.uid.isEmpty,
+              allowExcluded || !excludingUIDs.contains(candidate.uid),
+              seen.insert(candidate.uid).inserted else {
+            return
+        }
+        ordered.append(candidate)
+    }
+
+    let eligibleNonBuiltIn: (CaptureDeviceCandidate) -> Bool = { candidate in
+        !clamshellClosed || !candidate.isBuiltIn
+    }
+
+    let appendDefaultPhysical = { (skipUID: String?) in
+        if let defaultPhysical = devices.first(where: {
+            $0.uid != skipUID
+                && $0.isDefault
+                && $0.isPhysical
+                && !isRestrictedAutoOrFallback($0)
+                && eligibleNonBuiltIn($0)
+                && !excludingUIDs.contains($0.uid)
+        }) {
+            appendUnique(defaultPhysical)
+        }
+    }
+
+    let appendOtherExternalPhysical = { (skipUID: String?) in
+        let sortedPhysical = devices
+            .filter {
+                $0.uid != skipUID
+                    && !$0.isBuiltIn
+                    && $0.isPhysical
+                    && !isRestrictedAutoOrFallback($0)
+                    && !excludingUIDs.contains($0.uid)
+            }
+            .sorted { lhs, rhs in
+                let lp = lhs.transport.flatMap(physicalTransportPriority) ?? Int.max
+                let rp = rhs.transport.flatMap(physicalTransportPriority) ?? Int.max
+                if lp != rp { return lp < rp }
+                return lhs.uid < rhs.uid
+            }
+        for candidate in sortedPhysical {
+            appendUnique(candidate)
+        }
+    }
+
+    let appendOpenLidBuiltIn = { (skipUID: String?) in
+        if !clamshellClosed {
+            for candidate in devices where candidate.uid != skipUID
+                && candidate.isBuiltIn
+                && !isRestrictedAutoOrFallback(candidate)
+                && !excludingUIDs.contains(candidate.uid) {
+                appendUnique(candidate)
+            }
+        }
+    }
+
+    // Explicit device selection: always try the requested device first (never skipped by
+    // cooldown, even if Continuity/AirPlay/Bluetooth/Virtual/clamshell-BuiltIn), and only
+    // fall back to other healthy local physical microphones.
+    if let explicitUID {
+        if let requested = devices.first(where: { $0.uid == explicitUID }) {
+            appendUnique(requested, allowExcluded: true)
+        }
+        appendDefaultPhysical(explicitUID)
+        appendOtherExternalPhysical(explicitUID)
+        appendOpenLidBuiltIn(explicitUID)
+        return ordered
+    }
+
+    // Auto selection order:
+    // 1. OS default healthy physical microphone
+    appendDefaultPhysical(nil)
+
+    // 2. Other healthy external local physical microphones (transport priority)
+    appendOtherExternalPhysical(nil)
+
+    // 3. OS default healthy Bluetooth headset mic only (never non-default Bluetooth, Continuity, AirPlay, or Virtual)
+    if let defaultBluetooth = devices.first(where: {
+        $0.isDefault
+            && isBluetoothTransport($0.transport)
+            && !isRestrictedAutoOrFallback($0)
+            && eligibleNonBuiltIn($0)
+            && !excludingUIDs.contains($0.uid)
+    }) {
+        appendUnique(defaultBluetooth)
+    }
+
+    // 4. Open-lid built-in mic fallback
+    appendOpenLidBuiltIn(nil)
+
+    return ordered
+}
+
+func listCaptureDeviceCandidates() -> [CaptureDeviceCandidate] {
+    let defaultID = defaultInputDeviceID()
+    var result: [CaptureDeviceCandidate] = []
+    for deviceID in allAudioDeviceIDs() {
+        guard deviceID != kAudioObjectUnknown,
+              isAudioDeviceAlive(deviceID),
+              audioDeviceInputChannelCount(deviceID) > 0,
+              let uid = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !uid.isEmpty else {
+            continue
+        }
+        let name = audioDeviceStringProperty(deviceID, selector: kAudioObjectPropertyName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelUID = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyModelUID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let transport = audioDeviceTransportType(deviceID)
+        let isPhysical = transport.flatMap(physicalTransportPriority) != nil
+        let isVirtual = transport == kAudioDeviceTransportTypeVirtual
+        let isBuiltIn = transport == kAudioDeviceTransportTypeBuiltIn
+        let isAirPlay = transport == transportTypeAirPlay
+        let isContinuity = isContinuityAudioDevice(
+            uid: uid,
+            modelUID: modelUID,
+            transport: transport,
+            isPhysical: isPhysical,
+            isContinuityCameraType: isContinuityCameraCaptureDevice(uid: uid)
+        )
+        result.append(CaptureDeviceCandidate(
+            uid: uid,
+            name: (name?.isEmpty == false ? name! : uid),
+            transport: transport,
+            isDefault: deviceID == defaultID,
+            isPhysical: isPhysical && !isContinuity && !isAirPlay && !isVirtual,
+            isVirtual: isVirtual,
+            isBuiltIn: isBuiltIn,
+            isContinuity: isContinuity,
+            isAirPlay: isAirPlay
+        ))
+    }
+    return result
+}
+
+func resolveCaptureDeviceCandidates(
+    deviceUID: String?,
+    clamshellClosed: Bool = isMacBookClamshellClosed(),
+    excludingUIDs: Set<String> = []
+) -> [AVCaptureDevice] {
+    let ordered = orderCaptureDeviceCandidates(
+        listCaptureDeviceCandidates(),
+        requestedUID: deviceUID,
+        clamshellClosed: clamshellClosed,
+        excludingUIDs: excludingUIDs
+    )
+    var devices: [AVCaptureDevice] = []
+    var seenUIDs = Set<String>()
+    for candidate in ordered {
+        if let matched = AVCaptureDevice(uniqueID: candidate.uid),
+           seenUIDs.insert(matched.uniqueID).inserted {
+            devices.append(matched)
+        }
+    }
+    return devices
+}
+
+func resolveCaptureDevice(deviceUID: String?, clamshellClosed: Bool = isMacBookClamshellClosed()) -> AVCaptureDevice? {
+    return resolveCaptureDeviceCandidates(deviceUID: deviceUID, clamshellClosed: clamshellClosed).first
 }
 
 func resolveInputDeviceID(deviceUID: String?, clamshellClosed: Bool = isMacBookClamshellClosed()) -> AudioDeviceID? {
@@ -351,8 +701,18 @@ func selectPreferredPhysicalInputDeviceID(clamshellClosed: Bool = isMacBookClams
        defaultID != kAudioObjectUnknown,
        isAudioDeviceAlive(defaultID),
        audioDeviceInputChannelCount(defaultID) > 0,
-       audioDeviceTransportType(defaultID) != kAudioDeviceTransportTypeBuiltIn {
-        return defaultID
+       isBluetoothTransport(audioDeviceTransportType(defaultID)) {
+        let defaultUID = audioDeviceStringProperty(defaultID, selector: kAudioDevicePropertyDeviceUID) ?? ""
+        let defaultModelUID = audioDeviceStringProperty(defaultID, selector: kAudioDevicePropertyModelUID)
+        if !isContinuityAudioDevice(
+            uid: defaultUID,
+            modelUID: defaultModelUID,
+            transport: audioDeviceTransportType(defaultID),
+            isPhysical: false,
+            isContinuityCameraType: isContinuityCameraCaptureDevice(uid: defaultUID)
+        ) {
+            return defaultID
+        }
     }
     return nil
 }
@@ -2163,7 +2523,16 @@ final class QwenStreamingSession {
     private let hotwordTerms: [String]
     private let decodeQueue: DispatchQueue
     private let unloadOnFinish: Bool
+    private let healthTracker: CaptureDeviceHealthTracker?
     private let captureQueue = DispatchQueue(label: "com.imcodes.pc-app.qwen3asr.capture", qos: .userInteractive)
+    private let captureLifecycleQueue = DispatchQueue(label: "com.imcodes.pc-app.qwen3asr.capture-lifecycle", qos: .userInitiated)
+    private let runtimeErrorQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.imcodes.pc-app.qwen3asr.runtime-error"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
     private var captureSession: AVCaptureSession?
     private var captureOutput: AVCaptureAudioDataOutput?
     private var captureDelegate: CaptureAudioDelegate?
@@ -2178,21 +2547,58 @@ final class QwenStreamingSession {
     private var stopRequested = false
     private var aborted = false
     private var finished = false
+    private var didEmitStart = false
+    private var startedWorker = false
+    private var startFailed = false
+    private var inStartRunning = false
+    private var captureAttempt: UInt64 = 0
+    private var gotFirstSampleBufferForAttempt = false
+    private var startupWatchdogWorkItem: DispatchWorkItem?
+    private var remainingCandidates: [AVCaptureDevice] = []
+    private var triedDeviceUIDs: Set<String> = []
+    private var lastStartFailureReason: String?
+    private var explicitFailureReason: String?
+    private var requestedDeviceUID: String?
+    private var clamshellClosed = false
+    private var emitEndOnStartFailure = true
     private var onFinishCallback: (() -> Void)?
     private var decodeEngine: QwenSegmentedDecodeEngine?
+
+    var didFailToStart: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return startFailed
+    }
 
     init(
         model: Qwen3ASRModel,
         hotwordsContext: String?,
         hotwordTerms: [String],
         decodeQueue: DispatchQueue,
-        unloadOnFinish: Bool
+        unloadOnFinish: Bool,
+        healthTracker: CaptureDeviceHealthTracker? = nil
     ) {
         self.model = model
         self.hotwordsContext = hotwordsContext
         self.hotwordTerms = hotwordTerms
         self.decodeQueue = decodeQueue
         self.unloadOnFinish = unloadOnFinish
+        self.healthTracker = healthTracker
+    }
+
+    private func cancelStartupWatchdogLocked() {
+        startupWatchdogWorkItem?.cancel()
+        startupWatchdogWorkItem = nil
+    }
+
+    private func emitIfActive(_ payload: [String: Any], allowAfterStop: Bool = false) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if aborted || finished || (!allowAfterStop && stopRequested) {
+            return false
+        }
+        emitJson(payload)
+        return true
     }
 
     private func makeDecodeEngine(language: String?) -> QwenSegmentedDecodeEngine {
@@ -2229,8 +2635,8 @@ final class QwenStreamingSession {
                     expectLanguageHeader: expectLangHeader
                 )
             },
-            emitJsonFn: { payload in
-                emitJson(payload)
+            emitJsonFn: { [weak self] payload in
+                _ = self?.emitIfActive(payload, allowAfterStop: true)
             }
         )
     }
@@ -2240,12 +2646,33 @@ final class QwenStreamingSession {
         if let message {
             payload["message"] = message
         }
+        lock.lock()
+        if finished || aborted || stopRequested {
+            lock.unlock()
+            return
+        }
+        startFailed = true
+        let engine = decodeEngine
+        let workerRunning = startedWorker
+        cancelStartupWatchdogLocked()
         emitJson(payload)
-        if emitEndOnStartFailure {
-            finish()
-        } else {
-            onFinishCallback?()
+        if !workerRunning && !emitEndOnStartFailure && !finished {
+            finished = true
+            let cb = onFinishCallback
+            onFinishCallback = nil
+            lock.unlock()
+            cb?()
             doneSemaphore.signal()
+            return
+        }
+        lock.unlock()
+
+        if workerRunning {
+            engine?.requestStop(abort: true, producerAlsoFinished: true)
+            engine?.markProducerFinished()
+            finish()
+        } else if emitEndOnStartFailure {
+            finish()
         }
     }
 
@@ -2259,30 +2686,115 @@ final class QwenStreamingSession {
         onFinishCallback = onFinish
         let language = Qwen3ASRModel.resolveLanguage(localeTag)
         let engine = makeDecodeEngine(language: language)
+        let closed = isMacBookClamshellClosed()
+        let explicitUID = normalizeExplicitDeviceUID(deviceUID)
+        let cooldownExcluded = healthTracker?.prepareForRequest(requestedUID: deviceUID) ?? []
+        var candidates = resolveCaptureDeviceCandidates(
+            deviceUID: deviceUID,
+            clamshellClosed: closed,
+            excludingUIDs: cooldownExcluded
+        )
+        // Never clear cooldown to resurrect unhealthy fallback mics during an explicit device request.
+        if candidates.isEmpty && !cooldownExcluded.isEmpty && explicitUID == nil {
+            healthTracker?.clearAll()
+            candidates = resolveCaptureDeviceCandidates(
+                deviceUID: deviceUID,
+                clamshellClosed: closed,
+                excludingUIDs: []
+            )
+        }
+
         lock.lock()
         decodeEngine = engine
+        requestedDeviceUID = deviceUID
+        clamshellClosed = closed
+        self.emitEndOnStartFailure = emitEndOnStartFailure
+        remainingCandidates = candidates
+        triedDeviceUIDs = []
+        lastStartFailureReason = nil
+        explicitFailureReason = nil
         lock.unlock()
+
         engine.preload(initialSamples)
 
-        let clamshellClosed = isMacBookClamshellClosed()
-        guard let captureDevice = resolveCaptureDevice(deviceUID: deviceUID, clamshellClosed: clamshellClosed) else {
-            failStart(code: "no_audio_input", emitEndOnStartFailure: emitEndOnStartFailure)
+        guard !candidates.isEmpty else {
+            if let explicitUID {
+                failStart(
+                    code: "audio_engine_failed",
+                    message: resolveMissingCandidatesMessage(requestedUID: explicitUID, devices: listCaptureDeviceCandidates()),
+                    emitEndOnStartFailure: emitEndOnStartFailure
+                )
+            } else {
+                failStart(code: "no_audio_input", emitEndOnStartFailure: emitEndOnStartFailure)
+            }
             return false
         }
-        fputs("[imcodes-speech-mlx] capture device name=\"\(captureDevice.localizedName)\" uid=\"\(captureDevice.uniqueID)\" requested=\"\(deviceUID ?? "auto")\" clamshellClosed=\(clamshellClosed)\n", stderr)
+
+        captureLifecycleQueue.async { [weak self] in
+            self?.startNextCaptureCandidate(previousFailedUID: nil, previousReason: nil)
+        }
+        return true
+    }
+
+    private func startNextCaptureCandidate(previousFailedUID: String?, previousReason: String?) {
+        lock.lock()
+        if stopRequested || aborted || finished {
+            lock.unlock()
+            return
+        }
+        var nextDevice: AVCaptureDevice?
+        while !remainingCandidates.isEmpty {
+            let candidate = remainingCandidates.removeFirst()
+            if triedDeviceUIDs.insert(candidate.uniqueID).inserted {
+                nextDevice = candidate
+                break
+            }
+        }
+        let reqUID = requestedDeviceUID
+        let clamshellClosed = self.clamshellClosed
+        let endOnFail = emitEndOnStartFailure
+        let failureMsg = formatExhaustedCaptureFailureMessage(
+            explicitUID: reqUID,
+            explicitFailureReason: explicitFailureReason,
+            lastFailureReason: previousReason ?? lastStartFailureReason
+        )
+        let alreadyStarted = didEmitStart
+        guard let captureDevice = nextDevice else {
+            cancelStartupWatchdogLocked()
+            lock.unlock()
+            failStart(
+                code: "audio_engine_failed",
+                message: failureMsg,
+                emitEndOnStartFailure: endOnFail
+            )
+            return
+        }
+        captureAttempt &+= 1
+        let attempt = captureAttempt
+        gotFirstSampleBufferForAttempt = false
+        cancelStartupWatchdogLocked()
+        lock.unlock()
+
+        if let previousFailedUID {
+            fputs("[imcodes-speech-mlx] capture device fallback from=\"\(previousFailedUID)\" to=\"\(captureDevice.uniqueID)\" reason=\"\(previousReason ?? "startup_failed")\"\n", stderr)
+        }
+        fputs("[imcodes-speech-mlx] capture device name=\"\(captureDevice.localizedName)\" uid=\"\(captureDevice.uniqueID)\" requested=\"\(reqUID ?? "auto")\" clamshellClosed=\(clamshellClosed) attempt=\(attempt)\n", stderr)
 
         let session = AVCaptureSession()
+        let failedUID = captureDevice.uniqueID
+        let failedName = captureDevice.localizedName
         let deviceInput: AVCaptureDeviceInput
         do {
             deviceInput = try AVCaptureDeviceInput(device: captureDevice)
         } catch {
-            fputs("[imcodes-speech-mlx] AVCaptureDeviceInput failed: \(error.localizedDescription)\n", stderr)
-            failStart(
-                code: "audio_engine_failed",
-                message: error.localizedDescription,
-                emitEndOnStartFailure: emitEndOnStartFailure
-            )
-            return false
+            let msg = "\(failedName): \(error.localizedDescription)"
+            fputs("[imcodes-speech-mlx] AVCaptureDeviceInput failed uid=\"\(failedUID)\": \(msg)\n", stderr)
+            healthTracker?.markUnhealthy(uid: failedUID)
+            lock.lock()
+            recordCandidateFailureLocked(uid: failedUID, reason: msg)
+            lock.unlock()
+            startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
+            return
         }
 
         let audioOutput = AVCaptureAudioDataOutput()
@@ -2297,7 +2809,7 @@ final class QwenStreamingSession {
         ]
 
         let delegate = CaptureAudioDelegate { [weak self] sampleBuffer in
-            self?.appendCaptureSampleBuffer(sampleBuffer)
+            self?.appendCaptureSampleBuffer(sampleBuffer, attempt: attempt)
         }
         audioOutput.setSampleBufferDelegate(delegate, queue: captureQueue)
 
@@ -2305,8 +2817,13 @@ final class QwenStreamingSession {
         guard session.canAddInput(deviceInput), session.canAddOutput(audioOutput) else {
             session.commitConfiguration()
             audioOutput.setSampleBufferDelegate(nil, queue: nil)
-            failStart(code: "no_audio_input", emitEndOnStartFailure: emitEndOnStartFailure)
-            return false
+            let msg = "\(failedName): Capture input/output rejected"
+            healthTracker?.markUnhealthy(uid: failedUID)
+            lock.lock()
+            recordCandidateFailureLocked(uid: failedUID, reason: msg)
+            lock.unlock()
+            startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
+            return
         }
         session.addInput(deviceInput)
         session.addOutput(audioOutput)
@@ -2315,66 +2832,149 @@ final class QwenStreamingSession {
         let observer = NotificationCenter.default.addObserver(
             forName: AVCaptureSession.runtimeErrorNotification,
             object: session,
-            queue: nil
+            queue: runtimeErrorQueue
         ) { [weak self] notification in
             let err = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
-            let msg = err?.localizedDescription ?? "AVCaptureSession runtime error"
-            fputs("[imcodes-speech-mlx] AVCaptureSession runtime error: \(msg)\n", stderr)
-            self?.handleCaptureRuntimeError(message: msg)
+            let msg = "\(failedName): \(err?.localizedDescription ?? "AVCaptureSession runtime error")"
+            fputs("[imcodes-speech-mlx] AVCaptureSession runtime error uid=\"\(failedUID)\": \(msg)\n", stderr)
+            self?.handleCaptureRuntimeError(attempt: attempt, deviceUID: failedUID, message: msg)
         }
 
         lock.lock()
+        if attempt != captureAttempt || stopRequested || aborted || finished {
+            lock.unlock()
+            NotificationCenter.default.removeObserver(observer)
+            audioOutput.setSampleBufferDelegate(nil, queue: nil)
+            teardownLocalCaptureSession(session: session, output: audioOutput, observer: nil)
+            return
+        }
         captureSession = session
         captureOutput = audioOutput
         captureDelegate = delegate
         captureRuntimeObserver = observer
+        inStartRunning = true
         lock.unlock()
 
         session.startRunning()
-        guard session.isRunning else {
-            teardownCaptureSession()
-            failStart(
-                code: "audio_engine_failed",
-                message: "Audio capture session failed to start",
-                emitEndOnStartFailure: emitEndOnStartFailure
-            )
-            return false
+
+        lock.lock()
+        inStartRunning = false
+        let invalidated = (attempt != captureAttempt || stopRequested || aborted || finished)
+        let isRunning = session.isRunning
+        let gotFirst = gotFirstSampleBufferForAttempt
+        lock.unlock()
+
+        if invalidated {
+            teardownCaptureSessionIfMatches(session: session)
+            return
+        }
+        guard isRunning else {
+            let msg = "\(failedName): Audio capture session failed to start"
+            healthTracker?.markUnhealthy(uid: failedUID)
+            teardownCaptureSessionIfMatches(session: session)
+            lock.lock()
+            recordCandidateFailureLocked(uid: failedUID, reason: msg)
+            lock.unlock()
+            startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
+            return
         }
 
-        emitJson(["type": "start"])
-
-        decodeQueue.async { [weak self] in
-            self?.workerLoop()
+        if !alreadyStarted {
+            lock.lock()
+            let shouldStart = !didEmitStart && !stopRequested && !aborted && !finished
+            if shouldStart {
+                didEmitStart = true
+                startedWorker = true
+                emitJson(["type": "start"])
+            }
+            lock.unlock()
+            if shouldStart {
+                decodeQueue.async { [weak self] in
+                    self?.workerLoop()
+                }
+            } else {
+                teardownCaptureSessionIfMatches(session: session)
+                return
+            }
         }
-        return true
+
+        if !gotFirst {
+            let watchdog = DispatchWorkItem { [weak self] in
+                self?.handleCaptureAttemptFailure(attempt: attempt, deviceUID: failedUID, reason: "\(failedName): no_audio_buffers_timeout")
+            }
+            lock.lock()
+            if attempt == captureAttempt && !stopRequested && !aborted && !finished && !gotFirstSampleBufferForAttempt {
+                cancelStartupWatchdogLocked()
+                startupWatchdogWorkItem = watchdog
+                let delayMs = Int(captureStartupNoBufferWatchdogSeconds * 1000.0)
+                lock.unlock()
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: watchdog)
+            } else {
+                lock.unlock()
+            }
+        }
     }
 
-    private func handleCaptureRuntimeError(message: String) {
+    private func recordCandidateFailureLocked(uid: String, reason: String) {
+        lastStartFailureReason = reason
+        if let explicitUID = normalizeExplicitDeviceUID(requestedDeviceUID),
+           explicitUID == uid,
+           explicitFailureReason == nil {
+            explicitFailureReason = reason
+        }
+    }
+
+    private func handleCaptureAttemptFailure(attempt: UInt64, deviceUID: String, reason: String) {
         lock.lock()
-        let alreadyEnding = stopRequested || aborted || finished
+        guard attempt == captureAttempt, !stopRequested, !aborted, !finished, !gotFirstSampleBufferForAttempt else {
+            lock.unlock()
+            return
+        }
+        cancelStartupWatchdogLocked()
+        captureAttempt &+= 1
+        recordCandidateFailureLocked(uid: deviceUID, reason: reason)
+        let stillInStart = inStartRunning
         lock.unlock()
-        if alreadyEnding { return }
-        emitJson([
-            "type": "error",
-            "code": "audio_engine_failed",
-            "message": message,
-        ])
+
+        healthTracker?.markUnhealthy(uid: deviceUID)
+        if !stillInStart {
+            teardownCaptureSession()
+        }
+        captureLifecycleQueue.async { [weak self] in
+            self?.startNextCaptureCandidate(previousFailedUID: deviceUID, previousReason: reason)
+        }
+    }
+
+    private func handleCaptureRuntimeError(attempt: UInt64, deviceUID: String, message: String) {
+        lock.lock()
+        guard attempt == captureAttempt, !stopRequested, !aborted, !finished else {
+            lock.unlock()
+            return
+        }
+        let beforeFirstBuffer = !gotFirstSampleBufferForAttempt
+        if !beforeFirstBuffer {
+            captureAttempt &+= 1
+            emitJson([
+                "type": "error",
+                "code": "audio_engine_failed",
+                "message": message,
+            ])
+        }
+        lock.unlock()
+
+        if beforeFirstBuffer {
+            handleCaptureAttemptFailure(attempt: attempt, deviceUID: deviceUID, reason: message)
+            return
+        }
+        healthTracker?.markUnhealthy(uid: deviceUID)
         stop(abort: true)
     }
 
-    private func teardownCaptureSession() {
-        lock.lock()
-        let session = captureSession
-        let output = captureOutput
-        let observer = captureRuntimeObserver
-        captureSession = nil
-        captureOutput = nil
-        captureDelegate = nil
-        captureRuntimeObserver = nil
-        fallbackConverter = nil
-        fallbackInputSignature = nil
-        lock.unlock()
-
+    private func teardownLocalCaptureSession(
+        session: AVCaptureSession?,
+        output: AVCaptureAudioDataOutput?,
+        observer: NSObjectProtocol?
+    ) {
         if let observer {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -2394,6 +2994,41 @@ final class QwenStreamingSession {
         }
     }
 
+    private func teardownCaptureSessionIfMatches(session target: AVCaptureSession) {
+        lock.lock()
+        if captureSession === target {
+            let output = captureOutput
+            let observer = captureRuntimeObserver
+            captureSession = nil
+            captureOutput = nil
+            captureDelegate = nil
+            captureRuntimeObserver = nil
+            fallbackConverter = nil
+            fallbackInputSignature = nil
+            lock.unlock()
+            teardownLocalCaptureSession(session: target, output: output, observer: observer)
+        } else {
+            lock.unlock()
+            teardownLocalCaptureSession(session: target, output: nil, observer: nil)
+        }
+    }
+
+    private func teardownCaptureSession() {
+        lock.lock()
+        let session = captureSession
+        let output = captureOutput
+        let observer = captureRuntimeObserver
+        captureSession = nil
+        captureOutput = nil
+        captureDelegate = nil
+        captureRuntimeObserver = nil
+        fallbackConverter = nil
+        fallbackInputSignature = nil
+        lock.unlock()
+
+        teardownLocalCaptureSession(session: session, output: output, observer: observer)
+    }
+
     func startPcm(
         localeTag: String?,
         onFinish: (() -> Void)? = nil
@@ -2408,6 +3043,8 @@ final class QwenStreamingSession {
         let engine = makeDecodeEngine(language: language)
         lock.lock()
         decodeEngine = engine
+        didEmitStart = true
+        startedWorker = true
         lock.unlock()
         emitJson(["type": "start"])
 
@@ -2446,40 +3083,54 @@ final class QwenStreamingSession {
         _ = engine?.enqueue(samples)
     }
 
-    func waitForCompletion() {
-        _ = doneSemaphore.wait(timeout: .distantFuture)
+    func waitForCompletion(timeout: DispatchTime = .distantFuture) {
+        _ = doneSemaphore.wait(timeout: timeout)
     }
 
-    private func enqueueCapturedSamples(_ samples: [Float]) {
+    private func enqueueCapturedSamples(_ samples: [Float], attempt: UInt64? = nil) {
         let frameCount = samples.count
         guard frameCount > 0 else { return }
         var sumSquares: Float = 0
         for s in samples {
             sumSquares += s * s
         }
+        let rms = sqrt(sumSquares / Float(frameCount))
+        let levelValue = min(1.0, Double(rms * 4.0))
 
         let now = Date()
         lock.lock()
+        if stopRequested || aborted || finished || (attempt != nil && attempt != captureAttempt) {
+            lock.unlock()
+            return
+        }
         let engine = decodeEngine
-        let shouldEmitLevel = !stopRequested && !aborted && now.timeIntervalSince(lastLevelEmit) >= 0.09
-        if shouldEmitLevel {
+        if now.timeIntervalSince(lastLevelEmit) >= 0.09 {
             lastLevelEmit = now
+            emitJson(["type": "level", "value": levelValue])
         }
         lock.unlock()
 
         _ = engine?.enqueue(samples)
-        if shouldEmitLevel {
-            let rms = sqrt(sumSquares / Float(frameCount))
-            emitJson(["type": "level", "value": min(1.0, Double(rms * 4.0))])
-        }
     }
 
-    private func appendCaptureSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+    private func appendCaptureSampleBuffer(_ sampleBuffer: CMSampleBuffer, attempt: UInt64) {
         guard CMSampleBufferDataIsReady(sampleBuffer),
               let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
             return
         }
+        let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numSamples > 0 else { return }
+
+        lock.lock()
+        let active = !stopRequested && !aborted && !finished && attempt == captureAttempt
+        if active && !gotFirstSampleBufferForAttempt {
+            gotFirstSampleBufferForAttempt = true
+            cancelStartupWatchdogLocked()
+        }
+        lock.unlock()
+        guard active else { return }
+
         let asbd = asbdPtr.pointee
         var neededSize = 0
         CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
@@ -2521,12 +3172,12 @@ final class QwenStreamingSession {
             guard sampleCount > 0, let rawData = buffer.mData else { return }
             let floatPtr = rawData.assumingMemoryBound(to: Float.self)
             let samples = Array(UnsafeBufferPointer(start: floatPtr, count: sampleCount))
-            enqueueCapturedSamples(samples)
+            enqueueCapturedSamples(samples, attempt: attempt)
             return
         }
 
         let inputFormat = AVAudioFormat(cmAudioFormatDescription: formatDesc)
-        let numFrames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        let numFrames = AVAudioFrameCount(numSamples)
         guard numFrames > 0, let pcmBuffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: numFrames) else {
             return
         }
@@ -2562,13 +3213,14 @@ final class QwenStreamingSession {
         } else {
             return
         }
-        appendAudioBuffer(pcmBuffer, converter: converter, targetFormat: targetFormat)
+        appendAudioBuffer(pcmBuffer, converter: converter, targetFormat: targetFormat, attempt: attempt)
     }
 
     private func appendAudioBuffer(
         _ buffer: AVAudioPCMBuffer,
         converter: AVAudioConverter,
-        targetFormat: AVAudioFormat
+        targetFormat: AVAudioFormat,
+        attempt: UInt64
     ) {
         let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
         let capacity = AVAudioFrameCount(max(64, Int(ceil(Double(buffer.frameLength) * ratio)) + 16))
@@ -2591,7 +3243,7 @@ final class QwenStreamingSession {
         guard frameCount > 0 else { return }
 
         let samples = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
-        enqueueCapturedSamples(samples)
+        enqueueCapturedSamples(samples, attempt: attempt)
     }
 
     private func workerLoop() {
@@ -2617,17 +3269,23 @@ final class QwenStreamingSession {
         if abort {
             aborted = true
         }
+        captureAttempt &+= 1
+        cancelStartupWatchdogLocked()
+        let stillInStart = inStartRunning
+        let workerRunning = startedWorker
         let engine = decodeEngine
         lock.unlock()
 
-        engine?.requestStop(abort: abort, producerAlsoFinished: abort || pcmMode)
-        if !pcmMode {
-            teardownCaptureSession()
-            if !abort {
-                captureQueue.sync {}
+        engine?.requestStop(abort: abort, producerAlsoFinished: abort || pcmMode || !workerRunning)
+        if !pcmMode && !stillInStart {
+            captureLifecycleQueue.async { [weak self] in
+                self?.teardownCaptureSession()
             }
         }
         engine?.markProducerFinished()
+        if !workerRunning {
+            finish()
+        }
     }
 
     private func finish() {
@@ -2637,14 +3295,19 @@ final class QwenStreamingSession {
             return
         }
         finished = true
-        lock.unlock()
-
-        if !pcmMode {
-            teardownCaptureSession()
-        }
-        emitJson(["type": "end"])
+        captureAttempt &+= 1
+        cancelStartupWatchdogLocked()
+        let stillInStart = inStartRunning
         let cb = onFinishCallback
         onFinishCallback = nil
+        emitJson(["type": "end"])
+        lock.unlock()
+
+        if !pcmMode && !stillInStart {
+            captureLifecycleQueue.async { [weak self] in
+                self?.teardownCaptureSession()
+            }
+        }
         cb?()
         doneSemaphore.signal()
     }
@@ -2654,11 +3317,14 @@ final class QwenServeRunner {
     private let model: Qwen3ASRModel
     private let hotwords: [String]
     private let decodeQueue: DispatchQueue
+    private let stdinQueue = DispatchQueue(label: "com.imcodes.pc-app.qwen3asr.stdin", qos: .userInitiated)
+    private let healthTracker = CaptureDeviceHealthTracker()
     private let sessionLock = NSLock()
     private var activeSession: QwenStreamingSession?
     private var prefilledPcm: [Float] = []
     private let maxPrefillSamples = 16_000 * 30
     private var shuttingDown = false
+    private var exitDone = false
 
     init(model: Qwen3ASRModel, hotwords: [String], decodeQueue: DispatchQueue) {
         self.model = model
@@ -2666,152 +3332,201 @@ final class QwenServeRunner {
         self.decodeQueue = decodeQueue
     }
 
-    private func stopActiveSession(abort: Bool, wait: Bool) {
+    private func isShuttingDown() -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return shuttingDown || exitDone
+    }
+
+    private func stopActiveSession(abort: Bool, waitTimeout: DispatchTime? = nil) {
         sessionLock.lock()
         let current = activeSession
         sessionLock.unlock()
         guard let current else { return }
         current.stop(abort: abort)
-        if wait {
-            current.waitForCompletion()
+        if let waitTimeout {
+            current.waitForCompletion(timeout: waitTimeout)
         }
     }
 
-    func shutdown() -> Never {
+    func shutdown() {
         sessionLock.lock()
         if shuttingDown {
             sessionLock.unlock()
-            exit(0)
+            return
         }
         shuttingDown = true
+        prefilledPcm.removeAll(keepingCapacity: false)
         let current = activeSession
         sessionLock.unlock()
 
         if let current {
             current.stop(abort: true)
-            current.waitForCompletion()
+            current.waitForCompletion(timeout: .now() + .milliseconds(250))
         }
         decodeQueue.sync {
             model.unload()
             Qwen3ASRModel.clearMetalCache()
         }
-        exit(0)
+        sessionLock.lock()
+        exitDone = true
+        sessionLock.unlock()
+        CFRunLoopStop(CFRunLoopGetMain())
+    }
+
+    private func handleCommandLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return }
+        guard let data = trimmed.data(using: .utf8),
+              let json = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
+              let cmd = json["cmd"] as? String else {
+            return
+        }
+
+        switch cmd {
+        case "prefill_reset":
+            sessionLock.lock()
+            prefilledPcm.removeAll(keepingCapacity: false)
+            sessionLock.unlock()
+        case "prefill_pcm":
+            if let b64 = json["data"] as? String {
+                let samples = QwenStreamingSession.decodePcm16Base64(b64)
+                if !samples.isEmpty {
+                    sessionLock.lock()
+                    prefilledPcm.append(contentsOf: samples)
+                    if prefilledPcm.count > maxPrefillSamples {
+                        prefilledPcm.removeFirst(prefilledPcm.count - maxPrefillSamples)
+                    }
+                    sessionLock.unlock()
+                }
+            }
+        case "start":
+            stopActiveSession(abort: true, waitTimeout: .now() + .milliseconds(250))
+            sessionLock.lock()
+            let initialSamples = prefilledPcm
+            prefilledPcm.removeAll(keepingCapacity: false)
+            let alreadyShuttingDown = shuttingDown
+            sessionLock.unlock()
+            if alreadyShuttingDown { return }
+
+            let micStatus = requestMicIfNeeded()
+            guard micStatus == .authorized else {
+                emitJson(["type": "error", "code": "permission_denied", "target": "mic"])
+                emitJson(["type": "end"])
+                return
+            }
+            let localeTag = json["locale"] as? String
+            let deviceUID = json["device"] as? String
+            let mergedHotwords = mergeSessionHotwords(base: hotwords, requestHotwords: json["hotwords"])
+            let session = QwenStreamingSession(
+                model: model,
+                hotwordsContext: mergedHotwords.context,
+                hotwordTerms: mergedHotwords.filterTerms,
+                decodeQueue: decodeQueue,
+                unloadOnFinish: false,
+                healthTracker: healthTracker
+            )
+            sessionLock.lock()
+            if shuttingDown {
+                sessionLock.unlock()
+                return
+            }
+            activeSession = session
+            sessionLock.unlock()
+            _ = session.start(
+                localeTag: localeTag,
+                deviceUID: deviceUID,
+                emitEndOnStartFailure: true,
+                initialSamples: initialSamples,
+                onFinish: { [weak self, weak session] in
+                    guard let self, let session else { return }
+                    self.sessionLock.lock()
+                    if self.activeSession === session {
+                        self.activeSession = nil
+                    }
+                    self.sessionLock.unlock()
+                }
+            )
+        case "start_pcm":
+            sessionLock.lock()
+            prefilledPcm.removeAll(keepingCapacity: false)
+            sessionLock.unlock()
+            stopActiveSession(abort: true, waitTimeout: .now() + .milliseconds(250))
+            let localeTag = json["locale"] as? String
+            let mergedHotwords = mergeSessionHotwords(base: hotwords, requestHotwords: json["hotwords"])
+            let session = QwenStreamingSession(
+                model: model,
+                hotwordsContext: mergedHotwords.context,
+                hotwordTerms: mergedHotwords.filterTerms,
+                decodeQueue: decodeQueue,
+                unloadOnFinish: false,
+                healthTracker: healthTracker
+            )
+            sessionLock.lock()
+            if shuttingDown {
+                sessionLock.unlock()
+                return
+            }
+            activeSession = session
+            sessionLock.unlock()
+            _ = session.startPcm(
+                localeTag: localeTag,
+                onFinish: { [weak self, weak session] in
+                    guard let self, let session else { return }
+                    self.sessionLock.lock()
+                    if self.activeSession === session {
+                        self.activeSession = nil
+                    }
+                    self.sessionLock.unlock()
+                }
+            )
+        case "pcm":
+            sessionLock.lock()
+            let current = activeSession
+            sessionLock.unlock()
+            if let b64 = json["data"] as? String {
+                current?.pushPcm(base64Data: b64)
+            }
+        case "stop":
+            stopActiveSession(abort: false, waitTimeout: nil)
+        case "abort":
+            sessionLock.lock()
+            prefilledPcm.removeAll(keepingCapacity: false)
+            sessionLock.unlock()
+            stopActiveSession(abort: true, waitTimeout: nil)
+        case "shutdown":
+            shutdown()
+        default:
+            return
+        }
     }
 
     func run() -> Never {
-        while let line = readLine(strippingNewline: true) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            guard let data = trimmed.data(using: .utf8),
-                  let json = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any],
-                  let cmd = json["cmd"] as? String else {
-                continue
+        stdinQueue.async { [weak self] in
+            while let line = readLine(strippingNewline: true) {
+                guard let self, !self.isShuttingDown() else { break }
+                self.handleCommandLine(line)
             }
-
-            switch cmd {
-            case "prefill_reset":
-                prefilledPcm.removeAll(keepingCapacity: false)
-            case "prefill_pcm":
-                if let b64 = json["data"] as? String {
-                    let samples = QwenStreamingSession.decodePcm16Base64(b64)
-                    if !samples.isEmpty {
-                        prefilledPcm.append(contentsOf: samples)
-                        if prefilledPcm.count > maxPrefillSamples {
-                            prefilledPcm.removeFirst(prefilledPcm.count - maxPrefillSamples)
-                        }
-                    }
-                }
-            case "start":
-                stopActiveSession(abort: true, wait: true)
-                let initialSamples = prefilledPcm
-                prefilledPcm.removeAll(keepingCapacity: false)
-                let micStatus = requestMicIfNeeded()
-                guard micStatus == .authorized else {
-                    emitJson(["type": "error", "code": "permission_denied", "target": "mic"])
-                    emitJson(["type": "end"])
-                    continue
-                }
-                let localeTag = json["locale"] as? String
-                let deviceUID = json["device"] as? String
-                let mergedHotwords = mergeSessionHotwords(base: hotwords, requestHotwords: json["hotwords"])
-                let session = QwenStreamingSession(
-                    model: model,
-                    hotwordsContext: mergedHotwords.context,
-                    hotwordTerms: mergedHotwords.filterTerms,
-                    decodeQueue: decodeQueue,
-                    unloadOnFinish: false
-                )
-                sessionLock.lock()
-                if shuttingDown {
-                    sessionLock.unlock()
-                    shutdown()
-                }
-                activeSession = session
-                sessionLock.unlock()
-                _ = session.start(
-                    localeTag: localeTag,
-                    deviceUID: deviceUID,
-                    emitEndOnStartFailure: true,
-                    initialSamples: initialSamples,
-                    onFinish: { [weak self, weak session] in
-                        guard let self, let session else { return }
-                        self.sessionLock.lock()
-                        if self.activeSession === session {
-                            self.activeSession = nil
-                        }
-                        self.sessionLock.unlock()
-                    }
-                )
-            case "start_pcm":
-                prefilledPcm.removeAll(keepingCapacity: false)
-                stopActiveSession(abort: true, wait: true)
-                let localeTag = json["locale"] as? String
-                let mergedHotwords = mergeSessionHotwords(base: hotwords, requestHotwords: json["hotwords"])
-                let session = QwenStreamingSession(
-                    model: model,
-                    hotwordsContext: mergedHotwords.context,
-                    hotwordTerms: mergedHotwords.filterTerms,
-                    decodeQueue: decodeQueue,
-                    unloadOnFinish: false
-                )
-                sessionLock.lock()
-                if shuttingDown {
-                    sessionLock.unlock()
-                    shutdown()
-                }
-                activeSession = session
-                sessionLock.unlock()
-                _ = session.startPcm(
-                    localeTag: localeTag,
-                    onFinish: { [weak self, weak session] in
-                        guard let self, let session else { return }
-                        self.sessionLock.lock()
-                        if self.activeSession === session {
-                            self.activeSession = nil
-                        }
-                        self.sessionLock.unlock()
-                    }
-                )
-            case "pcm":
-                sessionLock.lock()
-                let current = activeSession
-                sessionLock.unlock()
-                if let b64 = json["data"] as? String {
-                    current?.pushPcm(base64Data: b64)
-                }
-            case "stop":
-                stopActiveSession(abort: false, wait: false)
-            case "abort":
-                prefilledPcm.removeAll(keepingCapacity: false)
-                stopActiveSession(abort: true, wait: false)
-            case "shutdown":
-                prefilledPcm.removeAll(keepingCapacity: false)
-                shutdown()
-            default:
-                continue
-            }
+            self?.shutdown()
         }
-        shutdown()
+
+        // Pump RunLoop.main without busy-spinning while stdin/capture run on dedicated queues.
+        let keepAliveTimer = Timer(timeInterval: 0.25, repeats: true) { _ in }
+        RunLoop.main.add(keepAliveTimer, forMode: .default)
+        defer { keepAliveTimer.invalidate() }
+        while !isShuttingDown() {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+        }
+        // Give shutdown() a brief moment to finish model unload if triggered from signal/stdin.
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            sessionLock.lock()
+            let done = exitDone
+            sessionLock.unlock()
+            if done { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        exit(0)
     }
 }
 
@@ -2924,6 +3639,11 @@ case "listen":
         session.stop(abort: false)
     }
     session.waitForCompletion()
+    if session.didFailToStart {
+        model.unload()
+        Qwen3ASRModel.clearMetalCache()
+        exit(1)
+    }
     exit(0)
 case "serve":
     let parsed = parseModelArgs(args)

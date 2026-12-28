@@ -178,6 +178,22 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       }),
     ).rejects.toThrow(/Untrusted origin/);
 
+    // Subframe, empty senderFrame URL, empty senderUrl, and mismatched mainFrame must all be rejected
+    ctx.setNavigationState({ trusted: 'https://app.im.codes', active: 'https://app.im.codes', url: 'https://app.im.codes/session/1' });
+    const reqPerm = ctx.handlers.get(PC_APP_VOICE_CHANNELS.requestPermissions)!;
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1', parent: {} } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1', top: {} } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: '' } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    ctx.setNavigationState({ trusted: 'https://app.im.codes', active: 'https://app.im.codes', url: '' });
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1' } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    ctx.setNavigationState({ trusted: 'https://app.im.codes', active: 'https://app.im.codes', url: 'https://app.im.codes/session/1' });
+    const mainFrameObj = { url: 'https://app.im.codes/session/1' };
+    const wcWithMainFrame = { id: 'main-with-frame', mainFrame: mainFrameObj };
+    Object.assign(ctx.mainWc, { mainFrame: mainFrameObj });
+    await expect(reqPerm({ sender: ctx.mainWc, senderFrame: { url: 'https://app.im.codes/session/1' } }, 'microphone')).rejects.toThrow(/Untrusted origin/);
+    delete (ctx.mainWc as { mainFrame?: unknown }).mainFrame;
+    void wcWithMainFrame;
+
     expect(ctx.askForMediaAccess).not.toHaveBeenCalled();
     expect(ctx.openSystemUrl).not.toHaveBeenCalled();
     expect(ctx.spawnHelper).not.toHaveBeenCalled();
@@ -457,7 +473,73 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
   });
 
   if (process.platform === 'darwin') {
-    it('compiles imcodes-speech.swift and reports valid JSON status on macOS', { timeout: 30_000 }, () => {
+    it('skips implicit defaultBuildDevHelper under Vitest while honoring explicit helper overrides', async () => {
+      expect(process.env.VITEST).toBeTruthy();
+      const baseDeps = {
+        platform: 'darwin' as const,
+        arch: process.arch,
+        isMainWebContents: () => false,
+        getCurrentTrustedOrigin: () => null,
+        getActiveOrigin: () => null,
+        getTrustedOrigins: () => new Set<string>(),
+        getSenderUrl: () => '',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted' as const,
+        askForMediaAccess: async () => true,
+        openSystemUrl: async () => {},
+      };
+
+      const defaultDir = mkdtempSync(path.join(tempDir, 'default-helper-'));
+      const defaultVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: defaultDir,
+      });
+      expect(defaultVoice.getSpeechHelperPath()).toBeNull();
+      expect(existsSync(path.join(defaultDir, 'bin', 'imcodes-speech'))).toBe(false);
+      await defaultVoice.dispose();
+
+      const customBuildDir = mkdtempSync(path.join(tempDir, 'custom-build-'));
+      const customBuiltPath = path.join(customBuildDir, 'custom-imcodes-speech');
+      const buildDevHelper = vi.fn(() => customBuiltPath);
+      const customBuildVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: customBuildDir,
+        buildDevHelper,
+      });
+      expect(customBuildVoice.getSpeechHelperPath()).toBe(customBuiltPath);
+      expect(buildDevHelper).toHaveBeenCalledTimes(1);
+      expect(buildDevHelper).toHaveBeenCalledWith(path.join(customBuildDir, 'bin', 'imcodes-speech'));
+      await customBuildVoice.dispose();
+
+      const explicitPathDir = mkdtempSync(path.join(tempDir, 'explicit-path-'));
+      const explicitPath = path.join(explicitPathDir, 'imcodes-speech');
+      const explicitBuildSpy = vi.fn(() => null);
+      const explicitPathVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: explicitPathDir,
+        speechHelperPath: explicitPath,
+        buildDevHelper: explicitBuildSpy,
+      });
+      expect(explicitPathVoice.getSpeechHelperPath()).toBe(explicitPath);
+      expect(explicitBuildSpy).not.toHaveBeenCalled();
+      await explicitPathVoice.dispose();
+
+      const resourcesDir = mkdtempSync(path.join(tempDir, 'resources-helper-'));
+      const packagedPath = path.join(resourcesDir, 'imcodes-speech');
+      writeFileSync(packagedPath, '');
+      const resourcesBuildSpy = vi.fn(() => null);
+      const resourcesVoice = createPcAppVoiceController({
+        ...baseDeps,
+        userDataDir: mkdtempSync(path.join(tempDir, 'resources-userdata-')),
+        resourcesPath: resourcesDir,
+        buildDevHelper: resourcesBuildSpy,
+      });
+      expect(resourcesVoice.getSpeechHelperPath()).toBe(packagedPath);
+      expect(resourcesBuildSpy).not.toHaveBeenCalled();
+      await resourcesVoice.dispose();
+    });
+
+    it('compiles imcodes-speech.swift and reports valid JSON status on macOS', { timeout: 90_000 }, () => {
       const swiftSrc = path.resolve(import.meta.dirname, '..', 'native', 'imcodes-speech.swift');
       expect(existsSync(swiftSrc)).toBe(true);
       const binPath = path.join(tempDir, 'imcodes-speech');
@@ -1378,7 +1460,10 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       expect(src, `${label} must query IOPMrootDomain AppleClamshellState`).toContain('AppleClamshellState');
       expect(src, `${label} must release IOPMrootDomain service handle`).toContain('IOObjectRelease(service)');
       expect(src, `${label} must exclude built-in mic when clamshell is closed`).toContain('excludeBuiltIn && transport == kAudioDeviceTransportTypeBuiltIn');
-      expect(src, `${label} must fall back to non-built-in alive default when no external wired mic exists`).toContain('audioDeviceTransportType(defaultID) != kAudioDeviceTransportTypeBuiltIn');
+      expect(src, `${label} must restrict clamshell default fallback to non-continuity Bluetooth`).toContain('isBluetoothTransport(audioDeviceTransportType(defaultID))');
+      expect(src, `${label} must classify Continuity Capture transports and modelUIDs`).toContain('isContinuityAudioDevice(');
+      expect(src, `${label} must expose clamshellClosed in listAliveInputDevices`).toContain('"clamshellClosed": clamshellClosed');
+      expect(src, `${label} must preserve explicit failure reason across fallbacks`).toContain('formatExhaustedCaptureFailureMessage(');
       expect(src, `${label} must log clamshellClosed on capture start`).toContain('clamshellClosed=\\(clamshellClosed)');
       expect(src, `${label} must use weak self in capture callbacks`).toContain('[weak self]');
     }
@@ -2024,6 +2109,114 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     expect(await startHandler(trustedEv, { initialPcmBase64: '', finalizeOnly: true })).toEqual({ ok: false, error: 'empty_pcm' });
 
     await voice.dispose();
+  });
+
+  it('supports macOS system transcribe-pcm finalizeOnly and live --prefill-pcm-file with temp cleanup', async () => {
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-voice-system-pcm-'));
+    const helperBin = path.join(tempDir, 'imcodes-speech');
+    writeFileSync(helperBin, '#!/bin/sh\n');
+    const prefillBuf = Buffer.alloc(16_000 * 2, 0x11);
+    const prefillB64 = prefillBuf.toString('base64');
+
+    const spawned: Array<{ bin: string; args: string[]; proc: ReturnType<typeof createFakeChildProcess> }> = [];
+    const sentEvents: PcAppVoiceEvent[] = [];
+    const askForMediaAccess = vi.fn(async () => true);
+    const mainWc = { id: 1, isDestroyed: () => false };
+    const handlers = new Map<string, (ev: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown>();
+    const ipcMain: PcAppIpcMainLike = {
+      handle: (ch, fn) => handlers.set(ch, fn),
+      removeHandler: (ch) => handlers.delete(ch),
+    };
+    const voice = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: tempDir,
+      speechHelperPath: helperBin,
+      isMainWebContents: (s) => s === mainWc,
+      getCurrentTrustedOrigin: () => 'https://app.im.codes',
+      getActiveOrigin: () => 'https://app.im.codes',
+      getTrustedOrigins: () => new Set(['https://app.im.codes']),
+      getSenderUrl: () => 'https://app.im.codes/session/1',
+      sendToRenderer: (_ch, payload) => sentEvents.push(payload),
+      getMediaAccessStatus: () => 'granted',
+      askForMediaAccess,
+      runHelperAsync: async () => JSON.stringify({ mic: 'authorized', speech: 'authorized', speechAvailable: true }),
+      spawnHelper: (bin, args) => {
+        const proc = createFakeChildProcess();
+        spawned.push({ bin, args, proc });
+        return proc as unknown as ChildProcess;
+      },
+    });
+    voice.registerIpc(ipcMain);
+    const startHandler = handlers.get(PC_APP_VOICE_CHANNELS.startListening)!;
+    const trustedEv: PcAppIpcInvokeEventLike = {
+      sender: mainWc,
+      senderFrame: { url: 'https://app.im.codes/session/1' },
+    };
+
+    // 1. Live listen with initialPcmBase64 writes temp file, passes --prefill-pcm-file, and cleans up on exit
+    expect(await startHandler(trustedEv, { locale: 'zh-CN', initialPcmBase64: prefillB64 })).toEqual({ ok: true });
+    expect(spawned).toHaveLength(1);
+    const liveCall = spawned[0]!;
+    expect(liveCall.bin).toBe(helperBin);
+    const flagIdx = liveCall.args.indexOf('--prefill-pcm-file');
+    expect(flagIdx).toBeGreaterThan(-1);
+    const prefillPath = liveCall.args[flagIdx + 1]!;
+    expect(existsSync(prefillPath)).toBe(true);
+    expect(readFileSync(prefillPath).equals(prefillBuf)).toBe(true);
+    liveCall.proc.emit('close', 0, null);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(existsSync(prefillPath)).toBe(false);
+
+    // 2. finalizeOnly invokes transcribe-pcm, writes PCM to stdin without prompting mic, emits result + end
+    askForMediaAccess.mockClear();
+    sentEvents.length = 0;
+    expect(await startHandler(trustedEv, { locale: 'en-US', initialPcmBase64: prefillB64, finalizeOnly: true })).toEqual({ ok: true });
+    expect(askForMediaAccess).not.toHaveBeenCalled();
+    expect(spawned).toHaveLength(2);
+    const finCall = spawned[1]!;
+    expect(finCall.args).toEqual(['transcribe-pcm', '--locale', 'en-US']);
+    expect(finCall.proc.stdin.write).toHaveBeenCalledTimes(1);
+    const written = finCall.proc.stdin.write.mock.calls[0]![0] as Buffer;
+    expect(Buffer.isBuffer(written) && written.equals(prefillBuf)).toBe(true);
+    expect(finCall.proc.stdin.end).toHaveBeenCalledTimes(1);
+    finCall.proc.stdout.emit('data', '{"type":"result","text":"macOS system recovered","isFinal":true}\n{"type":"end"}\n');
+    expect(sentEvents).toEqual(expect.arrayContaining([
+      { type: 'result', text: 'macOS system recovered', isFinal: true },
+      { type: 'end' },
+    ]));
+
+    // 3. Odd/invalid PCM rejects cleanly ('AA==' decodes to 1 odd byte)
+    expect(await startHandler(trustedEv, { initialPcmBase64: 'AA==', finalizeOnly: true })).toEqual({ ok: false, error: 'invalid_pcm' });
+
+    // 4. Oversized >60s finalize PCM is tail-bounded strictly to 60s (1,920,000 bytes) with 2-byte sample alignment
+    const bigBuf = Buffer.alloc(16_000 * 65 * 2, 0x22);
+    bigBuf.writeInt16LE(12345, bigBuf.length - 2);
+    const bigB64 = bigBuf.toString('base64');
+    expect(await startHandler(trustedEv, { initialPcmBase64: bigB64, finalizeOnly: true })).toEqual({ ok: true });
+    const bigFinCall = spawned[spawned.length - 1]!;
+    const bigWritten = bigFinCall.proc.stdin.write.mock.calls[0]![0] as Buffer;
+    expect(bigWritten.length).toBeLessThanOrEqual(16_000 * 60 * 2);
+    expect(bigWritten.length % 2).toBe(0);
+    expect(bigWritten.readInt16LE(bigWritten.length - 2)).toBe(12345);
+    bigFinCall.proc.stdout.emit('data', '{"type":"end"}\n');
+    bigFinCall.proc.emit('close', 0, null);
+
+    // 5. Prefill temp file write failure returns structured prefill_write_failed without spawning live listen silently
+    const prevTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = path.join(tempDir, 'missing-prefill-dir');
+    try {
+      const spawnedBefore = spawned.length;
+      const failRes = await startHandler(trustedEv, { locale: 'zh-CN', initialPcmBase64: prefillB64 });
+      expect(failRes).toEqual({ ok: false, error: 'prefill_write_failed' });
+      expect(spawned).toHaveLength(spawnedBefore);
+    } finally {
+      if (prevTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmpdir;
+    }
+
+    await voice.dispose();
+    rmSync(tempDir, { recursive: true, force: true });
   });
 
   it('cancels pending start/finalize requests when stopListening({ abort: true }) arrives while awaiting resident worker startup', async () => {
@@ -4288,5 +4481,209 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('skips spawning macOS imcodes-speech request when mic permission is already granted and local MLX model is ready, and still requests speech permission on fallback to system speech', async () => {
+    const userDataDir = path.join(tempDir, 'skip-req');
+    const modelDir = path.join(userDataDir, 'speech-models', '0.6b');
+    mkdirSync(modelDir, { recursive: true });
+    const weights = Buffer.from('weights');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    writeFileSync(path.join(modelDir, 'weights.safetensors'), weights);
+    writeFileSync(path.join(modelDir, '.verified-main'), '');
+    writeFileSync(path.join(userDataDir, 'speech-model.json'), JSON.stringify({ version: 1, model: 'qwen3-0.6b' }));
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'mock/0.6b',
+        revision: 'main',
+        files: [{ filename: 'weights.safetensors', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': { choice: 'qwen3-1.7b', variant: '1.7b', repoId: 'mock/1.7b', revision: 'main', files: [] },
+    };
+    const mlxHelperPath = path.join(userDataDir, 'imcodes-speech-mlx');
+    writeFileSync(mlxHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const speechHelperPath = path.join(userDataDir, 'imcodes-speech');
+    writeFileSync(speechHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const makeVoice = (isMlxSupported: boolean, getMic: () => 'granted' | 'not-determined') => {
+      const helperCalls: Array<{ bin: string; args: string[] }> = [];
+      const spawned: ReturnType<typeof createFakeChildProcess>[] = [];
+      const voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir,
+        speechHelperPath,
+        mlxHelperPath,
+        useResidentMlxWorker: true,
+        isMlxSupported,
+        manifests,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => getMic(),
+        askForMediaAccess: vi.fn(async () => true),
+        runHelperAsync: async (bin, args) => {
+          helperCalls.push({ bin, args });
+          return JSON.stringify({ mic: 'granted', speech: 'denied', speechAvailable: true });
+        },
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          const origWrite = proc.stdin.write;
+          proc.stdin.write = vi.fn((chunk: unknown) => {
+            const text = typeof chunk === 'string' ? chunk : String(chunk);
+            if (text.includes('"cmd":"abort"')) {
+              queueMicrotask(() => {
+                proc.stdout.emit('data', '{"type":"end"}\n');
+              });
+            }
+            return origWrite(chunk);
+          }) as unknown as typeof proc.stdin.write;
+          spawned.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      return { voice, helperCalls, spawned };
+    };
+
+    // 1. macOS mic granted + ready local MLX model -> skips `imcodes-speech request`
+    let micAccess: 'granted' | 'not-determined' = 'granted';
+    const ctx1 = makeVoice(true, () => micAccess);
+    expect(ctx1.voice.isLocalModelReadySync()).toBe(false);
+    const s1 = await ctx1.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(s1).toEqual({ ok: true });
+    expect(ctx1.helperCalls.filter((c) => c.args[0] === 'request')).toHaveLength(0);
+    const worker = ctx1.spawned[0]!;
+    worker.stdout.emit('data', '{"type":"ready","variant":"0.6b"}\n');
+    await vi.waitFor(() => expect(ctx1.voice.isLocalModelReadySync()).toBe(true));
+    await ctx1.voice.stopListening({ abort: true, source: 'global' });
+
+    // 2. macOS mic not-determined -> still runs requestPermissions()
+    micAccess = 'not-determined';
+    ctx1.helperCalls.length = 0;
+    await ctx1.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(ctx1.helperCalls.filter((c) => c.args[0] === 'request')).toHaveLength(1);
+    await ctx1.voice.stopListening({ abort: true, source: 'global' });
+    await ctx1.voice.dispose();
+
+    // 3. macOS mic granted but falls through to Apple system speech (MLX unsupported) -> runs requestPermissions() and checks speech permission
+    const ctx2 = makeVoice(false, () => 'granted');
+    const s3 = await ctx2.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(s3).toEqual({ ok: false, error: 'permission_denied', target: 'speech' });
+    expect(ctx2.helperCalls.filter((c) => c.args[0] === 'request')).toHaveLength(1);
+    await ctx2.voice.dispose();
+  });
+
+  it('revokeRendererCaptures aborts active renderer MLX fallback and stale rendererEpoch starts while preserving global captures', async () => {
+    const userDataDir = path.join(tempDir, 'revoke-renderer');
+    const modelDir = path.join(userDataDir, 'speech-models', '0.6b');
+    mkdirSync(modelDir, { recursive: true });
+    const weights = Buffer.from('mock-weights-revoke');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    writeFileSync(path.join(modelDir, 'weights.safetensors'), weights);
+    writeFileSync(path.join(modelDir, '.verified-main'), '');
+    writeFileSync(path.join(userDataDir, 'speech-model.json'), JSON.stringify({ version: 1, model: 'qwen3-0.6b' }));
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'mock/0.6b',
+        revision: 'main',
+        files: [{ filename: 'weights.safetensors', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': { choice: 'qwen3-1.7b', variant: '1.7b', repoId: 'mock/1.7b', revision: 'main', files: [] },
+    };
+    const mlxHelperPath = path.join(userDataDir, 'imcodes-speech-mlx');
+    writeFileSync(mlxHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const speechHelperPath = path.join(userDataDir, 'imcodes-speech');
+    writeFileSync(speechHelperPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const makeCtx = (opts?: { isMlxSupported?: boolean | (() => Promise<boolean> | boolean) }) => {
+      const spawned: ReturnType<typeof createFakeChildProcess>[] = [];
+      const writtenLines: string[] = [];
+      const handlers = new Map<string, (event: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown>();
+      const ipcMain: PcAppIpcMainLike = {
+        handle: (ch, fn) => { handlers.set(ch, fn as (event: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown); },
+        removeHandler: (ch) => { handlers.delete(ch); },
+      };
+      const voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir,
+        speechHelperPath,
+        mlxHelperPath,
+        useResidentMlxWorker: true,
+        isMlxSupported: opts?.isMlxSupported ?? true,
+        manifests,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://app.im.codes',
+        getActiveOrigin: () => 'https://app.im.codes',
+        getTrustedOrigins: () => new Set(['https://app.im.codes']),
+        getSenderUrl: () => 'https://app.im.codes/',
+        sendToRenderer: () => {},
+        getMediaAccessStatus: () => 'granted',
+        askForMediaAccess: vi.fn(async () => true),
+        runHelperAsync: async () => JSON.stringify({ mic: 'granted', speech: 'granted', speechAvailable: true }),
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          const origWrite = proc.stdin.write;
+          proc.stdin.write = vi.fn((chunk: unknown) => {
+            const text = typeof chunk === 'string' ? chunk : String(chunk);
+            writtenLines.push(text);
+            if (text.includes('"cmd":"abort"')) {
+              queueMicrotask(() => {
+                proc.stdout.emit('data', '{"type":"end"}\n');
+              });
+            }
+            return origWrite(chunk);
+          }) as unknown as typeof proc.stdin.write;
+          spawned.push(proc);
+          return proc as unknown as ChildProcess;
+        },
+      });
+      voice.registerIpc(ipcMain);
+      return { voice, spawned, writtenLines, startIpc: handlers.get(PC_APP_VOICE_CHANNELS.startListening)! };
+    };
+
+    const trustedEvent: PcAppIpcInvokeEventLike = {
+      sender: { getURL: () => 'https://app.im.codes/' } as unknown as PcAppIpcInvokeEventLike['sender'],
+      senderFrame: { url: 'https://app.im.codes/' } as unknown as PcAppIpcInvokeEventLike['senderFrame'],
+    };
+
+    // 1. Active renderer-originated (in-app / MLX fallback) capture is aborted by revokeRendererCaptures()
+    const ctx1 = makeCtx();
+    const started = await ctx1.startIpc(trustedEvent, { locale: 'zh-CN' });
+    expect(started).toEqual({ ok: true });
+    const worker = ctx1.spawned[0]!;
+    worker.stdout.emit('data', '{"type":"ready","variant":"0.6b"}\n');
+    await vi.waitFor(() => expect(ctx1.voice.isLocalModelReadySync()).toBe(true));
+    ctx1.writtenLines.length = 0;
+
+    await ctx1.voice.revokeRendererCaptures();
+    expect(ctx1.writtenLines).toContain('{"cmd":"abort"}\n');
+
+    // 2. Independent main-process global capture is NOT aborted by revokeRendererCaptures()
+    ctx1.writtenLines.length = 0;
+    const globalRes = await ctx1.voice.startListening({ source: 'global', locale: 'zh-CN' });
+    expect(globalRes).toEqual({ ok: true });
+    await ctx1.voice.revokeRendererCaptures();
+    expect(ctx1.writtenLines.some((line) => line.includes('"cmd":"abort"'))).toBe(false);
+    await ctx1.voice.stopListening({ abort: true, source: 'global' });
+    await ctx1.voice.dispose();
+
+    // 3. Delayed in-flight renderer startListening from before revoke is rejected without spawning capture
+    let resolveGate!: (ok: boolean) => void;
+    const ctx2 = makeCtx({ isMlxSupported: () => new Promise<boolean>((resolve) => { resolveGate = resolve; }) });
+    const delayedStart = ctx2.startIpc(trustedEvent, { locale: 'zh-CN' });
+    await vi.waitFor(() => expect(typeof resolveGate).toBe('function'));
+    await ctx2.voice.revokeRendererCaptures();
+    resolveGate(true);
+    expect(await delayedStart).toEqual({ ok: false, error: 'cancelled' });
+    expect(ctx2.spawned).toHaveLength(0);
+    await ctx2.voice.dispose();
   });
 });

@@ -13,7 +13,9 @@ export type TransportResendDeliveryResult = 'sent' | 'appended' | 'queued' | 're
 type ResendDeliveryRuntime = Pick<
   TransportSessionRuntime,
   'appendExternalMessageToActiveTurn' | 'send'
->;
+> & {
+  hasPendingAskQuestion?: () => boolean;
+};
 
 function buildResendMetadata(
   entry: ResendEntry,
@@ -48,6 +50,14 @@ function buildResendMetadata(
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
     ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
+    ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
+    ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+    ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
+      ? { askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalActiveTurnDeliveryKind')
+      ? { askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null }
+      : {}),
     ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
     ...(entry.supervisionReference
       ? { supervisionReference: entry.supervisionReference }
@@ -57,6 +67,7 @@ function buildResendMetadata(
       : {}),
     ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
     ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
+    ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
     ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
@@ -73,17 +84,21 @@ function buildAppendPrivateMetadata(
     ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
     ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
     ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
+    ...(entry.timelineCommitted ? { timelineCommitted: true } : {}),
+    ...(entry.historyCommitted ? { historyCommitted: true } : {}),
     ...(entry.activeTurnDeliveryKind
       ? { activeTurnDeliveryKind: entry.activeTurnDeliveryKind }
       : {}),
     ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
+    ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
     ...(entry.askAnswer ? { askAnswer: true as const } : {}),
     ...(entry.askAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
     ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
     ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
+    ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
     ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
   };
   return Object.keys(metadata).length > 0 ? metadata : undefined;
@@ -101,6 +116,19 @@ function canUseNativeAppend(entry: ResendEntry): boolean {
     && (entry.attachments?.length ?? 0) === 0;
 }
 
+function isExternalAppendEntry(entry: ResendEntry): boolean {
+  return Boolean(
+    entry.activeTurnDeliveryKind
+    || entry.askDeferredInternal
+    || entry.peerAudit
+    || entry.delegationReply
+    || entry.supervisionReference
+    || entry.sharedActor
+    || entry.commandMode
+    || (entry.messageOrigin && entry.messageOrigin !== 'user'),
+  );
+}
+
 /**
  * Restore one durable resend entry without losing its original delivery policy.
  *
@@ -113,7 +141,9 @@ export async function deliverTransportResendEntry(
   entry: ResendEntry,
   ownership?: ResendHandoffOwnership,
 ): Promise<TransportResendDeliveryResult> {
-  if (canUseNativeAppend(entry)) {
+  const skipExternalAppendForPendingAskHuman = !isExternalAppendEntry(entry)
+    && runtime.hasPendingAskQuestion?.() === true;
+  if (canUseNativeAppend(entry) && !skipExternalAppendForPendingAskHuman) {
     let appendResult: ExternalAppendResult;
     const privateMetadata = buildAppendPrivateMetadata(entry);
     if (ownership) {

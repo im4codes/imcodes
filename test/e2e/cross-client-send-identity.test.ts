@@ -256,8 +256,24 @@ describe('one stable send across independent desktop and phone clients', () => {
             }, { seed, primary, session });
             await page.goto(url('receiver', session));
             try {
-              await page.waitForFunction(() => (window as any).sendIdentityFixture?.connected
-                && (window as any).sendIdentityFixture.events.some((e: any) => e.type === 'user.message'));
+              if (seed === 'raw-idb') {
+                // P0-04 cross-server isolation: unowned bare IDB rows must NOT be stolen or migrated on a cold scoped mount.
+                await page.waitForFunction(() => (window as any).sendIdentityFixture?.connected);
+                await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+                expect(await page.evaluate(() => (window as any).sendIdentityFixture.events.some((e: any) => e.type === 'user.message'))).toBe(false);
+                expect(await page.locator('.chat-user').count()).toBe(0);
+              } else if (seed === 'split-idb') {
+                // P0-04 cross-server isolation: only the scoped marker restores; the unowned bare user row is NOT stolen.
+                await page.waitForFunction(() => (window as any).sendIdentityFixture?.connected
+                  && (window as any).sendIdentityFixture.events.some((e: any) => e.eventId === 'synthetic-split-marker'));
+                await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+                expect(await page.evaluate(() => (window as any).sendIdentityFixture.events.some((e: any) => e.eventId === 'transport-history:old-split-idb'))).toBe(false);
+                expect(await page.locator('.chat-user').count()).toBe(0);
+              } else {
+                await page.waitForFunction(() => (window as any).sendIdentityFixture?.connected
+                  && (window as any).sendIdentityFixture.events.some((e: any) => e.type === 'user.message'));
+                expect(await page.locator('.chat-user').count()).toBe(1);
+              }
             } catch (err) {
               const diag = await page.evaluate(() => {
                 const fixture = (window as any).sendIdentityFixture;
@@ -272,8 +288,7 @@ describe('one stable send across independent desktop and phone clients', () => {
                 { cause: err },
               );
             }
-            expect(await page.locator('.chat-user').count()).toBe(1);
-            if (seed !== 'snapshot') {
+            if (seed === 'scoped-idb') {
               await page.waitForFunction(async ({ session }: any) => {
                 const { TimelineDB } = await new Function('return import("/src/timeline-db.ts")')();
                 const db = new TimelineDB();
@@ -290,6 +305,18 @@ describe('one stable send across independent desktop and phone clients', () => {
             expect(await page.locator('.chat-user').count()).toBe(1);
             expect(await page.evaluate((session: string) => (window as any).sendIdentityFixture.events
               .every((e: any) => e.sessionId === session), session)).toBe(true);
+            if (seed === 'raw-idb' || seed === 'split-idb') {
+              await page.waitForFunction(async ({ session, seed, primaryId }: any) => {
+                const { TimelineDB } = await new Function('return import("/src/timeline-db.ts")')();
+                const db = new TimelineDB();
+                const scopedRows = await db.getRecentEvents(`synthetic-server:${session}`);
+                const bareRows = await db.getRecentEvents(session);
+                db.close();
+                return scopedRows.some((e: any) => e.eventId === primaryId)
+                  && scopedRows.every((e: any) => e.sessionId === `synthetic-server:${session}`)
+                  && bareRows.some((e: any) => e.eventId === `transport-history:old-${seed}`);
+              }, { session, seed, primaryId: primary.eventId });
+            }
             await page.reload();
             await page.locator('.chat-user').first().waitFor();
             expect(await page.locator('.chat-user').count()).toBe(1);

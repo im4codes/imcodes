@@ -11,6 +11,11 @@
  * identically across both WebKit (`clientPerRect = cssZoom`) and Chromium (`clientPerRect = 1`).
  */
 import {
+  COMPOSER_TOKEN_RAW_ATTR,
+  resolveAdjacentTokenTextPoint,
+  stripComposerCaretAnchors,
+} from './util/composer-inline-tokens.js';
+import {
   clientPointToRectSpace,
   resolveCssZoomMetrics,
   type CssZoomMetrics,
@@ -96,7 +101,13 @@ interface BrCandidate {
   rect: DOMRect;
 }
 
-type EditableCandidate = TextCandidate | BrCandidate;
+interface ChipCandidate {
+  kind: 'chip';
+  element: HTMLElement;
+  rect: DOMRect;
+}
+
+type EditableCandidate = TextCandidate | BrCandidate | ChipCandidate;
 
 function collectEditableCandidates(root: HTMLElement, doc: Document): EditableCandidate[] {
   const out: EditableCandidate[] = [];
@@ -105,7 +116,7 @@ function collectEditableCandidates(root: HTMLElement, doc: Document): EditableCa
   const walk = (node: Node): void => {
     if (node.nodeType === Node.TEXT_NODE) {
       const textNode = node as Text;
-      if (textNode.data.length === 0) return;
+      if (stripComposerCaretAnchors(textNode.data).length === 0) return;
       range.setStart(textNode, 0);
       range.setEnd(textNode, textNode.data.length);
       const rects = getValidRects(range);
@@ -117,6 +128,13 @@ function collectEditableCandidates(root: HTMLElement, doc: Document): EditableCa
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as HTMLElement;
     if (el !== root) {
+      if (el.hasAttribute(COMPOSER_TOKEN_RAW_ATTR)) {
+        const rect = el.getBoundingClientRect?.();
+        if (rect && rect.width > 0.5 && rect.height > 0.5) {
+          out.push({ kind: 'chip', element: el, rect });
+        }
+        return;
+      }
       if (el.getAttribute('contenteditable') === 'false' || el.dataset?.inlineVoiceRobot === 'true') {
         return;
       }
@@ -321,6 +339,25 @@ export function resolveContentEditableCaretAtPoint(
         ))
       ) {
         bestChoice = { node: cand.node, offset: hit.offset, dx: hit.dx, dy: hit.dy, isBr: false };
+      }
+    } else if (cand.kind === 'chip') {
+      const dy = verticalDistance(pt.y, cand.rect.top, cand.rect.bottom);
+      if (dy > minDy + LINE_BAND_TOLERANCE_PX) continue;
+      const parent = cand.element.parentNode;
+      if (!parent) continue;
+      const childIndex = Array.prototype.indexOf.call(parent.childNodes, cand.element);
+      if (childIndex < 0) continue;
+      const dx = horizontalDistance(pt.x, cand.rect.left, cand.rect.right);
+      if (
+        !bestChoice
+        || dy < bestChoice.dy - 0.5
+        || (Math.abs(dy - bestChoice.dy) <= 0.5 && dx < bestChoice.dx - 0.25)
+      ) {
+        const side: 'before' | 'after' = pt.x < cand.rect.left + cand.rect.width / 2 ? 'before' : 'after';
+        const adjacent = resolveAdjacentTokenTextPoint(cand.element, side);
+        bestChoice = adjacent
+          ? { node: adjacent.node, offset: adjacent.offset, dx, dy, isBr: false }
+          : { node: parent, offset: side === 'before' ? childIndex : childIndex + 1, dx, dy, isBr: false };
       }
     } else {
       const dy = verticalDistance(pt.y, cand.rect.top, cand.rect.bottom);

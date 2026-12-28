@@ -180,6 +180,27 @@ import {
 } from './machine-exec-registry.js';
 import { resolvePendingComputerUse, abandonComputerUsePriorGenerations } from './computer-use-registry.js';
 import {
+  abandonAllExternalMcpForTarget,
+  abandonExternalMcpPriorGenerations,
+  resolvePendingExternalMcp,
+} from './external-mcp-registry.js';
+import {
+  canonicalJsonStringify,
+  resolveExternalMcpAccessClass,
+  validateExternalMcpCatalogFrame,
+  validateExternalMcpResultFrame,
+  type ExternalMcpAccessClass,
+  type ExternalMcpCatalogFrame,
+} from '../../../shared/external-mcp.js';
+
+export interface ExternalMcpDispatchBinding {
+  expectedOwnerToken: string;
+  expectedCatalogDigest: string;
+  sourceId: string;
+  toolName: string;
+  expectedAccessClass: ExternalMcpAccessClass;
+}
+import {
   abandonAllCollabHistoryForTarget,
   abandonCollabHistoryPriorGenerations,
   resolvePendingCollabHistory,
@@ -414,11 +435,13 @@ import {
   type SessionIdentityChangedMessage,
 } from '../../../shared/session-identity-ws.js';
 import {
+  getClusterPubSubBus,
   getLoadedEnterpriseServerPlugin,
   getPresenceRouteStore,
   notifyEnterpriseTaskPairSummaryUpdated,
 } from '../enterprise-host.js';
 import type {
+  ClusterPubSubBus,
   EffectiveUserIdentityPayload,
   PresenceRouteEntry,
   PresenceRouteStore,
@@ -538,7 +561,7 @@ import { resolveStandardServerTunnelAccess } from '../routes/share-http-auth.js'
 import { evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
 import { getSessionRuntimeType } from '../../../shared/agent-types.js';
-import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
+import { updateServerHeartbeat, updateServerStatus, upsertDiscussion, insertDiscussionRound, upsertSubSessionWithResult, createSubSessionsBatch, getSubSessionById, deleteSubSession, isExecutionCloneRow, updateSubSession, updateSessionLabel, updateSessionsQuotaBatch, updateSubSessionsQuotaBatch, updateSessionStatesBatch, getDbSessionStatesByNames, upsertOrchestrationRun, updateProviderStatus, clearProviderStatus, updateProviderRemoteSessions, upsertSessionTextTailCacheEvent, scheduleSessionTextTailCacheEvent, flushSessionTextTailCacheForServer, getUserPref, setUserPref, deleteUserPref, getDbSessionsByServer, getUserById, insertDiscussionComment, type CommittedSubSessionTransport, type SessionQuotaPersistItem } from '../db/queries.js';
 import {
   SUBSESSION_CREATED_BATCH_MSG,
   SUBSESSION_SYNC_BATCH_MAX_ITEMS,
@@ -642,6 +665,14 @@ import {
 } from '../../../shared/task-pair.js';
 import { TASK_PAIR_CLOSE_MSG } from '../../../shared/task-pair-close.js';
 import { TASK_PAIR_BRIEF_MSG } from '../../../shared/task-pair-brief.js';
+import {
+  SESSION_CONTROL_RPC_MSG,
+  SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS,
+  SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS,
+  classifySessionLabelVersion,
+  normalizeSessionLabelInput,
+  type SessionLabelVersion,
+} from '../../../shared/session-mcp-control.js';
 import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../../shared/supervision-auto-resolve.js';
 import { EXECUTION_POOL_SWITCH_MODELS_MSG } from '../../../shared/execution-pool-mcp.js';
 import {
@@ -2716,6 +2747,125 @@ function heartbeatAckWithClock(
   };
 }
 
+export const REMOTE_DESKTOP_ICE_UPDATE_CHANNEL = 'remote_desktop.ice_servers_update';
+export const REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL = 'remote_desktop.ice_servers_update_ack';
+const REMOTE_DESKTOP_ICE_UPDATE_ACK_TIMEOUT_MS = 150;
+
+export const REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL = 'remote_desktop.control_cluster';
+export const REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL = 'remote_desktop.control_cluster_ack';
+export const BOT_INBOUND_ROUTE_CLUSTER_CHANNEL = 'bot.inbound_route';
+const REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_TIMEOUT_MS = 500;
+
+type RemoteDesktopControlClusterEnvelope =
+  | {
+      kind: 'privacy_command';
+      originPodId: string;
+      requestId: string;
+      command: RemoteDesktopManagementPrivacyCommand;
+    }
+  | {
+      kind: 'pending_route_cancel';
+      originPodId: string;
+      requestId: string;
+      command: RemoteDesktopPendingRouteCancellationCommand;
+    }
+  | {
+      kind: 'shell_endpoint_query';
+      originPodId: string;
+      requestId: string;
+      input: { ownerUserId: string; hostId: string };
+    }
+  | {
+      kind: 'shell_launch_dispatch';
+      originPodId: string;
+      requestId: string;
+      input: Parameters<RemoteDesktopShellLaunchContextDispatcher['dispatch']>[0];
+    };
+
+type RemoteDesktopControlClusterAckEnvelope = {
+  originPodId: string;
+  requestId: string;
+  ok: boolean;
+  endpoint?: RemoteDesktopShellEndpointAuthority | null;
+  ambiguous?: boolean;
+};
+
+type BotInboundRouteClusterEnvelope = {
+  originPodId: string;
+  serverId: string;
+  payload: string;
+};
+
+interface RemoteDesktopIceUpdateParams {
+  serverId?: string;
+  sessionId?: string;
+  userId?: string;
+  authority: TurnIceServerAuthority;
+  restartIce?: boolean;
+}
+
+interface RemoteDesktopIceUpdateEnvelope {
+  originPodId: string;
+  requestId: string;
+  params: RemoteDesktopIceUpdateParams;
+}
+
+interface RemoteDesktopIceUpdateAckEnvelope {
+  originPodId: string;
+  requestId: string;
+  updated: number;
+}
+
+function parseRemoteDesktopIceUpdateEnvelope(raw: string): RemoteDesktopIceUpdateEnvelope | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.originPodId !== 'string' || !rec.originPodId.trim()) return null;
+    if (typeof rec.requestId !== 'string' || !rec.requestId.trim()) return null;
+    if (!rec.params || typeof rec.params !== 'object' || Array.isArray(rec.params)) return null;
+    const p = rec.params as Record<string, unknown>;
+    if (!p.authority || typeof p.authority !== 'object' || Array.isArray(p.authority)) return null;
+    const auth = p.authority as Record<string, unknown>;
+    if (!Array.isArray(auth.iceServers)) return null;
+    if (p.serverId !== undefined && typeof p.serverId !== 'string') return null;
+    if (p.sessionId !== undefined && typeof p.sessionId !== 'string') return null;
+    if (p.userId !== undefined && typeof p.userId !== 'string') return null;
+    if (p.restartIce !== undefined && typeof p.restartIce !== 'boolean') return null;
+    return {
+      originPodId: rec.originPodId,
+      requestId: rec.requestId,
+      params: {
+        ...(p.serverId !== undefined ? { serverId: p.serverId } : {}),
+        ...(p.sessionId !== undefined ? { sessionId: p.sessionId } : {}),
+        ...(p.userId !== undefined ? { userId: p.userId } : {}),
+        authority: p.authority as TurnIceServerAuthority,
+        ...(p.restartIce !== undefined ? { restartIce: p.restartIce } : {}),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseRemoteDesktopIceUpdateAckEnvelope(raw: string): RemoteDesktopIceUpdateAckEnvelope | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.originPodId !== 'string' || !rec.originPodId.trim()) return null;
+    if (typeof rec.requestId !== 'string' || !rec.requestId.trim()) return null;
+    if (typeof rec.updated !== 'number' || !Number.isInteger(rec.updated) || rec.updated < 0) return null;
+    return {
+      originPodId: rec.originPodId,
+      requestId: rec.requestId,
+      updated: rec.updated,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class WsBridge {
   // Session names are only unique within a daemon, never across owners.
   private readonly incognitoSessions = new Set<string>();
@@ -2762,6 +2912,19 @@ export class WsBridge {
   static invalidMachineExecChunksDropped = 0;
   /** Count of malformed/oversized COMPUTER_USE_RESULT frames rejected before pending-RPC resolution. */
   static invalidComputerUseResultsDropped = 0;
+  /** Count of malformed/oversized EXTERNAL_MCP_RESULT frames rejected before pending-RPC resolution. */
+  static invalidExternalMcpResultsDropped = 0;
+  /** Monotonic sequence guarding serialized external_mcp_catalog DB writes/clears against stale generations. */
+  private externalMcpCatalogSeq = 0;
+  private externalMcpCatalogPersistChain: Promise<void> = Promise.resolve();
+  /** Cross-pod connection ownership token stored in `servers.external_mcp_catalog_owner`. */
+  private externalMcpCatalogOwnerToken: string | null = null;
+  /** Strictly monotonic cross-pod claim epoch allocated from `external_mcp_catalog_epoch_seq`. */
+  private externalMcpCatalogEpoch: string | null = null;
+  /** Canonical SHA-256 digest of the currently active validated catalog snapshot on this connection. */
+  private externalMcpCatalogDigest: string | null = null;
+  /** Currently active validated catalog snapshot on this connection (synchronous admission-to-dispatch guard). */
+  private externalMcpCatalogSnapshot: ExternalMcpCatalogFrame | null = null;
   /** Count of malformed, reverse-direction, stale or non-owning privacy frames. */
   static invalidRemoteDesktopPrivacyFramesDropped = 0;
   /** Count of malformed, stale or non-owning signed-shell lifecycle frames. */
@@ -4040,6 +4203,169 @@ export class WsBridge {
   private sessionRestartEpochs = new Map<string, number>();
   private committedSessionRestartEpochs = new Map<string, number>();
   private lastObservedSubSessionRuntimeEpoch = new Map<string, string>();
+  private lastSessionLabelState = new Map<string, { version: SessionLabelVersion; label: string | null; sessionInstanceId?: string | null }>();
+  private pendingSessionLabelFinalizes = new Map<string, { label: string | null; labelVersion?: SessionLabelVersion; sessionInstanceId?: string | null }>();
+
+  private parseSessionLabelVersion(raw: unknown): SessionLabelVersion | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.epoch !== 'string' || !rec.epoch) return undefined;
+    if (typeof rec.seq !== 'number' || !Number.isFinite(rec.seq)) return undefined;
+    return { epoch: rec.epoch, seq: rec.seq };
+  }
+
+  private parseOptionalSessionInstanceId(raw: Record<string, unknown>): { present: boolean; value: string | null } {
+    if (!('sessionInstanceId' in raw)) return { present: false, value: null };
+    return { present: true, value: typeof raw.sessionInstanceId === 'string' && raw.sessionInstanceId ? raw.sessionInstanceId : null };
+  }
+
+  /** Notify the owning daemon whether a staged two-phase rename actually committed in Server DB. */
+  sendSessionRenameFinalize(params: {
+    targetSession: string;
+    label?: string | null;
+    labelVersion?: SessionLabelVersion;
+    sessionInstanceId?: string | null;
+    committed: boolean;
+  }): void {
+    if (params.committed) {
+      this.pendingSessionLabelFinalizes.set(params.targetSession, {
+        label: params.label ?? null,
+        labelVersion: params.labelVersion,
+        ...('sessionInstanceId' in params ? { sessionInstanceId: params.sessionInstanceId ?? null } : {}),
+      });
+    } else {
+      const pending = this.pendingSessionLabelFinalizes.get(params.targetSession);
+      if (
+        pending
+        && (!params.labelVersion
+          || (pending.labelVersion?.epoch === params.labelVersion.epoch
+            && pending.labelVersion?.seq === params.labelVersion.seq))
+      ) {
+        this.pendingSessionLabelFinalizes.delete(params.targetSession);
+      }
+    }
+    if (!this.isDaemonConnected()) return;
+    try {
+      this.sendToDaemon(JSON.stringify({
+        type: SESSION_CONTROL_RPC_MSG.RENAME_FINALIZE,
+        targetSession: params.targetSession,
+        ...('label' in params ? { label: params.label ?? null } : {}),
+        ...(params.labelVersion ? { labelVersion: params.labelVersion } : {}),
+        ...('sessionInstanceId' in params ? { sessionInstanceId: params.sessionInstanceId ?? null } : {}),
+        committed: params.committed,
+      }));
+    } catch {
+      // ignore disconnect race
+    }
+  }
+
+  /**
+   * Authoritatively commit a session label after Server RPC confirmation and
+   * post-RPC authz recheck (or directly on owning pod for cross-pod commit).
+   * Serializes per session and rejects stale/conflicting label versions while
+   * allowing idempotent retries carrying the exact same version and label.
+   * Advances `lastSessionLabelState` and live state ONLY after the DB write
+   * (and optional transaction + `afterWrite` receipt) commits.
+   * Never emits `get_sessions` here; callers send `RENAME_FINALIZE` first and
+   * the daemon pushes a fresh `session_list` after persisting SQLite.
+   */
+  async applyConfirmedSessionLabel(
+    db: Database,
+    params: {
+      sessionName: string;
+      sessionKind: 'main' | 'sub';
+      subId?: string;
+      label: string | null;
+      labelVersion?: SessionLabelVersion;
+      sessionInstanceId?: string | null;
+      /** Optional guard invoked inside the serialized session queue (and tx when transactional) immediately before the DB UPDATE. */
+      beforeWrite?: (writeDb: Database) => Promise<boolean>;
+      /** Optional hook run on the same DB client/transaction after UPDATE succeeds and before committing/broadcasting. */
+      afterWrite?: (writeDb: Database) => Promise<void>;
+      /** Run beforeWrite + label UPDATE + afterWrite inside `db.transaction()` with bounded PG lock/statement timeouts. */
+      transactional?: boolean;
+    },
+  ): Promise<{ applied: boolean; stale?: boolean; conflict?: boolean; aborted?: boolean; notFound?: boolean }> {
+    return this.runSerializedSessionDbMutation(params.sessionName, async () => {
+      const prev = this.lastSessionLabelState.get(params.sessionName);
+      const decision = classifySessionLabelVersion(prev, params.labelVersion, params.label);
+      if (decision === 'stale') {
+        return { applied: false, stale: true, conflict: true };
+      }
+      if (decision === 'idempotent') {
+        return { applied: true };
+      }
+
+      const txDeadlineAt = params.transactional ? Date.now() + SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS : null;
+      const enforceRemainingTxBudget = async (writeDb: Database): Promise<void> => {
+        if (txDeadlineAt === null) return;
+        const remaining = txDeadlineAt - Date.now();
+        if (remaining <= 0) {
+          const err = new Error('rename_tx_deadline_exceeded') as Error & { code?: string };
+          err.code = '57014';
+          throw err;
+        }
+        if (typeof writeDb.isInTransaction === 'function' && writeDb.isInTransaction()) {
+          const stmtMs = Math.max(1, Math.min(SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS, remaining));
+          const lockMs = Math.max(1, Math.min(SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS, remaining));
+          await writeDb.execute(`SET LOCAL lock_timeout = '${lockMs}ms'`);
+          await writeDb.execute(`SET LOCAL statement_timeout = '${stmtMs}ms'`);
+        }
+      };
+
+      const executeWrite = async (writeDb: Database): Promise<'ok' | 'aborted' | 'notFound'> => {
+        if (params.beforeWrite) {
+          const allowed = await params.beforeWrite(writeDb);
+          if (!allowed) return 'aborted';
+          await enforceRemainingTxBudget(writeDb);
+        }
+        if (params.sessionKind === 'sub' && params.subId) {
+          const res = await updateSubSession(writeDb, params.subId, this.serverId, { label: params.label });
+          if (!res?.updated) return 'notFound';
+        } else {
+          const res = await updateSessionLabel(writeDb, this.serverId, params.sessionName, params.label);
+          if (res && res.updated === false) return 'notFound';
+        }
+        if (params.afterWrite) {
+          await enforceRemainingTxBudget(writeDb);
+          await params.afterWrite(writeDb);
+        }
+        return 'ok';
+      };
+
+      const outcome = params.transactional && typeof db.transaction === 'function'
+        ? await db.transaction(executeWrite, {
+            lockTimeoutMs: SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS,
+            statementTimeoutMs: SESSION_RENAME_COMMIT_STATEMENT_TIMEOUT_MS,
+          })
+        : await executeWrite(db);
+
+      if (outcome === 'aborted') return { applied: false, aborted: true };
+      if (outcome === 'notFound') return { applied: false, notFound: true };
+
+      if (params.labelVersion) {
+        this.lastSessionLabelState.set(params.sessionName, {
+          version: params.labelVersion,
+          label: params.label,
+          ...('sessionInstanceId' in params ? { sessionInstanceId: params.sessionInstanceId ?? null } : {}),
+        });
+      }
+      if (params.sessionKind === 'sub' && params.subId) {
+        this.broadcastToBrowsers(JSON.stringify({
+          type: SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED,
+          id: params.subId,
+          sessionName: params.sessionName,
+          label: params.label ?? null,
+        }));
+      } else {
+        const active = this.activeMainSessions.get(params.sessionName);
+        if (active) {
+          active.label = params.label ?? undefined;
+        }
+      }
+      return { applied: true };
+    });
+  }
   private supersededSubSessionRuntimeEpochs = new Map<string, Set<string>>();
   private pendingRestartEntries = new Map<string, {
     sessionName: string;
@@ -5289,26 +5615,128 @@ export class WsBridge {
     return {
       currentControlledEndpoint: async (input) => {
         let selected: RemoteDesktopShellEndpointAuthority | null = null;
+        let ambiguous = false;
         for (const bridge of WsBridge.instances.values()) {
           const candidate = await bridge.currentRemoteDesktopShellEndpoint(input);
           if (!candidate) continue;
           // More than one live controlled endpoint for one canonical host is
           // ambiguous presentation identity, not a reason to pick the first.
-          if (selected) return null;
+          if (selected) {
+            ambiguous = true;
+            selected = null;
+            break;
+          }
           selected = candidate;
         }
-        return selected;
+        const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
+        if (!bus) return ambiguous ? null : selected;
+        const originPodId = WsBridge.remoteDesktopControlPodId ?? getPodIdentity();
+        const requestId = randomUUID();
+        const envelope: RemoteDesktopControlClusterEnvelope = {
+          kind: 'shell_endpoint_query',
+          originPodId,
+          requestId,
+          input,
+        };
+        const awaitAck = WsBridge.remoteDesktopControlAckUnsub !== null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const ackPromise = awaitAck
+          ? new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_TIMEOUT_MS);
+              timer.unref?.();
+            })
+          : null;
+        if (awaitAck) {
+          WsBridge.pendingRemoteDesktopControlAcks.set(requestId, {
+            onAck: (ack) => {
+              if (ack.ambiguous) {
+                ambiguous = true;
+                selected = null;
+                return;
+              }
+              if (ack.endpoint) {
+                if (selected && (
+                  selected.serverId !== ack.endpoint.serverId
+                  || selected.endpointGeneration !== ack.endpoint.endpointGeneration
+                )) {
+                  ambiguous = true;
+                  selected = null;
+                } else if (!selected && !ambiguous) {
+                  selected = ack.endpoint;
+                }
+              }
+            },
+          });
+        }
+        try {
+          await bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, JSON.stringify(envelope));
+          if (ackPromise) await ackPromise;
+        } catch (err) {
+          logger.warn({ err, hostId: input.hostId }, 'Remote desktop shell endpoint cross-pod query failed');
+        } finally {
+          if (timer) clearTimeout(timer);
+          WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+        }
+        return ambiguous ? null : selected;
       },
       dispatch: async (input) => {
-        const bridge = WsBridge.instances.get(input.executionServerId);
-        return bridge?.trySendRemoteDesktopShellLaunchContext(
+        const localBridge = WsBridge.instances.get(input.executionServerId);
+        if (await localBridge?.trySendRemoteDesktopShellLaunchContext(
           input.ownerUserId,
           input.hostId,
           input.context,
           input.endpointGeneration,
-        ) ?? false;
+        )) {
+          return true;
+        }
+        return WsBridge.requestRemoteDesktopControlCluster({
+          kind: 'shell_launch_dispatch',
+          input,
+        });
       },
     };
+  }
+
+  static async dispatchRemoteDesktopManagementPrivacyCluster(
+    command: RemoteDesktopManagementPrivacyCommand,
+  ): Promise<boolean> {
+    if (WsBridge.dispatchRemoteDesktopManagementPrivacy(command)) return true;
+    return WsBridge.requestRemoteDesktopControlCluster({
+      kind: 'privacy_command',
+      command,
+    });
+  }
+
+  static async dispatchRemoteDesktopPendingRouteCancellationCluster(
+    command: RemoteDesktopPendingRouteCancellationCommand,
+  ): Promise<boolean> {
+    if (WsBridge.dispatchRemoteDesktopPendingRouteCancellation(command)) return true;
+    return WsBridge.requestRemoteDesktopControlCluster({
+      kind: 'pending_route_cancel',
+      command,
+    });
+  }
+
+  static async dispatchInboundRouteCluster(serverId: string, payload: string): Promise<boolean> {
+    const localBridge = WsBridge.find(serverId);
+    if (localBridge?.isDaemonConnected()) {
+      localBridge.sendToDaemon(payload);
+      return true;
+    }
+    const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
+    if (!bus) {
+      logger.info({ serverId }, 'No connected daemon on pod and no cluster bus for routeInbound');
+      return false;
+    }
+    const originPodId = WsBridge.remoteDesktopControlPodId ?? getPodIdentity();
+    const envelope: BotInboundRouteClusterEnvelope = { originPodId, serverId, payload };
+    try {
+      await bus.publish(BOT_INBOUND_ROUTE_CLUSTER_CHANNEL, JSON.stringify(envelope));
+      return true;
+    } catch (err) {
+      logger.warn({ err, serverId }, 'routeInbound cross-pod publish failed');
+      return false;
+    }
   }
 
   static dispatchRemoteDesktopPendingRouteCancellation(
@@ -8166,6 +8594,12 @@ export class WsBridge {
     this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
     this.resolvePendingRestAskAnswersOffline(this.daemonGeneration);
     abandonComputerUsePriorGenerations(this.serverId, this.daemonGeneration);
+    abandonExternalMcpPriorGenerations(this.serverId, this.daemonGeneration);
+    this.externalMcpCatalogSeq++;
+    this.externalMcpCatalogOwnerToken = null;
+    this.externalMcpCatalogEpoch = null;
+    this.externalMcpCatalogDigest = null;
+    this.externalMcpCatalogSnapshot = null;
     abandonCollabHistoryPriorGenerations(this.serverId, this.daemonGeneration);
     this.authenticated = false;
     this.daemonAuthenticatedAt = 0;
@@ -8730,6 +9164,25 @@ export class WsBridge {
         }
         this.resetLegacyUpgradeRescueForGeneration(connectionGeneration);
         this.clearAutoBootstrapVerifyRetryTimer();
+        if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+          const claimEpoch = await this.allocateExternalMcpCatalogEpoch(db);
+          if (this.daemonWs !== ws || this.daemonGeneration !== connectionGeneration) {
+            return;
+          }
+          if (claimEpoch) {
+            const ownerToken = `${claimEpoch}:${randomUUID()}`;
+            this.externalMcpCatalogOwnerToken = ownerToken;
+            this.externalMcpCatalogEpoch = claimEpoch;
+            this.externalMcpCatalogDigest = null;
+            this.externalMcpCatalogSnapshot = null;
+            this.enqueueExternalMcpCatalogClaimReset(db, ownerToken, claimEpoch, connectionGeneration);
+          } else {
+            this.externalMcpCatalogOwnerToken = null;
+            this.externalMcpCatalogEpoch = null;
+            this.externalMcpCatalogDigest = null;
+            this.externalMcpCatalogSnapshot = null;
+          }
+        }
         this.authenticated = true;
         this.daemonAuthenticatedAt = Date.now();
         defaultPortForwardRouter.onDaemonConnected(this.serverId, connectionGeneration);
@@ -8762,6 +9215,7 @@ export class WsBridge {
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
+        abandonExternalMcpPriorGenerations(this.serverId, connectionGeneration);
         this.pendingLiveActivityQuestions.clear();
         this.suppressedInternalPermissionSessions.clear();
         this.activeTaskParticipantsByTaskId.clear();
@@ -9599,6 +10053,32 @@ export class WsBridge {
           }
           return;
         }
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_RESULT) {
+          if (!this.resolveValidatedExternalMcpResult(msg)) {
+            WsBridge.controlledInboundDropped++;
+          }
+          return;
+        }
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG) {
+          const validated = validateExternalMcpCatalogFrame(msg);
+          const db = this.db;
+          const ownerToken = this.externalMcpCatalogOwnerToken;
+          const claimEpoch = this.externalMcpCatalogEpoch;
+          if (!validated.ok || !db || !ownerToken || !claimEpoch) {
+            if (!validated.ok) {
+              logger.warn({ serverId: this.serverId, error: validated.error }, 'Dropped invalid external_mcp.catalog frame');
+            }
+            WsBridge.controlledInboundDropped++;
+            return;
+          }
+          const isEmpty = validated.value.sources.length === 0;
+          const canonicalJson = isEmpty ? null : canonicalJsonStringify(validated.value);
+          const digest = canonicalJson ? createHash('sha256').update(canonicalJson).digest('hex') : null;
+          this.externalMcpCatalogSnapshot = isEmpty ? null : validated.value;
+          this.externalMcpCatalogDigest = digest;
+          this.enqueueExternalMcpCatalogPersist(db, ownerToken, claimEpoch, canonicalJson, connectionGeneration);
+          return;
+        }
         if (msg.type === DAEMON_MSG.CONTROLLED_NODE_AUTO_UNLOCK_RESULT) {
           const result = validateControlledNodeAutoUnlockResult(
             msg,
@@ -10019,6 +10499,15 @@ export class WsBridge {
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
+        const closingExternalMcpOwnerToken = wasControlled ? this.externalMcpCatalogOwnerToken : null;
+        const closingExternalMcpEpoch = wasControlled ? this.externalMcpCatalogEpoch : null;
+        if (wasControlled) {
+          this.externalMcpCatalogOwnerToken = null;
+          this.externalMcpCatalogEpoch = null;
+          this.externalMcpCatalogDigest = null;
+          this.externalMcpCatalogSnapshot = null;
+          abandonAllExternalMcpForTarget(this.serverId);
+        }
         this.pendingLiveActivityQuestions.clear();
         this.suppressedInternalPermissionSessions.clear();
         this.activeTaskParticipantsByTaskId.clear();
@@ -10116,6 +10605,9 @@ export class WsBridge {
         // daemon never reconnects anywhere, health-check marks it offline.
         if (!isRebalanceClose) {
           void clearProviderStatus(db, this.serverId).catch(() => {});
+          if (wasControlled && closingExternalMcpOwnerToken && closingExternalMcpEpoch) {
+            this.enqueueExternalMcpCatalogClear(db, closingExternalMcpOwnerToken, closingExternalMcpEpoch);
+          }
           updateServerStatus(db, this.serverId, 'offline').catch((err) =>
             logger.error({ err }, 'Failed to mark server offline'),
           );
@@ -10453,6 +10945,7 @@ export class WsBridge {
       quarantineTimer = null;
       this.remoteDesktopRouter.dropSocket(ws);
       try { ws.close(1008, 'unavailable'); } catch { /* socket already gone */ }
+      this.maybeCleanup();
     };
     quarantineTimer = setTimeout(
       closeUniformly,
@@ -10526,6 +11019,7 @@ export class WsBridge {
       if (quarantineTimer) clearTimeout(quarantineTimer);
       quarantineTimer = null;
       this.remoteDesktopRouter.dropSocket(ws);
+      this.maybeCleanup();
     });
     ws.once('error', closeUniformly);
   }
@@ -11103,6 +11597,9 @@ export class WsBridge {
       // Track terminal subscriptions for binary routing + ref-counted daemon forwarding
       if (msg.type === 'terminal.subscribe' && typeof msg.session === 'string') {
         const sessionName = msg.session;
+        if (shareState && !shareStateCoversSession(shareState, sessionName)) {
+          return;
+        }
         const rawMode = typeof msg.raw === 'boolean' ? msg.raw : true;
         const revision = this.bumpTerminalSubscriptionRevision(ws, sessionName);
         let socketPendingSubs = this.pendingTerminalSubscribes.get(ws);
@@ -11117,6 +11614,8 @@ export class WsBridge {
               return;
             }
             if (!this.isCurrentTerminalSubscriptionRevision(ws, sessionName, revision)) return;
+            const shareNow = this.browserShareStates.get(ws);
+            if (shareNow && !shareStateCoversSession(shareNow, sessionName)) return;
             this.addBrowserSessionSubscription(ws, sessionName, rawMode, raw, revision);
           })
           .finally(() => {
@@ -11129,6 +11628,9 @@ export class WsBridge {
         socketPendingSubs.set(sessionName, subPromise);
         return;
       } else if (msg.type === 'terminal.unsubscribe' && typeof msg.session === 'string') {
+        if (shareState && !shareStateCoversSession(shareState, msg.session)) {
+          return;
+        }
         this.removeBrowserSessionSubscription(ws, msg.session);
         return; // forwarding handled inside (only on 1→0)
       }
@@ -11176,6 +11678,9 @@ export class WsBridge {
       // Track transport (chat) subscriptions for session-scoped transport event delivery
       if (msg.type === TRANSPORT_MSG.CHAT_SUBSCRIBE && typeof msg.sessionId === 'string') {
         const sessionId = msg.sessionId;
+        if (shareState && !shareStateCoversSession(shareState, sessionId)) {
+          return;
+        }
         const hasForceHistoryFlag = Object.prototype.hasOwnProperty.call(msg, 'forceHistory');
         const forceHistory = (msg as { forceHistory?: unknown }).forceHistory === true;
         const alreadySubscribed = this.transportSubscriptions.get(ws)?.has(sessionId) ?? false;
@@ -11187,6 +11692,8 @@ export class WsBridge {
           }
           if (!this.isCurrentTransportSubscriptionRevision(ws, sessionId, revision)) return;
           if (ws.readyState !== WebSocket.OPEN) return;
+          const shareNow = this.browserShareStates.get(ws);
+          if (shareNow && !shareStateCoversSession(shareNow, sessionId)) return;
           this.transportSubscriptions.get(ws)?.add(sessionId);
           // Client v2 can explicitly send forceHistory:false to repair the
           // transport live subscription after a foreground probe without
@@ -11199,6 +11706,9 @@ export class WsBridge {
         return;
       }
       if (msg.type === TRANSPORT_MSG.CHAT_UNSUBSCRIBE && typeof msg.sessionId === 'string') {
+        if (shareState && !shareStateCoversSession(shareState, msg.sessionId)) {
+          return;
+        }
         this.bumpTransportSubscriptionRevision(ws, msg.sessionId);
         this.transportSubscriptions.get(ws)?.delete(msg.sessionId);
         return;
@@ -14369,6 +14879,8 @@ export class WsBridge {
       || type === AGENT_MCP_MSG.LIST_RESPONSE || type === AGENT_MCP_MSG.RUN_RESPONSE
       || type === TASK_PAIR_CLOSE_MSG.RESPONSE
       || type === TASK_PAIR_BRIEF_MSG.RESPONSE
+      || type === SESSION_CONTROL_RPC_MSG.RENAME_RESPONSE
+      || type === SESSION_CONTROL_RPC_MSG.CREATE_RESPONSE
       || type === SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE
       || type === EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE) {
       const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
@@ -14507,11 +15019,70 @@ export class WsBridge {
         if (cached.hit && cached.agentType) priorAgentTypeSnapshot.set(name, cached.agentType);
       }
       this.taskPairEngineEnvDisabled = msg.taskPairEngineEnvDisabled === true;
-      this.replaceActiveMainSessions(msg.sessions);
-      this.pruneMainSessionRecentText(msg.sessions);
-      this.persistMainSessionsQuotaFromList(msg.sessions, priorAgentTypeSnapshot);
-        const sessions = Array.isArray(msg.sessions)
-          ? msg.sessions.map((rawSession) => {
+      const reconciledRawSessions = Array.isArray(msg.sessions)
+        ? msg.sessions.map((rawSession) => {
+            if (!rawSession || typeof rawSession !== 'object') return rawSession;
+            const session = rawSession as Record<string, unknown>;
+            const name = typeof session.name === 'string' ? session.name : '';
+            if (!name) return session;
+            const committed = this.lastSessionLabelState.get(name);
+            const pending = this.pendingSessionLabelFinalizes.get(name);
+            const incomingVersion = this.parseSessionLabelVersion(session.labelVersion);
+            const incomingInstance = this.parseOptionalSessionInstanceId(session);
+            const incomingLabel = typeof session.label === 'string' && session.label.trim() ? session.label : null;
+            // If the logical session was replaced (different sessionInstanceId), drop obsolete label state & pending finalize.
+            if (
+              incomingInstance.present
+              && ((committed?.sessionInstanceId !== undefined && incomingInstance.value !== committed.sessionInstanceId)
+                || (pending?.sessionInstanceId !== undefined && incomingInstance.value !== pending.sessionInstanceId))
+            ) {
+              this.lastSessionLabelState.delete(name);
+              this.pendingSessionLabelFinalizes.delete(name);
+              return session;
+            }
+            if (committed && incomingVersion) {
+              const decision = classifySessionLabelVersion(committed, incomingVersion, incomingLabel);
+              if (decision === 'stale' && committed.version.epoch === incomingVersion.epoch) {
+                this.sendSessionRenameFinalize({
+                  targetSession: name,
+                  label: committed.label,
+                  labelVersion: committed.version,
+                  ...(committed.sessionInstanceId !== undefined ? { sessionInstanceId: committed.sessionInstanceId } : {}),
+                  committed: true,
+                });
+                return { ...session, label: committed.label ?? undefined, labelVersion: committed.version };
+              }
+              if (committed.version.epoch !== incomingVersion.epoch) {
+                if (pending && incomingVersion.seq === 0 && incomingLabel !== pending.label) {
+                  // Daemon restarted with a lost finalize and no local rename in the new epoch yet:
+                  // preserve the confirmed Server DB label (including explicit null) until snapshot converges.
+                  return { ...session, label: pending.label ?? undefined };
+                }
+                this.pendingSessionLabelFinalizes.delete(name);
+              } else if (pending && decision === 'idempotent') {
+                this.pendingSessionLabelFinalizes.delete(name);
+              }
+            } else if (pending && !incomingVersion) {
+              if (incomingLabel !== pending.label) {
+                this.sendSessionRenameFinalize({
+                  targetSession: name,
+                  label: pending.label,
+                  labelVersion: pending.labelVersion,
+                  ...(pending.sessionInstanceId !== undefined ? { sessionInstanceId: pending.sessionInstanceId } : {}),
+                  committed: true,
+                });
+                return { ...session, label: pending.label ?? undefined };
+              }
+              this.pendingSessionLabelFinalizes.delete(name);
+            }
+            return session;
+          })
+        : msg.sessions;
+      this.replaceActiveMainSessions(reconciledRawSessions);
+      this.pruneMainSessionRecentText(reconciledRawSessions);
+      this.persistMainSessionsQuotaFromList(reconciledRawSessions, priorAgentTypeSnapshot);
+        const sessions = Array.isArray(reconciledRawSessions)
+          ? reconciledRawSessions.map((rawSession) => {
               if (!rawSession || typeof rawSession !== 'object') return rawSession;
               const session = rawSession as Record<string, unknown>;
               const name = typeof session.name === 'string' ? session.name : '';
@@ -14520,7 +15091,7 @@ export class WsBridge {
                 activeDispatchId: name ? this.activeDispatchIds.get(name) ?? null : null,
               };
             })
-          : msg.sessions;
+          : reconciledRawSessions;
         this.broadcastToBrowsers(JSON.stringify({
           ...msg,
           sessions,
@@ -15068,6 +15639,52 @@ export class WsBridge {
               return;
             }
             this.registerActiveSubSessionFromSync(single.item);
+            const incomingLabelVersion = this.parseSessionLabelVersion(single.item.labelVersion);
+            const incomingLabel = typeof single.item.label === 'string' && single.item.label.trim()
+              ? single.item.label
+              : null;
+            const incomingInstance = this.parseOptionalSessionInstanceId(single.item);
+            let prevSubLabelState = this.lastSessionLabelState.get(single.sessionName);
+            const pendingSubFinalize = this.pendingSessionLabelFinalizes.get(single.sessionName);
+            if (
+              incomingInstance.present
+              && ((prevSubLabelState?.sessionInstanceId !== undefined && incomingInstance.value !== prevSubLabelState.sessionInstanceId)
+                || (pendingSubFinalize?.sessionInstanceId !== undefined && incomingInstance.value !== pendingSubFinalize.sessionInstanceId))
+            ) {
+              this.lastSessionLabelState.delete(single.sessionName);
+              this.pendingSessionLabelFinalizes.delete(single.sessionName);
+              prevSubLabelState = undefined;
+            }
+            const labelDecision = (
+              prevSubLabelState
+              && pendingSubFinalize
+              && incomingLabelVersion
+              && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch
+              && incomingLabelVersion.seq === 0
+              && incomingLabel !== pendingSubFinalize.label
+            )
+              ? 'stale'
+              : classifySessionLabelVersion(
+                  prevSubLabelState,
+                  incomingLabelVersion,
+                  incomingLabel,
+                );
+            if (labelDecision === 'stale') {
+              if (prevSubLabelState && incomingLabelVersion && prevSubLabelState.version.epoch === incomingLabelVersion.epoch) {
+                this.sendSessionRenameFinalize({
+                  targetSession: single.sessionName,
+                  label: prevSubLabelState.label,
+                  labelVersion: prevSubLabelState.version,
+                  ...(prevSubLabelState.sessionInstanceId !== undefined ? { sessionInstanceId: prevSubLabelState.sessionInstanceId } : {}),
+                  committed: true,
+                });
+              }
+              delete resolved.explicitClearFields.label;
+              resolved.row.label = null;
+              delete resolved.frame.label;
+            } else if (labelDecision === 'idempotent' || (pendingSubFinalize && incomingLabelVersion && prevSubLabelState && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch && (incomingLabel === pendingSubFinalize.label || incomingLabelVersion.seq > 0))) {
+              this.pendingSessionLabelFinalizes.delete(single.sessionName);
+            }
             const upsertResult = await upsertSubSessionWithResult(
               db,
               resolved.row.id,
@@ -15091,8 +15708,21 @@ export class WsBridge {
               resolved.row.executionCloneMetadata ?? null,
             );
             const confirmedTransport = upsertResult.confirmedTransport;
+            const hasExplicitLabelClear = 'label' in resolved.explicitClearFields;
+            let clearLabelUpdated = true;
             if (Object.keys(resolved.explicitClearFields).length > 0) {
-              await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
+              const clearRes = await updateSubSession(db, resolved.row.id, this.serverId, resolved.explicitClearFields);
+              if (hasExplicitLabelClear) {
+                clearLabelUpdated = Boolean(clearRes?.updated);
+              }
+            }
+            if (
+              labelDecision === 'accept'
+              && incomingLabelVersion
+              && confirmedTransport !== null
+              && (!hasExplicitLabelClear || clearLabelUpdated)
+            ) {
+              this.lastSessionLabelState.set(single.sessionName, { version: incomingLabelVersion, label: incomingLabel });
             }
             const prevSubQuota = this.persistedSubSessionQuota.get(resolved.row.id);
             if (prevSubQuota?.agentType && resolved.row.type && prevSubQuota.agentType !== resolved.row.type) {
@@ -15146,6 +15776,61 @@ export class WsBridge {
           )).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
           for (let i = 0; i < resolvedPairs.length; i += SUBSESSION_SYNC_BATCH_MAX_ITEMS) {
             const chunk = resolvedPairs.slice(i, i + SUBSESSION_SYNC_BATCH_MAX_ITEMS);
+            const pendingLabelUpdates = new Map<string, { sessionName: string; version: SessionLabelVersion; label: string | null }>();
+            for (const entry of chunk) {
+              const incomingLabelVersion = this.parseSessionLabelVersion(entry.item.labelVersion);
+              const incomingLabel = typeof entry.item.label === 'string' && entry.item.label.trim()
+                ? entry.item.label
+                : null;
+              const incomingInstance = this.parseOptionalSessionInstanceId(entry.item);
+              let prevSubLabelState = this.lastSessionLabelState.get(entry.sessionName);
+              const pendingSubFinalize = this.pendingSessionLabelFinalizes.get(entry.sessionName);
+              if (
+                incomingInstance.present
+                && ((prevSubLabelState?.sessionInstanceId !== undefined && incomingInstance.value !== prevSubLabelState.sessionInstanceId)
+                  || (pendingSubFinalize?.sessionInstanceId !== undefined && incomingInstance.value !== pendingSubFinalize.sessionInstanceId))
+              ) {
+                this.lastSessionLabelState.delete(entry.sessionName);
+                this.pendingSessionLabelFinalizes.delete(entry.sessionName);
+                prevSubLabelState = undefined;
+              }
+              const labelDecision = (
+                prevSubLabelState
+                && pendingSubFinalize
+                && incomingLabelVersion
+                && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch
+                && incomingLabelVersion.seq === 0
+                && incomingLabel !== pendingSubFinalize.label
+              )
+                ? 'stale'
+                : classifySessionLabelVersion(
+                    prevSubLabelState,
+                    incomingLabelVersion,
+                    incomingLabel,
+                  );
+              if (labelDecision === 'stale') {
+                if (prevSubLabelState && incomingLabelVersion && prevSubLabelState.version.epoch === incomingLabelVersion.epoch) {
+                  this.sendSessionRenameFinalize({
+                    targetSession: entry.sessionName,
+                    label: prevSubLabelState.label,
+                    labelVersion: prevSubLabelState.version,
+                    ...(prevSubLabelState.sessionInstanceId !== undefined ? { sessionInstanceId: prevSubLabelState.sessionInstanceId } : {}),
+                    committed: true,
+                  });
+                }
+                delete entry.resolved.explicitClearFields.label;
+                entry.resolved.row.label = null;
+                delete entry.resolved.frame.label;
+              } else if (labelDecision === 'idempotent' || (pendingSubFinalize && incomingLabelVersion && prevSubLabelState && incomingLabelVersion.epoch !== prevSubLabelState.version.epoch && (incomingLabel === pendingSubFinalize.label || incomingLabelVersion.seq > 0))) {
+                this.pendingSessionLabelFinalizes.delete(entry.sessionName);
+              } else if (labelDecision === 'accept' && incomingLabelVersion) {
+                pendingLabelUpdates.set(entry.resolved.row.id, {
+                  sessionName: entry.sessionName,
+                  version: incomingLabelVersion,
+                  label: incomingLabel,
+                });
+              }
+            }
             const confirmedById = await createSubSessionsBatch(db, chunk.map((entry) => entry.resolved.row));
             const batchQuotaKeys: string[] = [];
             const batchResolvedTypes = new Map<string, string>();
@@ -15153,8 +15838,20 @@ export class WsBridge {
             for (const entry of chunk) {
               this.registerActiveSubSessionFromSync(entry.item);
               const confirmed = confirmedById.get(entry.resolved.row.id);
+              const hasExplicitLabelClear = 'label' in entry.resolved.explicitClearFields;
+              let clearLabelUpdated = true;
               if (Object.keys(entry.resolved.explicitClearFields).length > 0) {
-                await updateSubSession(db, entry.resolved.row.id, this.serverId, entry.resolved.explicitClearFields);
+                const clearRes = await updateSubSession(db, entry.resolved.row.id, this.serverId, entry.resolved.explicitClearFields);
+                if (hasExplicitLabelClear) {
+                  clearLabelUpdated = Boolean(clearRes?.updated);
+                }
+              }
+              const pendingLabel = pendingLabelUpdates.get(entry.resolved.row.id);
+              if (pendingLabel && confirmed && (!hasExplicitLabelClear || clearLabelUpdated)) {
+                this.lastSessionLabelState.set(pendingLabel.sessionName, {
+                  version: pendingLabel.version,
+                  label: pendingLabel.label,
+                });
               }
               if (confirmed) {
                 entry.resolved.frame.transportConfig = confirmed.transportConfig;
@@ -15201,6 +15898,32 @@ export class WsBridge {
       ).catch((e) => logger.error({ err: e, count: eligibleItems.length, type }, 'Failed to sync sub-sessions to DB'));
       return;
     }
+    if (type === SESSION_CONTROL_RPC_MSG.RELABEL_SYNC) {
+      if (!this.db || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
+      const db = this.db;
+      const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName.trim() : '';
+      if (!sessionName || sessionName.startsWith(SUBSESSION_NAME_PREFIX)) return;
+      if (this.incognitoSessions.has(sessionName)) return;
+      const normalized = normalizeSessionLabelInput(msg.label);
+      if (!normalized.ok) return;
+      const labelVersion = this.parseSessionLabelVersion(msg.labelVersion);
+      void this.runSerializedSessionDbMutation(sessionName, async () => {
+        const prev = this.lastSessionLabelState.get(sessionName);
+        const decision = classifySessionLabelVersion(prev, labelVersion, normalized.label);
+        if (decision === 'stale' || decision === 'idempotent') return;
+        const res = await updateSessionLabel(db, this.serverId, sessionName, normalized.label);
+        if (res && res.updated === false) return;
+        if (labelVersion) {
+          this.lastSessionLabelState.set(sessionName, { version: labelVersion, label: normalized.label });
+        }
+        const active = this.activeMainSessions.get(sessionName);
+        if (active) {
+          active.label = normalized.label ?? undefined;
+        }
+      }).catch((err) => logger.warn({ err, serverId: this.serverId, sessionName }, 'Failed to persist session.relabel_sync label'));
+      return;
+    }
+
     if (type === 'subsession.update_gemini_id' && this.db) {
       if (typeof msg.id === 'string' && this.incognitoSessions.has(`deck_sub_${msg.id}`)) return;
       void updateSubSession(this.db, msg.id as string, this.serverId, {
@@ -17628,7 +18351,7 @@ export class WsBridge {
   ): Promise<{
     row: import('../db/queries.js').SubSessionBatchUpsertInput;
     frame: Record<string, unknown>;
-    explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null };
+    explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null; label?: null };
   } | null> {
     if (typeof msg.id !== 'string' || !msg.id) return null;
     const requestedType = typeof msg.sessionType === 'string' && msg.sessionType.trim()
@@ -17656,7 +18379,8 @@ export class WsBridge {
         }
       : {};
     const activeModel = ((msg.activeModel as string) || (msg.modelDisplay as string)) || null;
-    const explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null } = {};
+    const explicitClearFields: { cc_preset_id?: null; requested_model?: null; active_model?: null; label?: null } = {};
+    if ('label' in msg && msg.label == null) explicitClearFields.label = null;
     if ('ccPresetId' in msg && msg.ccPresetId == null) explicitClearFields.cc_preset_id = null;
     if ('requestedModel' in msg && msg.requestedModel == null) explicitClearFields.requested_model = null;
     if ('activeModel' in msg && activeModel == null) explicitClearFields.active_model = null;
@@ -17810,7 +18534,11 @@ export class WsBridge {
     if (!msg) return null;
     const filtered = filterShareDaemonMessage(msg, state);
     if (!filtered) return null;
-    if (filtered.type === 'subsession.created' || filtered.type === 'subsession.removed') {
+    if (
+      filtered.type === 'subsession.created'
+      || filtered.type === 'subsession.removed'
+      || filtered.type === SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED
+    ) {
       const subId = typeof filtered.id === 'string' ? filtered.id.trim() : '';
       const subName = typeof filtered.sessionName === 'string' && filtered.sessionName.trim()
         ? filtered.sessionName.trim()
@@ -18206,6 +18934,7 @@ export class WsBridge {
       this.emitInflightFailure(entry, ACK_FAILURE_DAEMON_OFFLINE);
       this.removeInflight(entry.commandId);
     }
+    this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.CAPABILITY_UNAVAILABLE);
     this.maybeCleanup();
   }
 
@@ -19801,6 +20530,19 @@ export class WsBridge {
       }
       const closingWs = this.daemonWs;
       const closingGeneration = this.daemonGeneration;
+      const closingWasControlled = this.daemonNodeRole === NODE_ROLE.CONTROLLED;
+      const closingExternalMcpOwnerToken = closingWasControlled ? this.externalMcpCatalogOwnerToken : null;
+      const closingExternalMcpEpoch = closingWasControlled ? this.externalMcpCatalogEpoch : null;
+      if (closingWasControlled) {
+        this.externalMcpCatalogOwnerToken = null;
+        this.externalMcpCatalogEpoch = null;
+        this.externalMcpCatalogDigest = null;
+        this.externalMcpCatalogSnapshot = null;
+        abandonAllExternalMcpForTarget(this.serverId);
+        if (this.db && closingExternalMcpOwnerToken && closingExternalMcpEpoch) {
+          this.enqueueExternalMcpCatalogClear(this.db, closingExternalMcpOwnerToken, closingExternalMcpEpoch);
+        }
+      }
       // Production WebSocket close is asynchronous. Drain request waiters and clear daemon socket identity
       // before closing tunnel sessions so abort paths never re-enter kickDaemon on send errors.
       this.rejectAllPendingFileTransfers('daemon_disconnected');
@@ -20607,6 +21349,43 @@ export class WsBridge {
     }
   }
 
+  /** Current cross-pod ownership token for this controlled node's active external MCP catalog. */
+  getExternalMcpCatalogOwnerToken(): string | null {
+    return this.externalMcpCatalogOwnerToken;
+  }
+
+  /** Non-queueing, generation- and admission-bound send for controlled-node external MCP invocations. */
+  trySendExternalMcpInvoke(
+    frameJson: string,
+    expectedGeneration: number,
+    binding?: ExternalMcpDispatchBinding,
+  ): 'sent' | 'offline' | 'generation_changed' | 'catalog_changed' | 'send_failed' {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
+    if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (binding) {
+      if (
+        this.externalMcpCatalogOwnerToken !== binding.expectedOwnerToken
+        || this.externalMcpCatalogDigest !== binding.expectedCatalogDigest
+        || !this.externalMcpCatalogSnapshot
+      ) {
+        return 'catalog_changed';
+      }
+      const source = this.externalMcpCatalogSnapshot.sources.find((s) => s.sourceId === binding.sourceId);
+      const tool = source?.tools.find((t) => t.name === binding.toolName);
+      if (!tool || resolveExternalMcpAccessClass(tool.accessClass) !== binding.expectedAccessClass) {
+        return 'catalog_changed';
+      }
+    }
+    try {
+      this.daemonWs.send(frameJson);
+      return 'sent';
+    } catch (err) {
+      logger.error({ serverId: this.serverId, err }, 'Failed to send EXTERNAL_MCP_INVOKE');
+      return 'send_failed';
+    }
+  }
+
   /** Direct-transfer signaling is connection-bound and must never enter the replay queue. */
   private trySendDirectFileTransfer(message: Record<string, unknown>, expectedGeneration: number): boolean {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
@@ -20727,6 +21506,31 @@ export class WsBridge {
     }
     try {
       this.daemonWs.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Deliver a quick-collab frame (deliver / outbound echo / 1-hop mirror reply) to a live FULL daemon socket. */
+  trySendQuickCollabFrame(frame: Record<string, unknown>, expectedGeneration?: number): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return false;
+    if (expectedGeneration !== undefined && this.daemonGeneration !== expectedGeneration) return false;
+    if (this.daemonNodeRole === NODE_ROLE.CONTROLLED || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Broadcast a lightweight JSON event (e.g. quick-collab roster update) to connected browser clients. */
+  tryBroadcastToBrowsers(payload: Record<string, unknown>): boolean {
+    try {
+      this.broadcastToBrowsers(JSON.stringify(payload), payload);
       return true;
     } catch {
       return false;
@@ -22307,6 +23111,162 @@ export class WsBridge {
       return false;
     }
     return resolvePendingComputerUse(this.serverId, this.daemonGeneration, validated.value);
+  }
+
+  private resolveValidatedExternalMcpResult(message: Record<string, unknown>): boolean {
+    const validated = validateExternalMcpResultFrame(message);
+    if (!validated.ok) {
+      WsBridge.invalidExternalMcpResultsDropped++;
+      return false;
+    }
+    return resolvePendingExternalMcp(this.serverId, this.daemonGeneration, validated.value);
+  }
+
+  private async allocateExternalMcpCatalogEpoch(db: Database): Promise<string | null> {
+    try {
+      const row = await db.queryOne<{ epoch?: string | number | null }>(
+        `SELECT nextval('external_mcp_catalog_epoch_seq')::text AS epoch`,
+      );
+      const raw = row?.epoch;
+      if (raw === undefined || raw === null) return null;
+      const normalized = String(raw).trim();
+      return /^\d+$/.test(normalized) ? normalized : null;
+    } catch (err) {
+      logger.warn({ err, serverId: this.serverId }, 'Failed to allocate external_mcp_catalog epoch');
+      return null;
+    }
+  }
+
+  /**
+   * Atomically claim cross-pod DB ownership and clear any prior connection's catalog on auth.
+   * Uses a strictly monotonic PostgreSQL sequence epoch so a delayed claim from an older pod
+   * affects 0 rows once a newer claim has committed, and clears local state if it lost ownership.
+   */
+  private enqueueExternalMcpCatalogClaimReset(
+    db: Database,
+    ownerToken: string,
+    claimEpoch: string,
+    expectedGeneration: number,
+  ): void {
+    this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
+      .then(async () => {
+        if (
+          this.daemonGeneration !== expectedGeneration
+          || this.externalMcpCatalogOwnerToken !== ownerToken
+          || this.externalMcpCatalogEpoch !== claimEpoch
+          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+        ) {
+          return;
+        }
+        const rows = await db.query<{ external_mcp_catalog_owner?: string | null }>(
+          `UPDATE servers
+              SET external_mcp_catalog = NULL,
+                  external_mcp_catalog_owner = $2,
+                  external_mcp_catalog_epoch = $3::bigint
+            WHERE id = $1
+              AND node_role = $4
+              AND revoked_at IS NULL
+              AND $3::bigint > COALESCE(external_mcp_catalog_epoch, 0)
+            RETURNING external_mcp_catalog_owner`,
+          [this.serverId, ownerToken, claimEpoch, NODE_ROLE.CONTROLLED],
+        );
+        if (
+          rows.length === 0
+          && this.daemonGeneration === expectedGeneration
+          && this.externalMcpCatalogOwnerToken === ownerToken
+        ) {
+          this.externalMcpCatalogOwnerToken = null;
+          this.externalMcpCatalogEpoch = null;
+          this.externalMcpCatalogDigest = null;
+          this.externalMcpCatalogSnapshot = null;
+        }
+      })
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Failed to claim external_mcp_catalog ownership');
+      });
+  }
+
+  /**
+   * Serialize and owner-token + epoch guard `servers.external_mcp_catalog` DB writes so neither
+   * an older generation nor another pod's delayed write can overwrite a newer authenticated connection.
+   */
+  private enqueueExternalMcpCatalogPersist(
+    db: Database,
+    ownerToken: string,
+    claimEpoch: string,
+    catalogJson: string | null,
+    expectedGeneration: number,
+  ): void {
+    const seq = ++this.externalMcpCatalogSeq;
+    this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
+      .then(async () => {
+        if (
+          this.externalMcpCatalogSeq !== seq
+          || this.daemonGeneration !== expectedGeneration
+          || this.externalMcpCatalogOwnerToken !== ownerToken
+          || this.externalMcpCatalogEpoch !== claimEpoch
+          || !this.authenticated
+          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+        ) {
+          return;
+        }
+        if (catalogJson === null) {
+          await db.query(
+            `UPDATE servers
+                SET external_mcp_catalog = NULL
+              WHERE id = $1
+                AND node_role = $2
+                AND revoked_at IS NULL
+                AND external_mcp_catalog_owner = $3
+                AND external_mcp_catalog_epoch = $4::bigint`,
+            [this.serverId, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
+          );
+        } else {
+          await db.query(
+            `UPDATE servers
+                SET external_mcp_catalog = $2::jsonb
+              WHERE id = $1
+                AND node_role = $3
+                AND revoked_at IS NULL
+                AND external_mcp_catalog_owner = $4
+                AND external_mcp_catalog_epoch = $5::bigint`,
+            [this.serverId, catalogJson, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
+          );
+        }
+      })
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Failed to persist external_mcp_catalog');
+      });
+  }
+
+  /**
+   * Owner-token + epoch guarded clear on clean disconnect or kickDaemon so a stale pod/connection
+   * never wipes a newer connection's catalog on PostgreSQL. Leaves `external_mcp_catalog_epoch`
+   * untouched so previously allocated stale epochs remain permanently superseded.
+   */
+  private enqueueExternalMcpCatalogClear(
+    db: Database,
+    ownerToken: string,
+    claimEpoch: string,
+  ): void {
+    const seq = ++this.externalMcpCatalogSeq;
+    this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
+      .then(async () => {
+        if (this.externalMcpCatalogSeq !== seq) return;
+        await db.query(
+          `UPDATE servers
+              SET external_mcp_catalog = NULL,
+                  external_mcp_catalog_owner = NULL
+            WHERE id = $1
+              AND node_role = $2
+              AND external_mcp_catalog_owner = $3
+              AND external_mcp_catalog_epoch = $4::bigint`,
+          [this.serverId, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
+        );
+      })
+      .catch((err) => {
+        logger.warn({ err, serverId: this.serverId }, 'Failed to clear external_mcp_catalog');
+      });
   }
 
   private isBrowserForbiddenDaemonCommandType(type: string): boolean {
@@ -24394,13 +25354,309 @@ export class WsBridge {
     });
   }
 
-  static async updateActiveRemoteDesktopIceServers(params: {
-    serverId?: string;
-    sessionId?: string;
-    userId?: string;
-    authority: TurnIceServerAuthority;
-    restartIce?: boolean;
-  }): Promise<number> {
+  private static remoteDesktopIceUpdateBus: ClusterPubSubBus | null = null;
+  private static remoteDesktopIceUpdatePodId: string | null = null;
+  private static remoteDesktopIceUpdateUnsub: (() => Promise<void> | void) | null = null;
+  private static remoteDesktopIceUpdateAckUnsub: (() => Promise<void> | void) | null = null;
+  private static remoteDesktopIceUpdateGen = 0;
+  private static pendingRemoteDesktopIceUpdateAcks = new Map<string, { add: (count: number, fromPodId: string) => void }>();
+
+  private static remoteDesktopControlBus: ClusterPubSubBus | null = null;
+  private static remoteDesktopControlPodId: string | null = null;
+  private static remoteDesktopControlUnsub: (() => Promise<void> | void) | null = null;
+  private static remoteDesktopControlAckUnsub: (() => Promise<void> | void) | null = null;
+  private static botInboundRouteUnsub: (() => Promise<void> | void) | null = null;
+  private static remoteDesktopControlGen = 0;
+  private static pendingRemoteDesktopControlAcks = new Map<string, { onAck: (ack: RemoteDesktopControlClusterAckEnvelope) => void }>();
+
+  private static async requestRemoteDesktopControlCluster(
+    payload:
+      | { kind: 'privacy_command'; command: RemoteDesktopManagementPrivacyCommand }
+      | { kind: 'pending_route_cancel'; command: RemoteDesktopPendingRouteCancellationCommand }
+      | { kind: 'shell_launch_dispatch'; input: Parameters<RemoteDesktopShellLaunchContextDispatcher['dispatch']>[0] },
+  ): Promise<boolean> {
+    const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
+    if (!bus) return false;
+    const originPodId = WsBridge.remoteDesktopControlPodId ?? getPodIdentity();
+    const requestId = randomUUID();
+    const envelope: RemoteDesktopControlClusterEnvelope = {
+      ...payload,
+      originPodId,
+      requestId,
+    };
+    const awaitAck = WsBridge.remoteDesktopControlAckUnsub !== null;
+    if (!awaitAck) {
+      try {
+        await bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, JSON.stringify(envelope));
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    let resolved = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ackPromise = new Promise<boolean>((resolve) => {
+      const done = (ok: boolean) => {
+        if (resolved) return;
+        resolved = true;
+        if (timer) clearTimeout(timer);
+        WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+        resolve(ok);
+      };
+      timer = setTimeout(() => done(false), REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_TIMEOUT_MS);
+      timer.unref?.();
+      WsBridge.pendingRemoteDesktopControlAcks.set(requestId, {
+        onAck: (ack) => {
+          if (ack.ok) done(true);
+        },
+      });
+    });
+    try {
+      await bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, JSON.stringify(envelope));
+      return await ackPromise;
+    } catch (err) {
+      logger.warn({ err, kind: payload.kind }, 'Remote desktop control cluster publish failed');
+      if (timer) clearTimeout(timer);
+      WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+      return false;
+    }
+  }
+
+  private static async teardownRemoteDesktopControlCluster(): Promise<void> {
+    const unsubControl = WsBridge.remoteDesktopControlUnsub;
+    const unsubAck = WsBridge.remoteDesktopControlAckUnsub;
+    const unsubInbound = WsBridge.botInboundRouteUnsub;
+    WsBridge.remoteDesktopControlBus = null;
+    WsBridge.remoteDesktopControlPodId = null;
+    WsBridge.remoteDesktopControlUnsub = null;
+    WsBridge.remoteDesktopControlAckUnsub = null;
+    WsBridge.botInboundRouteUnsub = null;
+    WsBridge.pendingRemoteDesktopControlAcks.clear();
+    if (unsubControl) await Promise.resolve(unsubControl()).catch(() => {});
+    if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
+    if (unsubInbound) await Promise.resolve(unsubInbound()).catch(() => {});
+  }
+
+  static async startRemoteDesktopControlCluster(options?: {
+    bus?: ClusterPubSubBus | null;
+    podId?: string;
+  }): Promise<() => Promise<void>> {
+    // Capture generation synchronously BEFORE the first await so a same-tick
+    // stop() or superseding start() invalidates this invocation immediately.
+    const gen = ++WsBridge.remoteDesktopControlGen;
+    await WsBridge.teardownRemoteDesktopControlCluster();
+    if (WsBridge.remoteDesktopControlGen !== gen) {
+      return async () => {};
+    }
+    const bus = options?.bus !== undefined ? options.bus : getClusterPubSubBus();
+    if (!bus) {
+      if (options?.bus === undefined) {
+        logger.warn(
+          { podId: options?.podId?.trim() || getPodIdentity() },
+          'Remote desktop control cluster started without a ClusterPubSubBus; cross-pod control delivery disabled',
+        );
+      }
+      return async () => {};
+    }
+    const podId = options?.podId?.trim() || getPodIdentity();
+    const sendAck = (targetPodId: string, ack: RemoteDesktopControlClusterAckEnvelope) => {
+      const ackPayload = JSON.stringify(ack);
+      const publishAck = bus.publishToPod
+        ? bus.publishToPod(targetPodId, REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL, ackPayload)
+        : bus.publish(REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL, ackPayload);
+      void Promise.resolve(publishAck).catch((err) => {
+        logger.warn({ err, requestId: ack.requestId }, 'Remote desktop control cluster ack publish failed');
+      });
+    };
+    const unsubControl = await bus.subscribe(REMOTE_DESKTOP_CONTROL_CLUSTER_CHANNEL, (raw) => {
+      void (async () => {
+        let msg: RemoteDesktopControlClusterEnvelope;
+        try {
+          msg = JSON.parse(raw) as RemoteDesktopControlClusterEnvelope;
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== 'object' || msg.originPodId === podId || !msg.requestId) return;
+        if (msg.kind === 'privacy_command') {
+          const ok = WsBridge.dispatchRemoteDesktopManagementPrivacy(msg.command);
+          if (ok) sendAck(msg.originPodId, { originPodId: podId, requestId: msg.requestId, ok: true });
+          return;
+        }
+        if (msg.kind === 'pending_route_cancel') {
+          const ok = WsBridge.dispatchRemoteDesktopPendingRouteCancellation(msg.command);
+          if (ok) sendAck(msg.originPodId, { originPodId: podId, requestId: msg.requestId, ok: true });
+          return;
+        }
+        if (msg.kind === 'shell_launch_dispatch') {
+          const bridge = WsBridge.instances.get(msg.input.executionServerId);
+          const ok = (await bridge?.trySendRemoteDesktopShellLaunchContext(
+            msg.input.ownerUserId,
+            msg.input.hostId,
+            msg.input.context,
+            msg.input.endpointGeneration,
+          )) ?? false;
+          if (ok) sendAck(msg.originPodId, { originPodId: podId, requestId: msg.requestId, ok: true });
+          return;
+        }
+        if (msg.kind === 'shell_endpoint_query') {
+          let selected: RemoteDesktopShellEndpointAuthority | null = null;
+          let ambiguous = false;
+          for (const bridge of WsBridge.instances.values()) {
+            const candidate = await bridge.currentRemoteDesktopShellEndpoint(msg.input);
+            if (!candidate) continue;
+            if (selected) {
+              ambiguous = true;
+              selected = null;
+              break;
+            }
+            selected = candidate;
+          }
+          if (ambiguous || selected) {
+            sendAck(msg.originPodId, {
+              originPodId: podId,
+              requestId: msg.requestId,
+              ok: true,
+              endpoint: selected,
+              ...(ambiguous ? { ambiguous: true } : {}),
+            });
+          }
+        }
+      })();
+    });
+    let unsubAck: (() => Promise<void> | void) | null = null;
+    let unsubInbound: (() => Promise<void> | void) | null = null;
+    try {
+      unsubAck = await bus.subscribe(REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_CHANNEL, (raw) => {
+        let ack: RemoteDesktopControlClusterAckEnvelope;
+        try {
+          ack = JSON.parse(raw) as RemoteDesktopControlClusterAckEnvelope;
+        } catch {
+          return;
+        }
+        if (!ack || typeof ack !== 'object' || ack.originPodId === podId || !ack.requestId) return;
+        WsBridge.pendingRemoteDesktopControlAcks.get(ack.requestId)?.onAck(ack);
+      });
+      unsubInbound = await bus.subscribe(BOT_INBOUND_ROUTE_CLUSTER_CHANNEL, (raw) => {
+        let env: BotInboundRouteClusterEnvelope;
+        try {
+          env = JSON.parse(raw) as BotInboundRouteClusterEnvelope;
+        } catch {
+          return;
+        }
+        if (!env || typeof env !== 'object' || env.originPodId === podId || !env.serverId || typeof env.payload !== 'string') return;
+        const bridge = WsBridge.find(env.serverId);
+        if (bridge?.isDaemonConnected()) {
+          bridge.sendToDaemon(env.payload);
+        }
+      });
+    } catch (err) {
+      await Promise.resolve(unsubControl()).catch(() => {});
+      if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
+      throw err;
+    }
+    if (WsBridge.remoteDesktopControlGen !== gen) {
+      await Promise.resolve(unsubControl()).catch(() => {});
+      if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
+      if (unsubInbound) await Promise.resolve(unsubInbound()).catch(() => {});
+      return async () => {};
+    }
+    WsBridge.remoteDesktopControlBus = bus;
+    WsBridge.remoteDesktopControlPodId = podId;
+    WsBridge.remoteDesktopControlUnsub = unsubControl;
+    WsBridge.remoteDesktopControlAckUnsub = unsubAck;
+    WsBridge.botInboundRouteUnsub = unsubInbound;
+    return () => WsBridge.stopRemoteDesktopControlCluster();
+  }
+
+  static async stopRemoteDesktopControlCluster(): Promise<void> {
+    WsBridge.remoteDesktopControlGen += 1;
+    await WsBridge.teardownRemoteDesktopControlCluster();
+  }
+
+  private static async teardownRemoteDesktopIceUpdateCluster(): Promise<void> {
+    const unsubUpdate = WsBridge.remoteDesktopIceUpdateUnsub;
+    const unsubAck = WsBridge.remoteDesktopIceUpdateAckUnsub;
+    WsBridge.remoteDesktopIceUpdateBus = null;
+    WsBridge.remoteDesktopIceUpdatePodId = null;
+    WsBridge.remoteDesktopIceUpdateUnsub = null;
+    WsBridge.remoteDesktopIceUpdateAckUnsub = null;
+    WsBridge.pendingRemoteDesktopIceUpdateAcks.clear();
+    if (unsubUpdate) {
+      await Promise.resolve(unsubUpdate()).catch(() => {});
+    }
+    if (unsubAck) {
+      await Promise.resolve(unsubAck()).catch(() => {});
+    }
+  }
+
+  static async startRemoteDesktopIceUpdateCluster(options?: {
+    bus?: ClusterPubSubBus | null;
+    podId?: string;
+  }): Promise<() => Promise<void>> {
+    // Capture generation synchronously BEFORE the first await so a same-tick
+    // stop() or superseding start() invalidates this invocation immediately.
+    const gen = ++WsBridge.remoteDesktopIceUpdateGen;
+    await WsBridge.teardownRemoteDesktopIceUpdateCluster();
+    if (WsBridge.remoteDesktopIceUpdateGen !== gen) {
+      return async () => {};
+    }
+    const bus = options?.bus !== undefined ? options.bus : getClusterPubSubBus();
+    if (!bus) {
+      if (options?.bus === undefined) {
+        logger.warn(
+          { podId: options?.podId?.trim() || getPodIdentity() },
+          'Remote desktop ICE update cluster started without a ClusterPubSubBus; cross-pod ICE updates disabled',
+        );
+      }
+      return async () => {};
+    }
+    const podId = options?.podId?.trim() || getPodIdentity();
+    const unsubUpdate = await bus.subscribe(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, (raw) => {
+      const msg = parseRemoteDesktopIceUpdateEnvelope(raw);
+      if (!msg || msg.originPodId === podId) return;
+      const updated = WsBridge.updateActiveRemoteDesktopIceServersLocal(msg.params);
+      const ackPayload = JSON.stringify({
+        originPodId: podId,
+        requestId: msg.requestId,
+        updated,
+      } satisfies RemoteDesktopIceUpdateAckEnvelope);
+      const publishAck = bus.publishToPod
+        ? bus.publishToPod(msg.originPodId, REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL, ackPayload)
+        : bus.publish(REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL, ackPayload);
+      void Promise.resolve(publishAck).catch((err) => {
+        logger.warn({ err, requestId: msg.requestId }, 'Remote desktop ICE update ack publish failed');
+      });
+    });
+    let unsubAck: (() => Promise<void> | void) | null = null;
+    try {
+      unsubAck = await bus.subscribe(REMOTE_DESKTOP_ICE_UPDATE_ACK_CHANNEL, (raw) => {
+        const msg = parseRemoteDesktopIceUpdateAckEnvelope(raw);
+        if (!msg || msg.originPodId === podId) return;
+        const pending = WsBridge.pendingRemoteDesktopIceUpdateAcks.get(msg.requestId);
+        pending?.add(msg.updated, msg.originPodId);
+      });
+    } catch (err) {
+      await Promise.resolve(unsubUpdate()).catch(() => {});
+      throw err;
+    }
+    if (WsBridge.remoteDesktopIceUpdateGen !== gen) {
+      await Promise.resolve(unsubUpdate()).catch(() => {});
+      if (unsubAck) await Promise.resolve(unsubAck()).catch(() => {});
+      return async () => {};
+    }
+    WsBridge.remoteDesktopIceUpdateBus = bus;
+    WsBridge.remoteDesktopIceUpdatePodId = podId;
+    WsBridge.remoteDesktopIceUpdateUnsub = unsubUpdate;
+    WsBridge.remoteDesktopIceUpdateAckUnsub = unsubAck;
+    return () => WsBridge.stopRemoteDesktopIceUpdateCluster();
+  }
+
+  static async stopRemoteDesktopIceUpdateCluster(): Promise<void> {
+    WsBridge.remoteDesktopIceUpdateGen += 1;
+    await WsBridge.teardownRemoteDesktopIceUpdateCluster();
+  }
+
+  private static updateActiveRemoteDesktopIceServersLocal(params: RemoteDesktopIceUpdateParams): number {
     let updated = 0;
     for (const bridge of WsBridge.instances.values()) {
       if (params.serverId !== undefined && bridge.serverId !== params.serverId) continue;
@@ -24412,6 +25668,58 @@ export class WsBridge {
         params.authority,
         { restartIce: params.restartIce },
       );
+    }
+    return updated;
+  }
+
+  static async updateActiveRemoteDesktopIceServers(params: RemoteDesktopIceUpdateParams): Promise<number> {
+    let updated = WsBridge.updateActiveRemoteDesktopIceServersLocal(params);
+    const bus = WsBridge.remoteDesktopIceUpdateBus ?? getClusterPubSubBus();
+    if (!bus) return updated;
+
+    // Always fan out across peers when the cluster bus is active. A local
+    // WsBridge instance (e.g. created by WsBridge.get without an active route
+    // or left behind during pod migration) is never proof of sole ownership.
+    const originPodId = WsBridge.remoteDesktopIceUpdatePodId ?? getPodIdentity();
+    const requestId = randomUUID();
+    const payload = JSON.stringify({
+      originPodId,
+      requestId,
+      params,
+    } satisfies RemoteDesktopIceUpdateEnvelope);
+
+    const awaitAck = WsBridge.remoteDesktopIceUpdateAckUnsub !== null;
+    let ackPromise: Promise<void> | null = null;
+    let cleanupAck: (() => void) | null = null;
+    if (awaitAck) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      ackPromise = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, REMOTE_DESKTOP_ICE_UPDATE_ACK_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      WsBridge.pendingRemoteDesktopIceUpdateAcks.set(requestId, {
+        add: (count) => {
+          updated += count;
+        },
+      });
+      cleanupAck = () => {
+        if (timer) clearTimeout(timer);
+        WsBridge.pendingRemoteDesktopIceUpdateAcks.delete(requestId);
+      };
+    }
+
+    try {
+      await bus.publish(REMOTE_DESKTOP_ICE_UPDATE_CHANNEL, payload);
+      if (ackPromise) {
+        await ackPromise;
+      }
+    } catch (err) {
+      logger.warn(
+        { err, serverId: params.serverId, sessionId: params.sessionId },
+        'Remote desktop ICE update cross-pod publish failed',
+      );
+    } finally {
+      cleanupAck?.();
     }
     return updated;
   }
@@ -26116,6 +27424,7 @@ export class WsBridge {
       && this.tcpTunnelSessions.size === 0
       && this.pendingTcpTunnelRegistrations.size === 0
       && this.tcpTunnelStreams.size === 0
+      && !this.remoteDesktopRouter.hasActiveSessions()
       && !this.hasPendingAutoBootstrapWork()
     ) {
       this.dispose();
@@ -26145,6 +27454,7 @@ export class WsBridge {
     this.clearAutoUpgradeRetryTimer();
     this.clearPendingIdlePushes();
     this.closeAllTcpTunnels(1001, 'bridge_disposed');
+    this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.INTERNAL_ERROR);
     this.clearPendingDaemonTunnelAbortsForGeneration();
     for (const pending of this.pendingTerminalReplayRequests.values()) {
       clearTimeout(pending.timer);

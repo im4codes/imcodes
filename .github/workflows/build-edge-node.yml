@@ -60,7 +60,7 @@ jobs:
             rust_targets: x86_64-unknown-linux-musl
             build_flags: --target linux-x64
           - os: macos-self-hosted
-            runner: [self-hosted, macOS, ARM64]
+            runner: [self-hosted, macOS, ARM64, m3]
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             build_flags: --target macos --smoke
           - os: windows-2022
@@ -131,7 +131,7 @@ jobs:
             rust_target: armv7-unknown-linux-musleabihf
             artifact: imcodes-edge-linux-armv7
           - target: macos
-            runner: [self-hosted, macOS, ARM64]
+            runner: [self-hosted, macOS, ARM64, m3]
             rust_target: aarch64-apple-darwin,x86_64-apple-darwin
             artifact: imcodes-edge-macos
           - target: win-x64

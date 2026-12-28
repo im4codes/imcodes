@@ -148,7 +148,6 @@ export const CONTROLLED_NODE_EXCLUDED_SHARED_FILES = new Set([
   'shared/oauth-config.ts',
   'shared/passkey-desktop.ts',
   'shared/password-rules.ts',
-  'shared/pc-voice-global.ts',
   'shared/postgres-json-safe.ts',
   'shared/provider-config-import.ts',
   'shared/remote-desktop-app.ts',

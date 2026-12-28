@@ -44,11 +44,16 @@ describe('useNowTicker', () => {
     });
 
     expect(screen.getByTestId('first').textContent).not.toBe(firstBefore);
+    expect(screen.getByTestId('second').textContent).toBe(secondBefore);
+    act(() => { vi.advanceTimersByTime(20); });
     expect(screen.getByTestId('second').textContent).not.toBe(secondBefore);
 
+    const intervalId = setIntervalSpy.mock.results[0]?.value;
+    const beforeUnmount = clearIntervalSpy.mock.calls.length;
     unmount();
 
-    expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+    expect(clearIntervalSpy).toHaveBeenCalledWith(intervalId);
+    expect(clearIntervalSpy.mock.calls.length - beforeUnmount).toBe(1);
   });
 
   it('does not start the shared interval for inactive subscribers', () => {

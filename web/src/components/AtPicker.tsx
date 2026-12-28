@@ -30,6 +30,13 @@ import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import {
+  isQuickCollabAllToken,
+  isQuickCollabSubSessionKey,
+  resolveQuickCollabMainSessionDisplayName,
+  type QuickCollabAgentDto,
+} from '@shared/quick-collab-agents.js';
+import { filterQuickCollabAgents } from '../hooks/useQuickCollabAgents.js';
+import {
   agentSkillDisplayTitle,
   agentSkillSourceLabel,
   deduplicateAgentSkills,
@@ -44,6 +51,7 @@ interface SessionEntry {
   state: string;
   role?: string | null;
   label?: string | null;
+  project?: string | null;
   parentSession?: string | null;
   isSelf?: boolean;
 }
@@ -74,6 +82,16 @@ interface AtPickerProps {
   /** Insert the canonical `::(<serverId>)-(<serverName>)` cross-server reference marker. */
   onSelectServer?: (server: CollabServerOption) => void;
   onSelectSkill?: (skill: AgentSkillEntry) => void;
+  /** Pinned quick-collab agents for the active window (shown in the top horizontal strip). */
+  quickCollabAgents?: QuickCollabAgentDto[];
+  /** Insert the canonical `@(<serverId>/<sessionKey>)-(<alias>)` quick-collab capsule. */
+  onSelectQuickCollabAgent?: (agent: QuickCollabAgentDto) => void;
+  /** Insert the canonical `@(all/all)-(<label>)` broadcast capsule. */
+  onSelectQuickCollabAll?: () => void;
+  /** Open the QuickCollabAgentsModal manager (triggered by the trailing `+` chip). */
+  onOpenQuickCollabManager?: () => void;
+  /** Hide the quick-collab horizontal strip when the current scope does not support it (e.g. external relay). */
+  showQuickCollabStrip?: boolean;
   serverId?: string;
   onSelectAllConfig?: (config: P2pSavedConfig, rounds: number, modeOverride: string) => void;
   /** Launch a Team discussion directly with the chosen combo/mode and round count. */
@@ -209,6 +227,11 @@ export function AtPicker({
   onSelectMachine,
   onSelectServer,
   onSelectSkill,
+  quickCollabAgents = [],
+  onSelectQuickCollabAgent,
+  onSelectQuickCollabAll,
+  onOpenQuickCollabManager,
+  showQuickCollabStrip = true,
   serverId,
   onLaunchTeam,
   onClose,
@@ -234,8 +257,29 @@ export function AtPicker({
     [chooserCategories],
   );
   const [category, setCategory] = useState<Category>('choose');
-  /** Previous query, so auto file-search fires on the empty -> typed edge only. */
-  const lastQueryRef = useRef('');
+  const [focusZone, setFocusZone] = useState<'quick_agents' | 'categories'>(showQuickCollabStrip ? 'quick_agents' : 'categories');
+  const [quickAgentIdx, setQuickAgentIdx] = useState(0);
+  const quickStripRef = useRef<HTMLDivElement>(null);
+  const filteredQuickAgents = useMemo(
+    () => filterQuickCollabAgents(quickCollabAgents, query),
+    [quickCollabAgents, query],
+  );
+  const activeQuickAgentCount = useMemo(
+    () => quickCollabAgents.filter((a) => !a.missing).length,
+    [quickCollabAgents],
+  );
+  const showQuickAllChip = useMemo(() => {
+    if (!showQuickCollabStrip || activeQuickAgentCount <= 0 || !onSelectQuickCollabAll) return false;
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return true;
+    const localLabel = t('quick_collab.all_label').toLowerCase();
+    return 'all'.startsWith(trimmed)
+      || isQuickCollabAllToken(trimmed)
+      || localLabel.includes(trimmed);
+  }, [showQuickCollabStrip, activeQuickAgentCount, onSelectQuickCollabAll, query, t]);
+  const quickAllOffset = showQuickAllChip ? 1 : 0;
+  // Total horizontal slots = optional @all chip + filtered pinned agents + trailing `+` button.
+  const quickSlotCount = quickAllOffset + filteredQuickAgents.length + 1;
   // Alias list is filtered by the same inline query (name + description) the
   // rest of the picker uses. Selecting one inserts its `;;(name)` marker only.
   const { filtered: aliasResults } = useAliases(category === 'aliases' ? query : undefined);
@@ -306,9 +350,12 @@ export function AtPicker({
     return [...seen.values()]
       .map((s) => {
         const disabled = selfNames.has(s.name) || !!s.isSelf;
+        const shortName = isQuickCollabSubSessionKey(s.name)
+          ? (s.label || s.name.split('_').pop() || s.name)
+          : resolveQuickCollabMainSessionDisplayName(s.name, s.label, s.project);
         return {
           session: s.name,
-          shortName: s.label || s.name.split('_').pop() || s.name,
+          shortName,
           agentType: s.agentType,
           busy: s.state !== 'idle',
           isSelf: disabled,
@@ -421,38 +468,39 @@ export function AtPicker({
   useLayoutEffect(() => {
     if (!visible) return;
     setCategory('choose');
+    setFocusZone(showQuickCollabStrip ? 'quick_agents' : 'categories');
+    setQuickAgentIdx(0);
     setHighlightIdx(0);
     setFileResults([]);
-  }, [visible]);
+  }, [visible, showQuickCollabStrip]);
+
+  const returnToChooser = useCallback((targetIdx = 0) => {
+    setCategory('choose');
+    setFocusZone('categories');
+    setHighlightIdx(targetIdx);
+  }, []);
 
   // Category transitions set their own intended highlight (including the
   // previous chooser row when navigating back). Only a changed search query
   // should snap the current result list to its first row.
+  const categoryRef = useRef<Category>(category);
+  categoryRef.current = category;
   useLayoutEffect(() => {
     if (!visible) return;
     setHighlightIdx(0);
-  }, [query, visible]);
+    setQuickAgentIdx(0);
+    if (categoryRef.current === 'choose' && query && showQuickCollabStrip) {
+      setFocusZone('quick_agents');
+    }
+  }, [query, visible, showQuickCollabStrip]);
 
-  // Typing right after `@` means "find this file". The chooser only exists to
-  // disambiguate an EMPTY query, so making the user select files by hand
-  // before searching cost a keystroke on the common path. Entering the files
-  // category on the first typed character keeps every other category reachable
-  // from the empty-query chooser.
-  useLayoutEffect(() => {
-    const previousQuery = lastQueryRef.current;
-    lastQueryRef.current = visible ? query : '';
-    if (!visible) return;
-    if (category !== 'choose') return;
-    if (!query) return;
-    // Fire only on the empty -> non-empty transition, i.e. the moment the user
-    // starts typing. Every back/Escape handler returns to the chooser WITHOUT
-    // clearing the query, so a standing "non-empty means files" rule bounced
-    // straight back out and made the chooser unreachable after any typing —
-    // and a once-per-opening guard did not help, because in that flow the
-    // first firing IS the one on the way back.
-    if (previousQuery) return;
-    setCategory('files');
-  }, [visible, category, query]);
+  // Keep the focused horizontal quick-collab chip scrolled into view.
+  useEffect(() => {
+    if (!visible || category !== 'choose' || focusZone !== 'quick_agents') return;
+    const strip = quickStripRef.current;
+    const active = strip?.querySelector<HTMLElement>('[data-quick-hl="true"]');
+    active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [visible, category, focusZone, quickAgentIdx, filteredQuickAgents.length]);
 
   useLayoutEffect(() => {
     if (!visible) return;
@@ -477,9 +525,53 @@ export function AtPicker({
         if (e.key !== 'Escape') return;
       }
 
-      // Category chooser
+      // Category chooser with top horizontal quick-collab strip
       if (category === 'choose') {
         if (e.key === 'Escape') { consumeEscapeKey(e); onClose(); return; }
+        if (showQuickCollabStrip && focusZone === 'quick_agents') {
+          if (e.key === 'ArrowLeft') {
+            e.preventDefault(); e.stopPropagation();
+            setQuickAgentIdx((i) => (i <= 0 ? quickSlotCount - 1 : i - 1));
+            return;
+          }
+          if (e.key === 'ArrowRight') {
+            e.preventDefault(); e.stopPropagation();
+            setQuickAgentIdx((i) => (i + 1 >= quickSlotCount ? 0 : i + 1));
+            return;
+          }
+          if (e.key === 'ArrowDown') {
+            e.preventDefault(); e.stopPropagation();
+            setFocusZone('categories');
+            setHighlightIdx(0);
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault(); e.stopPropagation();
+            setFocusZone('categories');
+            setHighlightIdx(chooserCategories.length - 1);
+            return;
+          }
+          if (e.key === 'Enter') {
+            e.preventDefault(); e.stopPropagation();
+            if (showQuickAllChip && quickAgentIdx === 0) {
+              onSelectQuickCollabAll?.();
+            } else if (quickAgentIdx < quickAllOffset + filteredQuickAgents.length) {
+              const agent = filteredQuickAgents[quickAgentIdx - quickAllOffset];
+              if (agent) onSelectQuickCollabAgent?.(agent);
+            } else {
+              onOpenQuickCollabManager?.();
+            }
+            return;
+          }
+          return;
+        }
+        // Lower categories zone: ↑ from index 0 returns to the top horizontal quick-collab row.
+        if (showQuickCollabStrip && e.key === 'ArrowUp' && activeNavigationIndex <= 0) {
+          e.preventDefault(); e.stopPropagation();
+          setFocusZone('quick_agents');
+          setQuickAgentIdx(0);
+          return;
+        }
         if (handleNavigationKey(e)) return;
         if (e.key === 'Enter') {
           e.preventDefault(); e.stopPropagation();
@@ -494,7 +586,7 @@ export function AtPicker({
       // Aliases: ↑↓ move, Enter/Tab insert the highlighted marker.
       if (category === 'aliases') {
         const count = aliasResults.length;
-        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('aliases')); return; }
+        if (e.key === 'Escape') { consumeEscapeKey(e); returnToChooser(chooserIndexFor('aliases')); return; }
         if (handleNavigationKey(e)) return;
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
@@ -509,7 +601,7 @@ export function AtPicker({
       // Connectivity is informational and never prevents composing a stable node reference.
       if (category === 'machines') {
         const count = machineResults.length;
-        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('machines')); return; }
+        if (e.key === 'Escape') { consumeEscapeKey(e); returnToChooser(chooserIndexFor('machines')); return; }
         if (handleNavigationKey(e)) return;
         if (machineGroups.length > 0 && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
           e.preventDefault();
@@ -536,8 +628,8 @@ export function AtPicker({
 
       if (category === 'servers') {
         const count = serverResults.length;
-        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('servers')); return; }
-        if (e.key === 'Backspace' && !query) { e.preventDefault(); e.stopPropagation(); setCategory('choose'); setHighlightIdx(chooserIndexFor('servers')); return; }
+        if (e.key === 'Escape') { consumeEscapeKey(e); returnToChooser(chooserIndexFor('servers')); return; }
+        if (e.key === 'Backspace' && !query) { e.preventDefault(); e.stopPropagation(); returnToChooser(chooserIndexFor('servers')); return; }
         if (handleNavigationKey(e)) return;
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
@@ -549,7 +641,7 @@ export function AtPicker({
 
       if (category === 'skills') {
         const count = filteredSkills.length;
-        if (e.key === 'Escape') { consumeEscapeKey(e); setCategory('choose'); setHighlightIdx(chooserIndexFor('skills')); return; }
+        if (e.key === 'Escape') { consumeEscapeKey(e); returnToChooser(chooserIndexFor('skills')); return; }
         if (handleNavigationKey(e)) return;
         if ((e.key === 'Enter' || e.key === 'Tab') && count > 0) {
           e.preventDefault(); e.stopPropagation();
@@ -562,7 +654,7 @@ export function AtPicker({
       // Team discussion: ↑↓ pick combo, ←→ pick rounds, Enter launches directly.
       if (category === 'team') {
         if (e.key === 'Escape') { consumeEscapeKey(e); onClose(); return; }
-        if (e.key === 'Backspace') { e.preventDefault(); setCategory('choose'); setHighlightIdx(chooserIndexFor('team')); return; }
+        if (e.key === 'Backspace') { e.preventDefault(); returnToChooser(chooserIndexFor('team')); return; }
         if (handleNavigationKey(e)) return;
         if (e.key === 'ArrowLeft') { e.preventDefault(); setTeamRoundsIdx((i) => Math.max(0, i - 1)); return; }
         if (e.key === 'ArrowRight') { e.preventDefault(); setTeamRoundsIdx((i) => Math.min(CONFIG_ROUNDS_OPTIONS.length - 1, i + 1)); return; }
@@ -578,8 +670,7 @@ export function AtPicker({
       const count = category === 'files' ? fileResults.length : delegateAgents.length;
       if (e.key === 'Escape') {
         consumeEscapeKey(e);
-        setCategory('choose');
-        setHighlightIdx(0);
+        returnToChooser(0);
         return;
       }
       if (handleNavigationKey(e)) return;
@@ -594,7 +685,7 @@ export function AtPicker({
         }
       }
     },
-    [visible, category, query, activeNavigationIndex, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onLaunchTeam],
+    [visible, category, focusZone, showQuickCollabStrip, quickAgentIdx, quickSlotCount, filteredQuickAgents, query, activeNavigationIndex, chooserCategories, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, returnToChooser, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onSelectQuickCollabAgent, onOpenQuickCollabManager, onLaunchTeam],
   );
 
   // Keep one capture listener for the lifetime of the open picker. Rebinding a
@@ -613,12 +704,98 @@ export function AtPicker({
 
   if (!visible) return null;
 
-  // ── Category chooser ──
+  // ── Category chooser + top horizontal quick-collab strip ──
   if (category === 'choose') {
+    const isQuickZone = showQuickCollabStrip && focusZone === 'quick_agents';
+    const showExpandedAddHint = quickCollabAgents.length === 0;
     return (
       <div ref={containerRef} class="at-picker" role="listbox" aria-label="@" style={containerStyle}>
+        {showQuickCollabStrip && (
+        <>
+        <div
+          ref={quickStripRef}
+          class="quick-collab-strip"
+          data-testid="at-picker-quick-collab-row"
+          role="group"
+          aria-label={t('quick_collab.picker_strip_aria')}
+        >
+          {showQuickAllChip && (
+            <button
+              key="__quick_all__"
+              type="button"
+              role="option"
+              aria-selected={isQuickZone && quickAgentIdx === 0 ? 'true' : 'false'}
+              data-quick-hl={isQuickZone && quickAgentIdx === 0 ? 'true' : undefined}
+              data-testid="at-picker-quick-all-chip"
+              class={`quick-collab-strip-chip is-all${isQuickZone && quickAgentIdx === 0 ? ' is-active' : ''}`}
+              title={t('quick_collab.all_capsule_title')}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => {
+                setFocusZone('quick_agents');
+                setQuickAgentIdx(0);
+              }}
+              onClick={() => onSelectQuickCollabAll?.()}
+            >
+              <span class="quick-collab-strip-chip-label">
+                {t('quick_collab.all_chip', { label: t('quick_collab.all_label'), count: activeQuickAgentCount })}
+              </span>
+            </button>
+          )}
+          {filteredQuickAgents.map((agent, idx) => {
+            const slotIdx = quickAllOffset + idx;
+            const hl = isQuickZone && quickAgentIdx === slotIdx;
+            return (
+              <button
+                key={agent.id}
+                type="button"
+                role="option"
+                aria-selected={hl ? 'true' : 'false'}
+                data-quick-hl={hl ? 'true' : undefined}
+                data-testid={`at-picker-quick-agent-${agent.id}`}
+                class={`quick-collab-strip-chip${hl ? ' is-active' : ''}${agent.missing ? ' is-missing' : ''}`}
+                title={`${agent.serverName} · ${agent.targetSessionKey}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onMouseEnter={() => {
+                  setFocusZone('quick_agents');
+                  setQuickAgentIdx(slotIdx);
+                }}
+                onClick={() => onSelectQuickCollabAgent?.(agent)}
+              >
+                <span class={`quick-collab-dot${agent.online && !agent.missing ? ' is-online' : ''}`} aria-hidden="true" />
+                <span class="quick-collab-strip-chip-label">@{agent.effectiveAlias}</span>
+              </button>
+            );
+          })}
+          {query && !showQuickAllChip && filteredQuickAgents.length === 0 && (
+            <span class="quick-collab-strip-empty">{t('quick_collab.picker_no_match')}</span>
+          )}
+          <button
+            type="button"
+            role="option"
+            aria-selected={isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? 'true' : 'false'}
+            data-quick-hl={isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? 'true' : undefined}
+            data-testid="at-picker-quick-add-btn"
+            class={`quick-collab-strip-add${showExpandedAddHint ? ' is-expanded' : ''}${isQuickZone && quickAgentIdx === quickAllOffset + filteredQuickAgents.length ? ' is-active' : ''}`}
+            aria-label={t('quick_collab.picker_add_aria')}
+            title={t('quick_collab.picker_add_aria')}
+            onMouseDown={(e) => e.preventDefault()}
+            onMouseEnter={() => {
+              setFocusZone('quick_agents');
+              setQuickAgentIdx(quickAllOffset + filteredQuickAgents.length);
+            }}
+            onClick={() => onOpenQuickCollabManager?.()}
+          >
+            <span class="quick-collab-strip-add-plus" aria-hidden="true">+</span>
+            {showExpandedAddHint && (
+              <span class="quick-collab-strip-add-label">{t('quick_collab.picker_add_empty_label')}</span>
+            )}
+          </button>
+        </div>
+        <div class="quick-collab-strip-divider" aria-hidden="true" />
+        </>
+        )}
         {chooserCategories.map((opt, idx) => {
-          const hl = activeNavigationIndex === idx;
+          const hl = !isQuickZone && activeNavigationIndex === idx;
           return (
             <div
               key={opt.id}
@@ -631,7 +808,10 @@ export function AtPicker({
                 setHighlightIdx(0);
                 if (opt.id === 'team') setTeamRoundsIdx(0);
               }}
-              onMouseEnter={() => setHighlightIdx(idx)}
+              onMouseEnter={() => {
+                setFocusZone('categories');
+                setHighlightIdx(idx);
+              }}
             >
               <span style={{ fontSize: 16 }}>{opt.icon}</span>
               <span style={{ fontWeight: 500 }}>{t(opt.titleKey)}</span>
@@ -649,7 +829,7 @@ export function AtPicker({
       <div ref={containerRef} class="at-picker" style={containerStyle}>
         <AtPickerBackButton
           label={t('p2p.picker.back')}
-          onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('aliases')); }}
+          onClick={() => returnToChooser(chooserIndexFor('aliases'))}
         />
         <div style={groupLabelStyle}>
           {t('alias.category')} {query ? `— "${query}"` : ''}
@@ -688,7 +868,7 @@ export function AtPicker({
       <div ref={containerRef} class="at-picker" style={containerStyle}>
         <AtPickerBackButton
           label={t('p2p.picker.back')}
-          onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('machines')); }}
+          onClick={() => returnToChooser(chooserIndexFor('machines'))}
         />
         <div style={groupLabelStyle}>
           {t('machine.category')} {query ? `— "${query}"` : ''}
@@ -785,7 +965,7 @@ export function AtPicker({
       <div ref={containerRef} class="at-picker" style={containerStyle}>
         <AtPickerBackButton
           label={t('p2p.picker.back')}
-          onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('servers')); }}
+          onClick={() => returnToChooser(chooserIndexFor('servers'))}
         />
         <div style={groupLabelStyle}>
           {t('server_ref.category')} {query ? `— "${query}"` : ''}
@@ -857,7 +1037,7 @@ export function AtPicker({
       <div ref={containerRef} class="at-picker" style={containerStyle}>
         <AtPickerBackButton
           label={t('p2p.picker.back')}
-          onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('skills')); }}
+          onClick={() => returnToChooser(chooserIndexFor('skills'))}
         />
         <div style={groupLabelStyle}>{t('skill.category')} {query ? `— "${query}"` : ''}</div>
         {filteredSkills.length === 0 && (
@@ -897,7 +1077,7 @@ export function AtPicker({
       <div ref={containerRef} class="at-picker" style={containerStyle}>
         <AtPickerBackButton
           label={t('p2p.picker.back')}
-          onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('team')); }}
+          onClick={() => returnToChooser(chooserIndexFor('team'))}
         />
         <div style={groupLabelStyle}>
           {t('p2p.picker.team')} · {t('p2p.settings_rounds')}: ◂ {teamRounds} ▸
@@ -932,7 +1112,7 @@ export function AtPicker({
       <div ref={containerRef} class="at-picker" style={containerStyle}>
         <AtPickerBackButton
           label={t('p2p.picker.back')}
-          onClick={() => { setCategory('choose'); setHighlightIdx(chooserIndexFor('files')); }}
+          onClick={() => returnToChooser(chooserIndexFor('files'))}
         />
         <div style={groupLabelStyle}>
           {t('p2p.picker.files')} {query ? `— "${query}"` : `— ${t('p2p.picker.type_to_search')}`}
@@ -970,7 +1150,7 @@ export function AtPicker({
     <div ref={containerRef} class="at-picker" style={containerStyle}>
       <AtPickerBackButton
         label={t('p2p.picker.back')}
-        onClick={() => { setCategory('choose'); setHighlightIdx(0); }}
+        onClick={() => returnToChooser(0)}
       />
       <div style={groupLabelStyle}>{t('delegation.picker.agents')}</div>
       {delegateAgents.length === 0 && (

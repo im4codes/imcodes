@@ -4,9 +4,10 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { h } from 'preact';
 import { useState } from 'preact/hooks';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { usePref, parseString, parseOptionalString, parseBooleanish, parseJsonValue, __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { __resetSharedResourcesForTests } from '../../src/stores/shared-resource.js';
+import { __triggerAuthScopedCleanupsForTests } from '../../src/stores/auth-scope.js';
 import type { UserPrefChangedMeta } from '../../src/api.js';
 
 const getUserPrefMock = vi.fn();
@@ -864,5 +865,172 @@ describe('usePref', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('rolls back optimistic save on same-account error with rollbackOnError without clobbering a switched account', async () => {
+    const drain = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    function RollbackProbe({ prefKey }: { prefKey: string }) {
+      const pref = usePref<string>(prefKey, { parse: parseString });
+      return (
+        <div>
+          <div data-testid="rb-val">{String(pref.value ?? '')}:{String(pref.loaded)}</div>
+          <button
+            data-testid="rb-save"
+            onClick={() => { void pref.save('saved', { rollbackOnError: true }).catch(() => undefined); }}
+          >save</button>
+        </div>
+      );
+    }
+
+    // 1. Same-account save failure immediately rolls back to previous value
+    getUserPrefMock.mockResolvedValue('account-a-initial');
+    const saveA1 = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA1.promise);
+
+    const view = render(<RollbackProbe prefKey="rollback-key" />);
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('account-a-initial:true'));
+
+    fireEvent.click(screen.getByTestId('rb-save'));
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('saved:true'));
+
+    await act(async () => {
+      saveA1.reject(new Error('save_failed'));
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('account-a-initial:true'));
+
+    // 2. Account switch during in-flight save prevents old failure from restoring Account A value into Account B
+    const saveA2 = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA2.promise);
+    fireEvent.click(screen.getByTestId('rb-save'));
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('saved:true'));
+
+    getUserPrefMock.mockResolvedValue('account-b-value');
+    await act(async () => {
+      __triggerAuthScopedCleanupsForTests();
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('rb-val').textContent).toBe('account-b-value:true'));
+
+    await act(async () => {
+      saveA2.reject(new Error('stale_account_a_save_failed'));
+      await drain();
+    });
+    expect(screen.getByTestId('rb-val').textContent).toBe('account-b-value:true');
+
+    view.unmount();
+  });
+
+  it('rolls back overlapping same-account rollbackOnError saves to the last server-confirmed value', async () => {
+    const drain = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    function DualRollbackProbe({ prefKey }: { prefKey: string }) {
+      const a = usePref<string>(prefKey, { parse: parseString });
+      const b = usePref<string>(prefKey, { parse: parseString });
+      return (
+        <div>
+          <div data-testid="dual-a">{String(a.value ?? '')}</div>
+          <div data-testid="dual-b">{String(b.value ?? '')}</div>
+          <button
+            data-testid="dual-save-a"
+            onClick={() => { void a.save('unsaved-a', { rollbackOnError: true }).catch(() => undefined); }}
+          >a</button>
+          <button
+            data-testid="dual-save-b"
+            onClick={() => { void b.save('unsaved-b', { rollbackOnError: true }).catch(() => undefined); }}
+          >b</button>
+        </div>
+      );
+    }
+
+    getUserPrefMock.mockResolvedValue('confirmed-initial');
+    const saveA = deferred<void>();
+    const saveB = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA.promise).mockReturnValueOnce(saveB.promise);
+
+    const view = render(<DualRollbackProbe prefKey="dual-rollback-key" />);
+    await waitFor(() => expect(screen.getByTestId('dual-a').textContent).toBe('confirmed-initial'));
+
+    fireEvent.click(screen.getByTestId('dual-save-a'));
+    await waitFor(() => expect(screen.getByTestId('dual-b').textContent).toBe('unsaved-a'));
+
+    fireEvent.click(screen.getByTestId('dual-save-b'));
+    await waitFor(() => expect(screen.getByTestId('dual-a').textContent).toBe('unsaved-b'));
+
+    // Both fail (A first, then B): MUST revert to 'confirmed-initial', never 'unsaved-a'
+    await act(async () => {
+      saveA.reject(new Error('a_failed'));
+      await drain();
+    });
+    expect(screen.getByTestId('dual-a').textContent).toBe('unsaved-b');
+
+    await act(async () => {
+      saveB.reject(new Error('b_failed'));
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('dual-a').textContent).toBe('confirmed-initial'));
+    expect(screen.getByTestId('dual-b').textContent).toBe('confirmed-initial');
+
+    view.unmount();
+  });
+
+  it('reconciles a newer failed save when an older overlapping save succeeds afterward', async () => {
+    const drain = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    function MixedRollbackProbe({ prefKey }: { prefKey: string }) {
+      const a = usePref<string>(prefKey, { parse: parseString });
+      const b = usePref<string>(prefKey, { parse: parseString });
+      return (
+        <div>
+          <div data-testid="mix-a">{String(a.value ?? '')}</div>
+          <div data-testid="mix-b">{String(b.value ?? '')}</div>
+          <button
+            data-testid="mix-save-a"
+            onClick={() => { void a.save('confirmed-a', { rollbackOnError: true }).catch(() => undefined); }}
+          >a</button>
+          <button
+            data-testid="mix-save-b"
+            onClick={() => { void b.save('failed-b', { rollbackOnError: true }).catch(() => undefined); }}
+          >b</button>
+        </div>
+      );
+    }
+
+    getUserPrefMock.mockResolvedValue('initial');
+    const saveA = deferred<void>();
+    const saveB = deferred<void>();
+    saveUserPrefMock.mockReturnValueOnce(saveA.promise).mockReturnValueOnce(saveB.promise);
+
+    const view = render(<MixedRollbackProbe prefKey="mixed-rollback-key" />);
+    await waitFor(() => expect(screen.getByTestId('mix-a').textContent).toBe('initial'));
+
+    fireEvent.click(screen.getByTestId('mix-save-a'));
+    await waitFor(() => expect(screen.getByTestId('mix-b').textContent).toBe('confirmed-a'));
+
+    fireEvent.click(screen.getByTestId('mix-save-b'));
+    await waitFor(() => expect(screen.getByTestId('mix-a').textContent).toBe('failed-b'));
+
+    // Newer B fails first, then older A succeeds -> both consumers MUST converge to 'confirmed-a'
+    await act(async () => {
+      saveB.reject(new Error('b_failed'));
+      await drain();
+    });
+    expect(screen.getByTestId('mix-a').textContent).toBe('failed-b');
+
+    await act(async () => {
+      saveA.resolve();
+      await drain();
+    });
+    await waitFor(() => expect(screen.getByTestId('mix-a').textContent).toBe('confirmed-a'));
+    expect(screen.getByTestId('mix-b').textContent).toBe('confirmed-a');
+
+    view.unmount();
   });
 });

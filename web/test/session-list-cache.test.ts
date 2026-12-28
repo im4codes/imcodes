@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { configure, configureExpectedUserId } from '../src/api.js';
 import {
   clearCachedServerSessions,
   MAX_CACHED_SERVERS,
@@ -352,5 +353,59 @@ describe('mergeRestSessionEntry', () => {
     clearCachedServerSessions(storage);
     expect(readCachedServerSessions('srv-A', storage)).toEqual([]);
     expect(readCachedServerSessions('srv-B', storage)).toEqual([]);
+  });
+
+  it('skips redundant localStorage writes when replaying equivalent session lists (ignoring updatedAt churn)', () => {
+    const data = new Map<string, string>();
+    const storage: Storage = {
+      get length() { return data.size; },
+      clear: () => { data.clear(); },
+      getItem: (key) => data.get(key) ?? null,
+      key: (index) => [...data.keys()][index] ?? null,
+      removeItem: (key) => { data.delete(key); },
+      setItem: (key, value) => { data.set(key, value); },
+    };
+    const setItemSpy = vi.spyOn(storage, 'setItem');
+    const session = makeSession({ name: 'deck_idle_brain', project: 'idle', activeModel: 'gpt-6.2-sol' });
+
+    writeCachedServerSessions('srv-idle', [session], storage);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+    setItemSpy.mockClear();
+    // Exact replay with fresh object reference produces zero storage writes.
+    writeCachedServerSessions('srv-idle', [{ ...session }], storage);
+    expect(setItemSpy).not.toHaveBeenCalled();
+
+    // Actual persisted metadata change DOES write.
+    writeCachedServerSessions('srv-idle', [{ ...session, activeModel: 'gpt-6.3-astra' }], storage);
+    expect(setItemSpy).toHaveBeenCalledTimes(1);
+    expect(readCachedServerSessions('srv-idle', storage)[0]?.activeModel).toBe('gpt-6.3-astra');
+  });
+
+  it('falls back to same-origin unauth and bare legacy buckets after cold-start hydration, never across explicit scopes', () => {
+    const origin = 'https://cache-fallback.example.test';
+    const session = makeSession({ name: 'deck_fallback_brain', project: 'fb' });
+    configureExpectedUserId(null);
+    configure(origin);
+    localStorage.setItem(SESSION_LIST_CACHE_STORAGE_KEY, JSON.stringify({
+      [`${encodeURIComponent(origin)}|\0srv-unauth`]: { updatedAt: 1, sessions: [session] },
+      'srv-bare': { updatedAt: 1, sessions: [session] },
+      [`${encodeURIComponent('https://other-relay.example.test')}|\0srv-other-origin`]: { updatedAt: 1, sessions: [session] },
+    }));
+
+    // Signed-in cold-start hydration retains access to same-origin unauth & bare legacy buckets.
+    configureExpectedUserId('user-hydrated');
+    try {
+      expect(readCachedServerSessions('srv-unauth').map((s) => s.name)).toEqual(['deck_fallback_brain']);
+      expect(readCachedServerSessions('srv-bare').map((s) => s.name)).toEqual(['deck_fallback_brain']);
+      // Foreign origin unauth bucket must never match.
+      expect(readCachedServerSessions('srv-other-origin')).toEqual([]);
+      // Explicit scope lookups must never fall back to unauth or bare legacy buckets.
+      expect(readCachedServerSessions('srv-unauth', undefined, { externalRelayOrigin: 'https://other-relay.example.test' })).toEqual([]);
+      expect(readCachedServerSessions('srv-bare', undefined, { accountUserId: 'user-other' })).toEqual([]);
+    } finally {
+      configureExpectedUserId(null);
+    }
+    expect(localStorage.getItem(SESSION_LIST_CACHE_STORAGE_KEY)).toBeNull();
   });
 });

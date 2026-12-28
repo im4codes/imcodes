@@ -3,26 +3,55 @@ import { randomBytes } from 'node:crypto';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { resolveAuth } from '../security/authorization.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
+  COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
   COMPUTER_USE_HTTP_REASON,
+  COMPUTER_USE_MAX_ARGUMENT_BYTES,
+  COMPUTER_USE_MIN_TIMEOUT_MS,
+  COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
+  CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
+  DEFAULT_UI_TREE_BLOCKLIST_APPS,
+  UI_TREE_BLOCKLIST_ACTION_LIST,
+  applyUiTreeBlocklistMutation,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   encodeComputerUseHttpEnvelope,
+  formatUiTreeAppBlockedError,
+  formatUiTreeAppBlockedMessage,
+  isUiTreeBatchPreflightCandidate,
+  matchBlockedUiTreeApp,
+  parseStoredUiTreeBlocklistPref,
   parseUnlockScreenResult,
+  serializeUiTreeBlocklistPref,
+  utf8ByteLength,
   validateComputerUseFrame,
   validateComputerUseResultFrame,
   type ComputerUseFrame,
   type ComputerUseHttpEnvelope,
   type ComputerUseOutcome,
   type ComputerUseResult,
+  type UiTreeBlocklistAction,
 } from '../../../shared/computer-use.js';
+import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
+import { getUserPref, setUserPref } from '../db/queries.js';
+import {
+  allocateUiTreeBlocklistRevision,
+  broadcastUserPrefChangedToBrowsers,
+  readUiTreeBlocklistSnapshot,
+  withOwnerUiTreeBlocklistLock,
+  withOwnerUiTreeBlocklistTransaction,
+} from '../util/supervision-defaults-sync.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
+import { KVM_CAPABILITY, KVM_OCU_TOOLS } from '../../../shared/kvm.js';
+import { REMOTE_DESKTOP_CAPABILITY } from '../../../shared/remote-desktop.js';
+import { REMOTE_DESKTOP_CAPTURE_CAPABILITY } from '../../../shared/remote-desktop-platform.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -53,6 +82,8 @@ import { resolveMachineTargetServerId } from '../share/machine-access.js';
 
 const DEFAULT_RELAY_DEADLINE_BUFFER_MS = 30_000;
 const ALLOWED_BODY_KEYS = new Set(['tool', 'arguments', 'timeoutMs', 'resourceOwner']);
+const DESKTOP_CAPTURE_CAPABILITIES: readonly string[] = Object.values(REMOTE_DESKTOP_CAPTURE_CAPABILITY)
+  .filter((cap) => cap !== REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM);
 
 export type ComputerUseDispatcher = (
   targetServerId: string,
@@ -154,8 +185,157 @@ async function recordActionDenialSafe(
   }
 }
 
+function optionalStringValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function findPreflightBlockedUiTreeApp(
+  tool: unknown,
+  args: Record<string, unknown> | undefined,
+  blocklist: readonly string[],
+): string | null {
+  if (blocklist.length === 0) return null;
+  if (tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || tool === 'get_app_state') {
+    return matchBlockedUiTreeApp([optionalStringValue(args?.app)], blocklist);
+  }
+  if (tool === 'action_batch' && Array.isArray(args?.steps)) {
+    const topApp = optionalStringValue(args.app) ?? optionalStringValue(args.expectedApp);
+    for (const step of args.steps) {
+      if (!isPlainRecord(step)) continue;
+      if (step.tool !== COMPUTER_USE_ACCESSIBILITY_TREE_TOOL && step.tool !== 'get_app_state') continue;
+      const stepArgs = isPlainRecord(step.arguments) ? step.arguments : undefined;
+      const matched = matchBlockedUiTreeApp([optionalStringValue(stepArgs?.app) ?? topApp], blocklist);
+      if (matched) return matched;
+    }
+  }
+  return null;
+}
+
+function downgradeLegacyBlockedReturnState(
+  frame: ComputerUseFrame,
+  blocklist: readonly string[],
+): ComputerUseFrame {
+  const args = frame.arguments;
+  if (!args || blocklist.length === 0) return frame;
+  const rawReturnState = typeof args.returnStateAfter === 'string' ? args.returnStateAfter : undefined;
+  const effectiveReturnState = rawReturnState ?? (frame.tool === 'action_batch' ? 'app_state' : 'none');
+  if (effectiveReturnState !== 'app_state' && effectiveReturnState !== 'snapshot') return frame;
+  const candidates: Array<string | undefined> = [
+    optionalStringValue(args.app),
+    optionalStringValue(args.expectedApp),
+  ];
+  if (frame.tool === 'action_batch' && Array.isArray(args.steps)) {
+    for (const step of args.steps) {
+      if (!isPlainRecord(step) || !isPlainRecord(step.arguments)) continue;
+      const stepApp = optionalStringValue(step.arguments.app);
+      if (stepApp) candidates.push(stepApp);
+    }
+  }
+  const explicitHit = matchBlockedUiTreeApp(candidates, blocklist);
+  if (!explicitHit) return frame;
+  return {
+    ...frame,
+    arguments: {
+      ...args,
+      returnStateAfter: 'none',
+    },
+  };
+}
+
 export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatcher) {
-  const routes = new Hono<{ Bindings: Env }>();
+  const routes = new Hono<{ Bindings: Env; Variables: { userId?: string; authServerId?: string } }>();
+
+  routes.get('/ui-tree-blocklist', async (c) => {
+    const auth = await resolveAuth(c);
+    if (!auth) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 401);
+    if (auth.nodeRole === NODE_ROLE.CONTROLLED) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 403);
+    const { apps, revision } = await readUiTreeBlocklistSnapshot(c.env.DB, auth.userId);
+    return c.json({
+      ok: true,
+      apps,
+      defaults: [...DEFAULT_UI_TREE_BLOCKLIST_APPS],
+      ...(revision !== undefined ? { revision } : {}),
+    });
+  });
+
+  routes.put('/ui-tree-blocklist', async (c) => {
+    const auth = await resolveAuth(c);
+    if (!auth) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 401);
+    if (auth.nodeRole === NODE_ROLE.CONTROLLED) return c.json({ error: COMPUTER_USE_HTTP_REASON.SCOPED_AUTH }, 403);
+    if (auth.serverId) {
+      c.set('userId', auth.userId);
+      c.set('authServerId', auth.serverId);
+      const caller = await resolveDaemonCallerAuthority(c, { denyParticipant: true });
+      if (!caller.ok) return daemonScopeFailure(c, caller);
+    }
+    const body = (await c.req.json().catch(() => null)) as unknown;
+    if (!isPlainRecord(body)) {
+      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: 'request body must be a JSON object' }, 400);
+    }
+    for (const key of Object.keys(body)) {
+      if (key !== 'action' && key !== 'apps') {
+        return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: `unknown argument: ${key}` }, 400);
+      }
+    }
+    const action = body.action;
+    if (typeof action !== 'string' || !(UI_TREE_BLOCKLIST_ACTION_LIST as readonly string[]).includes(action)) {
+      return c.json({
+        error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST,
+        message: `action must be one of ${UI_TREE_BLOCKLIST_ACTION_LIST.join(', ')}`,
+      }, 400);
+    }
+    const mutationApps = body.apps;
+    if (mutationApps !== undefined && !Array.isArray(mutationApps)) {
+      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: 'apps must be an array of app names' }, 400);
+    }
+    const applyWithDb = async (tx: Database) => {
+      const raw = await getUserPref(tx, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY);
+      const current = parseStoredUiTreeBlocklistPref(raw);
+      const mutated = applyUiTreeBlocklistMutation(current, {
+        action: action as UiTreeBlocklistAction,
+        ...(mutationApps !== undefined ? { apps: mutationApps as readonly string[] } : {}),
+      });
+      if (!mutated.ok) return mutated;
+      const serialized = JSON.stringify(serializeUiTreeBlocklistPref(mutated.apps));
+      await setUserPref(tx, auth.userId, COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY, serialized);
+      const revision = await allocateUiTreeBlocklistRevision(tx, auth.userId);
+      return { ...mutated, revision };
+    };
+    const outcome = await withOwnerUiTreeBlocklistLock(auth.userId, async () => {
+      const result = await withOwnerUiTreeBlocklistTransaction(c.env.DB, auth.userId, applyWithDb);
+      if (!result.ok) return result;
+      const persistedPayload = serializeUiTreeBlocklistPref(result.apps);
+      broadcastUserPrefChangedToBrowsers(
+        auth.userId,
+        COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+        persistedPayload,
+        result.revision,
+      );
+      return result;
+    });
+    if (!outcome.ok) {
+      return c.json({ error: COMPUTER_USE_HTTP_REASON.INVALID_REQUEST, message: outcome.error }, 400);
+    }
+    if (typeof daemonPodRebalancer.publishSupervisionDefaultsPush === 'function') {
+      await daemonPodRebalancer.publishSupervisionDefaultsPush(c.env.DB, {
+        userId: auth.userId,
+        serverIds: [],
+        broadcastUiTreeBlocklistPref: true,
+      }).catch(() => false);
+    }
+    return c.json({
+      ok: true,
+      apps: outcome.apps,
+      added: outcome.added,
+      removed: outcome.removed,
+      defaults: [...DEFAULT_UI_TREE_BLOCKLIST_APPS],
+      revision: outcome.revision,
+    });
+  });
 
   routes.post('/', async (c) => {
     const auth = await resolveAuth(c);
@@ -178,16 +358,37 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
 
     const correlationId = randomBytes(16).toString('hex');
     const v = validateComputerUseFrame({ type: DAEMON_COMMAND_TYPES.COMPUTER_USE, ...(body ?? {}), correlationId });
-    if (!v.ok) return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+    const rawTool = body?.tool;
+    const rawArgs = isPlainRecord(body?.arguments) ? body.arguments : undefined;
+    const rawTimeoutMs = body?.timeoutMs;
+    const rawResourceOwner = body?.resourceOwner;
+    const preflightBatchCandidate = !v.ok
+      && rawTool === 'action_batch'
+      && rawArgs !== undefined
+      && Array.isArray(rawArgs.steps)
+      && utf8ByteLength(JSON.stringify(rawArgs)) <= COMPUTER_USE_MAX_ARGUMENT_BYTES
+      && (rawTimeoutMs === undefined || (
+        typeof rawTimeoutMs === 'number'
+        && Number.isInteger(rawTimeoutMs)
+        && rawTimeoutMs >= COMPUTER_USE_MIN_TIMEOUT_MS
+        && rawTimeoutMs <= computerUseMaxTimeoutMs('action_batch')
+      ))
+      && (rawResourceOwner === undefined || isSessionResourceOwnerIdentity(rawResourceOwner))
+      && isUiTreeBatchPreflightCandidate(rawTool, rawArgs);
+    if (!v.ok && !preflightBatchCandidate) {
+      return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+    }
 
+    const effectiveTool = v.ok ? v.value.tool : 'action_batch';
+    const effectiveArgs = v.ok ? v.value.arguments : rawArgs;
     const now = Date.now();
-    const isUnlockScreen = v.value.tool === COMPUTER_USE_UNLOCK_SCREEN_TOOL;
+    const isUnlockScreen = effectiveTool === COMPUTER_USE_UNLOCK_SCREEN_TOOL;
     const payloadSummary = describeActionPayload(
-      JSON.stringify({ tool: v.value.tool, arguments: v.value.arguments ?? null }),
+      JSON.stringify({ tool: effectiveTool, arguments: effectiveArgs ?? null }),
     );
     // The verb decides: reading the screen is VIEW; a shell, a click, a keystroke, a navigation is EXECUTE-class
     // (shared/machine-access-policy.ts). What is typed or run is never logged: a hash and a length.
-    const action = machineActionForComputerUseTool(v.value.tool);
+    const action = machineActionForComputerUseTool(effectiveTool);
     const admissionInput = {
       token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
       signingKey: c.env.JWT_SIGNING_KEY,
@@ -270,6 +471,60 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
         return denyUnlockScreen('target_auto_unlock_not_configured');
       }
     }
+    const blocklistOwnerUserId = operational.target.user_id ?? auth.userId;
+    const targetCaps = validateControlledNodeCapabilities(operational.target.controlled_capabilities);
+    const targetSupportsUiTreeBlocklist = targetCaps.ok
+      && targetCaps.value.includes(CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY);
+    const hasDesktopCaptureCapability = targetCaps.ok && targetCaps.value.some((cap) => (
+      cap === REMOTE_DESKTOP_CAPABILITY || DESKTOP_CAPTURE_CAPABILITIES.includes(cap)
+    ));
+    const isKvmOcuTool = (KVM_OCU_TOOLS as readonly string[]).includes(effectiveTool);
+    const requestedReturnState = typeof effectiveArgs?.returnStateAfter === 'string'
+      ? effectiveArgs.returnStateAfter
+      : undefined;
+    const requestsUiReturnState = requestedReturnState === 'app_state' || requestedReturnState === 'snapshot';
+    const isHeadlessKvmTarget = targetCaps.ok
+      && targetCaps.value.includes(KVM_CAPABILITY.AIKVM)
+      && !targetSupportsUiTreeBlocklist
+      && !hasDesktopCaptureCapability;
+    // Headless KVM nodes have no OS accessibility tree; desktop/mixed-capability
+    // nodes (Windows, Linux X11/PipeWire, macOS SCK), non-KVM tools (UI-tree /
+    // action_batch), and requests asking for app_state/snapshot returnStateAfter
+    // always keep full blocklist checks and legacy downgrade protection.
+    const skipUiTreeBlocklist = isUnlockScreen
+      || (isHeadlessKvmTarget && isKvmOcuTool && !requestsUiReturnState);
+    let outboundFrame: ComputerUseFrame;
+    if (!skipUiTreeBlocklist) {
+      const rawBlocklist = await getUserPref(
+        c.env.DB,
+        blocklistOwnerUserId,
+        COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
+      );
+      const blocklist = parseStoredUiTreeBlocklistPref(rawBlocklist);
+      const preflightBlockedApp = findPreflightBlockedUiTreeApp(effectiveTool, effectiveArgs, blocklist);
+      if (preflightBlockedApp) {
+        return c.json(encodeComputerUseHttpEnvelope('tool_error', {
+          correlationId,
+          ok: false,
+          tool: effectiveTool,
+          content: [{ type: 'text', text: formatUiTreeAppBlockedMessage(preflightBlockedApp) }],
+          durationMs: 0,
+          error: formatUiTreeAppBlockedError(preflightBlockedApp),
+        }));
+      }
+      if (!v.ok) {
+        return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+      }
+      outboundFrame = targetSupportsUiTreeBlocklist
+        ? { ...v.value, uiTreeBlocklist: blocklist }
+        : downgradeLegacyBlockedReturnState(v.value, blocklist);
+    } else {
+      if (!v.ok) {
+        return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+      }
+      outboundFrame = v.value;
+    }
+
     const requiresExecuteAudit = machineActionRequiresExecute(action);
     let auditHandle: MachineExecAuditHandle | undefined;
     if (requiresExecuteAudit) {
@@ -364,7 +619,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     let dispatch: { online: boolean; result?: ComputerUseResult };
     try {
       const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
-      dispatch = await dispatchToTarget(targetId, v.value, computerUseRelayDeadlineMs(v.value));
+      dispatch = await dispatchToTarget(targetId, outboundFrame, computerUseRelayDeadlineMs(outboundFrame));
     } catch {
       if (requiresExecuteAudit) {
         settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {

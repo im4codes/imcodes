@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import StreamingSpeechPlugin
 
@@ -1588,5 +1589,36 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertEqual(SpeechLogErrorCategory.classify("Microphone audio configuration recovery exhausted"), .audioConfigRecoveryExhausted)
         XCTAssertEqual(SpeechLogErrorCategory.classify("Offline speech model missing"), .modelError)
         XCTAssertEqual(SpeechLogErrorCategory.classify("arbitrary user detail xyz"), .recognitionError)
+    }
+
+    func testSystemPcmResolveLocaleNormalizesZhHansZhHantAndBaseLanguages() {
+        let supported: Set<String> = ["zh-CN", "zh-TW", "en-US", "ja-JP"]
+        XCTAssertEqual(
+            StreamingSpeechSystemPcmHelper.resolveLocale(from: "zh-Hans", supportedIdentifiers: supported).identifier,
+            "zh-CN"
+        )
+        XCTAssertEqual(
+            StreamingSpeechSystemPcmHelper.resolveLocale(from: "zh_Hans_CN", supportedIdentifiers: supported).identifier,
+            "zh-CN"
+        )
+        XCTAssertEqual(
+            StreamingSpeechSystemPcmHelper.resolveLocale(from: "zh-Hant", supportedIdentifiers: supported).identifier,
+            "zh-TW"
+        )
+        XCTAssertEqual(
+            StreamingSpeechSystemPcmHelper.resolveLocale(from: "en_us", supportedIdentifiers: supported).identifier,
+            "en-US"
+        )
+        XCTAssertEqual(
+            StreamingSpeechSystemPcmHelper.resolveLocale(from: "ja", supportedIdentifiers: supported).identifier,
+            "ja-JP"
+        )
+        let buffer = StreamingSpeechSystemPcmHelper.makeFloatPcmBuffer(
+            from: [Float](repeating: 0.25, count: Int(StreamingSpeechSystemPcmHelper.targetSampleRate * 65))
+        )
+        XCTAssertEqual(
+            buffer?.frameLength,
+            AVAudioFrameCount(StreamingSpeechSystemPcmHelper.targetSampleRate * StreamingSpeechSystemPcmHelper.maxDurationSeconds)
+        )
     }
 }

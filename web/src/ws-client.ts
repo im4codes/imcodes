@@ -4,7 +4,12 @@
  */
 import type { TerminalDiff } from './types.js';
 import type { TransportPendingMessageEntry } from './transport-queue.js';
-import { apiFetch, ApiError, applyRemoteUserPrefChanged, getServerAccountUserId } from './api.js';
+import { apiFetch, ApiError, applyRemoteUserPrefChanged, getApiBaseUrl, getServerAccountUserId } from './api.js';
+import {
+  normalizeRelayOrigin,
+  relayApiFetch,
+  requestExternalRelayWsTicket,
+} from './multi-relay.js';
 import { USER_PREF_CHANGED_WS_TYPE, type UserPrefChangedWsMessage } from '@shared/non-developer-mode.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
@@ -129,6 +134,7 @@ import {
   clampMachineTerminalDims,
 } from './controlled-node-terminal.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
+import { SESSION_CONTROL_RPC_MSG } from '@shared/session-mcp-control.js';
 
 export type MessageHandler = (msg: ServerMessage) => void;
 export type SessionMessageHandler = (msg: ServerMessage) => void;
@@ -341,6 +347,7 @@ export type ServerMessage =
   | { type: typeof SUBSESSION_CREATED_BATCH_MSG; items: Array<Extract<ServerMessage, { type: 'subsession.created' }>> }
   | { type: 'subsession.sync'; id: string; sessionName?: string; sessionInstanceId?: string; runtimeEpoch?: string; activityGeneration?: import('../../shared/session-activity-types.js').ActivityGenerationLike; state?: string; cwd?: string; label?: string; ccPresetId?: string | null; requestedModel?: string | null; activeModel?: string | null; providerId?: string | null; contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace'] | null; contextNamespaceDiagnostics?: string[] | null; contextRemoteProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextLocalProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextRetryExhausted?: boolean | null; contextSharedPolicyOverride?: import('../../shared/context-types.js').SharedScopePolicyOverride | null; transportConfig?: Record<string, unknown> | null; supervisionHeartbeat?: import('../../shared/supervision-heartbeat.js').SupervisionHeartbeatSnapshot | null; qwenModel?: string | null; codexAvailableModels?: string[] | null; modelDisplay?: string | null; planLabel?: string | null; permissionLabel?: string | null; quotaLabel?: string | null; quotaUsageLabel?: string | null; quotaMeta?: import('../../shared/provider-quota.js').ProviderQuotaMeta | null; codexCreditsBalance?: string | null; codexCreditsHasCredits?: boolean | null; codexCreditsUnlimited?: boolean | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null; transportPendingMessageEntries?: TransportPendingMessageEntry[]; queueEpoch?: string; queueAuthorityId?: string; failedMessageEntries?: TransportPendingMessageEntry[]; pendingMessageVersion?: number; transportPendingMessageVersion?: number }
   | { type: 'subsession.removed'; id: string; sessionName: string }
+  | { type: typeof SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED; id: string; sessionName: string; label: string | null }
   | { type: typeof P2P_MSG.RUN_STARTED; runId: string; session: string }
   | { type: typeof P2P_MSG.CANCEL_RESPONSE; runId: string; ok: boolean }
   | { type: typeof P2P_MSG.STATUS_RESPONSE; requestId: string; runId?: string; run?: any; runs?: any[]; error?: string }
@@ -798,14 +805,33 @@ export class WsClient {
   /** IDs sent by flushPendingMachineTerminalCloses so out-of-panel storage cleanup avoids duplicate CLOSE frames. */
   private recentlyFlushedMachineTerminalCloses = new Set<string>();
 
+  private readonly externalRelayOrigin: string | null;
+  private readonly invalidExternalRelayOrigin: boolean;
+
   constructor(
     baseUrl: string,
     serverId: string,
-    options: { shareTarget?: ShareTarget | null; accountUserId?: string | null } = {},
+    options: {
+      shareTarget?: ShareTarget | null;
+      accountUserId?: string | null;
+      externalRelayOrigin?: string | null;
+    } = {},
   ) {
     this.baseUrl = baseUrl;
     this.serverId = serverId;
     this.shareTarget = options.shareTarget ?? null;
+    if (
+      options.externalRelayOrigin === undefined
+      || options.externalRelayOrigin === null
+      || (typeof options.externalRelayOrigin === 'string' && !options.externalRelayOrigin.trim())
+    ) {
+      this.externalRelayOrigin = null;
+      this.invalidExternalRelayOrigin = false;
+    } else {
+      const normalized = normalizeRelayOrigin(options.externalRelayOrigin);
+      this.externalRelayOrigin = normalized;
+      this.invalidExternalRelayOrigin = normalized === null;
+    }
     if (options.accountUserId !== undefined) {
       this.explicitAccountUserId = typeof options.accountUserId === 'string'
         ? (options.accountUserId.trim() || null)
@@ -817,6 +843,16 @@ export class WsClient {
     }
   }
 
+  private isExternalRelaySocket(): boolean {
+    if (this.invalidExternalRelayOrigin) return true;
+    const primaryOrigin = normalizeRelayOrigin(getApiBaseUrl());
+    return Boolean(this.externalRelayOrigin && (!primaryOrigin || this.externalRelayOrigin !== primaryOrigin));
+  }
+
+  getExternalRelayOrigin(): string | null {
+    return this.externalRelayOrigin;
+  }
+
   getExplicitAccountUserId(): string | null | undefined {
     return this.explicitAccountUserId;
   }
@@ -824,6 +860,9 @@ export class WsClient {
   getAccountUserId(): string | null {
     if (this.explicitAccountUserId !== undefined) {
       return this.explicitAccountUserId;
+    }
+    if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+      return this.accountUserId ?? null;
     }
     return this.accountUserId ?? getServerAccountUserId(this.serverId);
   }
@@ -1752,11 +1791,11 @@ export class WsClient {
     return true;
   }
 
-  sendMachineTerminalResize(terminalId: string, cols: number, rows: number): void {
+  sendMachineTerminalResize(terminalId: string, cols: number, rows: number, force = false): void {
     if (!this._connected) return;
     const clamped = clampMachineTerminalDims(cols, rows);
     const key = `${clamped.cols}x${clamped.rows}`;
-    if (this.lastSentMachineResize.get(terminalId) === key) return;
+    if (!force && this.lastSentMachineResize.get(terminalId) === key) return;
     this.lastSentMachineResize.set(terminalId, key);
     this.send({
       type: MACHINE_TERMINAL_MSG.RESIZE,
@@ -1855,15 +1894,27 @@ export class WsClient {
 
   async cloneSessionGroup(payload: Omit<SessionGroupCloneRequest, 'type'>): Promise<void> {
     if (payload.serverId && payload.sourceMainSessionName) {
-      await apiFetch(`/api/server/${encodeURIComponent(payload.serverId)}/sessions/${encodeURIComponent(payload.sourceMainSessionName)}/group-clone`, {
-        method: 'POST',
-        body: JSON.stringify({
-          idempotencyKey: payload.idempotencyKey,
-          ...(payload.targetProjectName !== undefined ? { targetProjectName: payload.targetProjectName } : {}),
-          ...(payload.cwdOverride !== undefined ? { cwdOverride: payload.cwdOverride } : {}),
-          ...(payload.gitRemoteUrl !== undefined ? { gitRemoteUrl: payload.gitRemoteUrl } : {}),
-        }),
+      if (this.invalidExternalRelayOrigin) {
+        throw new Error('invalid_external_relay_origin');
+      }
+      const path = `/api/server/${encodeURIComponent(payload.serverId)}/sessions/${encodeURIComponent(payload.sourceMainSessionName)}/group-clone`;
+      const body = JSON.stringify({
+        idempotencyKey: payload.idempotencyKey,
+        ...(payload.targetProjectName !== undefined ? { targetProjectName: payload.targetProjectName } : {}),
+        ...(payload.cwdOverride !== undefined ? { cwdOverride: payload.cwdOverride } : {}),
+        ...(payload.gitRemoteUrl !== undefined ? { gitRemoteUrl: payload.gitRemoteUrl } : {}),
       });
+      const accountUserId = this.getExplicitAccountUserId();
+      const opts = {
+        method: 'POST',
+        body,
+        ...(accountUserId !== undefined ? { accountUserId } : {}),
+      };
+      if (this.isExternalRelaySocket() && this.externalRelayOrigin) {
+        await relayApiFetch(this.externalRelayOrigin, path, opts);
+      } else {
+        await apiFetch(path, opts);
+      }
       return;
     }
     this.send({ type: SESSION_GROUP_CLONE_MSG.START, ...payload });
@@ -2851,7 +2902,23 @@ export class WsClient {
     const generation = ++this.socketGeneration;
     this.installVisibilityListener();
 
-    const wsUrl = this.baseUrl
+    if (this.invalidExternalRelayOrigin) {
+      this._connecting = false;
+      this.attemptStartedAt = 0;
+      this.wsOpenStartedAt = 0;
+      this.dispatch({
+        type: 'session.event',
+        event: 'connect_error',
+        session: '',
+        state: 'error',
+        reason: 'ws_ticket_failed',
+      });
+      return;
+    }
+
+    const isExternalRelay = this.isExternalRelaySocket();
+    const effectiveBaseUrl = isExternalRelay ? this.externalRelayOrigin! : this.baseUrl;
+    const wsUrl = effectiveBaseUrl
       .replace(/^http/, 'ws')
       .replace(/\/$/, '');
 
@@ -2870,22 +2937,40 @@ export class WsClient {
         this.wsTicketTimer = ticketTimer;
       });
       const ticketAccountUserId = this.getExplicitAccountUserId();
+      const ticketPromise = isExternalRelay
+        ? (this.shareTarget
+            ? relayApiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>(
+                this.externalRelayOrigin!,
+                '/api/shares/ws-ticket',
+                {
+                  method: 'POST',
+                  body: JSON.stringify({ target: this.shareTarget }),
+                  signal: ticketAbort.signal,
+                  timeoutMs: false,
+                },
+              )
+            : requestExternalRelayWsTicket(
+                this.externalRelayOrigin!,
+                this.serverId,
+                ticketAbort.signal,
+              ))
+        : (this.shareTarget
+            ? apiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>('/api/shares/ws-ticket', {
+                method: 'POST',
+                body: JSON.stringify({ target: this.shareTarget }),
+                signal: ticketAbort.signal,
+                timeoutMs: false,
+                ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
+              })
+            : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
+                method: 'POST',
+                body: JSON.stringify({ serverId: this.serverId }),
+                signal: ticketAbort.signal,
+                timeoutMs: false,
+                ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
+              }));
       const data = await Promise.race<{ ticket: string; claims?: ShareScopedTicketClaims }>([
-        this.shareTarget
-          ? apiFetch<{ ticket: string; claims?: ShareScopedTicketClaims }>('/api/shares/ws-ticket', {
-            method: 'POST',
-            body: JSON.stringify({ target: this.shareTarget }),
-            signal: ticketAbort.signal,
-            timeoutMs: false,
-            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
-          })
-          : apiFetch<{ ticket: string }>('/api/auth/ws-ticket', {
-            method: 'POST',
-            body: JSON.stringify({ serverId: this.serverId }),
-            signal: ticketAbort.signal,
-            timeoutMs: false,
-            ...(ticketAccountUserId !== undefined ? { accountUserId: ticketAccountUserId } : {}),
-          }),
+        ticketPromise,
         ticketTimeout,
       ]);
       ticket = data.ticket;
@@ -3641,6 +3726,9 @@ export class WsClient {
 
   private dispatch(msg: ServerMessage): void {
     if (msg.type === USER_PREF_CHANGED_WS_TYPE) {
+      if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+        return;
+      }
       const socketAccountUserId = this.getAccountUserId();
       applyRemoteUserPrefChanged(msg.key, msg.value, {
         revision: typeof msg.revision === 'number' ? msg.revision : undefined,
@@ -3690,7 +3778,7 @@ export class WsClient {
       if (reqId && (msg.type === MACHINE_TERMINAL_MSG.OPENED || msg.type === MACHINE_TERMINAL_MSG.ERROR)) {
         this.machineTerminalRequestToId.delete(reqId);
       }
-      if (msg.type === MACHINE_TERMINAL_MSG.EXIT && targetTerminalId) {
+      if ((msg.type === MACHINE_TERMINAL_MSG.EXIT || msg.type === MACHINE_TERMINAL_MSG.OPENED) && targetTerminalId) {
         this.lastSentMachineResize.delete(targetTerminalId);
       }
       const targetedMt = targetTerminalId ? this.machineTerminalHandlers.get(targetTerminalId) : undefined;

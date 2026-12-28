@@ -87,13 +87,15 @@ export function setRemoteDesktopPendingRouteCancellationDispatcher(
   pendingRouteCancellationDispatcher = dispatcher;
 }
 
-async function dispatchPrivacyCommand(command: RemoteDesktopManagementPrivacyCommand): Promise<void> {
+async function dispatchPrivacyCommand(command: RemoteDesktopManagementPrivacyCommand): Promise<boolean> {
+  if (!privacyCommandDispatcher) return false;
   try {
-    await privacyCommandDispatcher?.(command);
+    return Boolean(await privacyCommandDispatcher(command));
   } catch {
     // Delivery is deliberately not part of the authority transaction. A send
     // failure must leave the durable admission gate closed; deadline recovery
     // is safer than rolling back into an open gate after route classification.
+    return false;
   }
 }
 
@@ -1246,16 +1248,31 @@ export async function endManagementWebPrivacy(
  */
 export async function endSignedShellPrivacy(
   db: Database,
-  input: { hostId: string; epochId: string; revision: number; now: number },
+  input: {
+    hostId: string;
+    epochId: string;
+    revision: number;
+    now: number;
+    expectedExecutionServerId?: string;
+  },
 ): Promise<PrivacyState> {
   const result = await db.transaction(async (tx) => {
     const row = await lockPrivacyRowTx(tx, input.hostId);
     if (!row || row.epoch_id !== input.epochId || row.revision !== input.revision) {
       throw new PrivacyBarrierError(PRIVACY_REFUSAL.EPOCH_MISMATCH);
     }
-    if (row.phase !== PHASE.ACTIVE
+    if (input.expectedExecutionServerId && row.execution_server_id !== input.expectedExecutionServerId) {
+      throw new PrivacyBarrierError(PRIVACY_REFUSAL.WRONG_POD);
+    }
+    if ((row.phase !== PHASE.ACTIVE && row.phase !== PHASE.ENDING)
       || row.presentation_source !== REMOTE_DESKTOP_PRESENTATION_SOURCE.SIGNED_SHELL) {
       throw new PrivacyBarrierError(PRIVACY_REFUSAL.NOT_SHIELDED);
+    }
+    if (row.phase === PHASE.ENDING) {
+      // Idempotent redelivery of END for the exact same persisted epoch/revision
+      // after a transient non-owning pod / delivery failure while keeping the
+      // durable admission gate fail-closed.
+      return { state: toState(row), dispatch: true };
     }
     const routes = parseRoutes(row.route_snapshot);
     if (routes.length === 0 && row.worker_generation === null) {
@@ -1286,7 +1303,7 @@ export async function endSignedShellPrivacy(
   if (result.dispatch
     && result.state.executionServerId !== null
     && result.state.daemonGeneration !== null) {
-    await dispatchPrivacyCommand({
+    const dispatched = await dispatchPrivacyCommand({
       executionServerId: result.state.executionServerId,
       daemonGeneration: result.state.daemonGeneration,
       message: {
@@ -1297,6 +1314,9 @@ export async function endSignedShellPrivacy(
         freshFrameWorkerGeneration: Math.max(1, (result.state.workerGeneration ?? 0) + 1),
       },
     });
+    if (!dispatched && privacyCommandDispatcher) {
+      throw new PrivacyBarrierError(PRIVACY_REFUSAL.WRONG_POD);
+    }
   }
   return result.state;
 }

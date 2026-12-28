@@ -176,6 +176,7 @@ export function KvmRemoteDesktopView({
   }));
 
   const [storedZoom] = useState(() => loadRemoteDesktopZoomPreference(machine.serverId));
+  const [loadedZoomServerId, setLoadedZoomServerId] = useState(machine.serverId);
   const [rawViewScale, setRawViewScale] = useState<'fit' | 'actual'>(() => storedZoom?.viewScale ?? 'fit');
   const [mobileDevice, setMobileDevice] = useState(() => isMobileDevice());
   useEffect(() => subscribeDeviceLayoutChange(() => setMobileDevice(isMobileDevice()), { includeResize: false }), []);
@@ -274,10 +275,19 @@ export function KvmRemoteDesktopView({
     && effectiveCaps.aikvm
     && effectiveCaps.hid,
   );
+  const inputEnabledRef = useRef(inputEnabled);
+  inputEnabledRef.current = inputEnabled;
+  const clearTouchRingDrag = useCallback(() => {
+    const existing = ringDragRef.current;
+    if (existing?.longPressTimer) clearTimeout(existing.longPressTimer);
+    ringDragRef.current = null;
+    setTouchRingArmed(false);
+  }, []);
   const effectiveMenuBarHidden = menuBarHidden ?? false;
 
   const deviceControls = useKvmDeviceControls({
     serverId: machine.serverId,
+    accountUserId: machine.accountUserId,
     ws,
     msdAllowedByDevice,
     atxAllowedByDevice,
@@ -336,17 +346,35 @@ export function KvmRemoteDesktopView({
     machine.accountUserId,
     Boolean(machine.accountBadge),
   );
+  const accountUserId = accountScope?.accountUserId ?? null;
+  const hasMountedClientRef = useRef(false);
 
   useEffect(() => {
     onMobileKeyboardOpenChange?.(mobileTextOpen);
   }, [mobileTextOpen, onMobileKeyboardOpenChange]);
 
   useEffect(() => {
+    if (loadedZoomServerId === machine.serverId) return;
+    const savedZoom = loadRemoteDesktopZoomPreference(machine.serverId);
+    setRawViewScale(savedZoom?.viewScale ?? 'fit');
+    setViewport(
+      savedZoom
+        ? {
+            ...INITIAL_REMOTE_DESKTOP_VIEWPORT,
+            scale: Math.max(REMOTE_DESKTOP_MIN_ZOOM, Math.min(REMOTE_DESKTOP_MAX_ZOOM, savedZoom.scale)),
+          }
+        : INITIAL_REMOTE_DESKTOP_VIEWPORT,
+    );
+    setLoadedZoomServerId(machine.serverId);
+  }, [loadedZoomServerId, machine.serverId]);
+
+  useEffect(() => {
+    if (loadedZoomServerId !== machine.serverId) return;
     saveRemoteDesktopZoomPreference(machine.serverId, {
       viewScale,
       scale: viewport.scale,
     });
-  }, [machine.serverId, viewScale, viewport.scale]);
+  }, [loadedZoomServerId, machine.serverId, viewScale, viewport.scale]);
 
   useEffect(() => {
     setTargetOsPref(loadKvmTargetOsPreference(machine.serverId));
@@ -354,11 +382,44 @@ export function KvmRemoteDesktopView({
   }, [machine.serverId]);
 
   useEffect(() => {
+    const initialCodec = loadKvmCodecPreference(machine.serverId) ?? KVM_VIDEO_CODEC.H264;
+    const initialCaps = (machine.capabilities ?? []).filter((c): c is typeof c & string => typeof c === 'string') as never[];
+    if (hasMountedClientRef.current) {
+      setHeldModifiers([]);
+      clearTouchRingDrag();
+      setSnapshot({
+        connectionState: 'connecting',
+        streamState: KVM_STREAM_STATE.IDLE,
+        capabilities: initialCaps,
+        hasLiveCapabilities: false,
+        requestedCodec: initialCodec,
+        targetOs: null,
+        width: 0,
+        height: 0,
+        fps: 0,
+        measuredFps: 0,
+        bitrateBps: 0,
+        bytesSent: 0,
+        bytesReceived: 0,
+        totalBytes: 0,
+        droppedFrames: 0,
+        rttMs: null,
+        connectedAt: null,
+        firstFramePresented: false,
+        codecFallbackReason: null,
+        error: null,
+        message: null,
+        reconnectAttempt: 0,
+        reconnectCount: 0,
+      });
+    } else {
+      hasMountedClientRef.current = true;
+    }
     const deps: KvmClientDeps = {
       serverId: machine.serverId,
       ...(accountScope?.accountUserId !== undefined ? { accountUserId: accountScope.accountUserId } : {}),
-      initialCapabilities: (machine.capabilities ?? []).filter((c): c is typeof c & string => typeof c === 'string') as never[],
-      initialCodec: loadKvmCodecPreference(machine.serverId) ?? KVM_VIDEO_CODEC.H264,
+      initialCapabilities: initialCaps,
+      initialCodec,
       onSnapshot: (next) => setSnapshot(next),
       onAuthorityLost: () => onAuthorityLost?.(),
       onMsdEvent: (msg) => {
@@ -390,10 +451,11 @@ export function KvmRemoteDesktopView({
     return () => {
       activeMousePointersRef.current.clear();
       clearTrackedKeyboardState();
+      clearTouchRingDrag();
       client.dispose();
       if (clientRef.current === client) clientRef.current = null;
     };
-  }, [machine.serverId]);
+  }, [machine.serverId, accountUserId]);
 
   useEffect(() => {
     clientRef.current?.attachCanvas(canvasRef.current);
@@ -403,9 +465,11 @@ export function KvmRemoteDesktopView({
     if (!inputEnabled) {
       activeMousePointersRef.current.clear();
       clearTrackedKeyboardState();
+      clearTouchRingDrag();
+      setHeldModifiers([]);
       clientRef.current?.sendReleaseAll();
     }
-  }, [inputEnabled, clearTrackedKeyboardState]);
+  }, [inputEnabled, clearTrackedKeyboardState, clearTouchRingDrag]);
 
   useEffect(() => {
     if (wireModifiersDownRef.current.size > 0 || syntheticCommandControlRef.current) {
@@ -882,9 +946,18 @@ export function KvmRemoteDesktopView({
 
   const handleTouchRingDown = (event: PointerEvent) => {
     event.stopPropagation();
+    if (!inputEnabled) return;
+    if (ringDragRef.current?.longPressTimer) {
+      clearTimeout(ringDragRef.current.longPressTimer);
+    }
     (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
     const timer = setTimeout(() => {
-      if (!ringDragRef.current || ringDragRef.current.pointerId !== event.pointerId || ringDragRef.current.moved) return;
+      if (
+        !inputEnabledRef.current
+        || !ringDragRef.current
+        || ringDragRef.current.pointerId !== event.pointerId
+        || ringDragRef.current.moved
+      ) return;
       ringDragRef.current.firedRight = true;
       setTouchRingArmed(true);
       const norm = mapStagePointToNormalized(virtualMouse.x, virtualMouse.y);

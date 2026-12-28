@@ -7,6 +7,7 @@ import {
   type AgentSkillOpPhase,
   type AgentSkillsAction,
 } from '@shared/agent-skills.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
 
 export interface AgentSkillsRunResponseLike {
   ok: boolean;
@@ -39,6 +40,33 @@ const serverRefreshListeners = new Map<string, Set<() => void>>();
 const EMPTY_OPS: TrackedAgentSkillOp[] = [];
 const EMPTY_INSTALLED: ReadonlySet<string> = new Set();
 let opSeq = 0;
+let authCleanupRegistered = false;
+
+export function clearAllAgentSkillsStores(): void {
+  const opServers = Array.from(serverListeners.keys());
+  const installedServers = Array.from(serverRecentlyInstalledListeners.keys());
+  serverOps.clear();
+  serverRecentlyInstalled.clear();
+  for (const srv of opServers) {
+    const listeners = serverListeners.get(srv);
+    if (listeners) for (const listener of listeners) listener(EMPTY_OPS);
+  }
+  for (const srv of installedServers) {
+    const listeners = serverRecentlyInstalledListeners.get(srv);
+    if (listeners) for (const listener of listeners) listener(EMPTY_INSTALLED);
+  }
+}
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearAllAgentSkillsStores);
+}
+
+function scopedServerKey(serverId: string): string {
+  ensureAuthCleanup();
+  return `${getCurrentAuthScopeKey()}\0${serverId}`;
+}
 
 function nextOpId(): string {
   opSeq += 1;
@@ -86,13 +114,13 @@ export function findMatchingSkillOp(
 }
 
 function getOpsSnapshot(serverId: string): TrackedAgentSkillOp[] {
-  const map = serverOps.get(serverId);
+  const map = serverOps.get(scopedServerKey(serverId));
   if (!map || map.size === 0) return EMPTY_OPS;
   return Array.from(map.values()).sort((a, b) => a.startedAt - b.startedAt);
 }
 
 function emitServerOps(serverId: string): void {
-  const listeners = serverListeners.get(serverId);
+  const listeners = serverListeners.get(scopedServerKey(serverId));
   if (!listeners || listeners.size === 0) return;
   const snapshot = getOpsSnapshot(serverId);
   for (const listener of listeners) {
@@ -113,18 +141,19 @@ export function subscribeServerAgentSkillOps(
     listener(EMPTY_OPS);
     return () => {};
   }
-  let listeners = serverListeners.get(serverId);
+  const key = scopedServerKey(serverId);
+  let listeners = serverListeners.get(key);
   if (!listeners) {
     listeners = new Set();
-    serverListeners.set(serverId, listeners);
+    serverListeners.set(key, listeners);
   }
   listeners.add(listener);
   listener(getOpsSnapshot(serverId));
   return () => {
-    const current = serverListeners.get(serverId);
+    const current = serverListeners.get(key);
     if (!current) return;
     current.delete(listener);
-    if (current.size === 0) serverListeners.delete(serverId);
+    if (current.size === 0) serverListeners.delete(key);
   };
 }
 
@@ -140,12 +169,12 @@ export function useServerAgentSkillOps(serverId: string): TrackedAgentSkillOp[] 
 }
 
 function getInstalledSnapshot(serverId: string): ReadonlySet<string> {
-  const set = serverRecentlyInstalled.get(serverId);
+  const set = serverRecentlyInstalled.get(scopedServerKey(serverId));
   return set && set.size > 0 ? new Set(set) : EMPTY_INSTALLED;
 }
 
 function emitInstalled(serverId: string): void {
-  const listeners = serverRecentlyInstalledListeners.get(serverId);
+  const listeners = serverRecentlyInstalledListeners.get(scopedServerKey(serverId));
   if (!listeners || listeners.size === 0) return;
   const snapshot = getInstalledSnapshot(serverId);
   for (const listener of listeners) {
@@ -155,10 +184,11 @@ function emitInstalled(serverId: string): void {
 
 export function markServerSkillInstalled(serverId: string, targetKey: string): void {
   if (!serverId || !targetKey) return;
-  let set = serverRecentlyInstalled.get(serverId);
+  const key = scopedServerKey(serverId);
+  let set = serverRecentlyInstalled.get(key);
   if (!set) {
     set = new Set();
-    serverRecentlyInstalled.set(serverId, set);
+    serverRecentlyInstalled.set(key, set);
   }
   if (!set.has(targetKey)) {
     set.add(targetKey);
@@ -168,7 +198,7 @@ export function markServerSkillInstalled(serverId: string, targetKey: string): v
 
 export function clearServerSkillsRecentlyInstalled(serverId: string): void {
   if (!serverId) return;
-  if (serverRecentlyInstalled.delete(serverId)) {
+  if (serverRecentlyInstalled.delete(scopedServerKey(serverId))) {
     emitInstalled(serverId);
   }
 }
@@ -181,18 +211,19 @@ export function useServerRecentlyInstalledSkills(serverId: string): ReadonlySet<
       setKeys(EMPTY_INSTALLED);
       return;
     }
-    let listeners = serverRecentlyInstalledListeners.get(serverId);
+    const key = scopedServerKey(serverId);
+    let listeners = serverRecentlyInstalledListeners.get(key);
     if (!listeners) {
       listeners = new Set();
-      serverRecentlyInstalledListeners.set(serverId, listeners);
+      serverRecentlyInstalledListeners.set(key, listeners);
     }
     listeners.add(setKeys);
     setKeys(getInstalledSnapshot(serverId));
     return () => {
-      const current = serverRecentlyInstalledListeners.get(serverId);
+      const current = serverRecentlyInstalledListeners.get(key);
       if (!current) return;
       current.delete(setKeys);
-      if (current.size === 0) serverRecentlyInstalledListeners.delete(serverId);
+      if (current.size === 0) serverRecentlyInstalledListeners.delete(key);
     };
   }, [serverId]);
 
@@ -201,22 +232,23 @@ export function useServerRecentlyInstalledSkills(serverId: string): ReadonlySet<
 
 export function subscribeServerSkillRefresh(serverId: string, listener: () => void): () => void {
   if (!serverId) return () => {};
-  let listeners = serverRefreshListeners.get(serverId);
+  const key = scopedServerKey(serverId);
+  let listeners = serverRefreshListeners.get(key);
   if (!listeners) {
     listeners = new Set();
-    serverRefreshListeners.set(serverId, listeners);
+    serverRefreshListeners.set(key, listeners);
   }
   listeners.add(listener);
   return () => {
-    const current = serverRefreshListeners.get(serverId);
+    const current = serverRefreshListeners.get(key);
     if (!current) return;
     current.delete(listener);
-    if (current.size === 0) serverRefreshListeners.delete(serverId);
+    if (current.size === 0) serverRefreshListeners.delete(key);
   };
 }
 
 function notifyServerSkillRefresh(serverId: string): void {
-  const listeners = serverRefreshListeners.get(serverId);
+  const listeners = serverRefreshListeners.get(scopedServerKey(serverId));
   if (!listeners || listeners.size === 0) return;
   for (const listener of listeners) {
     listener();
@@ -240,10 +272,11 @@ export function startTrackedAgentSkillInstall<T extends AgentSkillsRunResponseLi
   if (!cleanServerId || !cleanSource) return Promise.resolve(null);
 
   const targetKey = getSkillInstallTargetKey(cleanSource, cleanName);
-  let ops = serverOps.get(cleanServerId);
+  const storeKey = scopedServerKey(cleanServerId);
+  let ops = serverOps.get(storeKey);
   if (!ops) {
     ops = new Map();
-    serverOps.set(cleanServerId, ops);
+    serverOps.set(storeKey, ops);
   }
 
   for (const existing of ops.values()) {
@@ -283,9 +316,9 @@ export function startTrackedAgentSkillInstall<T extends AgentSkillsRunResponseLi
         }) as T,
     )
     .then((result) => {
-      const current = serverOps.get(cleanServerId);
+      const current = serverOps.get(storeKey);
       if (current?.delete(opId)) {
-        if (current.size === 0) serverOps.delete(cleanServerId);
+        if (current.size === 0) serverOps.delete(storeKey);
         emitServerOps(cleanServerId);
       }
       if (result.ok) {
@@ -303,7 +336,8 @@ export function syncServerAgentSkillOps(
 ): { remoteFinished: boolean } {
   if (!serverId || !Array.isArray(activeOps)) return { remoteFinished: false };
 
-  const existing = serverOps.get(serverId);
+  const storeKey = scopedServerKey(serverId);
+  const existing = serverOps.get(storeKey);
   const next = new Map<string, TrackedAgentSkillOp>();
   const now = Date.now();
   let remoteFinished = false;
@@ -370,9 +404,9 @@ export function syncServerAgentSkillOps(
   }
 
   if (next.size === 0) {
-    if (serverOps.delete(serverId)) changed = true;
+    if (serverOps.delete(storeKey)) changed = true;
   } else {
-    serverOps.set(serverId, next);
+    serverOps.set(storeKey, next);
   }
 
   if (changed) emitServerOps(serverId);
@@ -384,7 +418,8 @@ export async function cancelTrackedAgentSkillOp(
   opId: string,
   cancelFn: (serverId: string, opId: string) => Promise<AgentSkillsRunResponseLike>,
 ): Promise<AgentSkillsRunResponseLike> {
-  const ops = serverOps.get(serverId);
+  const storeKey = scopedServerKey(serverId);
+  const ops = serverOps.get(storeKey);
   const existing = ops?.get(opId);
   if (existing && !existing.cancelling) {
     ops!.set(opId, { ...existing, cancelling: true });
@@ -394,13 +429,13 @@ export async function cancelTrackedAgentSkillOp(
   const res = await cancelFn(serverId, opId).catch(
     (): AgentSkillsRunResponseLike => ({ ok: false, error: AGENT_SKILLS_ERROR.DAEMON_OFFLINE, opId }),
   );
-  const current = serverOps.get(serverId);
+  const current = serverOps.get(storeKey);
   const latest = current?.get(opId);
   if (!latest) return res;
 
   if (res.ok) {
     current!.delete(opId);
-    if (current!.size === 0) serverOps.delete(serverId);
+    if (current!.size === 0) serverOps.delete(storeKey);
     emitServerOps(serverId);
   } else if (latest.cancelling) {
     current!.set(opId, { ...latest, cancelling: false });

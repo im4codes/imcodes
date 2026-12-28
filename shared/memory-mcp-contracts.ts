@@ -40,6 +40,8 @@ import {
   COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS,
   COMPUTER_USE_OUTCOMES,
   COMPUTER_USE_TOOLS,
+  UI_TREE_BLOCKLIST_ACTION_LIST,
+  UI_TREE_BLOCKLIST_MCP_TOOLS,
 } from './computer-use.js';
 import { FILE_TRANSFER_PATH_MAX_BYTES } from './transport/file-transfer.js';
 import {
@@ -119,6 +121,7 @@ import {
 } from './verification-machine.js';
 import { CALLBACK_MAX_METADATA_BYTES, CALLBACK_MAX_RELATED_TASK_ID_CHARS, CALLBACK_MAX_SOURCE_CHARS, CALLBACK_MAX_SUMMARY_CHARS, CALLBACK_MCP_TOOLS, CALLBACK_UPDATE_STATUSES } from './callback-types.js';
 import { COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
+import { QUICK_COLLAB_LIMITS, QUICK_COLLAB_MCP_TOOLS } from './quick-collab-agents.js';
 export {
   MEMORY_MCP_SEND_DELIVERY_MODES,
   type MemoryMcpSendDeliveryMode,
@@ -169,6 +172,8 @@ export const MEMORY_MCP_TOOL_NAMES = {
   SESSION_RESTART: 'session_restart',
   SESSION_CLOSE: 'session_close',
   SESSION_MODEL: 'session_model',
+  SESSION_RENAME: 'session_rename',
+  SESSION_CREATE: 'session_create',
   SEND_MESSAGE: 'send_message',
   SEND_IM_MESSAGE: 'send_im_message',
   SUPERVISION_TASK_START: 'supervision_task_start',
@@ -204,6 +209,8 @@ export const MEMORY_MCP_TOOL_NAMES = {
   FETCH_FILE_FROM_MACHINE: 'fetch_file_from_machine',
   COMPUTER_USE_DOCS: 'computer_use_docs',
   COMPUTER_USE_CALL: 'computer_use_call',
+  UI_TREE_BLOCKLIST_GET: UI_TREE_BLOCKLIST_MCP_TOOLS.GET,
+  UI_TREE_BLOCKLIST_SET: UI_TREE_BLOCKLIST_MCP_TOOLS.SET,
   CLOUD_DOCS: 'cloud_docs',
   PORT_FORWARD_OPEN: 'port_forward_open',
   PORT_FORWARD_LIST: 'port_forward_list',
@@ -219,6 +226,10 @@ export const MEMORY_MCP_TOOL_NAMES = {
   COLLAB_GET_TASK: COLLAB_MCP_TOOLS.GET_TASK,
   COLLAB_SEND: COLLAB_MCP_TOOLS.SEND,
   COLLAB_SESSION_HISTORY: COLLAB_MCP_TOOLS.SESSION_HISTORY,
+  QUICK_COLLAB_LIST: QUICK_COLLAB_MCP_TOOLS.LIST,
+  QUICK_COLLAB_ADD: QUICK_COLLAB_MCP_TOOLS.ADD,
+  QUICK_COLLAB_REMOVE: QUICK_COLLAB_MCP_TOOLS.REMOVE,
+  QUICK_COLLAB_SEND: QUICK_COLLAB_MCP_TOOLS.SEND,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -274,6 +285,8 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.SESSION_RESTART,
   MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
   MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
+  MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+  MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
   MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET,
@@ -302,6 +315,8 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET,
   MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
@@ -317,6 +332,10 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -375,6 +394,8 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS,
   MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET,
+  MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET,
   MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
   MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
@@ -389,6 +410,10 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.COLLAB_GET_TASK,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SEND,
   MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -447,6 +472,10 @@ export const MEMORY_MCP_SESSION_CLOSE_HOOK_PATH = '/session/close' as const;
 /** Local daemon ingress for the model tools (list / switch by exact session name). */
 export const MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH = '/session/models' as const;
 export const MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH = '/session/model' as const;
+/** Local daemon ingress for `session_rename` (sub-session or main session display label). */
+export const MEMORY_MCP_SESSION_RENAME_HOOK_PATH = '/session/rename' as const;
+/** Local daemon ingress for `session_create` (launch a new main session, Brain-only). */
+export const MEMORY_MCP_SESSION_CREATE_HOOK_PATH = '/session/create' as const;
 
 export const MEMORY_MCP_DISABLED_FLAGS = {
   MEMORY_SURFACE: MCP_FEATURE_FLAGS_BY_NAME.memorySurface,
@@ -1252,6 +1281,32 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     }),
     outputSchema: statusSchema,
   },
+  [MEMORY_MCP_TOOL_NAMES.SESSION_RENAME]: {
+    name: MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+    description: 'Rename session display label without changing canonical deck_* id (local or remote; remote requires Brain; null/empty clears).',
+    inputSchema: objectSchema({
+      target: stringSchema('Exact session name; defaults to caller locally.'),
+      label: { type: ['string', 'null'], description: 'Display label (max 128 chars, Unicode ok); null/empty clears.' },
+      targetServer: stringSchema('Remote server name or id.'),
+      targetServerId: stringSchema('Exact remote server id.'),
+    }, ['label']),
+    outputSchema: statusSchema,
+  },
+  [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: {
+    name: MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
+    description: 'Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).',
+    inputSchema: objectSchema({
+      project: stringSchema('Project name (sanitized to deck_<project>_brain).'),
+      dir: stringSchema('Absolute working directory.'),
+      agentType: stringSchema('Canonical SessionAgentType.'),
+      label: { type: ['string', 'null'], description: 'Display label (max 128 chars, Unicode ok).' },
+      model: stringSchema('Model id.'),
+      effort: stringSchema('Effort level.', { enum: [...TRANSPORT_EFFORT_LEVELS] }),
+      targetServer: stringSchema('Remote server name or id.'),
+      targetServerId: stringSchema('Exact remote server id.'),
+    }, ['project']),
+    outputSchema: statusSchema,
+  },
   [MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE]: {
     name: MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
     description: 'Send to exact send_list_targets target (Callers and labels are invalid targets). Inter-session sends append by default with durable FIFO fallback; queue is opt-in FIFO only; emergency=true force-stops non-append targets. Returns status.',
@@ -1725,6 +1780,31 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       results: { type: 'array', items: { type: 'object' } },
     }, ['status']),
   },
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET]: {
+    name: MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET,
+    description: 'Read UI-tree blocklist apps.',
+    inputSchema: objectSchema({}),
+    outputSchema: objectSchema({
+      status: { type: 'string', enum: ['ok'] },
+      apps: { type: 'array', items: { type: 'string' } },
+      defaults: { type: 'array', items: { type: 'string' } },
+    }, ['status', 'apps', 'defaults']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET]: {
+    name: MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET,
+    description: 'Update UI-tree blocklist (owner only).',
+    inputSchema: objectSchema({
+      action: { type: 'string', enum: [...UI_TREE_BLOCKLIST_ACTION_LIST] },
+      apps: { type: 'array', items: { type: 'string' } },
+    }, ['action']),
+    outputSchema: objectSchema({
+      status: { type: 'string', enum: ['ok'] },
+      apps: { type: 'array', items: { type: 'string' } },
+      added: { type: 'array', items: { type: 'string' } },
+      removed: { type: 'array', items: { type: 'string' } },
+      defaults: { type: 'array', items: { type: 'string' } },
+    }, ['status', 'apps', 'added', 'removed', 'defaults']),
+  },
   [MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS]: {
     name: MEMORY_MCP_TOOL_NAMES.CLOUD_DOCS,
     description: 'Run `imcodes cloud-docs` (["list"], ["read","<docId>"], ["docs"]). Cite `[CloudDoc: <name> | id=<docId>]` on every turn and every mention incl. rename (never bare filename; id=<docId>). FULL only.',
@@ -2018,6 +2098,73 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       items: { type: 'array', description: 'Summaries.', items: { type: 'object', additionalProperties: true } },
       events: { type: 'array', description: 'Events.', items: { type: 'object', additionalProperties: true } },
     }, ['status', 'targetServerId', 'targetServerName', 'sessionName', 'kind', 'requested', 'count']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
+    description: 'List pinned @agents.',
+    inputSchema: objectSchema({
+      includeCandidates: booleanSchema('Include candidates.'),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      agents: { type: 'array', description: 'Agents.', items: { type: 'object', additionalProperties: true } },
+      candidates: { type: 'object', description: 'Candidates.', additionalProperties: true },
+    }, ['status', 'agents']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
+    description: 'Pin authorized session/sub to @agent roster.',
+    inputSchema: objectSchema({
+      targetSessionKey: stringSchema('Session/sub key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      targetSession: stringSchema('Alias of targetSessionKey.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      targetServerId: stringSchema('Server id.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
+      customAlias: stringSchema('Alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      agent: { type: 'object', description: 'Agent.', additionalProperties: true },
+      duplicated: booleanSchema('Existed.'),
+      count: numberSchema('Count.'),
+    }, ['status', 'agent', 'count']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
+    description: 'Unpin @agent by id, session, or alias.',
+    inputSchema: objectSchema({
+      agentId: stringSchema('Row id.', { minLength: 1, maxLength: 128 }),
+      targetServerId: stringSchema('Server id.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
+      targetSessionKey: stringSchema('Session key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      alias: stringSchema('Alias.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      id: stringSchema('Id.'),
+      removedAlias: stringSchema('Alias.'),
+      count: numberSchema('Count.'),
+    }, ['status', 'id', 'count']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
+    description: 'Send quick-collab message (all=true, wakeHostOnReply, threadId, closeThread=true).',
+    inputSchema: objectSchema({
+      targetServerId: stringSchema('Server id.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
+      targetSessionKey: stringSchema('Session/sub key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      message: stringSchema('Body (<=32 KiB).', { minLength: 1 }),
+      alias: stringSchema('Alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
+      all: booleanSchema('Broadcast to roster.'),
+      wakeHostOnReply: booleanSchema('Fan-in wake host.'),
+      threadId: stringSchema('Thread id.', { minLength: 1, maxLength: 128 }),
+      closeThread: booleanSchema('Close thread.'),
+    }),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      correlationId: stringSchema('Correlation id.'),
+      messageId: stringSchema('Message id.'),
+      threadId: stringSchema('Thread id.'),
+      batchId: stringSchema('Batch id.'),
+      deliveryStatus: stringSchema('Outcome.', { enum: ['delivered', 'queued', 'failed'] }),
+      closed: booleanSchema('Thread closed.'),
+    }, ['status']),
   },
 };
 

@@ -147,7 +147,7 @@ curl -fsSL https://im.codes/install.sh | bash
 
 ## Quick Start
 
-> **Self-hosting is strongly recommended.** The shared instance at `app.im.codes` is for testing only — it comes with no uptime guarantees, may be rate-limited, and could be targeted. This is a personal project with no commercial support. For anything beyond evaluation, deploy the server on your own infrastructure.
+> You can use `app.im.codes` directly, or self-host IM.codes on your own server anytime.
 
 1. **Desktop computers (macOS / Windows / Linux):** Download and sign in to the **Desktop App** from [Download](#download) — it automatically binds your local machine as a worker node with zero CLI commands.
 2. **Headless Linux / remote servers:** Install the CLI and run:

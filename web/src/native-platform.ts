@@ -5,6 +5,10 @@ import {
   type PcAppAutoUpdateStatus,
 } from '@shared/pc-app-updater.js';
 import type {
+  GlobalVoiceDictationAck,
+  GlobalVoiceDictationCommand,
+  GlobalVoiceDictationEventEnvelope,
+  GlobalVoiceEnginePreference,
   GlobalVoiceSendRequest,
   GlobalVoiceSendResult,
   PcAppActiveTargetIpcPayload,
@@ -89,6 +93,7 @@ export interface PcAppVoiceInputDevice {
   transport: string;
   isDefault: boolean;
   isPhysical: boolean;
+  clamshellClosed?: boolean;
 }
 
 export type PcAppRemoteVoiceModelChoice = 'qwen3-0.6b' | 'qwen3-1.7b';
@@ -260,6 +265,7 @@ export interface PcAppBridge {
     openPrivacySettings?: (target: 'microphone' | 'speech') => Promise<boolean>;
     startListening?: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
     supportsPcmFinalize?: boolean;
+    supportsSystemPcmFinalize?: boolean;
     finalizePcmListening?: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
     stopListening?: (options?: { abort?: boolean }) => Promise<void>;
     getSpeechModel?: () => Promise<PcAppSpeechModelChoice>;
@@ -279,6 +285,10 @@ export interface PcAppBridge {
     setActiveTarget?: (target: PcAppActiveTargetIpcPayload) => Promise<boolean> | void;
     subscribeSendToActive?: (listener: (payload: GlobalVoiceSendRequest) => void) => () => void;
     ackSendToActive?: (requestId: string, result: GlobalVoiceSendResult) => Promise<boolean> | void;
+    setEnginePreference?: (preference: GlobalVoiceEnginePreference) => Promise<boolean> | void;
+    subscribeGlobalDictationCommand?: (listener: (command: GlobalVoiceDictationCommand) => void) => () => void;
+    sendGlobalDictationEvent?: (envelope: GlobalVoiceDictationEventEnvelope) => Promise<boolean> | void;
+    ackGlobalDictation?: (ack: GlobalVoiceDictationAck) => Promise<boolean> | void;
   };
 }
 
@@ -556,4 +566,13 @@ export function applyNativePlatformClasses(
   else delete root.dataset.nativePlatform;
   root.classList.toggle(IOS_MAC_DESKTOP_CLASS, isNativeMacDesktop(env));
   root.classList.toggle(IOS_MAC_TEXT_SCALE_CLASS, shouldUseIosMacTextScale(env));
+}
+
+/**
+ * Signal the native iOS resume-snapshot cover that the active route has
+ * committed real visible content (never an empty loading shell).
+ */
+export function markFirstContentReady(): void {
+  if (typeof window === 'undefined') return;
+  (window as Window & { __imcodesFirstContentReady?: boolean }).__imcodesFirstContentReady = true;
 }

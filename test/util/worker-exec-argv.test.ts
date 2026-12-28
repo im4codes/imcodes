@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sanitizeWorkerExecArgv, spawnWorkerWithSafeExecArgv } from '../../src/util/worker-exec-argv.js';
+import { DAEMON_WORKER_MAX_OLD_SPACE_SIZE_MB } from '../../vitest.config.js';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -126,8 +127,9 @@ describe('sanitizeWorkerExecArgv', () => {
 });
 
 describe('spawnWorkerWithSafeExecArgv', () => {
-  it('spawns a real Worker cleanly inside a Vitest daemon fork worker carrying --max-old-space-size=4096', async () => {
-    expect(process.execArgv).toContain('--max-old-space-size=4096');
+  it('spawns a real Worker cleanly inside a Vitest daemon fork worker carrying the resolved --max-old-space-size', async () => {
+    const workerHeapFlag = `--max-old-space-size=${DAEMON_WORKER_MAX_OLD_SPACE_SIZE_MB}`;
+    expect(process.execArgv).toContain(workerHeapFlag);
     const worker = spawnWorkerWithSafeExecArgv(
       "const { parentPort } = require('node:worker_threads'); parentPort.postMessage(process.execArgv);",
       { eval: true },
@@ -138,7 +140,7 @@ describe('spawnWorkerWithSafeExecArgv', () => {
         worker.once('message', (msg) => resolve(msg as string[]));
         worker.once('error', reject);
       });
-      expect(childExecArgv).not.toContain('--max-old-space-size=4096');
+      expect(childExecArgv).not.toContain(workerHeapFlag);
       expect(childExecArgv).toContain('--disable-warning=ExperimentalWarning');
     } finally {
       await worker.terminate();

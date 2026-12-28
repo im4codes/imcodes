@@ -8,6 +8,7 @@ import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
+import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
   MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS,
@@ -55,6 +56,7 @@ export interface McpToolGroupDefinition {
 export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze([
   Object.freeze({
     id: 'supervision',
+    aliases: Object.freeze(['rename session', 'create session', '改名', '创建会话', 'session_rename', 'session_create']),
     summary: 'Delegate work, report audits, and operate the supervised task lifecycle.',
     tools: Object.freeze([
       MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE, MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE, MEMORY_MCP_TOOL_NAMES.SEND_LIST_TARGETS,
@@ -70,6 +72,8 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       MEMORY_MCP_TOOL_NAMES.SEND_STOP, MEMORY_MCP_TOOL_NAMES.SESSION_RESTART,
       MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
       MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
+      MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+      MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
       MEMORY_MCP_TOOL_NAMES.DELEGATION_REPLY,
       MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE,
       MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET, MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE, MEMORY_MCP_TOOL_NAMES.PAIR_TASK_CHECK,
@@ -152,11 +156,18 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       'open computer use',
       'computer use',
       'computer control',
+      'rcu',
+      'remote computer use',
+      'ui tree',
+      'ui tree blocklist',
+      'ui树',
+      '屏蔽应用',
     ]),
-    summary: 'Transfer explicit files and inspect or operate authorized remote computer-use sessions.',
+    summary: 'Transfer explicit files, operate authorized computer-use sessions, and manage the UI-tree blocklist.',
     tools: Object.freeze([
       MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE, MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE,
       MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS, MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_CALL,
+      MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_GET, MEMORY_MCP_TOOL_NAMES.UI_TREE_BLOCKLIST_SET,
     ]),
   }),
   Object.freeze({
@@ -199,9 +210,9 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   }),
   Object.freeze({
     id: 'collab',
-    aliases: Object.freeze(['cross server', 'cross machine', 'collab', '跨机器', '跨server', '跨机协作']),
-    summary: 'Cross-machine tasks, messaging & history on owner/participant FULL servers (collab_list_targets, collab_list_tasks, collab_get_task, collab_send, collab_session_history).',
-    tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST]),
+    aliases: Object.freeze(['cross server', 'cross machine', 'collab', 'quick collab', '@agent', '跨机器', '跨server', '跨机协作', '拉人', '踢人', '快速协作']),
+    summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster (collab_*, quick_collab_list, quick_collab_add, quick_collab_remove, quick_collab_send).',
+    tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST, ...QUICK_COLLAB_MCP_TOOL_NAME_LIST]),
   }),
 ]);
 

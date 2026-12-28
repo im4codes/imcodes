@@ -401,7 +401,10 @@ describe('Phase 1 server contracts, repository hierarchy, retirement & plugin ho
 
   it('validates plugin daemonTokenRoutes strictly and serves remote MCP extension routes with OSS empty/404 fallbacks', async () => {
     const app = buildApp({
-      DB: {},
+      DB: {
+        query: async () => [],
+        queryOne: async () => null,
+      },
       BOT_ENCRYPTION_KEY: 'a'.repeat(32),
       JWT_SIGNING_KEY: 'test',
       TRUSTED_PROXIES: '',

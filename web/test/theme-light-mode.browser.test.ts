@@ -1159,6 +1159,10 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
         const listeners = new Set();
         const ws = {
           connected: true,
+          targetsServer() { return true; },
+          getServerId() { return 'srv-mini'; },
+          getExternalRelayOrigin() { return null; },
+          getExplicitAccountUserId() { return null; },
           emit(msg) {
             for (const fn of listeners) {
               try { fn(msg); } catch {}

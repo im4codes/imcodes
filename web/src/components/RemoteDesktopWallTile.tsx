@@ -95,6 +95,10 @@ export function RemoteDesktopWallTile({
   }, []);
 
   useEffect(() => {
+    if (!wallVisible && menuPosition) setMenuPosition(null);
+  }, [wallVisible, menuPosition]);
+
+  useEffect(() => {
     if (!menuPosition) return;
     const close = () => setMenuPosition(null);
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -147,6 +151,22 @@ export function RemoteDesktopWallTile({
     if (retryable) retryConnection();
   }, [retryConnection, retryGeneration, retryable]);
 
+  const wasPausedRef = useRef(paused);
+  useEffect(() => {
+    const wasPaused = wasPausedRef.current;
+    wasPausedRef.current = paused;
+    if (wasPaused && !paused && snapshot.stream) {
+      setFrameState((current) => (
+        current.key === subscriptionKey
+        && current.manager === manager
+        && current.stream === snapshot.stream
+        && current.at > 0
+          ? { ...current, at: Date.now() }
+          : current
+      ));
+    }
+  }, [paused, snapshot.stream, subscriptionKey, manager]);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -157,6 +177,13 @@ export function RemoteDesktopWallTile({
       void video.play().catch(() => {});
     }
   }, [paused, snapshot.stream, subscriptionKey, manager]);
+
+  useEffect(() => () => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.pause?.();
+    if (video.srcObject !== null) video.srcObject = null;
+  }, []);
 
   useEffect(() => {
     const video = videoRef.current;

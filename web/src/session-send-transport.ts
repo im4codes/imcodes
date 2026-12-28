@@ -1,18 +1,30 @@
 import { sendSessionViaHttp } from './api.js';
+import { normalizeRelayOrigin } from './multi-relay.js';
 import type { WsClient } from './ws-client.js';
+import { doesWsMatchTarget } from './ws-target-guard.js';
 
 export type SessionSendClient = Pick<WsClient, 'sendSessionCommand'>
-  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId'>>;
+  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId' | 'targetsServer' | 'getExternalRelayOrigin'>>;
+
+export interface DispatchSessionSendOptions {
+  /** Expected external relay origin (`null` for primary relay). */
+  externalRelayOrigin?: string | null;
+}
 
 /**
- * Calls `sendSessionViaHttp` with `{ accountUserId }` only when an explicit
- * scope is defined, preserving 2-arg call arity in single-account mode.
+ * Calls `sendSessionViaHttp` with `{ accountUserId }` / `{ externalRelayOrigin }`
+ * only when scoped, preserving 2-arg call arity in single-account primary mode.
  */
 export function sendSessionViaHttpOptionalScope(
   serverId: string,
   payload: Record<string, unknown>,
   explicitAccountUserId: string | null | undefined,
+  externalRelayOrigin?: string | null,
 ): Promise<void> {
+  const normalizedRelay = externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null;
+  if (normalizedRelay) {
+    return sendSessionViaHttp(serverId, payload, { externalRelayOrigin: normalizedRelay });
+  }
   return explicitAccountUserId !== undefined
     ? sendSessionViaHttp(serverId, payload, { accountUserId: explicitAccountUserId })
     : sendSessionViaHttp(serverId, payload);
@@ -22,7 +34,7 @@ export function sendSessionViaHttpOptionalScope(
  * Send a `session.send` command over the active WebSocket using the urgent
  * path (`readyState === WebSocket.OPEN`) so probing or disconnected sockets
  * throw instead of silently dropping the frame, falling back to the HTTP
- * send endpoint whenever `serverId` is available.
+ * send endpoint on the exact target relay whenever `serverId` is available.
  */
 export function dispatchSessionSend(
   ws: SessionSendClient | null | undefined,
@@ -30,8 +42,18 @@ export function dispatchSessionSend(
   payload: Record<string, unknown>,
   onHttpFailure?: (err: unknown) => void,
   onHttpSuccess?: () => void,
+  options?: DispatchSessionSendOptions,
 ): 'ws' | 'http' {
+  const targetExternalRelayOrigin = options?.externalRelayOrigin !== undefined
+    ? (options.externalRelayOrigin ? normalizeRelayOrigin(options.externalRelayOrigin) : null)
+    : undefined;
   if (ws) {
+    if (!doesWsMatchTarget(ws, serverId, targetExternalRelayOrigin)) {
+      throw new Error('WebSocket target server mismatch');
+    }
+    const effectiveRelayOrigin = targetExternalRelayOrigin !== undefined
+      ? targetExternalRelayOrigin
+      : (ws.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()!) : null);
     try {
       if (typeof ws.sendSessionCommandUrgent === 'function') {
         ws.sendSessionCommandUrgent('send', payload);
@@ -44,7 +66,8 @@ export function dispatchSessionSend(
       void sendSessionViaHttpOptionalScope(
         serverId,
         payload,
-        ws.getExplicitAccountUserId?.(),
+        effectiveRelayOrigin ? undefined : ws.getExplicitAccountUserId?.(),
+        effectiveRelayOrigin,
       ).then(
         () => {
           onHttpSuccess?.();
@@ -59,7 +82,12 @@ export function dispatchSessionSend(
   if (!serverId) {
     throw new Error('WebSocket not connected');
   }
-  void sendSessionViaHttp(serverId, payload).then(
+  void sendSessionViaHttpOptionalScope(
+    serverId,
+    payload,
+    undefined,
+    targetExternalRelayOrigin,
+  ).then(
     () => {
       onHttpSuccess?.();
     },

@@ -8,12 +8,28 @@ import { isNavigableMainSession } from '../session-list-merge.js';
 import { filterActiveSharedEntriesForServer, hasWholeServerShareGrant } from '../shared-server-tabs.js';
 import { getServerPresence, type UnifiedServerItem } from '../unified-server-projection.js';
 import { getAgentBadgeConfig } from '../agent-display.js';
+import {
+  addExternalRelay,
+  authorizeExternalRelayFromSession,
+  disconnectExternalRelay,
+  fetchExternalRelayServerSessions,
+  fetchExternalRelayServers,
+  getPcAppRelaysBridge,
+  isMultiRelayClientSupported,
+  listExternalRelays,
+  loginExternalRelayWithPassword,
+  normalizeRelayOrigin,
+  saveExternalRelayApiKey,
+  type ExternalRelayProfile,
+} from '../multi-relay.js';
 import type { SessionInfo } from '../types.js';
 import {
   deriveAggregateDisplayLabel,
   hasWorkspaceAggregateItem,
   isAuthorizedWorkspaceBrain,
   isWorkspaceAggregateEligibleSessionName,
+  normalizeWorkspaceAggregateRelayUrl,
+  workspaceAggregateExternalServerKey,
   workspaceAggregateItemKey,
   type WorkspaceAggregateItem,
   type WorkspaceAggregateItemInput,
@@ -22,9 +38,21 @@ import { WorkspaceIcon } from './SessionActionMenuIcon.js';
 
 const SELECTED_TAB_ID = '__selected__';
 
+function relayDisplayLabel(relay: { origin: string; label?: string }): string {
+  const trimmed = relay.label?.trim();
+  if (trimmed) return trimmed;
+  try {
+    return new URL(relay.origin).host;
+  } catch {
+    return relay.origin;
+  }
+}
+
 export interface WorkspacePickerSessionEntry {
   serverId: string;
   sessionName: string;
+  relayUrl?: string;
+  relayLabel?: string;
   displayLabel: string;
   rawLabel?: string;
   project: string;
@@ -34,8 +62,11 @@ export interface WorkspacePickerSessionEntry {
 }
 
 export interface WorkspacePickerServerGroup {
+  groupKey: string;
   serverId: string;
   serverName: string;
+  relayUrl?: string;
+  relayLabel?: string;
   online: boolean;
   missing: boolean;
   isSharedIn: boolean;
@@ -55,6 +86,12 @@ export interface WorkspaceSessionPickerModalProps {
   onToggleItem: (input: WorkspaceAggregateItemInput) => void;
   fetchSessionsForServer?: (serverId: string, signal?: AbortSignal) => Promise<SessionInfo[]>;
   onFetchedServerSessions?: (serverId: string, sessions: SessionInfo[]) => void;
+  primaryRelayUrl?: string | null;
+  externalRelays?: readonly ExternalRelayProfile[];
+  externalRelayServers?: ReadonlyMap<string, readonly UnifiedServerItem[]>;
+  onExternalRelaysChanged?: (relays: ExternalRelayProfile[]) => void;
+  onExternalRelayServersLoaded?: (origin: string, servers: UnifiedServerItem[]) => void;
+  onExternalRelaySessionsLoaded?: (origin: string, serverId: string, sessions: SessionInfo[]) => void;
 }
 
 function mapRestRowsToSessionInfo(rows: readonly ServerSessionRow[]): SessionInfo[] {
@@ -100,15 +137,81 @@ export function WorkspaceSessionPickerModal({
   onToggleItem,
   fetchSessionsForServer,
   onFetchedServerSessions,
+  primaryRelayUrl = null,
+  externalRelays: externalRelaysProp,
+  externalRelayServers: externalRelayServersProp,
+  onExternalRelaysChanged,
+  onExternalRelayServersLoaded,
+  onExternalRelaySessionsLoaded,
 }: WorkspaceSessionPickerModalProps) {
   const { t } = useTranslation();
+  const multiRelaySupported = isMultiRelayClientSupported();
+  const isPcApp = Boolean(getPcAppRelaysBridge());
   const [query, setQuery] = useState('');
   const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [activeRelayOrigin, setActiveRelayOrigin] = useState<string | null>(null);
+  const [localRelays, setLocalRelays] = useState<ExternalRelayProfile[]>([]);
+  const [localExtServers, setLocalExtServers] = useState<Map<string, UnifiedServerItem[]>>(() => new Map());
+  const [loadingExtServers, setLoadingExtServers] = useState<Record<string, boolean>>({});
+  const [extServerError, setExtServerError] = useState<string | null>(null);
+  const [addingRelay, setAddingRelay] = useState(false);
+  const [newRelayUrl, setNewRelayUrl] = useState('');
+  const [newRelayLabel, setNewRelayLabel] = useState('');
+  const [relayFormError, setRelayFormError] = useState<string | null>(null);
+  const [cspReloadNotice, setCspReloadNotice] = useState(false);
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [authMode, setAuthMode] = useState<'password' | 'apikey'>('password');
+  const [authUsername, setAuthUsername] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authApiKey, setAuthApiKey] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
   const [loadingByServer, setLoadingByServer] = useState<Record<string, boolean>>({});
   const [fetchedSessionsByServer, setFetchedSessionsByServer] = useState<Record<string, SessionInfo[]>>({});
+  const [fetchedExtSessions, setFetchedExtSessions] = useState<Record<string, SessionInfo[]>>({});
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const wasOpenRef = useRef(false);
+
+  const externalRelays = externalRelaysProp ?? localRelays;
+  const activeExternalRelay = useMemo(
+    () => (activeRelayOrigin ? externalRelays.find((r) => r.origin === activeRelayOrigin) ?? null : null),
+    [activeRelayOrigin, externalRelays],
+  );
+  const effectiveExtServers = useMemo(() => {
+    if (!activeRelayOrigin) return [] as readonly UnifiedServerItem[];
+    return externalRelayServersProp?.get(activeRelayOrigin) ?? localExtServers.get(activeRelayOrigin) ?? [];
+  }, [activeRelayOrigin, externalRelayServersProp, localExtServers]);
+
+  const refreshExternalRelayList = async (): Promise<ExternalRelayProfile[]> => {
+    if (!multiRelaySupported) return [];
+    const list = await listExternalRelays(primaryRelayUrl);
+    setLocalRelays(list);
+    onExternalRelaysChanged?.(list);
+    return list;
+  };
+
+  const loadExternalRelayCatalog = async (origin: string, signal?: AbortSignal) => {
+    setLoadingExtServers((prev) => ({ ...prev, [origin]: true }));
+    setExtServerError(null);
+    try {
+      const list = await fetchExternalRelayServers(origin, signal);
+      if (signal?.aborted) return;
+      setLocalExtServers((prev) => {
+        const next = new Map(prev);
+        next.set(origin, list);
+        return next;
+      });
+      onExternalRelayServersLoaded?.(origin, list);
+    } catch {
+      if (!signal?.aborted) {
+        setExtServerError(t('workspace.multiRelay.errorLoadServers'));
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setLoadingExtServers((prev) => ({ ...prev, [origin]: false }));
+      }
+    }
+  };
 
   const eligibleSelectedItems = useMemo(
     () => selectedItems.filter((item) => isWorkspaceAggregateEligibleSessionName(item.sessionName)),
@@ -121,8 +224,21 @@ export function WorkspaceSessionPickerModal({
     if (!open) {
       setQuery('');
       setActiveTab(null);
+      setActiveRelayOrigin(null);
+      setAddingRelay(false);
+      setNewRelayUrl('');
+      setNewRelayLabel('');
+      setRelayFormError(null);
+      setCspReloadNotice(false);
+      setAuthError(null);
+      setAuthPassword('');
+      setAuthApiKey('');
+      setExtServerError(null);
       setLoadingByServer({});
       return;
+    }
+    if (multiRelaySupported) {
+      void refreshExternalRelayList();
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -134,7 +250,61 @@ export function WorkspaceSessionPickerModal({
     return () => {
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, multiRelaySupported, primaryRelayUrl]);
+
+  // Lazily fetch external relay server catalog when switching to a connected external relay chip.
+  useEffect(() => {
+    if (!open || !multiRelaySupported || !activeRelayOrigin || !activeExternalRelay?.connected) return;
+    const ctrl = new AbortController();
+    void loadExternalRelayCatalog(activeRelayOrigin, ctrl.signal);
+    return () => ctrl.abort();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, multiRelaySupported, activeRelayOrigin, activeExternalRelay?.connected]);
+
+  // Fetch sessions for the selected external relay servers.
+  const extServerIdsKey = useMemo(
+    () => (activeRelayOrigin && activeExternalRelay?.connected
+      ? effectiveExtServers.map((s) => s.id).join('\0')
+      : ''),
+    [activeRelayOrigin, activeExternalRelay?.connected, effectiveExtServers],
+  );
+  useEffect(() => {
+    if (!open || !multiRelaySupported || !activeRelayOrigin || !activeExternalRelay?.connected) return;
+    if (effectiveExtServers.length === 0) return;
+    const ctrl = new AbortController();
+    let cancelled = false;
+    const initLoading: Record<string, boolean> = {};
+    for (const srv of effectiveExtServers) {
+      initLoading[workspaceAggregateExternalServerKey(activeRelayOrigin, srv.id)] = true;
+    }
+    setLoadingByServer((prev) => ({ ...prev, ...initLoading }));
+    void Promise.allSettled(effectiveExtServers.map(async (srv) => {
+      const cacheKey = workspaceAggregateExternalServerKey(activeRelayOrigin, srv.id);
+      try {
+        const rows = await fetchExternalRelayServerSessions(activeRelayOrigin, srv.id, ctrl.signal);
+        if (cancelled) return;
+        const mapped = mapRestRowsToSessionInfo(rows).filter(
+          (s) => isNavigableMainSession(s) && isWorkspaceAggregateEligibleSessionName(s.name),
+        );
+        setFetchedExtSessions((prev) => ({ ...prev, [cacheKey]: mapped }));
+        onExternalRelaySessionsLoaded?.(activeRelayOrigin, srv.id, mapped);
+      } catch {
+        // Ignore offline/inaccessible server
+      } finally {
+        if (!cancelled) {
+          setLoadingByServer((prev) => ({ ...prev, [cacheKey]: false }));
+        }
+      }
+    }));
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, multiRelaySupported, activeRelayOrigin, activeExternalRelay?.connected, extServerIdsKey]);
+
+  const activeCatalogServers = activeRelayOrigin ? effectiveExtServers : servers;
 
   // Initialize activeTab on open without resetting it when parent re-renders or heartbeats arrive.
   useEffect(() => {
@@ -144,32 +314,37 @@ export function WorkspaceSessionPickerModal({
     }
     const justOpened = !wasOpenRef.current;
     wasOpenRef.current = true;
-    const hasSelected = eligibleSelectedItems.length > 0;
+    const hasSelected = activeRelayOrigin ? false : eligibleSelectedItems.length > 0;
 
     setActiveTab((prev) => {
       if (justOpened) {
-        return resolveDefaultTab(servers, activeServerId, hasSelected);
+        return resolveDefaultTab(activeCatalogServers, activeRelayOrigin ? null : activeServerId, hasSelected);
       }
       if (prev === SELECTED_TAB_ID) {
-        return hasSelected ? prev : resolveDefaultTab(servers, activeServerId, false);
+        if (activeRelayOrigin) {
+          return resolveDefaultTab(activeCatalogServers, null, false);
+        }
+        return eligibleSelectedItems.length > 0 ? prev : resolveDefaultTab(activeCatalogServers, activeServerId, false);
       }
-      if (prev !== null && servers.some((s) => s.id === prev)) {
+      if (prev !== null && activeCatalogServers.some((s) => s.id === prev)) {
         return prev;
       }
-      return resolveDefaultTab(servers, activeServerId, hasSelected);
+      return resolveDefaultTab(activeCatalogServers, activeRelayOrigin ? null : activeServerId, hasSelected);
     });
-  }, [open, servers, activeServerId, eligibleSelectedItems.length]);
+  }, [open, activeCatalogServers, activeRelayOrigin, activeServerId, eligibleSelectedItems.length]);
 
   const restTargetIdsKey = useMemo(
-    () => servers
-      .filter((s) => s.id !== activeServerId && !s.isSharedIn)
-      .map((s) => s.id)
-      .join('\0'),
-    [servers, activeServerId],
+    () => (activeRelayOrigin
+      ? ''
+      : servers
+          .filter((s) => s.id !== activeServerId && !s.isSharedIn)
+          .map((s) => s.id)
+          .join('\0')),
+    [activeRelayOrigin, servers, activeServerId],
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || activeRelayOrigin) return;
     const targets = servers.filter((s) => s.id !== activeServerId && !s.isSharedIn);
     if (targets.length === 0) {
       setLoadingByServer({});
@@ -215,7 +390,7 @@ export function WorkspaceSessionPickerModal({
       ctrl.abort();
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, restTargetIdsKey, activeServerId]);
+  }, [open, activeRelayOrigin, restTargetIdsKey, activeServerId]);
 
   const {
     serverEntries,
@@ -229,113 +404,128 @@ export function WorkspaceSessionPickerModal({
 
     const selectedCountMap = new Map<string, number>();
     for (const item of eligibleSelectedItems) {
-      selectedCountMap.set(item.serverId, (selectedCountMap.get(item.serverId) ?? 0) + 1);
+      const itemRelay = normalizeWorkspaceAggregateRelayUrl(item.relayUrl, primaryRelayUrl);
+      if (itemRelay === (activeRelayOrigin ?? undefined)) {
+        selectedCountMap.set(item.serverId, (selectedCountMap.get(item.serverId) ?? 0) + 1);
+      }
     }
 
     const authorizedSessionMap = new Map<string, WorkspacePickerSessionEntry>();
     const entries: Array<{ server: UnifiedServerItem; group: WorkspacePickerServerGroup; selectedCount: number }> = [];
 
-    for (const server of servers) {
-      const serverId = server.id;
-      const online = getServerPresence(server) === 'online';
-      const sharedForServer = filterActiveSharedEntriesForServer(
-        sharedEntries ?? [],
-        serverId,
-        deniedSharedEntryIds,
-      );
-      const hasWholeGrant = !server.isSharedIn
-        || hasWholeServerShareGrant(sharedEntries ?? [], serverId, deniedSharedEntryIds);
-      const allowedSharedMainNames = new Set<string>();
-      for (const entry of sharedForServer) {
-        if (entry.target.kind === 'main' && isWorkspaceAggregateEligibleSessionName(entry.target.sessionName)) {
-          allowedSharedMainNames.add(entry.target.sessionName);
-        }
-      }
-      const brainsForServer = brains.filter(
-        (b) => b.serverId === serverId
-          && isAuthorizedWorkspaceBrain(b, server, {
-            serversLoaded: true,
-            hasWholeServerGrant: server.isSharedIn ? hasWholeGrant : false,
-            allowedMainSessionNames: allowedSharedMainNames,
-          }),
-      );
-
-      const sessionMap = new Map<string, WorkspacePickerSessionEntry>();
-      const upsert = (entry: WorkspacePickerSessionEntry, overwrite: boolean) => {
-        if (!isWorkspaceAggregateEligibleSessionName(entry.sessionName)) return;
-        if (server.isSharedIn && !hasWholeGrant && !allowedSharedMainNames.has(entry.sessionName)) return;
-        const key = workspaceAggregateItemKey(entry.serverId, entry.sessionName);
-        const existing = sessionMap.get(key);
-        if (!existing || overwrite) {
-          const merged = existing ? { ...existing, ...entry } : entry;
-          sessionMap.set(key, merged);
-          authorizedSessionMap.set(key, merged);
-        }
-      };
-
-      // Priority 1: explicit main share grants on shared-in servers
-      for (const entry of sharedForServer) {
-        if (entry.target.kind !== 'main') continue;
-        const sessionName = entry.target.sessionName;
-        upsert({
-          serverId,
-          sessionName,
-          displayLabel: deriveAggregateDisplayLabel({
-            label: entry.targetLabel,
-            project: sessionName,
-            sessionName,
-          }),
-          ...(entry.targetLabel ? { rawLabel: entry.targetLabel } : {}),
-          project: entry.targetLabel || sessionName,
-          agentType: 'unknown',
-          state: online ? 'unknown' : 'stopped',
-          missing: false,
-        }, true);
-      }
-
-      // Priority 2: fetched REST sessions for non-active owned servers
-      const restSessions = !server.isSharedIn && serverId !== activeServerId
-        ? (fetchedSessionsByServer[serverId] ?? [])
-        : [];
-      for (const s of restSessions) {
-        if (!isNavigableMainSession(s)) continue;
-        upsert({
-          serverId,
-          sessionName: s.name,
-          displayLabel: deriveAggregateDisplayLabel({
-            label: s.label,
-            project: s.project,
+    if (activeRelayOrigin) {
+      const relayLabel = activeExternalRelay ? relayDisplayLabel(activeExternalRelay) : activeRelayOrigin;
+      for (const server of effectiveExtServers) {
+        const serverId = server.id;
+        const online = getServerPresence(server) === 'online';
+        const cacheKey = workspaceAggregateExternalServerKey(activeRelayOrigin, serverId);
+        const extSessions = fetchedExtSessions[cacheKey] ?? [];
+        const sessionList: WorkspacePickerSessionEntry[] = [];
+        for (const s of extSessions) {
+          if (!isNavigableMainSession(s) || !isWorkspaceAggregateEligibleSessionName(s.name)) continue;
+          const entry: WorkspacePickerSessionEntry = {
+            serverId,
             sessionName: s.name,
-          }),
-          ...(s.label ? { rawLabel: formatLabel(s.label) } : {}),
-          project: s.project || s.name,
-          agentType: s.agentType || 'worker',
-          state: s.state,
-          missing: false,
-        }, true);
-      }
-
-      // Priority 3: live globalTaskModeStore main brains (excluding org_oversight; never widens single-session shares)
-      for (const b of brainsForServer) {
-        upsert({
+            relayUrl: activeRelayOrigin,
+            relayLabel,
+            displayLabel: deriveAggregateDisplayLabel({
+              label: s.label,
+              project: s.project,
+              sessionName: s.name,
+            }),
+            ...(s.label ? { rawLabel: formatLabel(s.label) } : {}),
+            project: s.project || s.name,
+            agentType: s.agentType || 'worker',
+            state: s.state,
+            missing: false,
+          };
+          sessionList.push(entry);
+          authorizedSessionMap.set(
+            workspaceAggregateItemKey(entry.serverId, entry.sessionName, entry.relayUrl, primaryRelayUrl),
+            entry,
+          );
+        }
+        const group: WorkspacePickerServerGroup = {
+          groupKey: `relay:${activeRelayOrigin}\0${serverId}`,
           serverId,
-          sessionName: b.sessionName,
-          displayLabel: deriveAggregateDisplayLabel({
-            label: b.label,
-            project: b.projectName,
-            sessionName: b.sessionName,
-          }),
-          ...(b.label ? { rawLabel: b.label } : {}),
-          project: b.projectName || b.sessionName,
-          agentType: b.agentType || 'worker',
-          state: b.state || (online ? 'unknown' : 'stopped'),
+          serverName: server.name || serverId,
+          relayUrl: activeRelayOrigin,
+          relayLabel,
+          online,
           missing: false,
-        }, true);
+          isSharedIn: Boolean(server.isSharedIn),
+          sessions: sessionList,
+        };
+        entries.push({
+          server,
+          group,
+          selectedCount: selectedCountMap.get(serverId) ?? 0,
+        });
       }
+    } else {
+      for (const server of servers) {
+        const serverId = server.id;
+        const online = getServerPresence(server) === 'online';
+        const sharedForServer = filterActiveSharedEntriesForServer(
+          sharedEntries ?? [],
+          serverId,
+          deniedSharedEntryIds,
+        );
+        const hasWholeGrant = !server.isSharedIn
+          || hasWholeServerShareGrant(sharedEntries ?? [], serverId, deniedSharedEntryIds);
+        const allowedSharedMainNames = new Set<string>();
+        for (const entry of sharedForServer) {
+          if (entry.target.kind === 'main' && isWorkspaceAggregateEligibleSessionName(entry.target.sessionName)) {
+            allowedSharedMainNames.add(entry.target.sessionName);
+          }
+        }
+        const brainsForServer = brains.filter(
+          (b) => b.serverId === serverId
+            && isAuthorizedWorkspaceBrain(b, server, {
+              serversLoaded: true,
+              hasWholeServerGrant: server.isSharedIn ? hasWholeGrant : false,
+              allowedMainSessionNames: allowedSharedMainNames,
+            }),
+        );
 
-      // Priority 4 (highest): live activeServerSessions
-      if (serverId === activeServerId) {
-        for (const s of activeServerSessions) {
+        const sessionMap = new Map<string, WorkspacePickerSessionEntry>();
+        const upsert = (entry: WorkspacePickerSessionEntry, overwrite: boolean) => {
+          if (!isWorkspaceAggregateEligibleSessionName(entry.sessionName)) return;
+          if (server.isSharedIn && !hasWholeGrant && !allowedSharedMainNames.has(entry.sessionName)) return;
+          const key = workspaceAggregateItemKey(entry.serverId, entry.sessionName, undefined, primaryRelayUrl);
+          const existing = sessionMap.get(key);
+          if (!existing || overwrite) {
+            const merged = existing ? { ...existing, ...entry } : entry;
+            sessionMap.set(key, merged);
+            authorizedSessionMap.set(key, merged);
+          }
+        };
+
+        // Priority 1: explicit main share grants on shared-in servers
+        for (const entry of sharedForServer) {
+          if (entry.target.kind !== 'main') continue;
+          const sessionName = entry.target.sessionName;
+          upsert({
+            serverId,
+            sessionName,
+            displayLabel: deriveAggregateDisplayLabel({
+              label: entry.targetLabel,
+              project: sessionName,
+              sessionName,
+            }),
+            ...(entry.targetLabel ? { rawLabel: entry.targetLabel } : {}),
+            project: entry.targetLabel || sessionName,
+            agentType: 'unknown',
+            state: online ? 'unknown' : 'stopped',
+            missing: false,
+          }, true);
+        }
+
+        // Priority 2: fetched REST sessions for non-active owned servers
+        const restSessions = !server.isSharedIn && serverId !== activeServerId
+          ? (fetchedSessionsByServer[serverId] ?? [])
+          : [];
+        for (const s of restSessions) {
           if (!isNavigableMainSession(s)) continue;
           upsert({
             serverId,
@@ -352,40 +542,90 @@ export function WorkspaceSessionPickerModal({
             missing: false,
           }, true);
         }
+
+        // Priority 3: live globalTaskModeStore main brains (excluding org_oversight; never widens single-session shares)
+        for (const b of brainsForServer) {
+          upsert({
+            serverId,
+            sessionName: b.sessionName,
+            displayLabel: deriveAggregateDisplayLabel({
+              label: b.label,
+              project: b.projectName,
+              sessionName: b.sessionName,
+            }),
+            ...(b.label ? { rawLabel: b.label } : {}),
+            project: b.projectName || b.sessionName,
+            agentType: b.agentType || 'worker',
+            state: b.state || (online ? 'unknown' : 'stopped'),
+            missing: false,
+          }, true);
+        }
+
+        // Priority 4 (highest): live activeServerSessions
+        if (serverId === activeServerId) {
+          for (const s of activeServerSessions) {
+            if (!isNavigableMainSession(s)) continue;
+            upsert({
+              serverId,
+              sessionName: s.name,
+              displayLabel: deriveAggregateDisplayLabel({
+                label: s.label,
+                project: s.project,
+                sessionName: s.name,
+              }),
+              ...(s.label ? { rawLabel: formatLabel(s.label) } : {}),
+              project: s.project || s.name,
+              agentType: s.agentType || 'worker',
+              state: s.state,
+              missing: false,
+            }, true);
+          }
+        }
+
+        const group: WorkspacePickerServerGroup = {
+          groupKey: serverId,
+          serverId,
+          serverName: server.name || serverId,
+          online,
+          missing: false,
+          isSharedIn: Boolean(server.isSharedIn),
+          sessions: [...sessionMap.values()],
+        };
+        entries.push({
+          server,
+          group,
+          selectedCount: selectedCountMap.get(serverId) ?? 0,
+        });
       }
-
-      const group: WorkspacePickerServerGroup = {
-        serverId,
-        serverName: server.name || serverId,
-        online,
-        missing: false,
-        isSharedIn: Boolean(server.isSharedIn),
-        sessions: [...sessionMap.values()],
-      };
-      entries.push({
-        server,
-        group,
-        selectedCount: selectedCountMap.get(serverId) ?? 0,
-      });
     }
 
-    // Build "Selected" view groups (preserving authorized servers first, then any missing/removed servers)
-    const selectedByServerId = new Map<string, WorkspacePickerSessionEntry[]>();
-    const orderedSelectedServerIds: string[] = [];
-    for (const s of servers) {
-      if ((selectedCountMap.get(s.id) ?? 0) > 0) orderedSelectedServerIds.push(s.id);
-    }
+    // Build "Selected" view groups keyed by (relayUrl, serverId) so identical serverIds across relays never collide.
+    const selectedByGroupKey = new Map<string, {
+      serverId: string;
+      relayUrl?: string;
+      relayLabel?: string;
+      sessions: WorkspacePickerSessionEntry[];
+    }>();
+    const orderedGroupKeys: string[] = [];
     for (const item of eligibleSelectedItems) {
-      if (!serverById.has(item.serverId) && !orderedSelectedServerIds.includes(item.serverId)) {
-        orderedSelectedServerIds.push(item.serverId);
-      }
-      const key = workspaceAggregateItemKey(item.serverId, item.sessionName);
+      const relayUrl = normalizeWorkspaceAggregateRelayUrl(item.relayUrl, primaryRelayUrl);
+      const groupKey = relayUrl ? `relay:${relayUrl}\0${item.serverId}` : item.serverId;
+      if (!orderedGroupKeys.includes(groupKey)) orderedGroupKeys.push(groupKey);
+      const key = workspaceAggregateItemKey(item.serverId, item.sessionName, relayUrl, primaryRelayUrl);
       const authEntry = authorizedSessionMap.get(key);
-      const server = serverById.get(item.serverId);
+      const server = relayUrl
+        ? (externalRelayServersProp?.get(relayUrl) ?? localExtServers.get(relayUrl))?.find((s) => s.id === item.serverId)
+        : serverById.get(item.serverId);
       const online = server ? getServerPresence(server) === 'online' : false;
+      const relayProfile = relayUrl ? externalRelays.find((r) => r.origin === relayUrl) : undefined;
+      const relayLabel = relayUrl
+        ? (item.relayLabel || (relayProfile ? relayDisplayLabel(relayProfile) : relayDisplayLabel({ origin: relayUrl })))
+        : undefined;
       const entry: WorkspacePickerSessionEntry = authEntry ?? {
         serverId: item.serverId,
         sessionName: item.sessionName,
+        ...(relayUrl ? { relayUrl } : {}),
+        ...(relayLabel ? { relayLabel } : {}),
         displayLabel: deriveAggregateDisplayLabel({
           label: item.label,
           project: item.project,
@@ -395,30 +635,46 @@ export function WorkspaceSessionPickerModal({
         project: item.project || item.sessionName,
         agentType: item.agentType || 'worker',
         state: online ? 'unknown' : 'stopped',
-        missing: true,
+        missing: relayUrl ? !multiRelaySupported || !server : !server,
       };
-      const list = selectedByServerId.get(item.serverId);
-      if (list) list.push(entry);
-      else selectedByServerId.set(item.serverId, [entry]);
+      const existingGroup = selectedByGroupKey.get(groupKey);
+      if (existingGroup) {
+        existingGroup.sessions.push(entry);
+      } else {
+        selectedByGroupKey.set(groupKey, {
+          serverId: item.serverId,
+          ...(relayUrl ? { relayUrl } : {}),
+          ...(relayLabel ? { relayLabel } : {}),
+          sessions: [entry],
+        });
+      }
     }
 
     const builtSelectedGroups: WorkspacePickerServerGroup[] = [];
-    for (const serverId of orderedSelectedServerIds) {
-      const server = serverById.get(serverId);
-      const sessions = selectedByServerId.get(serverId) ?? [];
-      if (sessions.length === 0) continue;
-      const fallbackItem = eligibleSelectedItems.find((it) => it.serverId === serverId);
+    for (const groupKey of orderedGroupKeys) {
+      const bucket = selectedByGroupKey.get(groupKey);
+      if (!bucket || bucket.sessions.length === 0) continue;
+      const server = bucket.relayUrl
+        ? (externalRelayServersProp?.get(bucket.relayUrl) ?? localExtServers.get(bucket.relayUrl))?.find((s) => s.id === bucket.serverId)
+        : serverById.get(bucket.serverId);
+      const fallbackItem = eligibleSelectedItems.find(
+        (it) => it.serverId === bucket.serverId
+          && normalizeWorkspaceAggregateRelayUrl(it.relayUrl, primaryRelayUrl) === bucket.relayUrl,
+      );
       builtSelectedGroups.push({
-        serverId,
-        serverName: server?.name || fallbackItem?.serverName || serverId,
+        groupKey,
+        serverId: bucket.serverId,
+        serverName: server?.name || fallbackItem?.serverName || bucket.serverId,
+        ...(bucket.relayUrl ? { relayUrl: bucket.relayUrl } : {}),
+        ...(bucket.relayLabel ? { relayLabel: bucket.relayLabel } : {}),
         online: server ? getServerPresence(server) === 'online' : false,
-        missing: !server,
+        missing: bucket.relayUrl ? !multiRelaySupported || !server : !server,
         isSharedIn: Boolean(server?.isSharedIn),
-        sessions,
+        sessions: bucket.sessions,
       });
     }
 
-    // Cross-server search groups (strictly authorized servers; stale/removed items are managed in the Selected view)
+    // Cross-server search groups (strictly within the active relay catalog)
     const needle = query.trim().toLowerCase();
     const builtSearchGroups: WorkspacePickerServerGroup[] = [];
     if (needle) {
@@ -443,13 +699,22 @@ export function WorkspaceSessionPickerModal({
       anyServerLoading: Object.values(loadingByServer).some(Boolean),
     };
   }, [
+    activeExternalRelay,
+    activeRelayOrigin,
     activeServerId,
     activeServerSessions,
     brains,
     deniedSharedEntryIds,
+    effectiveExtServers,
     eligibleSelectedItems,
+    externalRelayServersProp,
+    externalRelays,
+    fetchedExtSessions,
     fetchedSessionsByServer,
     loadingByServer,
+    localExtServers,
+    multiRelaySupported,
+    primaryRelayUrl,
     query,
     servers,
     sharedEntries,
@@ -457,9 +722,118 @@ export function WorkspaceSessionPickerModal({
 
   if (!open) return null;
 
+  const handleAddRelaySubmit = async (e: Event) => {
+    e.preventDefault();
+    const normalized = normalizeRelayOrigin(newRelayUrl);
+    if (!normalized) {
+      setRelayFormError(t('workspace.multiRelay.errorInvalidUrl'));
+      return;
+    }
+    setRelayBusy(true);
+    setRelayFormError(null);
+    setCspReloadNotice(false);
+    try {
+      const res = await addExternalRelay(normalized, newRelayLabel.trim() || undefined);
+      if (!res.ok) {
+        setRelayFormError(t('workspace.multiRelay.errorAuthFailed', { error: res.error }));
+        return;
+      }
+      if (res.cspReloadRequired) {
+        setCspReloadNotice(true);
+      }
+      await refreshExternalRelayList();
+      setAddingRelay(false);
+      setNewRelayUrl('');
+      setNewRelayLabel('');
+      setAuthError(null);
+      setActiveTab(null);
+      setActiveRelayOrigin(res.origin);
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleDesktopSessionAuth = async (origin: string) => {
+    setRelayBusy(true);
+    setAuthError(null);
+    try {
+      const res = await authorizeExternalRelayFromSession(origin);
+      if (!res.ok) {
+        setAuthError(t('workspace.multiRelay.errorAuthFailed', { error: res.error }));
+        return;
+      }
+      await refreshExternalRelayList();
+      void loadExternalRelayCatalog(origin);
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handlePasswordAuthSubmit = async (e: Event, origin: string) => {
+    e.preventDefault();
+    setRelayBusy(true);
+    setAuthError(null);
+    try {
+      const res = await loginExternalRelayWithPassword(origin, authUsername, authPassword);
+      if (!res.ok) {
+        setAuthError(t('workspace.multiRelay.errorAuthFailed', { error: res.error }));
+        return;
+      }
+      setAuthPassword('');
+      await refreshExternalRelayList();
+      void loadExternalRelayCatalog(origin);
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleApiKeyAuthSubmit = async (e: Event, origin: string) => {
+    e.preventDefault();
+    setRelayBusy(true);
+    setAuthError(null);
+    try {
+      const res = await saveExternalRelayApiKey(origin, authApiKey);
+      if (!res.ok) {
+        setAuthError(t('workspace.multiRelay.errorAuthFailed', { error: res.error }));
+        return;
+      }
+      setAuthApiKey('');
+      await refreshExternalRelayList();
+      void loadExternalRelayCatalog(origin);
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleDisconnectRelay = async (origin: string) => {
+    setRelayBusy(true);
+    setAuthError(null);
+    setExtServerError(null);
+    try {
+      const res = await disconnectExternalRelay(origin);
+      if (!res.ok) {
+        setExtServerError(t('workspace.multiRelay.errorDisconnectFailed'));
+        return;
+      }
+      setLocalExtServers((prev) => {
+        const next = new Map(prev);
+        next.delete(origin);
+        return next;
+      });
+      await refreshExternalRelayList();
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
   const needle = query.trim();
   const isSearching = needle.length > 0;
-  const effectiveTab = activeTab ?? resolveDefaultTab(servers, activeServerId, eligibleSelectedItems.length > 0);
+  const showingExternalAuth = Boolean(activeRelayOrigin && (!activeExternalRelay || !activeExternalRelay.connected));
+  const effectiveTab = activeTab ?? resolveDefaultTab(
+    activeCatalogServers,
+    activeRelayOrigin ? null : activeServerId,
+    activeRelayOrigin ? false : eligibleSelectedItems.length > 0,
+  );
   const activeServerEntry = effectiveTab && effectiveTab !== SELECTED_TAB_ID
     ? serverEntries.find((entry) => entry.server.id === effectiveTab) ?? null
     : null;
@@ -472,19 +846,27 @@ export function WorkspaceSessionPickerModal({
         ? [activeServerEntry.group]
         : [];
 
+  const loadingKeyForActiveTab = activeRelayOrigin && effectiveTab && effectiveTab !== SELECTED_TAB_ID
+    ? workspaceAggregateExternalServerKey(activeRelayOrigin, effectiveTab)
+    : effectiveTab;
   const isSelectedServerLoading = Boolean(
     !isSearching
-    && effectiveTab
-    && effectiveTab !== SELECTED_TAB_ID
-    && loadingByServer[effectiveTab],
+    && (
+      (activeRelayOrigin && loadingExtServers[activeRelayOrigin])
+      || (loadingKeyForActiveTab && loadingKeyForActiveTab !== SELECTED_TAB_ID && loadingByServer[loadingKeyForActiveTab])
+    ),
   );
-  const emptyMessage = isSearching
-    ? (anyServerLoading ? t('workspace.loading_sessions') : t('workspace.picker_empty'))
-    : isSelectedServerLoading
-      ? t('workspace.loading_sessions')
-      : effectiveTab && effectiveTab !== SELECTED_TAB_ID
-        ? t('workspace.picker_server_empty')
-        : t('workspace.picker_empty');
+  const emptyMessage = extServerError
+    ? extServerError
+    : isSearching
+      ? (anyServerLoading ? t('workspace.loading_sessions') : t('workspace.picker_empty'))
+      : isSelectedServerLoading
+        ? t('workspace.loading_sessions')
+        : activeRelayOrigin && activeExternalRelay?.connected && effectiveExtServers.length === 0
+          ? t('workspace.multiRelay.noServers')
+          : effectiveTab && effectiveTab !== SELECTED_TAB_ID
+            ? t('workspace.picker_server_empty')
+            : t('workspace.picker_empty');
 
   return (
     <div
@@ -516,7 +898,281 @@ export function WorkspaceSessionPickerModal({
           </button>
         </div>
 
-        {(serverEntries.length > 0 || eligibleSelectedItems.length > 0) && (
+        {multiRelaySupported && (
+          <div
+            class="workspace-picker-relays"
+            role="tablist"
+            aria-label={t('workspace.multiRelay.relaysLabel')}
+            data-testid="workspace-picker-relays"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeRelayOrigin === null && !addingRelay}
+              data-testid="workspace-picker-relay-primary"
+              class={`workspace-picker-relay-chip${activeRelayOrigin === null && !addingRelay ? ' is-active' : ''}`}
+              onClick={() => {
+                setAddingRelay(false);
+                setActiveRelayOrigin(null);
+                setActiveTab(null);
+                setQuery('');
+                setExtServerError(null);
+                setAuthError(null);
+              }}
+            >
+              <span class="workspace-picker-server-dot is-online" aria-hidden="true" />
+              <span class="workspace-picker-tab-name">{t('workspace.multiRelay.primaryRelay')}</span>
+            </button>
+            {externalRelays.map((relay) => {
+              const isSelected = activeRelayOrigin === relay.origin && !addingRelay;
+              const chipLabel = relayDisplayLabel(relay);
+              return (
+                <button
+                  key={relay.origin}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  data-testid={`workspace-picker-relay-${encodeURIComponent(relay.origin)}`}
+                  class={`workspace-picker-relay-chip${isSelected ? ' is-active' : ''}`}
+                  title={relay.origin}
+                  onClick={() => {
+                    setAddingRelay(false);
+                    setActiveRelayOrigin(relay.origin);
+                    setActiveTab(null);
+                    setQuery('');
+                    setExtServerError(null);
+                    setAuthError(null);
+                  }}
+                >
+                  <span
+                    class={`workspace-picker-server-dot ${relay.connected ? 'is-online' : 'is-offline'}`}
+                    aria-hidden="true"
+                  />
+                  <span class="workspace-picker-tab-name">{chipLabel}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              data-testid="workspace-picker-add-relay"
+              class={`workspace-picker-relay-chip is-add${addingRelay ? ' is-active' : ''}`}
+              onClick={() => {
+                setAddingRelay((prev) => !prev);
+                setRelayFormError(null);
+                setCspReloadNotice(false);
+              }}
+            >
+              ＋ {t('workspace.multiRelay.addRelay')}
+            </button>
+          </div>
+        )}
+
+        {multiRelaySupported && cspReloadNotice && (
+          <div class="workspace-picker-relay-hint" data-testid="workspace-picker-csp-hint">
+            {t('workspace.multiRelay.cspReloadHint')}
+          </div>
+        )}
+
+        {multiRelaySupported && addingRelay && (
+          <form
+            class="workspace-picker-relay-form"
+            data-testid="workspace-picker-add-relay-form"
+            onSubmit={handleAddRelaySubmit}
+          >
+            <input
+              type="url"
+              class="workspace-picker-search"
+              data-testid="workspace-picker-relay-url-input"
+              placeholder={t('workspace.multiRelay.relayUrlPlaceholder')}
+              aria-label={t('workspace.multiRelay.relayUrlLabel')}
+              value={newRelayUrl}
+              onInput={(e) => setNewRelayUrl((e.currentTarget as HTMLInputElement).value)}
+              disabled={relayBusy}
+            />
+            <input
+              type="text"
+              class="workspace-picker-search"
+              data-testid="workspace-picker-relay-label-input"
+              placeholder={t('workspace.multiRelay.relayLabelPlaceholder')}
+              aria-label={t('workspace.multiRelay.relayLabelLabel')}
+              value={newRelayLabel}
+              onInput={(e) => setNewRelayLabel((e.currentTarget as HTMLInputElement).value)}
+              disabled={relayBusy}
+            />
+            {relayFormError && (
+              <div class="workspace-picker-relay-error" role="alert">{relayFormError}</div>
+            )}
+            <div class="workspace-picker-relay-actions">
+              <button
+                type="button"
+                class="workspace-picker-relay-link-btn"
+                onClick={() => {
+                  setAddingRelay(false);
+                  setRelayFormError(null);
+                }}
+                disabled={relayBusy}
+              >
+                {t('workspace.multiRelay.cancel')}
+              </button>
+              <button
+                type="submit"
+                class="ask-btn-submit"
+                data-testid="workspace-picker-relay-submit"
+                disabled={relayBusy}
+              >
+                {t('workspace.multiRelay.addAndConnect')}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {multiRelaySupported && !addingRelay && activeRelayOrigin && activeExternalRelay && (
+          <div class="workspace-picker-relay-bar" data-testid="workspace-picker-relay-bar">
+            <span class="workspace-picker-relay-bar-origin" title={activeRelayOrigin}>
+              {activeExternalRelay.connected
+                ? t('workspace.multiRelay.connected')
+                : t('workspace.multiRelay.needsSignIn')}
+              {' · '}
+              {activeRelayOrigin}
+            </span>
+            <span class="workspace-picker-relay-bar-actions">
+              {activeExternalRelay.connected && (
+                <button
+                  type="button"
+                  class="workspace-picker-relay-link-btn"
+                  data-testid="workspace-picker-relay-refresh"
+                  onClick={() => void loadExternalRelayCatalog(activeRelayOrigin)}
+                  disabled={relayBusy || Boolean(loadingExtServers[activeRelayOrigin])}
+                >
+                  {t('workspace.multiRelay.refresh')}
+                </button>
+              )}
+              <button
+                type="button"
+                class="workspace-picker-relay-link-btn is-danger"
+                data-testid="workspace-picker-relay-disconnect"
+                onClick={() => void handleDisconnectRelay(activeRelayOrigin)}
+                disabled={relayBusy}
+              >
+                {t('workspace.multiRelay.disconnect')}
+              </button>
+            </span>
+          </div>
+        )}
+
+        {multiRelaySupported && !addingRelay && showingExternalAuth && activeRelayOrigin && (
+          <div class="workspace-picker-relay-auth" data-testid="workspace-picker-relay-auth">
+            <h4 class="workspace-picker-relay-auth-title">
+              {t('workspace.multiRelay.connectTitle', {
+                relay: activeExternalRelay ? relayDisplayLabel(activeExternalRelay) : activeRelayOrigin,
+              })}
+            </h4>
+            {isPcApp && (
+              <button
+                type="button"
+                class="ask-btn-submit"
+                data-testid="workspace-picker-relay-desktop-auth"
+                onClick={() => void handleDesktopSessionAuth(activeRelayOrigin)}
+                disabled={relayBusy}
+              >
+                {t('workspace.multiRelay.useDesktopSession')}
+              </button>
+            )}
+            <div class="workspace-picker-relay-auth-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === 'password'}
+                class={`workspace-picker-relay-chip${authMode === 'password' ? ' is-active' : ''}`}
+                onClick={() => {
+                  setAuthMode('password');
+                  setAuthError(null);
+                }}
+              >
+                {t('workspace.multiRelay.tabPassword')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={authMode === 'apikey'}
+                class={`workspace-picker-relay-chip${authMode === 'apikey' ? ' is-active' : ''}`}
+                onClick={() => {
+                  setAuthMode('apikey');
+                  setAuthError(null);
+                }}
+              >
+                {t('workspace.multiRelay.tabApiKey')}
+              </button>
+            </div>
+            {authMode === 'password' ? (
+              <form
+                onSubmit={(e) => void handlePasswordAuthSubmit(e, activeRelayOrigin)}
+                style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+              >
+                <input
+                  type="text"
+                  class="workspace-picker-search"
+                  data-testid="workspace-picker-relay-username"
+                  placeholder={t('workspace.multiRelay.usernamePlaceholder')}
+                  value={authUsername}
+                  onInput={(e) => setAuthUsername((e.currentTarget as HTMLInputElement).value)}
+                  disabled={relayBusy}
+                />
+                <input
+                  type="password"
+                  class="workspace-picker-search"
+                  data-testid="workspace-picker-relay-password"
+                  placeholder={t('workspace.multiRelay.passwordPlaceholder')}
+                  value={authPassword}
+                  onInput={(e) => setAuthPassword((e.currentTarget as HTMLInputElement).value)}
+                  disabled={relayBusy}
+                />
+                <div class="workspace-picker-relay-actions">
+                  <button
+                    type="submit"
+                    class="ask-btn-submit"
+                    data-testid="workspace-picker-relay-login-submit"
+                    disabled={relayBusy}
+                  >
+                    {t('workspace.multiRelay.signIn')}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form
+                onSubmit={(e) => void handleApiKeyAuthSubmit(e, activeRelayOrigin)}
+                style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+              >
+                <input
+                  type="password"
+                  class="workspace-picker-search"
+                  data-testid="workspace-picker-relay-apikey-input"
+                  placeholder={t('workspace.multiRelay.apiKeyPlaceholder')}
+                  value={authApiKey}
+                  onInput={(e) => setAuthApiKey((e.currentTarget as HTMLInputElement).value)}
+                  disabled={relayBusy}
+                />
+                <div class="workspace-picker-relay-actions">
+                  <button
+                    type="submit"
+                    class="ask-btn-submit"
+                    data-testid="workspace-picker-relay-apikey-submit"
+                    disabled={relayBusy}
+                  >
+                    {t('workspace.multiRelay.saveKey')}
+                  </button>
+                </div>
+              </form>
+            )}
+            {authError && (
+              <div class="workspace-picker-relay-error" role="alert" data-testid="workspace-picker-relay-auth-error">
+                {authError}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!showingExternalAuth && (serverEntries.length > 0 || eligibleSelectedItems.length > 0) && (
           <div
             class="workspace-picker-tabs"
             role="tablist"
@@ -546,7 +1202,7 @@ export function WorkspaceSessionPickerModal({
               const selectedCount = selectedCountByServer.get(group.serverId) ?? 0;
               return (
                 <button
-                  key={group.serverId}
+                  key={group.groupKey}
                   type="button"
                   role="tab"
                   aria-selected={isTabActive}
@@ -579,95 +1235,112 @@ export function WorkspaceSessionPickerModal({
           </div>
         )}
 
-        <div class="workspace-picker-search-wrap">
-          <input
-            type="search"
-            class="workspace-picker-search"
-            data-testid="workspace-picker-search"
-            value={query}
-            placeholder={t('workspace.picker_search')}
-            aria-label={t('workspace.picker_search')}
-            onInput={(e) => setQuery((e.currentTarget as HTMLInputElement).value)}
-          />
-        </div>
-
-        <div class="workspace-picker-list" data-testid="workspace-picker-list">
-          {displayedGroups.length === 0 ? (
-            <div class="workspace-picker-empty" data-testid="workspace-picker-empty">
-              {emptyMessage}
+        {!showingExternalAuth && (
+          <>
+            <div class="workspace-picker-search-wrap">
+              <input
+                type="search"
+                class="workspace-picker-search"
+                data-testid="workspace-picker-search"
+                value={query}
+                placeholder={t('workspace.picker_search')}
+                aria-label={t('workspace.picker_search')}
+                onInput={(e) => setQuery((e.currentTarget as HTMLInputElement).value)}
+              />
             </div>
-          ) : (
-            displayedGroups.map((group) => (
-              <div key={group.serverId} class="workspace-picker-group" data-testid={`workspace-picker-group-${group.serverId}`}>
-                <div class="workspace-picker-group-header">
-                  <span
-                    class={`workspace-picker-server-dot ${group.online ? 'is-online' : 'is-offline'}`}
-                    aria-hidden="true"
-                  />
-                  <span class="workspace-picker-group-name">{group.serverName}</span>
-                  {group.isSharedIn && (
-                    <span class="workspace-picker-group-status">{t('workspace.picker_shared_badge')}</span>
-                  )}
-                  {group.missing ? (
-                    <span class="workspace-picker-group-status">{t('workspace.server_missing')}</span>
-                  ) : !group.online ? (
-                    <span class="workspace-picker-group-status">{t('workspace.server_offline')}</span>
-                  ) : null}
-                  <span class="workspace-picker-group-count">{group.sessions.length}</span>
+
+            <div class="workspace-picker-list" data-testid="workspace-picker-list">
+              {displayedGroups.length === 0 ? (
+                <div class="workspace-picker-empty" data-testid="workspace-picker-empty">
+                  {emptyMessage}
                 </div>
-                <div class="workspace-picker-group-items">
-                  {group.sessions.map((entry) => {
-                    const checked = hasWorkspaceAggregateItem(eligibleSelectedItems, entry.serverId, entry.sessionName);
-                    const badge = getAgentBadgeConfig(entry.agentType);
-                    const working = isWorkingSessionState(entry.state);
-                    const itemKey = `${entry.serverId}:${entry.sessionName}`;
-                    return (
-                      <button
-                        key={itemKey}
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checked}
-                        data-testid={`workspace-picker-item-${entry.serverId}-${entry.sessionName}`}
-                        class={`workspace-picker-item${checked ? ' is-selected' : ''}${entry.missing ? ' is-missing' : ''}`}
-                        onClick={() => onToggleItem({
-                          serverId: entry.serverId,
-                          serverName: group.serverName,
-                          sessionName: entry.sessionName,
-                          label: entry.rawLabel ?? entry.displayLabel,
-                          project: entry.project,
-                          agentType: entry.agentType,
-                        })}
-                      >
-                        <span class={`workspace-picker-checkbox${checked ? ' is-checked' : ''}`} aria-hidden="true">
-                          {checked ? '✓' : ''}
+              ) : (
+                displayedGroups.map((group) => (
+                  <div key={group.groupKey} class="workspace-picker-group" data-testid={`workspace-picker-group-${group.serverId}`}>
+                    <div class="workspace-picker-group-header">
+                      <span
+                        class={`workspace-picker-server-dot ${group.online ? 'is-online' : 'is-offline'}`}
+                        aria-hidden="true"
+                      />
+                      <span class="workspace-picker-group-name">{group.serverName}</span>
+                      {group.relayUrl && (
+                        <span class="workspace-picker-relay-badge" title={group.relayUrl}>
+                          {group.relayLabel || relayDisplayLabel({ origin: group.relayUrl })}
                         </span>
-                        {badge && (
-                          <span
-                            class="workspace-picker-agent"
-                            style={{ color: badge.color }}
+                      )}
+                      {group.isSharedIn && (
+                        <span class="workspace-picker-group-status">{t('workspace.picker_shared_badge')}</span>
+                      )}
+                      {group.missing ? (
+                        <span class="workspace-picker-group-status">{t('workspace.server_missing')}</span>
+                      ) : !group.online ? (
+                        <span class="workspace-picker-group-status">{t('workspace.server_offline')}</span>
+                      ) : null}
+                      <span class="workspace-picker-group-count">{group.sessions.length}</span>
+                    </div>
+                    <div class="workspace-picker-group-items">
+                      {group.sessions.map((entry) => {
+                        const checked = hasWorkspaceAggregateItem(
+                          eligibleSelectedItems,
+                          entry.serverId,
+                          entry.sessionName,
+                          entry.relayUrl,
+                          primaryRelayUrl,
+                        );
+                        const badge = getAgentBadgeConfig(entry.agentType);
+                        const working = isWorkingSessionState(entry.state);
+                        const itemKey = workspaceAggregateItemKey(entry.serverId, entry.sessionName, entry.relayUrl, primaryRelayUrl);
+                        return (
+                          <button
+                            key={itemKey}
+                            type="button"
+                            role="checkbox"
+                            aria-checked={checked}
+                            data-testid={`workspace-picker-item-${entry.serverId}-${entry.sessionName}`}
+                            class={`workspace-picker-item${checked ? ' is-selected' : ''}${entry.missing ? ' is-missing' : ''}`}
+                            onClick={() => onToggleItem({
+                              serverId: entry.serverId,
+                              serverName: group.serverName,
+                              sessionName: entry.sessionName,
+                              ...(entry.relayUrl ? { relayUrl: entry.relayUrl } : {}),
+                              ...(entry.relayLabel ? { relayLabel: entry.relayLabel } : {}),
+                              label: entry.rawLabel ?? entry.displayLabel,
+                              project: entry.project,
+                              agentType: entry.agentType,
+                            })}
                           >
-                            {badge.label}
-                          </span>
-                        )}
-                        <span class="workspace-picker-item-main">
-                          <span class="workspace-picker-item-title">{entry.displayLabel}</span>
-                          <span class="workspace-picker-item-sub">
-                            {entry.project !== entry.displayLabel ? `${entry.project} · ` : ''}
-                            {entry.sessionName}
-                          </span>
-                        </span>
-                        <span
-                          class={`workspace-picker-state-dot ${working ? 'is-busy' : entry.state === 'idle' ? 'is-idle' : 'is-stopped'}`}
-                          aria-hidden="true"
-                        />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))
-          )}
-        </div>
+                            <span class={`workspace-picker-checkbox${checked ? ' is-checked' : ''}`} aria-hidden="true">
+                              {checked ? '✓' : ''}
+                            </span>
+                            {badge && (
+                              <span
+                                class="workspace-picker-agent"
+                                style={{ color: badge.color }}
+                              >
+                                {badge.label}
+                              </span>
+                            )}
+                            <span class="workspace-picker-item-main">
+                              <span class="workspace-picker-item-title">{entry.displayLabel}</span>
+                              <span class="workspace-picker-item-sub">
+                                {entry.project !== entry.displayLabel ? `${entry.project} · ` : ''}
+                                {entry.sessionName}
+                              </span>
+                            </span>
+                            <span
+                              class={`workspace-picker-state-dot ${working ? 'is-busy' : entry.state === 'idle' ? 'is-idle' : 'is-stopped'}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
 
         <div class="workspace-picker-footer">
           <span class="workspace-picker-selected-count">

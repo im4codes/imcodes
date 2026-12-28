@@ -737,4 +737,98 @@ describe('AggregateWsPool', () => {
     ws.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'idle' } as ServerMessage);
     expect(onReady).toHaveBeenCalledTimes(2);
   });
+
+  it('evicts outside allowed auth prefixes and unlisted owned servers per scope without colliding same serverId across relays', () => {
+    const scopeA = buildAggregateWsAccountScope('https://relay-a.example', 'u1', 'u1');
+    const scopeB = buildAggregateWsAccountScope('https://relay-b.example', 'u2', 'u2');
+    const scopeC = buildAggregateWsAccountScope('https://relay-c.example', 'u3', 'u3');
+
+    const keyA1 = buildAggregateWsPoolKey(scopeA, 'srv-same', null);
+    const keyA2 = buildAggregateWsPoolKey(scopeA, 'srv-stale-a', null);
+    const keyB1 = buildAggregateWsPoolKey(scopeB, 'srv-same', null);
+    const keyB2 = buildAggregateWsPoolKey(scopeB, 'srv-stale-b', null);
+    const keyC1 = buildAggregateWsPoolKey(scopeC, 'srv-same', null);
+
+    for (const [key, sid, scope] of [
+      [keyA1, 'srv-same', scopeA],
+      [keyA2, 'srv-stale-a', scopeA],
+      [keyB1, 'srv-same', scopeB],
+      [keyB2, 'srv-stale-b', scopeB],
+      [keyC1, 'srv-same', scopeC],
+    ] as const) {
+      pool.acquire({ key, serverId: sid, accountScopeKey: scope, maxEntries: 10, create: () => createMockWs(sid, true) });
+      pool.park(key, undefined, 10);
+    }
+
+    // Evict scope C only; keep A and B
+    expect(pool.evictOutsideAllowedAuthPrefixes(new Set([
+      'https://relay-a.example#u1#',
+      'https://relay-b.example#u2#',
+    ]))).toBe(1);
+    expect(pool.getSnapshot(keyC1)).toBeNull();
+    expect(pool.getSnapshot(keyA1)).not.toBeNull();
+    expect(pool.getSnapshot(keyB1)).not.toBeNull();
+
+    // Multi-scope unlisted owned server eviction removes only unlisted servers within each scope
+    expect(pool.evictUnlistedOwnedServersMultiScope(new Map([
+      ['https://relay-a.example#u1#', new Set(['srv-same'])],
+      ['https://relay-b.example#u2#', new Set(['srv-same'])],
+    ]))).toBe(2);
+    expect(pool.getSnapshot(keyA1)).not.toBeNull();
+    expect(pool.getSnapshot(keyB1)).not.toBeNull();
+    expect(pool.getSnapshot(keyA2)).toBeNull();
+    expect(pool.getSnapshot(keyB2)).toBeNull();
+  });
+
+  it('scopes buildPaneSessionKey and evictByServer by externalRelayOrigin and accountScopeKey (P1-10)', () => {
+    // Legacy 2-arg form stays backwards compatible
+    expect(buildPaneSessionKey('srv-same', 'deck_cd_brain')).toBe('srv-same\0deck_cd_brain');
+
+    // Colliding serverId across primary and external relays produce distinct keys
+    const primaryKey = buildPaneSessionKey('srv-same', 'deck_cd_brain', null);
+    const relayAKey = buildPaneSessionKey('srv-same', 'deck_cd_brain', 'https://relay-a.example/');
+    const relayBKey = buildPaneSessionKey('srv-same', 'deck_cd_brain', 'https://relay-b.example');
+    expect(relayAKey).not.toBe(primaryKey);
+    expect(relayBKey).not.toBe(primaryKey);
+    expect(relayAKey).not.toBe(relayBKey);
+    expect(buildPaneSessionKey('srv-same', 'deck_cd_brain', 'HTTPS://RELAY-A.EXAMPLE')).toBe(relayAKey);
+
+    // Scoped evictByServer removes only the matching relay/account entry when serverIds collide
+    const scopePrimary = buildAggregateWsAccountScope('https://primary.example', 'u1', 'u1');
+    const scopeRelayA = buildAggregateWsAccountScope('https://relay-a.example', 'u1', 'u1');
+    const poolKeyPrimary = buildAggregateWsPoolKey(scopePrimary, 'srv-same', null);
+    const poolKeyRelayA = buildAggregateWsPoolKey(scopeRelayA, 'srv-same', null);
+
+    pool.acquire({ key: poolKeyPrimary, serverId: 'srv-same', accountScopeKey: scopePrimary, maxEntries: 6, create: () => createMockWs('srv-same', true) });
+    pool.acquire({ key: poolKeyRelayA, serverId: 'srv-same', accountScopeKey: scopeRelayA, maxEntries: 6, create: () => createMockWs('srv-same', true) });
+    pool.park(poolKeyPrimary, undefined, 6);
+    pool.park(poolKeyRelayA, undefined, 6);
+
+    expect(pool.evictByServer('srv-same', { externalRelayOrigin: 'https://relay-a.example' })).toBe(1);
+    expect(pool.getSnapshot(poolKeyRelayA)).toBeNull();
+    expect(pool.getSnapshot(poolKeyPrimary)).not.toBeNull();
+
+    // Bidirectional check: explicit externalRelayOrigin: null evicts ONLY primary relay entries,
+    // leaving colliding external-relay entries intact (P0 #4).
+    const poolKeyRelayB = buildAggregateWsPoolKey(scopeRelayA, 'srv-same', null);
+    pool.acquire({
+      key: poolKeyPrimary,
+      serverId: 'srv-same',
+      accountScopeKey: scopePrimary,
+      externalRelayOrigin: null,
+      maxEntries: 6,
+      create: () => createMockWs('srv-same', true),
+    });
+    pool.acquire({
+      key: poolKeyRelayB,
+      serverId: 'srv-same',
+      accountScopeKey: scopeRelayA,
+      externalRelayOrigin: 'https://relay-a.example',
+      maxEntries: 6,
+      create: () => createMockWs('srv-same', true),
+    });
+    expect(pool.evictByServer('srv-same', { externalRelayOrigin: null })).toBe(1);
+    expect(pool.getSnapshot(poolKeyPrimary)).toBeNull();
+    expect(pool.getSnapshot(poolKeyRelayB)).not.toBeNull();
+  });
 });

@@ -37,6 +37,9 @@ import { projectAssistantTextForDisplay, type TimelineEvent } from '../../src/sh
 import { getPendingQuestionClosureDisposition, type AskQuestionDisposition } from './ask-question-dismiss.js';
 import { findPendingAsyncQuestions, findTrailingAskQuestion } from './find-pending-question.js';
 import { sendSessionViaHttpOptionalScope, type SessionSendClient } from './session-send-transport.js';
+import { getApiBaseUrl, getExpectedUserId } from './api.js';
+import { isExternalRelayUrl, normalizeRelayOrigin } from './multi-relay.js';
+import { doesWsMatchTarget } from './ws-target-guard.js';
 import type { WsClient } from './ws-client.js';
 import { requestActiveTimelineRefreshAfterUserAction } from './hooks/useTimeline.js';
 import type { SubSession } from './hooks/useSubSessions.js';
@@ -138,6 +141,8 @@ export function extractGlobalVoiceRecentMessages(
 
 export interface ResolveGlobalVoiceActiveTargetParams {
   authenticated: boolean;
+  relayOrigin?: string | null;
+  accountUserId?: string | null;
   selectedServerId: string | null;
   serverName: string | null;
   manualDashboard: boolean;
@@ -152,6 +157,8 @@ export interface ResolveGlobalVoiceActiveTargetParams {
 }
 
 function buildSessionTarget(params: {
+  relayOrigin?: string | null;
+  accountUserId?: string | null;
   selectedServerId: string;
   serverName: string | null;
   sessionName: string;
@@ -163,6 +170,8 @@ function buildSessionTarget(params: {
   getTimelineEvents: (serverId: string, sessionName: string) => readonly TimelineEvent[];
 }): GlobalVoiceActiveTarget {
   const {
+    relayOrigin,
+    accountUserId,
     selectedServerId,
     serverName,
     sessionName,
@@ -179,7 +188,11 @@ function buildSessionTarget(params: {
     || hasOpenInlineAskQuestion({ sessionName, events, closedQuestions });
   const state = mapSessionStateToGlobalVoiceState(sessionState, hasPendingQuestion);
   const recentMessages = extractGlobalVoiceRecentMessages(events);
+  const cleanRelay = typeof relayOrigin === 'string' && relayOrigin.trim() ? relayOrigin.trim() : undefined;
+  const cleanAccount = typeof accountUserId === 'string' && accountUserId.trim() ? accountUserId.trim() : undefined;
   return {
+    ...(cleanRelay ? { relayOrigin: cleanRelay } : {}),
+    ...(cleanAccount ? { accountUserId: cleanAccount } : {}),
     serverId: selectedServerId,
     serverName: resolvedServerName,
     sessionName,
@@ -195,6 +208,8 @@ export function resolveActiveMainSessionTarget(
 ): GlobalVoiceActiveTarget | null {
   const {
     authenticated,
+    relayOrigin,
+    accountUserId,
     selectedServerId,
     serverName,
     manualDashboard,
@@ -209,6 +224,8 @@ export function resolveActiveMainSessionTarget(
   if (!main || isSubSessionName(main.name)) return null;
   const label = main.label?.trim() || main.project?.trim() || main.name;
   return buildSessionTarget({
+    relayOrigin,
+    accountUserId,
     selectedServerId,
     serverName,
     sessionName: main.name,
@@ -226,6 +243,8 @@ export function resolveGlobalVoiceActiveTarget(
 ): GlobalVoiceActiveTarget | null {
   const {
     authenticated,
+    relayOrigin,
+    accountUserId,
     selectedServerId,
     serverName,
     manualDashboard,
@@ -243,6 +262,8 @@ export function resolveGlobalVoiceActiveTarget(
     if (!sub) return null;
     const label = sub.label?.trim() || sub.type || sub.sessionName;
     return buildSessionTarget({
+      relayOrigin,
+      accountUserId,
       selectedServerId,
       serverName,
       sessionName: sub.sessionName,
@@ -807,6 +828,7 @@ export interface DispatchGlobalVoiceTextParams {
   serverId: string | null | undefined;
   liveTarget: GlobalVoiceActiveTarget | null;
   requestTarget?: GlobalVoiceActiveTarget | null;
+  externalRelayOrigin?: string | null;
   text: string;
   uiLocale?: string;
   ackTimeoutMs?: number;
@@ -920,6 +942,66 @@ export async function dispatchGlobalVoiceTextToActiveSession(
   ) {
     return { ok: false, error: 'no_active_session' };
   }
+  if (requestTarget) {
+    const reqRelayRaw = requestTarget.relayOrigin ?? null;
+    const liveRelayRaw = liveTarget.relayOrigin ?? null;
+    if (reqRelayRaw || liveRelayRaw) {
+      const reqRelayNorm = reqRelayRaw ? normalizeRelayOrigin(reqRelayRaw) : null;
+      const liveRelayNorm = liveRelayRaw ? normalizeRelayOrigin(liveRelayRaw) : null;
+      if (reqRelayRaw && !reqRelayNorm) {
+        return { ok: false, error: 'no_active_session' };
+      }
+      if (liveRelayRaw && !liveRelayNorm) {
+        return { ok: false, error: 'no_active_session' };
+      }
+      if (reqRelayNorm && liveRelayNorm) {
+        if (reqRelayNorm !== liveRelayNorm) {
+          return { ok: false, error: 'no_active_session' };
+        }
+        if (params.externalRelayOrigin && normalizeRelayOrigin(params.externalRelayOrigin) !== reqRelayNorm) {
+          return { ok: false, error: 'no_active_session' };
+        }
+      } else {
+        let fallbackLiveRelay: string | null = null;
+        if (params.externalRelayOrigin) {
+          fallbackLiveRelay = normalizeRelayOrigin(params.externalRelayOrigin);
+        } else {
+          try {
+            fallbackLiveRelay = normalizeRelayOrigin(getApiBaseUrl());
+          } catch {
+            fallbackLiveRelay = null;
+          }
+        }
+        const effectiveLiveRelay = liveRelayNorm ?? fallbackLiveRelay;
+        if ((reqRelayNorm ?? '') !== (effectiveLiveRelay ?? '')) {
+          return { ok: false, error: 'no_active_session' };
+        }
+      }
+    }
+    const reqAccount = requestTarget.accountUserId ?? null;
+    const liveAccount = liveTarget.accountUserId ?? null;
+    if (reqAccount || liveAccount) {
+      if (reqAccount && liveAccount) {
+        if (reqAccount !== liveAccount) {
+          return { ok: false, error: 'no_active_session' };
+        }
+      } else {
+        let fallbackLiveAccount: string | null = null;
+        if (!params.externalRelayOrigin) {
+          try {
+            const uid = getExpectedUserId();
+            fallbackLiveAccount = typeof uid === 'string' && uid.trim() ? uid.trim() : null;
+          } catch {
+            fallbackLiveAccount = null;
+          }
+        }
+        const effectiveLiveAccount = liveAccount ?? fallbackLiveAccount;
+        if ((reqAccount ?? '') !== (effectiveLiveAccount ?? '')) {
+          return { ok: false, error: 'no_active_session' };
+        }
+      }
+    }
+  }
 
   const commandId = globalThis.crypto?.randomUUID?.()
     ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -929,6 +1011,44 @@ export async function dispatchGlobalVoiceTextToActiveSession(
     ...(uiLocale ? { uiLocale } : {}),
     commandId,
   };
+
+  const rawTargetRelayOrigin = requestTarget?.relayOrigin ?? liveTarget.relayOrigin ?? undefined;
+  const targetRelayOrigin = params.externalRelayOrigin !== undefined
+    ? params.externalRelayOrigin
+    : (
+      rawTargetRelayOrigin
+        ? (isExternalRelayUrl(rawTargetRelayOrigin) ? rawTargetRelayOrigin : null)
+        : undefined
+    );
+  if (ws && !doesWsMatchTarget(ws, serverId, targetRelayOrigin)) {
+    return {
+      ok: false,
+      sessionLabel: liveTarget.label,
+      error: 'ws_target_mismatch',
+    };
+  }
+  const explicitTargetAccount = requestTarget?.accountUserId ?? liveTarget.accountUserId ?? undefined;
+  const wsExplicitAccount = ws?.getExplicitAccountUserId?.();
+  let effectiveWsAccount: string | null | undefined = wsExplicitAccount;
+  if (wsExplicitAccount === null && !targetRelayOrigin) {
+    try {
+      const uid = getExpectedUserId();
+      effectiveWsAccount = typeof uid === 'string' && uid.trim() ? uid.trim() : null;
+    } catch {
+      effectiveWsAccount = null;
+    }
+  }
+  if (
+    explicitTargetAccount
+    && effectiveWsAccount !== undefined
+    && (effectiveWsAccount ?? '') !== explicitTargetAccount
+  ) {
+    return {
+      ok: false,
+      sessionLabel: liveTarget.label,
+      error: 'ws_target_mismatch',
+    };
+  }
 
   if (ws) {
     let wsSyncThrew = false;
@@ -961,7 +1081,15 @@ export async function dispatchGlobalVoiceTextToActiveSession(
   }
 
   try {
-    await sendSessionViaHttpOptionalScope(serverId, payload, ws?.getExplicitAccountUserId?.());
+    const effectiveRelayOrigin = params.externalRelayOrigin !== undefined
+      ? params.externalRelayOrigin
+      : (ws?.getExternalRelayOrigin?.() ?? null);
+    await sendSessionViaHttpOptionalScope(
+      serverId,
+      payload,
+      effectiveRelayOrigin ? undefined : (wsExplicitAccount !== undefined ? wsExplicitAccount : explicitTargetAccount),
+      effectiveRelayOrigin,
+    );
     (onSent ?? requestActiveTimelineRefreshAfterUserAction)();
     return { ok: true, sessionLabel: liveTarget.label };
   } catch (err) {

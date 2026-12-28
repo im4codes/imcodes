@@ -21,7 +21,10 @@ import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitc
 import { collectHistoryAskQuestionSnapshot, type HistoryAskQuestionSnapshot, type TrailingAskQuestion } from '../find-pending-question.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
-import { recordCost } from '../cost-tracker.js';
+import { recordCost, type CostTrackerScope } from '../cost-tracker.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
+import { buildTargetAccountKey, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 import { resolveAuthoritativeTimelineSignals, resolveTimelineBackedSessionState } from '../session-live-status.js';
 import type { UseQuickDataResult } from './QuickInputPanel.js';
 import { formatLabel } from '../format-label.js';
@@ -68,6 +71,8 @@ const IDLE_HISTORY_STATUS = {
 export interface SessionPaneProps {
   serverId: string;
   serverName?: string | null;
+  /** Target external relay origin (`null` for primary relay), independent of live WS readiness. */
+  externalRelayOrigin?: string | null;
   onOpenRemoteDesktop?: (machine: MachineListItem) => void;
   /** Report the trailing pending ask.question (or null) so the app can
    *  re-surface it in the dedicated question dialog from history. */
@@ -200,6 +205,7 @@ export interface SessionPaneProps {
 export function SessionPane({
   serverId,
   serverName,
+  externalRelayOrigin,
   onOpenRemoteDesktop,
   onPendingQuestion,
   onReconcilePendingQuestions,
@@ -270,6 +276,10 @@ export function SessionPane({
   const sessionName = session.name;
   const hasChatTimeline = session.agentType !== 'shell' && session.agentType !== 'script';
   const [composerText, setComposerText] = useState('');
+  const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
+  const handleOpenQuickCollabManager = useCallback(() => {
+    setQuickCollabOpenNonce((n) => n + 1);
+  }, []);
   const executionRouting = useExecutionRouting(serverId ?? null);
   const {
     state: executionCloneLaunchState,
@@ -299,6 +309,7 @@ export function SessionPane({
     loadedTimelineRanges,
     forceRefresh: timelineForceRefresh,
   } = useTimeline(sessionName, ws, serverId, {
+    ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
     incognito: session.incognito,
     // A focused sub-session window owns keyboard/recovery focus while it is
     // open. Keep this main pane mounted and subscribed, but do not let it join
@@ -379,7 +390,7 @@ export function SessionPane({
         commandId: newCommandId,
       }, (err) => {
         markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, externalRelayOrigin !== undefined ? { externalRelayOrigin } : undefined);
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -388,7 +399,7 @@ export function SessionPane({
       ...(attachmentsFromFailure ? { attachments: attachmentsFromFailure } : {}),
       ...(resendExtra ? { resendExtra } : {}),
     });
-  }, [markOptimisticFailed, retryOptimisticMessage, serverId, sessionName, ws]);
+  }, [externalRelayOrigin, markOptimisticFailed, retryOptimisticMessage, serverId, sessionName, ws]);
 
   // ── Usage & thinking state ──────────────────────────────────────────────────
   const effectiveSession = usePendingDaemonModelSwitch(session, timelineEvents);
@@ -401,17 +412,48 @@ export function SessionPane({
   const lastCostEvent = useMemo(() => {
     for (let i = timelineEvents.length - 1; i >= 0; i--) {
       if (timelineEvents[i].type === 'usage.update' && timelineEvents[i].payload.costUsd) {
-        return timelineEvents[i].payload as { costUsd: number };
+        return {
+          eventId: timelineEvents[i].eventId,
+          costUsd: (timelineEvents[i].payload as { costUsd: number }).costUsd,
+        };
       }
     }
     return null;
   }, [timelineEvents]);
 
+  const normalizedPropRelayOrigin = externalRelayOrigin !== undefined
+    ? (externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null)
+    : undefined;
+  const matchedWs = ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) ? ws : null;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
+  const costTargetKey = buildTargetAccountKey(resolvedExternalRelayOrigin, serverId, sessionName);
+  const lastMatchedCostAccountRef = useRef<StickyTargetAccountEntry | null>(null);
+  const lastRecordedCostKeyRef = useRef<string>('');
+  const {
+    accountUserId: resolvedAccountUserId,
+    resolved: costAccountResolved,
+  } = resolveStickyTargetAccountUserId(lastMatchedCostAccountRef, {
+    targetKey: costTargetKey,
+    ws,
+    matchedWs,
+  });
+  const costScope = useMemo<CostTrackerScope>(() => ({
+    serverId,
+    externalRelayOrigin: resolvedExternalRelayOrigin,
+    ...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {}),
+  }), [resolvedAccountUserId, resolvedExternalRelayOrigin, serverId]);
+
   useEffect(() => {
-    if (lastCostEvent?.costUsd) {
-      recordCost(sessionName, lastCostEvent.costUsd);
-    }
-  }, [lastCostEvent?.costUsd, sessionName]);
+    if (!lastCostEvent?.costUsd) return;
+    if (!costAccountResolved) return;
+    if (ws && !matchedWs) return;
+    const dedupeKey = `${costTargetKey}\0${resolvedAccountUserId ?? '__primary__'}\0${lastCostEvent.eventId}\0${lastCostEvent.costUsd}`;
+    if (lastRecordedCostKeyRef.current === dedupeKey) return;
+    lastRecordedCostKeyRef.current = dedupeKey;
+    recordCost(sessionName, lastCostEvent.costUsd, costScope);
+  }, [costAccountResolved, costScope, costTargetKey, lastCostEvent?.costUsd, lastCostEvent?.eventId, matchedWs, resolvedAccountUserId, sessionName, ws]);
 
   const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(timelineEvents), [timelineEvents]);
   const rawStatusText = useMemo(() => getActiveStatusText(timelineEvents), [timelineEvents]);
@@ -649,6 +691,8 @@ export function SessionPane({
           onCollabJump={onCollabJump}
           ws={connected ? ws : null}
           serverId={serverId}
+          {...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {})}
+          onOpenQuickCollabManager={handleOpenQuickCollabManager}
           scopeFilesToSession={!!session.sharedState && session.sharedState.targetKind !== 'server'}
           readOnlyFiles={!!session.sharedState && session.sharedState.effectiveRole !== 'participant'}
           canManageFileShares={effectiveCanManageFileShares}
@@ -668,6 +712,9 @@ export function SessionPane({
         <UsageFooter
           usage={lastUsage ?? { inputTokens: 0, cacheTokens: 0, contextWindow: 0 }}
           sessionName={sessionName}
+          serverId={serverId}
+          externalRelayOrigin={resolvedExternalRelayOrigin}
+          {...(resolvedAccountUserId !== undefined ? { accountUserId: resolvedAccountUserId } : {})}
           sessionState={liveSessionState}
           agentType={session.agentType}
           wsClient={ws}
@@ -679,7 +726,7 @@ export function SessionPane({
           quotaMeta={session.quotaMeta}
           codexCreditsBalance={session.codexCreditsBalance}
           codexCreditsUnlimited={session.codexCreditsUnlimited}
-          showCost={!!lastCostEvent}
+          showCost={Boolean(lastCostEvent) && costAccountResolved}
           activeThinkingTs={activeThinkingTs}
           statusText={statusText}
           activeToolCall={activeToolCall}
@@ -708,6 +755,8 @@ export function SessionPane({
         <SessionControls
           ws={ws}
           connected={connected}
+          {...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {})}
+          quickCollabOpenNonce={quickCollabOpenNonce}
           activeSession={controlsSession}
           inputRef={inputRef}
           onAfterAction={onAfterAction}
@@ -791,6 +840,7 @@ export function SessionPane({
           onErrorToast={onErrorToast}
           onSuccessToast={onSuccessToast}
           onOpenTaskConsole={onOpenTaskConsole}
+          onCollabJump={onCollabJump}
         />
       )}
     </div>

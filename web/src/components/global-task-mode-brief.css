@@ -1,13 +1,14 @@
 /* Zero-extra-height inline triggers inside GlobalTaskModeView cards.
  * Scoped with .global-task-card so specificity exceeds base rules in styles.css
  * regardless of Vite production CSS chunk ordering.
- * Both buttons live inside an atomic nowrap .global-task-card-quick-actions group
- * sharing base .global-task-reply-btn's 40px x 18px footprint (15px + 1px gap + 24px = 40px)
- * so the two buttons can never split across flex lines at threshold widths. */
+ * Buttons/chips live inside an atomic nowrap .global-task-card-quick-actions group
+ * so editable cards keep the exact 40px x 18px footprint (15px + 1px gap + 24px)
+ * while wider read-only viewer chips expand naturally without clipping. */
 .global-task-card .global-task-card-quick-actions {
   margin-inline-start: auto;
-  flex: 0 0 40px;
-  width: 40px;
+  flex: 0 0 auto;
+  min-width: 40px;
+  width: auto;
   height: 18px;
   display: inline-flex;
   flex-wrap: nowrap;
@@ -54,6 +55,11 @@
   width: 9px;
   height: 9px;
   flex-shrink: 0;
+}
+
+.global-task-card .global-task-card-quick-actions .global-task-viewer-chip {
+  margin-left: 0;
+  flex: 0 0 auto;
 }
 
 .global-task-card .global-task-brief-icon-btn:hover,

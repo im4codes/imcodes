@@ -18,6 +18,7 @@ import { TerminalView } from './TerminalView.js';
 import { TerminalTextPreview } from './TerminalTextPreview.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
 import { cancelSessionViaHttp } from '../api.js';
+import { getCurrentAuthUserId } from '../stores/auth-scope.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import { notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import type { WsClient } from '../ws-client.js';
@@ -51,6 +52,8 @@ import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { triggerHaptic } from '../util/haptics.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 
 const TYPE_ICON: Record<string, string> = {
   'claude-code': '⚡',
@@ -106,6 +109,7 @@ interface Props {
   sessions?: import('../types.js').SessionInfo[];
   subSessions?: Array<{ sessionName: string; type: string; label?: string | null; state: string; parentSession?: string | null }>;
   serverId?: string;
+  externalRelayOrigin?: string | null;
   onTransportConfigSaved?: (subId: string, transportConfig: Record<string, unknown> | null) => void;
   /** Whether this sub-session is participating in an active P2P discussion. */
   inP2p?: boolean;
@@ -159,9 +163,16 @@ function buildCompactSessionInfo(sub: SubSession): SessionInfo {
   };
 }
 
-function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashToken, onOpen, onClose, onRestart, onDiff, onHistory, cardW = 350, cardH = 250, quickData, sessions, subSessions, serverId, onTransportConfigSaved, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, previewHydrateDelayMs = 160, sequenceNumber }: Props) {
+function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashToken, onOpen, onClose, onRestart, onDiff, onHistory, cardW = 350, cardH = 250, quickData, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, onTransportConfigSaved, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, previewHydrateDelayMs = 160, sequenceNumber }: Props) {
   recordPerfRender('SubSessionCard');
   const { t } = useTranslation();
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
+  const wsMatchesTarget = ws ? doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) : false;
   // Shared alias data so the compact card's plain-text composer resolves
   // `;;(name)` markers the same way the main SessionControls composer does
   // (audit finding Cx1-2). The value map rides out-of-band in `extra`; markers
@@ -191,6 +202,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
   const timeline = isShell
     ? { events: [], refreshing: false, addOptimisticUserMessage: undefined, removeOptimisticMessage: undefined, retryOptimisticMessage: undefined }
     : useTimeline(sub.sessionName, ws, serverId, {
+      ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
       // Only the focused card owns opportunistic recovery. Open-but-unfocused
       // cards remain visible/subscribed below, and catch up when focused,
       // without multiplying resume work by the number of open cards.
@@ -229,6 +241,10 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [quickPanelOpen, setQuickPanelOpen] = useState(false);
   const [overlayOpen, setOverlayOpen] = useState(false);
+  const [quickCollabOpenNonce, setQuickCollabOpenNonce] = useState(0);
+  const handleOpenQuickCollabManager = useCallback(() => {
+    setQuickCollabOpenNonce((n) => n + 1);
+  }, []);
 
   // Shell/script cards render a live xterm preview. Keep the raw stream held for
   // the card's lifetime (focus-independent) — see useTerminalRawHold. Shell has
@@ -266,7 +282,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
         commandId: newCommandId,
       }, (err) => {
         markOptimisticFailed?.(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
     } catch {
       return;
     }
@@ -274,7 +290,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       ...(attachmentsFromFailure ? { attachments: attachmentsFromFailure } : {}),
       ...(resendExtra ? { resendExtra } : {}),
     });
-  }, [markOptimisticFailed, retryOptimisticMessage, serverId, sub.sessionName, ws]);
+  }, [markOptimisticFailed, normalizedPropRelayOrigin, retryOptimisticMessage, serverId, sub.sessionName, ws]);
 
   // Build a SessionInfo for SessionControls compact mode
   const sessionInfo = useMemo<SessionInfo>(() => ({
@@ -311,7 +327,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     try {
       dispatchSessionSend(ws, serverId, { sessionName: sub.sessionName, text, ...aliasExtra, ...machineExtra, commandId }, (err) => {
         markOptimisticFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      });
+      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
       requestActiveTimelineRefreshAfterUserAction();
     } catch (err) {
       console.warn('sub-session send failed; preserving draft for retry', err);
@@ -328,7 +344,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     }
     cardInputRef.current!.value = '';
     scheduleFollowFrame(() => { forceFollowLatest(); });
-  }, [addOptimisticUserMessage, aliasAll, aliasError, aliasLoaded, machineAll, markOptimisticFailed, serverId, ws, connected, sub.sessionName, forceFollowLatest, scheduleFollowFrame]);
+  }, [addOptimisticUserMessage, aliasAll, aliasError, aliasLoaded, machineAll, markOptimisticFailed, normalizedPropRelayOrigin, serverId, ws, connected, sub.sessionName, forceFollowLatest, scheduleFollowFrame]);
 
   const handleTransportStop = useCallback(() => {
     // Stop is highest-priority — must fire even when the WS is briefly in
@@ -344,9 +360,21 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       commandId: globalThis.crypto?.randomUUID?.() ?? `cancel-${Date.now()}-${Math.random().toString(16).slice(2)}`,
       ...(sharedState?.activeDispatchId ? { observedDispatchId: sharedState.activeDispatchId } : {}),
     };
-    trackShareCancelCommand(payload.commandId);
+    const explicitAccountUserId = !resolvedExternalRelayOrigin && wsMatchesTarget
+      ? ws?.getExplicitAccountUserId?.()
+      : undefined;
+    const cancelAccountUserId = resolvedExternalRelayOrigin
+      ? null
+      : (explicitAccountUserId ?? getCurrentAuthUserId());
+    const cancelScope = {
+      session: sub.sessionName,
+      serverId: serverId ?? null,
+      externalRelayOrigin: resolvedExternalRelayOrigin ?? null,
+      accountUserId: cancelAccountUserId ?? null,
+    };
+    trackShareCancelCommand(payload.commandId, cancelScope);
     let wsThrown: unknown = null;
-    if (ws) {
+    if (ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
       try {
         ws.sendSessionCommandUrgent('cancel', payload);
         requestActiveTimelineRefreshAfterUserAction();
@@ -356,14 +384,23 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }
     }
     if (serverId) {
-      const explicitAccountUserId = ws?.getExplicitAccountUserId?.();
       void cancelSessionViaHttp(
         serverId,
         payload,
-        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
+        ...(resolvedExternalRelayOrigin
+          ? [{ externalRelayOrigin: resolvedExternalRelayOrigin }]
+          : explicitAccountUserId !== undefined
+            ? [{ accountUserId: explicitAccountUserId }]
+            : []),
       ).catch((httpErr) => {
         const refusal = shareCancelFailureFromHttpError(httpErr);
-        if (refusal) notifyShareCancelFailure({ ...refusal, session: sub.sessionName });
+        if (refusal) {
+          notifyShareCancelFailure({
+            ...refusal,
+            commandId: payload.commandId,
+            ...cancelScope,
+          });
+        }
         // eslint-disable-next-line no-console
         console.warn('handleTransportStop: WS + HTTP both failed', { wsThrown, httpErr });
       });
@@ -373,7 +410,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     // No WS, no serverId → nowhere to send. Surface so it's not invisible.
     // eslint-disable-next-line no-console
     console.warn('handleTransportStop: no transport available', { wsThrown });
-  }, [ws, sub.sessionName, sub.state, serverId, sharedState?.activeDispatchId]);
+  }, [ws, wsMatchesTarget, sub.sessionName, sub.state, serverId, normalizedPropRelayOrigin, resolvedExternalRelayOrigin, sharedState?.activeDispatchId]);
 
   const timelineLastEventTs = events.length > 0 ? (events[events.length - 1]?.ts ?? null) : null;
   const busy = useMemo(() => {
@@ -557,7 +594,11 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
               incognito={isIncognitoSession(sub)}
               onForceSync={forceRefresh}
               onScrollBottomFn={setChatScrollFn}
+              {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
+              onOpenQuickCollabManager={handleOpenQuickCollabManager}
               preview
+              serverId={serverId}
+              {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
               scopeTaskPairs
               agentType={sub.type}
               onResendFailed={handleResendFailed}
@@ -613,6 +654,8 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
                 activeSession={sessionInfo}
                 quickData={quickData}
                 compact
+                keyboardActive={Boolean(isFocused && !isOpen)}
+                quickCollabOpenNonce={quickCollabOpenNonce}
                 subSessionId={sub.id}
                 onSubStop={onClose}
                 onSubRestart={onRestart}
@@ -620,6 +663,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
                 sessions={sessions}
                 subSessions={subSessions}
                 serverId={serverId}
+                {...(externalRelayOriginProp !== undefined ? { externalRelayOrigin: externalRelayOriginProp } : {})}
                 detectedModel={effectiveModel}
                 onTransportConfigSaved={(transportConfig) => onTransportConfigSaved?.(sub.id, transportConfig)}
                 onQuickOpenChange={setQuickPanelOpen}
@@ -727,6 +771,7 @@ export const SubSessionCard = memo(SubSessionCardImpl, (prev, next) => (
   && prev.cardH === next.cardH
   && prev.quickData === next.quickData
   && prev.serverId === next.serverId
+  && prev.externalRelayOrigin === next.externalRelayOrigin
   && prev.inP2p === next.inP2p
   && prev.sharedState === next.sharedState
   && prev.accentColor === next.accentColor

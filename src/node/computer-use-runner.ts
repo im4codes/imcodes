@@ -36,13 +36,19 @@ import {
   COMPUTER_USE_STATE_MAX_DEPTH,
   COMPUTER_USE_STATE_MAX_NODES,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
+  DEFAULT_UI_TREE_BLOCKLIST_APPS,
   DIRECT_INPUT_PARTIAL_DELIVERY_ERROR,
   computerUseBatchMinRetryStepMarginMs,
   computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   extractLeadingBatchErrorCode,
+  formatUiTreeAppBlockedError,
+  formatUiTreeAppBlockedMessage,
   hasNonAsciiChars,
   isCdpTimeoutBatchError,
+  isUiTreeBatchPreflightCandidate,
+  matchBlockedUiTreeApp,
+  normalizeUiTreeBlocklistApps,
   parseComputerUseScreenRegion,
   MACOS_CGEVENT_MAX_UNICODE_UNITS,
   parseFastCoordinateClickArgs,
@@ -1036,6 +1042,8 @@ async function openComputerUseMcpClient(owner: SessionResourceOwner | null): Pro
 }
 
 let ocuMcpCallHookForTest: ((tool: string, args: Record<string, unknown>) => Promise<unknown> | unknown) | null = null;
+let ocuMcpClientCallHookForTest: ((tool: string, args: Record<string, unknown>) => Promise<unknown> | unknown) | null = null;
+let foregroundAppProbeHookForTest: ((deadlineMs: number, signal?: AbortSignal) => Promise<string[]> | string[]) | null = null;
 
 export function setOcuMcpCallHookForTest(
   fn: ((tool: string, args: Record<string, unknown>) => Promise<unknown> | unknown) | null,
@@ -1044,37 +1052,231 @@ export function setOcuMcpCallHookForTest(
   ocuMcpCallHookForTest = fn;
 }
 
+export function setOcuMcpClientCallHookForTest(
+  fn: ((tool: string, args: Record<string, unknown>) => Promise<unknown> | unknown) | null,
+): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  ocuMcpClientCallHookForTest = fn;
+}
+
+export function setForegroundAppProbeForTest(
+  fn: ((deadlineMs: number, signal?: AbortSignal) => Promise<string[]> | string[]) | null,
+): void {
+  if (!process.env.VITEST) throw new Error('test_only_hook');
+  foregroundAppProbeHookForTest = fn;
+}
+
+export function buildWindowsForegroundProbeScriptForTest(): string {
+  return [
+    "$sig = '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);'",
+    'Add-Type -MemberDefinition $sig -Name FG -Namespace IMCodes -PassThru | Out-Null',
+    '$h = [IMCodes.FG]::GetForegroundWindow()',
+    'if ($h -eq [IntPtr]::Zero) { exit 0 }',
+    '$p = [uint32]0',
+    '[void][IMCodes.FG]::GetWindowThreadProcessId($h, [ref]$p)',
+    'if ($p -gt 0) { (Get-Process -Id $p -ErrorAction SilentlyContinue).ProcessName }',
+  ].join('; ');
+}
+
+async function probeForegroundAppForBlocklist(
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  if (foregroundAppProbeHookForTest) {
+    throwIfSignalAborted(signal);
+    return await foregroundAppProbeHookForTest(deadlineMs, signal);
+  }
+  const rem = deadlineMs - Date.now();
+  if (rem <= 50 || signal?.aborted) return [];
+  const timeoutMs = Math.min(2_000, rem);
+  try {
+    if (process.platform === 'darwin') {
+      const ctx = await probeMacosLsappinfoForegroundForTest({
+        deadlineMs: Date.now() + timeoutMs,
+        signal,
+      });
+      return [ctx?.app, ctx?.appId].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    }
+    if (process.platform === 'win32') {
+      if (!process.env.IMCODES_COMPUTER_USE_EXE?.trim()
+        && !process.env.IMCODES_COMPUTER_USE_HELPER_DIR?.trim()) {
+        try {
+          fastPointerClient ??= new FastWindowsPointerClient();
+          const ctx = await fastPointerClient.queryForeground(Date.now() + timeoutMs, signal);
+          const fastCandidates = [ctx?.app, ctx?.appId].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+          if (fastCandidates.length > 0) return fastCandidates;
+        } catch {
+          throwIfSignalAborted(signal);
+        }
+      }
+      const remPs = deadlineMs - Date.now();
+      if (remPs <= 50 || signal?.aborted) return [];
+      const psScript = buildWindowsForegroundProbeScriptForTest();
+      const out = await execFileBounded(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        Math.min(2_000, remPs),
+        undefined,
+        signal,
+      );
+      if (out.error || out.timedOut) return [];
+      const name = out.stdout.trim();
+      return name ? [name] : [];
+    }
+    if (process.platform === 'linux') {
+      const execFn = linuxExecRunnerOverrideForTest ?? execFileBounded;
+      const env = resolveLinuxDesktopSessionEnv(process.env);
+      const winOut = await execFn('xprop', ['-root', '_NET_ACTIVE_WINDOW'], timeoutMs, env, signal);
+      if (winOut.error || winOut.timedOut) return [];
+      const widMatch = /0x[0-9a-f]+/iu.exec(winOut.stdout);
+      if (!widMatch || widMatch[0] === '0x0') return [];
+      const remPid = deadlineMs - Date.now();
+      if (remPid <= 50 || signal?.aborted) return [];
+      const propOut = await execFn('xprop', ['-id', widMatch[0], '_NET_WM_PID', 'WM_CLASS'], Math.min(1_500, remPid), env, signal);
+      if (propOut.error || propOut.timedOut) return [];
+      const candidates: string[] = [];
+      const pidMatch = /_NET_WM_PID\(\w+\)\s*=\s*(\d+)/u.exec(propOut.stdout);
+      if (pidMatch?.[1]) {
+        const comm = await readFile(`/proc/${pidMatch[1]}/comm`, 'utf8').catch(() => '');
+        if (comm.trim()) candidates.push(comm.trim());
+      }
+      const classLine = /WM_CLASS\([^)]+\)\s*=\s*(.+)/u.exec(propOut.stdout)?.[1];
+      if (classLine) {
+        for (const m of classLine.matchAll(/"([^"]+)"/gu)) {
+          if (m[1]?.trim()) candidates.push(m[1].trim());
+        }
+      }
+      return candidates;
+    }
+  } catch {
+    throwIfSignalAborted(signal);
+  }
+  return [];
+}
+
+function resolveEffectiveUiTreeBlocklist(request: ComputerUseRequest): string[] {
+  return request.uiTreeBlocklist !== undefined
+    ? normalizeUiTreeBlocklistApps(request.uiTreeBlocklist)
+    : [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
+}
+
+async function resolveUiTreeScanTarget(
+  explicitApps: readonly (string | null | undefined)[],
+  blocklist: readonly string[],
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<{ blocked: string | null; resolvedApp?: string }> {
+  const nonEmptyExplicit = explicitApps.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  if (nonEmptyExplicit.length > 0) {
+    return {
+      blocked: blocklist.length > 0 ? matchBlockedUiTreeApp(nonEmptyExplicit, blocklist) : null,
+      resolvedApp: nonEmptyExplicit[0]!.trim(),
+    };
+  }
+  if (blocklist.length === 0) return { blocked: null };
+  const probed = await probeForegroundAppForBlocklist(deadlineMs, signal);
+  return {
+    blocked: matchBlockedUiTreeApp(probed, blocklist),
+    ...(probed[0] ? { resolvedApp: probed[0] } : {}),
+  };
+}
+
+async function checkUiTreeScanBlocked(
+  explicitApps: readonly (string | null | undefined)[],
+  blocklist: readonly string[],
+  deadlineMs: number,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  return (await resolveUiTreeScanTarget(explicitApps, blocklist, deadlineMs, signal)).blocked;
+}
+
+function uiTreeBlockedResult(
+  request: ComputerUseRequest,
+  started: number,
+  blockedApp: string,
+): ComputerUseResult {
+  return {
+    correlationId: request.correlationId,
+    ok: false,
+    tool: request.tool,
+    content: [{ type: 'text', text: formatUiTreeAppBlockedMessage(blockedApp) }],
+    durationMs: Date.now() - started,
+    error: formatUiTreeAppBlockedError(blockedApp),
+  };
+}
+
 async function callOpenComputerUseMcpTool(
   tool: string,
   args: Record<string, unknown>,
   timeoutMs: number,
   owner: SessionResourceOwner | null,
-  options?: { deadlineMs?: number; skipNoAppStateRetry?: boolean; signal?: AbortSignal },
+  options?: {
+    deadlineMs?: number;
+    skipNoAppStateRetry?: boolean;
+    signal?: AbortSignal;
+    uiTreeBlocklist?: readonly string[];
+  },
 ): Promise<unknown> {
   if (ocuMcpCallHookForTest) {
     throwIfSignalAborted(options?.signal);
     return await ocuMcpCallHookForTest(tool, args);
   }
-  if (owner) ensureComputerUseExpirySweep();
-  throwIfSignalAborted(options?.signal);
   const deadlineMs = options?.deadlineMs ?? (Date.now() + timeoutMs);
-  remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-  const client = await raceWithAbort(openComputerUseMcpClient(owner), options?.signal);
-  throwIfSignalAborted(options?.signal);
-  remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-  const result = await client.callTool(tool, args, deadlineMs, true, options?.signal);
+  const callClientTool = async (callTool: string, callArgs: Record<string, unknown>): Promise<unknown> => {
+    if (ocuMcpClientCallHookForTest) {
+      throwIfSignalAborted(options?.signal);
+      return await ocuMcpClientCallHookForTest(callTool, callArgs);
+    }
+    if (owner) ensureComputerUseExpirySweep();
+    throwIfSignalAborted(options?.signal);
+    remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
+    const client = await raceWithAbort(openComputerUseMcpClient(owner), options?.signal);
+    throwIfSignalAborted(options?.signal);
+    remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
+    return await client.callTool(callTool, callArgs, deadlineMs, true, options?.signal);
+  };
+  const result = await callClientTool(tool, args);
   if (!options?.skipNoAppStateRetry && isActionTool(tool) && typeof args.app === 'string' && args.app.trim() && isNoAppStateError(result)) {
+    const blocked = await checkUiTreeScanBlocked(
+      [args.app],
+      options?.uiTreeBlocklist ?? DEFAULT_UI_TREE_BLOCKLIST_APPS,
+      deadlineMs,
+      options?.signal,
+    );
+    if (blocked) {
+      const hint = formatUiTreeAppBlockedMessage(blocked);
+      if (result && typeof result === 'object' && !Array.isArray(result)) {
+        const rec = result as Record<string, unknown>;
+        const existing = Array.isArray(rec.content) ? rec.content : [];
+        let attached = false;
+        const nextContent = existing.map((item) => {
+          if (!attached && item && typeof item === 'object' && !Array.isArray(item)
+            && (item as { type?: unknown }).type === 'text'
+            && typeof (item as { text?: unknown }).text === 'string') {
+            attached = true;
+            return { ...item, text: `${(item as { text: string }).text}\n${hint}` };
+          }
+          return item;
+        });
+        return { ...rec, content: attached ? nextContent : [{ type: 'text', text: hint }, ...existing] };
+      }
+      return result;
+    }
     throwIfSignalAborted(options?.signal);
     remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-    await client.callTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 }, deadlineMs, true, options?.signal);
+    await callClientTool('get_app_state', { app: args.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 });
     throwIfSignalAborted(options?.signal);
     remainingMsOrThrow(deadlineMs, 'open_computer_use_mcp_timeout');
-    return await client.callTool(tool, args, deadlineMs, true, options?.signal);
+    return await callClientTool(tool, args);
   }
   return result;
 }
 
-export function openComputerUseCallArgs(tool: string, argsJson: string): string[] {
+export function openComputerUseCallArgs(
+  tool: string,
+  argsJson: string,
+  opts?: { skipAppStatePreload?: boolean },
+): string[] {
   let args: Record<string, unknown> | null = null;
   try {
     const parsed = JSON.parse(argsJson);
@@ -1085,7 +1287,7 @@ export function openComputerUseCallArgs(tool: string, argsJson: string): string[
   const helperTool = helperToolName(tool);
   const forwardedArgs = forwardedComputerUseArgs(tool, args);
   const forwardedJson = JSON.stringify(forwardedArgs);
-  if (isActionTool(tool) && typeof forwardedArgs?.app === 'string' && forwardedArgs.app.trim()) {
+  if (!opts?.skipAppStatePreload && isActionTool(tool) && typeof forwardedArgs?.app === 'string' && forwardedArgs.app.trim()) {
     return ['call', '--calls', JSON.stringify([
       { tool: 'get_app_state', args: { app: forwardedArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 } },
       { tool, args: forwardedArgs },
@@ -6741,6 +6943,7 @@ async function runActionBatchTool(
   timeoutMs: number,
   started: number,
   signal?: AbortSignal,
+  uiTreeBlocklist: readonly string[] = DEFAULT_UI_TREE_BLOCKLIST_APPS,
 ): Promise<ComputerUseResult> {
   const deadlineMs = started + timeoutMs;
   const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
@@ -6818,7 +7021,7 @@ async function runActionBatchTool(
     const needTitleFallback = expectedWindowTitle
       ? (needWindowTitle && !ctx.windowTitle)
       : (needWindowTitle && !ctx.windowTitle && ctx.windowId === undefined);
-    if (needTitleFallback && ctx.app) {
+    if (needTitleFallback && ctx.app && !matchBlockedUiTreeApp([ctx.app, ctx.appId], uiTreeBlocklist)) {
       throwIfSignalAborted(signal);
       const remState = deadlineMs - Date.now();
       if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
@@ -6922,11 +7125,13 @@ async function runActionBatchTool(
       ? step.arguments
       : {}) as Record<string, unknown>;
     const stepTargetApp = optionalStringArg(rawStepArgs, 'app') ?? explicitTargetApp;
+    let freshStepCtx: ForegroundContext | null = null;
 
     if (needGuard) {
       try {
         const current = await probeForeground();
         latestCtx = current;
+        freshStepCtx = current;
         const guardErr = checkGuard(current, stepTargetApp);
         if (guardErr) {
           stoppedEarly = true;
@@ -6970,9 +7175,36 @@ async function runActionBatchTool(
       }
     }
 
+    const explicitStepApp = optionalStringArg(rawStepArgs, 'app');
+    let resolvedStepApp = explicitStepApp ?? freshStepCtx?.app ?? batchApp;
+    if (stepTool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || stepTool === 'get_app_state') {
+      const scanTargetCandidates = explicitStepApp
+        ? [explicitStepApp]
+        : freshStepCtx?.app
+          ? [freshStepCtx.app, freshStepCtx.appId]
+          : batchApp
+            ? [batchApp]
+            : [];
+      const blocked = scanTargetCandidates.length > 0
+        ? matchBlockedUiTreeApp(scanTargetCandidates, uiTreeBlocklist)
+        : await (async () => {
+          const probed = await probeForegroundAppForBlocklist(deadlineMs, signal);
+          if (!resolvedStepApp && probed[0]) {
+            resolvedStepApp = probed[0];
+          }
+          return matchBlockedUiTreeApp(probed, uiTreeBlocklist);
+        })();
+      if (blocked) {
+        stoppedEarly = true;
+        stopReason = formatUiTreeAppBlockedError(blocked);
+        failedStepIndex = idx;
+        break;
+      }
+    }
+
     const stepArgs = {
       ...rawStepArgs,
-      ...(!rawStepArgs.app && (latestCtx.app ?? batchApp) ? { app: latestCtx.app ?? batchApp } : {}),
+      ...(!explicitStepApp && (resolvedStepApp ?? latestCtx.app) ? { app: resolvedStepApp ?? latestCtx.app } : {}),
     };
     const explicitRetries = resolveComputerUseBatchExplicitRetries({
       stepRetries: step.retries,
@@ -7040,7 +7272,7 @@ async function runActionBatchTool(
           forwardedComputerUseArgs(stepTool, stepArgs),
           stepRemMcp,
           owner,
-          { deadlineMs, skipNoAppStateRetry: true, signal },
+          { deadlineMs, skipNoAppStateRetry: true, signal, uiTreeBlocklist },
         );
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed as { isError?: unknown }).isError) {
           errMsg = extractMcpTextItems(parsed).trim().slice(0, 160) || 'step_failed';
@@ -7089,13 +7321,26 @@ async function runActionBatchTool(
             }
           }
           if (needsAppStateRefresh) {
+            const refreshTarget = await resolveUiTreeScanTarget(
+              [optionalStringArg(stepArgs, 'app'), latestCtx.app, latestCtx.appId],
+              uiTreeBlocklist,
+              deadlineMs,
+              signal,
+            );
+            if (refreshTarget.blocked) {
+              stoppedEarly = true;
+              stopReason = formatUiTreeAppBlockedError(refreshTarget.blocked);
+              failedStepIndex = idx;
+              break;
+            }
+            const refreshApp = refreshTarget.resolvedApp ?? stepArgs.app;
             try {
               throwIfSignalAborted(signal);
               const remState = deadlineMs - Date.now();
               if (remState <= 0) throw new Error(TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
               const stateRefresh = await callOpenComputerUseMcpTool(
                 'get_app_state',
-                { app: stepArgs.app, text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
+                { ...(refreshApp ? { app: refreshApp } : {}), text_limit: 1_000, max_tree_nodes: 1_500, max_tree_depth: 80 },
                 remState,
                 owner,
                 { deadlineMs, signal },
@@ -7179,45 +7424,62 @@ async function runActionBatchTool(
   const remAfter = deadlineMs - Date.now();
   if (returnStateAfter !== 'none' && !transportBroken && !timedOut && !signal?.aborted && remAfter > 100) {
     try {
-      if ((!stoppedEarly || !latestCtx.app) && deadlineMs - Date.now() > 150) {
-        try {
-          const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, deadlineMs - Date.now(), owner, { deadlineMs, signal });
-          if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && !(listRaw as { isError?: unknown }).isError) {
-            const postCtx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
-            if (postCtx.app) latestCtx.app = postCtx.app;
-            if (postCtx.appId) latestCtx.appId = postCtx.appId;
-            if (postCtx.windowTitle) latestCtx.windowTitle = postCtx.windowTitle;
+      const prePostBlocked = matchBlockedUiTreeApp(
+        [latestCtx.app, latestCtx.appId, batchApp],
+        uiTreeBlocklist,
+      );
+      if (prePostBlocked) {
+        postStateContent = [{ type: 'text', text: formatUiTreeAppBlockedMessage(prePostBlocked) }];
+      } else {
+        if ((!stoppedEarly || !latestCtx.app) && deadlineMs - Date.now() > 150) {
+          try {
+            const listRaw = await callOpenComputerUseMcpTool('list_apps', {}, deadlineMs - Date.now(), owner, { deadlineMs, signal });
+            if (listRaw && typeof listRaw === 'object' && !Array.isArray(listRaw) && !(listRaw as { isError?: unknown }).isError) {
+              const postCtx = parseForegroundContextFromListApps(extractMcpTextItems(listRaw));
+              if (postCtx.app) latestCtx.app = postCtx.app;
+              if (postCtx.appId) latestCtx.appId = postCtx.appId;
+              if (postCtx.windowTitle) latestCtx.windowTitle = postCtx.windowTitle;
+            }
+          } catch (err) {
+            if (signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
+            // Best-effort post-batch foreground probe.
           }
-        } catch (err) {
-          if (signal?.aborted || (err instanceof Error && err.message === 'aborted')) throw err;
-          // Best-effort post-batch foreground probe.
         }
-      }
-      const remFetch = deadlineMs - Date.now();
-      if (remFetch > 100 && !signal?.aborted) {
-        const stateRaw = await callOpenComputerUseMcpTool(
-          'get_app_state',
-          forwardedComputerUseArgs('get_app_state', {
-            ...(latestCtx.app ?? batchApp ? { app: latestCtx.app ?? batchApp } : {}),
-            ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
-            ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
-          }),
-          remFetch,
-          owner,
-          { deadlineMs, signal },
+        const postTarget = await resolveUiTreeScanTarget(
+          [latestCtx.app, latestCtx.appId, batchApp],
+          uiTreeBlocklist,
+          deadlineMs,
+          signal,
         );
-        const stateText = extractMcpTextItems(stateRaw);
-        const parsedPost = parseForegroundContextFromAppState(stateText);
-        if (parsedPost.app) latestCtx.app = parsedPost.app;
-        if (parsedPost.windowTitle) latestCtx.windowTitle = parsedPost.windowTitle;
-        const normalizedState = await normalizeOpenComputerUseParsedResult('get_app_state', {
-          ...argsObject,
-          includeState: true,
-          ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
-        }, stateRaw, { deadlineMs, signal });
-        if (!normalizedState.isError) {
-          postStateTruncated = normalizedState.truncated;
-          postStateContent = normalizedState.content;
+        const remFetch = deadlineMs - Date.now();
+        if (postTarget.blocked) {
+          postStateContent = [{ type: 'text', text: formatUiTreeAppBlockedMessage(postTarget.blocked) }];
+        } else if (remFetch > 100 && !signal?.aborted) {
+          const boundPostApp = postTarget.resolvedApp ?? latestCtx.app ?? batchApp;
+          const stateRaw = await callOpenComputerUseMcpTool(
+            'get_app_state',
+            forwardedComputerUseArgs('get_app_state', {
+              ...(boundPostApp ? { app: boundPostApp } : {}),
+              ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
+              ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
+            }),
+            remFetch,
+            owner,
+            { deadlineMs, signal },
+          );
+          const stateText = extractMcpTextItems(stateRaw);
+          const parsedPost = parseForegroundContextFromAppState(stateText);
+          if (parsedPost.app) latestCtx.app = parsedPost.app;
+          if (parsedPost.windowTitle) latestCtx.windowTitle = parsedPost.windowTitle;
+          const normalizedState = await normalizeOpenComputerUseParsedResult('get_app_state', {
+            ...argsObject,
+            includeState: true,
+            ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
+          }, stateRaw, { deadlineMs, signal });
+          if (!normalizedState.isError) {
+            postStateTruncated = normalizedState.truncated;
+            postStateContent = normalizedState.content;
+          }
         }
       }
     } catch {
@@ -7828,6 +8090,20 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
       error: 'arguments_too_large',
     };
   }
+  const uiTreeBlocklist = resolveEffectiveUiTreeBlocklist(request);
+  if (isUiTreeBatchPreflightCandidate(request.tool, argsObject)) {
+    const topBatchApp = optionalStringArg(argsObject, 'app') ?? optionalStringArg(argsObject, 'expectedApp');
+    for (const rawStep of (argsObject.steps as unknown[])) {
+      if (!rawStep || typeof rawStep !== 'object' || Array.isArray(rawStep)) continue;
+      const stepRec = rawStep as Record<string, unknown>;
+      if (stepRec.tool !== COMPUTER_USE_ACCESSIBILITY_TREE_TOOL && stepRec.tool !== 'get_app_state') continue;
+      const stepArgsRec = stepRec.arguments && typeof stepRec.arguments === 'object' && !Array.isArray(stepRec.arguments)
+        ? stepRec.arguments as Record<string, unknown>
+        : undefined;
+      const matched = matchBlockedUiTreeApp([optionalStringArg(stepArgsRec ?? {}, 'app') ?? topBatchApp], uiTreeBlocklist);
+      if (matched) return uiTreeBlockedResult(request, started, matched);
+    }
+  }
   if (request.arguments !== undefined || request.tool === 'action_batch' || request.tool === 'browser_batch') {
     const argsValidation = validateComputerUseArguments(request.tool, request.arguments);
     if (!argsValidation.ok) {
@@ -7857,11 +8133,20 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
   if (request.tool === COMPUTER_USE_WAIT_FOR_SCREEN_CHANGE_TOOL) {
     return runWaitForScreenChangeTool(request, argsObject, timeoutMs, started, signal);
   }
+  const explicitUiTreeApp = (request.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || request.tool === 'get_app_state')
+    ? optionalStringArg(argsObject, 'app')
+    : undefined;
+  if (explicitUiTreeApp) {
+    const blocked = matchBlockedUiTreeApp([explicitUiTreeApp], uiTreeBlocklist);
+    if (blocked) {
+      return uiTreeBlockedResult(request, started, blocked);
+    }
+  }
   if (request.tool === 'action_batch') {
     const deadlineMs = started + timeoutMs;
     try {
       return await withNodeDesktopExecLock(deadlineMs, signal, () =>
-        runActionBatchTool(request, argsObject, timeoutMs, started, signal));
+        runActionBatchTool(request, argsObject, timeoutMs, started, signal, uiTreeBlocklist));
     } catch (lockErr) {
       const code = signal?.aborted ? 'aborted' : (lockErr instanceof DirectInputFailure ? lockErr.code : TIMELINE_HISTORY_ERROR_REASONS.DEADLINE_EXCEEDED);
       const normalized = normalizeError(code, request.tool);
@@ -7919,8 +8204,24 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
     const returnOptions = parseReturnOptions(request.tool, argsObject);
     if ((returnOptions.includeState || returnOptions.includeImage) && !signal?.aborted) {
       try {
+        const target = await resolveUiTreeScanTarget(
+          [optionalStringArg(argsObject, 'app')],
+          uiTreeBlocklist,
+          started + timeoutMs,
+          signal,
+        );
+        if (target.blocked) {
+          return {
+            correlationId: request.correlationId,
+            ok: true,
+            tool: request.tool,
+            content: [{ type: 'text', text: `${doneLabel}\n${formatUiTreeAppBlockedMessage(target.blocked)}` }],
+            durationMs: Date.now() - started,
+          };
+        }
+        const boundApp = target.resolvedApp ?? optionalStringArg(argsObject, 'app');
         const snapshotArgs = forwardedComputerUseArgs('get_app_state', {
-          ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app } : {}),
+          ...(boundApp ? { app: boundApp } : {}),
           ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
           ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
         });
@@ -8059,22 +8360,61 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
 
       try {
         throwIfSignalAborted(signal);
+        let effectiveArgsObject = argsObject;
+        let effectiveArgsJson = argsJson;
+        const isStandaloneUiTreeRead = request.tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || request.tool === 'get_app_state';
+        if (isStandaloneUiTreeRead && !explicitUiTreeApp && uiTreeBlocklist.length > 0) {
+          const initTarget = await resolveUiTreeScanTarget([], uiTreeBlocklist, deadlineMs, signal);
+          if (initTarget.blocked) return uiTreeBlockedResult(request, started, initTarget.blocked);
+          if (initTarget.resolvedApp) {
+            effectiveArgsObject = { ...argsObject, app: initTarget.resolvedApp };
+            effectiveArgsJson = JSON.stringify(effectiveArgsObject);
+          }
+        }
         let parsed: unknown;
         try {
           parsed = await callOpenComputerUseMcpTool(
             request.tool,
-            forwardedComputerUseArgs(request.tool, argsObject),
+            forwardedComputerUseArgs(request.tool, effectiveArgsObject),
             Math.max(1, deadlineMs - Date.now()),
             request.resourceOwner ?? sessionResourceOwnerFromEnv(),
-            { deadlineMs, signal },
+            { deadlineMs, signal, uiTreeBlocklist },
           );
         } catch (mcpErr) {
           if (signal?.aborted) throw mcpErr;
           const remFallback = deadlineMs - Date.now();
           if (remFallback <= 0) throw mcpErr;
+          let cliSkipPreload = false;
+          if (isStandaloneUiTreeRead) {
+            const retryTarget = await resolveUiTreeScanTarget(
+              [optionalStringArg(effectiveArgsObject, 'app')],
+              uiTreeBlocklist,
+              deadlineMs,
+              signal,
+            );
+            if (retryTarget.blocked) return uiTreeBlockedResult(request, started, retryTarget.blocked);
+            if (!optionalStringArg(effectiveArgsObject, 'app') && retryTarget.resolvedApp) {
+              effectiveArgsObject = { ...effectiveArgsObject, app: retryTarget.resolvedApp };
+              effectiveArgsJson = JSON.stringify(effectiveArgsObject);
+            }
+          } else if (isActionTool(request.tool)) {
+            const cliTarget = await resolveUiTreeScanTarget(
+              [optionalStringArg(effectiveArgsObject, 'app')],
+              uiTreeBlocklist,
+              deadlineMs,
+              signal,
+            );
+            cliSkipPreload = Boolean(cliTarget.blocked);
+          }
           const bin = await resolveOpenComputerUseBinary();
           throwIfSignalAborted(signal);
-          const proc = await execFileBounded(bin, openComputerUseCallArgs(request.tool, argsJson), remFallback + 1_000, openComputerUseEnv(request.tool), signal);
+          const proc = await execFileBounded(
+            bin,
+            openComputerUseCallArgs(request.tool, effectiveArgsJson, { skipAppStatePreload: cliSkipPreload }),
+            remFallback + 1_000,
+            openComputerUseEnv(request.tool),
+            signal,
+          );
           throwIfSignalAborted(signal);
           const durationMs = Date.now() - started;
           try { parsed = JSON.parse(proc.stdout); } catch {
@@ -8140,26 +8480,37 @@ export async function runComputerUseTool(request: ComputerUseRequest, runContext
         const remMs = deadlineMs - Date.now();
         if (needFollowUp && !signal?.aborted && remMs > 100) {
           try {
-            const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
-            const stateRaw = await callOpenComputerUseMcpTool(
-              'get_app_state',
-              forwardedComputerUseArgs('get_app_state', {
-                ...(typeof argsObject.app === 'string' && argsObject.app.trim() ? { app: argsObject.app.trim() } : {}),
-                ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
-                ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
-              }),
-              remMs,
-              owner,
-              { deadlineMs, signal },
+            const target = await resolveUiTreeScanTarget(
+              [optionalStringArg(argsObject, 'app')],
+              uiTreeBlocklist,
+              deadlineMs,
+              signal,
             );
-            const stateNorm = await normalizeOpenComputerUseParsedResult('get_app_state', {
-              ...argsObject,
-              includeState: true,
-              ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
-            }, stateRaw, { deadlineMs, signal });
-            if (!stateNorm.isError) {
-              normalizedResult.content.push(...stateNorm.content);
-              normalizedResult.truncated ||= stateNorm.truncated;
+            if (target.blocked) {
+              normalizedResult.content.push({ type: 'text', text: formatUiTreeAppBlockedMessage(target.blocked) });
+            } else {
+              const boundApp = target.resolvedApp ?? optionalStringArg(argsObject, 'app');
+              const owner = request.resourceOwner ?? sessionResourceOwnerFromEnv();
+              const stateRaw = await callOpenComputerUseMcpTool(
+                'get_app_state',
+                forwardedComputerUseArgs('get_app_state', {
+                  ...(boundApp ? { app: boundApp } : {}),
+                  ...(argsObject.maxNodes !== undefined ? { maxNodes: argsObject.maxNodes } : {}),
+                  ...(argsObject.maxDepth !== undefined ? { maxDepth: argsObject.maxDepth } : {}),
+                }),
+                remMs,
+                owner,
+                { deadlineMs, signal },
+              );
+              const stateNorm = await normalizeOpenComputerUseParsedResult('get_app_state', {
+                ...argsObject,
+                includeState: true,
+                ...(returnStateAfter === 'snapshot' ? { includeImage: true } : {}),
+              }, stateRaw, { deadlineMs, signal });
+              if (!stateNorm.isError) {
+                normalizedResult.content.push(...stateNorm.content);
+                normalizedResult.truncated ||= stateNorm.truncated;
+              }
             }
           } catch {
             // Action already completed; ignore optional post-action state error.

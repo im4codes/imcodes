@@ -20,6 +20,7 @@ import {
   isBuiltInDefaultServerUrl,
 } from '../native.js';
 import { LanguageSwitcher } from '../components/LanguageSwitcher.js';
+import { markFirstContentReady } from '../native-platform.js';
 import { readFromClipboard } from '../util/clipboard.js';
 import {
   hasNativeProPlugin,
@@ -86,6 +87,7 @@ export function ServerSetupPage({ onConnect }: Props) {
   };
 
   useEffect(() => {
+    markFirstContentReady();
     let cancelled = false;
     const mountListGen = listMutationGenRef.current;
     getServerList(activeLocale).then((list) => {

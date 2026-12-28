@@ -46,6 +46,10 @@ export function createRemoteDesktopShellLaunchContextRoutes(
     if (!accountSession) return c.json({ error: 'unauthorized' }, 401);
     const parsed = issueBody(await boundedJson(c.req.raw).catch(() => null));
     if (!parsed) return c.json({ error: 'invalid_request' }, 400);
+    const queryServerId = c.req.query('serverId');
+    if (queryServerId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(queryServerId)) {
+      return c.json({ error: 'invalid_request' }, 400);
+    }
     const dispatcher = dispatcherOverride ?? getRemoteDesktopShellLaunchContextDispatcher();
     if (!dispatcher) return c.json({ error: 'unavailable' }, 503);
     const issued = await issueRemoteDesktopShellLaunchContext({
@@ -53,6 +57,7 @@ export function createRemoteDesktopShellLaunchContextRoutes(
       accountSession,
       hostId: parsed.hostId,
       dispatcher,
+      ...(queryServerId !== undefined ? { expectedExecutionServerId: queryServerId } : {}),
     });
     if (!issued) return c.json({ error: 'unavailable' }, 503);
     // The exact context is delivered only through dispatcher.dispatch(), never

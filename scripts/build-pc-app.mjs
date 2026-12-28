@@ -55,6 +55,7 @@ import {
   resolveMacosSigningOptions,
 } from '../apps/pc-app/electron-builder.config.mjs';
 import {
+  injectPreloadGlobalVoiceChannels,
   writePcAppBuildConfig,
 } from '../apps/pc-app/scripts/write-build-config.mjs';
 import { buildWindowsSigningPsArgs, resolveWindowsSigningConfig } from './windows-signing-config.mjs';
@@ -3223,6 +3224,11 @@ export async function runBuildPcApp(opts, deps = {}) {
       cwd: PC_APP_DIR,
       stdio: 'inherit',
       ...(hostPlatform === 'win32' ? { shell: true } : {}),
+    });
+    const injectPreloadFn = deps.injectPreloadGlobalVoiceChannelsFn ?? injectPreloadGlobalVoiceChannels;
+    injectPreloadFn({
+      preloadJsPath: join(PC_APP_DIR, 'dist', 'src', 'preload.cjs'),
+      jsonPath: join(PC_APP_DIR, 'dist', 'src', 'shared-pc-voice-global.json'),
     });
   }
 

@@ -254,7 +254,7 @@ describe('resolveTurnIceServerAuthority plugin hook and fallback', () => {
     expect(pf.iceServers).toEqual([{ urls: ['turn:pf-relay.example.test:3478?transport=udp'], username: 'pf-u', credential: 'pf-p' }]);
   });
 
-  it('falls back to createTurnIceServerAuthority when no plugin, null/empty result, or hook throws', async () => {
+  it('honors non-null empty iceServers verbatim and falls back when no plugin, null result, or hook throws', async () => {
     const nowMs = 1_780_000_000_000;
     const expectedFallback = createTurnIceServerAuthority('user-fallback', { env: PRODUCTION_ENV, nowMs });
 
@@ -283,7 +283,24 @@ describe('resolveTurnIceServerAuthority plugin hook and fallback', () => {
     expect(await resolveTurnIceServerAuthority(fakeDb, {
       purpose: 'port_forward',
       userId: 'user-fallback',
-    }, { env: PRODUCTION_ENV, nowMs })).toEqual(expectedFallback);
+    }, { env: PRODUCTION_ENV, nowMs })).toEqual({ iceServers: [] });
+
+    __setLoadedEnterpriseServerPluginForTests({
+      name: 'empty-with-meta-plugin',
+      schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+      registerRoutes() {},
+      resolveIceServerAuthority: async () => ({
+        iceServers: [],
+        credentialExpiresAt: 1_900_000_000_000,
+      }),
+    });
+    expect(await resolveTurnIceServerAuthority(fakeDb, {
+      purpose: 'remote_desktop',
+      userId: 'user-fallback',
+    }, { env: PRODUCTION_ENV, nowMs })).toEqual({
+      iceServers: [],
+      credentialExpiresAt: 1_900_000_000_000,
+    });
 
     __setLoadedEnterpriseServerPluginForTests({
       name: 'throwing-plugin',

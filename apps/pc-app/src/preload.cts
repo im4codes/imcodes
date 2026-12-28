@@ -22,6 +22,10 @@ const VOICE_CHANNELS = {
   setActiveTarget: 'imcodes:pc-voice:set-active-target',
   sendToActive: 'imcodes:pc-voice:send-to-active',
   ackSendToActive: 'imcodes:pc-voice:ack-send-to-active',
+  setEnginePreference: '__IMCODES_SHARED_GLOBAL_VOICE_SET_ENGINE_PREFERENCE__',
+  globalDictationCommand: '__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_COMMAND__',
+  globalDictationEvent: '__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_EVENT__',
+  ackGlobalDictation: '__IMCODES_SHARED_GLOBAL_VOICE_ACK_GLOBAL_DICTATION__',
 } as const;
 
 const DOWNLOAD_CHANNELS = {
@@ -91,6 +95,18 @@ const THEME_CHANNELS = {
   syncTheme: 'imcodes:pc-theme:sync',
 } as const;
 
+const RELAY_CHANNELS = {
+  setActiveAccount: 'imcodes:pc-relay:set-active-account',
+  listSaved: 'imcodes:pc-relay:list-saved',
+  addRelay: 'imcodes:pc-relay:add-relay',
+  authorizeFromSession: 'imcodes:pc-relay:authorize-from-session',
+  loginWithPassword: 'imcodes:pc-relay:login-with-password',
+  saveApiKey: 'imcodes:pc-relay:save-api-key',
+  removeCredential: 'imcodes:pc-relay:remove-credential',
+  fetch: 'imcodes:pc-relay:fetch',
+  cancelFetch: 'imcodes:pc-relay:cancel-fetch',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -104,6 +120,7 @@ if (isHttpContext) {
     startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startListening, options ?? {}),
     supportsPcmFinalize: true,
+    supportsSystemPcmFinalize: process.platform === 'darwin',
     finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.finalizePcmListening, options),
     stopListening: (options?: { abort?: boolean }) =>
@@ -160,6 +177,22 @@ if (isHttpContext) {
       const payload = result && typeof result === 'object' ? { requestId, ...(result as Record<string, unknown>) } : { requestId, ok: false };
       return ipcRenderer.invoke(VOICE_CHANNELS.ackSendToActive, payload).catch(() => false);
     },
+    setEnginePreference: (preference: unknown) =>
+      ipcRenderer.invoke(VOICE_CHANNELS.setEnginePreference, preference ?? { mode: 'local' }).catch(() => false),
+    subscribeGlobalDictationCommand: (listener: (payload: unknown) => void) => {
+      if (typeof listener !== 'function') return () => {};
+      const handler = (_ipcEvent: unknown, payload: unknown) => {
+        listener(payload);
+      };
+      ipcRenderer.on(VOICE_CHANNELS.globalDictationCommand, handler);
+      return () => {
+        ipcRenderer.removeListener(VOICE_CHANNELS.globalDictationCommand, handler);
+      };
+    },
+    sendGlobalDictationEvent: (envelope: unknown) =>
+      ipcRenderer.invoke(VOICE_CHANNELS.globalDictationEvent, envelope ?? null).catch(() => false),
+    ackGlobalDictation: (ack: unknown) =>
+      ipcRenderer.invoke(VOICE_CHANNELS.ackGlobalDictation, ack ?? null).catch(() => false),
   });
 
   const downloadsBridge = Object.freeze({
@@ -367,6 +400,34 @@ if (isHttpContext) {
       ipcRenderer.invoke(THEME_CHANNELS.syncTheme, { mode, resolved }).catch(() => false),
   });
 
+  const relaysBridge = Object.freeze({
+    setActiveAccount: (input: { userId: string | null }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.setActiveAccount, input),
+    listSaved: () => ipcRenderer.invoke(RELAY_CHANNELS.listSaved),
+    addRelay: (input: { url: string; label?: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.addRelay, input),
+    authorizeFromSession: (input: { origin: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.authorizeFromSession, input),
+    loginWithPassword: (input: { origin: string; username: string; password: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.loginWithPassword, input),
+    saveApiKey: (input: { origin: string; apiKey: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.saveApiKey, input),
+    removeCredential: (input: { origin: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.removeCredential, input),
+    fetch: (input: {
+      origin: string;
+      path: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+      bodyBytes?: Uint8Array;
+      requestId?: string;
+      timeoutMs?: number;
+    }) => ipcRenderer.invoke(RELAY_CHANNELS.fetch, input),
+    cancelFetch: (input: { origin: string; requestId: string }) =>
+      ipcRenderer.invoke(RELAY_CHANNELS.cancelFetch, input),
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -388,5 +449,6 @@ if (isHttpContext) {
     deepLink: deepLinkBridge,
     shortcuts: shortcutsBridge,
     theme: themeBridge,
+    relays: relaysBridge,
   }));
 }

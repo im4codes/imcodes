@@ -15,7 +15,11 @@ import {
   TASK_PAIR_BRIEF_MSG,
   TASK_PAIR_BRIEF_TIMEOUT_MS,
 } from '../../../shared/task-pair-brief.js';
-import { resolveAuthorizedFullServersForUser, upsertGlobalTaskSummaryWithChange } from '../db/global-task-summaries.js';
+import {
+  resolveAuthorizedFullServersForUser,
+  resolveGlobalTaskAccessForUser,
+  upsertGlobalTaskSummaryWithChange,
+} from '../db/global-task-summaries.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { notifyEnterpriseTaskPairSummaryUpdated } from '../enterprise-host.js';
 import { IMCODES_POD_HEADER } from '../../../shared/http-header-names.js';
@@ -50,12 +54,29 @@ taskPairsRoutes.get('/:id/task-pairs/:taskId/brief', requireAuth(), async (c) =>
 
   const membership = await resolveServerMembershipRole(c.env.DB, serverId, userId);
   if (membership === 'none') {
-    return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
-  }
-
-  const authorizedServers = await resolveAuthorizedFullServersForUser(c.env.DB, userId);
-  if (!authorizedServers.some((server) => server.id === serverId)) {
-    return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.NOT_FOUND }, 404);
+    const accesses = await resolveGlobalTaskAccessForUser(c.env.DB, userId);
+    const access = accesses.find((a) => a.server.id === serverId);
+    if (!access) {
+      return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
+    }
+    if (!access.hasOversightFull) {
+      if (!access.oversightBrainSessions || access.oversightBrainSessions.size === 0) {
+        return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
+      }
+      const summaryRow = await c.env.DB.queryOne<{ brain_session?: string | null }>(
+        'SELECT brain_session FROM global_task_pair_summaries WHERE server_id = $1 AND task_id = $2',
+        [serverId, taskId],
+      );
+      const brainSession = typeof summaryRow?.brain_session === 'string' ? summaryRow.brain_session.trim() : '';
+      if (!brainSession || !access.oversightBrainSessions.has(brainSession)) {
+        return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.FORBIDDEN }, 403);
+      }
+    }
+  } else {
+    const authorizedServers = await resolveAuthorizedFullServersForUser(c.env.DB, userId);
+    if (!authorizedServers.some((server) => server.id === serverId)) {
+      return c.json({ ok: false, error: TASK_PAIR_BRIEF_ERROR.NOT_FOUND }, 404);
+    }
   }
 
   const answer = await askOwnedDaemon(

@@ -2,7 +2,7 @@ import { isIncognitoSession } from '@shared/session-incognito-types.js';
 /**
  * IndexedDB persistence for timeline events.
  * Database: imcodes-timeline
- * Object store: events (keyPath: eventId)
+ * Object store: events (keyPath: [sessionId, eventId])
  * Indexes: [sessionId, epoch, seq], [sessionId, ts]
  *
  * Graceful degradation: falls back to memory-only mode on IndexedDB errors.
@@ -89,7 +89,7 @@ export function runIdbTx<T>(
 }
 
 const DB_NAME = 'imcodes-timeline';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'events';
 /**
  * Last-value signals live in their own store, keyed by `[sessionId, type]`.
@@ -150,9 +150,267 @@ export interface DrainCursor {
   eventId: string;
 }
 
+const COMPACT_COOLDOWN_KEY = 'imcodes_timeline_compacted_v1';
+const COMPACT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const COMPACT_MIN_ESTIMATED_USAGE_BYTES = 200 * 1024 * 1024;
+const COMPACT_MAX_TOTAL_ROWS = 15_000;
+const COMPACT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const COMPACT_STAGING_DB_NAME = `${DB_NAME}-compact-staging`;
+const COMPACT_STAGING_DB_VERSION = 2;
+const COMPACT_STAGING_META_STORE = 'meta';
+const COMPACT_STAGING_META_KEY = 'state';
+const COMPACT_LOCK_NAME = 'imcodes-timeline-compact';
+const COMPACT_CHUNK_SIZE = 400;
+
+interface CompactStagingMeta {
+  key: typeof COMPACT_STAGING_META_KEY;
+  status: 'staging' | 'ready';
+  sourceDbName: string;
+  eventCount: number;
+  signalCount: number;
+  createdAt: number;
+}
+
+function deleteIndexedDb(name: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(name);
+      const timer = setTimeout(() => resolve(false), IDB_OPEN_TIMEOUT_MS);
+      req.onsuccess = () => { clearTimeout(timer); resolve(true); };
+      req.onerror = () => { clearTimeout(timer); resolve(false); };
+      req.onblocked = () => { clearTimeout(timer); resolve(false); };
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function upgradeStagingDbSchema(db: IDBDatabase, upgradeTx: IDBTransaction | null): void {
+  if (!db.objectStoreNames.contains(STORE_NAME)) {
+    db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+  } else if (upgradeTx) {
+    const existingStore = upgradeTx.objectStore(STORE_NAME);
+    if (!Array.isArray(existingStore.keyPath)) {
+      const getAllReq = existingStore.getAll();
+      getAllReq.onsuccess = () => {
+        const rows = Array.isArray(getAllReq.result) ? getAllReq.result as TimelineEvent[] : [];
+        db.deleteObjectStore(STORE_NAME);
+        const nextStore = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+        for (const row of rows) {
+          if (row && typeof row.sessionId === 'string' && typeof row.eventId === 'string') {
+            nextStore.put(row);
+          }
+        }
+      };
+      getAllReq.onerror = () => {
+        try { upgradeTx.abort(); } catch { /* ignore */ }
+      };
+    }
+  }
+  if (!db.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
+    db.createObjectStore(SIGNAL_STORE_NAME, { keyPath: ['sessionId', 'type'] });
+  }
+  if (!db.objectStoreNames.contains(COMPACT_STAGING_META_STORE)) {
+    db.createObjectStore(COMPACT_STAGING_META_STORE, { keyPath: 'key' });
+  }
+}
+
+function openStagingDbIfPresent(): Promise<IDBDatabase | null> {
+  return new Promise<IDBDatabase | null>((resolve, reject) => {
+    let settled = false;
+    let created = false;
+    const finishResolve = (val: IDBDatabase | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(COMPACT_STAGING_DB_NAME, COMPACT_STAGING_DB_VERSION);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const timer = setTimeout(() => finishReject(new Error('idb_staging_open_timeout')), IDB_OPEN_TIMEOUT_MS);
+    req.onupgradeneeded = (ev) => {
+      // Only abort when the staging database did not exist (oldVersion === 0).
+      // An existing legacy v1 staging DB (oldVersion > 0) must be upgraded in
+      // place so an interrupted prior compaction backup is never discarded.
+      if (ev.oldVersion === 0) {
+        created = true;
+        try { req.transaction?.abort(); } catch { /* ignore */ }
+        return;
+      }
+      upgradeStagingDbSchema(req.result, req.transaction);
+    };
+    req.onsuccess = () => {
+      if (created) {
+        try { req.result.close(); } catch { /* ignore */ }
+        finishResolve(null);
+        return;
+      }
+      finishResolve(req.result);
+    };
+    req.onerror = () => {
+      // Aborting onupgradeneeded fires AbortError — that means staging DB did not exist.
+      if (created) {
+        finishResolve(null);
+        return;
+      }
+      finishReject(req.error ?? new Error('idb_staging_open_failed'));
+    };
+    req.onblocked = () => {
+      finishReject(new Error('idb_staging_open_blocked'));
+    };
+  });
+}
+
+function createStagingDb(): Promise<IDBDatabase | null> {
+  return new Promise<IDBDatabase | null>((resolve) => {
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(COMPACT_STAGING_DB_NAME, COMPACT_STAGING_DB_VERSION);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const timer = setTimeout(() => resolve(null), IDB_OPEN_TIMEOUT_MS);
+    req.onupgradeneeded = () => {
+      upgradeStagingDbSchema(req.result, req.transaction);
+    };
+    req.onsuccess = () => {
+      clearTimeout(timer);
+      resolve(req.result);
+    };
+    req.onerror = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+    req.onblocked = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+  });
+}
+
+async function readStoreCounts(db: IDBDatabase): Promise<{ events: number; signals: number }> {
+  return runIdbTx<{ events: number; signals: number }>((resolve, reject) => {
+    const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
+      ? [STORE_NAME, SIGNAL_STORE_NAME]
+      : [STORE_NAME];
+    const tx = db.transaction(names, 'readonly');
+    let events = 0;
+    let signals = 0;
+    const ec = tx.objectStore(STORE_NAME).count();
+    ec.onsuccess = () => { events = ec.result; };
+    if (names.length > 1) {
+      const sc = tx.objectStore(SIGNAL_STORE_NAME).count();
+      sc.onsuccess = () => { signals = sc.result; };
+    }
+    tx.oncomplete = () => resolve({ events, signals });
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+    return tx;
+  }, 'idb_count_timeout');
+}
+
+async function writeRowsInChunks<T>(
+  db: IDBDatabase,
+  storeName: string,
+  rows: readonly T[],
+  timeoutOp: string,
+): Promise<void> {
+  for (let i = 0; i < rows.length; i += COMPACT_CHUNK_SIZE) {
+    const slice = rows.slice(i, i + COMPACT_CHUNK_SIZE);
+    await runIdbTx<void>((resolve, reject, touch) => {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      for (const row of slice) store.put(row);
+      touch();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+      return tx;
+    }, timeoutOp);
+  }
+}
+
+async function readAllRowsFromStore<T>(db: IDBDatabase, storeName: string): Promise<T[]> {
+  if (!db.objectStoreNames.contains(storeName)) return [];
+  return runIdbTx<T[]>((resolve, reject, touch) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const out: T[] = [];
+    const req = tx.objectStore(storeName).openCursor();
+    req.onsuccess = () => {
+      touch();
+      const c = req.result;
+      if (!c) return;
+      out.push(c.value as T);
+      c.continue();
+    };
+    req.onerror = () => reject(req.error);
+    tx.oncomplete = () => resolve(out);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+    return tx;
+  }, 'idb_staging_read_timeout');
+}
+
+async function withOptionalCompactLock<T>(
+  mode: 'shared' | 'exclusive' | 'exclusive-wait',
+  fn: () => Promise<T | null>,
+): Promise<T | null> {
+  const locks = typeof navigator !== 'undefined'
+    ? (navigator as Navigator & {
+      locks?: {
+        request: <R>(
+          name: string,
+          opts: { mode?: 'shared' | 'exclusive'; ifAvailable?: boolean },
+          cb: (lock: unknown) => Promise<R>,
+        ) => Promise<R>;
+      };
+    }).locks
+    : undefined;
+  if (!locks?.request) {
+    // Compaction and recovery require cross-connection exclusion; fail safe
+    // when Web Locks are unavailable so source DB / staging is never modified uncoordinated.
+    if (mode !== 'shared') return null;
+    return fn();
+  }
+  const opts = mode === 'exclusive'
+    ? { mode: 'exclusive' as const, ifAvailable: true }
+    : mode === 'exclusive-wait'
+      ? { mode: 'exclusive' as const }
+      : { mode: 'shared' as const };
+  return locks.request(COMPACT_LOCK_NAME, opts, async (lock) => {
+    // Per Web Locks spec, `ifAvailable: true` passes strictly `null` when unavailable.
+    if (mode === 'exclusive' && lock === null) return null;
+    return fn();
+  });
+}
+
+export interface TimelineCompactResult {
+  compacted: boolean;
+  reason?: string;
+  usageBefore?: number;
+  eventsRestored?: number;
+  signalsRestored?: number;
+}
+
 export class TimelineDB {
   private db: IDBDatabase | null = null;
   private openPromise: Promise<IDBDatabase | null> | null = null;
+  private compactPromise: Promise<TimelineCompactResult> | null = null;
+  private cleanupPromise: Promise<void> | null = null;
+  private cleanupGen = 0;
+  private cleanupFailed = false;
   private memoryFallback = new Map<string, TimelineEvent[]>();
   private _memoryOnly = false;
   private lastOpenFailureAt = 0;
@@ -216,7 +474,61 @@ export class TimelineDB {
    * quota/lock/private-mode blip must not strand on-disk history until a full
    * page reload.
    */
+  private async withSourceDbSharedLock<T>(
+    fn: (db: IDBDatabase | null) => Promise<T>,
+    opts?: { cleanupGen?: number; onSuperseded?: () => T },
+  ): Promise<T> {
+    const expectedCleanupGen = opts?.cleanupGen ?? this.cleanupGen;
+    const isSuperseded = () => this.cleanupGen !== expectedCleanupGen;
+    const supersededValue = (): T => (opts?.onSuperseded ? opts.onSuperseded() : (undefined as T));
+    // Open & recover BEFORE taking the shared mutation lock: recovery of a
+    // ready staging DB requires the EXCLUSIVE lock, so holding 'shared' first
+    // would deadlock under FIFO Web Locks.
+    if (this.compactPromise || this.cleanupPromise || !this.db) {
+      await this.ensureOpen();
+    }
+    if (isSuperseded()) return supersededValue();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const res = await withOptionalCompactLock('shared', async () => {
+        if (isSuperseded()) {
+          return { retryOpen: false as const, value: supersededValue() };
+        }
+        const canRetry = !this.cleanupFailed
+          && (!this._memoryOnly || (Date.now() - this.lastOpenFailureAt >= OPEN_RETRY_BACKOFF_MS));
+        if (!this.db && canRetry && attempt < 2) {
+          return { retryOpen: true as const };
+        }
+        if (isSuperseded()) {
+          return { retryOpen: false as const, value: supersededValue() };
+        }
+        return { retryOpen: false as const, value: await fn(this.db) };
+      });
+      if (isSuperseded()) return supersededValue();
+      if (!res || !res.retryOpen) {
+        return res ? res.value : fn(this.db);
+      }
+      await this.ensureOpen();
+      if (isSuperseded()) return supersededValue();
+    }
+    if (isSuperseded()) return supersededValue();
+    return fn(this.db);
+  }
+
+  private async waitForPendingCleanup(): Promise<void> {
+    while (this.cleanupPromise) {
+      await this.cleanupPromise.catch(() => {});
+    }
+  }
+
   private async ensureOpen(): Promise<IDBDatabase | null> {
+    await this.waitForPendingCleanup();
+    if (this.cleanupFailed) return null;
+    if (!this.compactPromise && this.db) return this.db;
+    if (this.compactPromise) {
+      await this.compactPromise.catch(() => {});
+    }
+    await this.waitForPendingCleanup();
+    if (this.cleanupFailed) return null;
     if (this.db) return this.db;
     if (this._memoryOnly) {
       if (Date.now() - this.lastOpenFailureAt < OPEN_RETRY_BACKOFF_MS) return null;
@@ -225,20 +537,87 @@ export class TimelineDB {
     }
     if (!this.openPromise) {
       const gen = this.openGen;
-      this.openPromise = this.openInternal()
-        .then(async (db) => {
-          if (gen !== this.openGen) {
-            // A resetAndReopen() superseded this attempt — discard its side
+      const startCleanupGen = this.cleanupGen;
+      const isSuperseded = () => gen !== this.openGen || this.cleanupGen !== startCleanupGen || this.cleanupFailed;
+      this.openPromise = (async (): Promise<IDBDatabase | null> => {
+        // Hold 'shared' while opening, probing staging, flushing memoryFallback,
+        // and publishing `this.db`, so compaction's 'exclusive' lock can never
+        // export stale rows across a concurrent cold-open / resetAndReopen flush.
+        // If staging exists (or cannot be ruled out), close the temp handle,
+        // EXIT the 'shared' callback cleanly (no shared->exclusive upgrade), and
+        // only then wait for 'exclusive-wait'.
+        const sharedAttempt = await withOptionalCompactLock('shared', async () => {
+          if (isSuperseded()) {
+            return { needsExclusive: false as const, db: null as IDBDatabase | null };
+          }
+          const db = await this.openInternal();
+          if (isSuperseded()) {
+            // A resetAndReopen() or account cleanup superseded this attempt — discard its side
             // effects and close the now-orphaned connection (don't leak it).
             if (db) { try { db.close(); } catch { /* ignore */ } }
+            return { needsExclusive: false as const, db: null as IDBDatabase | null };
+          }
+          if (!db) return { needsExclusive: false as const, db: null as IDBDatabase | null };
+
+          let needsExclusive = false;
+          try {
+            const probe = await openStagingDbIfPresent();
+            if (probe) {
+              try { probe.close(); } catch { /* ignore */ }
+              needsExclusive = true;
+            }
+          } catch {
+            needsExclusive = true;
+          }
+
+          if (isSuperseded()) {
+            try { db.close(); } catch { /* ignore */ }
+            return { needsExclusive: false as const, db: null as IDBDatabase | null };
+          }
+          if (needsExclusive) {
+            try { db.close(); } catch { /* ignore */ }
+            return { needsExclusive: true as const, db: null as IDBDatabase | null };
+          }
+
+          this.db = db;
+          await this.flushMemoryFallbackToDb(db, startCleanupGen);
+          return { needsExclusive: false as const, db };
+        });
+
+        if (!sharedAttempt || !sharedAttempt.needsExclusive) {
+          return sharedAttempt ? sharedAttempt.db : null;
+        }
+
+        // 'shared' has already been released: wait for 'exclusive-wait' (zero
+        // FIFO upgrade deadlock), recover + verify + retire staging, publish
+        // `this.db`, and flush memoryFallback under exclusive protection.
+        const recoveredDb = await withOptionalCompactLock('exclusive-wait', async () => {
+          if (isSuperseded()) return null;
+          const fresh = await this.openInternal();
+          if (isSuperseded()) {
+            if (fresh) { try { fresh.close(); } catch { /* ignore */ } }
             return null;
           }
-          if (db) {
-            this.db = db;
-            await this.flushMemoryFallbackToDb(db);
+          if (!fresh) return null;
+          try {
+            await this.recoverPendingCompactionIfNeeded(fresh);
+          } catch (err) {
+            try { fresh.close(); } catch { /* ignore */ }
+            throw err;
           }
-          return db;
-        })
+          if (isSuperseded()) {
+            try { fresh.close(); } catch { /* ignore */ }
+            return null;
+          }
+          this.db = fresh;
+          await this.flushMemoryFallbackToDb(fresh, startCleanupGen);
+          return fresh;
+        });
+        if (recoveredDb === null && !isSuperseded()) {
+          throw new Error('idb_compact_recovery_lock_unavailable');
+        }
+        return recoveredDb;
+      })()
         .catch(() => {
           // Superseded by a reset → don't clobber the fresh open's state.
           if (gen !== this.openGen) return null;
@@ -269,10 +648,32 @@ export class TimelineDB {
       req.onupgradeneeded = () => {
         touchOpenTimer?.();
         const db = req.result;
+        const upgradeTx = req.transaction;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
-          const store = db.createObjectStore(STORE_NAME, { keyPath: 'eventId' });
+          const store = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
           store.createIndex('session_epoch_seq', ['sessionId', 'epoch', 'seq'], { unique: false });
           store.createIndex('session_ts', ['sessionId', 'ts'], { unique: false });
+        } else if (upgradeTx) {
+          // v3: migrate legacy single-column keyPath `'eventId'` to composite
+          // `['sessionId', 'eventId']` so distinct scopes can never overwrite or
+          // move each other's rows on eventId collision.
+          const existingStore = upgradeTx.objectStore(STORE_NAME);
+          if (!Array.isArray(existingStore.keyPath)) {
+            const getAllReq = existingStore.getAll();
+            getAllReq.onsuccess = () => {
+              touchOpenTimer?.();
+              const rows = Array.isArray(getAllReq.result) ? getAllReq.result as TimelineEvent[] : [];
+              db.deleteObjectStore(STORE_NAME);
+              const nextStore = db.createObjectStore(STORE_NAME, { keyPath: ['sessionId', 'eventId'] });
+              nextStore.createIndex('session_epoch_seq', ['sessionId', 'epoch', 'seq'], { unique: false });
+              nextStore.createIndex('session_ts', ['sessionId', 'ts'], { unique: false });
+              for (const row of rows) {
+                if (row && typeof row.sessionId === 'string' && typeof row.eventId === 'string') {
+                  nextStore.put(row);
+                }
+              }
+            };
+          }
         }
         // v2. Additive only: no existing row is read, rewritten or deleted, so
         // the upgrade is O(1) rather than a full-store migration on a phone.
@@ -365,8 +766,9 @@ export class TimelineDB {
     });
   }
 
-  private async flushMemoryFallbackToDb(db: IDBDatabase): Promise<void> {
+  private async flushMemoryFallbackToDb(db: IDBDatabase, expectedCleanupGen = this.cleanupGen): Promise<void> {
     if (this.memoryFallback.size === 0) return;
+    if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
     const all: TimelineEvent[] = [];
     for (const events of this.memoryFallback.values()) {
       for (const event of events) all.push(event);
@@ -379,8 +781,11 @@ export class TimelineDB {
       // append-only instead of being overwritten in the bounded signal store.
       const conversation = all.filter((event) => !isLastValueTimelineEvent(event));
       const signals = all.filter((event) => isLastValueTimelineEvent(event));
+      if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
       if (conversation.length > 0) await txPutEventsPreservingCompleteness(db, conversation);
+      if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
       if (signals.length > 0) await txPutSignals(db, signals);
+      if (this.cleanupGen !== expectedCleanupGen || this.cleanupFailed) return;
       // Successful flush — drop the in-memory mirror. If a later write
       // fails it will repopulate the fallback for the next open cycle.
       this.memoryFallback.clear();
@@ -400,32 +805,44 @@ export class TimelineDB {
     events = events.filter(event => !isIncognitoSession(event.payload));
     if (events.length === 0) return;
 
-    const db = await this.ensureOpen();
-    if (!db) {
-      for (const e of events) this.memPut(e);
-      return;
-    }
-
-    // Route by kind. Conversation is append-only history; signals collapse onto
-    // one row per (session, type) so their store never grows and never needs a
-    // sweep. Anything unclassified is treated as conversation and kept.
-    const conversation = events.filter((event) => !isLastValueTimelineEvent(event));
-    const signals = events.filter((event) => isLastValueTimelineEvent(event));
-    try {
-      // Separate transactions on separate stores: a signal write must never be
-      // able to hold up a conversation write, or a read of the other store.
-      if (conversation.length > 0) await txPutEventsPreservingCompleteness(db, conversation);
-      if (signals.length > 0) await txPutSignals(db, signals);
-    } catch (error) {
-      for (const e of events) this.memPut(e);
-      if (this.handleDbFailure(db, error) === 'reopen') {
-        // The browser closed this handle between ensureOpen() and transaction
-        // creation. Keep the just-written rows in the fallback, drop the dead
-        // handle, and reopen now: ensureOpen() flushes the fallback before it
-        // resolves, so a page reload cannot lose the live events that arrived
-        // during the connection transition.
-        await this.ensureOpen();
+    const expectedCleanupGen = this.cleanupGen;
+    const isSuperseded = () => this.cleanupGen !== expectedCleanupGen;
+    let needReopen = false;
+    await this.withSourceDbSharedLock(async (db) => {
+      if (isSuperseded()) return;
+      if (!db) {
+        if (!this.cleanupFailed) {
+          for (const e of events) this.memPut(e);
+        }
+        return;
       }
+
+      // Route by kind. Conversation is append-only history; signals collapse onto
+      // one row per (session, type) so their store never grows and never needs a
+      // sweep. Anything unclassified is treated as conversation and kept.
+      const conversation = events.filter((event) => !isLastValueTimelineEvent(event));
+      const signals = events.filter((event) => isLastValueTimelineEvent(event));
+      try {
+        // Separate transactions on separate stores: a signal write must never be
+        // able to hold up a conversation write, or a read of the other store.
+        if (conversation.length > 0) await txPutEventsPreservingCompleteness(db, conversation);
+        if (isSuperseded()) return;
+        if (signals.length > 0) await txPutSignals(db, signals);
+      } catch (error) {
+        if (isSuperseded()) return;
+        if (!this.cleanupFailed) {
+          for (const e of events) this.memPut(e);
+        }
+        if (this.handleDbFailure(db, error) === 'reopen') {
+          needReopen = true;
+        }
+      }
+    }, { cleanupGen: expectedCleanupGen });
+    if (needReopen && !isSuperseded() && !this.cleanupFailed) {
+      // Reopen OUTSIDE the shared lock: recovery requires exclusive exclusion.
+      // ensureOpen() flushes the fallback before it resolves so live events
+      // arriving during a connection transition are never lost.
+      await this.ensureOpen();
     }
   }
 
@@ -620,26 +1037,14 @@ export class TimelineDB {
 
   /**
    * Rewrite the given events' storage scope from a bare/raw `sessionId` key to
-   * the serverId-scoped key, in a single readwrite transaction. No delete.
+   * the serverId-scoped key, in a single readwrite transaction.
    *
-   * CRITICAL: the object store's primary key is `eventId` ALONE (not composite
-   * with sessionId), so a raw row and a scoped row CANNOT coexist for the same
-   * `eventId` — they are the same physical row. The previous implementation
-   * ("put(restamped) then delete(eventId)") therefore DELETED the row it had
-   * just rewritten, destroying local history (run 016f9b5b-c8f A1/RV1). This is
-   * a pure in-place `sessionId` rewrite: for each event we `get` the current
-   * row, pick the more-complete payload, and `put` it back with
-   * `sessionId=scopedKey` (forced explicitly — NOT relying on a merge
-   * tie-break, so scoping can't silently revert).
-   *
-   * Why this exists: `useTimeline` scopes the IDB key by serverId
-   * (`${serverId}:${sessionId}`). When the app first paints with
-   * `selectedServerId === null`, WS events persist under the bare `sessionId`;
-   * once serverId resolves, scoped reads miss those bare rows. This consolidates
-   * them under the scoped key. Best-effort; on failure the rows remain readable
-   * under the raw key (the read path dual-reads both).
-   *
-   * See `.imc/discussions/e9dbc48c-dda.md` PR-4 and `016f9b5b-c8f` for the audit.
+   * With the v3 composite keyPath `['sessionId', 'eventId']`, the raw row and
+   * the scoped row are distinct physical rows. For each event we read any
+   * current scoped and raw rows, merge to pick the most-complete copy, `put`
+   * the result under `scopedKey` (forced explicitly), and delete the raw row
+   * inside `putReq.onsuccess` in the same readwrite transaction so no data can
+   * be lost on abort or failure.
    */
   async migrateRawToScoped(
     rawSessionId: string,
@@ -647,43 +1052,79 @@ export class TimelineDB {
     rawEvents: TimelineEvent[],
   ): Promise<void> {
     if (rawSessionId === scopedKey || rawEvents.length === 0) return;
+    const expectedCleanupGen = this.cleanupGen;
+    const isSuperseded = () => this.cleanupGen !== expectedCleanupGen;
     const prior = this.pendingMigrations.get(scopedKey) ?? Promise.resolve();
     const run = prior
       .catch(() => {})
       .then(async () => {
+        if (isSuperseded() || this.cleanupFailed) return;
         try {
-          const db = await this.ensureOpen();
-          if (!db) {
-            // Memory-only: re-stamp the in-memory copies under the scoped key.
-            for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
-            return;
-          }
-          try {
-            await runIdbTx<void>((resolve, reject, touch) => {
-              const tx = db.transaction(STORE_NAME, 'readwrite');
-              const store = tx.objectStore(STORE_NAME);
+          await this.withSourceDbSharedLock(async (db) => {
+            if (isSuperseded()) return;
+            if (!db) {
+              if (this.cleanupFailed) return;
+              // Memory-only: move the in-memory copies under the scoped key.
+              const rawList = this.memoryFallback.get(rawSessionId);
+              const migratedIds = new Set<string>();
               for (const event of rawEvents) {
-                const getReq = store.get(event.eventId);
-                getReq.onsuccess = () => {
-                  touch();
-                  const existing = getReq.result as TimelineEvent | undefined;
-                  const preferred = existing ? preferTimelineEvent(existing, event) : event;
-                  const putReq = store.put({ ...preferred, sessionId: scopedKey });
-                  putReq.onsuccess = () => touch();
-                };
-                getReq.onerror = () => reject(getReq.error);
+                const liveRaw = rawList?.find((e) => e.eventId === event.eventId);
+                const candidate = liveRaw ? preferTimelineEvent(event, liveRaw) : event;
+                this.memPut({ ...candidate, sessionId: scopedKey });
+                migratedIds.add(event.eventId);
               }
-              tx.oncomplete = () => resolve();
-              tx.onerror = () => reject(tx.error);
-              tx.onabort = () => reject(tx.error);
-              return tx;
-            }, 'idb_migrate_timeout');
-          } catch (error) {
-            this.handleDbFailure(db, error);
-            for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
-          }
+              if (rawList) {
+                const remaining = rawList.filter((e) => !migratedIds.has(e.eventId));
+                if (remaining.length > 0) this.memoryFallback.set(rawSessionId, remaining);
+                else this.memoryFallback.delete(rawSessionId);
+              }
+              return;
+            }
+            try {
+              await runIdbTx<void>((resolve, reject, touch) => {
+                const tx = db.transaction(STORE_NAME, 'readwrite');
+                const store = tx.objectStore(STORE_NAME);
+                for (const event of rawEvents) {
+                  const getScopedReq = store.get([scopedKey, event.eventId]);
+                  getScopedReq.onsuccess = () => {
+                    touch();
+                    const existingScoped = getScopedReq.result as TimelineEvent | undefined;
+                    const getRawReq = store.get([rawSessionId, event.eventId]);
+                    getRawReq.onsuccess = () => {
+                      touch();
+                      const existingRaw = getRawReq.result as TimelineEvent | undefined;
+                      const candidate = existingRaw ? preferTimelineEvent(event, existingRaw) : event;
+                      const preferred = existingScoped ? preferTimelineEvent(existingScoped, candidate) : candidate;
+                      const putReq = store.put({ ...preferred, sessionId: scopedKey });
+                      putReq.onsuccess = () => {
+                        touch();
+                        const delReq = store.delete([rawSessionId, event.eventId]);
+                        delReq.onsuccess = () => touch();
+                        delReq.onerror = () => reject(delReq.error);
+                      };
+                      putReq.onerror = () => reject(putReq.error);
+                    };
+                    getRawReq.onerror = () => reject(getRawReq.error);
+                  };
+                  getScopedReq.onerror = () => reject(getScopedReq.error);
+                }
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+                return tx;
+              }, 'idb_migrate_timeout');
+            } catch (error) {
+              if (isSuperseded()) return;
+              this.handleDbFailure(db, error);
+              if (!this.cleanupFailed) {
+                for (const event of rawEvents) this.memPut({ ...event, sessionId: scopedKey });
+              }
+            }
+          }, { cleanupGen: expectedCleanupGen });
         } finally {
-          this.migrationGenerations.set(scopedKey, (this.migrationGenerations.get(scopedKey) ?? 0) + 1);
+          if (!isSuperseded()) {
+            this.migrationGenerations.set(scopedKey, (this.migrationGenerations.get(scopedKey) ?? 0) + 1);
+          }
         }
       });
     const tracked = run.finally(() => {
@@ -732,24 +1173,37 @@ export class TimelineDB {
   }
 
   async clearSessionEpoch(sessionId: string, epoch: number): Promise<void> {
-    const db = await this.ensureOpen();
-    if (!db) {
-      const key = sessionId;
-      const events = this.memoryFallback.get(key);
-      if (events) {
-        this.memoryFallback.set(key, events.filter((e) => e.epoch !== epoch));
+    await this.withSourceDbSharedLock(async (db) => {
+      if (!db) {
+        const key = sessionId;
+        const events = this.memoryFallback.get(key);
+        if (events) {
+          this.memoryFallback.set(key, events.filter((e) => e.epoch !== epoch));
+        }
+        return;
       }
-      return;
-    }
 
-    try {
-      const events = await this.getEvents(sessionId, epoch);
-      await txWrite(db, STORE_NAME, (store, touch) => {
-        deleteWithHeartbeat(store, events.map((e) => e.eventId), touch);
-      });
-    } catch {
-      // best-effort
-    }
+      try {
+        await runIdbTx<void>((resolve, reject, touch) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          const index = store.index('session_epoch_seq');
+          const range = IDBKeyRange.bound([sessionId, epoch, 0], [sessionId, epoch, Infinity]);
+          const req = index.getAllKeys(range);
+          req.onsuccess = () => {
+            touch();
+            deleteWithHeartbeat(store, req.result as IDBValidKey[], touch);
+          };
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+          return tx;
+        }, 'idb_clear_epoch_timeout');
+      } catch {
+        // best-effort
+      }
+    });
   }
 
   /**
@@ -775,171 +1229,709 @@ export class TimelineDB {
     sessionId: string,
     opts?: { maxDeletions?: number; maxScan?: number; before?: DrainCursor },
   ): Promise<{ deleted: number; done: boolean; nextBefore?: DrainCursor; deletedIds?: string[] } | null> {
-    const db = await this.ensureOpen();
-    if (!db) return null;
+    return this.withSourceDbSharedLock(async (db) => {
+      if (!db) return null;
 
-    const budget = Math.max(1, opts?.maxDeletions ?? DRAIN_DEFAULT_DELETION_BUDGET);
-    const scanBudget = Math.max(budget, opts?.maxScan ?? budget * DRAIN_SCAN_MULTIPLIER);
+      const budget = Math.max(1, opts?.maxDeletions ?? DRAIN_DEFAULT_DELETION_BUDGET);
+      const scanBudget = Math.max(budget, opts?.maxScan ?? budget * DRAIN_SCAN_MULTIPLIER);
 
-    try {
-      // Walk NEWEST-first and stop at a budget.
-      //
-      // Two properties this has to have, both learned the hard way:
-      //
-      //  - Bounded MATERIALISATION, not just a bounded delete. A full-range
-      //    `getAll` structured-clones every remaining row on every chunk, so a
-      //    capped sweep over a large store re-read the whole session up to 40
-      //    times — the exact unbounded cost the bounded read path exists to
-      //    avoid, on the one connection every timeline shares.
-      //  - Newest-first. The first paint reads the NEWEST window, so that is
-      //    the window that has to be unblocked. Draining oldest-first can spend
-      //    an entire page session's budget without freeing a single row the
-      //    user would have seen.
-      const { batch, scannedToEnd, resumeFrom } = await runIdbTx<{
-        batch: TimelineEvent[];
-        scannedToEnd: boolean;
-        resumeFrom: DrainCursor | undefined;
-      }>((resolve, reject, touch) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
-        const index = store.index('session_ts');
-        const resume = opts?.before;
-        // Upper bound is INCLUSIVE of the boundary timestamp: `session_ts` is
-        // not unique, so an exclusive ts bound would skip every unvisited
-        // sibling in that millisecond and then report `done`, silently
-        // abandoning them. The already-consumed part of that bucket is skipped
-        // by primary key below instead.
-        //
-        // `continuePrimaryKey` would express this directly but cannot be used:
-        // the row a token points at is usually one this pass just DELETED, and
-        // resuming onto a deleted primary key never fires another cursor event
-        // — the pass hangs forever.
-        const range = resume === undefined
-          ? IDBKeyRange.bound([sessionId, 0], [sessionId, Infinity])
-          : IDBKeyRange.bound([sessionId, 0], [sessionId, resume.ts]);
-        const req = index.openCursor(range, 'prev');
-        const collected: TimelineEvent[] = [];
-        let scanned = 0;
-        let last: DrainCursor | undefined;
-        req.onsuccess = () => {
-          touch();
-          const cursor = req.result;
-          if (!cursor) { resolve({ batch: collected, scannedToEnd: true, resumeFrom: last }); return; }
-          const pending = cursor.value as TimelineEvent;
-          // Within one timestamp a 'prev' cursor descends by primary key, so
-          // everything already consumed compares >= the token. Skipping by
-          // value rather than by cursor position is what makes the resume
-          // survive the deletion of the token row itself.
-          if (resume !== undefined && pending.ts === resume.ts && pending.eventId >= resume.eventId) {
+      try {
+        const { batch, scannedToEnd, resumeFrom } = await runIdbTx<{
+          batch: TimelineEvent[];
+          scannedToEnd: boolean;
+          resumeFrom: DrainCursor | undefined;
+        }>((resolve, reject, touch) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const index = store.index('session_ts');
+          const resume = opts?.before;
+          const range = resume === undefined
+            ? IDBKeyRange.bound([sessionId, 0], [sessionId, Infinity])
+            : IDBKeyRange.bound([sessionId, 0], [sessionId, resume.ts]);
+          const req = index.openCursor(range, 'prev');
+          const collected: TimelineEvent[] = [];
+          let scanned = 0;
+          let last: DrainCursor | undefined;
+          req.onsuccess = () => {
+            touch();
+            const cursor = req.result;
+            if (!cursor) { resolve({ batch: collected, scannedToEnd: true, resumeFrom: last }); return; }
+            const pending = cursor.value as TimelineEvent;
+            if (resume !== undefined && pending.ts === resume.ts && pending.eventId >= resume.eventId) {
+              cursor.continue();
+              return;
+            }
+            scanned += 1;
+            const event = pending;
+            last = { ts: event.ts, eventId: event.eventId };
+            if (isLastValueTimelineEvent(event)) collected.push(event);
+            if (collected.length >= budget || scanned >= scanBudget) {
+              resolve({ batch: collected, scannedToEnd: false, resumeFrom: last });
+              return;
+            }
             cursor.continue();
-            return;
-          }
-          scanned += 1;
-          const event = pending;
-          last = { ts: event.ts, eventId: event.eventId };
-          if (isLastValueTimelineEvent(event)) collected.push(event);
-          if (collected.length >= budget || scanned >= scanBudget) {
-            resolve({ batch: collected, scannedToEnd: false, resumeFrom: last });
-            return;
-          }
-          cursor.continue();
-        };
-        req.onerror = () => reject(req.error);
-        return tx;
-      }, 'idb_drain_scan_timeout');
+          };
+          req.onerror = () => reject(req.error);
+          return tx;
+        }, 'idb_drain_scan_timeout');
 
-      if (batch.length === 0) {
+        if (batch.length === 0) {
+          return {
+            deleted: 0,
+            done: scannedToEnd,
+            deletedIds: [],
+            ...(resumeFrom !== undefined ? { nextBefore: resumeFrom } : {}),
+          };
+        }
+
+        const newestByType = new Map<string, TimelineEvent>();
+        for (const event of batch) {
+          const existing = newestByType.get(event.type);
+          newestByType.set(event.type, existing ? preferLastValueSignal(existing, event) : event);
+        }
+        await txPutSignals(db, [...newestByType.values()]);
+
+        await txWrite(db, STORE_NAME, (store, touch) => {
+          deleteWithHeartbeat(store, batch.map((event) => [event.sessionId, event.eventId]), touch);
+        });
+
         return {
-          deleted: 0,
+          deleted: batch.length,
           done: scannedToEnd,
-          deletedIds: [],
+          deletedIds: batch.map((event) => event.eventId),
           ...(resumeFrom !== undefined ? { nextBefore: resumeFrom } : {}),
         };
+      } catch (error) {
+        this.handleDbFailure(db, error);
+        return null;
       }
+    }, { onSuperseded: () => null });
+  }
 
-      // Preserve the newest value per type BEFORE deleting anything, so a crash
-      // between the two steps can only leave a duplicate, never a hole.
-      //
-      // Ordering is `preferTimelineEvent`, not a bare `ts` comparison: signals
-      // recorded in the same millisecond are distinguished only by epoch/seq,
-      // and comparing `ts` alone let a stale epoch=1 legacy row overwrite the
-      // live epoch=2 value in `signals` — after which the `events` copy was
-      // deleted and the newer value was gone for good.
-      const newestByType = new Map<string, TimelineEvent>();
-      for (const event of batch) {
-        const existing = newestByType.get(event.type);
-        newestByType.set(event.type, existing ? preferLastValueSignal(existing, event) : event);
+  /**
+   * Enumerate distinct session IDs currently stored in `events`, along with
+   * each session's newest `ts`, using `session_ts` key cursors only (zero
+   * structured-clone of event payloads). Used by the delayed global cleanup
+   * sweep to locate stale/inactive sessions and legacy signal backlogs across
+   * the entire database without ever reading conversation bodies.
+   */
+  async listStoredSessions(): Promise<Array<{ sessionId: string; newestTs: number }>> {
+    const db = await this.ensureOpen();
+    if (!db) return [];
+    const results: Array<{ sessionId: string; newestTs: number }> = [];
+    const MAX_DISTINCT_SESSIONS = 2_000;
+    try {
+      let nextLower: IDBKeyRange | undefined = undefined;
+      for (let i = 0; i < MAX_DISTINCT_SESSIONS; i += 1) {
+        const entry = await runIdbTx<{ sessionId: string; newestTs: number } | null>((resolve, reject) => {
+          const tx = db.transaction(STORE_NAME, 'readonly');
+          const index = tx.objectStore(STORE_NAME).index('session_ts');
+          const req = index.openKeyCursor(nextLower, 'next');
+          req.onsuccess = () => {
+            const cursor = req.result;
+            if (!cursor) {
+              resolve(null);
+              return;
+            }
+            const key = cursor.key as [string, number];
+            const sid = typeof key?.[0] === 'string' ? key[0] : '';
+            if (!sid) {
+              resolve(null);
+              return;
+            }
+            // Jump to the newest key for this exact sessionId in O(1).
+            const newestReq = index.openKeyCursor(IDBKeyRange.bound([sid, 0], [sid, Infinity]), 'prev');
+            newestReq.onsuccess = () => {
+              const newestCursor = newestReq.result;
+              const newestKey = newestCursor?.key as [string, number] | undefined;
+              const newestTs = typeof newestKey?.[1] === 'number' && Number.isFinite(newestKey[1])
+                ? newestKey[1]
+                : (typeof key[1] === 'number' && Number.isFinite(key[1]) ? key[1] : 0);
+              resolve({ sessionId: sid, newestTs });
+            };
+            newestReq.onerror = () => reject(newestReq.error);
+          };
+          req.onerror = () => reject(req.error);
+          return tx;
+        }, 'idb_list_sessions_timeout');
+        if (!entry) break;
+        results.push(entry);
+        // Strictly past [entry.sessionId, Infinity] so we skip all remaining
+        // rows of this session without scanning them.
+        nextLower = IDBKeyRange.lowerBound([entry.sessionId, Infinity], true);
       }
-      await txPutSignals(db, [...newestByType.values()]);
-
-      await txWrite(db, STORE_NAME, (store, touch) => {
-        deleteWithHeartbeat(store, batch.map((event) => event.eventId), touch);
-      });
-
-      return {
-        deleted: batch.length,
-        done: scannedToEnd,
-        // The caller evicts exactly these from its cache. Inferring "absent from
-        // the refreshed window means deleted" is not safe: the signals sub-read
-        // can fail independently and return an empty signal set, and a live
-        // signal can land between the read and the merge.
-        deletedIds: batch.map((event) => event.eventId),
-        ...(resumeFrom !== undefined ? { nextBefore: resumeFrom } : {}),
-      };
+      return results;
     } catch (error) {
       this.handleDbFailure(db, error);
-      return null;
+      return results;
     }
+  }
+
+  /**
+   * Delete all signal rows for an evicted inactive session. Never touches
+   * other sessions or conversation history.
+   */
+  async clearSessionSignals(
+    sessionId: string,
+    opts?: { shouldAbort?: () => boolean },
+  ): Promise<boolean> {
+    if (opts?.shouldAbort?.()) return false;
+    const out = await this.withSourceDbSharedLock(async (db) => {
+      if (!db || opts?.shouldAbort?.()) return false;
+      try {
+        const deleted = await runIdbTx<boolean>((resolve, reject, touch) => {
+          const tx = db.transaction(SIGNAL_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(SIGNAL_STORE_NAME);
+          if (opts?.shouldAbort?.()) {
+            tx.oncomplete = () => resolve(false);
+            tx.onabort = () => resolve(false);
+            return tx;
+          }
+          const range = IDBKeyRange.bound([sessionId, ''], [sessionId, '\uffff']);
+          const req = store.delete(range);
+          req.onsuccess = () => touch();
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+          return tx;
+        }, 'idb_clear_signals_timeout');
+        return deleted;
+      } catch (error) {
+        this.handleDbFailure(db, error);
+        return false;
+      }
+    });
+    return out === true;
   }
 
   async pruneOldEvents(
     sessionId: string,
     keepCount: number,
-    opts?: { maxDeletions?: number },
+    opts?: { maxDeletions?: number; shouldAbort?: () => boolean },
   ): Promise<{ deleted: number; done: boolean } | null> {
-    const db = await this.ensureOpen();
-    if (!db) {
-      const events = this.memoryFallback.get(sessionId);
-      if (events && events.length > keepCount) {
-        this.memoryFallback.set(sessionId, events.slice(-keepCount));
+    if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
+    return this.withSourceDbSharedLock(async (db) => {
+      if (!db) {
+        if (opts?.shouldAbort?.()) return { deleted: 0, done: false };
+        const events = this.memoryFallback.get(sessionId);
+        if (events && events.length > keepCount) {
+          this.memoryFallback.set(sessionId, events.slice(-keepCount));
+        }
+        return null;
       }
-      return null;
+
+      try {
+        // Read primary keys AND execute the bounded delete inside ONE readwrite
+        // transaction so a session opened mid-prune cannot suffer a TOCTOU race
+        // between a separate readonly key scan and a later delete tx.
+        return await runIdbTx<{ deleted: number; done: boolean }>((resolve, reject, touch) => {
+          const tx = db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          const index = store.index('session_ts');
+          const lower = [sessionId, 0];
+          const upper = [sessionId, Infinity];
+          const range = IDBKeyRange.bound(lower, upper);
+          let result: { deleted: number; done: boolean } = { deleted: 0, done: true };
+          const req = index.getAllKeys(range);
+          req.onsuccess = () => {
+            touch();
+            if (opts?.shouldAbort?.()) {
+              result = { deleted: 0, done: false };
+              return;
+            }
+            const keys = req.result as IDBValidKey[];
+            if (keys.length <= keepCount) {
+              result = { deleted: 0, done: true };
+              return;
+            }
+            const overflow = keys.slice(0, keys.length - keepCount);
+            const budget = Math.max(1, opts?.maxDeletions ?? overflow.length);
+            const toDelete = overflow.slice(0, budget);
+            deleteWithHeartbeat(store, toDelete, touch);
+            result = { deleted: toDelete.length, done: toDelete.length === overflow.length };
+          };
+          req.onerror = () => reject(req.error);
+          tx.oncomplete = () => resolve(result);
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+          return tx;
+        }, 'idb_prune_keys_timeout');
+      } catch (error) {
+        this.handleDbFailure(db, error);
+        return null;
+      }
+    }, { onSuperseded: () => null });
+  }
+
+  /**
+   * Idempotently recover retained events & signals from a durable compaction
+   * staging database left behind by a crash, quota failure, or interrupted
+   * restore. Staging is removed ONLY after all staged rows are committed and
+   * verified in `targetDb`.
+   */
+  private async recoverPendingCompactionIfNeeded(targetDb: IDBDatabase): Promise<{ recovered: boolean; events: number; signals: number }> {
+    const stagingDb = await openStagingDbIfPresent();
+    if (!stagingDb) return { recovered: false, events: 0, signals: 0 };
+    try {
+      const hasMetaStore = stagingDb.objectStoreNames.contains(COMPACT_STAGING_META_STORE);
+      if (!hasMetaStore) {
+        // Staging DB never reached meta store creation / ready commit.
+        try { stagingDb.close(); } catch { /* ignore */ }
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        return { recovered: false, events: 0, signals: 0 };
+      }
+
+      // NEVER swallow read/abort/timeout errors here: treating a transient
+      // meta read failure as "no ready meta" would delete the sole surviving copy.
+      const meta = await runIdbTx<CompactStagingMeta | undefined>((resolve, reject) => {
+        const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readonly');
+        let result: CompactStagingMeta | undefined;
+        const req = tx.objectStore(COMPACT_STAGING_META_STORE).get(COMPACT_STAGING_META_KEY);
+        req.onsuccess = () => { result = req.result as CompactStagingMeta | undefined; };
+        req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('idb_staging_meta_aborted'));
+        return tx;
+      }, 'idb_staging_meta_timeout');
+
+      // Confirmed non-ready staging (crash BEFORE source DB delete) — source DB was never touched.
+      if (!meta || meta.status !== 'ready' || meta.sourceDbName !== DB_NAME) {
+        try { stagingDb.close(); } catch { /* ignore */ }
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        return { recovered: false, events: 0, signals: 0 };
+      }
+
+      const events = await readAllRowsFromStore<TimelineEvent>(stagingDb, STORE_NAME);
+      const signals = await readAllRowsFromStore<unknown>(stagingDb, SIGNAL_STORE_NAME);
+      if (events.length !== meta.eventCount || signals.length !== meta.signalCount) {
+        // A ready staging DB already passed count verification before source delete;
+        // preserve it and fail retryably instead of discarding the only surviving copy.
+        throw new Error('idb_compact_staging_count_mismatch');
+      }
+
+      if (events.length > 0) {
+        await writeRowsInChunks(targetDb, STORE_NAME, events, 'idb_compact_restore_events_timeout');
+      }
+      if (signals.length > 0 && targetDb.objectStoreNames.contains(SIGNAL_STORE_NAME)) {
+        await writeRowsInChunks(targetDb, SIGNAL_STORE_NAME, signals, 'idb_compact_restore_signals_timeout');
+      }
+
+      const verified = await readStoreCounts(targetDb);
+      if (verified.events < meta.eventCount || (targetDb.objectStoreNames.contains(SIGNAL_STORE_NAME) && verified.signals < meta.signalCount)) {
+        throw new Error('idb_compact_verify_failed');
+      }
+
+      try { stagingDb.close(); } catch { /* ignore */ }
+      const retired = await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+      if (!retired) {
+        // Do NOT publish a writable source handle until staging is retired,
+        // otherwise a later window could replay stale staging rows over new writes.
+        throw new Error('idb_compact_staging_retire_failed');
+      }
+      return { recovered: true, events: events.length, signals: signals.length };
+    } catch (err) {
+      // Preserve staging DB so a subsequent open()/retry can finish recovery.
+      try { stagingDb.close(); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  /**
+   * Reclaim multi-GB SQLite freelist pages left behind by WebKit IDB after
+   * bulk row deletion. Writes and verifies a durable staging database BEFORE
+   * deleting the source DB so crashes, restarts, or QuotaExceededError during
+   * restore never lose protected events or signals.
+   */
+  async compactIfBloated(opts?: {
+    force?: boolean;
+    minEstimatedUsageBytes?: number;
+    maxTotalRows?: number;
+  }): Promise<TimelineCompactResult> {
+    if (this.compactPromise) return this.compactPromise;
+    if (this.cleanupFailed) return { compacted: false, reason: 'cleanup_failed' };
+    if (this.cleanupPromise) return { compacted: false, reason: 'account_cleanup' };
+    const startCleanupGen = this.cleanupGen;
+    const isCleanupSuperseded = () => this.cleanupGen !== startCleanupGen || this.cleanupFailed || Boolean(this.cleanupPromise);
+    const supersededReason = () => (this.cleanupFailed ? 'cleanup_failed' : 'account_cleanup');
+    const minUsage = opts?.minEstimatedUsageBytes ?? COMPACT_MIN_ESTIMATED_USAGE_BYTES;
+    const maxRows = opts?.maxTotalRows ?? COMPACT_MAX_TOTAL_ROWS;
+    if (!opts?.force) {
+      try {
+        const last = Number(localStorage.getItem(COMPACT_COOLDOWN_KEY) || '0');
+        if (Number.isFinite(last) && last > 0 && Date.now() - last < COMPACT_COOLDOWN_MS) {
+          return { compacted: false, reason: 'cooldown' };
+        }
+      } catch { /* ignore */ }
     }
 
-    try {
-      // Primary keys only, ordered by ts. Deleting needs the key and nothing
-      // else, so `getAllKeys` avoids structured-cloning payloads we are about
-      // to throw away — the old `getAll` made pruning cost as much as the
-      // unbounded read it exists to prevent.
-      const keys = await runIdbTx<IDBValidKey[]>((resolve, reject) => {
-        const tx = db.transaction(STORE_NAME, 'readonly');
-        const store = tx.objectStore(STORE_NAME);
-        const index = store.index('session_ts');
-        const lower = [sessionId, 0];
-        const upper = [sessionId, Infinity];
-        const range = IDBKeyRange.bound(lower, upper);
-        const req = index.getAllKeys(range);
-        req.onsuccess = () => resolve(req.result as IDBValidKey[]);
-        req.onerror = () => reject(req.error);
-        return tx;
-      }, 'idb_prune_keys_timeout');
+    const work = (async (): Promise<TimelineCompactResult> => {
+      const hasLockApi = typeof navigator !== 'undefined'
+        && typeof (navigator as Navigator & { locks?: { request?: unknown } }).locks?.request === 'function';
+      if (!hasLockApi) {
+        return { compacted: false, reason: 'no_lock_api' };
+      }
+      const lockedResult = await withOptionalCompactLock('exclusive', async (): Promise<TimelineCompactResult> => {
+        if (isCleanupSuperseded()) {
+          return { compacted: false, reason: supersededReason() };
+        }
+        let usageBefore = 0;
+        try {
+          if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+            const est = await navigator.storage.estimate();
+            usageBefore = Number(est.usage || 0);
+          }
+        } catch { /* ignore */ }
+        if (isCleanupSuperseded()) {
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+        if (!opts?.force && usageBefore < minUsage) {
+          return { compacted: false, reason: 'below_usage_threshold', usageBefore };
+        }
 
-      if (keys.length <= keepCount) return { deleted: 0, done: true };
+        const db = this.db ?? await this.openInternal().catch(() => null);
+        if (!db) return { compacted: false, reason: 'no_db', usageBefore };
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
 
-      // Oldest first, capped. Every timeline shares one connection, so a single
-      // unbounded delete transaction over a large store parks every other
-      // session's read behind it -- which is exactly how an earlier version of
-      // this made chats open blank and hang on "local cache".
-      const overflow = keys.slice(0, keys.length - keepCount);
-      const budget = Math.max(1, opts?.maxDeletions ?? overflow.length);
-      const toDelete = overflow.slice(0, budget);
-      await txWrite(db, STORE_NAME, (store, touch) => {
-        deleteWithHeartbeat(store, toDelete, touch);
+        // Finish any interrupted prior compaction BEFORE publishing `this.db`
+        // so ordinary readers can never observe an unrecovered empty handle.
+        try {
+          await this.recoverPendingCompactionIfNeeded(db);
+        } catch {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) {
+            this.db = null;
+            this.openPromise = null;
+          }
+          this._memoryOnly = true;
+          this.lastOpenFailureAt = 0;
+          return { compacted: false, reason: 'recovery_failed', usageBefore };
+        }
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+        this.db = db;
+
+        const counts = await readStoreCounts(db).catch(() => null);
+        if (!counts) return { compacted: false, reason: 'count_failed', usageBefore };
+        if (!opts?.force && counts.events + counts.signals > maxRows) {
+          return { compacted: false, reason: 'too_many_rows', usageBefore };
+        }
+
+        const exported = await runIdbTx<{ events: TimelineEvent[]; signals: unknown[]; bytes: number }>(
+          (resolve, reject, touch) => {
+            const names = db.objectStoreNames.contains(SIGNAL_STORE_NAME)
+              ? [STORE_NAME, SIGNAL_STORE_NAME]
+              : [STORE_NAME];
+            const tx = db.transaction(names, 'readonly');
+            const events: TimelineEvent[] = [];
+            const signals: unknown[] = [];
+            let bytes = 0;
+            let abortedForSize = false;
+
+            const er = tx.objectStore(STORE_NAME).openCursor();
+            er.onsuccess = () => {
+              touch();
+              const c = er.result;
+              if (!c) return;
+              const val = c.value as TimelineEvent;
+              try { bytes += JSON.stringify(val).length; } catch { bytes += 1024; }
+              if (bytes > COMPACT_MAX_SNAPSHOT_BYTES) {
+                abortedForSize = true;
+                try { tx.abort(); } catch { /* ignore */ }
+                return;
+              }
+              events.push(val);
+              c.continue();
+            };
+            if (names.length > 1) {
+              const sr = tx.objectStore(SIGNAL_STORE_NAME).openCursor();
+              sr.onsuccess = () => {
+                touch();
+                const c = sr.result;
+                if (!c) return;
+                const val = c.value as unknown;
+                try { bytes += JSON.stringify(val).length; } catch { bytes += 256; }
+                if (bytes > COMPACT_MAX_SNAPSHOT_BYTES) {
+                  abortedForSize = true;
+                  try { tx.abort(); } catch { /* ignore */ }
+                  return;
+                }
+                signals.push(val);
+                c.continue();
+              };
+            }
+            tx.oncomplete = () => resolve({ events, signals, bytes });
+            tx.onerror = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
+            tx.onabort = () => reject(abortedForSize ? new Error('compact_too_large') : tx.error);
+            return tx;
+          },
+          'idb_compact_export_timeout',
+        ).catch((err) => err instanceof Error && err.message === 'compact_too_large' ? 'too_large' as const : null);
+
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+        if (!exported || exported === 'too_large') {
+          return { compacted: false, reason: exported === 'too_large' ? 'snapshot_too_large' : 'export_failed', usageBefore };
+        }
+
+        // Persist and verify durable staging backup BEFORE closing or deleting source DB.
+        await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+        const stagingDb = await createStagingDb();
+        if (!stagingDb) {
+          return { compacted: false, reason: 'staging_open_failed', usageBefore };
+        }
+        try {
+          if (isCleanupSuperseded()) {
+            try { stagingDb.close(); } catch { /* ignore */ }
+            await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+            return { compacted: false, reason: 'account_cleanup', usageBefore };
+          }
+          const initialMeta: CompactStagingMeta = {
+            key: COMPACT_STAGING_META_KEY,
+            status: 'staging',
+            sourceDbName: DB_NAME,
+            eventCount: exported.events.length,
+            signalCount: exported.signals.length,
+            createdAt: Date.now(),
+          };
+          await runIdbTx<void>((resolve, reject) => {
+            const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readwrite');
+            tx.objectStore(COMPACT_STAGING_META_STORE).put(initialMeta);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+            return tx;
+          }, 'idb_staging_meta_timeout');
+          if (exported.events.length > 0) {
+            await writeRowsInChunks(stagingDb, STORE_NAME, exported.events, 'idb_staging_events_timeout');
+          }
+          if (exported.signals.length > 0) {
+            await writeRowsInChunks(stagingDb, SIGNAL_STORE_NAME, exported.signals, 'idb_staging_signals_timeout');
+          }
+          const stagedCounts = await readStoreCounts(stagingDb);
+          if (stagedCounts.events !== exported.events.length || stagedCounts.signals !== exported.signals.length) {
+            throw new Error('idb_staging_count_mismatch');
+          }
+          if (isCleanupSuperseded()) {
+            try { stagingDb.close(); } catch { /* ignore */ }
+            await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+            return { compacted: false, reason: 'account_cleanup', usageBefore };
+          }
+          // Re-check source counts just before marking ready so concurrent writes aren't dropped.
+          const liveCountsBeforeDelete = await readStoreCounts(db);
+          if (liveCountsBeforeDelete.events !== counts.events || liveCountsBeforeDelete.signals !== counts.signals) {
+            try { stagingDb.close(); } catch { /* ignore */ }
+            await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+            return { compacted: false, reason: 'concurrent_write_detected', usageBefore };
+          }
+          const readyMeta: CompactStagingMeta = { ...initialMeta, status: 'ready' };
+          await runIdbTx<void>((resolve, reject) => {
+            const tx = stagingDb.transaction(COMPACT_STAGING_META_STORE, 'readwrite');
+            tx.objectStore(COMPACT_STAGING_META_STORE).put(readyMeta);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
+            return tx;
+          }, 'idb_staging_meta_timeout');
+          try { stagingDb.close(); } catch { /* ignore */ }
+        } catch {
+          try { stagingDb.close(); } catch { /* ignore */ }
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'staging_failed', usageBefore };
+        }
+
+        if (isCleanupSuperseded()) {
+          try { db.close(); } catch { /* ignore */ }
+          if (this.db === db) { this.db = null; this.openPromise = null; }
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+
+        // Close current handle and physically unlink the bloated SQLite file.
+        this.openGen += 1;
+        try { db.close(); } catch { /* ignore */ }
+        this.db = null;
+        this.openPromise = null;
+
+        const deletedOk = await deleteIndexedDb(DB_NAME);
+
+        if (isCleanupSuperseded()) {
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+
+        if (!deletedOk) {
+          // NEVER delete the ready staging DB when deleteDatabase was blocked or
+          // timed out: the browser still keeps that delete queued and WILL execute
+          // it once the other connection closes. Drop our handle so the next open
+          // or read runs recoverPendingCompactionIfNeeded() and restores 100% of
+          // retained events/signals (or cleanly removes staging if intact).
+          this.db = null;
+          this.openPromise = null;
+          this._memoryOnly = true;
+          this.lastOpenFailureAt = 0;
+          return { compacted: false, reason: 'delete_blocked', usageBefore };
+        }
+
+        const reopened = await this.openInternal().catch(() => null);
+        if (!reopened) {
+          // Staging DB remains intact on disk for automatic recovery on next open().
+          this.db = null;
+          this.openPromise = null;
+          this._memoryOnly = true;
+          this.lastOpenFailureAt = 0;
+          return { compacted: false, reason: 'reopen_failed', usageBefore };
+        }
+        if (isCleanupSuperseded()) {
+          try { reopened.close(); } catch { /* ignore */ }
+          await deleteIndexedDb(COMPACT_STAGING_DB_NAME);
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+
+        // Restore idempotently from the durable staging database BEFORE publishing
+        // `this.db`. On any failure (e.g. QuotaExceededError), close the partial
+        // handle, clear backoff so the very next read on THIS instance retries
+        // recovery immediately, keep staging intact, and propagate the error.
+        try {
+          await this.recoverPendingCompactionIfNeeded(reopened);
+        } catch (err) {
+          try { reopened.close(); } catch { /* ignore */ }
+          this.db = null;
+          this.openPromise = null;
+          this._memoryOnly = true;
+          this.lastOpenFailureAt = 0;
+          throw err;
+        }
+        if (isCleanupSuperseded()) {
+          try { reopened.close(); } catch { /* ignore */ }
+          this.db = null;
+          this.openPromise = null;
+          return { compacted: false, reason: 'account_cleanup', usageBefore };
+        }
+        this.db = reopened;
+        this._memoryOnly = false;
+        this.lastOpenFailureAt = 0;
+
+        try { localStorage.setItem(COMPACT_COOLDOWN_KEY, String(Date.now())); } catch { /* ignore */ }
+        return {
+          compacted: true,
+          usageBefore,
+          eventsRestored: exported.events.length,
+          signalsRestored: exported.signals.length,
+        };
       });
-      return { deleted: toDelete.length, done: toDelete.length === overflow.length };
-    } catch (error) {
-      this.handleDbFailure(db, error);
-      return null;
+      return lockedResult ?? { compacted: false, reason: 'locked' };
+    })();
+
+    this.compactPromise = work;
+    try {
+      return await work;
+    } finally {
+      if (this.compactPromise === work) this.compactPromise = null;
+    }
+  }
+
+  /**
+   * Purge all in-memory and IndexedDB timeline data across account switch or
+   * full sign-out. Synchronously bumps `cleanupGen` to abort any in-flight
+   * compaction, serializes with the compaction exclusive lock, clears live
+   * stores, deletes both main and staging databases, and fails closed
+   * (`cleanupFailed`) if deletion does not complete so a new account can never
+   * read the prior account's database.
+   */
+  async clearAllForAccountCleanup(): Promise<void> {
+    this.cleanupGen += 1;
+    this.openGen += 1;
+    this.memoryFallback.clear();
+    this.pendingMigrations.clear();
+    this.migrationGenerations.clear();
+    const prev = this.cleanupPromise ?? Promise.resolve();
+    const capturedDb = this.db;
+    this.db = null;
+    this.openPromise = null;
+    this._memoryOnly = false;
+    this.lastOpenFailureAt = 0;
+
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        const performCleanup = async (): Promise<void> => {
+          this.memoryFallback.clear();
+          this.pendingMigrations.clear();
+          this.migrationGenerations.clear();
+          const existingDb = this.db ?? capturedDb;
+          this.db = null;
+          this.openPromise = null;
+
+          if (typeof indexedDB === 'undefined') {
+            this.cleanupFailed = false;
+            return;
+          }
+          if (existingDb) {
+            const storeNames = [STORE_NAME, SIGNAL_STORE_NAME].filter((name) => {
+              try {
+                return existingDb.objectStoreNames.contains(name);
+              } catch {
+                return false;
+              }
+            });
+            if (storeNames.length > 0) {
+              await runIdbTx<void>((resolve, reject, touch) => {
+                const tx = existingDb.transaction(storeNames, 'readwrite');
+                for (const name of storeNames) {
+                  tx.objectStore(name).clear();
+                }
+                touch();
+                tx.oncomplete = () => resolve();
+                tx.onerror = () => reject(tx.error);
+                tx.onabort = () => reject(tx.error);
+                return tx;
+              }, 'idb_account_clear_timeout').catch(() => {});
+            }
+            try { existingDb.close(); } catch { /* ignore */ }
+          }
+          const deletedStaging = await deleteIndexedDb(COMPACT_STAGING_DB_NAME).catch(() => false);
+          const deletedMain = await deleteIndexedDb(DB_NAME).catch(() => false);
+          if (!deletedStaging || !deletedMain) {
+            // Fail closed so the next account cannot open and read an undeleted DB.
+            this.cleanupFailed = true;
+            this._memoryOnly = true;
+            this.lastOpenFailureAt = 0;
+          } else {
+            this.cleanupFailed = false;
+            this._memoryOnly = false;
+            this.lastOpenFailureAt = 0;
+          }
+        };
+
+        const hasLockApi = typeof navigator !== 'undefined'
+          && typeof (navigator as Navigator & { locks?: { request?: unknown } }).locks?.request === 'function';
+        if (hasLockApi) {
+          await withOptionalCompactLock('exclusive-wait', performCleanup);
+        } else {
+          await performCleanup();
+        }
+      });
+    this.cleanupPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.cleanupPromise === run) this.cleanupPromise = null;
     }
   }
 
@@ -1005,6 +1997,58 @@ export class TimelineDB {
   }
 }
 
+function isTimelineValueEqual(a: unknown, b: unknown, depth: number, seen: Set<object>): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (depth >= 32 || seen.has(a as object)) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  seen.add(a as object);
+  try {
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!isTimelineValueEqual(a[i], b[i], depth + 1, seen)) return false;
+      }
+      return true;
+    }
+    const ra = a as Record<string, unknown>;
+    const rb = b as Record<string, unknown>;
+    const ka = Object.keys(ra);
+    const kb = Object.keys(rb);
+    let ca = 0;
+    for (let i = 0; i < ka.length; i += 1) {
+      const k = ka[i]!;
+      if (ra[k] === undefined) continue;
+      ca += 1;
+      if (!isTimelineValueEqual(ra[k], rb[k], depth + 1, seen)) return false;
+    }
+    let cb = 0;
+    for (let i = 0; i < kb.length; i += 1) {
+      if (rb[kb[i]!] !== undefined) cb += 1;
+    }
+    return ca === cb;
+  } finally {
+    seen.delete(a as object);
+  }
+}
+
+function isTimelineEventRowEqual(existing: TimelineEvent, winner: TimelineEvent): boolean {
+  if (winner === existing) return true;
+  if (
+    existing.eventId !== winner.eventId
+    || existing.sessionId !== winner.sessionId
+    || existing.type !== winner.type
+    || existing.ts !== winner.ts
+    || existing.seq !== winner.seq
+    || existing.epoch !== winner.epoch
+    || existing.source !== winner.source
+    || existing.confidence !== winner.confidence
+  ) {
+    return false;
+  }
+  return isTimelineValueEqual(existing.payload, winner.payload, 0, new Set<object>());
+}
+
 function txPutEventsPreservingCompleteness(
   db: IDBDatabase,
   events: TimelineEvent[],
@@ -1013,12 +2057,15 @@ function txPutEventsPreservingCompleteness(
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
     for (const event of events) {
-      const getReq = store.get(event.eventId);
+      const getReq = store.get([event.sessionId, event.eventId]);
       getReq.onsuccess = () => {
         touch();
         const existing = getReq.result as TimelineEvent | undefined;
-        const putReq = store.put(existing ? preferTimelineEvent(existing, event) : event);
-        putReq.onsuccess = () => touch();
+        const winner = existing ? preferTimelineEvent(existing, event) : event;
+        if (!existing || !isTimelineEventRowEqual(existing, winner)) {
+          const putReq = store.put(winner);
+          putReq.onsuccess = () => touch();
+        }
       };
       getReq.onerror = () => reject(getReq.error);
     }
@@ -1051,7 +2098,7 @@ function txPutSignals(db: IDBDatabase, events: TimelineEvent[]): Promise<void> {
         touch();
         const existing = getReq.result as TimelineEvent | undefined;
         const winner = existing ? preferLastValueSignal(existing, event) : event;
-        if (!existing || winner !== existing) {
+        if (!existing || !isTimelineEventRowEqual(existing, winner)) {
           const putReq = store.put(winner);
           putReq.onsuccess = () => touch();
         }

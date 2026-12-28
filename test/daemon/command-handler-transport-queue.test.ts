@@ -125,6 +125,7 @@ const {
   getPresetModelCatalogMock,
   getPresetMock,
   getHermesPresetTransportConfigMock,
+  getOpencodePresetTransportConfigMock,
   loadPresetsMock,
   lookupAttachmentMock,
   buildSessionListMock,
@@ -185,6 +186,7 @@ const {
   getPresetModelCatalogMock: vi.fn(),
   getPresetMock: vi.fn().mockResolvedValue(undefined),
   getHermesPresetTransportConfigMock: vi.fn().mockResolvedValue({ env: {} }),
+  getOpencodePresetTransportConfigMock: vi.fn(),
   getCodexRuntimeConfigMock: vi.fn().mockResolvedValue({}),
   loadPresetsMock: vi.fn().mockResolvedValue([]),
   lookupAttachmentMock: vi.fn(() => undefined),
@@ -343,6 +345,7 @@ vi.mock('../../src/daemon/cc-presets.js', async (importOriginal) => ({
   getPreset: getPresetMock,
   getPresetModelCatalog: getPresetModelCatalogMock,
   getHermesPresetTransportConfig: getHermesPresetTransportConfigMock,
+  getOpencodePresetTransportConfig: getOpencodePresetTransportConfigMock,
   getPresetTransportOverrides: async (presetName: string) => {
     const p = await getPresetMock(presetName);
     return p ? { ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}) } : {};
@@ -5486,6 +5489,23 @@ describe('handleWebCommand transport queue behavior', () => {
     handleWebCommand({
       type: 'session.send',
       session: 'deck_transport_brain',
+      text: 'queue explicitly',
+      commandId: 'cmd-composer-queue',
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
+    }, serverLink as any);
+    await flushAsync();
+    expect(send).toHaveBeenCalledWith(
+      'queue explicitly',
+      'cmd-composer-queue',
+      undefined,
+      undefined,
+      { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE },
+    );
+
+    send.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
       text: 'safe default',
       commandId: 'cmd-composer-unknown',
       deliveryMode: 'unexpected-mode',
@@ -7736,7 +7756,7 @@ describe('handleWebCommand transport queue behavior', () => {
     handleWebCommand({
       type: 'session.send',
       session: 'deck_transport_brain',
-      text: '/model gemini-4-hydrogen-high',
+      text: 'hello before runtimeType propagated',
       commandId: 'cmd-missing-runtime-type-model',
     }, serverLink as any);
     await flushAsync();
@@ -7753,7 +7773,7 @@ describe('handleWebCommand transport queue behavior', () => {
       expect.anything(),
     );
     expect(getResendEntries('deck_transport_brain')).toEqual([
-      expect.objectContaining({ text: '/model gemini-4-hydrogen-high', commandId: 'cmd-missing-runtime-type-model' }),
+      expect.objectContaining({ text: 'hello before runtimeType propagated', commandId: 'cmd-missing-runtime-type-model' }),
     ]);
 
     clearAllResend();
@@ -9859,6 +9879,516 @@ describe('handleWebCommand transport queue behavior', () => {
       activeModel: 'gpt-5.4-mini',
       modelDisplay: 'gpt-5.4-mini',
     }));
+  });
+
+  it('recovers errored/unloaded copilot-sdk sessions via /model auto and /effort without queuing for reconnect', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    getSessionMock.mockReturnValue({
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'copilot-sdk',
+      runtimeType: 'transport',
+      state: 'error',
+      requestedModel: 'claude-sonnet-4.6',
+      effort: 'high',
+      sessionInstanceId: 'inst-copilot-1',
+      createdAt: 1000,
+    });
+    getTransportRuntimeMock.mockReturnValue(undefined);
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model auto',
+      commandId: 'cmd-offline-model-auto',
+    }, serverLink as any);
+    await flushAsync();
+    await flushAsync();
+
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      requestedModel: 'auto',
+      activeModel: 'auto',
+      modelDisplay: 'auto',
+    }));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-model-auto',
+      status: 'accepted',
+    }));
+
+    serverLink.send.mockClear();
+    upsertSessionMock.mockClear();
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/effort low',
+      commandId: 'cmd-offline-effort-low',
+    }, serverLink as any);
+    await flushAsync();
+    await flushAsync();
+
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      effort: 'low',
+    }));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-effort-low',
+      status: 'accepted',
+    }));
+
+    // Ordinary text still queues for reconnect on unloaded transport sessions
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: 'hello after model recovery',
+      commandId: 'cmd-offline-ordinary',
+    }, serverLink as any);
+    await flushAsync();
+    expect(getResendEntries('deck_transport_brain')).toHaveLength(1);
+    expect(getResendEntries('deck_transport_brain')[0]?.text).toBe('hello after model recovery');
+    clearAllResend();
+  });
+
+  it('rejects invalid offline /model and proof-gated offline /effort without queuing for reconnect', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+
+    getSessionMock.mockReturnValue({
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'qoder-sdk',
+      runtimeType: 'transport',
+      state: 'error',
+      sessionInstanceId: 'inst-qoder-1',
+      createdAt: 1000,
+    });
+    getTransportRuntimeMock.mockReturnValue(undefined);
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model some-model',
+      commandId: 'cmd-offline-qoder-model',
+    }, serverLink as any);
+    await flushAsync();
+    await flushAsync();
+
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-qoder-model',
+      status: 'error',
+    }));
+
+    serverLink.send.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/effort high',
+      commandId: 'cmd-offline-qoder-effort',
+    }, serverLink as any);
+    await flushAsync();
+    await flushAsync();
+
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-qoder-effort',
+      status: 'error',
+    }));
+    clearAllResend();
+  });
+
+  it('aborts offline /model switch with session_missing when session instance is replaced before mutex check', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const original = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'copilot-sdk',
+      runtimeType: 'transport',
+      state: 'error',
+      requestedModel: 'claude-sonnet-4.6',
+      sessionInstanceId: 'inst-old',
+      createdAt: 1000,
+    };
+    const replacement = {
+      ...original,
+      sessionInstanceId: 'inst-new',
+      createdAt: 2000,
+    };
+    let current = original;
+    let runtimeReads = 0;
+    getSessionMock.mockImplementation(() => current);
+    getTransportRuntimeMock.mockImplementation(() => {
+      runtimeReads += 1;
+      // Call 1 runs before capturedInstanceId; call 2 runs right after
+      // liveBeforeTransportDispatch and before the offline mutex re-check.
+      if (runtimeReads === 2) {
+        current = replacement;
+      }
+      return undefined;
+    });
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model auto',
+      commandId: 'cmd-offline-replaced',
+    }, serverLink as any);
+    await flushAsync();
+    await flushAsync();
+
+    expect(runtimeReads).toBe(2);
+    expect(upsertSessionMock).not.toHaveBeenCalled();
+    expect(emitMock).not.toHaveBeenCalledWith(
+      'deck_transport_brain',
+      'user.message',
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-replaced',
+      status: 'error',
+      error: 'session_missing',
+    }));
+    clearAllResend();
+  });
+
+  it('rebinds latest record and runtime when launch completes during async offline /model validation', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'error',
+      providerSessionId: 'old-qwen-sid',
+      runtimeEpoch: 'old-epoch',
+      requestedModel: 'coder-model',
+      qwenAvailableModels: ['coder-model', 'qwen3-coder-plus'],
+      sessionInstanceId: 'inst-qwen-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-qwen-sid',
+      runtimeEpoch: 'new-epoch',
+    };
+    const setAgentId = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+
+    let resolveValidation!: (val: any) => void;
+    getQwenRuntimeConfigMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveValidation = resolve;
+    }));
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model qwen3-coder-plus',
+      commandId: 'cmd-offline-model-rebind',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(getQwenRuntimeConfigMock).toHaveBeenCalledTimes(1));
+
+    // Launch completes while async model validation is still in flight
+    currentRecord = launchedRecord;
+    currentRuntime = { providerSessionId: 'new-qwen-sid', setAgentId };
+    resolveValidation({ availableModels: ['coder-model', 'qwen3-coder-plus'] });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setAgentId).toHaveBeenCalledWith('qwen3-coder-plus');
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      requestedModel: 'qwen3-coder-plus',
+      activeModel: 'qwen3-coder-plus',
+      providerSessionId: 'new-qwen-sid',
+      runtimeEpoch: 'new-epoch',
+      state: 'idle',
+    }));
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-model-rebind',
+      status: 'accepted',
+    }));
+    clearAllResend();
+  });
+
+  it('rebinds latest record and runtime when launch completes during async offline /effort validation and rejects replaced instances', async () => {
+    const { clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'error',
+      providerSessionId: 'old-codex-sid',
+      runtimeEpoch: 'old-codex-epoch',
+      requestedModel: 'gpt-5.4',
+      effort: 'high',
+      sessionInstanceId: 'inst-codex-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-codex-sid',
+      runtimeEpoch: 'new-codex-epoch',
+    };
+    const setEffort = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+
+    let resolveListModels!: (val: any) => void;
+    getProviderMock.mockReturnValue({
+      id: 'codex-sdk',
+      listModels: vi.fn(() => new Promise((resolve) => { resolveListModels = resolve; })),
+    });
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/effort low',
+      commandId: 'cmd-offline-effort-rebind',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolveListModels).toBeDefined());
+
+    currentRecord = launchedRecord;
+    currentRuntime = { providerSessionId: 'new-codex-sid', setEffort };
+    resolveListModels({
+      models: [{ id: 'gpt-5.4', supportedEffortLevels: ['low', 'medium', 'high'] }],
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setEffort).toHaveBeenCalledWith('low');
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      effort: 'low',
+      providerSessionId: 'new-codex-sid',
+      runtimeEpoch: 'new-codex-epoch',
+      state: 'idle',
+    }));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-effort-rebind',
+      status: 'accepted',
+    }));
+
+    // Instance replaced while async effort validation is in flight -> error ack, no mutation
+    serverLink.send.mockClear();
+    upsertSessionMock.mockClear();
+    setEffort.mockClear();
+    currentRecord = initialRecord;
+    currentRuntime = undefined;
+    let resolveReplaced!: (val: any) => void;
+    getProviderMock.mockReturnValue({
+      id: 'codex-sdk',
+      listModels: vi.fn(() => new Promise((resolve) => { resolveReplaced = resolve; })),
+    });
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/effort low',
+      commandId: 'cmd-offline-effort-replaced-async',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolveReplaced).toBeDefined());
+
+    currentRecord = { ...initialRecord, sessionInstanceId: 'inst-codex-other', createdAt: 2000 };
+    currentRuntime = { providerSessionId: 'other-codex-sid', setEffort };
+    resolveReplaced({
+      models: [{ id: 'gpt-5.4', supportedEffortLevels: ['low', 'medium', 'high'] }],
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setEffort).not.toHaveBeenCalled();
+    expect(upsertSessionMock).not.toHaveBeenCalled();
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-effort-replaced-async',
+      status: 'error',
+    }));
+    clearAllResend();
+  });
+
+  it('rebinds latest record and runtime when launch completes during Qwen preset lookup after model validation', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'error',
+      ccPreset: 'my-qwen-preset',
+      providerSessionId: 'old-qwen-preset-sid',
+      runtimeEpoch: 'old-qwen-preset-epoch',
+      requestedModel: 'qwen-a',
+      qwenAvailableModels: ['qwen-a', 'qwen-b'],
+      sessionInstanceId: 'inst-qwen-preset-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-qwen-preset-sid',
+      runtimeEpoch: 'new-qwen-preset-epoch',
+    };
+    const setAgentId = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+    getQwenRuntimeConfigMock.mockResolvedValue({ availableModels: ['qwen-a', 'qwen-b'] });
+
+    let resolvePresetLookup!: (val: any) => void;
+    getPresetMock.mockImplementationOnce(() => new Promise((resolve) => {
+      // Runs inside getQwenPresetTransportConfig AFTER resolveValidatedModelList resolved
+      resolvePresetLookup = resolve;
+    }));
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model qwen-b',
+      commandId: 'cmd-offline-qwen-preset-rebind',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolvePresetLookup).toBeDefined());
+
+    // Launch completes during preset lookup
+    currentRecord = launchedRecord;
+    currentRuntime = { providerSessionId: 'new-qwen-preset-sid', setAgentId };
+    resolvePresetLookup({
+      name: 'my-qwen-preset',
+      env: {},
+      contextWindow: 512_000,
+      availableModels: [{ id: 'qwen-a' }, { id: 'qwen-b' }],
+      defaultModel: 'qwen-a',
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setAgentId).toHaveBeenCalledWith('qwen-b');
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      requestedModel: 'qwen-b',
+      activeModel: 'qwen-b',
+      providerSessionId: 'new-qwen-preset-sid',
+      runtimeEpoch: 'new-qwen-preset-epoch',
+      state: 'idle',
+      presetContextWindow: 512_000,
+    }));
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-qwen-preset-rebind',
+      status: 'accepted',
+    }));
+    clearAllResend();
+  });
+
+  it('rejects OpenCode /model switch when runtime comes online mid-lookup with a mismatched bound preset endpoint', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'opencode-sdk',
+      runtimeType: 'transport',
+      state: 'error',
+      ccPreset: 'my-oc-preset',
+      providerSessionId: 'old-oc-sid',
+      runtimeEpoch: 'old-oc-epoch',
+      requestedModel: 'custom/old-model',
+      sessionInstanceId: 'inst-oc-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-oc-sid',
+      runtimeEpoch: 'new-oc-epoch',
+    };
+    const setAgentId = vi.fn();
+    const setSystemPrompt = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+
+    let resolveDiskConfig!: (val: any) => void;
+    getOpencodePresetTransportConfigMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveDiskConfig = resolve;
+    }));
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model new-model',
+      commandId: 'cmd-offline-oc-endpoint-mismatch',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolveDiskConfig).toBeDefined());
+
+    // Same logical session comes online with the OLD bound endpoint while disk preset lookup is in flight
+    currentRecord = launchedRecord;
+    currentRuntime = {
+      providerSessionId: 'new-oc-sid',
+      setAgentId,
+      setSystemPrompt,
+      getOpencodePreset: () => ({
+        providerId: 'custom',
+        hostIdentityKey: 'https://old-endpoint.example/v1',
+        presetName: 'my-oc-preset',
+        baseUrl: 'https://old-endpoint.example/v1',
+        availableModels: ['custom/old-model'],
+      }),
+    };
+    resolveDiskConfig({
+      model: 'custom/new-model',
+      contextWindow: 128_000,
+      opencodePreset: {
+        providerId: 'custom',
+        hostIdentityKey: 'https://new-endpoint.example/v1',
+        presetName: 'my-oc-preset',
+        baseUrl: 'https://new-endpoint.example/v1',
+        availableModels: ['custom/new-model'],
+      },
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setAgentId).not.toHaveBeenCalled();
+    expect(setSystemPrompt).not.toHaveBeenCalled();
+    expect(upsertSessionMock).not.toHaveBeenCalled();
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-oc-endpoint-mismatch',
+      status: 'error',
+    }));
+    clearAllResend();
   });
 
   it('switches model for kimi-sdk transport sessions via /model', async () => {

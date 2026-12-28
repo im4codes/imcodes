@@ -1,6 +1,6 @@
 import type { PendingTransportMessage, TransportSessionRuntime } from '../agent/transport-session-runtime.js';
 import { isDeepStrictEqual } from 'node:util';
-import { enqueueResend, getResendCount, getResendEntries, recipientFromSessionRecord, type ResendEntry } from './transport-resend-queue.js';
+import { canonicalizeOriginalAskPolicy, enqueueResend, getResendCount, getResendEntries, recipientFromSessionRecord, type ResendEntry } from './transport-resend-queue.js';
 import { getSession } from '../store/session-store.js';
 import { getTransportQueueStore } from './transport-queue-store.js';
 
@@ -40,6 +40,10 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'askQuestionEventId'
   | 'askAnswerCommandId'
   | 'askQuestionBlocked'
+  | 'restoreAppendAfterAsk'
+  | 'askDeferredInternal'
+  | 'askOriginalDeliveryMode'
+  | 'askOriginalActiveTurnDeliveryKind'
   | 'askQuestionAutoNudge'
   | 'supervisionReference'
   | 'timelineCommitted'
@@ -47,7 +51,7 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'registeredSystemContract'
   | 'collabMessageId'
 >) {
-  return {
+  return canonicalizeOriginalAskPolicy({
     text: entry.text,
     providerText: entry.providerText,
     aliasAudit: entry.aliasAudit,
@@ -70,13 +74,17 @@ function canonicalResendComparisonShape(entry: Pick<
     askQuestionEventId: entry.askQuestionEventId,
     askAnswerCommandId: entry.askAnswerCommandId,
     askQuestionBlocked: entry.askQuestionBlocked,
+    restoreAppendAfterAsk: entry.restoreAppendAfterAsk,
+    askDeferredInternal: entry.askDeferredInternal,
+    askOriginalDeliveryMode: entry.askOriginalDeliveryMode,
+    askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind,
     askQuestionAutoNudge: entry.askQuestionAutoNudge,
     supervisionReference: entry.supervisionReference,
     timelineCommitted: entry.timelineCommitted,
     historyCommitted: entry.historyCommitted,
     registeredSystemContract: entry.registeredSystemContract,
     collabMessageId: entry.collabMessageId,
-  };
+  });
 }
 
 function preserveEntries(
@@ -153,6 +161,14 @@ function preserveEntries(
       ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
       ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
       ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
+      ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
+      ...(entry.askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+      ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
+        ? { askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null }
+        : {}),
+      ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalActiveTurnDeliveryKind')
+        ? { askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null }
+        : {}),
       ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }

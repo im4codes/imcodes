@@ -1,12 +1,17 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect, useMemo } from 'preact/hooks';
 import { getUserPref, onUserPrefChanged, saveUserPref, type UserPrefChangedMeta } from '../api.js';
+import { registerAuthScopedCleanup } from '../stores/auth-scope.js';
 import { createSharedResource, type SharedResource } from '../stores/shared-resource.js';
 
 export interface UsePrefOptions<T> {
   legacyKey?: string | readonly string[];
   parse?: (raw: unknown) => T | null;
   serialize?: (value: T) => unknown;
+}
+
+export interface UsePrefSaveOptions {
+  rollbackOnError?: boolean;
 }
 
 export interface UsePrefResult<T> {
@@ -16,7 +21,7 @@ export interface UsePrefResult<T> {
   loading: boolean;
   stale: boolean;
   error: unknown | null;
-  save: (value: T) => Promise<void>;
+  save: (value: T, options?: UsePrefSaveOptions) => Promise<void>;
   set: (value: T) => void;
   reload: () => Promise<T | null>;
 }
@@ -29,6 +34,12 @@ type PrefEntry = {
   primaryAuthoritative: boolean;
   localWriteVersion: number;
   authoritativeWriteVersion: number;
+  lastConfirmedWriteVersion: number;
+  confirmedValue: unknown;
+  hasConfirmedValue: boolean;
+  confirmedPrimaryAuthoritative: boolean;
+  confirmedHasLocalPrimaryWrite: boolean;
+  pendingRollbackSaves: number;
   disposeGeneration: number;
   hasLocalPrimaryWrite: boolean;
   needsLegacyRetry: boolean;
@@ -39,6 +50,15 @@ type PrefEntry = {
   recoveryListenersCleanup: (() => void) | null;
   lastErrorRetryable: boolean;
 };
+
+function recordConfirmedValue(entry: PrefEntry, raw: unknown, writeVersion = entry.authoritativeWriteVersion): void {
+  if (writeVersion < entry.lastConfirmedWriteVersion) return;
+  entry.lastConfirmedWriteVersion = writeVersion;
+  entry.confirmedValue = raw;
+  entry.hasConfirmedValue = true;
+  entry.confirmedPrimaryAuthoritative = entry.primaryAuthoritative;
+  entry.confirmedHasLocalPrimaryWrite = entry.hasLocalPrimaryWrite;
+}
 
 const MAX_RECENT_LOCAL_WRITES = 20;
 const PREF_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
@@ -151,6 +171,42 @@ function schedulePrefRetry(entry: PrefEntry, error: unknown): void {
 
 const prefEntries = new Map<string, PrefEntry>();
 let prefDispatcherUnsubscribe: (() => void) | null = null;
+let prefAuthCleanupRegistered = false;
+
+function resetPrefCacheForAuthChange(): void {
+  const entries = Array.from(prefEntries.entries());
+  for (const [key, entry] of entries) {
+    entry.disposeGeneration += 1;
+    clearPrefRetryState(entry);
+    entry.primaryAuthoritative = false;
+    entry.hasLocalPrimaryWrite = false;
+    entry.migrationAttempted = false;
+    entry.needsLegacyRetry = false;
+    entry.lastConfirmedWriteVersion = 0;
+    entry.confirmedValue = null;
+    entry.hasConfirmedValue = false;
+    entry.confirmedPrimaryAuthoritative = false;
+    entry.confirmedHasLocalPrimaryWrite = false;
+    entry.pendingRollbackSaves = 0;
+    entry.recentLocalWrites.length = 0;
+    if (entry.resource.hasSubscribers()) {
+      // Keep actively subscribed entries registered so synchronous remote pref
+      // updates arriving right after an auth transition are not dropped before
+      // Preact re-renders (matching SharedResource.reset() semantics).
+      entry.resource.reset();
+    } else {
+      entry.consumerCount = 0;
+      prefEntries.delete(key);
+      entry.resource.reset();
+    }
+  }
+}
+
+function ensurePrefAuthCleanup(): void {
+  if (prefAuthCleanupRegistered) return;
+  prefAuthCleanupRegistered = true;
+  registerAuthScopedCleanup(resetPrefCacheForAuthChange);
+}
 
 const noopSubscribe = () => () => undefined;
 const nullSnapshot = { value: null, loaded: false, loading: false, stale: false, error: null };
@@ -244,6 +300,9 @@ function applyPrimaryEvent(entry: PrefEntry, rawValue: unknown, meta?: UserPrefC
   }
   entry.primaryAuthoritative = true;
   entry.authoritativeWriteVersion += 1;
+  if (source !== 'local') {
+    recordConfirmedValue(entry, rawValue, entry.authoritativeWriteVersion);
+  }
   clearPrefRetryState(entry);
   entry.resource.mutate(rawValue);
 }
@@ -283,6 +342,12 @@ function createPrefEntry(key: string, legacyKeys: string[]): PrefEntry {
     primaryAuthoritative: false,
     localWriteVersion: 0,
     authoritativeWriteVersion: 0,
+    lastConfirmedWriteVersion: 0,
+    confirmedValue: null,
+    hasConfirmedValue: false,
+    confirmedPrimaryAuthoritative: false,
+    confirmedHasLocalPrimaryWrite: false,
+    pendingRollbackSaves: 0,
     disposeGeneration: 0,
     hasLocalPrimaryWrite: false,
     needsLegacyRetry: false,
@@ -307,10 +372,12 @@ function createPrefEntry(key: string, legacyKeys: string[]): PrefEntry {
         if (isStale()) return entry.resource.peek().value ?? null;
         if (primary !== null) {
           entry.primaryAuthoritative = true;
+          recordConfirmedValue(entry, primary, startWriteVersion);
           clearPrefRetryState(entry);
           return primary;
         }
         if (entry.legacyKeys.length === 0 || entry.migrationAttempted) {
+          recordConfirmedValue(entry, null, startWriteVersion);
           clearPrefRetryState(entry);
           return null;
         }
@@ -355,6 +422,7 @@ function createPrefEntry(key: string, legacyKeys: string[]): PrefEntry {
 }
 
 function getPrefEntry(key: string, legacyKey?: string | readonly string[]): PrefEntry {
+  ensurePrefAuthCleanup();
   ensurePrefDispatcher();
   const legacyKeys = normalizeLegacyKeys(key, legacyKey);
   let entry = prefEntries.get(key);
@@ -459,21 +527,49 @@ export function usePref<T = unknown>(key: string | null, opts?: UsePrefOptions<T
     entry.resource.mutate(raw);
   };
 
-  const save = async (value: T) => {
+  const save = async (value: T, saveOptions?: UsePrefSaveOptions) => {
+    const startDisposeGen = entry.disposeGeneration;
     const raw = serializeForSave(value, opts?.serialize);
     const previousPrimaryAuthoritative = entry.primaryAuthoritative;
     const previousHasLocalPrimaryWrite = entry.hasLocalPrimaryWrite;
+    const trackRollback = Boolean(saveOptions?.rollbackOnError);
     recordLocalWrite(entry, raw, 'save');
     entry.authoritativeWriteVersion += 1;
+    const saveWriteVersion = entry.authoritativeWriteVersion;
+    if (trackRollback) {
+      entry.pendingRollbackSaves += 1;
+    }
     entry.primaryAuthoritative = true;
     entry.hasLocalPrimaryWrite = true;
     clearPrefRetryState(entry);
     entry.resource.mutate(raw);
+    const settleRollbackSave = () => {
+      entry.pendingRollbackSaves = Math.max(0, entry.pendingRollbackSaves - 1);
+      if (
+        entry.pendingRollbackSaves === 0
+        && entry.hasConfirmedValue
+        && entry.lastConfirmedWriteVersion < entry.authoritativeWriteVersion
+      ) {
+        entry.primaryAuthoritative = entry.confirmedPrimaryAuthoritative;
+        entry.hasLocalPrimaryWrite = entry.confirmedHasLocalPrimaryWrite;
+        entry.resource.mutate(entry.confirmedValue);
+      }
+    };
     try {
       await saveUserPref(key, raw);
+      if (prefEntries.get(key) === entry && entry.disposeGeneration === startDisposeGen) {
+        recordConfirmedValue(entry, raw, saveWriteVersion);
+        if (trackRollback) settleRollbackSave();
+      }
     } catch (error) {
-      entry.primaryAuthoritative = previousPrimaryAuthoritative;
-      entry.hasLocalPrimaryWrite = previousHasLocalPrimaryWrite;
+      if (prefEntries.get(key) === entry && entry.disposeGeneration === startDisposeGen) {
+        if (trackRollback) {
+          settleRollbackSave();
+        } else {
+          entry.primaryAuthoritative = previousPrimaryAuthoritative;
+          entry.hasLocalPrimaryWrite = previousHasLocalPrimaryWrite;
+        }
+      }
       throw error;
     }
   };

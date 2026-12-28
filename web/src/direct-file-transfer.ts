@@ -1,4 +1,5 @@
 import { getFileRelayUser, isFileRelaySelected, isServerHttpFileRelayEnabled, isServerR2RelayEnabled } from './r2-relay-preference.js';
+import { doesWsMatchRemoteDesktopHost } from './ws-target-guard.js';
 import { hasSavedR2MultipartUpload, type R2UploadPhase } from './r2-resumable-upload.js';
 import { getStagedFileIdentity } from './util/blob-materialize.js';
 import { R2_RELAY_ERROR, FILE_RELAY_MODE, type R2RelayProgress } from '@shared/r2-relay.js';
@@ -2829,6 +2830,7 @@ function isR2FallbackTerminalError(error: unknown, signal?: AbortSignal): boolea
 export function uploadFileWithDirectFallback(options: {
   ws: WsClient | null;
   serverId: string;
+  accountUserId?: string | null;
   sessionName?: string;
   file: File;
   clientUploadId?: string;
@@ -2840,16 +2842,23 @@ export function uploadFileWithDirectFallback(options: {
   preferRelay?: boolean;
 }): Promise<{ ok: boolean; attachment: AttachmentRefResponse }> {
   return withBackgroundTransferKeepAlive(async () => {
+    const externalRelayOrigin = options.ws?.getExternalRelayOrigin?.() ?? null;
+    const companionAccountUserId = options.accountUserId?.trim() || null;
+    if (companionAccountUserId && !doesWsMatchRemoteDesktopHost(options.ws, options.serverId, companionAccountUserId, null)) {
+      // R2 and HTTP upload endpoints cannot carry a companion accountUserId;
+      // fail closed instead of falling back to primary account credentials.
+      throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'account_scope_relay_unavailable');
+    }
     const { clientUploadId, storageKey } = resumableUploadIdentity(options);
     // A newly requested upload can use the old-server path. An existing R2
     // ticket must survive a temporary feature/capability loss on reconnect.
-    const preferR2First = Boolean(options.preferRelay && !options.destinationDirectory && (
+    const preferR2First = Boolean(!externalRelayOrigin && !companionAccountUserId && options.preferRelay && !options.destinationDirectory && (
       isServerR2RelayEnabled()
       || hasSavedR2MultipartUpload(getFileRelayUser(), options.serverId, options.file, clientUploadId, options.sessionName)
     ));
     let r2Attempted = false;
     const tryR2Upload = async (): Promise<{ ok: boolean; attachment: AttachmentRefResponse } | null> => {
-      if (!isServerR2RelayEnabled() || options.destinationDirectory) return null;
+      if (externalRelayOrigin || companionAccountUserId || !isServerR2RelayEnabled() || options.destinationDirectory) return null;
       r2Attempted = true;
       options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
       try {
@@ -2884,6 +2893,7 @@ export function uploadFileWithDirectFallback(options: {
     }
 
     let broker: ReturnType<typeof getBroker> | null = null;
+    let lastDirectUploadError: unknown = null;
     if (!preferR2First && options.ws && supportsUpload(options.ws)
       && (!options.destinationDirectory || supportsDirectoryUpload(options.ws))) {
       broker = getBroker(options.ws, options.serverId);
@@ -2958,6 +2968,7 @@ export function uploadFileWithDirectFallback(options: {
         if (isTerminalDirectFailure(error) && !isFileUploadCanceled(error)) {
           throw error;
         }
+        lastDirectUploadError = error;
         options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.FALLING_BACK);
       } finally {
         if (connectTimer !== null) {
@@ -2971,6 +2982,10 @@ export function uploadFileWithDirectFallback(options: {
       if (broker.active.size === 0) closePeer(broker);
       setConnectionStatus(broker, DIRECT_FILE_CONNECTION_STATUS.RELAY);
     }
+    if (companionAccountUserId) {
+      // Never downgrade a companion-account upload into primary R2 or HTTP uploadFile.
+      throw lastDirectUploadError ?? directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'account_scope_relay_unavailable');
+    }
     if (!preferR2First && !r2Attempted) {
       const r2Fallback = await tryR2Upload();
       if (r2Fallback) return r2Fallback;
@@ -2978,12 +2993,14 @@ export function uploadFileWithDirectFallback(options: {
     if (options.file.size > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE) {
       throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'relay_size_limit');
     }
-    if (!isServerHttpFileRelayEnabled()) {
+    if (!externalRelayOrigin && !isServerHttpFileRelayEnabled()) {
       throw new ApiError(403, httpFileRelayDisabledBody());
     }
     options.onMode?.(FILE_UPLOAD_TRANSPORT_MODE.RELAY);
     const result = options.destinationDirectory !== undefined
-      ? await uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory)
+      ? await (externalRelayOrigin
+          ? uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory, { externalRelayOrigin })
+          : uploadFile(options.serverId, options.file, options.onProgress, clientUploadId, options.signal, options.sessionName, options.destinationDirectory))
       : uploadFile(
           options.serverId,
           options.file,
@@ -2992,7 +3009,7 @@ export function uploadFileWithDirectFallback(options: {
           options.signal,
           options.sessionName,
           undefined,
-          { skipR2Fallback: true },
+          { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) },
         );
     try {
       const settled = await result;
@@ -3170,6 +3187,7 @@ type PrepareR2DownloadOutcome =
 export async function downloadPreviewWithDirectFallback(options: {
   ws: WsClient;
   serverId: string;
+  accountUserId?: string | null;
   previewHandle: string;
   suggestedName?: string;
   sessionName?: string;
@@ -3182,8 +3200,13 @@ export async function downloadPreviewWithDirectFallback(options: {
   onSaveReady?: (save: () => Promise<void>) => void;
   preferRelay?: boolean;
 }): Promise<void> {
+  const externalRelayOrigin = options.ws?.getExternalRelayOrigin?.() ?? null;
+  const companionAccountUserId = options.accountUserId?.trim() || null;
+  if (companionAccountUserId && !doesWsMatchRemoteDesktopHost(options.ws, options.serverId, companionAccountUserId, null)) {
+    throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'account_scope_relay_unavailable');
+  }
   const tryPrepareR2 = async (): Promise<PrepareR2DownloadOutcome> => {
-    if (!isServerR2RelayEnabled()) return { status: 'inapplicable' };
+    if (externalRelayOrigin || companionAccountUserId || !isServerR2RelayEnabled()) return { status: 'inapplicable' };
     try {
       const url = await prepareR2AttachmentDownload(
         options.serverId,
@@ -3315,7 +3338,7 @@ export async function downloadPreviewWithDirectFallback(options: {
     ? createNativeBlobDownloadSink()
     : null;
   const destination = callerDestination ?? nativeBlobSink?.destination ?? null;
-  if (preferR2Requested && isServerR2RelayEnabled()) {
+  if (preferR2Requested && !externalRelayOrigin && !companionAccountUserId && isServerR2RelayEnabled()) {
     r2FallbackAttempted = true;
     const prep = await tryPrepareR2();
     if (prep.status === 'ready') {
@@ -3328,7 +3351,10 @@ export async function downloadPreviewWithDirectFallback(options: {
     }
   }
   const runBrowserDownloadFallback = async () => {
-    if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
+    if (companionAccountUserId) {
+      throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'account_scope_relay_unavailable');
+    }
+    if (!r2FallbackAttempted && !externalRelayOrigin && isServerR2RelayEnabled()) {
       r2FallbackAttempted = true;
       const prep = await tryPrepareR2();
       if (prep.status === 'ready') {
@@ -3337,7 +3363,7 @@ export async function downloadPreviewWithDirectFallback(options: {
         return;
       }
     }
-    if (!isServerHttpFileRelayEnabled()) {
+    if (!externalRelayOrigin && !isServerHttpFileRelayEnabled()) {
       throw new ApiError(403, httpFileRelayDisabledBody());
     }
     options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER);
@@ -3346,7 +3372,7 @@ export async function downloadPreviewWithDirectFallback(options: {
       options.previewHandle,
       options.sessionName,
       options.signal,
-      { skipR2Fallback: true },
+      { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) },
     )))();
   };
   if (!destination) {
@@ -3364,13 +3390,20 @@ export async function downloadPreviewWithDirectFallback(options: {
     : null;
   if (storedResume && !initialResume) clearDownloadResumeState(resumeStorageKey);
   const runHttpToDestination = async (resumeFromBytes: number, emitFallingBack: boolean): Promise<void> => {
-    if (!isServerHttpFileRelayEnabled()) {
+    if (companionAccountUserId) {
+      throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'account_scope_relay_unavailable');
+    }
+    if (!externalRelayOrigin && !isServerHttpFileRelayEnabled()) {
       throw new ApiError(403, httpFileRelayDisabledBody());
     }
     let writer: FileSystemWritableFileStreamLike;
     try {
       writer = await createPreviewWriter(destination, resumeFromBytes);
     } catch (error) {
+      if (companionAccountUserId) {
+        clearDownloadResumeState(resumeStorageKey);
+        throw error;
+      }
       if (isBrowserDownloadFallbackEligible(error, nativeBlobSink, options.signal, destination)) {
         clearDownloadResumeState(resumeStorageKey);
         await runBrowserDownloadFallback();
@@ -3398,6 +3431,7 @@ export async function downloadPreviewWithDirectFallback(options: {
           options.onProgress?.(progress);
         },
         resumeFromBytes,
+        externalRelayOrigin ? { externalRelayOrigin } : undefined,
       );
       await writer.close();
       clearDownloadResumeState(resumeStorageKey);
@@ -3459,6 +3493,10 @@ export async function downloadPreviewWithDirectFallback(options: {
         route: await selectedPeerRoute(lease.peer),
       });
     } catch (error) {
+      if (companionAccountUserId) {
+        clearDownloadResumeState(resumeStorageKey);
+        throw error;
+      }
       if (isBrowserDownloadFallbackEligible(error, nativeBlobSink, options.signal, destination)) {
         clearDownloadResumeState(resumeStorageKey);
         await runBrowserDownloadFallback();
@@ -3468,7 +3506,7 @@ export async function downloadPreviewWithDirectFallback(options: {
         clearDownloadResumeState(resumeStorageKey);
         throw error;
       }
-      if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
+      if (!r2FallbackAttempted && !externalRelayOrigin && isServerR2RelayEnabled()) {
         r2FallbackAttempted = true;
         options.onMode?.(FILE_DOWNLOAD_TRANSPORT_MODE.FALLING_BACK);
         const prep = await tryPrepareR2();
@@ -3495,7 +3533,10 @@ export async function downloadPreviewWithDirectFallback(options: {
     }
     return;
   }
-  if (!r2FallbackAttempted && isServerR2RelayEnabled()) {
+  if (companionAccountUserId) {
+    throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false, 'account_scope_relay_unavailable');
+  }
+  if (!r2FallbackAttempted && !externalRelayOrigin && isServerR2RelayEnabled()) {
     r2FallbackAttempted = true;
     const prep = await tryPrepareR2();
     if (prep.status === 'ready' && await runR2Download(prep.url, callerDestination)) {

@@ -8,6 +8,8 @@
  * does not touch the brief costs nothing.
  */
 
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+
 /** Bound the cache; briefs are a few KB, this is only a safety net. */
 const MAX_CACHED_BRIEFS = 256;
 /** An unanswered request (older daemon, dropped frame) becomes a visible, retryable failure. */
@@ -18,6 +20,7 @@ export type TaskPairBriefStatus = 'cached' | 'loading' | 'failed' | 'idle';
 type PendingBriefRequest = {
   taskId: string;
   revision: string;
+  scopeKey: string;
   seq: number;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -29,9 +32,21 @@ const listeners = new Set<() => void>();
 let requester: ((taskId: string) => void) | null = null;
 let version = 0;
 let requestSeq = 0;
+let storeGeneration = 0;
+let authCleanupRegistered = false;
 
-function inflightKey(taskId: string, revision: string): string {
-  return `${taskId}\0${revision}`;
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearTaskPairBriefStore);
+}
+
+function scopedRevisionKey(revision: string): string {
+  return `${getCurrentAuthScopeKey()}\0${revision}`;
+}
+
+function inflightKey(taskId: string, revision: string, scopeKey = getCurrentAuthScopeKey()): string {
+  return `${scopeKey}\0${taskId}\0${revision}`;
 }
 
 function notify(): void {
@@ -45,6 +60,7 @@ export function taskPairBriefStoreVersion(): number {
 }
 
 export function subscribeTaskPairBriefs(listener: () => void): () => void {
+  ensureAuthCleanup();
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
@@ -55,46 +71,59 @@ export function subscribeTaskPairBriefs(listener: () => void): () => void {
  * go through whichever subscription was started last. Returns an unregister.
  */
 export function setTaskPairBriefRequester(next: (taskId: string) => void): () => void {
+  ensureAuthCleanup();
   requester = next;
   return () => { if (requester === next) requester = null; };
 }
 
 export function getCachedTaskPairBrief(revision: string): string | undefined {
-  const brief = cache.get(revision);
+  ensureAuthCleanup();
+  const key = scopedRevisionKey(revision);
+  const brief = cache.get(key);
   if (brief === undefined) return undefined;
   // Refresh recency so the newest-used briefs survive eviction.
-  cache.delete(revision);
-  cache.set(revision, brief);
+  cache.delete(key);
+  cache.set(key, brief);
   return brief;
 }
 
 export function taskPairBriefStatus(revision: string): TaskPairBriefStatus {
-  if (cache.has(revision)) return 'cached';
-  for (const entry of inflight.values()) if (entry.revision === revision) return 'loading';
-  if (failed.has(revision)) return 'failed';
+  ensureAuthCleanup();
+  const key = scopedRevisionKey(revision);
+  if (cache.has(key)) return 'cached';
+  const scopeKey = getCurrentAuthScopeKey();
+  for (const entry of inflight.values()) {
+    if (entry.scopeKey === scopeKey && entry.revision === revision) return 'loading';
+  }
+  if (failed.has(key)) return 'failed';
   return 'idle';
 }
 
 /** Ask the daemon for a pair's brief unless it is cached or already requested. */
 export function requestTaskPairBrief(taskId: string, revision: string): void {
-  if (cache.has(revision)) return;
-  const key = inflightKey(taskId, revision);
+  ensureAuthCleanup();
+  const scopeKey = getCurrentAuthScopeKey();
+  const revKey = `${scopeKey}\0${revision}`;
+  if (cache.has(revKey)) return;
+  const key = inflightKey(taskId, revision, scopeKey);
   if (inflight.has(key)) return;
-  failed.delete(revision);
+  failed.delete(revKey);
   if (!requester) {
-    failed.add(revision);
+    failed.add(revKey);
     notify();
     return;
   }
   const seq = ++requestSeq;
+  const startGen = storeGeneration;
   const entry: PendingBriefRequest = {
     taskId,
     revision,
+    scopeKey,
     seq,
     timer: setTimeout(() => {
-      if (inflight.get(key) !== entry) return;
+      if (storeGeneration !== startGen || inflight.get(key) !== entry) return;
       inflight.delete(key);
-      failed.add(revision);
+      failed.add(revKey);
       notify();
     }, TASK_PAIR_BRIEF_REQUEST_TIMEOUT_MS),
   };
@@ -105,13 +134,16 @@ export function requestTaskPairBrief(taskId: string, revision: string): void {
 
 /** A BRIEF_RESPONSE arrived. `briefRevision`/`brief` are null when the pair has no brief any more. */
 export function receiveTaskPairBrief(taskId: string, briefRevision: string | null, brief: string | null): void {
+  ensureAuthCleanup();
+  const scopeKey = getCurrentAuthScopeKey();
   if (briefRevision !== null && brief !== null) {
-    cache.delete(briefRevision);
-    cache.set(briefRevision, brief);
-    failed.delete(briefRevision);
+    const revKey = `${scopeKey}\0${briefRevision}`;
+    cache.delete(revKey);
+    cache.set(revKey, brief);
+    failed.delete(revKey);
     while (cache.size > MAX_CACHED_BRIEFS) cache.delete(cache.keys().next().value as string);
 
-    const exactKey = inflightKey(taskId, briefRevision);
+    const exactKey = inflightKey(taskId, briefRevision, scopeKey);
     const matched = inflight.get(exactKey);
     if (matched) {
       clearTimeout(matched.timer);
@@ -119,27 +151,38 @@ export function receiveTaskPairBrief(taskId: string, briefRevision: string | nul
       // Fail older concurrent revisions for the same taskId once the daemon's
       // current revision arrives, while keeping newer revisions (seq > matched.seq) loading.
       for (const [key, pending] of inflight.entries()) {
-        if (pending.taskId === taskId && pending.seq < matched.seq) {
+        if (pending.scopeKey === scopeKey && pending.taskId === taskId && pending.seq < matched.seq) {
           clearTimeout(pending.timer);
           inflight.delete(key);
-          failed.add(pending.revision);
+          failed.add(`${scopeKey}\0${pending.revision}`);
         }
       }
     }
   } else {
     for (const [key, pending] of inflight.entries()) {
-      if (pending.taskId === taskId) {
+      if (pending.scopeKey === scopeKey && pending.taskId === taskId) {
         clearTimeout(pending.timer);
         inflight.delete(key);
-        failed.add(pending.revision);
+        failed.add(`${scopeKey}\0${pending.revision}`);
       }
     }
   }
   notify();
 }
 
+/** Clear cached/pending briefs on logout or account switch. */
+export function clearTaskPairBriefStore(): void {
+  storeGeneration += 1;
+  for (const entry of inflight.values()) clearTimeout(entry.timer);
+  inflight.clear();
+  cache.clear();
+  failed.clear();
+  notify();
+}
+
 /** Test seam: drop every cached/pending brief and the requester. */
 export function resetTaskPairBriefStoreForTests(): void {
+  storeGeneration += 1;
   for (const entry of inflight.values()) clearTimeout(entry.timer);
   inflight.clear();
   cache.clear();

@@ -5,6 +5,7 @@ import {
   GLOBAL_TASK_MODE_MSG,
   GLOBAL_TASK_NOTIFY_CHANNEL,
   GLOBAL_TASK_PG_NOTIFY_MAX_BYTES,
+  isGlobalTaskGroupMetadataEqual,
   pickGlobalTaskGroupMetadata,
   serializeBoundedPgNotifyPayload,
   truncateGlobalBrainText,
@@ -107,6 +108,10 @@ interface ClientServerAccessEntry extends GlobalTaskGroupMetadata {
   accessScope: GlobalTaskAccessScope;
   shareRole: GlobalTaskShareRole;
   hasDirectShare?: boolean;
+  hasDirectServerShare?: boolean;
+  directSharedBrainSessions?: Set<string>;
+  hasOversightFull?: boolean;
+  oversightBrainSessions?: Set<string>;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
 }
@@ -172,6 +177,10 @@ function toClientAccessMap(accesses: readonly ResolvedGlobalTaskServerAccess[]):
       accessScope: a.accessScope,
       shareRole: a.shareRole,
       ...(a.hasDirectShare ? { hasDirectShare: true } : {}),
+      ...(a.hasDirectServerShare ? { hasDirectServerShare: true } : {}),
+      ...(a.directSharedBrainSessions ? { directSharedBrainSessions: new Set(a.directSharedBrainSessions) } : {}),
+      ...(a.hasOversightFull ? { hasOversightFull: true } : {}),
+      ...(a.oversightBrainSessions ? { oversightBrainSessions: new Set(a.oversightBrainSessions) } : {}),
       ...(a.allowedBrainSessions ? { allowedBrainSessions: new Set(a.allowedBrainSessions) } : {}),
       ...(a.sessionRoles ? { sessionRoles: new Map(a.sessionRoles) } : {}),
       ...pickGlobalTaskGroupMetadata(a),
@@ -185,6 +194,9 @@ function cloneClientAccessMap(src: ReadonlyMap<string, ClientServerAccessEntry>)
   for (const [id, entry] of src) {
     out.set(id, {
       ...entry,
+      ...(entry.groupAncestors ? { groupAncestors: entry.groupAncestors.map((a) => ({ ...a })) } : {}),
+      ...(entry.directSharedBrainSessions ? { directSharedBrainSessions: new Set(entry.directSharedBrainSessions) } : {}),
+      ...(entry.oversightBrainSessions ? { oversightBrainSessions: new Set(entry.oversightBrainSessions) } : {}),
       ...(entry.allowedBrainSessions ? { allowedBrainSessions: new Set(entry.allowedBrainSessions) } : {}),
       ...(entry.sessionRoles ? { sessionRoles: new Map(entry.sessionRoles) } : {}),
     });
@@ -212,9 +224,32 @@ function diffClientAccessMaps(
     if (prevEntry.hasDirectShare && !nextEntry.hasDirectShare) lost = true;
     else if (!prevEntry.hasDirectShare && nextEntry.hasDirectShare) gained = true;
 
+    if (prevEntry.hasDirectServerShare && !nextEntry.hasDirectServerShare) lost = true;
+    else if (!prevEntry.hasDirectServerShare && nextEntry.hasDirectServerShare) gained = true;
+
+    if (prevEntry.hasOversightFull && !nextEntry.hasOversightFull) lost = true;
+    else if (!prevEntry.hasOversightFull && nextEntry.hasOversightFull) gained = true;
+
+    const prevDirect = prevEntry.directSharedBrainSessions ?? new Set<string>();
+    const nextDirect = nextEntry.directSharedBrainSessions ?? new Set<string>();
+    for (const s of prevDirect) {
+      if (!nextDirect.has(s)) lost = true;
+    }
+    for (const s of nextDirect) {
+      if (!prevDirect.has(s)) gained = true;
+    }
+
+    const prevOversight = prevEntry.oversightBrainSessions ?? new Set<string>();
+    const nextOversight = nextEntry.oversightBrainSessions ?? new Set<string>();
+    for (const s of prevOversight) {
+      if (!nextOversight.has(s)) lost = true;
+    }
+    for (const s of nextOversight) {
+      if (!prevOversight.has(s)) gained = true;
+    }
+
     if (prevEntry.accessScope !== nextEntry.accessScope
-      || prevEntry.groupId !== nextEntry.groupId || prevEntry.groupName !== nextEntry.groupName
-      || prevEntry.parentGroupId !== nextEntry.parentGroupId || prevEntry.parentGroupName !== nextEntry.parentGroupName) {
+      || !isGlobalTaskGroupMetadataEqual(prevEntry, nextEntry)) {
       gained = true;
     }
 
@@ -263,6 +298,12 @@ function isBrainSessionAllowed(entry: ClientServerAccessEntry | undefined, brain
   return Boolean(trimmed && entry.allowedBrainSessions?.has(trimmed));
 }
 
+function hasDirectSessionAccessForEntry(entry: ClientServerAccessEntry, sessionName: string): boolean {
+  if (entry.accessScope === 'owner' || entry.hasDirectServerShare) return true;
+  const trimmed = typeof sessionName === 'string' ? sessionName.trim() : '';
+  return Boolean(trimmed && entry.directSharedBrainSessions?.has(trimmed));
+}
+
 function isClientAccessEntryEqual(a: ClientServerAccessEntry, b: ClientServerAccessEntry): boolean {
   const d = diffClientAccessMaps(new Map([['_', a]]), new Map([['_', b]]));
   return !d.lost && !d.gained;
@@ -271,7 +312,14 @@ function isClientAccessEntryEqual(a: ClientServerAccessEntry, b: ClientServerAcc
 function decorateTaskForClientAccess(task: GlobalTaskSummaryRow, entry: ClientServerAccessEntry): GlobalTaskSummaryRow {
   const effectiveRole = (task.brainSession ? entry.sessionRoles?.get(task.brainSession) : undefined) ?? entry.shareRole;
   const needsMeta = entry.accessScope !== 'owner' || effectiveRole !== 'owner'
-    || Boolean(entry.groupId || entry.groupName || entry.parentGroupId || entry.parentGroupName);
+    || Boolean(
+      entry.groupId
+      || entry.groupName
+      || entry.parentGroupId
+      || entry.parentGroupName
+      || entry.groupAncestors?.length
+      || entry.ownerLabel,
+    );
   if (!needsMeta) return task;
   return {
     ...task,
@@ -3480,7 +3528,7 @@ export class GlobalTaskHub {
     for (const rec of recipients) {
       // Org-oversight admins see task cards in Global Task Mode but never live
       // Aggregated Workbench brain presence unless they also hold a direct share.
-      if (rec.entry.accessScope === 'org_oversight' && !rec.entry.sessionRoles?.has(event.sessionName)) continue;
+      if (!hasDirectSessionAccessForEntry(rec.entry, event.sessionName)) continue;
       if (!this.canDeliverVerifiedRecipient(rec, event.serverId, true, event.sessionName)) continue;
       safeSendWs(rec.sub.ws, frame);
     }
@@ -3538,7 +3586,7 @@ export class GlobalTaskHub {
     const recipients = await this.collectAuthorizedRecipients(envelope.serverId, false);
     if (recipients.length === 0) return;
     for (const rec of recipients) {
-      if (rec.entry.accessScope === 'org_oversight' && !rec.entry.sessionRoles?.has(envelope.item.sessionName)) continue;
+      if (!hasDirectSessionAccessForEntry(rec.entry, envelope.item.sessionName)) continue;
       if (!this.canDeliverVerifiedRecipient(rec, envelope.serverId, true, envelope.item.sessionName)) continue;
       safeSendWs(rec.sub.ws, frame);
     }

@@ -9,6 +9,7 @@ import {
   type TaskPairBriefResponse,
 } from '@shared/task-pair-brief.js';
 import { fetchServerTaskPairBrief } from '../api.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import type { GlobalTaskJumpContext } from '../global-task-mode-store.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
@@ -24,6 +25,14 @@ interface CachedBriefEntry {
 }
 
 const briefResponseCache = new Map<string, CachedBriefEntry>();
+let briefCacheGeneration = 0;
+let briefAuthCleanupRegistered = false;
+
+function ensureBriefAuthCleanup(): void {
+  if (briefAuthCleanupRegistered) return;
+  briefAuthCleanupRegistered = true;
+  registerAuthScopedCleanup(clearGlobalTaskBriefCache);
+}
 
 function checklistFingerprint(checklist: { total?: number; implemented?: number; audited?: number } | undefined): string {
   if (!checklist) return '0:0:0';
@@ -70,11 +79,13 @@ function isBriefSnapshotFreshForTask(
 }
 
 export function clearGlobalTaskBriefCache(): void {
+  briefCacheGeneration += 1;
   briefResponseCache.clear();
 }
 
 function briefCacheKey(serverId: string, taskId: string): string {
-  return `${serverId}\u0000${taskId}`;
+  ensureBriefAuthCleanup();
+  return `${getCurrentAuthScopeKey()}\u0000${serverId}\u0000${taskId}`;
 }
 
 function markdownWithoutChecklist(brief: string): string {
@@ -130,6 +141,7 @@ export interface GlobalTaskBriefModalProps {
   statusLabel: string;
   executorDisplay: string;
   auditorDisplay: string;
+  canOpenSession?: boolean;
   onClose: () => void;
   onJumpToSession: (serverId: string, sessionName: string, taskContext?: GlobalTaskJumpContext) => void;
 }
@@ -140,6 +152,7 @@ export function GlobalTaskBriefModal({
   statusLabel,
   executorDisplay,
   auditorDisplay,
+  canOpenSession = true,
   onClose,
   onJumpToSession,
 }: GlobalTaskBriefModalProps) {
@@ -229,6 +242,7 @@ export function GlobalTaskBriefModal({
     }
 
     let res: TaskPairBriefResponse;
+    const startCacheGen = briefCacheGeneration;
     let isCurrent = false;
     try {
       res = await fetchServerTaskPairBrief(targetTask.serverId, targetTask.taskId, {
@@ -241,7 +255,7 @@ export function GlobalTaskBriefModal({
       }
     }
 
-    if (!isCurrent) return;
+    if (!isCurrent || briefCacheGeneration !== startCacheGen) return;
 
     if (res.ok) {
       const effectiveUpdatedAt = Math.max(
@@ -849,7 +863,7 @@ export function GlobalTaskBriefModal({
           >
             {t('common.close', 'Close')}
           </button>
-          {task.brainSession.trim() && (
+          {canOpenSession && task.brainSession.trim() && (
             <button
               type="button"
               class="global-task-brief-hud-btn-primary"

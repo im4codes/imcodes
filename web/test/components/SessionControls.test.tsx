@@ -20,6 +20,7 @@ import { applyUiScale } from '../../src/ui-scale.js';
 import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 import { setFileRelayUser } from '../../src/r2-relay-preference.js';
+import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
 
 const DEFAULT_INNER_WIDTH = 1280;
 const { mockI18n, directFileTransferMocks, voiceOverlayMock } = vi.hoisted(() => ({
@@ -2126,8 +2127,11 @@ afterEach(() => {
     input.textContent = 'ordinary FIFO';
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(gatherSendCalls(ws)[1]).toMatchObject({ sessionName: 'transport-compose', text: 'ordinary FIFO' });
-    expect(gatherSendCalls(ws)[1]).not.toHaveProperty('deliveryMode');
+    expect(gatherSendCalls(ws)[1]).toMatchObject({
+      sessionName: 'transport-compose',
+      text: 'ordinary FIFO',
+      deliveryMode: 'queue',
+    });
 
     firstView.unmount();
     render(
@@ -11521,7 +11525,7 @@ afterEach(() => {
       },
     });
     await waitFor(() => expect(document.querySelector('.attachment-badge-name')?.textContent).toBe('keep.txt'));
-    const draftKey = 'rcc_draft_attachments_session:my-session';
+    const draftKey = 'rcc_draft_attachments_srv-1:session:my-session';
     await waitFor(() => expect(sessionStorage.getItem(draftKey)).toContain('keep-on-failure.txt'));
     const savedDraft = sessionStorage.getItem(draftKey);
 
@@ -13024,8 +13028,10 @@ afterEach(() => {
       sessionName: 'agy-sdk-session',
       text: '/model gemini-2.5-flash',
     });
-    expect(localStorage.getItem('imcodes-agy-model')).toBe('gemini-2.5-flash');
-    expect(localStorage.getItem('imcodes-agy-model:agy-sdk-session')).toBe('gemini-2.5-flash');
+    expect(loadAgyModelPreference()).toBe('gemini-2.5-flash');
+    expect(loadAgyModelPreference('agy-sdk-session')).toBe('gemini-2.5-flash');
+    expect(localStorage.getItem('imcodes-agy-model')).toBeNull();
+    expect(localStorage.getItem('imcodes-agy-model:agy-sdk-session')).toBeNull();
   });
 
   it('shortens long multi-segment agy-sdk model labels on the selector pill while keeping full IDs in title and /model commands', async () => {

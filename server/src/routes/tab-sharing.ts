@@ -320,6 +320,10 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
   const target = await normalizeExistingShareTarget(c.env.DB, parsed.data.target as ShareTargetInput);
   if (!target) return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
+  const queryServerId = c.req.query('serverId');
+  if (queryServerId !== undefined && queryServerId !== target.serverId) {
+    return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
+  }
   if (await isControlledNodeShareTarget(c.env.DB, target)) {
     return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
   }
@@ -366,12 +370,30 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
   })();
   const { WsBridge } = await import('../ws/bridge.js');
   const bridge = WsBridge.get(target.serverId);
+  const subById = new Map(subRows.map((row) => [row.id, row]));
+  const isSubSessionIncognito = (subSession: (typeof subRows)[number]): boolean => {
+    if (bridge.isIncognitoSessionName(`deck_sub_${subSession.id}`)) return true;
+    let parent = subSession.parent_session;
+    const visited = new Set<string>();
+    while (parent && !visited.has(parent)) {
+      visited.add(parent);
+      if (bridge.isIncognitoSessionName(parent)) return true;
+      if (parent.startsWith('deck_sub_')) {
+        const parentRow = subById.get(parent.slice('deck_sub_'.length));
+        parent = parentRow?.parent_session ?? null;
+      } else {
+        break;
+      }
+    }
+    return false;
+  };
+  const publicSubSessions = subSessions.filter((subSession) => !isSubSessionIncognito(subSession));
   const publicMainRows = mainRows.filter((session) => !bridge.isIncognitoSessionName(session.name));
   const sessions = effectiveTarget.kind === 'server'
     ? publicMainRows
     : effectiveTarget.kind === 'main'
       ? publicMainRows.filter((session) => session.name === effectiveTarget.sessionName)
-      : publicMainRows.filter((session) => subSessions.some((subSession) => subSession.parent_session === session.name));
+      : publicMainRows.filter((session) => publicSubSessions.some((subSession) => subSession.parent_session === session.name));
   const includeActiveDispatch = coverage.effectiveRole === 'participant';
 
   const projectedSessions = (() => {
@@ -437,7 +459,7 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
     target: effectiveTarget,
     coverage,
     sessions: projectedSessions,
-    subSessions: subSessions.map((subSession) => {
+    subSessions: publicSubSessions.map((subSession) => {
       const subState = bridge.getActiveSubSessionState(`deck_sub_${subSession.id}`);
       return {
         subSessionId: subSession.id,
@@ -466,6 +488,10 @@ tabSharingRoutes.post('/shares/ws-ticket', requireAuth(), async (c) => {
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
   const target = await normalizeExistingShareTarget(c.env.DB, parsed.data.target as ShareTargetInput);
   if (!target) return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
+  const queryServerId = c.req.query('serverId');
+  if (queryServerId !== undefined && queryServerId !== target.serverId) {
+    return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
+  }
   if (await isControlledNodeShareTarget(c.env.DB, target)) {
     return c.json({ error: 'forbidden', reason: 'share-target-unavailable' }, 403);
   }

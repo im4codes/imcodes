@@ -192,8 +192,10 @@ import {
   getResendEntries,
   notifyCollabResendCancelled,
   notifyCollabResendScrubbed,
+  notifyQuickCollabMirrorRestored,
   RESEND_EXPIRY_MS,
 } from '../daemon/transport-resend-queue.js';
+import { parseQuickCollabMirrorContext, type QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
 import { notifyRootTreeBusyReleased } from '../daemon/shared-machine-authority-context.js';
 import {
   clearPreEvaluatedParticipantToolDecisions,
@@ -270,6 +272,8 @@ export interface PendingTransportMessage {
   targetMachineNodeId?: string;
   /** Cross-server collaboration messageId awaiting provider admission. */
   collabMessageId?: string;
+  /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
+  quickCollabMirror?: QuickCollabMirrorContext;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -320,6 +324,14 @@ export interface PendingTransportMessage {
   askAnswerCommandId?: string;
   /** @internal: deferred because an interactive question was pending; must stay in FIFO until the turn ends. */
   askQuestionBlocked?: true;
+  /** @internal: human entry originally requested append before ask-question deferral; restored on resolution. */
+  restoreAppendAfterAsk?: true;
+  /** @internal: internal/external append deferred across ask_question; stays isolated even when messageOrigin is USER. */
+  askDeferredInternal?: true;
+  /** @internal: immutable original deliveryMode captured on ask_question deferral for exact replay idempotency. */
+  askOriginalDeliveryMode?: MemoryMcpSendDeliveryMode | null;
+  /** @internal: immutable original activeTurnDeliveryKind captured on ask_question deferral for exact replay idempotency. */
+  askOriginalActiveTurnDeliveryKind?: ProviderActiveTurnDeliveryKind | null;
   /** @internal: single-shot runtime auto-nudge for missed interactive question tool calls; excluded from public snapshots. */
   askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority, never inferred from text. */
@@ -421,6 +433,10 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.askQuestionEventId;
   delete publicEntry.askAnswerCommandId;
   delete publicEntry.askQuestionBlocked;
+  delete publicEntry.restoreAppendAfterAsk;
+  delete publicEntry.askDeferredInternal;
+  delete publicEntry.askOriginalDeliveryMode;
+  delete publicEntry.askOriginalActiveTurnDeliveryKind;
   delete publicEntry.askQuestionAutoNudge;
   delete publicEntry.supervisionReference;
   delete publicEntry.queueHandoff;
@@ -447,6 +463,8 @@ export interface TransportSendMetadata {
   sharedActor?: SharedActorEnvelope;
   /** Cross-server collaboration messageId awaiting provider admission. */
   collabMessageId?: string;
+  /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
+  quickCollabMirror?: QuickCollabMirrorContext;
   /** @internal: opaque server-signed device authority for this exact shared turn. */
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority for this exact owner turn. */
@@ -506,6 +524,14 @@ export interface TransportSendMetadata {
   askAnswerCommandId?: string;
   /** @internal: force/preserve ask-question deferral into plain FIFO even if the question closes immediately after boundary rejection. */
   askQuestionBlocked?: true;
+  /** @internal: preserve human append intent across ask-question deferral/replay. */
+  restoreAppendAfterAsk?: true;
+  /** @internal: preserve internal/external isolation across ask-question deferral/replay. */
+  askDeferredInternal?: true;
+  /** @internal: preserve immutable original deliveryMode across ask-question deferral/replay. */
+  askOriginalDeliveryMode?: MemoryMcpSendDeliveryMode | null;
+  /** @internal: preserve immutable original activeTurnDeliveryKind across ask-question deferral/replay. */
+  askOriginalActiveTurnDeliveryKind?: ProviderActiveTurnDeliveryKind | null;
   /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
   askQuestionAutoNudge?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
@@ -973,6 +999,13 @@ function isSkillsOnlyStartupArtifact(artifact: TransportMemoryRecallArtifact | n
   return artifact.items.length > 0 && artifact.items.every((item) => item.id.startsWith('skill:'));
 }
 
+let quickCollabRosterInvalidator: ((sessionKey: string) => void) | null = null;
+
+/** Register daemon Quick-Collab change-only roster invalidator (avoids import cycles). */
+export function setQuickCollabRosterInvalidator(fn: ((sessionKey: string) => void) | null): void {
+  quickCollabRosterInvalidator = fn;
+}
+
 export class TransportSessionRuntime implements SessionRuntime {
   private incognito = false;
   readonly type = RUNTIME_TYPES.TRANSPORT;
@@ -1235,7 +1268,7 @@ export class TransportSessionRuntime implements SessionRuntime {
   private readonly _seenAskQuestionToolIds = new Set<string>();
   private _askQuestionNudgeUsedForTurn = false;
   private _activeTurnSawIneligibleAppend = false;
-  private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running'; isAskQuestion?: boolean; hasSurfacedQuestions?: boolean }>();
+  private readonly _openTools = new Map<string, { generation: number; name: string; status: 'running'; isAskQuestion?: boolean; hasSurfacedQuestions?: boolean; askAnswered?: true }>();
   private readonly _activeBackgroundSubagents = new Set<string>();
   private readonly _pendingBackgroundSubagentWake = new Map<string, SdkSubagentDetail>();
   private _backgroundSubagentWakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1762,7 +1795,9 @@ export class TransportSessionRuntime implements SessionRuntime {
             && !this.hasPendingAskQuestion()
             && this._pendingMessages.length > 0
           ) {
-            this.drainPendingIfNoActiveTurn('provider-background-only');
+            if (!this.releaseAskQuestionBlockedHumanEntries({ drainReason: 'provider-background-only' })) {
+              this.drainPendingIfNoActiveTurn('provider-background-only');
+            }
           }
         } else if (
           !status?.status
@@ -1773,7 +1808,9 @@ export class TransportSessionRuntime implements SessionRuntime {
             this.setStatus('idle');
           }
           if (!this.hasPendingAskQuestion() && this._pendingMessages.length > 0) {
-            this.drainPendingIfNoActiveTurn('provider-status-idle');
+            if (!this.releaseAskQuestionBlockedHumanEntries({ drainReason: 'provider-status-idle' })) {
+              this.drainPendingIfNoActiveTurn('provider-status-idle');
+            }
           }
         }
       })] : []),
@@ -2819,6 +2856,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         if (materialJson) {
           const material = JSON.parse(materialJson) as {
             collabMessageId?: unknown;
+            quickCollabMirror?: unknown;
             text?: unknown;
             providerText?: unknown;
             aliasAudit?: unknown;
@@ -2843,6 +2881,10 @@ export class TransportSessionRuntime implements SessionRuntime {
             askQuestionEventId?: unknown;
             askAnswerCommandId?: unknown;
             askQuestionBlocked?: unknown;
+            restoreAppendAfterAsk?: unknown;
+            askDeferredInternal?: unknown;
+            askOriginalDeliveryMode?: unknown;
+            askOriginalActiveTurnDeliveryKind?: unknown;
             askQuestionAutoNudge?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
@@ -2850,6 +2892,10 @@ export class TransportSessionRuntime implements SessionRuntime {
           };
           if (typeof material.collabMessageId === 'string' && material.collabMessageId.trim()) {
             materialCollabMessageId = material.collabMessageId.trim();
+          }
+          const rehydratedQuickCollabMirror = parseQuickCollabMirrorContext(material.quickCollabMirror);
+          if (rehydratedQuickCollabMirror) {
+            notifyQuickCollabMirrorRestored(this.sessionKey, clientMessageId, rehydratedQuickCollabMirror);
           }
           if (typeof material.text === 'string') {
             const rehydratedIssueSeq = typeof material.authorityIssueSeq === 'number'
@@ -2874,6 +2920,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                 return resolvedNodeId ? { targetMachineNodeId: resolvedNodeId } : {};
               })(),
               ...(materialCollabMessageId ? { collabMessageId: materialCollabMessageId } : {}),
+              ...(rehydratedQuickCollabMirror ? { quickCollabMirror: rehydratedQuickCollabMirror } : {}),
               ...(Array.isArray(material.attachmentRefs) && material.attachmentRefs.length ? { attachments: material.attachmentRefs as TransportAttachment[] } : {}),
               ...(material.sharedActorEnvelope ? { sharedActor: material.sharedActorEnvelope as SharedActorEnvelope } : {}),
               ...(rehydratedIssueSeq !== undefined && typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
@@ -2913,6 +2960,31 @@ export class TransportSessionRuntime implements SessionRuntime {
                 ? { askAnswerCommandId: material.askAnswerCommandId.trim() }
                 : {}),
               ...(material.askQuestionBlocked === true ? { askQuestionBlocked: true as const } : {}),
+              ...(material.askQuestionBlocked === true && material.restoreAppendAfterAsk === true
+                ? { restoreAppendAfterAsk: true as const }
+                : {}),
+              ...(material.askQuestionBlocked === true && material.askDeferredInternal === true
+                ? { askDeferredInternal: true as const }
+                : {}),
+              ...(Object.prototype.hasOwnProperty.call(material, 'askOriginalDeliveryMode')
+                ? {
+                    askOriginalDeliveryMode: (
+                      material.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+                      || material.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+                    )
+                      ? material.askOriginalDeliveryMode
+                      : null,
+                  }
+                : {}),
+              ...(Object.prototype.hasOwnProperty.call(material, 'askOriginalActiveTurnDeliveryKind')
+                ? {
+                    askOriginalActiveTurnDeliveryKind: Object.values(PROVIDER_ACTIVE_TURN_DELIVERY_KINDS).includes(
+                      material.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
+                    )
+                      ? material.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind
+                      : null,
+                  }
+                : {}),
               ...(material.askQuestionAutoNudge === true ? { askQuestionAutoNudge: true as const } : {}),
               ...((material.supervisionReference && typeof material.supervisionReference === 'object'
                 ? material.supervisionReference
@@ -3942,6 +4014,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         status: 'running',
         ...(isAskTool ? { isAskQuestion: true } : {}),
         ...(existingOpen?.hasSurfacedQuestions || surfacedAskEvent ? { hasSurfacedQuestions: true } : {}),
+        ...(existingOpen?.generation === generation && existingOpen?.askAnswered ? { askAnswered: true } : {}),
       });
       return;
     }
@@ -3994,6 +4067,11 @@ export class TransportSessionRuntime implements SessionRuntime {
       this.rememberSeenAskQuestionToolId(tool.id);
     }
     this._openTools.delete(tool.id);
+    if (wasAskTool && !this.hasPendingAskQuestion()) {
+      if (this.releaseAskQuestionBlockedHumanEntries({ drainReason: 'ask-question-resolved' })) {
+        return;
+      }
+    }
     if (this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
       this.drainPendingIfNoActiveTurn(`tool-${tool.status}`);
       return;
@@ -4167,6 +4245,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._brainContractRegisteredVariant = null;
       this._lastDispatchedNonDeveloperMode = undefined;
       this._registeredSystemContractSignatures.clear();
+      quickCollabRosterInvalidator?.(this.sessionKey);
     } finally {
       this._initializingProviderSessionId = null;
     }
@@ -4366,12 +4445,26 @@ export class TransportSessionRuntime implements SessionRuntime {
     const deferForPendingAskQuestion = (this.hasPendingAskQuestion() || metadata?.askQuestionBlocked === true)
       && !this.canBypassPendingAskQuestion(metadata)
       && !allowNonBlockingHumanPreempt;
+    const askDeferredInternal = deferForPendingAskQuestion
+      && !isAskAnswer
+      && (metadata?.activeTurnDeliveryKind !== undefined || metadata?.askDeferredInternal === true);
+    const isManualHumanAskEntry = this.isManualHumanAskDeferrableEntry(message, resolvedClientMessageId, metadata);
+    const nativeAppendEligible = this.canSupportNativeAppend(message, attachments);
+    const effectiveRequestedDeliveryMode = metadata?.deliveryMode
+      ?? (!deferForPendingAskQuestion && metadata?.restoreAppendAfterAsk === true && isManualHumanAskEntry
+        ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        : undefined);
     const nativeAppendRequested = !deferForPendingAskQuestion
-      && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-      && this.provider.capabilities.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
-      && !!this.provider.notifyActiveDelegation
-      && !this.hasUnsupportedAppendAttachments(attachments)
-      && !isDelegationUnsupportedControlText(message);
+      && effectiveRequestedDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+      && nativeAppendEligible;
+    const restoreAppendAfterAsk = deferForPendingAskQuestion
+      && !askDeferredInternal
+      && isManualHumanAskEntry
+      && nativeAppendEligible
+      && (
+        effectiveRequestedDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        || metadata?.restoreAppendAfterAsk === true
+      );
     const entry: PendingTransportMessage = {
       clientMessageId: resolvedClientMessageId,
       text: message,
@@ -4414,8 +4507,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.timelineCommitted ? { timelineCommitted: true } : {}),
       ...(metadata?.historyCommitted ? { historyCommitted: true } : {}),
       ...(nativeAppendRequested ? { deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND } : {}),
-      ...(!deferForPendingAskQuestion && metadata?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND && !nativeAppendRequested
-        ? { appendFallbackReason: metadata.appendFallbackReason
+      ...(!deferForPendingAskQuestion && effectiveRequestedDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND && !nativeAppendRequested
+        ? { appendFallbackReason: metadata?.appendFallbackReason
           ?? (this.hasUnsupportedAppendAttachments(attachments)
             ? TRANSPORT_APPEND_FALLBACK_REASONS.ATTACHMENTS_UNSUPPORTED
             : isDelegationUnsupportedControlText(message)
@@ -4442,6 +4535,18 @@ export class TransportSessionRuntime implements SessionRuntime {
         ? { askAnswerCommandId: metadata.askAnswerCommandId.trim() }
         : {}),
       ...(deferForPendingAskQuestion ? { askQuestionBlocked: true as const } : {}),
+      ...(deferForPendingAskQuestion && restoreAppendAfterAsk ? { restoreAppendAfterAsk: true as const } : {}),
+      ...(deferForPendingAskQuestion && askDeferredInternal ? { askDeferredInternal: true as const } : {}),
+      ...(deferForPendingAskQuestion
+        ? {
+            askOriginalDeliveryMode: metadata && Object.prototype.hasOwnProperty.call(metadata, 'askOriginalDeliveryMode')
+              ? (metadata.askOriginalDeliveryMode ?? null)
+              : (metadata?.deliveryMode ?? null),
+            askOriginalActiveTurnDeliveryKind: metadata && Object.prototype.hasOwnProperty.call(metadata, 'askOriginalActiveTurnDeliveryKind')
+              ? (metadata.askOriginalActiveTurnDeliveryKind ?? null)
+              : (metadata?.activeTurnDeliveryKind ?? null),
+          }
+        : {}),
       ...(metadata?.askQuestionAutoNudge ? { askQuestionAutoNudge: true as const } : {}),
       ...(metadata?.emergency ? { emergency: true as const } : {}),
       ...(metadata?.supervisionReference
@@ -4450,6 +4555,12 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(queueHandoff ? { queueHandoff: { ...queueHandoff } } : {}),
       ...(typeof metadata?.collabMessageId === 'string' && metadata.collabMessageId.trim()
         ? { collabMessageId: metadata.collabMessageId.trim() }
+        : {}),
+      ...(metadata?.quickCollabMirror
+        ? (() => {
+            const parsed = parseQuickCollabMirrorContext(metadata.quickCollabMirror);
+            return parsed ? { quickCollabMirror: parsed } : {};
+          })()
         : {}),
       ...(metadata?.registeredSystemContract
         ? { registeredSystemContract: { ...metadata.registeredSystemContract } }
@@ -4510,6 +4621,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         // eager release, make restore/rehydrate see a second queued copy.  The
         // runtime now owns the original lease and will finalize or release it.
         if (entry.queueHandoff) {
+          if (deferForPendingAskQuestion && !this.canBypassPendingAskQuestion(entry)) {
+            this.persistAskQuestionDeferral(entry);
+          }
           this._pendingVersion++;
         } else {
           const persisted = this.enqueueEntryDurably(entry, metadata?.queuePlacement ?? 'normal');
@@ -4639,10 +4753,20 @@ export class TransportSessionRuntime implements SessionRuntime {
       // interactive question, and never return 'unsupported' (which callers treat
       // as a cancel-and-preempt trigger).
       // Enqueue durably in plain FIFO (never APPEND) so it stays queued until the turn ends.
+      // For queueHandoff replays, preserve the original row's APPEND identity and
+      // timelineCommitted flag so later preservation/retries never see a fake conflict.
       return this.send(message, clientMessageId, undefined, undefined, {
         ...privateMetadata,
+        ...(privateMetadata?.askAnswer !== true ? { askDeferredInternal: true as const } : {}),
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
-        timelineCommitted: privateMetadata?.timelineCommitted ?? true,
+        ...(queueHandoff
+          ? {
+              askOriginalDeliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+              ...(privateMetadata?.timelineCommitted ? { timelineCommitted: true } : {}),
+            }
+          : {
+              timelineCommitted: privateMetadata?.timelineCommitted ?? true,
+            }),
         ...(supervisionReference ? { supervisionReference } : {}),
         ...(queueHandoff ? { queueHandoff } : {}),
       });
@@ -4671,30 +4795,80 @@ export class TransportSessionRuntime implements SessionRuntime {
     return staged;
   }
 
+  private persistAskQuestionDeferral(entry: PendingTransportMessage): void {
+    try {
+      getTransportQueueStore().markAskQuestionDeferred(
+        this.sessionKey,
+        entry.clientMessageId,
+        this.queueRecipient ?? null,
+        entry.restoreAppendAfterAsk || entry.askDeferredInternal
+          ? {
+              ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
+              ...(entry.askDeferredInternal ? { askDeferredInternal: true } : {}),
+            }
+          : undefined,
+      );
+    } catch (err) {
+      logger.warn(
+        { err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId },
+        'transport queue sqlite ask-question deferral update failed; preserving runtime-local FIFO demotion',
+      );
+    }
+  }
+
   private demoteAskQuestionBlockedEntriesToFifo(entries: readonly PendingTransportMessage[]): void {
-    const store = getTransportQueueStore();
     let mutated = false;
     for (const entry of entries) {
       if (this.canBypassPendingAskQuestion(entry)) continue;
+      const isHumanDeferrable = this.isManualHumanAskDeferrableEntry(entry.text, entry.clientMessageId, entry);
+      const shouldRestoreAppend = isHumanDeferrable
+        && this.canSupportNativeAppend(entry.text, entry.attachments)
+        && (entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND || entry.restoreAppendAfterAsk === true);
+      const shouldMarkInternal = entry.askDeferredInternal === true
+        || (entry.activeTurnDeliveryKind !== undefined && entry.askAnswer !== true);
+      const needsOriginalSnapshot = !Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode');
+      const capturedOriginalMode = needsOriginalSnapshot ? (entry.deliveryMode ?? null) : entry.askOriginalDeliveryMode;
+      const capturedOriginalKind = needsOriginalSnapshot
+        ? (entry.activeTurnDeliveryKind ?? null)
+        : entry.askOriginalActiveTurnDeliveryKind;
       const needsUpdate = entry.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
         || entry.activeTurnDeliveryKind !== undefined
-        || entry.askQuestionBlocked !== true;
+        || entry.askQuestionBlocked !== true
+        || needsOriginalSnapshot
+        || (shouldRestoreAppend && entry.restoreAppendAfterAsk !== true)
+        || (shouldMarkInternal && entry.askDeferredInternal !== true);
       delete entry.deliveryMode;
       delete entry.activeTurnDeliveryKind;
       entry.askQuestionBlocked = true;
+      if (needsOriginalSnapshot) {
+        entry.askOriginalDeliveryMode = capturedOriginalMode ?? null;
+        entry.askOriginalActiveTurnDeliveryKind = capturedOriginalKind ?? null;
+      }
+      if (shouldRestoreAppend) {
+        entry.restoreAppendAfterAsk = true;
+      }
+      if (shouldMarkInternal) {
+        entry.askDeferredInternal = true;
+      }
       const live = this._pendingMessages.find((item) => item.clientMessageId === entry.clientMessageId);
       if (live && live !== entry) {
         delete live.deliveryMode;
         delete live.activeTurnDeliveryKind;
         live.askQuestionBlocked = true;
+        if (needsOriginalSnapshot) {
+          live.askOriginalDeliveryMode = capturedOriginalMode ?? null;
+          live.askOriginalActiveTurnDeliveryKind = capturedOriginalKind ?? null;
+        }
+        if (shouldRestoreAppend) {
+          live.restoreAppendAfterAsk = true;
+        }
+        if (shouldMarkInternal) {
+          live.askDeferredInternal = true;
+        }
       }
       if (needsUpdate) {
         mutated = true;
-        try {
-          store.markAskQuestionDeferred(this.sessionKey, entry.clientMessageId, this.queueRecipient ?? null);
-        } catch (err) {
-          logger.warn({ err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId }, 'transport queue sqlite ask-question deferral update failed; preserving runtime-local FIFO demotion');
-        }
+        this.persistAskQuestionDeferral(entry);
       }
     }
     if (mutated) {
@@ -4708,7 +4882,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       && !this._activeTurn
       && this._pendingMessages.length > 0
     ) {
-      this.drainPendingIfNoActiveTurn('ask-question-demoted-idle');
+      if (!this.releaseAskQuestionBlockedHumanEntries({ drainReason: 'ask-question-demoted-idle' })) {
+        this.drainPendingIfNoActiveTurn('ask-question-demoted-idle');
+      }
     }
   }
 
@@ -5505,20 +5681,29 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (trimmedToolUseId && this._openTools.has(trimmedToolUseId)) {
       const openEntry = this._openTools.get(trimmedToolUseId)!;
-      return openEntry.isAskQuestion === true || isAskQuestionToolName(openEntry.name);
+      return openEntry.askAnswered !== true
+        && (openEntry.isAskQuestion === true || isAskQuestionToolName(openEntry.name));
     }
     return !trimmedToolUseId;
   }
 
-  private isManualHumanNonBlockingPreemptCandidate(
+  private canSupportNativeAppend(message: string, attachments?: readonly TransportAttachment[]): boolean {
+    return this.provider.capabilities.activeDelegationNotification === AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
+      && !!this.provider.notifyActiveDelegation
+      && !this.hasUnsupportedAppendAttachments(attachments)
+      && !isDelegationUnsupportedControlText(message);
+  }
+
+  private isManualHumanAskDeferrableEntry(
     text: string,
     clientMessageId: string,
     fields?: Pick<
       TransportSendMetadata & PendingTransportMessage,
       | 'askAnswer'
-      | 'askQuestionBlocked'
+      | 'askAsyncAnswer'
       | 'askQuestionAutoNudge'
-      | 'deliveryMode'
+      | 'askDeferredInternal'
+      | 'activeTurnDeliveryKind'
       | 'messageOrigin'
       | 'peerAudit'
       | 'delegationReply'
@@ -5527,16 +5712,11 @@ export class TransportSessionRuntime implements SessionRuntime {
       | 'sharedActor'
     >,
   ): boolean {
-    if (this.supportsBlockingQuestionProvider()) return false;
     if (fields?.askAnswer === true) return false;
-    if (fields?.askQuestionBlocked === true) return false;
+    if (fields?.askAsyncAnswer === true) return false;
     if (fields?.askQuestionAutoNudge === true) return false;
-    if (
-      fields?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
-      || fields?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
-    ) {
-      return false;
-    }
+    if (fields?.askDeferredInternal === true) return false;
+    if (fields?.activeTurnDeliveryKind !== undefined) return false;
     if (fields?.peerAudit || fields?.delegationReply || fields?.supervisionReference) return false;
     if (fields?.commandMode) return false;
     if (fields?.sharedActor) return false;
@@ -5548,6 +5728,32 @@ export class TransportSessionRuntime implements SessionRuntime {
     return origin === CHAT_MESSAGE_ORIGINS.USER;
   }
 
+  private isManualHumanNonBlockingPreemptCandidate(
+    text: string,
+    clientMessageId: string,
+    fields?: Pick<
+      TransportSendMetadata & PendingTransportMessage,
+      | 'askAnswer'
+      | 'askAsyncAnswer'
+      | 'askQuestionBlocked'
+      | 'askQuestionAutoNudge'
+      | 'askDeferredInternal'
+      | 'activeTurnDeliveryKind'
+      | 'deliveryMode'
+      | 'messageOrigin'
+      | 'peerAudit'
+      | 'delegationReply'
+      | 'supervisionReference'
+      | 'commandMode'
+      | 'sharedActor'
+    >,
+  ): boolean {
+    if (this.supportsBlockingQuestionProvider()) return false;
+    if (fields?.askQuestionBlocked === true) return false;
+    if (fields?.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE) return false;
+    return this.isManualHumanAskDeferrableEntry(text, clientMessageId, fields);
+  }
+
   /** True when the active session/turn is awaiting an unanswered interactive question. */
   hasPendingAskQuestion(): boolean {
     if (this._providerSessionId && this.provider.hasPendingQuestion?.(this._providerSessionId)) {
@@ -5556,9 +5762,80 @@ export class TransportSessionRuntime implements SessionRuntime {
     for (const tool of this._openTools.values()) {
       if (
         tool.generation === this._activityGeneration
+        && tool.askAnswered !== true
         && (tool.isAskQuestion === true || isAskQuestionToolName(tool.name))
       ) {
         return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Release `askQuestionBlocked` on manual human queued entries once no
+   * interactive question remains pending, restoring original `append` intent
+   * when still eligible. Automation and blocking `askAsyncAnswer` entries
+   * intentionally remain deferred until turn completion.
+   */
+  private releaseAskQuestionBlockedHumanEntries(options?: {
+    drainReason?: string;
+    skipAutoFlush?: boolean;
+  }): boolean {
+    if (this.hasPendingAskQuestion()) return false;
+    if (this._pendingMessages.length === 0) return false;
+    const store = getTransportQueueStore();
+    let mutated = false;
+    let restoredAnyAppend = false;
+    for (const entry of this._pendingMessages) {
+      if (entry.askQuestionBlocked !== true) continue;
+      if (!this.isManualHumanAskDeferrableEntry(entry.text, entry.clientMessageId, entry)) continue;
+      const shouldRestoreAppend = entry.restoreAppendAfterAsk === true
+        && this.canSupportNativeAppend(entry.text, entry.attachments);
+      const originalDeliveryMode = entry.askOriginalDeliveryMode;
+      delete entry.askQuestionBlocked;
+      delete entry.restoreAppendAfterAsk;
+      if (shouldRestoreAppend) {
+        entry.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.APPEND;
+        restoredAnyAppend = true;
+      } else if (originalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE) {
+        entry.deliveryMode = MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE;
+      }
+      mutated = true;
+      try {
+        store.clearAskQuestionDeferred(
+          this.sessionKey,
+          entry.clientMessageId,
+          shouldRestoreAppend ? { restoreAppendMode: true } : undefined,
+          this.queueRecipient ?? null,
+        );
+      } catch (err) {
+        logger.warn(
+          { err, sessionKey: this.sessionKey, clientMessageId: entry.clientMessageId },
+          'transport queue sqlite ask-question clear update failed; preserving runtime-local unblock',
+        );
+      }
+    }
+    if (mutated) {
+      this._pendingVersion++;
+    }
+    if (options?.skipAutoFlush) return false;
+    if (!mutated) return false;
+    if (
+      !this.hasActiveTurnWork()
+      && this._recoverableRetryTimer === null
+      && !this._sending
+      && !this._activeTurn
+      && !this._pendingThreadRotation
+    ) {
+      return this.drainPendingIfNoActiveTurn(options?.drainReason ?? 'ask-question-resolved');
+    }
+    if (restoredAnyAppend && !this._pendingThreadRotation) {
+      if (this._activeDispatchId !== null) {
+        if (this._activeDispatchProviderAccepted) {
+          this.scheduleActiveAppendFlush(this._activeDispatchId);
+        }
+      } else if (this.providerSnapshotHasAppendableTurn(this.getProviderActiveWorkSnapshot())) {
+        this.scheduleActiveAppendFlush(null);
       }
     }
     return false;
@@ -5578,9 +5855,39 @@ export class TransportSessionRuntime implements SessionRuntime {
       && !this.hasPendingAskQuestion();
   }
 
-  /** Drain queued messages only if an in-place ask.answer cleared a pending question and the turn is already idle. */
-  resumeDeferredAppendsAfterAskAnswer(): void {
+  /**
+   * Release deferred human queue entries after an ask.answer succeeds (in-place
+   * or dispatched). Passing `answeredToolUseId` marks that open ask tool as
+   * answered without emitting a synthetic tool.result so remaining unanswered
+   * tools or provider-reported pending questions stay authoritative.
+   */
+  resumeDeferredAppendsAfterAskAnswer(answeredToolUseId?: string): void {
+    const trimmedToolUseId = typeof answeredToolUseId === 'string' && answeredToolUseId.trim()
+      ? answeredToolUseId.trim()
+      : undefined;
+    if (trimmedToolUseId) {
+      const openEntry = this._openTools.get(trimmedToolUseId);
+      if (
+        openEntry
+        && openEntry.generation === this._activityGeneration
+        && (openEntry.isAskQuestion === true || isAskQuestionToolName(openEntry.name))
+      ) {
+        openEntry.askAnswered = true;
+      }
+    } else {
+      const unansweredOpenAskTools = [...this._openTools.values()].filter((tool) => (
+        tool.generation === this._activityGeneration
+        && tool.askAnswered !== true
+        && (tool.isAskQuestion === true || isAskQuestionToolName(tool.name))
+      ));
+      if (unansweredOpenAskTools.length === 1) {
+        unansweredOpenAskTools[0]!.askAnswered = true;
+      }
+    }
     if (this.hasPendingAskQuestion()) return;
+    if (this.releaseAskQuestionBlockedHumanEntries({ drainReason: 'ask-question-resolved' })) {
+      return;
+    }
     if (this.hasActiveTurnWork()) return;
     if (this._pendingMessages.length > 0 && !this._sending && !this._activeTurn) {
       this.drainPendingIfNoActiveTurn('ask-question-resolved');
@@ -5641,6 +5948,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     for (const [toolId, tool] of this._openTools) {
       if (
         tool.generation === this._activityGeneration
+        && tool.askAnswered !== true
         && (tool.isAskQuestion === true || isAskQuestionToolName(tool.name))
       ) {
         openAskToolIds.push(toolId);
@@ -5736,6 +6044,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
     } finally {
       this._cancellingAskQuestion = false;
+    }
+    if (!this.hasPendingAskQuestion()) {
+      this.releaseAskQuestionBlockedHumanEntries({ drainReason: 'ask-question-resolved' });
     }
     return ASK_CANCEL_OUTCOMES.CANCELLED;
   }
@@ -5877,6 +6188,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       this.cancelCapacityRetry();
       this.markCurrentActivityGenerationLocallyCancelled();
       this.closeOpenTools('cancelled', 'user_cancelled');
+      if (!this.hasPendingAskQuestion()) {
+        this.releaseAskQuestionBlockedHumanEntries({ skipAutoFlush: true });
+      }
       if (!this._drainPending()) this.setStatus('idle');
       return;
     }
@@ -5903,6 +6217,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
       this.markCurrentActivityGenerationLocallyCancelled();
       this.closeOpenTools('cancelled', 'user_cancelled');
+      if (!this.hasPendingAskQuestion()) {
+        this.releaseAskQuestionBlockedHumanEntries({ skipAutoFlush: true });
+      }
       // Remaining queued messages drain (deliver) after the cancelled turn;
       // settle idle when nothing is left.
       if (!this._drainPending()) this.setStatus('idle');
@@ -5940,6 +6257,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
       this.markCurrentActivityGenerationLocallyCancelled();
       this.closeOpenTools('cancelled', 'user_cancelled');
+      if (!this.hasPendingAskQuestion()) {
+        this.releaseAskQuestionBlockedHumanEntries({ skipAutoFlush: true });
+      }
       if (!this._drainPending()) this.setStatus('idle');
       return;
     }
@@ -6595,6 +6915,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       privateMaterialJson: JSON.stringify({
         clientMessageId: entry.clientMessageId,
         ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
+        ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
         text: entry.text,
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
@@ -6621,6 +6942,14 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.askQuestionEventId ? { askQuestionEventId: entry.askQuestionEventId } : {}),
         ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
         ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
+        ...(entry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
+        ...(entry.askDeferredInternal ? { askDeferredInternal: true } : {}),
+        ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalDeliveryMode')
+          ? { askOriginalDeliveryMode: entry.askOriginalDeliveryMode ?? null }
+          : {}),
+        ...(Object.prototype.hasOwnProperty.call(entry, 'askOriginalActiveTurnDeliveryKind')
+          ? { askOriginalActiveTurnDeliveryKind: entry.askOriginalActiveTurnDeliveryKind ?? null }
+          : {}),
         ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),
@@ -7442,6 +7771,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         // that must not re-send has no way to tell an accepted message from one
         // that died with the runtime.
         this.recordDirectDispatchDelivery(dispatchId);
+        if (!this.hasPendingAskQuestion()) {
+          this.releaseAskQuestionBlockedHumanEntries({ skipAutoFlush: true });
+        }
         this.scheduleActiveAppendFlush(dispatchId);
       }
       this._recoverableDispatchRetries = 0;
@@ -8006,6 +8338,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._brainContractRegisteredVariant = null;
     this._lastDispatchedNonDeveloperMode = undefined;
     this._registeredSystemContractSignatures.clear();
+    quickCollabRosterInvalidator?.(this.sessionKey);
   }
 
   private effectiveCompactCapability(): ProviderCapabilities['compact'] {
@@ -8160,6 +8493,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       );
       if (askEligibleIds.size === 0) return false;
       authorizedIds = askEligibleIds;
+    } else {
+      this.releaseAskQuestionBlockedHumanEntries({ skipAutoFlush: true });
     }
     const activity = this.getActivitySnapshot();
     if (activity.blockingWorkCount > 0) {

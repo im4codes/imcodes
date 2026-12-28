@@ -5,6 +5,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { h } from 'preact';
 import { act, cleanup, render } from '@testing-library/preact';
 import { parseSyncedPreference } from '@shared/synced-preference.js';
+import { spyOnStorageSetItem, type StorageMethodSpy } from './storage-spy.js';
 
 const getUserPrefMock = vi.fn().mockResolvedValue(null);
 const saveUserPrefMock = vi.fn().mockResolvedValue(undefined);
@@ -27,7 +28,7 @@ describe('synced preference wire envelope', () => {
 });
 
 describe('useSyncedPreference render/write deduplication', () => {
-  let setItemSpy: ReturnType<typeof vi.spyOn>;
+  let setItemSpy: StorageMethodSpy<'setItem'>;
 
   beforeEach(() => {
     if (typeof globalThis.localStorage === 'undefined' || typeof globalThis.localStorage.setItem !== 'function') {
@@ -48,7 +49,7 @@ describe('useSyncedPreference render/write deduplication', () => {
     localStorage.clear();
     getUserPrefMock.mockReset().mockResolvedValue(null);
     saveUserPrefMock.mockReset().mockResolvedValue(undefined);
-    setItemSpy = vi.spyOn(localStorage, 'setItem');
+    setItemSpy = spyOnStorageSetItem(localStorage);
   });
 
   afterEach(() => {
@@ -124,5 +125,52 @@ describe('useSyncedPreference render/write deduplication', () => {
     expect(latestValue).toEqual(['b', 'a']);
     expect(renders).toBe(rendersAfterHydrate + 1);
     expect(setItemSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('useSyncedPreference auth gating (enabled option & anonymous scope)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    getUserPrefMock.mockReset().mockResolvedValue(null);
+    saveUserPrefMock.mockReset().mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('never reads, writes, or syncs when enabled=false or localScope="anonymous"', async () => {
+    localStorage.setItem('rcc_sync_anonymous:server_order', JSON.stringify({ v: ['srv-uniq-a'], t: 100 }));
+    localStorage.setItem('rcc_sync_tab_order', JSON.stringify({ v: ['tab-a'], t: 100 }));
+
+    let anonVal: string[] = ['sentinel'];
+    let anonSet!: (v: string[]) => void;
+    let anonHydrated = true;
+    let disabledVal: string[] = ['sentinel'];
+    let disabledSet!: (v: string[]) => void;
+    let disabledHydrated = true;
+
+    function Probe() {
+      [anonVal, anonSet, anonHydrated] = useSyncedPreference<string[]>('server_order', [], 0, 'anonymous');
+      [disabledVal, disabledSet, disabledHydrated] = useSyncedPreference<string[]>('tab_order', [], 0, undefined, { enabled: false });
+      return null;
+    }
+
+    render(h(Probe, {}));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      anonSet(['srv-should-not-write']);
+      disabledSet(['tab-should-not-write']);
+    });
+
+    expect(anonVal).toEqual([]);
+    expect(anonHydrated).toBe(false);
+    expect(disabledVal).toEqual([]);
+    expect(disabledHydrated).toBe(false);
+    expect(getUserPrefMock).not.toHaveBeenCalled();
+    expect(saveUserPrefMock).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem('rcc_sync_anonymous:server_order')!).v).toEqual(['srv-uniq-a']);
+    expect(JSON.parse(localStorage.getItem('rcc_sync_tab_order')!).v).toEqual(['tab-a']);
   });
 });

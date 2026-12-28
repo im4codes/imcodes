@@ -13,16 +13,21 @@ vi.mock('react-i18next', () => ({
 }));
 
 import {
+  COMPOSER_CARET_ANCHOR,
   COMPOSER_TOKEN_CHIP_CLASS,
   COMPOSER_TOKEN_KIND_ATTR,
   COMPOSER_TOKEN_RAW_ATTR,
   computeAtomicTokenDeletion,
   computeTokenCaretJump,
   createComposerTokenElement,
+  ensureComposerTokenCaretAnchors,
   expandSelectionToTokenBoundaries,
   extractComposerSelectionRawText,
+  logicalOffsetToDomTextOffset,
   needsComposerTokenDomSync,
   rangeIntersectsComposerToken,
+  resolveAdjacentTokenTextPoint,
+  stripComposerCaretAnchors,
   renderTextIntoComposerElement,
 } from '../src/util/composer-inline-tokens.js';
 import { readComposerElementText } from '../src/components/SessionControls.js';
@@ -350,9 +355,53 @@ describe('composer-inline-tokens', () => {
   it('defines compact dark and light CSS rules for .controls-input .composer-token-chip', () => {
     const darkCss = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
     const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*display:\s*inline-block/);
     expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*max-width:\s*min\(260px,\s*75%\)/);
-    expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*user-select:\s*all/);
+    expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*user-select:\s*none/);
+    expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*-webkit-user-select:\s*none/);
     expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*white-space:\s*nowrap/);
     expect(lightCss).toMatch(/html\[data-theme="light"\] \.controls-input \.composer-token-chip\.chat-cloud-doc-chip\s*\{[^}]*background-color:\s*#f0f9ff/);
+  });
+
+  it('inserts DOM-only caret anchors around naked/adjacent chips without leaking into read text or sync checks', () => {
+    // 1. Plain text never receives zero-width anchors
+    const plainRoot = document.createElement('div');
+    renderTextIntoComposerElement(plainRoot, 'hello world');
+    expect(plainRoot.textContent).toBe('hello world');
+    expect(plainRoot.textContent).not.toContain(COMPOSER_CARET_ANCHOR);
+
+    // 2. Single naked chip gets leading & trailing anchors while logical text stays clean
+    const singleRoot = document.createElement('div');
+    renderTextIntoComposerElement(singleRoot, ';;(pro)');
+    expect(readComposerElementText(singleRoot)).toBe(';;(pro)');
+    expect(readComposerElementText(singleRoot, { preserveEditingLines: true })).toBe(';;(pro)');
+    expect(needsComposerTokenDomSync(singleRoot, ';;(pro)')).toBe(false);
+    const singleChip = singleRoot.querySelector(`.${COMPOSER_TOKEN_CHIP_CLASS}`)!;
+    const beforePt = resolveAdjacentTokenTextPoint(singleChip, 'before');
+    const afterPt = resolveAdjacentTokenTextPoint(singleChip, 'after');
+    expect(beforePt?.node.nodeType).toBe(Node.TEXT_NODE);
+    expect(beforePt?.offset).toBe(0);
+    expect(afterPt?.node.nodeType).toBe(Node.TEXT_NODE);
+    expect(afterPt?.offset).toBe(1);
+
+    // 3. Adjacent double chips get a shared anchor between them; removing it is repaired by ensureComposerTokenCaretAnchors
+    const dblRoot = document.createElement('div');
+    renderTextIntoComposerElement(dblRoot, '[CloudDoc: d.md | id=c1];;(pro)');
+    const dblChips = dblRoot.querySelectorAll(`.${COMPOSER_TOKEN_CHIP_CLASS}`);
+    expect(dblChips).toHaveLength(2);
+    expect(readComposerElementText(dblRoot)).toBe('[CloudDoc: d.md | id=c1];;(pro)');
+    expect(needsComposerTokenDomSync(dblRoot, '[CloudDoc: d.md | id=c1];;(pro)')).toBe(false);
+    expect(ensureComposerTokenCaretAnchors(dblRoot)).toBe(false);
+    dblRoot.removeChild(dblChips[1]!.previousSibling!);
+    expect(ensureComposerTokenCaretAnchors(dblRoot)).toBe(true);
+    const midPt = resolveAdjacentTokenTextPoint(dblChips[1]!, 'before');
+    expect(midPt?.node.nodeType).toBe(Node.TEXT_NODE);
+    expect(midPt?.offset).toBe(1);
+
+    // 4. Typing inside anchor maps logical offsets cleanly past leading ZWSP
+    expect(stripComposerCaretAnchors(`${COMPOSER_CARET_ANCHOR}中文hi`)).toBe('中文hi');
+    expect(logicalOffsetToDomTextOffset(`${COMPOSER_CARET_ANCHOR}abc`, 0)).toBe(1);
+    expect(logicalOffsetToDomTextOffset(`${COMPOSER_CARET_ANCHOR}abc`, 2)).toBe(3);
+    expect(logicalOffsetToDomTextOffset(`abc${COMPOSER_CARET_ANCHOR}`, 3)).toBe(3);
   });
 });

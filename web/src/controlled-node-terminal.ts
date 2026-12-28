@@ -164,8 +164,10 @@ function clueStorageKey(
   serverId: string,
   accountScope: string,
   shell: MachineTerminalShell,
+  externalRelayOrigin?: string | null,
 ): string {
-  return `${MACHINE_TERMINAL_CLUE_PREFIX}:${encodeURIComponent(accountScope)}:${encodeURIComponent(serverId)}:${shell}`;
+  const relayPrefix = externalRelayOrigin?.trim() ? `${encodeURIComponent(externalRelayOrigin.trim())}:` : '';
+  return `${MACHINE_TERMINAL_CLUE_PREFIX}:${relayPrefix}${encodeURIComponent(accountScope)}:${encodeURIComponent(serverId)}:${shell}`;
 }
 
 export function readMachineTerminalRecoveryClue(params: {
@@ -271,8 +273,9 @@ export function clearMachineTerminalRecoveryClue(params: {
   }
 }
 
-function lastShellStorageKey(serverId: string, accountScope: string): string {
-  return `${MACHINE_TERMINAL_LAST_SHELL_PREFIX}:${encodeURIComponent(accountScope)}:${encodeURIComponent(serverId)}`;
+function lastShellStorageKey(serverId: string, accountScope: string, externalRelayOrigin?: string | null): string {
+  const relayPrefix = externalRelayOrigin?.trim() ? `${encodeURIComponent(externalRelayOrigin.trim())}:` : '';
+  return `${MACHINE_TERMINAL_LAST_SHELL_PREFIX}:${relayPrefix}${encodeURIComponent(accountScope)}:${encodeURIComponent(serverId)}`;
 }
 
 export function readMachineTerminalLastShell(params: {
@@ -325,8 +328,9 @@ export interface PendingMachineTerminalCloseRecord {
   createdAt: number;
 }
 
-function pendingCloseStorageKey(serverId: string, accountScope: string): string {
-  return `${MACHINE_TERMINAL_PENDING_CLOSE_PREFIX}:${accountScope}:${serverId}`;
+function pendingCloseStorageKey(serverId: string, accountScope: string, externalRelayOrigin?: string | null): string {
+  const relayPrefix = externalRelayOrigin?.trim() ? `${encodeURIComponent(externalRelayOrigin.trim())}:` : '';
+  return `${MACHINE_TERMINAL_PENDING_CLOSE_PREFIX}:${relayPrefix}${encodeURIComponent(accountScope)}:${encodeURIComponent(serverId)}`;
 }
 
 export function readPendingMachineTerminalCloses(params: {
@@ -495,10 +499,11 @@ export interface PersistedMachineTerminalStateRecord {
   updatedAt: number;
 }
 
-function tabsStorageKey(authUserId?: string | null): string {
+function tabsStorageKey(authUserId?: string | null, externalRelayOrigin?: string | null): string {
   const winId = getOrCreateMachineTerminalWindowId();
   const acct = typeof authUserId === 'string' && authUserId.trim() ? authUserId.trim() : 'anonymous';
-  return `${MACHINE_TERMINAL_TABS_PREFIX}:${winId}:${acct}`;
+  const relayPrefix = externalRelayOrigin?.trim() ? `${encodeURIComponent(externalRelayOrigin.trim())}:` : '';
+  return `${MACHINE_TERMINAL_TABS_PREFIX}:${relayPrefix}${winId}:${encodeURIComponent(acct)}`;
 }
 
 export function readPersistedMachineTerminalState(

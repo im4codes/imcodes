@@ -38,6 +38,7 @@ import {
   resolveCopilotExplicitBinaryPathSync,
   resolveCopilotStandaloneBinaryPathSync,
 } from '../copilot-runtime-config.js';
+import { isCopilotAutoModel } from '../../../shared/copilot-models.js';
 import { type TransportEffortLevel } from '../../../shared/effort-levels.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
 import {
@@ -239,6 +240,37 @@ function mapEffortToCopilot(effort: TransportEffortLevel | undefined): 'low' | '
   }
 }
 
+interface CopilotModelCapability {
+  supportsReasoningEffort?: boolean;
+  supportedReasoningEfforts?: readonly string[];
+}
+
+const COPILOT_EFFORT_FALLBACK_ORDER: Partial<Record<TransportEffortLevel, readonly string[]>> = {
+  max: ['max', 'xhigh', 'high', 'medium', 'low'],
+  high: ['high', 'medium', 'low'],
+  medium: ['medium', 'low', 'high'],
+  low: ['low', 'minimal'],
+};
+
+function mapEffortForCopilotModel(
+  model: string | undefined,
+  effort: TransportEffortLevel | undefined,
+  capability?: CopilotModelCapability,
+): string | undefined {
+  if (!effort || isCopilotAutoModel(model)) return undefined;
+  if (capability?.supportsReasoningEffort === false) return undefined;
+  const supported = capability?.supportedReasoningEfforts;
+  if (supported && supported.length > 0) {
+    const order = COPILOT_EFFORT_FALLBACK_ORDER[effort];
+    if (!order) return undefined;
+    for (const candidate of order) {
+      if (supported.includes(candidate)) return candidate;
+    }
+    return undefined;
+  }
+  return mapEffortToCopilot(effort);
+}
+
 function isCompatibleCopilotCliVersion(version: string | undefined): boolean {
   if (!isNonEmptyString(version)) return false;
   const match = version.trim().match(/^(\d+)\.(\d+)\.(\d+)/);
@@ -421,6 +453,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
   private sdk: typeof import('@microsoft/copilot-sdk') | null = null;
   private client: CopilotClientLike | null = null;
+  private clientGeneration = 0;
+  private modelCapabilities = new Map<string, CopilotModelCapability>();
   private sessions = new Map<string, CopilotSessionState>();
   private routeEpochs = new Map<string, number>();
   private nextRouteEpoch = 0;
@@ -500,12 +534,14 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         );
       }
       try {
-        await client.listModels();
+        const rawModels = await client.listModels();
+        this.cacheModelCapabilities(rawModels);
       } catch (error) {
         logger.warn({ provider: this.id, error }, 'Copilot listModels probe failed — continuing with connect');
       }
       this.sdk = sdk;
       this.client = client;
+      this.clientGeneration += 1;
       this.config = config;
       this.approvalTimeoutMs = this.resolveApprovalTimeoutMs(config);
       logger.info({ provider: this.id, binary: resolvedBinary ?? 'default' }, 'Copilot SDK provider connected');
@@ -574,6 +610,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       state.pendingApprovals.clear();
     }
     this.sessions.clear();
+    this.modelCapabilities.clear();
+    this.clientGeneration += 1;
     this.routeEpochs.clear();
     this.poisonedSessionIds.clear();
     if (this.client) {
@@ -828,8 +866,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     if (!state) return;
     state.model = agentId;
     this.emitSessionInfo(state.routeId, { resumeId: state.sessionId, model: agentId });
+    const mappedEffort = this.resolveEffortForModel(agentId, state.effort);
     void state.session.setModel(agentId, {
-      ...(mapEffortToCopilot(state.effort) ? { reasoningEffort: mapEffortToCopilot(state.effort) } : {}),
+      ...(mappedEffort ? { reasoningEffort: mappedEffort } : {}),
     }).catch((error) => {
       logger.warn({ err: error, provider: this.id, sessionId: state.routeId }, 'Failed to update Copilot session model');
     });
@@ -841,8 +880,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     state.effort = effort;
     this.emitSessionInfo(state.routeId, { resumeId: state.sessionId, effort });
     if (!state.model) return;
+    const mappedEffort = this.resolveEffortForModel(state.model, effort);
     void state.session.setModel(state.model, {
-      ...(mapEffortToCopilot(effort) ? { reasoningEffort: mapEffortToCopilot(effort) } : {}),
+      ...(mappedEffort ? { reasoningEffort: mappedEffort } : {}),
     }).catch((error) => {
       logger.warn({ err: error, provider: this.id, sessionId: state.routeId }, 'Failed to update Copilot session effort');
     });
@@ -886,8 +926,9 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     state.sessionSystemTextPending = includeSessionSystemText ? sessionSystemText : undefined;
     try {
       if (state.model) {
+        const mappedEffort = this.resolveEffortForModel(state.model, state.effort);
         await state.session.setModel(state.model, {
-          ...(mapEffortToCopilot(state.effort) ? { reasoningEffort: mapEffortToCopilot(state.effort) } : {}),
+          ...(mappedEffort ? { reasoningEffort: mappedEffort } : {}),
         });
       }
       const outboundPayload = rematerializeOutboundPayload(payload);
@@ -1157,10 +1198,54 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     return sessions.some((session) => session.key === sessionId);
   }
 
+  private cacheModelCapabilities(raw: unknown): void {
+    if (!Array.isArray(raw)) return;
+    const next = new Map<string, CopilotModelCapability>();
+    for (const entry of raw as Model[]) {
+      if (!entry || typeof entry.id !== 'string') continue;
+      const id = entry.id.trim();
+      if (!id) continue;
+      const supportsReasoningEffort = entry.capabilities?.supports?.reasoningEffort;
+      const supportedReasoningEfforts = Array.isArray(entry.supportedReasoningEfforts)
+        ? entry.supportedReasoningEfforts.filter((lvl): lvl is string => typeof lvl === 'string' && lvl.trim().length > 0)
+        : undefined;
+      next.set(id, {
+        ...(typeof supportsReasoningEffort === 'boolean' ? { supportsReasoningEffort } : {}),
+        ...(supportedReasoningEfforts && supportedReasoningEfforts.length > 0 ? { supportedReasoningEfforts } : {}),
+      });
+    }
+    this.modelCapabilities = next;
+  }
+
+  private resolveEffortForModel(
+    model: string | undefined,
+    effort: TransportEffortLevel | undefined,
+  ): string | undefined {
+    const capability = typeof model === 'string' ? this.modelCapabilities.get(model.trim()) : undefined;
+    return mapEffortForCopilotModel(model, effort, capability);
+  }
+
   async listModels(force?: boolean): Promise<ProviderModelList> {
+    const capturedClient = this.client;
+    const capturedGeneration = this.clientGeneration;
     try {
-      const { getCopilotRuntimeConfig } = await import('../copilot-runtime-config.js');
+      const { getCopilotRuntimeConfig, getCopilotRawModelCapabilitiesForConfig } = await import('../copilot-runtime-config.js');
       const cfg = await getCopilotRuntimeConfig(force ?? false);
+      if (this.client === capturedClient && this.clientGeneration === capturedGeneration
+        && !cfg.isColdFallback && !cfg.probeError && cfg.models.length > 0) {
+        const rawCaps = getCopilotRawModelCapabilitiesForConfig(cfg);
+        if (rawCaps.size > 0) {
+          const next = new Map<string, CopilotModelCapability>();
+          for (const model of cfg.models) {
+            const id = model.id.trim();
+            const cap = rawCaps.get(id);
+            if (cap) next.set(id, cap);
+          }
+          if (next.size > 0) {
+            this.modelCapabilities = next;
+          }
+        }
+      }
       return {
         models: cfg.models.map((m) => ({
           id: m.id,
@@ -1214,7 +1299,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     effort?: TransportEffortLevel,
   ): CreateSessionOptions & ResumeSessionOptions {
     const routeId = config.bindExistingKey ?? config.sessionKey;
-    const mappedEffort = mapEffortToCopilot(effort);
+    const mappedEffort = this.resolveEffortForModel(model, effort);
     const posture = resolveCopilotPermissionPosture(this.config as Record<string, unknown> | null, config.settings);
     return {
       workingDirectory: config.cwd,

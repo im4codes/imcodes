@@ -7,6 +7,28 @@ const NATIVE_PREFS_TIMEOUT_MS = 2_500;
 const SLOT_STATE_PREFIX = 'deck_pref_slot_state_v1:';
 const PREFS_UNAVAILABLE = Symbol('prefs_unavailable');
 
+type CapacitorPreferencesModule = typeof import('@capacitor/preferences');
+let inFlightPreferencesImport: Promise<CapacitorPreferencesModule> | null = null;
+
+/**
+ * Single-flight wrapper around `import('@capacitor/preferences')`.
+ * Deduplicates concurrent dynamic imports so Vitest 3 does not bypass `vi.mock`,
+ * while clearing in `.finally()` so `vi.doMock` / `vi.doUnmock` and retries after
+ * transient import rejections always observe the latest module.
+ */
+export function loadCapacitorPreferences(): Promise<CapacitorPreferencesModule> {
+  if (inFlightPreferencesImport) {
+    return inFlightPreferencesImport;
+  }
+  const pending = import('@capacitor/preferences').finally(() => {
+    if (inFlightPreferencesImport === pending) {
+      inFlightPreferencesImport = null;
+    }
+  });
+  inFlightPreferencesImport = pending;
+  return pending;
+}
+
 export type StoredReadResult =
   | { status: 'ok'; value: string | null }
   | { status: 'unavailable' };
@@ -75,7 +97,7 @@ async function reconcileLatestToNative(key: string): Promise<void> {
   let settledOk = false;
   let timedOut = false;
   try {
-    const { Preferences } = await import('@capacitor/preferences');
+    const { Preferences } = await loadCapacitorPreferences();
     const nativePromise = (target.kind === 'set'
       ? Promise.resolve(Preferences.set({ key, value: target.value }))
       : Promise.resolve(Preferences.remove({ key })))
@@ -239,7 +261,7 @@ export async function readStoredValueWithStatus(key: string): Promise<StoredRead
   }
   const seqBefore = currentSeq(key);
   try {
-    const { Preferences } = await import('@capacitor/preferences');
+    const { Preferences } = await loadCapacitorPreferences();
     const result = await raceWithTimeout<{ value: string | null } | typeof PREFS_UNAVAILABLE>(
       Preferences.get({ key }),
       NATIVE_PREFS_TIMEOUT_MS,
@@ -309,7 +331,7 @@ export async function writeStoredValue(key: string, value: string): Promise<void
   let settledOk = false;
   let timedOut = false;
   try {
-    const { Preferences } = await import('@capacitor/preferences');
+    const { Preferences } = await loadCapacitorPreferences();
     const nativePromise = Promise.resolve(Preferences.set({ key, value })).then(
       () => { settledOk = true; return true; },
       () => false,
@@ -376,7 +398,7 @@ export async function removeStoredValue(key: string): Promise<void> {
   let settledOk = false;
   let timedOut = false;
   try {
-    const { Preferences } = await import('@capacitor/preferences');
+    const { Preferences } = await loadCapacitorPreferences();
     const nativePromise = Promise.resolve(Preferences.remove({ key })).then(
       () => { settledOk = true; return true; },
       () => false,

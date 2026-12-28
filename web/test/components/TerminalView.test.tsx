@@ -605,7 +605,7 @@ describe('TerminalView — Mac native host scaling modes', () => {
     (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
     (FitAddon as unknown as ReturnType<typeof vi.fn>).mockClear();
 
-    const { unmount } = render(<TerminalView sessionName="term-legacy-then-late" />);
+    const { container, unmount } = render(<TerminalView sessionName="term-legacy-then-late" />);
     const ctorOpts = (TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0];
     expect(ctorOpts.fontSize).toBe(13);
     expect(ctorOpts.lineHeight).toBe(1.4);
@@ -615,13 +615,19 @@ describe('TerminalView — Mac native host scaling modes', () => {
     const fitInstance = (FitAddon as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
     fitInstance.fit.mockClear();
 
-    // Late bridge injection on Catalyst .mac without resize
+    // Hidden 0x0 container must NOT call fitAddon.fit()
     vi.stubGlobal('__IMCODES_NATIVE_HOST__', { isMacDesktop: true, pageZoomApplied: false, scaleMode: 'native-1x' });
     window.dispatchEvent(new CustomEvent(NATIVE_HOST_EVENT));
-
     expect(termInstance.options.fontSize).toBe(13);
     expect(termInstance.options.lineHeight).toBe(1.4);
     expect(termInstance.options.disableStdin).toBe(false);
+    expect(fitInstance.fit).not.toHaveBeenCalled();
+
+    // Visible positive-dimension container fits cleanly
+    const el = container.querySelector('.terminal-container') as HTMLElement;
+    Object.defineProperty(el, 'clientWidth', { configurable: true, value: 640 });
+    Object.defineProperty(el, 'clientHeight', { configurable: true, value: 480 });
+    window.dispatchEvent(new CustomEvent(NATIVE_HOST_EVENT));
     expect(fitInstance.fit).toHaveBeenCalled();
 
     fitInstance.fit.mockClear();

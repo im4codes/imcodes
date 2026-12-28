@@ -3932,4 +3932,318 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     });
     await shell.dispose();
   });
+
+  it('reloads active document once when relayBridge.addRelay trusts a new relay origin so CSP allows direct WSS while preserving primary origin and allowlist', async () => {
+    let headersHandler: ((details: { url: string; resourceType?: string; responseHeaders?: Record<string, string | string[]> }, cb: (res: { responseHeaders?: Record<string, string | string[]> }) => void) => void) | null = null;
+    const reloadSpy = vi.fn();
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const webContents = createdWin.webContents as unknown as {
+          reload: typeof reloadSpy;
+          session: { webRequest: { onHeadersReceived: (fn: NonNullable<typeof headersHandler>) => void } };
+        };
+        webContents.reload = reloadSpy;
+        webContents.session.webRequest = {
+          onHeadersReceived: (fn) => {
+            headersHandler = fn;
+          },
+        };
+        return createdWin;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(() => undefined),
+      showMessageBox: vi.fn(async () => ({ response: 1 })),
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://primary.imcodes.test', 'Primary');
+    expect(shell.controller.getActiveOrigin()).toBe('https://primary.imcodes.test');
+    expect(headersHandler).not.toBeNull();
+
+    const readRewrittenCsp = (): string => {
+      let result = '';
+      headersHandler!(
+        {
+          url: 'https://primary.imcodes.test/',
+          resourceType: 'mainFrame',
+          responseHeaders: {
+            'Content-Security-Policy': "default-src 'self'; connect-src 'self' https://primary.imcodes.test; img-src 'self' data: blob:",
+          },
+        },
+        (out) => {
+          const csp = out.responseHeaders?.['Content-Security-Policy'];
+          result = typeof csp === 'string' ? csp : '';
+        },
+      );
+      return result;
+    };
+
+    // Before adding secondary relay: relay-b is absent from CSP
+    const beforeCsp = readRewrittenCsp();
+    expect(beforeCsp).not.toContain('relay-b.imcodes.test');
+    expect(reloadSpy).not.toHaveBeenCalled();
+
+    // Add secondary relay -> triggers exactly one reload handoff after microtask
+    const addRes = shell.relayBridge.addRelay({ url: 'https://relay-b.imcodes.test', label: 'Relay B' });
+    expect(addRes).toMatchObject({ ok: true, origin: 'https://relay-b.imcodes.test', cspReloadRequired: true });
+    await Promise.resolve();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+    // Primary active origin remains intact
+    expect(shell.controller.getActiveOrigin()).toBe('https://primary.imcodes.test');
+
+    // Re-adding the same trusted relay does NOT reload again
+    const reAddRes = shell.relayBridge.addRelay({ url: 'https://relay-b.imcodes.test' });
+    expect(reAddRes).toMatchObject({ ok: true, origin: 'https://relay-b.imcodes.test', cspReloadRequired: false });
+    await Promise.resolve();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+
+    // Reloaded document CSP now permits direct HTTPS/WSS to relay-b and still excludes untrusted origins
+    const afterCsp = readRewrittenCsp();
+    expect(afterCsp).toContain('https://relay-b.imcodes.test');
+    expect(afterCsp).toContain('wss://relay-b.imcodes.test');
+    expect(afterCsp).not.toContain('evil.example');
+
+    await shell.dispose();
+  });
+
+  it('enforces trusted sender on global dictation engine/event/ack IPC, isolates sessionIds, and resets on navigation', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-shell-gd-'));
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const sentToRenderer: Array<{ channel: string; payload: unknown }> = [];
+    let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
+    const ipcMain = {
+      handle: (ch: string, fn: (event: unknown, ...args: unknown[]) => unknown) => { handlers.set(ch, fn); },
+      removeHandler: (ch: string) => { handlers.delete(ch); },
+    };
+    const shell = createPcAppShell({
+      appName: 'IM.codes',
+      userDataDir,
+      platform: 'darwin',
+      ipcMain,
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        win.webContents.send = (channel: string, payload?: unknown) => {
+          sentToRenderer.push({ channel, payload });
+        };
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+    await shell.addAndSelectServer('https://trusted.imcodes.test');
+    const trustedFrame = { url: 'https://trusted.imcodes.test/' };
+    const untrustedFrame = { url: 'https://evil.example/' };
+    Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+    const setPref = handlers.get(PC_APP_VOICE_CHANNELS.setEnginePreference)!;
+    const ackCmd = handlers.get(PC_APP_VOICE_CHANNELS.ackGlobalDictation)!;
+    const sendEv = handlers.get(PC_APP_VOICE_CHANNELS.globalDictationEvent)!;
+
+    // Default is local; untrusted senders rejected
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+    expect(await setPref({ sender: mainWin!.webContents, senderFrame: untrustedFrame }, { mode: 'remote', providerId: 'official' })).toBe(false);
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+
+    // Trusted sender updates engine preference
+    expect(await setPref({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { mode: 'remote', providerId: 'official' })).toBe(true);
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'remote', providerId: 'official' });
+
+    // Start routes command & accepts events only for active sessionId
+    const events: unknown[] = [];
+    const startPromise = shell.globalDictationBridge.start({
+      sessionId: 'gd-1',
+      locale: 'zh-CN',
+      onEvent: (ev) => events.push(ev),
+    });
+    expect(sentToRenderer).toContainEqual({
+      channel: PC_APP_VOICE_CHANNELS.globalDictationCommand,
+      payload: { action: 'start', sessionId: 'gd-1', locale: 'zh-CN' },
+    });
+    expect(await ackCmd({ sender: mainWin!.webContents, senderFrame: untrustedFrame }, { sessionId: 'gd-1', action: 'start', ok: true })).toBe(false);
+    expect(await ackCmd({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-1', action: 'start', ok: true })).toBe(true);
+    expect(await startPromise).toEqual({ ok: true });
+
+    // Stale sessionId event rejected; matching sessionId delivered
+    expect(await sendEv({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { sessionId: 'stale', event: { type: 'result', text: 'bad', isFinal: false } })).toBe(false);
+    expect(await sendEv({ sender: mainWin!.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-1', event: { type: 'result', text: 'good', isFinal: false } })).toBe(true);
+    expect(events).toEqual([{ type: 'result', text: 'good', isFinal: false }]);
+
+    // Navigation resets preference to local, revokes renderer native captures, and emits error to tear down active global dictation
+    const revokeSpy = vi.spyOn(shell.voice, 'revokeRendererCaptures');
+    mainWin!.webContentsEmitter.emit('did-navigate');
+    expect(revokeSpy).toHaveBeenCalledTimes(1);
+    expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+    expect(events[events.length - 1]).toMatchObject({ type: 'error', code: 'navigation' });
+
+    mainWin!.webContentsEmitter.emit('render-process-gone');
+    expect(revokeSpy).toHaveBeenCalledTimes(2);
+    mainWin!.emitter.emit('closed');
+    expect(revokeSpy).toHaveBeenCalledTimes(3);
+
+    // Graceful stop (abort: false) during pending start keeps activeGlobalDictation alive for trailing results/end
+    revokeSpy.mockRestore();
+    await shell.ensureWindow();
+    const reWin = mainWin!;
+    Object.assign(reWin.webContents, { mainFrame: trustedFrame });
+    await setPref({ sender: reWin.webContents, senderFrame: trustedFrame }, { mode: 'remote', providerId: 'official' });
+    const drainEvents: unknown[] = [];
+    const drainStartPromise = shell.globalDictationBridge.start({
+      sessionId: 'gd-drain',
+      onEvent: (ev) => drainEvents.push(ev),
+    });
+    const drainStopPromise = shell.globalDictationBridge.stop({ sessionId: 'gd-drain', abort: false });
+    expect(await drainStartPromise).toEqual({ ok: false, error: 'drain_requested' });
+    expect(await sendEv({ sender: reWin.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-drain', event: { type: 'result', text: 'tail text', isFinal: true } })).toBe(true);
+    expect(drainEvents).toEqual([{ type: 'result', text: 'tail text', isFinal: true }]);
+    expect(await ackCmd({ sender: reWin.webContents, senderFrame: trustedFrame }, { sessionId: 'gd-drain', action: 'stop', ok: true })).toBe(true);
+    await drainStopPromise;
+
+    await shell.dispose();
+  });
+
+  it('purges relay credentials on removeServer, stamps active target scope, and aborts in-flight fetches on navigation/renderer-gone/dispose', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-relay-iso-'));
+    const handlers = new Map<string, (event: PcAppIpcInvokeEventLike, ...args: unknown[]) => unknown>();
+    let mainWin: ReturnType<typeof createFakeShellWindow> | null = null;
+    const observedSignals: AbortSignal[] = [];
+    let latestTarget: unknown = null;
+
+    const shell = createPcAppShell({
+      userDataDir,
+      appName: 'IM.codes',
+      preloadPath: '/tmp/preload.cjs',
+      platform: 'darwin',
+      ipcMain: {
+        handle: (channel, handler) => { handlers.set(channel, handler); },
+        removeHandler: (channel) => { handlers.delete(channel); },
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (plain) => Buffer.from(`enc:${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+        decryptString: (buf) => Buffer.from(buf.toString('utf8').slice(4), 'base64').toString('utf8'),
+      },
+      relayFetch: async (url, init) => {
+        if (url.endsWith('/api/auth/user/me')) {
+          return new Response(JSON.stringify({ id: 'ext-u1', username: 'ext' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (init?.signal) observedSignals.push(init.signal);
+        return new Promise<Response>(() => {});
+      },
+      onGlobalVoiceActiveTarget: (target) => {
+        latestTarget = target;
+      },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        Object.assign(win.webContents.session, {
+          fetch: async (url: string) => {
+            if (url === 'https://relay-a.example/api/auth/user/me') {
+              return new Response(JSON.stringify({ id: 'primary-u1', username: 'alice' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            return new Response('not found', { status: 404 });
+          },
+        });
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    try {
+      await shell.addAndSelectServer('https://relay-a.example', 'A');
+      shell.store.addServer('https://relay-b.example', 'B');
+      const trustedFrame = { url: 'https://relay-a.example/' };
+      Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+      const ev: PcAppIpcInvokeEventLike = { sender: mainWin!.webContents, senderFrame: trustedFrame };
+
+      // Spoofed accountUserId mismatching verified primary session fails closed
+      const setAccount = handlers.get('imcodes:pc-relay:set-active-account')!;
+      expect(await setAccount(ev, { userId: 'spoofed-u2' })).toEqual({ ok: false, error: 'not_signed_in' });
+      expect(shell.relayBridge.listSaved()).toEqual({ ok: true, relays: [] });
+
+      // Verified active primary account succeeds via main-process session fetch
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+
+      // setActiveTarget stamps activeOrigin and activePrimaryAccountUserId when omitted by renderer
+      const setActiveTarget = handlers.get(PC_APP_VOICE_CHANNELS.setActiveTarget)!;
+      expect(await setActiveTarget(ev, {
+        serverId: 'srv-1',
+        serverName: 'Srv',
+        sessionName: 'deck_a',
+        label: 'A',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      })).toBe(true);
+      expect(latestTarget).toMatchObject({
+        relayOrigin: 'https://relay-a.example',
+        accountUserId: 'primary-u1',
+        serverId: 'srv-1',
+        sessionName: 'deck_a',
+      });
+
+      // External relay target MUST NOT be stamped with activePrimaryAccountUserId
+      expect(await setActiveTarget(ev, {
+        relayOrigin: 'https://relay-b.example',
+        serverId: 'srv-1',
+        serverName: 'SrvB',
+        sessionName: 'deck_a',
+        label: 'B',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      })).toBe(true);
+      expect(latestTarget).toMatchObject({
+        relayOrigin: 'https://relay-b.example',
+        serverId: 'srv-1',
+        sessionName: 'deck_a',
+      });
+      expect((latestTarget as { accountUserId?: unknown })?.accountUserId).toBeUndefined();
+
+      // Save external credential and start an in-flight fetch (no requestId)
+      expect((await shell.relayBridge.saveApiKey({ origin: 'https://relay-b.example', apiKey: 'k-b' })).ok).toBe(true);
+      const pendingFetch = shell.relayBridge.fetch({ origin: 'https://relay-b.example', path: '/api/server' });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(observedSignals[0]?.aborted).toBe(false);
+
+      // did-navigate aborts in-flight fetches and clears active account (fails closed)
+      mainWin!.webContentsEmitter.emit('did-navigate');
+      expect(observedSignals[0]?.aborted).toBe(true);
+      expect(await pendingFetch).toMatchObject({ ok: false, error: 'request_canceled' });
+      expect(shell.relayBridge.listSaved()).toEqual({ ok: true, relays: [] });
+
+      // Re-sign in and confirm removeServer purges credentials for removed origin
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+      expect(await shell.removeServer('https://relay-b.example')).toBe(true);
+      shell.store.addServer('https://relay-b.example', 'B-readded');
+      const afterReadd = shell.relayBridge.listSaved();
+      expect(afterReadd.ok && afterReadd.relays.find((r) => r.origin === 'https://relay-b.example')?.hasCredential).toBe(false);
+    } finally {
+      await shell.dispose();
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
 });

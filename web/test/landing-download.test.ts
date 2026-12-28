@@ -720,4 +720,67 @@ describe('landing/index.html Liquid Glass UI, IM.codes pain-point narrative & de
       expect(html, `${rel} missing personal production free wording`).toContain(expected);
     }
   });
+
+  it('replaces shared-instance warnings with neutral self-hosting notes across 7 guides and 7 READMEs, removes landing banner, and keeps safety callouts', () => {
+    const landingHtml = readFileSync(resolve(LANDING_DIR, 'index.html'), 'utf8');
+    expect(landingHtml).not.toContain('self_host_warning');
+    expect(landingHtml).not.toMatch(/class="warning"|\.warning\s*\{/);
+    const sharedWarnForbidden = /self_host_warning|Self-hosting is strongly recommended|Se recomienda encarecidamente el autoalojamiento|セルフホストを強く推奨|セルフホスティングを強く推奨|셀프 호스팅을 강력히 권장|Настоятельно рекомендуется|强烈建议自托管|強烈建議自託管|强烈建议自行部署|強烈建議自行部署|strictly for evaluation|no uptime guarantee|稼働保証|稼働率保証|가동 보장|가동률 보장|garantía de disponibilidad|garantías de disponibilidad|гарантий доступности|гарантий аптайма|不保证在线率|不保證在線率|无可用性保证|無可用性保證/i;
+    expect(landingHtml).not.toMatch(sharedWarnForbidden);
+
+    const expectedGuideTips: Record<string, { text: string; warnCount: number }> = {
+      'zh-CN': {
+        text: '<div class="callout tip"><p>你可以直接使用在线实例（国内 <code>https://app.imcodes.cn</code>、海外 <code>https://app.im.codes</code>），也可以随时自行托管部署到自己的服务器上。</p></div>',
+        warnCount: 3,
+      },
+      'zh-TW': {
+        text: '<div class="callout tip"><p>你可以直接使用線上實例 <code>https://app.im.codes</code>，也可以隨時自行託管部署到自己的伺服器上。</p></div>',
+        warnCount: 2,
+      },
+      en: {
+        text: '<div class="callout tip"><p>You can use the hosted instance at <code>https://app.im.codes</code> directly, or self-host IM.codes on your own server anytime.</p></div>',
+        warnCount: 2,
+      },
+      es: {
+        text: '<div class="callout tip"><p>Puedes usar directamente la instancia alojada en <code>https://app.im.codes</code> o autoalojar IM.codes en tu propio servidor cuando quieras.</p></div>',
+        warnCount: 2,
+      },
+      ja: {
+        text: '<div class="callout tip"><p>オンラインインスタンス <code>https://app.im.codes</code> をそのまま利用できるほか、いつでも自分のサーバーへセルフホストできます。</p></div>',
+        warnCount: 3,
+      },
+      ko: {
+        text: '<div class="callout tip"><p>호스팅 인스턴스 <code>https://app.im.codes</code>를 바로 사용할 수 있으며, 언제든 자신의 서버에 셀프 호스팅할 수도 있습니다.</p></div>',
+        warnCount: 2,
+      },
+      ru: {
+        text: '<div class="callout tip"><p>Вы можете сразу использовать размещённый экземпляр <code>https://app.im.codes</code> или в любой момент развернуть IM.codes на собственном сервере.</p></div>',
+        warnCount: 2,
+      },
+    };
+    for (const [lang, { text, warnCount }] of Object.entries(expectedGuideTips)) {
+      const rel = `landing/guide/${lang}.html`;
+      const html = readFileSync(resolve(LANDING_DIR, `guide/${lang}.html`), 'utf8');
+      expect(html, `${rel} still contains shared-instance warning`).not.toMatch(sharedWarnForbidden);
+      expect(html, `${rel} missing neutral self-hosting tip`).toContain(text);
+      const count = (html.match(/class="callout warn"/g) ?? []).length;
+      expect(count, `${rel} unexpected remaining .callout warn count`).toBe(warnCount);
+    }
+
+    const repoRoot = resolve(LANDING_DIR, '..');
+    const expectedReadmeNotes: Record<string, string> = {
+      'README.md': '> You can use `app.im.codes` directly, or self-host IM.codes on your own server anytime.',
+      'README.i18n/README.zh-CN.md': '> 你可以直接使用 `app.im.codes`（国内节点：[app.imcodes.cn](https://app.imcodes.cn)），也可以随时自行托管部署到自己的服务器上。',
+      'README.i18n/README.zh-TW.md': '> 你可以直接使用 `app.im.codes`，也可以隨時自行託管部署到自己的伺服器上。',
+      'README.i18n/README.ja.md': '> `app.im.codes` をそのまま利用できるほか、いつでも自分のサーバーへセルフホストできます。',
+      'README.i18n/README.ko.md': '> `app.im.codes`를 바로 사용할 수 있으며, 언제든 자신의 서버에 셀프 호스팅할 수도 있습니다.',
+      'README.i18n/README.es.md': '> Puedes usar `app.im.codes` directamente o autoalojar IM.codes en tu propio servidor cuando quieras.',
+      'README.i18n/README.ru.md': '> Вы можете сразу использовать `app.im.codes` или в любой момент развернуть IM.codes на собственном сервере.',
+    };
+    for (const [rel, note] of Object.entries(expectedReadmeNotes)) {
+      const md = readFileSync(resolve(repoRoot, rel), 'utf8');
+      expect(md, `${rel} still contains shared-instance warning`).not.toMatch(sharedWarnForbidden);
+      expect(md, `${rel} missing neutral self-hosting note`).toContain(note);
+    }
+  });
 });

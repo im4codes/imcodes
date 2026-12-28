@@ -27,7 +27,18 @@ import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
-import type { RemoteMcpExtensionCatalogResponse, RemoteMcpToolDescriptor } from '../../shared/mcp-extensions.js';
+import {
+  REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS,
+  type RemoteMcpExtensionCatalogResponse,
+  type RemoteMcpExtensionContentBlock,
+  type RemoteMcpToolDescriptor,
+  type RemoteMcpToolTargetMachine,
+} from '../../shared/mcp-extensions.js';
+import {
+  EXTERNAL_MCP_TARGET_MACHINE_ARG,
+  canonicalJsonStringify,
+  sortTargetMachines,
+} from '../../shared/external-mcp.js';
 import {
   createCrossProcessAclTracker,
   type RemoteMcpExtensionInvokeBinding,
@@ -38,13 +49,314 @@ import logger from '../util/logger.js';
 import { IMCODES_MEMORY_MCP_BACKEND_ENV } from './mcp-stdio-lifecycle.js';
 
 const REMOTE_INVOCATION_LOCK_SYMBOL = Symbol('imcodesRemoteInvocationLock');
+const REMOTE_INVOCATION_LOCK_SKIP_SYMBOLS: ReadonlySet<symbol> = new Set([REMOTE_INVOCATION_LOCK_SYMBOL]);
+
+/**
+ * Safely read an `AbortSignal` from an MCP handler `extra` object at most once.
+ * Throwing getters are treated as no usable parent signal so the guard's own
+ * timeout and concurrency controls remain active.
+ */
+export function readAbortSignalSafely(rawExtra: unknown): AbortSignal | undefined {
+  if (!rawExtra || typeof rawExtra !== 'object' || Array.isArray(rawExtra)) {
+    return undefined;
+  }
+  try {
+    const candidate = (rawExtra as { signal?: unknown }).signal;
+    return candidate instanceof AbortSignal ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Clone an MCP handler `extra` object while preserving every own symbol property
+ * descriptor (including non-enumerable symbols such as invocation locks) without
+ * triggering getters on symbols or repeatedly evaluating a `signal` getter.
+ * When `options.signal` is omitted, any usable `AbortSignal` (including from a
+ * non-enumerable property/getter) is read once and materialized as a plain data
+ * property so downstream guards never lose or re-evaluate it.
+ */
+export function cloneExtraPreservingSymbols(
+  rawExtra: unknown,
+  options: {
+    signal?: AbortSignal;
+    skipSymbols?: ReadonlySet<symbol>;
+  } = {},
+): Record<string, unknown> {
+  const nextExtra: Record<string, unknown> = {};
+  if (rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra)) {
+    const source = rawExtra as Record<PropertyKey, unknown>;
+    for (const key of Object.keys(source)) {
+      if (key === 'signal') continue;
+      nextExtra[key] = source[key];
+    }
+    if (options.signal === undefined) {
+      const parentSignal = readAbortSignalSafely(source);
+      if (parentSignal) {
+        Object.defineProperty(nextExtra, 'signal', {
+          value: parentSignal,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
+    for (const sym of Object.getOwnPropertySymbols(source)) {
+      if (options.skipSymbols?.has(sym)) continue;
+      const descriptor = Object.getOwnPropertyDescriptor(source, sym);
+      if (descriptor) {
+        Object.defineProperty(nextExtra, sym, descriptor);
+      }
+    }
+  }
+  if (options.signal !== undefined) {
+    Object.defineProperty(nextExtra, 'signal', {
+      value: options.signal,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return nextExtra;
+}
+
+/**
+ * Iteratively compare two parsed JSON values with exact JSON semantics (`-0 === 0`,
+ * own enumerable keys including `"__proto__"`, ordered arrays) without recursion so
+ * deeply nested valid JSON candidates never trigger `RangeError`.
+ */
+function areJsonValuesEqual(leftRoot: unknown, rightRoot: unknown): boolean {
+  const stack: Array<[unknown, unknown]> = [[leftRoot, rightRoot]];
+  while (stack.length > 0) {
+    const [left, right] = stack.pop()!;
+    if (left === right) continue;
+    if (
+      left === null
+      || right === null
+      || typeof left !== 'object'
+      || typeof right !== 'object'
+    ) {
+      return false;
+    }
+    const leftIsArray = Array.isArray(left);
+    if (leftIsArray !== Array.isArray(right)) {
+      return false;
+    }
+    if (leftIsArray) {
+      const rightArr = right as unknown[];
+      if (left.length !== rightArr.length) {
+        return false;
+      }
+      for (let i = 0; i < left.length; i += 1) {
+        stack.push([left[i], rightArr[i]]);
+      }
+      continue;
+    }
+    const leftObj = left as Record<string, unknown>;
+    const rightObj = right as Record<string, unknown>;
+    const leftKeys = Object.keys(leftObj);
+    if (leftKeys.length !== Object.keys(rightObj).length) {
+      return false;
+    }
+    for (const key of leftKeys) {
+      if (!Object.prototype.hasOwnProperty.call(rightObj, key)) {
+        return false;
+      }
+      stack.push([leftObj[key], rightObj[key]]);
+    }
+  }
+  return true;
+}
+
+/**
+ * Append a serialized JSON text block for `structuredContent` on remote MCP extension
+ * results when no existing text block already carries semantically equivalent JSON.
+ * Preserves existing block order and immutability, skips oversized payloads exceeding
+ * `REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS`, isolates candidate comparison errors (including
+ * deeply nested JSON stack overflows), and verifies equality iteratively with JSON
+ * semantics (`-0 === 0` and own `"__proto__"` keys preserved).
+ */
+export function appendStructuredContentTextBlock(
+  content: RemoteMcpExtensionContentBlock[],
+  structuredContent: unknown,
+): RemoteMcpExtensionContentBlock[] {
+  if (structuredContent === undefined) {
+    return content;
+  }
+  let serialized: string;
+  try {
+    const raw = JSON.stringify(structuredContent);
+    if (typeof raw !== 'string' || raw.length === 0) {
+      return content;
+    }
+    serialized = raw;
+  } catch {
+    return content;
+  }
+  if (serialized.length > REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS) {
+    return content;
+  }
+  let parsedTargetLoaded = false;
+  let targetParsedOk = false;
+  let parsedTarget: unknown;
+  let canonicalTarget: string | undefined;
+  const ensureTargetComparison = (): boolean => {
+    if (parsedTargetLoaded) {
+      return targetParsedOk;
+    }
+    parsedTargetLoaded = true;
+    try {
+      parsedTarget = JSON.parse(serialized);
+      targetParsedOk = true;
+    } catch {
+      return false;
+    }
+    try {
+      canonicalTarget = canonicalJsonStringify(parsedTarget);
+    } catch {
+      canonicalTarget = undefined;
+    }
+    return true;
+  };
+  for (const block of content) {
+    if (block.type !== 'text') continue;
+    if (block.text === serialized) {
+      return content;
+    }
+    const trimmed = block.text.trim();
+    if (trimmed === serialized) {
+      return content;
+    }
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      continue;
+    }
+    let parsedBlock: unknown;
+    try {
+      parsedBlock = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!ensureTargetComparison()) {
+      continue;
+    }
+    let blockCanonical: string | undefined;
+    try {
+      blockCanonical = canonicalJsonStringify(parsedBlock);
+    } catch {
+      blockCanonical = undefined;
+    }
+    if (blockCanonical !== undefined && canonicalTarget !== undefined && blockCanonical !== canonicalTarget) {
+      continue;
+    }
+    if (areJsonValuesEqual(parsedBlock, parsedTarget)) {
+      return content;
+    }
+  }
+  return [...content, { type: 'text', text: serialized }];
+}
 
 interface RegisteredRemoteEntry {
   readonly tool: RegisteredTool;
   readonly name: string;
   readonly fingerprint: string;
   readonly binding?: RemoteMcpExtensionInvokeBinding;
+  readonly targetMachines?: readonly RemoteMcpToolTargetMachine[];
+  readonly targetValidators?: ReadonlyMap<string, ReturnType<AjvJsonSchemaValidator['getValidator']>>;
   readonly actorKey: string;
+}
+
+function normalizeRemoteSchema(desc: RemoteMcpToolDescriptor): Record<string, unknown> {
+  return desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
+    ? desc.inputSchema
+    : { type: 'object', properties: {} };
+}
+
+function normalizeTargetMachinesForBinding(
+  targets?: readonly RemoteMcpToolTargetMachine[],
+): readonly RemoteMcpToolTargetMachine[] | undefined {
+  if (!Array.isArray(targets) || targets.length === 0) return undefined;
+  return Object.freeze(
+    sortTargetMachines(targets).map((target) => Object.freeze({
+      serverId: target.serverId,
+      ...(target.nodeId ? { nodeId: target.nodeId } : {}),
+      ...(target.name ? { name: target.name } : {}),
+      sourceId: target.sourceId,
+      ...(target.inputSchema && typeof target.inputSchema === 'object' && !Array.isArray(target.inputSchema)
+        ? { inputSchema: target.inputSchema }
+        : {}),
+    })),
+  );
+}
+
+function computeRemoteToolFingerprint(desc: RemoteMcpToolDescriptor): string {
+  const targets = normalizeTargetMachinesForBinding(desc.targetMachines);
+  return canonicalJsonStringify({
+    d: desc.description,
+    s: normalizeRemoteSchema(desc),
+    ...(targets ? { t: targets } : {}),
+  });
+}
+
+function tryCompileRemoteValidator(
+  schema: Record<string, unknown>,
+  toolName: string,
+): ReturnType<AjvJsonSchemaValidator['getValidator']> | null {
+  try {
+    return new AjvJsonSchemaValidator().getValidator(schema);
+  } catch (err) {
+    logger.warn(
+      { toolName, error: err instanceof Error ? err.message : String(err) },
+      'Rejected remote MCP extension tool with uncompilable JSON Schema',
+    );
+    return null;
+  }
+}
+
+function resolveRemoteTargetServerId(
+  toolName: string,
+  targetMachines: readonly RemoteMcpToolTargetMachine[] | undefined,
+  args: Record<string, unknown>,
+): { ok: true; targetServerId?: string } | { ok: false; error: string } {
+  if (!targetMachines || targetMachines.length === 0) {
+    return { ok: true };
+  }
+  const availableIds = targetMachines.map((target) => target.nodeId ?? target.serverId);
+  const availableLabel = availableIds.join(', ');
+  const hasMachineArg = Object.prototype.hasOwnProperty.call(args, EXTERNAL_MCP_TARGET_MACHINE_ARG)
+    && args[EXTERNAL_MCP_TARGET_MACHINE_ARG] !== undefined;
+  if (hasMachineArg) {
+    const rawMachine = args[EXTERNAL_MCP_TARGET_MACHINE_ARG];
+    if (typeof rawMachine !== 'string' || !rawMachine.trim()) {
+      return {
+        ok: false,
+        error: `invalid ${EXTERNAL_MCP_TARGET_MACHINE_ARG} argument for ${toolName}; available nodes: ${availableLabel}`,
+      };
+    }
+    const requested = rawMachine.trim();
+    const matched = targetMachines.filter(
+      (target) => target.nodeId === requested || target.serverId === requested,
+    );
+    if (matched.length === 1) {
+      return { ok: true, targetServerId: matched[0]!.serverId };
+    }
+    if (matched.length > 1) {
+      return {
+        ok: false,
+        error: `ambiguous ${EXTERNAL_MCP_TARGET_MACHINE_ARG} "${requested}" for ${toolName}; available nodes: ${availableLabel}`,
+      };
+    }
+    return {
+      ok: false,
+      error: `unknown ${EXTERNAL_MCP_TARGET_MACHINE_ARG} "${requested}" for ${toolName}; available nodes: ${availableLabel}`,
+    };
+  }
+  if (targetMachines.length === 1) {
+    return { ok: true, targetServerId: targetMachines[0]!.serverId };
+  }
+  return {
+    ok: false,
+    error: `${toolName} is available on multiple controlled nodes; pass "${EXTERNAL_MCP_TARGET_MACHINE_ARG}" with one of: ${availableLabel}`,
+  };
 }
 
 interface LockedRemoteInvocation {
@@ -317,9 +629,9 @@ export function registerMcpToolDiscovery(
   };
 
   const attachLockedInvocationExtra = (extra: unknown, lock: LockedRemoteInvocation): unknown => {
-    const base = extra && typeof extra === 'object' && !Array.isArray(extra)
-      ? { ...(extra as Record<string, unknown>) }
-      : {};
+    const base = cloneExtraPreservingSymbols(extra, {
+      skipSymbols: REMOTE_INVOCATION_LOCK_SKIP_SYMBOLS,
+    });
     Object.defineProperty(base, REMOTE_INVOCATION_LOCK_SYMBOL, {
       value: lock,
       enumerable: false,
@@ -358,7 +670,29 @@ export function registerMcpToolDiscovery(
         if (mode === 'direct') throw new McpError(ErrorCode.InvalidParams, msg);
         return discoveryError('fallback tool arguments failed validation: expected object');
       }
-      const checked = remoteValidator(candidateArgs);
+      let activeValidator = remoteValidator;
+      if (remoteEntry.targetValidators && remoteEntry.targetValidators.size > 0) {
+        const resolved = resolveRemoteTargetServerId(
+          name,
+          remoteEntry.targetMachines,
+          candidateArgs as Record<string, unknown>,
+        );
+        if (!resolved.ok || !resolved.targetServerId) {
+          const detail = resolved.ok ? 'target machine is required' : resolved.error;
+          if (mode === 'direct') {
+            throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for tool ${name}: ${detail}`);
+          }
+          return discoveryError(detail);
+        }
+        const targetValidator = remoteEntry.targetValidators.get(resolved.targetServerId);
+        if (!targetValidator) {
+          const detail = `unknown target schema for ${resolved.targetServerId}`;
+          if (mode === 'direct') throw new McpError(ErrorCode.InvalidParams, detail);
+          return discoveryError(detail);
+        }
+        activeValidator = targetValidator;
+      }
+      const checked = activeValidator(candidateArgs);
       if (!checked.valid) {
         const detail = checked.errorMessage ?? 'schema validation failed';
         if (mode === 'direct') {
@@ -573,7 +907,7 @@ export function registerMcpToolDiscovery(
           for (const [existingName, existingTool] of [...remoteTools.entries()]) {
             const nextDesc = remoteDescriptors.get(existingName);
             const nextFingerprint = nextDesc
-              ? JSON.stringify({ d: nextDesc.description, s: nextDesc.inputSchema })
+              ? computeRemoteToolFingerprint(nextDesc)
               : null;
             if (!nextDesc || remoteToolFingerprints.get(existingName) !== nextFingerprint) {
               if (removeRemoteToolRegistration(existingName, existingTool)) {
@@ -681,14 +1015,13 @@ export function registerMcpToolDiscovery(
         : [];
     const publishedGroupIds = exactGroup && publishedNames.length > 0 ? [exactGroup.id] : [];
 
-    const ensureRemoteProxyRegistered = (toolName: string): void => {
-      if (!options.remoteExtensions) return;
+    const ensureRemoteProxyRegistered = (toolName: string): boolean => {
+      if (!options.remoteExtensions) return false;
       const desc = remoteDescriptors.get(toolName);
-      if (!desc) return;
-      const rawSchema = desc.inputSchema && typeof desc.inputSchema === 'object' && !Array.isArray(desc.inputSchema)
-        ? desc.inputSchema
-        : { type: 'object', properties: {} };
-      const nextFingerprint = JSON.stringify({ d: desc.description, s: rawSchema });
+      if (!desc) return false;
+      const rawSchema = normalizeRemoteSchema(desc);
+      const boundTargetMachines = normalizeTargetMachinesForBinding(desc.targetMachines);
+      const nextFingerprint = computeRemoteToolFingerprint(desc);
       const nextActorKey = resolveAclSelector()?.actorUserId ?? '';
       const boundBinding = activeRemoteBinding ? Object.freeze({ ...activeRemoteBinding }) : undefined;
       const existingEntry = remoteEntries.get(toolName);
@@ -698,7 +1031,7 @@ export function registerMcpToolDiscovery(
           && existingEntry.actorKey === nextActorKey
           && existingEntry.binding?.catalogGeneration === boundBinding?.catalogGeneration
           && existingEntry.binding?.partitionKey === boundBinding?.partitionKey;
-        if (bindingMatches) return;
+        if (bindingMatches) return true;
         const staleTool = existingEntry?.tool ?? tools.get(toolName)!;
         if (remoteTools.has(toolName)) {
           removeRemoteToolRegistration(toolName, staleTool);
@@ -707,7 +1040,24 @@ export function registerMcpToolDiscovery(
           tools.delete(toolName);
         }
       }
-      const validator = new AjvJsonSchemaValidator().getValidator(rawSchema);
+      // Build per-target validators for heterogeneous multi-node schemas BEFORE compiling the
+      // top-level schema so invalid target schemas never leak or preserve a stale registration.
+      let targetValidators: Map<string, ReturnType<AjvJsonSchemaValidator['getValidator']>> | undefined;
+      if (boundTargetMachines?.some((target) => target.inputSchema !== undefined)) {
+        targetValidators = new Map();
+        for (const target of boundTargetMachines) {
+          const tSchema = target.inputSchema ?? rawSchema;
+          const compiledTarget = tryCompileRemoteValidator(tSchema, `${desc.name}@${target.serverId}`);
+          if (!compiledTarget) {
+            return false;
+          }
+          targetValidators.set(target.serverId, compiledTarget);
+        }
+      }
+      const validator = tryCompileRemoteValidator(rawSchema, desc.name);
+      if (!validator) {
+        return false;
+      }
       const registerDynamic = server.registerTool.bind(server) as unknown as (
         name: string,
         config: { description?: string; inputSchema?: z.ZodTypeAny },
@@ -721,6 +1071,8 @@ export function registerMcpToolDiscovery(
         name: desc.name,
         fingerprint: nextFingerprint,
         ...(boundBinding ? { binding: boundBinding } : {}),
+        ...(boundTargetMachines ? { targetMachines: boundTargetMachines } : {}),
+        ...(targetValidators ? { targetValidators } : {}),
         actorKey: nextActorKey,
       });
       registeredRemote = registerDynamic(desc.name, {
@@ -735,6 +1087,14 @@ export function registerMcpToolDiscovery(
         const argRecord = args && typeof args === 'object' && !Array.isArray(args)
           ? args
           : {};
+        const resolvedTarget = resolveRemoteTargetServerId(
+          desc.name,
+          lock.entry.targetMachines,
+          argRecord,
+        );
+        if (!resolvedTarget.ok) {
+          return discoveryError(resolvedTarget.error);
+        }
         const immutableBinding: RemoteMcpExtensionInvokeBinding = {
           ...(lock.entry.binding?.catalogGeneration !== undefined
             ? { catalogGeneration: lock.entry.binding.catalogGeneration }
@@ -746,11 +1106,15 @@ export function registerMcpToolDiscovery(
           isCurrent: () => isLockedInvocationCurrent(lock),
         };
         const resp = await options.remoteExtensions!.invoke(
-          { toolName: desc.name, arguments: argRecord },
+          {
+            toolName: desc.name,
+            arguments: argRecord,
+            ...(resolvedTarget.targetServerId ? { targetServerId: resolvedTarget.targetServerId } : {}),
+          },
           immutableBinding,
         );
         return {
-          content: resp.content,
+          content: appendStructuredContentTextBlock(resp.content, resp.structuredContent),
           ...(resp.structuredContent !== undefined ? { structuredContent: resp.structuredContent } : {}),
           ...(resp.isError !== undefined ? { isError: resp.isError } : {}),
         };
@@ -762,11 +1126,23 @@ export function registerMcpToolDiscovery(
       remoteToolFingerprints.set(desc.name, nextFingerprint);
       remoteRawSchemas.set(desc.name, rawSchema);
       remoteValidators.set(desc.name, validator);
+      return true;
     };
 
     if (shouldPublish) {
+      const failedRemoteNames = new Set<string>();
       for (const name of publishedNames) {
-        ensureRemoteProxyRegistered(name);
+        if (remoteDescriptors.has(name) && !ensureRemoteProxyRegistered(name)) {
+          failedRemoteNames.add(name);
+          revokedByCatalogFailure = true;
+        }
+      }
+      if (failedRemoteNames.size > 0) {
+        for (let i = publishedNames.length - 1; i >= 0; i -= 1) {
+          if (failedRemoteNames.has(publishedNames[i]!)) {
+            publishedNames.splice(i, 1);
+          }
+        }
       }
       if (!staticFullCatalog || publishedNames.length > 0) {
         remoteSelectionGeneration += 1;

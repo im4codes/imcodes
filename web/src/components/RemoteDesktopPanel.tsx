@@ -22,6 +22,7 @@ import {
   REMOTE_DESKTOP_STATE,
   REMOTE_DESKTOP_STOP_ORIGIN,
   REMOTE_DESKTOP_TERMINAL_REASON,
+  isRemoteDesktopExternalDisplayId,
   mapRemoteDesktopVideoPoint,
   type RemoteDesktopNormalizedPoint,
   type RemoteDesktopQualityMode,
@@ -50,6 +51,7 @@ import {
 import { WINDOW_DRAGGING_CLASS } from './window-drag.js';
 import { downloadAttachment, getApiBaseUrl, kvmAtxRequest, kvmMsdRequest, resolveExplicitTargetAccountScope } from '../api.js';
 import { isHttpFileRelayDisabledError } from '../upload-error.js';
+import { doesWsMatchRemoteDesktopHost } from '../ws-target-guard.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
 import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
@@ -86,6 +88,7 @@ import {
   focusRemoteDesktopMobileInput,
   isAppleControllerPlatform,
   isRemoteDesktopActivePasteShortcut,
+  isRemoteDesktopImeComposingKeyEvent,
   remoteDesktopModifierKind,
   mapRemoteDesktopKeyboardEvent,
   readControllerPlatform,
@@ -136,6 +139,7 @@ import {
   type UseQuickDataResult,
 } from './QuickInputPanel.js';
 import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
+import type { PreferredDisplayRequest } from '../remote-desktop-workspace-state.js';
 import { isAikvmOnlyMachine, resolveAikvmCapabilities } from '../remote-desktop-profile.js';
 import { KvmAtxPopover, KvmMsdDrawer, useKvmDeviceControls } from './KvmDeviceControls.js';
 import { KvmRemoteDesktopView } from './KvmRemoteDesktopView.js';
@@ -447,6 +451,31 @@ const TOUCH_TWO_FINGER_CLASSIFY_PX = 8;
 // Matches the virtual-mouse wheel handle's own gain (below), so two-finger
 // scroll on the video and dragging that handle feel the same.
 const TOUCH_TWO_FINGER_SCROLL_GAIN = 8;
+const REMOTE_DESKTOP_WHEEL_DELTA_LIMIT = 10_000;
+const REMOTE_DESKTOP_WHEEL_DELTA_LINE_PX = 40;
+const REMOTE_DESKTOP_WHEEL_DELTA_PAGE_PX = 400;
+
+function clampRemoteDesktopWheelDelta(raw: number, scale: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  const scaled = raw * scale;
+  if (!Number.isFinite(scaled)) {
+    return raw < 0 ? -REMOTE_DESKTOP_WHEEL_DELTA_LIMIT : REMOTE_DESKTOP_WHEEL_DELTA_LIMIT;
+  }
+  return Math.max(-REMOTE_DESKTOP_WHEEL_DELTA_LIMIT, Math.min(REMOTE_DESKTOP_WHEEL_DELTA_LIMIT, scaled));
+}
+
+/** Normalize a browser WheelEvent axis delta into pixel-equivalent units so
+ * line-mode (1) and page-mode (2) wheels scroll remote screens reliably while
+ * pixel-mode (0) trackpad deltas stay exactly 1x and non-finite/overflowing
+ * values are safely sanitized within the protocol range. */
+export function normalizeRemoteDesktopWheelDelta(delta: number, deltaMode: number): number {
+  const scale = deltaMode === 1
+    ? REMOTE_DESKTOP_WHEEL_DELTA_LINE_PX
+    : deltaMode === 2
+      ? REMOTE_DESKTOP_WHEEL_DELTA_PAGE_PX
+      : 1;
+  return clampRemoteDesktopWheelDelta(delta, scale);
+}
 const REMOTE_DESKTOP_CONNECTION_STEPS = [
   'authorize',
   'worker',
@@ -522,6 +551,8 @@ export interface RemoteDesktopPanelProps {
   visible?: boolean;
   /** Only the active ordinary host tab may own keyboard/pointer input. */
   inputActive?: boolean;
+  /** One-shot request to switch to a preferred display ID once it becomes available. */
+  preferredDisplayRequest?: PreferredDisplayRequest;
   onClose(): void;
   /** Clear protected workspace metadata when Server authority is terminally lost. */
   onAuthorityLost?(): void;
@@ -581,6 +612,7 @@ function WebRtcRemoteDesktopPanel({
   active = true,
   visible,
   inputActive = true,
+  preferredDisplayRequest,
   onClose,
   onAuthorityLost,
   zIndex,
@@ -627,6 +659,7 @@ function WebRtcRemoteDesktopPanel({
   }, [kvmToastText]);
   const kvmControls = useKvmDeviceControls({
     serverId: machine.serverId,
+    accountUserId: machine.accountUserId,
     ws,
     msdAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.msd,
     atxAllowedByDevice: aikvmCaps.aikvm && aikvmCaps.atx,
@@ -741,6 +774,8 @@ function WebRtcRemoteDesktopPanel({
   const [autoDpiByDisplayId, setAutoDpiByDisplayId] = useState<Record<string, boolean>>({});
   const [clipboardStatus, setClipboardStatus] = useState<ClipboardStatus>('idle');
   const hostKey = remoteDesktopHostKey(machine);
+  const hostKeyRef = useRef(hostKey);
+  hostKeyRef.current = hostKey;
   const [clipboardSyncEnabled, setClipboardSyncEnabled] = useState<boolean>(() => loadRemoteDesktopClipboardSync());
   const [storedAudio, setStoredAudio] = useState<{
     hostKey: string;
@@ -904,6 +939,24 @@ function WebRtcRemoteDesktopPanel({
   useKeyboardLock(insideFullscreen && snapshot.inputEnabled);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mobileTextInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const desktopExternalImeInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const desktopExternalImeComposingRef = useRef(false);
+  const desktopExternalImeLastCompositionRef = useRef<{ value: string; at: number } | null>(null);
+  const desktopExternalImeActiveRef = useRef(false);
+  const previousDesktopExternalImeActiveRef = useRef(false);
+  const previousSnapshotStateRef = useRef(snapshot.state);
+  const snapshotStateRef = useRef(snapshot.state);
+  snapshotStateRef.current = snapshot.state;
+  const stageFocusedRef = useRef(false);
+  const pendingDesktopFocusRestoreRef = useRef(false);
+  const lastDesktopPointerTypeRef = useRef<string>('mouse');
+  const DESKTOP_EXTERNAL_IME_DEDUPE_MS = 200;
+  const selectedDisplay = snapshot.displays.find((display) => display.id === snapshot.selectedDisplayId);
+  const isExternalDisplaySelected = isRemoteDesktopExternalDisplayId(selectedDisplay?.id ?? snapshot.selectedDisplayId);
+  const desktopExternalImeActive = snapshot.inputEnabled
+    && !mobileTextOpen
+    && isExternalDisplaySelected;
+  desktopExternalImeActiveRef.current = desktopExternalImeActive;
   // The node can filter and order a directory itself (so a folder with
   // thousands of files sorts by what is really newest, not by the first 512
   // names). Without it the listing is plain and the browser works with it.
@@ -1008,6 +1061,8 @@ function WebRtcRemoteDesktopPanel({
   const commandChordKeysRef = useRef(0);
   const swallowedCommandChordsRef = useRef(0);
   const browserShortcutHintShownRef = useRef(false);
+  const browserShortcutHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mobileInputFocusCancelRef = useRef<(() => void) | null>(null);
   const forwardedCommandCodesRef = useRef(new Set<string>());
   const suppressedCommandCodesRef = useRef(new Set<string>());
   const syntheticCommandControlRef = useRef(false);
@@ -1016,6 +1071,7 @@ function WebRtcRemoteDesktopPanel({
   const forwardedCutShortcutAtRef = useRef(0);
   const forwardedPasteShortcutAtRef = useRef(0);
   const consumedClipboardKeyCodesRef = useRef(new Set<string>());
+  const nativePasteKeyCodesRef = useRef(new Set<string>());
   const forwardedRemoteKeyCodesRef = useRef(new Set<string>());
   // Keys whose press was tapped on the remote as a translated shortcut; their
   // release has nothing left to deliver.
@@ -1328,6 +1384,37 @@ function WebRtcRemoteDesktopPanel({
     clientRef.current?.setClipboardSync?.(clipboardSyncEnabled);
   }, [clipboardSyncEnabled, hostKey, inputActive, machine.serverId, manager]);
 
+  const handledPreferredDisplayTokenRef = useRef<number>(0);
+  useEffect(() => {
+    const req = preferredDisplayRequest;
+    if (!req || req.token <= handledPreferredDisplayTokenRef.current) return;
+    if (!inputActive) return;
+    const client = clientRef.current;
+    if (!client) return;
+    const target = snapshot.displays.find((display) => display.id === req.displayId && display.available);
+    if (!target) return;
+    if (snapshot.selectedDisplayId === req.displayId) {
+      handledPreferredDisplayTokenRef.current = req.token;
+      return;
+    }
+    const dispatched = client.selectDisplay(req.displayId);
+    // Mark handled once dispatched or once control input is already active so a
+    // rejected request cannot loop on subsequent topology refreshes; a new explicit
+    // click allocates a higher token and retries cleanly.
+    if (dispatched || snapshot.inputEnabled) {
+      handledPreferredDisplayTokenRef.current = req.token;
+    }
+  }, [
+    preferredDisplayRequest,
+    inputActive,
+    hostKey,
+    machine.serverId,
+    manager,
+    snapshot.displays,
+    snapshot.selectedDisplayId,
+    snapshot.inputEnabled,
+  ]);
+
   const attemptAudioPlay = useCallback((
     el: HTMLAudioElement | null,
     options?: { deferPreStreamAbort?: boolean; stream?: MediaStream | null },
@@ -1380,7 +1467,7 @@ function WebRtcRemoteDesktopPanel({
     const el = audioRef.current;
     if (!el) return;
     const nextStream = snapshot.audioStream ?? null;
-    const shouldMute = !audioEnabled || remoteVoiceOpen;
+    const shouldMute = !audioEnabled || remoteVoiceOpen || !isSurfaceVisible;
     if (shouldMute) {
       el.muted = true;
       if (!el.paused) el.pause?.();
@@ -1403,7 +1490,14 @@ function WebRtcRemoteDesktopPanel({
       }
       setAudioBlocked(false);
     }
-  }, [attemptAudioPlay, audioEnabled, audioVolume, remoteVoiceOpen, snapshot.audioStream]);
+  }, [attemptAudioPlay, audioEnabled, audioVolume, isSurfaceVisible, remoteVoiceOpen, snapshot.audioStream]);
+
+  useEffect(() => () => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.pause?.();
+    if (el.srcObject !== null) el.srcObject = null;
+  }, []);
 
   const invalidatePendingClipboardWrites = useCallback(() => {
     clipboardWriteEpochRef.current += 1;
@@ -1592,9 +1686,20 @@ function WebRtcRemoteDesktopPanel({
   }, [quickInputOpen]);
 
   useEffect(() => {
+    if (isSurfaceVisible && inputActive) return;
+    setQualityCustomOpen(false);
+    setToolsTrayOpen(false);
+    setDisplayModeMenu(null);
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = null;
+  }, [isSurfaceVisible, inputActive]);
+
+  useEffect(() => {
     quickInputBindingRef.current = null;
     quickInputSentRef.current = false;
     setQuickInputOpen(false);
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = null;
   }, [hostKey]);
 
   useEffect(() => {
@@ -1669,6 +1774,12 @@ function WebRtcRemoteDesktopPanel({
       clearTimeout(suppressDisplayTabClickTimerRef.current);
       suppressDisplayTabClickTimerRef.current = null;
     }
+    if (browserShortcutHintTimerRef.current) {
+      clearTimeout(browserShortcutHintTimerRef.current);
+      browserShortcutHintTimerRef.current = null;
+    }
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = null;
   }, []);
 
   // A refused layout command is the only outcome the picture cannot show: the
@@ -1974,6 +2085,7 @@ function WebRtcRemoteDesktopPanel({
   const releaseInputState = () => {
     translatedKeyCodesRef.current.clear();
     consumedClipboardKeyCodesRef.current.clear();
+    nativePasteKeyCodesRef.current.clear();
     forwardedRemoteKeyCodesRef.current.clear();
     forwardedCommandCodesRef.current.clear();
     suppressedCommandCodesRef.current.clear();
@@ -1997,11 +2109,13 @@ function WebRtcRemoteDesktopPanel({
   };
 
   useEffect(() => {
+    if (!isSurfaceVisible) return;
     const refresh = () => {
       invalidatePointerGeometryCache();
       setViewportGeometryRevision((current) => current + 1);
     };
     const invalidate = () => invalidatePointerGeometryCache();
+    invalidate();
     const observer = typeof ResizeObserver === 'function'
       ? new ResizeObserver(refresh)
       : null;
@@ -2062,7 +2176,7 @@ function WebRtcRemoteDesktopPanel({
       window.removeEventListener('transitionend', invalidate, true);
       window.removeEventListener('animationend', invalidate, true);
     };
-  }, [invalidatePointerGeometryCache, videoSurfaceKey]);
+  }, [invalidatePointerGeometryCache, isSurfaceVisible, videoSurfaceKey]);
 
   useEffect(() => {
     invalidatePointerGeometryCache();
@@ -2188,6 +2302,8 @@ function WebRtcRemoteDesktopPanel({
 
   useEffect(() => {
     const release = () => {
+      pendingDesktopFocusRestoreRef.current = false;
+      stageFocusedRef.current = false;
       setStageFocused(false);
       releaseInputState();
     };
@@ -2212,20 +2328,50 @@ function WebRtcRemoteDesktopPanel({
   }, [clearSurfaceRecoveryCheck, runSurfaceRecovery]);
 
   useEffect(() => {
-    if (typeof document !== 'undefined' && stageRef.current && document.activeElement === stageRef.current) {
+    if (typeof document !== 'undefined' && isDesktopInputFocused()) {
+      stageFocusedRef.current = true;
       setStageFocused(true);
     }
   }, [snapshot.inputEnabled, isSurfaceVisible]);
 
   useEffect(() => {
-    const shouldCapture = stageFocused && snapshot.inputEnabled && isSurfaceVisible;
+    if (
+      typeof document === 'undefined'
+      || (
+        snapshot.state !== REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY
+        && !pendingDesktopFocusRestoreRef.current
+        && !stageFocused
+      )
+    ) {
+      return;
+    }
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (target !== stageRef.current && target !== desktopExternalImeInputRef.current) {
+        pendingDesktopFocusRestoreRef.current = false;
+        if (stageFocusedRef.current) {
+          stageFocusedRef.current = false;
+          setStageFocused(false);
+          releaseInputState();
+        }
+      }
+    };
+    document.addEventListener('focusin', onFocusIn, true);
+    return () => document.removeEventListener('focusin', onFocusIn, true);
+  }, [snapshot.state, snapshot.inputEnabled, desktopExternalImeActive, stageFocused]);
+
+  useEffect(() => {
+    const shouldCapture = stageFocused
+      && isDesktopInputFocused()
+      && snapshot.inputEnabled
+      && isSurfaceVisible;
     if (shouldCapture === remoteDesktopCaptureSentRef.current) return;
     remoteDesktopCaptureSentRef.current = shouldCapture;
     const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
     if (typeof setCapture === 'function') {
       void Promise.resolve(setCapture(shouldCapture)).catch(() => {});
     }
-  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused]);
+  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused, desktopExternalImeActive]);
 
   useEffect(() => () => {
     if (remoteDesktopCaptureSentRef.current) {
@@ -2882,18 +3028,34 @@ function WebRtcRemoteDesktopPanel({
    * the remote scrolls down (revealing what is below), like scrolling a
    * page directly with a finger rather than a trackpad's inverted wheel. */
   const sendTwoFingerScroll = (gesture: TouchTwoFingerGesture, center: TouchPoint) => {
+    if (!snapshot.inputEnabled) {
+      gesture.lastCenter = center;
+      return;
+    }
     const dx = center.x - gesture.lastCenter.x;
     const dy = center.y - gesture.lastCenter.y;
-    gesture.lastCenter = center;
-    if (!snapshot.inputEnabled || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5)) return;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+      gesture.lastCenter = center;
+      return;
+    }
+    // Keep lastCenter intact across sub-threshold frames so slow 120Hz
+    // two-finger drags accumulate until crossing 0.5px instead of dropping.
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
     const geometry = readPointerGeometry();
-    if (!geometry.stageRect) return;
+    if (!geometry.stageRect) {
+      gesture.lastCenter = center;
+      return;
+    }
     const clientPt = stageLocalCssToClientPoint(center.x, center.y, geometry.stageRect, geometry.metrics);
     const normalized = normalizedClientPoint(clientPt.x, clientPt.y, geometry);
-    if (!normalized) return;
+    if (!normalized) {
+      gesture.lastCenter = center;
+      return;
+    }
+    gesture.lastCenter = center;
     clientRef.current?.wheel(
-      -dx * TOUCH_TWO_FINGER_SCROLL_GAIN,
-      -dy * TOUCH_TWO_FINGER_SCROLL_GAIN,
+      clampRemoteDesktopWheelDelta(-dx, TOUCH_TWO_FINGER_SCROLL_GAIN),
+      clampRemoteDesktopWheelDelta(-dy, TOUCH_TWO_FINGER_SCROLL_GAIN),
       normalized.x,
       normalized.y,
     );
@@ -3171,6 +3333,7 @@ function WebRtcRemoteDesktopPanel({
   }, [normalizedClientPoint]);
 
   useEffect(() => {
+    if (!isSurfaceVisible || !inputActive || !snapshot.inputEnabled) return;
     const onWindowMouseMove = (event: globalThis.MouseEvent) => {
       sendDesktopPointerMove(event.clientX, event.clientY, 'window-mouse');
     };
@@ -3193,7 +3356,7 @@ function WebRtcRemoteDesktopPanel({
       window.removeEventListener('mousemove', onWindowMouseMove, true);
       window.removeEventListener('pointermove', onWindowPointerMove, true);
     };
-  }, [sendDesktopPointerMove]);
+  }, [inputActive, isSurfaceVisible, sendDesktopPointerMove, snapshot.inputEnabled]);
 
   const onStagePointerMove = (event: PointerEvent) => {
     if (event.pointerType === 'touch') {
@@ -3278,10 +3441,11 @@ function WebRtcRemoteDesktopPanel({
     browserShortcutHintShownRef.current = true;
     const id = Date.now();
     setControlNotice({ id, text: t('remote_desktop.browser_shortcut_hint') });
-    setTimeout(
-      () => setControlNotice((current) => (current?.id === id ? null : current)),
-      CONTROL_NOTICE_MS,
-    );
+    if (browserShortcutHintTimerRef.current) clearTimeout(browserShortcutHintTimerRef.current);
+    browserShortcutHintTimerRef.current = setTimeout(() => {
+      browserShortcutHintTimerRef.current = null;
+      setControlNotice((current) => (current?.id === id ? null : current));
+    }, CONTROL_NOTICE_MS);
   };
 
   const releaseSyntheticCommandControl = (altKey: boolean) => {
@@ -3325,20 +3489,157 @@ function WebRtcRemoteDesktopPanel({
     const metaKey = modifier('Meta', event.metaKey);
     const controlAsCommand = !commandBridge.appleController && targetPlatform === 'macos';
     client.reconcileModifiers({
-      control: commandBridge.translateToControl ? metaKey : !controlAsCommand && ctrlKey,
+      control: commandBridge.translateToControl
+        ? (ctrlKey || metaKey)
+        : (!controlAsCommand && ctrlKey),
       alt: altKey,
       shift: shiftKey,
-      // Keep the controller's physical Meta state separate from the target
-      // platform mapping so Cmd+E can be healed even when it becomes Ctrl+E
-      // on a Windows/Linux target.
-      meta: metaKey,
+      // Keep the controller's physical Meta state (and Win/Linux Ctrl when
+      // mapped to Command on macOS) held across chords and clicks.
+      meta: controlAsCommand ? (ctrlKey || metaKey) : metaKey,
     }, exceptCode);
   };
 
+  const resetDesktopExternalImeState = (input = desktopExternalImeInputRef.current) => {
+    desktopExternalImeComposingRef.current = false;
+    desktopExternalImeLastCompositionRef.current = null;
+    if (input) input.value = '';
+  };
+
+  const isDesktopInputFocused = (): boolean => {
+    if (typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    return Boolean(
+      active
+      && (active === stageRef.current || active === desktopExternalImeInputRef.current),
+    );
+  };
+
+  const isDesktopFocusRestoreEligible = (): boolean => {
+    if (typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    return active === null
+      || active === document.body
+      || active === stageRef.current
+      || active === desktopExternalImeInputRef.current;
+  };
+
+  const focusDesktopInputTarget = (pointerType?: string) => {
+    if (keepMobileKeyboardFocus()) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const isTouch = pointerType === 'touch'
+      || (
+        pointerType === undefined
+        && lastDesktopPointerTypeRef.current === 'touch'
+        && active !== desktopExternalImeInputRef.current
+      );
+    const target = !isTouch && desktopExternalImeActiveRef.current && desktopExternalImeInputRef.current
+      ? desktopExternalImeInputRef.current
+      : stageRef.current;
+    target?.focus({ preventScroll: true });
+  };
+
+  const submitDesktopExternalImeText = (value: string) => {
+    const client = clientRef.current;
+    if (!client || !snapshot.inputEnabled || !value) return;
+    const { text, enter } = splitRemoteDesktopMobileTextEnter(value);
+    if (text) client.text(text);
+    if (enter) {
+      sendRemoteDesktopChord(
+        [{ code: 'Enter', key: 'Enter' }],
+        (code, key, down, repeat, modifiers) => client.key(code, key, down, repeat, modifiers),
+        () => client.releaseAll(),
+      );
+    }
+  };
+
+  useEffect(() => {
+    const wasActive = previousDesktopExternalImeActiveRef.current;
+    const wasState = previousSnapshotStateRef.current;
+    previousDesktopExternalImeActiveRef.current = desktopExternalImeActive;
+    previousSnapshotStateRef.current = snapshot.state;
+
+    if (snapshot.state === REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY) {
+      if (wasState !== REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY) {
+        const wasFocused = stageFocusedRef.current || isDesktopInputFocused();
+        if (wasFocused && !mobileTextOpen && isSurfaceVisible) {
+          pendingDesktopFocusRestoreRef.current = true;
+        }
+      }
+      if (wasActive && !desktopExternalImeActive) {
+        resetDesktopExternalImeState();
+      }
+      if (!isDesktopInputFocused() && stageFocusedRef.current) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+      }
+      return;
+    }
+
+    if (!snapshot.inputEnabled || mobileTextOpen || !isSurfaceVisible) {
+      pendingDesktopFocusRestoreRef.current = false;
+      if (wasActive) {
+        resetDesktopExternalImeState();
+      }
+      if (stageFocusedRef.current && (!isDesktopInputFocused() || !snapshot.inputEnabled || mobileTextOpen || !isSurfaceVisible)) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+        if (wasActive && snapshot.inputEnabled) {
+          releaseInputState();
+        }
+      }
+      return;
+    }
+
+    if (pendingDesktopFocusRestoreRef.current) {
+      const canRestore = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
+        || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
+      pendingDesktopFocusRestoreRef.current = false;
+      if (canRestore) {
+        resetDesktopExternalImeState();
+        if (isDesktopFocusRestoreEligible()) {
+          focusDesktopInputTarget();
+          const nowFocused = isDesktopInputFocused();
+          stageFocusedRef.current = nowFocused;
+          setStageFocused(nowFocused);
+        } else {
+          stageFocusedRef.current = false;
+          setStageFocused(false);
+        }
+        return;
+      }
+      if (!isDesktopInputFocused() && stageFocusedRef.current) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+      }
+    }
+
+    if (wasActive === desktopExternalImeActive) return;
+    resetDesktopExternalImeState();
+    const wasFocused = stageFocusedRef.current || isDesktopInputFocused();
+    if (!wasFocused || !isDesktopFocusRestoreEligible()) {
+      if (!isDesktopInputFocused() && stageFocusedRef.current) {
+        stageFocusedRef.current = false;
+        setStageFocused(false);
+      }
+      return;
+    }
+    releaseInputState();
+    focusDesktopInputTarget();
+    const nowFocused = isDesktopInputFocused();
+    stageFocusedRef.current = nowFocused;
+    setStageFocused(nowFocused);
+  }, [desktopExternalImeActive, isSurfaceVisible, mobileTextOpen, snapshot.inputEnabled, snapshot.state]);
+
   const onPointerButton = (event: PointerEvent, down: boolean) => {
+    lastDesktopPointerTypeRef.current = event.pointerType || 'mouse';
     reconcileBrowserModifiers(event);
     if (down && snapshot.inputEnabled && !keepMobileKeyboardFocus()) {
-      stageRef.current?.focus({ preventScroll: true });
+      if (event.pointerType === 'touch') {
+        stageRef.current?.focus({ preventScroll: true });
+      } else {
+        focusDesktopInputTarget(event.pointerType);
+      }
     }
     if (event.pointerType === 'touch') {
       if (down) onTouchDown(event);
@@ -3457,7 +3758,12 @@ function WebRtcRemoteDesktopPanel({
     const point = normalizedPoint(event);
     if (!point) return;
     event.preventDefault();
-    clientRef.current?.wheel(event.deltaX, event.deltaY, point.x, point.y);
+    // Read deltaMode before deltaX/deltaY so browsers never mix units.
+    const deltaMode = event.deltaMode;
+    const deltaX = normalizeRemoteDesktopWheelDelta(event.deltaX, deltaMode);
+    const deltaY = normalizeRemoteDesktopWheelDelta(event.deltaY, deltaMode);
+    if (deltaX === 0 && deltaY === 0) return;
+    clientRef.current?.wheel(deltaX, deltaY, point.x, point.y);
   };
 
   const onKey = (event: KeyboardEvent, down: boolean) => {
@@ -3494,11 +3800,19 @@ function WebRtcRemoteDesktopPanel({
       event.preventDefault();
       return;
     }
+    if (!down && nativePasteKeyCodesRef.current.delete(event.code)) {
+      return;
+    }
+    if (down && event.repeat && nativePasteKeyCodesRef.current.has(event.code)) {
+      return;
+    }
     const keepForwardedRemoteKey = !down
       ? forwardedRemoteKeyCodesRef.current.delete(event.code)
       : event.repeat && forwardedRemoteKeyCodesRef.current.has(event.code);
     if (down && !event.repeat) {
       consumedClipboardKeyCodesRef.current.delete(event.code);
+      nativePasteKeyCodesRef.current.delete(event.code);
+      translatedKeyCodesRef.current.delete(event.code);
       forwardedRemoteKeyCodesRef.current.delete(event.code);
     }
     if (!keepForwardedRemoteKey) {
@@ -3538,6 +3852,7 @@ function WebRtcRemoteDesktopPanel({
         //    onPaste below) avoids that callout entirely.
         // Not forwarding the keystroke to the remote either way keeps it from
         // pasting its own clipboard on top once this one lands.
+        if (down) nativePasteKeyCodesRef.current.add(event.code);
         return;
       }
       if (clipboardShortcut) commandChordKeysRef.current += 1;
@@ -3677,7 +3992,7 @@ function WebRtcRemoteDesktopPanel({
       const context = quickInputContextRef.current;
       if (!context.active || !context.inputActive) return;
       if (sent && hasQuickInputAuthority(clientRef.current)) {
-        stageRef.current?.focus({ preventScroll: true });
+        focusDesktopInputTarget();
       } else {
         quickInputTriggerRef.current?.querySelector<HTMLButtonElement>('button')
           ?.focus({ preventScroll: true });
@@ -3691,9 +4006,53 @@ function WebRtcRemoteDesktopPanel({
     if (sent) {
       lastLocalPastedRef.current = { text, at: Date.now() };
       invalidatePendingClipboardWrites();
-      stageRef.current?.focus({ preventScroll: true });
+      focusDesktopInputTarget();
     }
     return sent;
+  };
+
+  const onStageCopy = (event: ClipboardEvent) => {
+    if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+    commandChordKeysRef.current += 1;
+    event.preventDefault();
+    if (Date.now() - forwardedCopyShortcutAtRef.current < 750) {
+      forwardedCopyShortcutAtRef.current = 0;
+      return;
+    }
+    void copyRemoteSelection();
+  };
+
+  const onStageCut = (event: ClipboardEvent) => {
+    if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+    commandChordKeysRef.current += 1;
+    event.preventDefault();
+    if (Date.now() - forwardedCutShortcutAtRef.current < 750) {
+      forwardedCutShortcutAtRef.current = 0;
+      return;
+    }
+    void cutRemoteSelection();
+  };
+
+  const onStagePaste = (event: ClipboardEvent) => {
+    if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
+    if (Date.now() - forwardedPasteShortcutAtRef.current < 750) {
+      forwardedPasteShortcutAtRef.current = 0;
+      event.preventDefault();
+      return;
+    }
+    const text = event.clipboardData?.getData('text/plain') ?? '';
+    if (sendPastedText(text)) {
+      event.preventDefault();
+      setClipboardStatus('pasted');
+      return;
+    }
+    const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+    const hasClipboardRead = typeof pcAppReadText === 'function'
+      || typeof navigator.clipboard?.readText === 'function';
+    if (!text && hasClipboardRead) {
+      event.preventDefault();
+      void pasteLocalClipboard();
+    }
   };
 
   const toggleClipboardSync = () => {
@@ -3773,29 +4132,52 @@ function WebRtcRemoteDesktopPanel({
   };
 
   const copyRemoteSelection = async (): Promise<boolean> => {
-    if (!snapshot.inputEnabled) return false;
+    const originatingClient = clientRef.current;
+    if (!originatingClient || !snapshot.inputEnabled) return false;
+    const originatingHostKey = hostKey;
+    const originatingEpoch = originatingClient.current().inputEpoch;
+    const originatingClipboardEpoch = clipboardWriteEpochRef.current;
+    const isStale = () => {
+      if (clientRef.current !== originatingClient) return true;
+      if (hostKeyRef.current !== originatingHostKey) return true;
+      if (clipboardWriteEpochRef.current !== originatingClipboardEpoch) return true;
+      const current = originatingClient.current();
+      return !current.inputEnabled
+        || current.mode !== REMOTE_DESKTOP_ACCESS_MODE.CONTROL
+        || current.inputEpoch !== originatingEpoch;
+    };
     setClipboardStatus('copying');
     // Engage the clipboard with the promise, inside the tap. Waiting for the
     // remote machine to answer and only then writing is refused on iOS, where
-    // the write is only allowed while the tap still counts.
-    const pending = Promise.resolve(clientRef.current?.requestRemoteClipboard())
-      .then((text) => text ?? '');
+    // the write is only allowed while the tap still counts. Reject inside the
+    // promise when stale so copyToClipboardWhenReady never writes old text or
+    // overwrites the local clipboard with an empty string.
+    const pending = Promise.resolve(originatingClient.requestRemoteClipboard())
+      .then((text) => {
+        if (isStale()) throw new Error('clipboard_copy_stale');
+        return text ?? '';
+      });
     const copied = new Promise<boolean>((resolve) => {
       copyToClipboardWhenReady(pending, () => resolve(true), () => resolve(false));
     });
     try {
       const text = await pending;
+      if (isStale()) {
+        await copied;
+        return false;
+      }
       if (!text) {
         await copied;
-        setClipboardStatus('empty');
+        if (!isStale()) setClipboardStatus('empty');
         return false;
       }
       const ok = await copied;
+      if (isStale()) return false;
       setClipboardStatus(ok ? 'copied' : 'failed');
       return ok;
     } catch {
       await copied;
-      setClipboardStatus('failed');
+      if (!isStale()) setClipboardStatus('failed');
       return false;
     }
   };
@@ -3888,6 +4270,8 @@ function WebRtcRemoteDesktopPanel({
   };
 
   const sendFile = async (file: File) => {
+    const initiatedAccountUserId = machine.accountUserId?.trim() || null;
+    const transferWs = doesWsMatchRemoteDesktopHost(ws, machine.serverId, initiatedAccountUserId, null) ? ws : null;
     const id = crypto.randomUUID();
     const controller = new AbortController();
     transferControllersRef.current.set(id, controller);
@@ -3907,8 +4291,9 @@ function WebRtcRemoteDesktopPanel({
     setTransferError(null);
     try {
       await uploadFileWithDirectFallback({
-        ws: ws?.targetsServer(machine.serverId) ? ws : null,
+        ws: transferWs,
         serverId: machine.serverId,
+        accountUserId: initiatedAccountUserId,
         file,
         ...(supportsDirectoryTransfer && destinationDirectory ? { destinationDirectory } : {}),
         signal: controller.signal,
@@ -4123,7 +4508,8 @@ function WebRtcRemoteDesktopPanel({
       (code, key, down, repeat, modifiers) => client.key(code, key, down, repeat, modifiers),
       () => client.releaseAll(),
     );
-    focusRemoteDesktopMobileInput(mobileTextInputRef.current);
+    mobileInputFocusCancelRef.current?.();
+    mobileInputFocusCancelRef.current = focusRemoteDesktopMobileInput(mobileTextInputRef.current);
   };
 
   /**
@@ -4167,6 +4553,8 @@ function WebRtcRemoteDesktopPanel({
 
   useEffect(() => {
     if (!mobileTextOpen || !snapshot.inputEnabled) {
+      mobileInputFocusCancelRef.current?.();
+      mobileInputFocusCancelRef.current = null;
       if (voiceSendFrameRef.current !== null) {
         cancelAnimationFrame(voiceSendFrameRef.current);
         voiceSendFrameRef.current = null;
@@ -4189,11 +4577,18 @@ function WebRtcRemoteDesktopPanel({
     // file-handle creation keeps the initiating machine owner, while still re-evaluating
     // unannotated primary targets at send time if multi-account routing activates mid-flight.
     const initiatedAccountUserId = machine.accountUserId;
+    const companionAccountUserId = initiatedAccountUserId?.trim() || null;
     const initiatedAccountScope = resolveExplicitTargetAccountScope(
       initiatedAccountUserId,
       Boolean(machine.accountBadge),
     );
-    const transferWs = ws?.targetsServer(machine.serverId) ? ws : null;
+    const transferWs = doesWsMatchRemoteDesktopHost(ws, machine.serverId, initiatedAccountUserId, null) ? ws : null;
+    if (companionAccountUserId && !transferWs) {
+      // Companion HTTP/R2 download endpoints cannot express a companion accountUserId;
+      // fail closed instead of downloading with primary account credentials.
+      setTransferError(t('remote_desktop.file_transfer_failed'));
+      return;
+    }
     let destination: DirectPreviewDownloadDestination | null = null;
     if (transferWs) {
       try {
@@ -4233,10 +4628,13 @@ function WebRtcRemoteDesktopPanel({
         await downloadPreviewWithDirectFallback({
           ws: transferWs,
           serverId: machine.serverId,
+          accountUserId: companionAccountUserId,
           previewHandle: attachment.id,
           suggestedName: path.split(/[/\\]/).pop() || undefined,
           destination,
-          httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal, { skipR2Fallback: true }),
+          ...(companionAccountUserId ? {} : {
+            httpFallback: () => downloadAttachment(machine.serverId, attachment.id, undefined, controller.signal, { skipR2Fallback: true }),
+          }),
           signal: controller.signal,
           onMode: (transport) => {
             if (transport === FILE_DOWNLOAD_TRANSPORT_MODE.BROWSER) handedOffToBrowser = true;
@@ -4381,7 +4779,6 @@ function WebRtcRemoteDesktopPanel({
 
   const connected = snapshot.state === REMOTE_DESKTOP_STATE.DIRECT
     || snapshot.state === REMOTE_DESKTOP_STATE.RELAYED;
-  const selectedDisplay = snapshot.displays.find((display) => display.id === snapshot.selectedDisplayId);
   const currentStreamPresented = Boolean(snapshot.stream
     && mediaPresented
     && videoRef.current?.srcObject === snapshot.stream);
@@ -5091,7 +5488,14 @@ function WebRtcRemoteDesktopPanel({
           class={`remote-desktop-stage is-${viewScale} ${snapshot.inputEnabled ? 'is-controlling' : 'is-viewing'}${keyboardFitSize && viewScale === 'fit' ? ' is-keyboard-locked' : ''}`}
           data-target-platform={targetPlatform ?? undefined}
           aria-busy={mediaRecovering || undefined}
-          tabIndex={snapshot.inputEnabled ? 0 : -1}
+          tabIndex={desktopExternalImeActive ? -1 : (snapshot.inputEnabled ? 0 : -1)}
+          onMouseDown={(event) => {
+            if (!desktopExternalImeActive || keepMobileKeyboardFocus() || lastDesktopPointerTypeRef.current === 'touch') {
+              return;
+            }
+            event.preventDefault();
+            focusDesktopInputTarget('mouse');
+          }}
           onPointerMove={onStagePointerMove}
           onMouseMove={onStageMouseMove}
           onMouseEnter={onStageMouseMove}
@@ -5133,11 +5537,22 @@ function WebRtcRemoteDesktopPanel({
           onKeyDown={(event) => onKey(event, true)}
           onKeyUp={(event) => onKey(event, false)}
           onFocus={(event) => {
-            if (event.target === event.currentTarget) {
+            if (event.target === event.currentTarget || event.target === desktopExternalImeInputRef.current) {
+              stageFocusedRef.current = true;
               setStageFocused(true);
             }
           }}
-          onBlur={() => {
+          onBlur={(event) => {
+            const nextTarget = (event as FocusEvent).relatedTarget;
+            if (nextTarget && nextTarget === desktopExternalImeInputRef.current) {
+              return;
+            }
+            if (!nextTarget && snapshotStateRef.current === REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY && stageFocusedRef.current) {
+              pendingDesktopFocusRestoreRef.current = true;
+            } else {
+              pendingDesktopFocusRestoreRef.current = false;
+            }
+            stageFocusedRef.current = false;
             setStageFocused(false);
             releaseCapturedInput();
           }}
@@ -5147,48 +5562,125 @@ function WebRtcRemoteDesktopPanel({
           onCompositionEnd={(event) => {
             if (snapshot.inputEnabled) clientRef.current?.text((event as CompositionEvent).data);
           }}
-          onCopy={(event) => {
-            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
-            commandChordKeysRef.current += 1;
-            event.preventDefault();
-            if (Date.now() - forwardedCopyShortcutAtRef.current < 750) {
-              forwardedCopyShortcutAtRef.current = 0;
-              return;
-            }
-            void copyRemoteSelection();
-          }}
-          onCut={(event) => {
-            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
-            commandChordKeysRef.current += 1;
-            event.preventDefault();
-            if (Date.now() - forwardedCutShortcutAtRef.current < 750) {
-              forwardedCutShortcutAtRef.current = 0;
-              return;
-            }
-            void cutRemoteSelection();
-          }}
-          onPaste={(event) => {
-            if (!snapshot.inputEnabled || !clipboardSyncEnabled) return;
-            if (Date.now() - forwardedPasteShortcutAtRef.current < 750) {
-              forwardedPasteShortcutAtRef.current = 0;
-              event.preventDefault();
-              return;
-            }
-            const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
-            if (sendPastedText(text)) {
-              event.preventDefault();
-              setClipboardStatus('pasted');
-              return;
-            }
-            const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
-            const hasClipboardRead = typeof pcAppReadText === 'function'
-              || typeof navigator.clipboard?.readText === 'function';
-            if (!text && hasClipboardRead) {
-              event.preventDefault();
-              void pasteLocalClipboard();
-            }
-          }}
+          onCopy={(event) => onStageCopy(event as ClipboardEvent)}
+          onCut={(event) => onStageCut(event as ClipboardEvent)}
+          onPaste={(event) => onStagePaste(event as ClipboardEvent)}
         >
+          {desktopExternalImeActive && (
+            <textarea
+              ref={desktopExternalImeInputRef}
+              class="remote-desktop-external-ime-input"
+              rows={1}
+              tabIndex={0}
+              aria-hidden="true"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellcheck={false}
+              onFocus={(event) => {
+                event.stopPropagation();
+                stageFocusedRef.current = true;
+                setStageFocused(true);
+              }}
+              onBlur={(event) => {
+                event.stopPropagation();
+                resetDesktopExternalImeState(event.currentTarget as HTMLTextAreaElement);
+                const nextTarget = (event as FocusEvent).relatedTarget;
+                if (nextTarget && nextTarget === stageRef.current) {
+                  return;
+                }
+                if (!nextTarget && snapshotStateRef.current === REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY && stageFocusedRef.current) {
+                  pendingDesktopFocusRestoreRef.current = true;
+                } else {
+                  pendingDesktopFocusRestoreRef.current = false;
+                }
+                stageFocusedRef.current = false;
+                setStageFocused(false);
+                releaseCapturedInput();
+              }}
+              onCompositionStart={(event) => {
+                event.stopPropagation();
+                desktopExternalImeComposingRef.current = true;
+                desktopExternalImeLastCompositionRef.current = null;
+              }}
+              onCompositionEnd={(event) => {
+                event.stopPropagation();
+                desktopExternalImeComposingRef.current = false;
+                const input = event.currentTarget as HTMLTextAreaElement;
+                const committed = (event as CompositionEvent).data || input.value;
+                input.value = '';
+                if (!snapshot.inputEnabled || !committed) {
+                  desktopExternalImeLastCompositionRef.current = null;
+                  return;
+                }
+                desktopExternalImeLastCompositionRef.current = { value: committed, at: Date.now() };
+                submitDesktopExternalImeText(committed);
+              }}
+              onBeforeInput={(event) => {
+                const inputType = (event as InputEvent).inputType;
+                if (inputType === 'insertFromPaste' || inputType === 'insertFromDrop') {
+                  event.stopPropagation();
+                  event.preventDefault();
+                }
+              }}
+              onInput={(event) => {
+                event.stopPropagation();
+                const input = event.currentTarget as HTMLTextAreaElement;
+                if (desktopExternalImeComposingRef.current || Boolean((event as InputEvent).isComposing)) {
+                  return;
+                }
+                const value = input.value;
+                input.value = '';
+                if (!snapshot.inputEnabled || !value) return;
+                const last = desktopExternalImeLastCompositionRef.current;
+                desktopExternalImeLastCompositionRef.current = null;
+                if (last && last.value === value && Date.now() - last.at < DESKTOP_EXTERNAL_IME_DEDUPE_MS) {
+                  return;
+                }
+                submitDesktopExternalImeText(value);
+              }}
+              onKeyDown={(event) => {
+                if (isRemoteDesktopImeComposingKeyEvent(event, desktopExternalImeComposingRef.current)) {
+                  event.stopPropagation();
+                  return;
+                }
+                onKey(event, true);
+              }}
+              onKeyUp={(event) => {
+                if (
+                  isRemoteDesktopImeComposingKeyEvent(event, desktopExternalImeComposingRef.current)
+                  && remoteDesktopModifierKind(event.code) === null
+                ) {
+                  event.stopPropagation();
+                  return;
+                }
+                onKey(event, false);
+              }}
+              onCopy={(event) => {
+                event.stopPropagation();
+                if (!snapshot.inputEnabled || !clipboardSyncEnabled) {
+                  event.preventDefault();
+                  return;
+                }
+                onStageCopy(event as ClipboardEvent);
+              }}
+              onCut={(event) => {
+                event.stopPropagation();
+                if (!snapshot.inputEnabled || !clipboardSyncEnabled) {
+                  event.preventDefault();
+                  return;
+                }
+                onStageCut(event as ClipboardEvent);
+              }}
+              onPaste={(event) => {
+                event.stopPropagation();
+                event.preventDefault();
+                const input = event.currentTarget as HTMLTextAreaElement;
+                onStagePaste(event as ClipboardEvent);
+                input.value = '';
+              }}
+            />
+          )}
           <video
             key={videoSurfaceKey}
             ref={videoRef}

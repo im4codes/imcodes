@@ -33,6 +33,26 @@ import {
   resolveMachineTerminalAccountScope,
 } from '../src/controlled-node-terminal.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
+
+function getPersistedOpenSubs(mainSession: string, serverId = 'srv-1'): string | null {
+  const suffix = `_${encodeURIComponent(serverId)}_${mainSession}`;
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('rcc_open_subs_v2_') && key.endsWith(suffix)) {
+      return localStorage.getItem(key);
+    }
+  }
+  return localStorage.getItem(`rcc_open_subs_${mainSession}`);
+}
+
+function getPersistedMaximizedSubs(serverId: string, mainSession: string): string | null {
+  const suffix = `_${encodeURIComponent(serverId)}_${mainSession}`;
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith('rcc_maximized_subs_') && key.endsWith(suffix)) {
+      return localStorage.getItem(key);
+    }
+  }
+  return null;
+}
 import { collectHistoryAskQuestionSnapshot, findTrailingAskQuestion } from '../src/find-pending-question.js';
 import { __resetExternalDeepLinkStateForTests } from '../src/native-deep-link.js';
 
@@ -88,6 +108,9 @@ const {
   auditI18nKeys: {} as Record<string, string>,
   apiConfigState: {
     baseUrl: 'http://localhost',
+    expectedUserId: null as string | null,
+    authEpoch: 0,
+    authListeners: new Set<() => void>(),
   },
   syncedPrefs: { enabled: false, get: vi.fn(), save: vi.fn() },
   apiFetchMock: vi.fn(),
@@ -251,9 +274,19 @@ vi.mock('../src/api.js', () => {
     configure: vi.fn((baseUrl: string) => {
       apiConfigState.baseUrl = (baseUrl || 'http://localhost').replace(/\/$/, '');
     }),
-    configureExpectedUserId: vi.fn(),
-    getExpectedUserId: vi.fn(() => null),
-    subscribeAuthIdentityChange: vi.fn(() => () => {}),
+    configureExpectedUserId: vi.fn((userId: string | null) => {
+      const normalized = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
+      if (apiConfigState.expectedUserId === normalized) return;
+      apiConfigState.expectedUserId = normalized;
+      apiConfigState.authEpoch += 1;
+      for (const listener of Array.from(apiConfigState.authListeners)) listener();
+    }),
+    getExpectedUserId: vi.fn(() => apiConfigState.expectedUserId),
+    getAuthIdentityEpoch: vi.fn(() => apiConfigState.authEpoch),
+    subscribeAuthIdentityChange: vi.fn((listener: () => void) => {
+      apiConfigState.authListeners.add(listener);
+      return () => { apiConfigState.authListeners.delete(listener); };
+    }),
     configureApiKey: (...args: unknown[]) => configureApiKeyMock(...args),
     discoverSharedEntries: (...args: unknown[]) => discoverSharedEntriesMock(...args),
     fetchMe: (...args: unknown[]) => fetchMeMock(...args),
@@ -618,9 +651,9 @@ vi.mock('../src/hooks/useSyncedPreference.js', async () => {
   const actual = await vi.importActual<typeof import('../src/hooks/useSyncedPreference.js')>('../src/hooks/useSyncedPreference.js');
   const { WORKSPACE_AGGREGATE_PREF_KEY: aggKey } = await vi.importActual<typeof import('@shared/workspace-aggregate.js')>('@shared/workspace-aggregate.js');
   return {
-    useSyncedPreference: (_key: string, initial: unknown, debounce?: number, scope?: string) => {
+    useSyncedPreference: (_key: string, initial: unknown, debounce?: number, scope?: string, options?: { enabled?: boolean }) => {
       if (syncedPrefs.enabled && (_key.startsWith('server_') || _key === 'keyboard_shortcuts_v1' || _key === aggKey)) {
-        return actual.useSyncedPreference(_key, initial, debounce, scope);
+        return actual.useSyncedPreference(_key, initial, debounce, scope, options);
       }
       const [value, setValue] = useState(initial);
       return [value, setValue, true];
@@ -723,7 +756,12 @@ vi.mock('../src/pages/LoginPage.js', async (importOriginal) => {
         completionMode,
         onChangeServer,
         sessionNotStuck,
+        onMountedChange,
       } = props;
+      useEffect(() => {
+        onMountedChange?.(true);
+        return () => { onMountedChange?.(false); };
+      }, []);
       return (
         <div>
           {sessionNotStuck && <span>login.session_not_stuck</span>}
@@ -1000,11 +1038,12 @@ vi.mock('../src/components/SessionTabs.js', () => ({
 let inlineAskChatView: typeof import('../src/components/ChatView.js').ChatView | null = null;
 let inlineAskFixtureEvents: Array<Record<string, unknown>> | null = null;
 
-function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
+function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer, onCollabJump }: {
   serverId: string;
   sessionId: string;
   eventId: string;
   onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
+  onCollabJump?: (target: { serverId: string; sessionName?: string | null; serverName?: string | null; requireOnline?: boolean }) => void;
 }) {
   const ChatView = inlineAskChatView;
   if (!ChatView) return null;
@@ -1014,7 +1053,7 @@ function InlineAskFixture({ serverId, sessionId, eventId, onAskAnswer }: {
   }]) as never;
   return (
     <div data-testid={`inline-ask-${sessionId}`}>
-      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} events={events} />
+      <ChatView serverId={serverId} sessionId={sessionId} loading={false} onAskAnswer={onAskAnswer} onCollabJump={onCollabJump} events={events} />
     </div>
   );
 }
@@ -1040,6 +1079,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onPendingTaskQuoteConsumed,
     onPreviewFile,
     onOpenLocalWebPreview,
+    onCollabJump,
     onRenameSession,
     onScrollBottomFn,
     onSettings,
@@ -1145,7 +1185,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
       <button onClick={onRenameSession}>pane-rename</button>
       {onAskAnswer && (
         <>
-          <InlineAskFixture serverId={serverId} sessionId={session.name} eventId="evt-alpha-inline-a" onAskAnswer={onAskAnswer} />
+          <InlineAskFixture serverId={serverId} sessionId={session.name} eventId="evt-alpha-inline-a" onAskAnswer={onAskAnswer} onCollabJump={onCollabJump} />
           <button onClick={() => onAskAnswer('toolu_inline', 'inline answer')}>
             pane-ask-inline-{session.name}
           </button>
@@ -2098,6 +2138,7 @@ beforeEach(() => {
   loginState.userId = 'user-1';
   loginState.baseUrl = 'http://localhost';
   apiConfigState.baseUrl = 'http://localhost';
+  apiConfigState.expectedUserId = null;
   nativeState.value = false;
   __resetExternalDeepLinkStateForTests();
   capacitorAppState.launchUrl = null;
@@ -7916,7 +7957,7 @@ describe('App shell', () => {
     const alphaWindow = await screen.findByTestId('sub-session-window-sub-alpha-fullscreen');
     fireEvent.click(screen.getByText('sub-window-toggle-max-sub-alpha-fullscreen'));
     await waitFor(() => expect(alphaWindow.getAttribute('data-maximized')).toBe('true'));
-    expect(localStorage.getItem('rcc_maximized_subs_srv-1_deck_alpha_brain')).toBe(JSON.stringify(['sub-alpha-fullscreen']));
+    expect(getPersistedMaximizedSubs('srv-1', 'deck_alpha_brain')).toBe(JSON.stringify(['sub-alpha-fullscreen']));
 
     localStorage.setItem('rcc_open_subs_deck_beta_brain', JSON.stringify(['sub-beta-fullscreen']));
     localStorage.setItem('rcc_maximized_subs_srv-1_deck_beta_brain', '{malformed');
@@ -8080,7 +8121,7 @@ describe('App shell', () => {
     await waitFor(() => {
       expect(screen.queryByTestId('sub-session-window-sub-1')).toBeTruthy();
       expect(screen.queryByTestId('sub-session-window-sub-2')).toBeTruthy();
-      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBe(JSON.stringify(['sub-1', 'sub-2']));
+      expect(getPersistedOpenSubs('deck_alpha_brain')).toBe(JSON.stringify(['sub-1', 'sub-2']));
       expect(Number((second as HTMLElement).style.zIndex)).toBeGreaterThan(Number((first as HTMLElement).style.zIndex));
     });
   }, 20_000);
@@ -8339,14 +8380,14 @@ describe('App shell', () => {
 
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-1')).toBeTruthy();
-        expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
+        expect(getPersistedOpenSubs('deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
       });
 
       fireEvent.click(screen.getByText('subbar-open-sub-1'));
 
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-1')).toBeNull();
-        expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBeNull();
+        expect(getPersistedOpenSubs('deck_alpha_brain')).toBeNull();
       });
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
@@ -8408,7 +8449,7 @@ describe('App shell', () => {
       await waitFor(() => {
         expect(screen.getByTestId('sub-session-window-sub-1')).toBeTruthy();
         expect(screen.queryByTestId('sub-session-window-sub-2')).toBeNull();
-        expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
+        expect(getPersistedOpenSubs('deck_alpha_brain')).toBe(JSON.stringify(['sub-1']));
       });
 
       // A notification for the parent main chat must also dismiss the mobile
@@ -11775,7 +11816,7 @@ describe('App shell', () => {
         expect(view.container.querySelector('.mobile-server-btn.mobile-server-btn-return-hint')).toBeTruthy();
         expect(screen.getByTestId('shared-return-quick-btn')).toBeTruthy();
       }
-      const refresh = intervals.mock.calls.find(([, ms]) => ms === 30_000)![0] as () => void;
+      const refresh = intervals.mock.calls.find(([, ms]) => ms === (mobile ? 120_000 : 30_000))![0] as () => void;
       await act(async () => { refresh(); await Promise.resolve(); });
       if (mobile) {
         fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
@@ -19582,6 +19623,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
   }, 20_000);
 
   it('keeps cached tabs on early REST [] until authoritative WS session_list, and rejects late REST rollback after WS [A,C] and rapid A->B->A switch', async () => {
+    apiConfigState.baseUrl = window.location.origin;
     writeCachedServerSessions('srv-1', [
       {
         name: 'deck_a_brain',
@@ -19645,7 +19687,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       return Promise.resolve({});
     });
 
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem(serverSessionStorageKey('srv-1'), 'deck_a_brain');
 
@@ -20861,6 +20903,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
   it('does not treat another server incognito session with the same name as incognito on the target server', async () => {
     const sharedName = 'deck_shared_x_brain';
+    apiConfigState.baseUrl = window.location.origin;
     writeCachedServerSessions('srv-2', [
       {
         name: 'deck_srv2_other_brain',
@@ -20908,7 +20951,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       return Promise.resolve({});
     });
 
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
 
@@ -25604,6 +25647,211 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = false;
   }, 20000);
 
+  it('defers custom-host warm deep links past the 4500ms startup failsafe (missing or stale deck_server_url + reconcile bypass) until authoritative getServerUrl settles', async () => {
+    const capAppMod = await import('@capacitor/app');
+    const getLaunchUrlSpy = vi.mocked(capAppMod.App.getLaunchUrl);
+
+    const runScenario = async (opts: {
+      deckServerUrl: string | null;
+      cachedAuthBaseUrl: string;
+      warmUrl?: string;
+      midInitWarmUrl?: string;
+      staleWarmUrl?: string;
+      holdInitAuth?: boolean;
+      launchUrl: string;
+      resolvedServerUrl: string;
+      expectWall: boolean;
+      expectTaskMode: boolean;
+    }) => {
+      vi.resetModules();
+      capacitorAppState.appUrlListeners.clear();
+      localStorage.clear();
+      nativeState.value = true;
+      if (opts.deckServerUrl !== null) {
+        localStorage.setItem('deck_server_url', opts.deckServerUrl);
+      }
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: opts.cachedAuthBaseUrl }));
+      getAuthKeyMock.mockClear();
+      getAuthKeyMock.mockResolvedValue('secret-key-1');
+      getAuthKeyIdMock.mockResolvedValue('secret-key-id-1');
+      initializeServerScopedAuthMock.mockReset();
+      let resolveInitAuth: (() => void) | null = null;
+      if (opts.holdInitAuth) {
+        initializeServerScopedAuthMock.mockImplementationOnce(() => new Promise<void>((resolve) => {
+          resolveInitAuth = resolve;
+        }));
+      } else {
+        initializeServerScopedAuthMock.mockResolvedValue(undefined);
+      }
+
+      const serverUrlResolvers: Array<(url: string) => void> = [];
+      getServerUrlMock.mockImplementation(() => new Promise<string>((resolve) => {
+        serverUrlResolvers.push(resolve);
+      }));
+      let resolveLaunch!: (val: { url: string }) => void;
+      getLaunchUrlSpy.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveLaunch = resolve;
+      }));
+      apiFetchMock.mockImplementation((path: string) => {
+        if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+        if (path === '/api/server') return Promise.resolve({ servers: [] });
+        if (path === '/api/machines') return Promise.resolve({ machines: [] });
+        return Promise.resolve({});
+      });
+
+      vi.useFakeTimers();
+      let view: ReturnType<typeof render> | undefined;
+      try {
+        const { App } = await importApp();
+        view = render(<App />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+        expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1);
+        expect(typeof resolveLaunch).toBe('function');
+        expect(serverUrlResolvers.length).toBeGreaterThanOrEqual(1);
+
+        // Advance past NATIVE_STARTUP_HARD_TIMEOUT_MS (4500ms) while getServerUrl() is STILL pending.
+        // For stale matching cached auth + valid key, the reconcile effect also flips nativeReady=true here!
+        await act(async () => { await vi.advanceTimersByTimeAsync(4600); });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+        if (opts.staleWarmUrl) {
+          await act(async () => {
+            for (const listener of capacitorAppState.appUrlListeners) {
+              listener({ url: opts.staleWarmUrl! });
+            }
+          });
+          await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+          // Stale host must NEVER open wall before authoritative getServerUrl() resolves!
+          expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+        }
+
+        // Optional warm link arriving AFTER 4500ms while getServerUrl() is still pending.
+        if (opts.warmUrl) {
+          await act(async () => {
+            for (const listener of capacitorAppState.appUrlListeners) {
+              listener({ url: opts.warmUrl! });
+            }
+          });
+        }
+        // Older cold-launch URL resolves before getServerUrl() settles.
+        await act(async () => {
+          resolveLaunch({ url: opts.launchUrl });
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+
+        // Authoritative getServerUrl() finally resolves (switch mock to resolved value for any later call).
+        getServerUrlMock.mockResolvedValue(opts.resolvedServerUrl);
+        await act(async () => {
+          for (const resolve of serverUrlResolvers.splice(0)) resolve(opts.resolvedServerUrl);
+        });
+        await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+
+        // While new server's initializeServerScopedAuth is STILL pending, old auth/nativeReady MUST NOT
+        // bind, consume, or open either the wall or task mode against the stale baseUrl!
+        if (opts.holdInitAuth) {
+          expect(resolveInitAuth).not.toBeNull();
+          expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+          expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+          expect(JSON.parse(localStorage.getItem('rcc_auth') || '{}').baseUrl).toBe(opts.cachedAuthBaseUrl);
+          expect(getAuthKeyMock).not.toHaveBeenCalledWith(opts.resolvedServerUrl);
+
+          if (opts.midInitWarmUrl) {
+            await act(async () => {
+              for (const listener of capacitorAppState.appUrlListeners) {
+                listener({ url: opts.midInitWarmUrl! });
+              }
+            });
+            await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+            expect(screen.queryByTestId('remote-desktop-wall')).toBeNull();
+            expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+            expect(JSON.parse(localStorage.getItem('rcc_auth') || '{}').baseUrl).toBe(opts.cachedAuthBaseUrl);
+          }
+
+          await act(async () => {
+            resolveInitAuth!();
+          });
+        }
+
+        // Switch back to real timers so dynamic imports / waitFor settle naturally.
+        vi.useRealTimers();
+        if (opts.holdInitAuth) {
+          await waitFor(() => {
+            expect(getAuthKeyMock).toHaveBeenCalledWith(opts.resolvedServerUrl);
+            expect(JSON.parse(localStorage.getItem('rcc_auth') || '{}').baseUrl).toBe(opts.resolvedServerUrl);
+          }, { timeout: 3000 });
+        }
+        if (opts.expectWall) {
+          await waitFor(() => expect(screen.queryByTestId('remote-desktop-wall')).not.toBeNull(), { timeout: 3000 });
+        } else {
+          await waitFor(() => expect(screen.queryByTestId('remote-desktop-wall')).toBeNull(), { timeout: 500 });
+        }
+        if (opts.expectTaskMode) {
+          await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).not.toBeNull(), { timeout: 3000 });
+        } else {
+          expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
+        }
+      } finally {
+        resolveInitAuth?.();
+        view?.unmount();
+        vi.useRealTimers();
+        nativeState.value = false;
+      }
+    };
+
+    // A. Missing deck_server_url past 4500ms: custom-host warm click must stay deferred and beat cold launch.
+    await runScenario({
+      deckServerUrl: null,
+      cachedAuthBaseUrl: 'https://custom.selfhost.dev',
+      warmUrl: 'https://custom.selfhost.dev/open?action=remote-desktop-wall',
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://custom.selfhost.dev',
+      expectWall: true,
+      expectTaskMode: false,
+    });
+
+    // B1. Stale deck_server_url + matching cached auth + valid key (triggers reconcile nativeReady=true at 4500ms!):
+    //     while new server's initializeServerScopedAuth is in flight, neither stale nor new link may dispatch
+    //     under the old account context; once new baseUrl auth commits, the real warm click wins.
+    await runScenario({
+      deckServerUrl: 'https://stale.old.example',
+      cachedAuthBaseUrl: 'https://stale.old.example',
+      staleWarmUrl: 'https://stale.old.example/open?action=remote-desktop-wall',
+      warmUrl: 'https://custom.selfhost.dev/open?action=remote-desktop-wall',
+      holdInitAuth: true,
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://custom.selfhost.dev',
+      expectWall: true,
+      expectTaskMode: false,
+    });
+
+    // B2. Warm click arriving INSIDE the mismatch window (after getServerUrl resolved custom.selfhost.dev,
+    //     while initializeServerScopedAuth is still pending and auth.baseUrl is still stale.old.example):
+    //     must NOT be bound to stale.old.example, and must replay & win once custom.selfhost.dev auth commits.
+    await runScenario({
+      deckServerUrl: 'https://stale.old.example',
+      cachedAuthBaseUrl: 'https://stale.old.example',
+      midInitWarmUrl: 'https://custom.selfhost.dev/open?action=remote-desktop-wall',
+      holdInitAuth: true,
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://custom.selfhost.dev',
+      expectWall: true,
+      expectTaskMode: false,
+    });
+
+    // C. Stale deck_server_url + matching cached auth + valid key, only stale warm link vs built-in cold launch:
+    //    stale host must be rejected once real server URL resolves differently, and built-in cold launch wins.
+    await runScenario({
+      deckServerUrl: 'https://stale.old.example',
+      cachedAuthBaseUrl: 'https://stale.old.example',
+      warmUrl: 'https://stale.old.example/open?action=remote-desktop-wall',
+      holdInitAuth: true,
+      launchUrl: 'https://app.im.codes/open?action=task-mode',
+      resolvedServerUrl: 'https://real.selfhost.dev',
+      expectWall: false,
+      expectTaskMode: true,
+    });
+  }, 30000);
+
   it('prevents a late getLaunchUrl from re-navigating after a deferred warm click already dispatched, and ignores stale cached auth baseUrl before real server URL resolves', async () => {
     const capAppMod = await import('@capacitor/app');
     const getLaunchUrlSpy = vi.mocked(capAppMod.App.getLaunchUrl);
@@ -27222,11 +27470,16 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       expect(vi.mocked(watchProjectionStore.handleTimelineEvent)).toHaveBeenCalledWith(
         expect.objectContaining({ eventId: 'evt-auto-state-check' }),
+        'srv-1',
+        { externalRelayOrigin: null, accountUserId: 'user-1' },
       );
       expect(vi.mocked(watchProjectionStore.updateSessionState)).toHaveBeenCalledWith(
         'deck_srv1_a',
         'running',
         false,
+        undefined,
+        'srv-1',
+        { externalRelayOrigin: null, accountUserId: 'user-1' },
       );
     } finally {
       clearGlobalTaskModeSessionState();
@@ -27513,6 +27766,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     nativeState.value = true;
     document.documentElement.setAttribute('data-native-platform', 'ios');
+    apiConfigState.baseUrl = 'https://srv-a.example';
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://srv-a.example' }));
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
@@ -27731,6 +27985,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
   it('commits cached native UI before removing a warm logo while Preferences is still pending', async () => {
     nativeState.value = true;
+    apiConfigState.baseUrl = 'https://native.example.com';
     localStorage.setItem('deck_server_url', 'https://native.example.com');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
     localStorage.setItem('rcc_server', 'srv-1');
@@ -29359,6 +29614,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
       initUpdateManager: vi.fn(async () => undefined),
       checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: vi.fn(async () => undefined),
+      setPreLoginAutoApplyOtaPredicate: vi.fn(),
       applyPendingOtaUpdate: applyPendingOtaUpdateMock,
       getPendingOtaUpdateReady: vi.fn(() => null),
     }));
@@ -30406,7 +30663,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-b1').getAttribute('data-visible')).toBe('false');
         expect(screen.getByTestId('sub-session-window-sub-b2').getAttribute('data-visible')).toBe('true');
       });
-      expect(localStorage.getItem('rcc_open_subs_deck_beta_brain')).toBe(JSON.stringify(['sub-b1', 'sub-b2']));
+      expect(getPersistedOpenSubs('deck_beta_brain')).toBe(JSON.stringify(['sub-b1', 'sub-b2']));
 
       // 6. Initial <=1200px (1024px) startup with manualCollapsed=false starts collapsed and opens >1200px
       view.unmount();
@@ -30591,7 +30848,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-b2').getAttribute('data-visible')).toBe('true');
         expect(screen.getByTestId('sub-session-window-sub-b3').getAttribute('data-visible')).toBe('false');
       });
-      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_beta_brain') || '[]'))).toEqual(
+      expect(new Set(JSON.parse(getPersistedOpenSubs('deck_beta_brain') || '[]'))).toEqual(
         new Set(['sub-b1', 'sub-b2', 'sub-b3']),
       );
 
@@ -30599,7 +30856,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         ws.emit({ type: 'subsession.removed', id: 'sub-unrelated' });
       });
-      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_beta_brain') || '[]'))).toEqual(
+      expect(new Set(JSON.parse(getPersistedOpenSubs('deck_beta_brain') || '[]'))).toEqual(
         new Set(['sub-b1', 'sub-b2', 'sub-b3']),
       );
 
@@ -30613,25 +30870,25 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-1').getAttribute('data-visible')).toBe('false');
         expect(screen.getByTestId('sub-session-window-inc-a1').getAttribute('data-visible')).toBe('false');
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-1']);
 
       // Unrelated removal + manual open/close of sub-2 at 1280px preserves suppressed sub-1 and memory-only inc-a1
       await act(async () => {
         ws.emit({ type: 'subsession.removed', id: 'sub-unrelated' });
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-1']);
 
       fireEvent.click(screen.getByText('subbar-open-sub-2'));
       expect((await screen.findByTestId('sub-session-window-sub-2', undefined, { timeout: 5000 })).getAttribute('data-visible')).toBe('true');
-      expect(new Set(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]'))).toEqual(new Set(['sub-1', 'sub-2']));
-      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).not.toContain('inc-a1');
+      expect(new Set(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]'))).toEqual(new Set(['sub-1', 'sub-2']));
+      expect(getPersistedOpenSubs('deck_alpha_brain')).not.toContain('inc-a1');
 
       // Closing manual sub-2 at 1280px keeps suppressed sub-1 intact
       fireEvent.click(screen.getByText('subbar-open-sub-2'));
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-2')).toBeNull();
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-1']);
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-1']);
 
       // Widen back to 1301px and switch Beta -> Alpha: sub-b3 restores on Beta, restoreSubSession exempts sub-b3 on re-shrink, and Alpha restores both sub-1 & inc-a1
       await act(async () => {
@@ -30674,8 +30931,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         ws.emit({ type: 'subsession.removed', id: 'sub-1' });
       });
-      expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_alpha_brain') || '[]')).toEqual(['sub-2']);
-      expect(localStorage.getItem('rcc_open_subs_deck_alpha_brain')).not.toContain('inc-a1');
+      expect(JSON.parse(getPersistedOpenSubs('deck_alpha_brain') || '[]')).toEqual(['sub-2']);
+      expect(getPersistedOpenSubs('deck_alpha_brain')).not.toContain('inc-a1');
     } finally {
       view.unmount();
       rafSpy.mockRestore();
@@ -31552,6 +31809,270 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: prevUa });
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth });
       view.unmount();
+    }
+  }, 20_000);
+
+  it('triggers checkForOtaUpdate() after selecting a server and renders OTA ready banner on native LoginPage (!auth)', async () => {
+    nativeState.value = true;
+    localStorage.clear();
+    getServerUrlMock.mockResolvedValue(null);
+    getAuthKeyMock.mockResolvedValue(null);
+
+    const checkForOtaUpdateMock = vi.fn(async () => undefined);
+    const setPredicateMock = vi.fn();
+    vi.doMock('../src/update-manager.js', () => ({
+      OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
+      initUpdateManager: vi.fn(async () => undefined),
+      checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: checkForOtaUpdateMock,
+      setPreLoginAutoApplyOtaPredicate: setPredicateMock,
+      applyPendingOtaUpdate: vi.fn(async () => false),
+      getPendingOtaUpdateReady: vi.fn(() => null),
+    }));
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      const { App } = await importApp();
+      view = render(<App />);
+
+      // Initially on ServerSetupPage (no server URL)
+      const setupBtn = await screen.findByText('server-setup-page');
+      fireEvent.click(setupBtn);
+
+      // Transitions to LoginPage (!auth) and triggers checkForOtaUpdate() after connect settles
+      await waitFor(() => expect(checkForOtaUpdateMock).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(setPredicateMock).toHaveBeenCalled());
+      expect(screen.getByText('login-page')).toBeTruthy();
+
+      // OTA_UPDATE_READY_EVENT renders the update banner right on LoginPage
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 33, origin: 'https://new-server.example' },
+        }));
+      });
+      expect(await screen.findByText('pc_app_update.restart_and_update')).toBeTruthy();
+
+      // Null invalidation removes the banner cleanly
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', { detail: null }));
+      });
+      await waitFor(() => expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull());
+    } finally {
+      view?.unmount();
+      vi.doUnmock('../src/update-manager.js');
+    }
+  }, 20_000);
+
+  it('keeps preLoginAutoApplyOtaPredicate false during cold-start credential /me verification even after serverUrl is set', async () => {
+    nativeState.value = true;
+    localStorage.clear();
+    getServerUrlMock.mockResolvedValue('https://srv-startup.example');
+    getAuthKeyMock.mockResolvedValue('stored-startup-key');
+
+    let capturedPredicate: (() => boolean) | null = null;
+    let resolveMe!: (value: unknown) => void;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((resolve) => { resolveMe = resolve; });
+      }
+      return Promise.resolve({});
+    });
+
+    vi.doMock('../src/update-manager.js', () => ({
+      OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
+      initUpdateManager: vi.fn(async () => undefined),
+      checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: vi.fn(async () => undefined),
+      setPreLoginAutoApplyOtaPredicate: vi.fn((fn: (() => boolean) | null) => {
+        capturedPredicate = fn;
+      }),
+      applyPendingOtaUpdate: vi.fn(async () => false),
+      getPendingOtaUpdateReady: vi.fn(() => null),
+    }));
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      const { App } = await importApp();
+      view = render(<App />);
+
+      await waitFor(() => expect(capturedPredicate).toBeTypeOf('function'));
+      await waitFor(() => expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me', expect.anything()));
+      // serverUrl is already published and /me is in flight; LoginPage is NOT mounted -> MUST be false!
+      expect(capturedPredicate!()).toBe(false);
+
+      // Even if /me resolves to 401 and lands on LoginPage, predicate turns true ONLY once idle LoginPage mounts.
+      resolveMe({ id: 'user-startup' });
+      await waitFor(() => expect(capturedPredicate!()).toBe(false));
+    } finally {
+      view?.unmount();
+      vi.doUnmock('../src/update-manager.js');
+    }
+  }, 20_000);
+
+  it('auto-applies an already-downloaded cold-start OTA update once the idle LoginPage first becomes ready without re-downloading', async () => {
+    nativeState.value = true;
+    localStorage.clear();
+    let resolveServerUrl!: (url: string | null) => void;
+    getServerUrlMock.mockImplementation(() => new Promise((resolve) => { resolveServerUrl = resolve; }));
+    getAuthKeyMock.mockResolvedValue(null);
+
+    const checkForOtaUpdateMock = vi.fn(async () => undefined);
+    const applyPendingOtaUpdateMock = vi.fn(async () => true);
+    const pendingReady = { version: 99, origin: 'https://srv-cold-pending.example' };
+    let capturedPredicate: (() => boolean) | null = null;
+
+    vi.doMock('../src/update-manager.js', () => ({
+      OTA_UPDATE_READY_EVENT: 'imcodes:ota-update-ready',
+      initUpdateManager: vi.fn(async () => undefined),
+      checkForUpdate: vi.fn(async () => undefined),
+      checkForOtaUpdate: checkForOtaUpdateMock,
+      normalizeServerOrigin: (url: string) => new URL(url).origin,
+      setPreLoginAutoApplyOtaPredicate: vi.fn((fn: (() => boolean) | null) => {
+        capturedPredicate = fn;
+      }),
+      applyPendingOtaUpdate: applyPendingOtaUpdateMock,
+      getPendingOtaUpdateReady: vi.fn(() => pendingReady),
+    }));
+
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      const { App } = await importApp();
+      view = render(<App />);
+
+      await waitFor(() => expect(capturedPredicate).toBeTypeOf('function'));
+      // While cold-start probe is still pending (LoginPage not mounted), MUST NOT auto-apply
+      expect(capturedPredicate!()).toBe(false);
+      expect(applyPendingOtaUpdateMock).not.toHaveBeenCalled();
+
+      // Probe finishes with saved serverUrl and no stored credentials -> idle LoginPage mounts in foreground
+      resolveServerUrl('https://srv-cold-pending.example');
+      await screen.findByText('login-page');
+      await waitFor(() => {
+        expect(applyPendingOtaUpdateMock).toHaveBeenCalledTimes(1);
+      });
+      expect(applyPendingOtaUpdateMock).toHaveBeenCalledWith({ requirePreLoginAutoApply: true });
+      expect(capturedPredicate!()).toBe(true);
+      // Must reuse the already-downloaded bundle without triggering a fresh check/download
+      expect(checkForOtaUpdateMock).not.toHaveBeenCalled();
+    } finally {
+      view?.unmount();
+      vi.doUnmock('../src/update-manager.js');
+    }
+  }, 20_000);
+
+  it('quick-collab capsule clicks inside real App open same-server sub-window, switch cross-server main & sub-session, and toast on known-offline server', async () => {
+    const { ChatView } = await import('../src/components/ChatView.js');
+    inlineAskChatView = ChatView;
+    const now = Date.now();
+    inlineAskFixtureEvents = [
+      {
+        eventId: 'evt-qc-nav',
+        sessionId: 'deck_alpha_brain',
+        ts: now,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'quick_collab.outbound',
+        payload: {
+          correlationId: 'corr-nav',
+          originServerId: 'srv-1',
+          originSessionKey: 'deck_alpha_brain',
+          displayText: 'check all targets',
+          body: 'check all targets',
+          targets: [
+            { messageId: 'm1', serverId: 'srv-1', sessionKey: 'deck_sub_w1', kind: 'sub', alias: 'LocalSub', status: 'delivered' },
+            { messageId: 'm2', serverId: 'srv-2', sessionKey: 'deck_ops_brain', kind: 'main', alias: 'RemoteMain', status: 'delivered' },
+            { messageId: 'm3', serverId: 'srv-2', sessionKey: 'deck_sub_w2', kind: 'sub', alias: 'RemoteSub', status: 'delivered' },
+            { messageId: 'm4', serverId: 'srv-off', sessionKey: 'deck_off_brain', kind: 'main', alias: 'OfflineSrv', status: 'queued' },
+          ],
+          createdAt: now,
+        },
+      },
+    ];
+
+    const subSrv1 = { id: 'w1', sessionName: 'deck_sub_w1', parentSession: 'deck_alpha_brain', label: 'LocalSub', agentType: 'codex', state: 'idle', runtimeType: 'process', closedAt: null };
+    const subSrv2 = { id: 'w2', sessionName: 'deck_sub_w2', parentSession: 'deck_ops_brain', label: 'RemoteSub', agentType: 'codex', state: 'idle', runtimeType: 'process', closedAt: null };
+    useSubSessionsState.subSessions = [subSrv1];
+    useSubSessionsState.visibleSubSessions = [subSrv1];
+    useSubSessionsState.loadedServerId = 'srv-1';
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return {
+          servers: [
+            { ...base, id: 'srv-1', name: 'AlphaSrv', status: 'online', lastHeartbeatAt: now },
+            { ...base, id: 'srv-2', name: 'BravoSrv', status: 'online', lastHeartbeatAt: now },
+            { ...base, id: 'srv-off', name: 'OfflineSrvBox', status: 'offline', lastHeartbeatAt: 1000 },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return { sessions: sessionList().sessions.map((s) => ({ ...s, runtime_type: 'transport' })) };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return {
+          sessions: [{ name: 'deck_ops_brain', project: 'ops', role: 'brain', agentType: 'claude-code', state: 'idle', runtime_type: 'transport' }],
+        };
+      }
+      if (path === '/api/server/srv-1/sub-sessions') {
+        return { subSessions: [subSrv1] };
+      }
+      if (path === '/api/server/srv-2/sub-sessions') {
+        return { subSessions: [subSrv2] };
+      }
+      return {};
+    });
+
+    try {
+      const { App } = await importApp();
+      render(<App />);
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+
+      const clickChip = async (serverId: string, sessionKey: string) => {
+        const chip = await waitFor(() => {
+          const el = document.querySelector(
+            `[data-testid="chat-quick-collab-chip"][data-quick-collab-server-id="${serverId}"][data-quick-collab-session-key="${sessionKey}"]`,
+          ) as HTMLButtonElement | null;
+          expect(el).not.toBeNull();
+          return el!;
+        });
+        fireEvent.click(chip);
+      };
+
+      // 1. Same-server sub-session capsule -> opens sub-session window w1
+      await clickChip('srv-1', 'deck_sub_w1');
+      expect(await screen.findByTestId('sub-session-window-w1')).toBeTruthy();
+
+      // 2. Known-but-offline server capsule -> shows unavailable toast, stays on srv-1
+      await clickChip('srv-off', 'deck_off_brain');
+      await waitFor(() => {
+        expect(document.body.textContent ?? '').toContain('collab.card.server_unavailable');
+      });
+      expect(localStorage.getItem('rcc_server')).toBe('srv-1');
+
+      // 3. Cross-server main session capsule -> switches server to srv-2 and activates deck_ops_brain
+      useSubSessionsState.subSessions = [subSrv2];
+      useSubSessionsState.visibleSubSessions = [subSrv2];
+      useSubSessionsState.loadedServerId = 'srv-2';
+      await clickChip('srv-2', 'deck_ops_brain');
+      await waitFor(() => {
+        expect(localStorage.getItem('rcc_server')).toBe('srv-2');
+        expect(screen.getByTestId('session-pane-deck_ops_brain').getAttribute('data-is-active')).toBe('true');
+      });
+
+      // 4. Cross-server sub-session capsule -> opens sub-session window w2 on srv-2
+      await clickChip('srv-2', 'deck_sub_w2');
+      expect(await screen.findByTestId('sub-session-window-w2')).toBeTruthy();
+    } finally {
+      inlineAskChatView = null;
+      inlineAskFixtureEvents = null;
     }
   }, 20_000);
 });

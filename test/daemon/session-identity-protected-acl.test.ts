@@ -978,8 +978,11 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
         disconnectAll: vi.fn(async () => {}),
       };
     });
-    vi.doMock('../../src/agent/transport-session-runtime.js', () => ({
-      TransportSessionRuntime: vi.fn().mockImplementation(() => {
+    vi.doMock('../../src/agent/transport-session-runtime.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../src/agent/transport-session-runtime.js')>();
+      return {
+        ...actual,
+        TransportSessionRuntime: vi.fn().mockImplementation(() => {
         const base: Record<string, unknown> = {
           providerSessionId: 'psid-1',
           initialize: vi.fn(async (cfg: { identityPrompt?: string }) => {
@@ -1005,7 +1008,8 @@ describe('Unit B: protected CloudDocs identity isolation, live auth & pre-apply 
           },
         });
       }),
-    }));
+      };
+    });
     vi.doMock('../../src/daemon/session-resource-service.js', async (importOriginal) => {
       const actual = await importOriginal<typeof import('../../src/daemon/session-resource-service.js')>();
       return {

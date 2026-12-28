@@ -8,6 +8,7 @@ import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { activeUserAnswer } from './helpers/user-status.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { TASK_PAIR_BRIEF_ERROR, TASK_PAIR_BRIEF_MSG } from '../../shared/task-pair-brief.js';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 
 const JWT_KEY = 'test-signing-key-task-pair-brief-32ch';
 
@@ -26,12 +27,47 @@ function makeMemDb() {
   const teamMembers = new Set<string>();
   const serverGroups = new Map<string, string>();
   const shareGrants = new Map<string, 'viewer' | 'participant'>();
+  const sessionShareRows: Array<{
+    id: string;
+    server_id: string;
+    session_name: string;
+    target_user_id: string;
+    role: 'viewer' | 'participant';
+  }> = [];
+  const summaryBrains = new Map<string, string>();
 
   const db = {
     query: async <T = unknown>(sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM servers WHERE user_id = $1')) {
         const userId = String(params[0]);
         return [...servers.values()].filter((s) => s.user_id === userId) as T[];
+      }
+      if (sql.includes('FROM session_shares') && sql.includes('target_user_id = $2')) {
+        const userId = String(params[1]);
+        return sessionShareRows
+          .filter((r) => r.target_user_id === userId)
+          .map((r) => ({
+            target_kind: 'main',
+            id: r.id,
+            server_id: r.server_id,
+            session_name: r.session_name,
+            sub_session_id: null,
+            target_user_id: r.target_user_id,
+            role: r.role,
+            created_by: 'owner-1',
+            created_at: 1000,
+            updated_at: 1000,
+            expires_at: null,
+            revoked_at: null,
+          })) as T[];
+      }
+      if (sql.includes('FROM servers WHERE id = ANY($1::text[])')) {
+        const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+        return ids.map((id) => servers.get(id)).filter(Boolean) as T[];
+      }
+      if (sql.includes('FROM users') && sql.includes('ANY($1::text[])')) {
+        const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+        return ids.map((id) => ({ id, status: 'active', display_name: `User ${id}`, username: id })) as T[];
       }
       if (sql.includes('FROM servers s') && sql.includes('JOIN machine_groups mg')) {
         const userId = String(params[0]);
@@ -52,6 +88,13 @@ function makeMemDb() {
       {
         const active = activeUserAnswer(sql);
         if (active) return active as never;
+      }
+      if (sql.includes('SELECT status FROM users WHERE id = $1')) {
+        return { status: 'active' } as T;
+      }
+      if (sql.includes('SELECT brain_session FROM global_task_pair_summaries')) {
+        const brain = summaryBrains.get(`${String(params[0])}\u0000${String(params[1])}`);
+        return (brain !== undefined ? { brain_session: brain } : null) as T | null;
       }
       if (sql.includes('FROM servers') && sql.includes('owner_status')) {
         const s = servers.get(String(params[0]));
@@ -102,7 +145,7 @@ function makeMemDb() {
     execute: async () => ({ changes: 0 }),
   } as unknown as Database;
 
-  return { db, servers, teamMembers, serverGroups, shareGrants };
+  return { db, servers, teamMembers, serverGroups, shareGrants, sessionShareRows, summaryBrains };
 }
 
 function makeEnv(db: Database): Env {
@@ -182,6 +225,7 @@ describe('GET /api/server/:id/task-pairs/:taskId/brief', () => {
   });
 
   afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
     WsBridge.getAll().clear();
   });
 
@@ -260,5 +304,131 @@ describe('GET /api/server/:id/task-pairs/:taskId/brief', () => {
     });
     expect(offlineRes.status).toBe(503);
     expect(await offlineRes.json()).toEqual({ ok: false, error: TASK_PAIR_BRIEF_ERROR.DAEMON_OFFLINE });
+  });
+
+  it('allows read-only brief for authorized org_oversight (full and fail-closed sessions) while keeping close owner-only', async () => {
+    const daemon = await attachDaemon('srv-1', 'tok-1');
+    mem.summaryBrains.set('srv-1\u0000tsk_allowed', 'deck_allowed_brain');
+    mem.summaryBrains.set('srv-1\u0000tsk_denied', 'deck_other_brain');
+
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-oversight',
+      resolveGlobalTaskExtraAccess: async (_db, userId) => {
+        if (userId === 'oversight-full') {
+          return [{ serverId: 'srv-1', scope: 'full', groupId: 'dept-1', groupName: 'Dept 1' }];
+        }
+        if (userId === 'oversight-scoped') {
+          return [{
+            serverId: 'srv-1',
+            scope: 'sessions',
+            allowedBrainSessions: ['deck_allowed_brain'],
+            groupId: 'dept-1',
+            groupName: 'Dept 1',
+          }];
+        }
+        return [];
+      },
+    } as never);
+
+    const fullRes = await app.request('/api/server/srv-1/task-pairs/tsk_allowed/brief', {
+      headers: { Authorization: bearer('oversight-full') },
+    });
+    expect(fullRes.status).toBe(200);
+    expect(daemon.received).toHaveLength(1);
+
+    const scopedOkRes = await app.request('/api/server/srv-1/task-pairs/tsk_allowed/brief', {
+      headers: { Authorization: bearer('oversight-scoped') },
+    });
+    expect(scopedOkRes.status).toBe(200);
+    expect(daemon.received).toHaveLength(2);
+
+    const scopedDeniedRes = await app.request('/api/server/srv-1/task-pairs/tsk_denied/brief', {
+      headers: { Authorization: bearer('oversight-scoped') },
+    });
+    expect(scopedDeniedRes.status).toBe(403);
+    expect(daemon.received).toHaveLength(2);
+
+    const scopedMissingRes = await app.request('/api/server/srv-1/task-pairs/tsk_missing/brief', {
+      headers: { Authorization: bearer('oversight-scoped') },
+    });
+    expect(scopedMissingRes.status).toBe(403);
+    expect(daemon.received).toHaveLength(2);
+
+    // POST /close remains strictly owner-only even for org_oversight full viewers.
+    const closeRes = await app.request('/api/server/srv-1/task-pairs/tsk_allowed/close', {
+      method: 'POST',
+      headers: { Authorization: bearer('oversight-full'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'cancel' }),
+    });
+    expect(closeRes.status).toBe(403);
+  });
+
+  it('distinguishes oversight-only vs direct-share-only sessions on the same server for GET /brief', async () => {
+    const daemon = await attachDaemon('srv-1', 'tok-1');
+    mem.summaryBrains.set('srv-1\u0000tsk_direct_a', 'deck_direct_a');
+    mem.summaryBrains.set('srv-1\u0000tsk_oversight_b', 'deck_oversight_b');
+    mem.sessionShareRows.push({
+      id: 'sh-a',
+      server_id: 'srv-1',
+      session_name: 'deck_direct_a',
+      target_user_id: 'mixed-scoped',
+      role: 'participant',
+    });
+    mem.sessionShareRows.push({
+      id: 'sh-view-a',
+      server_id: 'srv-1',
+      session_name: 'deck_direct_a',
+      target_user_id: 'mixed-full-view',
+      role: 'viewer',
+    });
+
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-mixed-oversight',
+      resolveGlobalTaskExtraAccess: async (_db, userId) => {
+        if (userId === 'mixed-scoped') {
+          return [{
+            serverId: 'srv-1',
+            scope: 'sessions',
+            allowedBrainSessions: ['deck_oversight_b'],
+            groupId: 'dept-1',
+            groupName: 'Dept 1',
+          }];
+        }
+        if (userId === 'mixed-full-view') {
+          return [{
+            serverId: 'srv-1',
+            scope: 'full',
+            groupId: 'dept-1',
+            groupName: 'Dept 1',
+          }];
+        }
+        return [];
+      },
+    } as never);
+
+    // Same server with session_share(A) + org_oversight(sessions: [B]):
+    // B (oversight-only) is allowed (200); A (direct-share-only) remains 403.
+    const bRes = await app.request('/api/server/srv-1/task-pairs/tsk_oversight_b/brief', {
+      headers: { Authorization: bearer('mixed-scoped') },
+    });
+    expect(bRes.status).toBe(200);
+    expect(daemon.received).toHaveLength(1);
+
+    const aRes = await app.request('/api/server/srv-1/task-pairs/tsk_direct_a/brief', {
+      headers: { Authorization: bearer('mixed-scoped') },
+    });
+    expect(aRes.status).toBe(403);
+    expect(daemon.received).toHaveLength(1);
+
+    // Full org_oversight + viewer session_share(A): both A and B remain readable (200).
+    const fullARes = await app.request('/api/server/srv-1/task-pairs/tsk_direct_a/brief', {
+      headers: { Authorization: bearer('mixed-full-view') },
+    });
+    expect(fullARes.status).toBe(200);
+    const fullBRes = await app.request('/api/server/srv-1/task-pairs/tsk_oversight_b/brief', {
+      headers: { Authorization: bearer('mixed-full-view') },
+    });
+    expect(fullBRes.status).toBe(200);
+    expect(daemon.received).toHaveLength(3);
   });
 });

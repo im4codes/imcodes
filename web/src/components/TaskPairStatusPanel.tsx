@@ -1,4 +1,7 @@
 import { TaskPairDecisionPanel } from './TaskPairDecisionPanel.js';
+import { getShareCancelActiveContext } from '../share-cancel-feedback.js';
+import { getCurrentAuthUserId } from '../stores/auth-scope.js';
+import { SYNCED_PREF_STORAGE_PREFIX } from '@shared/synced-preference.js';
 import type { SupervisionConsolePairInfo } from '@shared/supervision-task-console.js';
 import { readPairScheduling, TASK_PAIR_WAIT_KINDS, type TaskPairScheduling } from '@shared/task-pair-suspension.js';
 import { taskPairDisplayTitle, taskPairResolveDisplaySessionLabel, collectTaskPairTitlesFromSnapshot, formatTaskPairDependencyTasks } from '@shared/task-pair-display.js';
@@ -110,7 +113,7 @@ function readTaskPairSplitModifiers(): ShortcutModifierKey[] {
     return win.__imcodesTaskPairSplitModifiers;
   }
   try {
-    const raw = localStorage.getItem(`rcc_sync_${KEYBOARD_SHORTCUTS_PREF_KEY}`);
+    const raw = localStorage.getItem(`${SYNCED_PREF_STORAGE_PREFIX}${KEYBOARD_SHORTCUTS_PREF_KEY}`);
     if (raw) {
       const parsed = JSON.parse(raw) as { v?: KeyboardShortcutOverrides } | KeyboardShortcutOverrides;
       const overrides = (parsed && typeof parsed === 'object' && 'v' in parsed ? parsed.v : parsed) as KeyboardShortcutOverrides | undefined;
@@ -199,6 +202,8 @@ export function TaskPairStatusPanel({
   events,
   sessions,
   serverId,
+  externalRelayOrigin,
+  accountUserId,
   scopeSessionId,
   collapsedVisitKey,
   mobileAnchor,
@@ -211,6 +216,8 @@ export function TaskPairStatusPanel({
   events: readonly TimelineEvent[];
   sessions?: readonly SessionLabelEntry[];
   serverId?: string | null;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
   scopeSessionId?: string | null;
   collapsedVisitKey?: string | null;
   mobileAnchor?: Element | null;
@@ -221,6 +228,32 @@ export function TaskPairStatusPanel({
   onPendingCollapseConsumed?: (nonce?: number) => void;
 }) {
   const { t, i18n } = useTranslation();
+  // Snapshot owning target scope for this panel instance so delayed clicks never
+  // re-tag actions with a newer global active target after switching server/relay/account.
+  const panelScopeSnapshot = useMemo(() => {
+    if (externalRelayOrigin !== undefined || accountUserId !== undefined) {
+      const normalizedRelay = externalRelayOrigin ?? null;
+      return {
+        serverId: serverId ?? null,
+        externalRelayOrigin: normalizedRelay,
+        accountUserId: normalizedRelay ? null : (accountUserId ?? getCurrentAuthUserId()),
+      };
+    }
+    const activeScope = getShareCancelActiveContext();
+    const matchesPanelServer = !serverId || !activeScope?.serverId || activeScope.serverId === serverId;
+    if (matchesPanelServer && activeScope) {
+      return {
+        serverId: serverId ?? activeScope.serverId ?? null,
+        externalRelayOrigin: activeScope.externalRelayOrigin ?? null,
+        accountUserId: activeScope.externalRelayOrigin ? null : (activeScope.accountUserId ?? getCurrentAuthUserId()),
+      };
+    }
+    return {
+      serverId: serverId ?? null,
+      externalRelayOrigin: undefined as string | null | undefined,
+      accountUserId: undefined as string | null | undefined,
+    };
+  }, [accountUserId, externalRelayOrigin, serverId]);
   const proUnlocked = useNativeProUnlocked();
   useTaskProSummaryCacheRevision(proUnlocked);
   const proLocale = resolveTaskProSummaryLocale(i18n?.language, i18n?.resolvedLanguage);
@@ -1104,9 +1137,11 @@ export function TaskPairStatusPanel({
       if (isFullscreen) persistCollapsed(true);
       window.dispatchEvent(new CustomEvent('deck:navigate', {
         detail: {
-          ...(serverId ? { serverId } : {}),
+          ...(panelScopeSnapshot.serverId ? { serverId: panelScopeSnapshot.serverId } : {}),
           session: id,
           preferWorkspaceAggregate: true,
+          ...(panelScopeSnapshot.externalRelayOrigin !== undefined ? { externalRelayOrigin: panelScopeSnapshot.externalRelayOrigin } : {}),
+          ...(panelScopeSnapshot.accountUserId !== undefined ? { accountUserId: panelScopeSnapshot.accountUserId } : {}),
         },
       }));
     }}>
@@ -1271,6 +1306,9 @@ export function TaskPairStatusPanel({
                         executor: payload.executor,
                         auditor: payload.auditor,
                         action: 'open',
+                        ...(panelScopeSnapshot.serverId ? { serverId: panelScopeSnapshot.serverId } : {}),
+                        ...(panelScopeSnapshot.externalRelayOrigin !== undefined ? { externalRelayOrigin: panelScopeSnapshot.externalRelayOrigin } : {}),
+                        ...(panelScopeSnapshot.accountUserId !== undefined ? { accountUserId: panelScopeSnapshot.accountUserId } : {}),
                       },
                     }));
                   }}

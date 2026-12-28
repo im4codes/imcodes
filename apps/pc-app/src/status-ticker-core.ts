@@ -40,6 +40,7 @@ const REGIONAL_INDICATOR_RE = /[\u{1F1E6}-\u{1F1FF}]/u;
 const EMOJI_SEQUENCE_MARKER_RE = /[\u20E3\u200D\uFE0F]/u;
 
 export interface PcAppActiveTaskSummary {
+  relayOrigin?: string;
   serverId: string;
   serverName: string;
   brainLabel: string;
@@ -252,6 +253,7 @@ export function normalizePcAppActiveTasks(rawPayload: unknown): PcAppActiveTaskS
     const status = sanitizeTickerText(rec.status, 40).toLowerCase() || 'working';
     if (TERMINAL_TASK_STATUSES.has(status)) continue;
 
+    const rawRelayOrigin = sanitizeTickerText(rec.relayOrigin, 256);
     const serverId = sanitizeTickerText(rec.serverId, 160);
     const serverName = sanitizeTaskField(rec.serverName, PC_APP_STATUS_SERVER_NAME_MAX_CHARS) || serverId;
     const brainLabel = sanitizeTaskField(rec.brainLabel, PC_APP_STATUS_LABEL_MAX_CHARS) || 'Brain';
@@ -278,6 +280,7 @@ export function normalizePcAppActiveTasks(rawPayload: unknown): PcAppActiveTaskS
     const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt >= 0 ? rawUpdatedAt : 0;
 
     out.push({
+      ...(rawRelayOrigin ? { relayOrigin: rawRelayOrigin } : {}),
       serverId: serverId || serverName,
       serverName,
       brainLabel,
@@ -1603,7 +1606,7 @@ export function formatPcAppStatusSnapshot(
     ];
     return {
       mode: 'message',
-      modeKey: `message:${target.serverId}\u0000${target.sessionName}`,
+      modeKey: `message:${target.relayOrigin ?? ''}\u0000${target.serverId}\u0000${target.sessionName}`,
       allowScroll: false,
       tickerText,
       compactCountsText,

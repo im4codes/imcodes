@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { MachineTerminalShell } from '@shared/machine-terminal.js';
+import { getExpectedUserId } from '../api.js';
 import { listControllableMachines, type MachineListItem } from '../api/machines.js';
 import {
   canOpenMachineTerminal,
@@ -139,7 +140,7 @@ export function MachineTerminalStandalone({
           isMobile={isMobile}
           standalone={true}
           recoveryKey="standalone"
-          authUserId={accountUserId ?? null}
+          authUserId={getExpectedUserId()}
           onShellChange={setShell}
         />
       </div>

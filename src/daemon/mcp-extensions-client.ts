@@ -9,6 +9,10 @@ import {
   MCP_EXTENSIONS_INVOKE_API_PATH,
   normalizeRemoteMcpExtensionInvokeResponse,
 } from '../../shared/mcp-extensions.js';
+import {
+  EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
+  EXTERNAL_MCP_RELAY_DEADLINE_BUFFER_MS,
+} from '../../shared/external-mcp.js';
 import { daemonApiUrl } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { loadCloudDocsDaemonCredential } from './cloud-docs-mcp-deps.js';
@@ -183,9 +187,14 @@ export interface RemoteMcpExtensionsClientOptions {
   resolveActorUserId?: () => string | undefined;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  nodeInvokeTimeoutMs?: number;
+  catalogTtlMs?: number;
 }
 
 const DEFAULT_REMOTE_MCP_TIMEOUT_MS = 10_000;
+export const DEFAULT_REMOTE_MCP_NODE_INVOKE_TIMEOUT_MS =
+  EXTERNAL_MCP_DEFAULT_TIMEOUT_MS + EXTERNAL_MCP_RELAY_DEADLINE_BUFFER_MS + 5_000;
+export const DEFAULT_REMOTE_MCP_CATALOG_TTL_MS = 15_000;
 const EMPTY_CATALOG: RemoteMcpExtensionCatalogResponse = { groups: [], tools: [] };
 
 function digestAuthority(authority: string | null): string {
@@ -199,6 +208,12 @@ export function createRemoteMcpExtensionsClient(
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_REMOTE_MCP_TIMEOUT_MS;
+  const nodeInvokeTimeoutMs = options.nodeInvokeTimeoutMs ?? DEFAULT_REMOTE_MCP_NODE_INVOKE_TIMEOUT_MS;
+  const catalogTtlMs = typeof options.catalogTtlMs === 'number'
+    && Number.isFinite(options.catalogTtlMs)
+    && options.catalogTtlMs >= 0
+    ? options.catalogTtlMs
+    : DEFAULT_REMOTE_MCP_CATALOG_TTL_MS;
 
   let clientGeneration = 0;
   let manualOrAclInvalidationSeq = 0;
@@ -213,6 +228,7 @@ export function createRemoteMcpExtensionsClient(
   const cache = new Map<string, {
     aclSnapshot: AclEpochSnapshot;
     clientGeneration: number;
+    cachedAt: number;
     catalog: RemoteMcpExtensionCatalogResponse;
   }>();
   const inflightControllers = new Set<AbortController>();
@@ -457,6 +473,8 @@ export function createRemoteMcpExtensionsClient(
       const cached = cache.get(partitionKey);
       if (
         cached
+        && catalogTtlMs > 0
+        && Date.now() - cached.cachedAt < catalogTtlMs
         && !aclTracker.hasChangedSince(cached.aclSnapshot)
         && cached.clientGeneration === startGeneration
       ) {
@@ -536,6 +554,7 @@ export function createRemoteMcpExtensionsClient(
           cache.set(activePartitionKey, {
             aclSnapshot: startAclSnap,
             clientGeneration: startGeneration,
+            cachedAt: Date.now(),
             catalog: EMPTY_CATALOG,
           });
           return {
@@ -569,6 +588,7 @@ export function createRemoteMcpExtensionsClient(
         cache.set(activePartitionKey, {
           aclSnapshot: startAclSnap,
           clientGeneration: startGeneration,
+          cachedAt: Date.now(),
           catalog,
         });
         return {
@@ -649,11 +669,15 @@ export function createRemoteMcpExtensionsClient(
       ) {
         return invokeStaleError('acl_invalidated_during_invoke');
       }
+      const targetServerId = typeof req.targetServerId === 'string' && req.targetServerId.trim()
+        ? req.targetServerId.trim()
+        : undefined;
+      const invokeTimeoutMs = targetServerId ? nodeInvokeTimeoutMs : timeoutMs;
       const actorSel = resolveActorSelector();
       const timeoutController = new AbortController();
       inflightControllers.add(timeoutController);
       const aclSignal = createSharedMemoryAclSignal(timeoutController.signal, actorSel);
-      const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+      const timer = setTimeout(() => timeoutController.abort(), invokeTimeoutMs);
       timer.unref?.();
       try {
         const preSendBindingErr = bindingError(currentPartitionKey);
@@ -664,7 +688,10 @@ export function createRemoteMcpExtensionsClient(
         ) {
           return invokeStaleError(preSendBindingErr ?? 'acl_invalidated_during_invoke');
         }
-        const url = daemonApiUrl(creds.serverUrl, 'POST', MCP_EXTENSIONS_INVOKE_API_PATH);
+        const invokePath = targetServerId
+          ? `${MCP_EXTENSIONS_INVOKE_API_PATH}?serverId=${encodeURIComponent(targetServerId)}`
+          : MCP_EXTENSIONS_INVOKE_API_PATH;
+        const url = daemonApiUrl(creds.serverUrl, 'POST', invokePath);
         let res = await fetchImpl(url, {
           method: 'POST',
           headers: buildHeaders(creds, auth.authority, true),

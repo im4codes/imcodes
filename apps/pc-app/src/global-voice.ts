@@ -7,6 +7,25 @@ import { fileURLToPath } from 'node:url';
 import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
 import type { MatchPcAppMenuShortcutOptions, PcAppBeforeInputEventInput } from './menu.js';
 import type { PcAppVoiceEvent } from './voice-ipc.js';
+import {
+  GLOBAL_VOICE_IPC_CHANNELS,
+  normalizeGlobalVoiceEnginePreference,
+  type GlobalVoiceDictationAck,
+  type GlobalVoiceDictationCommand,
+  type GlobalVoiceDictationEvent,
+  type GlobalVoiceDictationEventEnvelope,
+  type GlobalVoiceEnginePreference,
+} from './shared-pc-voice-global.js';
+
+export {
+  GLOBAL_VOICE_IPC_CHANNELS,
+  normalizeGlobalVoiceEnginePreference,
+  type GlobalVoiceDictationAck,
+  type GlobalVoiceDictationCommand,
+  type GlobalVoiceDictationEvent,
+  type GlobalVoiceDictationEventEnvelope,
+  type GlobalVoiceEnginePreference,
+};
 
 const WIN_NTSTATUS_HINTS: Readonly<Record<number, string>> = {
   0xC0000135: 'STATUS_DLL_NOT_FOUND',
@@ -103,12 +122,6 @@ export const GLOBAL_VOICE_OVERLAY_MAX_HEIGHT = 580;
 export const GLOBAL_VOICE_OVERLAY_FALLBACK_MAX_HEIGHT = 480;
 export const GLOBAL_VOICE_SEND_ACK_TIMEOUT_MS = 10_000;
 
-export const GLOBAL_VOICE_IPC_CHANNELS = Object.freeze({
-  setActiveTarget: 'imcodes:pc-voice:set-active-target',
-  sendToActive: 'imcodes:pc-voice:send-to-active',
-  ackSendToActive: 'imcodes:pc-voice:ack-send-to-active',
-} as const);
-
 export type GlobalVoiceActiveSessionState = 'running' | 'idle' | 'waiting' | 'error' | 'stopped';
 
 export interface GlobalVoiceRecentMessage {
@@ -118,6 +131,8 @@ export interface GlobalVoiceRecentMessage {
 }
 
 export interface GlobalVoiceActiveTarget {
+  relayOrigin?: string | null;
+  accountUserId?: string | null;
   serverId: string;
   serverName: string;
   sessionName: string;
@@ -125,6 +140,19 @@ export interface GlobalVoiceActiveTarget {
   isSub: boolean;
   state: GlobalVoiceActiveSessionState;
   recentMessages: GlobalVoiceRecentMessage[];
+}
+
+export function isSameGlobalVoiceTargetIdentity(
+  a: GlobalVoiceActiveTarget | null | undefined,
+  b: GlobalVoiceActiveTarget | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    (a.relayOrigin ?? '') === (b.relayOrigin ?? '')
+    && (a.accountUserId ?? '') === (b.accountUserId ?? '')
+    && a.serverId === b.serverId
+    && a.sessionName === b.sessionName
+  );
 }
 
 export interface GlobalVoiceSendRequest {
@@ -198,6 +226,19 @@ export function normalizeGlobalVoiceActiveTarget(raw: unknown): GlobalVoiceActiv
   const serverId = normalizeBoundedString(obj.serverId, 160);
   const sessionName = normalizeBoundedString(obj.sessionName, 256);
   if (!serverId || !sessionName) return null;
+  let relayOrigin: string | undefined;
+  const rawRelayOrigin = normalizeBoundedString(obj.relayOrigin, 256);
+  if (rawRelayOrigin) {
+    try {
+      const parsed = new URL(rawRelayOrigin);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        relayOrigin = parsed.origin;
+      }
+    } catch {
+      relayOrigin = undefined;
+    }
+  }
+  const accountUserId = normalizeBoundedString(obj.accountUserId, 160) || undefined;
   const serverName = normalizeBoundedString(obj.serverName, 128) || serverId;
   const label = normalizeBoundedString(obj.label, 128) || sessionName;
   const isSub = obj.isSub === true;
@@ -218,6 +259,8 @@ export function normalizeGlobalVoiceActiveTarget(raw: unknown): GlobalVoiceActiv
   }
   const boundedMessages = recentMessages.slice(-GLOBAL_VOICE_RECENT_MESSAGES_MAX);
   return {
+    ...(relayOrigin ? { relayOrigin } : {}),
+    ...(accountUserId ? { accountUserId } : {}),
     serverId,
     serverName,
     sessionName,
@@ -297,12 +340,22 @@ export interface PcAppGlobalVoiceDeps {
   getMainWindow: () => GlobalVoiceWindowLike | null;
   getSpeechHelperPath: () => string | null;
   voice: {
+    isLocalModelReadySync?(): boolean;
     startListening(options?: {
       locale?: string;
       source?: 'in-app' | 'global';
       onEvent?: (event: PcAppVoiceEvent) => void;
     }): Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
     stopListening(options?: { abort?: boolean }): Promise<void>;
+  };
+  remoteDictation?: {
+    getPreferredEngine(): GlobalVoiceEnginePreference;
+    start(options: {
+      sessionId: string;
+      locale?: string;
+      onEvent: (event: PcAppVoiceEvent) => void;
+    }): Promise<{ ok: boolean; error?: string; fallbackLocal?: boolean }>;
+    stop(options: { sessionId: string; abort?: boolean }): Promise<void>;
   };
   createOverlayWindow?: (options: CreateGlobalVoiceOverlayWindowOptions) => GlobalVoiceOverlayWindowLike | null;
   getOverlayWorkArea?: () => GlobalVoiceOverlayWorkArea | null;
@@ -327,6 +380,7 @@ export interface PcAppGlobalVoiceDeps {
 
 export interface PcAppGlobalVoiceController {
   isEnabled(): boolean;
+  isActive(): boolean;
   start(): void;
   setEnabled(enabled: boolean): Promise<boolean>;
   setActiveTarget(target: GlobalVoiceActiveTarget | null): void;
@@ -1170,6 +1224,9 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   let phase: DictationPhase = 'idle';
   let cancelRequestedDuringStart = false;
   let startCallSettled = false;
+  let showingModelLoading = false;
+  let activeBackend: 'local' | 'remote' = 'local';
+  let activeRemoteSessionId: string | null = null;
   let pendingStartCompletion: PendingStartCompletion | null = null;
   let pendingEnterOnPaste = false;
   let latestText = '';
@@ -1438,7 +1495,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     }
   };
 
-  const showOverlay = (state: 'loading' | 'listening' | 'draining', text = '', level = 0, titleOverrideKey?: 'voiceHud.sending'): void => {
+  const showOverlay = (state: 'loading' | 'listening' | 'draining', text = '', level = 0, titleOverrideKey?: 'voiceHud.sending' | 'voiceHud.starting'): void => {
     const locale = resolveLocale();
     const titleKey = titleOverrideKey ?? (
       state === 'loading'
@@ -1488,7 +1545,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   const renderCurrentOverlay = (): void => {
     if (phase === 'starting') {
-      showOverlay('loading', '', 0);
+      showOverlay('loading', '', 0, showingModelLoading ? undefined : 'voiceHud.starting');
     } else if (phase === 'listening') {
       showOverlay('listening', latestText, latestLevel);
     } else if (phase === 'draining') {
@@ -1566,8 +1623,12 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     errorDetail?: string,
   ): void => {
     if (!hadActiveTarget || !targetSnapshot) {
-      deps.log?.(`global-voice send_active fallback reason=no_active_session len=${text.length}`);
-      deps.onSendToActiveFallback?.(text, 'no_active_session');
+      deps.log?.(`global-voice send_active fallback reason=${errorDetail ?? 'no_active_session'} len=${text.length}`);
+      if (errorDetail === 'target_changed') {
+        deps.onSendToActiveFallback?.(text, 'no_active_session', undefined, errorDetail);
+      } else {
+        deps.onSendToActiveFallback?.(text, 'no_active_session');
+      }
       return;
     }
     const sessionLabel = targetSnapshot.label || targetSnapshot.sessionName;
@@ -1581,6 +1642,9 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     phase = 'idle';
     cancelRequestedDuringStart = false;
     startCallSettled = false;
+    showingModelLoading = false;
+    activeBackend = 'local';
+    activeRemoteSessionId = null;
     pendingStartCompletion = null;
     pendingEnterOnPaste = false;
     pendingDrainError = null;
@@ -1594,15 +1658,29 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     syncHotkeyDictationState();
   };
 
+  const stopBackend = async (
+    backend: 'local' | 'remote',
+    remoteSessionId: string | null,
+    options?: { abort?: boolean },
+  ): Promise<void> => {
+    if (backend === 'remote' && remoteSessionId && deps.remoteDictation) {
+      await deps.remoteDictation.stop({ sessionId: remoteSessionId, ...(options?.abort ? { abort: true } : {}) });
+      return;
+    }
+    await deps.voice.stopListening(options);
+  };
+
   const finishAndPasteCurrent = async (sessionId: number, sendEnterOverride?: boolean): Promise<void> => {
     if (sessionId !== activeSessionId || (phase !== 'listening' && phase !== 'starting')) return;
     const shouldSendEnter = sendEnterOverride ?? pendingEnterOnPaste;
+    const backend = activeBackend;
+    const remoteSessionId = activeRemoteSessionId;
     phase = 'draining';
     syncHotkeyDictationState();
     showOverlay('draining', latestText, 0);
     try {
       try {
-        await deps.voice.stopListening();
+        await stopBackend(backend, remoteSessionId);
       } catch (err) {
         if (sessionId === activeSessionId) {
           hideOverlay();
@@ -1635,13 +1713,15 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     if (sessionId !== activeSessionId || (phase !== 'listening' && phase !== 'starting')) return;
     const targetSnapshot = targetSnapshotArg !== undefined ? targetSnapshotArg : activeTarget;
     const hadActiveTarget = hadActiveTargetArg !== undefined ? hadActiveTargetArg : Boolean(targetSnapshot);
+    const backend = activeBackend;
+    const remoteSessionId = activeRemoteSessionId;
     phase = 'draining';
     syncHotkeyDictationState();
     showOverlay('draining', latestText, 0, 'voiceHud.sending');
     let stopErrorMsg: string | null = null;
     try {
       try {
-        await deps.voice.stopListening();
+        await stopBackend(backend, remoteSessionId);
       } catch (err) {
         stopErrorMsg = err instanceof Error ? err.message : String(err);
       }
@@ -1664,10 +1744,17 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
       }
 
       if (textToSend && !disposed && enabled) {
-        phase = 'sending';
         if (!hadActiveTarget || !targetSnapshot || !deps.sendToActiveSession) {
           emitSendActiveFallbackOnce(textToSend, null, false);
+        } else if (!isSameGlobalVoiceTargetIdentity(targetSnapshot, activeTarget)) {
+          // Target switched server/relay/account/session (or cleared) while draining:
+          // refuse to send the old dictation into a different session.
+          deps.log?.(
+            `global-voice send_active aborted reason=target_changed from=${targetSnapshot.serverId}/${targetSnapshot.sessionName} to=${activeTarget ? `${activeTarget.serverId}/${activeTarget.sessionName}` : 'none'}`,
+          );
+          emitSendActiveFallbackOnce(textToSend, null, false, 'target_changed');
         } else {
+          phase = 'sending';
           try {
             const result = await deps.sendToActiveSession({
               requestId: randomUUID(),
@@ -1717,15 +1804,87 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   const cancelCurrentDictation = async (): Promise<void> => {
     if (phase === 'idle') return;
+    const backend = activeBackend;
+    const remoteSessionId = activeRemoteSessionId;
     activeSessionId += 1;
     cancelRequestedDuringStart = true;
     pendingStartCompletion = null;
     hideOverlay();
     resetActiveDictationState();
     try {
-      await deps.voice.stopListening({ abort: true });
+      await stopBackend(backend, remoteSessionId, { abort: true });
     } catch {
       // Ignore abort failures on cancel.
+    }
+  };
+
+  const makeSessionEventHandler = (sessionId: number, expectedBackend: 'local' | 'remote') => (ev: PcAppVoiceEvent): void => {
+    if (sessionId !== activeSessionId || activeBackend !== expectedBackend) return;
+    switch (ev.type) {
+      case 'loading':
+        showingModelLoading = true;
+        if (phase === 'starting' && !pendingStartCompletion) {
+          showOverlay('loading', '', 0);
+        }
+        return;
+      case 'ready':
+      case 'start':
+        if (phase === 'starting' || phase === 'listening') {
+          phase = 'listening';
+          if (pendingStartCompletion && startCallSettled) {
+            void consumePendingStartCompletion(sessionId);
+            return;
+          }
+          if (!pendingStartCompletion) {
+            showOverlay('listening', latestText, latestLevel);
+          }
+        }
+        return;
+      case 'level': {
+        if (phase !== 'listening' || pendingStartCompletion) return;
+        latestLevel = clampLevel(ev.value);
+        const now = currentNow();
+        if (lastLevelSentAt > 0 && now - lastLevelSentAt < GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS) {
+          return;
+        }
+        lastLevelSentAt = now;
+        showOverlay('listening', latestText, latestLevel);
+        return;
+      }
+      case 'result': {
+        const preserveExisting =
+          (phase === 'draining' || pendingDrainError !== null || pendingStartCompletion !== null)
+          && !ev.text.trim()
+          && Boolean(extractNonEmptyDictationText());
+        if (!preserveExisting) {
+          latestText = ev.text;
+          if (ev.isFinal) {
+            finalText = ev.text;
+          }
+        }
+        if ((phase === 'listening' || phase === 'draining') && !pendingStartCompletion && !pendingDrainError) {
+          showOverlay(phase === 'draining' ? 'draining' : 'listening', latestText, phase === 'draining' ? 0 : latestLevel);
+        }
+        return;
+      }
+      case 'error':
+        if (phase === 'draining' || pendingStartCompletion !== null) {
+          if (!pendingDrainError) {
+            pendingDrainError = { code: ev.code, message: ev.message };
+          }
+          syncHotkeyDictationState();
+          return;
+        }
+        hideOverlay();
+        resetActiveDictationState();
+        deps.onError?.(ev.code, ev.message);
+        return;
+      case 'end':
+        if ((phase === 'starting' && pendingStartCompletion === null) || phase === 'listening') {
+          hideOverlay();
+          resetActiveDictationState();
+        }
+        return;
     }
   };
 
@@ -1746,84 +1905,90 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     previewExpanded = false;
     previewExpandedBeforeFirstTab = false;
     lastTabPressAt = 0;
+    activeBackend = 'local';
+    activeRemoteSessionId = null;
     syncHotkeyDictationState();
 
-    showOverlay('loading', '', 0);
-
     const locale = resolveLocale();
+    const preferredEngine = deps.remoteDictation?.getPreferredEngine();
     let res: { ok: boolean; error?: string; target?: 'mic' | 'speech' };
+
+    if (preferredEngine?.mode === 'remote' && deps.remoteDictation) {
+      const remoteSessionId = randomUUID();
+      activeBackend = 'remote';
+      activeRemoteSessionId = remoteSessionId;
+      showingModelLoading = false;
+      showOverlay('loading', '', 0, 'voiceHud.starting');
+
+      let remoteRes: { ok: boolean; error?: string; fallbackLocal?: boolean };
+      try {
+        remoteRes = await deps.remoteDictation.start({
+          sessionId: remoteSessionId,
+          locale,
+          onEvent: makeSessionEventHandler(sessionId, 'remote'),
+        });
+      } catch (err) {
+        remoteRes = {
+          ok: false,
+          fallbackLocal: true,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      if (sessionId !== activeSessionId) {
+        if (remoteRes.ok) {
+          try {
+            await deps.remoteDictation.stop({ sessionId: remoteSessionId, abort: true });
+          } catch {
+            // ignore abort error
+          }
+        }
+        return;
+      }
+
+      if (remoteRes.ok) {
+        startCallSettled = true;
+        if (cancelRequestedDuringStart || disposed || !enabled) {
+          hideOverlay();
+          resetActiveDictationState();
+          try {
+            await deps.remoteDictation.stop({ sessionId: remoteSessionId, abort: true });
+          } catch {
+            // ignore abort error
+          }
+          return;
+        }
+        if (pendingStartCompletion) {
+          await consumePendingStartCompletion(sessionId);
+        }
+        return;
+      }
+
+      if (remoteRes.error === 'in_app_voice_active') {
+        hideOverlay();
+        resetActiveDictationState();
+        return;
+      }
+
+      if (!remoteRes.fallbackLocal || cancelRequestedDuringStart || pendingStartCompletion !== null || disposed || !enabled) {
+        finishFailedStartup(remoteRes.error ?? 'start_failed');
+        return;
+      }
+
+      // Seamless fallback to local resident voice when main window/renderer is unavailable or unauthenticated.
+      activeBackend = 'local';
+      activeRemoteSessionId = null;
+      deps.log?.(`global-voice remote start fallback_local reason=${remoteRes.error ?? 'unknown'}`);
+    }
+
+    showingModelLoading = deps.voice.isLocalModelReadySync?.() !== true;
+    showOverlay('loading', '', 0, showingModelLoading ? undefined : 'voiceHud.starting');
+
     try {
       res = await deps.voice.startListening({
         locale,
         source: 'global',
-        onEvent: (ev) => {
-          if (sessionId !== activeSessionId) return;
-          switch (ev.type) {
-            case 'loading':
-              if (phase === 'starting' && !pendingStartCompletion) {
-                showOverlay('loading', '', 0);
-              }
-              return;
-            case 'ready':
-            case 'start':
-              if (phase === 'starting' || phase === 'listening') {
-                phase = 'listening';
-                if (pendingStartCompletion && startCallSettled) {
-                  void consumePendingStartCompletion(sessionId);
-                  return;
-                }
-                if (!pendingStartCompletion) {
-                  showOverlay('listening', latestText, latestLevel);
-                }
-              }
-              return;
-            case 'level': {
-              if (phase !== 'listening' || pendingStartCompletion) return;
-              latestLevel = clampLevel(ev.value);
-              const now = currentNow();
-              if (lastLevelSentAt > 0 && now - lastLevelSentAt < GLOBAL_VOICE_LEVEL_MIN_INTERVAL_MS) {
-                return;
-              }
-              lastLevelSentAt = now;
-              showOverlay('listening', latestText, latestLevel);
-              return;
-            }
-            case 'result': {
-              const preserveExisting =
-                (phase === 'draining' || pendingDrainError !== null || pendingStartCompletion !== null)
-                && !ev.text.trim()
-                && Boolean(extractNonEmptyDictationText());
-              if (!preserveExisting) {
-                latestText = ev.text;
-                if (ev.isFinal) {
-                  finalText = ev.text;
-                }
-              }
-              if ((phase === 'listening' || phase === 'draining') && !pendingStartCompletion && !pendingDrainError) {
-                showOverlay(phase === 'draining' ? 'draining' : 'listening', latestText, phase === 'draining' ? 0 : latestLevel);
-              }
-              return;
-            }
-            case 'error':
-              if (phase === 'draining' || pendingStartCompletion !== null) {
-                if (!pendingDrainError) {
-                  pendingDrainError = { code: ev.code, message: ev.message };
-                }
-                syncHotkeyDictationState();
-                return;
-              }
-              hideOverlay();
-              resetActiveDictationState();
-              deps.onError?.(ev.code, ev.message);
-              return;
-            case 'end':
-              if ((phase === 'starting' && pendingStartCompletion === null) || phase === 'listening') {
-                hideOverlay();
-                resetActiveDictationState();
-              }
-              return;
-          }
-        },
+        onEvent: makeSessionEventHandler(sessionId, 'local'),
       });
     } catch (err) {
       if (sessionId === activeSessionId) {
@@ -2113,6 +2278,8 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   const stopHelpers = async (abortActiveDictation: boolean): Promise<void> => {
     clearHotkeyRestartTimer();
     const shouldAbort = abortActiveDictation && (phase === 'starting' || phase === 'listening' || phase === 'draining');
+    const backendToAbort = activeBackend;
+    const remoteSessionIdToAbort = activeRemoteSessionId;
     activeSessionId += 1;
     cancelRequestedDuringStart = true;
     pendingStartCompletion = null;
@@ -2131,7 +2298,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
     if (shouldAbort) {
       try {
-        await deps.voice.stopListening({ abort: true });
+        await stopBackend(backendToAbort, remoteSessionIdToAbort, { abort: true });
       } catch {
         // Ignore stop errors during teardown.
       }
@@ -2182,6 +2349,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   return {
     isEnabled: () => enabled,
+    isActive: () => phase !== 'idle',
     start,
     setEnabled,
     setActiveTarget,

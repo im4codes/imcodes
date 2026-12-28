@@ -17,7 +17,10 @@
  * (contract id plus the parameters that apply there), never the body.
  */
 
+import { AUDIT_ANTI_ROT_POLICY } from './anti-rot-contract.js';
 import { LOAD_VALIDATION_SAFETY_COMPACT } from './load-validation-safety.js';
+
+export { AUDIT_ANTI_ROT_POLICY };
 
 export const AUDIT_CONVERGENCE_CONTRACT_ID = 'audit_convergence_v1' as const;
 
@@ -118,6 +121,7 @@ export function buildAuditConvergenceContract(): string {
       noFinding: 'when no finding reaches a configured blocking severity, PASS',
       scope: 'judge against the stated acceptance and scope only; never invent requirements, expand acceptance, use out-of-scope extreme hypotheses, demand unrequested confirmation/consent gates or conservative opt-ins against the brief, or reopen accepted non-blocking items or settled Brain product-scope rulings (while respecting higher-priority platform security policies, tool permissions, and execution-pool constraints)',
     },
+    antiRot: AUDIT_ANTI_ROT_POLICY,
     firstPass: {
       findings: 'all at once, each with severity, violated invariant, location and evidence',
       acceptance: 'trace every criterion to evidence; an unmet explicit criterion is P0 and an untraced criterion blocks PASS',

@@ -26,7 +26,7 @@ interface Props {
   ws: WsClient | null;
   connected: boolean;
   onDiff: TerminalDiffRegistration;
-  onHistory: (apply: (content: string) => void) => void;
+  onHistory: (apply: (content: string) => void) => void | (() => void);
   onScrollBottomFn?: (fn: () => void) => void;
 }
 
@@ -80,9 +80,12 @@ export function TerminalTextPreview({ sessionName, ws, connected, onDiff, onHist
   }, [commit]);
 
   useEffect(() => {
-    onHistory(applyHistory);
-    const unregister = onDiff(applyDiff);
-    return () => { if (typeof unregister === 'function') unregister(); };
+    const unregisterHistory = onHistory(applyHistory);
+    const unregisterDiff = onDiff(applyDiff);
+    return () => {
+      if (typeof unregisterHistory === 'function') unregisterHistory();
+      if (typeof unregisterDiff === 'function') unregisterDiff();
+    };
   }, [applyDiff, applyHistory, onDiff, onHistory]);
 
   useEffect(() => {

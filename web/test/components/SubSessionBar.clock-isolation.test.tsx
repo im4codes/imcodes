@@ -144,6 +144,7 @@ describe('SubSessionBar clock tick isolation', () => {
 
     await act(async () => {
       vi.advanceTimersByTime(3_000);
+      vi.advanceTimersByTime(50);
     });
 
     const drained = observer.takeRecords();

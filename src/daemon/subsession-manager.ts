@@ -918,7 +918,9 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         restartTimestamps: existing?.restartTimestamps ?? [],
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
-        label: sub.label ?? existing?.label,
+        label: 'label' in sub && sub.label !== undefined
+          ? (sub.label ?? undefined)
+          : existing?.label,
         parentSession: sub.parentSession ?? existing?.parentSession,
         requestedModel: rebuiltRequestedModel,
         activeModel: rebuiltActiveModel,
@@ -1044,7 +1046,10 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         name: sessionName, projectName, agentType: sub.type, agentVersion: stored?.agentVersion ?? await getAgentVersion(sub.type as AgentType, sub.shellBin ?? undefined), role: 'w1', state: rebuiltSessionState(stored),
         sessionInstanceId: stored?.sessionInstanceId,
         runtimeEpoch: stored?.runtimeEpoch,
-        projectDir: sub.cwd ?? '', label: sub.label ?? stored?.label ?? undefined,
+        projectDir: sub.cwd ?? '',
+        label: 'label' in sub && sub.label !== undefined
+          ? (sub.label ?? undefined)
+          : (stored?.label ?? undefined),
         // shell/script launch binary survives a daemon-restart rebuild (config, not identity).
         ...((sub.type === 'shell' || sub.type === 'script') && (sub.shellBin ?? stored?.shellBin) ? { shellBin: sub.shellBin ?? stored?.shellBin ?? undefined } : {}),
         ccSessionId: effectiveCcSessionId ?? undefined,

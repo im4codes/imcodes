@@ -10,11 +10,22 @@ import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js
 const require = createRequire(import.meta.url);
 
 function resolveChromiumExecutable(chromium: typeof import('playwright').chromium): string | null {
+  const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  if (override && existsSync(override)) return override;
   try {
     const exe = chromium.executablePath();
     if (exe && existsSync(exe)) return exe;
   } catch {
     /* ignore */
+  }
+  if (process.platform === 'darwin') {
+    const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    if (existsSync(systemChrome)) return systemChrome;
+  }
+  if (process.platform === 'linux') {
+    for (const candidate of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']) {
+      if (existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
@@ -30,14 +41,17 @@ describe('composer caret positioning under UI zoom (real Chromium)', () => {
     const css = readFileSync(resolve(hereDir, '../src/styles.css'), 'utf8');
     const uiScalePath = resolve(hereDir, '../src/ui-scale.ts');
     const zoomCaretPath = resolve(hereDir, '../src/zoom-caret.ts');
+    const coordsPath = resolve(hereDir, '../src/remote-desktop-coords.ts');
 
     const bundleResult = await build({
       stdin: {
         contents: `
           import * as uiScale from ${JSON.stringify(uiScalePath)};
           import * as zoomCaret from ${JSON.stringify(zoomCaretPath)};
+          import * as coords from ${JSON.stringify(coordsPath)};
           window.__uiScale = uiScale;
           window.__zoomCaret = zoomCaret;
+          window.__coords = coords;
         `,
         resolveDir: resolve(hereDir, '..'),
         loader: 'ts',
@@ -312,5 +326,89 @@ describe('composer caret positioning under UI zoom (real Chromium)', () => {
     } finally {
       await browser.close();
     }
-  }, 60_000);
+  }, 120_000);
+
+  it('resolves atomic [data-composer-token-raw] chip left/right halves accurately across 85%-125% UI zoom (real Chromium)', async () => {
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const { build } = require('esbuild') as typeof import('esbuild');
+    const hereDir = import.meta.dirname;
+    const css = readFileSync(resolve(hereDir, '../src/styles.css'), 'utf8');
+    const uiScalePath = resolve(hereDir, '../src/ui-scale.ts');
+    const zoomCaretPath = resolve(hereDir, '../src/zoom-caret.ts');
+    const coordsPath = resolve(hereDir, '../src/remote-desktop-coords.ts');
+
+    const bundleResult = await build({
+      stdin: {
+        contents: `
+          import * as uiScale from ${JSON.stringify(uiScalePath)};
+          import * as zoomCaret from ${JSON.stringify(zoomCaretPath)};
+          import * as coords from ${JSON.stringify(coordsPath)};
+          window.__uiScale = uiScale;
+          window.__zoomCaret = zoomCaret;
+          window.__coords = coords;
+        `,
+        resolveDir: resolve(hereDir, '..'),
+        loader: 'ts',
+      },
+      bundle: true,
+      write: false,
+      format: 'iife',
+      platform: 'browser',
+      nodePaths: [resolve(hereDir, '../node_modules')],
+      plugins: [nodeBuiltinBrowserStubPlugin()],
+    });
+    const bundleCode = bundleResult.outputFiles[0].text;
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><div class="controls-input" contenteditable="true"></div></body></html>`;
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const chipPage = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      await chipPage.route('https://imcodes.test/**', (route) => route.fulfill({ contentType: 'text/html', body: html }));
+      await chipPage.goto('https://imcodes.test/');
+      await chipPage.addScriptTag({ content: bundleCode });
+      await chipPage.evaluate(() => {
+        const el = document.querySelector('.controls-input') as HTMLElement;
+        el.innerHTML = '';
+        const before = document.createTextNode('\u200B');
+        const chip = document.createElement('span');
+        chip.className = 'composer-token-chip chat-alias-ref-chip';
+        chip.setAttribute('contenteditable', 'false');
+        chip.setAttribute('data-composer-token-raw', ';;(pro)');
+        chip.setAttribute('data-composer-token-kind', 'alias');
+        chip.textContent = 'pro';
+        const after = document.createTextNode('\u200B');
+        el.append(before, chip, after);
+      });
+      for (const pct of [85, 115, 125]) {
+        await chipPage.evaluate((scalePct) => { window.__uiScale.writeUiScale(scalePct); }, pct);
+        await chipPage.waitForTimeout(40);
+        const hits = await chipPage.evaluate(() => {
+          const el = document.querySelector('.controls-input') as HTMLElement;
+          const chip = el.querySelector('.composer-token-chip') as HTMLElement;
+          const r = chip.getBoundingClientRect();
+          const metrics = window.__coords.resolveCssZoomMetrics(document, window, el);
+          const toClient = (rx: number, ry: number) => ({
+            x: rx * metrics.clientPerRect,
+            y: ry * metrics.clientPerRect,
+          });
+          const leftPt = toClient(r.left + r.width * 0.2, r.top + r.height * 0.5);
+          const rightPt = toClient(r.left + r.width * 0.8, r.top + r.height * 0.5);
+          const leftHit = window.__zoomCaret.resolveContentEditableCaretAtPoint(el, leftPt.x, leftPt.y, metrics);
+          const rightHit = window.__zoomCaret.resolveContentEditableCaretAtPoint(el, rightPt.x, rightPt.y, metrics);
+          return {
+            leftIsBefore: leftHit?.node === el.firstChild && leftHit?.offset === 0,
+            rightIsAfter: rightHit?.node === el.lastChild && rightHit?.offset === 1,
+          };
+        });
+        expect(hits.leftIsBefore, `zoom=${pct} left`).toBe(true);
+        expect(hits.rightIsAfter, `zoom=${pct} right`).toBe(true);
+      }
+      await chipPage.close();
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
 });

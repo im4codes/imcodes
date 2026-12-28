@@ -6,6 +6,7 @@ import {
 } from '../../shared/machine-reference.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { readQueueDeliveryPolicy, type TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/memory-mcp-contracts.js';
 import { matchTaskPairNudgeTarget, TASK_PAIR_NUDGE_ID_PREFIX } from '../../shared/task-pair.js';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { createRequire } from 'node:module';
@@ -1842,14 +1843,79 @@ export class TransportQueueStore {
     sessionName: string,
     clientMessageId: string,
     recipient: QueueRecipientIdentity | null = null,
+    options?: { restoreAppendAfterAsk?: boolean; askDeferredInternal?: boolean },
   ): void {
+    const restoreAppendAfterAsk = options?.restoreAppendAfterAsk === true;
+    const askDeferredInternal = options?.askDeferredInternal === true;
     this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
-      if (parsed.askQuestionBlocked === true && parsed.deliveryMode === undefined && parsed.activeTurnDeliveryKind === undefined) {
+      const nextRestoreAppend = restoreAppendAfterAsk ? true : parsed.restoreAppendAfterAsk;
+      const nextInternal = askDeferredInternal ? true : parsed.askDeferredInternal;
+      const needsOriginalSnapshot = !Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode');
+      if (
+        !needsOriginalSnapshot
+        && parsed.askQuestionBlocked === true
+        && parsed.deliveryMode === undefined
+        && parsed.activeTurnDeliveryKind === undefined
+        && parsed.restoreAppendAfterAsk === nextRestoreAppend
+        && parsed.askDeferredInternal === nextInternal
+      ) {
         return false;
       }
+      if (needsOriginalSnapshot) {
+        parsed.askOriginalDeliveryMode = parsed.deliveryMode ?? null;
+        parsed.askOriginalActiveTurnDeliveryKind = parsed.activeTurnDeliveryKind ?? null;
+      }
       parsed.askQuestionBlocked = true;
+      if (restoreAppendAfterAsk) {
+        parsed.restoreAppendAfterAsk = true;
+      }
+      if (askDeferredInternal) {
+        parsed.askDeferredInternal = true;
+      }
       delete parsed.deliveryMode;
       delete parsed.activeTurnDeliveryKind;
+      return true;
+    });
+  }
+
+  /**
+   * Clear ask-question FIFO deferral on a resolved human queue entry and
+   * restore its effective delivery mode (`append` when eligible, `queue` when
+   * originally explicit queue, else FIFO) while keeping the immutable original
+   * delivery identity snapshots until the queue row terminates so exact retries
+   * remain idempotent across fallback and restart. RAM-only authority tokens
+   * are never written to SQLite.
+   */
+  clearAskQuestionDeferred(
+    sessionName: string,
+    clientMessageId: string,
+    options?: { restoreAppendMode?: boolean },
+    recipient: QueueRecipientIdentity | null = null,
+  ): void {
+    const restoreAppendMode = options?.restoreAppendMode === true;
+    this.updatePrivateDispatchPolicy(sessionName, clientMessageId, recipient, (parsed) => {
+      const hasOriginalSnapshot = Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode');
+      const originalDeliveryMode = parsed.askOriginalDeliveryMode;
+      const nextDeliveryMode = restoreAppendMode
+        ? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        : hasOriginalSnapshot && originalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+          ? MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+          : parsed.deliveryMode;
+      if (
+        parsed.askQuestionBlocked === undefined
+        && parsed.restoreAppendAfterAsk === undefined
+        && parsed.askDeferredInternal === undefined
+        && parsed.deliveryMode === nextDeliveryMode
+      ) {
+        return false;
+      }
+      delete parsed.askQuestionBlocked;
+      delete parsed.restoreAppendAfterAsk;
+      delete parsed.askDeferredInternal;
+      if (nextDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        || nextDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE) {
+        parsed.deliveryMode = nextDeliveryMode;
+      }
       return true;
     });
   }

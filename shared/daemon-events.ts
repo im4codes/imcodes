@@ -21,6 +21,10 @@ export const DAEMON_MSG = {
   MACHINE_EXEC_STOP_RESULT: 'machine.exec_stop_result',
   /** Controlled node → server: result of a typed Computer Use request. */
   COMPUTER_USE_RESULT: 'computer.use_result',
+  /** Controlled node → server: published local external MCP tool catalogs. */
+  EXTERNAL_MCP_CATALOG: 'external_mcp.catalog',
+  /** Controlled node → server: result of an EXTERNAL_MCP_INVOKE request. */
+  EXTERNAL_MCP_RESULT: 'external_mcp.result',
   /**
    * Controlled node → server: whether a sign-in secret is now stored. Carries
    * the boolean only; the secret itself never leaves the node.

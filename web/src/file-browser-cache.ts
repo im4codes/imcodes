@@ -1,3 +1,5 @@
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+
 export interface CachedFsNode {
   id: string;
   name: string;
@@ -26,18 +28,30 @@ export interface FileBrowserMemoryCacheEntry {
 export const FILE_BROWSER_CACHE_MAX_ENTRIES = 20;
 
 const fileBrowserCache = new Map<string, FileBrowserMemoryCacheEntry>();
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearFileBrowserCache);
+}
 
 export function makeFileBrowserCacheKey(opts: {
   serverId?: string | null;
   scopedSessionName?: string | null;
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
   startPath: string;
   includeFiles: boolean;
   showHidden: boolean;
   listView?: boolean;
 }): string {
+  ensureAuthCleanup();
+  const authKey = getCurrentAuthScopeKey(opts.externalRelayOrigin, opts.accountUserId);
   const server = opts.serverId?.trim() || 'local';
   const session = opts.scopedSessionName?.trim() || '';
   return JSON.stringify([
+    authKey,
     server,
     session,
     opts.startPath,

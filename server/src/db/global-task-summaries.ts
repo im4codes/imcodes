@@ -176,6 +176,10 @@ export interface ResolvedGlobalTaskServerAccess extends GlobalTaskGroupMetadata 
   accessScope: GlobalTaskAccessScope;
   shareRole: GlobalTaskShareRole;
   hasDirectShare?: boolean;
+  hasDirectServerShare?: boolean;
+  directSharedBrainSessions?: Set<string>;
+  hasOversightFull?: boolean;
+  oversightBrainSessions?: Set<string>;
   allowedBrainSessions?: Set<string>;
   sessionRoles?: Map<string, GlobalTaskShareRole>;
 }
@@ -185,7 +189,7 @@ function higherShareRole(a: GlobalTaskShareRole, b: GlobalTaskShareRole): Global
   return rank[a] >= rank[b] ? a : b;
 }
 
-function isRowAllowedByAccess(
+export function isRowAllowedByAccess(
   access: Pick<ResolvedGlobalTaskServerAccess, 'scope' | 'allowedBrainSessions'> | undefined,
   brainSession: string | null | undefined,
 ): boolean {
@@ -560,6 +564,14 @@ export async function resolveGlobalTaskAccessDetailsForUser(
         acc.parentGroupName ??= cleanOptionalStr(extra.parentGroupName);
       }
     }
+    if (groupId && groupId === acc.groupId && !acc.groupAncestors && Array.isArray(extra.groupAncestors) && extra.groupAncestors.length > 0) {
+      const sanitized = pickGlobalTaskGroupMetadata({ groupId: acc.groupId, groupAncestors: extra.groupAncestors });
+      if (sanitized.groupAncestors) acc.groupAncestors = sanitized.groupAncestors;
+    }
+    if (acc.server.user_id !== userId && !acc.ownerLabel) {
+      const ownerLabel = cleanOptionalStr(extra.ownerLabel);
+      if (ownerLabel) acc.ownerLabel = ownerLabel;
+    }
     if (acc.isOwner) continue;
 
     if (extra.scope === 'full') {
@@ -575,9 +587,45 @@ export async function resolveGlobalTaskAccessDetailsForUser(
     }
   }
 
+  const missingOwnerLabelUserIds = [...new Set(
+    [...accByServer.values()]
+      .filter((acc) => acc.server.user_id !== userId && !acc.ownerLabel && Boolean(cleanStr(acc.server.user_id)))
+      .map((acc) => acc.server.user_id),
+  )];
+  if (missingOwnerLabelUserIds.length > 0) {
+    const ownerLabelByUserId = new Map<string, string>();
+    try {
+      const userRows = await db.query<{ id: string; display_name?: string | null; username?: string | null }>(
+        'SELECT id, display_name, username FROM users WHERE id = ANY($1::text[])',
+        [missingOwnerLabelUserIds],
+      );
+      if (Array.isArray(userRows)) {
+        for (const u of userRows) {
+          const uid = cleanStr(u?.id);
+          if (!uid) continue;
+          const label = cleanOptionalStr(u.display_name) ?? cleanOptionalStr(u.username);
+          if (label) ownerLabelByUserId.set(uid, label);
+        }
+      }
+    } catch (err) {
+      if (!isUndefinedTableError(err)) {
+        logger.warn({ err, userId }, 'Failed to resolve owner labels for Global Task Mode');
+      }
+    }
+    for (const acc of accByServer.values()) {
+      if (acc.server.user_id !== userId && !acc.ownerLabel) {
+        const label = ownerLabelByUserId.get(acc.server.user_id);
+        if (label) acc.ownerLabel = label;
+      }
+    }
+  }
+
   const accesses: ResolvedGlobalTaskServerAccess[] = [];
   for (const acc of accByServer.values()) {
-    const groupFields = pickGlobalTaskGroupMetadata(acc);
+    const rawGroupFields = pickGlobalTaskGroupMetadata(acc);
+    const groupFields = acc.server.user_id === userId && rawGroupFields.ownerLabel
+      ? (({ ownerLabel: _omit, ...rest }) => rest)(rawGroupFields)
+      : rawGroupFields;
     if (acc.isOwner) {
       accesses.push({
         server: acc.server,
@@ -592,7 +640,15 @@ export async function resolveGlobalTaskAccessDetailsForUser(
     if (acc.serverShareRole || acc.pluginFullRole) {
       const baseRole: GlobalTaskShareRole = acc.serverShareRole ?? acc.pluginFullRole ?? 'viewer';
       const accessScope: GlobalTaskAccessScope = acc.serverShareRole ? 'server_share' : 'org_oversight';
-      const hasDirectShare = Boolean(acc.serverShareRole) || acc.sessionShareRoles.size > 0;
+      const hasDirectServerShare = Boolean(acc.serverShareRole);
+      const directSharedBrainSessions = acc.sessionShareRoles.size > 0
+        ? new Set(acc.sessionShareRoles.keys())
+        : undefined;
+      const hasDirectShare = hasDirectServerShare || Boolean(directSharedBrainSessions);
+      const hasOversightFull = Boolean(acc.pluginFullRole);
+      const oversightBrainSessions = !hasOversightFull && acc.pluginSessions.size > 0
+        ? new Set(acc.pluginSessions)
+        : undefined;
       const sessionRoles = new Map<string, GlobalTaskShareRole>();
       for (const [ses, role] of acc.sessionShareRoles) {
         if (roleRank[role] > roleRank[baseRole]) {
@@ -605,6 +661,10 @@ export async function resolveGlobalTaskAccessDetailsForUser(
         accessScope,
         shareRole: baseRole,
         ...(hasDirectShare ? { hasDirectShare: true } : {}),
+        ...(hasDirectServerShare ? { hasDirectServerShare: true } : {}),
+        ...(directSharedBrainSessions ? { directSharedBrainSessions } : {}),
+        ...(hasOversightFull ? { hasOversightFull: true } : {}),
+        ...(oversightBrainSessions ? { oversightBrainSessions } : {}),
         ...(sessionRoles.size > 0 ? { sessionRoles } : {}),
         ...groupFields,
       });
@@ -624,7 +684,13 @@ export async function resolveGlobalTaskAccessDetailsForUser(
       sessionRoles.set(ses, role);
       summaryRole = higherShareRole(summaryRole, role);
     }
-    const hasDirectShare = acc.sessionShareRoles.size > 0;
+    const directSharedBrainSessions = acc.sessionShareRoles.size > 0
+      ? new Set(acc.sessionShareRoles.keys())
+      : undefined;
+    const oversightBrainSessions = acc.pluginSessions.size > 0
+      ? new Set(acc.pluginSessions)
+      : undefined;
+    const hasDirectShare = Boolean(directSharedBrainSessions);
     const accessScope: GlobalTaskAccessScope = hasDirectShare ? 'session_share' : 'org_oversight';
     accesses.push({
       server: acc.server,
@@ -632,6 +698,8 @@ export async function resolveGlobalTaskAccessDetailsForUser(
       accessScope,
       shareRole: summaryRole,
       ...(hasDirectShare ? { hasDirectShare: true } : {}),
+      ...(directSharedBrainSessions ? { directSharedBrainSessions } : {}),
+      ...(oversightBrainSessions ? { oversightBrainSessions } : {}),
       allowedBrainSessions,
       sessionRoles,
       ...groupFields,
@@ -1255,12 +1323,19 @@ export async function listGlobalTaskSnapshotWithAccessForUser(
     const sessionRoles = access.sessionRoles && access.sessionRoles.size > 0
       ? Object.fromEntries([...access.sessionRoles.entries()].sort(([a], [b]) => a.localeCompare(b)))
       : undefined;
+    const directSharedBrainSessions = access.directSharedBrainSessions && access.directSharedBrainSessions.size > 0
+      ? [...access.directSharedBrainSessions].sort()
+      : undefined;
+    const hasOrgOversight = Boolean(access.hasOversightFull || (access.oversightBrainSessions && access.oversightBrainSessions.size > 0));
     return {
       id: access.server.id,
       name: access.server.name || access.server.id,
       online: access.server.status === 'online',
       ...(meta.accessScope || meta.shareRole || access.scope === 'sessions' ? { scope: access.scope } : {}),
       ...(access.hasDirectShare ? { hasDirectShare: true } : {}),
+      ...(access.hasDirectServerShare ? { hasDirectServerShare: true } : {}),
+      ...(directSharedBrainSessions ? { directSharedBrainSessions } : {}),
+      ...(hasOrgOversight ? { hasOrgOversight: true } : {}),
       ...(allowedSessions ? { allowedBrainSessions: allowedSessions } : {}),
       ...(sessionRoles ? { sessionRoles } : {}),
       ...meta,

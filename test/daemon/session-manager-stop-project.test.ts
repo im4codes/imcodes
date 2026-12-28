@@ -101,9 +101,13 @@ vi.mock('../../src/daemon/timeline-emitter.js', () => ({
   timelineEmitter: { emit: timelineEmitMock, on: vi.fn(() => () => {}), epoch: 0, replay: vi.fn(() => ({ events: [], truncated: false })), forgetSession: vi.fn() },
 }));
 
-vi.mock('../../src/agent/transport-session-runtime.js', () => ({
-  TransportSessionRuntime: vi.fn(),
-}));
+vi.mock('../../src/agent/transport-session-runtime.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/transport-session-runtime.js')>();
+  return {
+    ...actual,
+    TransportSessionRuntime: vi.fn(),
+  };
+});
 
 vi.mock('../../src/agent/agent-version.js', () => ({
   getAgentVersion: vi.fn().mockResolvedValue('test'),

@@ -524,7 +524,7 @@ describe('Global Non-Developer UI Mode', () => {
 
     fireEvent.click(modeToggle);
     await waitFor(() => expect(container.querySelector(deliveryToggle)?.classList.contains('is-queue')).toBe(true));
-    expect(send('Use the saved Queue preference')).not.toHaveProperty('deliveryMode');
+    expect(send('Use the saved Queue preference')).toHaveProperty('deliveryMode', SESSION_SEND_DELIVERY_MODES.QUEUE);
     expect(prefStore.get(SESSION_SEND_DELIVERY_USER_PREF_KEY)).toBe(SESSION_SEND_DELIVERY_MODES.QUEUE);
     expect(saveUserPrefMock.mock.calls.some(([key]) => key === SESSION_SEND_DELIVERY_USER_PREF_KEY)).toBe(false);
   });

@@ -2,9 +2,30 @@ import { sanitizeProviderQuotaMeta, type ProviderQuotaMeta } from '@shared/provi
 import type { SessionInfo } from './types.js';
 import { isNavigableMainSession } from './session-list-merge.js';
 import { writeCriticalStorageItemDetailed } from './local-storage-quota.js';
+import { getCurrentAuthScopeKey, getCurrentAuthUserId, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import { SESSION_LIST_CACHE_STORAGE_KEY } from './stores/auth-storage-keys.js';
 
-export const SESSION_LIST_CACHE_STORAGE_KEY = 'imcodes_session_list_cache_v1';
+export { SESSION_LIST_CACHE_STORAGE_KEY };
 export const MAX_CACHED_SERVERS = 16;
+
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(() => {
+    clearCachedServerSessions();
+  }, { scope: 'storage' });
+}
+ensureAuthCleanup();
+
+function scopedServerBucketKey(
+  serverId: string,
+  opts?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+): string {
+  const authKey = getCurrentAuthScopeKey(opts?.externalRelayOrigin, opts?.accountUserId);
+  return `${authKey}\0${serverId}`;
+}
 
 interface PendingCacheFallback {
   payload: SessionListCachePayload;
@@ -264,12 +285,22 @@ function hydrateCachedSnapshot(raw: unknown): SessionInfo | null {
  * Read lightweight cached main tabs for an owned server.
  * Never throws on missing, restricted, or corrupt storage; returns `[]` on fallback.
  */
-export function readCachedServerSessions(serverId: string | null | undefined, storage?: Storage): SessionInfo[] {
+export function readCachedServerSessions(
+  serverId: string | null | undefined,
+  storage?: Storage,
+  scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+): SessionInfo[] {
+  ensureAuthCleanup();
   if (!serverId) return [];
   const target = resolveStorage(storage);
   if (!target) return [];
   const store = readCacheStore(target);
-  const bucket = store[serverId];
+  const scopedKey = scopedServerBucketKey(serverId, scope);
+  const hasExplicitScope = Boolean(scope?.externalRelayOrigin || scope?.accountUserId);
+  const unauthScopedKey = scopedServerBucketKey(serverId, { externalRelayOrigin: undefined, accountUserId: null });
+  const bucket = store[scopedKey]
+    ?? (!hasExplicitScope && getCurrentAuthUserId() !== null ? store[unauthScopedKey] : undefined)
+    ?? (!hasExplicitScope ? store[serverId] : undefined);
   if (!bucket || !Array.isArray(bucket.sessions)) return [];
   const hydrated: SessionInfo[] = [];
   for (const item of bucket.sessions) {
@@ -287,7 +318,9 @@ export function writeCachedServerSessions(
   serverId: string | null | undefined,
   sessions: readonly SessionInfo[],
   storage?: Storage,
+  scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
 ): void {
+  ensureAuthCleanup();
   if (!serverId) return;
   const target = resolveStorage(storage);
   if (!target) return;
@@ -299,13 +332,21 @@ export function writeCachedServerSessions(
     seen.add(snap.name);
     snapshots.push(snap);
   }
+  const bucketKey = scopedServerBucketKey(serverId, scope);
   const store = readCacheStore(target);
+  const existing = store[bucketKey];
   if (snapshots.length === 0) {
-    delete store[serverId];
+    if (!existing) return;
+    delete store[bucketKey];
   } else {
-    store[serverId] = { updatedAt: Date.now(), sessions: snapshots };
+    // Skip redundant localStorage writes when the persisted session directory fields
+    // are identical (ignoring updatedAt churn during idle session_list replays).
+    if (existing && Array.isArray(existing.sessions) && JSON.stringify(existing.sessions) === JSON.stringify(snapshots)) {
+      return;
+    }
+    store[bucketKey] = { updatedAt: Date.now(), sessions: snapshots };
   }
-  writeCacheStore(target, store, serverId);
+  writeCacheStore(target, store, bucketKey);
 }
 
 /** Clear all cached owned-server session lists (e.g. on logout). */

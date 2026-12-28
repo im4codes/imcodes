@@ -416,7 +416,9 @@ interface CaptureOwner {
   emittedPendingSingleHotword?: boolean;
   rawLocalText?: string;
   rawLocalIsFinal?: boolean;
+  lastTrustedLiveLocalText?: string;
   initialPcmRecovered?: boolean;
+  unrecoveredInitialPcm?: Int16Array;
   finalResultEmitted?: boolean;
   pendingInitialPcm?: { promise: Promise<void>; abort: () => void };
   unstartedBufferedPcm?: Int16Array;
@@ -986,6 +988,21 @@ let _onLevel: ((level: number) => void) | null = null;
 let _onModelLoading: ((loading: boolean, variant?: string) => void) | null = null;
 let _modelLoadingActive = false;
 let _onError: ((error: string) => void) | null = null;
+let _scopedCallbacks: {
+  intent: number;
+  onLevel?: (level: number) => void;
+  onModelLoading?: (loading: boolean, variant?: string) => void;
+} | null = null;
+
+function emitAudioLevel(level: number): void {
+  (_scopedCallbacks?.onLevel ?? _onLevel)?.(level);
+}
+
+function clearScopedCallbacks(intent?: number): void {
+  if (!_scopedCallbacks) return;
+  if (intent !== undefined && _scopedCallbacks.intent !== intent) return;
+  _scopedCallbacks = null;
+}
 let _lastError: string | null = null;
 
 let _activeService: ActiveVoiceServiceInfo | null = null;
@@ -1140,7 +1157,7 @@ function refreshPcAppSpeechModelForSession(
 function setModelLoadingState(loading: boolean, variant?: string): void {
   if (!loading && !_modelLoadingActive) return;
   _modelLoadingActive = loading;
-  _onModelLoading?.(loading, variant);
+  (_scopedCallbacks?.onModelLoading ?? _onModelLoading)?.(loading, variant);
 }
 
 function clearPrewarmCaches(): void {
@@ -1433,6 +1450,10 @@ function trackPendingFinalize(promise: Promise<void>): Promise<void> {
   });
 }
 
+function canPcAppSystemFinalizePcm(): boolean {
+  return getPcAppBridge()?.voice?.supportsSystemPcmFinalize === true;
+}
+
 function canFinalizeBufferedPcm(): boolean {
   if (isPcAppNativeSpeech()) {
     const voice = getPcAppBridge()?.voice;
@@ -1440,7 +1461,7 @@ function canFinalizeBufferedPcm(): boolean {
       return false;
     }
     syncPcModelCacheBridge();
-    return _cachedPcModelChoice !== 'system';
+    return _cachedPcModelChoice !== 'system' || canPcAppSystemFinalizePcm();
   }
   if (isCapacitorNative()) {
     return isNativeTranscribePcmSupported() || isNativeTranscribePcmSupported('system');
@@ -1452,7 +1473,7 @@ function encodeInitialPcmForLocalStart(initialPcm?: Int16Array): string | undefi
   if (!initialPcm || initialPcm.length === 0) return undefined;
   if (isPcAppNativeSpeech()) {
     syncPcModelCacheBridge();
-    if (_cachedPcModelChoice === 'system') return undefined;
+    if (_cachedPcModelChoice === 'system' && !canPcAppSystemFinalizePcm()) return undefined;
     return encodeInt16PcmToBase64(initialPcm);
   }
   if (isCapacitorNative() && isStreamingSpeechAvailable() && getVoiceRecognitionEngine() !== 'system') {
@@ -1475,6 +1496,7 @@ function startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(
   options?: { preferSystemEngine?: boolean },
 ): void {
   if (session.isPcApp || target !== getPlatformFallbackSpeechRecognition()) return;
+  if (session.owner.unrecoveredInitialPcm) return;
   const pcm = getUnconsumedOwnerBufferedPcm(session.owner, session);
   if (!pcm || !isCapacitorNative()) return;
   const preferSystem = Boolean(options?.preferSystemEngine) || getVoiceRecognitionEngine() === 'system';
@@ -1599,7 +1621,7 @@ async function finalizeBufferedSpeechOnOwner(
         syncPcModelCacheBridge();
         _cachedPcModelChoice = choice;
       }
-      if (choice === 'system' || signal.aborted || !isOwnerCurrent(owner)) {
+      if ((choice === 'system' && !canPcAppSystemFinalizePcm()) || signal.aborted || !isOwnerCurrent(owner)) {
         return;
       }
     }
@@ -1765,6 +1787,9 @@ function setOwnerListening(owner: CaptureOwner | null, next: boolean): void {
   if (owner!.notifiedListening === next) return;
   owner!.notifiedListening = next;
   owner!.onListeningChange?.(next);
+  if (!next && !_activeOwner && !_pendingStart && !_activeRemoteSession) {
+    clearScopedCallbacks();
+  }
 }
 
 const SILENT_AUDIO_LEVEL_THRESHOLD = 0.03;
@@ -1870,6 +1895,9 @@ function emitOwnerResult(
   }
   if (!currentOwner.hotwords) {
     if (text.trim().length > 0) {
+      if (options?.trackRawLocal !== false) {
+        currentOwner.lastTrustedLiveLocalText = text;
+      }
       const resolved = resolveOwnerMergedText(currentOwner, text);
       currentOwner.lastNonEmptyText = resolved;
       currentOwner.localResultReceived = true;
@@ -1917,6 +1945,9 @@ function emitOwnerResult(
     processed.trim().length > 0
     && stripVoiceHotwordHallucination(processed, currentOwner.hotwords, { silentAudio: true }).length > 0;
   if (hasNonHotwordContent) {
+    if (options?.trackRawLocal !== false) {
+      currentOwner.lastTrustedLiveLocalText = filtered;
+    }
     const resolved = resolveOwnerMergedText(currentOwner, filtered);
     currentOwner.lastTrustedRealText = resolved;
     currentOwner.lastNonEmptyText = resolved;
@@ -2089,6 +2120,8 @@ function retireOwner(
   owner.retired = true;
   owner.pendingInitialPcm?.abort();
   owner.pendingInitialPcm = undefined;
+  owner.unrecoveredInitialPcm = undefined;
+  owner.lastTrustedLiveLocalText = undefined;
   owner.unstartedBufferedPcm = undefined;
   owner.pendingFallback?.abort();
   owner.pendingFallback = undefined;
@@ -2106,6 +2139,8 @@ function claimActiveOwner(nextOwner: CaptureOwner): void {
     _activeOwner.retired = true;
     _activeOwner.pendingInitialPcm?.abort();
     _activeOwner.pendingInitialPcm = undefined;
+    _activeOwner.unrecoveredInitialPcm = undefined;
+    _activeOwner.lastTrustedLiveLocalText = undefined;
     _activeOwner.unstartedBufferedPcm = undefined;
     _activeOwner.pendingFallback?.abort();
     _activeOwner.pendingFallback = undefined;
@@ -2257,7 +2292,7 @@ async function attachSessionListeners(
         });
       }
       recordOwnerAudioLevel(session.owner, level);
-      _onLevel?.(level);
+      emitAudioLevel(level);
     }],
     ['listeningState', (data: {
       status?: string;
@@ -3835,7 +3870,7 @@ async function startWebLevelMeter(generation: number): Promise<void> {
       if (_webSession?.generation === generation) {
         recordOwnerAudioLevel(_webSession.owner, level);
       }
-      _onLevel?.(level);
+      emitAudioLevel(level);
       if (isCapturing()) _webLevelRAF = requestAnimationFrame(tick);
     };
     _webLevelRAF = requestAnimationFrame(tick);
@@ -4616,6 +4651,29 @@ function getNativeStopDrainTimeoutMs(session: NativeSession | null): number {
     : NATIVE_STOP_DRAIN_MS;
 }
 
+/** Exported for SessionControls so fallback drain headroom matches the active local finalize backend. */
+export function getPendingFallbackDrainBudgetMs(): number {
+  return getNativeStopDrainTimeoutMs(_nativeSession);
+}
+
+function getPreservedOwnerText(owner: CaptureOwner | null): string {
+  if (!owner) return '';
+  const candidate = owner.hotwords
+    ? (owner.lastTrustedRealText ?? owner.preFallbackText ?? owner.lastNonEmptyText)
+    : (owner.lastNonEmptyText ?? owner.preFallbackText ?? owner.lastTrustedRealText);
+  return candidate?.trim() ? candidate : '';
+}
+
+function emitPreservedOwnerTextFinalIfAvailable(owner: CaptureOwner | null): boolean {
+  if (!owner || owner.retired || owner.finalResultEmitted || !isOwnerCurrent(owner)) return false;
+  if (owner.scope && !isVoiceHotwordsScopeValid(owner.scope)) return false;
+  const preserved = getPreservedOwnerText(owner);
+  if (!preserved) return false;
+  owner.finalResultEmitted = true;
+  owner.onResult?.(preserved, true);
+  return true;
+}
+
 /**
  * Unconditionally abort and detach any previous recording, pending stop drain,
  * pending start, or active remote/native/web session before starting fresh.
@@ -4991,6 +5049,14 @@ function beginPendingRemoteStop(
 export interface StartListeningOptions {
   projectKey?: VoiceHotwordProjectInput;
   interruptPendingStop?: boolean;
+  /** Atomically refuse to start if any voice session is starting, active, handing off, or draining. */
+  rejectIfBusy?: boolean;
+  /** Called synchronously when `rejectIfBusy` prevents interrupting an active session. */
+  onBusy?: () => void;
+  /** Optional per-session audio level callback; never overwrites global `onAudioLevel` listeners. */
+  onLevel?: (level: number) => void;
+  /** Optional per-session model loading callback; never overwrites global `onModelLoading` listeners. */
+  onModelLoading?: (loading: boolean, variant?: string) => void;
 }
 
 export async function startListening(
@@ -4999,6 +5065,10 @@ export async function startListening(
   onError?: (error: string) => void,
   options?: StartListeningOptions,
 ): Promise<boolean> {
+  if (options?.rejectIfBusy && hasActiveVoiceSession()) {
+    options.onBusy?.();
+    return false;
+  }
   const { compiledHotwords, context: sessionCtx } = captureHotwordsSessionContext(options);
   const remotePrimary = getRemoteVoiceState().primaryDeviceId;
   if (!isAvailable() && !remotePrimary) {
@@ -5012,6 +5082,13 @@ export async function startListening(
   const attemptToken = claimLatencyAttemptTokenForStart();
   const startIntent = ++_intentSeq;
   _latestStartIntent = startIntent;
+  _scopedCallbacks = (options?.onLevel || options?.onModelLoading)
+    ? {
+        intent: startIntent,
+        ...(options.onLevel ? { onLevel: options.onLevel } : {}),
+        ...(options.onModelLoading ? { onModelLoading: options.onModelLoading } : {}),
+      }
+    : null;
   forceAbortPreviousForFreshStart({ preservePrimed: true });
   const startFreshEpoch = _freshStartEpoch;
   const entryPrimeToken = getActiveRemoteVoiceCapturePrimeOwnerToken();
@@ -5200,7 +5277,7 @@ export async function startListening(
           if (eager.adoptedOwner) {
             recordOwnerAudioLevel(eager.adoptedOwner, level);
           }
-          _onLevel?.(lvl);
+          emitAudioLevel(lvl);
         },
         onValidAudioFrame: (info) => {
           noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
@@ -5316,7 +5393,11 @@ export async function startListening(
           startupCtrl.abort();
           if (abortHandoff || !recoverablePcm) {
             prefixCtrl.abort();
-            finishCancellation(false);
+            const preservedText = preFallbackText.trim();
+            if (!abortHandoff && preservedText && isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+              onResult(preFallbackText, true);
+            }
+            finishCancellation(!abortHandoff && Boolean(preservedText));
             if (params.hadNotified && !_activeOwner) onListeningChange?.(false);
             return;
           }
@@ -5818,7 +5899,7 @@ export async function startListening(
           onLevel: (lvl) => {
             if (generation === _generation && _listening) {
               recordOwnerAudioLevel(owner, lvl);
-              _onLevel?.(lvl);
+              emitAudioLevel(lvl);
             }
           },
           onEnd: () => {
@@ -5854,14 +5935,19 @@ export async function startListening(
                 && isLocalAvailable()
                 && isVoiceHotwordsScopeValid(sessionCtx.scope);
               if (canMidHoldHandoff) {
-                handoffRemoteOwnerToLocal(code, undefined);
+                const bufferedPcm = typeof _activeRemoteSession?.handle.consumeFallbackPcm === 'function'
+                  ? _activeRemoteSession.handle.consumeFallbackPcm()
+                  : undefined;
+                handoffRemoteOwnerToLocal(code, bufferedPcm);
                 return;
               }
               if (_activeRemoteSession?.generation === generation) {
                 _activeRemoteSession = null;
               }
               _generation++;
-              reportOwnerError(owner, code);
+              if (!owner.normalStopRequested || !emitPreservedOwnerTextFinalIfAvailable(owner)) {
+                reportOwnerError(owner, code);
+              }
               setOwnerListening(owner, false);
               retireOwner(owner);
             }
@@ -5887,7 +5973,7 @@ export async function startListening(
               owner.fallbackReason = reason;
               setRemoteVoiceFallbackNotice(reason);
               if (!isLocalAvailable() || !bufferedPcm || bufferedPcm.length === 0 || !canFinalizeBufferedPcm()) {
-                return false;
+                return emitPreservedOwnerTextFinalIfAvailable(owner);
               }
               freezeOwnerPreFallbackBaseline(owner);
               const finalizeCtrl = new AbortController();
@@ -6054,7 +6140,9 @@ export async function startListening(
           if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
           owner.resolvePreReadyWait?.();
           if (!eager.aborted) {
-            reportOwnerError(owner, res.reason || 'provider_offline');
+            if (!emitPreservedOwnerTextFinalIfAvailable(owner)) {
+              reportOwnerError(owner, res.reason || 'provider_offline');
+            }
           }
         }
         if (!captureStarted && !_pendingRemoteStop) {
@@ -6089,6 +6177,7 @@ export async function startListening(
         hadNotified: hadNotifiedListening,
         isFallback: true,
         bufferedPcm: res.bufferedPcm,
+        preFallbackText: owner.lastNonEmptyText ?? owner.lastTrustedRealText ?? '',
         retireRemoteOwner: owner,
         remoteGeneration: generation,
         latencyAttemptToken: owner.latencyAttemptToken,
@@ -6263,6 +6352,9 @@ function startSystemInitialPcmPrefixTranscription(
   const ownerHotwords = owner.hotwords?.asrTerms ?? owner.hotwords?.terms;
   const resolvedEngine: 'builtin' | 'system' =
     options?.engine ?? (getVoiceRecognitionEngine() === 'system' ? 'system' : 'builtin');
+  if (!owner.initialPcmRecovered) {
+    owner.unrecoveredInitialPcm = initialPcm;
+  }
   const abortCtrl = new AbortController();
   const abort = () => abortCtrl.abort();
   const onHandoffAbort = () => abort();
@@ -6304,8 +6396,10 @@ function startSystemInitialPcmPrefixTranscription(
         ? mergeVoiceFallbackTranscript(owner.preFallbackText, prefixText)
         : prefixText;
       owner.initialPcmRecovered = true;
-      if (owner.rawLocalText && owner.rawLocalText.trim().length > 0) {
-        emitOwnerResult(owner, owner.rawLocalText, Boolean(owner.rawLocalIsFinal), { trackRawLocal: false });
+      owner.unrecoveredInitialPcm = undefined;
+      const liveText = owner.lastTrustedLiveLocalText;
+      if (liveText && liveText.trim().length > 0) {
+        emitOwnerResult(owner, liveText, Boolean(owner.rawLocalIsFinal), { trackRawLocal: false });
       } else {
         const nextText = owner.preFallbackText;
         owner.localResultReceived = true;
@@ -6331,6 +6425,52 @@ function startSystemInitialPcmPrefixTranscription(
   })();
 
   owner.pendingInitialPcm = { promise, abort };
+}
+
+async function retrySystemInitialPcmPrefixAfterLiveStop(
+  owner: CaptureOwner,
+  initialPcm: Int16Array,
+): Promise<void> {
+  if (!isOwnerCurrent(owner) || initialPcm.length === 0 || owner.initialPcmRecovered) {
+    return;
+  }
+  const pcmBase64 = encodeInt16PcmToBase64(initialPcm);
+  const locale = pickRecognitionLocale();
+  try {
+    const res = await withTimeout(
+      transcribeNativePcm({
+        pcmBase64,
+        ...(locale ? { language: locale } : {}),
+        engine: 'system',
+        fallbackToSystem: false,
+      }),
+      NATIVE_STOP_DRAIN_MS,
+      'System initial PCM post-stop retry timed out',
+    );
+    if (!isOwnerCurrent(owner) || !res.ok) return;
+    const prefixText = res.text.trim();
+    if (!prefixText) return;
+    owner.preFallbackText = owner.preFallbackText
+      ? mergeVoiceFallbackTranscript(owner.preFallbackText, prefixText)
+      : prefixText;
+    owner.initialPcmRecovered = true;
+    owner.unrecoveredInitialPcm = undefined;
+    const liveText = owner.lastTrustedLiveLocalText;
+    if (liveText && liveText.trim().length > 0) {
+      emitOwnerResult(owner, liveText, true, { trackRawLocal: false });
+    } else {
+      const nextText = owner.preFallbackText;
+      owner.localResultReceived = true;
+      owner.lastNonEmptyText = nextText;
+      if (owner.hotwords) {
+        owner.lastTrustedRealText = nextText;
+      }
+      owner.finalResultEmitted = true;
+      owner.onResult?.(nextText, true);
+    }
+  } catch {
+    // Keep any live transcript already delivered if the post-stop retry also fails.
+  }
 }
 
 async function startLocalListening(
@@ -6598,7 +6738,7 @@ async function startLocalListening(
     && !initialPcmBase64
     && !isPcAppNativeSpeech()
     && isCapacitorNative()
-    && isNativeTranscribePcmSupported()
+    && isNativeTranscribePcmSupported(getVoiceRecognitionEngine() === 'system' ? 'system' : 'builtin')
   ) {
     startSystemInitialPcmPrefixTranscription(owner, initialPcm, handoffRecovery?.prefixSignal ?? handoffSignal);
   } else if (initialPcm && initialPcm.length > 0) {
@@ -6643,9 +6783,7 @@ async function startLocalListening(
 
 export async function stopListening(options?: StopListeningOptions): Promise<void> {
   const pendingLocalHandoff = _pendingLocalHandoff;
-  const abort =
-    options?.abort === true
-    || (pendingLocalHandoff !== null && !pendingLocalHandoff.hasRecoverableBufferedPcm && !_listening);
+  const abort = options?.abort === true;
   const activePendingRemote = _pendingRemoteStart && !_pendingRemoteStart.aborted ? _pendingRemoteStart : null;
   if (abort || pendingLocalHandoff || (!activePendingRemote && !_pendingFinalizePromise && !_pendingRemoteStop)) {
     _lastStopIntent = ++_intentSeq;
@@ -6830,6 +6968,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
   let stopPromise!: Promise<void>;
   stopPromise = (async () => {
     let stopFailure: string | null = null;
+    let liveStopConfirmedReleased = false;
     if (hadCaptureStarted) {
       try {
         if (session) {
@@ -6838,6 +6977,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
             drainTimeoutMs,
             'Speech recognition stop timed out',
           );
+          liveStopConfirmedReleased = true;
         }
       } catch (err) {
         if (err instanceof VoiceTimeoutError) {
@@ -6898,6 +7038,23 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       } else if (stillCurrentOwner && owner?.pendingFallback) {
         await owner.pendingFallback.promise;
       }
+      if (
+        stillCurrentOwner
+        && liveStopConfirmedReleased
+        && isOwnerCurrent(owner)
+        && !session?.aborted
+        && !owner?.initialPcmRecovered
+        && owner?.unrecoveredInitialPcm
+        && owner.unrecoveredInitialPcm.length > 0
+        && !session?.isPcApp
+        && isCapacitorNative()
+        && getVoiceRecognitionEngine() === 'system'
+        && isNativeTranscribePcmSupported('system')
+      ) {
+        const retryPcm = owner.unrecoveredInitialPcm;
+        owner.unrecoveredInitialPcm = undefined;
+        await retrySystemInitialPcmPrefixAfterLiveStop(owner, retryPcm);
+      }
       if (stillCurrentOwner && isOwnerCurrent(owner) && !session?.aborted) {
         if (owner?.initialPcmRecovered && !owner.finalResultEmitted && (owner.lastNonEmptyText || owner.preFallbackText)) {
           owner.finalResultEmitted = true;
@@ -6929,6 +7086,9 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     await stopPromise;
   } finally {
     clearPendingStopIfCurrent(stopPromise);
+    if (!_listening && !_activeOwner && !_pendingStart && !_activeRemoteSession) {
+      clearScopedCallbacks();
+    }
     const releaseToken = session?.owner.latencyAttemptToken ?? owner?.latencyAttemptToken;
     if (session?.supportsNativeCaptureSignal) {
       retireVoiceLatencyAttemptWithoutReleaseStamp(releaseToken);
@@ -6975,4 +7135,29 @@ export function getLastError(): string | null {
 
 export function isListening(): boolean {
   return _listening;
+}
+
+/**
+ * True when any voice session owns the capture pipeline (starting, listening,
+ * handing off between engines, primed for an active gesture, or draining final text).
+ */
+export function hasActiveVoiceSession(): boolean {
+  const activeWeb = Boolean(_webSession && !_webSession.retired && !_webSession.ended);
+  const activeNative = Boolean(_nativeSession && !_nativeSession.retired && !_nativeSession.aborted);
+  return Boolean(
+    _listening
+    || _activeOwner
+    || _pendingStart
+    || _pendingStop
+    || _pendingRemoteStart
+    || _activeRemoteSession
+    || _pendingRemoteStop
+    || _pendingLocalHandoff
+    || _pendingSelfRouteAbort
+    || _pendingFinalizeAbort
+    || _pendingFinalizePromise
+    || activeWeb
+    || _webDrainCancel
+    || activeNative,
+  );
 }

@@ -58,6 +58,7 @@ import { DAEMON_MEMORY_WORKER_STALE_RUNTIME_ERROR } from './memory-mcp-error-cod
 import { isDaemonCapabilityAdvertised } from './server-link.js';
 import { EXECUTION_CLONE_CAPABILITY_V1 } from '../../shared/execution-clone.js';
 import { resolveExecutionCloneLimitsForParentRun } from './execution-clone-limits-resolver.js';
+import type { SessionCreateResult, SessionRenameResult } from '../../shared/session-mcp-control.js';
 import {
   registerCapabilityMcpTools,
   type CapabilityRuntimeIdentity,
@@ -69,7 +70,7 @@ import {
   CAPABILITY_ERROR,
   type CapabilityErrorResult,
 } from '../../shared/capability-management.js';
-import { registerMcpToolDiscovery } from './mcp-tool-discovery.js';
+import { cloneExtraPreservingSymbols, readAbortSignalSafely, registerMcpToolDiscovery } from './mcp-tool-discovery.js';
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-scope.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
@@ -78,6 +79,8 @@ import {
   MEMORY_MCP_SESSION_RESTART_HOOK_PATH,
   MEMORY_MCP_SESSION_RESTART_BATCH_HOOK_PATH,
   MEMORY_MCP_SESSION_CLOSE_HOOK_PATH,
+  MEMORY_MCP_SESSION_RENAME_HOOK_PATH,
+  MEMORY_MCP_SESSION_CREATE_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH,
   MEMORY_MCP_TOOL_NAMES,
@@ -481,13 +484,13 @@ function installMemoryMcpResourceGuard(
       const rawExtra = args[extraIndex] && typeof args[extraIndex] === 'object' && !Array.isArray(args[extraIndex])
         ? (args[extraIndex] as Record<string, unknown>)
         : undefined;
-      const parentSignal = rawExtra?.signal instanceof AbortSignal ? rawExtra.signal : undefined;
+      const parentSignal = readAbortSignalSafely(rawExtra);
       return guard.run(name, async (guardSignal) => {
         if (isIncognitoSessionName(caller.sessionName)) return { isError: true, content: [{ type: 'text', text: SESSION_INCOGNITO_MEMORY_DISABLED }] };
         const lease = daemonAdmissionEnabled && DAEMON_ADMISSION_ACCOUNTED_TOOLS.has(name)
           ? await observeDaemonTaskAdmission(name, caller, daemonAdmissionOwner)
           : null;
-        const nextExtra = { ...(rawExtra ?? {}), signal: guardSignal };
+        const nextExtra = cloneExtraPreservingSymbols(rawExtra, { signal: guardSignal });
         const nextArgs = hasInputSchema ? [args[0], nextExtra] : [nextExtra];
         try {
           return await callback(...nextArgs);
@@ -1123,6 +1126,46 @@ export function mergeDefaultToolDeps(
         // A daemon older than this tool answers an unknown path with an empty 404.
         if (hookError instanceof Error && /status 404\b/u.test(hookError.message)) {
           throw new Error('this daemon does not support session_close; upgrade the daemon');
+        }
+        throw hookError;
+      }
+    }),
+    renameSession: toolDeps.renameSession ?? (async (request) => {
+      const port = await resolveHookPort();
+      if (!port) throw new Error('daemon session rename control is unavailable');
+      if (!caller.sessionName) throw new Error('session_rename requires a scoped caller');
+      try {
+        const response = await postHookSend(port, {
+          from: caller.sessionName,
+          ...(request.target ? { target: request.target } : {}),
+          label: request.label,
+        }, MEMORY_MCP_SESSION_RENAME_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
+        return response as unknown as SessionRenameResult;
+      } catch (hookError) {
+        if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
+          throw new Error('this daemon does not support session_rename; upgrade the daemon');
+        }
+        throw hookError;
+      }
+    }),
+    createSession: toolDeps.createSession ?? (async (request) => {
+      const port = await resolveHookPort();
+      if (!port) throw new Error('daemon session create control is unavailable');
+      if (!caller.sessionName) throw new Error('session_create requires a scoped caller');
+      try {
+        const response = await postHookSend(port, {
+          from: caller.sessionName,
+          project: request.project,
+          ...(request.dir !== undefined ? { dir: request.dir } : {}),
+          ...(request.agentType ? { agentType: request.agentType } : {}),
+          ...('label' in request && request.label !== undefined ? { label: request.label } : {}),
+          ...(request.model ? { model: request.model } : {}),
+          ...(request.effort ? { effort: request.effort } : {}),
+        }, MEMORY_MCP_SESSION_CREATE_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
+        return response as unknown as SessionCreateResult;
+      } catch (hookError) {
+        if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
+          throw new Error('this daemon does not support session_create; upgrade the daemon');
         }
         throw hookError;
       }

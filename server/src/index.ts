@@ -155,6 +155,8 @@ import { tabSharingRoutes } from './routes/tab-sharing.js';
 import { onlyofficeRoutes } from './routes/onlyoffice.js';
 import { collabRoutes } from './routes/collab.js';
 import { COLLAB_API_PATH } from '../../shared/cross-server-collab.js';
+import { quickCollabRoutes, startQuickCollabFanInSweeper } from './routes/quick-collab.js';
+import { QUICK_COLLAB_API_PATH } from '../../shared/quick-collab-agents.js';
 import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
 import { createCollaboraBrowserProxyRoutes } from './routes/collabora-proxy.js';
@@ -240,7 +242,10 @@ import {
   reconcileRemoteDesktopEndpointOnReconnect,
 } from './services/remote-desktop-guest-outbox-worker.js';
 import { RemoteDesktopManagementPrivacyWorker } from './services/remote-desktop-management-privacy-worker.js';
-import { setRemoteDesktopManagementPrivacyDispatcher } from './services/remote-desktop-management-privacy.js';
+import {
+  setRemoteDesktopManagementPrivacyDispatcher,
+  setRemoteDesktopPendingRouteCancellationDispatcher,
+} from './services/remote-desktop-management-privacy.js';
 import {
   createLazyPostgresUnattendedPasswordProofService,
   selectUnattendedPasswordServerSecret,
@@ -254,12 +259,14 @@ import { revokeAllGuestLinksForOwnerTx } from './services/remote-desktop-guest-l
 import {
   assertEnterpriseSchemaGuardInTx,
   checkEnterpriseSchemaAtStartup,
+  getClusterPubSubBus,
   getLoadedEnterpriseServerPlugin,
   isEnterpriseDrainRequested,
   isEnterpriseSchemaGuardHttpError,
   loadEnterpriseServerPlugin,
   withEnterpriseGuardedTransaction,
 } from './enterprise-host.js';
+import { resolveClusterPubSubBusForStartup } from './ws/pg-cluster-pubsub-bus.js';
 import type { EnterpriseHostDeps, EnterpriseWsUpgradeContext } from './enterprise-contract.js';
 import { parseAndNormalizeCanonicalRepoId } from '../../shared/canonical-repo.js';
 
@@ -316,6 +323,8 @@ export function buildEnterpriseHostDeps(options: {
       decryptSecret(encoded, effectiveEnv.BOT_ENCRYPTION_KEY ?? process.env.BOT_ENCRYPTION_KEY ?? '', aad),
     notifyCloudDocAccessChanged: (db, docIds) =>
       activeHub.notifyCloudDocAccessChanged(db, docIds),
+    notifyGlobalTaskAccessChanged: (db, scope) =>
+      activeHub.notifyAccessChanged(db, scope ?? {}),
     deliverEnterpriseDelegationToDaemon: (db, params) =>
       WsBridge.deliverEnterpriseDelegationToDaemon(db, params),
     normalizeCanonicalRepoId: parseAndNormalizeCanonicalRepoId,
@@ -1114,6 +1123,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api', tabSharingRoutes);
   app.route('/api', onlyofficeRoutes);
   app.route(COLLAB_API_PATH, collabRoutes);
+  app.route(QUICK_COLLAB_API_PATH, quickCollabRoutes);
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
   );
@@ -1845,9 +1855,14 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
           counted = false;
           unauthenticatedDaemonCount = Math.max(0, unauthenticatedDaemonCount - 1);
         };
-        WsBridge.get(serverId).handleGuestRemoteDesktopConnection(ws, env.DB, ip);
         ws.once('close', decrement);
         ws.once('error', decrement);
+        const bridge = WsBridge.find(serverId);
+        if (!bridge) {
+          try { ws.close(1008, 'unavailable'); } catch { /* socket already gone */ }
+          return;
+        }
+        bridge.handleGuestRemoteDesktopConnection(ws, env.DB, ip);
       });
       return;
     }
@@ -2430,6 +2445,7 @@ async function main() {
   // Listener setup runs asynchronously with bounded connect/LISTEN timeouts so
   // startup HTTP readiness is never delayed if the dedicated LISTEN socket stalls.
   void daemonPodRebalancer.start(envConfig.DATABASE_URL, db);
+  startQuickCollabFanInSweeper(db);
   await Promise.all([
     remoteVoiceHub.refreshServerSharedProviders(db),
     remoteVoiceHub.refreshServerAsrServices(db, env),
@@ -2442,6 +2458,17 @@ async function main() {
     lookupBridge: (serverId) => WsBridge.find(serverId),
   });
   await defaultPortForwardRouter.startCluster();
+  const clusterPubSub = resolveClusterPubSubBusForStartup(
+    db,
+    envConfig.DATABASE_URL,
+    getClusterPubSubBus(),
+  );
+  const fallbackClusterBus = clusterPubSub.fallbackBus;
+  if (fallbackClusterBus) {
+    await fallbackClusterBus.start(podId);
+  }
+  await WsBridge.startRemoteDesktopIceUpdateCluster({ bus: clusterPubSub.bus, podId });
+  await WsBridge.startRemoteDesktopControlCluster({ bus: clusterPubSub.bus, podId });
   const guestOutboxAdapter = new PostgresRemoteDesktopGuestOutboxDeliveryAdapter(
     db,
     (serverId) => WsBridge.remoteDesktopGuestOutboxTarget(serverId),
@@ -2473,7 +2500,10 @@ async function main() {
     (error) => logger.error({ error, podId }, 'Remote desktop privacy worker failed'),
   );
   setRemoteDesktopManagementPrivacyDispatcher((command) => (
-    WsBridge.dispatchRemoteDesktopManagementPrivacy(command)
+    WsBridge.dispatchRemoteDesktopManagementPrivacyCluster(command)
+  ));
+  setRemoteDesktopPendingRouteCancellationDispatcher((command) => (
+    WsBridge.dispatchRemoteDesktopPendingRouteCancellationCluster(command)
   ));
   setRemoteDesktopShellLaunchContextDispatcher(
     WsBridge.remoteDesktopShellLaunchContextDispatcher(),
@@ -2529,10 +2559,16 @@ async function main() {
       throw new Error('remote_desktop_outbox_shutting_down');
     });
     setRemoteDesktopManagementPrivacyDispatcher(null);
+    setRemoteDesktopPendingRouteCancellationDispatcher(null);
     setRemoteDesktopShellLaunchContextDispatcher(null);
     stopAccountWatch();
     stopSessionIdentityNotify();
     await defaultPortForwardRouter.stopCluster();
+    await WsBridge.stopRemoteDesktopIceUpdateCluster();
+    await WsBridge.stopRemoteDesktopControlCluster();
+    if (fallbackClusterBus) {
+      await fallbackClusterBus.stop();
+    }
     await globalTaskHub.stop();
     await daemonPodRebalancer.stop();
     pushStreamHub.stop();

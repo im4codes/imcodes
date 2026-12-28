@@ -227,9 +227,13 @@ export async function downloadRemoteDeliverableFile({
       suggestedName: fileName,
       sessionName,
       destination,
-      httpFallback: () => (sessionName
-        ? downloadAttachment(serverId, downloadId, sessionName, signal, { skipR2Fallback: true })
-        : downloadAttachment(serverId, downloadId, undefined, signal, { skipR2Fallback: true })),
+      httpFallback: () => {
+        const externalRelayOrigin = ws.getExternalRelayOrigin?.() ?? null;
+        const opts = { skipR2Fallback: true, ...(externalRelayOrigin ? { externalRelayOrigin } : {}) };
+        return sessionName
+          ? downloadAttachment(serverId, downloadId, sessionName, signal, opts)
+          : downloadAttachment(serverId, downloadId, undefined, signal, opts);
+      },
       signal,
       onSaveReady: wiring.onSaveReady,
       onProgress: wiring.onProgress,

@@ -79,6 +79,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
   const { t } = useTranslation();
   const liveSub = ctx.subSessions.find(s => s.sessionName === sessionName);
   const { events, refreshing, historyStatus, forceRefresh } = useTimeline(sessionName, ctx.ws, ctx.serverId, {
+    ...(ctx.externalRelayOrigin !== undefined ? { externalRelayOrigin: ctx.externalRelayOrigin } : {}),
     isActiveSession: ctx.activeSession === sessionName,
     // Pinned panel is always visible to the user while mounted; participate
     // in resume broadcast so it catches up even when not the active session.
@@ -148,7 +149,16 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
   return (
     <>
       {mode === 'terminal' ? (
-        <TerminalView sessionName={sessionName} ws={ctx.ws} connected={ctx.connected} autoFocus={false} mobileInput={isShell} desktopPasteShortcut={isShell} />
+        <TerminalView
+          sessionName={sessionName}
+          ws={ctx.ws}
+          connected={ctx.connected}
+          autoFocus={false}
+          mobileInput={isShell}
+          desktopPasteShortcut={isShell}
+          onDiff={ctx.onDiff ? (apply) => ctx.onDiff!(sessionName, apply) : undefined}
+          onHistory={ctx.onHistory ? (apply) => ctx.onHistory!(sessionName, apply) : undefined}
+        />
       ) : (
         <ChatView
           events={events}
@@ -162,6 +172,7 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           ws={ctx.ws}
           workdir={liveSub.cwd ?? null}
           serverId={ctx.serverId}
+          {...(ctx.externalRelayOrigin !== undefined ? { externalRelayOrigin: ctx.externalRelayOrigin } : {})}
           onPreviewFile={ctx.onPreviewFile}
           onRevealDirectory={ctx.onRevealDirectory}
           onOpenLocalWebPreview={ctx.onOpenLocalWebPreview}
@@ -178,6 +189,8 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
         <UsageFooter
           usage={lastUsage ?? { inputTokens: 0, cacheTokens: 0, contextWindow: 0 }}
           sessionName={sessionName}
+          serverId={ctx.serverId}
+          {...(ctx.externalRelayOrigin !== undefined ? { externalRelayOrigin: ctx.externalRelayOrigin } : {})}
           sessionState={liveSessionState}
           agentType={liveSub.type}
           wsClient={ctx.ws}
@@ -253,8 +266,8 @@ registerPanelType('filebrowser', {
         onPreviewFile={ctx.onPreviewFile ? (request) => ctx.onPreviewFile?.({ ...request, rootPath: projectDir }) : undefined}
         onOpenNodeGroups={ctx.onOpenNodeGroups}
         onConfirm={(paths) => {
-          const inputEl = activeSession && ctx.inputRefsMap?.current
-            ? ctx.inputRefsMap.current.get(activeSession)
+          const inputEl = activeSession
+            ? (ctx.getInputElement ? ctx.getInputElement(activeSession) : (ctx.inputRefsMap?.current?.get(activeSession) ?? null))
             : null;
           if (inputEl) {
             const rel = projectDir
@@ -331,6 +344,7 @@ registerPanelType('cronmanager', {
         key={`${ctx.serverId}:${projectName}`}
         ws={ctx.ws}
         serverId={ctx.serverId}
+        {...(ctx.externalRelayOrigin !== undefined ? { externalRelayOrigin: ctx.externalRelayOrigin } : {})}
         projectName={projectName}
         sessions={(ctx.sessions ?? []) as any}
         subSessions={subSessionsSlim}

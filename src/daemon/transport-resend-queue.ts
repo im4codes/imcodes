@@ -23,10 +23,11 @@ import type { ChatMessageOrigin } from '../../shared/chat-message-origin.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
-import type { MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
+import { MEMORY_MCP_SEND_DELIVERY_MODES, type MemoryMcpSendDeliveryMode } from '../../shared/memory-mcp-contracts.js';
 import type { TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import logger from '../util/logger.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
+import { parseQuickCollabMirrorContext, type QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import type { QueueDeliveryFact, QueueDropReason, QueueResetReason, QueueSnapshot, QueueSupervisionReference } from '../../shared/transport-queue-types.js';
 import {
@@ -35,7 +36,7 @@ import {
 } from './transport-queue-revision.js';
 import { getTransportQueueStore, resetTransportQueueStoreForTests } from './transport-queue-store.js';
 import type { QueueRecipientIdentity } from './transport-queue-store.js';
-import type { ProviderActiveTurnDeliveryKind } from '../agent/transport-provider.js';
+import { PROVIDER_ACTIVE_TURN_DELIVERY_KINDS, type ProviderActiveTurnDeliveryKind } from '../agent/transport-provider.js';
 import { captureTurnAuthorityFence, notifyRootTreeBusyReleased } from './shared-machine-authority-context.js';
 
 /** Queued entry age limit. Matches hook-server.ts QUEUE_EXPIRY_MS (5 minutes). */
@@ -89,6 +90,8 @@ export interface ResendEntry {
   clientMessageId?: string;
   /** Cross-server collaboration messageId awaiting provider admission before ACK/seen commit. */
   collabMessageId?: string;
+  /** Durable 1-hop quick-collab reply mirror context surviving restart while queued. */
+  quickCollabMirror?: QuickCollabMirrorContext;
   /** Attachment refs at enqueue time. Not resolved lazily — we do not re-walk the store. */
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
@@ -114,6 +117,14 @@ export interface ResendEntry {
   askAnswerCommandId?: string;
   /** @internal: ask-question deferral policy preserved across runtime replacement. */
   askQuestionBlocked?: true;
+  /** @internal: human entry requested append before ask-question deferral; restored when resolved. */
+  restoreAppendAfterAsk?: true;
+  /** @internal: marks an internal/external append deferred across ask_question so it stays isolated even with explicit USER origin. */
+  askDeferredInternal?: true;
+  /** @internal: immutable original deliveryMode captured on ask_question deferral for exact replay idempotency. */
+  askOriginalDeliveryMode?: MemoryMcpSendDeliveryMode | null;
+  /** @internal: immutable original activeTurnDeliveryKind captured on ask_question deferral for exact replay idempotency. */
+  askOriginalActiveTurnDeliveryKind?: ProviderActiveTurnDeliveryKind | null;
   /** @internal: single-shot runtime auto-nudge for a missed ask_question tool call in the preceding turn. */
   askQuestionAutoNudge?: true;
   /** @internal: this logical user event has already been written to the timeline. */
@@ -157,6 +168,30 @@ let collabResendHooks: CollabResendLifecycleHooks | null = null;
 
 export function setCollabResendLifecycleHooks(hooks: CollabResendLifecycleHooks | null): void {
   collabResendHooks = hooks;
+}
+
+export type QuickCollabResendRestoreHook = (
+  sessionName: string,
+  dispatchMessageId: string,
+  mirror: QuickCollabMirrorContext,
+) => void;
+
+let quickCollabResendRestoreHook: QuickCollabResendRestoreHook | null = null;
+
+export function setQuickCollabResendRestoreHook(hook: QuickCollabResendRestoreHook | null): void {
+  quickCollabResendRestoreHook = hook;
+}
+
+export function notifyQuickCollabMirrorRestored(
+  sessionName: string,
+  dispatchMessageId: string,
+  mirror: QuickCollabMirrorContext,
+): void {
+  try {
+    quickCollabResendRestoreHook?.(sessionName, dispatchMessageId, mirror);
+  } catch (err) {
+    logger.warn({ err, sessionName, dispatchMessageId }, 'quick-collab mirror restore hook threw');
+  }
 }
 
 export function hasPendingCollabQueueDelivery(collabMessageId: string): boolean {
@@ -267,6 +302,107 @@ function supervisionReferencesMatch(
  * private delegation/supervision marker. Accept only that bounded legacy shape;
  * a metadata-less replay of a stronger durable row remains a conflict.
  */
+/**
+ * Canonicalize a queue entry / private-material object back to its original
+ * delivery identity (`deliveryMode` and `activeTurnDeliveryKind`) whenever
+ * immutable ask-deferral snapshots are present, stripping daemon-managed
+ * deferral flags and `undefined` keys so SQLite, in-memory resend, and
+ * preservation comparisons all enforce the exact same idempotency contract.
+ */
+/**
+ * Overlay ONLY daemon-managed ask-question deferral and effective delivery
+ * policy fields from the authoritative SQLite row onto an in-memory resend
+ * entry. Never touches request identity, text, recipient, or RAM-only tokens.
+ */
+function applyDurableAskDispatchPolicy(
+  entry: ResendEntry,
+  durableMaterialJson: string | undefined,
+): ResendEntry {
+  if (!durableMaterialJson) return entry;
+  try {
+    const parsed = JSON.parse(durableMaterialJson) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return entry;
+    const parsedQuickCollabMirror = parseQuickCollabMirrorContext(parsed.quickCollabMirror);
+    const hasAskPolicy = parsed.askQuestionBlocked === true
+      || parsed.restoreAppendAfterAsk === true
+      || parsed.askDeferredInternal === true
+      || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode')
+      || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind');
+    if (!hasAskPolicy && (!parsedQuickCollabMirror || entry.quickCollabMirror)) return entry;
+    const next: ResendEntry = { ...entry };
+    if (parsedQuickCollabMirror && !next.quickCollabMirror) {
+      next.quickCollabMirror = parsedQuickCollabMirror;
+    }
+    if (!hasAskPolicy) return next;
+    delete next.deliveryMode;
+    delete next.activeTurnDeliveryKind;
+    delete next.askQuestionBlocked;
+    delete next.restoreAppendAfterAsk;
+    delete next.askDeferredInternal;
+    delete next.askOriginalDeliveryMode;
+    delete next.askOriginalActiveTurnDeliveryKind;
+    if (
+      parsed.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+      || parsed.deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+    ) {
+      next.deliveryMode = parsed.deliveryMode;
+    }
+    if (Object.values(PROVIDER_ACTIVE_TURN_DELIVERY_KINDS).includes(
+      parsed.activeTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
+    )) {
+      next.activeTurnDeliveryKind = parsed.activeTurnDeliveryKind as ProviderActiveTurnDeliveryKind;
+    }
+    if (parsed.askQuestionBlocked === true) next.askQuestionBlocked = true;
+    if (parsed.restoreAppendAfterAsk === true) next.restoreAppendAfterAsk = true;
+    if (parsed.askDeferredInternal === true) next.askDeferredInternal = true;
+    if (Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode')) {
+      next.askOriginalDeliveryMode = (
+        parsed.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
+        || parsed.askOriginalDeliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE
+      )
+        ? parsed.askOriginalDeliveryMode
+        : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind')) {
+      next.askOriginalActiveTurnDeliveryKind = Object.values(PROVIDER_ACTIVE_TURN_DELIVERY_KINDS).includes(
+        parsed.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
+      )
+        ? parsed.askOriginalActiveTurnDeliveryKind as ProviderActiveTurnDeliveryKind
+        : null;
+    }
+    return next;
+  } catch {
+    return entry;
+  }
+}
+
+export function canonicalizeOriginalAskPolicy(raw: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== undefined) copy[key] = value;
+  }
+  const hasOrigMode = Object.prototype.hasOwnProperty.call(copy, 'askOriginalDeliveryMode');
+  const hasOrigKind = Object.prototype.hasOwnProperty.call(copy, 'askOriginalActiveTurnDeliveryKind');
+  if (hasOrigMode) {
+    const origMode = copy.askOriginalDeliveryMode;
+    if (origMode === null || origMode === undefined) delete copy.deliveryMode;
+    else copy.deliveryMode = origMode;
+    delete copy.askOriginalDeliveryMode;
+  }
+  if (hasOrigKind) {
+    const origKind = copy.askOriginalActiveTurnDeliveryKind;
+    if (origKind === null || origKind === undefined) delete copy.activeTurnDeliveryKind;
+    else copy.activeTurnDeliveryKind = origKind;
+    delete copy.askOriginalActiveTurnDeliveryKind;
+  }
+  if (hasOrigMode || hasOrigKind) {
+    delete copy.askQuestionBlocked;
+    delete copy.restoreAppendAfterAsk;
+    delete copy.askDeferredInternal;
+  }
+  return copy;
+}
+
 function privateMaterialMatchesReplay(
   durableJson: string | undefined,
   replayJson: string,
@@ -295,7 +431,13 @@ function privateMaterialMatchesReplay(
         durable.activeTurnDeliveryKind = 'mcp_message';
       }
     }
-    return isDeepStrictEqual(durable, replay);
+    // Compare replays strictly against the snapshotted original delivery identity
+    // (retained until the queue row terminates) so exact retries stay idempotent
+    // across deferral, FIFO fallback, and release while any mutation conflicts.
+    return isDeepStrictEqual(
+      canonicalizeOriginalAskPolicy(durable),
+      canonicalizeOriginalAskPolicy(replay),
+    );
   } catch {
     return false;
   }
@@ -359,6 +501,7 @@ function enqueueResendInternal(
   const privateMaterialJson = JSON.stringify({
     clientMessageId: normalizedEntry.clientMessageId,
     ...(normalizedEntry.collabMessageId ? { collabMessageId: normalizedEntry.collabMessageId } : {}),
+    ...(normalizedEntry.quickCollabMirror ? { quickCollabMirror: normalizedEntry.quickCollabMirror } : {}),
     text: normalizedEntry.text,
     ...(normalizedEntry.providerText != null ? { providerText: normalizedEntry.providerText } : {}),
     ...(normalizedEntry.aliasAudit ? { aliasAudit: normalizedEntry.aliasAudit } : {}),
@@ -385,6 +528,14 @@ function enqueueResendInternal(
     ...(normalizedEntry.askQuestionEventId ? { askQuestionEventId: normalizedEntry.askQuestionEventId } : {}),
     ...(normalizedEntry.askAnswerCommandId ? { askAnswerCommandId: normalizedEntry.askAnswerCommandId } : {}),
     ...(normalizedEntry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
+    ...(normalizedEntry.restoreAppendAfterAsk ? { restoreAppendAfterAsk: true } : {}),
+    ...(normalizedEntry.askDeferredInternal ? { askDeferredInternal: true } : {}),
+    ...(Object.prototype.hasOwnProperty.call(normalizedEntry, 'askOriginalDeliveryMode')
+      ? { askOriginalDeliveryMode: normalizedEntry.askOriginalDeliveryMode ?? null }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(normalizedEntry, 'askOriginalActiveTurnDeliveryKind')
+      ? { askOriginalActiveTurnDeliveryKind: normalizedEntry.askOriginalActiveTurnDeliveryKind ?? null }
+      : {}),
     ...(normalizedEntry.askQuestionAutoNudge ? { askQuestionAutoNudge: true } : {}),
     ...(normalizedEntry.timelineCommitted ? { timelineCommitted: true } : {}),
     ...(normalizedEntry.historyCommitted ? { historyCommitted: true } : {}),
@@ -414,7 +565,9 @@ function enqueueResendInternal(
         ? list.find((candidate) => candidate.clientMessageId === clientMessageId)
         : undefined;
       const localMatches = !local || (() => {
-        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, preserveExistingOnFull: _p, nonEvictable: _n, ...rest }: ResendEntry) => rest;
+        const canonical = ({ queuedAt: _q, authorityIssueSeq: _seq, preserveExistingOnFull: _p, nonEvictable: _n, ...rest }: ResendEntry) => (
+          canonicalizeOriginalAskPolicy(rest as Record<string, unknown>)
+        );
         return isDeepStrictEqual(canonical(local), canonical(normalizedEntry));
       })();
       const durableReference = existing.supervisionReference;
@@ -445,11 +598,13 @@ function enqueueResendInternal(
           reason: 'idempotency_conflict',
         };
       }
-      if (retainInMemory && !local) {
-        list.push(normalizedEntry);
+      const ownedByLiveRuntime = existing.status === 'handoff_inflight'
+        || existing.status === 'dispatching';
+      if (retainInMemory && !local && !ownedByLiveRuntime) {
+        list.push(applyDurableAskDispatchPolicy(normalizedEntry, existingPrivateMaterial));
         queues.set(sessionName, list);
       }
-      if (retainInMemory) {
+      if (retainInMemory && !ownedByLiveRuntime) {
         recordPendingCollabEntryEnqueued(normalizedEntry, sessionName);
       }
       return {
@@ -950,16 +1105,46 @@ export async function drainResend(
   if (!list || list.length === 0) return 0;
 
   const now = Date.now();
-  const freshEntries = list.filter((entry) => now - entry.queuedAt <= RESEND_EXPIRY_MS);
-  const expiredEntries = list.filter((entry) => now - entry.queuedAt > RESEND_EXPIRY_MS);
+  const store = getTransportQueueStore();
+  // Drop stale in-memory mirrors that already have a durable delivery tombstone
+  // for this recipient/epoch so they never block subsequent fresh resends.
+  const activeList = list.filter((entry) => {
+    const id = entry.clientMessageId;
+    if (!id) return true;
+    const sameRecipient = !recipient
+      ? !entry.recipient
+      : (entry.recipient?.sessionInstanceId === recipient.sessionInstanceId
+        && entry.recipient?.runtimeEpoch === recipient.runtimeEpoch);
+    if (!sameRecipient) return true;
+    try {
+      if (store.hasDeliveryTombstone(sessionName, id)) {
+        logger.debug({ sessionName, clientMessageId: id }, 'dropping already-delivered resend mirror before handoff lease');
+        return false;
+      }
+    } catch {
+      // Conservative: retain entry if tombstone lookup is unavailable.
+    }
+    return true;
+  });
+  if (activeList.length !== list.length) {
+    if (activeList.length === 0) {
+      queues.delete(sessionName);
+      bumpTransportQueueRevision(sessionName);
+      return 0;
+    }
+    queues.set(sessionName, activeList);
+    bumpTransportQueueRevision(sessionName);
+  }
+  const freshEntries = activeList.filter((entry) => now - entry.queuedAt <= RESEND_EXPIRY_MS);
+  const expiredEntries = activeList.filter((entry) => now - entry.queuedAt > RESEND_EXPIRY_MS);
   const freshClientMessageIds = freshEntries.map((entry) => entry.clientMessageId).filter((id): id is string => typeof id === 'string' && id.length > 0);
   if (freshClientMessageIds.length !== freshEntries.length) {
     logger.warn({ sessionName }, 'transport resend drain blocked: entry missing clientMessageId');
     return 0;
   }
-  let handoffs = new Map<string, string>();
+  let handoffs = new Map<string, { handoffId: string; privateMaterialJson?: string }>();
   try {
-    const leased = getTransportQueueStore().markHandoffInFlight(
+    const leased = store.markHandoffInFlight(
       sessionName,
       freshClientMessageIds,
       RESEND_EXPIRY_MS,
@@ -969,10 +1154,28 @@ export async function drainResend(
       recipient ?? null,
     );
     if (leased.length !== freshEntries.length) {
+      // Release every lease acquired by THIS incomplete call so fresh entries
+      // are never stranded in handoff_inflight.
+      const leasedByHandoffId = new Map<string, string[]>();
+      for (const item of leased) {
+        const ids = leasedByHandoffId.get(item.handoffId) ?? [];
+        ids.push(item.entry.clientMessageId);
+        leasedByHandoffId.set(item.handoffId, ids);
+      }
+      for (const [handoffId, ids] of leasedByHandoffId) {
+        try {
+          store.releaseHandoff(sessionName, handoffId, ids);
+        } catch (releaseErr) {
+          logger.warn({ err: releaseErr, sessionName, handoffId, ids }, 'failed to release partial resend handoff leases');
+        }
+      }
       logger.warn({ sessionName, requested: freshEntries.length, leased: leased.length }, 'transport queue sqlite handoff lease incomplete for resend drain');
       return 0;
     }
-    handoffs = new Map(leased.map((item) => [item.entry.clientMessageId, item.handoffId]));
+    handoffs = new Map(leased.map((item) => [
+      item.entry.clientMessageId,
+      { handoffId: item.handoffId, privateMaterialJson: item.privateMaterialJson },
+    ]));
   } catch (err) {
     logger.warn({ err, sessionName }, 'transport queue sqlite handoff mark failed for resend drain; preserving resend queue');
     return 0;
@@ -987,9 +1190,9 @@ export async function drainResend(
   let failedCount = 0;
   let staleCount = 0;
   const retryEntries: ResendEntry[] = [];
-  inFlightDrainedBatches.add(list);
+  inFlightDrainedBatches.add(activeList);
   try {
-    for (const entry of list) {
+    for (const entry of activeList) {
       if (now - entry.queuedAt > RESEND_EXPIRY_MS) {
         if (entry.collabMessageId) {
           notifyCollabResendCancelled(entry.collabMessageId, sessionName, 'expired');
@@ -1021,7 +1224,8 @@ export async function drainResend(
           logger.warn({ sessionName, commandId: entry.commandId }, 'transport resend dispatch finalized as failed: missing clientMessageId');
           continue;
         }
-        const handoffId = handoffs.get(clientMessageId);
+        const leasedHandoff = handoffs.get(clientMessageId);
+        const handoffId = leasedHandoff?.handoffId;
         if (!handoffId) {
           failedCount += 1;
           logger.warn({ sessionName, commandId: entry.commandId, clientMessageId }, 'transport resend dispatch missing committed handoff ownership');
@@ -1037,12 +1241,19 @@ export async function drainResend(
             continue;
           }
         }
+        // Apply only the durable row's effective ask-question deferral policy so
+        // an exact retry sitting in memory cannot override FIFO isolation or
+        // bypass a cleared/restored delivery mode on the next drain.
+        const dispatchEntry = applyDurableAskDispatchPolicy(entry, leasedHandoff.privateMaterialJson);
+        if (dispatchEntry.quickCollabMirror && dispatchEntry.clientMessageId) {
+          notifyQuickCollabMirrorRestored(sessionName, dispatchEntry.clientMessageId, dispatchEntry.quickCollabMirror);
+        }
         // This is the only ownership transfer edge.  The durable row stays
         // handoff_inflight while the callback either delivers it directly or
         // stages it in the runtime under this exact capability.  Making the row
         // queued before dispatch lets restore/reconnect rehydrate it a second
         // time; forcing the runtime to acquire another lease parks APPEND rows.
-        const dispatchResult = await dispatch(entry, { clientMessageId, handoffId });
+        const dispatchResult = await dispatch(dispatchEntry, { clientMessageId, handoffId });
         if (dispatchResult === RESEND_DISPATCH_CONTROL.RETRY) {
           getTransportQueueStore().releaseHandoff(sessionName, handoffId, [clientMessageId]);
           handoffs.delete(clientMessageId);
@@ -1138,7 +1349,7 @@ export async function drainResend(
       bumpTransportQueueRevision(sessionName);
     }
   } finally {
-    inFlightDrainedBatches.delete(list);
+    inFlightDrainedBatches.delete(activeList);
   }
   if (expiredCount > 0 && onExpired) {
     try {

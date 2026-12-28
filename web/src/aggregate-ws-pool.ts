@@ -38,6 +38,7 @@ export interface AggregatePooledWsLike {
   notifyForegrounded?(): void;
   resumeConnection?(force?: boolean): void;
   targetsServer?(serverId: string): boolean;
+  getExternalRelayOrigin?(): string | null;
 }
 
 export interface AggregateAuthoritativeCatalog {
@@ -67,6 +68,7 @@ export interface AggregateWsPoolEntry<T extends AggregatePooledWsLike = Aggregat
   readonly key: string;
   readonly serverId: string;
   readonly accountScopeKey: string;
+  readonly externalRelayOrigin: string | null;
   readonly shareTargetKey: string;
   readonly ws: T;
   active: boolean;
@@ -105,8 +107,38 @@ export function buildAggregateWsPoolKey(
   return `${accountScopeKey}\0${serverId}\0${targetToken}`;
 }
 
-export function buildPaneSessionKey(serverId: string | null | undefined, sessionName: string): string {
-  return `${serverId ?? ''}\0${sessionName}`;
+export interface PaneSessionKeyScope {
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+  shareTargetKey?: string | null;
+}
+
+function normalizePaneRelayOrigin(raw?: string | null): string {
+  const trimmed = typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+export function buildPaneSessionKey(
+  serverId: string | null | undefined,
+  sessionName: string,
+  scope?: string | PaneSessionKeyScope | null,
+): string {
+  const base = `${serverId ?? ''}\0${sessionName}`;
+  if (!scope) return base;
+  if (typeof scope === 'string') {
+    const relay = normalizePaneRelayOrigin(scope);
+    return relay ? `${relay}\u0001${base}` : base;
+  }
+  const relay = normalizePaneRelayOrigin(scope.externalRelayOrigin);
+  const account = typeof scope.accountUserId === 'string' ? scope.accountUserId.trim() : '';
+  const share = typeof scope.shareTargetKey === 'string' ? scope.shareTargetKey.trim() : '';
+  if (!relay && !account && !share) return base;
+  return `${relay}\u0002${account}\u0002${share}\u0001${base}`;
 }
 
 export function getAggregateWsPoolMax(isMobileRuntime: boolean): number {
@@ -499,6 +531,7 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     key: string;
     serverId: string;
     accountScopeKey: string;
+    externalRelayOrigin?: string | null;
     shareTarget?: ShareTarget | null;
     maxEntries: number;
     create: () => T;
@@ -515,11 +548,16 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
 
     this.evictToFit(Math.max(0, params.maxEntries - 1));
     const ws = params.create();
+    const rawRelay = params.externalRelayOrigin !== undefined
+      ? params.externalRelayOrigin
+      : (ws.getExternalRelayOrigin?.() ?? null);
+    const normalizedEntryRelay = normalizePaneRelayOrigin(rawRelay) || null;
     const targetToken = params.shareTarget ? `share:${shareTargetKey(params.shareTarget)}` : 'owned';
     const entry: AggregateWsPoolEntry<T> = {
       key: params.key,
       serverId: params.serverId,
       accountScopeKey: params.accountScopeKey,
+      externalRelayOrigin: normalizedEntryRelay,
       shareTargetKey: targetToken,
       ws,
       active: true,
@@ -566,10 +604,12 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     this.evictToFit(Math.max(0, params.maxEntries - 1));
     const targetToken = params.shareTarget ? `share:${shareTargetKey(params.shareTarget)}` : 'owned';
     const baseSnapshot = createEmptySnapshot(params.serverId, params.accountScopeKey, targetToken, params.ws.connected);
+    const rawRelay = params.ws.getExternalRelayOrigin?.() ?? null;
     const entry: AggregateWsPoolEntry<T> = {
       key: params.key,
       serverId: params.serverId,
       accountScopeKey: params.accountScopeKey,
+      externalRelayOrigin: normalizePaneRelayOrigin(rawRelay) || null,
       shareTargetKey: targetToken,
       ws: params.ws,
       active: true,
@@ -622,6 +662,7 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     key: string;
     serverId: string;
     accountScopeKey: string;
+    externalRelayOrigin?: string | null;
     shareTarget?: ShareTarget | null;
     maxEntries: number;
     create: () => T;
@@ -631,11 +672,15 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     if (this.entries.size >= params.maxEntries) return null;
 
     const ws = params.create();
+    const rawRelay = params.externalRelayOrigin !== undefined
+      ? params.externalRelayOrigin
+      : (ws.getExternalRelayOrigin?.() ?? null);
     const targetToken = params.shareTarget ? `share:${shareTargetKey(params.shareTarget)}` : 'owned';
     const entry: AggregateWsPoolEntry<T> = {
       key: params.key,
       serverId: params.serverId,
       accountScopeKey: params.accountScopeKey,
+      externalRelayOrigin: normalizePaneRelayOrigin(rawRelay) || null,
       shareTargetKey: targetToken,
       ws,
       active: false,
@@ -759,12 +804,43 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     return true;
   }
 
-  evictByServer(serverId: string): number {
+  evictByServer(
+    serverId: string,
+    scope?: {
+      accountScopeKey?: string | null;
+      authPrefix?: string | null;
+      externalRelayOrigin?: string | null;
+      primaryRelayOrigin?: string | null;
+    },
+  ): number {
+    const hasExplicitRelay = scope !== undefined
+      && Object.prototype.hasOwnProperty.call(scope, 'externalRelayOrigin')
+      && scope.externalRelayOrigin !== undefined;
+    const normalizedRelay = hasExplicitRelay ? (normalizePaneRelayOrigin(scope?.externalRelayOrigin) || null) : null;
+    const normalizedPrimary = scope?.primaryRelayOrigin ? (normalizePaneRelayOrigin(scope.primaryRelayOrigin) || null) : null;
     let removed = 0;
     for (const [key, entry] of [...this.entries.entries()]) {
-      if (entry.serverId === serverId) {
-        if (this.evict(key)) removed += 1;
+      if (entry.serverId !== serverId) continue;
+      if (scope?.accountScopeKey !== undefined && scope.accountScopeKey !== null && entry.accountScopeKey !== scope.accountScopeKey) {
+        continue;
       }
+      if (scope?.authPrefix !== undefined && scope.authPrefix !== null && !entry.accountScopeKey.startsWith(scope.authPrefix)) {
+        continue;
+      }
+      if (hasExplicitRelay) {
+        const entryBaseUrl = normalizePaneRelayOrigin(entry.accountScopeKey.split('#')[0] ?? '') || null;
+        const entryRelay = entry.externalRelayOrigin ?? (
+          normalizedPrimary && entryBaseUrl && entryBaseUrl !== normalizedPrimary ? entryBaseUrl : null
+        );
+        if (normalizedRelay === null) {
+          // Explicit null means primary relay only: keep external-relay entries intact.
+          if (entryRelay !== null) continue;
+        } else {
+          // Explicit external relay origin: match entryRelay or accountScopeKey baseUrl.
+          if (entryRelay !== normalizedRelay && entryBaseUrl !== normalizedRelay) continue;
+        }
+      }
+      if (this.evict(key)) removed += 1;
     }
     return removed;
   }
@@ -799,6 +875,24 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
     return removed;
   }
 
+  /** Evict entries whose `accountScopeKey` does not match any prefix in `allowedPrefixes`. */
+  evictOutsideAllowedAuthPrefixes(allowedPrefixes: ReadonlySet<string>): number {
+    let removed = 0;
+    for (const [key, entry] of [...this.entries.entries()]) {
+      let allowed = false;
+      for (const prefix of allowedPrefixes) {
+        if (entry.accountScopeKey.startsWith(prefix)) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        if (this.evict(key)) removed += 1;
+      }
+    }
+    return removed;
+  }
+
   evictUnlistedOwnedServers(authPrefix: string, keepServerIds: ReadonlySet<string>): number {
     let removed = 0;
     for (const [key, entry] of [...this.entries.entries()]) {
@@ -809,6 +903,27 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
         && !keepServerIds.has(entry.serverId)
       ) {
         if (this.evict(key)) removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Multi-relay counterpart of `evictUnlistedOwnedServers`: for each scope prefix
+   * in `keepByScopePrefix`, evict parked owned entries whose `serverId` is no
+   * longer listed under that scope. Entries under other scopes are untouched.
+   */
+  evictUnlistedOwnedServersMultiScope(
+    keepByScopePrefix: ReadonlyMap<string, ReadonlySet<string>>,
+  ): number {
+    let removed = 0;
+    for (const [key, entry] of [...this.entries.entries()]) {
+      if (entry.active || entry.shareTargetKey !== 'owned') continue;
+      for (const [scopePrefix, keepServerIds] of keepByScopePrefix.entries()) {
+        if (entry.accountScopeKey.startsWith(scopePrefix) && !keepServerIds.has(entry.serverId)) {
+          if (this.evict(key)) removed += 1;
+          break;
+        }
       }
     }
     return removed;

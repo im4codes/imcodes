@@ -27,13 +27,32 @@ export function registerComposerFocusHandler(
   };
 }
 
-/** Collapse selection to the end of `el` when the Selection API is available. */
+/** Collapse selection to the end of `el` when the Selection API is available.
+ * Prefers a trailing editable Text node (including zero-width caret anchors)
+ * over an element boundary so iOS WebKit computes a valid caret rect. */
 export function moveCaretToEnd(el: HTMLElement): void {
   try {
     const sel = window.getSelection();
     const range = document.createRange();
-    range.selectNodeContents(el);
-    range.collapse(false);
+    let tail: Node | null = el.lastChild;
+    while (tail) {
+      if (tail.nodeType === 1 && (tail as HTMLElement).dataset?.inlineVoiceRobot === 'true') {
+        tail = tail.previousSibling;
+        continue;
+      }
+      if (tail.nodeType === 3 && (tail.textContent ?? '').length === 0) {
+        tail = tail.previousSibling;
+        continue;
+      }
+      break;
+    }
+    if (tail && tail.nodeType === 3 && (tail.textContent ?? '').length > 0) {
+      range.setStart(tail, (tail as Text).data.length);
+      range.collapse(true);
+    } else {
+      range.selectNodeContents(el);
+      range.collapse(false);
+    }
     sel?.removeAllRanges();
     sel?.addRange(range);
   } catch { /* ignore jsdom or detached node selection failures */ }

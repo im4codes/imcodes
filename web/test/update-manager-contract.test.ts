@@ -4570,4 +4570,390 @@ describe('update manager', () => {
     expect(storedByKey.get('deck_ota_rejected_version:public:https://conflict-retain.example.com')).toBeUndefined();
     expect(storedByKey.get('deck_ota_rejected_version:fallback:public:https://conflict-retain.example.com')).toBeUndefined();
   });
+
+  it('supports pre-login checkForOtaUpdate() after server selection, auto-applies same-edition & cross-edition bundles when predicate is true, falls back to next() if predicate flips false mid-download, and promotes already-staged next without re-downloading', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    const readyEvents: Array<{ version: number; origin: string } | null> = [];
+    const onReady = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ version: number; origin: string } | null>).detail ?? null;
+      readyEvents.push(detail);
+    };
+    window.addEventListener('imcodes:ota-update-ready', onReady);
+
+    try {
+      // 1. Cold start with NO serverUrl configured yet -> no manifest fetch or download.
+      getServerUrlMock.mockResolvedValue(null);
+      const {
+        initUpdateManager,
+        checkForOtaUpdate,
+        setPreLoginAutoApplyOtaPredicate,
+        getPendingOtaUpdateReady,
+      } = await import('../src/update-manager.js');
+      await initUpdateManager();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(downloadMock).not.toHaveBeenCalled();
+      expect(setBundleMock).not.toHaveBeenCalled();
+
+      // 2. Default behavior preserved: when predicate is unset/false, checkForOtaUpdate() after
+      //    selecting a server stages via next() + kill delay and NEVER calls set().
+      getServerUrlMock.mockResolvedValue('https://srv-pub.example');
+      downloadMock.mockResolvedValue({ id: 'bundle-pub-2' });
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/app-build.json') {
+          return {
+            ok: true,
+            json: async () => ({
+              buildId: 'local-1',
+              edition: 'public',
+              buildTime: '2026-05-10T00:00:00.000Z',
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            version: 2,
+            edition: 'public',
+            sha256: 'b'.repeat(64),
+            url: '/api/updates/bundle.zip',
+            buildTime: '2026-05-11T00:00:00.000Z',
+          }),
+        };
+      }));
+
+      setPreLoginAutoApplyOtaPredicate(() => false);
+      await checkForOtaUpdate();
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+      expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-pub-2' });
+      expect(setMultiDelayMock).toHaveBeenCalledWith({ delayConditions: [{ kind: 'kill' }] });
+      expect(setBundleMock).not.toHaveBeenCalled();
+      expect(getPendingOtaUpdateReady()).toMatchObject({ version: 2, origin: 'https://srv-pub.example' });
+
+      // 3. Already-staged next bundle promotes via set() immediately without re-downloading
+      //    once the pre-login auto-apply predicate becomes true.
+      downloadMock.mockClear();
+      setBundleMock.mockClear();
+      setPreLoginAutoApplyOtaPredicate(() => true);
+      await checkForOtaUpdate();
+      expect(downloadMock).not.toHaveBeenCalled();
+      expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-pub-2' });
+      expect(storedByKey.get('deck_ota_version:public:https://srv-pub.example')).toBe('2');
+
+      // 4. Cross-edition transition (public -> enterprise) downloads and auto-applies immediately
+      //    via set() when predicate is true.
+      setBundleMock.mockClear();
+      downloadMock.mockClear();
+      nextBundleMock.mockClear();
+      getServerUrlMock.mockResolvedValue('https://srv-ent.example');
+      downloadMock.mockResolvedValue({ id: 'bundle-ent-5' });
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/app-build.json') {
+          return {
+            ok: true,
+            json: async () => ({
+              buildId: 'local-1',
+              edition: 'public',
+              buildTime: '2026-05-10T00:00:00.000Z',
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            version: 5,
+            edition: 'enterprise',
+            sha256: 'c'.repeat(64),
+            url: '/api/updates/bundle.zip',
+            buildTime: '2026-05-09T00:00:00.000Z',
+          }),
+        };
+      }));
+      await checkForOtaUpdate();
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+      expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-5' });
+      expect(storedByKey.get('deck_ota_version:enterprise:https://srv-ent.example')).toBe('5');
+
+      // 5. Race safety: predicate returns true at start, flips false during download()
+      //    -> MUST NOT call set(), falls back cleanly to next() + OTA_UPDATE_READY_EVENT!
+      setBundleMock.mockClear();
+      downloadMock.mockClear();
+      nextBundleMock.mockClear();
+      setMultiDelayMock.mockClear();
+      let canAutoApply = true;
+      setPreLoginAutoApplyOtaPredicate(() => canAutoApply);
+      downloadMock.mockImplementationOnce(async () => {
+        canAutoApply = false;
+        return { id: 'bundle-ent-6' };
+      });
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/app-build.json') {
+          return {
+            ok: true,
+            json: async () => ({
+              buildId: 'local-1',
+              edition: 'public',
+              buildTime: '2026-05-10T00:00:00.000Z',
+            }),
+          };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            version: 6,
+            edition: 'enterprise',
+            sha256: 'd'.repeat(64),
+            url: '/api/updates/bundle.zip',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }));
+      await checkForOtaUpdate();
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+      expect(setBundleMock).not.toHaveBeenCalled();
+      expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-6' });
+      expect(setMultiDelayMock).toHaveBeenCalledWith({ delayConditions: [{ kind: 'kill' }] });
+      expect(getPendingOtaUpdateReady()).toMatchObject({ version: 6, origin: 'https://srv-ent.example' });
+      expect(readyEvents.some((e) => e?.version === 6 && e.origin === 'https://srv-ent.example')).toBe(true);
+
+      setPreLoginAutoApplyOtaPredicate(null);
+    } finally {
+      window.removeEventListener('imcodes:ota-update-ready', onReady);
+    }
+  });
+
+  it('defers builtin rollback on mismatched active OTA when pre-login predicate is busy or flips false during manifest fetch, preserving activeOwner & version, and rolls back when idle', async () => {
+    const storedByKey = new Map<string, string>([
+      ['deck_ota_version:enterprise:https://ent-old.example', '7'],
+      [
+        'deck_ota_bundle_meta:ent-bundle-7',
+        JSON.stringify({
+          origin: 'https://ent-old.example',
+          edition: 'enterprise',
+          versionSource: 'ci',
+          version: 7,
+          buildTime: '2026-05-12T00:00:00.000Z',
+        }),
+      ],
+      [
+        'deck_ota_active_owner',
+        JSON.stringify({
+          origin: 'https://ent-old.example',
+          edition: 'enterprise',
+          versionSource: 'ci',
+          version: 7,
+          bundleId: 'ent-bundle-7',
+        }),
+      ],
+    ]);
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'ent-bundle-7', version: '7' }, native: '1.5' });
+    // Model a live enterprise OTA bundle (on top of a May 1 public builtin) booting on its matching enterprise server first.
+    (globalThis as any).__IMCODES_EDITION__ = 'enterprise';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'pub-builtin-1',
+      edition: 'public',
+      buildTime: '2026-05-01T00:00:00.000Z',
+    };
+    getServerUrlMock.mockResolvedValue('https://ent-old.example');
+    let allowReload = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 7,
+          edition: 'enterprise',
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-12T00:00:00.000Z',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      checkForOtaUpdate,
+      setPreLoginAutoApplyOtaPredicate,
+    } = await import('../src/update-manager.js');
+    setPreLoginAutoApplyOtaPredicate(() => allowReload);
+    await initUpdateManager();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    resetBundleMock.mockClear();
+
+    // Now switch server to a public server whose manifest is missing (404).
+    getServerUrlMock.mockResolvedValue('https://pub-fallback.example');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      // Missing manifest (404) on target public server
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+
+    // 1. Missing manifest while busy/logged-in -> MUST defer reset and keep active owner + version!
+    downloadMock.mockClear();
+    await checkForOtaUpdate();
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_active_owner')).toContain('ent-bundle-7');
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('7');
+
+    // 2. Older manifest while predicate starts true and flips false during manifest fetch -> MUST defer!
+    allowReload = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      // User starts interacting while manifest fetch is in flight
+      allowReload = false;
+      return {
+        ok: true,
+        json: async () => ({
+          version: 1,
+          edition: 'public',
+          sha256: 'e'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-04-01T00:00:00.000Z',
+        }),
+      };
+    }));
+    downloadMock.mockClear();
+    await checkForOtaUpdate();
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(resetBundleMock).not.toHaveBeenCalled();
+    expect(storedByKey.get('deck_ota_active_owner')).toContain('ent-bundle-7');
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('7');
+
+    // 3. Once idle (predicate returns true) -> rolls back cleanly to builtin and clears old active owner!
+    allowReload = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'ent-local-7',
+            edition: 'enterprise',
+            buildTime: '2026-05-12T00:00:00.000Z',
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }));
+    await checkForOtaUpdate();
+    expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false });
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+    expect(storedByKey.get('deck_ota_version:enterprise:https://ent-old.example')).toBe('');
+
+    setPreLoginAutoApplyOtaPredicate(null);
+  });
+
+  it('promotes a cold-start downloaded next bundle immediately without re-downloading once pre-login predicate flips from false to true', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+
+    getServerUrlMock.mockResolvedValue('https://srv-deferred.example');
+    downloadMock.mockResolvedValue({ id: 'bundle-deferred-3' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({
+            buildId: 'local-1',
+            edition: 'public',
+            buildTime: '2026-05-10T00:00:00.000Z',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 3,
+          edition: 'public',
+          sha256: 'f'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-05-12T00:00:00.000Z',
+        }),
+      };
+    }));
+
+    // 1. Cold start downloads while startup probe keeps predicate false -> queues next(), never calls set().
+    let idleLoginReady = false;
+    const {
+      initUpdateManager,
+      setPreLoginAutoApplyOtaPredicate,
+      applyPendingOtaUpdate,
+      getPendingOtaUpdateReady,
+    } = await import('../src/update-manager.js');
+    setPreLoginAutoApplyOtaPredicate(() => idleLoginReady);
+    await initUpdateManager();
+    await waitFor(() => expect(getPendingOtaUpdateReady()).toMatchObject({
+      version: 3,
+      origin: 'https://srv-deferred.example',
+    }));
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-deferred-3' });
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // 2. Still busy -> applyPendingOtaUpdate({ requirePreLoginAutoApply: true }) MUST stay deferred.
+    expect(await applyPendingOtaUpdate({ requirePreLoginAutoApply: true })).toBe(false);
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // 3. Startup probe finishes and idle LoginPage mounts -> promotes staged next without re-downloading!
+    idleLoginReady = true;
+    expect(await applyPendingOtaUpdate({ requirePreLoginAutoApply: true })).toBe(true);
+    expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-deferred-3' });
+    expect(storedByKey.get('deck_ota_version:public:https://srv-deferred.example')).toBe('3');
+
+    setPreLoginAutoApplyOtaPredicate(null);
+  });
 });

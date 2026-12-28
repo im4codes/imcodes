@@ -136,9 +136,13 @@ final class RecognizerLazyLoadAndMemoryTests: XCTestCase {
     }
 
     func testStreamingSpeechSystemPcmHelperResolvesLocaleBuildsFloatBufferAndIdentifiesNoSpeech() {
-        XCTAssertEqual(StreamingSpeechSystemPcmHelper.resolveLocale(from: nil), Locale.current)
-        XCTAssertEqual(StreamingSpeechSystemPcmHelper.resolveLocale(from: "   "), Locale.current)
-        XCTAssertEqual(StreamingSpeechSystemPcmHelper.resolveLocale(from: " zh-Hans ").identifier, "zh-Hans")
+        XCTAssertEqual(StreamingSpeechSystemPcmHelper.resolveLocale(from: nil, supportedIdentifiers: []), Locale.current)
+        XCTAssertEqual(StreamingSpeechSystemPcmHelper.resolveLocale(from: "   ", supportedIdentifiers: []), Locale.current)
+        XCTAssertEqual(StreamingSpeechSystemPcmHelper.resolveLocale(from: " zh-Hans ", supportedIdentifiers: []).identifier, "zh-Hans")
+        XCTAssertEqual(
+            StreamingSpeechSystemPcmHelper.resolveLocale(from: " zh-Hans ", supportedIdentifiers: ["zh-CN", "en-US"]).identifier,
+            "zh-CN"
+        )
 
         XCTAssertNil(StreamingSpeechSystemPcmHelper.makeFloatPcmBuffer(from: []))
 

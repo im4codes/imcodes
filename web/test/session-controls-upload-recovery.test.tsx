@@ -305,7 +305,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       appStateChange({ isActive: false });
       const file = new File(['native foreground fixture'], 'native-relay.txt', { type: 'text/plain' });
       await chooseR2File(file);
-      const key = 'composer:session:native-relay';
+      const key = 'composer:srv-1:session:native-relay';
       await waitFor(() => {
         expect(__composerUploadProgressForTests.getSnapshot(key).uploads[0]?.waitingForConnection).toBe(true);
       });
@@ -358,7 +358,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
           serverId: 'srv-1',
         };
         const { container, rerender } = render(<SessionControls {...props} />);
-        const key = 'composer:session:native-waiting';
+        const key = 'composer:srv-1:session:native-waiting';
         appStateChange({ isActive: false });
         await chooseR2File(new File(['queued attachment'], 'waiting.txt'));
         await waitFor(() => {
@@ -421,7 +421,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       await act(async () => appStateChange({ isActive: true }));
       expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
       await waitFor(async () => {
-        expect(await listPendingUploadsForKey('composer:session:native-persisting', 'srv-1')).toHaveLength(0);
+        expect(await listPendingUploadsForKey('composer:srv-1:session:native-persisting', 'srv-1')).toHaveLength(0);
       });
     } finally {
       dispose();
@@ -478,7 +478,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     await waitFor(() => expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1));
 
     // Pending record must still be in IndexedDB while upload is in error state awaiting recovery
-    const storedAfterFail = await listPendingUploadsForKey('composer:session:my-session', 'srv-1');
+    const storedAfterFail = await listPendingUploadsForKey('composer:srv-1:session:my-session', 'srv-1');
     expect(storedAfterFail).toHaveLength(1);
     expect(storedAfterFail[0].meta.clientUploadId).toBe(seenClientIds[0]);
 
@@ -497,7 +497,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
 
     // Upon success, IDB record is deleted cleanly
     await waitFor(async () => {
-      const remaining = await listPendingUploadsForKey('composer:session:my-session', 'srv-1');
+      const remaining = await listPendingUploadsForKey('composer:srv-1:session:my-session', 'srv-1');
       expect(remaining).toHaveLength(0);
     });
   });
@@ -507,7 +507,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     await persistPendingUploadFile({
       serverId: 'srv-1',
       sessionName: '',
-      composerKey: 'composer:session:my-session',
+      composerKey: 'composer:srv-1:session:my-session',
       clientUploadId: 'cid-cold-start-1',
       file,
     });
@@ -548,7 +548,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     );
 
     await waitFor(async () => {
-      const remaining = await listPendingUploadsForKey('composer:session:my-session', 'srv-1');
+      const remaining = await listPendingUploadsForKey('composer:srv-1:session:my-session', 'srv-1');
       expect(remaining).toHaveLength(0);
     });
   });
@@ -588,7 +588,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       },
     });
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
-    await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:my-session', 'srv-1')).toHaveLength(1));
+    await waitFor(async () => expect(await listPendingUploadsForKey('composer:srv-1:session:my-session', 'srv-1')).toHaveLength(1));
 
     const cancelBtn = container.querySelector('.composer-upload-cancel') as HTMLButtonElement;
     expect(cancelBtn).toBeTruthy();
@@ -596,7 +596,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     fireEvent.click(cancelBtn);
     void rejectFirst;
 
-    await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:my-session', 'srv-1')).toHaveLength(0));
+    await waitFor(async () => expect(await listPendingUploadsForKey('composer:srv-1:session:my-session', 'srv-1')).toHaveLength(0));
 
     // Case 2: Fail then Dismiss -> deletes IDB record
     fireEvent.paste(input, {
@@ -607,10 +607,10 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     });
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(container.querySelector('.composer-upload-dismiss')).toBeTruthy());
-    expect(await listPendingUploadsForKey('composer:session:my-session', 'srv-1')).toHaveLength(1);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:my-session', 'srv-1')).toHaveLength(1);
 
     fireEvent.click(container.querySelector('.composer-upload-dismiss') as HTMLButtonElement);
-    await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:my-session', 'srv-1')).toHaveLength(0));
+    await waitFor(async () => expect(await listPendingUploadsForKey('composer:srv-1:session:my-session', 'srv-1')).toHaveLength(0));
 
     // Foreground/online events afterwards must NOT re-trigger either canceled or dismissed upload
     await act(async () => {
@@ -677,7 +677,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
 
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
     // Web must await IndexedDB persistence before starting transport so IDB already holds it during CONNECTING
-    const storedOnConnecting = await listPendingUploadsForKey('composer:session:web-session', 'srv-1');
+    const storedOnConnecting = await listPendingUploadsForKey('composer:srv-1:session:web-session', 'srv-1');
     expect(storedOnConnecting).toHaveLength(1);
     expect(storedOnConnecting[0].meta.clientUploadId).toBe(seenClientIds[0]);
 
@@ -703,7 +703,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       rejectFirstAttempt(nonUserAbort);
     });
     await waitFor(() => expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1));
-    expect(await listPendingUploadsForKey('composer:session:web-session', 'srv-1')).toHaveLength(1);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:web-session', 'srv-1')).toHaveLength(1);
 
     // User returns to foreground and WS reconnects -> auto-retries with exact same clientUploadId and succeeds
     await act(async () => {
@@ -723,7 +723,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
     expect(seenClientIds[1]).toBe(seenClientIds[0]);
     await waitFor(async () => {
-      expect(await listPendingUploadsForKey('composer:session:web-session', 'srv-1')).toHaveLength(0);
+      expect(await listPendingUploadsForKey('composer:srv-1:session:web-session', 'srv-1')).toHaveLength(0);
     });
   });
 
@@ -732,7 +732,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     await persistPendingUploadFile({
       serverId: 'srv-1',
       sessionName: '',
-      composerKey: 'composer:session:cold-reconnect',
+      composerKey: 'composer:srv-1:session:cold-reconnect',
       clientUploadId: 'cid-cold-multi-retry',
       file,
     });
@@ -782,7 +782,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     );
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1));
-    expect(await listPendingUploadsForKey('composer:session:cold-reconnect', 'srv-1')).toHaveLength(1);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:cold-reconnect', 'srv-1')).toHaveLength(1);
 
     // Background -> foreground wake triggers attempt 2, which also fails transiently
     await act(async () => {
@@ -792,7 +792,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       document.dispatchEvent(new Event('visibilitychange'));
     });
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
-    expect(await listPendingUploadsForKey('composer:session:cold-reconnect', 'srv-1')).toHaveLength(1);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:cold-reconnect', 'srv-1')).toHaveLength(1);
 
     // Subsequent WS disconnect -> reconnect still auto-retries (not blocked by autoRetried/recoveredPendingUploadIds) and succeeds!
     rerender(
@@ -815,7 +815,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     );
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3));
     await waitFor(async () => {
-      expect(await listPendingUploadsForKey('composer:session:cold-reconnect', 'srv-1')).toHaveLength(0);
+      expect(await listPendingUploadsForKey('composer:srv-1:session:cold-reconnect', 'srv-1')).toHaveLength(0);
     });
   });
 
@@ -872,7 +872,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     });
     await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
     await waitFor(async () => {
-      expect(await listPendingUploadsForKey('composer:session:stale-session', 'srv-1')).toHaveLength(0);
+      expect(await listPendingUploadsForKey('composer:srv-1:session:stale-session', 'srv-1')).toHaveLength(0);
     });
   });
 
@@ -933,10 +933,10 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       />,
     );
     await act(async () => {
-      await waitForUploadState('composer:session:sess-a', uploads => uploads.length === 0);
+      await waitForUploadState('composer:srv-1:session:sess-a', uploads => uploads.length === 0);
     });
     expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
-    expect(await listPendingUploadsForKey('composer:session:sess-a', 'srv-1')).toHaveLength(0);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:sess-a', 'srv-1')).toHaveLength(0);
   });
 
   it.each(['manual retry', 'online retry', 'dismiss'] as const)(
@@ -958,7 +958,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       const retried = Promise.withResolvers<ReturnType<typeof uploadResult>>();
       const retryStarted = Promise.withResolvers<void>();
       const session = makeSession('batch-' + recovery.replace(' ', '-'));
-      const key = 'composer:session:' + session.name;
+      const key = 'composer:srv-1:session:' + session.name;
       let failedFileAttempts = 0;
       directMocks.uploadFileWithDirectFallback.mockImplementation(async ({ file }: { file: File }) => {
         if (file.name === 'ready.txt') return uploadResult(file.name);
@@ -1088,7 +1088,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       });
     }
     expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
-    expect(await listPendingUploadsForKey('composer:session:late-persist', 'srv-1')).toHaveLength(0);
+    expect(await listPendingUploadsForKey('composer:srv-1:session:late-persist', 'srv-1')).toHaveLength(0);
   });
 
   it('updateComposerUploadProgress skips listener notification when progress and speedBps are unchanged', async () => {
@@ -1169,11 +1169,11 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
       });
 
       await act(async () => {
-        await waitForUploadState('composer:session:r2-offline', uploads => uploads.some(item => item.waitingForConnection));
+        await waitForUploadState('composer:srv-1:session:r2-offline', uploads => uploads.some(item => item.waitingForConnection));
       });
       expect(screen.getAllByTestId('composer-upload-row')).toHaveLength(1);
-      expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(1);
-      expect((await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1'))[0]?.meta.preferRelay).toBe(true);
+      expect(await listPendingUploadsForKey('composer:srv-1:session:r2-offline', 'srv-1')).toHaveLength(1);
+      expect((await listPendingUploadsForKey('composer:srv-1:session:r2-offline', 'srv-1'))[0]?.meta.preferRelay).toBe(true);
       expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
 
       // Reconnect -> waiting item starts with preferRelay: true
@@ -1194,7 +1194,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
 
       // Manual retry of the failed item also preserves preferRelay: true
       await act(async () => {
-        await waitForUploadState('composer:session:r2-offline', uploads => uploads.some(item => item.status === 'error'));
+        await waitForUploadState('composer:srv-1:session:r2-offline', uploads => uploads.some(item => item.status === 'error'));
       });
       const retryBtn = screen.getByRole('button', { name: 'Retry: offline-r2.bin' });
       fireEvent.click(retryBtn);
@@ -1203,7 +1203,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         serverId: 'srv-1',
         preferRelay: true,
       });
-      await waitFor(async () => expect(await listPendingUploadsForKey('composer:session:r2-offline', 'srv-1')).toHaveLength(0));
+      await waitFor(async () => expect(await listPendingUploadsForKey('composer:srv-1:session:r2-offline', 'srv-1')).toHaveLength(0));
       unmount();
 
       // 2) Cold reload recovery restores meta.preferRelay: true, while legacy record without preferRelay stays direct-first
@@ -1225,7 +1225,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         clientUploadId: 'cid-cold-r2-true',
         serverId: 'srv-1',
         sessionName: '',
-        composerKey: 'composer:session:r2-cold',
+        composerKey: 'composer:srv-1:session:r2-cold',
         file: new File(['r2'], 'cold-r2.bin'),
         preferRelay: true,
       });
@@ -1233,7 +1233,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         clientUploadId: 'cid-cold-legacy',
         serverId: 'srv-1',
         sessionName: '',
-        composerKey: 'composer:session:r2-cold',
+        composerKey: 'composer:srv-1:session:r2-cold',
         file: new File(['dr'], 'cold-legacy.bin'),
       });
 

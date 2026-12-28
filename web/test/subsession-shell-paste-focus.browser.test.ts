@@ -48,6 +48,9 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
           subSessionSetModel: noop,
           isTaskPairEngineEnvDisabled: () => false,
           getDaemonCapabilitySnapshot: () => ({ capabilities: [] }),
+          targetsServer: () => true,
+          getExternalRelayOrigin: () => null,
+          getExplicitAccountUserId: () => undefined,
         }, {
           get(target, prop) {
             if (prop in target) return target[prop];
@@ -362,6 +365,9 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
           subSessionSetModel: noop,
           isTaskPairEngineEnvDisabled: () => false,
           getDaemonCapabilitySnapshot: () => ({ capabilities: [] }),
+          targetsServer: () => true,
+          getExternalRelayOrigin: () => null,
+          getExplicitAccountUserId: () => undefined,
         }, {
           get(target, prop) {
             if (prop in target) return target[prop];

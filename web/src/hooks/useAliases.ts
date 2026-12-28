@@ -19,6 +19,7 @@
 
 import { useMemo } from 'preact/hooks';
 import { nfc, type AliasEntry } from '@shared/alias-types.js';
+import { getCurrentAuthEpoch, isAuthEpochCurrent } from '../stores/auth-scope.js';
 import { createSharedResource } from '../stores/shared-resource.js';
 import {
   deleteAlias,
@@ -80,13 +81,15 @@ export function useAliases(query?: string): UseAliasesResult {
   const filtered = useMemo(() => filterAliases(aliases, query), [aliases, query]);
 
   const create = async (input: UpsertAliasInput): Promise<void> => {
+    const startEpoch = getCurrentAuthEpoch();
     await upsertAlias(input);
-    aliasResource.invalidate();
+    if (isAuthEpochCurrent(startEpoch)) aliasResource.invalidate();
   };
 
   const remove = async (name: string): Promise<void> => {
+    const startEpoch = getCurrentAuthEpoch();
     await deleteAlias(name);
-    aliasResource.invalidate();
+    if (isAuthEpochCurrent(startEpoch)) aliasResource.invalidate();
   };
 
   return {

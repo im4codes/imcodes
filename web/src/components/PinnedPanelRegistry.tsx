@@ -19,15 +19,24 @@ import type { FileBrowserPreviewRequest, FileBrowserPreviewUpdate, FileBrowserRe
 import type { SessionContextBootstrapState } from '@shared/session-context-bootstrap.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
+import type { TerminalDiff } from '../types.js';
 
 export interface PanelRenderContext {
   ws: WsClient | null;
   connected: boolean;
   serverId: string;
+  /** Explicit external relay origin (null = primary relay) independent of WS connected state. */
+  externalRelayOrigin?: string | null;
+  /** Register a terminal diff handler for pinned non-shell terminal views. */
+  onDiff?: (sessionName: string, apply: (d: TerminalDiff) => void) => void | (() => void);
+  /** Register a terminal history handler for pinned terminal views. */
+  onHistory?: (sessionName: string, apply: (c: string) => void) => void | (() => void);
   /** All live sub-sessions — for sub-session panel type */
   subSessions: SubSession[];
   /** Input refs map for file insertion */
   inputRefsMap?: { current: Map<string, HTMLElement> };
+  /** Scoped composer input lookup (relay + server + session) preferred over bare `inputRefsMap`. */
+  getInputElement?: (sessionName: string) => HTMLElement | null;
   /** For repo/file browser CI events */
   onCiEvent?: (run: { name: string; status: string; conclusion?: string | null }) => void;
   /** Open a file preview in a large floating window (used by pinned file browser) */

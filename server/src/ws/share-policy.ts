@@ -40,6 +40,7 @@ import { REPO_MSG } from '../../../shared/repo-types.js';
 import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { TIMELINE_MESSAGES } from '../../../shared/timeline-protocol.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '../../../shared/task-pair.js';
+import { SESSION_CONTROL_RPC_MSG } from '../../../shared/session-mcp-control.js';
 import {
   DIRECT_FILE_TRANSFER_DIRECTION,
   DIRECT_FILE_TRANSFER_MSG,
@@ -388,6 +389,7 @@ export const SHARE_SCOPED_DAEMON_MESSAGE_POLICY = new Map<string, DaemonMessageP
   ['subsession.response', { target: sessionNameFieldTarget }],
   ['subsession.created', { target: serverFieldTarget, redact: redactSubsessionCreated, scopesServerTargetInRedact: true }],
   ['subsession.removed', { target: serverFieldTarget, redact: redactSubsessionRemoved, scopesServerTargetInRedact: true }],
+  [SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED, { target: sessionNameFieldTarget }],
   ['timeline.event', {
     target: timelineEventTarget,
     redact: redactTimelineEventPairInfo,
@@ -645,6 +647,28 @@ function parseOptionalCanonicalField(
   return { ok: true, value: raw };
 }
 
+function hasConflictingSessionAliases(
+  msg: Record<string, unknown>,
+  options?: { includeParentSession?: boolean },
+): boolean {
+  const keys = options?.includeParentSession === false
+    ? (['sessionName', 'session', 'sessionId'] as const)
+    : (['sessionName', 'session', 'sessionId', 'parentSession'] as const);
+  let canonical: string | null = null;
+  for (const key of keys) {
+    const parsed = parseOptionalCanonicalField(msg, key);
+    if (!parsed.ok) return true;
+    if (parsed.value !== null) {
+      if (canonical === null) {
+        canonical = parsed.value;
+      } else if (canonical !== parsed.value) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function lifecycleActionId(msg: Record<string, unknown>, now: number): string {
   if (typeof msg.actionId === 'string' && msg.actionId.trim()) return msg.actionId.trim();
   if (typeof msg.commandId === 'string' && msg.commandId.trim()) return msg.commandId.trim();
@@ -887,12 +911,18 @@ export function evaluateShareCommand(input: {
       && rawSessionName.trim() === rawSessionName
       ? rawSessionName
       : null;
-    if (!canonicalSessionName) {
+    if (!canonicalSessionName || hasConflictingSessionAliases(input.msg)) {
       return { allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED };
     }
     return shareStateCoversSession(input.state, canonicalSessionName)
       ? { allowed: true }
       : { allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED };
+  }
+
+  // Lifecycle commands validate parentSession separately (a sub-session's
+  // parentSession legitimately differs from its own sessionName/id).
+  if (!SHARE_LIFECYCLE_ACTOR_COMMANDS.has(type) && hasConflictingSessionAliases(input.msg)) {
+    return { allowed: false, reason: SHARE_REASONS.DIRECT_SURFACE_DENIED };
   }
 
   const sessionName = commandSessionName(input.msg);

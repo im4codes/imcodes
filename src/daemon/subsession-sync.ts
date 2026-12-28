@@ -23,6 +23,7 @@ import {
 } from './quota-background-refresh.js';
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
+import { peekSessionLabelVersion } from './session-rename.js';
 
 /**
  * Runtime-identity fields that MUST NOT replicate to Postgres for an execution
@@ -106,6 +107,7 @@ export async function buildSubSessionSyncPayload(
   const record = getSession(sessionName);
   const initialRuntimeEpoch = record?.runtimeEpoch ?? null;
   const initialSessionInstanceId = record?.sessionInstanceId ?? null;
+  const initialLabelVersion = peekSessionLabelVersion(sessionName);
   const r = { ...record, ...overrides };
   const incognito = isIncognitoSessionName(sessionName) || isIncognitoSession(r);
   if (!r?.agentType) {
@@ -301,6 +303,7 @@ export async function buildSubSessionSyncPayload(
     ccPresetId: r.ccPreset ?? null,
     description: r.description ?? null,
     label: r.label ?? null,
+    labelVersion: initialLabelVersion,
     runtimeType: r.runtimeType ?? null,
     providerId: r.providerId ?? null,
     providerSessionId: identity('providerSessionId'),

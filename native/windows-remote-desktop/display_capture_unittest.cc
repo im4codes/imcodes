@@ -1257,7 +1257,24 @@ TEST(DxgiDesktopSourceTest, ExternalDisplayKeyAndPrivacyShieldEnforcedAtBroadcas
   display.external_source = true;
   display.external_source_id = "panel_1";
   display.external_pid = static_cast<uint32_t>(GetCurrentProcessId());
-  EXPECT_EQ(DisplaySourceKey(display), "ext:panel_1");
+  display.external_use_keyed_mutex = true;
+  const std::string base_key = DisplaySourceKey(display);
+  EXPECT_EQ(base_key,
+            "ext:panel_1:" + std::to_string(display.external_pid) +
+                ":640x480:1");
+
+  DisplayInfo restarted = display;
+  restarted.external_pid += 1;
+  EXPECT_NE(DisplaySourceKey(restarted), base_key);
+
+  DisplayInfo resized = display;
+  resized.width = 1280;
+  resized.height = 720;
+  EXPECT_NE(DisplaySourceKey(resized), base_key);
+
+  DisplayInfo no_mutex = display;
+  no_mutex.external_use_keyed_mutex = false;
+  EXPECT_NE(DisplaySourceKey(no_mutex), base_key);
 
   auto source = DxgiDesktopSource::Create(display);
   HoldingFrameSink sink;
@@ -1272,6 +1289,51 @@ TEST(DxgiDesktopSourceTest, ExternalDisplayKeyAndPrivacyShieldEnforcedAtBroadcas
   EXPECT_NE(sink.last_buffer(), real_frame);
   source->ReleasePrivacyShield();
   source->RemoveSink(&sink);
+}
+
+TEST(DxgiDesktopSourceTest,
+     ExternalInitialFrameControllerWaitsOnlyAfterFirstBroadcast) {
+  ExternalInitialFrameController controller;
+  EXPECT_FALSE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kWaitFrameEvent);
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/false),
+            ExternalCaptureWaitAction::kSleepRetry);
+  EXPECT_FALSE(controller.ShouldSleepAfterFailure());
+
+  // Opening a new shared texture must bypass waiting on an unsignaled
+  // frame_event so static screens emit their first frame immediately.
+  controller.OnTextureOpened();
+  EXPECT_TRUE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/false),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+
+  // Initial WAIT_TIMEOUT / pool saturation / readback failure must sleep to
+  // rate-limit retries while keeping needs_initial_frame armed.
+  EXPECT_TRUE(controller.ShouldSleepAfterFailure());
+  EXPECT_TRUE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+
+  // Once the first frame is broadcast, normal frame_event waiting resumes.
+  controller.OnFrameBroadcast();
+  EXPECT_FALSE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kWaitFrameEvent);
+  EXPECT_FALSE(controller.ShouldSleepAfterFailure());
+
+  // Reopening a texture re-arms the immediate first-frame grab, and reset
+  // clears it cleanly.
+  controller.OnTextureOpened();
+  EXPECT_TRUE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kCheckStopOnly);
+  controller.OnReset();
+  EXPECT_FALSE(controller.needs_initial_frame());
+  EXPECT_EQ(controller.NextPreAcquireWait(/*has_frame_event=*/true),
+            ExternalCaptureWaitAction::kWaitFrameEvent);
 }
 
 }  // namespace

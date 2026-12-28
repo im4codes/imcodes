@@ -27,7 +27,7 @@ export async function routeInbound(msg: InboundMessage, env: Env, botId: string)
   }
 
   const payload = JSON.stringify({ type: 'inbound', msg });
-  WsBridge.get(binding.server_id).sendToDaemon(payload);
+  await WsBridge.dispatchInboundRouteCluster(binding.server_id, payload);
 }
 
 /**

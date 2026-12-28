@@ -273,7 +273,7 @@ describe('collaborative tab sharing UI', () => {
     const opened = await openSharedEntry(target);
 
     expect(fetchMock).toHaveBeenCalledWith(
-      '/api/shares/open',
+      '/api/shares/open?serverId=srv-1',
       expect.objectContaining({
         method: 'POST',
         credentials: 'include',

@@ -83,8 +83,32 @@ std::wstring DeriveExternalDisplayEventName(std::string_view source_id);
 std::optional<ExternalDisplayDescriptor> ParseExternalDisplayDescriptor(
     const std::string& json_bytes);
 
-// Verifies that `pid` refers to a live process whose token user SID equals the
-// current worker process's token user SID. Fails closed on every error.
+// Pure policy check for whether an external display publisher process in
+// `target_session_id` is authorized for the current worker process in
+// `self_session_id`. Cross-session PIDs are always rejected. Same-session PIDs
+// are accepted if their SID matches the worker directly, or if the worker runs
+// as LocalSystem in a valid non-zero session and the target SID matches that
+// session's active interactive user token.
+bool IsAuthorizedExternalDisplayOwner(bool self_is_local_system,
+                                      uint32_t self_session_id,
+                                      uint32_t target_session_id,
+                                      bool self_sid_matches_target,
+                                      bool session_user_sid_matches_target) noexcept;
+
+// Pure path resolver for the external displays directory.
+// If `env_override` is present, it is returned verbatim (empty string disables
+// discovery). Otherwise selects the first non-empty path from
+// `session_user_local_app_data` then `process_local_app_data` and appends
+// `imcodes\external-displays`.
+std::wstring ResolveExternalDisplaysDirectory(
+    std::optional<std::wstring_view> env_override,
+    std::optional<std::wstring_view> session_user_local_app_data,
+    std::optional<std::wstring_view> process_local_app_data);
+
+// Verifies that `pid` refers to a live same-session process owned by either the
+// current worker process's token user SID or, when the worker runs as
+// LocalSystem in a valid non-zero interactive session, that session's active
+// interactive user SID. Fails closed on every error.
 bool VerifySameUserProcessAlive(uint32_t pid) noexcept;
 
 // Verifies that the server process backing `pipe` is alive, matches
@@ -97,12 +121,16 @@ bool VerifyNamedPipeServerSameUser(
     uint32_t* out_server_pid = nullptr);
 
 // Returns `IMCODES_EXTERNAL_DISPLAYS_DIR` when defined (empty disables
-// discovery), or `%LOCALAPPDATA%\imcodes\external-displays` otherwise.
+// discovery). When running as LocalSystem in a valid non-zero interactive
+// session, resolves that session's active interactive user
+// `FOLDERID_LocalAppData\imcodes\external-displays` (read-only); otherwise
+// falls back to `%LOCALAPPDATA%\imcodes\external-displays`.
 std::wstring DefaultExternalDisplaysDirectory();
 
 // Scans `directory` (non-recursive) for bounded `*.json` descriptors, skipping
-// reparse points, oversized files, invalid payloads, duplicate source IDs, and
-// dead or cross-user PIDs. Results are sorted by `source_id` and capped at
+// reparse-point target directories, reparse-point files, oversized files,
+// invalid payloads, duplicate source IDs, and dead, cross-session, or
+// unauthorized PIDs. Results are sorted by `source_id` and capped at
 // `kMaxExternalDisplays`.
 std::vector<ExternalDisplayDescriptor> DiscoverExternalDisplays(
     const std::wstring& directory = DefaultExternalDisplaysDirectory(),

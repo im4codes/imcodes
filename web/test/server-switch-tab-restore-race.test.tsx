@@ -11,6 +11,9 @@ import {
   writeSharedServerSession,
 } from '../src/server-tab-state.js';
 import { writeCachedServerSessions } from '../src/session-list-cache.js';
+import { buildPaneSessionKey } from '../src/aggregate-ws-pool.js';
+import { getCurrentAuthScopeKey } from '../src/stores/auth-scope.js';
+import { configureExpectedUserId } from '../src/api.js';
 
 const {
   apiFetchMock,
@@ -377,6 +380,7 @@ describe('Server switch tab restoration race', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
     localStorage.clear();
     sessionStorage.clear();
+    configureExpectedUserId(null);
     wsInstances.length = 0;
     sessionPaneRenderCounts.clear();
     fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
@@ -402,7 +406,7 @@ describe('Server switch tab restoration race', () => {
 
   it('upgrades a temporary fallback tab to the remembered tab when REST later delivers the full list after A -> B -> A switch', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -476,7 +480,7 @@ describe('Server switch tab restoration race', () => {
 
   it('upgrades from incomplete cache AND incomplete REST fallback once authoritative WS session_list delivers remembered tab', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -554,7 +558,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered tab when stale cached fallback is removed in authoritative WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -627,7 +631,7 @@ describe('Server switch tab restoration race', () => {
 
   it('preserves explicit user tab click made before authoritative REST/WS session_list arrives', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -718,7 +722,7 @@ describe('Server switch tab restoration race', () => {
 
   it('stays safely on fallback without re-triggering selection when remembered tab is genuinely absent from complete WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_deleted');
     writeCachedServerSessions('srv-a', [
@@ -760,7 +764,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered incognito tab once WS session_list delivers it after switching back', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_normal');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_normal');
     writeServerSession('srv-b', 'deck_b_only');
@@ -851,7 +855,7 @@ describe('Server switch tab restoration race', () => {
 
   it('recovers remembered tab across empty cache, rapid A -> B -> A before B REST settles, partial REST fallback, and full WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
 
@@ -929,7 +933,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered tab over same-project replacement when an unconfirmed cached fallback turns into a hidden worker on WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
     writeServerSession('srv-b', 'deck_b_only');
@@ -1008,7 +1012,7 @@ describe('Server switch tab restoration race', () => {
 
   it('restores remembered tab when a pendingDashboardTabCandidate is rejected by authoritative WS session_list', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_a_target');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_a_target');
 
@@ -1099,7 +1103,7 @@ describe('Server switch tab restoration race', () => {
 
   it('remembers and restores the last deliberately opened tab and open sub-windows on a server-kind shared server across server switches', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_own_1');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
 
     const sharedServerEntry = {
@@ -1217,7 +1221,9 @@ describe('Server switch tab restoration race', () => {
     });
     expect(readServerSession('srv-a')).toBe('deck_own_2');
     expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_2');
-    expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_shared_2') ?? '[]')).toEqual(['sub_shared_2']);
+    const scopedOpenSubsKey = `rcc_open_subs_v2_${encodeURIComponent(getCurrentAuthScopeKey())}_vm-124-pub_deck_shared_2`;
+    expect(JSON.parse(localStorage.getItem(scopedOpenSubsKey) ?? '[]')).toEqual(['sub_shared_2']);
+    expect(localStorage.getItem('rcc_open_subs_deck_shared_2')).toBeNull();
 
     // Switch back to shared server vm-124-pub: must restore deck_shared_2 AND subwin-sub_shared_2!
     const sharedServerBtnAgain = Array.from(view.container.querySelectorAll('button')).find((b) =>
@@ -1247,7 +1253,7 @@ describe('Server switch tab restoration race', () => {
 
   it('keeps scoped main/subsession shares isolated from full-share and owned memory (including same serverId) and keeps owned auto-entry MRU unpolluted', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_own_1');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     writeServerSession('srv-a', 'deck_own_a');
     writeServerSession('srv-b', 'deck_own_b');
@@ -1441,7 +1447,7 @@ describe('Server switch tab restoration race', () => {
 
   it('persists re-clicking an already-active tab over a stale remembered tab on both owned and server-kind shared servers across A -> B -> A', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_hotwave_brain');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
     // Stale older remembered tabs differ from the active tab being worked in.
     writeServerSession('srv-a', 'deck_welcome_brain');
@@ -1565,7 +1571,7 @@ describe('Server switch tab restoration race', () => {
 
   it('preserves autoEntry and external-route active tabs across A -> B -> A without a second tab click', async () => {
     history.replaceState(null, '', '/');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     // No rcc_server so autoEntry runs; srv-a has stale rcc_session = deck_welcome_brain while recent activity is on deck_hotwave_brain.
     writeServerSession('srv-a', 'deck_welcome_brain');
     writeServerSession('srv-b', 'deck_b_only');
@@ -1664,15 +1670,26 @@ describe('Server switch tab restoration race', () => {
 
   it('honors pinnedTabs + tabOrder for fallback selection across initial hydration, server switch, and shared server open while preserving PR #72 fallback race guard', async () => {
     history.replaceState(null, '', '/#/srv-a');
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
     localStorage.setItem('rcc_server', 'srv-a');
-    // Pinned tab is deck_hotwave_brain (and deck_shared_hotwave for shared server, plus deck_b_only on srv-b).
+    // Pinned tab uses legacy bare entry for owner srv-a, and account+server scoped keys for vm-124-pub and srv-b.
     localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({
-      v: ['deck_hotwave_brain', 'deck_shared_hotwave', 'deck_b_only'],
+      v: [
+        'deck_hotwave_brain',
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_hotwave', { accountUserId: 'user-1' }),
+        buildPaneSessionKey('srv-b', 'deck_b_only', { accountUserId: 'user-1' }),
+      ],
       t: 1,
     }));
     localStorage.setItem('rcc_sync_tab_order', JSON.stringify({
-      v: ['deck_welcome_brain', 'deck_alpha_brain', 'deck_hotwave_brain', 'deck_shared_welcome', 'deck_shared_alpha', 'deck_shared_hotwave'],
+      v: [
+        'deck_welcome_brain',
+        'deck_alpha_brain',
+        'deck_hotwave_brain',
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_welcome', { accountUserId: 'user-1' }),
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_alpha', { accountUserId: 'user-1' }),
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_hotwave', { accountUserId: 'user-1' }),
+      ],
       t: 1,
     }));
     // Cached sessions on srv-a have raw/alphabetical order BEFORE deck_hotwave_brain, and NO remembered tab.
@@ -1791,5 +1808,151 @@ describe('Server switch tab restoration race', () => {
       expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
     });
     expect(readServerSession('srv-a')).toBe('target-tab');
+  }, 15_000);
+
+  it('freezes legacy rcc_sync_tab_pinned owner to srv-a and does not leak bare pins to a different server', async () => {
+    history.replaceState(null, '', '/#/srv-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: window.location.origin }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    // Only bare synced legacy keys exist (no rcc_tab_pinned / rcc_tab_order / rcc_viewModes).
+    localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({
+      v: ['deck_hotwave_brain', 'deck_b_hotwave'],
+      t: 1,
+    }));
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_hotwave_brain', project: 'Hotwave', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeCachedServerSessions('srv-b', [
+      { name: 'deck_b_alpha', project: 'BAlpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_b_hotwave', project: 'BHotwave', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({
+          sessions: [restRow('deck_alpha_brain', 'Alpha'), restRow('deck_hotwave_brain', 'Hotwave')],
+        });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({
+          sessions: [restRow('deck_b_alpha', 'BAlpha'), restRow('deck_b_hotwave', 'BHotwave')],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    // Owner server srv-a honors bare legacy rcc_sync_tab_pinned entry.
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Different server srv-b must NOT inherit bare 'deck_b_hotwave' pin -> picks alphabetical deck_b_alpha.
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_alpha')?.getAttribute('data-active')).toBe('true');
+    });
+  }, 15_000);
+
+  it('scopes shared server fallback prefs to entry.accountUserId so primary account A bare pins do not apply to companion account B while B scoped pins do', async () => {
+    fetchMeMock.mockResolvedValue({ id: 'user-a', is_admin: true, display_name: 'A', username: 'a', has_password: true });
+    history.replaceState(null, '', '/#/srv-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: window.location.origin }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    // Freeze legacy bare owner to (srv-a, user-a). Include bare pin/order that would win for account A,
+    // plus a scoped pin for companion account user-b on shared server vm-124-pub.
+    localStorage.setItem('rcc_legacy_session_pref_owner_v1', JSON.stringify({
+      serverId: 'vm-124-pub',
+      accountUserId: 'user-a',
+    }));
+    localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({
+      v: [
+        'deck_shared_a_pin',
+        buildPaneSessionKey('vm-124-pub', 'deck_shared_b_pin', { accountUserId: 'user-b' }),
+      ],
+      t: 1,
+    }));
+    localStorage.setItem('rcc_sync_tab_order', JSON.stringify({
+      v: ['deck_shared_a_pin', 'deck_shared_alpha', 'deck_shared_b_pin'],
+      t: 1,
+    }));
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    const companionSharedEntry = {
+      id: 'share-srv-b-acct',
+      grantKind: 'server',
+      serverId: 'vm-124-pub',
+      serverName: 'vm-124-pub',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      accountUserId: 'user-b',
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      targetLabel: 'vm-124-pub',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'server', effectiveRole: 'participant', shareIds: ['share-srv-b-acct'] },
+      status: 'active',
+    };
+    discoverSharedEntriesMock.mockResolvedValue([companionSharedEntry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'vm-124-pub', name: 'vm-124-pub', status: 'online', lastHeartbeatAt: Date.now() },
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      coverage: { kind: 'server', effectiveRole: 'participant' },
+      sessions: [
+        { sessionName: 'deck_shared_alpha', title: 'Alpha', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_a_pin', title: 'APin', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_b_pin', title: 'BPin', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+      ],
+      subSessions: [],
+    });
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-a' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_alpha_brain', 'Alpha')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    const sharedBtn = await waitFor(() => {
+      const btn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+        (b.getAttribute('title') ?? '').includes('vm-124-pub') || (b.textContent ?? '').includes('vm-124-pub'),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(sharedBtn);
+
+    // Must ignore user-a's bare 'deck_shared_a_pin' even though legacy owner serverId is vm-124-pub,
+    // and must honor user-b's scoped 'deck_shared_b_pin' key.
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_b_pin')?.getAttribute('data-active')).toBe('true');
+    });
   }, 15_000);
 });

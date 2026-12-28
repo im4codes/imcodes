@@ -1,11 +1,29 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { CreateMessagePinInput, MessagePin } from '@shared/message-pins.js';
 import { fetchMessagePins, removeMessagePin, saveMessagePin } from '../api/message-pins.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
 
 const MESSAGE_PINS_CHANGED_EVENT = 'imcodes:message-pins-changed';
 const pinsCache = new Map<string, MessagePin[]>();
 const pinsInflight = new Map<string, Promise<MessagePin[]>>();
 let pinsCacheGeneration = 0;
+let authCleanupRegistered = false;
+
+export interface MessagePinsScope {
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+}
+
+function pinScopeKey(serverId: string, scope?: MessagePinsScope): string {
+  const authKey = getCurrentAuthScopeKey(scope?.externalRelayOrigin, scope?.accountUserId);
+  return `${authKey}\0${serverId}`;
+}
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(clearMessagePinsCache);
+}
 
 export function clearMessagePinsCache(): void {
   pinsCacheGeneration += 1;
@@ -17,25 +35,25 @@ export function __resetMessagePinsCacheForTests(): void {
   clearMessagePinsCache();
 }
 
-function broadcastPinsChanged(serverId: string, pins: MessagePin[]): void {
-  pinsCache.set(serverId, pins);
-  window.dispatchEvent(new CustomEvent(MESSAGE_PINS_CHANGED_EVENT, { detail: { serverId, pins } }));
+function broadcastPinsChanged(cacheKey: string, serverId: string, pins: MessagePin[]): void {
+  pinsCache.set(cacheKey, pins);
+  window.dispatchEvent(new CustomEvent(MESSAGE_PINS_CHANGED_EVENT, { detail: { cacheKey, serverId, pins } }));
 }
 
-function fetchSharedMessagePins(serverId: string): Promise<MessagePin[]> {
-  const cached = pinsCache.get(serverId);
+function fetchSharedMessagePins(serverId: string, cacheKey: string): Promise<MessagePin[]> {
+  const cached = pinsCache.get(cacheKey);
   if (cached) return Promise.resolve(cached);
-  const existing = pinsInflight.get(serverId);
+  const existing = pinsInflight.get(cacheKey);
   if (existing) return existing;
   const generation = pinsCacheGeneration;
   const request = fetchMessagePins(serverId).then((pins) => {
     if (generation !== pinsCacheGeneration) return [];
-    pinsCache.set(serverId, pins);
+    pinsCache.set(cacheKey, pins);
     return pins;
   }).finally(() => {
-    if (pinsInflight.get(serverId) === request) pinsInflight.delete(serverId);
+    if (pinsInflight.get(cacheKey) === request) pinsInflight.delete(cacheKey);
   });
-  pinsInflight.set(serverId, request);
+  pinsInflight.set(cacheKey, request);
   return request;
 }
 
@@ -53,33 +71,43 @@ export function useMessagePins(
   serverId: string | null | undefined,
   sessionName: string | null | undefined,
   enabled = true,
+  scope?: MessagePinsScope,
 ): UseMessagePinsResult {
+  ensureAuthCleanup();
+  const relayOrigin = scope?.externalRelayOrigin ?? null;
+  const accountUserId = scope?.accountUserId;
+  const cacheKey = serverId ? pinScopeKey(serverId, { externalRelayOrigin: relayOrigin, accountUserId }) : null;
+  const activeCacheKeyRef = useRef<string | null>(cacheKey);
+  activeCacheKeyRef.current = cacheKey;
   const [pins, setPins] = useState<MessagePin[]>([]);
   const [loading, setLoading] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    if (!enabled || !serverId) {
+    if (!enabled || !serverId || !cacheKey) {
       setPins((current) => current.length === 0 ? current : []);
       setLoading(false);
       return undefined;
     }
     let active = true;
-    const cached = pinsCache.get(serverId);
-    if (cached) setPins(cached);
+    const generation = pinsCacheGeneration;
+    const cached = pinsCache.get(cacheKey);
+    setPins(cached ?? []);
     setLoading(!cached);
-    void fetchSharedMessagePins(serverId).then((next) => {
-      if (!active) return;
+    void fetchSharedMessagePins(serverId, cacheKey).then((next) => {
+      if (!active || generation !== pinsCacheGeneration || activeCacheKeyRef.current !== cacheKey) return;
       setPins(next);
       setError(null);
     }).catch((err) => {
-      if (active) setError(err instanceof Error ? err.message : String(err));
+      if (active && generation === pinsCacheGeneration && activeCacheKeyRef.current === cacheKey) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     }).finally(() => {
-      if (active) setLoading(false);
+      if (active && activeCacheKeyRef.current === cacheKey) setLoading(false);
     });
     const handler = (event: Event) => {
-      const detail = (event as CustomEvent<{ serverId?: string; pins?: MessagePin[] }>).detail;
-      if (detail?.serverId === serverId && Array.isArray(detail.pins)) {
+      const detail = (event as CustomEvent<{ cacheKey?: string; serverId?: string; pins?: MessagePin[] }>).detail;
+      if (detail?.cacheKey === cacheKey && Array.isArray(detail.pins)) {
         setPins(detail.pins);
         setError(null);
       }
@@ -89,49 +117,63 @@ export function useMessagePins(
       active = false;
       window.removeEventListener(MESSAGE_PINS_CHANGED_EVENT, handler);
     };
-  }, [enabled, serverId]);
+  }, [cacheKey, enabled, serverId]);
 
   const pinMessage = useCallback(async (pin: CreateMessagePinInput): Promise<MessagePin | null> => {
-    if (!serverId || !sessionName || mutating) return null;
+    if (!serverId || !sessionName || !cacheKey || mutating) return null;
     const generation = pinsCacheGeneration;
+    const targetCacheKey = cacheKey;
     setMutating(true);
     setError(null);
     try {
       const saved = await saveMessagePin(serverId, sessionName, pin);
       if (generation !== pinsCacheGeneration) return null;
-      const previous = pinsCache.get(serverId) ?? pins;
+      const previous = pinsCache.get(targetCacheKey) ?? (activeCacheKeyRef.current === targetCacheKey ? pins : []);
       const next = [saved, ...previous.filter((candidate) => candidate.id !== saved.id)];
-      setPins(next);
-      broadcastPinsChanged(serverId, next);
+      if (activeCacheKeyRef.current === targetCacheKey) {
+        setPins(next);
+      }
+      broadcastPinsChanged(targetCacheKey, serverId, next);
       return saved;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (generation === pinsCacheGeneration && activeCacheKeyRef.current === targetCacheKey) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
       return null;
     } finally {
-      setMutating(false);
+      if (activeCacheKeyRef.current === targetCacheKey || generation === pinsCacheGeneration) {
+        setMutating(false);
+      }
     }
-  }, [mutating, pins, serverId, sessionName]);
+  }, [cacheKey, mutating, pins, serverId, sessionName]);
 
   const unpinMessage = useCallback(async (pin: MessagePin): Promise<boolean> => {
-    if (!serverId || mutating) return false;
+    if (!serverId || !cacheKey || mutating) return false;
     const generation = pinsCacheGeneration;
+    const targetCacheKey = cacheKey;
     setMutating(true);
     setError(null);
     try {
       await removeMessagePin(serverId, pin.id);
       if (generation !== pinsCacheGeneration) return false;
-      const previous = pinsCache.get(serverId) ?? pins;
+      const previous = pinsCache.get(targetCacheKey) ?? (activeCacheKeyRef.current === targetCacheKey ? pins : []);
       const next = previous.filter((candidate) => candidate.id !== pin.id);
-      setPins(next);
-      broadcastPinsChanged(serverId, next);
+      if (activeCacheKeyRef.current === targetCacheKey) {
+        setPins(next);
+      }
+      broadcastPinsChanged(targetCacheKey, serverId, next);
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (generation === pinsCacheGeneration && activeCacheKeyRef.current === targetCacheKey) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
       return false;
     } finally {
-      setMutating(false);
+      if (activeCacheKeyRef.current === targetCacheKey || generation === pinsCacheGeneration) {
+        setMutating(false);
+      }
     }
-  }, [mutating, pins, serverId]);
+  }, [cacheKey, mutating, pins, serverId]);
 
   return {
     pins,

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect } from 'preact/hooks';
+import { registerAuthScopedCleanup } from './auth-scope.js';
 
 export interface SharedResourceSnapshot<T> {
   value: T | null;
@@ -32,6 +33,7 @@ export interface SharedResource<T> {
   mutate: (value: ValueOrUpdater<T>, opts?: { sourceVersion?: number }) => void;
   invalidate: () => void;
   reload: () => Promise<T | null>;
+  reset: () => void;
   hasSubscribers: () => boolean;
   disposeForTests: () => void;
 }
@@ -41,7 +43,16 @@ export interface CreateSharedResourceOptions<T> {
   subscribeInvalidation?: (api: InvalidationApi<T>) => () => void;
 }
 
-const registry = new Set<{ disposeForTests: () => void }>();
+const registry = new Set<{ reset: () => void; disposeForTests: () => void }>();
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(() => {
+    resetAllSharedResources();
+  });
+}
 
 function resolveValue<T>(current: T | null, value: ValueOrUpdater<T>): T {
   return typeof value === 'function'
@@ -50,6 +61,7 @@ function resolveValue<T>(current: T | null, value: ValueOrUpdater<T>): T {
 }
 
 export function createSharedResource<T>(opts: CreateSharedResourceOptions<T>): SharedResource<T> {
+  ensureAuthCleanup();
   let snapshot: SharedResourceSnapshot<T> = {
     value: null,
     loaded: false,
@@ -187,6 +199,19 @@ export function createSharedResource<T>(opts: CreateSharedResourceOptions<T>): S
     }
   }
 
+  function reset(): void {
+    generation += 1;
+    inflight = null;
+    mutationVersion = 0;
+    publish({
+      value: null,
+      loaded: false,
+      loading: false,
+      stale: false,
+      error: null,
+    });
+  }
+
   function disposeForTests(): void {
     generation += 1;
     inflight = null;
@@ -229,11 +254,17 @@ export function createSharedResource<T>(opts: CreateSharedResourceOptions<T>): S
     mutate,
     invalidate,
     reload,
+    reset,
     hasSubscribers: () => listeners.size > 0,
     disposeForTests,
   };
   registry.add(resource);
   return resource;
+}
+
+/** Clear all shared resource snapshots and discard in-flight responses while keeping active subscribers alive. */
+export function resetAllSharedResources(): void {
+  for (const resource of Array.from(registry)) resource.reset();
 }
 
 export function __resetSharedResourcesForTests(): void {

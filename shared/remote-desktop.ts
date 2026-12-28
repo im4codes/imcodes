@@ -922,6 +922,16 @@ export interface RemoteDesktopLogicalBounds {
   height: number;
 }
 
+export const REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX = 'ext_' as const;
+
+export function isExternalRemoteDesktopDisplayId(displayId: string | null | undefined): boolean {
+  return typeof displayId === 'string'
+    && displayId.startsWith(REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX)
+    && displayId.length > REMOTE_DESKTOP_EXTERNAL_DISPLAY_ID_PREFIX.length;
+}
+
+export { isExternalRemoteDesktopDisplayId as isRemoteDesktopExternalDisplayId };
+
 export interface RemoteDesktopDisplayOperations {
   setMode: boolean;
   setScale: boolean;

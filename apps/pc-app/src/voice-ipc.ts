@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { hostname as osHostname } from 'node:os';
+import { hostname as osHostname, tmpdir as osTmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
@@ -13,10 +13,11 @@ import {
   sliceUnicodeSafe,
 } from './global-voice.js';
 export { createRateLimitedHelperErrorLogger, formatSpeechHelperExitCode };
-import { isSameActiveOrigin } from './security.js';
+import { isTrustedTopLevelFrameEvent } from './security.js';
 
 const REMOTE_VOICE_MAX_PCM_CHUNK_BYTES = 64 * 1024;
 const PC_LOCAL_MAX_PREFILL_PCM_BYTES = 16_000 * 30 * 2; // 30s @ 16kHz Int16 = 960KB
+const PC_LOCAL_MAX_FINALIZE_PCM_BYTES = 16_000 * 60 * 2; // 60s @ 16kHz Int16 = 1.92MB
 const REMOTE_VOICE_SAFE_ID_RE = /^[a-zA-Z0-9._:-]{1,128}$/;
 const REMOTE_VOICE_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -123,15 +124,27 @@ function summarizeRemotePcmChunk(pcmBase64: string): { byteLength: number; nonSi
   };
 }
 
-function splitBase64PcmIntoChunks(raw: string): string[] | null {
+function decodeBase64PcmBuffer(raw: string, maxBytes: number): Buffer | null {
   const trimmed = raw.trim();
-  if (!trimmed) return [];
+  if (!trimmed) return Buffer.alloc(0);
   if (trimmed.length % 4 !== 0 || !REMOTE_VOICE_BASE64_RE.test(trimmed)) return null;
-  const buf = Buffer.from(trimmed, 'base64');
+  // Validate/bound on the encoded string BEFORE allocating a Buffer so oversized inputs never spike heap.
+  // Align tail slice start to an 8-char base64 boundary (6 decoded bytes = 3 exact Int16LE samples).
+  const maxEncodedChars = Math.floor(maxBytes / 6) * 8;
+  let boundedB64 = trimmed;
+  if (trimmed.length > maxEncodedChars && maxEncodedChars > 0) {
+    const rawStart = trimmed.length - maxEncodedChars;
+    const alignedStart = Math.ceil(rawStart / 8) * 8;
+    boundedB64 = trimmed.slice(alignedStart);
+    if (!boundedB64) return null;
+  }
+  const buf = Buffer.from(boundedB64, 'base64');
   if (buf.length === 0 || buf.length % 2 !== 0) return null;
-  const bounded = buf.length > PC_LOCAL_MAX_PREFILL_PCM_BYTES
-    ? buf.subarray(buf.length - PC_LOCAL_MAX_PREFILL_PCM_BYTES)
-    : buf;
+  return buf.length > maxBytes ? buf.subarray(buf.length - maxBytes) : buf;
+}
+
+function splitPcmBufferIntoBase64Chunks(bounded: Buffer): string[] {
+  if (bounded.length === 0) return [];
   const chunks: string[] = [];
   for (let offset = 0; offset < bounded.length; offset += REMOTE_VOICE_MAX_PCM_CHUNK_BYTES) {
     chunks.push(bounded.subarray(offset, Math.min(bounded.length, offset + REMOTE_VOICE_MAX_PCM_CHUNK_BYTES)).toString('base64'));
@@ -214,6 +227,10 @@ export const PC_APP_VOICE_CHANNELS = Object.freeze({
   setActiveTarget: GLOBAL_VOICE_IPC_CHANNELS.setActiveTarget,
   sendToActive: GLOBAL_VOICE_IPC_CHANNELS.sendToActive,
   ackSendToActive: GLOBAL_VOICE_IPC_CHANNELS.ackSendToActive,
+  setEnginePreference: GLOBAL_VOICE_IPC_CHANNELS.setEnginePreference,
+  globalDictationCommand: GLOBAL_VOICE_IPC_CHANNELS.globalDictationCommand,
+  globalDictationEvent: GLOBAL_VOICE_IPC_CHANNELS.globalDictationEvent,
+  ackGlobalDictation: GLOBAL_VOICE_IPC_CHANNELS.ackGlobalDictation,
 } as const);
 
 export type PcAppRemoteVoiceModelChoice = 'qwen3-0.6b' | 'qwen3-1.7b';
@@ -243,6 +260,7 @@ export interface PcAppInputDevice {
   transport: string;
   isDefault: boolean;
   isPhysical: boolean;
+  clamshellClosed?: boolean;
 }
 
 export type PcAppMediaAccessStatus = 'not-determined' | 'granted' | 'denied' | 'restricted' | 'unknown';
@@ -379,7 +397,7 @@ function defaultRunHelperAsync(binPath: string, args: string[]): Promise<string>
 }
 
 function defaultBuildDevHelper(outPath: string, arch = process.arch === 'x64' ? 'x86_64' : 'arm64'): string | null {
-  if (process.platform !== 'darwin') return null;
+  if (process.platform !== 'darwin' || process.env.VITEST) return null;
   const moduleDir = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     resolve(moduleDir, '../../native/imcodes-speech.swift'),
@@ -762,9 +780,11 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   let mlxWorker: ResidentMlxWorker | null = null;
   let activeWorkerUtterance: ActiveWorkerUtterance | null = null;
   let startRequestSeq = 0;
+  let rendererEpoch = 0;
   interface PendingStartRequest {
     seq: number;
     source?: 'in-app' | 'global';
+    rendererEpoch?: number;
     finalizeOnly: boolean;
     aborted: boolean;
     onEvent?: (event: PcAppVoiceEvent) => void;
@@ -1416,8 +1436,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
   const isTrustedSender = (event: PcAppIpcInvokeEventLike): boolean => {
     if (!deps.isMainWebContents(event.sender)) return false;
     if (!deps.getCurrentTrustedOrigin()) return false;
-    const frameUrl = event.senderFrame?.url || deps.getSenderUrl();
-    return isSameActiveOrigin(frameUrl, deps.getActiveOrigin(), deps.getTrustedOrigins());
+    return isTrustedTopLevelFrameEvent({
+      sender: event.sender,
+      senderFrame: event.senderFrame,
+      activeOrigin: deps.getActiveOrigin(),
+      trustedOrigins: deps.getTrustedOrigins(),
+      senderUrl: deps.getSenderUrl(),
+    });
   };
 
   const assertTrustedSender = (event: PcAppIpcInvokeEventLike): void => {
@@ -2508,28 +2533,37 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     finalizeOnly?: boolean;
     hotwords?: string[];
     source?: 'in-app' | 'global';
+    rendererEpoch?: number;
     onEvent?: (event: PcAppVoiceEvent) => void;
   }): Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }> => {
     const isGlobalSource = options?.source === 'global';
+    if (options?.rendererEpoch !== undefined && options.rendererEpoch !== rendererEpoch) {
+      return { ok: false, error: 'cancelled' };
+    }
     if (!isDarwin && !isOnnxPlatform) {
       return { ok: false, error: 'unsupported_platform' };
     }
     const finalizeOnly = options?.finalizeOnly === true;
-    let prefillChunks: string[] = [];
+    const pcmLimitBytes = finalizeOnly ? PC_LOCAL_MAX_FINALIZE_PCM_BYTES : PC_LOCAL_MAX_PREFILL_PCM_BYTES;
+    let decodedPcmBuffer: Buffer = Buffer.alloc(0);
     if (typeof options?.initialPcmBase64 === 'string' && options.initialPcmBase64.trim()) {
-      const parsedChunks = splitBase64PcmIntoChunks(options.initialPcmBase64);
-      if (!parsedChunks) {
+      const parsed = decodeBase64PcmBuffer(options.initialPcmBase64, pcmLimitBytes);
+      if (!parsed) {
         return { ok: false, error: 'invalid_pcm' };
       }
-      prefillChunks = parsedChunks;
+      decodedPcmBuffer = parsed;
     }
-    if (finalizeOnly && prefillChunks.length === 0) {
+    if (finalizeOnly && decodedPcmBuffer.length === 0) {
       return { ok: false, error: 'empty_pcm' };
     }
+    const prefillChunks = decodedPcmBuffer.length > 0 && (selectedModel !== 'system' || finalizeOnly)
+      ? splitPcmBufferIntoBase64Chunks(decodedPcmBuffer)
+      : [];
     let perms: PcAppVoicePermissions | null = null;
     const myStartReq: PendingStartRequest = {
       seq: ++startRequestSeq,
       source: options?.source,
+      rendererEpoch: options?.rendererEpoch,
       finalizeOnly,
       aborted: false,
       onEvent: options?.onEvent,
@@ -2549,26 +2583,64 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
     pendingStartRequest = myStartReq;
     const isCancelledBeforeDispatch = (): boolean =>
-      controllerDisposed || myStartReq.aborted || pendingStartRequest !== myStartReq;
+      controllerDisposed
+      || myStartReq.aborted
+      || pendingStartRequest !== myStartReq
+      || (myStartReq.rendererEpoch !== undefined && myStartReq.rendererEpoch !== rendererEpoch);
     const clearPendingStartIfCurrent = () => {
       if (pendingStartRequest === myStartReq) {
         pendingStartRequest = null;
       }
     };
 
+    const variant = choiceToSpeechVariant(selectedModel);
+    let skippedDarwinSpeechPermission = false;
+    let mlxSupported = false;
+
     if (!finalizeOnly) {
-      perms = await requestPermissions();
+      const sysMicPre = deps.platform === 'darwin'
+        ? mapHelperStatus(deps.getMediaAccessStatus?.('microphone') ?? 'unknown')
+        : 'unknown';
+      mlxSupported = variant ? await checkMlxSupported() : false;
       if (isCancelledBeforeDispatch()) {
         clearPendingStartIfCurrent();
         return { ok: false, error: 'cancelled' };
       }
-      if (perms.mic !== 'granted') {
-        clearPendingStartIfCurrent();
-        if (isOnnxPlatform) {
-          return { ok: false, error: 'speech_helper_unavailable' };
+      if (
+        deps.platform === 'darwin'
+        && sysMicPre === 'granted'
+        && variant
+        && mlxSupported
+        && downloader.isModelReadySync(variant)
+      ) {
+        // Avoid spawning `imcodes-speech request` (Apple Speech TCC check) on the local MLX hot path.
+        skippedDarwinSpeechPermission = true;
+        perms = {
+          mic: 'granted',
+          speech: 'unknown',
+          platform: deps.platform,
+          nativeSpeechAvailable: Boolean(resolveSpeechHelperPath()),
+        };
+      } else {
+        perms = await requestPermissions();
+        if (isCancelledBeforeDispatch()) {
+          clearPendingStartIfCurrent();
+          return { ok: false, error: 'cancelled' };
         }
-        appendVoiceLog(`startListening denied target=mic selectedModel=${selectedModel} device=${selectedInputDevice}`);
-        return { ok: false, error: 'permission_denied', target: 'mic' };
+        if (perms.mic !== 'granted') {
+          clearPendingStartIfCurrent();
+          if (isOnnxPlatform) {
+            return { ok: false, error: 'speech_helper_unavailable' };
+          }
+          appendVoiceLog(`startListening denied target=mic selectedModel=${selectedModel} device=${selectedInputDevice}`);
+          return { ok: false, error: 'permission_denied', target: 'mic' };
+        }
+      }
+    } else {
+      mlxSupported = variant ? await checkMlxSupported() : false;
+      if (isCancelledBeforeDispatch()) {
+        clearPendingStartIfCurrent();
+        return { ok: false, error: 'cancelled' };
       }
     }
 
@@ -2576,16 +2648,21 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       abortRemoteSessionForLocalPriority();
     }
 
-    const variant = choiceToSpeechVariant(selectedModel);
     let bin: string | null = null;
     let args: string[];
     let isMlxHelper = false;
-
-    const mlxSupported = variant ? await checkMlxSupported() : false;
-    if (isCancelledBeforeDispatch()) {
-      clearPendingStartIfCurrent();
-      return { ok: false, error: 'cancelled' };
-    }
+    let systemFinalizePcmBuffer: Buffer | null = null;
+    let tempPrefillPcmPath: string | null = null;
+    const cleanupTempPrefill = () => {
+      if (!tempPrefillPcmPath) return;
+      const p = tempPrefillPcmPath;
+      tempPrefillPcmPath = null;
+      try {
+        rmSync(p, { force: true });
+      } catch {
+        // Best-effort temp file cleanup.
+      }
+    };
 
     if (variant && mlxSupported && downloader.isModelReadySync(variant)) {
       const mlxBin = resolveLocalBackendHelperPath();
@@ -2737,7 +2814,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       if (variant) {
         void triggerDownloadIfSelected();
       }
-      if (finalizeOnly) {
+      if (finalizeOnly && (variant || isOnnxPlatform)) {
         clearPendingStartIfCurrent();
         if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
         return { ok: false, error: variant ? 'speech_model_downloading' : 'speech_model_required' };
@@ -2753,30 +2830,90 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         appendVoiceLog(`startListening ${deps.platform} unavailable reason=${errCode} selectedModel=${selectedModel}`);
         return { ok: false, error: errCode };
       }
-      if (!perms || perms.speech !== 'granted') {
-        clearPendingStartIfCurrent();
-        if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
-        appendVoiceLog(`startListening denied target=speech selectedModel=${selectedModel} device=${selectedInputDevice}`);
-        return { ok: false, error: 'permission_denied', target: 'speech' };
-      }
-      bin = resolveSpeechHelperPath();
-      if (!bin) {
-        clearPendingStartIfCurrent();
-        if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
-        appendVoiceLog(`startListening speech_helper_unavailable selectedModel=${selectedModel} device=${selectedInputDevice}`);
-        return { ok: false, error: 'speech_helper_unavailable' };
-      }
-      args = ['listen'];
-      if (typeof options?.locale === 'string' && options.locale.trim()) {
-        args.push('--locale', options.locale.trim());
-      }
-      if (selectedInputDevice !== 'auto') {
-        args.push('--device', selectedInputDevice);
+      if (finalizeOnly) {
+        const speechStatus = perms?.speech ?? (await getPermissions()).speech;
+        if (isCancelledBeforeDispatch()) {
+          clearPendingStartIfCurrent();
+          return { ok: false, error: 'cancelled' };
+        }
+        if (speechStatus !== 'granted') {
+          clearPendingStartIfCurrent();
+          if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+          appendVoiceLog(`startListening finalizeOnly denied target=speech selectedModel=${selectedModel}`);
+          return { ok: false, error: 'permission_denied', target: 'speech' };
+        }
+        bin = resolveSpeechHelperPath();
+        if (!bin) {
+          clearPendingStartIfCurrent();
+          if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+          appendVoiceLog(`startListening finalizeOnly speech_helper_unavailable selectedModel=${selectedModel}`);
+          return { ok: false, error: 'speech_helper_unavailable' };
+        }
+        systemFinalizePcmBuffer = decodedPcmBuffer.length > 0 ? decodedPcmBuffer : null;
+        if (!systemFinalizePcmBuffer || systemFinalizePcmBuffer.length === 0) {
+          clearPendingStartIfCurrent();
+          if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+          return { ok: false, error: 'empty_pcm' };
+        }
+        args = ['transcribe-pcm'];
+        if (typeof options?.locale === 'string' && options.locale.trim()) {
+          args.push('--locale', options.locale.trim());
+        }
+      } else {
+        if (skippedDarwinSpeechPermission) {
+          perms = await requestPermissions();
+          if (isCancelledBeforeDispatch()) {
+            clearPendingStartIfCurrent();
+            return { ok: false, error: 'cancelled' };
+          }
+          if (perms.mic !== 'granted') {
+            clearPendingStartIfCurrent();
+            if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+            appendVoiceLog(`startListening denied target=mic selectedModel=${selectedModel} device=${selectedInputDevice}`);
+            return { ok: false, error: 'permission_denied', target: 'mic' };
+          }
+        }
+        if (!perms || perms.speech !== 'granted') {
+          clearPendingStartIfCurrent();
+          if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+          appendVoiceLog(`startListening denied target=speech selectedModel=${selectedModel} device=${selectedInputDevice}`);
+          return { ok: false, error: 'permission_denied', target: 'speech' };
+        }
+        bin = resolveSpeechHelperPath();
+        if (!bin) {
+          clearPendingStartIfCurrent();
+          if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+          appendVoiceLog(`startListening speech_helper_unavailable selectedModel=${selectedModel} device=${selectedInputDevice}`);
+          return { ok: false, error: 'speech_helper_unavailable' };
+        }
+        args = ['listen'];
+        if (typeof options?.locale === 'string' && options.locale.trim()) {
+          args.push('--locale', options.locale.trim());
+        }
+        if (selectedInputDevice !== 'auto') {
+          args.push('--device', selectedInputDevice);
+        }
+        if (decodedPcmBuffer.length > 0) {
+          const candidatePath = join(osTmpdir(), `imcodes-speech-prefill-${process.pid}-${randomUUID()}.pcm`);
+          try {
+            writeFileSync(candidatePath, decodedPcmBuffer, { mode: 0o600 });
+            tempPrefillPcmPath = candidatePath;
+            args.push('--prefill-pcm-file', candidatePath);
+          } catch (err) {
+            try { rmSync(candidatePath, { force: true }); } catch { /* ignore */ }
+            clearPendingStartIfCurrent();
+            if (!isGlobalSource) notifyVoiceEvent({ type: 'end' });
+            const msg = err instanceof Error ? err.message : String(err ?? 'write failed');
+            appendVoiceLog(`startListening prefill_write_failed selectedModel=${selectedModel} error=${msg}`);
+            return { ok: false, error: 'prefill_write_failed' };
+          }
+        }
       }
     }
 
     await stopListening({ abort: true, exceptStartSeq: myStartReq.seq });
     if (isCancelledBeforeDispatch()) {
+      cleanupTempPrefill();
       clearPendingStartIfCurrent();
       return { ok: false, error: 'cancelled' };
     }
@@ -2790,7 +2927,24 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
 
     appendVoiceLog(`startListening model=${selectedModel} device=${selectedInputDevice} bin=${bin} args=${JSON.stringify(args)}`);
-    const child = (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(bin, args);
+    let child: ChildProcess;
+    try {
+      child = (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(bin, args);
+    } catch (err) {
+      cleanupTempPrefill();
+      throw err;
+    }
+    if (systemFinalizePcmBuffer) {
+      try {
+        if (typeof child.stdin?.on === 'function') {
+          child.stdin.on('error', () => {});
+        }
+        child.stdin?.write(systemFinalizePcmBuffer);
+        child.stdin?.end();
+      } catch {
+        // Child may exit early on permission/availability error.
+      }
+    }
     activeChild = child;
     activeChildIsMlx = isMlxHelper;
     activeChildSource = options?.source;
@@ -2894,6 +3048,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
       },
       onFinalize: (info) => {
+        cleanupTempPrefill();
         if (activeChild === child) {
           activeChild = null;
           activeChildIsMlx = false;
@@ -3044,6 +3199,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           transport,
           isDefault: rec.isDefault === true,
           isPhysical: rec.isPhysical === true,
+          ...(rec.clamshellClosed === true ? { clamshellClosed: true } : {}),
         });
       }
       cachedInputDevices = next;
@@ -3489,6 +3645,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.initialPcmBase64 === 'string' ? obj.initialPcmBase64 : undefined,
         finalizeOnly: obj.finalizeOnly === true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        source: 'in-app',
+        rendererEpoch,
       });
     });
     ipcMain.handle(PC_APP_VOICE_CHANNELS.stopListening, async (event, opts) => {
@@ -3504,6 +3662,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.pcmBase64 === 'string' ? obj.pcmBase64 : undefined,
         finalizeOnly: true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        source: 'in-app',
+        rendererEpoch,
       });
     });
     ipcMain.handle(PC_APP_VOICE_CHANNELS.getSpeechModel, async (event) => {
@@ -3596,10 +3756,20 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     openPrivacySettings,
     startListening,
     stopListening,
+    revokeRendererCaptures: async (): Promise<void> => {
+      rendererEpoch += 1;
+      await stopListening({ abort: true, source: 'in-app' });
+    },
     getSpeechModel,
     setSpeechModel,
     getSpeechModelStatus,
     getSpeechModelStatusSync: computeStatusSync,
+    isLocalModelReadySync: (): boolean => {
+      if (selectedModel === 'system') return true;
+      const variant = choiceToSpeechVariant(selectedModel);
+      if (!variant) return false;
+      return Boolean(mlxWorker && mlxWorker.variant === variant && mlxWorker.state === 'ready');
+    },
     getInputDevices,
     getInputDevicesSync: (): PcAppInputDevice[] => [...cachedInputDevices],
     getSelectedInputDevice,

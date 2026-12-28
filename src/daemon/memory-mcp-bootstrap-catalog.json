@@ -3667,6 +3667,111 @@
       }
     },
     {
+      "name": "session_rename",
+      "description": "Rename session display label without changing canonical deck_* id (local or remote; remote requires Brain; null/empty clears).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetServer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "label"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "session_create",
+      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "dir": {
+            "type": "string",
+            "maxLength": 1024
+          },
+          "agentType": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "targetServer": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "send_message",
       "description": "Send to exact send_list_targets target (Callers and labels are invalid targets). Inter-session sends append by default with durable FIFO fallback; queue is opt-in FIFO only; emergency=true force-stops non-append targets. Returns status.",
       "inputSchema": {
@@ -5742,6 +5847,121 @@
       }
     },
     {
+      "name": "ui_tree_blocklist_get",
+      "description": "Read UI-tree blocklist apps.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "apps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "defaults": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "status",
+          "apps",
+          "defaults"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "ui_tree_blocklist_set",
+      "description": "Update UI-tree blocklist (owner only).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "add",
+              "remove",
+              "replace",
+              "reset"
+            ]
+          },
+          "apps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "apps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "defaults": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "status",
+          "apps",
+          "added",
+          "removed",
+          "defaults"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "cloud_docs",
       "description": "Run `imcodes cloud-docs` ([\"list\"], [\"read\",\"<docId>\"], [\"docs\"]). Cite `[CloudDoc: <name> | id=<docId>]` on every turn and every mention incl. rename (never bare filename; id=<docId>). FULL only.",
       "inputSchema": {
@@ -6848,6 +7068,268 @@
           "kind",
           "requested",
           "count"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "quick_collab_list",
+      "description": "List pinned @agents.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "includeCandidates": {
+            "type": "boolean"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "agents": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "candidates": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "status",
+          "agents"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "quick_collab_add",
+      "description": "Pin authorized session/sub to @agent roster.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetSessionKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetSession": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "customAlias": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "agent": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "duplicated": {
+            "type": "boolean"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "status",
+          "agent",
+          "count"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "quick_collab_remove",
+      "description": "Unpin @agent by id, session, or alias.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "agentId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetSessionKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "alias": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "removedAlias": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "status",
+          "id",
+          "count"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "quick_collab_send",
+      "description": "Send quick-collab message (all=true, wakeHostOnReply, threadId, closeThread=true).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "targetServerId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "targetSessionKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          },
+          "alias": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "all": {
+            "type": "boolean"
+          },
+          "wakeHostOnReply": {
+            "type": "boolean"
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "closeThread": {
+            "type": "boolean"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "correlationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "messageId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "batchId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "deliveryStatus": {
+            "type": "string",
+            "enum": [
+              "delivered",
+              "queued",
+              "failed"
+            ]
+          },
+          "closed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false

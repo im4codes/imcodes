@@ -10550,4 +10550,164 @@ rl.on('line', (line) => {
       await runtime.kill();
     }
   });
+
+  it('clears stale agyPendingNativeQuestion on send(), out-of-order GENERIC(DONE), deliverActiveAcpPrompt(), and settleTurn() while preserving brand-new questions', async () => {
+    const { provider } = await setup();
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = state.acpSessionId;
+    const statuses: Array<string | null> = [];
+    provider.onStatus((sid, update) => {
+      if (sid === id) statuses.push(update.status);
+    });
+    const completed: string[] = [];
+    provider.onComplete((sid, msg) => {
+      if (sid === id) completed.push(msg.content);
+    });
+
+    // 1. Out-of-order GENERIC(DONE) with step_index <= prevNativeStep clears agyPendingNativeQuestion and wakes idle status.
+    state.replaying = false;
+    state.promptInFlight = false;
+    state.agyLastNativeTranscriptStep = 50;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 51,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      content: 'Question?',
+      tool_calls: [{ name: 'ask_question', args: { question: 'Choose?' } }],
+    });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+    // Simulate a later row bumping prevNativeStep before the GENERIC(DONE) row arrives with a lower step_index.
+    state.agyLastNativeTranscriptStep = 60;
+    statuses.length = 0;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 52,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'Option A',
+    });
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    expect(statuses).toContain(null);
+
+    // 2. send() clears stale agyPendingNativeQuestion immediately.
+    state.agyPendingNativeQuestion = { stepIndex: 55 };
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+    await provider.send(id, 'answer stale question');
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 5000 });
+
+    // 3. settleTurn() clears stale agyPendingNativeQuestionAtTurnStart when no new question opened,
+    //    but PRESERVES a brand-new ask_question opened during the turn (stepIndex > preTurnStep).
+    state.promptInFlight = true;
+    state.activePromptGenerations = new Set([901]);
+    state.settledGeneration = 900;
+    state.agyPendingNativeQuestion = { stepIndex: 70 };
+    state.agyPendingNativeQuestionAtTurnStart = { stepIndex: 70 };
+    (provider as any).settleTurn(id, state, 901, 'end_turn');
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+
+    state.promptInFlight = true;
+    state.activePromptGenerations = new Set([902]);
+    state.settledGeneration = 901;
+    state.agyPendingNativeQuestionAtTurnStart = { stepIndex: 70 };
+    state.agyPendingNativeQuestion = { stepIndex: 80 };
+    (provider as any).settleTurn(id, state, 902, 'end_turn');
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 80 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // 4. deliverActiveAcpPrompt() clears stale agyPendingNativeQuestion after write succeeds
+    //    (and preserves a newer question object created during the prompt).
+    state.agyPendingNativeQuestion = { stepIndex: 80 };
+    const delivery = await (provider as any).deliverActiveAcpPrompt(id, state, {
+      notificationId: 'notif-clear-q',
+      delegationId: 'del-clear-q',
+      sourceSessionName: 'src',
+      text: 'active answer',
+      deliveryKind: 'queued_message',
+    });
+    expect(delivery).toBe('delivered');
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+  });
+
+  it('preserves pending Q2 against late Q1 GENERIC(DONE) with higher row.step_index and against deliverAgyPendingResponses autonomous playback, while still clearing Q2 on out-of-order Q2 GENERIC(DONE)', async () => {
+    const { provider } = await setup();
+    const id = await route(provider);
+    const state = (provider as any).sessions.get(id);
+    const nativeId = state.acpSessionId;
+    const statuses: Array<string | null> = [];
+    provider.onStatus((sid, update) => {
+      if (sid === id) statuses.push(update.status);
+    });
+
+    state.replaying = false;
+    state.promptInFlight = false;
+    state.agyNativeToolOrder = [
+      { name: 'ask_question', input: { question: 'Q1?' }, step: 51, index: 0 },
+      { name: 'ask_question', input: { question: 'Q2?' }, step: 80, index: 0 },
+    ];
+    state.agyLastNativeTranscriptStep = 80;
+    state.agyPendingNativeQuestion = { stepIndex: 80 };
+
+    // 1. Late GENERIC(DONE) matching Q1 (step 51) arriving with a newer row.step_index=90 MUST NOT clear Q2 (step 80).
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 90,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'late Q1 result',
+    });
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 80 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // 2. deliverAgyPendingResponses creating an autonomous turn purely to flush buffered old text MUST NOT clear Q2.
+    state.agyPendingResponses = new Map([
+      [75, { step_index: 75, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'buffered old output' }],
+    ]);
+    (provider as any).deliverAgyPendingResponses(id, state);
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 80 });
+    expect(provider.hasPendingQuestion?.(id)).toBe(true);
+
+    // 3. Out-of-order GENERIC(DONE) matching Q2 itself (step 80, row.step_index=81 <= prevNativeStep=90) STILL clears Q2 and wakes idle status.
+    statuses.length = 0;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 81,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'Q2 answered',
+    });
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    expect(statuses).toContain(null);
+
+    // 4. Normal (non-bridging) ACP settleTurn() preserves ONLY the pending Q2 tool-order entry
+    //    (dropping earlier Q1 and non-interactive sibling tools), so an out-of-order Q2 GENERIC(DONE)
+    //    after normal settle still clears Q2 and emits idle status.
+    state.replaying = false;
+    state.agyBridging = false;
+    state.promptInFlight = true;
+    state.activePromptGenerations = new Set([950]);
+    state.settledGeneration = 949;
+    state.agyPendingNativeQuestionAtTurnStart = undefined;
+    state.agyNativeToolOrder = [
+      { name: 'ask_question', input: { question: 'Old Q1?' }, step: 110, index: 0 },
+      { name: 'read_file', input: { path: '/tmp/a' }, step: 120, index: 0 },
+      { name: 'ask_question', input: { question: 'Current Q2?' }, step: 125, index: 1 },
+    ];
+    state.agyLastNativeTranscriptStep = 130;
+    state.agyPendingNativeQuestion = { stepIndex: 125 };
+    (provider as any).settleTurn(id, state, 950, 'end_turn');
+    expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 125 });
+    expect(state.agyNativeToolOrder).toEqual([
+      { name: 'ask_question', input: { question: 'Current Q2?' }, step: 125, index: 1 },
+    ]);
+    statuses.length = 0;
+    (provider as any).handleAgyTranscriptRow(id, state, nativeId, {
+      step_index: 126,
+      type: 'GENERIC',
+      status: 'DONE',
+      content: 'Q2 answered after normal settle',
+    });
+    expect(state.agyPendingNativeQuestion).toBeUndefined();
+    expect(provider.hasPendingQuestion?.(id)).toBe(false);
+    expect(statuses).toContain(null);
+  });
 });

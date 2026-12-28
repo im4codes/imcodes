@@ -47,7 +47,7 @@ jobs:
             runner: ubuntu-latest
             artifact: imcodes-node-linux
           - os: macos-self-hosted
-            runner: [self-hosted, macOS, ARM64]
+            runner: [self-hosted, macOS, ARM64, m3]
             artifact: imcodes-node-macos
           - os: windows-2022
             runner: windows-2022

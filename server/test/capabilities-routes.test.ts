@@ -187,19 +187,29 @@ function capability(overrides: Partial<CapabilityItemView> = {}): CapabilityItem
 
 async function makeApp(options?: { sharedServers?: Set<string>; cliControlServers?: Set<string> }) {
   const { capabilityRoutes } = await import('../src/routes/capabilities.js');
-  const db = options ? {
+  const db = {
     query: async (sql: string, params: unknown[] = []) => {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
       if (normalized.includes('from server_shares ss join servers s')) {
         return [{ shared: false }];
       }
       if (normalized.includes('as shared')) {
-        return [{ shared: Boolean(options.sharedServers?.has(String(params[0] ?? ''))) }];
+        return [{ shared: Boolean(options?.sharedServers?.has(String(params[0] ?? ''))) }];
       }
       return [];
     },
     queryOne: async (sql: string, params: unknown[] = []) => {
       const normalized = sql.toLowerCase().replace(/\s+/g, ' ');
+      if (normalized.includes('select * from servers where id = $1')) {
+        const serverId = String(params[0] ?? '');
+        if (!['server-1', 'server-2', 'server-offline'].includes(serverId)) return null;
+        return {
+          id: serverId,
+          user_id: 'owner-1',
+          node_role: 'full',
+          revoked_at: null,
+        };
+      }
       if (normalized.includes('select s.user_id, u.status as user_status from servers s')) {
         return { user_id: 'owner-1', user_status: 'active' };
       }
@@ -210,7 +220,7 @@ async function makeApp(options?: { sharedServers?: Set<string>; cliControlServer
           user_id: 'owner-1',
           node_role: 'full',
           revoked_at: null,
-          cli_control_enabled: Boolean(options.cliControlServers?.has(serverId)),
+          cli_control_enabled: Boolean(options?.cliControlServers?.has(serverId)),
           owner_status: 'active',
         };
       }
@@ -219,7 +229,7 @@ async function makeApp(options?: { sharedServers?: Set<string>; cliControlServer
       }
       return null;
     },
-  } : {};
+  };
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', async (c, next) => {
     if (!c.env) (c as unknown as { env: Env }).env = {} as Env;

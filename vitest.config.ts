@@ -1,4 +1,6 @@
 import { defineConfig } from 'vitest/config';
+// @ts-expect-error ESM script module
+import { resolveDaemonWorkerMaxOldSpaceSizeMb } from './scripts/vitest-memory-cap.mjs';
 
 const configuredCoverageReporters = process.env.COVERAGE_REPORTERS
   ?.split(',')
@@ -28,9 +30,10 @@ export const DAEMON_TEST_EXCLUDE = [
   '**/node_modules/**',
 ];
 export const MACOS_REMOTE_DESKTOP_SPEC_GLOB = 'test/spec/macos-remote-desktop-*.test.ts';
+export const DAEMON_WORKER_MAX_OLD_SPACE_SIZE_MB = resolveDaemonWorkerMaxOldSpaceSizeMb();
 export const DAEMON_POOL_OPTIONS = {
   forks: {
-    execArgv: ['--max-old-space-size=4096'],
+    execArgv: [`--max-old-space-size=${DAEMON_WORKER_MAX_OLD_SPACE_SIZE_MB}`],
   },
 };
 

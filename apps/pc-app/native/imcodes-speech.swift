@@ -277,6 +277,47 @@ private func audioDeviceStringProperty(_ deviceID: AudioDeviceID, selector: Audi
   return cfStr as String
 }
 
+private let transportTypeContinuityCaptureWired: UInt32 = 0x63637764 // 'ccwd'
+private let transportTypeContinuityCaptureWireless: UInt32 = 0x6363776C // 'ccwl'
+private let transportTypeAirPlay: UInt32 = 0x61697270 // 'airp'
+
+func isRestrictedAudioTransport(_ transport: UInt32?) -> Bool {
+  guard let transport else { return false }
+  return transport == kAudioDeviceTransportTypeVirtual
+    || transport == transportTypeContinuityCaptureWired
+    || transport == transportTypeContinuityCaptureWireless
+    || transport == transportTypeAirPlay
+}
+
+func isContinuityAudioDevice(
+  uid: String,
+  modelUID: String?,
+  transport: UInt32?,
+  isPhysical: Bool,
+  isContinuityCameraType: Bool = false
+) -> Bool {
+  if transport == transportTypeContinuityCaptureWired || transport == transportTypeContinuityCaptureWireless {
+    return true
+  }
+  if isContinuityCameraType {
+    return true
+  }
+  if !isPhysical, let model = modelUID?.lowercased() {
+    if model.contains("continuity") || model.contains("iphone") || model.contains("ipad") {
+      return true
+    }
+  }
+  _ = uid
+  return false
+}
+
+private func isContinuityCameraCaptureDevice(uid: String) -> Bool {
+  if #available(macOS 14.0, *) {
+    return AVCaptureDevice(uniqueID: uid)?.deviceType == .continuityCamera
+  }
+  return false
+}
+
 private func transportTypeName(_ transport: UInt32?) -> String {
   guard let transport else { return "other" }
   switch transport {
@@ -286,6 +327,10 @@ private func transportTypeName(_ transport: UInt32?) -> String {
     return "usb"
   case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
     return "bluetooth"
+  case transportTypeContinuityCaptureWired, transportTypeContinuityCaptureWireless:
+    return "continuity"
+  case transportTypeAirPlay:
+    return "airplay"
   case kAudioDeviceTransportTypeThunderbolt:
     return "thunderbolt"
   case kAudioDeviceTransportTypeDisplayPort:
@@ -345,6 +390,7 @@ private func defaultInputDeviceID() -> AudioDeviceID {
 
 func listAliveInputDevices() -> [[String: Any]] {
   let defaultID = defaultInputDeviceID()
+  let clamshellClosed = isMacBookClamshellClosed()
   var result: [[String: Any]] = []
   for deviceID in allAudioDeviceIDs() {
     guard deviceID != kAudioObjectUnknown,
@@ -357,28 +403,286 @@ func listAliveInputDevices() -> [[String: Any]] {
     }
     let name = audioDeviceStringProperty(deviceID, selector: kAudioObjectPropertyName)?
       .trimmingCharacters(in: .whitespacesAndNewlines)
+    let modelUID = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyModelUID)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
     let transport = audioDeviceTransportType(deviceID)
     let isPhysical = transport.flatMap(physicalTransportPriority) != nil
+    let isContinuity = isContinuityAudioDevice(
+      uid: uid,
+      modelUID: modelUID,
+      transport: transport,
+      isPhysical: isPhysical,
+      isContinuityCameraType: isContinuityCameraCaptureDevice(uid: uid)
+    )
+    let transportName = isContinuity ? "continuity" : transportTypeName(transport)
     result.append([
       "uid": uid,
       "name": (name?.isEmpty == false ? name! : uid),
-      "transport": transportTypeName(transport),
+      "transport": transportName,
       "isDefault": deviceID == defaultID,
-      "isPhysical": isPhysical,
+      "isPhysical": isPhysical && !isContinuity && !isRestrictedAudioTransport(transport),
+      "clamshellClosed": clamshellClosed,
     ])
   }
   return result
 }
 
-func resolveCaptureDevice(deviceUID: String?, clamshellClosed: Bool = isMacBookClamshellClosed()) -> AVCaptureDevice? {
-  if let targetInputID = resolveInputDeviceID(deviceUID: deviceUID, clamshellClosed: clamshellClosed),
-     let uid = audioDeviceStringProperty(targetInputID, selector: kAudioDevicePropertyDeviceUID)?
-       .trimmingCharacters(in: .whitespacesAndNewlines),
-     !uid.isEmpty,
-     let matched = AVCaptureDevice(uniqueID: uid) {
-    return matched
+struct CaptureDeviceCandidate: Equatable {
+  let uid: String
+  let name: String
+  let transport: UInt32?
+  let isDefault: Bool
+  let isPhysical: Bool
+  let isVirtual: Bool
+  let isBuiltIn: Bool
+  let isContinuity: Bool
+  let isAirPlay: Bool
+
+  init(
+    uid: String,
+    name: String,
+    transport: UInt32?,
+    isDefault: Bool,
+    isPhysical: Bool,
+    isVirtual: Bool,
+    isBuiltIn: Bool,
+    isContinuity: Bool = false,
+    isAirPlay: Bool = false
+  ) {
+    self.uid = uid
+    self.name = name
+    self.transport = transport
+    self.isDefault = isDefault
+    self.isPhysical = isPhysical
+    self.isVirtual = isVirtual
+    self.isBuiltIn = isBuiltIn
+    self.isContinuity = isContinuity
+    self.isAirPlay = isAirPlay
   }
-  return AVCaptureDevice.default(for: .audio)
+}
+
+private func isRestrictedAutoOrFallback(_ candidate: CaptureDeviceCandidate) -> Bool {
+  return candidate.isVirtual
+    || candidate.isContinuity
+    || candidate.isAirPlay
+    || isRestrictedAudioTransport(candidate.transport)
+}
+
+private func isBluetoothTransport(_ transport: UInt32?) -> Bool {
+  return transport == kAudioDeviceTransportTypeBluetooth
+    || transport == kAudioDeviceTransportTypeBluetoothLE
+}
+
+let captureStartupNoBufferWatchdogSeconds: TimeInterval = 2.8
+
+func normalizeExplicitDeviceUID(_ requestedUID: String?) -> String? {
+  let normalized = requestedUID?.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard let normalized, !normalized.isEmpty, normalized.lowercased() != "auto" else {
+    return nil
+  }
+  return normalized
+}
+
+func resolveMissingCandidatesMessage(requestedUID: String, devices: [CaptureDeviceCandidate]) -> String {
+  let label = devices.first(where: { $0.uid == requestedUID })?.name ?? requestedUID
+  return "\(label): requested audio input device unavailable"
+}
+
+func formatExhaustedCaptureFailureMessage(
+  explicitUID: String?,
+  explicitFailureReason: String?,
+  lastFailureReason: String?
+) -> String {
+  let fallback = lastFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let nonEmptyFallback = (fallback?.isEmpty == false) ? fallback : nil
+  if let explicitReason = explicitFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+     !explicitReason.isEmpty {
+    if let nonEmptyFallback, nonEmptyFallback != explicitReason {
+      return "\(explicitReason); fallback failed: \(nonEmptyFallback)"
+    }
+    return explicitReason
+  }
+  if let explicitUID = normalizeExplicitDeviceUID(explicitUID) {
+    let base = "\(explicitUID): requested audio input device unavailable"
+    if let nonEmptyFallback, nonEmptyFallback != base {
+      return "\(base); fallback failed: \(nonEmptyFallback)"
+    }
+    return base
+  }
+  return nonEmptyFallback ?? "Audio capture session failed to start"
+}
+
+func orderCaptureDeviceCandidates(
+  _ devices: [CaptureDeviceCandidate],
+  requestedUID: String?,
+  clamshellClosed: Bool,
+  excludingUIDs: Set<String> = []
+) -> [CaptureDeviceCandidate] {
+  let explicitUID = normalizeExplicitDeviceUID(requestedUID)
+
+  var seen = Set<String>()
+  var ordered: [CaptureDeviceCandidate] = []
+  func appendUnique(_ candidate: CaptureDeviceCandidate, allowExcluded: Bool = false) {
+    guard !candidate.uid.isEmpty,
+          allowExcluded || !excludingUIDs.contains(candidate.uid),
+          seen.insert(candidate.uid).inserted else {
+      return
+    }
+    ordered.append(candidate)
+  }
+
+  let eligibleNonBuiltIn: (CaptureDeviceCandidate) -> Bool = { candidate in
+    !clamshellClosed || !candidate.isBuiltIn
+  }
+
+  let appendDefaultPhysical = { (skipUID: String?) in
+    if let defaultPhysical = devices.first(where: {
+      $0.uid != skipUID
+        && $0.isDefault
+        && $0.isPhysical
+        && !isRestrictedAutoOrFallback($0)
+        && eligibleNonBuiltIn($0)
+        && !excludingUIDs.contains($0.uid)
+    }) {
+      appendUnique(defaultPhysical)
+    }
+  }
+
+  let appendOtherExternalPhysical = { (skipUID: String?) in
+    let sortedPhysical = devices
+      .filter {
+        $0.uid != skipUID
+          && !$0.isBuiltIn
+          && $0.isPhysical
+          && !isRestrictedAutoOrFallback($0)
+          && !excludingUIDs.contains($0.uid)
+      }
+      .sorted { lhs, rhs in
+        let lp = lhs.transport.flatMap(physicalTransportPriority) ?? Int.max
+        let rp = rhs.transport.flatMap(physicalTransportPriority) ?? Int.max
+        if lp != rp { return lp < rp }
+        return lhs.uid < rhs.uid
+      }
+    for candidate in sortedPhysical {
+      appendUnique(candidate)
+    }
+  }
+
+  let appendOpenLidBuiltIn = { (skipUID: String?) in
+    if !clamshellClosed {
+      for candidate in devices where candidate.uid != skipUID
+        && candidate.isBuiltIn
+        && !isRestrictedAutoOrFallback(candidate)
+        && !excludingUIDs.contains(candidate.uid) {
+        appendUnique(candidate)
+      }
+    }
+  }
+
+  // Explicit device selection: always try the requested device first (never skipped by
+  // cooldown, even if Continuity/AirPlay/Bluetooth/Virtual/clamshell-BuiltIn), and only
+  // fall back to other healthy local physical microphones.
+  if let explicitUID {
+    if let requested = devices.first(where: { $0.uid == explicitUID }) {
+      appendUnique(requested, allowExcluded: true)
+    }
+    appendDefaultPhysical(explicitUID)
+    appendOtherExternalPhysical(explicitUID)
+    appendOpenLidBuiltIn(explicitUID)
+    return ordered
+  }
+
+  // Auto selection order:
+  // 1. OS default healthy physical microphone
+  appendDefaultPhysical(nil)
+
+  // 2. Other healthy external local physical microphones (transport priority)
+  appendOtherExternalPhysical(nil)
+
+  // 3. OS default healthy Bluetooth headset mic only (never non-default Bluetooth, Continuity, AirPlay, or Virtual)
+  if let defaultBluetooth = devices.first(where: {
+    $0.isDefault
+      && isBluetoothTransport($0.transport)
+      && !isRestrictedAutoOrFallback($0)
+      && eligibleNonBuiltIn($0)
+      && !excludingUIDs.contains($0.uid)
+  }) {
+    appendUnique(defaultBluetooth)
+  }
+
+  // 4. Open-lid built-in mic fallback
+  appendOpenLidBuiltIn(nil)
+
+  return ordered
+}
+
+func listCaptureDeviceCandidates() -> [CaptureDeviceCandidate] {
+  let defaultID = defaultInputDeviceID()
+  var result: [CaptureDeviceCandidate] = []
+  for deviceID in allAudioDeviceIDs() {
+    guard deviceID != kAudioObjectUnknown,
+          isAudioDeviceAlive(deviceID),
+          audioDeviceInputChannelCount(deviceID) > 0,
+          let uid = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyDeviceUID)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+          !uid.isEmpty else {
+      continue
+    }
+    let name = audioDeviceStringProperty(deviceID, selector: kAudioObjectPropertyName)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let modelUID = audioDeviceStringProperty(deviceID, selector: kAudioDevicePropertyModelUID)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let transport = audioDeviceTransportType(deviceID)
+    let isPhysical = transport.flatMap(physicalTransportPriority) != nil
+    let isVirtual = transport == kAudioDeviceTransportTypeVirtual
+    let isBuiltIn = transport == kAudioDeviceTransportTypeBuiltIn
+    let isAirPlay = transport == transportTypeAirPlay
+    let isContinuity = isContinuityAudioDevice(
+      uid: uid,
+      modelUID: modelUID,
+      transport: transport,
+      isPhysical: isPhysical,
+      isContinuityCameraType: isContinuityCameraCaptureDevice(uid: uid)
+    )
+    result.append(CaptureDeviceCandidate(
+      uid: uid,
+      name: (name?.isEmpty == false ? name! : uid),
+      transport: transport,
+      isDefault: deviceID == defaultID,
+      isPhysical: isPhysical && !isContinuity && !isAirPlay && !isVirtual,
+      isVirtual: isVirtual,
+      isBuiltIn: isBuiltIn,
+      isContinuity: isContinuity,
+      isAirPlay: isAirPlay
+    ))
+  }
+  return result
+}
+
+func resolveCaptureDeviceCandidates(
+  deviceUID: String?,
+  clamshellClosed: Bool = isMacBookClamshellClosed(),
+  excludingUIDs: Set<String> = []
+) -> [AVCaptureDevice] {
+  let ordered = orderCaptureDeviceCandidates(
+    listCaptureDeviceCandidates(),
+    requestedUID: deviceUID,
+    clamshellClosed: clamshellClosed,
+    excludingUIDs: excludingUIDs
+  )
+  var devices: [AVCaptureDevice] = []
+  var seenUIDs = Set<String>()
+  for candidate in ordered {
+    if let matched = AVCaptureDevice(uniqueID: candidate.uid),
+       seenUIDs.insert(matched.uniqueID).inserted {
+      devices.append(matched)
+    }
+  }
+  return devices
+}
+
+func resolveCaptureDevice(deviceUID: String?, clamshellClosed: Bool = isMacBookClamshellClosed()) -> AVCaptureDevice? {
+  return resolveCaptureDeviceCandidates(deviceUID: deviceUID, clamshellClosed: clamshellClosed).first
 }
 
 func resolveInputDeviceID(deviceUID: String?, clamshellClosed: Bool = isMacBookClamshellClosed()) -> AudioDeviceID? {
@@ -419,8 +723,18 @@ func selectPreferredPhysicalInputDeviceID(clamshellClosed: Bool = isMacBookClams
      defaultID != kAudioObjectUnknown,
      isAudioDeviceAlive(defaultID),
      audioDeviceInputChannelCount(defaultID) > 0,
-     audioDeviceTransportType(defaultID) != kAudioDeviceTransportTypeBuiltIn {
-    return defaultID
+     isBluetoothTransport(audioDeviceTransportType(defaultID)) {
+    let defaultUID = audioDeviceStringProperty(defaultID, selector: kAudioDevicePropertyDeviceUID) ?? ""
+    let defaultModelUID = audioDeviceStringProperty(defaultID, selector: kAudioDevicePropertyModelUID)
+    if !isContinuityAudioDevice(
+      uid: defaultUID,
+      modelUID: defaultModelUID,
+      transport: audioDeviceTransportType(defaultID),
+      isPhysical: false,
+      isContinuityCameraType: isContinuityCameraCaptureDevice(uid: defaultUID)
+    ) {
+      return defaultID
+    }
   }
   return nil
 }
@@ -443,6 +757,14 @@ private final class CaptureAudioDelegate: NSObject, AVCaptureAudioDataOutputSamp
 
 final class SpeechSession {
   private let captureQueue = DispatchQueue(label: "com.imcodes.speech.capture", qos: .userInteractive)
+  private let captureLifecycleQueue = DispatchQueue(label: "com.imcodes.speech.capture-lifecycle", qos: .userInitiated)
+  private let runtimeErrorQueue: OperationQueue = {
+    let queue = OperationQueue()
+    queue.name = "com.imcodes.speech.runtime-error"
+    queue.maxConcurrentOperationCount = 1
+    queue.qualityOfService = .userInitiated
+    return queue
+  }()
   private var captureSession: AVCaptureSession?
   private var captureOutput: AVCaptureAudioDataOutput?
   private var captureDelegate: CaptureAudioDelegate?
@@ -459,19 +781,43 @@ final class SpeechSession {
   private var task: SFSpeechRecognitionTask?
   private let lock = NSLock()
   private var stopped = false
-  private var finished = false
+  private var aborted = false
+  private var finishClaimed = false
+  private var outputFlushed = false
   private var loggedFirstResult = false
   private var loggedTaskError = false
+  private var didEmitStart = false
+  private var inStartRunning = false
+  private var captureAttempt: UInt64 = 0
+  private var gotFirstSampleBufferForAttempt = false
+  private var startupWatchdogWorkItem: DispatchWorkItem?
+  private var remainingCandidates: [AVCaptureDevice] = []
+  private var triedDeviceUIDs: Set<String> = []
+  private var lastStartFailureReason: String?
+  private var explicitFailureReason: String?
+  private var requestedDeviceUID: String?
+  private var clamshellClosed = false
+  private var exitCode: Int32 = 0
   private var lastLevelEmit = Date.distantPast
   private var latestText = ""
 
   private func isFinished() -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    return finished
+    return outputFlushed
   }
 
-  func run(localeTag: String?, deviceUID: String?) -> Int32 {
+  func run(localeTag: String?, deviceUID: String?, prefillPcmFile: String? = nil) -> Int32 {
+    defer {
+      if let prefillPcmFile, !prefillPcmFile.isEmpty {
+        try? FileManager.default.removeItem(atPath: prefillPcmFile)
+      }
+    }
+    let prefillBuffer = prefillPcmFile.flatMap { path -> AVAudioPCMBuffer? in
+      let data = readBoundedPcm16LeFile(atPath: path, maxBytes: maxPrefillPcmBytes)
+      return makeFloatPcmBuffer(fromPcm16Le: data, maxBytes: maxPrefillPcmBytes)
+    }
+
     let micStatus = requestMicIfNeeded()
     if micStatus != .authorized {
       emitJson([
@@ -508,27 +854,22 @@ final class SpeechSession {
     self.recognizer = recognizer
     fputs("[imcodes-speech] recognizer locale=\(recognizer.locale.identifier) requested=\(localeTag ?? "default") available=\(recognizer.isAvailable)\n", stderr)
 
-    let clamshellClosed = isMacBookClamshellClosed()
-    guard let captureDevice = resolveCaptureDevice(deviceUID: deviceUID, clamshellClosed: clamshellClosed) else {
-      emitJson([
-        "type": "error",
-        "code": "no_audio_input",
-      ])
-      return 1
-    }
-    fputs("[imcodes-speech] capture device name=\"\(captureDevice.localizedName)\" uid=\"\(captureDevice.uniqueID)\" requested=\"\(deviceUID ?? "auto")\" clamshellClosed=\(clamshellClosed)\n", stderr)
-
-    let session = AVCaptureSession()
-    let deviceInput: AVCaptureDeviceInput
-    do {
-      deviceInput = try AVCaptureDeviceInput(device: captureDevice)
-    } catch {
-      fputs("[imcodes-speech] AVCaptureDeviceInput failed: \(error.localizedDescription)\n", stderr)
-      emitJson([
-        "type": "error",
-        "code": "audio_engine_failed",
-        "message": error.localizedDescription,
-      ])
+    let closed = isMacBookClamshellClosed()
+    let explicitUID = normalizeExplicitDeviceUID(deviceUID)
+    let candidates = resolveCaptureDeviceCandidates(deviceUID: deviceUID, clamshellClosed: closed)
+    guard !candidates.isEmpty else {
+      if let explicitUID {
+        emitJson([
+          "type": "error",
+          "code": "audio_engine_failed",
+          "message": resolveMissingCandidatesMessage(requestedUID: explicitUID, devices: listCaptureDeviceCandidates()),
+        ])
+      } else {
+        emitJson([
+          "type": "error",
+          "code": "no_audio_input",
+        ])
+      }
       return 1
     }
 
@@ -537,7 +878,200 @@ final class SpeechSession {
     if #available(macOS 13.0, *) {
       req.addsPunctuation = true
     }
+    if let prefillBuffer {
+      fputs("[imcodes-speech] appending prefill PCM frames=\(prefillBuffer.frameLength)\n", stderr)
+      req.append(prefillBuffer)
+    }
+
+    lock.lock()
     request = req
+    requestedDeviceUID = deviceUID
+    clamshellClosed = closed
+    remainingCandidates = candidates
+    triedDeviceUIDs = []
+    lastStartFailureReason = nil
+    explicitFailureReason = nil
+    lock.unlock()
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      while let line = readLine(strippingNewline: true) {
+        if line == "stop" || line == "abort" {
+          self?.stop(abort: line == "abort")
+          return
+        }
+      }
+      self?.stop(abort: false)
+    }
+
+    captureLifecycleQueue.async { [weak self] in
+      self?.startNextCaptureCandidate(previousFailedUID: nil, previousReason: nil)
+    }
+
+    // Pump RunLoop.main without busy-spinning so Speech/Audio XPC callbacks can service RunLoop.main if needed.
+    let keepAliveTimer = Timer(timeInterval: 0.25, repeats: true) { _ in }
+    RunLoop.main.add(keepAliveTimer, forMode: .default)
+    defer { keepAliveTimer.invalidate() }
+    while !isFinished() {
+      RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+    }
+    lock.lock()
+    let code = exitCode
+    lock.unlock()
+    return code
+  }
+
+  private func cancelStartupWatchdogLocked() {
+    startupWatchdogWorkItem?.cancel()
+    startupWatchdogWorkItem = nil
+  }
+
+  private func startRecognitionTaskIfNeeded(req: SFSpeechAudioBufferRecognitionRequest) {
+    lock.lock()
+    if didEmitStart || stopped || aborted || finishClaimed {
+      lock.unlock()
+      return
+    }
+    didEmitStart = true
+    let activeRecognizer = recognizer
+    lock.unlock()
+
+    if let activeRecognizer {
+      let recognitionTask = activeRecognizer.recognitionTask(with: req) { [weak self] result, error in
+        guard let self = self else { return }
+        if let result = result {
+          let text = result.bestTranscription.formattedString
+          self.lock.lock()
+          if self.aborted || self.finishClaimed {
+            self.lock.unlock()
+            return
+          }
+          let shouldLogFirst = !self.loggedFirstResult
+          if shouldLogFirst {
+            self.loggedFirstResult = true
+          }
+          self.latestText = text
+          emitJson([
+            "type": "result",
+            "text": text,
+            "isFinal": result.isFinal,
+          ])
+          self.lock.unlock()
+          if shouldLogFirst {
+            fputs("[imcodes-speech] recognition callback delivered first result (isFinal=\(result.isFinal), len=\(text.count))\n", stderr)
+          }
+          if result.isFinal {
+            self.finish(emitEnd: true)
+            return
+          }
+        }
+        if let error = error {
+          let nsErr = error as NSError
+          self.lock.lock()
+          let wasStopped = self.stopped
+          let wasAborted = self.aborted || self.finishClaimed
+          let shouldLogError = !self.loggedTaskError
+          if shouldLogError {
+            self.loggedTaskError = true
+          }
+          let isNoSpeechOrCancelled = (nsErr.domain == "kAFAssistantErrorDomain" && (nsErr.code == 1110 || nsErr.code == 216 || nsErr.code == 203))
+          if !wasAborted && !wasStopped && !isNoSpeechOrCancelled {
+            emitJson([
+              "type": "error",
+              "code": "recognition_failed",
+              "message": error.localizedDescription,
+            ])
+          }
+          self.lock.unlock()
+          if shouldLogError {
+            fputs("[imcodes-speech] recognition callback error: domain=\(nsErr.domain) code=\(nsErr.code) msg=\(nsErr.localizedDescription)\n", stderr)
+          }
+          self.finish(emitEnd: true)
+        }
+      }
+      lock.lock()
+      if stopped || aborted || finishClaimed {
+        lock.unlock()
+        recognitionTask.cancel()
+        return
+      }
+      task = recognitionTask
+      emitJson(["type": "start"])
+      lock.unlock()
+      return
+    }
+
+    lock.lock()
+    if !stopped && !aborted && !finishClaimed {
+      emitJson(["type": "start"])
+    }
+    lock.unlock()
+  }
+
+  private func startNextCaptureCandidate(previousFailedUID: String?, previousReason: String?) {
+    lock.lock()
+    if stopped || aborted || finishClaimed {
+      lock.unlock()
+      return
+    }
+    var nextDevice: AVCaptureDevice?
+    while !remainingCandidates.isEmpty {
+      let candidate = remainingCandidates.removeFirst()
+      if triedDeviceUIDs.insert(candidate.uniqueID).inserted {
+        nextDevice = candidate
+        break
+      }
+    }
+    let req = request
+    let reqUID = requestedDeviceUID
+    let clamshellClosed = self.clamshellClosed
+    let failureMsg = formatExhaustedCaptureFailureMessage(
+      explicitUID: reqUID,
+      explicitFailureReason: explicitFailureReason,
+      lastFailureReason: previousReason ?? lastStartFailureReason
+    )
+    let alreadyStarted = didEmitStart
+    guard let captureDevice = nextDevice, let req else {
+      stopped = true
+      exitCode = 1
+      let activeTask = task
+      cancelStartupWatchdogLocked()
+      lock.unlock()
+      emitJson([
+        "type": "error",
+        "code": "audio_engine_failed",
+        "message": failureMsg,
+      ])
+      req?.endAudio()
+      activeTask?.cancel()
+      finish(emitEnd: true)
+      return
+    }
+    captureAttempt &+= 1
+    let attempt = captureAttempt
+    gotFirstSampleBufferForAttempt = false
+    cancelStartupWatchdogLocked()
+    lock.unlock()
+
+    if let previousFailedUID {
+      fputs("[imcodes-speech] capture device fallback from=\"\(previousFailedUID)\" to=\"\(captureDevice.uniqueID)\" reason=\"\(previousReason ?? "startup_failed")\"\n", stderr)
+    }
+    fputs("[imcodes-speech] capture device name=\"\(captureDevice.localizedName)\" uid=\"\(captureDevice.uniqueID)\" requested=\"\(reqUID ?? "auto")\" clamshellClosed=\(clamshellClosed) attempt=\(attempt)\n", stderr)
+
+    let session = AVCaptureSession()
+    let failedUID = captureDevice.uniqueID
+    let failedName = captureDevice.localizedName
+    let deviceInput: AVCaptureDeviceInput
+    do {
+      deviceInput = try AVCaptureDeviceInput(device: captureDevice)
+    } catch {
+      let msg = "\(failedName): \(error.localizedDescription)"
+      fputs("[imcodes-speech] AVCaptureDeviceInput failed uid=\"\(failedUID)\": \(msg)\n", stderr)
+      lock.lock()
+      recordCandidateFailureLocked(uid: failedUID, reason: msg)
+      lock.unlock()
+      startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
+      return
+    }
 
     let audioOutput = AVCaptureAudioDataOutput()
     audioOutput.audioSettings = [
@@ -550,7 +1084,7 @@ final class SpeechSession {
       AVLinearPCMIsBigEndianKey: false,
     ]
     let delegate = CaptureAudioDelegate { [weak self] sampleBuffer in
-      self?.appendCaptureSampleBuffer(sampleBuffer, request: req)
+      self?.appendCaptureSampleBuffer(sampleBuffer, request: req, attempt: attempt)
     }
     audioOutput.setSampleBufferDelegate(delegate, queue: captureQueue)
 
@@ -558,11 +1092,12 @@ final class SpeechSession {
     guard session.canAddInput(deviceInput), session.canAddOutput(audioOutput) else {
       session.commitConfiguration()
       audioOutput.setSampleBufferDelegate(nil, queue: nil)
-      emitJson([
-        "type": "error",
-        "code": "no_audio_input",
-      ])
-      return 1
+      let msg = "\(failedName): Capture input/output rejected"
+      lock.lock()
+      recordCandidateFailureLocked(uid: failedUID, reason: msg)
+      lock.unlock()
+      startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
+      return
     }
     session.addInput(deviceInput)
     session.addOutput(audioOutput)
@@ -571,119 +1106,123 @@ final class SpeechSession {
     let observer = NotificationCenter.default.addObserver(
       forName: AVCaptureSession.runtimeErrorNotification,
       object: session,
-      queue: nil
+      queue: runtimeErrorQueue
     ) { [weak self] notification in
       let err = notification.userInfo?[AVCaptureSessionErrorKey] as? NSError
-      let msg = err?.localizedDescription ?? "AVCaptureSession runtime error"
-      fputs("[imcodes-speech] AVCaptureSession runtime error: \(msg)\n", stderr)
-      self?.handleCaptureRuntimeError(message: msg)
+      let msg = "\(failedName): \(err?.localizedDescription ?? "AVCaptureSession runtime error")"
+      fputs("[imcodes-speech] AVCaptureSession runtime error uid=\"\(failedUID)\": \(msg)\n", stderr)
+      self?.handleCaptureRuntimeError(attempt: attempt, deviceUID: failedUID, message: msg)
     }
 
     lock.lock()
+    if attempt != captureAttempt || stopped || aborted || finishClaimed {
+      lock.unlock()
+      NotificationCenter.default.removeObserver(observer)
+      audioOutput.setSampleBufferDelegate(nil, queue: nil)
+      teardownLocalCaptureSession(session: session, output: audioOutput, observer: nil)
+      return
+    }
     captureSession = session
     captureOutput = audioOutput
     captureDelegate = delegate
     captureRuntimeObserver = observer
+    inStartRunning = true
     lock.unlock()
 
     session.startRunning()
-    guard session.isRunning else {
+
+    lock.lock()
+    inStartRunning = false
+    let invalidated = (attempt != captureAttempt || stopped || aborted || finishClaimed)
+    let isRunning = session.isRunning
+    let gotFirst = gotFirstSampleBufferForAttempt
+    lock.unlock()
+
+    if invalidated {
+      teardownCaptureSessionIfMatches(session: session)
+      return
+    }
+    guard isRunning else {
+      let msg = "\(failedName): Audio capture session failed to start"
+      fputs("[imcodes-speech] AVCaptureSession failed to start uid=\"\(failedUID)\"\n", stderr)
+      teardownCaptureSessionIfMatches(session: session)
+      lock.lock()
+      recordCandidateFailureLocked(uid: failedUID, reason: msg)
+      lock.unlock()
+      startNextCaptureCandidate(previousFailedUID: failedUID, previousReason: msg)
+      return
+    }
+
+    if !alreadyStarted {
+      startRecognitionTaskIfNeeded(req: req)
+    }
+
+    if !gotFirst {
+      let watchdog = DispatchWorkItem { [weak self] in
+        self?.handleCaptureAttemptFailure(attempt: attempt, deviceUID: failedUID, reason: "\(failedName): no_audio_buffers_timeout")
+      }
+      lock.lock()
+      if attempt == captureAttempt && !stopped && !aborted && !finishClaimed && !gotFirstSampleBufferForAttempt {
+        cancelStartupWatchdogLocked()
+        startupWatchdogWorkItem = watchdog
+        let delayMs = Int(captureStartupNoBufferWatchdogSeconds * 1000.0)
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: watchdog)
+      } else {
+        lock.unlock()
+      }
+    }
+  }
+
+  private func recordCandidateFailureLocked(uid: String, reason: String) {
+    lastStartFailureReason = reason
+    if let explicitUID = normalizeExplicitDeviceUID(requestedDeviceUID),
+       explicitUID == uid,
+       explicitFailureReason == nil {
+      explicitFailureReason = reason
+    }
+  }
+
+  private func handleCaptureAttemptFailure(attempt: UInt64, deviceUID: String, reason: String) {
+    lock.lock()
+    guard attempt == captureAttempt, !stopped, !aborted, !finishClaimed, !gotFirstSampleBufferForAttempt else {
+      lock.unlock()
+      return
+    }
+    cancelStartupWatchdogLocked()
+    captureAttempt &+= 1
+    recordCandidateFailureLocked(uid: deviceUID, reason: reason)
+    let stillInStart = inStartRunning
+    lock.unlock()
+
+    if !stillInStart {
       teardownCaptureSession()
-      fputs("[imcodes-speech] AVCaptureSession failed to start\n", stderr)
-      emitJson([
-        "type": "error",
-        "code": "audio_engine_failed",
-        "message": "Audio capture session failed to start",
-      ])
-      return 1
     }
-
-    task = recognizer.recognitionTask(with: req) { [weak self] result, error in
-      guard let self = self else { return }
-      if let result = result {
-        let text = result.bestTranscription.formattedString
-        self.lock.lock()
-        let shouldLogFirst = !self.loggedFirstResult
-        if shouldLogFirst {
-          self.loggedFirstResult = true
-        }
-        self.latestText = text
-        self.lock.unlock()
-        if shouldLogFirst {
-          fputs("[imcodes-speech] recognition callback delivered first result (isFinal=\(result.isFinal), len=\(text.count))\n", stderr)
-        }
-        emitJson([
-          "type": "result",
-          "text": text,
-          "isFinal": result.isFinal,
-        ])
-        if result.isFinal {
-          self.finish(emitEnd: true)
-          return
-        }
-      }
-      if let error = error {
-        let nsErr = error as NSError
-        // Ignore routine end-of-audio / no-speech cancellation once user requested stop.
-        self.lock.lock()
-        let wasStopped = self.stopped
-        let shouldLogError = !self.loggedTaskError
-        if shouldLogError {
-          self.loggedTaskError = true
-        }
-        self.lock.unlock()
-        if shouldLogError {
-          fputs("[imcodes-speech] recognition callback error: domain=\(nsErr.domain) code=\(nsErr.code) msg=\(nsErr.localizedDescription)\n", stderr)
-        }
-        let isNoSpeechOrCancelled = (nsErr.domain == "kAFAssistantErrorDomain" && (nsErr.code == 1110 || nsErr.code == 216 || nsErr.code == 203))
-        if !wasStopped && !isNoSpeechOrCancelled {
-          emitJson([
-            "type": "error",
-            "code": "recognition_failed",
-            "message": error.localizedDescription,
-          ])
-        }
-        self.finish(emitEnd: true)
-      }
+    captureLifecycleQueue.async { [weak self] in
+      self?.startNextCaptureCandidate(previousFailedUID: deviceUID, previousReason: reason)
     }
-
-    emitJson(["type": "start"])
-
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      while let line = readLine(strippingNewline: true) {
-        if line == "stop" || line == "abort" {
-          self?.stop(abort: line == "abort")
-          return
-        }
-      }
-      self?.stop(abort: false)
-    }
-
-    // Pump RunLoop.main without busy-spinning so Speech/Audio XPC callbacks can service RunLoop.main if needed.
-    let keepAliveTimer = Timer(timeInterval: 0.25, repeats: true) { _ in }
-    RunLoop.main.add(keepAliveTimer, forMode: .default)
-    defer { keepAliveTimer.invalidate() }
-    while !isFinished() {
-      RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
-    }
-    return 0
   }
 
   private func appendCaptureSampleBuffer(
     _ sampleBuffer: CMSampleBuffer,
-    request req: SFSpeechAudioBufferRecognitionRequest
+    request req: SFSpeechAudioBufferRecognitionRequest,
+    attempt: UInt64
   ) {
-    lock.lock()
-    let active = !stopped && !finished
-    lock.unlock()
-    guard active else { return }
-
     guard CMSampleBufferDataIsReady(sampleBuffer),
           let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) else {
       return
     }
     let numFrames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
     guard numFrames > 0 else { return }
+
+    lock.lock()
+    let active = !stopped && !aborted && !finishClaimed && attempt == captureAttempt
+    if active && !gotFirstSampleBufferForAttempt {
+      gotFirstSampleBufferForAttempt = true
+      cancelStartupWatchdogLocked()
+    }
+    lock.unlock()
+    guard active else { return }
 
     var neededSize = 0
     CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
@@ -736,39 +1275,44 @@ final class SpeechSession {
     }
 
     req.append(pcmBuffer)
-    maybeEmitLevel(buffer: pcmBuffer)
+    maybeEmitLevel(buffer: pcmBuffer, attempt: attempt)
   }
 
-  private func handleCaptureRuntimeError(message: String) {
+  private func handleCaptureRuntimeError(attempt: UInt64, deviceUID: String, message: String) {
     lock.lock()
-    let alreadyEnding = stopped || finished
-    if !alreadyEnding {
+    guard attempt == captureAttempt, !stopped, !aborted, !finishClaimed else {
+      lock.unlock()
+      return
+    }
+    let beforeFirstBuffer = !gotFirstSampleBufferForAttempt
+    if !beforeFirstBuffer {
       stopped = true
+      aborted = true
+      cancelStartupWatchdogLocked()
+      captureAttempt &+= 1
+      emitJson([
+        "type": "error",
+        "code": "audio_engine_failed",
+        "message": message,
+      ])
     }
     lock.unlock()
-    if alreadyEnding { return }
 
-    emitJson([
-      "type": "error",
-      "code": "audio_engine_failed",
-      "message": message,
-    ])
+    if beforeFirstBuffer {
+      handleCaptureAttemptFailure(attempt: attempt, deviceUID: deviceUID, reason: message)
+      return
+    }
+
     request?.endAudio()
     task?.cancel()
     finish(emitEnd: true)
   }
 
-  private func teardownCaptureSession() {
-    lock.lock()
-    let session = captureSession
-    let output = captureOutput
-    let observer = captureRuntimeObserver
-    captureSession = nil
-    captureOutput = nil
-    captureDelegate = nil
-    captureRuntimeObserver = nil
-    lock.unlock()
-
+  private func teardownLocalCaptureSession(
+    session: AVCaptureSession?,
+    output: AVCaptureAudioDataOutput?,
+    observer: NSObjectProtocol?
+  ) {
     if let observer {
       NotificationCenter.default.removeObserver(observer)
     }
@@ -788,11 +1332,39 @@ final class SpeechSession {
     }
   }
 
-  private func maybeEmitLevel(buffer: AVAudioPCMBuffer) {
-    let now = Date()
-    if now.timeIntervalSince(lastLevelEmit) < 0.09 {
-      return
+  private func teardownCaptureSessionIfMatches(session target: AVCaptureSession) {
+    lock.lock()
+    if captureSession === target {
+      let output = captureOutput
+      let observer = captureRuntimeObserver
+      captureSession = nil
+      captureOutput = nil
+      captureDelegate = nil
+      captureRuntimeObserver = nil
+      lock.unlock()
+      teardownLocalCaptureSession(session: target, output: output, observer: observer)
+    } else {
+      lock.unlock()
+      teardownLocalCaptureSession(session: target, output: nil, observer: nil)
     }
+  }
+
+  private func teardownCaptureSession() {
+    lock.lock()
+    let session = captureSession
+    let output = captureOutput
+    let observer = captureRuntimeObserver
+    captureSession = nil
+    captureOutput = nil
+    captureDelegate = nil
+    captureRuntimeObserver = nil
+    lock.unlock()
+
+    teardownLocalCaptureSession(session: session, output: output, observer: observer)
+  }
+
+  private func maybeEmitLevel(buffer: AVAudioPCMBuffer, attempt: UInt64) {
+    let now = Date()
     let frameLength = Int(buffer.frameLength)
     if frameLength <= 0 { return }
     var sum: Double = 0
@@ -816,26 +1388,43 @@ final class SpeechSession {
     } else {
       return
     }
-    lastLevelEmit = now
     let rms = sqrt(sum / Double(frameLength))
     let normalized = min(1.0, rms * 4.0)
-    emitJson(["type": "level", "value": normalized])
+    lock.lock()
+    if !stopped && !aborted && !finishClaimed && attempt == captureAttempt && now.timeIntervalSince(lastLevelEmit) >= 0.09 {
+      lastLevelEmit = now
+      emitJson(["type": "level", "value": normalized])
+    }
+    lock.unlock()
   }
 
   func stop(abort: Bool) {
     lock.lock()
-    if stopped {
+    if stopped && (!abort || aborted) {
       lock.unlock()
       return
     }
     stopped = true
+    if abort {
+      aborted = true
+    }
+    captureAttempt &+= 1
+    cancelStartupWatchdogLocked()
+    let stillInStart = inStartRunning
+    let hadStarted = didEmitStart
+    let activeReq = request
+    let activeTask = task
     lock.unlock()
 
-    teardownCaptureSession()
-    request?.endAudio()
+    if !stillInStart {
+      captureLifecycleQueue.async { [weak self] in
+        self?.teardownCaptureSession()
+      }
+    }
+    activeReq?.endAudio()
 
-    if abort {
-      task?.cancel()
+    if abort || !hadStarted {
+      activeTask?.cancel()
       finish(emitEnd: true)
       return
     }
@@ -847,16 +1436,24 @@ final class SpeechSession {
 
   private func finish(emitEnd: Bool) {
     lock.lock()
-    if finished {
+    if finishClaimed {
       lock.unlock()
       return
     }
-    finished = true
-    lock.unlock()
-
-    teardownCaptureSession()
+    finishClaimed = true
+    captureAttempt &+= 1
+    cancelStartupWatchdogLocked()
+    let stillInStart = inStartRunning
     if emitEnd {
       emitJson(["type": "end"])
+    }
+    outputFlushed = true
+    lock.unlock()
+
+    if !stillInStart {
+      captureLifecycleQueue.async { [weak self] in
+        self?.teardownCaptureSession()
+      }
     }
     CFRunLoopStop(CFRunLoopGetMain())
   }
@@ -2403,6 +3000,258 @@ func runPasteCommand(args: [String]) -> Int32 {
   return 0
 }
 
+private let pcmTargetSampleRate: Double = 16_000.0
+private let maxPrefillPcmBytes = Int(pcmTargetSampleRate) * 30 * 2 // 30s @ 16kHz Int16LE
+private let maxTranscribePcmBytes = Int(pcmTargetSampleRate) * 60 * 2 // 60s @ 16kHz Int16LE
+private let transcribePcmTimeoutSeconds: TimeInterval = 15.0
+
+private func readBoundedPcm16Le(from handle: FileHandle, maxBytes: Int) -> Data {
+  var buffer = Data()
+  let chunkSize = 64 * 1024
+  while true {
+    let chunk = handle.readData(ofLength: chunkSize)
+    if chunk.isEmpty { break }
+    buffer.append(chunk)
+    if buffer.count > maxBytes {
+      // Keep the most recent tail within maxBytes, preserving 2-byte Int16 sample alignment.
+      let drop = (buffer.count - maxBytes + 1) & ~1
+      if drop > 0 && drop <= buffer.count {
+        buffer.removeFirst(drop)
+      }
+    }
+  }
+  let alignedCount = buffer.count & ~1
+  if alignedCount != buffer.count {
+    return Data(buffer.prefix(alignedCount))
+  }
+  return buffer
+}
+
+private func readBoundedPcm16LeFile(atPath path: String, maxBytes: Int) -> Data {
+  guard let handle = FileHandle(forReadingAtPath: path) else {
+    return Data()
+  }
+  defer { try? handle.close() }
+  if let fileSize = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value,
+     fileSize > UInt64(maxBytes) {
+    let seekOffset = fileSize - UInt64(maxBytes)
+    let alignedOffset = seekOffset + (seekOffset % 2)
+    try? handle.seek(toOffset: alignedOffset)
+  }
+  return readBoundedPcm16Le(from: handle, maxBytes: maxBytes)
+}
+
+private func makeFloatPcmBuffer(
+  fromPcm16Le data: Data,
+  maxBytes: Int,
+  sampleRate: Double = pcmTargetSampleRate
+) -> AVAudioPCMBuffer? {
+  let usableBytes = min(data.count, maxBytes) & ~1
+  let frameCount = usableBytes / 2
+  guard frameCount > 0 else { return nil }
+  guard let format = AVAudioFormat(
+    commonFormat: .pcmFormatFloat32,
+    sampleRate: sampleRate,
+    channels: 1,
+    interleaved: false
+  ),
+  let pcmBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)),
+  let channelData = pcmBuffer.floatChannelData?[0] else {
+    return nil
+  }
+  pcmBuffer.frameLength = AVAudioFrameCount(frameCount)
+  let startOffset = data.count - usableBytes
+  data.withUnsafeBytes { rawBuf in
+    guard let base = rawBuf.baseAddress else { return }
+    let bytes = base.advanced(by: startOffset).assumingMemoryBound(to: UInt8.self)
+    for idx in 0..<frameCount {
+      let lo = UInt16(bytes[idx * 2])
+      let hi = UInt16(bytes[idx * 2 + 1])
+      let sample = Int16(bitPattern: lo | (hi << 8))
+      channelData[idx] = Float(sample) / 32_768.0
+    }
+  }
+  return pcmBuffer
+}
+
+func resolveTranscribeFinalText(finalText: String, latestText: String) -> String {
+  return finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    ? latestText
+    : finalText
+}
+
+private func runTranscribePcmCommand(args: [String]) -> Int32 {
+  var localeTag: String?
+  var idx = 1
+  while idx < args.count {
+    if args[idx] == "--locale", idx + 1 < args.count {
+      localeTag = args[idx + 1]
+      idx += 2
+    } else {
+      idx += 1
+    }
+  }
+
+  let speechStatus = requestSpeechIfNeeded()
+  if speechStatus != .authorized {
+    emitJson([
+      "type": "error",
+      "code": "permission_denied",
+      "target": "speech",
+      "mic": mapMicStatus(AVCaptureDevice.authorizationStatus(for: .audio)),
+      "speech": mapSpeechStatus(speechStatus),
+    ])
+    return 1
+  }
+
+  guard let recognizer = resolveRecognizer(localeTag: localeTag), recognizer.isAvailable else {
+    emitJson([
+      "type": "error",
+      "code": "speech_unavailable",
+    ])
+    return 1
+  }
+
+  let data = readBoundedPcm16Le(from: FileHandle.standardInput, maxBytes: maxTranscribePcmBytes)
+  guard let pcmBuffer = makeFloatPcmBuffer(fromPcm16Le: data, maxBytes: maxTranscribePcmBytes) else {
+    emitJson(["type": "result", "text": "", "isFinal": true])
+    emitJson(["type": "end"])
+    return 0
+  }
+
+  let req = SFSpeechAudioBufferRecognitionRequest()
+  req.shouldReportPartialResults = true
+  if #available(macOS 13.0, *) {
+    req.addsPunctuation = true
+  }
+
+  final class TranscribeSettleState: @unchecked Sendable {
+    let lock = NSLock()
+    var claimed = false
+    var outputFlushed = false
+    var latestText = ""
+    var task: SFSpeechRecognitionTask?
+    var exitCode: Int32 = 0
+  }
+  let state = TranscribeSettleState()
+
+  let finish: (String?, (String, String)?, Int32) -> Void = { finalText, errPair, code in
+    state.lock.lock()
+    if state.claimed {
+      state.lock.unlock()
+      return
+    }
+    state.claimed = true
+    state.exitCode = code
+    let task = state.task
+    state.task = nil
+    state.lock.unlock()
+
+    task?.cancel()
+    if let errPair {
+      emitJson(["type": "error", "code": errPair.0, "message": errPair.1])
+    } else {
+      emitJson(["type": "result", "text": finalText ?? "", "isFinal": true])
+    }
+    emitJson(["type": "end"])
+    state.lock.lock()
+    state.outputFlushed = true
+    state.lock.unlock()
+    CFRunLoopStop(CFRunLoopGetMain())
+  }
+
+  signal(SIGTERM, SIG_IGN)
+  signal(SIGINT, SIG_IGN)
+  let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+  termSrc.setEventHandler { finish(nil, ("cancelled", "Cancelled"), 0) }
+  termSrc.resume()
+  let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+  intSrc.setEventHandler { finish(nil, ("cancelled", "Cancelled"), 0) }
+  intSrc.resume()
+  defer {
+    termSrc.cancel()
+    intSrc.cancel()
+  }
+
+  let timeoutItem = DispatchWorkItem {
+    state.lock.lock()
+    let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+    state.lock.unlock()
+    if !partial.isEmpty {
+      finish(partial, nil, 0)
+    } else {
+      finish(nil, ("recognition_timeout", "Speech recognition timed out"), 1)
+    }
+  }
+  DispatchQueue.main.asyncAfter(deadline: .now() + transcribePcmTimeoutSeconds, execute: timeoutItem)
+  defer { timeoutItem.cancel() }
+
+  let task = recognizer.recognitionTask(with: req) { result, error in
+    if let result = result {
+      let text = result.bestTranscription.formattedString
+      state.lock.lock()
+      if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        state.latestText = text
+      }
+      state.lock.unlock()
+      if result.isFinal {
+        state.lock.lock()
+        let finalText = resolveTranscribeFinalText(finalText: text, latestText: state.latestText)
+        state.lock.unlock()
+        finish(finalText, nil, 0)
+        return
+      }
+    }
+    if let error = error {
+      let nsErr = error as NSError
+      state.lock.lock()
+      let partial = state.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
+      state.lock.unlock()
+      let isNoSpeech = nsErr.domain == "kAFAssistantErrorDomain" && nsErr.code == 1110
+      if !partial.isEmpty {
+        finish(partial, nil, 0)
+      } else if isNoSpeech {
+        finish("", nil, 0)
+      } else {
+        finish(nil, ("recognition_failed", error.localizedDescription), 1)
+      }
+    }
+  }
+
+  state.lock.lock()
+  let alreadyDone = state.claimed
+  if !alreadyDone {
+    state.task = task
+  }
+  state.lock.unlock()
+  if alreadyDone {
+    task.cancel()
+    while true {
+      state.lock.lock()
+      let flushed = state.outputFlushed
+      let code = state.exitCode
+      state.lock.unlock()
+      if flushed { return code }
+      Thread.sleep(forTimeInterval: 0.005)
+    }
+  }
+
+  req.append(pcmBuffer)
+  req.endAudio()
+
+  let keepAliveTimer = Timer(timeInterval: 0.1, repeats: true) { _ in }
+  RunLoop.main.add(keepAliveTimer, forMode: .default)
+  defer { keepAliveTimer.invalidate() }
+  while true {
+    state.lock.lock()
+    let flushed = state.outputFlushed
+    let code = state.exitCode
+    state.lock.unlock()
+    if flushed { return code }
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+  }
+}
+
 private extension Int32 {
   var boolValue: Bool { self != 0 }
 }
@@ -2435,9 +3284,12 @@ case "overlay":
   exit(runOverlayCommand(args: args))
 case "paste":
   exit(runPasteCommand(args: args))
+case "transcribe-pcm":
+  exit(runTranscribePcmCommand(args: args))
 case "listen":
   var localeTag: String?
   var deviceUID: String?
+  var prefillPcmFile: String?
   var idx = 1
   while idx < args.count {
     if args[idx] == "--locale", idx + 1 < args.count {
@@ -2445,6 +3297,9 @@ case "listen":
       idx += 2
     } else if args[idx] == "--device", idx + 1 < args.count {
       deviceUID = args[idx + 1]
+      idx += 2
+    } else if args[idx] == "--prefill-pcm-file", idx + 1 < args.count {
+      prefillPcmFile = args[idx + 1]
       idx += 2
     } else {
       idx += 1
@@ -2459,7 +3314,7 @@ case "listen":
   let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
   intSrc.setEventHandler { session.stop(abort: true) }
   intSrc.resume()
-  let code = session.run(localeTag: localeTag, deviceUID: deviceUID)
+  let code = session.run(localeTag: localeTag, deviceUID: deviceUID, prefillPcmFile: prefillPcmFile)
   exit(code)
 default:
   emitJson(["type": "error", "code": "unknown_command", "command": cmd])

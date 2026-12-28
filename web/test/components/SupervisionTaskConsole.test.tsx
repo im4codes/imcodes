@@ -1283,7 +1283,7 @@ describe('SupervisionTaskConsole', () => {
     expect(css).toMatch(/activity-terminal[\s\S]*?animation:\s*none/);
     const app = readFileSync(resolve(import.meta.dirname, '../../src/app.tsx'), 'utf8');
     expect(app).toMatch(/onNavigateSession=\{\(sessionName\) => \{\s*navigateToSession\(sessionName\);/);
-    expect(app).toMatch(/<SupervisionTaskConsole[\s\S]*?connected=\{connected && daemonOnline\}/);
+    expect(app).toMatch(/<SupervisionTaskConsole[\s\S]*?connected=\{boundRenderConnected && daemonOnline\}/);
   });
 
   it('resolves dependsOn task IDs to finished and active task titles in TaskCard and snapshot bridge', async () => {

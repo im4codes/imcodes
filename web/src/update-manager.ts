@@ -1218,7 +1218,27 @@ async function syncPendingOtaReadyStateInsideLock(
   }
 }
 
-type PromotePendingOutcome = 'promoted' | 'uncertain' | 'failed';
+let preLoginAutoApplyPredicate: (() => boolean) | null = null;
+
+/**
+ * Registers a synchronous predicate that reports whether the app is currently idle on a
+ * pre-login surface and safe for immediate OTA apply via `CapacitorUpdater.set()`.
+ * Returning `false` or leaving unset preserves default "download first, restart later" behavior.
+ */
+export function setPreLoginAutoApplyOtaPredicate(predicate: (() => boolean) | null): void {
+  preLoginAutoApplyPredicate = predicate;
+}
+
+function canAutoApplyPreLoginOta(): boolean {
+  if (!preLoginAutoApplyPredicate) return false;
+  try {
+    return preLoginAutoApplyPredicate() === true;
+  } catch {
+    return false;
+  }
+}
+
+type PromotePendingOutcome = 'promoted' | 'deferred' | 'uncertain' | 'failed';
 
 async function promotePendingBundleInsideLock(
   CapacitorUpdater: any,
@@ -1234,6 +1254,7 @@ async function promotePendingBundleInsideLock(
     nextVersion: number;
     nextVersionSource: OtaVersionSource;
     expectedGeneration?: number;
+    requirePreLoginAutoApply?: boolean;
     deadlineAt?: number;
   },
 ): Promise<PromotePendingOutcome> {
@@ -1245,8 +1266,12 @@ async function promotePendingBundleInsideLock(
     nextVersion,
     nextVersionSource,
     expectedGeneration,
+    requirePreLoginAutoApply,
     deadlineAt,
   } = params;
+  if (requirePreLoginAutoApply && !canAutoApplyPreLoginOta()) {
+    return 'deferred';
+  }
   const latestOriginStatus = await readCurrentServerOriginStatus(stepBudgetMs(deadlineAt));
   const generationMatchesBeforeOwner = expectedGeneration === undefined || expectedGeneration === updateCheckGeneration;
   if (latestOriginStatus.status === 'unavailable') {
@@ -1262,7 +1287,14 @@ async function promotePendingBundleInsideLock(
     return 'failed';
   }
 
+  if (requirePreLoginAutoApply && !canAutoApplyPreLoginOta()) {
+    return 'deferred';
+  }
+
   const previousActiveOwner = await readOtaOwner(ACTIVE_OWNER_SLOT, Preferences, stepBudgetMs(deadlineAt));
+  if (requirePreLoginAutoApply && !canAutoApplyPreLoginOta()) {
+    return 'deferred';
+  }
   const ownerSaved = await writeOtaOwner(
     ACTIVE_OWNER_SLOT,
     {
@@ -1304,6 +1336,15 @@ async function promotePendingBundleInsideLock(
       await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, candidateId, nextOwner, { deadlineAt });
     }
     return 'failed';
+  }
+
+  if (requirePreLoginAutoApply && !canAutoApplyPreLoginOta()) {
+    if (previousActiveOwner && previousActiveOwner.bundleId !== candidateId) {
+      await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences, stepBudgetMs(deadlineAt));
+    } else {
+      await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, candidateId, Preferences, stepBudgetMs(deadlineAt));
+    }
+    return 'deferred';
   }
 
   try {
@@ -1495,16 +1536,30 @@ async function reconcilePendingNextBundleOnColdStart(
  * Atomically switch to the already-downloaded & staged `next` OTA bundle when the user
  * chooses to restart immediately after `OTA_UPDATE_READY_EVENT`.
  */
-export async function applyPendingOtaUpdate(): Promise<boolean> {
+export async function applyPendingOtaUpdate(options?: {
+  requirePreLoginAutoApply?: boolean;
+  expectedGeneration?: number;
+}): Promise<boolean> {
   if (!isNative()) {
     setPendingOtaUpdateReady(null);
     return false;
   }
 
-  const applyGeneration = updateCheckGeneration;
+  const requirePreLoginAutoApply = options?.requirePreLoginAutoApply === true;
+  if (requirePreLoginAutoApply && !canAutoApplyPreLoginOta()) {
+    return false;
+  }
+
+  const applyGeneration = options?.expectedGeneration ?? updateCheckGeneration;
+  if (applyGeneration !== updateCheckGeneration) {
+    return false;
+  }
 
   return withOtaCommitLock(async () => {
     if (applyGeneration !== updateCheckGeneration) {
+      return false;
+    }
+    if (requirePreLoginAutoApply && !canAutoApplyPreLoginOta()) {
       return false;
     }
 
@@ -1634,6 +1689,7 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
       nextVersion: evaluation.version,
       nextVersionSource: evaluation.versionSource,
       expectedGeneration: applyGeneration,
+      requirePreLoginAutoApply,
     });
 
     if (promoteOutcome !== 'promoted') {
@@ -2116,6 +2172,20 @@ export async function initUpdateManager(): Promise<void> {
   return initInFlight;
 }
 
+/**
+ * Trigger an OTA check on demand (e.g. after selecting or switching servers before login).
+ * Initializes the update manager first if needed and supersedes older in-flight checks via
+ * `updateCheckGeneration`.
+ */
+export async function checkForOtaUpdate(options?: { applyNow?: boolean }): Promise<void> {
+  if (!isNative()) return;
+  if (!initialized) {
+    await initUpdateManager();
+    if (!initialized) return;
+  }
+  await checkForUpdate(Boolean(options?.applyNow));
+}
+
 async function isCurrentSelectionAndGeneration(
   expectedOrigin: string,
   expectedGeneration: number,
@@ -2234,13 +2304,14 @@ async function rollbackMismatchedOtaOnServerSwitch(
     const isCurrentlyBuiltin = !activeId || activeId === 'builtin';
     const fallbackNextId = isCurrentlyBuiltin ? 'builtin' : activeId;
     let bundleToReset = '';
-    const originsToClear: Array<{ origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }> = [];
+    const activeOriginsToClear: Array<{ origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }> = [];
+    const nextOriginsToClear: Array<{ origin: string; edition: EnterpriseEdition; versionSource: OtaVersionSource }> = [];
 
     if (!isCurrentlyBuiltin) {
       const activeMeta = await readBundleProvenance(activeId, Preferences);
       if (activeMeta && (activeMeta.origin !== targetOrigin || activeMeta.edition !== targetEdition)) {
         bundleToReset = activeId;
-        pushUniqueOtaOrigin(originsToClear, {
+        pushUniqueOtaOrigin(activeOriginsToClear, {
           origin: activeMeta.origin,
           edition: activeMeta.edition,
           versionSource: activeMeta.versionSource ?? 'ci',
@@ -2253,7 +2324,7 @@ async function rollbackMismatchedOtaOnServerSwitch(
       if (!bundleToReset) {
         bundleToReset = activeOwner.bundleId;
       }
-      pushUniqueOtaOrigin(originsToClear, {
+      pushUniqueOtaOrigin(activeOriginsToClear, {
         origin: activeOwner.origin,
         edition: activeOwner.edition,
         versionSource: activeOwner.versionSource ?? 'ci',
@@ -2271,7 +2342,7 @@ async function rollbackMismatchedOtaOnServerSwitch(
     if (nativeNextPending && (!nativeNextMeta || nativeNextMeta.origin !== targetOrigin || nativeNextMeta.edition !== targetEdition || failedRollbackBundleIds.has(nativeNextId))) {
       nextBundleToCancel = nativeNextId;
       if (nativeNextMeta && !failedRollbackBundleIds.has(nativeNextId)) {
-        pushUniqueOtaOrigin(originsToClear, {
+        pushUniqueOtaOrigin(nextOriginsToClear, {
           origin: nativeNextMeta.origin,
           edition: nativeNextMeta.edition,
           versionSource: nativeNextMeta.versionSource ?? 'ci',
@@ -2282,14 +2353,14 @@ async function rollbackMismatchedOtaOnServerSwitch(
       if (!nextBundleToCancel) {
         nextBundleToCancel = nativeNextPending ? nativeNextId : nextOwner.bundleId;
       }
-      pushUniqueOtaOrigin(originsToClear, {
+      pushUniqueOtaOrigin(nextOriginsToClear, {
         origin: nextOwner.origin,
         edition: nextOwner.edition,
         versionSource: nextOwner.versionSource ?? 'ci',
       });
     }
 
-    if (!bundleToReset && !nextBundleToCancel && originsToClear.length === 0) {
+    if (!bundleToReset && !nextBundleToCancel && activeOriginsToClear.length === 0 && nextOriginsToClear.length === 0) {
       if (pendingOtaUpdateReady && pendingOtaUpdateReady.origin !== targetOrigin) {
         setPendingOtaUpdateReady(null);
       }
@@ -2297,21 +2368,26 @@ async function rollbackMismatchedOtaOnServerSwitch(
     }
     if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
 
-    // Perform Preferences version-cache cleanup BEFORE native reset()/cancel.
-    for (const item of originsToClear) {
+    // Runtime reload-safety guard: when a pre-login auto-apply predicate is registered,
+    // never reload an active login or authenticated session via builtin reset().
+    // Preserve active bundle ownership/version so compatibility rollback runs at a safe idle time
+    // or cold start; cancelling a mismatched queued `next` bundle does NOT reload and remains safe.
+    const isReloadAllowedNow = (): boolean => (
+      preLoginAutoApplyPredicate === null || canAutoApplyPreLoginOta()
+    );
+    const deferActiveReset = Boolean(bundleToReset) && !isReloadAllowedNow();
+
+    // Perform Preferences version-cache cleanup for queued `next` bundles first (never touches active owner).
+    for (const item of nextOriginsToClear) {
       if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
       await clearInstalledOtaVersion(item.origin, item.edition, Preferences, item.versionSource);
     }
     if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
-    if (activeOwner && (activeOwner.origin !== targetOrigin || activeOwner.edition !== targetEdition)) {
-      await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeOwner.bundleId, Preferences);
-    }
 
-    if (nextBundleToCancel && !bundleToReset) {
+    if (nextBundleToCancel && (!bundleToReset || deferActiveReset)) {
       if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
-      // Active bundle is already builtin or matches targetOrigin: cancel the queued next bundle
-      // without calling reset(), so the live WebView does not reload mid-session. Preserve nextOwner
-      // if native cancel fails so tracking of the still-queued bundle is never lost.
+      // Active bundle is already compatible or reset is deferred for active session safety:
+      // cancel only the queued next bundle without calling reset().
       const cancelled = await cancelNativePendingNext(
         CapacitorUpdater,
         Preferences,
@@ -2325,8 +2401,42 @@ async function rollbackMismatchedOtaOnServerSwitch(
       return;
     }
 
+    if (deferActiveReset) {
+      return;
+    }
+
+    // Re-check runtime reload safety before clearing active ownership/version cache.
+    if (!isReloadAllowedNow()) {
+      return;
+    }
+
+    for (const item of activeOriginsToClear) {
+      if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
+      if (!isReloadAllowedNow()) return;
+      await clearInstalledOtaVersion(item.origin, item.edition, Preferences, item.versionSource);
+    }
+    if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
+    if (!isReloadAllowedNow()) return;
+
+    let clearedActiveOwner = false;
+    if (activeOwner && (activeOwner.origin !== targetOrigin || activeOwner.edition !== targetEdition)) {
+      await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, activeOwner.bundleId, Preferences);
+      clearedActiveOwner = true;
+    }
+
     // Final check immediately before CapacitorUpdater.reset() (zero awaits after this check).
-    if (!bundleToReset || !(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
+    if (!bundleToReset || !(await isCurrentSelectionAndGeneration(targetOrigin, generation))) {
+      if (clearedActiveOwner && activeOwner) {
+        await writeOtaOwner(ACTIVE_OWNER_SLOT, activeOwner, Preferences);
+      }
+      return;
+    }
+    if (!isReloadAllowedNow()) {
+      if (clearedActiveOwner && activeOwner) {
+        await writeOtaOwner(ACTIVE_OWNER_SLOT, activeOwner, Preferences);
+      }
+      return;
+    }
 
     const resetOk = await resetBundleToBuiltin(CapacitorUpdater, bundleToReset, { deleteBundle: false, poison: null });
     const nativeNoNext = nativeNextState.status === 'known' && !hasPendingNativeOtaBundle(nativeNextState.bundleId);
@@ -2378,6 +2488,17 @@ async function finalizeNonDownloadCheck(
       expectedGeneration: generation,
       expectedEdition: expectedReadyEdition,
     }));
+    if (
+      canAutoApplyPreLoginOta()
+      && pendingOtaUpdateReady
+      && pendingOtaUpdateReady.origin === targetOrigin
+      && (await isCurrentSelectionAndGeneration(targetOrigin, generation))
+    ) {
+      await applyPendingOtaUpdate({
+        requirePreLoginAutoApply: true,
+        expectedGeneration: generation,
+      });
+    }
   }
 }
 
@@ -2792,11 +2913,14 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
         bundleId: bundle.id,
       };
 
-      if (applyNow) {
+      let effectiveApplyNow = applyNow || canAutoApplyPreLoginOta();
+      let movedNextToCandidate = false;
+      let handledAsQueuedNext = false;
+
+      if (effectiveApplyNow) {
         // Reconcile ANY native next pointer (pending OTA, 'builtin', activeId, or unknown state)
         // BEFORE writing activeOwner or performing the final origin/generation check, so ZERO
         // awaits remain between final check and set(), and set() never leaves a stale next pointer behind.
-        let movedNextToCandidate = false;
         const requiresNextAlignment = (nativeNextState.status === 'known' && nativeNextId !== '' && nativeNextId !== bundle.id)
           || (nativeNextState.status === 'unknown' && (hasGetNextBundle || Boolean(previousNextOwner)));
         if (requiresNextAlignment) {
@@ -2835,6 +2959,14 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
           return;
         }
 
+        // Re-check pre-login auto-apply eligibility before committing ACTIVE_OWNER_SLOT;
+        // if the user started interacting or logged in mid-download, fall back to next().
+        if (!applyNow && !canAutoApplyPreLoginOta()) {
+          effectiveApplyNow = false;
+        }
+      }
+
+      if (effectiveApplyNow) {
         const ownerSaved = await writeOtaOwner(ACTIVE_OWNER_SLOT, candidateOwner, Preferences);
         if (!ownerSaved) {
           if (movedNextToCandidate) {
@@ -2859,46 +2991,84 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
           return;
         }
 
-        try {
-          setResetGuardState(bundle.id, 'none');
-          await CapacitorUpdater.set({ id: bundle.id });
-        } catch (applyErr) {
+        if (!applyNow && !canAutoApplyPreLoginOta()) {
           if (previousActiveOwner && previousActiveOwner.bundleId !== bundle.id) {
             await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences);
           } else {
             await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, bundle.id, Preferences);
           }
-          if (movedNextToCandidate) {
-            await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, bundle.id, null, { deleteBundle: false });
-          }
-          await deleteCandidateBundle();
-          throw applyErr;
-        }
-
-        if (movedNextToCandidate) {
+          effectiveApplyNow = false;
+        } else {
           try {
-            await CapacitorUpdater.cancelDelay?.();
-          } catch {
-            // Best-effort clear of kill delay once set() has completed
+            setResetGuardState(bundle.id, 'none');
+            await CapacitorUpdater.set({ id: bundle.id });
+          } catch (applyErr) {
+            if (previousActiveOwner && previousActiveOwner.bundleId !== bundle.id) {
+              await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences);
+            } else {
+              await clearOtaOwnerIfBundleMatches(ACTIVE_OWNER_SLOT, bundle.id, Preferences);
+            }
+            if (movedNextToCandidate) {
+              await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, bundle.id, null, { deleteBundle: false });
+            }
+            await deleteCandidateBundle();
+            throw applyErr;
           }
-        }
 
-        // CapacitorUpdater.set() has already applied the bundle. Confirm installed version as
-        // best-effort; if this trailing write fails, preserve owner/provenance so startup
-        // reconcileActiveOtaBundle() confirms it on next cold start without deleting the bundle.
-        if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
-          return;
+          if (movedNextToCandidate) {
+            try {
+              await CapacitorUpdater.cancelDelay?.();
+            } catch {
+              // Best-effort clear of kill delay once set() has completed
+            }
+          }
+
+          // CapacitorUpdater.set() has already applied the bundle. Confirm installed version as
+          // best-effort; if this trailing write fails, preserve owner/provenance so startup
+          // reconcileActiveOtaBundle() confirms it on next cold start without deleting the bundle.
+          if (!(await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
+            return;
+          }
+          try {
+            await Preferences.set({
+              key: prefsVersionKey,
+              value: String(manifestVersion),
+            });
+          } catch (confirmErr) {
+            console.warn('[OTA] Failed to confirm installed OTA version after set():', confirmErr);
+          }
+          console.log(`[OTA] v${manifestVersion} applied`);
         }
-        try {
-          await Preferences.set({
-            key: prefsVersionKey,
-            value: String(manifestVersion),
-          });
-        } catch (confirmErr) {
-          console.warn('[OTA] Failed to confirm installed OTA version after set():', confirmErr);
+      }
+
+      if (!effectiveApplyNow) {
+        if (movedNextToCandidate) {
+          // Kill delay and CapacitorUpdater.next({ id: bundle.id }) are already active from the
+          // auto-apply alignment step; persist NEXT_OWNER_SLOT and surface the ready banner.
+          const ownerSaved = await writeOtaOwner(NEXT_OWNER_SLOT, candidateOwner, Preferences);
+          if (!ownerSaved) {
+            await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, bundle.id, null, { deleteBundle: false });
+            await deleteCandidateBundle();
+            rollbackAfterLock = true;
+            return;
+          }
+          setResetGuardState(bundle.id, 'none');
+          failedRollbackCandidateKeys.delete(incompatibleCandidateKey(normalizedServerOrigin, bundle.id));
+          console.log(`[OTA] v${manifestVersion} downloaded, will apply on next launch`);
+          if (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation)) {
+            setPendingOtaUpdateReady({
+              version: manifestVersion,
+              ...(manifestBuildTime ? { buildTime: manifestBuildTime } : {}),
+              origin: normalizedServerOrigin,
+            });
+          } else {
+            rollbackAfterLock = true;
+          }
+          handledAsQueuedNext = true;
         }
-        console.log(`[OTA] v${manifestVersion} applied`);
-      } else {
+      }
+
+      if (!effectiveApplyNow && !handledAsQueuedNext) {
         if (typeof CapacitorUpdater?.next !== 'function' || typeof CapacitorUpdater?.setMultiDelay !== 'function') {
           await deleteCandidateBundle();
           throw new Error('CapacitorUpdater.next or setMultiDelay is unavailable');

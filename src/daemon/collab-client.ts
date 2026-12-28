@@ -16,6 +16,15 @@ import {
   type CollabTaskSummary,
 } from '../../shared/cross-server-collab.js';
 import type { SessionHistoryKind, SessionTextMessage } from '../../shared/session-history.js';
+import {
+  SESSION_CONTROL_COLLAB_PATHS,
+  SESSION_CREATE_RPC_TIMEOUT_MS,
+  SESSION_RENAME_CLIENT_TIMEOUT_MS,
+  type CollabSessionCreateHttpRequest,
+  type CollabSessionRenameHttpRequest,
+  type SessionCreateResult,
+  type SessionRenameResult,
+} from '../../shared/session-mcp-control.js';
 import { SHARED_MACHINE_AUTHORITY_FIELD } from '../../shared/shared-machine-authority.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
@@ -769,5 +778,179 @@ export async function collabGetSessionHistory(
     ...(resolvedKind === 'text' ? { messages } : {}),
     ...(resolvedKind === 'summary' ? { items } : {}),
     ...(resolvedKind === 'tool' ? { events } : {}),
+  };
+}
+
+async function resolveStickyTargetServerId(
+  targetServer: string,
+  explicitTargetId: string,
+  sharedMachineAuthority: string | undefined,
+  deps: CollabClientDeps,
+): Promise<string> {
+  if (explicitTargetId) return explicitTargetId;
+  if (!targetServer) return '';
+  try {
+    const targetLookup = await collabListTargets(
+      {
+        sameProjectOnly: false,
+        includeOffline: true,
+        server: targetServer,
+        ...(sharedMachineAuthority !== undefined ? { sharedMachineAuthority } : {}),
+      },
+      deps,
+    );
+    const exactIdMatch = targetLookup.servers.filter((s) => s.serverId === targetServer);
+    const matched = exactIdMatch.length > 0
+      ? exactIdMatch
+      : targetLookup.servers.filter((s) => s.serverName.trim().toLowerCase() === targetServer.toLowerCase());
+    if (matched.length === 1) {
+      return matched[0]!.serverId;
+    }
+    if (matched.length > 1) {
+      throw new CollabClientError(
+        COLLAB_ERRORS.TARGET_AMBIGUOUS,
+        `Multiple servers named "${targetServer}"; specify exact serverId`,
+        { httpStatus: 409 },
+      );
+    }
+  } catch (err) {
+    if (err instanceof CollabClientError && (
+      err.code === COLLAB_ERRORS.TARGET_AMBIGUOUS
+      || err.code === COLLAB_ERRORS.SOURCE_SHARED_BLOCKED
+      || err.code === COLLAB_ERRORS.CONTROLLED_BLOCKED
+      || err.code === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
+    )) {
+      throw err;
+    }
+    // Fall through to authoritative server-side check.
+  }
+  return '';
+}
+
+export async function collabRenameSession(
+  params: CollabSessionRenameHttpRequest,
+  deps: CollabClientDeps = {},
+): Promise<SessionRenameResult> {
+  const targetServer = params.targetServer?.trim() ?? '';
+  const explicitTargetId = params.targetServerId?.trim() ?? '';
+  if (!targetServer && !explicitTargetId) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'targetServer or targetServerId is required');
+  }
+  const creds = await requireCredential(deps);
+  const stickyServerId = await resolveStickyTargetServerId(
+    targetServer,
+    explicitTargetId,
+    params.sharedMachineAuthority,
+    deps,
+  );
+  const effectiveDeps: CollabClientDeps = {
+    ...deps,
+    timeoutMs: Math.max(deps.timeoutMs ?? 0, SESSION_RENAME_CLIENT_TIMEOUT_MS),
+  };
+  const subpath = setCollabQueryServerId(
+    SESSION_CONTROL_COLLAB_PATHS.RENAME,
+    stickyServerId || creds.serverId,
+  );
+  const raw = await doCollabFetch<Record<string, unknown>>(
+    effectiveDeps,
+    creds,
+    subpath,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetSession: params.targetSession,
+        label: params.label,
+        ...(targetServer ? { targetServer } : {}),
+        ...(explicitTargetId ? { targetServerId: explicitTargetId } : {}),
+        ...(params.callerProject ? { callerProject: params.callerProject } : {}),
+        ...(params.callerProjectRoot ? { callerProjectRoot: params.callerProjectRoot } : {}),
+        ...(params.callerSessionName ? { callerSessionName: params.callerSessionName } : {}),
+      }),
+    },
+    params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : undefined,
+  );
+  if (raw.ok === false) {
+    return {
+      ok: false,
+      error: typeof raw.error === 'string' ? raw.error : COLLAB_ERRORS.INVALID_REQUEST,
+      message: typeof raw.message === 'string' ? raw.message : 'Remote session rename failed',
+    };
+  }
+  return {
+    ok: true,
+    sessionName: typeof raw.sessionName === 'string' ? raw.sessionName : params.targetSession,
+    sessionKind: raw.sessionKind === 'sub' ? 'sub' : 'main',
+    label: typeof raw.label === 'string' ? raw.label : null,
+    ...(typeof raw.targetServerId === 'string' ? { serverId: raw.targetServerId } : {}),
+    ...(typeof raw.targetServerName === 'string' ? { serverName: raw.targetServerName } : {}),
+  };
+}
+
+export async function collabCreateSession(
+  params: CollabSessionCreateHttpRequest,
+  deps: CollabClientDeps = {},
+): Promise<SessionCreateResult> {
+  const targetServer = params.targetServer?.trim() ?? '';
+  const explicitTargetId = params.targetServerId?.trim() ?? '';
+  if (!targetServer && !explicitTargetId) {
+    throw new CollabClientError(COLLAB_ERRORS.INVALID_REQUEST, 'targetServer or targetServerId is required');
+  }
+  const creds = await requireCredential(deps);
+  const stickyServerId = await resolveStickyTargetServerId(
+    targetServer,
+    explicitTargetId,
+    params.sharedMachineAuthority,
+    deps,
+  );
+  const effectiveDeps: CollabClientDeps = {
+    ...deps,
+    timeoutMs: Math.max(deps.timeoutMs ?? 0, SESSION_CREATE_RPC_TIMEOUT_MS + 10_000),
+  };
+  const subpath = setCollabQueryServerId(
+    SESSION_CONTROL_COLLAB_PATHS.CREATE,
+    stickyServerId || creds.serverId,
+  );
+  const raw = await doCollabFetch<Record<string, unknown>>(
+    effectiveDeps,
+    creds,
+    subpath,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project: params.project,
+        ...(params.dir !== undefined ? { dir: params.dir } : {}),
+        ...(params.agentType ? { agentType: params.agentType } : {}),
+        ...('label' in params && params.label !== undefined ? { label: params.label } : {}),
+        ...(params.model ? { model: params.model } : {}),
+        ...(params.effort ? { effort: params.effort } : {}),
+        ...(targetServer ? { targetServer } : {}),
+        ...(explicitTargetId ? { targetServerId: explicitTargetId } : {}),
+        ...(params.callerProject ? { callerProject: params.callerProject } : {}),
+        ...(params.callerProjectRoot ? { callerProjectRoot: params.callerProjectRoot } : {}),
+        ...(params.callerSessionName ? { callerSessionName: params.callerSessionName } : {}),
+      }),
+    },
+    params.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: params.sharedMachineAuthority } : undefined,
+  );
+  if (raw.ok === false) {
+    return {
+      ok: false,
+      error: typeof raw.error === 'string' ? raw.error : COLLAB_ERRORS.INVALID_REQUEST,
+      message: typeof raw.message === 'string' ? raw.message : 'Remote session create failed',
+    };
+  }
+  return {
+    ok: true,
+    sessionName: typeof raw.sessionName === 'string' ? raw.sessionName : '',
+    projectName: typeof raw.projectName === 'string' ? raw.projectName : params.project,
+    projectDir: typeof raw.projectDir === 'string' ? raw.projectDir : (params.dir ?? ''),
+    agentType: typeof raw.agentType === 'string' ? raw.agentType : (params.agentType ?? 'claude-code'),
+    label: typeof raw.label === 'string' ? raw.label : null,
+    model: typeof raw.model === 'string' ? raw.model : null,
+    effort: typeof raw.effort === 'string' ? raw.effort : null,
+    ...(typeof raw.targetServerId === 'string' ? { serverId: raw.targetServerId } : {}),
+    ...(typeof raw.targetServerName === 'string' ? { serverName: raw.targetServerName } : {}),
   };
 }

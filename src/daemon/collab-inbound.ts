@@ -1262,7 +1262,8 @@ export async function handleCollabHistoryRequestFrame(
     return false;
   }
   const session = matches[0]!;
-  if (!isEligibleCollabTargetSession({ name: session.name, role: session.role, label: session.label })) {
+  const allowSubHistory = raw.includeSubSessions === true && session.name.startsWith('deck_sub_');
+  if (!allowSubHistory && !isEligibleCollabTargetSession({ name: session.name, role: session.role, label: session.label })) {
     sendCollabHistoryError(
       serverLink,
       correlationId,

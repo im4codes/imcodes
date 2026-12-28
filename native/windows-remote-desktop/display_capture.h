@@ -174,6 +174,42 @@ struct DisplayInfo {
   std::vector<DisplayMode> modes;
 };
 
+enum class ExternalCaptureWaitAction {
+  kCheckStopOnly,
+  kWaitFrameEvent,
+  kSleepRetry,
+};
+
+// Pure state machine used by ExternalCaptureLoop to grab the initial frame
+// immediately after opening a new shared texture without blocking on
+// frame_event, while keeping retries rate-limited until the first broadcast.
+class ExternalInitialFrameController {
+ public:
+  [[nodiscard]] bool needs_initial_frame() const noexcept {
+    return needs_initial_frame_;
+  }
+
+  void OnTextureOpened() noexcept { needs_initial_frame_ = true; }
+  void OnReset() noexcept { needs_initial_frame_ = false; }
+  void OnFrameBroadcast() noexcept { needs_initial_frame_ = false; }
+
+  [[nodiscard]] ExternalCaptureWaitAction NextPreAcquireWait(
+      bool has_frame_event) const noexcept {
+    if (needs_initial_frame_) {
+      return ExternalCaptureWaitAction::kCheckStopOnly;
+    }
+    return has_frame_event ? ExternalCaptureWaitAction::kWaitFrameEvent
+                           : ExternalCaptureWaitAction::kSleepRetry;
+  }
+
+  [[nodiscard]] bool ShouldSleepAfterFailure() const noexcept {
+    return needs_initial_frame_;
+  }
+
+ private:
+  bool needs_initial_frame_ = false;
+};
+
 std::vector<DisplayInfo> EnumerateDisplays();
 std::string DisplaySourceKey(const DisplayInfo& display);
 // Windows exposes per-source DPI through DisplayConfig device-info packets.

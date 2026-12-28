@@ -45,6 +45,7 @@ import {
   formatActiveVoiceServiceLabel,
   formatRemoteVoiceFallbackReason,
   getActiveVoiceServiceFrom,
+  getPendingFallbackDrainBudgetMsFrom,
   isIosNativePlatform,
   subscribeActiveVoiceServiceFrom,
   type ActiveVoiceServiceInfo,
@@ -96,16 +97,22 @@ import { SkillSparkIcon } from '../chat-path-actions.js';
 import { ChatMachinePresenceContext } from '../chat-machine-presence.js';
 import { resolveMachineReferenceMachine } from '../remote-desktop-open.js';
 import {
+  COMPOSER_CARET_ANCHOR,
+  COMPOSER_TOKEN_KIND_ATTR,
   COMPOSER_TOKEN_RAW_ATTR,
   appendComposerSegmentNodes,
   computeAtomicTokenDeletion,
   computeTokenCaretJump,
+  ensureComposerTokenCaretAnchors,
   expandSelectionToTokenBoundaries,
   findClosestComposerTokenElement,
   isComposerTokenElement,
+  logicalOffsetToDomTextOffset,
   needsComposerTokenDomSync,
   rangeIntersectsComposerToken,
   renderTextIntoComposerElement,
+  resolveAdjacentTokenTextPoint,
+  stripComposerCaretAnchors,
   type ComposerMachinePresence,
   type ComposerTokenRenderOptions,
 } from '../util/composer-inline-tokens.js';
@@ -123,6 +130,7 @@ import { FS_SESSION_ROOT_PATH } from '../../../src/shared/transport/fs.js';
 import { CURSOR_HEADLESS_MODEL_IDS } from '../../../src/shared/models/options.js';
 import { QuickAgentDelegationDialog, type QuickAgentDelegationCandidate } from './QuickAgentDelegationDialog.js';
 import { getActiveCssZoom, UI_SCALE_EVENT } from '../ui-scale.js';
+import { clientPointToRectSpace, resolveCssZoomMetrics } from '../remote-desktop-coords.js';
 import {
   applyContentEditableCaretTarget,
   placeContentEditableCaretAtPoint,
@@ -136,6 +144,26 @@ import { filterCollabServers, useCollabServers, type CollabServerOption } from '
 import { buildServerComposerReference } from '@shared/server-reference.js';
 import { matchInlineServerTrigger, stripInlineServerTrigger } from '../util/server-trigger.js';
 import { buildServerSendExtra } from '../util/server-send.js';
+import {
+  QUICK_COLLAB_LIMITS,
+  QUICK_COLLAB_SEND_STATUS,
+  buildQuickCollabAllComposerReference,
+  buildQuickCollabComposerReference,
+  isQuickCollabAllMarker,
+  isQuickCollabSubSessionKey,
+  parseLeadingQuickCollabMentions,
+  resolveQuickCollabMainSessionDisplayName,
+  sanitizeQuickCollabAlias,
+  type QuickCollabAgentDto,
+} from '@shared/quick-collab-agents.js';
+import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
+import {
+  QUICK_COLLAB_OPEN_MANAGER_EVENT,
+  useQuickCollabAgents,
+} from '../hooks/useQuickCollabAgents.js';
+import { sendQuickCollabMessage } from '../api/quick-collab.js';
+import { buildQuickCollabSendExtra } from '../util/quick-collab-send.js';
+import { QuickCollabAgentsModal } from './QuickCollabAgentsModal.js';
 import {
   formatOtherGroupBadge,
   type GroupedMachineSearchResult,
@@ -209,10 +237,13 @@ import { PREF_KEY_AUTO_DICTATE_ON_FOCUS, PREF_KEY_P2P_COMBO_CONFIRM_SKIP, p2pSes
 import { VoiceMicIcon, type VoiceMicVisualMode } from './ActionIcons.js';
 import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p-config-pref.js';
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
+import { getPrimaryRelayOrigin, normalizeRelayOrigin } from '../multi-relay.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import { ComposerAttachmentBadge } from './ComposerAttachmentBadge.js';
-import { forgetAttachmentPreview, rememberAttachmentPreview } from '../attachment-preview-cache.js';
+import { forgetAttachmentPreview, getAttachmentPreviewScopeKey, rememberAttachmentPreview } from '../attachment-preview-cache.js';
+import { buildTargetAccountKey, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 import { safeSessionStorageGetItem, safeSessionStorageRemoveItem, safeSessionStorageSetItem } from '../local-storage-quota.js';
 import { attachmentDownloadId } from '../attachment-refs.js';
 import { formatTransferBytes, formatTransferDuration } from '../util/transfer-format.js';
@@ -323,6 +354,7 @@ import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { isDoubaoCliProviderId } from '@shared/doubao-cli.js';
 import { isTraeCliProviderId } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { COPILOT_FALLBACK_MODEL_IDS } from '@shared/copilot-models.js';
 import {
   buildAgentDelegationOrchestrationPrompt,
   isDelegationUnsupportedControlText,
@@ -355,6 +387,8 @@ const VOICE_HOLD_SLIDE_MAX_PX = 84;
 const VOICE_HOLD_START_TIMEOUT_MS = 10_000;
 const VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS = 2500;
 const VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS = 30_000;
+const VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS = 20_000; // Minimum local PCM finalize headroom on remote fallback.
+const VOICE_HOLD_MAX_FALLBACK_FINALIZE_DRAIN_MS = 48_000; // Covers PC App 46s Qwen finalize ceiling + 2s slack.
 const VOICE_HOLD_ORPHANED_DRAIN_MS = 28_000; // Allow the remote HTTP ASR final tail before a re-tap intervenes.
 const VOICE_HOLD_DROP_ANIMATION_MS = 300;
 export const VOICE_HOLD_COMPOSER_CLEARANCE_GAP_PX = 16;
@@ -1071,6 +1105,8 @@ interface Props {
   onSuccessToast?: (message: string) => void;
   /** Open/focus the Task Console (e.g. after dispatching an OpenSpec delivery to Brain). */
   onOpenTaskConsole?: () => void;
+  /** Jump to or open a target session/sub-session when clicking an `@Agent` capsule. */
+  onCollabJump?: (target: CollabJumpTarget) => void;
   /** Called when stop is confirmed — immediately removes tab from state. */
   onStopProject?: (project: string) => void;
   /** Called when Rename is selected in the menu. */
@@ -1180,6 +1216,8 @@ interface Props {
   }>;
   /** Server ID — required for file upload. */
   serverId?: string;
+  /** Target external relay origin (`null` for primary relay), independent of live WS readiness. */
+  externalRelayOrigin?: string | null;
   /** Current server display name (used for Agent Host label in ^ picker). */
   serverName?: string | null;
   /** Open a controlled node's Remote Desktop workspace/window. */
@@ -1210,6 +1248,8 @@ interface Props {
   compact?: boolean;
   /** Whether this full control surface is the active keyboard target for window-level shortcuts. */
   keyboardActive?: boolean;
+  /** Monotonic nonce incremented by the owning pane's `@all` capsule to open this composer's quick-collab manager only. */
+  quickCollabOpenNonce?: number;
   /** Notifies parent when the quick input panel opens/closes. */
   onQuickOpenChange?: (open: boolean) => void;
   /** Notifies parent when any floating overlay/dropdown is open. */
@@ -2172,10 +2212,22 @@ function renumberAttachments(list: ComposerAttachmentRecord[]): ComposerAttachme
   return list.map((entry, index) => ({ ...entry, seq: index + 1 }));
 }
 
-function buildComposerDraftScope(activeSession: SessionInfo | null, subSessionId?: string): string | null {
-  if (subSessionId && subSessionId.trim()) return `sub:${subSessionId.trim()}`;
-  if (activeSession?.name?.trim()) return `session:${activeSession.name.trim()}`;
-  return null;
+function buildComposerDraftScope(
+  activeSession: SessionInfo | null,
+  subSessionId?: string,
+  serverId?: string | null,
+  externalRelayOrigin?: string | null,
+): string | null {
+  const sessionScope = subSessionId && subSessionId.trim()
+    ? `sub:${subSessionId.trim()}`
+    : (activeSession?.name?.trim() ? `session:${activeSession.name.trim()}` : null);
+  if (!sessionScope) return null;
+  const trimmedServerId = serverId?.trim() ?? '';
+  const normalizedRelay = externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null;
+  const prefix = normalizedRelay
+    ? `relay:${normalizedRelay}:${trimmedServerId}`
+    : trimmedServerId;
+  return prefix ? `${prefix}:${sessionScope}` : sessionScope;
 }
 
 function buildPastedTextFileName(now = new Date()): string {
@@ -2320,7 +2372,7 @@ export function readComposerElementText(
   let hasContentBeforeBlock = false;
   const walk = (node: Node) => {
     if (node.nodeType === Node.TEXT_NODE) {
-      const value = node.textContent ?? '';
+      const value = stripComposerCaretAnchors(node.textContent ?? '');
       if (!preserveEditingLines) {
         parts.push(value);
         return;
@@ -2416,7 +2468,7 @@ function measureComposerOffsetAtPoint(
     if (stopped) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const full = node.textContent ?? '';
-      const slice = node === targetNode ? full.slice(0, targetOffset) : full;
+      const slice = stripComposerCaretAnchors(node === targetNode ? full.slice(0, targetOffset) : full);
       if (pendingBlockBreak && slice.length > 0) {
         length += 1;
         pendingBlockBreak = false;
@@ -2585,15 +2637,18 @@ function resolveComposerBoundaryAtOffset(
     if (resolved) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const textNode = node as Text;
-      const len = textNode.textContent?.length ?? 0;
+      const raw = textNode.textContent ?? '';
+      const clean = stripComposerCaretAnchors(raw);
+      const len = clean.length;
+      if (len === 0) return;
       if (pendingBlockBreak && len > 0) {
         if (remaining > 0) remaining -= 1;
         pendingBlockBreak = false;
         hasContentBeforeBlock = false;
       }
-      if (len > 0) hasContentBeforeBlock = true;
+      hasContentBeforeBlock = true;
       if (remaining <= len) {
-        resolved = { kind: 'text', node: textNode, offset: remaining };
+        resolved = { kind: 'text', node: textNode, offset: logicalOffsetToDomTextOffset(raw, remaining) };
         return;
       }
       remaining -= len;
@@ -2611,11 +2666,17 @@ function resolveComposerBoundaryAtOffset(
       }
       if (tokenRaw.length > 0) hasContentBeforeBlock = true;
       if (remaining === 0) {
-        resolved = { kind: 'before', node: element };
+        const adjBefore = resolveAdjacentTokenTextPoint(element, 'before');
+        resolved = adjBefore
+          ? { kind: 'text', node: adjBefore.node, offset: adjBefore.offset }
+          : { kind: 'before', node: element };
         return;
       }
       if (remaining <= tokenRaw.length) {
-        resolved = { kind: 'after', node: element };
+        const adjAfter = resolveAdjacentTokenTextPoint(element, 'after');
+        resolved = adjAfter
+          ? { kind: 'text', node: adjAfter.node, offset: adjAfter.offset }
+          : { kind: 'after', node: element };
         return;
       }
       remaining -= tokenRaw.length;
@@ -2994,7 +3055,7 @@ function isComposerBlockTag(tagName: string): boolean {
 
 function hasVisibleComposerNodeContent(node: Node): boolean {
   if (node.nodeType === Node.TEXT_NODE) {
-    return (node.textContent ?? '').length > 0;
+    return stripComposerCaretAnchors(node.textContent ?? '').length > 0;
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return false;
   const element = node as HTMLElement;
@@ -3572,7 +3633,7 @@ const MODEL_STORAGE_KEY = 'imcodes-model';
 const QWEN_MODEL_STORAGE_KEY = 'imcodes-qwen-model';
 const CODEX_MODELS: CodexModelChoice[] = [...CODEX_MODEL_IDS];
 const CURSOR_HEADLESS_MODEL_SUGGESTIONS = [...CURSOR_HEADLESS_MODEL_IDS] as const;
-const COPILOT_SDK_MODEL_SUGGESTIONS = ['gpt-5.4', 'gpt-5.4-mini'] as const;
+const COPILOT_SDK_MODEL_SUGGESTIONS = [...COPILOT_FALLBACK_MODEL_IDS] as const;
 const MUSE_SDK_MODEL_SUGGESTIONS = ['muse-spark-1.3', 'muse-spark', 'muse-wonder', 'muse-fast'] as const;
 const AGY_SDK_MODEL_SUGGESTIONS = [...AGY_MODEL_IDS] as const;
 const P2P_BASE_MODES = ['solo', 'audit', 'review', 'plan', 'brainstorm', 'discuss', P2P_CONFIG_MODE] as const;
@@ -4147,7 +4208,11 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, quickCollabOpenNonce, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+  const [quickCollabModalOpen, setQuickCollabModalOpen] = useState(false);
+  const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(false);
+  const [quickCollabHasLeadingTargets, setQuickCollabHasLeadingTargets] = useState(false);
+  const quickCollabInFlightKeysRef = useRef<Set<string>>(new Set());
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
   latestActiveSessionRef.current = activeSession;
   const resolveLiveSession = useCallback(
@@ -4278,6 +4343,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const editingText = readComposerElementText(el, { preserveEditingLines: true });
     const renderOpts = composerTokenRenderOptionsRef.current;
     if (!needsComposerTokenDomSync(el, editingText, renderOpts)) {
+      if (el.querySelector(`[${COMPOSER_TOKEN_RAW_ATTR}]`) && ensureComposerTokenCaretAnchors(el)) {
+        const liveSel = getComposerSelectionOffsets(el);
+        if (liveSel && liveSel.start === liveSel.end) {
+          setComposerCaretOffset(el, liveSel.start);
+        }
+      }
       return false;
     }
     const liveSel = getComposerSelectionOffsets(el);
@@ -4339,6 +4410,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setActiveVoiceService(info);
       if (info && (voiceHoldActiveRef.current || voiceHoldTxRef.current !== null)) {
         setVoiceHoldService(info);
+        if (info.isFallback && voiceHoldTxRef.current?.phase === 'draining') {
+          const pendingFallbackBudget = getPendingFallbackDrainBudgetMsFrom(VoiceInput);
+          const fallbackBudget = pendingFallbackBudget !== null
+            ? pendingFallbackBudget + 2_000
+            : VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS;
+          voiceHoldTxRef.current.extendDrainForFallback?.(fallbackBudget);
+        }
       }
     });
   }, []);
@@ -4534,6 +4612,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     drainStartedAt: number | null;
     interruptDrain: (() => void) | null;
     shrinkDrainToFailed: (() => void) | null;
+    extendDrainForFallback: ((budgetMs?: number) => void) | null;
+    fallbackDrainTargetMs: number;
   } | null>(null);
   const composerDraftScopeRef = useRef<string | null>(null);
   const voiceHoldLiveAudioRef = useRef(false);
@@ -4847,6 +4927,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const onSnapshot = (event: Event) => {
       const detail = (event as CustomEvent).detail;
       if (detail?.authoritative === false) return;
+      if (detail?.serverId && detail.serverId !== serverId) return;
       if (detail?.scopeReset || detail?.authorityUnavailable) {
         setTaskPairReferences([]);
         clearButtonPickerSelection('task_pair');
@@ -4854,7 +4935,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setTaskPairQuery('');
         return;
       }
-      if (detail?.serverId && detail.serverId !== serverId) return;
       setTaskPairReferences(openTaskPairReferences(detail));
     };
     window.addEventListener('supervision:task-pairs', onSnapshot);
@@ -4915,6 +4995,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     closeCloudDocPicker();
   }, [serverId, activeSession?.name, closeCloudDocPicker]);
+  const cloudDocPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const cloudDocMatchedWs = ws && doesWsMatchTarget(ws, serverId, cloudDocPropRelayOrigin) ? ws : null;
+  const cloudDocRelayOrigin = cloudDocPropRelayOrigin !== undefined
+    ? cloudDocPropRelayOrigin
+    : (cloudDocMatchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(cloudDocMatchedWs.getExternalRelayOrigin()) : null);
+  const cloudDocAccountUserId = !cloudDocRelayOrigin ? cloudDocMatchedWs?.getExplicitAccountUserId?.() : undefined;
   useEffect(() => {
     if (!cloudDocPickerOpen || !activeSession) {
       cloudDocInitialAbortRef.current?.abort();
@@ -4926,7 +5014,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     cloudDocInitialAbortRef.current = controller;
     setCloudDocLoading(true);
     setCloudDocError(null);
-    void listCloudDocsApi({ allFolders: true, signal: controller.signal })
+    void listCloudDocsApi({
+      allFolders: true,
+      signal: controller.signal,
+      ...(cloudDocAccountUserId !== undefined ? { accountUserId: cloudDocAccountUserId } : {}),
+    })
       .then((res) => {
         if (controller.signal.aborted || !mountedRef.current) return;
         const normalized = normalizeCloudDocReferences(res);
@@ -4947,7 +5039,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         cloudDocInitialAbortRef.current = null;
       }
     };
-  }, [cloudDocPickerOpen, serverId, activeSession?.name]);
+  }, [cloudDocPickerOpen, serverId, activeSession?.name, cloudDocAccountUserId]);
   useEffect(() => {
     if (!cloudDocPickerOpen || !activeSession) {
       cloudDocSearchAbortRef.current?.abort();
@@ -4969,7 +5061,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const timer = setTimeout(() => {
       if (controller.signal.aborted || !mountedRef.current) return;
       setCloudDocLoading(true);
-      void listCloudDocsApi({ allFolders: true, search: trimmed, signal: controller.signal })
+      void listCloudDocsApi({
+        allFolders: true,
+        search: trimmed,
+        signal: controller.signal,
+        ...(cloudDocAccountUserId !== undefined ? { accountUserId: cloudDocAccountUserId } : {}),
+      })
         .then((res) => {
           if (controller.signal.aborted || !mountedRef.current) return;
           const normalized = normalizeCloudDocReferences(res);
@@ -4992,7 +5089,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         cloudDocSearchAbortRef.current = null;
       }
     };
-  }, [cloudDocPickerOpen, cloudDocQuery, serverId, activeSession?.name]);
+  }, [cloudDocPickerOpen, cloudDocQuery, serverId, activeSession?.name, cloudDocAccountUserId]);
   const filteredCloudDocs = useMemo(
     () => filterCloudDocReferences(cloudDocItems, cloudDocQuery),
     [cloudDocItems, cloudDocQuery],
@@ -5699,6 +5796,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   });
   const publishComposerText = useCallback((text: string) => {
     onComposerTextChange?.(text);
+    const hasLeading = Boolean(text && text.trimStart().startsWith('@') && !text.trimStart().startsWith('@@'));
+    setQuickCollabHasLeadingTargets((prev) => (prev === hasLeading ? prev : hasLeading));
   }, [onComposerTextChange]);
   publishComposerTextRef.current = publishComposerText;
   // History navigation state
@@ -5711,13 +5810,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const activeSessionIncognito = isIncognitoSession(activeSession)
     || (activeSession?.name ? isIncognitoTimelineSession(serverId ?? null, activeSession.name) : false);
   activeSessionIncognitoRef.current = activeSessionIncognito;
-  const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId);
+  const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
+    ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
+    : undefined;
+  const matchedWs = ws && doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) ? ws : null;
+  const matchedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
+    ? normalizedPropRelayOrigin
+    : (matchedWs ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin?.() ?? null) : null);
+  const attachmentPreviewTargetKey = buildTargetAccountKey(matchedExternalRelayOrigin, serverId, activeSession?.name);
+  const lastMatchedAttachmentAccountRef = useRef<StickyTargetAccountEntry | null>(null);
+  const {
+    accountUserId: attachmentPreviewAccountUserId,
+    resolved: attachmentPreviewAccountResolved,
+  } = resolveStickyTargetAccountUserId(lastMatchedAttachmentAccountRef, {
+    targetKey: attachmentPreviewTargetKey,
+    ws,
+    matchedWs,
+  });
+  const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId, serverId, matchedExternalRelayOrigin);
   composerDraftScopeRef.current = composerDraftScope;
   const composerPasteServerIdRef = useRef<string | null>(null);
   composerPasteServerIdRef.current = serverId ?? null;
   const composerPasteSessionNameRef = useRef<string | null>(null);
   composerPasteSessionNameRef.current = activeSession?.name ?? null;
-  const composerPasteOwnerKey = `${String(getFileRelayUser() ?? '')}\0${serverId ?? ''}\0${activeSession?.name ?? ''}\0${composerDraftScope ?? ''}\0${activeSessionIncognito ? '1' : '0'}`;
+  const composerPasteOwnerKey = `${String(getFileRelayUser() ?? '')}\0${matchedExternalRelayOrigin ?? ''}\0${serverId ?? ''}\0${activeSession?.name ?? ''}\0${composerDraftScope ?? ''}\0${activeSessionIncognito ? '1' : '0'}`;
   const composerPasteOwnerKeyRef = useRef<string>(composerPasteOwnerKey);
   const composerPasteEpochRef = useRef<number>(0);
   if (composerPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
@@ -5737,16 +5853,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const attachmentDraftKeyRef = useRef<string | null>(attachmentDraftKey);
   attachmentDraftKeyRef.current = attachmentDraftKey;
   const skillDraftKey = !activeSessionIncognito && composerDraftScope
-    ? `rcc_draft_skills_${serverId ? `${serverId}:` : ''}${composerDraftScope}`
+    ? `rcc_draft_skills_${composerDraftScope}`
     : null;
-  const mountedSkillsContextKey = `${serverId ?? ''}\0${composerDraftScope ?? activeSession?.name ?? ''}\0${activeSessionIncognito ? 'incognito' : 'persisted'}`;
+  const mountedSkillsContextKey = `${matchedExternalRelayOrigin ?? ''}\0${serverId ?? ''}\0${composerDraftScope ?? activeSession?.name ?? ''}\0${activeSessionIncognito ? 'incognito' : 'persisted'}`;
   const mountedRef = useRef(true);
   const composerUploadKey = composerDraftScope ? `composer:${composerDraftScope}` : 'composer:global';
   // A voice notepad's local draft is kept per session exactly like the
   // composer's own draft (main sessions and sub-sessions alike), and per
-  // server, so two servers' same-named sessions never share one.
+  // (relay, server), so two servers' same-named sessions never share one.
   const voiceNotepadDraftScope = !activeSessionIncognito && composerDraftScope
-    ? (serverId ? `${serverId}:${composerDraftScope}` : composerDraftScope)
+    ? composerDraftScope
     : null;
   const [hasVoiceNotepadDraft, setHasVoiceNotepadDraft] = useState(false);
   useEffect(() => {
@@ -5812,6 +5928,61 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // server/account transitions never reuse the previous machine's or account's transport default.
   const r2RelayAvailable = isServerR2RelayEnabled();
   const currentRelayUserId = getFileRelayUser();
+  const quickCollabExternalRelayOrigin = matchedExternalRelayOrigin;
+  const quickCollabExplicitAccountUserId = matchedWs?.getExplicitAccountUserId?.();
+  const quickCollabAccountScope = quickCollabExplicitAccountUserId !== undefined
+    ? (quickCollabExplicitAccountUserId ?? currentRelayUserId)
+    : currentRelayUserId;
+  const quickCollabPrimaryOrigin = getPrimaryRelayOrigin();
+  const quickCollabRelayCacheScope = quickCollabExternalRelayOrigin ?? quickCollabPrimaryOrigin;
+  const quickCollabAvailable = activeSession?.agentType !== 'shell'
+    && activeSession?.agentType !== 'script'
+    && Boolean(serverId)
+    && Boolean(activeSession?.name)
+    && !quickCollabExternalRelayOrigin
+    && Boolean(quickCollabAccountScope);
+  const quickCollabWindowKey = quickCollabAvailable
+    ? `${quickCollabRelayCacheScope}\0${quickCollabAccountScope ?? ''}\0${serverId ?? ''}\0${activeSession?.name ?? ''}`
+    : '';
+  const liveQuickCollabWindowKeyRef = useRef(quickCollabWindowKey);
+  liveQuickCollabWindowKeyRef.current = quickCollabWindowKey;
+  const liveDraftKeyRef = useRef(draftKey);
+  liveDraftKeyRef.current = draftKey;
+  const quickCollab = useQuickCollabAgents(matchedWs, serverId, activeSession?.name, {
+    accountScope: quickCollabAccountScope,
+    ...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {}),
+    relayOrigin: quickCollabExternalRelayOrigin,
+    relayCacheScope: quickCollabRelayCacheScope,
+    enabled: quickCollabAvailable,
+  });
+  useEffect(() => {
+    if (!quickCollabAvailable && quickCollabModalOpen) {
+      setQuickCollabModalOpen(false);
+    }
+  }, [quickCollabAvailable, quickCollabModalOpen]);
+  const lastQuickCollabOpenNonceRef = useRef<number>(quickCollabOpenNonce ?? 0);
+  useEffect(() => {
+    const next = quickCollabOpenNonce ?? 0;
+    if (next <= lastQuickCollabOpenNonceRef.current) return;
+    lastQuickCollabOpenNonceRef.current = next;
+    if (quickCollabAvailable) setQuickCollabModalOpen(true);
+  }, [quickCollabAvailable, quickCollabOpenNonce]);
+  useEffect(() => {
+    if (!quickCollabAvailable || typeof window === 'undefined') return undefined;
+    const onOpenManager = (event: Event) => {
+      if (keyboardActive === false) return;
+      const detail = (event as CustomEvent<{ serverId?: string; sessionName?: string; externalRelayOrigin?: string | null } | undefined>).detail;
+      if (detail?.serverId !== undefined && detail.serverId !== serverId) return;
+      if (detail?.sessionName !== undefined && detail.sessionName !== activeSession?.name) return;
+      if (detail?.externalRelayOrigin !== undefined) {
+        const expected = detail.externalRelayOrigin ? normalizeRelayOrigin(detail.externalRelayOrigin) : null;
+        if (expected !== matchedExternalRelayOrigin) return;
+      }
+      setQuickCollabModalOpen(true);
+    };
+    window.addEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, onOpenManager);
+    return () => window.removeEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, onOpenManager);
+  }, [activeSession?.name, keyboardActive, matchedExternalRelayOrigin, quickCollabAvailable, serverId]);
   const currentUploadChoiceScope: UploadScope = {
     userId: currentRelayUserId,
     serverId: serverId ?? null,
@@ -6325,9 +6496,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [activeSession?.name, connected, serverId, ws]);
 
   useEffect(() => {
-    if (!ws) return;
+    if (!ws || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
     return ws.onMessage((msg) => {
       if (!activeSession || effectiveRuntimeType !== 'transport') return;
+      if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
       if (msg.type === TRANSPORT_MSG.CHAT_APPROVAL && msg.sessionId === activeSession.name) {
         setPendingTransportApproval({
           sessionId: msg.sessionId,
@@ -6349,7 +6521,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ));
       }
     });
-  }, [activeSession, effectiveRuntimeType, ws]);
+  }, [activeSession, effectiveRuntimeType, normalizedPropRelayOrigin, serverId, ws]);
 
   // Auto-sync model selector with detected model from terminal/ctx
   // Detection is the real-time truth — always override the selector
@@ -6585,7 +6757,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? activeSession!.agentType
     : null;
   const dynamicTransportModels = useTransportModels(
-    ws,
+    matchedWs,
     dynamicModelsAgentType,
     activeSession && CUSTOM_PROVIDER_SDK_AGENT_TYPES.has(activeSession.agentType)
       ? activeSession.ccPreset
@@ -6999,6 +7171,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const sessionName = activeSession?.name;
     if (!ws || !sessionName) return;
     const handleRealtimeQueueMessage = (msg: ServerMessage) => {
+      if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
       const applyRealtimeQueueSnapshot = (payload: Record<string, unknown>, snapshotSessionName: string): boolean => {
         if (snapshotSessionName !== sessionName || !hasTransportPendingSyncSnapshot(payload)) return false;
         const current = realtimeQueueStateRef.current;
@@ -7377,7 +7550,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     };
     return ws.onMessage(handleRealtimeQueueMessage);
-  }, [activeSession?.name, onRemoveOptimisticMessage, showAppendSuccessNotice, showSendWarning, transportQueueAppendFailedLabel, ws]);
+  }, [activeSession?.name, normalizedPropRelayOrigin, onRemoveOptimisticMessage, serverId, showAppendSuccessNotice, showSendWarning, transportQueueAppendFailedLabel, ws]);
 
   // Reset P2P mode, delegation target, and pending combo confirmation across server/session context changes
   useEffect(() => { setP2pMode('solo'); setP2pOpen(false); }, [mountedSkillsContextKey]);
@@ -8544,8 +8717,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertAliasMarkerAtCaret(name);
-    if (el) syncComposerTokenDom(el);
+    if (el) {
+      syncComposerTokenDom(el);
+      ensureComposerTokenCaretAnchors(el);
+    }
     const nextText = el ? readComposerElementText(el) : '';
+    if (el) {
+      setComposerCaretOffset(el, nextText.length);
+    }
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
@@ -8600,19 +8779,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ? text.replace(TRAILING_AT_TRIGGER_RE, '')
       : stripInlineServerTrigger(text);
     const nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
-    if (el) writeComposerManualText(el, nextText);
+    if (el) {
+      writeComposerManualText(el, nextText);
+      focusComposerForTyping();
+      setComposerCaretOffset(el, nextText.length);
+    }
     setHasText(true);
     publishComposerText(nextText);
-    try {
-      const sel = window.getSelection();
-      const selRange = document.createRange();
-      selRange.selectNodeContents(el!);
-      selRange.collapse(false);
-      sel?.removeAllRanges();
-      sel?.addRange(selRange);
-    } catch { /* jsdom lacks Selection API */ }
     return nextText;
-  }, [applyButtonPickerInsertion, publishComposerText, replaceComposerRange, resolveTriggerReplaceRange]);
+  }, [applyButtonPickerInsertion, focusComposerForTyping, publishComposerText, replaceComposerRange, resolveTriggerReplaceRange]);
 
   const insertTaskPairReference = useCallback((
     title: string,
@@ -8706,8 +8881,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       focusComposerForTyping({ moveCursorToEnd: true });
     }
     insertMachineMarkerAtCaret(nodeId, displayName, refOptions);
-    if (el) syncComposerTokenDom(el);
+    if (el) {
+      syncComposerTokenDom(el);
+      ensureComposerTokenCaretAnchors(el);
+    }
     const nextText = el ? readComposerElementText(el) : '';
+    if (el) {
+      setComposerCaretOffset(el, nextText.length);
+    }
     setHasText(!!nextText.trim());
     publishComposerText(nextText);
     syncMobileComposerMetrics();
@@ -9472,11 +9653,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // contrast to the generic dispatch above. Reuses the plain cross-session send.
   // The change is now always known per-row (passed in by the Execute button).
   const dispatchOpenSpecExecution = useCallback((target: string, changeNameArg: string) => {
-    if (!ws || !openSpecChangesPath || !changeNameArg) return;
+    if (!ws || !openSpecChangesPath || !changeNameArg || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return;
     const reference = toComposerReference(`${openSpecChangesPath}/${changeNameArg}`);
     const prompt = t('openspec.implement_prompt', { reference });
     ws.sendSessionMessage(target, prompt);
-  }, [ws, openSpecChangesPath, toComposerReference, t]);
+  }, [ws, serverId, normalizedPropRelayOrigin, openSpecChangesPath, toComposerReference, t]);
 
   // Build the per-change Execute dropdown content. Same dispatch/set-default/
   // clear menu the global footer used to render, but the change is bound per
@@ -9601,7 +9782,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     config: P2pSavedConfig,
     options?: { awaitAck?: boolean },
   ): Promise<P2pConfigPersistResult> => {
-    if (!ws || !canSharedSessionSend) return Promise.resolve({ ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
+    if (!ws || !canSharedSessionSend || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
+      return Promise.resolve({ ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
+    }
     const requestId = globalThis.crypto?.randomUUID?.() ?? `p2p-config-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const awaitAck = options?.awaitAck !== false;
     if (!awaitAck) {
@@ -9623,7 +9806,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         resolvePendingP2pConfigSave(requestId, { ok: false, error: P2P_CONFIG_ERROR.SAVE_TIMEOUT });
       }
     });
-  }, [canSharedSessionSend, resolvePendingP2pConfigSave, ws]);
+  }, [canSharedSessionSend, normalizedPropRelayOrigin, resolvePendingP2pConfigSave, serverId, ws]);
 
   const handleP2pDropdownRoundsChange = useCallback((nextRounds: number) => {
     const cfg: P2pSavedConfig = sanitizeP2pSavedConfig({
@@ -9991,6 +10174,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!isShellLike) {
       Object.assign(extra, buildMachineSendExtra(composerBody, machineAll, liveSelectedTargetMachine));
       Object.assign(extra, buildServerSendExtra(composerBody, collabServers));
+      if (quickCollabAvailable) Object.assign(extra, buildQuickCollabSendExtra(composerBody, quickCollab.agents));
     }
     return {
       text,
@@ -9998,7 +10182,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ...(isRawSlashControl && hasMountedSkills ? { preservesMountedSkills: true } : {}),
       ...(delegation ? { delegation } : {}),
     };
-  }, [activeSession, agentSkills, aliasAll, aliasError, aliasLoaded, collabServers, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, attachments, mountedSkills, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
+  }, [activeSession, agentSkills, aliasAll, aliasError, aliasLoaded, collabServers, isShellLike, liveSelectedTargetMachine, machineAll, quickCollab.agents, applySavedP2pConfigSelection, attachments, mountedSkills, pendingDelegateTarget, executionRouting.enabled, executionRouting.templateSessionName, executionRouting.limits, i18n?.language, onRemoveQuote, onRemoveTaskQuote, p2pExcludeSameType, p2pMode, p2pSavedConfig, quotes, refetchAliases, rootSession, sessions, showSendWarning, subSessions, t, taskQuote]);
 
   const buildModeOnlySendPayload = useCallback((rawText: string, modeOverride?: string): PendingSendPayload | null => {
     const text = rawText.trim();
@@ -10036,9 +10220,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!isShellLike) {
       Object.assign(extra, buildMachineSendExtra(cleanText, machineAll, liveSelectedTargetMachine));
       Object.assign(extra, buildServerSendExtra(cleanText, collabServers));
+      if (quickCollabAvailable) Object.assign(extra, buildQuickCollabSendExtra(cleanText, quickCollab.agents));
     }
     return { text: cleanText, extra };
-  }, [activeSession, aliasAll, aliasError, aliasLoaded, collabServers, isShellLike, liveSelectedTargetMachine, machineAll, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
+  }, [activeSession, aliasAll, aliasError, aliasLoaded, collabServers, isShellLike, liveSelectedTargetMachine, machineAll, quickCollab.agents, applySavedP2pConfigSelection, i18n?.language, p2pExcludeSameType, p2pMode, p2pSavedConfig, refetchAliases, sessions, showSendWarning, subSessions, t]);
 
   const makeCommandId = useCallback(() => (
     globalThis.crypto?.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`
@@ -10046,7 +10231,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const cancelActiveTransportTurn = useCallback((commandId = makeCommandId(), stopQueueIds?: string[]): string | null => {
     if (!activeSession) return null;
-    trackShareCancelCommand(commandId);
+    const cancelAccountUserId = matchedExternalRelayOrigin
+      ? null
+      : (ws?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
+    const cancelScope = {
+      session: activeSession.name,
+      serverId: serverId ?? null,
+      externalRelayOrigin: matchedExternalRelayOrigin ?? null,
+      accountUserId: cancelAccountUserId,
+    };
+    trackShareCancelCommand(commandId, cancelScope);
     const payload = {
       sessionName: activeSession.name,
       commandId,
@@ -10055,33 +10249,42 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
     if (!ws) {
       if (!serverId) return null;
-      void cancelSessionViaHttp(serverId, payload).catch((fallbackErr) => {
+      void cancelSessionViaHttp(
+        serverId,
+        payload,
+        ...(matchedExternalRelayOrigin ? [{ externalRelayOrigin: matchedExternalRelayOrigin }] : []),
+      ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
-        if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
+        if (refusal) notifyShareCancelFailure({ ...refusal, commandId, ...cancelScope });
         console.warn('session.cancel HTTP fallback failed', fallbackErr);
       });
       requestActiveTimelineRefreshAfterUserAction();
       return commandId;
+    }
+    if (!doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
+      return null;
     }
     try {
       ws.sendSessionCommandUrgent('cancel', payload);
       requestActiveTimelineRefreshAfterUserAction();
     } catch (err) {
       if (!serverId) throw err;
-      const explicitAccountUserId = ws.getExplicitAccountUserId?.();
+      const explicitAccountUserId = matchedExternalRelayOrigin ? undefined : ws.getExplicitAccountUserId?.();
       void cancelSessionViaHttp(
         serverId,
         payload,
-        ...(explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : []),
+        ...(matchedExternalRelayOrigin
+          ? [{ externalRelayOrigin: matchedExternalRelayOrigin }]
+          : (explicitAccountUserId !== undefined ? [{ accountUserId: explicitAccountUserId }] : [])),
       ).catch((fallbackErr) => {
         const refusal = shareCancelFailureFromHttpError(fallbackErr);
-        if (refusal) notifyShareCancelFailure({ ...refusal, session: activeSession.name });
+        if (refusal) notifyShareCancelFailure({ ...refusal, commandId, ...cancelScope });
         console.warn('session.cancel HTTP fallback failed', fallbackErr);
       });
       requestActiveTimelineRefreshAfterUserAction();
     }
     return commandId;
-  }, [activeSession, makeCommandId, serverId, ws]);
+  }, [activeSession, makeCommandId, matchedExternalRelayOrigin, normalizedPropRelayOrigin, serverId, ws]);
 
   // Optimistic stop feedback. The cancel command is fire-and-forget on a
   // priority lane (server/daemon never queue it), but the button only flips
@@ -10108,12 +10311,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   // why, and the button is ready for another tap.
   useEffect(() => {
     const onRefused = (event: Event) => {
-      const failedSession = (event as CustomEvent<{ session?: string }>).detail?.session;
-      if (!failedSession || failedSession === activeSession?.name) setStopRequested(false);
+      const detail = (event as CustomEvent<{
+        session?: string;
+        serverId?: string | null;
+        externalRelayOrigin?: string | null;
+        accountUserId?: string | null;
+        shareTargetKey?: string | null;
+      }>).detail;
+      if (!detail || !detail.serverId || detail.serverId !== serverId) return;
+      if (detail.externalRelayOrigin === undefined || (detail.externalRelayOrigin ?? null) !== (matchedExternalRelayOrigin ?? null)) return;
+      const expectedAccountUserId = matchedExternalRelayOrigin
+        ? null
+        : (ws?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
+      if (detail.accountUserId === undefined || (detail.accountUserId ?? null) !== (expectedAccountUserId ?? null)) return;
+      if (activeSession?.sharedState && detail.shareTargetKey === undefined) return;
+      if (detail.shareTargetKey !== undefined) {
+        const currentShareKind = activeSession?.sharedState?.targetKind ?? null;
+        if (currentShareKind === null && detail.shareTargetKey !== null) return;
+        if (currentShareKind !== null && detail.shareTargetKey === null) return;
+      }
+      if (detail.session && detail.session === activeSession?.name) setStopRequested(false);
     };
     window.addEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
     return () => window.removeEventListener(SHARE_CANCEL_FAILED_EVENT, onRefused);
-  }, [activeSession?.name]);
+  }, [activeSession?.name, activeSession?.sharedState, matchedExternalRelayOrigin, serverId, ws]);
 
   const handleStopPress = useCallback((options?: { haptic?: boolean }) => {
     const now = Date.now();
@@ -10222,33 +10443,45 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       onSendFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
       callbacks?.onHttpFailure?.(err);
     };
-    const transport = dispatchSessionSend(ws, serverId, payload, markSendFailed, callbacks?.onHttpSuccess);
+    if (ws && !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
+      markSendFailed(new Error('WebSocket target server mismatch'));
+      return null;
+    }
+    const transport = dispatchSessionSend(
+      ws,
+      serverId,
+      payload,
+      markSendFailed,
+      callbacks?.onHttpSuccess,
+      normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined,
+    );
     callbacks?.onDispatched?.(transport);
     requestActiveTimelineRefreshAfterUserAction();
     return commandId;
-  }, [activeSession, cancelActiveTransportTurn, effectiveRuntimeType, i18n?.language, i18n?.resolvedLanguage, makeCommandId, onSendFailed, serverId, showStopFeedback, ws]);
+  }, [activeSession, cancelActiveTransportTurn, effectiveRuntimeType, i18n?.language, i18n?.resolvedLanguage, makeCommandId, normalizedPropRelayOrigin, onSendFailed, serverId, showStopFeedback, ws]);
 
   // Provider model metadata is authoritative when available. If a persisted
   // effort is no longer supported after switching models, immediately clamp
   // it and tell the daemon so the next turn cannot send an invalid value.
   useEffect(() => {
+    if (keyboardActive === false) return;
     const supported = selectedDynamicModel?.supportedEffortLevels;
     const current = activeSession?.effort as TransportEffortLevel | undefined;
     if (activeSession?.agentType !== 'codex-sdk' || !supported?.length || !current) return;
     const clamped = clampTransportEffort(current, supported);
     if (!clamped || clamped === current) return;
-    const key = `${activeSession.name}:${selectedDynamicModel?.id}:${current}->${clamped}`;
+    const key = `${matchedExternalRelayOrigin ?? ''}:${serverId ?? ''}:${activeSession.name}:${selectedDynamicModel?.id}:${current}->${clamped}`;
     if (effortClampAppliedRef.current === key) return;
     effortClampAppliedRef.current = key;
     sendSessionMessage(`/thinking ${clamped}`);
     showEffortClampNotice(current, clamped);
-  }, [activeSession?.agentType, activeSession?.effort, activeSession?.name, selectedDynamicModel?.id, selectedDynamicModel?.supportedEffortLevels, sendSessionMessage, showEffortClampNotice]);
+  }, [activeSession?.agentType, activeSession?.effort, activeSession?.name, keyboardActive, matchedExternalRelayOrigin, selectedDynamicModel?.id, selectedDynamicModel?.supportedEffortLevels, sendSessionMessage, serverId, showEffortClampNotice]);
 
   const sendQueuedMessageMutation = useCallback((
     type: 'session.edit_queued_message' | 'session.undo_queued_message' | typeof TRANSPORT_QUEUE_COMMANDS.APPEND_MESSAGES,
     payload: Record<string, unknown>,
   ) => {
-    if (!ws || !activeSession) return false;
+    if (!ws || !activeSession || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return false;
     const commandId = globalThis.crypto?.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     ws.send({
       type,
@@ -10257,7 +10490,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ...payload,
     });
     return commandId;
-  }, [activeSession, ws]);
+  }, [activeSession, normalizedPropRelayOrigin, serverId, ws]);
 
   const getUploadSendWarning = useCallback(() => {
     const { uploads } = getComposerUploadSnapshot(composerUploadKey);
@@ -10302,13 +10535,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       || (payload.extra.p2pSessionConfig != null && typeof payload.extra.p2pSessionConfig === 'object')
     );
     const isDelegationSend = Boolean(payload.delegation);
-    const directAppendRequested = effectiveRuntimeType === 'transport'
-      && directAppendMode
+    const isOrdinaryTransportSend = effectiveRuntimeType === 'transport'
       && !isP2pSend
       && !isDelegationSend
       && !isSlashControlCommandText(payload.text);
-    const effectiveSendExtra = directAppendRequested
-      ? { ...payload.extra, deliveryMode: SESSION_SEND_DELIVERY_MODES.APPEND }
+    const directAppendRequested = isOrdinaryTransportSend && directAppendMode;
+    const effectiveSendExtra = isOrdinaryTransportSend
+      ? {
+          ...payload.extra,
+          deliveryMode: directAppendRequested
+            ? SESSION_SEND_DELIVERY_MODES.APPEND
+            : SESSION_SEND_DELIVERY_MODES.QUEUE,
+        }
       : payload.extra;
     const clearComposerState = (clearOpts?: { preserveMountedSkills?: boolean }) => {
       pendingAtTargetsRef.current = [];
@@ -10993,11 +11231,145 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
   stopInlineVoiceRef.current = stopInlineVoice;
 
+  const insertQuickCollabMarker = useCallback((
+    agent: Pick<QuickCollabAgentDto, 'targetServerId' | 'targetSessionKey' | 'effectiveAlias'>,
+    options?: {
+      savedButtonSelection?: SavedPickerSelection | null;
+      activeTrigger?: ActiveButtonTrigger | null;
+      recordedRange?: RecordedInlineTriggerRange | null;
+    },
+  ): string | null => {
+    const marker = buildQuickCollabComposerReference(
+      agent.targetServerId,
+      agent.targetSessionKey,
+      agent.effectiveAlias,
+    );
+    const range = resolveTriggerReplaceRange('at', options?.activeTrigger ?? null, {
+      recorded: options?.recordedRange ?? null,
+    });
+    if (range?.stale) return null;
+    if (range) {
+      return replaceComposerRange(range.start, range.end, marker, {
+        trailingSpace: true,
+        leadingSpaceIfNeeded: false,
+      });
+    }
+    if (options?.savedButtonSelection) {
+      return applyButtonPickerInsertion(marker, options.savedButtonSelection);
+    }
+    const el = divRef.current;
+    const text = el ? readComposerElementText(el) : '';
+    const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+    const nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
+    if (el) {
+      writeComposerManualText(el, nextText);
+      focusComposerForTyping();
+      setComposerCaretOffset(el, nextText.length);
+    }
+    setHasText(true);
+    publishComposerText(nextText);
+    return nextText;
+  }, [applyButtonPickerInsertion, focusComposerForTyping, publishComposerText, replaceComposerRange, resolveTriggerReplaceRange]);
+
   const handleSend = useCallback(() => {
     inlineVoicePolishTokenRef.current += 1;
     suppressAutoDictateUntilBlurRef.current = false;
     if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
       stopInlineVoice({ abort: true, restoreCaret: false });
+    }
+    // Leading `@alias` / canonical `@(server/session)-(alias)` group send:
+    // dispatches directly via POST /api/quick-collab/send?serverId=... without waking current window AI.
+    if (
+      quickCollabAvailable
+      && !editingQueuedMessageId
+      && !pendingDelegateTarget
+      && serverId
+      && activeSession?.name
+    ) {
+      const rawBody = divRef.current ? readComposerElementText(divRef.current).trim() : '';
+      if (rawBody.startsWith('@') && !isSlashControlCommandText(rawBody)) {
+        const parsedMembers = quickCollab.agents.map((a) => ({
+          serverId: a.targetServerId,
+          sessionKey: a.targetSessionKey,
+          kind: a.targetKind,
+          effectiveAlias: a.effectiveAlias,
+          defaultName: a.defaultName,
+        }));
+        const parsedLead = parseLeadingQuickCollabMentions(rawBody, parsedMembers);
+        if (parsedLead.targets.length > 0 && parsedLead.body.length > 0) {
+          if (
+            attachments.length > 0
+            || uploading
+            || (quotes?.length ?? 0) > 0
+            || Boolean(taskQuote)
+            || mountedSkills.length > 0
+          ) {
+            showSendWarning(t('quick_collab.error_unsupported_attachments'));
+            return;
+          }
+          const sentWindowKey = liveQuickCollabWindowKeyRef.current;
+          if (!sentWindowKey || quickCollabInFlightKeysRef.current.has(sentWindowKey)) return;
+          if (parsedLead.targets.length > QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND) {
+            showSendWarning(t('quick_collab.error_too_many_targets', { max: QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND }));
+            return;
+          }
+          quickCollabInFlightKeysRef.current.add(sentWindowKey);
+          const hostServerId = serverId;
+          const hostSessionKey = activeSession.name;
+          const sentDraftKey = draftKey;
+          const sentRawBody = rawBody;
+          const sentWakeHost = quickCollabWakeHost;
+          void sendQuickCollabMessage(
+            {
+              hostServerId,
+              hostSessionKey,
+              body: parsedLead.body,
+              displayText: parsedLead.displayText,
+              ...(parsedLead.isAll ? { all: true } : {}),
+              ...(sentWakeHost ? { wakeHostOnReply: true } : {}),
+              targets: parsedLead.isAll
+                ? []
+                : parsedLead.targets.map((tgt) => ({
+                    serverId: tgt.serverId,
+                    sessionKey: tgt.sessionKey,
+                    alias: tgt.effectiveAlias,
+                  })),
+            },
+            {
+              relayOrigin: quickCollabExternalRelayOrigin,
+              ...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {}),
+            },
+          ).then((res) => {
+            const sameWindow = liveQuickCollabWindowKeyRef.current === sentWindowKey;
+            const currentBody = divRef.current ? readComposerElementText(divRef.current).trim() : '';
+            if (sameWindow && liveDraftKeyRef.current === sentDraftKey && currentBody === sentRawBody) {
+              if (divRef.current) writeComposerManualText(divRef.current, '');
+              lastComposerSelectionRef.current = null;
+              hasTextRef.current = false;
+              setHasText(false);
+              setQuickCollabWakeHost(false);
+              publishComposerText('');
+              if (sentDraftKey) safeSessionStorageRemoveItem(sentDraftKey);
+            }
+            if (!sameWindow) return;
+            clearSendWarning();
+            const failed = res.results.filter((r) => r.status === QUICK_COLLAB_SEND_STATUS.FAILED);
+            const queued = res.results.filter((r) => r.status === QUICK_COLLAB_SEND_STATUS.QUEUED);
+            if (failed.length > 0) {
+              showSendWarning(t('quick_collab.send_partial_failed', { count: failed.length }));
+            } else if (queued.length > 0) {
+              onSuccessToast?.(t('quick_collab.send_queued', { count: queued.length }));
+            }
+          }).catch((err) => {
+            if (liveQuickCollabWindowKeyRef.current === sentWindowKey) {
+              showSendWarning(err instanceof Error ? err.message : t('quick_collab.error_generic'));
+            }
+          }).finally(() => {
+            quickCollabInFlightKeysRef.current.delete(sentWindowKey);
+          });
+          return;
+        }
+      }
     }
     const outcome = requestSend(buildSendPayload(), { clearComposer: true });
     if (outcome === 'rejected' && !inputDisabledRef.current && divRef.current) {
@@ -11011,7 +11383,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         focusComposerForTyping({ moveCursorToEnd: true });
       }
     }
-  }, [buildSendPayload, focusComposerForTyping, requestSend]);
+  }, [activeSession?.name, attachments.length, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
 
   const handleQuickAgentDelegationDispatch = useCallback((input: {
     sessionName: string;
@@ -12473,10 +12845,40 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const remaining = Math.max(0, VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS - elapsed);
               drainTimer = setTimeout(() => resolve('timeout'), remaining);
             };
+            tx.extendDrainForFallback = (budgetMs?: number) => {
+              if (tx.settled || voiceHoldTxRef.current !== tx) return;
+              const targetBudgetMs = Math.min(
+                VOICE_HOLD_MAX_FALLBACK_FINALIZE_DRAIN_MS,
+                Math.max(VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS, budgetMs ?? VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS),
+              );
+              const elapsed = tx.drainStartedAt != null ? Date.now() - tx.drainStartedAt : 0;
+              const currentDeadlineMs = tx.fallbackDrainTargetMs > 0
+                ? tx.fallbackDrainTargetMs
+                : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS;
+              const remaining = Math.max(0, currentDeadlineMs - elapsed);
+              if (remaining >= targetBudgetMs) return;
+              tx.fallbackDrainTargetMs = elapsed + targetBudgetMs;
+              if (startWatchdogTimer !== null) {
+                clearTimeout(startWatchdogTimer);
+                startWatchdogTimer = null;
+              }
+              if (drainTimer !== null) {
+                clearTimeout(drainTimer);
+                drainTimer = null;
+              }
+              drainTimer = setTimeout(() => resolve('timeout'), targetBudgetMs);
+            };
             drainTimer = setTimeout(
               () => resolve('timeout'),
               outcome === 'failed' ? VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS,
             );
+            if (outcome !== 'failed' && getActiveVoiceServiceFrom(VoiceInput)?.isFallback) {
+              const pendingFallbackBudget = getPendingFallbackDrainBudgetMsFrom(VoiceInput);
+              const fallbackBudget = pendingFallbackBudget !== null
+                ? pendingFallbackBudget + 2_000
+                : VOICE_HOLD_FALLBACK_FINALIZE_DRAIN_MS;
+              tx.extendDrainForFallback(fallbackBudget);
+            }
             if (
               outcome !== 'failed'
               && !hasRecoverableVoiceHoldData(tx)
@@ -12511,6 +12913,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
         tx.interruptDrain = null;
         tx.shrinkDrainToFailed = null;
+        tx.extendDrainForFallback = null;
         if (tx.settled || voiceHoldTxRef.current !== tx || result === 'interrupted') return;
         if (result === 'timeout') {
           const hasPendingNewPointer = voiceHoldPointerRef.current !== null;
@@ -12633,6 +13036,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       } finally {
         tx.interruptDrain = null;
         tx.shrinkDrainToFailed = null;
+        tx.extendDrainForFallback = null;
         if (startWatchdogTimer !== null) {
           clearTimeout(startWatchdogTimer);
           startWatchdogTimer = null;
@@ -12767,6 +13171,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       drainStartedAt: null as number | null,
       interruptDrain: null as (() => void) | null,
       shrinkDrainToFailed: null as (() => void) | null,
+      extendDrainForFallback: null as ((budgetMs?: number) => void) | null,
+      fallbackDrainTargetMs: 0,
     };
     voiceHoldTxRef.current = tx;
     voiceHoldActiveRef.current = true;
@@ -13595,20 +14001,32 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!sel || sel.rangeCount === 0) return;
     const range = sel.getRangeAt(0);
     if (range.collapsed || !el.contains(range.startContainer) || !el.contains(range.endContainer)) return;
-    if (!rangeIntersectsComposerToken(el, range)) return;
+    const intersectsToken = rangeIntersectsComposerToken(el, range);
+    if (!intersectsToken && range.toString().indexOf(COMPOSER_CARET_ANCHOR) === -1) {
+      return;
+    }
     const mapped = measureComposerRangeOffsets(el, range);
     if (!mapped) return;
     const currentText = readComposerElementText(el, { preserveEditingLines: true });
-    const expanded = expandSelectionToTokenBoundaries(currentText, mapped.start, mapped.end);
-    const raw = currentText.slice(expanded.start, expanded.end);
-    if (ce.clipboardData) {
-      ce.clipboardData.setData('text/plain', raw);
+    if (!ce.clipboardData) return;
+    if (!intersectsToken) {
+      const cleaned = currentText.slice(mapped.start, mapped.end);
+      ce.clipboardData.setData('text/plain', cleaned);
       ce.preventDefault();
       if (isCut) {
-        const deletion = computeAtomicTokenDeletion(currentText, mapped.start, mapped.end, 'backward');
-        if (deletion) {
-          applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
-        }
+        const nextText = `${currentText.slice(0, mapped.start)}${currentText.slice(mapped.end)}`;
+        applyAtomicComposerDeletion(el, nextText, mapped.start);
+      }
+      return;
+    }
+    const expanded = expandSelectionToTokenBoundaries(currentText, mapped.start, mapped.end);
+    const raw = currentText.slice(expanded.start, expanded.end);
+    ce.clipboardData.setData('text/plain', raw);
+    ce.preventDefault();
+    if (isCut) {
+      const deletion = computeAtomicTokenDeletion(currentText, mapped.start, mapped.end, 'backward');
+      if (deletion) {
+        applyAtomicComposerDeletion(el, deletion.nextText, deletion.nextCaret);
       }
     }
   };
@@ -13619,8 +14037,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     if (imeComposingRef.current || isImeComposingKeyEvent(e)) return;
 
-    // When @ picker is open, it owns Enter/Arrow/Escape.
-    if (atPickerOpen && (e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Escape')) {
+    // When @ picker is open, it owns Enter/Arrow/Escape (including ←/→ on the top quick-collab strip).
+    if (
+      atPickerOpen
+      && (
+        e.key === 'Enter'
+        || e.key === 'ArrowUp'
+        || e.key === 'ArrowDown'
+        || e.key === 'Escape'
+        || (quickCollabAvailable && atPickerStageRef.current === 'choose' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
+      )
+    ) {
       e.preventDefault();
       e.stopPropagation();
       return;
@@ -14053,6 +14480,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const uploadAttachmentDraftKey = attachmentDraftKey;
     const uploadScope: UploadScope = { userId: getFileRelayUser(), serverId, sessionName: activeSession?.name ?? null };
     const uploadSessionName = activeSession?.name || undefined;
+    const uploadExternalRelayOrigin = matchedExternalRelayOrigin;
+    const uploadAccountUserId = attachmentPreviewAccountUserId;
+    const uploadAccountResolved = attachmentPreviewAccountResolved;
     const prepared = entries.map((entry) => {
       const now = Date.now();
       const id = createComposerUploadId();
@@ -14197,7 +14627,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           ...(result.attachment.id ? { id: result.attachment.id } : {}),
           ...(result.attachment.serverId ? { serverId: result.attachment.serverId } : { serverId }),
         };
-        rememberAttachmentPreview(daemonPath, effectiveFile);
+        if (uploadAccountResolved) {
+          rememberAttachmentPreview(daemonPath, effectiveFile, {
+            externalRelayOrigin: uploadExternalRelayOrigin,
+            ...(uploadAccountUserId !== undefined ? { accountUserId: uploadAccountUserId } : {}),
+            serverId: attachment.serverId || serverId,
+            sessionName: uploadSessionName ?? null,
+          });
+        }
         completedAttachments.set(uploadItem.id, attachment);
         const orderedCompleted = prepared
           .map((preparedEntry) => completedAttachments.get(preparedEntry.item.id))
@@ -14311,7 +14748,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadClientIds.delete(id);
     }
     return successfulAttachments.length > 0;
-  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, composerUploadKey, serverId, t, ws]);
+  }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, attachmentPreviewAccountResolved, attachmentPreviewAccountUserId, composerUploadKey, matchedExternalRelayOrigin, serverId, t, ws]);
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],
@@ -14497,14 +14934,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setDeletingAttachmentKeys((current) => new Set(current).add(attachmentKey));
     try {
       if (inferredId && (attachment.serverId || serverId)) {
+        const externalRelayOrigin = matchedExternalRelayOrigin;
         if (isShareScopedSession && activeSession?.name) {
-          await deleteAttachment(attachment.serverId || serverId!, inferredId, activeSession.name);
+          if (externalRelayOrigin) {
+            await deleteAttachment(attachment.serverId || serverId!, inferredId, activeSession.name, { externalRelayOrigin });
+          } else {
+            await deleteAttachment(attachment.serverId || serverId!, inferredId, activeSession.name);
+          }
+        } else if (externalRelayOrigin) {
+          await deleteAttachment(attachment.serverId || serverId!, inferredId, undefined, { externalRelayOrigin });
         } else {
           await deleteAttachment(attachment.serverId || serverId!, inferredId);
         }
       }
       setAttachments((current) => renumberAttachments(current.filter((entry) => entry !== attachment)));
-      forgetAttachmentPreview(attachment.path);
+      if (attachmentPreviewAccountResolved) {
+        forgetAttachmentPreview(attachment.path, undefined, {
+          externalRelayOrigin: matchedExternalRelayOrigin,
+          ...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {}),
+          serverId: attachment.serverId || serverId || null,
+          sessionName: activeSession?.name ?? null,
+        });
+      }
     } catch (error) {
       console.error('[upload] delete failed:', error);
       updateComposerUploadSnapshot(composerUploadKey, { error: t('upload.delete_failed') });
@@ -14516,7 +14967,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return next;
       });
     }
-  }, [activeSession?.name, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, serverId, t]);
+  }, [activeSession?.name, attachmentPreviewAccountResolved, attachmentPreviewAccountUserId, closeQuickSuggestions, composerUploadKey, deletingAttachmentKeys, isShareScopedSession, matchedExternalRelayOrigin, serverId, t]);
 
   // Voice notepad, after review. A short transcript is one ordinary message
   // through the same send path as dictation. A long one is uploaded as a
@@ -15079,8 +15530,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   applyTerminalClipboardPasteResultRef.current = applyTerminalClipboardPasteResult;
 
   const handleShortcut = (data: string) => {
-    if (!ws || !activeSession || inputDisabled) return;
-    ws.sendInput(activeSession.name, data);
+    if (!matchedWs || !activeSession || inputDisabled) return;
+    matchedWs.sendInput(activeSession.name, data);
     onAfterAction?.();
   };
 
@@ -15098,7 +15549,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   };
 
   const handleMenuAction = (action: MenuAction) => {
-    if (!ws || !activeSession) return;
+    if (!matchedWs || !activeSession) return;
     const isSub = !!onSubStop;
     const isStop = action === 'stop';
 
@@ -15108,9 +15559,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (action === 'stop') {
         onSubStop();
       } else if (action === 'restart') {
-        onSubRestart ? onSubRestart() : ws.sendSessionCommand('restart', { project: activeSession.project });
+        onSubRestart ? onSubRestart() : matchedWs.sendSessionCommand('restart', { project: activeSession.project });
       } else {
-        onSubNew ? onSubNew() : ws.sendSessionCommand('restart', { project: activeSession.project, fresh: true });
+        onSubNew ? onSubNew() : matchedWs.sendSessionCommand('restart', { project: activeSession.project, fresh: true });
       }
       setMenuOpen(false); resetConfirm(); onAfterAction?.();
       return;
@@ -15128,21 +15579,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (confirmLevel < 2) { startConfirm(action, 2); return; }
       onStopProject
         ? onStopProject(activeSession.project)
-        : ws.sendSessionCommand('stop', { project: activeSession.project });
+        : matchedWs.sendSessionCommand('stop', { project: activeSession.project });
       requestActiveTimelineRefreshAfterUserAction();
     } else {
       // Main session restart/new: 2-click inline confirmation
       if (confirm !== action) { startConfirm(action, 1); return; }
-      ws.sendSessionCommand('restart', { project: activeSession.project, ...(action === 'new' ? { fresh: true } : {}) });
+      matchedWs.sendSessionCommand('restart', { project: activeSession.project, ...(action === 'new' ? { fresh: true } : {}) });
     }
     setMenuOpen(false); resetConfirm(); onAfterAction?.();
   };
 
   const dispatchModelSwitch = (nextModel: string): boolean => {
-    if (!ws || !activeSession || effectiveModelSwitchDisabled) return false;
+    if (!matchedWs || !activeSession || effectiveModelSwitchDisabled) return false;
     dispatchSessionModelSwitch({
       sendMessage: (text) => sendSessionMessage(text),
-      setSubSessionModel: (sessionName, modelId, cwd) => ws.subSessionSetModel(sessionName, modelId, cwd),
+      setSubSessionModel: (sessionName, modelId, cwd) => matchedWs.subSessionSetModel(sessionName, modelId, cwd),
     }, {
       sessionName: activeSession.name,
       agentType: activeSession.agentType,
@@ -17662,9 +18113,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               style={{ minWidth: 64, padding: '4px 8px', fontSize: 12 }}
               disabled={disabled}
               onClick={() => {
-                if (!ws || !activeSession || effectiveRuntimeType !== 'transport') return;
+                if (!matchedWs || !activeSession || effectiveRuntimeType !== 'transport') return;
                 try {
-                  ws.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, true);
+                  matchedWs.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, true);
                   setPendingTransportApproval(null);
                 } catch {
                   // leave the approval visible so the user can retry
@@ -17678,9 +18129,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               style={{ minWidth: 64, padding: '4px 8px', fontSize: 12 }}
               disabled={disabled}
               onClick={() => {
-                if (!ws || !activeSession || effectiveRuntimeType !== 'transport') return;
+                if (!matchedWs || !activeSession || effectiveRuntimeType !== 'transport') return;
                 try {
-                  ws.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, false);
+                  matchedWs.respondTransportApproval(activeSession.name, pendingTransportApproval.requestId, false);
                   setPendingTransportApproval(null);
                 } catch {
                   // leave the approval visible so the user can retry
@@ -18019,19 +18470,32 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           : t('upload.attachments_collapse_title', { total: attachments.length });
         return (
           <div class={`attachment-badges attachment-badges-list${shouldCollapse && attachmentsExpanded ? ' is-expanded' : ''}`}>
-            {visibleAttachments.map((a) => (
+            {visibleAttachments.map((a) => {
+              const badgeServerId = a.serverId || serverId;
+              const badgePreviewKey = `${attachmentPreviewAccountResolved ? '' : '__unresolved__\0'}${getAttachmentPreviewScopeKey(a.path, {
+                ...(matchedExternalRelayOrigin !== undefined ? { externalRelayOrigin: matchedExternalRelayOrigin } : {}),
+                ...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {}),
+                serverId: badgeServerId ?? null,
+                sessionName: activeSession?.name ?? null,
+              })}`;
+              return (
               <ComposerAttachmentBadge
-                key={a.path}
+                key={badgePreviewKey}
                 seq={a.seq}
                 name={a.name}
                 path={a.path}
                 {...(a.id ? { attachmentId: a.id } : {})}
-                {...((a.serverId || serverId) ? { serverId: a.serverId || serverId } : {})}
+                {...(badgeServerId ? { serverId: badgeServerId } : {})}
                 {...(isShareScopedSession && activeSession?.name ? { sessionName: activeSession.name } : {})}
+                {...(activeSession?.name ? { previewSessionName: activeSession.name } : {})}
+                {...(matchedExternalRelayOrigin !== undefined ? { externalRelayOrigin: matchedExternalRelayOrigin } : {})}
+                {...(attachmentPreviewAccountUserId !== undefined ? { accountUserId: attachmentPreviewAccountUserId } : {})}
+                {...(!attachmentPreviewAccountResolved ? { previewDisabled: true } : {})}
                 removing={deletingAttachmentKeys.has(a.id ?? a.path)}
                 onRemove={() => { void handleRemoveAttachment(a); }}
               />
-            ))}
+              );
+            })}
             {shouldCollapse && (
               <button
                 type="button"
@@ -18228,6 +18692,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 state: s.state,
                 role: s.role,
                 label: s.label ?? null,
+                project: s.project ?? null,
                 parentSession: null,
                 isSelf: s.name === activeSession.name,
               })),
@@ -18292,6 +18757,47 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const savedButtonSelection = consumeButtonPickerSelection('at');
               const activeTrigger = consumeActiveButtonTrigger('at');
               const recordedRange = consumeInlineTriggerRange('at', ['at']);
+              if (quickCollabAvailable && serverId) {
+                setPendingDelegateTarget(null);
+                pendingAtTargetsRef.current = [];
+                pendingConfigOverrideRef.current = null;
+                const pinned = quickCollab.agents.find(
+                  (a) => !a.missing && a.targetServerId === serverId && a.targetSessionKey === session,
+                );
+                let target: Pick<QuickCollabAgentDto, 'targetServerId' | 'targetSessionKey' | 'effectiveAlias'>;
+                if (pinned) {
+                  target = pinned;
+                } else {
+                  const isSub = isQuickCollabSubSessionKey(session);
+                  const matchedSub = (subSessions ?? []).find((s) => s.sessionName === session);
+                  const matchedSession = (sessions ?? []).find((s) => s.name === session);
+                  const rawAlias = isSub
+                    ? (matchedSub?.label?.trim() || buildDelegateLabel(session))
+                    : resolveQuickCollabMainSessionDisplayName(session, matchedSession?.label, matchedSession?.project);
+                  target = {
+                    targetServerId: serverId,
+                    targetSessionKey: session,
+                    effectiveAlias: sanitizeQuickCollabAlias(rawAlias) ?? session,
+                  };
+                }
+                const nextText = insertQuickCollabMarker(target, {
+                  savedButtonSelection,
+                  activeTrigger,
+                  recordedRange,
+                });
+                if (nextText === null) {
+                  setAtPickerOpen(false);
+                  setAtPickerStage('choose');
+                  return;
+                }
+                atSelectionSnapshotRef.current = nextText;
+                atSelectionLockRef.current = true;
+                setAtPickerOpen(false);
+                setAtPickerStage('choose');
+                atJustClosedRef.current = true;
+                setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+                return;
+              }
               const range = resolveTriggerReplaceRange('at', activeTrigger, {
                 includeLeadingSpace: Boolean(activeTrigger),
                 recorded: recordedRange,
@@ -18584,17 +19090,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 const text = divRef.current ? readComposerElementText(divRef.current) : '';
                 const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
                 nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill, agentSkills)} `;
-                if (divRef.current) writeComposerManualText(divRef.current, nextText);
+                if (divRef.current) {
+                  writeComposerManualText(divRef.current, nextText);
+                  focusComposerForTyping();
+                  setComposerCaretOffset(divRef.current, nextText.length);
+                }
                 setHasText(true);
                 publishComposerText(nextText);
-                try {
-                  const sel = window.getSelection();
-                  const range = document.createRange();
-                  range.selectNodeContents(divRef.current!);
-                  range.collapse(false);
-                  sel?.removeAllRanges();
-                  sel?.addRange(range);
-                } catch { /* jsdom lacks Selection API */ }
               }
               atSelectionSnapshotRef.current = nextText;
               atSelectionLockRef.current = true;
@@ -18603,6 +19105,77 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               atJustClosedRef.current = true;
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
             }}
+            showQuickCollabStrip={quickCollabAvailable}
+            quickCollabAgents={quickCollab.agents}
+            onSelectQuickCollabAgent={quickCollabAvailable ? (agent) => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const recordedRange = consumeInlineTriggerRange('at', ['at']);
+              const nextText = insertQuickCollabMarker(agent, {
+                savedButtonSelection,
+                activeTrigger,
+                recordedRange,
+              });
+              if (nextText === null) {
+                setAtPickerOpen(false);
+                setAtPickerStage('choose');
+                return;
+              }
+              atSelectionSnapshotRef.current = nextText;
+              atSelectionLockRef.current = true;
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              atJustClosedRef.current = true;
+              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+            } : undefined}
+            onSelectQuickCollabAll={quickCollabAvailable ? () => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const recordedRange = consumeInlineTriggerRange('at', ['at']);
+              const marker = buildQuickCollabAllComposerReference(t('quick_collab.all_label'));
+              const range = resolveTriggerReplaceRange('at', activeTrigger ?? null, {
+                recorded: recordedRange ?? null,
+              });
+              let nextText: string | null = null;
+              if (!range?.stale) {
+                if (range) {
+                  nextText = replaceComposerRange(range.start, range.end, marker, {
+                    trailingSpace: true,
+                    leadingSpaceIfNeeded: false,
+                  });
+                } else if (savedButtonSelection) {
+                  nextText = applyButtonPickerInsertion(marker, savedButtonSelection);
+                } else {
+                  const el = divRef.current;
+                  const text = el ? readComposerElementText(el) : '';
+                  const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                  nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
+                  if (el) {
+                    writeComposerManualText(el, nextText);
+                    focusComposerForTyping();
+                    setComposerCaretOffset(el, nextText.length);
+                  }
+                  setHasText(true);
+                  publishComposerText(nextText);
+                }
+              }
+              if (nextText === null) {
+                setAtPickerOpen(false);
+                setAtPickerStage('choose');
+                return;
+              }
+              atSelectionSnapshotRef.current = nextText;
+              atSelectionLockRef.current = true;
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              atJustClosedRef.current = true;
+              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+            } : undefined}
+            onOpenQuickCollabManager={quickCollabAvailable ? () => {
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              setQuickCollabModalOpen(true);
+            } : undefined}
             serverId={serverId}
             p2pConfig={p2pSavedConfig}
             onClose={() => { clearButtonPickerSelection('at'); setAtPickerOpen(false); setAtPickerStage('choose'); }}
@@ -19255,10 +19828,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               ) {
                 const clickedChip = findClosestComposerTokenElement(event.target as Node | null, el);
                 if (clickedChip) {
+                  if (clickedChip.getAttribute(COMPOSER_TOKEN_KIND_ATTR) === 'quick_collab_ref') {
+                    const targetServerId = clickedChip.getAttribute('data-quick-collab-server-id') ?? '';
+                    const targetSessionKey = clickedChip.getAttribute('data-quick-collab-session-key') ?? '';
+                    if (isQuickCollabAllMarker(targetServerId, targetSessionKey)) {
+                      setQuickCollabModalOpen(true);
+                      return;
+                    }
+                    if (onCollabJump && targetServerId && targetSessionKey) {
+                      onCollabJump({ serverId: targetServerId, sessionName: targetSessionKey, requireOnline: true });
+                      return;
+                    }
+                  }
                   const chipRect = clickedChip.getBoundingClientRect();
+                  const zoomMetrics = resolveCssZoomMetrics(el.ownerDocument ?? document, window, el);
+                  const chipClickPt = clientPointToRectSpace(clickX, clickY, zoomMetrics);
                   const chipStart = measureComposerOffsetAtPoint(el, clickedChip, 0);
                   const chipRawLen = (clickedChip.getAttribute(COMPOSER_TOKEN_RAW_ATTR) ?? '').length;
-                  const targetOffset = (chipRect.width > 0 && clickX < chipRect.left + chipRect.width / 2)
+                  const targetOffset = (chipRect.width > 0 && chipClickPt.x < chipRect.left + chipRect.width / 2)
                     ? chipStart
                     : chipStart + chipRawLen;
                   setComposerCaretOffset(el, targetOffset);
@@ -19346,6 +19933,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               if (divRef.current && !inputIsComposing && !programmaticVoiceWriteRef.current && !inlineVoiceActiveRef.current) {
                 if (needsComposerTokenDomSync(divRef.current, editingText, composerTokenRenderOptionsRef.current)) {
                   renderTextIntoComposerElement(divRef.current, editingText, composerTokenRenderOptionsRef.current);
+                  if (liveSel) {
+                    setComposerSelectionOffsets(divRef.current, liveSel.start, liveSel.end);
+                  }
+                } else if (divRef.current.querySelector(`[${COMPOSER_TOKEN_RAW_ATTR}]`) && ensureComposerTokenCaretAnchors(divRef.current)) {
                   if (liveSel) {
                     setComposerSelectionOffsets(divRef.current, liveSel.start, liveSel.end);
                   }
@@ -19842,6 +20433,39 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   </svg>
                 </button>
               )}
+              {quickCollabAvailable && quickCollabHasLeadingTargets && (
+                <button
+                  type="button"
+                  class={`quick-collab-wake-toggle${quickCollabWakeHost ? ' is-active' : ''}`}
+                  data-testid="quick-collab-wake-host-toggle-mobile"
+                  aria-pressed={quickCollabWakeHost}
+                  title={t('quick_collab.wake_host_toggle_title')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setQuickCollabWakeHost((v) => !v)}
+                >
+                  {t('quick_collab.wake_host_toggle')}
+                </button>
+              )}
+              {quickCollabAvailable && (
+                <button
+                  type="button"
+                  class={`controls-composer-quick-trigger quick-collab-badge-btn${quickCollabModalOpen ? ' is-active' : ''}`}
+                  data-quick-trigger="quick_collab"
+                  data-testid="quick-collab-trigger-mobile"
+                  aria-pressed={quickCollabModalOpen}
+                  aria-label={t('quick_collab.trigger_aria', { count: quickCollab.agents.length })}
+                  title={t('quick_collab.trigger_title')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setQuickCollabModalOpen(true)}
+                >
+                  <span aria-hidden="true">👥</span>
+                  {quickCollab.agents.length > 0 && (
+                    <span class="quick-collab-badge-count" data-testid="quick-collab-badge-count">
+                      {quickCollab.agents.length}
+                    </span>
+                  )}
+                </button>
+              )}
               {!isShellLike && (
                 <button
                   type="button"
@@ -19984,12 +20608,46 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               </>
             )}
             {!isMobileLayout && (
-              <ComposerUploadAction
-                layout={uploadActionLayout}
-                buttonClass="btn btn-voice"
-                {...sharedUploadActionProps}
-                uploadingGlyph="..."
-              />
+              <>
+                {quickCollabAvailable && quickCollabHasLeadingTargets && (
+                  <button
+                    type="button"
+                    class={`quick-collab-wake-toggle${quickCollabWakeHost ? ' is-active' : ''}`}
+                    data-testid="quick-collab-wake-host-toggle"
+                    aria-pressed={quickCollabWakeHost}
+                    title={t('quick_collab.wake_host_toggle_title')}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setQuickCollabWakeHost((v) => !v)}
+                  >
+                    {t('quick_collab.wake_host_toggle')}
+                  </button>
+                )}
+                {quickCollabAvailable && (
+                  <button
+                    type="button"
+                    class={`btn btn-voice quick-collab-badge-btn${quickCollabModalOpen ? ' is-active' : ''}`}
+                    data-testid="quick-collab-trigger-desktop"
+                    aria-pressed={quickCollabModalOpen}
+                    aria-label={t('quick_collab.trigger_aria', { count: quickCollab.agents.length })}
+                    title={t('quick_collab.trigger_title')}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setQuickCollabModalOpen(true)}
+                  >
+                    <span aria-hidden="true">👥</span>
+                    {quickCollab.agents.length > 0 && (
+                      <span class="quick-collab-badge-count" data-testid="quick-collab-badge-count">
+                        {quickCollab.agents.length}
+                      </span>
+                    )}
+                  </button>
+                )}
+                <ComposerUploadAction
+                  layout={uploadActionLayout}
+                  buttonClass="btn btn-voice"
+                  {...sharedUploadActionProps}
+                  uploadingGlyph="..."
+                />
+              </>
             )}
           </>
         )}
@@ -20405,18 +21063,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onClose={() => setShellKeyboardOpen(false)}
           voiceAvailable={false}
           onImeText={(text) => {
-            if (!ws || !activeSession || disabled || inputDisabled) return;
-            ws.sendInput(activeSession.name, text);
+            if (!matchedWs || !activeSession || disabled || inputDisabled) return;
+            matchedWs.sendInput(activeSession.name, text);
           }}
           onImeEditingKey={(editingKey) => {
-            if (!ws || !activeSession || disabled || inputDisabled) return;
+            if (!matchedWs || !activeSession || disabled || inputDisabled) return;
             const seq = encodeImeEditingKeyToTerminalInput(editingKey);
-            if (seq) ws.sendInput(activeSession.name, seq);
+            if (seq) matchedWs.sendInput(activeSession.name, seq);
           }}
           onKeyPress={(spec, heldModifiers, capitals) => {
-            if (!ws || !activeSession || disabled || inputDisabled) return;
+            if (!matchedWs || !activeSession || disabled || inputDisabled) return;
             const seq = encodeRemoteDesktopKeyToTerminalInput(spec, heldModifiers, capitals);
-            if (seq) ws.sendInput(activeSession.name, seq);
+            if (seq) matchedWs.sendInput(activeSession.name, seq);
           }}
         />
       )}
@@ -20640,6 +21298,26 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           // during long-lived sessions.
           isStale: (now) => ws.isDaemonCapabilityStale(now),
         } : null}
+      />
+    )}
+    {quickCollabAvailable && quickCollabModalOpen && serverId && activeSession && (
+      <QuickCollabAgentsModal
+        open={quickCollabModalOpen}
+        hostServerId={serverId}
+        hostSessionKey={activeSession.name}
+        accountScope={quickCollabAccountScope}
+        {...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {})}
+        relayOrigin={quickCollabExternalRelayOrigin}
+        relayCacheScope={quickCollabRelayCacheScope}
+        ws={ws}
+        agents={quickCollab.agents}
+        loading={quickCollab.loading}
+        onClose={() => setQuickCollabModalOpen(false)}
+        onAdd={quickCollab.addAgent}
+        onUpdate={quickCollab.updateAgent}
+        onRemove={quickCollab.removeAgent}
+        onJump={onCollabJump}
+        onRefreshAgents={quickCollab.refetch}
       />
     )}
     </>

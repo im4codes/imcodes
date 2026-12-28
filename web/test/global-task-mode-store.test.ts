@@ -606,8 +606,8 @@ describe('global-task-mode-store', () => {
       { id: 'srv-view', name: 'Shared Viewer', online: true, accessScope: 'server_share', shareRole: 'viewer', hasDirectShare: true },
     ];
 
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']);
-    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b', 'srv-org', 'srv-org-scoped']))).toEqual([]);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin']))).toEqual(['srv-a', 'srv-b']);
+    expect(computeDefaultMutedServerIds(servers, new Set(['srv-pin', 'srv-a', 'srv-b']))).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set())).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, undefined)).toEqual([]);
     expect(computeDefaultMutedServerIds(servers, new Set(['srv-missing']))).toEqual([]);
@@ -2401,6 +2401,221 @@ describe('task mode open-state persistence', () => {
 
     badUnsub();
     goodUnsub();
+    release();
+    store.stop();
+    clearApiKey();
+    vi.unstubAllGlobals();
+  });
+
+  it('replaces and clears stale groupAncestors and ownerLabel during ACL-only snapshot updates', async () => {
+    const store = new GlobalTaskModeStore();
+    await store.start();
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    const now = Date.now();
+
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now,
+      servers: [
+        {
+          id: 'srv-org',
+          name: 'Org Host',
+          online: true,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: [{ id: 'grp-root', name: 'Company' }, { id: 'grp-be', name: 'Backend' }],
+          ownerLabel: 'Alice',
+        },
+      ],
+      brains: [
+        {
+          serverId: 'srv-org',
+          serverName: 'Org Host',
+          serverOnline: true,
+          sessionName: 'deck_pay_brain',
+          projectName: 'payments',
+          label: 'Payments Brain',
+          state: 'idle',
+          agentType: 'claude-code',
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: [{ id: 'grp-root', name: 'Company' }, { id: 'grp-be', name: 'Backend' }],
+          ownerLabel: 'Alice',
+        },
+      ],
+      tasks: [
+        {
+          serverId: 'srv-org',
+          serverName: 'Org Host',
+          serverOnline: true,
+          projectName: 'payments',
+          brainSession: 'deck_pay_brain',
+          brainLabel: 'Payments Brain',
+          taskId: 'tsk_acl_meta',
+          title: 'Meta update task',
+          status: 'working',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: now - 1000,
+          updatedAt: now - 500,
+          isTerminal: false,
+          needsAttention: false,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+          groupId: 'grp-pay',
+          groupName: 'Payments',
+          groupAncestors: [{ id: 'grp-root', name: 'Company' }, { id: 'grp-be', name: 'Backend' }],
+          ownerLabel: 'Alice',
+        },
+      ],
+    });
+
+    // Simulate an ACL-only snapshot (via muted project / non-empty update) where groupAncestors & ownerLabel are removed
+    ws.simulateMessage({
+      type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+      ts: now + 100,
+      servers: [
+        {
+          id: 'srv-org',
+          name: 'Org Host',
+          online: true,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      ],
+      brains: [],
+      tasks: [],
+      appliedFilter: { mutedServerIds: ['srv-org'], mutedProjectKeys: [] },
+    });
+
+    // Manually re-apply ACL-only path to verify stale fields are stripped when server metadata is removed
+    (store as unknown as {
+      applyAclOnlyFromSnapshot: (s: GlobalTaskSnapshotResponse) => void;
+    }).applyAclOnlyFromSnapshot({
+      ts: now + 200,
+      servers: [
+        {
+          id: 'srv-org',
+          name: 'Org Host',
+          online: true,
+          accessScope: 'org_oversight',
+          shareRole: 'viewer',
+        },
+      ],
+      brains: [],
+      tasks: [],
+      appliedFilter: { mutedServerIds: [], mutedProjectKeys: [] },
+    });
+
+    const state = store.getState();
+    expect(state.servers[0]?.groupAncestors).toBeUndefined();
+    expect(state.servers[0]?.ownerLabel).toBeUndefined();
+    expect(state.servers[0]?.groupId).toBeUndefined();
+    store.stop();
+  });
+
+  it('applies BRAIN_STATE only to directly shared sessions on mixed direct + oversight servers', async () => {
+    const now = Date.now();
+    const snapPayload = {
+      ts: now,
+      servers: [
+        {
+          id: 'srv-mix',
+          name: 'Mixed Scoped',
+          online: true,
+          scope: 'sessions' as const,
+          accessScope: 'session_share' as const,
+          shareRole: 'participant' as const,
+          hasDirectShare: true,
+          hasOrgOversight: true,
+          directSharedBrainSessions: ['deck_dir_a'],
+          allowedBrainSessions: ['deck_dir_a', 'deck_ovs_b'],
+          sessionRoles: { deck_dir_a: 'participant' as const, deck_ovs_b: 'viewer' as const },
+        },
+        {
+          id: 'srv-fv',
+          name: 'Full Oversight + Viewer',
+          online: true,
+          scope: 'full' as const,
+          accessScope: 'org_oversight' as const,
+          shareRole: 'viewer' as const,
+          hasDirectShare: true,
+          hasOrgOversight: true,
+          directSharedBrainSessions: ['deck_view_a'],
+        },
+      ],
+      brains: [
+        makeBrain({
+          serverId: 'srv-mix', serverName: 'Mixed Scoped', serverOnline: true,
+          sessionName: 'deck_dir_a', projectName: 'a', label: 'A', state: 'running',
+          accessScope: 'session_share', shareRole: 'participant',
+        }),
+        makeBrain({
+          serverId: 'srv-mix', serverName: 'Mixed Scoped', serverOnline: true,
+          sessionName: 'deck_ovs_b', projectName: 'b', label: 'B', state: 'running',
+          accessScope: 'session_share', shareRole: 'viewer',
+        }),
+        makeBrain({
+          serverId: 'srv-fv', serverName: 'Full Oversight + Viewer', serverOnline: true,
+          sessionName: 'deck_view_a', projectName: 'va', label: 'VA', state: 'running',
+          accessScope: 'org_oversight', shareRole: 'viewer',
+        }),
+        makeBrain({
+          serverId: 'srv-fv', serverName: 'Full Oversight + Viewer', serverOnline: true,
+          sessionName: 'deck_ovs_sib', projectName: 'vs', label: 'VS', state: 'running',
+          accessScope: 'org_oversight', shareRole: 'viewer',
+        }),
+      ],
+      tasks: [],
+      stats: null,
+    };
+
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket);
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith(GLOBAL_TASK_TICKET_PATH)) {
+        return new Response(JSON.stringify({ ticket: 'tok-ticket-mix-bs' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify(snapPayload), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    configureApi('https://hub.example');
+    configureApiKey('tok-mix-bs');
+
+    const store = new GlobalTaskModeStore();
+    const release = store.acquire();
+    await new Promise((r) => setTimeout(r, 20));
+    const ws = MockWebSocket.instances[MockWebSocket.instances.length - 1]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ type: GLOBAL_TASK_MODE_MSG.SNAPSHOT, ...snapPayload });
+    await vi.waitFor(() => expect(store.getState().brains).toHaveLength(4));
+
+    for (const [serverId, sessionName] of [
+      ['srv-mix', 'deck_dir_a'],
+      ['srv-mix', 'deck_ovs_b'],
+      ['srv-fv', 'deck_view_a'],
+      ['srv-fv', 'deck_ovs_sib'],
+    ] as const) {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_STATE,
+        serverId,
+        sessionName,
+        state: 'idle',
+        ts: now + 100,
+      });
+    }
+
+    const byKey = new Map(store.getState().brains.map((b) => [`${b.serverId}:${b.sessionName}`, b.state]));
+    expect(byKey.get('srv-mix:deck_dir_a')).toBe('idle');
+    expect(byKey.get('srv-mix:deck_ovs_b')).toBe('running');
+    expect(byKey.get('srv-fv:deck_view_a')).toBe('idle');
+    expect(byKey.get('srv-fv:deck_ovs_sib')).toBe('running');
+
     release();
     store.stop();
     clearApiKey();

@@ -432,6 +432,7 @@ export interface EnterpriseHostDeps {
   encryptSecret: (plaintext: string, aad?: string) => string;
   decryptSecret: (encoded: string, aad?: string) => string;
   notifyCloudDocAccessChanged: (db: Database, docIds: string[]) => Promise<void>;
+  notifyGlobalTaskAccessChanged?: (db: Database, scope?: { userId?: string; serverId?: string }) => Promise<void>;
   deliverEnterpriseDelegationToDaemon: (
     db: Database,
     params: {

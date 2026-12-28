@@ -51,6 +51,7 @@ vi.mock('../../src/components/AtPicker.js', () => ({
       h('button', { type: 'button', 'data-mock-at-all': 'config', onClick: () => props.onSelectAllConfig?.({}, 2, 'audit') }, 'all'),
       h('button', { type: 'button', 'data-mock-at-alias': 'deploy-key', onClick: () => props.onSelectAlias?.('deploy-key') }, 'alias'),
       h('button', { type: 'button', 'data-mock-at-machine': '1000000001', onClick: () => props.onSelectMachine?.('1000000001', 'Online Node') }, 'machine'),
+      h('button', { type: 'button', 'data-mock-at-server': 'srv_peer', onClick: () => props.onSelectServer?.({ serverId: 'srv_peer', name: 'Peer Box', online: true }) }, 'server'),
       h('button', { type: 'button', 'data-mock-at-skill': 'review', onClick: () => props.onSelectSkill?.({ name: 'review' }) }, 'skill'),
       h('button', { type: 'button', 'data-mock-at-delegate': 'deck_w2', onClick: () => props.onSelectDelegateAgent?.('deck_w2') }, 'delegate'),
       h('button', { type: 'button', 'data-mock-at-close': 'true', onClick: () => props.onClose?.() }, 'close'),
@@ -856,7 +857,7 @@ describe('SessionControls quick input integration', () => {
   });
 
   it('closes an open quick phrase list when repeated attachment badges are removed', async () => {
-    sessionStorage.setItem('rcc_draft_attachments_session:deck_main', JSON.stringify([
+    sessionStorage.setItem('rcc_draft_attachments_srv-1:session:deck_main', JSON.stringify([
       { path: '/tmp/first/same.png', name: 'same.png', seq: 1, id: 'first.png', serverId: 'srv-1' },
       { path: '/tmp/second/same.png', name: 'same.png', seq: 2, id: 'second.png', serverId: 'srv-1' },
     ]));
@@ -2106,6 +2107,11 @@ describe('mobile composer focus dual-row quick triggers', () => {
           skills: [{ name: 'review', description: 'Code review', source: 'project' }],
         });
       }
+      if (url === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv_peer', name: 'Peer Box', status: 'online', lastHeartbeatAt: Date.now() }],
+        });
+      }
       return Promise.resolve({ data: { history: [], sessionHistory: {}, commands: [], phrases: [] } });
     });
     listCloudDocsMock.mockResolvedValue({
@@ -2218,6 +2224,13 @@ describe('mobile composer focus dual-row quick triggers', () => {
           expectedCaret: 'Before ^^(1000000001)-(Online Node) '.length,
         },
         {
+          name: '@ server',
+          trigger: 'at',
+          select: () => fireEvent.click(container.querySelector('[data-mock-at-server="srv_peer"]')!),
+          expected: 'Before ::(srv_peer)-(Peer Box) After',
+          expectedCaret: 'Before ::(srv_peer)-(Peer Box) '.length,
+        },
+        {
           name: '@ skill',
           trigger: 'at',
           select: () => fireEvent.click(container.querySelector('[data-mock-at-skill="review"]')!),
@@ -2293,6 +2306,14 @@ describe('mobile composer focus dual-row quick triggers', () => {
       clickTrigger(toolbar, 'phrase');
       fireEvent.click(container.querySelector('[data-quick-phrase="check errors"]')!);
       expect(input.textContent).toBe('Before check errors After');
+
+      // Inline `:` server picker inserts `::(<id>)-(<name>) ` and lands caret after the marker.
+      setDraftAndCaret(input, 'Ping :pe', 8);
+      fireEvent.input(input);
+      await waitFor(() => expect(container.querySelector('.controls-server-picker [data-server-id="srv_peer"]')).toBeTruthy());
+      fireEvent.mouseDown(container.querySelector('.controls-server-picker [data-server-id="srv_peer"]')!);
+      expect(readComposerElementText(input)).toBe('Ping ::(srv_peer)-(Peer Box) ');
+      expect(readCaret(input)).toBe('Ping ::(srv_peer)-(Peer Box) '.length);
 
       // Protects existing literal $100 when typing $re for skill autocomplete.
       setDraftAndCaret(input, 'Budget $100 $re', 15);

@@ -8,6 +8,7 @@ import { DOUBAO_CLI_PROVIDER_ID } from '@shared/doubao-cli.js';
 import { HERMES_AGENT_PROVIDER_ID } from '@shared/hermes-agent.js';
 import { TRAE_CLI_PROVIDER_ID } from '@shared/trae-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
+import { SYNCED_PREF_STORAGE_PREFIX } from '@shared/synced-preference.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { isRunningTimelineEvent, isSdkSubagentTimelineEvent } from './timeline-running.js';
 import {
@@ -596,6 +597,67 @@ function withoutQueueFields(row: WatchSessionRow): WatchSessionRow {
   return next;
 }
 
+function mixWatchHash(hash: number, value: string): number {
+  let h = hash;
+  for (let i = 0; i < value.length; i += 1) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h;
+}
+
+function hashWatchValue(h1: number, h2: number, value: unknown, depth: number): [number, number] {
+  if (value === null) return [Math.imul(h1 ^ 0x41, 16777619), h2];
+  const t = typeof value;
+  if (t === 'undefined') return [Math.imul(h1 ^ 0x42, 16777619), h2];
+  if (t === 'boolean') return [Math.imul(h1 ^ (value ? 0x43 : 0x44), 16777619), h2];
+  if (t === 'number') {
+    const s = String(value);
+    return [mixWatchHash(h1 ^ 0x45, s), mixWatchHash(h2, s)];
+  }
+  if (t === 'string') {
+    const s = value as string;
+    return [mixWatchHash(h1 ^ s.length, s), mixWatchHash(h2 ^ Math.imul(s.length, 2654435761), s)];
+  }
+  if (t !== 'object' || depth >= 6) return [h1, h2];
+  let a = h1;
+  let b = h2;
+  if (Array.isArray(value)) {
+    a = Math.imul(a ^ value.length ^ 0x51, 16777619);
+    for (let i = 0; i < value.length; i += 1) {
+      [a, b] = hashWatchValue(a, b, value[i], depth + 1);
+      a = Math.imul(a ^ i, 16777619);
+    }
+    return [a, b];
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  a = Math.imul(a ^ keys.length ^ 0x52, 16777619);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]!;
+    const v = rec[k];
+    if (v === undefined) continue;
+    a = mixWatchHash(a, k);
+    b = mixWatchHash(b ^ 0x7a, k);
+    [a, b] = hashWatchValue(a, b, v, depth + 1);
+  }
+  return [a, b];
+}
+
+function computeWatchProjectionSignature(snapshot: WatchApplicationContext): string {
+  const [h1, h2] = hashWatchValue(2166136261, 2246822507, {
+    v: snapshot.v,
+    snapshotStatus: snapshot.snapshotStatus,
+    currentServerId: snapshot.currentServerId,
+    servers: snapshot.servers,
+    sessions: snapshot.sessions,
+    ...(snapshot.tasks ? { tasks: snapshot.tasks } : {}),
+    aiSummaryEnabled: snapshot.aiSummaryEnabled,
+    apiKey: snapshot.apiKey,
+  }, 0);
+  return `${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 function buildComparableSnapshot(snapshot: WatchApplicationContext): string {
   return JSON.stringify({
     v: snapshot.v,
@@ -689,6 +751,7 @@ export class WatchProjectionStore {
   private readonly debounceMs: number;
   private readonly now: () => number;
   private readonly syncSnapshotFn: (context: WatchApplicationContext) => Promise<void> | void;
+  private readonly hasCustomSyncSnapshot: boolean;
   private readonly pushDurableEventFn: (event: WatchDurableEvent) => Promise<void> | void;
   private readonly isTaskSummarySupportedFn: () => boolean;
   private readonly isWatchPairedFn: () => boolean;
@@ -707,6 +770,7 @@ export class WatchProjectionStore {
   private snapshotStatus: WatchSnapshotStatus = 'stale';
   private generatedAt = 0;
   private currentServerId: string | null = null;
+  private currentServerScopeKey: string | null = null;
   private proUnlocked = false;
   private proUnlockEpoch = 0;
   private locale = 'en';
@@ -748,6 +812,8 @@ export class WatchProjectionStore {
   private apiKeyOverride: string | null | undefined = undefined;
 
   private lastComparableSnapshot = '';
+  private lastExportedSignature = '';
+  private lastExportedTasksSignature = '';
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
@@ -758,6 +824,7 @@ export class WatchProjectionStore {
     this.debounceMs = deps.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.now = deps.now ?? Date.now;
     this.syncSnapshotFn = deps.syncSnapshot ?? syncSnapshotToWatch;
+    this.hasCustomSyncSnapshot = Boolean(deps.syncSnapshot);
     this.pushDurableEventFn = deps.pushDurableEvent ?? pushDurableEventToWatch;
     this.isTaskSummarySupportedFn = deps.isTaskSummarySupported ?? isNativeProTaskSummarySupported;
     this.isWatchPairedFn = deps.isWatchPaired
@@ -773,6 +840,7 @@ export class WatchProjectionStore {
         if (this.disposed) return;
         if (available) {
           this.enqueueAiSummaryEnrichment();
+          if (this.dirty) this.maybePush(true);
         } else {
           this.abortAiSummaryEnrichment();
         }
@@ -867,6 +935,13 @@ export class WatchProjectionStore {
       this.latestBrainTexts = { ...latestBrainTexts };
     }
     this.enqueueAiSummaryEnrichment();
+    // Gate dirty/serialization by a lightweight hash of the exported Watch task rows
+    // so non-exported global_tasks churn never schedules or serializes the full snapshot.
+    const nextTasks = this.buildWatchTasks();
+    const [th1, th2] = hashWatchValue(2166136261, 2246822507, nextTasks, 0);
+    const nextTasksSig = `${nextTasks.length}:${(th1 >>> 0).toString(36)}:${(th2 >>> 0).toString(36)}`;
+    if (nextTasksSig === this.lastExportedTasksSignature) return;
+    this.lastExportedTasksSignature = nextTasksSig;
     this.maybePush();
   }
 
@@ -969,8 +1044,8 @@ export class WatchProjectionStore {
   }
 
   private getCurrentPrefSignature(): string {
-    const orderRaw = this.readCachedPrefEntry('rcc_sync_tab_order').raw;
-    const pinnedRaw = this.readCachedPrefEntry('rcc_sync_tab_pinned').raw;
+    const orderRaw = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`).raw;
+    const pinnedRaw = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_pinned`).raw;
     return `${orderRaw === null ? 'N' : `S${orderRaw.length}:${orderRaw}`}|${pinnedRaw === null ? 'N' : `S${pinnedRaw.length}:${pinnedRaw}`}`;
   }
 
@@ -987,9 +1062,54 @@ export class WatchProjectionStore {
     this.maybePush();
   }
 
-  setCurrentServerId(serverId: string | null): void {
-    if (this.currentServerId === serverId) return;
+  private buildServerScopeKey(
+    serverId: string | null | undefined,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): string | null {
+    if (!serverId) return null;
+    const rawRelay = typeof scope?.externalRelayOrigin === 'string' ? scope.externalRelayOrigin.trim().replace(/\/+$/, '') : '';
+    let relay = 'primary';
+    if (rawRelay) {
+      try {
+        relay = new URL(rawRelay).origin.toLowerCase();
+      } catch {
+        relay = rawRelay.toLowerCase();
+      }
+    }
+    const acct = typeof scope?.accountUserId === 'string' ? scope.accountUserId.trim() : '';
+    return `${relay}\0${acct}\0${serverId}`;
+  }
+
+  private matchesCurrentScope(
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): boolean {
+    if (!serverId && !scope) return true;
+    const resolvedServerId = serverId ?? this.currentServerId;
+    if (!resolvedServerId) return false;
+    if (scope) {
+      const incoming = this.buildServerScopeKey(resolvedServerId, scope);
+      return this.currentServerScopeKey === incoming;
+    }
+    return this.currentServerId === resolvedServerId;
+  }
+
+  setCurrentServerId(
+    serverId: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
+    const nextScopeKey = scope ? this.buildServerScopeKey(serverId, scope) : (serverId ? this.currentServerScopeKey : null);
+    if (this.currentServerId === serverId && (!scope || this.currentServerScopeKey === nextScopeKey)) return;
+    const scopeChanged = Boolean(scope && this.currentServerScopeKey && this.currentServerScopeKey !== nextScopeKey);
     this.currentServerId = serverId;
+    this.currentServerScopeKey = scope ? nextScopeKey : (serverId === null ? null : this.currentServerScopeKey);
+    if (scopeChanged) {
+      this.clearSessionProjectionMaps();
+      this.lastSyncedPrefSignature = null;
+      this.generatedAt = 0;
+      this.notifyLiveActivityHints();
+      this.refreshSessionSummariesAndNotify();
+    }
     this.maybePush();
   }
 
@@ -1017,6 +1137,7 @@ export class WatchProjectionStore {
     this.apiKeyOverride = null;
     this.servers = [];
     this.currentServerId = null;
+    this.currentServerScopeKey = null;
     this.globalTasks = [];
     this.latestBrainTexts = {};
     this.proUnlockEpoch += 1;
@@ -1024,6 +1145,10 @@ export class WatchProjectionStore {
     this.abortAiSummaryEnrichment();
     this.clearSessionProjectionMaps();
     this.lastSyncedPrefSignature = null;
+    this.lastExportedTasksSignature = '';
+    this.prefListCache.clear();
+    this.lastComparableSnapshot = '';
+    this.lastExportedSignature = '';
     this.snapshotStatus = 'stale';
     this.generatedAt = 0;
     this.notifyLiveActivityHints();
@@ -1052,16 +1177,32 @@ export class WatchProjectionStore {
     this.liveActivityLastTerminalTsBySession.clear();
   }
 
-  beginServerSwitch(serverId: string): void {
+  beginServerSwitch(
+    serverId: string,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
     this.currentServerId = serverId;
+    this.currentServerScopeKey = scope ? this.buildServerScopeKey(serverId, scope) : this.buildServerScopeKey(serverId);
     this.setSnapshotStatus('switching');
   }
 
-  updateFromSessionList(server: WatchServerRow, sessions: WatchSessionInput[]): void {
-    this.updateFromSessionListWithSubs(server, sessions, []);
+  updateFromSessionList(
+    server: WatchServerRow,
+    sessions: WatchSessionInput[],
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
+    this.updateFromSessionListWithSubs(server, sessions, [], scope);
   }
 
-  updateFromSessionListWithSubs(server: WatchServerRow, sessions: WatchSessionInput[], subs: WatchSubSessionInput[]): void {
+  updateFromSessionListWithSubs(
+    server: WatchServerRow,
+    sessions: WatchSessionInput[],
+    subs: WatchSubSessionInput[],
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): void {
+    if (scope && this.currentServerScopeKey !== null && this.buildServerScopeKey(server.id, scope) !== this.currentServerScopeKey) {
+      return;
+    }
     const prevServers = this.servers;
     const prevServerId = this.currentServerId;
     const prevStatus = this.snapshotStatus;
@@ -1069,6 +1210,7 @@ export class WatchProjectionStore {
     const prevParents = this.parentSessionByName;
     this.upsertServer(server);
     this.currentServerId = server.id;
+    if (scope) this.currentServerScopeKey = this.buildServerScopeKey(server.id, scope);
     const serverChanged = prevServerId !== server.id || !sameServerRows(prevServers, this.servers);
 
     const nextSessions = new Map<string, WatchSessionRow>();
@@ -1138,7 +1280,10 @@ export class WatchProjectionStore {
     state: string,
     trackLiveActivity = true,
     timestamp = this.now(),
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
   ): boolean {
+    if (!this.matchesCurrentScope(serverId, scope)) return false;
     if (trackLiveActivity && this.syncLiveActivityStartedAt(sessionName, state, timestamp)) {
       this.notifyLiveActivityHints();
     }
@@ -1160,6 +1305,17 @@ export class WatchProjectionStore {
     this.sessionsByName.set(row.sessionName, prev ? { ...prev, ...row } : row);
     this.parentSessionByName.set(row.sessionName, session.parentSession ?? null);
     this.resolveParentTitles(row.sessionName);
+    this.maybePush();
+    return true;
+  }
+
+  /** Update ONLY the display title of an existing Watch sub-session row (preserves state/type/parent). */
+  updateSubSessionLabel(sessionName: string, label: string | null): boolean {
+    const prev = this.sessionsByName.get(sessionName);
+    if (!prev) return false;
+    const nextTitle = deriveTitle({ sessionName, label: label ?? undefined });
+    if (prev.title === nextTitle) return false;
+    this.sessionsByName.set(sessionName, { ...prev, title: nextTitle });
     this.maybePush();
     return true;
   }
@@ -1214,7 +1370,13 @@ export class WatchProjectionStore {
     return true;
   }
 
-  onSessionIdle(sessionName: string, timestamp = this.now()): boolean {
+  onSessionIdle(
+    sessionName: string,
+    timestamp = this.now(),
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): boolean {
+    if (!this.matchesCurrentScope(serverId, scope)) return false;
     const prevTerminal = this.liveActivityLastTerminalTsBySession.get(sessionName);
     if (typeof timestamp === 'number' && Number.isFinite(timestamp) && (prevTerminal === undefined || timestamp > prevTerminal)) {
       this.liveActivityLastTerminalTsBySession.set(sessionName, timestamp);
@@ -1267,7 +1429,12 @@ export class WatchProjectionStore {
     return true;
   }
 
-  handleTimelineEvent(event: TimelineEvent): boolean {
+  handleTimelineEvent(
+    event: TimelineEvent,
+    serverId?: string | null,
+    scope?: { externalRelayOrigin?: string | null; accountUserId?: string | null },
+  ): boolean {
+    if (!this.matchesCurrentScope(serverId, scope)) return false;
     let changed = false;
     let liveHintChanged = false;
     const isPrivateEvent = isIncognitoSession(event.payload);
@@ -1472,6 +1639,13 @@ export class WatchProjectionStore {
   maybePush(immediate = false): void {
     this.dirty = true;
     this.dirtyVersion += 1;
+    // Skip scheduling/serializing the full ~175 KB WatchApplicationContext when
+    // no Watch companion is paired (session summaries & Live Activity hints still
+    // run independently). Keep `dirty = true` so pairing later flushes immediately.
+    if (!this.hasCustomSyncSnapshot && !this.isWatchPairedFn()) {
+      this.clearPushTimer();
+      return;
+    }
     if (immediate) {
       this.clearPushTimer();
       void this.flushDirtySnapshot();
@@ -1515,6 +1689,7 @@ export class WatchProjectionStore {
 
   private async flushDirtySnapshot(): Promise<void> {
     if (!this.dirty) return;
+    if (!this.hasCustomSyncSnapshot && !this.isWatchPairedFn()) return;
     if (this.flushInFlight) {
       this.schedulePushTimer();
       return;
@@ -1522,16 +1697,23 @@ export class WatchProjectionStore {
     this.flushInFlight = true;
     const flushVersion = this.dirtyVersion;
     const snapshot = this.getSnapshot();
+    const signature = computeWatchProjectionSignature(snapshot);
+    if (signature === this.lastExportedSignature && this.lastComparableSnapshot !== '') {
+      if (this.dirtyVersion === flushVersion) this.dirty = false;
+      this.flushInFlight = false;
+      return;
+    }
     const comparable = buildComparableSnapshot(snapshot);
 
     if (comparable === this.lastComparableSnapshot) {
+      this.lastExportedSignature = signature;
       if (this.dirtyVersion === flushVersion) this.dirty = false;
       this.flushInFlight = false;
       return;
     }
 
     try {
-      await this.flushSnapshot(comparable, snapshot);
+      await this.flushSnapshot(comparable, snapshot, signature);
       if (this.dirtyVersion === flushVersion) this.dirty = false;
       this.clearRetryTimer();
     } catch {
@@ -1543,7 +1725,7 @@ export class WatchProjectionStore {
     }
   }
 
-  private async flushSnapshot(comparable: string, snapshot: WatchApplicationContext): Promise<void> {
+  private async flushSnapshot(comparable: string, snapshot: WatchApplicationContext, signature?: string): Promise<void> {
     if (comparable === this.lastComparableSnapshot) return;
     const emittedAt = this.now();
     const payload: WatchApplicationContext = {
@@ -1554,6 +1736,7 @@ export class WatchProjectionStore {
     await this.syncSnapshotFn(payload);
     this.generatedAt = emittedAt;
     this.lastComparableSnapshot = comparable;
+    if (signature !== undefined) this.lastExportedSignature = signature;
   }
 
   private upsertServer(server: WatchServerRow): void {
@@ -1642,8 +1825,8 @@ export class WatchProjectionStore {
   }
 
   private buildSessions(): WatchSessionRow[] {
-    const orderIndex = this.readCachedPrefEntry('rcc_sync_tab_order').index;
-    const pinnedSet = this.readCachedPrefEntry('rcc_sync_tab_pinned').set;
+    const orderIndex = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_order`).index;
+    const pinnedSet = this.readCachedPrefEntry(`${SYNCED_PREF_STORAGE_PREFIX}tab_pinned`).set;
 
     return [...this.sessionsByName.values()]
       .map((row) => ({ ...row, isPinned: pinnedSet.has(row.sessionName) || undefined }))

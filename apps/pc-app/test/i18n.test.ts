@@ -223,6 +223,8 @@ describe('PC App i18n normalization, completeness, persistence, and UI localizat
       expect(tPcApp(locale, 'voiceHud.keycap.collapse').trim().length).toBeGreaterThan(0);
       expect(tPcApp(locale, 'voiceHud.keycap.send').trim().length).toBeGreaterThan(0);
       expect(tPcApp(locale, 'voiceHud.keycap.cancel').trim().length).toBeGreaterThan(0);
+      expect(tPcApp(locale, 'voiceHud.starting').trim().length).toBeGreaterThan(0);
+      expect(tPcApp(locale, 'voiceHud.starting')).not.toBe(tPcApp(locale, 'voiceHud.loading'));
     }
   });
 });

@@ -6161,5 +6161,77 @@ describe('Web Mobile final drain', () => {
         vi.restoreAllMocks();
       }
     });
+
+    it('rejectIfBusy atomically refuses global contention during startup and stop drain without aborting in-app voice', async () => {
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      const VoiceInput = await import('../../src/components/VoiceInput.js');
+      let resolveRemoteStart!: (res: any) => void;
+      let startCalled = 0;
+      let stopCalled = 0;
+      const onResult = vi.fn();
+      const origPcApp = (globalThis as any).__IMCODES_PC_APP__;
+      try {
+        seedRemoteProvider(remoteClient);
+        setupPcAppBridge({
+          supportsPcmFinalize: true,
+          finalizePcmListening: vi.fn(async () => ({ ok: true })),
+        });
+        vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async () => {
+          startCalled += 1;
+          return new Promise((res) => { resolveRemoteStart = res; });
+        });
+
+        // 1. In-app session is starting (isListening() is still false)
+        const inAppStart = VoiceInput.startListening(onResult, vi.fn(), vi.fn());
+        await vi.waitFor(() => expect(startCalled).toBe(1));
+        expect(VoiceInput.isListening()).toBe(false);
+        expect(VoiceInput.hasActiveVoiceSession()).toBe(true);
+
+        const onBusyStart = vi.fn();
+        const rejectedDuringStart = await VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn(), {
+          rejectIfBusy: true,
+          onBusy: onBusyStart,
+        });
+        expect(rejectedDuringStart).toBe(false);
+        expect(onBusyStart).toHaveBeenCalledTimes(1);
+        expect(startCalled).toBe(1);
+
+        // Complete remote start into active handle, then enter draining stop
+        let resolveStop!: () => void;
+        resolveRemoteStart({
+          ok: true,
+          handle: {
+            stop: (abort?: boolean) => {
+              if (!abort) stopCalled += 1;
+              return new Promise<void>((res) => { resolveStop = res; });
+            },
+          },
+        });
+        await inAppStart;
+
+        const inAppStop = VoiceInput.stopListening({ abort: false });
+        await vi.waitFor(() => expect(stopCalled).toBe(1));
+        expect(VoiceInput.isListening()).toBe(false);
+        expect(VoiceInput.hasActiveVoiceSession()).toBe(true);
+
+        const onBusyDrain = vi.fn();
+        const rejectedDuringDrain = await VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn(), {
+          rejectIfBusy: true,
+          onBusy: onBusyDrain,
+        });
+        expect(rejectedDuringDrain).toBe(false);
+        expect(onBusyDrain).toHaveBeenCalledTimes(1);
+
+        resolveStop();
+        await inAppStop;
+        expect(VoiceInput.hasActiveVoiceSession()).toBe(false);
+      } finally {
+        await VoiceInput.stopListening({ abort: true }).catch(() => {});
+        remoteClient.resetRemoteVoiceClientForTesting();
+        if (origPcApp === undefined) delete (globalThis as any).__IMCODES_PC_APP__;
+        else (globalThis as any).__IMCODES_PC_APP__ = origPcApp;
+        vi.restoreAllMocks();
+      }
+    });
   });
 });

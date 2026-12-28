@@ -421,24 +421,6 @@ code, pre, .mono { font-family: var(--mono); }
 }
 @keyframes blink { 50% { opacity: 0; } }
 
-/* Warning banner */
-.warning {
-  background: linear-gradient(155deg, rgba(120, 53, 15, 0.28), rgba(17, 21, 29, 0.82));
-  border: 1px solid rgba(251, 191, 36, 0.34);
-  border-radius: 18px;
-  padding: 13px 18px;
-  margin-bottom: 28px;
-  font-size: 13px;
-  color: #fde68a;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-}
-.warning code {
-  background: rgba(8, 11, 16, 0.65);
-  padding: 2px 6px;
-  border-radius: 6px;
-  color: #fff;
-}
-
 /* Sections */
 section { margin-bottom: 42px; }
 h2 {
@@ -1421,10 +1403,6 @@ footer {
   </div>
 </section>
 
-<section class="warning" data-i18n="self_host_warning">
-  <strong>Self-hosting is strongly recommended.</strong> <code>app.im.codes</code> is a shared test instance with no uptime guarantees — it may be rate-limited, targeted, or unavailable. This is a personal project with no commercial support. For anything beyond evaluation, deploy on your own infrastructure.
-</section>
-
 <section id="live-demos">
   <h2><span data-i18n="h_live_demos">see it in action</span></h2>
   <div class="demo-tabs" role="tablist">
@@ -2045,7 +2023,6 @@ const I18N = {
     "cta_install": "命令行安装 (CLI / Daemon)",
     "cta_selfhost": "Docker 自托管",
     "hero_desktop_note": "提供独立桌面客户端（macOS .pkg / Windows .exe）与受控节点及 Daemon（支持后台服务与 4K 远程桌面）。",
-    "self_host_warning": "<strong>强烈建议自行部署。</strong><code>app.im.codes</code> 是共享测试实例，无可用性保证，可能被限流、攻击或不可用。这是个人项目，不提供商用保障。正式使用请部署到自己的服务器。",
     "p1_nat_note": "* 注：免费不限速最高 4K 直连仅限支持 P2P 打洞的非对称网络（NAT1–NAT3）；NAT4 对称型等无法打洞网络需走中继，无法保证免费不限速。",
     "h_screenshots": "截图展示",
     "shots_ipad": "iPad / 平板",
@@ -2249,7 +2226,6 @@ const I18N = {
     "cta_install": "命令列安裝 (CLI / Daemon)",
     "cta_selfhost": "Docker 自託管",
     "hero_desktop_note": "提供獨立桌面用戶端（macOS .pkg / Windows .exe）與受控節點及 Daemon（支援背景服務與 4K 遠端桌面）。",
-    "self_host_warning": "<strong>強烈建議自行部署。</strong><code>app.im.codes</code> 是共享測試實例，無可用性保證，可能被限流、攻擊或不可用。這是個人專案，不提供商用保障。正式使用請部署到自己的伺服器。",
     "p1_nat_note": "* 註：免費不限速最高 4K 直連僅限支援 P2P 打洞的非對稱網路（NAT1–NAT3）；NAT4 對稱型等無法打洞網路需走中繼，無法保證免費不限速。",
     "h_screenshots": "截圖展示",
     "shots_ipad": "iPad / 平板",
@@ -2453,7 +2429,6 @@ const I18N = {
     "cta_install": "CLI / デーモン導入",
     "cta_selfhost": "Docker セルフホスト",
     "hero_desktop_note": "デスクトップアプリ（macOS .pkg / Windows .exe）と管理対象ホスト向け Daemon・制御ノードを用意。",
-    "self_host_warning": "<strong>セルフホスティングを強く推奨します。</strong><code>app.im.codes</code> は共有テストインスタンスであり、稼働保証はありません。レート制限、攻撃対象、利用不可の可能性があります。個人プロジェクトのため商用サポートはありません。評価以外の用途では自社インフラにデプロイしてください。",
     "p1_nat_note": "* 注：無料・速度無制限の 4K P2P 直接配信はホールパンチング可能な非対称ネットワーク（NAT1–NAT3）に限られます。対称型 NAT（NAT4）など接続確立できない環境はリレー経由となり、無料・無制限の直接接続は保証されません。",
     "h_screenshots": "スクリーンショット",
     "shots_ipad": "iPad / タブレット",
@@ -2657,7 +2632,6 @@ const I18N = {
     "cta_install": "CLI / 데몬 설치",
     "cta_selfhost": "Docker 셀프 호스팅",
     "hero_desktop_note": "독립 데스크톱 앱(macOS .pkg / Windows .exe) 및 관리 대상 호스트용 Daemon·제어 노드를 제공합니다.",
-    "self_host_warning": "<strong>셀프 호스팅을 강력히 권장합니다.</strong> <code>app.im.codes</code>는 공유 테스트 인스턴스로 가동 보장이 없으며, 속도 제한, 공격 대상이 되거나 사용 불가할 수 있습니다. 개인 프로젝트로 상업적 지원은 제공되지 않습니다. 평가 이외의 용도에는 자체 인프라에 배포하세요.",
     "p1_nat_note": "* 참고: 무료·무제한 속도 4K P2P 직접 연결은 홀펀칭이 가능한 비대칭 네트워크(NAT1–NAT3)에 한해 지원되며, 대칭형 NAT(NAT4) 등 P2P 연결이 불가한 환경에서는 릴레이를 사용하므로 무료·무제한 직결이 보장되지 않습니다.",
     "h_screenshots": "스크린샷",
     "shots_ipad": "iPad / 태블릿",
@@ -2861,7 +2835,6 @@ const I18N = {
     "cta_install": "Instalar CLI / Daemon",
     "cta_selfhost": "Autoalojar con Docker",
     "hero_desktop_note": "App de escritorio (macOS .pkg / Windows .exe) o Daemon + Nodo Controlado para hosts administrados.",
-    "self_host_warning": "<strong>Se recomienda encarecidamente el autoalojamiento.</strong> <code>app.im.codes</code> es una instancia de prueba compartida sin garantías de disponibilidad — puede tener límites, ser objetivo de ataques o no estar disponible. Este es un proyecto personal sin soporte comercial. Para uso más allá de la evaluación, despliega en tu propia infraestructura.",
     "p1_nat_note": "* Nota: la transmisión directa P2P 4K gratuita y sin límite de velocidad requiere redes no simétricas compatibles con hole punching (NAT1–NAT3); las redes NAT simétricas (NAT4) usan retransmisión y no garantizan conexión directa gratuita ni sin límite.",
     "h_screenshots": "capturas",
     "shots_ipad": "iPad / Tableta",
@@ -3065,7 +3038,6 @@ const I18N = {
     "cta_install": "Установка CLI / Daemon",
     "cta_selfhost": "Docker Self-Host",
     "hero_desktop_note": "Доступно десктоп-приложение (macOS .pkg / Windows .exe) и Daemon + управляемый узел для хостов.",
-    "self_host_warning": "<strong>Настоятельно рекомендуется самостоятельный хостинг.</strong> <code>app.im.codes</code> — общий тестовый экземпляр без гарантий доступности. Может быть ограничен, атакован или недоступен. Это личный проект без коммерческой поддержки. Для использования помимо тестирования разверните на собственной инфраструктуре.",
     "p1_nat_note": "* Примечание: бесплатная прямая P2P-трансляция 4K без ограничения скорости доступна только в несимметричных сетях с поддержкой пробития NAT (NAT1–NAT3); симметричный NAT (NAT4) работает через ретрансляцию и не гарантирует стабильное бесплатное прямое подключение без ограничений.",
     "h_screenshots": "скриншоты",
     "shots_ipad": "iPad / Планшет",

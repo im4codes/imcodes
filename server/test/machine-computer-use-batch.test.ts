@@ -104,6 +104,7 @@ describe('machine computer use OCU 2.0 gate & audit redaction', () => {
     const updateSqlParams: unknown[][] = [];
     const mockDb = {
       query: vi.fn(async () => []),
+      queryOne: vi.fn(async () => null),
       execute: vi.fn(async (sql: string, params: unknown[]) => {
         auditParams.push(params);
         if (/insert\s+into\s+machine_exec_audit/i.test(sql)) {

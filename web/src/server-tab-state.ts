@@ -11,15 +11,34 @@
  * Storage is bounded: separate MRU indexes for owned vs shared servers cap how
  * many snapshots are kept per scope, evicting the least recently used key. */
 import { writeCriticalStorageItemDetailed } from './local-storage-quota.js';
+import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
+import {
+  OWNED_SESSION_STORAGE_PREFIX,
+  SERVER_SESSION_INDEX_STORAGE_KEY,
+  SHARED_SERVER_SESSION_INDEX_STORAGE_KEY,
+  SHARED_SESSION_STORAGE_PREFIX,
+} from './stores/auth-storage-keys.js';
 
-export const SERVER_SESSION_INDEX_STORAGE_KEY = 'rcc_session_index_v1';
-export const SHARED_SERVER_SESSION_INDEX_STORAGE_KEY = 'rcc_shared_session_index_v1';
+export interface ServerTabStateScope {
+  externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+}
+
+export { SERVER_SESSION_INDEX_STORAGE_KEY, SHARED_SERVER_SESSION_INDEX_STORAGE_KEY };
 /** Far above any realistic server count; bounds stale keys left by deleted servers. */
 export const MAX_REMEMBERED_SERVER_SESSIONS = 64;
 const MAX_REMEMBERED_VALUE_LENGTH = 1_024;
 const MAX_SERVER_ID_LENGTH = 512;
-const OWNED_SESSION_STORAGE_PREFIX = 'rcc_session_';
-const SHARED_SESSION_STORAGE_PREFIX = 'rcc_shared_session_';
+let authCleanupRegistered = false;
+
+function ensureAuthCleanup(): void {
+  if (authCleanupRegistered) return;
+  authCleanupRegistered = true;
+  registerAuthScopedCleanup(() => {
+    clearServerTabState();
+  }, { scope: 'storage' });
+}
+ensureAuthCleanup();
 
 export type ServerTabScope = 'owned' | 'shared';
 
@@ -106,7 +125,11 @@ function pruneFallbackIfEmpty(storage: Storage, pending: PendingTabFallback): vo
   }
 }
 
-function scopedSessionStorageKey(spec: ScopeStorageSpec, serverId: string): string {
+function scopedSessionStorageKey(spec: ScopeStorageSpec, serverId: string, scope?: ServerTabStateScope): string {
+  if (scope?.externalRelayOrigin || scope?.accountUserId) {
+    const authPrefix = encodeURIComponent(getCurrentAuthScopeKey(scope.externalRelayOrigin, scope.accountUserId));
+    return `${spec.keyPrefix}scope_${authPrefix}_${encodeURIComponent(serverId)}`;
+  }
   return `${spec.keyPrefix}${encodeURIComponent(serverId)}`;
 }
 
@@ -131,16 +154,20 @@ function readScopedServerSession(
   spec: ScopeStorageSpec,
   serverId: string,
   storage: Storage = localStorage,
+  scope?: ServerTabStateScope,
 ): string | null {
+  ensureAuthCleanup();
   if (!serverId) return null;
   try {
-    const key = scopedSessionStorageKey(spec, serverId);
-    // For owned servers, read the pre-scoped unencoded spelling once for
-    // backwards compatibility with older builds, but never fall back to a
-    // spelling that collides with another serverId's encoded key.
+    const hasExplicitScope = Boolean(scope?.externalRelayOrigin || scope?.accountUserId);
+    const key = scopedSessionStorageKey(spec, serverId, scope);
+    // For owned servers without an explicit scope, read the pre-scoped
+    // unencoded spelling for backwards compatibility (logout, account switch,
+    // and signed-in origin switch purge all legacy keys via clearServerTabState).
     const legacyKey = `${spec.keyPrefix}${serverId}`;
+    const allowLegacy = !hasExplicitScope && spec.allowLegacyUnencoded;
     const value = storage.getItem(key)
-      ?? (spec.allowLegacyUnencoded && isSafeUnencodedLegacyKey(serverId, key, legacyKey)
+      ?? (allowLegacy && isSafeUnencodedLegacyKey(serverId, key, legacyKey)
         ? storage.getItem(legacyKey)
         : null);
     const pendingScope = getReadableFallback(storage)?.[spec.scope];
@@ -220,6 +247,7 @@ function writeScopedServerSession(
   storage: Storage = localStorage,
 ): void {
   if (!serverId || serverId.length > MAX_SERVER_ID_LENGTH) return;
+  ensureAuthCleanup();
   const key = scopedSessionStorageKey(spec, serverId);
   const legacyKey = `${spec.keyPrefix}${serverId}`;
   if (sessionName && sessionName.length <= MAX_REMEMBERED_VALUE_LENGTH) {

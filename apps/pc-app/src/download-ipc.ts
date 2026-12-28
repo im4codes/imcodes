@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import { isSameActiveOrigin } from './security.js';
+import { isTrustedTopLevelFrameEvent } from './security.js';
 import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 
 export const PC_APP_DOWNLOAD_CHANNELS = Object.freeze({
@@ -177,6 +177,8 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
   const fsOps = deps.fsOps ?? fs;
   const handles = new Map<string, DownloadHandleRecord>();
   const writers = new Map<string, DownloadWriterRecord>();
+  let cleanupGeneration = 0;
+  let disposed = false;
   let registeredIpc: PcAppIpcMainLike | null = null;
 
   const isTrustedSender = (event: PcAppIpcInvokeEventLike): { sender: unknown; origin: string } | null => {
@@ -187,16 +189,17 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
 
     const activeOrigin = deps.getActiveOrigin();
     const trustedOrigins = deps.getTrustedOrigins();
-    if (!activeOrigin || !trustedOrigins.has(activeOrigin)) return null;
-
-    const frameUrl = typeof event.senderFrame?.url === 'string' ? event.senderFrame.url : '';
     const wcUrl = readSenderUrl(sender, deps.getSenderUrl);
-
-    if (!frameUrl && !wcUrl) return null;
-    if (frameUrl && !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) return null;
-    if (wcUrl && !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return null;
-
-    return { sender, origin: activeOrigin };
+    if (!isTrustedTopLevelFrameEvent({
+      sender,
+      senderFrame: event.senderFrame,
+      activeOrigin,
+      trustedOrigins,
+      senderUrl: wcUrl,
+    })) {
+      return null;
+    }
+    return { sender, origin: activeOrigin! };
   };
 
   const assertTrustedSender = (event: PcAppIpcInvokeEventLike): { sender: unknown; origin: string } => {
@@ -244,6 +247,7 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
   };
 
   const cleanupMatching = async (predicate: (owner: unknown, origin: string) => boolean): Promise<void> => {
+    cleanupGeneration += 1;
     const writersToAbort: DownloadWriterRecord[] = [];
     for (const writer of writers.values()) {
       if (predicate(writer.ownerWebContents, writer.origin)) {
@@ -308,6 +312,7 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
     const handle = requireOwnedHandle(event, handleId);
 
     const writerId = randomUUID();
+    const openEpoch = cleanupGeneration;
     let stagingPath: string | null = null;
     let fd: fs.FileHandle;
     let initialSize = 0;
@@ -315,14 +320,24 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
 
     try {
       if (keepExistingData) {
+        let existingFd: fs.FileHandle | null = null;
         try {
-          fd = await fsOps.open(handle.filePath, 'r+');
-          const stat = await fd.stat();
-          initialSize = Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : 0;
+          existingFd = await fsOps.open(handle.filePath, 'r+');
         } catch (err) {
           if (!isErrnoWithCode(err, 'ENOENT')) {
             throw err;
           }
+        }
+        if (existingFd) {
+          try {
+            const stat = await existingFd.stat();
+            initialSize = Number.isSafeInteger(stat.size) && stat.size >= 0 ? stat.size : 0;
+            fd = existingFd;
+          } catch (err) {
+            await existingFd.close().catch(() => {});
+            throw err;
+          }
+        } else {
           fd = await fsOps.open(handle.filePath, 'wx+', 0o600);
           createdNewTarget = true;
           initialSize = 0;
@@ -333,6 +348,26 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
       }
     } catch (error) {
       throw wrapDownloadFsError(error);
+    }
+
+    // If cleanup/dispose/navigation or sender revocation occurred while opening the fd,
+    // close and unlink immediately so neither fd nor .part file leaks.
+    const postAuth = isTrustedSender(event);
+    if (
+      disposed
+      || cleanupGeneration !== openEpoch
+      || handles.get(handleId) !== handle
+      || !postAuth
+      || postAuth.sender !== handle.ownerWebContents
+      || postAuth.origin !== handle.origin
+    ) {
+      await fd.close().catch(() => {});
+      if (stagingPath) {
+        await fsOps.unlink(stagingPath).catch(() => {});
+      } else if (createdNewTarget) {
+        await fsOps.unlink(handle.filePath).catch(() => {});
+      }
+      throw new Error('Download canceled');
     }
 
     writers.set(writerId, {
@@ -507,6 +542,7 @@ export function createPcAppDownloadController(deps: PcAppDownloadControllerDeps)
     cleanupOriginMismatch: (activeOrigin) =>
       cleanupMatching((_owner, origin) => !activeOrigin || origin !== activeOrigin),
     dispose: async () => {
+      disposed = true;
       await cleanupMatching(() => true);
       if (registeredIpc) {
         unregisterIpc(registeredIpc);

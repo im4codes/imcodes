@@ -9,6 +9,7 @@ import { TIMELINE_CURSOR_DIRECTIONS, TIMELINE_MESSAGES, TIMELINE_RESPONSE_STATUS
 import { TIMELINE_DETAIL_ERROR_REASONS, TIMELINE_HISTORY_ERROR_REASONS } from '../../shared/timeline-history-errors.js';
 import { TimelineDB } from '../src/timeline-db.js';
 import { mergeTimelineEvents } from '../../src/shared/timeline/merge.js';
+import { spyOnStorageMethods } from './storage-spy.js';
 const fetchHistorySpy = vi.hoisted(() => vi.fn());
 const fetchTextTailSpy = vi.hoisted(() => vi.fn());
 vi.mock('../src/api.js', () => ({
@@ -17,7 +18,9 @@ vi.mock('../src/api.js', () => ({
 }));
 import {
   __clearPersistedTimelineSnapshotsForTests,
+  __computeTimelineSnapshotFingerprintForTests,
   __flushTimelineSnapshotsBeforeFreezeForTests,
+  __isSameSnapshotEventForTests,
   __getTimelineCacheForTests,
   __getVerifiedTimelineCursorForTests,
   __getUnverifiedLiveEventIdsForTests,
@@ -234,7 +237,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(screen.getByTestId('cold-identity').textContent).toBe('2');
   });
 
-  it('prefers this window raw-key seed over another window durable scoped seed', () => {
+  it('ignores unowned bare sessionStorage seed in favor of durable scoped seed on null->serverId transition', () => {
     const sessionName = `deck_window_scope_${Date.now()}`;
     const cacheKey = `srv:${sessionName}`;
     const peerScoped = makeEvents(sessionName, 1).map((event) => ({
@@ -248,14 +251,15 @@ describe('useTimeline window-isolated cache bounds', () => {
     localStorage.setItem(`rcc_timeline_snapshot:${cacheKey}`, JSON.stringify(peerScoped));
     sessionStorage.setItem(`rcc_timeline_snapshot:${sessionName}`, JSON.stringify(ownRaw));
 
-    function Probe() {
-      const timeline = useTimeline(sessionName, null, 'srv');
+    function Probe({ serverId }: { serverId: string | null }) {
+      const timeline = useTimeline(sessionName, null, serverId);
       return h('div', { 'data-testid': 'window-local-raw-seed' },
         timeline.events.map((event) => String(event.payload.text ?? '')).join('|'));
     }
 
-    render(h(Probe));
-    expect(screen.getByTestId('window-local-raw-seed').textContent).toBe('own raw cache');
+    const view = render(h(Probe, { serverId: null }));
+    view.rerender(h(Probe, { serverId: 'srv' }));
+    expect(screen.getByTestId('window-local-raw-seed').textContent).toBe('peer scoped cache');
   });
 
   it('does not collapse paged history back to the initial window on a realtime event', () => {
@@ -1046,7 +1050,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(screen.getByTestId('visible-cold-bound-probe').textContent).toBe('200');
   });
 
-  it.each(['scoped', 'raw-fallback', 'split'].flatMap((segment) =>
+  it.each(['scoped'].flatMap((segment) =>
     ['cache-first', 'live-first'].map((order) => ({ segment, order })),
   ))('restores $segment IDB send identity in $order order without changing disk scope', async ({ segment, order }) => {
     const sessionName = `deck_restore_identity_${segment}_${order}`;
@@ -1074,8 +1078,13 @@ describe('useTimeline window-isolated cache bounds', () => {
     const ws = { connected: true, onMessage: (fn: typeof handler) => { handler = fn; return () => { handler = undefined; }; },
       sendTimelineHistoryRequest: () => 'identity-history' } as unknown as WsClient;
     let seen: TimelineEvent[] = [];
-    function Probe() { seen = useTimeline(sessionName, ws, 'srv').events; return null; }
-    render(h(Probe));
+    function Probe({ serverId }: { serverId: string | null }) { seen = useTimeline(sessionName, ws, serverId).events; return null; }
+    if (segment === 'scoped') {
+      render(h(Probe, { serverId: 'srv' }));
+    } else {
+      const view = render(h(Probe, { serverId: null }));
+      view.rerender(h(Probe, { serverId: 'srv' }));
+    }
     await waitFor(() => expect(reads).toHaveBeenCalledWith(heldKey, { limit: 300 }));
     if (order === 'live-first') act(() => handler?.({ type: TIMELINE_MESSAGES.EVENT, event: primary } as ServerMessage));
     await act(async () => { release([old]); await flushMicrotasks(); });
@@ -1151,15 +1160,10 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(seen.get('server-B')![0].payload.text).toBe('server-B');
   });
 
-  it('falls back to raw sessionId IDB key when the scoped read is empty (cacheKey scope drift)', async () => {
-    // Regression for the scope-drift bug — PR-4 in
-    // .imc/discussions/e9dbc48c-dda.md. When the app mounts before
-    // `selectedServerId` resolves, WS events get persisted under the
-    // bare sessionId. Once serverId resolves, useTimeline reads with
-    // the scoped key (`${serverId}:${sessionId}`) and the bare-key
-    // events become orphans — invisible to every later read. The
-    // fallback re-reads under the raw sessionId and stamps the events
-    // back under the scoped key so the user sees their history.
+  it('does not read or migrate unowned bare sessionId IDB key on null->serverId transition', async () => {
+    // Round 2 P0-3: unowned bare IDB rows written by a prior mount carry no
+    // server ownership proof and must never be read or migrated even when a
+    // hook transitions null -> serverId.
     const sessionName = `deck_scope_drift_${Date.now()}`;
     const serverId = `srv-drift-${Date.now()}`;
     const stored: TimelineEvent[] = [{
@@ -1175,7 +1179,6 @@ describe('useTimeline window-isolated cache bounds', () => {
     }];
 
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
-    // Scoped key: nothing. Raw key: has the orphaned events.
     const getLastSeqAndEpochSpy = vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch')
       .mockImplementation(async (key: string) => {
         if (key === sessionName) return { seq: 1, epoch: 1 };
@@ -1188,8 +1191,8 @@ describe('useTimeline window-isolated cache bounds', () => {
       });
     const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
 
-    function Probe() {
-      const { events } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events } = useTimeline(sessionName, null, sid);
       return h(
         'div',
         { 'data-testid': 'probe-drift' },
@@ -1197,26 +1200,18 @@ describe('useTimeline window-isolated cache bounds', () => {
       );
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
     await waitFor(() => {
-      expect(screen.getByTestId('probe-drift').textContent).toBe('orphaned history from bare-key write');
+      expect(getRecentEventsSpy).toHaveBeenCalledWith(`${serverId}:${sessionName}`, { limit: 300 });
     });
-
-    // Both reads (scoped first, then raw fallback) and migration must
-    // have been invoked exactly as designed.
+    expect(screen.getByTestId('probe-drift').textContent).toBe('');
     expect(getLastSeqAndEpochSpy).toHaveBeenCalledWith(`${serverId}:${sessionName}`);
-    expect(getLastSeqAndEpochSpy).toHaveBeenCalledWith(sessionName);
-    expect(getRecentEventsSpy).toHaveBeenCalledWith(`${serverId}:${sessionName}`, { limit: 300 });
-    expect(getRecentEventsSpy).toHaveBeenCalledWith(sessionName, { limit: 300 });
-    expect(migrateSpy).toHaveBeenCalledWith(sessionName, `${serverId}:${sessionName}`, stored);
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('heals a SPLIT-key session: shows scoped + bare segments together (dual-read phase 2)', async () => {
-    // run 016f9b5b-c8f M1/V3: when serverId resolves mid-session, some events
-    // land under the scoped key and some under the bare sessionId. The cycle-1
-    // "raw only if scoped empty" read showed only the scoped segment ("不全").
-    // The phase-2 raw merge must surface BOTH and consolidate the bare rows.
+  it('does not merge or migrate unowned bare split-key segment into scoped key on null->serverId transition', async () => {
     const sessionName = `deck_split_${Date.now()}`;
     const serverId = `srv-split-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1232,14 +1227,14 @@ describe('useTimeline window-isolated cache bounds', () => {
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ seq: 2, epoch: 1 });
     vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
-      if (key === scopedKey) return [scopedEvent]; // scoped is NON-empty (the cycle-1 gap)
+      if (key === scopedKey) return [scopedEvent];
       if (key === sessionName) return [bareEvent];
       return [];
     });
     const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
 
-    function Probe() {
-      const { events } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events } = useTimeline(sessionName, null, sid);
       return h(
         'div',
         { 'data-testid': 'probe-split' },
@@ -1247,17 +1242,18 @@ describe('useTimeline window-isolated cache bounds', () => {
       );
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
-    // ts-sorted: bare(ts1) then scoped(ts2). The phase-2 merge is async.
     await waitFor(() => {
-      expect(screen.getByTestId('probe-split').textContent).toBe('bare segment|scoped segment');
+      expect(screen.getByTestId('probe-split').textContent).toBe('scoped segment');
     });
-    // The bare segment must be consolidated into the scoped key (no delete).
-    expect(migrateSpy).toHaveBeenCalledWith(sessionName, scopedKey, [bareEvent]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByTestId('probe-split').textContent).toBe('scoped segment');
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('does not migrate from a cancelled bootstrap load on wsConnected flip (CI raw-idb phantom-miss counterexample)', async () => {
+  it('never migrates unowned bare IDB rows across wsConnected flip on null->serverId transition', async () => {
     const sessionName = `deck_ws_flip_race_${Date.now()}`;
     const serverId = `srv-ws-flip-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1273,70 +1269,38 @@ describe('useTimeline window-isolated cache bounds', () => {
       payload: { text: 'raw user message before ws connect' },
     };
 
-    // Simulate real in-place migration semantics: calling migrateRawToScoped removes from raw and puts into scoped.
-    let migratedInPlace = false;
-    let releaseFirstCursor!: (v: { seq: number; epoch: number } | null) => void;
-    const firstCursorHeld = new Promise<{ seq: number; epoch: number } | null>((resolve) => {
-      releaseFirstCursor = resolve;
-    });
     let scopedCursorCalls = 0;
-    let scopedReadCalls = 0;
-
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
-    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockImplementation(async () => {
-      migratedInPlace = true;
-    });
+    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
-      if (key === scopedKey) {
-        scopedReadCalls += 1;
-        return migratedInPlace ? [{ ...rawUserMsg, sessionId: scopedKey }] : [];
-      }
-      if (key === sessionName) {
-        return migratedInPlace ? [] : [rawUserMsg];
-      }
+      if (key === sessionName) return [rawUserMsg];
       return [];
     });
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockImplementation(async (key: string) => {
-      if (key === scopedKey) {
-        scopedCursorCalls += 1;
-        // Suspend load() #1 mid-read so wsConnected flips false -> true before load() #1 finishes.
-        if (scopedCursorCalls === 1) return firstCursorHeld;
-        return migratedInPlace ? { epoch: 0, seq: 1 } : null;
-      }
-      return migratedInPlace ? null : { epoch: 0, seq: 1 };
+      if (key === scopedKey) scopedCursorCalls += 1;
+      return null;
     });
 
     const disconnectedWs = { connected: false, onMessage: () => () => {}, sendTimelineHistoryRequest: vi.fn() } as unknown as WsClient;
     const connectedWs = { connected: true, onMessage: () => () => {}, sendTimelineHistoryRequest: vi.fn() } as unknown as WsClient;
 
     let seen: TimelineEvent[] = [];
-    function Probe({ ws }: { ws: WsClient }) {
-      seen = useTimeline(sessionName, ws, serverId, { isActiveSession: true }).events;
+    function Probe({ ws, sid }: { ws: WsClient; sid: string | null }) {
+      seen = useTimeline(sessionName, ws, sid, { isActiveSession: true }).events;
       return h('div', { 'data-testid': 'probe-ws-flip' }, seen.map((e) => e.type).join(','));
     }
 
-    const { rerender } = render(h(Probe, { ws: disconnectedWs }));
-    // Wait until load() #1 has read rawKey and is suspended on getLastSeqAndEpoch(scopedKey)
-    await waitFor(() => expect(scopedCursorCalls).toBe(1));
-    // Cancelled read #1 MUST NOT have fired migrateRawToScoped inside readLocalTimelineMerged!
+    const { rerender } = render(h(Probe, { ws: disconnectedWs, sid: null }));
+    rerender(h(Probe, { ws: disconnectedWs, sid: serverId }));
+    await waitFor(() => expect(scopedCursorCalls).toBeGreaterThanOrEqual(1));
+    rerender(h(Probe, { ws: connectedWs, sid: serverId }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(seen).toEqual([]);
     expect(migrateSpy).not.toHaveBeenCalled();
-
-    // Flip wsConnected false -> true: cleanup marks load() #1 cancelled and kicks off load() #2
-    rerender(h(Probe, { ws: connectedWs }));
-    await waitFor(() => expect(screen.getByTestId('probe-ws-flip').textContent).toBe('user.message'));
-
-    // Release load() #1's suspended promise -> remains a no-op because load() #1 was cancelled
-    await act(async () => {
-      releaseFirstCursor(null);
-      await flushMicrotasks();
-    });
-    expect(seen.some((e) => e.type === 'user.message')).toBe(true);
-    expect(scopedReadCalls).toBeGreaterThanOrEqual(2);
-    expect(migrateSpy).toHaveBeenCalledTimes(1);
-    expect(migrateSpy).toHaveBeenCalledWith(sessionName, scopedKey, [rawUserMsg]);
   });
 
-  it('recovers via migrationGeneration re-read when concurrent migration moves raw rows to scoped mid-read', async () => {
+  it('never leaks unowned bare rows even if a concurrent migrator moves them mid-read during null->serverId transition', async () => {
     const sessionName = `deck_concurrent_mig_read_${Date.now()}`;
     const serverId = `srv-concurrent-mig-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1352,48 +1316,28 @@ describe('useTimeline window-isolated cache bounds', () => {
       payload: { text: 'migrated concurrently during read' },
     };
 
-    // Model IDB's single-row primary-key (eventId) semantics in-memory so migrateRawToScoped
-    // removes rows from rawSessionId when moving them into scopedKey.
-    const byEventId = new Map<string, TimelineEvent>([[rawUserMsg.eventId, rawUserMsg]]);
-    const origMigrate = TimelineDB.prototype.migrateRawToScoped;
-    let triggeredConcurrentMigration = false;
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue(null);
-    vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockImplementation(async function (this: TimelineDB, rawId, targetKey, events) {
-      await origMigrate.call(this, rawId, targetKey, events);
-      for (const e of events) {
-        const cur = byEventId.get(e.eventId);
-        if (cur) byEventId.set(e.eventId, { ...cur, sessionId: targetKey });
-      }
-    });
-    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async function (this: TimelineDB, key: string) {
-      const rows = [...byEventId.values()].filter((e) => e.sessionId === key).sort((a, b) => a.ts - b.ts);
-      if (key === sessionName && !triggeredConcurrentMigration) {
-        triggeredConcurrentMigration = true;
-        // Concurrent in-place migration commits right before the fallback rawKey read sees its data!
-        await this.migrateRawToScoped(sessionName, scopedKey, [rawUserMsg]);
-        return [...byEventId.values()].filter((e) => e.sessionId === key);
-      }
-      return rows;
+    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
+      if (key === sessionName) return [rawUserMsg];
+      return [];
     });
 
-    const seenCacheSteps: string[] = [];
-    function Probe() {
-      const { events, historyStatus } = useTimeline(sessionName, null, serverId, { isActiveSession: true });
-      const cacheStep = historyStatus?.steps.cache ?? '';
-      if (cacheStep && seenCacheSteps.at(-1) !== cacheStep) seenCacheSteps.push(cacheStep);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events } = useTimeline(sessionName, null, sid, { isActiveSession: true });
       return h('div', { 'data-testid': 'probe-concurrent-mig' }, events.map((e) => String(e.payload.text ?? '')).join('|'));
     }
 
-    render(h(Probe));
-    await waitFor(() => {
-      expect(screen.getByTestId('probe-concurrent-mig').textContent).toBe('migrated concurrently during read');
-    });
-    expect(seenCacheSteps).toContain('done');
-    expect(seenCacheSteps).not.toContain('empty');
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
+    await waitFor(() => expect(getRecentSpy).toHaveBeenCalledWith(scopedKey, { limit: 300 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByTestId('probe-concurrent-mig').textContent).toBe('');
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('recovers bare split-key segment via mergeRawSegmentLater when concurrent migration moves bare row into scopedKey', async () => {
+  it('keeps scoped segment isolated from unowned bare split-key segment on null->serverId transition', async () => {
     const sessionName = `deck_split_concurrent_${Date.now()}`;
     const serverId = `srv-split-concurrent-${Date.now()}`;
     const scopedKey = `${serverId}:${sessionName}`;
@@ -1406,32 +1350,17 @@ describe('useTimeline window-isolated cache bounds', () => {
       source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'bare segment' },
     };
 
-    const byEventId = new Map<string, TimelineEvent>([
-      [scopedEvent.eventId, scopedEvent],
-      [bareEvent.eventId, bareEvent],
-    ]);
-    const origMigrate = TimelineDB.prototype.migrateRawToScoped;
-    let migratedBareDuringSplitRead = false;
     vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
     vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ seq: 2, epoch: 1 });
-    vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockImplementation(async function (this: TimelineDB, rawId, targetKey, events) {
-      await origMigrate.call(this, rawId, targetKey, events);
-      for (const e of events) {
-        const cur = byEventId.get(e.eventId);
-        if (cur) byEventId.set(e.eventId, { ...cur, sessionId: targetKey });
-      }
-    });
-    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async function (this: TimelineDB, key: string) {
-      if (key === sessionName && !migratedBareDuringSplitRead) {
-        migratedBareDuringSplitRead = true;
-        // Concurrent migrator moves bareEvent into scopedKey BEFORE Phase-2 raw read observes it!
-        await this.migrateRawToScoped(sessionName, scopedKey, [bareEvent]);
-      }
-      return [...byEventId.values()].filter((e) => e.sessionId === key).sort((a, b) => a.ts - b.ts);
+    const migrateSpy = vi.spyOn(TimelineDB.prototype, 'migrateRawToScoped').mockResolvedValue();
+    vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
+      if (key === scopedKey) return [scopedEvent];
+      if (key === sessionName) return [bareEvent];
+      return [];
     });
 
-    function Probe() {
-      const { events } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events } = useTimeline(sessionName, null, sid);
       return h(
         'div',
         { 'data-testid': 'probe-split-concurrent' },
@@ -1439,59 +1368,38 @@ describe('useTimeline window-isolated cache bounds', () => {
       );
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
     await waitFor(() => {
-      expect(screen.getByTestId('probe-split-concurrent').textContent).toBe('bare segment|scoped segment');
+      expect(screen.getByTestId('probe-split-concurrent').textContent).toBe('scoped segment');
     });
+    expect(migrateSpy).not.toHaveBeenCalled();
   });
 
-  it('falls back to raw localStorage snapshot when scoped key is empty', () => {
-    // Sibling regression. Snapshot was written under bare sessionId
-    // because `selectedServerId` was null at the time. The synchronous
-    // useState seed must surface that data using the fallback variant.
+  it('does not read or migrate unowned bare localStorage snapshot on null->serverId transition', () => {
     const sessionName = `deck_ls_drift_${Date.now()}`;
     const serverId = `srv-ls-drift-${Date.now()}`;
     const events = makeEvents(sessionName, 3);
-    // Write under the BARE sessionId (the "before serverId resolved" shape).
     localStorage.setItem(
       `rcc_timeline_snapshot:${sessionName}`,
       JSON.stringify(events),
     );
-    // Scoped key has nothing.
     localStorage.removeItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`);
 
-    function Probe() {
-      const { events: seen } = useTimeline(sessionName, null, serverId);
+    function Probe({ sid }: { sid: string | null }) {
+      const { events: seen } = useTimeline(sessionName, null, sid);
       return h('div', { 'data-testid': 'ls-drift-probe' }, String(seen.length));
     }
 
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
-    expect(screen.getByTestId('ls-drift-probe').textContent).toBe('3');
-    // The fallback also migrates the snapshot to the scoped key.
-    expect(localStorage.getItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`)).toBeTruthy();
-    expect(localStorage.getItem(`rcc_timeline_snapshot:${sessionName}`)).toBeNull();
+    expect(screen.getByTestId('ls-drift-probe').textContent).toBe('0');
+    expect(localStorage.getItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`)).toBeNull();
+    expect(localStorage.getItem(`rcc_timeline_snapshot:${sessionName}`)).toBeTruthy();
   });
 
-  it('keeps the raw snapshot when the scoped rewrite cannot be stored', () => {
-    // Data-loss guard for the raw->scoped snapshot migration. It used to depend
-    // on setItem THROWING in order to skip the follow-up remove. Porting it to
-    // the quota-aware writer, which reports failure by RETURNING FALSE, would
-    // delete the only surviving copy of this session's local history.
-    //
-    // The failure injected here is a SecurityError, not QuotaExceededError, and
-    // that distinction is the whole reason this test is deterministic: only a
-    // quota failure triggers safeLocalStorageSetItem's eviction sweep, which
-    // clears every other volatile key -- this session's bare-key snapshot
-    // included -- and would mask what the migration itself did. A blocked or
-    // private-mode store fails without evicting, so the migration's own
-    // behaviour is the only thing that can remove the key.
-    // Fake timers are load-bearing here, not hygiene. This probe is inactive, so
-    // its IndexedDB load is staggered by setTimeout(80) and -- by design -- is
-    // NOT cancelled on cleanup. With real timers a slow machine fires that load
-    // after the injection below is restored, the migration then runs for real,
-    // and it legitimately deletes the raw key. That is what made this test pass
-    // locally and fail on CI: the assertion was observing an unstubbed run.
+  it('keeps the unowned raw snapshot untouched when storage writes are blocked', () => {
     vi.useFakeTimers();
     const sessionName = `deck_ls_denied_${Date.now()}`;
     const serverId = `srv-ls-denied-${Date.now()}`;
@@ -1500,45 +1408,23 @@ describe('useTimeline window-isolated cache bounds', () => {
     localStorage.setItem(rawKey, JSON.stringify(events));
     localStorage.removeItem(`rcc_timeline_snapshot:${serverId}:${sessionName}`);
 
-    // Intercept BOTH shapes. Depending on the jsdom/vitest combination
-    // `localStorage` is either the memory shim installed by the setup file (an
-    // own-property object) or a real Storage whose methods live on the
-    // prototype, and stubbing only one of them silently does nothing.
     const deny = (): never => { throw new DOMException('storage is blocked', 'SecurityError'); };
-    // Always stub the prototype when one exists, unconditionally: jsdom's real
-    // Storage is proxy-backed and an instance-level spy on it can be silently
-    // ignored, and once that happens `window.localStorage.setItem` still equals
-    // the prototype's function — so any check that compares the two to decide
-    // whether the prototype also needs stubbing concludes "no" exactly when the
-    // answer is "yes".
     const spies = [vi.spyOn(window.localStorage, 'setItem').mockImplementation(deny)];
     if (typeof Storage !== 'undefined' && typeof Storage.prototype?.setItem === 'function') {
       spies.push(vi.spyOn(Storage.prototype, 'setItem').mockImplementation(deny));
     }
-    // State the precondition instead of assuming it. An ineffective stub would
-    // otherwise make this test quietly assert nothing and fail later with a
-    // confusing "expected null to be truthy" somewhere else entirely.
     expect(() => localStorage.setItem('rcc_timeline_snapshot:__probe__', 'x')).toThrow();
     expect(spies.length).toBeGreaterThan(0);
 
-    function Probe() {
-      const { events: seen } = useTimeline(sessionName, null, serverId, { isActiveSession: false });
+    function Probe({ sid }: { sid: string | null }) {
+      const { events: seen } = useTimeline(sessionName, null, sid, { isActiveSession: false });
       return h('div', { 'data-testid': 'ls-denied-probe' }, String(seen.length));
     }
-    render(h(Probe));
+    const view = render(h(Probe, { sid: null }));
+    view.rerender(h(Probe, { sid: serverId }));
 
-    // The user still sees their history on this open...
-    expect(screen.getByTestId('ls-denied-probe').textContent).toBe('3');
-    // ...and the only copy of it is still there for the next one.
+    expect(screen.getByTestId('ls-denied-probe').textContent).toBe('0');
     expect(localStorage.getItem(rawKey)).toBeTruthy();
-
-    // Note there is deliberately no restore here. The suite's afterEach already
-    // calls vi.restoreAllMocks(), so the injection stays in force for the whole
-    // test. An earlier version restored in a finally block and asserted after
-    // it, which left a window where a write could succeed -- and then the test
-    // was reporting on a migration that had never been stubbed at all. Whether
-    // the migration runs synchronously in the seed or later is then irrelevant:
-    // every attempt inside this test is denied.
   });
 
   it('stays idle for shell/script sessions with history disabled', async () => {
@@ -7296,6 +7182,381 @@ describe('useTimeline window-isolated cache bounds', () => {
     } finally {
       vi.useRealTimers();
       fetchHistorySpy.mockReset();
+    }
+  });
+
+  it('skips redundant snapshot writes when merged events are new references with identical content and avoids sessionStorage double-writes on constrained mobile', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const serverId = 'srv_fp_test';
+    const sessionId = `sess_${Date.now()}`;
+    const cacheKey = `${serverId}:${sessionId}`;
+    const storageKey = `rcc_timeline_snapshot:${cacheKey}`;
+    const makeSample = () => ([
+      { eventId: 'fp-1', sessionId, ts: 1000, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: 'hello' } },
+      { eventId: 'fp-2', sessionId, ts: 2000, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: 'world response' } },
+    ] as TimelineEvent[]);
+    const { spies: [lsSetSpy, ssSetSpy], restore: restoreStorageSpies } = spyOnStorageMethods(
+      [localStorage, sessionStorage],
+      'setItem',
+    );
+    try {
+      // Precondition: prove both spies actively intercept writes (prevents silent jsdom Storage no-op)
+      const probeKey = `${storageKey}:__probe__`;
+      localStorage.setItem(probeKey, '1');
+      sessionStorage.setItem(probeKey, '1');
+      expect(lsSetSpy.mock.calls.filter(([k]) => k === probeKey)).toHaveLength(1);
+      expect(ssSetSpy.mock.calls.filter(([k]) => k === probeKey)).toHaveLength(1);
+      localStorage.removeItem(probeKey);
+      sessionStorage.removeItem(probeKey);
+      lsSetSpy.mockClear();
+      ssSetSpy.mockClear();
+
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+      // Seed stale duplicate in sessionStorage to ensure mobile persist cleans it up
+      sessionStorage.setItem(storageKey, '[{"eventId":"stale"}]');
+      lsSetSpy.mockClear();
+      ssSetSpy.mockClear();
+
+      vi.useFakeTimers();
+      try {
+        for (const e of makeSample()) ingestTimelineEventForCache(e, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+
+        // Constrained mobile writes ONLY to localStorage and removes stale sessionStorage copy
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(ssSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+        expect(sessionStorage.getItem(storageKey)).toBeNull();
+        expect(localStorage.getItem(storageKey)).not.toBeNull();
+
+        lsSetSpy.mockClear();
+        ssSetSpy.mockClear();
+
+        // Re-ingest identical event content with brand-new object references -> 0 writes!
+        for (const e of makeSample()) ingestTimelineEventForCache(e, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+        expect(ssSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+
+        // Mutating nested attachments[0].daemonPath while keeping eventId, ts, seq, text, and
+        // attachments.length identical MUST trigger a fresh snapshot write with the new path!
+        const withAttA = {
+          eventId: 'fp-att',
+          sessionId,
+          ts: 3000,
+          epoch: 1,
+          seq: 3,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'see img', attachments: [{ kind: 'image', name: 'a.png', daemonPath: '/repo/old.png' }] },
+        } as unknown as TimelineEvent;
+        ingestTimelineEventForCache(withAttA, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('/repo/old.png');
+
+        lsSetSpy.mockClear();
+        const withAttB = {
+          eventId: 'fp-att',
+          sessionId,
+          ts: 3000,
+          epoch: 1,
+          seq: 3,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'see img', attachments: [{ kind: 'image', name: 'a.png', daemonPath: '/repo/new.png' }] },
+        } as unknown as TimelineEvent;
+        ingestTimelineEventForCache(withAttB, serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('/repo/new.png');
+
+        // Mutating a depth-7 nested tool detail field while keeping eventId, ts, seq,
+        // text, and value length identical MUST NOT be swallowed by the bounded fingerprint!
+        const makeDeepTool = (leaf: string) => ({
+          eventId: 'fp-deep-tool',
+          sessionId,
+          ts: 4000,
+          epoch: 1,
+          seq: 4,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'tool.call',
+          payload: {
+            tool: 'exec',
+            input: { l1: { l2: { l3: { l4: { l5: { l6: { leaf } } } } } } },
+          },
+        } as unknown as TimelineEvent);
+        lsSetSpy.mockClear();
+        ingestTimelineEventForCache(makeDeepTool('val_aaaa'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('val_aaaa');
+
+        // Identical deep content (depth 7) with new object refs -> ZERO JSON.stringify AND ZERO setItem!
+        const strSpy = vi.spyOn(JSON, 'stringify');
+        lsSetSpy.mockClear();
+        strSpy.mockClear();
+        ingestTimelineEventForCache(makeDeepTool('val_aaaa'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+        const serializedToolCalls = strSpy.mock.calls.filter(([arg]) => {
+          if (!arg || typeof arg !== 'object') return false;
+          const rec = arg as Record<string, unknown>;
+          return rec.eventId === 'fp-deep-tool' || rec.tool === 'exec' || rec.type === 'tool.call';
+        });
+        expect(serializedToolCalls).toHaveLength(0);
+        strSpy.mockRestore();
+
+        // Mutated depth-7 leaf of identical length -> MUST persist updated detail!
+        lsSetSpy.mockClear();
+        ingestTimelineEventForCache(makeDeepTool('val_bbbb'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('val_bbbb');
+
+        // Extreme depth (34 > SNAPSHOT_HASH_MAX_DEPTH=32) still falls back safely and NEVER swallows mutations!
+        const makeUltraDeep = (leaf: string) => {
+          let cur: Record<string, unknown> = { leaf };
+          for (let d = 0; d < 34; d += 1) cur = { n: cur };
+          return {
+            eventId: 'fp-ultra-deep',
+            sessionId,
+            ts: 5000,
+            epoch: 1,
+            seq: 5,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'tool.call',
+            payload: { tool: 'deep', input: cur },
+          } as unknown as TimelineEvent;
+        };
+        ingestTimelineEventForCache(makeUltraDeep('ultra_1111'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('ultra_1111');
+        lsSetSpy.mockClear();
+        ingestTimelineEventForCache(makeUltraDeep('ultra_2222'), serverId);
+        await vi.advanceTimersByTimeAsync(1_000);
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('ultra_2222');
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      restoreStorageSpies();
+      localStorage.removeItem(storageKey);
+      sessionStorage.removeItem(storageKey);
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('handles legacy timeline events with missing eventId, id-only frames, empty string vs undefined, and non-string type without crashing or colliding', async () => {
+    const serverId = 'srv_legacy_fp';
+    const sessionId = `sess_legacy_${Date.now()}`;
+    const cacheKey = `${serverId}:${sessionId}`;
+    const storageKey = `rcc_timeline_snapshot:${cacheKey}`;
+    const { spies: [lsSetSpy], restore: restoreStorageSpies } = spyOnStorageMethods(
+      [localStorage],
+      'setItem',
+    );
+    try {
+      const probeKey = `${storageKey}:__probe__`;
+      localStorage.setItem(probeKey, '1');
+      expect(lsSetSpy.mock.calls.filter(([k]) => k === probeKey)).toHaveLength(1);
+      localStorage.removeItem(probeKey);
+      lsSetSpy.mockClear();
+
+      vi.useFakeTimers();
+      try {
+        // 1) Legacy id-only frame (eventId === undefined) must not throw and must persist
+        const legacyA = {
+          id: 'legacy-1',
+          sessionId,
+          ts: 1000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: { text: 'q1' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [legacyA]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('legacy-1');
+
+        // 2) Identical legacy content with new object ref skips redundant write
+        lsSetSpy.mockClear();
+        __setTimelineCacheForTests(cacheKey, [{ ...legacyA, payload: { text: 'q1' } }]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey)).toHaveLength(0);
+
+        // 3) Distinct legacy id (still eventId === undefined) must NOT collide -> triggers fresh write
+        lsSetSpy.mockClear();
+        const legacyB = { ...legacyA, id: 'legacy-2' } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [legacyB]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('legacy-2');
+
+        // 4) eventId: '' vs eventId: undefined must NOT collide
+        lsSetSpy.mockClear();
+        const emptyId = {
+          eventId: '',
+          sessionId,
+          ts: 1000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: { text: 'q1' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [emptyId]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+
+        // 5) Missing both eventId & id with persistable type must not throw and differentiates payload
+        lsSetSpy.mockClear();
+        const noIdAsk = {
+          sessionId,
+          ts: 2000,
+          epoch: 1,
+          seq: 2,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: { text: 'p1' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [noIdAsk]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('p1');
+
+        lsSetSpy.mockClear();
+        const noIdAsk2 = {
+          ...noIdAsk,
+          payload: { text: 'p2' },
+        } as unknown as TimelineEvent;
+        __setTimelineCacheForTests(cacheKey, [noIdAsk2]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(lsSetSpy.mock.calls.filter(([k]) => k === storageKey).length).toBeGreaterThanOrEqual(1);
+        expect(localStorage.getItem(storageKey)).toContain('p2');
+
+        // 6) Direct fingerprint/equality checks: distinct sentinel tags for undefined/null/''/number,
+        // non-string object type returns null safely (triggers serialized fallback) without throwing
+        const base = { sessionId, ts: 2000, epoch: 1, seq: 2, payload: { text: 'x' } } as unknown as TimelineEvent;
+        const fpUndefId = __computeTimelineSnapshotFingerprintForTests([{ ...base, type: 'ask.question' }]);
+        const fpNullId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: null, type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpEmptyId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: '', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpLegacyA = __computeTimelineSnapshotFingerprintForTests([{ ...base, id: 'a', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpLegacyB = __computeTimelineSnapshotFingerprintForTests([{ ...base, id: 'b', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpEventIdA = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 'a', type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpNumId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 1, type: 'ask.question' } as unknown as TimelineEvent]);
+        const fpStrNumId = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: '1', type: 'ask.question' } as unknown as TimelineEvent]);
+        const distinct = new Set([fpUndefId, fpNullId, fpEmptyId, fpLegacyA, fpLegacyB, fpEventIdA, fpNumId, fpStrNumId]);
+        expect(distinct.size).toBe(8);
+        expect(distinct.has(null)).toBe(false);
+
+        const fpUndefType = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: undefined } as unknown as TimelineEvent]);
+        const fpNullType = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: null } as unknown as TimelineEvent]);
+        const fpEmptyType = __computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: '' } as unknown as TimelineEvent]);
+        expect(new Set([fpUndefType, fpNullType, fpEmptyType]).size).toBe(3);
+        expect(__computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: 't1', type: { nested: 'weird' } } as unknown as TimelineEvent])).toBeNull();
+        expect(__computeTimelineSnapshotFingerprintForTests([{ ...base, eventId: { nested: 'id' }, type: 'ask.question' } as unknown as TimelineEvent])).toBeNull();
+        expect(__isSameSnapshotEventForTests(
+          { ...base, id: 'legacy-1', type: 'ask.question' } as unknown as TimelineEvent,
+          { ...base, id: 'legacy-2', type: 'ask.question' } as unknown as TimelineEvent,
+        )).toBe(false);
+        expect(__isSameSnapshotEventForTests(
+          { ...base, id: 'legacy-1', type: 'ask.question' } as unknown as TimelineEvent,
+          { ...base, id: 'legacy-1', type: 'ask.question' } as unknown as TimelineEvent,
+        )).toBe(true);
+        // Missing type/non-string type never throws on cache ingest/flush either
+        __setTimelineCacheForTests(cacheKey, [{ ...base, type: undefined } as unknown as TimelineEvent]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        __setTimelineCacheForTests(cacheKey, [{ ...base, type: { nested: 'weird' } } as unknown as TimelineEvent]);
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+
+        // 7) Short-circuit hot-path guard: when a pendingTail is already queued during the
+        // 750ms debounce window and only the last event changes, scheduleTimelineSnapshotPersist
+        // must NOT call computeTimelineSnapshotFingerprint over the shared prefix payload.
+        let nestedPrefixReads = 0;
+        const prefixPayload: Record<string, unknown> = { text: 'prefix-body' };
+        Object.defineProperty(prefixPayload, 'nestedDetail', {
+          enumerable: true,
+          get() {
+            nestedPrefixReads += 1;
+            return { k: 'v' };
+          },
+        });
+        const prefixEvent = {
+          eventId: 'sc-prefix-1',
+          sessionId,
+          ts: 3000,
+          epoch: 1,
+          seq: 10,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: prefixPayload,
+        } as unknown as TimelineEvent;
+        const tailV1 = {
+          eventId: 'sc-tail',
+          sessionId,
+          ts: 3100,
+          epoch: 1,
+          seq: 11,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'tail-v1' },
+        } as unknown as TimelineEvent;
+        const tailV2 = {
+          ...tailV1,
+          ts: 3200,
+          payload: { text: 'tail-v2-latest' },
+        } as unknown as TimelineEvent;
+
+        // First call has no pendingTail -> fingerprints once (reads nestedDetail once)
+        __setTimelineCacheForTests(cacheKey, [prefixEvent, tailV1]);
+        expect(nestedPrefixReads).toBe(1);
+        nestedPrefixReads = 0;
+
+        // Second call while pendingTail is already armed (only tail changed) ->
+        // areTimelineSnapshotTailsSame short-circuits on identical prefixEvent reference
+        // (never enters deepSnapshotEqual) and MUST NOT run computeTimelineSnapshotFingerprint.
+        __setTimelineCacheForTests(cacheKey, [prefixEvent, tailV2]);
+        expect(nestedPrefixReads).toBe(0);
+
+        // Flush still persists the latest tailV2 content (and hashes once during flush)
+        await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+        __flushTimelineSnapshotsBeforeFreezeForTests();
+        expect(localStorage.getItem(storageKey)).toContain('tail-v2-latest');
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      restoreStorageSpies();
+      localStorage.removeItem(storageKey);
+      sessionStorage.removeItem(storageKey);
     }
   });
 });

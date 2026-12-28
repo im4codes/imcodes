@@ -1923,10 +1923,10 @@ describe('dropTaskPairEntries', () => {
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBe(ownerSentinel);
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!).sharedMachineAuthority).toBe(sharedSentinel);
 
-    // markAppendFallback and markAskQuestionDeferred keep SQLite scrubbed while keeping live RAM authorities readable.
+    // markAppendFallback, markAskQuestionDeferred, and clearAskQuestionDeferred keep SQLite scrubbed while keeping live RAM authorities readable.
     ramStore.markAppendFallback('launch-owner', 'msg-launch-owner', 'unsupported', recipient2);
-    ramStore.markAskQuestionDeferred('launch-owner', 'msg-launch-owner', recipient2);
-    ramStore.markAskQuestionDeferred('launch-part', 'msg-launch-part', recipient2);
+    ramStore.markAskQuestionDeferred('launch-owner', 'msg-launch-owner', recipient2, { restoreAppendAfterAsk: true });
+    ramStore.markAskQuestionDeferred('launch-part', 'msg-launch-part', recipient2, { askDeferredInternal: true });
     const afterDeferredOwner = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-owner') as { material_json: string };
     const afterDeferredPart = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-part') as { material_json: string };
     expect(afterDeferredOwner.material_json).not.toContain('ownerMachineAuthority');
@@ -1936,11 +1936,41 @@ describe('dropTaskPairEntries', () => {
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!)).toMatchObject({
       ownerMachineAuthority: ownerSentinel,
       askQuestionBlocked: true,
+      restoreAppendAfterAsk: true,
     });
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!)).toMatchObject({
       sharedMachineAuthority: sharedSentinel,
       askQuestionBlocked: true,
+      askDeferredInternal: true,
     });
+    ramStore.clearAskQuestionDeferred('launch-owner', 'msg-launch-owner', { restoreAppendMode: true }, recipient2);
+    ramStore.clearAskQuestionDeferred('launch-part', 'msg-launch-part', undefined, recipient2);
+    const afterClearedOwner = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-owner') as { material_json: string };
+    const afterClearedPart = rawDb.prepare('SELECT material_json FROM queue_private_material WHERE session_name = ?').get('launch-part') as { material_json: string };
+    expect(afterClearedOwner.material_json).not.toContain('ownerMachineAuthority');
+    expect(afterClearedOwner.material_json).not.toContain(ownerSentinel);
+    expect(afterClearedOwner.material_json).not.toContain('authorityIssueSeq');
+    expect(afterClearedPart.material_json).not.toContain('sharedMachineAuthority');
+    expect(afterClearedPart.material_json).not.toContain(sharedSentinel);
+    expect(afterClearedPart.material_json).not.toContain('authorityIssueSeq');
+    const clearedOwnerMaterial = JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!);
+    expect(clearedOwnerMaterial).toMatchObject({
+      ownerMachineAuthority: ownerSentinel,
+      deliveryMode: 'append',
+      askOriginalDeliveryMode: 'append',
+      askOriginalActiveTurnDeliveryKind: null,
+    });
+    expect(clearedOwnerMaterial.askQuestionBlocked).toBeUndefined();
+    expect(clearedOwnerMaterial.restoreAppendAfterAsk).toBeUndefined();
+    const clearedPartMaterial = JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!);
+    expect(clearedPartMaterial).toMatchObject({
+      sharedMachineAuthority: sharedSentinel,
+      askOriginalDeliveryMode: null,
+      askOriginalActiveTurnDeliveryKind: null,
+    });
+    expect(clearedPartMaterial.askQuestionBlocked).toBeUndefined();
+    expect(clearedPartMaterial.askDeferredInternal).toBeUndefined();
+    expect(clearedPartMaterial.deliveryMode).toBeUndefined();
     ramStore.scrubAllMemoryAuthorities();
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-owner', 'msg-launch-owner', recipient2)!).ownerMachineAuthority).toBeUndefined();
     expect(JSON.parse(ramStore.readPrivateDispatchMaterial('launch-part', 'msg-launch-part', recipient2)!).sharedMachineAuthority).toBeUndefined();

@@ -78,7 +78,9 @@ export function mergeWorkerSessionSnapshot(
     agentType: snapshot.agent_type,
     projectDir: snapshot.project_dir,
     state: existing?.state ?? snapshot.state,
-    label: snapshot.label ?? existing?.label,
+    label: 'label' in snapshot && snapshot.label !== undefined
+      ? (snapshot.label ?? undefined)
+      : existing?.label,
     requestedModel: snapshot.requested_model ?? existing?.requestedModel,
     activeModel: snapshot.active_model ?? existing?.activeModel,
     modelDisplay: snapshot.active_model ?? existing?.modelDisplay,

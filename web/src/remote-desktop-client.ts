@@ -872,6 +872,9 @@ export class RemoteDesktopClient {
   private awaitingAnswer = false;
   private previousInboundStats: { bytes: number; timestamp: number } | null = null;
   private lastMediaBytesReceived: number | null = null;
+  private lastMediaStreamId: string | null = null;
+  private mediaBaselineBytesReceived = 0;
+  private mediaBaselineStreamId: string | null = null;
   private lastMediaProgressAt: number | null = null;
   /** Media that never started is a different failure from media that stopped. */
   private mediaStarted = false;
@@ -882,6 +885,28 @@ export class RemoteDesktopClient {
   private pendingInputAckSequence: number | null = null;
   private inputAckTimer: ReturnType<typeof setTimeout> | null = null;
   private layoutTransitionTimer: ReturnType<typeof setTimeout> | null = null;
+  private layoutTransitionSnapshot: {
+    state: RemoteDesktopState;
+    presentedLayoutRevision: number;
+    presentedDisplayId: string | null;
+    pendingPresentedFrame: {
+      layoutRevision: number;
+      displayId: string;
+      displayWidth: number;
+      displayHeight: number;
+    } | null;
+    lastPresentedFrame: {
+      width: number;
+      height: number;
+      streamGeneration: number;
+    } | null;
+    workerInputEnabled: boolean;
+    mediaStarted: boolean;
+    firstMediaWaitStartedAt: number | null;
+    lastMediaProgressAt: number | null;
+    mediaBaselineBytesReceived: number;
+    mediaBaselineStreamId: string | null;
+  } | null = null;
   private channelsReady = false;
   private workerInputEnabled = false;
   private presentedLayoutRevision = 0;
@@ -1880,6 +1905,8 @@ export class RemoteDesktopClient {
     try {
       this.clearStartTimer();
       this.clearDisconnectTimer();
+      this.layoutTransitionSnapshot = null;
+      this.clearLayoutTransitionTimer();
       this.releaseAll();
       this.workerInputEnabled = false;
       this.awaitingAnswer = false;
@@ -1898,6 +1925,8 @@ export class RemoteDesktopClient {
       this.previousJitterBuffer = null;
       this.previousPlaybackStats = null;
       this.latencyBaselineRttMs = null;
+      this.mediaBaselineBytesReceived = this.lastMediaBytesReceived ?? 0;
+      this.mediaBaselineStreamId = this.lastMediaStreamId;
       this.lastMediaBytesReceived = null;
       this.lastMediaProgressAt = null;
       this.mediaStarted = false;
@@ -2150,10 +2179,12 @@ export class RemoteDesktopClient {
         // catch only protects the event callback from an unexpected exception.
       }
       if (this.stopped || this.peer !== peer || this.signalingEpoch !== answerEpoch) return;
-      // An ICE restart on an already-connected peer stays `connected` throughout,
-      // so no `connectionstatechange('connected')` edge fires after ANSWER.
+      // An ICE restart or RENEGOTIATE on an already-connected peer stays
+      // `connected` throughout, so no `connectionstatechange('connected')` edge
+      // fires after ANSWER. Clear startTimer and idempotently resume stats.
       if (peer.connectionState === 'connected') {
-        this.iceRestartInFlight = false;
+        this.clearStartTimer();
+        this.finishConnectedPeer(peer);
       }
       if (this.pendingIceRestart
         && !this.reconcilingSignalingResume
@@ -2216,6 +2247,14 @@ export class RemoteDesktopClient {
         && this.snapshot.displays.some((display) => (
           display.id === message.selectedDisplayId && display.available
         ));
+      if (
+        this.layoutTransitionSnapshot
+        && (message.state === REMOTE_DESKTOP_STATE.DIRECT || message.state === REMOTE_DESKTOP_STATE.RELAYED)
+        && message.inputEnabled
+        && statusMatchesConsumedTopology
+      ) {
+        this.restoreLayoutTransition();
+      }
       const statusMatchesPresentedFrame = statusMatchesConsumedTopology
         && this.presentedLayoutRevision === message.layoutRevision
         && this.presentedDisplayId === message.selectedDisplayId;
@@ -2285,6 +2324,11 @@ export class RemoteDesktopClient {
   private async preparePeer(authority: Extract<RemoteDesktopServerMessage, { type: typeof REMOTE_DESKTOP_MSG.AUTHORIZED }>): Promise<void> {
     this.streamGeneration += 1;
     this.lastPresentedFrame = null;
+    this.lastMediaStreamId = null;
+    this.mediaBaselineBytesReceived = 0;
+    this.mediaBaselineStreamId = null;
+    this.layoutTransitionSnapshot = null;
+    this.clearLayoutTransitionTimer();
     this.sessionId = authority.sessionId;
     this.capability = authority.capability;
     this.daemonGeneration = authority.daemonGeneration;
@@ -2429,10 +2473,7 @@ export class RemoteDesktopClient {
           this.publish({ state: REMOTE_DESKTOP_STATE.CONNECTING });
         }
       } else if (peer.connectionState === 'connected') {
-        this.clearDisconnectTimer();
-        this.seamlessHandover = false;
-        this.iceRestartInFlight = false;
-        this.startStats(peer);
+        this.finishConnectedPeer(peer);
         if (this.pendingIceRestart && !this.isPeerNegotiationBusy(peer)) {
           this.pendingIceRestart = false;
           void this.restartIce(peer);
@@ -2497,9 +2538,13 @@ export class RemoteDesktopClient {
     this.controlChannel = control;
     this.keyboardChannel = keyboard;
     this.pointerChannel = pointer;
-    control.addEventListener('message', (event) => this.handleData(event.data));
+    control.addEventListener('message', (event) => {
+      if (this.stopped || this.controlChannel !== control) return;
+      this.handleData(event.data);
+    });
     // Send HELLO before updateChannelReadiness flushes quality/clipboard/audio preferences.
     control.addEventListener('open', () => {
+      if (this.stopped || this.controlChannel !== control) return;
       this.sendControl({
         type: REMOTE_DESKTOP_DATA_MSG.CONTROL,
         ...this.inputBase(),
@@ -2509,7 +2554,12 @@ export class RemoteDesktopClient {
     for (const channel of [control, keyboard, pointer]) {
       channel.binaryType = 'arraybuffer';
       channel.bufferedAmountLowThreshold = DATA_BUFFER_LOW_WATER_BYTES;
-      channel.addEventListener('open', () => this.updateChannelReadiness());
+      channel.addEventListener('open', () => {
+        if (this.stopped || this.peer !== peer || ![
+          this.controlChannel, this.keyboardChannel, this.pointerChannel,
+        ].includes(channel)) return;
+        this.updateChannelReadiness();
+      });
       channel.addEventListener('close', () => {
         // The old SCTP association closes its channels during an in-place ICE
         // handover. Only a channel that is still current may fail the session.
@@ -2519,10 +2569,10 @@ export class RemoteDesktopClient {
         this.releaseAll();
         this.updateChannelReadiness();
         if (!this.stopped && this.peer === peer) {
-          // SCTP channels can close during a transient ICE flap while the
-          // peer and route remain authorized. Re-establish them in place;
-          // terminal failure remains bounded by the normal ICE budget.
-          void this.restartIce(peer);
+          // Closed RTCDataChannels cannot reopen, and native workers reject
+          // duplicate channel labels on an existing PeerSession. Fail with
+          // PEER_FAILED so RemoteDesktopConnectionManager replaces the peer cleanly.
+          this.fail(REMOTE_DESKTOP_TERMINAL_REASON.PEER_FAILED);
         }
       });
     }
@@ -2585,6 +2635,7 @@ export class RemoteDesktopClient {
         && this.presentedLayoutRevision === topology.layoutRevision
         && this.presentedDisplayId === topology.selectedDisplayId
       ) {
+        this.layoutTransitionSnapshot = null;
         this.clearLayoutTransitionTimer();
         this.recordConnectStage('topologyMs');
         this.publish({
@@ -2602,6 +2653,7 @@ export class RemoteDesktopClient {
         this.lastPresentedFrame = null;
       }
       if (topology.layoutRevision !== this.snapshot.layoutRevision) this.releaseAll();
+      this.layoutTransitionSnapshot = null;
       this.clearLayoutTransitionTimer();
       this.workerInputEnabled = false;
       this.presentedLayoutRevision = 0;
@@ -2669,6 +2721,11 @@ export class RemoteDesktopClient {
           this.rejectedQualityPreferenceKey = key;
           this.sentQualityPreferenceKey = key;
         }
+      }
+      if (parsed.value.kind === REMOTE_DESKTOP_CONTROL_KIND.SELECT_DISPLAY
+        || parsed.value.kind === REMOTE_DESKTOP_CONTROL_KIND.SET_DISPLAY_MODE
+        || parsed.value.kind === REMOTE_DESKTOP_CONTROL_KIND.SET_DISPLAY_SCALE) {
+        this.restoreLayoutTransition();
       }
       this.publishControlRejection(
         parsed.value.kind,
@@ -2960,7 +3017,27 @@ export class RemoteDesktopClient {
         const now = this.deps.now?.() ?? Date.now();
         const visible = this.deps.isDocumentVisible?.()
           ?? (typeof document === 'undefined' || document.visibilityState === 'visible');
-        if (inbound.bytesReceived > 0) this.mediaStarted = true;
+        const streamId = typeof inbound.id === 'string' && inbound.id.length > 0
+          ? inbound.id
+          : typeof inbound.ssrc === 'number' && Number.isFinite(inbound.ssrc)
+            ? `ssrc:${inbound.ssrc}`
+            : null;
+        const streamReplaced = streamId !== null
+          && this.mediaBaselineStreamId !== null
+          && streamId !== this.mediaBaselineStreamId;
+        const counterRegressed = inbound.bytesReceived < this.mediaBaselineBytesReceived
+          || (this.lastMediaBytesReceived !== null && inbound.bytesReceived < this.lastMediaBytesReceived);
+        if (streamReplaced || counterRegressed) {
+          this.mediaBaselineStreamId = streamId;
+          this.mediaBaselineBytesReceived = inbound.bytesReceived;
+          this.lastMediaBytesReceived = inbound.bytesReceived;
+          this.previousInboundStats = null;
+          this.lastMediaProgressAt = visible ? now : null;
+        } else if (streamId !== null && this.mediaBaselineStreamId === null) {
+          this.mediaBaselineStreamId = streamId;
+        }
+        if (streamId !== null) this.lastMediaStreamId = streamId;
+        if (inbound.bytesReceived > this.mediaBaselineBytesReceived) this.mediaStarted = true;
         if (!visible) {
           this.lastMediaBytesReceived = inbound.bytesReceived;
           this.lastMediaProgressAt = null;
@@ -3185,6 +3262,8 @@ export class RemoteDesktopClient {
     this.pendingRemoteCandidateKeys.clear();
     this.releaseAll();
     this.workerInputEnabled = false;
+    this.layoutTransitionSnapshot = null;
+    this.clearLayoutTransitionTimer();
     this.requirePresentedFrameForCurrentTopology();
     this.publish({
       state: REMOTE_DESKTOP_STATE.RECONNECTING,
@@ -3743,8 +3822,12 @@ export class RemoteDesktopClient {
     this.previousPlaybackStats = null;
     this.latencyBaselineRttMs = null;
     this.lastMediaBytesReceived = null;
+    this.lastMediaStreamId = null;
+    this.mediaBaselineBytesReceived = 0;
+    this.mediaBaselineStreamId = null;
     this.lastMediaProgressAt = null;
     this.clearInputAck();
+    this.layoutTransitionSnapshot = null;
     this.clearLayoutTransitionTimer();
     for (const pending of this.pendingClipboardRequests.values()) {
       clearTimeout(pending.timer);
@@ -3801,6 +3884,13 @@ export class RemoteDesktopClient {
     }
   }
 
+  private finishConnectedPeer(peer: RTCPeerConnection): void {
+    this.clearDisconnectTimer();
+    this.seamlessHandover = false;
+    this.iceRestartInFlight = false;
+    this.startStats(peer);
+  }
+
   private clearStartTimer(): void {
     if (this.startTimer) clearTimeout(this.startTimer);
     this.startTimer = null;
@@ -3817,16 +3907,33 @@ export class RemoteDesktopClient {
   }
 
   private beginLayoutTransition(): void {
+    this.layoutTransitionSnapshot ??= {
+      state: this.snapshot.state,
+      presentedLayoutRevision: this.presentedLayoutRevision,
+      presentedDisplayId: this.presentedDisplayId,
+      pendingPresentedFrame: this.pendingPresentedFrame,
+      lastPresentedFrame: this.lastPresentedFrame,
+      workerInputEnabled: this.workerInputEnabled,
+      mediaStarted: this.mediaStarted,
+      firstMediaWaitStartedAt: this.firstMediaWaitStartedAt,
+      lastMediaProgressAt: this.lastMediaProgressAt,
+      mediaBaselineBytesReceived: this.mediaBaselineBytesReceived,
+      mediaBaselineStreamId: this.mediaBaselineStreamId,
+    };
     this.clearPointerDeliveryState();
     this.workerInputEnabled = false;
     this.pendingPresentedFrame = null;
     this.presentedLayoutRevision = 0;
     this.presentedDisplayId = null;
-    this.lastPresentedFrame = null;
+    // Do not wipe `lastPresentedFrame` until a new layoutRevision arrives in
+    // DISPLAY_TOPOLOGY; a rejected transition restores the pre-transition state
+    // and static desktops rely on the cached frame to re-enable input.
     // The picture legitimately stops while the new layout is built, so the
     // stall rule — which exists for media that died — must not be the thing
     // that judges it. This is a first frame again, bounded by the transition
     // budget below.
+    this.mediaBaselineBytesReceived = this.lastMediaBytesReceived ?? 0;
+    this.mediaBaselineStreamId = this.lastMediaStreamId;
     this.mediaStarted = false;
     this.firstMediaWaitStartedAt = null;
     this.lastMediaProgressAt = null;
@@ -3838,6 +3945,29 @@ export class RemoteDesktopClient {
     this.publish({
       state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
       inputEnabled: false,
+    });
+  }
+
+  private restoreLayoutTransition(): void {
+    const saved = this.layoutTransitionSnapshot;
+    this.layoutTransitionSnapshot = null;
+    this.clearLayoutTransitionTimer();
+    if (!saved) return;
+    this.presentedLayoutRevision = saved.presentedLayoutRevision;
+    this.presentedDisplayId = saved.presentedDisplayId;
+    this.pendingPresentedFrame = saved.pendingPresentedFrame;
+    this.lastPresentedFrame = saved.lastPresentedFrame;
+    this.workerInputEnabled = saved.workerInputEnabled;
+    this.mediaStarted = saved.mediaStarted;
+    this.firstMediaWaitStartedAt = saved.firstMediaWaitStartedAt;
+    this.lastMediaProgressAt = saved.lastMediaProgressAt;
+    this.mediaBaselineBytesReceived = saved.mediaBaselineBytesReceived;
+    this.mediaBaselineStreamId = saved.mediaBaselineStreamId;
+    this.publish({
+      state: saved.state,
+      inputEnabled: this.channelsReady
+        && this.workerInputEnabled
+        && this.snapshot.mode === REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
     });
   }
 

@@ -1681,6 +1681,7 @@ describe('TaskPairStatusPanel', () => {
         executor: 'exec-sub',
         auditor: 'audit-sub',
         action: 'open',
+        serverId: 's1',
       });
 
       // Closing belongs to the split windows' titlebars, not this card.

@@ -85,6 +85,17 @@ describe('remote desktop VP9 decode-time fallback', () => {
     expect(feed(monitor, 6, 80, { start: state }).verdicts).toContain('slow');
   });
 
+  it('triggers H.264 fallback for sustained 1-2 fps slow software decoding (RD-P2-1)', () => {
+    const monitor = new DecodeTimeMonitor();
+    // 1 fps at 200ms/frame: previously overwrote `previous` every tick and never reached MIN_FRAMES_PER_SAMPLE (3).
+    const slow1fps = feed(monitor, 40, 200, { framesPerSecond: 1 });
+    expect(slow1fps.verdicts).toContain('slow');
+
+    const monitor2fps = new DecodeTimeMonitor();
+    const slow2fps = feed(monitor2fps, 30, 120, { framesPerSecond: 2 });
+    expect(slow2fps.verdicts).toContain('slow');
+  });
+
   it('survives counters that go backwards (a new stream)', () => {
     const monitor = new DecodeTimeMonitor();
     const state = feed(monitor, 8, 80);
