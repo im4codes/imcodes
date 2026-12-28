@@ -105,6 +105,16 @@ describe('work-reports session-origin resolver', () => {
       projectDir: null,
     });
 
+    // Unbinding sessionName clears sessionLabel even when an explicit label is supplied
+    expect(buildUpsertOriginInput(existing, { sessionLabel: '旧会话' }, 'srv-1', null)).toEqual({
+      serverId: 'srv-1',
+      serverName: 'AlphaBox',
+      sessionName: null,
+      sessionLabel: null,
+      projectName: null,
+      projectDir: null,
+    });
+
     // Unbinding serverId clears serverName
     expect(buildUpsertOriginInput(existing, {}, null, null)).toEqual({
       serverId: null,
@@ -138,6 +148,27 @@ describe('work-reports session-origin resolver', () => {
         sessionLabel: '对接总控',
         projectName: '对接',
         projectDir: '/home/k/codes/对接',
+      },
+    ]);
+
+    // Legacy row with sessionName=null and stale sessionLabel resolves to sessionLabel=null with zero SQL
+    const nullSessionRes = await resolveSessionOriginsBatch(db, [
+      {
+        serverId: 'srv-1',
+        serverName: 'AlphaBox',
+        sessionName: null,
+        sessionLabel: '旧会话',
+        projectName: '对接',
+        projectDir: null,
+      },
+    ]);
+    expect(queryMock).not.toHaveBeenCalled();
+    expect(nullSessionRes).toEqual([
+      {
+        serverName: 'AlphaBox',
+        sessionLabel: null,
+        projectName: '对接',
+        projectDir: null,
       },
     ]);
   });

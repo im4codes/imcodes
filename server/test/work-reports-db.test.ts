@@ -641,6 +641,7 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           input: {
             dedupKey: 'rebind:wr-1',
             sessionName: null,
+            sessionLabel: '旧会话',
             title: 'Unbound session report',
           },
         });
@@ -650,6 +651,20 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           expect(unboundSession.report.sessionName).toBeNull();
           expect(unboundSession.report.sessionLabel).toBeNull();
         }
+        // Legacy row in DB with session_name=NULL and stale session_label still hydrates as NULL
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO work_reports (
+            id, user_id, server_id, server_name, session_name, session_label, project_name,
+            source_kind, category, outcome, title, summary, structured_body_json, deliverable_ids_json,
+            tags_json, reported_at, created_at, updated_at
+          ) VALUES (
+            'wr_legacy_null_sess', 'user-a', 'srv-1', 'AlphaBox', NULL, '旧会话', 'alpha',
+            'mcp', 'task_result', 'success', 'Legacy null session', '', '{}', '[]', '[]', ${now}, ${now}, ${now}
+          );
+        `]);
+        const legacyNull = await getWorkReport(db, { id: 'wr_legacy_null_sess', userId: 'user-a' });
+        expect(legacyNull?.sessionName).toBeNull();
+        expect(legacyNull?.sessionLabel).toBeNull();
         const unboundServer = await createOrUpsertWorkReport(db, {
           userId: 'user-a',
           input: {

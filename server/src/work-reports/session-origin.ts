@@ -255,9 +255,11 @@ export function buildUpsertOriginInput(
     ? cleanText(input.serverName)
     : (!nextServerId || serverChanged ? null : cleanText(existing?.server_name));
 
-  const sessionLabel = input.sessionLabel !== undefined
-    ? cleanText(input.sessionLabel)
-    : (!nextSessionName || bindingChanged ? null : cleanText(existing?.session_label));
+  const sessionLabel = !nextSessionName
+    ? null
+    : (input.sessionLabel !== undefined
+      ? cleanText(input.sessionLabel)
+      : (bindingChanged ? null : cleanText(existing?.session_label)));
 
   const projectName = input.projectName !== undefined
     ? cleanText(input.projectName)
@@ -330,7 +332,7 @@ function buildResolvedOriginFromLookups(
 
   const inputLabel = cleanText(input.sessionLabel);
   let sessionLabel: string | null = null;
-  if (!sess && !inputLabel) {
+  if (!sess) {
     sessionLabel = null;
   } else if (inputLabel && !isRawInternalSessionName(inputLabel, sess)) {
     sessionLabel = inputLabel;

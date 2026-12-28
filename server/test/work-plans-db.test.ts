@@ -485,7 +485,7 @@ describe('work_plans DB & migration 168 on real PostgreSQL', () => {
         }
         const planUnbound = await createOrUpsertWorkPlan(db, {
           userId: 'user-a',
-          input: { dedupKey: 'rebind:wp-1', sessionName: null, title: 'Plan 1 Unbound' },
+          input: { dedupKey: 'rebind:wp-1', sessionName: null, sessionLabel: '旧会话', title: 'Plan 1 Unbound' },
         });
         expect(planUnbound.status).toBe('ok');
         if (planUnbound.status === 'ok') {
