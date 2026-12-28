@@ -360,4 +360,107 @@ describe('getCopilotRuntimeConfig', () => {
       vi.useRealTimers();
     }
   });
+
+  it('does not let an in-flight ordinary probe swallow force=true recycle of a degraded client', async () => {
+    let releaseOrdinaryAuth!: () => void;
+    let authCalls = 0;
+    const staleStop = vi.fn().mockResolvedValue(undefined);
+    const freshStop = vi.fn().mockResolvedValue(undefined);
+    let clientCount = 0;
+
+    sdkMock.clientFactory.mockImplementation(() => {
+      clientCount += 1;
+      if (clientCount === 1) {
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          stop: staleStop,
+          getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+          getAuthStatus: vi.fn(async () => {
+            authCalls += 1;
+            if (authCalls === 2) {
+              await new Promise<void>((resolve) => { releaseOrdinaryAuth = resolve; });
+            }
+            return { isAuthenticated: false };
+          }),
+          listModels: vi.fn().mockResolvedValue([]),
+        };
+      }
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        stop: freshStop,
+        getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+        getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+        listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+      };
+    });
+
+    // Establish degraded client (call 1)
+    const initial = await getCopilotRuntimeConfig(true);
+    expect(initial.isAuthenticated).toBe(false);
+    expect(sdkMock.clientFactory).toHaveBeenCalledTimes(1);
+
+    // Expire cache so an ordinary probe starts against the stale unauthenticated client
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+    try {
+      const ordinaryPromise = getCopilotRuntimeConfig(false);
+      // Let ordinary probe enter getAuthStatus (authCalls === 2)
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.waitFor(() => expect(authCalls).toBe(2));
+
+      // Two concurrent force=true calls arrive while ordinary probe is in flight
+      const force1 = getCopilotRuntimeConfig(true);
+      const force2 = getCopilotRuntimeConfig(true);
+
+      releaseOrdinaryAuth();
+      const [ordinaryRes, force1Res, force2Res] = await Promise.all([ordinaryPromise, force1, force2]);
+
+      expect(ordinaryRes.isAuthenticated).toBe(false);
+      expect(force1Res.isAuthenticated).toBe(true);
+      expect(force1Res.availableModels).toEqual(['auto']);
+      expect(force2Res).toBe(force1Res);
+      expect(staleStop).toHaveBeenCalledTimes(1);
+      expect(freshStop).not.toHaveBeenCalled();
+      expect(sdkMock.clientFactory).toHaveBeenCalledTimes(2);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
+  it('does not recycle when an in-flight ordinary probe finishes healthy before concurrent force=true', async () => {
+    let releaseAuth!: () => void;
+    let authCalls = 0;
+    const stop = vi.fn().mockResolvedValue(undefined);
+
+    sdkMock.clientFactory.mockImplementation(() => ({
+      start: vi.fn().mockResolvedValue(undefined),
+      stop,
+      getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+      getAuthStatus: vi.fn(async () => {
+        authCalls += 1;
+        if (authCalls === 2) {
+          await new Promise<void>((resolve) => { releaseAuth = resolve; });
+        }
+        return { isAuthenticated: true };
+      }),
+      listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+    }));
+
+    await getCopilotRuntimeConfig(true);
+    const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+    try {
+      const ordinaryPromise = getCopilotRuntimeConfig(false);
+      await vi.waitFor(() => expect(authCalls).toBe(2));
+      const forcePromise = getCopilotRuntimeConfig(true);
+      releaseAuth();
+      const [o, f] = await Promise.all([ordinaryPromise, forcePromise]);
+      expect(o.isAuthenticated).toBe(true);
+      expect(f).toBe(o);
+      expect(stop).not.toHaveBeenCalled();
+      expect(sdkMock.clientFactory).toHaveBeenCalledTimes(1);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
 });

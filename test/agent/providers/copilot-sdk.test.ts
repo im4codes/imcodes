@@ -59,6 +59,7 @@ function createCopilotHarness(options?: {
   version?: string;
   protocolVersion?: number;
   authenticated?: boolean;
+  models?: Array<Record<string, unknown>>;
   compact?: () => Promise<Record<string, unknown>>;
 }) {
   const sessions = new Map<string, FakeSession>();
@@ -66,6 +67,7 @@ function createCopilotHarness(options?: {
   const resumedConfigs: Array<{ sessionId: string; config: FakeSessionConfig }> = [];
   const deletedSessions: string[] = [];
   const listSessionFilters: Array<Record<string, unknown> | undefined> = [];
+  let currentModels: Array<Record<string, unknown>> = options?.models ?? [{ id: 'gpt-5.4' }];
   let nextSessionId = 1;
 
   class FakeSession {
@@ -104,7 +106,7 @@ function createCopilotHarness(options?: {
       isAuthenticated: options?.authenticated ?? true,
       statusMessage: options?.authenticated === false ? 'sign in required' : 'authenticated',
     }));
-    listModels = vi.fn(async () => [{ id: 'gpt-5.4' }]);
+    listModels = vi.fn(async () => currentModels);
     createSession = vi.fn(async (config: FakeSessionConfig) => {
       createdConfigs.push(config);
       const session = new FakeSession(`session-${nextSessionId++}`, config);
@@ -146,6 +148,7 @@ function createCopilotHarness(options?: {
     resumedConfigs,
     deletedSessions,
     listSessionFilters,
+    setModels: (next: Array<Record<string, unknown>>) => { currentModels = next; },
   };
 }
 
@@ -921,6 +924,151 @@ describe('CopilotSdkProvider', () => {
 
     provider.setSessionAgentId(autoRouteId, 'gpt-5.4');
     expect(autoSession?.setModel).toHaveBeenLastCalledWith('gpt-5.4', { reasoningEffort: 'high' });
+  });
+
+  it('resolves reasoningEffort from cached listModels capabilities (connect, refresh, disconnect)', async () => {
+    const modelsRound1 = [
+      {
+        id: 'claude-haiku-4.5',
+        capabilities: { supports: { reasoningEffort: false } },
+      },
+      {
+        id: 'kimi-k3.1-pro',
+        capabilities: { supports: { reasoningEffort: true } },
+        supportedReasoningEfforts: ['low', 'high', 'max'],
+      },
+      {
+        id: 'gemini-helium',
+        capabilities: { supports: { reasoningEffort: true } },
+        supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
+      },
+      {
+        id: 'claude-sonnet-5.6',
+        capabilities: { supports: { reasoningEffort: true } },
+        supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      },
+      {
+        id: 'none-only-model',
+        capabilities: { supports: { reasoningEffort: true } },
+        supportedReasoningEfforts: ['none'],
+      },
+      {
+        id: 'gpt-5.4',
+      },
+    ];
+    const harness = createCopilotHarness({
+      version: '1.0.129',
+      protocolVersion: 4,
+      models: modelsRound1,
+    });
+    const provider = new CopilotSdkProvider();
+    copilotSdkRuntimeHooks.loadSdk = async () => ({
+      CopilotClient: harness.FakeClient,
+    }) as unknown as typeof import('@microsoft/copilot-sdk');
+
+    await provider.connect({ binaryPath: 'copilot' });
+
+    // Non-reasoning model omits inference completely
+    await provider.createSession({
+      sessionKey: 'route-haiku',
+      cwd: '/tmp/project',
+      agentId: 'claude-haiku-4.5',
+      effort: 'high',
+    });
+    expect(harness.createdConfigs[0]).toMatchObject({ model: 'claude-haiku-4.5' });
+    expect(harness.createdConfigs[0]?.inference).toBeUndefined();
+
+    // kimi-k3.1-pro: max -> max (not xhigh), medium -> low
+    const kimiRoute = await provider.createSession({
+      sessionKey: 'route-kimi',
+      cwd: '/tmp/project',
+      agentId: 'kimi-k3.1-pro',
+      effort: 'max',
+    });
+    expect(harness.createdConfigs[1]?.inference).toEqual({ reasoningEffort: 'max' });
+
+    const kimiSession = harness.sessions.get('session-2');
+    kimiSession?.setModel.mockClear();
+    provider.setSessionEffort(kimiRoute, 'medium');
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('kimi-k3.1-pro', { reasoningEffort: 'low' });
+    await provider.send(kimiRoute, 'hi kimi');
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('kimi-k3.1-pro', { reasoningEffort: 'low' });
+
+    // gemini-helium: max -> high, low -> low
+    await provider.createSession({
+      sessionKey: 'route-helium',
+      cwd: '/tmp/project',
+      agentId: 'gemini-helium',
+      effort: 'max',
+    });
+    expect(harness.createdConfigs[2]?.inference).toEqual({ reasoningEffort: 'high' });
+
+    // claude-sonnet-5.6: high -> high
+    await provider.createSession({
+      sessionKey: 'route-sonnet',
+      cwd: '/tmp/project',
+      agentId: 'claude-sonnet-5.6',
+      effort: 'high',
+    });
+    expect(harness.createdConfigs[3]?.inference).toEqual({ reasoningEffort: 'high' });
+
+    // Model supporting only 'none' omits reasoningEffort
+    await provider.createSession({
+      sessionKey: 'route-none-only',
+      cwd: '/tmp/project',
+      agentId: 'none-only-model',
+      effort: 'low',
+    });
+    expect(harness.createdConfigs[4]?.inference).toBeUndefined();
+
+    // Legacy model without capability metadata preserves max -> xhigh
+    await provider.createSession({
+      sessionKey: 'route-legacy',
+      cwd: '/tmp/project',
+      agentId: 'gpt-5.4',
+      effort: 'max',
+    });
+    expect(harness.createdConfigs[5]?.inference).toEqual({ reasoningEffort: 'xhigh' });
+
+    // Switching kimi -> haiku -> kimi respects each model's capability
+    provider.setSessionAgentId(kimiRoute, 'claude-haiku-4.5');
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('claude-haiku-4.5', {});
+    provider.setSessionAgentId(kimiRoute, 'kimi-k3.1-pro');
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('kimi-k3.1-pro', { reasoningEffort: 'low' });
+
+    // listModels() while connected refreshes capabilities (mock getCopilotRuntimeConfig so unit test never spawns real CLI)
+    const runtimeConfigMod = await import('../../../src/agent/copilot-runtime-config.js');
+    const getRuntimeConfigSpy = vi.spyOn(runtimeConfigMod, 'getCopilotRuntimeConfig').mockResolvedValueOnce({
+      availableModels: ['claude-haiku-4.5'],
+      models: [{ id: 'claude-haiku-4.5', supportsReasoningEffort: true, supportedEffortLevels: ['high'] }],
+      isAuthenticated: true,
+    });
+    harness.setModels([
+      {
+        id: 'claude-haiku-4.5',
+        capabilities: { supports: { reasoningEffort: true } },
+        supportedReasoningEfforts: ['high'],
+      },
+    ]);
+    try {
+      await provider.listModels(true);
+    } finally {
+      getRuntimeConfigSpy.mockRestore();
+    }
+    provider.setSessionAgentId(kimiRoute, 'claude-haiku-4.5');
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('claude-haiku-4.5', { reasoningEffort: 'high' });
+
+    // disconnect() clears cached capabilities so reconnect picks up fresh state (including empty list)
+    harness.setModels([]);
+    await provider.disconnect();
+    await provider.connect({ binaryPath: 'copilot' });
+    await provider.createSession({
+      sessionKey: 'route-after-disconnect',
+      cwd: '/tmp/project',
+      agentId: 'claude-haiku-4.5',
+      effort: 'max',
+    });
+    expect(harness.createdConfigs.at(-1)?.inference).toEqual({ reasoningEffort: 'xhigh' });
   });
 
   it('uses mode=coding-agent by default and RuntimeConnection.forSpawnedStdio when an explicit absolute binaryPath is given', async () => {

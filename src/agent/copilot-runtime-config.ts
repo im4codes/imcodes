@@ -214,7 +214,7 @@ const CLIENT_RECYCLE_STOP_TIMEOUT_MS = 2_000;
 
 let clientPromise: Promise<unknown> | null = null;
 let lastProbeDegraded = false;
-let inFlightProbe: Promise<CopilotRuntimeConfig> | null = null;
+let inFlightProbe: { promise: Promise<CopilotRuntimeConfig>; didRecycle: boolean } | null = null;
 
 export type CopilotRuntimeConfigOptions = boolean | {
   force?: boolean;
@@ -359,6 +359,29 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
   }
 }
 
+function startProbe(recycle: boolean): { promise: Promise<CopilotRuntimeConfig>; didRecycle: boolean } {
+  const entry = {
+    didRecycle: recycle,
+    promise: undefined as unknown as Promise<CopilotRuntimeConfig>,
+  };
+  entry.promise = (async () => {
+    try {
+      if (recycle && clientPromise) {
+        await recycleCopilotClient();
+      }
+      const value = await probeCopilotSdk();
+      cached = { expiresAt: Date.now() + CACHE_TTL_MS, value };
+      return value;
+    } finally {
+      if (inFlightProbe === entry) {
+        inFlightProbe = null;
+      }
+    }
+  })();
+  inFlightProbe = entry;
+  return entry;
+}
+
 /** Fetch the current Copilot runtime config (available models + auth state).
  *  Cached for {@link CACHE_TTL_MS} unless `force` is true. Never throws.
  *  Concurrent callers share a single in-flight probe so we never spawn more
@@ -368,20 +391,27 @@ export async function getCopilotRuntimeConfig(optionsArg: CopilotRuntimeConfigOp
   const now = Date.now();
   if (!options.force && cached && cached.expiresAt > now) return cached.value;
   if (!options.probe) return cached?.value ?? fallbackRuntimeConfig();
-  if (inFlightProbe) return inFlightProbe;
-  inFlightProbe = (async () => {
-    try {
-      if (options.force && lastProbeDegraded && clientPromise) {
-        await recycleCopilotClient();
-      }
-      const value = await probeCopilotSdk();
-      cached = { expiresAt: Date.now() + CACHE_TTL_MS, value };
-      return value;
-    } finally {
-      inFlightProbe = null;
+  if (inFlightProbe) {
+    const active = inFlightProbe;
+    if (!options.force || active.didRecycle) {
+      return active.promise;
     }
-  })();
-  return inFlightProbe;
+    // Wait for the in-flight non-recycling probe; if it finished degraded (e.g.
+    // stale unauthenticated client before `copilot login`), share one follow-up
+    // recycle+probe across all waiting force=true callers.
+    const settled = await active.promise;
+    if (inFlightProbe?.didRecycle) {
+      return inFlightProbe.promise;
+    }
+    if (!lastProbeDegraded || !clientPromise) {
+      return settled;
+    }
+    if (inFlightProbe) {
+      return inFlightProbe.promise;
+    }
+    return startProbe(true).promise;
+  }
+  return startProbe(Boolean(options.force && lastProbeDegraded && clientPromise)).promise;
 }
 
 export { COPILOT_FALLBACK_MODEL_IDS };

@@ -25,11 +25,16 @@ const mocks = vi.hoisted(() => {
     attachments?: Array<Record<string, unknown>>;
   }> = [];
   const copilotListFilters: Array<Record<string, unknown> | undefined> = [];
+  const copilotSetModelCalls: Array<{ model: string; options?: Record<string, unknown> }> = [];
+  let onCopilotResume: (() => Promise<void>) | null = null;
   return {
     store,
     cursorSpawns,
     copilotRuns,
     copilotListFilters,
+    copilotSetModelCalls,
+    setOnCopilotResume: (fn: (() => Promise<void>) | null) => { onCopilotResume = fn; },
+    getOnCopilotResume: () => onCopilotResume,
     getCursorLoadErrorsRemaining: () => cursorLoadErrorsRemaining,
     setCursorLoadErrorsRemaining: (count: number, code = -32603, message = "Transient internal load failure") => {
       cursorLoadErrorsRemaining = count;
@@ -163,9 +168,11 @@ vi.mock("@microsoft/copilot-sdk", () => {
     }
     async abort(): Promise<void> {}
     async setModel(
-      _model: string,
-      _options?: Record<string, unknown>,
-    ): Promise<void> {}
+      model: string,
+      options?: Record<string, unknown>,
+    ): Promise<void> {
+      mocks.copilotSetModelCalls.push({ model, options });
+    }
     on(handler: (event: Record<string, unknown>) => void): () => void {
       this.handlers.add(handler);
       return () => {
@@ -193,6 +200,8 @@ vi.mock("@microsoft/copilot-sdk", () => {
       return new FakeSession("copilot-created");
     }
     async resumeSession(sessionId: string): Promise<FakeSession> {
+      const hook = mocks.getOnCopilotResume();
+      if (hook) await hook();
       return new FakeSession(sessionId);
     }
     async listSessions(filter?: Record<string, unknown>): Promise<
@@ -320,6 +329,7 @@ import {
 } from "../../src/agent/provider-registry.js";
 import {
   getTransportRuntime,
+  launchTransportSession,
   restoreTransportSessions,
 } from "../../src/agent/session-manager.js";
 
@@ -340,6 +350,8 @@ describe("cursor/copilot transport restore", { timeout: 10_000 }, () => {
     mocks.cursorSpawns.length = 0;
     mocks.copilotRuns.length = 0;
     mocks.copilotListFilters.length = 0;
+    mocks.copilotSetModelCalls.length = 0;
+    mocks.setOnCopilotResume(null);
     mocks.setCursorLoadErrorsRemaining(0);
   });
 
@@ -589,4 +601,76 @@ describe("cursor/copilot transport restore", { timeout: 10_000 }, () => {
       mocks.store.get("deck_missing_provider_brain")?.providerResumeId,
     ).toBe("copilot-session-missing");
   });
+
+  it("reconciles confirmed offline /model and /effort changes that arrive while copilot initialize is in flight", async () => {
+    const createdAt = Date.now() - 10_000;
+    mocks.store.set("deck_copilot_race_brain", {
+      name: "deck_copilot_race_brain",
+      projectName: "copilotrace",
+      role: "brain",
+      agentType: "copilot-sdk",
+      projectDir: "/tmp/copilot-restore",
+      state: "error",
+      restarts: 0,
+      restartTimestamps: [],
+      sessionInstanceId: "inst-copilot-race-1",
+      createdAt,
+      updatedAt: createdAt,
+      runtimeType: "transport",
+      providerId: "copilot-sdk",
+      providerSessionId: "route-copilot-race",
+      providerResumeId: "copilot-session-restore",
+      requestedModel: "claude-sonnet-4.6",
+      activeModel: "claude-sonnet-4.6",
+      modelDisplay: "claude-sonnet-4.6",
+      effort: "high",
+    });
+
+    let resumeEntered!: () => void;
+    let releaseResume!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => { resumeEntered = resolve; });
+    const resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+    mocks.setOnCopilotResume(async () => {
+      resumeEntered();
+      await resumeGate;
+    });
+
+    await connectProvider("copilot-sdk", {});
+    const launchPromise = launchTransportSession({
+      name: "deck_copilot_race_brain",
+      projectName: "copilotrace",
+      role: "brain",
+      agentType: "copilot-sdk",
+      projectDir: "/tmp/copilot-restore",
+      providerResumeId: "copilot-session-restore",
+      requestedModel: "claude-sonnet-4.6",
+      effort: "high",
+    });
+    await enteredPromise;
+
+    // Simulate confirmed offline /model auto and /effort low persisted while initialize awaited the old config
+    const live = mocks.store.get("deck_copilot_race_brain")!;
+    mocks.store.set("deck_copilot_race_brain", {
+      ...live,
+      requestedModel: "auto",
+      activeModel: "auto",
+      modelDisplay: "auto",
+      effort: "low",
+      updatedAt: Date.now(),
+    });
+
+    releaseResume();
+    await launchPromise;
+    await flush();
+
+    const finalRecord = mocks.store.get("deck_copilot_race_brain");
+    expect(finalRecord).toMatchObject({
+      requestedModel: "auto",
+      activeModel: "auto",
+      modelDisplay: "auto",
+      effort: "low",
+    });
+    expect(mocks.copilotSetModelCalls).toContainEqual({ model: "auto", options: {} });
+    expect(mocks.copilotSetModelCalls.some((c) => c.model === "claude-sonnet-4.6")).toBe(false);
+  }, 10_000);
 });
