@@ -8,6 +8,7 @@ import {
   QUICK_COLLAB_API_PATH,
   QUICK_COLLAB_ERRORS,
   QUICK_COLLAB_LIMITS,
+  QUICK_COLLAB_MESSAGE_STATUS,
   QUICK_COLLAB_WS_MSG,
 } from '../../shared/quick-collab-agents.js';
 import {
@@ -20,6 +21,7 @@ import {
 import {
   __clearQuickCollabFanInTimersForTests,
   __setQuickCollabRuntimeDepsForTests,
+  sweepDueQuickCollabFanInBatches,
   sweepDueQuickCollabFanInBatches,
   sweepExpiredQuickCollabClaims,
 } from '../src/routes/quick-collab.js';
@@ -90,6 +92,7 @@ interface MessageRow {
   turn_seq: number;
   fan_in_deadline_at: number | null;
   fan_in_flushed_at: number | null;
+  covered_reply_ids?: string[] | string | null;
   claim_token: string | null;
   claim_expires_at: number | null;
   user_id: string;
@@ -654,6 +657,7 @@ function createFakeQuickCollabDb() {
     if (s.startsWith('INSERT INTO quick_collab_messages')) {
       const hasDeadlineCol = s.includes('fan_in_deadline_at');
       const hasWakeCol = s.includes('thread_id, batch_id, wake_host_on_reply, turn_seq');
+      const hasCoveredReplyCol = s.includes('covered_reply_ids');
       const hasLiteralTurn = s.includes('wake_host_on_reply, turn_seq') && s.includes(', 1, $6,');
       let row: MessageRow;
       if (hasDeadlineCol) {
@@ -717,6 +721,38 @@ function createFakeQuickCollabDb() {
           expires_at: params[16] as number,
           created_at: params[17] as number,
           updated_at: params[17] as number,
+        };
+      } else if (hasWakeCol && hasCoveredReplyCol) {
+        row = {
+          id: params[0] as string,
+          correlation_id: params[1] as string,
+          thread_id: params[2] as string | null,
+          batch_id: params[3] as string | null,
+          wake_host_on_reply: false,
+          turn_seq: Number(params[4] ?? 1),
+          fan_in_deadline_at: null,
+          fan_in_flushed_at: null,
+          covered_reply_ids: (params[15] as string | null) ?? null,
+          claim_token: null,
+          claim_expires_at: null,
+          user_id: params[5] as string,
+          origin_server_id: params[6] as string,
+          origin_server_name: params[7] as string,
+          origin_session_key: params[8] as string,
+          origin_alias: params[9] as string,
+          target_server_id: params[10] as string,
+          target_session_key: params[11] as string,
+          target_kind: params[12] as 'main' | 'sub',
+          target_alias: params[13] as string,
+          body: params[14] as string,
+          reply_text: null,
+          status: params[16] as string,
+          hop_count: 1,
+          mirrored_at: null,
+          origin_reply_acked_at: null,
+          expires_at: params[17] as number,
+          created_at: params[18] as number,
+          updated_at: params[18] as number,
         };
       } else if (hasWakeCol) {
         row = {
@@ -3195,6 +3231,93 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(lateBeta[0].message.coveredReplyMessageIds).toEqual([betaMsg.messageId]);
     expect(lateBeta[0].message.coveredOutboundCorrelationIds).toBeUndefined();
     expect(lateBeta[0].message.body).toBe('Relay from @beta (linux):\nbeta late after partial timeout');
+
+    // 3b. Real timeout flush + late reply + reconnect /pending redelivery MUST NOT include
+    //     a reply that arrived AFTER flushFanInBatch rendered the wakeup body.
+    const realTimeout = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'real partial timeout coverage check',
+        targets: [
+          { serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' },
+          { serverId: 'srv-2', sessionKey: 'deck_web_brain', alias: 'beta' },
+        ],
+      }),
+    });
+    const realTimeoutJson = (await realTimeout.json()) as any;
+    const rtAlpha = realTimeoutJson.results.find((r: any) => r.alias === 'alpha');
+    const rtBeta = realTimeoutJson.results.find((r: any) => r.alias === 'beta');
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: rtAlpha.messageId,
+        correlationId: realTimeoutJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: 'alpha included in fanin',
+        hopCount: 1,
+      }),
+    });
+    // Force deadline due and run the real timeout sweeper.
+    for (const m of fake.messages) {
+      if (m.batch_id === realTimeoutJson.batchId) {
+        m.fan_in_deadline_at = 1;
+      }
+    }
+    expect(await sweepDueQuickCollabFanInBatches(fake.db, 10_000)).toBe(1);
+    const firstFanInRow = fake.messages.find((m) => m.batch_id === `fanin:${realTimeoutJson.batchId}`);
+    expect(firstFanInRow).toBeTruthy();
+    expect(firstFanInRow!.body).toContain('alpha included in fanin');
+    expect(firstFanInRow!.body).toContain('Pending/no reply: @beta');
+
+    // Beta replies LATE after timeout flush.
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({
+        messageId: rtBeta.messageId,
+        correlationId: realTimeoutJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_web_brain',
+        replyText: 'beta arrived after timeout',
+        hopCount: 1,
+      }),
+    });
+
+    // Reconnect /pending redelivery of the FIRST fan-in row MUST cover ONLY alpha, never beta.
+    firstFanInRow!.status = QUICK_COLLAB_MESSAGE_STATUS.PENDING;
+    firstFanInRow!.claim_token = null;
+    firstFanInRow!.claim_expires_at = null;
+    const pendingRes = await app.request(`${QUICK_COLLAB_API_PATH}/pending?limit=50`, {
+      method: 'GET',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+    });
+    expect(pendingRes.status).toBe(200);
+    const pendingJson = (await pendingRes.json()) as any;
+    const redeliveredFanIn = pendingJson.messages.find((m: any) => m.messageId === firstFanInRow!.id);
+    expect(redeliveredFanIn).toBeTruthy();
+    expect(redeliveredFanIn.coveredReplyMessageIds).toEqual([rtAlpha.messageId]);
+    expect(redeliveredFanIn.coveredReplyMessageIds).not.toContain(rtBeta.messageId);
+    expect(redeliveredFanIn.coveredOutboundCorrelationIds).toEqual([realTimeoutJson.correlationId]);
+
+    // Legacy fanin: row with NULL covered_reply_ids omits coverage fields safely.
+    firstFanInRow!.covered_reply_ids = null;
+    const legacyPendingRes = await app.request(`${QUICK_COLLAB_API_PATH}/pending?limit=50`, {
+      method: 'GET',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+    });
+    const legacyPendingJson = (await legacyPendingRes.json()) as any;
+    const legacyFanIn = legacyPendingJson.messages.find((m: any) => m.messageId === firstFanInRow!.id);
+    expect(legacyFanIn.coveredReplyMessageIds).toBeUndefined();
+    expect(legacyFanIn.coveredOutboundCorrelationIds).toBeUndefined();
 
     // 4. Fault injection: if inserting the host-relay row fails inside /mirror-reply, the entire
     //    transaction rolls back (source row stays un-mirrored) so retry creates exactly ONE host relay row.

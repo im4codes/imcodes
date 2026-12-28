@@ -7263,7 +7263,13 @@ async function handleSendBound(
         projectName: record?.projectName,
       });
   const hostGroupRosterPreamble = hostGroupRoster?.text;
-  const hostCollabActivity = isControlOrVerbatimCommand
+  const isTransportSession = record?.runtimeType === 'transport'
+    || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
+  // Transport sessions prepare and commit unseen quick-collab host activity
+  // directly inside TransportSessionRuntime at provider dispatch/acceptance
+  // time (handling resend queues, edits, native APPEND, and retries cleanly
+  // with zero work on command.ack). Process sessions commit in `onTyped`.
+  const hostCollabActivity = (isControlOrVerbatimCommand || isTransportSession)
     ? undefined
     : prepareQuickCollabHostActivityPreamble(sessionName);
   const hostCollabActivityPreamble = hostCollabActivity?.text;
@@ -7314,7 +7320,6 @@ async function handleSendBound(
     referencedServersPreamble,
     referencedQuickCollabPreamble,
     hostGroupRosterPreamble,
-    hostCollabActivityPreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot
@@ -7331,8 +7336,6 @@ async function handleSendBound(
   });
   const attachments: TransportAttachment[] = [];
   const transportUserEventId = (clientMessageId: string) => `transport-user:${clientMessageId}`;
-  const isTransportSession = record?.runtimeType === 'transport'
-    || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
   const isTransportHandoff = isSessionControlCommandText(trimmedText, 'handoff');
   if (isTransportSession && (isSessionControlCommandText(trimmedText, 'clear') || isTransportHandoff) && supportsTransportClear(record?.agentType)) {
     emitTransportUserMessage(text);
@@ -7473,7 +7476,6 @@ async function handleSendBound(
       return;
     }
     hostGroupRoster?.commit();
-    hostCollabActivity?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface a user-visible warning when
     // the resend queue overflow drops the oldest entry. Previously the
@@ -7606,7 +7608,6 @@ async function handleSendBound(
       return;
     }
     hostGroupRoster?.commit();
-    hostCollabActivity?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface droppedOldest the same way as
     // the no-runtime branch above.
@@ -7832,37 +7833,28 @@ async function handleSendBound(
             ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
           }
         : undefined;
-      if (hostCollabActivity) {
-        transportRuntime.registerHostCollabActivity(effectiveId, hostCollabActivity);
-      }
-      let result: ReturnType<TransportSessionRuntime['send']>;
-      try {
-        result = agentMessagePreamble
-          ? (sendMetadata
-              ? transportRuntime.send(
-                displayText,
-                effectiveId,
-                attachments.length > 0 ? attachments : undefined,
-                agentMessagePreamble,
-                sendMetadata,
-              )
-              : transportRuntime.send(
-                displayText,
-                effectiveId,
-                attachments.length > 0 ? attachments : undefined,
-                agentMessagePreamble,
-              ))
-          : (attachments.length > 0
-              ? (sendMetadata
-                  ? transportRuntime.send(displayText, effectiveId, attachments, undefined, sendMetadata)
-                  : transportRuntime.send(displayText, effectiveId, attachments))
-              : (sendMetadata
-                  ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
-                  : transportRuntime.send(displayText, effectiveId)));
-      } catch (err) {
-        transportRuntime.releaseHostCollabActivity(effectiveId);
-        throw err;
-      }
+      const result = agentMessagePreamble
+        ? (sendMetadata
+            ? transportRuntime.send(
+              displayText,
+              effectiveId,
+              attachments.length > 0 ? attachments : undefined,
+              agentMessagePreamble,
+              sendMetadata,
+            )
+            : transportRuntime.send(
+              displayText,
+              effectiveId,
+              attachments.length > 0 ? attachments : undefined,
+              agentMessagePreamble,
+            ))
+        : (attachments.length > 0
+            ? (sendMetadata
+                ? transportRuntime.send(displayText, effectiveId, attachments, undefined, sendMetadata)
+                : transportRuntime.send(displayText, effectiveId, attachments))
+            : (sendMetadata
+                ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
+                : transportRuntime.send(displayText, effectiveId)));
       hostGroupRoster?.commit();
       authorityBinding.dispatchOutcome = result === 'queued' ? 'queued' : 'sent';
       if (shouldTrackSupervisionTaskRun && supervisionSnapshot) {

@@ -27,7 +27,12 @@ import { MEMORY_MCP_SEND_DELIVERY_MODES, type MemoryMcpSendDeliveryMode } from '
 import type { TransportAppendFallbackReason } from '../../shared/session-send-delivery.js';
 import logger from '../util/logger.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
-import { parseQuickCollabMirrorContext, type QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
+import {
+  parseQuickCollabMirrorContext,
+  parseQuickCollabWakeupCoverage,
+  type QuickCollabMirrorContext,
+  type QuickCollabWakeupCoverage,
+} from '../../shared/quick-collab-agents.js';
 import type { SharedActorEnvelope } from '../../shared/tab-sharing.js';
 import type { QueueDeliveryFact, QueueDropReason, QueueResetReason, QueueSnapshot, QueueSupervisionReference } from '../../shared/transport-queue-types.js';
 import {
@@ -92,6 +97,8 @@ export interface ResendEntry {
   collabMessageId?: string;
   /** Durable 1-hop quick-collab reply mirror context surviving restart while queued. */
   quickCollabMirror?: QuickCollabMirrorContext;
+  /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
+  quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
   /** Attachment refs at enqueue time. Not resolved lazily — we do not re-walk the store. */
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
@@ -323,15 +330,23 @@ function applyDurableAskDispatchPolicy(
     const parsed = JSON.parse(durableMaterialJson) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return entry;
     const parsedQuickCollabMirror = parseQuickCollabMirrorContext(parsed.quickCollabMirror);
+    const parsedWakeupCoverage = parseQuickCollabWakeupCoverage(parsed.quickCollabWakeupCoverage);
     const hasAskPolicy = parsed.askQuestionBlocked === true
       || parsed.restoreAppendAfterAsk === true
       || parsed.askDeferredInternal === true
       || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalDeliveryMode')
       || Object.prototype.hasOwnProperty.call(parsed, 'askOriginalActiveTurnDeliveryKind');
-    if (!hasAskPolicy && (!parsedQuickCollabMirror || entry.quickCollabMirror)) return entry;
+    if (
+      !hasAskPolicy
+      && (!parsedQuickCollabMirror || entry.quickCollabMirror)
+      && (!parsedWakeupCoverage || entry.quickCollabWakeupCoverage)
+    ) return entry;
     const next: ResendEntry = { ...entry };
     if (parsedQuickCollabMirror && !next.quickCollabMirror) {
       next.quickCollabMirror = parsedQuickCollabMirror;
+    }
+    if (parsedWakeupCoverage && !next.quickCollabWakeupCoverage) {
+      next.quickCollabWakeupCoverage = parsedWakeupCoverage;
     }
     if (!hasAskPolicy) return next;
     delete next.deliveryMode;
@@ -502,6 +517,7 @@ function enqueueResendInternal(
     clientMessageId: normalizedEntry.clientMessageId,
     ...(normalizedEntry.collabMessageId ? { collabMessageId: normalizedEntry.collabMessageId } : {}),
     ...(normalizedEntry.quickCollabMirror ? { quickCollabMirror: normalizedEntry.quickCollabMirror } : {}),
+    ...(normalizedEntry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: normalizedEntry.quickCollabWakeupCoverage } : {}),
     text: normalizedEntry.text,
     ...(normalizedEntry.providerText != null ? { providerText: normalizedEntry.providerText } : {}),
     ...(normalizedEntry.aliasAudit ? { aliasAudit: normalizedEntry.aliasAudit } : {}),

@@ -65,7 +65,7 @@ import {
 } from './delegation-reply-authority.js';
 import type { TimelineEvent } from './timeline-event.js';
 import type { QueueSupervisionReference } from '../../shared/transport-queue-types.js';
-import type { QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
+import type { QuickCollabMirrorContext, QuickCollabWakeupCoverage } from '../../shared/quick-collab-agents.js';
 
 export interface SessionDispatchRuntimeCaller {
   userId: string;
@@ -80,6 +80,8 @@ export interface SessionDispatchMessageOptions {
   collabMessageId?: string;
   /** Durable 1-hop quick-collab reply mirror context persisted across restarts when queued. */
   quickCollabMirror?: QuickCollabMirrorContext;
+  /** Durable self-host wakeup coverage committed only once the target model accepts the wakeup. */
+  quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
   sharedActor?: SharedActorEnvelope;
   /**
    * Server-minted participant authority carried with a participant-stamped message (sender's turn was started by a share participant):
@@ -447,6 +449,7 @@ export async function dispatchSessionMessage(
         clientMessageId: options.messageId,
         ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
         ...(options.quickCollabMirror ? { quickCollabMirror: options.quickCollabMirror } : {}),
+        ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),
@@ -495,6 +498,7 @@ export async function dispatchSessionMessage(
         clientMessageId: options.messageId,
         ...(options.collabMessageId ? { collabMessageId: options.collabMessageId } : {}),
         ...(options.quickCollabMirror ? { quickCollabMirror: options.quickCollabMirror } : {}),
+        ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
         ...(options.command ? { commandMode: true as const } : {}),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),
@@ -531,6 +535,7 @@ export async function dispatchSessionMessage(
         timelineCommitted: options.suppressTimeline === true,
         ...originMetadata(options),
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
+        ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
         ...liveAuthorityFields(),
       };
       const commandPrivateMetadata = Object.keys(privateMetadata).length > 0 ? privateMetadata : undefined;
@@ -563,6 +568,7 @@ export async function dispatchSessionMessage(
           deliveryMode,
           ...(shouldStop ? { queuePlacement: 'front' as const, emergency: true as const } : {}),
           ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
+          ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
           ...liveAuthorityFields(),
           ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
           ...(options.queueSupervisionReference
@@ -603,11 +609,12 @@ export async function dispatchSessionMessage(
       }
       return result === 'queued' ? 'queued' : 'sent';
     }
-    const result = options.suppressTimeline
+    const result = options.suppressTimeline || options.quickCollabWakeupCoverage
       ? runtime.send(message, options.messageId, undefined, undefined, {
           ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
+          ...(options.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: options.quickCollabWakeupCoverage } : {}),
         ...liveAuthorityFields(),
-          timelineCommitted: true,
+          ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
           ...originMetadata(options),
         })
       : options.sharedActor || options.ownerMachineAuthority

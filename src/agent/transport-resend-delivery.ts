@@ -68,6 +68,7 @@ function buildResendMetadata(
     ...(entry.targetMachineNodeId ? { targetMachineNodeId: entry.targetMachineNodeId } : {}),
     ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
     ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
+    ...(entry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage } : {}),
     ...(entry.nonEvictable || entry.preserveExistingOnFull ? { nonEvictable: true as const } : {}),
     ...(ownership ? { queueHandoff: ownership } : {}),
   };
@@ -93,6 +94,7 @@ function buildAppendPrivateMetadata(
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
     ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
+    ...(entry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage } : {}),
     ...(entry.askAnswer ? { askAnswer: true as const } : {}),
     ...(entry.askAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
     ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),

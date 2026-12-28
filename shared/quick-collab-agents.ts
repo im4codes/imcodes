@@ -278,6 +278,13 @@ export interface QuickCollabRecentContextItem {
   kind?: 'outbound' | 'reply';
 }
 
+export interface QuickCollabWakeupCoverage {
+  /** Exact mirrored reply messageIds covered by this host wakeup. */
+  messageIds?: string[];
+  /** Exact outbound correlationIds whose original prompt is included in this host wakeup. */
+  correlationIds?: string[];
+}
+
 export interface QuickCollabDeliverPayload {
   messageId: string;
   correlationId: string;
@@ -1559,6 +1566,27 @@ export function parseQuickCollabMirrorContext(raw: unknown): QuickCollabMirrorCo
     targetAlias,
     hopCount: 1,
     expiresAt,
+  };
+}
+
+/** Validate and normalize a wakeup-coverage object preserved across requeue & restart. */
+export function parseQuickCollabWakeupCoverage(raw: unknown): QuickCollabWakeupCoverage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const cleanIds = (value: unknown): string[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const ids = value
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    return ids.length > 0 ? [...new Set(ids)] : undefined;
+  };
+  const messageIds = cleanIds(obj.messageIds);
+  const correlationIds = cleanIds(obj.correlationIds);
+  if (!messageIds && !correlationIds) return null;
+  return {
+    ...(messageIds ? { messageIds } : {}),
+    ...(correlationIds ? { correlationIds } : {}),
   };
 }
 

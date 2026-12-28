@@ -1108,6 +1108,29 @@ export async function deliverQuickCollabPayload(
     targetRosterFp && lastSentTargetRosterFingerprint.get(targetFpKey) !== targetRosterFp,
   );
   const inboundText = buildQuickCollabInboundText(payload, { includeRoster });
+  const wakeupCoverage = (() => {
+    if (!isSelfHostWakeup) return undefined;
+    const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)
+      || Array.isArray(payload.coveredOutboundCorrelationIds);
+    if (hasExplicitCoverage) {
+      const messageIds = payload.coveredReplyMessageIds?.filter(Boolean);
+      const correlationIds = payload.coveredOutboundCorrelationIds?.filter(Boolean);
+      if ((messageIds && messageIds.length > 0) || (correlationIds && correlationIds.length > 0)) {
+        return {
+          ...(messageIds && messageIds.length > 0 ? { messageIds } : {}),
+          ...(correlationIds && correlationIds.length > 0 ? { correlationIds } : {}),
+        };
+      }
+      return undefined;
+    }
+    if (payload.batchId?.startsWith('host-relay:')) {
+      const sourceReplyId = payload.batchId.slice('host-relay:'.length).trim();
+      return sourceReplyId ? { messageIds: [sourceReplyId] } : undefined;
+    }
+    // Legacy fanin: rows without explicit coveredReplyMessageIds have no proof
+    // of which replies were rendered; conservatively leave unseen activity intact.
+    return undefined;
+  })();
   let dispatchResult: SessionDispatchMessageResult | unknown;
   try {
     dispatchResult = await dispatchFn(target, inboundText, {
@@ -1117,8 +1140,13 @@ export async function deliverQuickCollabPayload(
       preserveExistingOnFull: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
       ...(isSelfHostWakeup ? {} : { quickCollabMirror: mirrorContext }),
+      ...(wakeupCoverage ? { quickCollabWakeupCoverage: wakeupCoverage } : {}),
       onProcessDelivered: () => {
-        if (!isSelfHostWakeup) {
+        if (isSelfHostWakeup) {
+          if (wakeupCoverage) {
+            markQuickCollabHostActivitySeen(target.name, wakeupCoverage, (deps?.now ?? Date.now)());
+          }
+        } else {
           activateQuickCollabMirrorTurn(target.name, dispatchMessageId, (deps?.now ?? Date.now)());
         }
       },
@@ -1158,34 +1186,9 @@ export async function deliverQuickCollabPayload(
   }
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
-  if (isSelfHostWakeup) {
-    const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)
-      || Array.isArray(payload.coveredOutboundCorrelationIds);
-    if (hasExplicitCoverage) {
-      markQuickCollabHostActivitySeen(
-        target.name,
-        {
-          messageIds: payload.coveredReplyMessageIds ?? [],
-          correlationIds: payload.coveredOutboundCorrelationIds ?? [],
-        },
-        now,
-      );
-    } else if (payload.batchId?.startsWith('host-relay:')) {
-      const sourceReplyId = payload.batchId.slice('host-relay:'.length).trim();
-      markQuickCollabHostActivitySeen(
-        target.name,
-        { messageIds: sourceReplyId ? [sourceReplyId] : [] },
-        now,
-      );
-    } else if (payload.batchId?.startsWith('fanin:')) {
-      // Legacy server fallback without explicit coverage fields.
-      markQuickCollabHostActivitySeen(
-        target.name,
-        { correlationIds: [payload.correlationId] },
-        now,
-      );
-    }
-  }
+  // Self-host wakeup coverage is committed strictly at actual model acceptance
+  // (`onProcessDelivered` for process sessions, or provider acceptance / accepted
+  // active append inside TransportSessionRuntime for SDK sessions) — never here.
   if (includeRoster && targetRosterFp) {
     setBoundedFingerprint(lastSentTargetRosterFingerprint, targetFpKey, targetRosterFp);
   }

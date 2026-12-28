@@ -188,23 +188,50 @@ describe('quick-collab host window activity context', () => {
     expect(stillUnseen?.text).toContain('check build');
     expect(stillUnseen?.text).toContain('Build failed on test X');
 
-    // Successful self-host wakeup marks exact covered reply & outbound IDs seen, while preserving qcc_other.
+    // Even when dispatchMessage returns 'sent'/'queued' without final model acceptance
+    // (onProcessDelivered or SDK runtime acceptance), covered activity MUST remain unseen.
     const coveredWakeupPayload = {
       ...wakeupPayload,
       coveredReplyMessageIds: ['qcm_rep_1'],
       coveredOutboundCorrelationIds: ['qcc_batch'],
     };
-    dispatchMessage.mockResolvedValueOnce('sent' as never);
+    dispatchMessage.mockResolvedValueOnce('queued' as never);
     expect(await deliverQuickCollabPayload(coveredWakeupPayload, deps)).toBe('delivered');
+    const stillUnseenWhileQueued = prepareQuickCollabHostActivityPreamble('deck_host_brain', { now: 20_850 });
+    expect(stillUnseenWhileQueued?.text).toContain('check build');
+    expect(stillUnseenWhileQueued?.text).toContain('Build failed on test X');
+
+    // Once onProcessDelivered fires (actual delivery), exact covered IDs are marked seen while qcc_other stays.
+    dispatchMessage.mockImplementationOnce(async (_target: unknown, _text: unknown, opts?: any) => {
+      expect(opts?.quickCollabWakeupCoverage).toEqual({
+        messageIds: ['qcm_rep_1'],
+        correlationIds: ['qcc_batch'],
+      });
+      opts?.onProcessDelivered?.();
+      return 'sent' as const;
+    });
+    expect(await deliverQuickCollabPayload({ ...coveredWakeupPayload, messageId: 'qcm_fanin_2' }, deps)).toBe('delivered');
     const afterWakeup = prepareQuickCollabHostActivityPreamble('deck_host_brain', { now: 20_900 });
     expect(afterWakeup).toBeTruthy();
     expect(afterWakeup!.text).not.toContain('check build');
     expect(afterWakeup!.text).not.toContain('Build failed on test X');
     expect(afterWakeup!.text).toContain('[Sent to @qa]: unrelated question');
+
+    // Legacy fanin: wakeup without explicit coverage MUST leave unseen activity intact.
+    dispatchMessage.mockImplementationOnce(async (_target: unknown, _text: unknown, opts?: any) => {
+      expect(opts?.quickCollabWakeupCoverage).toBeUndefined();
+      opts?.onProcessDelivered?.();
+      return 'sent' as const;
+    });
+    expect(await deliverQuickCollabPayload({ ...wakeupPayload, messageId: 'qcm_fanin_legacy' }, deps)).toBe('delivered');
+    expect(prepareQuickCollabHostActivityPreamble('deck_host_brain', { now: 20_950 })?.text).toContain('unrelated question');
   });
 
   it('prevents replay when wakeup arrives before mirror-reply or outbound frame', async () => {
-    const dispatchMessage = vi.fn(async () => 'sent' as const);
+    const dispatchMessage = vi.fn(async (_target: unknown, _text: unknown, opts?: any) => {
+      opts?.onProcessDelivered?.();
+      return 'sent' as const;
+    });
     const deps = {
       getSession: (name: string) => (name === 'deck_order_brain' ? makeSession(name) : null),
       dispatchMessage,
@@ -272,7 +299,10 @@ describe('quick-collab host window activity context', () => {
   });
 
   it('keeps outbound prompt and uncovered sibling replies when host-relay covers only one reply messageId', async () => {
-    const dispatchMessage = vi.fn(async () => 'sent' as const);
+    const dispatchMessage = vi.fn(async (_target: unknown, _text: unknown, opts?: any) => {
+      opts?.onProcessDelivered?.();
+      return 'sent' as const;
+    });
     const deps = {
       getSession: (name: string) => (name === 'deck_rel_brain' ? makeSession(name) : null),
       dispatchMessage,

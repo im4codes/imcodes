@@ -198,7 +198,17 @@ import {
   notifyQuickCollabMirrorRestored,
   RESEND_EXPIRY_MS,
 } from '../daemon/transport-resend-queue.js';
-import { parseQuickCollabMirrorContext, type QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
+import {
+  parseQuickCollabMirrorContext,
+  parseQuickCollabWakeupCoverage,
+  type QuickCollabMirrorContext,
+  type QuickCollabWakeupCoverage,
+} from '../../shared/quick-collab-agents.js';
+import {
+  markQuickCollabHostActivitySeen,
+  prepareQuickCollabHostActivityPreamble,
+  type PreparedQuickCollabHostActivity,
+} from '../daemon/quick-collab-host-context.js';
 import { notifyRootTreeBusyReleased } from '../daemon/shared-machine-authority-context.js';
 import {
   clearPreEvaluatedParticipantToolDecisions,
@@ -277,6 +287,8 @@ export interface PendingTransportMessage {
   collabMessageId?: string;
   /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
   quickCollabMirror?: QuickCollabMirrorContext;
+  /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
+  quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -428,6 +440,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   // hash, and the onDrain consumer needs it to anchor the final user.message.
   delete publicEntry.peerAudit;
   delete publicEntry.delegationReply;
+  delete publicEntry.quickCollabWakeupCoverage;
   delete publicEntry.commandMode;
   delete publicEntry.emergency;
   delete publicEntry.askAnswer;
@@ -468,6 +481,8 @@ export interface TransportSendMetadata {
   collabMessageId?: string;
   /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
   quickCollabMirror?: QuickCollabMirrorContext;
+  /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
+  quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
   /** @internal: opaque server-signed device authority for this exact shared turn. */
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority for this exact owner turn. */
@@ -1173,7 +1188,7 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   /** Messages queued while a turn is in flight. Drained and merged on turn completion. */
   private _pendingMessages: PendingTransportMessage[] = [];
-  private _hostCollabActivityByMsgId = new Map<string, { commit: () => void }>();
+  private _activeDispatchHostCollabActivity?: { dispatchId: number; handle: PreparedQuickCollabHostActivity };
   private readonly _queuedViaRuntimeIds = new Set<string>();
   /**
    * Monotonic version of the pending-queue, bumped on EVERY mutation
@@ -1477,7 +1492,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // before onComplete releases the active entries instead.
         if (this._activeDispatchId !== null && !this._activeDispatchProviderAccepted) {
           this._activeDispatchProviderAccepted = true;
-          this.commitHostCollabActivities(this._activeDispatchEntries.map((e) => e.clientMessageId));
+          this.commitActiveDispatchHostCollabActivity();
           this.recordDirectDispatchDelivery(this._activeDispatchId);
         }
         this._sending = false;
@@ -2912,6 +2927,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           const material = JSON.parse(materialJson) as {
             collabMessageId?: unknown;
             quickCollabMirror?: unknown;
+            quickCollabWakeupCoverage?: unknown;
             text?: unknown;
             providerText?: unknown;
             aliasAudit?: unknown;
@@ -2949,6 +2965,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             materialCollabMessageId = material.collabMessageId.trim();
           }
           const rehydratedQuickCollabMirror = parseQuickCollabMirrorContext(material.quickCollabMirror);
+          const rehydratedWakeupCoverage = parseQuickCollabWakeupCoverage(material.quickCollabWakeupCoverage);
           if (rehydratedQuickCollabMirror) {
             notifyQuickCollabMirrorRestored(this.sessionKey, clientMessageId, rehydratedQuickCollabMirror);
           }
@@ -2976,6 +2993,7 @@ export class TransportSessionRuntime implements SessionRuntime {
               })(),
               ...(materialCollabMessageId ? { collabMessageId: materialCollabMessageId } : {}),
               ...(rehydratedQuickCollabMirror ? { quickCollabMirror: rehydratedQuickCollabMirror } : {}),
+              ...(rehydratedWakeupCoverage ? { quickCollabWakeupCoverage: rehydratedWakeupCoverage } : {}),
               ...(Array.isArray(material.attachmentRefs) && material.attachmentRefs.length ? { attachments: material.attachmentRefs as TransportAttachment[] } : {}),
               ...(material.sharedActorEnvelope ? { sharedActor: material.sharedActorEnvelope as SharedActorEnvelope } : {}),
               ...(rehydratedIssueSeq !== undefined && typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
@@ -3523,33 +3541,49 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
   }
 
-  registerHostCollabActivity(clientMessageId: string, handle: { commit: () => void }): void {
-    if (!clientMessageId) return;
-    this._hostCollabActivityByMsgId.set(clientMessageId, handle);
-  }
-
-  releaseHostCollabActivity(clientMessageId: string): void {
-    if (!clientMessageId) return;
-    this._hostCollabActivityByMsgId.delete(clientMessageId);
-  }
-
-  private commitHostCollabActivities(clientMessageIds: readonly string[]): void {
-    for (const id of clientMessageIds) {
-      const handle = this._hostCollabActivityByMsgId.get(id);
-      if (!handle) continue;
-      this._hostCollabActivityByMsgId.delete(id);
-      try {
-        handle.commit();
-      } catch (err) {
-        logger.debug({ err, sessionKey: this.sessionKey, clientMessageId: id }, 'hostCollabActivity commit failed');
+  private mergeWakeupCoverages(
+    entries: readonly PendingTransportMessage[] | undefined,
+  ): QuickCollabWakeupCoverage | undefined {
+    if (!entries || entries.length === 0) return undefined;
+    const messageIds: string[] = [];
+    const correlationIds: string[] = [];
+    for (const entry of entries) {
+      if (!entry.quickCollabWakeupCoverage) continue;
+      if (entry.quickCollabWakeupCoverage.messageIds) {
+        messageIds.push(...entry.quickCollabWakeupCoverage.messageIds);
+      }
+      if (entry.quickCollabWakeupCoverage.correlationIds) {
+        correlationIds.push(...entry.quickCollabWakeupCoverage.correlationIds);
       }
     }
+    if (messageIds.length === 0 && correlationIds.length === 0) return undefined;
+    return {
+      ...(messageIds.length > 0 ? { messageIds: [...new Set(messageIds)] } : {}),
+      ...(correlationIds.length > 0 ? { correlationIds: [...new Set(correlationIds)] } : {}),
+    };
   }
 
-  private releaseHostCollabActivities(clientMessageIds: readonly string[]): void {
-    for (const id of clientMessageIds) {
-      this._hostCollabActivityByMsgId.delete(id);
+  private commitWakeupCoverages(entries: readonly PendingTransportMessage[]): void {
+    const merged = this.mergeWakeupCoverages(entries);
+    if (!merged) return;
+    try {
+      markQuickCollabHostActivitySeen(this.sessionKey, merged, Date.now());
+    } catch (err) {
+      logger.debug({ err, sessionKey: this.sessionKey }, 'quickCollabWakeupCoverage commit failed');
     }
+  }
+
+  private commitActiveDispatchHostCollabActivity(): void {
+    const pending = this._activeDispatchHostCollabActivity;
+    if (pending && (this._activeDispatchId === null || pending.dispatchId === this._activeDispatchId)) {
+      this._activeDispatchHostCollabActivity = undefined;
+      try {
+        pending.handle.commit();
+      } catch (err) {
+        logger.debug({ err, sessionKey: this.sessionKey }, 'hostCollabActivity commit failed');
+      }
+    }
+    this.commitWakeupCoverages(this._activeDispatchEntries);
   }
 
   /**
@@ -3600,7 +3634,6 @@ export class TransportSessionRuntime implements SessionRuntime {
         );
       }
     }
-    this.releaseHostCollabActivities(entries.map((e) => e.clientMessageId));
   }
 
   /**
@@ -4648,6 +4681,12 @@ export class TransportSessionRuntime implements SessionRuntime {
             return parsed ? { quickCollabMirror: parsed } : {};
           })()
         : {}),
+      ...(metadata?.quickCollabWakeupCoverage
+        ? (() => {
+            const parsed = parseQuickCollabWakeupCoverage(metadata.quickCollabWakeupCoverage);
+            return parsed ? { quickCollabWakeupCoverage: parsed } : {};
+          })()
+        : {}),
       ...(metadata?.registeredSystemContract
         ? { registeredSystemContract: { ...metadata.registeredSystemContract } }
         : {}),
@@ -5426,10 +5465,22 @@ export class TransportSessionRuntime implements SessionRuntime {
       .map((entry) => extractTargetMachinePreamble(entry.messagePreamble)
         ?? (entry.targetMachineNodeId ? buildTargetMachinePreamble({ nodeId: entry.targetMachineNodeId }) : undefined))
       .find(Boolean);
+    const appendWakeupCoverage = this.mergeWakeupCoverages(selected);
+    const appendHostActivity = selected.some((entry) => !isSlashControlCommandText(entry.text.trim()))
+      ? prepareQuickCollabHostActivityPreamble(
+          this.sessionKey,
+          appendWakeupCoverage
+            ? {
+                excludeMessageIds: appendWakeupCoverage.messageIds,
+                excludeCorrelationIds: appendWakeupCoverage.correlationIds,
+              }
+            : undefined,
+        )
+      : undefined;
     const appendBodyText = selected.map((entry) => entry.providerText ?? entry.text).join('\n\n');
-    const appendText = appendTargetPreamble
-      ? `${appendTargetPreamble}\n\n${appendBodyText}`
-      : appendBodyText;
+    const appendText = [appendTargetPreamble, appendHostActivity?.text, appendBodyText]
+      .filter(Boolean)
+      .join('\n\n');
     let admission: AgentDelegationNotificationResult;
     try {
       admission = await this.provider.notifyActiveDelegation(providerSessionId, {
@@ -5504,6 +5555,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         ],
       };
       this.notifyTurnAdmitted();
+      appendHostActivity?.commit();
+      this.commitWakeupCoverages(selected);
     }
 
     if (
@@ -6146,7 +6199,6 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._pendingMessages.length === 0) return [];
     const removed = [...this._pendingMessages];
     this._pendingMessages = [];
-    this.releaseHostCollabActivities(removed.map((e) => e.clientMessageId));
     this._pendingAuthorityRetryAttempts.clear();
     try {
       getTransportQueueStore().dropAll(this.sessionKey, reason);
@@ -6299,7 +6351,6 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._pendingMessages = this._pendingMessages.filter(
           (entry) => !retriedEntryIds.has(entry.clientMessageId),
         );
-        this.releaseHostCollabActivities(droppedRetries.map((e) => e.clientMessageId));
         this.cancelDroppedCollabEntries(droppedRetries, 'stop_during_retry');
         this._pendingVersion++;
       }
@@ -6589,7 +6640,6 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         this._pendingVersion++;
       }
-      this.releaseHostCollabActivities(this._pendingMessages.map((e) => e.clientMessageId));
       this._pendingMessages = [];
       this.setStatus('idle');
       // Per-session memory injection history is daemon-scoped to this session;
@@ -7005,6 +7055,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         clientMessageId: entry.clientMessageId,
         ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
         ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
+        ...(entry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage } : {}),
         text: entry.text,
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
@@ -7094,7 +7145,6 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
       }
       this.cancelDroppedCollabEntries(droppedEntries, 'capacity_retry_cancelled');
-      this.releaseHostCollabActivities(droppedEntries.map((e) => e.clientMessageId));
       this._pendingVersion++;
     }
     this._capacityRetryEntryIds = [];
@@ -7660,9 +7710,27 @@ export class TransportSessionRuntime implements SessionRuntime {
       const handoffPreamble = !suppressTurnContext && this._pendingHandoff
         ? `[${this._pendingHandoff.sourceAgentType} handoff — ${this._pendingHandoff.cutoff.ts}]\n${this._pendingHandoff.text}`
         : undefined;
-      const messagePreamble = suppressTurnContext
+      const baseMessagePreamble = suppressTurnContext
         ? undefined
         : this.mergeMessagePreambles(dispatchedEntries, message, handoffPreamble);
+      const dispatchWakeupCoverage = this.mergeWakeupCoverages(dispatchedEntries);
+      const hostCollabActivity = suppressTurnContext
+        ? undefined
+        : prepareQuickCollabHostActivityPreamble(
+            this.sessionKey,
+            dispatchWakeupCoverage
+              ? {
+                  excludeMessageIds: dispatchWakeupCoverage.messageIds,
+                  excludeCorrelationIds: dispatchWakeupCoverage.correlationIds,
+                }
+              : undefined,
+          );
+      this._activeDispatchHostCollabActivity = hostCollabActivity
+        ? { dispatchId, handle: hostCollabActivity }
+        : undefined;
+      const messagePreamble = hostCollabActivity
+        ? [baseMessagePreamble, hostCollabActivity.text].filter(Boolean).join('\n\n')
+        : baseMessagePreamble;
       const activeContracts = this._activeDispatchEntries
         .map((entry) => entry.registeredSystemContract)
         .filter((contract): contract is NonNullable<typeof contract> => !!contract)
@@ -7870,7 +7938,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       // recoverable-retry streak so a later failure starts with a full budget.
       if (this._activeDispatchId === dispatchId) {
         this._activeDispatchProviderAccepted = true;
-        this.commitHostCollabActivities(this._activeDispatchEntries.map((e) => e.clientMessageId));
+        this.commitActiveDispatchHostCollabActivity();
         // A direct dispatch never passed through the durable queue, so nothing
         // else records that it arrived. Without this, "has this message been
         // delivered?" is unanswerable for the ordinary idle send, and a caller
@@ -8349,7 +8417,6 @@ export class TransportSessionRuntime implements SessionRuntime {
         continue;
       }
       this.publishAcceptedAppend(result);
-      this.commitHostCollabActivities([entry.clientMessageId]);
     }
   }
 
@@ -8861,6 +8928,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (dispatchId === null || this._activeDispatchId === dispatchId) {
       this._activeDispatchId = null;
+      this._activeDispatchHostCollabActivity = undefined;
       this._activeDispatchStartedAt = 0;
       this._unacknowledgedActiveAppends = [];
       clearPreEvaluatedParticipantToolDecisions(this.sessionKey);

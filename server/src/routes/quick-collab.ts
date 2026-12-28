@@ -92,6 +92,7 @@ interface QuickCollabMessageRow {
   turn_seq?: number | string | null;
   fan_in_deadline_at?: number | string | null;
   fan_in_flushed_at?: number | string | null;
+  covered_reply_ids?: string[] | string | null;
   claim_token?: string | null;
   claim_expires_at?: number | string | null;
   user_id: string;
@@ -1071,10 +1072,28 @@ function isWakeupBatchId(batchId: string | null | undefined): boolean {
   );
 }
 
-async function resolveWakeupCoverage(
-  db: Database,
+function parseCoveredReplyIds(raw: QuickCollabMessageRow['covered_reply_ids']): string[] | undefined {
+  if (raw == null) return undefined;
+  const parsed = typeof raw === 'string'
+    ? (() => {
+        try {
+          return JSON.parse(raw) as unknown;
+        } catch {
+          return null;
+        }
+      })()
+    : raw;
+  if (!Array.isArray(parsed)) return undefined;
+  const ids = parsed
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return ids.length > 0 ? [...new Set(ids)] : undefined;
+}
+
+function resolveWakeupCoverage(
   row: QuickCollabMessageRow,
-): Promise<{ coveredReplyMessageIds?: string[]; coveredOutboundCorrelationIds?: string[] }> {
+): { coveredReplyMessageIds?: string[]; coveredOutboundCorrelationIds?: string[] } {
   const batchId = row.batch_id;
   if (!batchId) return {};
   if (batchId.startsWith('host-relay:')) {
@@ -1082,23 +1101,13 @@ async function resolveWakeupCoverage(
     return sourceReplyId ? { coveredReplyMessageIds: [sourceReplyId] } : {};
   }
   if (batchId.startsWith('fanin:')) {
-    const origBatchId = batchId.slice('fanin:'.length).trim();
-    if (!origBatchId) {
-      return { coveredOutboundCorrelationIds: [row.correlation_id] };
-    }
-    const batchRows = await db.query<{ id: string; reply_text: string | null }>(
-      `SELECT id, reply_text
-         FROM quick_collab_messages
-        WHERE batch_id = $1
-          AND wake_host_on_reply = TRUE`,
-      [origBatchId],
-    );
-    const replyIds = batchRows
-      .filter((r) => typeof r.reply_text === 'string' && r.reply_text.trim().length > 0)
-      .map((r) => r.id)
-      .filter(Boolean);
+    // Only trust exact reply IDs persisted inside the flushFanInBatch transaction
+    // alongside the rendered body. Legacy pre-migration rows (NULL) return {} so
+    // late/unconfirmed replies remain unseen instead of being mis-marked delivered.
+    const persistedReplyIds = parseCoveredReplyIds(row.covered_reply_ids);
+    if (!persistedReplyIds || persistedReplyIds.length === 0) return {};
     return {
-      ...(replyIds.length > 0 ? { coveredReplyMessageIds: replyIds } : {}),
+      coveredReplyMessageIds: persistedReplyIds,
       coveredOutboundCorrelationIds: [row.correlation_id],
     };
   }
@@ -1347,7 +1356,7 @@ export async function deliverQuickCollabMessageOnPod(
   const isSelfHostWakeup = isWakeupBatchId(row.batch_id)
     && row.origin_server_id === row.target_server_id
     && row.origin_session_key === row.target_session_key;
-  const coverage = isSelfHostWakeup ? await resolveWakeupCoverage(db, row) : {};
+  const coverage = isSelfHostWakeup ? resolveWakeupCoverage(row) : {};
   const frame: QuickCollabDeliverFrame = {
     type: QUICK_COLLAB_WS_MSG.DELIVER,
     message: buildDeliverPayloadFromRow(row, {
@@ -1828,6 +1837,7 @@ async function flushFanInBatch(
     const first = rows[0]!;
     const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
     const formatted = formatQuickCollabFanInBody(rows, reason, first.body);
+    const coveredReplyIds = [...new Set(replied.map((r) => r.id).filter(Boolean))];
 
     const messageId = `qcm_${randomUUID()}`;
     const expiresAt = now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
@@ -1836,8 +1846,8 @@ async function flushFanInBatch(
          id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
          origin_server_id, origin_server_name, origin_session_key, origin_alias,
          target_server_id, target_session_key, target_kind, target_alias,
-         body, status, hop_count, expires_at, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
+         body, covered_reply_ids, status, hop_count, expires_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, 1, $18, $19, $19)
        ON CONFLICT DO NOTHING
        RETURNING *`,
       [
@@ -1858,6 +1868,7 @@ async function flushFanInBatch(
           : QUICK_COLLAB_TARGET_KINDS.MAIN,
         first.origin_alias || thread.host_session_key,
         formatted.body,
+        JSON.stringify(coveredReplyIds),
         QUICK_COLLAB_MESSAGE_STATUS.PENDING,
         expiresAt,
         now,
@@ -3091,7 +3102,7 @@ quickCollabRoutes.get('/pending', async (c) => {
       const isSelfHostWakeup = isWakeupBatchId(row.batch_id)
         && row.origin_server_id === row.target_server_id
         && row.origin_session_key === row.target_session_key;
-      const coverage = isSelfHostWakeup ? await resolveWakeupCoverage(c.env.DB, row) : {};
+      const coverage = isSelfHostWakeup ? resolveWakeupCoverage(row) : {};
       messages.push(buildDeliverPayloadFromRow(row, coverage));
     }
     if (hasMore && pageRows.length > 0) {
