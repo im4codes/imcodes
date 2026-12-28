@@ -204,7 +204,7 @@ async function readBoundedJson(response: Response, signal?: AbortSignal): Promis
   }
 }
 
-async function resolveReadableRegularFile(sourcePath: string): Promise<{
+export async function resolveReadableRegularFile(sourcePath: string): Promise<{
   path: string;
   size: number;
   mtimeMs: number;

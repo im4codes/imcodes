@@ -1,0 +1,305 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  extractTaggedAttachmentReferences,
+  hasPotentialLocalAttachmentRefs,
+  relayCollabSendAttachments,
+  relayMessageAttachmentsToServer,
+  resolveCollabTargetServerId,
+} from '../../src/daemon/collab-attachment-relay.js';
+import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
+import { COLLAB_ATTACHMENT_RELAY_LIMITS } from '../../shared/cross-server-collab.js';
+
+describe('collab-attachment-relay', () => {
+  const tempDirs: string[] = [];
+
+  const makeTempDir = (prefix: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  };
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+    vi.restoreAllMocks();
+  });
+
+  it('detects potential local attachment references accurately', () => {
+    expect(hasPotentialLocalAttachmentRefs('plain message')).toBe(false);
+    expect(hasPotentialLocalAttachmentRefs('see #1:(https://example.com/a.png)')).toBe(false);
+    expect(hasPotentialLocalAttachmentRefs('see #1:(relative/path.png)')).toBe(false);
+    expect(hasPotentialLocalAttachmentRefs('see #1:(/tmp/shot.png)')).toBe(true);
+    expect(hasPotentialLocalAttachmentRefs('see #2:(~/uploads/shot.png)')).toBe(true);
+    expect(hasPotentialLocalAttachmentRefs('plain', ['/tmp/a.png'])).toBe(true);
+    expect(hasPotentialLocalAttachmentRefs('plain', ['   '])).toBe(false);
+    expect(extractTaggedAttachmentReferences('a #1:(/tmp/one.png) b #3:(/tmp/two.png)').map((r) => r.sequence)).toEqual([1, 3]);
+  });
+
+  it('rewrites single and multiple #N:(/abs/path) references and handles spaces', async () => {
+    const dir = makeTempDir('collab-relay-multi-');
+    const f1 = join(dir, 'first shot.png');
+    const f2 = join(dir, 'second.log');
+    writeFileSync(f1, 'png-1');
+    writeFileSync(f2, 'log-2');
+
+    const sendFile = vi.fn(async (sourcePath: string, targetServerId: string) => {
+      expect(targetServerId).toBe('srv-b');
+      if (sourcePath.endsWith('first shot.png')) {
+        return { remotePath: '/remote/.imcodes/uploads/id1/first shot.png', attachmentId: 'id1', size: 5, transport: 'direct' };
+      }
+      return { remotePath: '/remote/.imcodes/uploads/id2/second.log', attachmentId: 'id2', size: 5, transport: 'relay' };
+    });
+
+    const result = await relayMessageAttachmentsToServer({
+      message: `Check #1:(${f1}) and #2:(${f2}) please.`,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile,
+    });
+
+    expect(sendFile).toHaveBeenCalledTimes(2);
+    expect(result.message).toBe(
+      'Check #1:(/remote/.imcodes/uploads/id1/first shot.png) and #2:(/remote/.imcodes/uploads/id2/second.log) please.',
+    );
+    expect(result.relayed).toEqual([
+      { sourcePath: f1, remotePath: '/remote/.imcodes/uploads/id1/first shot.png', attachmentId: 'id1', transport: 'direct', size: 5 },
+      { sourcePath: f2, remotePath: '/remote/.imcodes/uploads/id2/second.log', attachmentId: 'id2', transport: 'relay', size: 5 },
+    ]);
+    expect(result.failed).toEqual([]);
+  });
+
+  it('deduplicates repeated body references and combined body + files[] entries', async () => {
+    const dir = makeTempDir('collab-relay-dedup-');
+    const f1 = join(dir, 'shared.png');
+    const f2 = join(dir, 'extra.png');
+    writeFileSync(f1, 'img-1');
+    writeFileSync(f2, 'img-2');
+
+    const sendFile = vi.fn(async (sourcePath: string) => ({
+      remotePath: `/remote/${sourcePath.endsWith('shared.png') ? 'shared' : 'extra'}.png`,
+      attachmentId: sourcePath.endsWith('shared.png') ? 'att-1' : 'att-2',
+      size: 5,
+      transport: 'relay',
+    }));
+
+    const result = await relayMessageAttachmentsToServer({
+      message: `Look #2:(${f1}) and again #5:(${f1})`,
+      files: [f1, f2],
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile,
+    });
+
+    expect(sendFile).toHaveBeenCalledTimes(2);
+    expect(result.message).toBe('#6:(/remote/extra.png)\n\nLook #2:(/remote/shared.png) and again #5:(/remote/shared.png)');
+    expect(result.relayed).toHaveLength(2);
+    expect(result.failed).toEqual([]);
+  });
+
+  it('prepends explicit files[] sequentially starting at #1 when body has no tags', async () => {
+    const dir = makeTempDir('collab-relay-files-');
+    const f1 = join(dir, 'a.png');
+    const f2 = join(dir, 'b.png');
+    writeFileSync(f1, 'aaa');
+    writeFileSync(f2, 'bbb');
+
+    const sendFile = vi.fn(async (sourcePath: string) => ({
+      remotePath: `/remote/${sourcePath.endsWith('a.png') ? 'a' : 'b'}.png`,
+      attachmentId: sourcePath.endsWith('a.png') ? 'a' : 'b',
+      size: 3,
+      transport: 'direct',
+    }));
+
+    const result = await relayMessageAttachmentsToServer({
+      message: 'Please inspect these screenshots.',
+      files: [f1, f2],
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile,
+    });
+
+    expect(result.message).toBe('#1:(/remote/a.png)\n#2:(/remote/b.png)\n\nPlease inspect these screenshots.');
+    expect(result.relayed).toHaveLength(2);
+    expect(result.failed).toEqual([]);
+  });
+
+  it('short-circuits on same-server transfers without calling sendFile', async () => {
+    const dir = makeTempDir('collab-relay-same-');
+    const f1 = join(dir, 'same.png');
+    writeFileSync(f1, 'same');
+    const sendFile = vi.fn();
+
+    const result = await relayMessageAttachmentsToServer({
+      message: `Same #1:(${f1})`,
+      files: [f1],
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-a',
+      sendFile,
+    });
+
+    expect(sendFile).not.toHaveBeenCalled();
+    expect(result.message).toBe(`Same #1:(${f1})`);
+    expect(result.relayed).toEqual([]);
+    expect(result.failed).toEqual([]);
+  });
+
+  it('enforces bounded concurrency (MAX_CONCURRENCY = 3) and caps at MAX_FILES_PER_MESSAGE', async () => {
+    const dir = makeTempDir('collab-relay-cap-');
+    const total = COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE + 2;
+    const files: string[] = [];
+    for (let i = 0; i < total; i += 1) {
+      const p = join(dir, `file-${i}.bin`);
+      writeFileSync(p, String(i));
+      files.push(p);
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const sendFile = vi.fn(async (sourcePath: string) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+      const name = sourcePath.split('/').pop()!;
+      return { remotePath: `/remote/${name}`, attachmentId: name, size: 1, transport: 'relay' };
+    });
+
+    const result = await relayMessageAttachmentsToServer({
+      message: 'Batch files',
+      files,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile,
+    });
+
+    expect(sendFile).toHaveBeenCalledTimes(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE);
+    expect(maxInFlight).toBeLessThanOrEqual(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(result.relayed).toHaveLength(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE);
+    expect(result.failed).toHaveLength(2);
+    expect(result.failed.every((f) => f.reason === 'max_files_exceeded')).toBe(true);
+  });
+
+  it('rejects missing files, directories, symlinks, and sensitive ~/.ssh paths without calling sendFile or resolveTargetServerId', async () => {
+    const dir = makeTempDir('collab-relay-safety-');
+    const realFile = join(dir, 'ok.txt');
+    const subDir = join(dir, 'subdir');
+    const linkPath = join(dir, 'link.txt');
+    const missingPath = join(dir, 'missing.png');
+    const sshPath = join(homedir(), '.ssh', 'id_rsa');
+    writeFileSync(realFile, 'ok');
+    mkdirSync(subDir);
+    symlinkSync(realFile, linkPath);
+
+    const sendFile = vi.fn();
+    const resolveTargetServerId = vi.fn(async () => 'srv-b');
+
+    const result = await relayMessageAttachmentsToServer({
+      message: `Bad #1:(${missingPath}) #2:(${subDir}) #3:(${linkPath}) #4:(${sshPath})`,
+      sourceServerId: 'srv-a',
+      resolveTargetServerId,
+      sendFile,
+    });
+
+    expect(resolveTargetServerId).not.toHaveBeenCalled();
+    expect(sendFile).not.toHaveBeenCalled();
+    expect(result.relayed).toEqual([]);
+    expect(result.failed).toHaveLength(4);
+    expect(result.message).toBe(`Bad #1:(${missingPath}) #2:(${subDir}) #3:(${linkPath}) #4:(${sshPath})`);
+  });
+
+  it('degrades gracefully when a single file transfer fails or omits remotePath', async () => {
+    const dir = makeTempDir('collab-relay-partial-');
+    const okFile = join(dir, 'ok.png');
+    const failFile = join(dir, 'fail.png');
+    const noPathFile = join(dir, 'nopath.png');
+    writeFileSync(okFile, 'ok');
+    writeFileSync(failFile, 'fail');
+    writeFileSync(noPathFile, 'nopath');
+
+    const sendFile = vi.fn(async (sourcePath: string) => {
+      if (sourcePath.endsWith('fail.png')) throw new Error('relay timeout');
+      if (sourcePath.endsWith('nopath.png')) return { attachmentId: 'np', size: 6, transport: 'relay' };
+      return { remotePath: '/remote/ok.png', attachmentId: 'ok', size: 2, transport: 'direct' };
+    });
+
+    const result = await relayMessageAttachmentsToServer({
+      message: `A #1:(${okFile}) B #2:(${failFile}) C #3:(${noPathFile})`,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile,
+    });
+
+    expect(result.message).toBe(`A #1:(/remote/ok.png) B #2:(${failFile}) C #3:(${noPathFile})`);
+    expect(result.relayed).toHaveLength(1);
+    expect(result.failed).toEqual([
+      { sourcePath: failFile, reason: 'relay timeout' },
+      { sourcePath: noPathFile, reason: 'missing_remote_path' },
+    ]);
+  });
+
+  it('resolves targetServerId uniquely and returns null for ambiguous or failing lookups', async () => {
+    const uuid = '11111111-2222-3333-4444-555555555555';
+    expect(await resolveCollabTargetServerId('mini', { explicitServerId: 'srv-explicit', cachedServerId: 'srv-cache' })).toBe('srv-explicit');
+    expect(await resolveCollabTargetServerId('mini', { cachedServerId: 'srv-cache' })).toBe('srv-cache');
+    expect(await resolveCollabTargetServerId(uuid)).toBe(uuid);
+    expect(await resolveCollabTargetServerId('Mini', {
+      listTargets: async () => ({ servers: [{ serverId: 'srv-mini', serverName: 'mini' }] }),
+    })).toBe('srv-mini');
+    expect(await resolveCollabTargetServerId('mini', {
+      listTargets: async () => ({
+        servers: [
+          { serverId: 'srv-1', serverName: 'mini' },
+          { serverId: 'srv-2', serverName: 'mini' },
+        ],
+      }),
+    })).toBeNull();
+    expect(await resolveCollabTargetServerId('srv-exact', {
+      listTargets: async () => ({
+        servers: [
+          { serverId: 'srv-exact', serverName: 'other' },
+          { serverId: 'srv-2', serverName: 'srv-exact' },
+        ],
+      }),
+    })).toBe('srv-exact');
+    expect(await resolveCollabTargetServerId('mini', {
+      listTargets: async () => { throw new Error('offline'); },
+    })).toBeNull();
+  });
+
+  it('retries sendFileToMachine once when confirmed 403 authority invalidation refreshes the token', async () => {
+    const dir = makeTempDir('collab-relay-auth-retry-');
+    const f1 = join(dir, 'img.png');
+    writeFileSync(f1, 'img');
+    const seenAuthorities: Array<string | undefined> = [];
+    const sendFileToMachine = vi.fn(async (opts: { sharedMachineAuthority?: string; sourcePath: string; targetServerId: string }) => {
+      seenAuthorities.push(opts.sharedMachineAuthority);
+      if (opts.sharedMachineAuthority === 'stale-tok') {
+        throw new MachineControlPlaneError('http_status', 'forbidden', {
+          status: 403,
+          authorityInvalidatedHeader: true,
+        });
+      }
+      return { remotePath: '/remote/img.png', attachmentId: 'att-auth', size: 3, transport: 'direct' as const };
+    });
+
+    const result = await relayCollabSendAttachments({
+      targetServer: 'mini',
+      message: `See #1:(${f1})`,
+      loadCredential: async () => ({ serverUrl: 'https://app.example.invalid', serverId: 'srv-src', token: 'tok' }),
+      listTargets: async () => ({ servers: [{ serverId: 'srv-mini', serverName: 'mini' }] }),
+      sendFileToMachine,
+      loadSharedMachineAuthority: async () => 'stale-tok',
+      refreshSharedMachineAuthority: async () => ({ retry: true, authority: 'fresh-tok' }),
+    });
+
+    expect(seenAuthorities).toEqual(['stale-tok', 'fresh-tok']);
+    expect(result.message).toBe('See #1:(/remote/img.png)');
+    expect(result.relayed).toHaveLength(1);
+    expect(result.failed).toEqual([]);
+  });
+});

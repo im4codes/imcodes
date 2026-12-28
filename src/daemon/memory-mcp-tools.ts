@@ -43,6 +43,7 @@ import { withPairsLegacyTools } from './task-pairs/legacy-tools.js';
 import { SEND_COMMAND_FIELD } from '../../shared/send-command-mode.js';
 import { CROSS_PROJECT_FORCE_DESCRIPTION, CROSS_PROJECT_FORCE_FIELD } from '../../shared/cross-project-send.js';
 import {
+  COLLAB_ATTACHMENT_RELAY_LIMITS,
   COLLAB_ERRORS,
   COLLAB_LIMITS,
   COLLAB_SEND_OUTCOMES,
@@ -56,6 +57,8 @@ import {
   type CollabTargetServer,
 } from '../../shared/cross-server-collab.js';
 import { loadDaemonCredential } from './machine-mcp-deps.js';
+import type { sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
+import { hasPotentialLocalAttachmentRefs, relayCollabSendAttachments } from './collab-attachment-relay.js';
 import {
   CollabClientError,
   collabCreateSession as clientCollabCreateSession,
@@ -669,6 +672,7 @@ export interface MemoryMcpToolDeps {
     getSessionHistory?: typeof clientCollabGetSessionHistory;
     renameSession?: typeof clientCollabRenameSession;
     createSession?: typeof clientCollabCreateSession;
+    sendFileToMachine?: typeof clientSendFileToMachine;
     clientDeps?: CollabClientDeps;
     isOwnerTurnAuthority?: () => Promise<boolean>;
     /** @deprecated No longer blocks participant turns; preserved only for test compatibility. */
@@ -8555,6 +8559,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'correlationId',
             'replyToMessageId',
             'idempotencyKey',
+            'files',
           ]);
           const targetServer = stringArg(args, 'targetServer');
           if (!targetServer || targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS) {
@@ -8565,6 +8570,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           if (collabUtf8ByteLength(message) > COLLAB_LIMITS.MAX_BODY_BYTES) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `message exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`);
           }
+          let files: string[] | undefined;
+          if (args.files !== undefined) {
+            if (!Array.isArray(args.files) || args.files.some((entry) => typeof entry !== 'string' || !entry.trim())) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'files must be an array of non-empty path strings');
+            }
+            if (args.files.length > COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `files exceeds ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE} item limit`);
+            }
+            files = args.files.map((entry) => (entry as string).trim());
+          }
           const targetSession = stringArg(args, 'targetSession');
           const project = stringArg(args, 'project');
           const correlationId = stringArg(args, 'correlationId');
@@ -8574,10 +8589,44 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const actorKey = await resolveActorScopeKey();
           const knownServerIdsByName = getKnownServerIdsMap(actorKey);
           const cachedServerId = knownServerIdsByName.get(nameKey);
+          let outboundMessage = message;
+          let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
+          let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+          if (hasPotentialLocalAttachmentRefs(message, files)) {
+            const listFn = deps.collabDeps?.listTargets ?? clientCollabListTargets;
+            const relayRes = await relayCollabSendAttachments({
+              targetServer,
+              cachedServerId,
+              message,
+              files,
+              loadCredential: deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential,
+              listTargets: () => listFn({
+                sameProjectOnly: false,
+                includeOffline: true,
+                server: targetServer,
+                ...authorityOption(),
+              }, deps.collabDeps?.clientDeps),
+              sendFileToMachine: deps.collabDeps?.sendFileToMachine,
+              fetchImpl: deps.collabDeps?.clientDeps?.fetchImpl,
+              ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
+              loadSharedMachineAuthority: deps.collabDeps?.clientDeps?.loadSharedMachineAuthority,
+              refreshSharedMachineAuthority: deps.collabDeps?.clientDeps?.refreshSharedMachineAuthority,
+            });
+            outboundMessage = relayRes.message;
+            relayedAttachments = relayRes.relayed;
+            failedAttachments = relayRes.failed;
+            if (collabUtf8ByteLength(outboundMessage) > COLLAB_LIMITS.MAX_BODY_BYTES) {
+              return error(
+                MCP_ERROR_REASONS.VALIDATION_FAILED,
+                `message with rewritten attachment paths exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
+              );
+            }
+          }
           const buildSendPayload = (stickyId?: string) => ({
             targetServer,
             ...(stickyId ? { stickyServerId: stickyId } : {}),
-            message,
+            message: outboundMessage,
+            ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
             ...(targetSession ? { targetSession } : {}),
             ...(project ? { project } : {}),
             ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
@@ -8614,6 +8663,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               toServerId: res.toServerId,
               toSession: res.toSession,
               ...(res.deduplicated ? { deduplicated: true } : {}),
+              ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
+              ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
             };
           } catch (err) {
             return mapCollabError(err);
@@ -9634,6 +9685,7 @@ const schemas = {
     correlationId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
     replyToMessageId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
     idempotencyKey: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
+    files: z.array(z.string().min(1)).max(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: z.strictObject({
     targetServer: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
@@ -9937,6 +9989,8 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     toServerId: z.string().min(1),
     toSession: z.string().min(1),
     deduplicated: z.boolean().optional(),
+    relayedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
+    failedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: z.strictObject({
     status: z.literal('ok'),

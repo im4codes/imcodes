@@ -7199,6 +7199,14 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128
+          },
+          "files": {
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         },
         "required": [
@@ -7240,6 +7248,26 @@
           },
           "deduplicated": {
             "type": "boolean"
+          },
+          "relayedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "failedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
           }
         },
         "required": [

@@ -1,4 +1,5 @@
 import { R2_RELAY_MSG } from '../../shared/r2-relay.js';
+import { TAGGED_ATTACHMENT_REFERENCE_RE } from '../../shared/cross-server-collab.js';
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import {
@@ -763,7 +764,6 @@ interface InFlightSessionSend {
 const inFlightSessionSends = new Map<string, InFlightSessionSend>();
 const processRecallRepositoryIdentityService = new GitOriginRepositoryIdentityService();
 const processPreferenceContextSignatures = new Map<string, string>();
-const TAGGED_ATTACHMENT_REFERENCE_RE = /#(\d+):\(([^)\r\n]+)\)/g;
 const pendingSessionRelaunches = new Map<string, Promise<void>>();
 const activeMainSessionStarts = new Set<string>();
 const pendingMcpSessionRestarts = new Map<string, { reset: boolean; result: Promise<boolean> }>();

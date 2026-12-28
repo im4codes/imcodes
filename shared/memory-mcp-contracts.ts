@@ -120,7 +120,7 @@ import {
   VERIFICATION_MACHINE_SCOPE_LIST,
 } from './verification-machine.js';
 import { CALLBACK_MAX_METADATA_BYTES, CALLBACK_MAX_RELATED_TASK_ID_CHARS, CALLBACK_MAX_SOURCE_CHARS, CALLBACK_MAX_SUMMARY_CHARS, CALLBACK_MCP_TOOLS, CALLBACK_UPDATE_STATUSES } from './callback-types.js';
-import { COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
+import { COLLAB_ATTACHMENT_RELAY_LIMITS, COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
 import { QUICK_COLLAB_LIMITS, QUICK_COLLAB_MCP_TOOLS } from './quick-collab-agents.js';
 export {
   MEMORY_MCP_SEND_DELIVERY_MODES,
@@ -2076,6 +2076,12 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       correlationId: stringSchema('Thread correlation id.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
       replyToMessageId: stringSchema('Reply parent message id.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
       idempotencyKey: stringSchema('Deduplication key.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
+      files: {
+        type: 'array',
+        description: `Local files to relay (<= ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE}).`,
+        items: stringSchema('Local file path.', { minLength: 1 }),
+        maxItems: COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE,
+      },
     }, ['targetServer', 'message']),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
@@ -2085,6 +2091,8 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       toServerId: stringSchema('Target server id.'),
       toSession: stringSchema('Target session.'),
       deduplicated: booleanSchema('True when deduplicated.'),
+      relayedAttachments: { type: 'array', description: 'Relayed files.' },
+      failedAttachments: { type: 'array', description: 'Failed files.' },
     }, ['status', 'deliveryStatus', 'messageId', 'correlationId', 'toServerId', 'toSession']),
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: {

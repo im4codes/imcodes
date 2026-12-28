@@ -91,6 +91,28 @@ export const COLLAB_LIMITS = Object.freeze({
   DEFAULT_MESSAGE_TTL_MS: 7 * 24 * 60 * 60 * 1000,
 } as const);
 
+export const COLLAB_ATTACHMENT_RELAY_LIMITS = Object.freeze({
+  MAX_FILES_PER_MESSAGE: 10,
+  MAX_CONCURRENCY: 3,
+} as const);
+
+/** Source pattern matching `#N:(path)` tagged upload/attachment references (consistent across daemon & web). */
+export const TAGGED_ATTACHMENT_REFERENCE_SOURCE = '#(\\d+):\\(([^)\\r\\n]+)\\)' as const;
+export const TAGGED_ATTACHMENT_REFERENCE_RE = new RegExp(TAGGED_ATTACHMENT_REFERENCE_SOURCE, 'g');
+
+export interface CollabRelayedAttachment {
+  sourcePath: string;
+  remotePath: string;
+  attachmentId: string;
+  transport: string;
+  size: number;
+}
+
+export interface CollabFailedAttachment {
+  sourcePath: string;
+  reason: string;
+}
+
 export const COLLAB_MESSAGE_STATUS = Object.freeze({
   PENDING: 'pending',
   DELIVERED: 'delivered',
