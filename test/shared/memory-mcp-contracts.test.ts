@@ -121,6 +121,7 @@ describe('memory MCP shared contracts', () => {
       'session_close',
       'session_model',
       'session_rename',
+      'session_pin',
       'session_create',
       'send_message',
       'send_im_message',

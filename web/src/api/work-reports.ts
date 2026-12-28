@@ -324,20 +324,10 @@ export async function downloadWorkReportsMarkdown(
     && typeof URL.createObjectURL === 'function'
   ) {
     const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
-    const objectUrl = URL.createObjectURL(blob);
-    try {
-      const link = document.createElement('a');
-      link.href = objectUrl;
-      link.download = filename;
-      link.rel = 'noopener noreferrer';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-    } finally {
-      if (typeof URL.revokeObjectURL === 'function') {
-        URL.revokeObjectURL(objectUrl);
-      }
-    }
+    // browser-download.ts imports @capacitor/core, which installs the global `Capacitor` when it loads;
+    // load it lazily only when saving a blob instead of pulling it in at module load.
+    const { saveBlobViaDownloadAnchor } = await import('../browser-download.js');
+    saveBlobViaDownloadAnchor(blob, filename);
   }
   return { filename, content };
 }

@@ -7681,7 +7681,6 @@ export class TransportSessionRuntime implements SessionRuntime {
           ? { plainIdentityPrompt: this._identityPlainPrompt ?? null }
           : {}),
         suppressMcpMemorySearchGuidance: false,
-        ...(isTrueSlashControl ? { suppressCronJobNameLanguageRule: true } : {}),
         suppressAgentProgressGuidance: false,
         suppressFilePathReportingGuidance: false,
         attachments,

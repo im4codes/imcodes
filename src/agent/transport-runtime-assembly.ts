@@ -118,8 +118,6 @@ export interface TransportRuntimeAssemblyInput {
   nonDeveloperModeTransition?: boolean;
   /** Persisted user UI locale for this session (or inherited from parent session). */
   uiLocale?: string | null;
-  /** Suppresses only the cron naming-language contract (used on native slash controls such as `/compact`). */
-  suppressCronJobNameLanguageRule?: boolean;
   /** Full dynamic contracts that are not yet registered on this provider thread. */
   registeredSystemContractText?: string;
   attachments?: TransportAttachment[];
@@ -894,7 +892,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   const cronScriptFirstGuidance = input.suppressMcpMemorySearchGuidance
     ? undefined
     : CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE;
-  const cronJobNameLanguageRule = input.suppressMcpMemorySearchGuidance || input.suppressCronJobNameLanguageRule
+  const cronJobNameLanguageRule = input.suppressMcpMemorySearchGuidance
     ? undefined
     : CRON_JOB_NAME_LANGUAGE_RULE;
   const automaticSupervision = input.automaticSupervisionEnabled === true;

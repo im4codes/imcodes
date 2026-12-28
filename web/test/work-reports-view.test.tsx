@@ -1,4 +1,6 @@
 /** @vitest-environment jsdom */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import {
@@ -39,8 +41,14 @@ const stableMockT = (key: string, opts?: string | Record<string, unknown>) =>
 const stableMockI18n = { language: 'en', resolvedLanguage: 'en' };
 const stableUseTranslationResult = { t: stableMockT, i18n: stableMockI18n };
 
+const saveBlobViaDownloadAnchorMock = vi.hoisted(() => vi.fn());
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => stableUseTranslationResult,
+}));
+
+vi.mock('../src/browser-download.js', () => ({
+  saveBlobViaDownloadAnchor: saveBlobViaDownloadAnchorMock,
 }));
 
 import { WorkReportsEntryButton } from '../src/components/WorkReportsEntryButton.js';
@@ -52,6 +60,7 @@ import {
   setWorkReportsAuthScope,
 } from '../src/work-reports-store.js';
 import {
+  downloadWorkReportsMarkdown,
   listTodayDoneWorkReportIdsForExport,
   listTodayDoneWorkReports,
 } from '../src/api/work-reports.js';
@@ -931,5 +940,50 @@ describe('Work Reports Center', () => {
     await waitFor(() => {
       expect(screen.getByTestId('work-reports-empty')).toBeTruthy();
     });
+  });
+
+  it('delegates downloadWorkReportsMarkdown to lazily imported saveBlobViaDownloadAnchor', async () => {
+    saveBlobViaDownloadAnchorMock.mockReset();
+    const createObjectURL = vi.fn(() => 'blob:work-report-test');
+    vi.stubGlobal('URL', { ...URL, createObjectURL });
+    const markdown = '# Daily Report\n\nAll green.';
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(markdown, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/markdown;charset=utf-8',
+        'Content-Disposition': 'attachment; filename="daily/report:2026?.md"',
+      },
+    })));
+
+    const result = await downloadWorkReportsMarkdown({ ids: ['wr_1'] });
+
+    expect(result).toEqual({
+      filename: 'daily-report-2026-.md',
+      content: markdown,
+    });
+    expect(saveBlobViaDownloadAnchorMock).toHaveBeenCalledOnce();
+    const [blob, fileName] = saveBlobViaDownloadAnchorMock.mock.calls[0] as [Blob, string];
+    expect(fileName).toBe('daily-report-2026-.md');
+    expect(blob).toBeInstanceOf(Blob);
+    expect(blob.type).toBe('text/markdown;charset=utf-8');
+    expect(await new Promise<string>((resolveBlob, rejectBlob) => {
+      const reader = new FileReader();
+      reader.onload = () => resolveBlob(String(reader.result ?? ''));
+      reader.onerror = () => rejectBlob(reader.error ?? new Error('blob_read_failed'));
+      reader.readAsText(blob);
+    })).toBe(markdown);
+    expect(createObjectURL).not.toHaveBeenCalled();
+
+    // When URL.createObjectURL is unavailable (e.g. headless/SSR), skip download without throwing.
+    saveBlobViaDownloadAnchorMock.mockReset();
+    vi.stubGlobal('URL', { ...URL, createObjectURL: undefined });
+    const skipped = await downloadWorkReportsMarkdown({ ids: ['wr_1'], filename: 'fallback.md' });
+    expect(skipped.content).toBe(markdown);
+    expect(saveBlobViaDownloadAnchorMock).not.toHaveBeenCalled();
+
+    // Guard against static top-level @capacitor/core or browser-download.js imports in work-reports.ts.
+    const apiSource = readFileSync(resolve(__dirname, '../src/api/work-reports.ts'), 'utf8');
+    expect(apiSource).not.toMatch(/^\s*import\b[^;]*['"](?:@capacitor\/core|\.\.\/browser-download(?:\.js)?)['"]/m);
+    expect(apiSource).not.toMatch(/URL\.createObjectURL\s*\(/);
   });
 });

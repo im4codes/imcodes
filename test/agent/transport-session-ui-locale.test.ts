@@ -298,7 +298,7 @@ describe('TransportSessionRuntime uiLocale plumbing & cache-preserving refresh',
     }
   });
 
-  it('suppresses CRON_JOB_NAME_LANGUAGE_RULE on real runtime.send("/compact") while preserving raw command and existing system prompts', async () => {
+  it('keeps sessionSystemText invariant across runtime.send("/compact") while keeping raw /compact clean', async () => {
     const { provider, payloads } = makeProvider();
     sessionRecords.set('deck_proj_brain', makeSessionRecord('deck_proj_brain', {
       transportConfig: { uiLocale: 'zh-CN' },
@@ -312,13 +312,20 @@ describe('TransportSessionRuntime uiLocale plumbing & cache-preserving refresh',
       });
       await runtime.send('ordinary turn');
       await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
-      expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).toContain(CRON_JOB_NAME_LANGUAGE_RULE);
+      const ordinaryPayload = payloads[payloads.length - 1]!;
+      const ordinarySessionSystemText = String(ordinaryPayload.sessionSystemText ?? '');
+      expect(ordinarySessionSystemText).toContain(CRON_JOB_NAME_LANGUAGE_RULE);
+      expect(ordinarySessionSystemText).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
 
       await runtime.send('/compact');
       await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
       const compactPayload = payloads[payloads.length - 1]!;
       expect(compactPayload.userMessage).toBe('/compact');
-      expect(String(compactPayload.sessionSystemText ?? '')).not.toContain(CRON_JOB_NAME_LANGUAGE_RULE);
+      expect(compactPayload.assembledMessage).toBe('/compact');
+      expect(String(compactPayload.assembledMessage ?? '')).not.toContain(CRON_JOB_NAME_LANGUAGE_RULE);
+      expect(String(compactPayload.turnSystemText ?? '')).not.toContain(CRON_JOB_NAME_LANGUAGE_RULE);
+      expect(compactPayload.sessionSystemText).toBe(ordinaryPayload.sessionSystemText);
+      expect(String(compactPayload.sessionSystemText ?? '')).toContain(CRON_JOB_NAME_LANGUAGE_RULE);
       expect(String(compactPayload.sessionSystemText ?? '')).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
     } finally {
       await runtime.kill();
