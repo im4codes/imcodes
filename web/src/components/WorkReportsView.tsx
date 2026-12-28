@@ -1,0 +1,917 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import {
+  WORK_REPORT_ACCESS_ROLES,
+  WORK_REPORT_CATEGORY_LIST,
+  WORK_REPORT_DIGEST_PERIODS,
+  WORK_REPORT_LIMITS,
+  WORK_REPORT_REVIEW_STATUSES,
+  WORK_REPORT_VIEW_SCOPES,
+  computeLocalDayStartMs,
+  emptyWorkReportCategoryCounts,
+  type WorkReportCategory,
+  type WorkReportCounts,
+  type WorkReportDigestPeriod,
+  type WorkReportGroupInfo,
+  type WorkReportListFilter,
+  type WorkReportRecord,
+  type WorkReportViewScope,
+} from '@shared/work-reports.js';
+import {
+  DELIVERABLE_ITEM_KINDS,
+  isSafeDeliverableUrl,
+  type DeliverableItem,
+  type DeliverableRecord,
+} from '@shared/deliverables.js';
+import {
+  batchMarkWorkReportsRead,
+  buildWorkReportsExportUrl,
+  deleteWorkReport,
+  exportWorkReportsToCloudDoc,
+  generateWorkReportDigest,
+  getLocalTzOffsetMinutes,
+  listWorkReports,
+  updateWorkReport,
+} from '../api/work-reports.js';
+import { applyWorkReportCounts, notifyWorkReportsChanged } from '../work-reports-store.js';
+import { requestDeliverableOpenRemote } from '../deliverable-navigation.js';
+import { WorkReportDetailDrawer } from './WorkReportDetailDrawer.js';
+import { WorkReportsGlyphIcon } from './WorkReportsEntryButton.js';
+
+export type WorkReportsViewMode = 'timeline' | 'by_project' | 'compact';
+export type WorkReportsDateRange = 'today' | '7d' | '30d' | 'all';
+
+export interface WorkReportsViewProps {
+  onClose: () => void;
+  onJumpToSession?: (serverId: string, sessionName: string, title?: string) => void;
+  onOpenCloudDoc?: (docId: string) => void;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const SEARCH_DEBOUNCE_MS = 250;
+
+function emptyCounts(): WorkReportCounts {
+  return {
+    total: 0,
+    unread: 0,
+    needsDecision: 0,
+    todayDone: 0,
+    failedOrAttention: 0,
+    starred: 0,
+    byCategory: emptyWorkReportCategoryCounts(),
+    byProject: [],
+  };
+}
+
+function formatRelativeTime(ts: number, t: (k: string, o?: Record<string, unknown>) => string): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return t('workReports.timeJustNow');
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return t('workReports.timeMinutesAgo', { count: diffMin });
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return t('workReports.timeHoursAgo', { count: diffHr });
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return t('workReports.timeDaysAgo', { count: diffDay });
+  try {
+    return new Date(ts).toLocaleDateString();
+  } catch {
+    return '';
+  }
+}
+
+export function WorkReportsView({
+  onClose,
+  onJumpToSession,
+  onOpenCloudDoc,
+}: WorkReportsViewProps) {
+  const { t } = useTranslation();
+
+  const [viewMode, setViewMode] = useState<WorkReportsViewMode>('timeline');
+  const [scope, setScope] = useState<WorkReportViewScope>(WORK_REPORT_VIEW_SCOPES.MINE);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>('');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [dateRange, setDateRange] = useState<WorkReportsDateRange>('all');
+  const [category, setCategory] = useState<WorkReportCategory | ''>('');
+  const [projectName, setProjectName] = useState('');
+  const [starredOnly, setStarredOnly] = useState(false);
+  const [needsDecisionOnly, setNeedsDecisionOnly] = useState(false);
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [failedOrAttentionOnly, setFailedOrAttentionOnly] = useState(false);
+  const [page, setPage] = useState(1);
+
+  const [items, setItems] = useState<WorkReportRecord[]>([]);
+  const [total, setTotal] = useState(0);
+  const [counts, setCounts] = useState<WorkReportCounts>(emptyCounts);
+  const [groups, setGroups] = useState<WorkReportGroupInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string; docId?: string } | null>(null);
+  const [selectedReport, setSelectedReport] = useState<WorkReportRecord | null>(null);
+
+  const reqSeqRef = useRef(0);
+  const pageSize = WORK_REPORT_LIMITS.DEFAULT_PAGE_SIZE;
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchInput.trim());
+      setPage(1);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (selectedReport) {
+        setSelectedReport(null);
+      } else {
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [onClose, selectedReport]);
+
+  const buildActiveFilter = useCallback((): WorkReportListFilter => {
+    const filter: WorkReportListFilter = {
+      scope,
+      tzOffsetMinutes: getLocalTzOffsetMinutes(),
+    };
+    if (scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId) {
+      filter.groupId = selectedGroupId;
+    }
+    if (debouncedQuery) filter.q = debouncedQuery;
+    if (category) filter.category = category;
+    if (projectName) filter.projectName = projectName;
+    if (starredOnly) filter.starredOnly = true;
+    if (needsDecisionOnly) filter.needsDecisionOnly = true;
+    if (failedOrAttentionOnly) filter.failedOrAttentionOnly = true;
+    if (unreadOnly) filter.reviewStatus = WORK_REPORT_REVIEW_STATUSES.UNREAD;
+    if (dateRange !== 'all') {
+      const now = Date.now();
+      const tz = getLocalTzOffsetMinutes();
+      if (dateRange === 'today') {
+        filter.fromTs = computeLocalDayStartMs(now, tz);
+      } else if (dateRange === '7d') {
+        filter.fromTs = computeLocalDayStartMs(now - 6 * DAY_MS, tz);
+      } else if (dateRange === '30d') {
+        filter.fromTs = computeLocalDayStartMs(now - 29 * DAY_MS, tz);
+      }
+    }
+    return filter;
+  }, [
+    category,
+    dateRange,
+    debouncedQuery,
+    failedOrAttentionOnly,
+    needsDecisionOnly,
+    projectName,
+    scope,
+    selectedGroupId,
+    starredOnly,
+    unreadOnly,
+  ]);
+
+  const loadReports = useCallback(async () => {
+    const seq = ++reqSeqRef.current;
+    setLoading(true);
+    setError(null);
+    try {
+      const filter = buildActiveFilter();
+      const res = await listWorkReports({ ...filter, page, pageSize });
+      if (reqSeqRef.current !== seq) return;
+      setItems(res.items);
+      setTotal(res.total);
+      setCounts(res.counts);
+      setGroups(res.groups ?? []);
+      if (scope === WORK_REPORT_VIEW_SCOPES.MINE) {
+        applyWorkReportCounts(res.counts);
+      }
+      setSelectedReport((prev) => {
+        if (!prev) return null;
+        return res.items.find((it) => it.id === prev.id) ?? prev;
+      });
+    } catch (err) {
+      if (reqSeqRef.current !== seq) return;
+      setError(err instanceof Error && err.message ? err.message : t('workReports.loadFailed'));
+    } finally {
+      if (reqSeqRef.current === seq) setLoading(false);
+    }
+  }, [buildActiveFilter, page, pageSize, scope, t]);
+
+  useEffect(() => {
+    void loadReports();
+  }, [loadReports]);
+
+  const hasActiveFilters = Boolean(
+    searchInput.trim()
+    || dateRange !== 'all'
+    || category
+    || projectName
+    || starredOnly
+    || needsDecisionOnly
+    || unreadOnly
+    || failedOrAttentionOnly,
+  );
+
+  const clearFilters = () => {
+    setSearchInput('');
+    setDebouncedQuery('');
+    setDateRange('all');
+    setCategory('');
+    setProjectName('');
+    setStarredOnly(false);
+    setNeedsDecisionOnly(false);
+    setUnreadOnly(false);
+    setFailedOrAttentionOnly(false);
+    setPage(1);
+  };
+
+  const toggleKpiFilter = (kind: 'needsDecision' | 'unread' | 'todayDone' | 'failed') => {
+    setPage(1);
+    if (kind === 'needsDecision') {
+      setNeedsDecisionOnly((prev) => !prev);
+      setUnreadOnly(false);
+      setFailedOrAttentionOnly(false);
+      return;
+    }
+    if (kind === 'unread') {
+      setUnreadOnly((prev) => !prev);
+      setNeedsDecisionOnly(false);
+      setFailedOrAttentionOnly(false);
+      return;
+    }
+    if (kind === 'todayDone') {
+      setDateRange((prev) => (prev === 'today' ? 'all' : 'today'));
+      setNeedsDecisionOnly(false);
+      setUnreadOnly(false);
+      setFailedOrAttentionOnly(false);
+      return;
+    }
+    setFailedOrAttentionOnly((prev) => !prev);
+    setNeedsDecisionOnly(false);
+    setUnreadOnly(false);
+  };
+
+  const replaceReportLocal = useCallback((updated: WorkReportRecord) => {
+    setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+    setSelectedReport((prev) => (prev?.id === updated.id ? updated : prev));
+  }, []);
+
+  const handleUpdateReport = useCallback(async (
+    id: string,
+    patch: { reviewStatus?: WorkReportRecord['reviewStatus']; starred?: boolean; userNote?: string },
+  ): Promise<WorkReportRecord | null> => {
+    setActionBusy(true);
+    try {
+      const updated = await updateWorkReport(id, patch);
+      replaceReportLocal(updated);
+      notifyWorkReportsChanged();
+      void loadReports();
+      return updated;
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
+      });
+      return null;
+    } finally {
+      setActionBusy(false);
+    }
+  }, [loadReports, replaceReportLocal, t]);
+
+  const handleDeleteReport = useCallback(async (id: string): Promise<boolean> => {
+    setActionBusy(true);
+    try {
+      const ok = await deleteWorkReport(id);
+      if (ok) {
+        setItems((prev) => prev.filter((it) => it.id !== id));
+        setSelectedReport((prev) => (prev?.id === id ? null : prev));
+        notifyWorkReportsChanged();
+        void loadReports();
+      }
+      return ok;
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
+      });
+      return false;
+    } finally {
+      setActionBusy(false);
+    }
+  }, [loadReports, t]);
+
+  const handleBatchMarkRead = async () => {
+    setActionBusy(true);
+    setNotice(null);
+    try {
+      const filter = buildActiveFilter();
+      const res = await batchMarkWorkReportsRead({ filter });
+      setNotice({ kind: 'ok', text: t('workReports.batchReadDone', { count: res.updatedCount }) });
+      notifyWorkReportsChanged();
+      void loadReports();
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error && err.message ? err.message : t('workReports.actionFailed'),
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleGenerateDigest = async (period: WorkReportDigestPeriod) => {
+    setActionBusy(true);
+    setNotice(null);
+    try {
+      const res = await generateWorkReportDigest({
+        period,
+        scope,
+        ...(scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId ? { groupId: selectedGroupId } : {}),
+        ...(projectName ? { projectName } : {}),
+      });
+      setNotice({
+        kind: 'ok',
+        text: t('workReports.digestGenerated', { count: res.sourceCount, title: res.report.title }),
+      });
+      setSelectedReport(res.report);
+      notifyWorkReportsChanged();
+      void loadReports();
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error && err.message ? err.message : t('workReports.digestFailed'),
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleExportCloudDoc = async () => {
+    setActionBusy(true);
+    setNotice(null);
+    try {
+      const filter = buildActiveFilter();
+      const res = await exportWorkReportsToCloudDoc({ filter });
+      setNotice({
+        kind: 'ok',
+        text: t('workReports.cloudDocExported', { name: res.name, count: res.reportCount }),
+        docId: res.docId,
+      });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error && err.message ? err.message : t('workReports.cloudDocExportFailed'),
+      });
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleOpenDeliverableChip = (item: DeliverableItem, deliverable: DeliverableRecord) => {
+    if (item.kind === DELIVERABLE_ITEM_KINDS.URL) {
+      const url = item.targetUrl?.trim() ?? '';
+      if (!isSafeDeliverableUrl(url)) return;
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (item.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC) {
+      if (item.cloudDocId) onOpenCloudDoc?.(item.cloudDocId);
+      return;
+    }
+    if (!item.serverId || !item.targetPath?.trim()) return;
+    requestDeliverableOpenRemote({
+      serverId: item.serverId,
+      item,
+      deliverable,
+      mode: 'preview',
+    });
+  };
+
+  const exportMarkdownUrl = useMemo(() => {
+    const filter = buildActiveFilter();
+    return buildWorkReportsExportUrl({ filter });
+  }, [buildActiveFilter]);
+
+  const groupedByProject = useMemo(() => {
+    const map = new Map<string, WorkReportRecord[]>();
+    for (const item of items) {
+      const key = item.projectName?.trim() || t('workReports.noProject');
+      const arr = map.get(key) ?? [];
+      arr.push(item);
+      map.set(key, arr);
+    }
+    return [...map.entries()];
+  }, [items, t]);
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+
+  const renderCard = (report: WorkReportRecord) => {
+    const isOwner = report.accessRole === WORK_REPORT_ACCESS_ROLES.OWNER;
+    const isUnread = isOwner && report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD;
+    const originParts = [report.serverName, report.projectName, report.sessionLabel || report.sessionName]
+      .filter(Boolean);
+    const previewMetrics = (report.structuredBody?.metrics ?? []).slice(0, 4);
+    const delItems: Array<{ del: DeliverableRecord; item: DeliverableItem }> = [];
+    for (const del of report.linkedDeliverables) {
+      for (const item of del.items) {
+        delItems.push({ del, item });
+        if (delItems.length >= 4) break;
+      }
+      if (delItems.length >= 4) break;
+    }
+
+    return (
+      <article
+        key={report.id}
+        class={`work-report-card${isUnread ? ' is-unread' : ''}${viewMode === 'compact' ? ' is-compact' : ''}`}
+        data-testid={`work-report-card-${report.id}`}
+        onClick={() => setSelectedReport(report)}
+      >
+        <div class="work-report-card-top">
+          <div class="work-report-badges-row">
+            {isUnread && <span class="work-report-unread-dot" aria-label={t('workReports.unread')} />}
+            <span class={`work-report-outcome is-${report.outcome}`}>
+              {t(`workReports.outcome_${report.outcome}`)}
+            </span>
+            <span class="work-report-category-pill">
+              {t(`workReports.category_${report.category}`)}
+            </span>
+            {!isOwner && (
+              <span class="work-report-viewer-pill" data-testid={`work-report-owner-badge-${report.id}`}>
+                {report.ownerDisplayName || report.groupName || t('workReports.readOnly')}
+              </span>
+            )}
+          </div>
+          <span class="work-report-card-time">{formatRelativeTime(report.reportedAt, t)}</span>
+        </div>
+
+        <h3 class="work-report-card-title">{report.title}</h3>
+
+        {originParts.length > 0 && (
+          <div class="work-report-card-origin">{originParts.join(' · ')}</div>
+        )}
+
+        {viewMode !== 'compact' && report.summary.trim() && (
+          <p class="work-report-card-summary">{report.summary}</p>
+        )}
+
+        {viewMode !== 'compact' && previewMetrics.length > 0 && (
+          <div class="work-report-metric-row">
+            {previewMetrics.map((m, idx) => (
+              <span key={`${m.label}-${idx}`} class={`work-report-metric-capsule is-${m.tone ?? 'neutral'}`}>
+                <span class="work-report-metric-cap-label">{m.label}</span>
+                <strong>{m.value}</strong>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {viewMode !== 'compact' && delItems.length > 0 && (
+          <div
+            class="work-report-card-deliverables"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {delItems.map(({ del, item }) => {
+              const isUrl = item.kind === DELIVERABLE_ITEM_KINDS.URL;
+              const isUnsafeUrl = isUrl && !(item.targetUrl && isSafeDeliverableUrl(item.targetUrl));
+              const isLocal = item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
+                || item.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
+              const disabled = isUnsafeUrl || (isLocal && !item.serverId);
+              return (
+                <button
+                  key={`${del.id}-${item.id}`}
+                  type="button"
+                  class="work-report-card-del-chip"
+                  disabled={disabled}
+                  onClick={() => handleOpenDeliverableChip(item, del)}
+                >
+                  {item.name}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {isOwner && (
+          <div
+            class="work-report-card-actions"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              class="work-report-mini-btn"
+              data-testid={`work-report-read-btn-${report.id}`}
+              disabled={actionBusy}
+              onClick={() => {
+                const next = report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
+                  ? WORK_REPORT_REVIEW_STATUSES.READ
+                  : WORK_REPORT_REVIEW_STATUSES.UNREAD;
+                void handleUpdateReport(report.id, { reviewStatus: next });
+              }}
+            >
+              {report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
+                ? t('workReports.markRead')
+                : t('workReports.markUnread')}
+            </button>
+            <button
+              type="button"
+              class={`work-report-mini-btn${report.starred ? ' is-starred' : ''}`}
+              data-testid={`work-report-star-btn-${report.id}`}
+              disabled={actionBusy}
+              onClick={() => { void handleUpdateReport(report.id, { starred: !report.starred }); }}
+            >
+              {report.starred ? '★' : '☆'} {t('workReports.star')}
+            </button>
+            {report.serverId && report.sessionName && onJumpToSession && (
+              <button
+                type="button"
+                class="work-report-mini-btn"
+                data-testid={`work-report-jump-btn-${report.id}`}
+                onClick={() => onJumpToSession(report.serverId!, report.sessionName!, report.title)}
+              >
+                {t('workReports.jumpToSession')}
+              </button>
+            )}
+          </div>
+        )}
+      </article>
+    );
+  };
+
+  return (
+    <div class="work-reports-view" data-testid="work-reports-view">
+      <header class="work-reports-header">
+        <div class="work-reports-header-left">
+          <WorkReportsGlyphIcon size={18} />
+          <h1 class="work-reports-title">{t('workReports.title')}</h1>
+        </div>
+
+        <div class="work-reports-header-actions">
+          <div class="work-reports-view-toggle" role="tablist" aria-label={t('workReports.viewMode')}>
+            {(['timeline', 'by_project', 'compact'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                role="tab"
+                aria-selected={viewMode === mode}
+                data-testid={`work-reports-mode-${mode}`}
+                class={`work-reports-seg-btn${viewMode === mode ? ' is-active' : ''}`}
+                onClick={() => setViewMode(mode)}
+              >
+                {t(`workReports.mode_${mode}`)}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            class="work-report-btn"
+            data-testid="work-reports-batch-read"
+            disabled={actionBusy || counts.unread === 0}
+            onClick={() => { void handleBatchMarkRead(); }}
+          >
+            {t('workReports.markAllRead')}
+          </button>
+          <button
+            type="button"
+            class="work-report-btn"
+            data-testid="work-reports-digest-daily"
+            disabled={actionBusy}
+            onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.DAILY); }}
+          >
+            {t('workReports.generateDailyDigest')}
+          </button>
+          <button
+            type="button"
+            class="work-report-btn"
+            data-testid="work-reports-digest-weekly"
+            disabled={actionBusy}
+            onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.WEEKLY); }}
+          >
+            {t('workReports.generateWeeklyDigest')}
+          </button>
+          <a
+            class="work-report-btn"
+            data-testid="work-reports-export-md"
+            href={exportMarkdownUrl}
+            download
+            rel="noopener noreferrer"
+          >
+            {t('workReports.exportMarkdown')}
+          </a>
+          <button
+            type="button"
+            class="work-report-btn is-primary"
+            data-testid="work-reports-export-cloud-doc"
+            disabled={actionBusy}
+            onClick={() => { void handleExportCloudDoc(); }}
+          >
+            {t('workReports.exportCloudDoc')}
+          </button>
+          <button
+            type="button"
+            class="work-report-icon-btn"
+            data-testid="work-reports-close"
+            aria-label={t('common.close')}
+            onClick={onClose}
+          >
+            ✕
+          </button>
+        </div>
+      </header>
+
+      {/* Neutral optional group-scope bar — rendered ONLY when groups are returned */}
+      {groups.length > 0 && (
+        <div class="work-reports-scope-bar" data-testid="work-reports-scope-bar" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === WORK_REPORT_VIEW_SCOPES.MINE}
+            data-testid="work-reports-scope-mine"
+            class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.MINE ? ' is-active' : ''}`}
+            onClick={() => {
+              setScope(WORK_REPORT_VIEW_SCOPES.MINE);
+              setSelectedGroupId('');
+              setPage(1);
+            }}
+          >
+            {t('workReports.scopeMine')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === WORK_REPORT_VIEW_SCOPES.ALL}
+            data-testid="work-reports-scope-all"
+            class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.ALL ? ' is-active' : ''}`}
+            onClick={() => {
+              setScope(WORK_REPORT_VIEW_SCOPES.ALL);
+              setSelectedGroupId('');
+              setPage(1);
+            }}
+          >
+            {t('workReports.scopeAll')}
+          </button>
+          {groups.map((g) => (
+            <button
+              key={g.groupId}
+              type="button"
+              role="tab"
+              aria-selected={scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId}
+              data-testid={`work-reports-scope-group-${g.groupId}`}
+              class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId ? ' is-active' : ''}`}
+              onClick={() => {
+                setScope(WORK_REPORT_VIEW_SCOPES.GROUP);
+                setSelectedGroupId(g.groupId);
+                setPage(1);
+              }}
+            >
+              <span>{g.groupName}</span>
+              <span class="work-reports-scope-count">{g.count}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Top 4 KPI summary cards */}
+      <div class="work-reports-kpi-grid" data-testid="work-reports-kpi-grid">
+        <button
+          type="button"
+          class={`work-reports-kpi-card is-warning${needsDecisionOnly ? ' is-active' : ''}`}
+          data-testid="work-reports-kpi-needsDecision"
+          onClick={() => toggleKpiFilter('needsDecision')}
+        >
+          <span class="work-reports-kpi-label">{t('workReports.kpiNeedsDecision')}</span>
+          <strong class="work-reports-kpi-value">{counts.needsDecision}</strong>
+        </button>
+        <button
+          type="button"
+          class={`work-reports-kpi-card is-accent${unreadOnly ? ' is-active' : ''}`}
+          data-testid="work-reports-kpi-unread"
+          onClick={() => toggleKpiFilter('unread')}
+        >
+          <span class="work-reports-kpi-label">{t('workReports.kpiUnread')}</span>
+          <strong class="work-reports-kpi-value">{counts.unread}</strong>
+        </button>
+        <button
+          type="button"
+          class={`work-reports-kpi-card is-positive${dateRange === 'today' ? ' is-active' : ''}`}
+          data-testid="work-reports-kpi-todayDone"
+          onClick={() => toggleKpiFilter('todayDone')}
+        >
+          <span class="work-reports-kpi-label">{t('workReports.kpiTodayDone')}</span>
+          <strong class="work-reports-kpi-value">{counts.todayDone}</strong>
+        </button>
+        <button
+          type="button"
+          class={`work-reports-kpi-card is-danger${failedOrAttentionOnly ? ' is-active' : ''}`}
+          data-testid="work-reports-kpi-failed"
+          onClick={() => toggleKpiFilter('failed')}
+        >
+          <span class="work-reports-kpi-label">{t('workReports.kpiFailedOrAttention')}</span>
+          <strong class="work-reports-kpi-value">{counts.failedOrAttention}</strong>
+        </button>
+      </div>
+
+      {/* Search & facet filter bar */}
+      <div class="work-reports-filter-bar" data-testid="work-reports-filter-bar">
+        <input
+          type="search"
+          class="work-reports-search"
+          data-testid="work-reports-search"
+          placeholder={t('workReports.searchPlaceholder')}
+          value={searchInput}
+          onInput={(e) => setSearchInput((e.target as HTMLInputElement).value)}
+        />
+        <div class="work-reports-date-pills">
+          {(['today', '7d', '30d', 'all'] as const).map((range) => (
+            <button
+              key={range}
+              type="button"
+              data-testid={`work-reports-date-${range}`}
+              class={`work-reports-seg-btn${dateRange === range ? ' is-active' : ''}`}
+              onClick={() => {
+                setDateRange(range);
+                setPage(1);
+              }}
+            >
+              {t(`workReports.date_${range}`)}
+            </button>
+          ))}
+        </div>
+        <select
+          class="work-reports-select"
+          data-testid="work-reports-category-select"
+          aria-label={t('workReports.filterCategory')}
+          value={category}
+          onInput={(e) => {
+            setCategory((e.currentTarget as HTMLSelectElement).value as WorkReportCategory | '');
+            setPage(1);
+          }}
+          onChange={(e) => {
+            setCategory((e.currentTarget as HTMLSelectElement).value as WorkReportCategory | '');
+            setPage(1);
+          }}
+        >
+          <option value="">{t('workReports.allCategories')}</option>
+          {WORK_REPORT_CATEGORY_LIST.map((cat) => (
+            <option key={cat} value={cat}>{t(`workReports.category_${cat}`)}</option>
+          ))}
+        </select>
+        <select
+          class="work-reports-select"
+          data-testid="work-reports-project-select"
+          aria-label={t('workReports.filterProject')}
+          value={projectName}
+          onInput={(e) => {
+            setProjectName((e.currentTarget as HTMLSelectElement).value);
+            setPage(1);
+          }}
+          onChange={(e) => {
+            setProjectName((e.currentTarget as HTMLSelectElement).value);
+            setPage(1);
+          }}
+        >
+          <option value="">{t('workReports.allProjects')}</option>
+          {counts.byProject.map((p) => (
+            <option key={p.projectName} value={p.projectName}>
+              {p.projectName} ({p.count})
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          class={`work-report-btn${starredOnly ? ' is-starred' : ''}`}
+          data-testid="work-reports-starred-toggle"
+          onClick={() => {
+            setStarredOnly((prev) => !prev);
+            setPage(1);
+          }}
+        >
+          {starredOnly ? '★' : '☆'} {t('workReports.starredOnly')}
+        </button>
+        {hasActiveFilters && (
+          <button
+            type="button"
+            class="work-report-btn"
+            data-testid="work-reports-clear-filters"
+            onClick={clearFilters}
+          >
+            {t('workReports.clearFilters')}
+          </button>
+        )}
+      </div>
+
+      {notice && (
+        <div
+          class={`work-reports-notice is-${notice.kind}`}
+          data-testid="work-reports-notice"
+          role="status"
+        >
+          <span>{notice.text}</span>
+          <div class="work-reports-notice-actions">
+            {notice.docId && onOpenCloudDoc && (
+              <button
+                type="button"
+                class="work-report-btn is-primary"
+                data-testid="work-reports-open-cloud-doc"
+                onClick={() => onOpenCloudDoc(notice.docId!)}
+              >
+                {t('workReports.openCloudDoc')}
+              </button>
+            )}
+            <button
+              type="button"
+              class="work-report-icon-btn"
+              aria-label={t('common.close')}
+              onClick={() => setNotice(null)}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main content area */}
+      <div class="work-reports-content">
+        {loading ? (
+          <div class="work-reports-state" data-testid="work-reports-loading">
+            {t('common.loading')}
+          </div>
+        ) : error ? (
+          <div class="work-reports-state is-error" data-testid="work-reports-error">
+            <span>{error}</span>
+            <button type="button" class="work-report-btn" onClick={() => { void loadReports(); }}>
+              {t('workReports.retry')}
+            </button>
+          </div>
+        ) : items.length === 0 ? (
+          <div class="work-reports-state" data-testid="work-reports-empty">
+            {hasActiveFilters ? t('workReports.emptyFiltered') : t('workReports.empty')}
+          </div>
+        ) : viewMode === 'by_project' ? (
+          <div class="work-reports-grouped" data-testid="work-reports-grouped-list">
+            {groupedByProject.map(([proj, list]) => (
+              <section key={proj} class="work-reports-project-group">
+                <header class="work-reports-project-group-head">
+                  <h2>{proj}</h2>
+                  <span class="work-reports-scope-count">{list.length}</span>
+                </header>
+                <div class="work-reports-list">{list.map(renderCard)}</div>
+              </section>
+            ))}
+          </div>
+        ) : (
+          <div
+            class={`work-reports-list${viewMode === 'compact' ? ' is-compact' : ''}`}
+            data-testid="work-reports-list"
+          >
+            {items.map(renderCard)}
+          </div>
+        )}
+
+        {!loading && !error && totalPages > 1 && (
+          <div class="work-reports-pagination" data-testid="work-reports-pagination">
+            <button
+              type="button"
+              class="work-report-btn"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+            >
+              {t('workReports.prevPage')}
+            </button>
+            <span class="work-reports-page-info">
+              {page} / {totalPages}
+            </span>
+            <button
+              type="button"
+              class="work-report-btn"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            >
+              {t('workReports.nextPage')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      <WorkReportDetailDrawer
+        open={Boolean(selectedReport)}
+        report={selectedReport}
+        busy={actionBusy}
+        onClose={() => setSelectedReport(null)}
+        onUpdate={handleUpdateReport}
+        onDelete={handleDeleteReport}
+        onReportReplaced={(next) => {
+          replaceReportLocal(next);
+          notifyWorkReportsChanged();
+        }}
+        onJumpToSession={onJumpToSession}
+        onOpenCloudDoc={onOpenCloudDoc}
+      />
+    </div>
+  );
+}

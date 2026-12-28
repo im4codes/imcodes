@@ -1,0 +1,540 @@
+/** @vitest-environment jsdom */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import {
+  WORK_REPORTS_API_PATH,
+  WORK_REPORT_ACCESS_ROLES,
+  WORK_REPORT_CATEGORIES,
+  WORK_REPORT_OUTCOMES,
+  WORK_REPORT_REVIEW_STATUSES,
+  WORK_REPORT_SOURCE_KINDS,
+  emptyWorkReportCategoryCounts,
+  type WorkReportListResponse,
+  type WorkReportRecord,
+} from '@shared/work-reports.js';
+import enLocale from '../src/i18n/locales/en.json';
+import zhCNLocale from '../src/i18n/locales/zh-CN.json';
+import zhTWLocale from '../src/i18n/locales/zh-TW.json';
+import esLocale from '../src/i18n/locales/es.json';
+import ruLocale from '../src/i18n/locales/ru.json';
+import jaLocale from '../src/i18n/locales/ja.json';
+import koLocale from '../src/i18n/locales/ko.json';
+
+function lookupEnKey(key: string, opts?: Record<string, unknown>): string {
+  const parts = key.split('.');
+  let cur: unknown = enLocale;
+  for (const p of parts) {
+    if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
+      cur = (cur as Record<string, unknown>)[p];
+    } else {
+      return typeof opts?.defaultValue === 'string' ? opts.defaultValue : key;
+    }
+  }
+  if (typeof cur !== 'string') return key;
+  return cur.replace(/\{\{(\w+)\}\}/g, (_, k) => String(opts?.[k] ?? `{{${k}}}`));
+}
+
+const stableMockT = (key: string, opts?: string | Record<string, unknown>) =>
+  typeof opts === 'string' ? lookupEnKey(key, { defaultValue: opts }) : lookupEnKey(key, opts);
+const stableMockI18n = { language: 'en', resolvedLanguage: 'en' };
+const stableUseTranslationResult = { t: stableMockT, i18n: stableMockI18n };
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => stableUseTranslationResult,
+}));
+
+import { WorkReportsEntryButton } from '../src/components/WorkReportsEntryButton.js';
+import { WorkReportsView } from '../src/components/WorkReportsView.js';
+import {
+  applyWorkReportCounts,
+  clearWorkReportsStore,
+} from '../src/work-reports-store.js';
+
+function makeCounts(overrides: Partial<WorkReportListResponse['counts']> = {}): WorkReportListResponse['counts'] {
+  return {
+    total: 2,
+    unread: 1,
+    needsDecision: 1,
+    todayDone: 1,
+    failedOrAttention: 1,
+    starred: 0,
+    byCategory: emptyWorkReportCategoryCounts(),
+    byProject: [{ projectName: 'Alpha', count: 1 }, { projectName: 'Beta', count: 1 }],
+    ...overrides,
+  };
+}
+
+function makeReport(overrides: Partial<WorkReportRecord> = {}): WorkReportRecord {
+  const now = Date.now();
+  return {
+    id: 'wr_1',
+    userId: 'u1',
+    ownerUserId: 'u1',
+    ownerDisplayName: 'Alice',
+    accessRole: WORK_REPORT_ACCESS_ROLES.OWNER,
+    groupId: null,
+    groupName: null,
+    serverId: 'srv-1',
+    serverName: 'Server One',
+    sessionName: 'deck_alpha_brain',
+    sessionLabel: 'Alpha Brain',
+    projectName: 'Alpha',
+    projectDir: '/work/alpha',
+    sourceKind: WORK_REPORT_SOURCE_KINDS.TASK_PAIR,
+    sourceRef: 'tsk_1',
+    subjectKind: null,
+    subjectId: null,
+    category: WORK_REPORT_CATEGORIES.DECISION_REQUEST,
+    outcome: WORK_REPORT_OUTCOMES.ATTENTION,
+    title: 'Deploy approval needed',
+    summary: 'Staging passed all checks. Waiting for rollout approval.',
+    structuredBody: {
+      metrics: [
+        { label: 'Tests', value: '128/128', tone: 'positive' },
+        { label: 'Latency', value: '42ms', tone: 'neutral' },
+      ],
+      highlights: ['Zero regressions across API suite'],
+      risksOrDecisions: ['Confirm production window'],
+      nextSteps: ['Roll out canary to 10%'],
+      detailsMarkdown: 'Full log summary here.',
+    },
+    deliverableIds: ['del_1'],
+    linkedDeliverables: [
+      {
+        id: 'del_1',
+        userId: 'u1',
+        serverId: 'srv-1',
+        serverName: 'Server One',
+        sessionName: 'deck_alpha_brain',
+        sessionLabel: 'Alpha Brain',
+        projectDir: '/work/alpha',
+        groupKey: null,
+        title: 'Release Artifacts',
+        summary: 'Report and unsafe link test',
+        category: 'doc',
+        pinned: false,
+        tags: [],
+        sourceEventId: null,
+        items: [
+          {
+            id: 'di_doc',
+            kind: 'cloud_doc',
+            name: 'Launch Plan.docx',
+            cloudDocId: 'cdoc_abc',
+          },
+          {
+            id: 'di_url_ok',
+            kind: 'url',
+            name: 'Dashboard',
+            targetUrl: 'https://example.com/report',
+          },
+          {
+            id: 'di_url_bad',
+            kind: 'url',
+            name: 'Unsafe Link',
+            targetUrl: 'javascript:alert(1)',
+          },
+        ],
+        createdAt: now - 60_000,
+        updatedAt: now - 60_000,
+      },
+    ],
+    tags: ['release'],
+    dedupKey: null,
+    reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD,
+    starred: false,
+    starredAt: null,
+    userNote: '',
+    reportedAt: now - 120_000,
+    createdAt: now - 120_000,
+    updatedAt: now - 120_000,
+    ...overrides,
+  };
+}
+
+function makeViewerReport(overrides: Partial<WorkReportRecord> = {}): WorkReportRecord {
+  return makeReport({
+    id: 'wr_viewer',
+    ownerUserId: 'u2',
+    ownerDisplayName: 'Bob',
+    accessRole: WORK_REPORT_ACCESS_ROLES.VIEWER,
+    groupId: 'grp_ops',
+    groupName: 'Ops Team',
+    projectName: 'Beta',
+    category: WORK_REPORT_CATEGORIES.TASK_RESULT,
+    outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+    reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ,
+    title: 'Shared nightly report',
+    summary: 'All services healthy.',
+    ...overrides,
+  });
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+beforeEach(() => {
+  clearWorkReportsStore();
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('Work Reports Center', () => {
+  it('maintains 100% 7-locale parity for workReports keys', () => {
+    const locales: Record<string, { workReports?: Record<string, string> }> = {
+      en: enLocale,
+      'zh-CN': zhCNLocale,
+      'zh-TW': zhTWLocale,
+      es: esLocale,
+      ru: ruLocale,
+      ja: jaLocale,
+      ko: koLocale,
+    };
+    const baseKeys = Object.keys(enLocale.workReports).sort();
+    expect(baseKeys.length).toBeGreaterThan(70);
+    for (const [lang, bundle] of Object.entries(locales)) {
+      expect(Object.keys(bundle.workReports ?? {}).sort(), `locale mismatch: ${lang}`).toEqual(baseKeys);
+    }
+  });
+
+  it('updates WorkReportsEntryButton badge from external store without App root state', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 1,
+      counts: makeCounts({ unread: 0, needsDecision: 0, failedOrAttention: 0 }),
+      groups: [],
+    })));
+
+    render(
+      <WorkReportsEntryButton
+        className="btn work-reports-entry-btn"
+        testId="desktop-work-reports-btn"
+        badgeTestId="desktop-work-reports-badge"
+        active={false}
+        title="Work Reports"
+        ariaLabel="Work Reports"
+        enabled={false}
+        onClick={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId('desktop-work-reports-badge')).toBeNull();
+
+    act(() => {
+      applyWorkReportCounts(makeCounts({ unread: 4, needsDecision: 0, failedOrAttention: 0 }));
+    });
+    expect(screen.getByTestId('desktop-work-reports-badge').textContent).toBe('4');
+    expect(screen.getByTestId('desktop-work-reports-btn').classList.contains('is-attention')).toBe(false);
+
+    act(() => {
+      applyWorkReportCounts(makeCounts({ unread: 12, needsDecision: 2, failedOrAttention: 1 }));
+    });
+    expect(screen.getByTestId('desktop-work-reports-badge').textContent).toBe('2');
+    expect(screen.getByTestId('desktop-work-reports-btn').classList.contains('is-attention')).toBe(true);
+
+    act(() => {
+      applyWorkReportCounts(makeCounts({ unread: 150, needsDecision: 0, failedOrAttention: 0 }));
+    });
+    expect(screen.getByTestId('desktop-work-reports-badge').textContent).toBe('99+');
+
+    act(() => {
+      clearWorkReportsStore();
+    });
+    expect(screen.queryByTestId('desktop-work-reports-badge')).toBeNull();
+  });
+
+  it('hides scope bar when groups is empty, supports KPI filters, search/facets, and view modes', async () => {
+    const ownerReport = makeReport();
+    const secondReport = makeReport({
+      id: 'wr_2',
+      projectName: 'Beta',
+      title: 'Beta nightly backup',
+      outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+      category: WORK_REPORT_CATEGORIES.CRON_REPORT,
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ,
+    });
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return jsonResponse({
+        items: [ownerReport, secondReport],
+        total: 2,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts(),
+        groups: [],
+      } satisfies WorkReportListResponse);
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} onJumpToSession={vi.fn()} onOpenCloudDoc={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-card-wr_1')).toBeTruthy();
+    });
+    // Standalone personal users never see group scope selector.
+    expect(screen.queryByTestId('work-reports-scope-bar')).toBeNull();
+    // Closed drawer stays hidden (aria-hidden=true, no is-open).
+    const drawer = screen.getByTestId('work-report-detail-drawer');
+    expect(drawer.getAttribute('aria-hidden')).toBe('true');
+    expect(drawer.classList.contains('is-open')).toBe(false);
+
+    // KPI click adds needsDecisionOnly=true.
+    fireEvent.click(screen.getByTestId('work-reports-kpi-needsDecision'));
+    await waitFor(() => {
+      expect(calls.some((u) => u.includes('needsDecisionOnly=true'))).toBe(true);
+    });
+
+    // Category, project, starred, and clear filters.
+    fireEvent.change(screen.getByTestId('work-reports-category-select'), { target: { value: 'cron_report' } });
+    fireEvent.change(screen.getByTestId('work-reports-project-select'), { target: { value: 'Beta' } });
+    fireEvent.click(screen.getByTestId('work-reports-starred-toggle'));
+    await waitFor(() => {
+      const last = calls[calls.length - 1] ?? '';
+      expect(last).toContain('category=cron_report');
+      expect(last).toContain('projectName=Beta');
+      expect(last).toContain('starredOnly=true');
+    });
+
+    // Switch view modes: by_project -> compact -> timeline.
+    fireEvent.click(screen.getByTestId('work-reports-mode-by_project'));
+    const grouped = await screen.findByTestId('work-reports-grouped-list');
+    expect(grouped).toBeTruthy();
+    expect(grouped.textContent).toContain('Alpha');
+    expect(grouped.textContent).toContain('Beta');
+    fireEvent.click(screen.getByTestId('work-reports-mode-compact'));
+    expect(screen.getByTestId('work-reports-list').classList.contains('is-compact')).toBe(true);
+
+    // Clear filters removes active facets.
+    fireEvent.click(screen.getByTestId('work-reports-clear-filters'));
+    expect(screen.queryByTestId('work-reports-clear-filters')).toBeNull();
+
+    // Debounced search query sends q=backup.
+    fireEvent.input(screen.getByTestId('work-reports-search'), { target: { value: 'backup' } });
+    await waitFor(() => {
+      expect(calls.some((u) => u.includes('q=backup'))).toBe(true);
+    }, { timeout: 1500 });
+  });
+
+  it('shows neutral group-scope selector when groups exist and isolates read-only viewer reports', async () => {
+    const ownerReport = makeReport();
+    const viewerReport = makeViewerReport();
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return jsonResponse({
+        items: [ownerReport, viewerReport],
+        total: 2,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts(),
+        groups: [{ groupId: 'grp_ops', groupName: 'Ops Team', count: 1 }],
+      } satisfies WorkReportListResponse);
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} onJumpToSession={vi.fn()} onOpenCloudDoc={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('work-reports-scope-bar')).toBeTruthy();
+    });
+    expect(screen.getByTestId('work-reports-scope-group-grp_ops').textContent).toContain('Ops Team');
+
+    // Viewer card shows owner badge and hides owner-only action buttons.
+    expect(screen.getByTestId('work-report-owner-badge-wr_viewer').textContent).toContain('Bob');
+    expect(screen.queryByTestId('work-report-read-btn-wr_viewer')).toBeNull();
+    expect(screen.queryByTestId('work-report-star-btn-wr_viewer')).toBeNull();
+    expect(screen.queryByTestId('work-report-jump-btn-wr_viewer')).toBeNull();
+
+    // Switch to group scope and wait for reload to finish.
+    fireEvent.click(screen.getByTestId('work-reports-scope-group-grp_ops'));
+    await waitFor(() => {
+      expect(calls.some((u) => u.includes('scope=group') && u.includes('groupId=grp_ops'))).toBe(true);
+    });
+
+    // Open viewer report in drawer: read-only, no note editor / delete / reply box.
+    fireEvent.click(await screen.findByTestId('work-report-card-wr_viewer'));
+    const drawer = screen.getByTestId('work-report-detail-drawer');
+    expect(drawer.classList.contains('is-open')).toBe(true);
+    expect(screen.getByTestId('work-report-readonly-hint')).toBeTruthy();
+    expect(screen.queryByTestId('work-report-note-section')).toBeNull();
+    expect(screen.queryByTestId('work-report-reply-footer')).toBeNull();
+    expect(screen.queryByTestId('work-report-drawer-delete')).toBeNull();
+    expect(screen.queryByTestId('work-report-drawer-toggle-read')).toBeNull();
+    // Single-report Markdown export stays available for viewers.
+    expect((screen.getByTestId('work-report-drawer-export-md') as HTMLAnchorElement).href).toContain(
+      `${WORK_REPORTS_API_PATH}/export?format=markdown`,
+    );
+  });
+
+  it('supports detail 4-section view, deliverable open/XSS guard, note save, Phase 2 reply, delete confirm, and Phase 3 digest/export', async () => {
+    const ownerReport = makeReport();
+    const noOriginReport = makeReport({
+      id: 'wr_noorigin',
+      title: 'Digest without origin',
+      serverId: null,
+      sessionName: null,
+    });
+    const fetchCalls: Array<{ url: string; method: string; body?: string }> = [];
+    const windowOpenMock = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const onOpenCloudDoc = vi.fn();
+    const onJumpToSession = vi.fn();
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      fetchCalls.push({ url, method, ...(typeof init?.body === 'string' ? { body: init.body } : {}) });
+
+      if (url.includes('/digest') && method === 'POST') {
+        return jsonResponse({
+          report: makeReport({ id: 'wr_digest', title: 'Daily Digest', category: WORK_REPORT_CATEGORIES.DIGEST }),
+          created: true,
+          sourceCount: 3,
+        }, 201);
+      }
+      if (url.includes('/export-cloud-doc') && method === 'POST') {
+        return jsonResponse({
+          docId: 'cdoc_exp_1',
+          name: 'Work Reports 2026-12-28.md',
+          mimeType: 'text/markdown',
+          sizeBytes: 512,
+          reportCount: 2,
+        }, 201);
+      }
+      if (url.includes('/batch-read') && method === 'POST') {
+        return jsonResponse({ updatedCount: 1 });
+      }
+      if (url.includes('/session/send') && method === 'POST') {
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes(`${WORK_REPORTS_API_PATH}/wr_1`) && method === 'PATCH') {
+        const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+        return jsonResponse({ report: { ...ownerReport, ...parsed } });
+      }
+      if (url.includes(`${WORK_REPORTS_API_PATH}/wr_1`) && method === 'DELETE') {
+        return jsonResponse({ ok: true, deleted: true });
+      }
+      return jsonResponse({
+        items: [ownerReport, noOriginReport],
+        total: 2,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts(),
+        groups: [],
+      } satisfies WorkReportListResponse);
+    }));
+
+    render(
+      <WorkReportsView
+        onClose={vi.fn()}
+        onJumpToSession={onJumpToSession}
+        onOpenCloudDoc={onOpenCloudDoc}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-card-wr_1')).toBeTruthy();
+    });
+
+    // Open owner report detail drawer and assert all 4 sections render.
+    fireEvent.click(screen.getByTestId('work-report-card-wr_1'));
+    expect(screen.getByTestId('work-report-section-summary').textContent).toContain('128/128');
+    expect(screen.getByTestId('work-report-section-highlights').textContent).toContain('Zero regressions');
+    expect(screen.getByTestId('work-report-section-risks').textContent).toContain('Confirm production window');
+    expect(screen.getByTestId('work-report-section-next-steps').textContent).toContain('Roll out canary');
+
+    // Deliverable open & XSS URL guard.
+    fireEvent.click(screen.getByTestId('work-report-deliverable-item-di_doc'));
+    expect(onOpenCloudDoc).toHaveBeenCalledWith('cdoc_abc');
+
+    fireEvent.click(screen.getByTestId('work-report-deliverable-item-di_url_ok'));
+    expect(windowOpenMock).toHaveBeenCalledWith('https://example.com/report', '_blank', 'noopener,noreferrer');
+
+    expect((screen.getByTestId('work-report-deliverable-item-di_url_bad') as HTMLButtonElement).disabled).toBe(true);
+
+    // Save personal note.
+    fireEvent.input(screen.getByTestId('work-report-note-input'), { target: { value: 'Approved by owner' } });
+    fireEvent.click(screen.getByTestId('work-report-note-save'));
+    await waitFor(() => {
+      expect(fetchCalls.some((c) => c.method === 'PATCH' && c.url.endsWith('/wr_1') && c.body?.includes('Approved by owner'))).toBe(true);
+    });
+
+    // Phase 2 direct reply to origin session.
+    fireEvent.input(screen.getByTestId('work-report-reply-input'), { target: { value: 'Proceed with rollout' } });
+    fireEvent.click(screen.getByTestId('work-report-reply-send'));
+    await waitFor(() => {
+      const sendCall = fetchCalls.find((c) => c.method === 'POST' && c.url.includes('/api/server/srv-1/session/send'));
+      expect(sendCall).toBeTruthy();
+      expect(sendCall!.body).toContain('deck_alpha_brain');
+      expect(sendCall!.body).toContain('Deploy approval needed');
+      expect(sendCall!.body).toContain('Proceed with rollout');
+    });
+
+    // Two-click delete confirm.
+    fireEvent.click(screen.getByTestId('work-report-drawer-delete'));
+    expect(fetchCalls.some((c) => c.method === 'DELETE')).toBe(false);
+    fireEvent.click(screen.getByTestId('work-report-drawer-delete'));
+    await waitFor(() => {
+      expect(fetchCalls.some((c) => c.method === 'DELETE' && c.url.endsWith('/wr_1'))).toBe(true);
+    });
+
+    // Missing origin session hides direct reply input gracefully.
+    fireEvent.click(screen.getByTestId('work-report-card-wr_noorigin'));
+    expect(screen.queryByTestId('work-report-reply-input')).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByTestId('work-report-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+
+    // Phase 3: Daily digest + Markdown export URL + Cloud Doc export + Open button.
+    expect((screen.getByTestId('work-reports-export-md') as HTMLAnchorElement).href).toContain(
+      `${WORK_REPORTS_API_PATH}/export?format=markdown`,
+    );
+
+    fireEvent.click(screen.getByTestId('work-reports-digest-daily'));
+    await waitFor(() => {
+      expect(fetchCalls.some((c) => c.method === 'POST' && c.url.includes('/digest') && c.body?.includes('"period":"daily"'))).toBe(true);
+    });
+
+    fireEvent.click(screen.getByTestId('work-reports-export-cloud-doc'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-reports-open-cloud-doc')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('work-reports-open-cloud-doc'));
+    expect(onOpenCloudDoc).toHaveBeenCalledWith('cdoc_exp_1');
+  });
+
+  it('renders empty and error states with retry recovery', async () => {
+    let attempt = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return jsonResponse({ error: 'server_down' }, 500);
+      }
+      return jsonResponse({
+        items: [],
+        total: 0,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts({ total: 0, unread: 0, needsDecision: 0, todayDone: 0, failedOrAttention: 0, byProject: [] }),
+        groups: [],
+      } satisfies WorkReportListResponse);
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('work-reports-error')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByText('Retry'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-reports-empty')).toBeTruthy();
+    });
+  });
+});

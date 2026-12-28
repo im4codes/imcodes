@@ -171,6 +171,9 @@ import {
 } from './components/SupervisionTaskConsole.js';
 import { CloudDocsGlyphIcon } from './components/CloudDocsGlyphIcon.js';
 import { GlobalTaskModeEntryButton, GlobalTaskModeView } from './components/GlobalTaskModeView.js';
+import { WorkReportsEntryButton } from './components/WorkReportsEntryButton.js';
+import { WorkReportsView } from './components/WorkReportsView.js';
+import { setWorkReportsAuthScope } from './work-reports-store.js';
 import {
   brainKey,
   clearGlobalTaskModeSessionState,
@@ -3090,6 +3093,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     manualProviderAuthRequestRef.current = null;
   }, [selectedServerId]);
   const [showCloudDocs, setShowCloudDocs] = useState(false);
+  const [showWorkReports, setShowWorkReports] = useState(false);
   const [cloudDocsPreviewActive, setCloudDocsPreviewActive] = useState(false);
   const [showTaskMode, setShowTaskMode] = useState(() =>
     readInitialTaskModeOpen({ isSharedRoute: Boolean(initialHashStateRef.current.sharedEntryId) }),
@@ -26938,6 +26942,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const scope = auth ? { userId: auth.userId, baseUrl: auth.baseUrl } : null;
     setVoiceHotwordsAuthScope(scope);
     setGlobalTaskModeAuthScope(scope);
+    setWorkReportsAuthScope(scope);
   }, [auth]);
   useEffect(() => {
     if (!auth || (!hasNativeProPlugin() && !isPcAppStatusTickerSupported())) return;
@@ -27855,6 +27860,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ariaLabel={trans('taskMode.title', 'Task Mode')}
                 onClick={() => setShowTaskMode((prev) => !prev)}
               />
+              <WorkReportsEntryButton
+                className="btn work-reports-entry-btn desktop-work-reports-btn"
+                testId="desktop-work-reports-btn"
+                badgeTestId="desktop-work-reports-badge"
+                active={showWorkReports}
+                title={trans('workReports.title', 'Work Reports')}
+                ariaLabel={trans('workReports.title', 'Work Reports')}
+                enabled={Boolean(auth?.userId)}
+                onClick={() => setShowWorkReports((prev) => !prev)}
+              />
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button
                 class="btn"
@@ -28231,6 +28246,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <button class="view-toggle" title={trans('localWebPreview.title')} onClick={() => setShowDesktopLocalWebPreview((o) => !o)} style={{ position: 'relative' }}>
                   🌐
                 </button>
+                <WorkReportsEntryButton
+                  className="view-toggle work-reports-entry-btn mobile-work-reports-btn"
+                  testId="mobile-work-reports-btn"
+                  badgeTestId="mobile-work-reports-badge"
+                  active={showWorkReports}
+                  title={trans('workReports.title', 'Work Reports')}
+                  ariaLabel={trans('workReports.title', 'Work Reports')}
+                  enabled={Boolean(auth?.userId)}
+                  onClick={() => setShowWorkReports((prev) => !prev)}
+                />
                 <GlobalTaskModeEntryButton
                   className="view-toggle global-task-mode-entry-btn mobile-task-mode-btn"
                   testId="mobile-task-mode-btn"
@@ -30350,6 +30375,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             tabOrder={scopedTabOrder}
             proUnlocked={nativeProUnlocked}
             initialGroupId={taskModeInitialGroupId}
+          />
+        </div>
+      )}
+
+      {showWorkReports && (
+        <div
+          class="work-reports-overlay"
+          data-testid="work-reports-overlay"
+        >
+          <WorkReportsView
+            onClose={() => setShowWorkReports(false)}
+            onJumpToSession={(srvId, sessName, title) => {
+              setShowWorkReports(false);
+              handleJumpToGlobalTaskSession(srvId, sessName, title ? { title } : undefined);
+            }}
+            onOpenCloudDoc={(docId) => {
+              setShowWorkReports(false);
+              openCloudDocPreview(docId);
+            }}
           />
         </div>
       )}
