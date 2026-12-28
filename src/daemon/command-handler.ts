@@ -5428,7 +5428,6 @@ async function applyTransportModelSwitch(
         genericSystemPrompt = presetConfig.systemPrompt;
       } else if (agentType === OPENCODE_SDK_AGENT_TYPE) {
         const { buildOpencodeRuntimeFactsPrompt, getOpencodePresetTransportConfig } = await import('./cc-presets.js');
-        const boundPreset = transportRuntime?.getOpencodePreset?.();
         let diskConfig: Awaited<ReturnType<typeof getOpencodePresetTransportConfig>> | null = null;
         let diskError: unknown = null;
         try {
@@ -5436,6 +5435,8 @@ async function applyTransportModelSwitch(
         } catch (err) {
           diskError = err;
         }
+        if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+        const boundPreset = transportRuntime?.getOpencodePreset?.();
 
         if (boundPreset) {
           const prefix = `${boundPreset.providerId}/`;

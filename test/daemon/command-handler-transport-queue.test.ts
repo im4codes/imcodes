@@ -125,6 +125,7 @@ const {
   getPresetModelCatalogMock,
   getPresetMock,
   getHermesPresetTransportConfigMock,
+  getOpencodePresetTransportConfigMock,
   loadPresetsMock,
   lookupAttachmentMock,
   buildSessionListMock,
@@ -185,6 +186,7 @@ const {
   getPresetModelCatalogMock: vi.fn(),
   getPresetMock: vi.fn().mockResolvedValue(undefined),
   getHermesPresetTransportConfigMock: vi.fn().mockResolvedValue({ env: {} }),
+  getOpencodePresetTransportConfigMock: vi.fn(),
   getCodexRuntimeConfigMock: vi.fn().mockResolvedValue({}),
   loadPresetsMock: vi.fn().mockResolvedValue([]),
   lookupAttachmentMock: vi.fn(() => undefined),
@@ -343,6 +345,7 @@ vi.mock('../../src/daemon/cc-presets.js', async (importOriginal) => ({
   getPreset: getPresetMock,
   getPresetModelCatalog: getPresetModelCatalogMock,
   getHermesPresetTransportConfig: getHermesPresetTransportConfigMock,
+  getOpencodePresetTransportConfig: getOpencodePresetTransportConfigMock,
   getPresetTransportOverrides: async (presetName: string) => {
     const p = await getPresetMock(presetName);
     return p ? { ...(p.contextWindow ? { contextWindow: p.contextWindow } : {}) } : {};
@@ -10301,6 +10304,89 @@ describe('handleWebCommand transport queue behavior', () => {
       type: 'command.ack',
       commandId: 'cmd-offline-qwen-preset-rebind',
       status: 'accepted',
+    }));
+    clearAllResend();
+  });
+
+  it('rejects OpenCode /model switch when runtime comes online mid-lookup with a mismatched bound preset endpoint', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'opencode-sdk',
+      runtimeType: 'transport',
+      state: 'error',
+      ccPreset: 'my-oc-preset',
+      providerSessionId: 'old-oc-sid',
+      runtimeEpoch: 'old-oc-epoch',
+      requestedModel: 'custom/old-model',
+      sessionInstanceId: 'inst-oc-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-oc-sid',
+      runtimeEpoch: 'new-oc-epoch',
+    };
+    const setAgentId = vi.fn();
+    const setSystemPrompt = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+
+    let resolveDiskConfig!: (val: any) => void;
+    getOpencodePresetTransportConfigMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveDiskConfig = resolve;
+    }));
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model new-model',
+      commandId: 'cmd-offline-oc-endpoint-mismatch',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolveDiskConfig).toBeDefined());
+
+    // Same logical session comes online with the OLD bound endpoint while disk preset lookup is in flight
+    currentRecord = launchedRecord;
+    currentRuntime = {
+      providerSessionId: 'new-oc-sid',
+      setAgentId,
+      setSystemPrompt,
+      getOpencodePreset: () => ({
+        providerId: 'custom',
+        hostIdentityKey: 'https://old-endpoint.example/v1',
+        presetName: 'my-oc-preset',
+        baseUrl: 'https://old-endpoint.example/v1',
+        availableModels: ['custom/old-model'],
+      }),
+    };
+    resolveDiskConfig({
+      model: 'custom/new-model',
+      contextWindow: 128_000,
+      opencodePreset: {
+        providerId: 'custom',
+        hostIdentityKey: 'https://new-endpoint.example/v1',
+        presetName: 'my-oc-preset',
+        baseUrl: 'https://new-endpoint.example/v1',
+        availableModels: ['custom/new-model'],
+      },
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setAgentId).not.toHaveBeenCalled();
+    expect(setSystemPrompt).not.toHaveBeenCalled();
+    expect(upsertSessionMock).not.toHaveBeenCalled();
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-oc-endpoint-mismatch',
+      status: 'error',
     }));
     clearAllResend();
   });
