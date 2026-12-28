@@ -556,6 +556,12 @@ export function useAllOnlineWorkPlanSessions({
       generationRef.current += 1;
       abortAllInFlight();
       failedKeysRef.current.clear();
+      fetchedOwnerByServerRef.current.clear();
+      prevOnlineIdsRef.current.clear();
+      if (Object.keys(fetchedByServerRef.current).length > 0) {
+        fetchedByServerRef.current = {};
+        setFetchedByServer({});
+      }
       return;
     }
     const syncBrains = (nextBrains: GlobalTaskBrainSummary[]) => {
@@ -618,13 +624,13 @@ export function useAllOnlineWorkPlanSessions({
     }
     prevOnlineIdsRef.current = onlineIds;
 
-    // If a cached server's account owner changed, drop its stale cache entry so
-    // it refetches under the new target account.
+    // If a cached server went offline, was removed, or changed account owner,
+    // drop its stale snapshot so it refetches cleanly when online/re-owned.
     let nextCache: Record<string, ServerSessionRow[]> | null = null;
     for (const cachedServerId of Object.keys(fetchedByServerRef.current)) {
       const cachedOwner = fetchedOwnerByServerRef.current.get(cachedServerId);
       const currentOwner = serverAccountOwners.get(cachedServerId);
-      if (cachedOwner !== currentOwner) {
+      if (!onlineIds.has(cachedServerId) || cachedOwner !== currentOwner) {
         if (!nextCache) nextCache = { ...fetchedByServerRef.current };
         delete nextCache[cachedServerId];
         fetchedOwnerByServerRef.current.delete(cachedServerId);

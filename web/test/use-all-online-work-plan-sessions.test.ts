@@ -321,4 +321,92 @@ describe('useAllOnlineWorkPlanSessions', () => {
       expect(calls.some((c) => c.serverId === 'srv-c' && c.accountUserId === undefined)).toBe(true);
     });
   });
+
+  it('refreshes empty-success snapshots on reopen and replaces non-empty snapshots after offline->online without looping in the same cycle', async () => {
+    let callsB = 0;
+    let nextRowsB: ServerSessionRow[] = [];
+    mocks.fetchServerSessions.mockImplementation((serverId) => {
+      if (serverId === 'srv-b') {
+        callsB += 1;
+        return Promise.resolve(nextRowsB);
+      }
+      return Promise.resolve([]);
+    });
+
+    const serversOnline = [
+      { id: 'srv-a', name: 'A', online: true, accountUserId: 'u1' },
+      { id: 'srv-b', name: 'B', online: true, accountUserId: 'u2' },
+    ];
+    const serversOffline = [
+      { id: 'srv-a', name: 'A', online: true, accountUserId: 'u1' },
+      { id: 'srv-b', name: 'B', online: false, accountUserId: 'u2' },
+    ];
+    const activeSessions = [{ name: 'deck_a_brain', label: 'A Brain', project: 'a', projectDir: '/a' }];
+
+    const { result, rerender } = renderHook(
+      (props: { enabled: boolean; servers: typeof serversOnline }) =>
+        useAllOnlineWorkPlanSessions({
+          enabled: props.enabled,
+          selectedServerId: 'srv-a',
+          selectedServerName: 'A',
+          activeSessions,
+          servers: props.servers,
+          accountUserId: 'u1',
+        }),
+      { initialProps: { enabled: true, servers: serversOnline } },
+    );
+
+    // 1. Empty success [] within the same open cycle must NOT trigger a retry loop.
+    await waitFor(() => expect(callsB).toBe(1));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.map((s) => `${s.serverId}:${s.sessionName}`)).toEqual(['srv-a:deck_a_brain']);
+    rerender({ enabled: true, servers: [...serversOnline] });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(callsB).toBe(1);
+
+    // 2. Close -> server creates deck_new_brain -> reopen MUST refetch and return deck_new_brain.
+    nextRowsB = [makeRow('deck_new_brain', '/b', 'New B Brain')];
+    rerender({ enabled: false, servers: serversOnline });
+    rerender({ enabled: true, servers: serversOnline });
+    await waitFor(() => {
+      expect(result.current.map((s) => `${s.serverId}:${s.sessionName}`)).toEqual([
+        'srv-a:deck_a_brain',
+        'srv-b:deck_new_brain',
+      ]);
+    });
+    expect(callsB).toBe(2);
+
+    // 3. Successful non-empty -> server goes offline -> comes back online with deck_restarted_brain -> replaces snapshot cleanly.
+    nextRowsB = [makeRow('deck_restarted_brain', '/b2', 'Restarted B Brain')];
+    rerender({ enabled: true, servers: serversOffline });
+    expect(result.current.map((s) => `${s.serverId}:${s.sessionName}`)).toEqual(['srv-a:deck_a_brain']);
+    rerender({ enabled: true, servers: serversOnline });
+    await waitFor(() => {
+      expect(result.current.map((s) => `${s.serverId}:${s.sessionName}`)).toEqual([
+        'srv-a:deck_a_brain',
+        'srv-b:deck_restarted_brain',
+      ]);
+    });
+    expect(result.current.some((s) => s.sessionName === 'deck_new_brain')).toBe(false);
+    expect(callsB).toBe(3);
+
+    // 4. Server removed then re-added -> stale snapshot dropped and refetched.
+    nextRowsB = [makeRow('deck_readded_brain', '/b3', 'Readded B Brain')];
+    rerender({ enabled: true, servers: [{ id: 'srv-a', name: 'A', online: true, accountUserId: 'u1' }] });
+    rerender({ enabled: true, servers: serversOnline });
+    await waitFor(() => {
+      expect(result.current.map((s) => `${s.serverId}:${s.sessionName}`)).toEqual([
+        'srv-a:deck_a_brain',
+        'srv-b:deck_readded_brain',
+      ]);
+    });
+    expect(result.current.some((s) => s.sessionName === 'deck_restarted_brain')).toBe(false);
+    expect(callsB).toBe(4);
+  });
 });
