@@ -1,16 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../src/index.js';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
-import { createUser } from '../src/db/queries.js';
+import type { Env } from '../src/env.js';
+import { createServer, createUser } from '../src/db/queries.js';
+import { sha256Hex } from '../src/security/crypto.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import {
+  QUICK_COLLAB_VOTE_API_PATH,
   QUICK_COLLAB_VOTE_STATUS,
-  computeQuickCollabVoteTally,
-  type QuickCollabVoteBallot,
-  type QuickCollabVoteVoter,
+  quickCollabVoteVoterKey,
+  quickCollabVoteWakeupBatchId,
+  type QuickCollabVoteRecord,
 } from '../../shared/quick-collab-votes.js';
+import { __setQuickCollabRuntimeDepsForTests } from '../src/routes/quick-collab.js';
 
 let db: Database;
 
@@ -19,11 +25,16 @@ beforeAll(async () => {
   await runMigrations(db);
 });
 
+afterEach(() => {
+  __setQuickCollabRuntimeDepsForTests(null);
+  vi.restoreAllMocks();
+});
+
 afterAll(async () => {
   await db.close();
 });
 
-describe('quick_collab_votes migration 170 & concurrency (real PostgreSQL)', () => {
+describe('quick_collab_votes migration 170 & production route concurrency (real PostgreSQL)', () => {
   it('applies migration 170 idempotently, upgrades legacy rows missing version, enforces defaults/CHECK/indexes', async () => {
     const sql = readFileSync(
       resolve(import.meta.dirname, '../src/db/migrations/170_quick_collab_votes.sql'),
@@ -32,7 +43,6 @@ describe('quick_collab_votes migration 170 & concurrency (real PostgreSQL)', () 
     const userId = `u_vote_mig_${randomUUID()}`;
     await createUser(db, userId, `${userId}@example.com`, 'Vote Mig Tester');
 
-    // Run migration twice on already-migrated schema.
     await db.execute(sql);
     await db.execute(sql);
 
@@ -61,7 +71,6 @@ describe('quick_collab_votes migration 170 & concurrency (real PostgreSQL)', () 
     });
     expect(Number(inserted?.version)).toBe(1);
 
-    // CHECK constraint rejects invalid status.
     await expect(
       db.execute(
         `INSERT INTO quick_collab_votes (
@@ -82,57 +91,134 @@ describe('quick_collab_votes migration 170 & concurrency (real PostgreSQL)', () 
     ]);
   });
 
-  it('serializes concurrent SELECT ... FOR UPDATE ballot casts without losing votes and increments version monotonically', async () => {
-    const userId = `u_vote_conc_${randomUUID()}`;
-    await createUser(db, userId, `${userId}@example.com`, 'Vote Concurrency Tester');
-    const voteId = `qcv_conc_${randomUUID()}`;
-    const options = ['Alpha', 'Beta'];
-    const eligibleVoters: QuickCollabVoteVoter[] = [
-      { voterKey: 'srv_1/deck_a', serverId: 'srv_1', sessionKey: 'deck_a', alias: 'A', isHuman: false },
-      { voterKey: 'srv_1/deck_b', serverId: 'srv_1', sessionKey: 'deck_b', alias: 'B', isHuman: false },
-    ];
+  it('drives production create/recast/concurrent cast routes against real PostgreSQL FOR UPDATE lock with zero lost ballots and one wakeup', async () => {
+    const nowMs = Date.now();
+    const jwtKey = 'test-pg-vote-jwt-signing-key-0123456789';
+    const userId = `u_vote_rt_${randomUUID()}`;
+    const serverId = `srv_vote_${randomUUID()}`;
+    const serverToken = `tok_${randomUUID()}`;
+
+    await createUser(db, userId, `${userId}@example.com`, 'Vote Route PG Tester');
+    await createServer(db, serverId, userId, 'vote-pg-box', sha256Hex(serverToken));
     await db.execute(
-      `INSERT INTO quick_collab_votes (
+      `INSERT INTO sessions (id, server_id, name, project_name, label, role, agent_type, state, created_at, updated_at)
+       VALUES ($1, $2, 'deck_host_brain', 'host', 'Host', 'brain', 'claude-code', 'idle', $3, $3),
+              ($4, $2, 'deck_a_brain', 'alpha', 'Alpha', 'brain', 'codex-sdk', 'idle', $3, $3),
+              ($5, $2, 'deck_b_brain', 'beta', 'Beta', 'brain', 'claude-code-sdk', 'idle', $3, $3)`,
+      [`sess_h_${randomUUID()}`, serverId, nowMs, `sess_a_${randomUUID()}`, `sess_b_${randomUUID()}`],
+    );
+    await db.execute(
+      `INSERT INTO quick_collab_agents (
          id, user_id, host_server_id, host_session_key,
-         question, options_json, eligible_voters_json, ballots_json, status, version, created_at
-       ) VALUES ($1, $2, 'srv_1', 'deck_proj_brain', 'Pick?', $3, $4, '[]', 'open', 1, $5)`,
-      [voteId, userId, JSON.stringify(options), JSON.stringify(eligibleVoters), Date.now()],
+         target_server_id, target_session_key, target_kind, custom_alias, sort_order, created_at, updated_at
+       ) VALUES ($1, $2, $3, 'deck_host_brain', $3, 'deck_a_brain', 'main', 'Alice', 1, $4, $4),
+                ($5, $2, $3, 'deck_host_brain', $3, 'deck_b_brain', 'main', 'Bob', 2, $4, $4)`,
+      [`ag_a_${randomUUID()}`, userId, serverId, nowMs, `ag_b_${randomUUID()}`],
     );
 
-    const castBallotTx = async (ballot: QuickCollabVoteBallot) => db.transaction(async (tx) => {
-      const row = await tx.queryOne<{
-        ballots_json: string;
-        status: 'open' | 'closed';
-        version: string | number;
-      }>('SELECT ballots_json, status, version FROM quick_collab_votes WHERE id = $1 FOR UPDATE', [voteId]);
-      // Force overlap if FOR UPDATE were missing.
-      await new Promise((r) => setTimeout(r, 40));
-      const existing = JSON.parse(row!.ballots_json) as QuickCollabVoteBallot[];
-      const next = [...existing.filter((b) => b.voterKey !== ballot.voterKey), ballot];
-      const openTally = computeQuickCollabVoteTally(options, next, eligibleVoters, QUICK_COLLAB_VOTE_STATUS.OPEN);
-      const nextStatus = openTally.allEligibleVoted ? QUICK_COLLAB_VOTE_STATUS.CLOSED : QUICK_COLLAB_VOTE_STATUS.OPEN;
-      const finalTally = computeQuickCollabVoteTally(options, next, eligibleVoters, nextStatus);
-      await tx.execute(
-        `UPDATE quick_collab_votes
-            SET ballots_json = $1, status = $2, winner_index = $3, closed_at = $4, version = version + 1
-          WHERE id = $5`,
-        [JSON.stringify(next), nextStatus, nextStatus === 'closed' ? finalTally.winnerIndex : null, nextStatus === 'closed' ? ballot.votedAt : null, voteId],
-      );
+    // Wrap db.transaction so production SELECT ... FROM quick_collab_votes ... FOR UPDATE
+    // is verified and forced to pause briefly before UPDATE, exposing any missing row lock.
+    let sawForUpdateCastLock = 0;
+    const lockedDb = {
+      query: db.query.bind(db),
+      queryOne: db.queryOne.bind(db),
+      execute: db.execute.bind(db),
+      transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => db.transaction(async (tx) => {
+        const wrappedTx = {
+          query: tx.query.bind(tx),
+          execute: tx.execute.bind(tx),
+          queryOne: async <R>(sql: string, params?: unknown[]): Promise<R | null> => {
+            const res = await tx.queryOne<R>(sql, params);
+            if (/FROM\s+quick_collab_votes\s+WHERE\s+id\s*=\s*\$1\s+FOR\s+UPDATE/i.test(sql)) {
+              sawForUpdateCastLock += 1;
+              await new Promise((r) => setTimeout(r, 40));
+            }
+            return res;
+          },
+        } as unknown as Database;
+        return fn(wrappedTx);
+      }),
+    } as unknown as Database;
+
+    __setQuickCollabRuntimeDepsForTests({
+      now: () => nowMs,
+      getBridge: () => ({
+        isDaemonConnected: () => false,
+        tryBroadcastToBrowsers: () => {},
+        trySendQuickCollabFrame: () => true,
+      }) as never,
+      publishNotify: async () => true,
     });
 
-    await Promise.all([
-      castBallotTx({ voterKey: 'srv_1/deck_a', alias: 'A', optionIndex: 0, isHuman: false, votedAt: 1000 }),
-      castBallotTx({ voterKey: 'srv_1/deck_b', alias: 'B', optionIndex: 1, isHuman: false, votedAt: 1001 }),
-    ]);
+    const app = buildApp({
+      NODE_ENV: 'test',
+      JWT_SIGNING_KEY: jwtKey,
+      BOT_ENCRYPTION_KEY: 'test-bot-encryption-key-0123456789abcdef',
+      DB: lockedDb,
+    } as unknown as Env);
 
-    const finalRow = await db.queryOne<{
-      ballots_json: string;
-      status: string;
-      version: string | number;
-    }>('SELECT ballots_json, status, version FROM quick_collab_votes WHERE id = $1', [voteId]);
-    const finalBallots = JSON.parse(finalRow!.ballots_json) as QuickCollabVoteBallot[];
-    expect(finalBallots).toHaveLength(2);
-    expect(finalRow!.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
-    expect(Number(finalRow!.version)).toBe(3);
+    const headers = {
+      'Content-Type': 'application/json',
+      [SERVER_ID_HEADER]: serverId,
+      Authorization: `Bearer ${serverToken}`,
+    };
+
+    const createRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        hostSessionKey: 'deck_host_brain',
+        question: 'Ship today?',
+        options: ['Ship', 'Hold'],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const vote = ((await createRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(vote.version).toBe(1);
+
+    // Same voter votes option 0, then recasts option 1 BEFORE closing vote.
+    const firstVote = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ voterSessionKey: 'deck_a_brain', optionIndex: 0, reason: 'Initial' }),
+    });
+    expect(firstVote.status).toBe(200);
+    expect(((await firstVote.json()) as { vote: QuickCollabVoteRecord }).vote.version).toBe(2);
+
+    // Concurrent recast by Alice + closing vote by Bob through real production routes & PG row lock.
+    const [recastRes, bobRes] = await Promise.all([
+      app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ voterSessionKey: 'deck_a_brain', optionIndex: 1, reason: 'Changed mind' }),
+      }),
+      app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ voterSessionKey: 'deck_b_brain', optionIndex: 1, reason: 'Agree to hold' }),
+      }),
+    ]);
+    expect([recastRes.status, bobRes.status].sort()).toEqual([200, 200].sort());
+    expect(sawForUpdateCastLock).toBeGreaterThanOrEqual(3);
+
+    const statusRes = await app.request(
+      `${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}?sessionKey=deck_host_brain`,
+      { headers },
+    );
+    expect(statusRes.status).toBe(200);
+    const finalVote = ((await statusRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(finalVote.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    expect(finalVote.version).toBe(4);
+    expect(finalVote.ballots).toHaveLength(2);
+    expect(finalVote.tally.totalVotes).toBe(2);
+    const aliceBallot = finalVote.ballots.find((b) => b.voterKey === quickCollabVoteVoterKey(serverId, 'deck_a_brain'));
+    expect(aliceBallot).toMatchObject({ optionIndex: 1, reason: 'Changed mind' });
+    expect(finalVote.winnerIndex).toBe(1);
+
+    const wakeupRows = await db.query<{ id: string }>(
+      `SELECT id FROM quick_collab_messages WHERE batch_id = $1`,
+      [quickCollabVoteWakeupBatchId(vote.id)],
+    );
+    expect(wakeupRows).toHaveLength(1);
   });
 });

@@ -141,7 +141,7 @@ function createFakeVoteDb() {
   const runQuery = async <T = Record<string, unknown>>(
     sql: string,
     params: unknown[] = [],
-    txState?: { votes: VoteRow[]; messages: MessageRow[]; wakeupBatchIds: Set<string> },
+    txState?: { votes: VoteRow[]; messages: MessageRow[]; wakeupBatchIds: Set<string>; lockedVoteIds: Set<string> },
   ): Promise<T[]> => {
     const s = sql.replace(/\s+/g, ' ').trim();
     const voteStore = txState?.votes ?? votes;
@@ -303,10 +303,16 @@ function createFakeVoteDb() {
       return voteStore.filter((v) => v.id === params[0] && v.host_server_id === params[1]).map((v) => ({ ...v })) as T[];
     }
     if (s.startsWith('SELECT * FROM quick_collab_votes WHERE id = $1')) {
+      if (txState && /FOR\s+UPDATE/i.test(s)) {
+        txState.lockedVoteIds.add(String(params[0]));
+      }
       return voteStore.filter((v) => v.id === params[0]).map((v) => ({ ...v })) as T[];
     }
     if (s.startsWith('UPDATE quick_collab_votes SET ballots_json = $1')) {
       const [ballotsJson, status, winnerIndex, closedAt, id] = params as [string, 'open' | 'closed', number | null, number | null, string];
+      if (!txState?.lockedVoteIds.has(id)) {
+        throw new Error(`Missing SELECT ... FOR UPDATE lock before updating vote ${id}`);
+      }
       const target = voteStore.find((v) => v.id === id);
       if (!target) return [] as T[];
       target.ballots_json = ballotsJson;
@@ -318,6 +324,9 @@ function createFakeVoteDb() {
     }
     if (s.startsWith('UPDATE quick_collab_votes SET status = $1')) {
       const [status, winnerIndex, closedAt, id] = params as ['open' | 'closed', number | null, number | null, string];
+      if (!txState?.lockedVoteIds.has(id)) {
+        throw new Error(`Missing SELECT ... FOR UPDATE lock before closing vote ${id}`);
+      }
       const target = voteStore.find((v) => v.id === id);
       if (!target) return [] as T[];
       target.status = status;
@@ -405,6 +414,7 @@ function createFakeVoteDb() {
         votes: votes.map((v) => ({ ...v })),
         messages: messages.map((m) => ({ ...m })),
         wakeupBatchIds: new Set(wakeupBatchIds),
+        lockedVoteIds: new Set<string>(),
       };
       const tx = {
         query: (sql: string, params: unknown[] = []) => runQuery(sql, params, staged),
@@ -777,25 +787,44 @@ describe('quick-collab votes API', () => {
     expect(afterOwner.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
     expect(afterOwner.ballots[0]).toMatchObject({ voterKey: quickCollabVoteOwnerKey('u_owner'), isHuman: true });
 
-    // Concurrent final two eligible votes serialize, bump version to 3 then 4, and emit ONE wakeup.
-    const [r1, r2] = await Promise.all([
-      app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
-        method: 'POST',
-        headers: daemonHeaders(),
-        body: JSON.stringify({ voterSessionKey: 'deck_alpha_brain', optionIndex: 1 }),
-      }),
-      app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
-        method: 'POST',
-        headers: daemonHeaders('srv_peer', peerToken),
-        body: JSON.stringify({ voterSessionKey: 'deck_beta_brain', optionIndex: 0 }),
-      }),
+    // Same voter votes option 0, then recasts to option 1 BEFORE closing vote.
+    const aliceFirstRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ voterSessionKey: 'deck_alpha_brain', optionIndex: 0, reason: 'Initial' }),
+    });
+    expect(aliceFirstRes.status).toBe(200);
+    const afterAliceFirst = ((await aliceFirstRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(afterAliceFirst.version).toBe(3);
+    expect(afterAliceFirst.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
+    expect(afterAliceFirst.tally.totalVotes).toBe(2);
+
+    const aliceRecastRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ voterSessionKey: 'deck_alpha_brain', optionIndex: 1, reason: 'Changed mind' }),
+    });
+    expect(aliceRecastRes.status).toBe(200);
+    const afterAliceRecast = ((await aliceRecastRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(afterAliceRecast.version).toBe(4);
+    expect(afterAliceRecast.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
+    expect(afterAliceRecast.tally.totalVotes).toBe(2);
+    expect(afterAliceRecast.ballots.filter((b) => b.voterKey === quickCollabVoteVoterKey('srv_host', 'deck_alpha_brain'))).toEqual([
+      expect.objectContaining({ optionIndex: 1, reason: 'Changed mind' }),
     ]);
-    expect(r1.status).toBe(200);
-    expect(r2.status).toBe(200);
+
+    // Bob's final vote auto-closes (version 5) and emits exactly ONE wakeup.
+    const bobRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders('srv_peer', peerToken),
+      body: JSON.stringify({ voterSessionKey: 'deck_beta_brain', optionIndex: 0 }),
+    });
+    expect(bobRes.status).toBe(200);
 
     const finalVote = ((await (await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}`, { headers: webHeaders() })).json()) as { vote: QuickCollabVoteRecord }).vote;
     expect(finalVote.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
-    expect(finalVote.version).toBe(4);
+    expect(finalVote.version).toBe(5);
+    expect(finalVote.tally.totalVotes).toBe(3);
     expect(finalVote.winnerIndex).toBe(1);
     expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote.id))).toHaveLength(1);
 
@@ -822,7 +851,7 @@ describe('quick-collab votes API', () => {
       body: JSON.stringify({}),
     });
     expect(closeAgain.status).toBe(200);
-    expect(((await closeAgain.json()) as { vote: QuickCollabVoteRecord }).vote.version).toBe(4);
+    expect(((await closeAgain.json()) as { vote: QuickCollabVoteRecord }).vote.version).toBe(5);
     expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote.id))).toHaveLength(1);
 
     // Cross-pod notify helper delivers the stored versioned frame locally.
@@ -830,7 +859,7 @@ describe('quick-collab votes API', () => {
     daemonFrames.length = 0;
     expect(await deliverQuickCollabVoteUpdatedOnPod(fake.db, vote.id, 'srv_host')).toBe(true);
     expect(browserFrames).toHaveLength(1);
-    expect((browserFrames[0] as { vote: QuickCollabVoteRecord }).vote.version).toBe(4);
+    expect((browserFrames[0] as { vote: QuickCollabVoteRecord }).vote.version).toBe(5);
     expect(daemonFrames).toHaveLength(1);
   });
 
