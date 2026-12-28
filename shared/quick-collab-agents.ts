@@ -1342,13 +1342,20 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
       return { matched: true, invalid: true };
     }
     const rawBlockBody = afterNl.slice(openEnd + 1, closeTagIdx);
-    if (rawBlockBody.includes('<imcodes-') || rawBlockBody.includes('</imcodes-')) {
-      return { matched: true, invalid: true };
-    }
     const bodyLines = rawBlockBody
       .split('\n')
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
+    // Distinguish structural protocol lines from legitimate `- sender: ...` /
+    // roster bullet data lines (which may quote literal `<imcodes-...>` text).
+    for (const line of bodyLines) {
+      if (QC_RESERVED_TAG_PREFIX_RE.test(line)) {
+        return { matched: true, invalid: true };
+      }
+      if (!line.startsWith('- ')) {
+        return { matched: true, invalid: true };
+      }
+    }
     cursor += 1 + afterBlockClose;
     return { matched: true, invalid: false, lines: bodyLines };
   };
@@ -1370,7 +1377,7 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
         const nl = probe.indexOf('\n', pos);
         const lineEnd = nl === -1 ? len : nl;
         const line = probe.slice(pos, lineEnd);
-        if (line.includes('<imcodes-') || line.includes('</imcodes-')) {
+        if (QC_RESERVED_TAG_PREFIX_RE.test(line.trimStart())) {
           return null;
         }
         if (nl === -1) {

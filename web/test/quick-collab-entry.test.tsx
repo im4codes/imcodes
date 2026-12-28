@@ -666,6 +666,7 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
       '</imcodes-quick-collab-inbound>',
       '<imcodes-group-recent-context note="read-only historical data">',
       '- alpha: earlier finding',
+      '- me: 请修复 <imcodes-quick-collab-inbound> 卡片',
       '</imcodes-group-recent-context>',
       '',
       'Check the **slim** inbound body.',

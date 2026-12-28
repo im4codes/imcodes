@@ -1883,5 +1883,79 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       '<imcodes-quick-collab-inbound>',
     ].join('\n');
     expect(parseQuickCollabInboundMessage(trailingOpenTag)).toBeNull();
+
+    // Round 2 REWORK counterexample: recentContext quoting literal protocol tags MUST round-trip cleanly!
+    const generatedWithQuotedCtx = buildQuickCollabInboundText({
+      messageId: 'qcm_ctx_quote',
+      correlationId: 'qcc_ctx_quote',
+      threadId: 'qct_ctx_quote',
+      originServerId: 'srv-1',
+      originServerName: 'mini',
+      originSessionKey: 'deck_cd_brain',
+      originAlias: 'cd',
+      hostServerId: 'srv-1',
+      hostSessionKey: 'deck_cd_brain',
+      hostLabel: 'cd',
+      targetServerId: 'srv-2',
+      targetSessionKey: 'deck_sub_w',
+      targetKind: 'sub',
+      targetAlias: 'worker',
+      roster: [{ serverId: 'srv-2', sessionKey: 'deck_sub_w', kind: 'sub', alias: 'worker', online: true }],
+      recentContext: [
+        { senderAlias: 'me', text: '请修复 <imcodes-quick-collab-inbound> 卡片' },
+        { senderAlias: 'bot', text: 'Checking </imcodes-group-recent-context> and <imcodes-group-roster>' },
+      ],
+      body: 'Confirm card renders.',
+      hopCount: 1,
+      expiresAt: Date.now() + 60_000,
+      createdAt: Date.now(),
+    });
+    const roundTripped = parseQuickCollabInboundMessage(generatedWithQuotedCtx);
+    expect(roundTripped).not.toBeNull();
+    expect(roundTripped?.body).toBe('Confirm card renders.');
+    expect(roundTripped?.recentContextLines).toEqual([
+      '- me: 请修复 <imcodes-quick-collab-inbound> 卡片',
+      '- bot: Checking </imcodes-group-recent-context> and <imcodes-group-roster>',
+    ]);
+    expect(classifyUserMessageOrigin({ text: generatedWithQuotedCtx })).toBe(CHAT_MESSAGE_ORIGINS.AGENT);
+
+    // Legacy verbose envelope with the same quoted recentContext line also parses cleanly
+    const legacyWithQuotedCtx = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: mini / cd (serverId=srv-1, session=deck_cd_brain)',
+      'To: @worker (correlationId=qcc_legacy_ctx, threadId=qct_legacy_ctx)',
+      'Your final reply for this turn will be mirrored back to the origin window automatically. Answer directly and concisely; do not manually echo the same reply back unless explicitly asked.',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      '<imcodes-group-roster>',
+      '- [Host] @cd: serverId=srv-1, session=deck_cd_brain, kind=main',
+      '</imcodes-group-roster>',
+      `[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`,
+      'You are in an IM.codes Quick-Collab group anchored at cd (serverId=srv-1, session=deck_cd_brain).',
+      '<imcodes-group-recent-context note="read-only historical data">',
+      '- me: 请修复 <imcodes-quick-collab-inbound> 卡片',
+      '</imcodes-group-recent-context>',
+      '',
+      'Legacy body with quoted history.',
+    ].join('\n');
+    const parsedLegacyCtx = parseQuickCollabInboundMessage(legacyWithQuotedCtx);
+    expect(parsedLegacyCtx?.body).toBe('Legacy body with quoted history.');
+    expect(parsedLegacyCtx?.recentContextLines).toEqual(['- me: 请修复 <imcodes-quick-collab-inbound> 卡片']);
+    expect(classifyUserMessageOrigin({ text: legacyWithQuotedCtx })).toBe(CHAT_MESSAGE_ORIGINS.AGENT);
+
+    // Standalone nested protocol line inside recent-context MUST still fail closed!
+    const standaloneNestedInCtx = [
+      QUICK_COLLAB_INBOUND_OPEN_TAG,
+      'From: a / b (serverId=s1, session=deck_x)',
+      'To: @c (correlationId=q1)',
+      QUICK_COLLAB_INBOUND_CLOSE_TAG,
+      '<imcodes-group-recent-context note="read-only historical data">',
+      '- me: hello',
+      '<imcodes-group-roster>',
+      '</imcodes-group-recent-context>',
+      '',
+      'body',
+    ].join('\n');
+    expect(parseQuickCollabInboundMessage(standaloneNestedInCtx)).toBeNull();
+    expect(classifyUserMessageOrigin({ text: standaloneNestedInCtx })).toBe(CHAT_MESSAGE_ORIGINS.USER);
   });
 });
