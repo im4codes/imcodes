@@ -20,8 +20,11 @@ import {
   type QuickCollabCandidatesResponse,
 } from '@shared/quick-collab-agents.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
+import { SESSION_IDENTITY_SCOPES } from '@shared/session-identity.js';
 import { listQuickCollabCandidates } from '../api/quick-collab.js';
 import type { AddQuickCollabAgentInput, UpdateQuickCollabAgentInput } from '../api/quick-collab.js';
+import type { WsClient } from '../ws-client.js';
+import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 
 type AddTab = 'currentSubs' | 'sameServer' | 'remoteServers';
 
@@ -33,6 +36,7 @@ export interface QuickCollabAgentsModalProps {
   accountUserId?: string | null;
   relayOrigin?: string | null;
   relayCacheScope?: string | null;
+  ws?: WsClient | null;
   agents: QuickCollabAgentDto[];
   loading?: boolean;
   onClose: () => void;
@@ -78,11 +82,35 @@ function candidateMatchesWithoutServer(c: QuickCollabCandidateSession, needle: s
   );
 }
 
+const RAW_MAIN_SESSION_KEY_RE = /^deck_(.+)_brain$/;
+const QUICK_COLLAB_IDENTITY_SCOPES = [SESSION_IDENTITY_SCOPES.SESSION] as const;
+
+function formatMainDisplayLabel(
+  sessionKey: string | null | undefined,
+  sessionLabel?: string | null,
+  projectName?: string | null,
+): string {
+  const cleanLabel = sessionLabel?.trim();
+  if (cleanLabel && !cleanLabel.startsWith('deck_sub_') && !RAW_MAIN_SESSION_KEY_RE.test(cleanLabel)) {
+    return cleanLabel;
+  }
+  const cleanProject = projectName?.trim();
+  if (cleanProject) return cleanProject;
+  const cleanKey = sessionKey?.trim() ?? '';
+  const match = !cleanKey.startsWith('deck_sub_') ? RAW_MAIN_SESSION_KEY_RE.exec(cleanKey) : null;
+  if (match?.[1]) return match[1];
+  return cleanKey;
+}
+
 function formatAgentSubtitle(a: QuickCollabAgentDto): string {
   if (a.targetKind === QUICK_COLLAB_TARGET_KINDS.SUB) {
-    return `${a.serverName} · ${a.parentSession ?? a.projectName ?? ''} · ${a.subLabel ?? a.targetSessionKey}`.replace(/\s*·\s*·\s*/g, ' · ');
+    const parentDisplay = formatMainDisplayLabel(a.parentSession, a.sessionLabel, a.projectName);
+    return [a.serverName, parentDisplay, a.subLabel?.trim() || a.targetSessionKey]
+      .filter((part): part is string => Boolean(part))
+      .join(' · ');
   }
-  return `${a.serverName} · ${a.sessionLabel ?? a.projectName ?? a.targetSessionKey}`;
+  const mainDisplay = formatMainDisplayLabel(a.targetSessionKey, a.sessionLabel, a.projectName);
+  return `${a.serverName} · ${mainDisplay}`;
 }
 
 export function QuickCollabAgentsModal({
@@ -93,6 +121,7 @@ export function QuickCollabAgentsModal({
   accountUserId,
   relayOrigin = null,
   relayCacheScope = null,
+  ws = null,
   agents,
   loading = false,
   onClose,
@@ -121,6 +150,7 @@ export function QuickCollabAgentsModal({
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [identityAgent, setIdentityAgent] = useState<QuickCollabAgentDto | null>(null);
 
   const scopeKey = `${relayCacheScope ?? relayOrigin ?? ''}\0${accountScope ?? ''}\0${accountUserId ?? ''}\0${hostServerId}\0${hostSessionKey}`;
   const scopeKeyRef = useRef(scopeKey);
@@ -156,6 +186,7 @@ export function QuickCollabAgentsModal({
     if (!open) return;
     setSearch('');
     setEditingId(null);
+    setIdentityAgent(null);
     setAliasDraft({});
     setCandidates({ currentSubs: [], sameServer: [], remoteServers: [] });
     setErrorMsg(null);
@@ -164,17 +195,28 @@ export function QuickCollabAgentsModal({
   }, [open, loadCandidates]);
 
   useEffect(() => {
+    if (!open || !identityAgent) return;
+    if (!agents.some((a) => a.id === identityAgent.id)) {
+      setIdentityAgent(null);
+    }
+  }, [agents, identityAgent, open]);
+
+  useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        if (identityAgent) {
+          setIdentityAgent(null);
+        } else {
+          onClose();
+        }
       }
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
+  }, [open, identityAgent, onClose]);
 
   const pinnedKeySet = useMemo(
     () => new Set(agents.map((a) => `${a.targetServerId}\0${a.targetSessionKey}`)),
@@ -497,6 +539,16 @@ export function QuickCollabAgentsModal({
                           <button
                             type="button"
                             class="quick-collab-btn"
+                            disabled={a.missing || isBusy}
+                            title={t('quick_collab.identity_title', { target: a.effectiveAlias })}
+                            data-testid={`quick-collab-identity-btn-${a.id}`}
+                            onClick={() => setIdentityAgent(a)}
+                          >
+                            {t('quick_collab.identity')}
+                          </button>
+                          <button
+                            type="button"
+                            class="quick-collab-btn"
                             disabled={isBusy}
                             data-testid={`quick-collab-rename-btn-${a.id}`}
                             onClick={() => {
@@ -678,6 +730,48 @@ export function QuickCollabAgentsModal({
           </section>
         </div>
       </div>
+      {identityAgent && (
+        <div
+          class="quick-collab-modal-backdrop quick-collab-identity-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('quick_collab.identity_modal_title', { target: identityAgent.effectiveAlias })}
+          data-testid="quick-collab-identity-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIdentityAgent(null);
+          }}
+        >
+          <div class="quick-collab-modal-card quick-collab-identity-card">
+            <header class="quick-collab-modal-header">
+              <div class="quick-collab-modal-title-wrap quick-collab-identity-title-wrap">
+                <h2 class="quick-collab-modal-title">
+                  {t('quick_collab.identity_modal_title', { target: identityAgent.effectiveAlias })}
+                </h2>
+                <div class="quick-collab-identity-sub">{formatAgentSubtitle(identityAgent)}</div>
+              </div>
+              <button
+                type="button"
+                class="quick-collab-close-btn"
+                aria-label={t('common.close')}
+                data-testid="quick-collab-identity-close-btn"
+                onClick={() => setIdentityAgent(null)}
+              >
+                ✕
+              </button>
+            </header>
+            <div class="quick-collab-modal-body">
+              <SessionIdentityTabs
+                serverId={identityAgent.targetServerId}
+                sessionName={identityAgent.targetSessionKey}
+                projectKey={identityAgent.projectName ?? undefined}
+                ws={identityAgent.targetServerId === hostServerId ? (ws ?? null) : null}
+                accountUserId={accountUserId}
+                scopes={QUICK_COLLAB_IDENTITY_SCOPES}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 

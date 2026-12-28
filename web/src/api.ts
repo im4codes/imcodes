@@ -1600,6 +1600,8 @@ export interface SessionIdentityAccessContext {
   serverId: string;
   /** Omitted before the session exists (new-session dialog). */
   sessionName?: string;
+  /** Explicit companion/account scope when invoked from a multi-account window. */
+  accountUserId?: string | null;
 }
 
 /**
@@ -1642,7 +1644,10 @@ export async function fetchSessionIdentityProfile(
     canonicalProject?: boolean;
   }>(
     sessionIdentityQuery(scope, scopeKey, context, localOnly),
-    { cache: 'no-store' },
+    {
+      cache: 'no-store',
+      ...(context?.accountUserId !== undefined ? { accountUserId: context.accountUserId } : {}),
+    },
   );
   const canonicalMeta = typeof response.canonicalProject === 'boolean'
     ? { canonicalProject: response.canonicalProject }
@@ -1674,6 +1679,7 @@ export async function saveSessionIdentityProfile(input: {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
+    ...(context?.accountUserId !== undefined ? { accountUserId: context.accountUserId } : {}),
   });
   return response.profile;
 }
@@ -1686,6 +1692,7 @@ export async function clearSessionIdentityProfile(
 ): Promise<boolean> {
   const response = await apiFetch<{ deleted: boolean }>(sessionIdentityQuery(scope, scopeKey, context, localOnly), {
     method: 'DELETE',
+    ...(context?.accountUserId !== undefined ? { accountUserId: context.accountUserId } : {}),
   });
   return response.deleted;
 }

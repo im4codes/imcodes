@@ -7367,9 +7367,9 @@
     "downloadFailed": "下载失败"
   },
   "quick_collab": {
-    "trigger_title": "快速协作智能体",
+    "trigger_title": "快速协作智能体 (跨项目, 跨服务器)",
     "trigger_aria": "快速协作智能体（{{count}}）",
-    "modal_title": "快速协作智能体",
+    "modal_title": "快速协作智能体 (跨项目, 跨服务器)",
     "pinned_section": "当前窗口已添加",
     "pinned_empty": "还没有添加快速协作智能体，请在下方添加。",
     "add_section": "添加智能体",
@@ -7383,6 +7383,9 @@
     "other_sub_sessions_count": "其他子会话 ({{count}})",
     "add": "添加",
     "added": "已添加",
+    "identity": "身份",
+    "identity_title": "设置 @{{target}} 的会话级身份",
+    "identity_modal_title": "会话身份 · @{{target}}",
     "rename": "改名",
     "remove": "移除",
     "online": "在线",

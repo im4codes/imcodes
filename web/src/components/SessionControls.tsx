@@ -21263,6 +21263,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         {...(quickCollabExplicitAccountUserId !== undefined ? { accountUserId: quickCollabExplicitAccountUserId } : {})}
         relayOrigin={quickCollabExternalRelayOrigin}
         relayCacheScope={quickCollabRelayCacheScope}
+        ws={ws}
         agents={quickCollab.agents}
         loading={quickCollab.loading}
         onClose={() => setQuickCollabModalOpen(false)}

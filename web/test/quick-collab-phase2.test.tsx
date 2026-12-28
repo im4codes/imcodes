@@ -10,6 +10,12 @@ import {
   type QuickCollabAgentDto,
   type QuickCollabCandidatesResponse,
 } from '@shared/quick-collab-agents.js';
+import { SESSION_IDENTITY_WS } from '@shared/session-identity-ws.js';
+import {
+  DIRECT_FILE_TRANSFER_LEASE_CAPABILITY,
+  DIRECT_FILE_TRANSFER_PREVIEW_DOWNLOAD_CAPABILITY,
+  DIRECT_FILE_TRANSFER_UPLOAD_RECOVERY_CAPABILITY,
+} from '@shared/direct-file-transfer.js';
 import enLocale from '../src/i18n/locales/en.json';
 import zhCNLocale from '../src/i18n/locales/zh-CN.json';
 import zhTWLocale from '../src/i18n/locales/zh-TW.json';
@@ -748,5 +754,252 @@ describe('Quick-Collab Phase 2', () => {
     expect(remOrphan.textContent).toContain('Sub');
     expect(remOrphan.textContent).not.toContain('Main');
     expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_rem_other')).toBeNull();
+  });
+
+  it('QuickCollabAgentsModal hides raw deck_<project>_brain labels in subtitles, preserves canonical jump keys, and opens session-only Identity modal with cross-server ws isolation', async () => {
+    const emptyCandidates: QuickCollabCandidatesResponse = {
+      currentSubs: [],
+      sameServer: [],
+      remoteServers: [],
+    };
+    const fetchCalls: Array<{ url: string; method: string; body?: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      fetchCalls.push({ url, method, ...(typeof init?.body === 'string' ? { body: init.body } : {}) });
+      if (url.includes('/quick-collab/candidates')) {
+        return new Response(JSON.stringify(emptyCandidates), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/identity')) {
+        if (method === 'PUT') {
+          const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+          return new Response(JSON.stringify({
+            profile: {
+              scope: parsed.scope ?? 'session',
+              scopeKey: parsed.scopeKey ?? '',
+              content: parsed.content ?? '',
+              contentHash: 'h1',
+              revision: 2,
+              updatedAt: 2000,
+              source: 'web',
+            },
+          }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'DELETE') {
+          return new Response(JSON.stringify({ deleted: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({
+          profile: {
+            scope: 'session',
+            scopeKey: 'srv:key',
+            content: 'Existing session identity',
+            contentHash: 'h0',
+            revision: 1,
+            updatedAt: 1000,
+            source: 'web',
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+
+    const subWithLabel = makeAgent({
+      id: 'qca_sub_label',
+      targetServerId: 'srv-host',
+      targetSessionKey: 'deck_sub_ag1',
+      targetKind: 'sub',
+      serverName: 'server',
+      sessionLabel: 'MyLabel',
+      projectName: 'cd',
+      subLabel: 'Ag1',
+      parentSession: 'deck_cd_brain',
+      effectiveAlias: 'Ag1',
+    });
+    const subNoLabel = makeAgent({
+      id: 'qca_sub_nolabel',
+      targetServerId: 'srv-remote',
+      targetSessionKey: 'deck_sub_ag2',
+      targetKind: 'sub',
+      serverName: 'remote',
+      sessionLabel: null,
+      projectName: 'cd',
+      subLabel: 'Ag2',
+      parentSession: 'deck_cd_brain',
+      effectiveAlias: 'Ag2',
+    });
+    const subRawFallback = makeAgent({
+      id: 'qca_sub_raw',
+      targetServerId: 'srv-remote',
+      targetSessionKey: 'deck_sub_ag3',
+      targetKind: 'sub',
+      serverName: 'remote',
+      sessionLabel: 'deck_cd_brain',
+      projectName: null,
+      subLabel: 'Ag3',
+      parentSession: 'deck_cd_brain',
+      effectiveAlias: 'Ag3',
+    });
+    const mainRaw = makeAgent({
+      id: 'qca_main_raw',
+      targetServerId: 'srv-remote',
+      targetSessionKey: 'deck_cd_brain',
+      targetKind: 'main',
+      serverName: 'remote',
+      sessionLabel: 'deck_cd_brain',
+      projectName: null,
+      subLabel: null,
+      parentSession: null,
+      effectiveAlias: 'CdMain',
+    });
+    const missingAgent = makeAgent({
+      id: 'qca_missing',
+      targetServerId: 'srv-remote',
+      targetSessionKey: 'deck_sub_gone',
+      targetKind: 'sub',
+      missing: true,
+      effectiveAlias: 'Gone',
+    });
+
+    const onJump = vi.fn();
+    const onClose = vi.fn();
+    const wsSend = vi.fn();
+    vi.stubGlobal('RTCPeerConnection', class MockRTCPeerConnection {});
+    const ws = {
+      connected: true,
+      send: wsSend,
+      onMessage: vi.fn(() => () => {}),
+      getDaemonCapabilitySnapshot: () => ({
+        capabilities: [
+          DIRECT_FILE_TRANSFER_LEASE_CAPABILITY,
+          DIRECT_FILE_TRANSFER_UPLOAD_RECOVERY_CAPABILITY,
+          DIRECT_FILE_TRANSFER_PREVIEW_DOWNLOAD_CAPABILITY,
+        ],
+      }),
+    } as never;
+
+    const { rerender } = render(
+      <QuickCollabAgentsModal
+        open={true}
+        hostServerId="srv-host"
+        hostSessionKey="deck_app_brain"
+        ws={ws}
+        agents={[subWithLabel, subNoLabel, subRawFallback, mainRaw, missingAgent]}
+        onClose={onClose}
+        onAdd={vi.fn(async () => null)}
+        onUpdate={vi.fn(async () => null)}
+        onRemove={vi.fn(async () => true)}
+        onJump={onJump}
+      />,
+    );
+
+    // Header renders cross-project / cross-server title
+    const modal = screen.getByTestId('quick-collab-modal');
+    expect(modal.textContent).toContain('Quick-Collab Agents (Cross-Project, Cross-Server)');
+
+    // Subtitles never leak raw deck_cd_brain
+    expect(screen.getByTestId('quick-collab-pinned-qca_sub_label').textContent).toContain('server · MyLabel · Ag1');
+    expect(screen.getByTestId('quick-collab-pinned-qca_sub_nolabel').textContent).toContain('remote · cd · Ag2');
+    expect(screen.getByTestId('quick-collab-pinned-qca_sub_raw').textContent).toContain('remote · cd · Ag3');
+    expect(screen.getByTestId('quick-collab-pinned-qca_main_raw').textContent).toContain('remote · cd');
+    expect(screen.getByTestId('quick-collab-pinned-list').textContent).not.toContain('deck_cd_brain');
+
+    // Clicking jump still preserves canonical targetSessionKey
+    const mainJump = screen.getByTestId('quick-collab-pinned-qca_main_raw').querySelector('.quick-collab-pinned-jump')!;
+    fireEvent.click(mainJump);
+    expect(onJump).toHaveBeenCalledWith(expect.objectContaining({
+      serverId: 'srv-remote',
+      sessionName: 'deck_cd_brain',
+    }));
+
+    // Missing peer disables Identity button
+    const missingBtn = screen.getByTestId('quick-collab-identity-btn-qca_missing') as HTMLButtonElement;
+    expect(missingBtn.disabled).toBe(true);
+
+    // Open Identity sub-modal for CROSS-SERVER peer: must NOT touch host ws
+    fetchCalls.length = 0;
+    wsSend.mockClear();
+    fireEvent.click(screen.getByTestId('quick-collab-identity-btn-qca_sub_nolabel'));
+    const idModal = screen.getByTestId('quick-collab-identity-modal');
+    expect(idModal.querySelector('[role="tablist"]')).toBeNull();
+    expect(idModal.textContent).toContain('remote · cd · Ag2');
+
+    await waitFor(() => {
+      const identityGets = fetchCalls.filter((c) => c.url.includes('/identity') && c.method === 'GET');
+      expect(identityGets).toHaveLength(1);
+      expect(identityGets[0]!.url).toContain('/api/server/srv-remote/sessions/deck_sub_ag2/identity?scope=session');
+    });
+    expect(fetchCalls.some((c) => /scope=(user|project|pair)/.test(c.url))).toBe(false);
+    expect(wsSend).not.toHaveBeenCalled();
+
+    // Parent re-render with updated agents array must NOT re-fetch scope=session
+    rerender(
+      <QuickCollabAgentsModal
+        open={true}
+        hostServerId="srv-host"
+        hostSessionKey="deck_app_brain"
+        ws={ws}
+        agents={[subWithLabel, { ...subNoLabel, online: false }, subRawFallback, mainRaw, missingAgent]}
+        onClose={onClose}
+        onAdd={vi.fn(async () => null)}
+        onUpdate={vi.fn(async () => null)}
+        onRemove={vi.fn(async () => true)}
+        onJump={onJump}
+      />,
+    );
+    await waitFor(() => {
+      const textarea = idModal.querySelector('textarea') as HTMLTextAreaElement;
+      expect(textarea.value).toBe('Existing session identity');
+    });
+    expect(fetchCalls.filter((c) => c.url.includes('/identity') && c.method === 'GET')).toHaveLength(1);
+
+    // Save on cross-server peer uses PUT to targetServerId and does NOT send refresh on host ws
+    const textarea = idModal.querySelector('textarea') as HTMLTextAreaElement;
+    fireEvent.input(textarea, { target: { value: 'Updated remote rule' } });
+    fireEvent.click(screen.getByText('Apply identity'));
+    await waitFor(() => {
+      const putCall = fetchCalls.find((c) => c.method === 'PUT' && c.url.includes('/api/server/srv-remote/sessions/deck_sub_ag2/identity'));
+      expect(putCall).toBeTruthy();
+      expect(JSON.parse(putCall!.body!)).toMatchObject({ scope: 'session', content: 'Updated remote rule' });
+    });
+    expect(wsSend).not.toHaveBeenCalled();
+
+    // Clear on cross-server peer uses DELETE to targetServerId and does NOT touch host ws
+    fireEvent.click(screen.getByText('Clear identity'));
+    fireEvent.click(screen.getByText('Apply identity'));
+    await waitFor(() => {
+      expect(fetchCalls.some((c) => c.method === 'DELETE' && c.url.includes('/api/server/srv-remote/sessions/deck_sub_ag2/identity?scope=session'))).toBe(true);
+    });
+    expect(wsSend).not.toHaveBeenCalled();
+
+    // Escape closes ONLY the identity sub-modal, leaving quick-collab-modal open
+    onClose.mockClear();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('quick-collab-identity-modal')).toBeNull();
+    expect(screen.getByTestId('quick-collab-modal')).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Open Identity sub-modal for SAME-SERVER peer: passes host ws (direct resolve sent on host ws)
+    wsSend.mockClear();
+    fireEvent.click(screen.getByTestId('quick-collab-identity-btn-qca_sub_label'));
+    await waitFor(() => {
+      expect(wsSend).toHaveBeenCalledWith(expect.objectContaining({
+        type: SESSION_IDENTITY_WS.RESOLVE_QUERY,
+        scope: 'session',
+        sessionName: 'deck_sub_ag1',
+      }));
+    });
+
+    // Escape twice closes sub-modal first, then outer modal
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('quick-collab-identity-modal')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

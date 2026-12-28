@@ -1894,6 +1894,17 @@ html[data-theme="light"] .chat-quick-collab-inbound-all {
   color: #92400e;
 }
 
+html[data-theme="light"] .quick-collab-identity-card {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg, 0 20px 50px rgba(15, 23, 42, 0.18));
+}
+
+html[data-theme="light"] .quick-collab-identity-sub {
+  color: var(--light-text-secondary);
+}
+
 /* Inline Task-Pair event cards, status panel & hover preview */
 html[data-theme="light"] .task-pair-event-card,
 html[data-theme="light"] .task-pair-status-panel,

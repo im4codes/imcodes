@@ -7367,9 +7367,9 @@
     "downloadFailed": "Download failed"
   },
   "quick_collab": {
-    "trigger_title": "Quick-Collab Agents",
+    "trigger_title": "Quick-Collab Agents (Cross-Project, Cross-Server)",
     "trigger_aria": "Quick-Collab Agents ({{count}})",
-    "modal_title": "Quick-Collab Agents",
+    "modal_title": "Quick-Collab Agents (Cross-Project, Cross-Server)",
     "pinned_section": "Pinned in this window",
     "pinned_empty": "No quick-collab agents yet. Add one below.",
     "add_section": "Add agent",
@@ -7421,6 +7421,9 @@
     "detail_thread_id": "Thread ID",
     "detail_host": "Host",
     "detail_roster": "Group roster",
-    "detail_recent_context": "Recent context"
+    "detail_recent_context": "Recent context",
+    "identity": "Identity",
+    "identity_title": "Edit session identity for @{{target}}",
+    "identity_modal_title": "Session Identity · @{{target}}"
   }
 }

@@ -7367,9 +7367,9 @@
     "downloadFailed": "ダウンロードに失敗しました"
   },
   "quick_collab": {
-    "trigger_title": "クイック連携エージェント",
+    "trigger_title": "クイック連携エージェント（プロジェクト横断・サーバー横断）",
     "trigger_aria": "クイック連携エージェント（{{count}}）",
-    "modal_title": "クイック連携エージェント",
+    "modal_title": "クイック連携エージェント（プロジェクト横断・サーバー横断）",
     "pinned_section": "このウィンドウに追加済み",
     "pinned_empty": "まだ追加されていません。下から追加してください。",
     "add_section": "エージェントを追加",
@@ -7421,6 +7421,9 @@
     "detail_thread_id": "スレッド ID",
     "detail_host": "ホスト",
     "detail_roster": "グループメンバー",
-    "detail_recent_context": "直近の文脈"
+    "detail_recent_context": "直近の文脈",
+    "identity": "アイデンティティ",
+    "identity_title": "@{{target}} のセッション別アイデンティティを編集",
+    "identity_modal_title": "セッションアイデンティティ · @{{target}}"
   }
 }

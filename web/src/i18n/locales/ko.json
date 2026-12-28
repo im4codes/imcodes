@@ -7367,9 +7367,9 @@
     "downloadFailed": "다운로드 실패"
   },
   "quick_collab": {
-    "trigger_title": "빠른 협업 에이전트",
+    "trigger_title": "빠른 협업 에이전트 (프로젝트 간, 서버 간)",
     "trigger_aria": "빠른 협업 에이전트 ({{count}})",
-    "modal_title": "빠른 협업 에이전트",
+    "modal_title": "빠른 협업 에이전트 (프로젝트 간, 서버 간)",
     "pinned_section": "이 창에 추가됨",
     "pinned_empty": "아직 빠른 협업 에이전트가 없습니다. 아래에서 추가하세요.",
     "add_section": "에이전트 추가",
@@ -7421,6 +7421,9 @@
     "detail_thread_id": "스레드 ID",
     "detail_host": "호스트",
     "detail_roster": "그룹 구성원",
-    "detail_recent_context": "최근 맥락"
+    "detail_recent_context": "최근 맥락",
+    "identity": "정체성",
+    "identity_title": "@{{target}}의 세션별 정체성 설정",
+    "identity_modal_title": "세션 정체성 · @{{target}}"
   }
 }

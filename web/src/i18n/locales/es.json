@@ -7367,9 +7367,9 @@
     "downloadFailed": "Error al descargar"
   },
   "quick_collab": {
-    "trigger_title": "Agentes de colaboración rápida",
+    "trigger_title": "Agentes de colaboración rápida (Entre proyectos, entre servidores)",
     "trigger_aria": "Agentes de colaboración rápida ({{count}})",
-    "modal_title": "Agentes de colaboración rápida",
+    "modal_title": "Agentes de colaboración rápida (Entre proyectos, entre servidores)",
     "pinned_section": "Fijados en esta ventana",
     "pinned_empty": "Aún no hay agentes fijados. Añade uno abajo.",
     "add_section": "Añadir agente",
@@ -7421,6 +7421,9 @@
     "detail_thread_id": "ID de hilo",
     "detail_host": "Anfitrión",
     "detail_roster": "Lista del grupo",
-    "detail_recent_context": "Contexto reciente"
+    "detail_recent_context": "Contexto reciente",
+    "identity": "Identidad",
+    "identity_title": "Editar identidad de sesión de @{{target}}",
+    "identity_modal_title": "Identidad de sesión · @{{target}}"
   }
 }

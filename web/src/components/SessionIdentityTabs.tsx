@@ -51,6 +51,8 @@ export function SessionIdentityTabs({
   projectKey,
   pairTaskId,
   ws,
+  accountUserId,
+  scopes,
   pendingSessionIdentity,
   onPendingSessionIdentityChange,
   disabled = false,
@@ -60,12 +62,30 @@ export function SessionIdentityTabs({
   projectKey?: string;
   pairTaskId?: string;
   ws?: WsClient | null;
+  accountUserId?: string | null;
+  scopes?: readonly SessionSettingIdentityScope[];
   pendingSessionIdentity?: string;
   onPendingSessionIdentityChange?: (content: string, sourceFile: string) => void;
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
-  const [activeScope, setActiveScope] = useState<SessionSettingIdentityScope>(SESSION_IDENTITY_SCOPES.SESSION);
+  const enabledScopesKey = scopes && scopes.length > 0
+    ? scopes.join(',')
+    : '';
+  const enabledScopes: readonly SessionSettingIdentityScope[] = useMemo(
+    () => (enabledScopesKey
+      ? (enabledScopesKey.split(',') as SessionSettingIdentityScope[])
+      : SESSION_SETTING_IDENTITY_SCOPES),
+    [enabledScopesKey],
+  );
+  const [activeScope, setActiveScope] = useState<SessionSettingIdentityScope>(
+    () => (scopes && scopes.length > 0 ? scopes[0]! : SESSION_IDENTITY_SCOPES.SESSION),
+  );
+  useEffect(() => {
+    if (!enabledScopes.includes(activeScope)) {
+      setActiveScope(enabledScopes[0]!);
+    }
+  }, [activeScope, enabledScopes, enabledScopesKey]);
   const [projectMode, setProjectMode] = useState<'cloud' | 'local'>('cloud');
   const [serverCanonicalProject, setServerCanonicalProject] = useState<boolean | null>(null);
   const [drafts, setDrafts] = useState<Record<SessionSettingIdentityScope, Draft>>({
@@ -107,7 +127,11 @@ export function SessionIdentityTabs({
     pair: effectivePairTaskId,
     session: sessionName ? sessionIdentitySessionKey(serverId, sessionName) : '',
   }), [effectivePairTaskId, projectKey, serverId, sessionName]);
-  const accessContext = useMemo(() => (sessionName ? { serverId, sessionName } : { serverId }), [serverId, sessionName]);
+  const accessContext = useMemo(() => ({
+    serverId,
+    ...(sessionName ? { sessionName } : {}),
+    ...(accountUserId !== undefined ? { accountUserId } : {}),
+  }), [accountUserId, serverId, sessionName]);
 
   const effectiveScopeKey = (scope: SessionSettingIdentityScope) => resolvedScopeKeys[scope] || scopeKey[scope];
 
@@ -133,7 +157,7 @@ export function SessionIdentityTabs({
     setServerCanonicalProject(null);
     setLocalProjectDraft(emptyDraft());
     setRemoteUpdatedSlots(emptyRemoteUpdated());
-    void Promise.all(SESSION_SETTING_IDENTITY_SCOPES.map(async (scope) => {
+    void Promise.all(enabledScopes.map(async (scope) => {
       const key = scopeKey[scope];
       const shouldSkipFetch = (scope === SESSION_IDENTITY_SCOPES.SESSION && !sessionName)
         || (scope === SESSION_IDENTITY_SCOPES.PROJECT && !key && !sessionName)
@@ -192,7 +216,7 @@ export function SessionIdentityTabs({
       if (live) setError(reason instanceof Error ? reason.message : String(reason));
     });
     return () => { live = false; };
-  }, [accessContext, scopeKey, sessionName, ws]);
+  }, [accessContext, enabledScopes, enabledScopesKey, scopeKey, sessionName, ws]);
 
   const currentProjectKey = resolvedScopeKeys.project || scopeKey.project;
   const isCanonicalProject: boolean | null = serverCanonicalProject !== null
@@ -435,6 +459,10 @@ export function SessionIdentityTabs({
         targetSlot = SESSION_IDENTITY_SCOPES.SESSION;
       }
       if (!targetSlot) return;
+      const targetScope: SessionSettingIdentityScope = targetSlot === 'project_local'
+        ? SESSION_IDENTITY_SCOPES.PROJECT
+        : targetSlot;
+      if (!enabledScopes.includes(targetScope)) return;
       const activeForce = activeForceRefreshRef.current[targetSlot];
       ++fetchSeqRef.current[targetSlot];
       if (savingSlotRef.current === targetSlot) {
@@ -467,7 +495,7 @@ export function SessionIdentityTabs({
       }
       void refreshSlot(targetSlot, false, explicitTargetKey ? { explicitKey: explicitTargetKey } : undefined);
     });
-  }, [refreshSlot, serverId, sessionName, ws]);
+  }, [enabledScopes, enabledScopesKey, refreshSlot, serverId, sessionName, ws]);
 
   const isLocalProjectMode = activeScope === SESSION_IDENTITY_SCOPES.PROJECT
     && canUseLocalProjectOverride
@@ -667,14 +695,16 @@ export function SessionIdentityTabs({
   return (
     <div class="session-settings-field session-identity-tabs">
       <div class="session-settings-label">{t('session.identityTitle')}</div>
-      <div class="session-identity-tab-list" role="tablist">
-        {SESSION_SETTING_IDENTITY_SCOPES.map((scope) => (
-          <button type="button" role="tab" aria-selected={activeScope === scope} class={activeScope === scope ? 'active' : ''}
-            onClick={() => { setActiveScope(scope); setError(''); }}>
-            {t(`session.identityScope_${scope}`)}
-          </button>
-        ))}
-      </div>
+      {enabledScopes.length > 1 && (
+        <div class="session-identity-tab-list" role="tablist">
+          {enabledScopes.map((scope) => (
+            <button type="button" role="tab" aria-selected={activeScope === scope} class={activeScope === scope ? 'active' : ''}
+              onClick={() => { setActiveScope(scope); setError(''); }}>
+              {t(`session.identityScope_${scope}`)}
+            </button>
+          ))}
+        </div>
+      )}
       <div class="session-settings-help">
         {isLocalProjectMode
           ? t('session.identityHelp_project_local')

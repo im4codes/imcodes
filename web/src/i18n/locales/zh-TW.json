@@ -7367,9 +7367,9 @@
     "downloadFailed": "下載失敗"
   },
   "quick_collab": {
-    "trigger_title": "快速協作智能體",
+    "trigger_title": "快速協作智能體 (跨專案, 跨伺服器)",
     "trigger_aria": "快速協作智能體（{{count}}）",
-    "modal_title": "快速協作智能體",
+    "modal_title": "快速協作智能體 (跨專案, 跨伺服器)",
     "pinned_section": "目前視窗已新增",
     "pinned_empty": "尚未新增快速協作智能體，請在下方新增。",
     "add_section": "新增智能體",
@@ -7383,6 +7383,9 @@
     "other_sub_sessions_count": "其他子會話 ({{count}})",
     "add": "新增",
     "added": "已新增",
+    "identity": "身分",
+    "identity_title": "設定 @{{target}} 的會話級身分",
+    "identity_modal_title": "會話身分 · @{{target}}",
     "rename": "改名",
     "remove": "移除",
     "online": "線上",
