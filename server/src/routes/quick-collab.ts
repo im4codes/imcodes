@@ -1587,6 +1587,7 @@ async function notifyDispatchedWakeupRow(
 export function formatQuickCollabFanInBody(
   rows: ReadonlyArray<Pick<QuickCollabMessageRow, 'target_alias' | 'reply_text'>>,
   reason: 'complete' | 'timeout',
+  originalMessage?: string | null,
 ): { body: string; singleOriginAlias?: string } {
   const maxTotal = QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS;
   const clampExact = (text: string, maxChars: number): string => {
@@ -1597,36 +1598,80 @@ export function formatQuickCollabFanInBody(
   };
   const replied = rows.filter((r) => r.reply_text && r.reply_text.trim().length > 0);
   const pending = rows.filter((r) => !r.reply_text || r.reply_text.trim().length === 0);
+  const trimmedOrig = (originalMessage ?? '').trim();
 
-  // Single-target batch: preserve full MAX_REPLY_CHARS body and carry speaker attribution in originAlias.
+  // Single-target batch: preserve speaker attribution in originAlias.
+  // When originalMessage is omitted, preserve full MAX_REPLY_CHARS reply body for backwards compatibility.
   if (rows.length === 1 && replied.length === 1) {
     const only = replied[0]!;
+    const replyText = only.reply_text!.trim();
+    if (!trimmedOrig) {
+      return {
+        body: clampExact(replyText, maxTotal),
+        singleOriginAlias: only.target_alias,
+      };
+    }
+    const origPrefix = `Original message to @${only.target_alias}: `;
+    const replyPrefix = `\nReply from @${only.target_alias}: `;
+    const fixedLen = [...origPrefix].length + [...replyPrefix].length;
+    const avail = Math.max(0, maxTotal - fixedLen);
+    const origLen = [...trimmedOrig].length;
+    const replyLen = [...replyText].length;
+    let origAlloc = origLen;
+    let replyAlloc = replyLen;
+    if (origLen + replyLen > avail) {
+      // Reserve at least 70% of remaining budget for the reply (or all of it if shorter),
+      // giving unused slack back to the original prompt.
+      const minReplyShare = Math.min(replyLen, Math.ceil(avail * 0.7));
+      const maxOrigShare = Math.max(0, avail - minReplyShare);
+      origAlloc = Math.min(origLen, maxOrigShare);
+      replyAlloc = Math.min(replyLen, avail - origAlloc);
+    }
+    const combined = `${origPrefix}${clampExact(trimmedOrig, origAlloc)}${replyPrefix}${clampExact(replyText, replyAlloc)}`;
     return {
-      body: clampExact(only.reply_text!.trim(), maxTotal),
+      body: [...combined].length > maxTotal ? clampExact(combined, maxTotal) : combined,
       singleOriginAlias: only.target_alias,
     };
   }
 
-  const header = reason === 'timeout'
-    ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
-    : `Fan-in summary (all ${replied.length} replied):`;
+  const targetList = rows.map((r) => `@${r.target_alias}`).join(', ');
+  const origPrefix = trimmedOrig ? `Original message to ${targetList}: ` : '';
+  const header = `${trimmedOrig ? '\n' : ''}${
+    reason === 'timeout'
+      ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
+      : `Fan-in summary (all ${replied.length} replied):`
+  }`;
   const rawFooter = pending.length > 0
     ? `\n- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`
     : '';
   const prefixes = replied.map((r) => `\n- @${r.target_alias}: `);
+  const origPrefixLen = [...origPrefix].length;
   const headerLen = [...header].length;
   const prefixTotalLen = prefixes.reduce((sum, p) => sum + [...p].length, 0);
   const rawFooterLen = [...rawFooter].length;
-  // Reserve full header and all replied member prefixes first so no replied member is dropped.
-  const maxFooterLen = Math.max(0, maxTotal - headerLen - prefixTotalLen - replied.length);
+  // Reserve full header, original prefix, and all replied member prefixes first so no replied member is dropped.
+  const maxFooterLen = Math.max(0, maxTotal - origPrefixLen - headerLen - prefixTotalLen - replied.length);
   const footer = rawFooterLen > maxFooterLen ? clampExact(rawFooter, maxFooterLen) : rawFooter;
-  const fixedLen = headerLen + prefixTotalLen + [...footer].length;
+  const fixedLen = origPrefixLen + headerLen + prefixTotalLen + [...footer].length;
 
   const trimmedReplies = replied.map((r) => r.reply_text!.trim());
   const replyLens = trimmedReplies.map((t) => [...t].length);
-  const allocations = new Array<number>(replied.length).fill(0);
-  let remaining = Math.max(0, maxTotal - fixedLen);
+  const totalAvail = Math.max(0, maxTotal - fixedLen);
+  const origLen = [...trimmedOrig].length;
+  const totalReplyLen = replyLens.reduce((sum, l) => sum + l, 0);
+  let origAlloc = 0;
+  let remaining = totalAvail;
+  if (trimmedOrig) {
+    if (origLen + totalReplyLen <= totalAvail) {
+      origAlloc = origLen;
+    } else {
+      const capWhileCompeting = Math.min(1_000, Math.floor(totalAvail * 0.25));
+      origAlloc = Math.min(origLen, Math.max(0, Math.min(capWhileCompeting, totalAvail - replied.length)));
+    }
+    remaining = Math.max(0, totalAvail - origAlloc);
+  }
 
+  const allocations = new Array<number>(replied.length).fill(0);
   // Water-fill remaining budget across replied members (short replies keep full text; long ones share equally).
   const order = replyLens.map((len, idx) => ({ len, idx })).sort((a, b) => a.len - b.len);
   for (let i = 0; i < order.length; i += 1) {
@@ -1637,8 +1682,17 @@ export function formatQuickCollabFanInBody(
     allocations[idx] = take;
     remaining -= take;
   }
+  // If replies left unused space and the original message was clipped, give the leftover back.
+  if (trimmedOrig && remaining > 0 && origAlloc < origLen) {
+    const extra = Math.min(origLen - origAlloc, remaining);
+    origAlloc += extra;
+  }
 
-  const lines = [header];
+  const lines: string[] = [];
+  if (trimmedOrig) {
+    lines.push(`${origPrefix}${clampExact(trimmedOrig, origAlloc)}`);
+  }
+  lines.push(header);
   for (let i = 0; i < replied.length; i += 1) {
     lines.push(`${prefixes[i]!}${clampExact(trimmedReplies[i]!, allocations[i]!)}`);
   }
@@ -1726,7 +1780,7 @@ async function flushFanInBatch(
 
     const first = rows[0]!;
     const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
-    const formatted = formatQuickCollabFanInBody(rows, reason);
+    const formatted = formatQuickCollabFanInBody(rows, reason, first.body);
 
     const messageId = `qcm_${randomUUID()}`;
     const expiresAt = now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
@@ -3497,6 +3551,13 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
       }
 
       if (shouldHostRelay) {
+        const speakerLabel = fromServerName && fromServerName !== updatedRow.target_alias
+          ? `@${updatedRow.target_alias} (${fromServerName})`
+          : `@${updatedRow.target_alias}`;
+        const hostRelayBody = clampUtf8Chars(
+          `Relay from ${speakerLabel}:\n${replyText}`,
+          QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS,
+        );
         const hostRelayRes = await insertWakeupRowInTx(
           tx,
           {
@@ -3515,7 +3576,7 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
               ? QUICK_COLLAB_TARGET_KINDS.SUB
               : QUICK_COLLAB_TARGET_KINDS.MAIN,
             targetAlias: preloadedThreadCtx.hostLabel,
-            body: replyText,
+            body: hostRelayBody,
             now,
           },
           { threadAlreadyLockedActive: true },

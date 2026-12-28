@@ -381,8 +381,9 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
       QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
     ]);
     expect(emitted[0]!.payload.displayOnly).toBe(true);
+    expect(emitted[0]!.payload.memoryExcluded).toBeUndefined();
     expect(emitted[1]!.payload.displayOnly).toBe(true);
-    expect(emitted[1]!.payload.memoryExcluded).toBe(true);
+    expect(emitted[1]!.payload.memoryExcluded).toBeUndefined();
   });
 
   it('drains offline-queued quick-collab messages on reconnect', async () => {
@@ -684,7 +685,6 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
         messageId: 'qcm_mr1',
         replyText: 'offline reply delivered on reconnect',
         displayOnly: true,
-        memoryExcluded: true,
       },
       meta: { eventId: 'quick-collab-reply:qcm_mr1' },
     });

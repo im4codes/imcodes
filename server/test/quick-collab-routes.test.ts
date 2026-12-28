@@ -2914,7 +2914,7 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(hostRelayDelivers).toHaveLength(1);
     expect(hostRelayDelivers[0].message.batchId).toBe(`host-relay:${betaWakeup.message.messageId}`);
     expect(hostRelayDelivers[0].message.isWakeup).toBe(true);
-    expect(hostRelayDelivers[0].message.body).toBe('diff looks great, no blockers');
+    expect(hostRelayDelivers[0].message.body).toBe('Relay from @beta (linux):\ndiff looks great, no blockers');
 
     // Host responding to host-relay: does NOT emit another host-relay (zero loop)
     framesByServer.clear();
@@ -3082,8 +3082,9 @@ describe('Quick-Collab @Agent server routes', () => {
     ) as any[];
     expect(fullFanIn).toHaveLength(1);
     expect(fullFanIn[0].message.originAlias).toBe('alpha');
-    expect(fullFanIn[0].message.body).toBe(full8000);
-    expect(fullFanIn[0].message.body.endsWith(tail)).toBe(true);
+    expect([...fullFanIn[0].message.body].length).toBeLessThanOrEqual(QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS);
+    expect(fullFanIn[0].message.body).toContain('Original message to @alpha: send 8000 chars');
+    expect(fullFanIn[0].message.body).toContain('Reply from @alpha: MMM');
 
     // 2. Single-target zero-reply timeout (90s) -> late reply at 91s still delivers ONCE via host-relay:
     const singleTimeout = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
@@ -3123,7 +3124,7 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(lateSingle).toHaveLength(1);
     expect(lateSingle[0].message.batchId).toBe(`host-relay:${singleTimeoutJson.results[0].messageId}`);
     expect(lateSingle[0].message.isWakeup).toBe(true);
-    expect(lateSingle[0].message.body).toBe('late reply after 90s timeout');
+    expect(lateSingle[0].message.body).toBe('Relay from @alpha (mini):\nlate reply after 90s timeout');
 
     // 3. Multi-target partial timeout: alpha replied in fan-in, beta arrives late -> only beta delivered via host-relay:
     const multiTimeout = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
@@ -3182,7 +3183,7 @@ describe('Quick-Collab @Agent server routes', () => {
     ) as any[];
     expect(lateBeta).toHaveLength(1);
     expect(lateBeta[0].message.batchId).toBe(`host-relay:${betaMsg.messageId}`);
-    expect(lateBeta[0].message.body).toBe('beta late after partial timeout');
+    expect(lateBeta[0].message.body).toBe('Relay from @beta (linux):\nbeta late after partial timeout');
 
     // 4. Fault injection: if inserting the host-relay row fails inside /mirror-reply, the entire
     //    transaction rolls back (source row stays un-mirrored) so retry creates exactly ONE host relay row.

@@ -151,6 +151,7 @@ import {
   getActiveQuickCollabThreadId,
   prepareQuickCollabHostRosterPreamble,
 } from './quick-collab.js';
+import { prepareQuickCollabHostActivityPreamble } from './quick-collab-host-context.js';
 import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
@@ -7262,6 +7263,10 @@ async function handleSendBound(
         projectName: record?.projectName,
       });
   const hostGroupRosterPreamble = hostGroupRoster?.text;
+  const hostCollabActivity = isControlOrVerbatimCommand
+    ? undefined
+    : prepareQuickCollabHostActivityPreamble(sessionName);
+  const hostCollabActivityPreamble = hostCollabActivity?.text;
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;
@@ -7270,6 +7275,7 @@ async function handleSendBound(
     referencedServersPreamble,
     referencedQuickCollabPreamble,
     hostGroupRosterPreamble,
+    hostCollabActivityPreamble,
     attachmentRetentionPreamble,
   );
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
@@ -7308,6 +7314,7 @@ async function handleSendBound(
     referencedServersPreamble,
     referencedQuickCollabPreamble,
     hostGroupRosterPreamble,
+    hostCollabActivityPreamble,
     preferenceMessagePreamble,
     attachmentRetentionPreamble,
     shouldTrackSupervisionTaskRun && supervisionSnapshot
@@ -7466,6 +7473,7 @@ async function handleSendBound(
       return;
     }
     hostGroupRoster?.commit();
+    hostCollabActivity?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface a user-visible warning when
     // the resend queue overflow drops the oldest entry. Previously the
@@ -7598,6 +7606,7 @@ async function handleSendBound(
       return;
     }
     hostGroupRoster?.commit();
+    hostCollabActivity?.commit();
     authorityBinding.dispatchOutcome = 'queued';
     // N-R3 fix (audit 0419d1ac-1f4) — surface droppedOldest the same way as
     // the no-runtime branch above.
@@ -7846,6 +7855,7 @@ async function handleSendBound(
                 ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
                 : transportRuntime.send(displayText, effectiveId)));
       hostGroupRoster?.commit();
+      hostCollabActivity?.commit();
       authorityBinding.dispatchOutcome = result === 'queued' ? 'queued' : 'sent';
       if (shouldTrackSupervisionTaskRun && supervisionSnapshot) {
         // A busy-turn Append is an extension of the task already being
@@ -7997,7 +8007,10 @@ async function handleSendBound(
     await sendProcessSessionMessage(sessionName, finalText, attachments, {
       onTyped: () => {
         authorityBinding.current?.typed();
-        if (!isVerbatimRequested) hostGroupRoster?.commit();
+        if (!isVerbatimRequested) {
+          hostGroupRoster?.commit();
+          hostCollabActivity?.commit();
+        }
       },
       originalText: displayText,
       ...((processAgentPreamble && !isVerbatimRequested) ? { agentMessagePreamble: processAgentPreamble } : {}),

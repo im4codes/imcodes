@@ -11,18 +11,31 @@ import {
   computeQuickCollabRosterFingerprint,
   parseQuickCollabMirrorPayload,
   resolveQuickCollabMainSessionDisplayName,
-  type QuickCollabAgentDto,
   type QuickCollabAgentsUpdatedFrame,
-  type QuickCollabCandidatesResponse,
   type QuickCollabDeliverFrame,
   type QuickCollabDeliverPayload,
   type QuickCollabMirrorContext,
   type QuickCollabMirrorReplyPayload,
   type QuickCollabOutboundFrame,
   type QuickCollabRosterMember,
-  type QuickCollabSendStatus,
   type QuickCollabThreadClosedFrame,
 } from '../../shared/quick-collab-agents.js';
+import {
+  QuickCollabClientError,
+  callQuickCollabMcpApi,
+  quickCollabMcpAdd,
+  quickCollabMcpList,
+  quickCollabMcpRemove,
+  quickCollabMcpSend,
+} from './quick-collab-mcp-client.js';
+export {
+  QuickCollabClientError,
+  callQuickCollabMcpApi,
+  quickCollabMcpAdd,
+  quickCollabMcpList,
+  quickCollabMcpRemove,
+  quickCollabMcpSend,
+};
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
 import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
@@ -45,6 +58,12 @@ import {
 } from './shared-machine-authority-context.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import type { TimelineEvent } from './timeline-event.js';
+import {
+  __resetQuickCollabHostContextForTests,
+  markQuickCollabHostActivitySeen,
+  recordQuickCollabHostOutbound,
+  recordQuickCollabHostReply,
+} from './quick-collab-host-context.js';
 
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const MAX_SEEN_DELIVERIES = 2_000;
@@ -315,6 +334,7 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   hostRosterRefreshInFlight.clear();
   lastSentHostRosterFingerprint.clear();
   lastSentTargetRosterFingerprint.clear();
+  __resetQuickCollabHostContextForTests();
   ensureQuickCollabResendRestoreHook();
 }
 
@@ -1138,6 +1158,12 @@ export async function deliverQuickCollabPayload(
   }
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
+  if (isSelfHostWakeup) {
+    markQuickCollabHostActivitySeen(target.name, {
+      correlationIds: [payload.correlationId],
+      messageIds: [payload.messageId],
+    });
+  }
   if (includeRoster && targetRosterFp) {
     setBoundedFingerprint(lastSentTargetRosterFingerprint, targetFpKey, targetRosterFp);
   }
@@ -1200,6 +1226,17 @@ export function handleQuickCollabOutboundFrame(
       void refreshQuickCollabHostRosterCache(payload.originSessionKey, deps);
     }
   }
+  const now = (deps?.now ?? Date.now)();
+  recordQuickCollabHostOutbound(
+    payload.originSessionKey,
+    {
+      id: payload.correlationId,
+      targets: payload.targets.map((t) => t.alias || t.sessionKey),
+      body: payload.body,
+      ts: payload.createdAt || now,
+    },
+    now,
+  );
   emitFn(
     payload.originSessionKey,
     QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
@@ -1216,7 +1253,6 @@ export function handleQuickCollabOutboundFrame(
       targets: payload.targets,
       createdAt: payload.createdAt,
       displayOnly: true,
-      memoryExcluded: true,
     },
     {
       source: 'daemon',
@@ -1239,6 +1275,19 @@ export function handleQuickCollabMirrorReplyFrame(
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
   const parsed = parseQuickCollabMirrorPayload((msg as Record<string, unknown>).payload);
   if (!parsed) return false;
+  const now = (deps?.now ?? Date.now)();
+  recordQuickCollabHostReply(
+    parsed.originSessionKey,
+    {
+      id: parsed.messageId,
+      correlationId: parsed.correlationId,
+      fromAlias: parsed.fromAlias,
+      fromServerName: parsed.fromServerName,
+      replyText: parsed.replyText,
+      ts: parsed.createdAt || now,
+    },
+    now,
+  );
   const emitFn = deps?.emitTimeline ?? timelineEmitter.emit.bind(timelineEmitter);
   emitFn(
     parsed.originSessionKey,
@@ -1247,7 +1296,6 @@ export function handleQuickCollabMirrorReplyFrame(
       ...parsed,
       banner: buildQuickCollabOriginMirrorBanner(parsed),
       displayOnly: true,
-      memoryExcluded: true,
     },
     {
       source: 'daemon',
@@ -1374,114 +1422,4 @@ export async function drainPendingQuickCollabMessages(deps?: QuickCollabDaemonDe
   }
 
   return delivered;
-}
-
-export class QuickCollabClientError extends Error {
-  readonly code: string;
-  readonly httpStatus?: number;
-  constructor(code: string, message: string, httpStatus?: number) {
-    super(message);
-    this.name = 'QuickCollabClientError';
-    this.code = code;
-    this.httpStatus = httpStatus;
-  }
-}
-
-export async function callQuickCollabMcpApi<T>(
-  path: string,
-  body: Record<string, unknown> | undefined,
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-  options?: { basePath?: string; method?: 'GET' | 'POST' },
-): Promise<T> {
-  const loadCred = deps?.loadCredential ?? loadDaemonCredential;
-  const cred = await loadCred();
-  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) {
-    throw new QuickCollabClientError('quick_collab_not_connected', 'Daemon is not bound to a server');
-  }
-  const fetchFn = deps?.fetchImpl ?? fetch;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
-  const method = options?.method ?? 'POST';
-  const basePath = options?.basePath ?? QUICK_COLLAB_API_PATH;
-  try {
-    const headers = await resolveDaemonServerAuthHeaders(
-      {
-        serverId: cred.serverId,
-        token: cred.token,
-        ...(deps?.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: deps.sharedMachineAuthority } : {}),
-      },
-      { extraHeaders: method === 'POST' ? { 'Content-Type': 'application/json' } : {} },
-    );
-    const res = await fetchFn(`${cred.serverUrl.replace(/\/+$/, '')}${basePath}${path}`, {
-      method,
-      headers,
-      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-      signal: controller.signal,
-    });
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      const code = typeof json.error === 'string' ? json.error : 'quick_collab_request_failed';
-      const msg = typeof json.message === 'string' ? json.message : code;
-      throw new QuickCollabClientError(code, msg, res.status);
-    }
-    return json as T;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export async function quickCollabMcpList(
-  params: { hostSessionKey: string; includeCandidates?: boolean },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{ agents: QuickCollabAgentDto[]; candidates?: QuickCollabCandidatesResponse }> {
-  return callQuickCollabMcpApi('/mcp/list', params, deps);
-}
-
-export async function quickCollabMcpAdd(
-  params: {
-    hostSessionKey: string;
-    targetSessionKey: string;
-    targetServerId?: string;
-    customAlias?: string;
-  },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{ agent: QuickCollabAgentDto; duplicated?: boolean; count: number }> {
-  return callQuickCollabMcpApi('/mcp/add', params, deps);
-}
-
-export async function quickCollabMcpRemove(
-  params: {
-    hostSessionKey: string;
-    agentId?: string;
-    targetServerId?: string;
-    targetSessionKey?: string;
-    alias?: string;
-  },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{ ok: true; id: string; removedAlias?: string; count: number }> {
-  return callQuickCollabMcpApi('/mcp/remove', params, deps);
-}
-
-export async function quickCollabMcpSend(
-  params: {
-    hostSessionKey: string;
-    targetServerId?: string;
-    targetSessionKey?: string;
-    message?: string;
-    alias?: string;
-    all?: boolean;
-    wakeHostOnReply?: boolean;
-    threadId?: string;
-    closeThread?: boolean;
-  },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{
-  correlationId?: string;
-  messageId?: string;
-  threadId?: string;
-  batchId?: string;
-  deliveryStatus?: QuickCollabSendStatus;
-  closed?: boolean;
-}> {
-  return callQuickCollabMcpApi('/mcp/send', params, deps);
 }
