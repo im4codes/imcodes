@@ -396,6 +396,52 @@ describe('createPcAppWindowRecovery', () => {
     timers.advanceBy(60_000);
     expect(fake.reload).toHaveBeenCalledTimes(2);
   });
+
+  it('does not let a late stale GPU probe cancel the newer probe timeout', async () => {
+    const timers = createFakeTimers();
+    const fake = createFakeRecoveryWindow('https://app.im.codes/');
+    const recovery = createPcAppWindowRecovery({
+      getWindow: () => fake.win,
+      getActiveOrigin: () => 'https://app.im.codes',
+      currentTrustedOrigin: () => 'https://app.im.codes',
+      getLocale: () => 'en',
+      getTheme: () => 'dark',
+      loadWelcomeScreen: vi.fn(),
+      setBypassLocalBundleOnce: vi.fn(),
+      now: timers.now,
+      setTimeoutImpl: timers.setTimeoutImpl,
+      clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+
+    let resolveProbeA!: (value: string) => void;
+    fake.executeJavaScript
+      .mockImplementationOnce(() => new Promise<string>((resolve) => {
+        resolveProbeA = resolve;
+      }))
+      .mockImplementationOnce(() => new Promise<string>(() => {}));
+
+    const probeAPromise = recovery.recoverMainWindowIfNeeded('gpu-gone', 'crashed');
+    const probeBPromise = recovery.recoverMainWindowIfNeeded('gpu-gone', 'crashed');
+
+    // Probe A resolves cleanly once superseded by Probe B
+    await probeAPromise;
+    expect(timers.pendingCount()).toBe(1);
+
+    // Late resolution of Probe A must NOT cancel Probe B's timeout
+    resolveProbeA('complete');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(timers.pendingCount()).toBe(1);
+
+    // Probe B times out after GPU_PROBE_TIMEOUT_MS and schedules recovery reload
+    timers.advanceBy(GPU_PROBE_TIMEOUT_MS);
+    await probeBPromise;
+    expect(fake.reload).not.toHaveBeenCalled();
+    timers.advanceBy(RENDERER_CRASH_RETRY_DELAYS_MS[0]);
+    expect(fake.reload).toHaveBeenCalledTimes(1);
+
+    recovery.dispose();
+  });
 });
 
 describe('createPcAppShell window recovery integration', () => {
@@ -504,6 +550,167 @@ describe('createPcAppShell window recovery integration', () => {
     destroyed = true;
     winEmitter.emit('closed');
     await vi.advanceTimersByTimeAsync(10_000);
+    await shell.dispose();
+  });
+
+  it('trips welcome screen recovery page after 3 auto-reloads on consecutive crashes', async () => {
+    const wcEmitter = new EventEmitter();
+    const winEmitter = new EventEmitter();
+    let currentUrl = '';
+    const loadedUrls: string[] = [];
+
+    const win: ShellWindowLike = {
+      on: (event, listener) => winEmitter.on(event, listener),
+      isDestroyed: () => false,
+      loadURL: async (url: string) => {
+        currentUrl = url;
+        loadedUrls.push(url);
+      },
+      webContents: {
+        getURL: () => currentUrl,
+        reload: vi.fn(),
+        reloadIgnoringCache: vi.fn(),
+        toggleDevTools: vi.fn(),
+        on: (event: string, listener: (...args: unknown[]) => void) => wcEmitter.on(event, listener),
+        session: {
+          setPermissionRequestHandler: vi.fn(),
+          setPermissionCheckHandler: vi.fn(),
+          setDevicePermissionHandler: vi.fn(),
+          on: vi.fn(),
+        },
+        setWindowOpenHandler: vi.fn(),
+      },
+    } as unknown as ShellWindowLike;
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tmpDir,
+      welcomeLocale: 'en',
+      createMainWindow: () => win,
+      setApplicationMenu: vi.fn(),
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(),
+      showMessageBox: vi.fn(async () => ({ response: 0 })),
+      detectLocalBoundServer: () => null,
+    });
+
+    await shell.ensureWindow();
+    expect(shell.controller.getActiveOrigin()).toBeNull();
+    const initialLoads = loadedUrls.length;
+    expect(initialLoads).toBe(1);
+
+    // 3 crash-on-load cycles (< HEALTHY_RESET_MS) auto-reload the welcome screen 3 times
+    for (let i = 0; i < RENDERER_CRASH_MAX_AUTO_RELOADS; i += 1) {
+      wcEmitter.emit('render-process-gone', {}, { reason: 'oom', exitCode: 5 });
+      await vi.advanceTimersByTimeAsync(RENDERER_CRASH_RETRY_DELAYS_MS[i]!);
+      expect(loadedUrls.length).toBe(initialLoads + i + 1);
+      const html = decodeURIComponent(currentUrl.slice('data:text/html;charset=utf-8,'.length));
+      expect(html).not.toContain(RECOVERY_RELOAD_PATH);
+      wcEmitter.emit('did-finish-load');
+      await vi.advanceTimersByTimeAsync(500);
+    }
+
+    // 4th crash inside 60s MUST trip the circuit breaker and render the recovery page
+    wcEmitter.emit('render-process-gone', {}, { reason: 'oom', exitCode: 5 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(loadedUrls.length).toBe(initialLoads + RENDERER_CRASH_MAX_AUTO_RELOADS + 1);
+    const recoveryHtml = decodeURIComponent(currentUrl.slice('data:text/html;charset=utf-8,'.length));
+    expect(recoveryHtml).toContain(`${WELCOME_SUBMIT_ORIGIN}${RECOVERY_RELOAD_PATH}`);
+    expect(recoveryHtml).toContain(`${WELCOME_SUBMIT_ORIGIN}${RECOVERY_SERVERS_PATH}`);
+
+    await shell.dispose();
+  });
+
+  it('recovers from recovery page via menu Reload and Force Reload while keeping normal-server reload unchanged', async () => {
+    const wcEmitter = new EventEmitter();
+    const winEmitter = new EventEmitter();
+    let currentUrl = 'data:text/html,welcome';
+    let lastMenuTemplate: Array<{ submenu?: Array<{ id?: string; click?: () => void }> }> = [];
+    const reloadSpy = vi.fn();
+    const reloadIgnoringCacheSpy = vi.fn();
+
+    const findMenuClick = (id: string): (() => void) => {
+      for (const group of lastMenuTemplate) {
+        const item = group.submenu?.find((entry) => entry.id === id);
+        if (item?.click) return item.click;
+      }
+      throw new Error(`menu item not found: ${id}`);
+    };
+
+    const win: ShellWindowLike = {
+      on: (event, listener) => winEmitter.on(event, listener),
+      isDestroyed: () => false,
+      loadURL: async (url: string) => {
+        currentUrl = url;
+      },
+      webContents: {
+        getURL: () => currentUrl,
+        reload: reloadSpy,
+        reloadIgnoringCache: reloadIgnoringCacheSpy,
+        toggleDevTools: vi.fn(),
+        on: (event: string, listener: (...args: unknown[]) => void) => wcEmitter.on(event, listener),
+        session: {
+          setPermissionRequestHandler: vi.fn(),
+          setPermissionCheckHandler: vi.fn(),
+          setDevicePermissionHandler: vi.fn(),
+          on: vi.fn(),
+        },
+        setWindowOpenHandler: vi.fn(),
+      },
+    } as unknown as ShellWindowLike;
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tmpDir,
+      welcomeLocale: 'en',
+      createMainWindow: () => win,
+      setApplicationMenu: (template) => {
+        lastMenuTemplate = template as typeof lastMenuTemplate;
+      },
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(),
+      showMessageBox: vi.fn(async () => ({ response: 0 })),
+      detectLocalBoundServer: () => null,
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://app.im.codes');
+    expect(currentUrl).toBe('https://app.im.codes');
+
+    // On a healthy server, menu Reload / Force Reload still use webContents.reload / reloadIgnoringCache
+    findMenuClick('view:reload')();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    findMenuClick('view:force-reload')();
+    expect(reloadIgnoringCacheSpy).toHaveBeenCalledTimes(1);
+
+    // Trip recovery page (4 consecutive crashes)
+    for (let i = 0; i <= RENDERER_CRASH_MAX_AUTO_RELOADS; i += 1) {
+      wcEmitter.emit('render-process-gone', {}, { reason: 'oom' });
+      await vi.advanceTimersByTimeAsync(RENDERER_CRASH_RETRY_DELAYS_MS[Math.min(i, RENDERER_CRASH_RETRY_DELAYS_MS.length - 1)]!);
+    }
+    expect(currentUrl.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+    reloadSpy.mockClear();
+    reloadIgnoringCacheSpy.mockClear();
+
+    // Menu Reload (Cmd+R) leaves data: recovery page and navigates back to saved server
+    findMenuClick('view:reload')();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(currentUrl).toBe('https://app.im.codes');
+
+    // Trip again and invoke menu Force Reload (Cmd+Shift+R)
+    for (let i = 0; i <= RENDERER_CRASH_MAX_AUTO_RELOADS; i += 1) {
+      wcEmitter.emit('render-process-gone', {}, { reason: 'oom' });
+      await vi.advanceTimersByTimeAsync(RENDERER_CRASH_RETRY_DELAYS_MS[Math.min(i, RENDERER_CRASH_RETRY_DELAYS_MS.length - 1)]!);
+    }
+    expect(currentUrl.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+    findMenuClick('view:force-reload')();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(reloadIgnoringCacheSpy).not.toHaveBeenCalled();
+    expect(currentUrl).toBe('https://app.im.codes');
+
     await shell.dispose();
   });
 });

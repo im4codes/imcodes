@@ -122,12 +122,15 @@ export class ErrorBoundary extends Component<Props, State> {
           </div>
           {this.props.fullScreen ? (
             <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
-              {!chunkLoadFailure && (
-                <button style={buttonStyle} onClick={() => this.setState({ error: null })}>
-                  {safeT('appUpdate.retry', 'Retry')}
-                </button>
-              )}
-              <button style={buttonStyle} onClick={() => window.location.reload()}>
+              <button style={buttonStyle} onClick={() => this.setState({ error: null })}>
+                {safeT('appUpdate.retry', 'Retry')}
+              </button>
+              <button
+                style={chunkLoadFailure
+                  ? { ...buttonStyle, borderColor: 'var(--accent, #0ea5e9)', color: 'var(--text, #e2e8f0)', fontWeight: 600 }
+                  : buttonStyle}
+                onClick={() => window.location.reload()}
+              >
                 {safeT('appUpdate.reload', 'Reload')}
               </button>
             </div>

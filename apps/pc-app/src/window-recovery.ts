@@ -251,6 +251,7 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
   let retryTimer: RecoveryTimerHandle | null = null;
   let healthyTimer: RecoveryTimerHandle | null = null;
   let probeTimer: RecoveryTimerHandle | null = null;
+  let activeProbeCancel: (() => void) | null = null;
   let probeGeneration = 0;
 
   const cancelRetryTimer = () => {
@@ -273,6 +274,9 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
       clearTimer(probeTimer);
       probeTimer = null;
     }
+    const cancel = activeProbeCancel;
+    activeProbeCancel = null;
+    cancel?.();
   };
 
   const cancelAllTimers = () => {
@@ -520,26 +524,34 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
     cancelProbeTimer();
     const gen = probeGeneration;
     let settled = false;
+    let myTimer: RecoveryTimerHandle | null = null;
 
     await new Promise<void>((resolve) => {
       const finish = (shouldRecover: boolean, probeDetail?: string) => {
         if (settled) return;
         settled = true;
-        if (probeTimer !== null) {
-          clearTimer(probeTimer);
-          probeTimer = null;
+        if (myTimer !== null) {
+          clearTimer(myTimer);
+          myTimer = null;
         }
-        if (shouldRecover && !disposed && gen === probeGeneration && retryTimer === null && !recoveryPageActive) {
+        if (gen !== probeGeneration) {
+          resolve();
+          return;
+        }
+        probeTimer = null;
+        activeProbeCancel = null;
+        if (shouldRecover && !disposed && retryTimer === null && !recoveryPageActive) {
           onRenderProcessGone({ reason: probeDetail || reason || 'gpu-gone' });
         }
         resolve();
       };
 
-      const handle = setTimer(() => {
+      activeProbeCancel = () => finish(false);
+      myTimer = setTimer(() => {
         finish(true, 'gpu-probe-timeout');
       }, GPU_PROBE_TIMEOUT_MS);
-      handle?.unref?.();
-      probeTimer = handle;
+      myTimer?.unref?.();
+      probeTimer = myTimer;
 
       void Promise.resolve(execJs.call(win.webContents, 'document.readyState', true)).then(
         () => finish(false),

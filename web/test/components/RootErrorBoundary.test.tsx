@@ -48,7 +48,7 @@ describe('Root ErrorBoundary (fullScreen)', () => {
     expect(view.getByTestId('healthy-root')).toBeTruthy();
   });
 
-  it('renders only Reload action on chunk load failure', () => {
+  it('renders both Retry and Reload actions on chunk load failure in fullScreen mode', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     shouldThrow = new Error('Failed to fetch dynamically imported module: https://app.im.codes/assets/foo.js');
     const view = render(
@@ -57,7 +57,14 @@ describe('Root ErrorBoundary (fullScreen)', () => {
       </ErrorBoundary>,
     );
 
-    expect(view.queryByRole('button', { name: /Retry/i })).toBeNull();
-    expect(view.getByRole('button', { name: /Reload/i })).toBeTruthy();
+    const retryBtn = view.getByRole('button', { name: /Retry/i });
+    const reloadBtn = view.getByRole('button', { name: /Reload/i });
+    expect(retryBtn).toBeTruthy();
+    expect(reloadBtn).toBeTruthy();
+    expect(view.getByText(/reload to continue/i)).toBeTruthy();
+
+    shouldThrow = null;
+    fireEvent.click(retryBtn);
+    expect(view.getByTestId('healthy-root')).toBeTruthy();
   });
 });

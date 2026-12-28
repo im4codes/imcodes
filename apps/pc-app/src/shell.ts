@@ -462,7 +462,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getTheme: () => activeTheme,
     loadWelcomeScreen: () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
-        return loadWelcomeScreen(mainWindow);
+        return loadWelcomeScreen(mainWindow, undefined, { preserveRecoveryBudget: true });
       }
       return undefined;
     },
@@ -659,8 +659,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
 
-  const selectTrustedServer = async (origin: string): Promise<string> => {
-    bypassLocalBundleOnce = false;
+  const selectTrustedServer = async (
+    origin: string,
+    options?: { bypassLocalBundleOnce?: boolean },
+  ): Promise<string> => {
+    bypassLocalBundleOnce = options?.bypassLocalBundleOnce === true;
     windowRecovery.onServerSelected(origin);
     resetMenuShortcutSuppression();
     try {
@@ -681,9 +684,12 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const loadWelcomeScreen = async (
     win: ShellWindowLike,
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
+    options?: { preserveRecoveryBudget?: boolean },
   ) => {
     bypassLocalBundleOnce = false;
-    windowRecovery.onWelcomeScreenLoaded();
+    if (!options?.preserveRecoveryBudget) {
+      windowRecovery.onWelcomeScreenLoaded();
+    }
     resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
@@ -909,8 +915,39 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       ?.catch(() => {});
   };
 
+  const reloadFromRecoveryTarget = (win: ShellWindowLike, options: { ignoreCache: boolean }) => {
+    const targetUrl = windowRecovery.getRecoveryTargetUrl();
+    const targetOrigin = windowRecovery.getRecoveryTargetOrigin();
+    windowRecovery.onExplicitNavigationOrReload();
+    bypassLocalBundleOnce = options.ignoreCache;
+    void (async () => {
+      if (win.isDestroyed()) return;
+      if (targetOrigin && store.trustedOrigins().has(targetOrigin)) {
+        if (!options.ignoreCache) {
+          try {
+            webBundle.promotePendingForOrigin(targetOrigin);
+          } catch {
+            // Never block explicit reload on bundle cache errors.
+          }
+        }
+        if (targetUrl && targetUrl !== targetOrigin && controller.getActiveOrigin() === targetOrigin) {
+          await win.loadURL(targetUrl);
+        } else {
+          await selectTrustedServer(targetOrigin, { bypassLocalBundleOnce: options.ignoreCache });
+        }
+      } else {
+        await loadWelcomeOrLastServer(win);
+      }
+      rebuildMenu();
+    })();
+  };
+
   const handleReload = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (windowRecovery.isRecoveryPageActive()) {
+      reloadFromRecoveryTarget(mainWindow, { ignoreCache: false });
+      return;
+    }
     bypassLocalBundleOnce = false;
     windowRecovery.onExplicitNavigationOrReload();
     const origin = controller.currentTrustedOrigin();
@@ -926,6 +963,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
   const handleForceReload = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (windowRecovery.isRecoveryPageActive()) {
+      reloadFromRecoveryTarget(mainWindow, { ignoreCache: true });
+      return;
+    }
     bypassLocalBundleOnce = true;
     windowRecovery.onExplicitNavigationOrReload();
     mainWindow.webContents.reloadIgnoringCache();
@@ -1969,22 +2010,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       const currentUrl = win.webContents.getURL();
       if (currentUrl.startsWith('data:text/html') && windowRecovery.isRecoveryPageActive()) {
         if (parsed.pathname === RECOVERY_RELOAD_PATH) {
-          const targetUrl = windowRecovery.getRecoveryTargetUrl();
-          const targetOrigin = windowRecovery.getRecoveryTargetOrigin();
-          windowRecovery.onExplicitNavigationOrReload();
-          void (async () => {
-            if (targetOrigin && store.trustedOrigins().has(targetOrigin)) {
-              if (targetUrl && targetUrl !== targetOrigin && controller.getActiveOrigin() === targetOrigin) {
-                bypassLocalBundleOnce = false;
-                await win.loadURL(targetUrl);
-              } else {
-                await selectTrustedServer(targetOrigin);
-              }
-            } else {
-              await loadWelcomeOrLastServer(win);
-            }
-            rebuildMenu();
-          })();
+          reloadFromRecoveryTarget(win, { ignoreCache: false });
           return;
         }
         if (parsed.pathname === RECOVERY_SERVERS_PATH) {
