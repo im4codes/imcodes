@@ -519,4 +519,80 @@ describe('web/src/subsession-pin-sync (P0-5, P0-6, P0-7, P0-8)', () => {
     expect(setOldLegacy).not.toHaveBeenCalled();
     expect(setOldPin).toHaveBeenCalledTimes(1);
   });
+
+  it('does not collide or delete another bare id when a sub-session id itself starts with deck_sub_', () => {
+    // Explicit (id, sessionName) must remove ONLY those exact two keys.
+    expect(
+      removeSubSessionPinFromLegacy(['abc'], 'deck_sub_abc', 'deck_sub_deck_sub_abc'),
+    ).toEqual(['abc']);
+    expect(
+      removeSubSessionPinFromLegacy(
+        ['abc', 'deck_sub_abc', 'deck_sub_deck_sub_abc'],
+        'deck_sub_abc',
+        'deck_sub_deck_sub_abc',
+      ),
+    ).toEqual(['abc']);
+    // Normal sub-session still removes both bare id and full sessionName.
+    expect(
+      removeSubSessionPinFromLegacy(['abc', 'deck_sub_abc', 'other'], 'abc', 'deck_sub_abc'),
+    ).toEqual(['other']);
+    // Legacy single-arg caller still removes the derived alias.
+    expect(removeSubSessionPinFromLegacy(['deck_sub_abc', 'other'], 'abc')).toEqual(['other']);
+    expect(removeSubSessionPinFromLegacy(['abc', 'other'], 'deck_sub_abc')).toEqual(['other']);
+
+    // Local-only togglePinnedSubSession for a member when bare 'abc' is already pinned
+    // must pin 'deck_sub_abc' without deleting 'abc', then unpin only 'deck_sub_abc'.
+    const bareSub: SubSessionPinCandidate = {
+      id: 'abc',
+      sessionName: 'deck_sub_abc',
+      state: 'idle',
+    };
+    const prefixedSub: SubSessionPinCandidate = {
+      id: 'deck_sub_abc',
+      sessionName: 'deck_sub_deck_sub_abc',
+      state: 'idle',
+    };
+    const subs = [bareSub, prefixedSub];
+    let legacyArr = ['abc'];
+    const setLegacyPinnedArr = vi.fn((updater: string[] | ((prev: string[]) => string[])) => {
+      legacyArr = typeof updater === 'function' ? updater(legacyArr) : updater;
+    });
+    const setSubSessionPinned = vi.fn(async () => ({ ok: true, confirmed: true }));
+
+    const { result, rerender } = renderHook(
+      (props: { legacy: string[] }) => useSubSessionPinSync({
+        serverId: 'srv-1',
+        subSessions: subs,
+        rawSubSessions: subs,
+        rawSubSessionsRef: { current: subs },
+        subSessionsAuthoritativelyLoaded: true,
+        canPersistSubSessionPin: false,
+        legacyPinnedArr: props.legacy,
+        legacyPinnedHydrated: true,
+        setLegacyPinnedArr,
+        setSubSessionPinned,
+      }),
+      { initialProps: { legacy: legacyArr } },
+    );
+
+    act(() => {
+      result.current.togglePinnedSubSession(prefixedSub.id, prefixedSub.sessionName);
+    });
+    expect(legacyArr).toEqual(['abc', 'deck_sub_abc']);
+
+    rerender({ legacy: legacyArr });
+    act(() => {
+      result.current.togglePinnedSubSession(prefixedSub.id, prefixedSub.sessionName);
+    });
+    expect(legacyArr).toEqual(['abc']);
+    expect(setSubSessionPinned).not.toHaveBeenCalled();
+
+    // Even a 1-arg call targeting the exact id 'deck_sub_abc' prefers prefixedSub over bareSub.sessionName.
+    legacyArr = ['abc', 'deck_sub_abc'];
+    rerender({ legacy: legacyArr });
+    act(() => {
+      result.current.togglePinnedSubSession('deck_sub_abc');
+    });
+    expect(legacyArr).toEqual(['abc']);
+  });
 });

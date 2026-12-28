@@ -589,10 +589,13 @@ const CollapsedSubSessionButton = memo(CollapsedSubSessionButtonImpl, (prev, nex
   && prev.extraClass === next.extraClass
 ));
 
-function ExpandedSubSessionPlaceholder({ sub, accentColor, sequenceNumber, cardSize, sharedState, inP2p, t }: { sub: SubSession; accentColor: string; sequenceNumber?: number; cardSize: CardSize; sharedState?: SharedStateSummary | null; inP2p: boolean; t: (key: string, vars?: Record<string, unknown>) => string }) {
+function ExpandedSubSessionPlaceholder({ sub, accentColor, sequenceNumber, cardSize, sharedState, inP2p, pinned = false, pinExcludesPairs = false, t }: { sub: SubSession; accentColor: string; sequenceNumber?: number; cardSize: CardSize; sharedState?: SharedStateSummary | null; inP2p: boolean; pinned?: boolean; pinExcludesPairs?: boolean; t: (key: string, vars?: Record<string, unknown>) => string }) {
   const agentTag = sub.type === 'shell' ? (sub.shellBin?.split(/[/\\]/).pop() ?? 'shell') : sub.type;
   const label = sub.label ? `${formatLabel(sub.label)} · ${agentTag}` : agentTag;
   const abbr = getAgentBadgeLabel(sub.type);
+  const pinnedText = pinExcludesPairs
+    ? t('session.pinned_excludes_pairs', { defaultValue: 'Pinned (excluded from Task Pairs)' })
+    : t('session.pinned', { defaultValue: 'Pinned' });
   return (
     <div
       class={`subcard subcard-preview-placeholder${sub.incognito ? ' incognito' : ''}${isVisuallyBusy(sub.state, false) ? ' subcard-running-pulse' : ''}`}
@@ -612,6 +615,7 @@ function ExpandedSubSessionPlaceholder({ sub, accentColor, sequenceNumber, cardS
           </sup>
         )}
         <span class="subcard-icon">{abbr}</span>
+        {pinned && <span class="subcard-pin" aria-label={pinnedText} title={pinnedText}>📌</span>}
         <span class="subcard-label">{label}</span>
         {inP2p && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
         <SharedStateIndicator state={sharedState} iconOnly />
@@ -2599,6 +2603,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                     onTransportConfigSaved={onSubTransportConfigSaved}
                     sharedState={sharedSubSessionStates?.get(sub.id) ?? sharedSubSessionStates?.get(sub.sessionName)}
                     inP2p={!!p2pSessionLabels?.has(sub.sessionName)}
+                    pinned={!!pinnedSubSessionIds?.has(sub.id) || !!pinnedSubSessionIds?.has(sub.sessionName)}
+                    pinExcludesPairs={pinExcludesPairs}
                     accentColor={accentColorsById.get(sub.id) ?? DEFAULT_SUBSESSION_ACCENT_COLOR}
                     previewHydrateDelayMs={Math.min(1200, 120 + index * 60)}
                     sequenceNumber={sequenceById.get(sub.id)}
@@ -2611,6 +2617,8 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                     cardSize={cardSize}
                     sharedState={sharedSubSessionStates?.get(sub.id) ?? sharedSubSessionStates?.get(sub.sessionName)}
                     inP2p={!!p2pSessionLabels?.has(sub.sessionName)}
+                    pinned={!!pinnedSubSessionIds?.has(sub.id) || !!pinnedSubSessionIds?.has(sub.sessionName)}
+                    pinExcludesPairs={pinExcludesPairs}
                     t={t}
                   />
                 )}

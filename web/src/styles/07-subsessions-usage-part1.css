@@ -93,6 +93,7 @@
 .subcard-seq { position: absolute; bottom: 2px; left: 3px; font-size: 9px; font-weight: 700; line-height: 1; padding: 1px 4px; border-radius: 4px; background: rgba(15,23,42,0.94); border: 1px solid rgba(125,211,252,0.38); color: #bae6fd; z-index: 3; pointer-events: none; font-variant-numeric: tabular-nums; box-sizing: border-box; }
 .subcard-header > .share-state-indicator { margin-left: 2px; flex: 0 0 auto; }
 .subcard-icon { font-size: 13px; }
+.subcard-pin { font-size: 10px; line-height: 1; flex-shrink: 0; }
 .subcard-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .subcard-badge { font-size: 10px; color: #f59e0b; }
 .subcard-running { font-size: 8px; color: #4ade80; }

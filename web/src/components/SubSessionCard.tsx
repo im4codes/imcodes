@@ -113,6 +113,10 @@ interface Props {
   onTransportConfigSaved?: (subId: string, transportConfig: Record<string, unknown> | null) => void;
   /** Whether this sub-session is participating in an active P2P discussion. */
   inP2p?: boolean;
+  /** Whether this sub-session is pinned in the sub-session bar. */
+  pinned?: boolean;
+  /** Whether pinning also excludes this sub-session from Task Pairs. */
+  pinExcludesPairs?: boolean;
   sharedState?: SharedStateSummary | null;
   accentColor?: string;
   previewHydrateDelayMs?: number;
@@ -163,7 +167,7 @@ function buildCompactSessionInfo(sub: SubSession): SessionInfo {
   };
 }
 
-function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashToken, onOpen, onClose, onRestart, onDiff, onHistory, cardW = 350, cardH = 250, quickData, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, onTransportConfigSaved, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, previewHydrateDelayMs = 160, sequenceNumber }: Props) {
+function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashToken, onOpen, onClose, onRestart, onDiff, onHistory, cardW = 350, cardH = 250, quickData, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, onTransportConfigSaved, inP2p, pinned = false, pinExcludesPairs = false, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, previewHydrateDelayMs = 160, sequenceNumber }: Props) {
   recordPerfRender('SubSessionCard');
   const { t } = useTranslation();
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
@@ -527,6 +531,12 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
           </sup>
         )}
         <span class="subcard-icon">{icon}</span>
+        {pinned && (() => {
+          const pinnedText = pinExcludesPairs
+            ? t('session.pinned_excludes_pairs', { defaultValue: 'Pinned (excluded from Task Pairs)' })
+            : t('session.pinned', { defaultValue: 'Pinned' });
+          return <span class="subcard-pin" aria-label={pinnedText} title={pinnedText}>📌</span>;
+        })()}
         <span class="subcard-label"><SubSessionTaskTitle sessionName={sub.sessionName} serverId={serverId ?? sub.serverId} fallback={label} /></span>
         {inP2p && <span class="p2p-tag">{t('session.p2p_tag')}</span>}
         <SharedStateIndicator state={sharedState} iconOnly />
@@ -773,6 +783,8 @@ export const SubSessionCard = memo(SubSessionCardImpl, (prev, next) => (
   && prev.serverId === next.serverId
   && prev.externalRelayOrigin === next.externalRelayOrigin
   && prev.inP2p === next.inP2p
+  && prev.pinned === next.pinned
+  && prev.pinExcludesPairs === next.pinExcludesPairs
   && prev.sharedState === next.sharedState
   && prev.accentColor === next.accentColor
   && prev.previewHydrateDelayMs === next.previewHydrateDelayMs

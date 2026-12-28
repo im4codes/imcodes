@@ -57,8 +57,11 @@ export function computeEffectivePinnedSubSessionIds(
 }
 
 /**
- * Remove a sub-session's identifiers (`id`, `deck_sub_<id>`, and `sessionName`)
- * from the legacy `subsession_pinned` preference array.
+ * Remove a sub-session's identifiers from the legacy `subsession_pinned` preference array.
+ * When the authoritative `sessionName` is provided, removes ONLY the exact `(id, sessionName)`
+ * pair so an `id` that itself starts with `deck_sub_` never strips a prefix and deletes
+ * another sub-session's bare id. Falls back to deriving the single alias only when
+ * `sessionName` is omitted (legacy single-string callers).
  */
 export function removeSubSessionPinFromLegacy(
   prev: readonly string[],
@@ -66,13 +69,18 @@ export function removeSubSessionPinFromLegacy(
   sessionName?: string,
 ): string[] {
   if (prev.length === 0) return prev as string[];
-  const rawId = id.startsWith(SUBSESSION_NAME_PREFIX) ? id.slice(SUBSESSION_NAME_PREFIX.length) : id;
-  const derivedName = rawId ? `${SUBSESSION_NAME_PREFIX}${rawId}` : '';
   const drop = new Set<string>();
   if (id) drop.add(id);
-  if (rawId) drop.add(rawId);
-  if (derivedName) drop.add(derivedName);
-  if (sessionName) drop.add(sessionName);
+  if (sessionName) {
+    drop.add(sessionName);
+  } else if (id) {
+    if (id.startsWith(SUBSESSION_NAME_PREFIX)) {
+      const bare = id.slice(SUBSESSION_NAME_PREFIX.length);
+      if (bare) drop.add(bare);
+    } else {
+      drop.add(`${SUBSESSION_NAME_PREFIX}${id}`);
+    }
+  }
   const next = prev.filter((entry) => !drop.has(entry));
   return next.length === prev.length ? (prev as string[]) : next;
 }

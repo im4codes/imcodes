@@ -150,8 +150,13 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
     setLegacyPinnedArr((prev) => removeSubSessionPinFromLegacy(prev, update.id, update.sessionName));
   }, [canPersistSubSessionPin, rawSubSessionsRef, setLegacyPinnedArr]);
 
-  const togglePinnedSubSession = useCallback((id: string) => {
-    const sub = rawSubSessionsRef.current.find((s) => s.id === id || s.sessionName === id);
+  const togglePinnedSubSession = useCallback((id: string, sessionName?: string) => {
+    const sub = sessionName
+      ? (rawSubSessionsRef.current.find((s) => s.id === id && s.sessionName === sessionName)
+        ?? rawSubSessionsRef.current.find((s) => s.id === id)
+        ?? rawSubSessionsRef.current.find((s) => s.sessionName === sessionName))
+      : (rawSubSessionsRef.current.find((s) => s.id === id)
+        ?? rawSubSessionsRef.current.find((s) => s.sessionName === id));
     if (sub?.incognito) {
       // Incognito sessions NEVER write to synced preferences / PostgreSQL.
       if (!canPersistSubSessionPin) return;
@@ -182,11 +187,15 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
     }
     // Member / share viewer / share participant: local preference-only toggle (zero 403 PATCH).
     setLegacyPinnedArr((prev) => {
-      const currentlyPinned = prev.includes(id) || (sub ? prev.includes(sub.id) || prev.includes(sub.sessionName) : false);
+      const effectiveId = sub?.id ?? id;
+      const effectiveSessionName = sub?.sessionName ?? sessionName;
+      const currentlyPinned = effectiveSessionName
+        ? (prev.includes(effectiveId) || prev.includes(effectiveSessionName))
+        : prev.includes(id);
       if (currentlyPinned) {
-        return removeSubSessionPinFromLegacy(prev, sub?.id ?? id, sub?.sessionName);
+        return removeSubSessionPinFromLegacy(prev, effectiveId, effectiveSessionName);
       }
-      return [...new Set([...prev, id])];
+      return [...new Set([...prev, effectiveId])];
     });
   }, [canPersistSubSessionPin, pinnedSubSessionIds, rawSubSessionsRef, setLegacyPinnedArr, setSubSessionPinned]);
 

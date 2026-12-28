@@ -1119,6 +1119,8 @@ interface Props {
   onShareSession?: (session: SessionInfo, subSessionId?: string | null) => void;
   /** Whether the active session tab is pinned. */
   sessionPinned?: boolean;
+  /** Whether pinning also excludes the active sub-session from Task Pairs. */
+  pinExcludesPairs?: boolean;
   /** Whether stopping the active project is blocked because one of its tabs is pinned. */
   stopBlockedByPinned?: boolean;
   /** Called when the active session should be pinned/unpinned from the menu. */
@@ -4208,7 +4210,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, quickCollabOpenNonce, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, pinExcludesPairs = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, quickCollabOpenNonce, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const [quickCollabModalOpen, setQuickCollabModalOpen] = useState(false);
   const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(false);
   const [quickCollabHasLeadingTargets, setQuickCollabHasLeadingTargets] = useState(false);
@@ -6561,7 +6563,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && activeSession.userCreated !== false
     && (!isShareScopedSession || canManageSharedServer);
   const canShowPinAction = !!activeSession
-    && !subSessionId
     && !compact
     && !!onToggleSessionPin;
   // Input only disabled when there's no session or the active share cannot dispatch messages.
@@ -15566,6 +15567,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const isStop = action === 'stop';
 
     if (isSub) {
+      if (isStop && stopBlockedByPinned) {
+        onErrorToast?.(t('session.unpin_to_stop'));
+        setMenuOpen(false); resetConfirm(); onAfterAction?.();
+        return;
+      }
       // Sub-session stop: 2-level (warn → execute), restart/new: 1-click
       if (confirm !== action) { startConfirm(action, 1); return; }
       if (action === 'stop') {
@@ -20789,6 +20795,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 <>
                   <button
                     class="menu-item session-action-menu-item"
+                    title={pinExcludesPairs
+                      ? (sessionPinned
+                        ? t('session.unpin_allows_pairs_hint', { defaultValue: 'Unpin and allow Task Pair participation' })
+                        : t('session.pin_excludes_pairs_hint', { defaultValue: 'Pin to front and exclude from Task Pairs' }))
+                      : (sessionPinned ? t('session.unpin_plain') : t('session.pin_plain'))}
                     onClick={() => {
                       if (!activeSession) return;
                       onToggleSessionPin?.(activeSession.name);

@@ -30600,6 +30600,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onRename={() => {
                 setRenameSubTarget({ id: sub.id, label: sub.label ?? null });
               }}
+              sessionPinned={pinnedSubSessionIds.has(sub.id) || pinnedSubSessionIds.has(sub.sessionName)}
+              pinExcludesPairs={canPersistSubSessionPin}
+              onToggleSessionPin={sub.incognito && !canPersistSubSessionPin ? undefined : () => togglePinnedSubSession(sub.id, sub.sessionName)}
               onSettings={(openIntent) => setSettingsTarget({ sessionName: sub.sessionName, sessionInstanceId: sub.sessionInstanceId ?? undefined, runtimeEpoch: sub.runtimeEpoch ?? undefined, activeModel: sub.activeModel, requestedModel: sub.requestedModel, modelDisplay: sub.modelDisplay, providerId: sub.providerId, subId: sub.id, label: sub.label || '', description: sub.description || '', cwd: sub.cwd || '', type: sub.type, parentSession: sub.parentSession, transportConfig: sub.transportConfig ?? null, supervisionMode: sub.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: false })}
               onShareSession={selectedShareTarget || activeAggregateRelayUrl ? undefined : openShareDialogForSession}
               onErrorToast={showErrorToast}

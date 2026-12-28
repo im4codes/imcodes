@@ -480,26 +480,62 @@ describe('SessionControls', () => {
     expect(onStopProject).not.toHaveBeenCalled();
   });
 
-  it('hides the pin action from sub-session and compact action menus', () => {
+  it('shows the pin action for sub-sessions when onToggleSessionPin is provided, and hides it when omitted or compact', () => {
     const onToggleSessionPin = vi.fn();
-    render(
+    const { rerender } = render(
       <SessionControls
         ws={makeWs() as any}
         activeSession={mainSession}
         subSessionId="abc"
         quickData={makeQuickData() as any}
+        sessionPinned={false}
         onToggleSessionPin={onToggleSessionPin}
       />,
     );
 
     fireEvent.click(screen.getByTitle('actions'));
-    expect(screen.queryByText('Pin')).toBeNull();
+    const pinButton = screen.getByRole('button', { name: 'Pin' });
+    expect(pinButton.querySelector('.session-action-menu-icon-pin')).toBeTruthy();
+    fireEvent.click(pinButton);
+    expect(onToggleSessionPin).toHaveBeenCalledTimes(1);
+    expect(onToggleSessionPin).toHaveBeenLastCalledWith('deck_my-project_brain');
+
+    rerender(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={mainSession}
+        subSessionId="abc"
+        quickData={makeQuickData() as any}
+        sessionPinned={true}
+        onToggleSessionPin={onToggleSessionPin}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('actions'));
+    const unpinButton = screen.getByRole('button', { name: 'Unpin' });
+    expect(unpinButton.querySelector('.session-action-menu-icon-unpin')).toBeTruthy();
+    fireEvent.click(unpinButton);
+    expect(onToggleSessionPin).toHaveBeenCalledTimes(2);
+    expect(onToggleSessionPin).toHaveBeenLastCalledWith('deck_my-project_brain');
 
     cleanup();
     render(
       <SessionControls
         ws={makeWs() as any}
         activeSession={mainSession}
+        subSessionId="abc"
+        quickData={makeQuickData() as any}
+      />,
+    );
+    fireEvent.click(screen.getByTitle('actions'));
+    expect(screen.queryByRole('button', { name: 'Pin' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Unpin' })).toBeNull();
+
+    cleanup();
+    render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={mainSession}
+        subSessionId="abc"
         quickData={makeQuickData() as any}
         compact
         onToggleSessionPin={onToggleSessionPin}
@@ -508,6 +544,31 @@ describe('SessionControls', () => {
 
     expect(screen.queryByTitle('actions')).toBeNull();
     expect(screen.queryByText('Pin')).toBeNull();
+  });
+
+  it('blocks sub-session stop when stopBlockedByPinned is explicitly true', () => {
+    const onSubStop = vi.fn();
+    const onErrorToast = vi.fn();
+    render(
+      <SessionControls
+        ws={makeWs() as any}
+        activeSession={mainSession}
+        subSessionId="abc"
+        quickData={makeQuickData() as any}
+        onSubStop={onSubStop}
+        onErrorToast={onErrorToast}
+        stopBlockedByPinned
+      />,
+    );
+
+    fireEvent.click(screen.getByTitle('actions'));
+    const stopButton = screen.getByRole('button', { name: /unpin tab first to stop/i }) as HTMLButtonElement;
+    expect(stopButton.disabled).toBe(true);
+    // Bypass disabled attribute to verify the handleMenuAction guard itself blocks stop.
+    stopButton.disabled = false;
+    fireEvent.click(stopButton);
+    expect(onSubStop).not.toHaveBeenCalled();
+    expect(onErrorToast).toHaveBeenCalledWith(expect.stringMatching(/unpin/i));
   });
 
   it('keeps openspec through p2p settings controls visible in compact card mode', () => {
