@@ -12438,7 +12438,7 @@ time.sleep(30)
     #[cfg(unix)]
     #[test]
     fn macos_user_control_runtime_dir_rejects_unsafe_inputs_and_symlinks() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let my_uid = unsafe { libc::geteuid() };
         let base_guard = ShortUdsTestDir::new(82);
@@ -12509,6 +12509,21 @@ time.sleep(30)
         // Regular file at leaf path
         fs::write(&leaf, b"not-a-dir").unwrap();
         assert!(ensure_macos_user_control_runtime_dir(&user_root, uid_for_test, None).is_err());
+
+        // Directory owned by a UID outside allowed_owner_uids is rejected before fchmod/fchown
+        let wrong_owner_dir = base.join("wrong-owner");
+        fs::create_dir(&wrong_owner_dir).unwrap();
+        fs::set_permissions(&wrong_owner_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let other_uid = if my_uid == u32::MAX { 1 } else { my_uid + 1 };
+        let err = ensure_owned_dir_nofollow(&wrong_owner_dir, &[other_uid], 0o700, Some(other_uid))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            format!("macos_remote_desktop_user_runtime_wrong_owner:actual={my_uid}")
+        );
+        let meta = fs::symlink_metadata(&wrong_owner_dir).unwrap();
+        assert_eq!(meta.uid(), my_uid);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
     }
 
     #[cfg(unix)]
