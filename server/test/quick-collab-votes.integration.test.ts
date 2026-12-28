@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/index.js';
 import { createDatabase, type Database } from '../src/db/client.js';
-import { runMigrations } from '../src/db/migrate.js';
+import { computeMigrationChecksum, isAcceptedEquivalentChecksum, runMigrations } from '../src/db/migrate.js';
+import { splitSqlStatements } from '../src/db/sql-lexer.js';
 import type { Env } from '../src/env.js';
 import { createServer, createUser } from '../src/db/queries.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
@@ -44,12 +45,19 @@ describe('quick_collab_votes migration 170 & production route concurrency (real 
     const userId = `u_vote_mig_${randomUUID()}`;
     await createUser(db, userId, `${userId}@example.com`, 'Vote Mig Tester');
 
-    await db.execute(sql);
-    await db.execute(sql);
+    const statements = splitSqlStatements(sql);
+    const applyStatements = async () => {
+      for (const stmt of statements) {
+        await db.execute(stmt.raw);
+      }
+    };
+
+    await applyStatements();
+    await applyStatements();
 
     // Simulate legacy table lacking version column and confirm ALTER TABLE ADD COLUMN IF NOT EXISTS upgrades it.
     await db.execute('ALTER TABLE quick_collab_votes DROP COLUMN IF EXISTS version');
-    await db.execute(sql);
+    await applyStatements();
 
     const voteId = `qcv_mig_${randomUUID()}`;
     const inserted = await db.queryOne<{
@@ -82,14 +90,28 @@ describe('quick_collab_votes migration 170 & production route concurrency (real 
       ),
     ).rejects.toThrow();
 
-    const indexes = await db.query<{ indexname: string }>(
-      `SELECT indexname FROM pg_indexes WHERE tablename = 'quick_collab_votes' ORDER BY indexname`,
+    const indexes = await db.query<{ indexname: string; indisvalid: boolean }>(
+      `SELECT c.relname AS indexname, i.indisvalid
+         FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         JOIN pg_class t ON t.oid = i.indrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND t.relname = 'quick_collab_votes'
+        ORDER BY c.relname`,
     );
-    expect(indexes.map((r) => r.indexname)).toEqual([
-      'idx_quick_collab_votes_host_created',
-      'idx_quick_collab_votes_thread',
-      'quick_collab_votes_pkey',
+    expect(indexes).toEqual([
+      { indexname: 'idx_quick_collab_votes_host_created', indisvalid: true },
+      { indexname: 'idx_quick_collab_votes_thread', indisvalid: true },
+      { indexname: 'quick_collab_votes_pkey', indisvalid: true },
     ]);
+    expect(
+      isAcceptedEquivalentChecksum(
+        '170_quick_collab_votes.sql',
+        '7fadb49fd470db97c0f0d73190b1569c061cdf13a83314f71a1f733f7c5670f9',
+        computeMigrationChecksum(sql),
+      ),
+    ).toBe(true);
   });
 
   it('drives production create/recast/concurrent cast routes against real PostgreSQL FOR UPDATE lock with zero lost ballots and one wakeup', async () => {

@@ -1,3 +1,4 @@
+-- imcodes:no-transaction
 -- 170_quick_collab_votes.sql
 -- Stream 5: Quick-Collab structured group voting.
 
@@ -22,9 +23,30 @@ CREATE TABLE IF NOT EXISTS quick_collab_votes (
 ALTER TABLE quick_collab_votes
   ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
 
-CREATE INDEX IF NOT EXISTS idx_quick_collab_votes_host_created
+-- Drop ONLY an INVALID interrupted concurrent build so retries recover cleanly.
+DO $$
+DECLARE
+  idx RECORD;
+BEGIN
+  FOR idx IN
+    SELECT n.nspname, c.relname
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema()
+       AND c.relname IN (
+         'idx_quick_collab_votes_host_created',
+         'idx_quick_collab_votes_thread'
+       )
+       AND NOT i.indisvalid
+  LOOP
+    EXECUTE format('DROP INDEX IF EXISTS %I.%I', idx.nspname, idx.relname);
+  END LOOP;
+END $$;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_votes_host_created
   ON quick_collab_votes (user_id, host_server_id, host_session_key, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_quick_collab_votes_thread
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_votes_thread
   ON quick_collab_votes (thread_id)
   WHERE thread_id IS NOT NULL;
