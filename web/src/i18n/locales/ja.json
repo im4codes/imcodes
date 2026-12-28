@@ -7380,6 +7380,7 @@
     "alias_placeholder": "カスタム別名（任意）",
     "candidates_empty": "一致するセッションがありません。",
     "sub_sessions_count": "{{count}} 件のサブセッション",
+    "other_sub_sessions_count": "その他のサブセッション ({{count}})",
     "add": "追加",
     "added": "追加済み",
     "rename": "名前変更",

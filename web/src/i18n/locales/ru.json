@@ -7380,6 +7380,7 @@
     "alias_placeholder": "Псевдоним (необязательно)",
     "candidates_empty": "Подходящие сессии не найдены.",
     "sub_sessions_count": "Подсессий: {{count}}",
+    "other_sub_sessions_count": "Других подсессий: {{count}}",
     "add": "Добавить",
     "added": "Добавлено",
     "rename": "Переименовать",

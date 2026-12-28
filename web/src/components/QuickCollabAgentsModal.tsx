@@ -14,6 +14,7 @@ import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import {
   QUICK_COLLAB_TARGET_KINDS,
+  isQuickCollabSubSessionKey,
   type QuickCollabAgentDto,
   type QuickCollabCandidateSession,
   type QuickCollabCandidatesResponse,
@@ -40,6 +41,12 @@ export interface QuickCollabAgentsModalProps {
   onRemove: (id: string) => Promise<boolean>;
   onJump?: (target: CollabJumpTarget) => void;
   onRefreshAgents?: () => Promise<QuickCollabAgentDto[]>;
+}
+
+function getEffectiveCandidateKind(c: QuickCollabCandidateSession): QuickCollabCandidateSession['kind'] {
+  return isQuickCollabSubSessionKey(c.sessionKey)
+    ? QUICK_COLLAB_TARGET_KINDS.SUB
+    : c.kind;
 }
 
 function candidateMatches(c: QuickCollabCandidateSession, needle: string): boolean {
@@ -166,27 +173,47 @@ export function QuickCollabAgentsModal({
     [candidates.currentSubs, needle],
   );
 
-  const groupSessions = useCallback((list: QuickCollabCandidateSession[]) => {
-    const filtered = list.filter((c) => candidateMatches(c, needle));
-    const mains = filtered
-      .filter((c) => c.kind === QUICK_COLLAB_TARGET_KINDS.MAIN)
+  const groupSessions = useCallback((list: QuickCollabCandidateSession[], skipFilter = false) => {
+    const allMains = list
+      .filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN)
       .sort((a, b) => Number(b.online) - Number(a.online) || a.defaultName.localeCompare(b.defaultName));
-    const subsByParent = new Map<string, QuickCollabCandidateSession[]>();
-    const orphanSubs: QuickCollabCandidateSession[] = [];
-    const mainKeys = new Set(mains.map((m) => `${m.serverId}\0${m.sessionKey}`));
-    for (const c of filtered) {
-      if (c.kind !== QUICK_COLLAB_TARGET_KINDS.SUB) continue;
+    const allSubsByParent = new Map<string, QuickCollabCandidateSession[]>();
+    const allOrphanSubs: QuickCollabCandidateSession[] = [];
+    const allMainKeys = new Set(allMains.map((m) => `${m.serverId}\0${m.sessionKey}`));
+    for (const c of list) {
+      if (getEffectiveCandidateKind(c) !== QUICK_COLLAB_TARGET_KINDS.SUB) continue;
       const pKey = c.parentSession ? `${c.serverId}\0${c.parentSession}` : '';
-      if (pKey && mainKeys.has(pKey)) {
-        const arr = subsByParent.get(pKey) ?? [];
+      if (pKey && allMainKeys.has(pKey)) {
+        const arr = allSubsByParent.get(pKey) ?? [];
         arr.push(c);
-        subsByParent.set(pKey, arr);
+        allSubsByParent.set(pKey, arr);
       } else {
-        orphanSubs.push(c);
+        allOrphanSubs.push(c);
       }
     }
+    if (skipFilter || !needle) {
+      return { mains: allMains, subsByParent: allSubsByParent, orphanSubs: allOrphanSubs };
+    }
+    const mains: QuickCollabCandidateSession[] = [];
+    const subsByParent = new Map<string, QuickCollabCandidateSession[]>();
+    for (const m of allMains) {
+      const pKey = `${m.serverId}\0${m.sessionKey}`;
+      const matchingSubs = (allSubsByParent.get(pKey) ?? []).filter((s) => candidateMatches(s, needle));
+      if (candidateMatches(m, needle) || matchingSubs.length > 0) {
+        mains.push(m);
+        if (matchingSubs.length > 0) {
+          subsByParent.set(pKey, matchingSubs);
+        }
+      }
+    }
+    const orphanSubs = allOrphanSubs.filter((s) => candidateMatches(s, needle));
     return { mains, subsByParent, orphanSubs };
   }, [needle]);
+
+  const sameServerMainCount = useMemo(
+    () => candidates.sameServer.filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN).length,
+    [candidates.sameServer],
+  );
 
   const sameServerGrouped = useMemo(
     () => groupSessions(candidates.sameServer),
@@ -196,18 +223,15 @@ export function QuickCollabAgentsModal({
   const filteredRemoteServers = useMemo(() => (
     candidates.remoteServers
       .map((srv) => {
-        const serverMatches = needle && (
+        const serverMatches = Boolean(needle && (
           srv.serverName.toLowerCase().includes(needle)
           || srv.serverId.toLowerCase().includes(needle)
-        );
-        const sessions = serverMatches
-          ? srv.sessions
-          : srv.sessions.filter((c) => candidateMatches(c, needle));
-        return { ...srv, sessions };
+        ));
+        return { srv, serverMatches, grouped: groupSessions(srv.sessions, serverMatches) };
       })
-      .filter((srv) => srv.sessions.length > 0)
-      .sort((a, b) => Number(b.online) - Number(a.online) || a.serverName.localeCompare(b.serverName))
-  ), [candidates.remoteServers, needle]);
+      .filter(({ grouped }) => grouped.mains.length > 0 || grouped.orphanSubs.length > 0)
+      .sort((a, b) => Number(b.srv.online) - Number(a.srv.online) || a.srv.serverName.localeCompare(b.srv.serverName))
+  ), [candidates.remoteServers, groupSessions, needle]);
 
   const handleAdd = async (c: QuickCollabCandidateSession) => {
     const key = `${c.serverId}\0${c.sessionKey}`;
@@ -280,7 +304,7 @@ export function QuickCollabAgentsModal({
           <div class="quick-collab-candidate-name">
             <span>{c.defaultName}</span>
             <span class="quick-collab-kind-badge">
-              {c.kind === QUICK_COLLAB_TARGET_KINDS.SUB ? t('quick_collab.kind_sub') : t('quick_collab.kind_main')}
+              {getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.SUB ? t('quick_collab.kind_sub') : t('quick_collab.kind_main')}
             </span>
             {!c.online && <span class="quick-collab-offline-tag">{t('quick_collab.offline')}</span>}
           </div>
@@ -477,7 +501,7 @@ export function QuickCollabAgentsModal({
                 class={`quick-collab-tab${tab === 'sameServer' ? ' is-active' : ''}`}
                 onClick={() => setTab('sameServer')}
               >
-                {t('quick_collab.tab_same_server')} ({candidates.sameServer.length})
+                {t('quick_collab.tab_same_server')} ({sameServerMainCount})
               </button>
               <button
                 type="button"
@@ -515,7 +539,7 @@ export function QuickCollabAgentsModal({
                     {sameServerGrouped.mains.map((m) => {
                       const pKey = `${m.serverId}\0${m.sessionKey}`;
                       const subs = sameServerGrouped.subsByParent.get(pKey) ?? [];
-                      const expanded = Boolean(expandedParents[pKey] || needle);
+                      const expanded = Boolean(expandedParents[pKey] || (needle && subs.length > 0));
                       return (
                         <div key={pKey} class="quick-collab-parent-group">
                           {renderCandidateRow(m)}
@@ -523,6 +547,7 @@ export function QuickCollabAgentsModal({
                             <button
                               type="button"
                               class="quick-collab-expand-btn"
+                              data-testid={`quick-collab-expand-${m.serverId}-${m.sessionKey}`}
                               onClick={() => setExpandedParents((prev) => ({ ...prev, [pKey]: !prev[pKey] }))}
                             >
                               {expanded ? '▾' : '▸'} {t('quick_collab.sub_sessions_count', { count: subs.length })}
@@ -532,46 +557,76 @@ export function QuickCollabAgentsModal({
                         </div>
                       );
                     })}
-                    {sameServerGrouped.orphanSubs.map((s) => renderCandidateRow(s))}
+                    {sameServerGrouped.orphanSubs.length > 0 && (() => {
+                      const orphanKey = '__orphans_same__';
+                      const expanded = Boolean(expandedParents[orphanKey] || needle);
+                      return (
+                        <div key={orphanKey} class="quick-collab-parent-group" data-testid="quick-collab-orphan-group-same">
+                          <button
+                            type="button"
+                            class="quick-collab-expand-btn is-orphan"
+                            data-testid="quick-collab-orphan-toggle-same"
+                            onClick={() => setExpandedParents((prev) => ({ ...prev, [orphanKey]: !prev[orphanKey] }))}
+                          >
+                            {expanded ? '▾' : '▸'} {t('quick_collab.other_sub_sessions_count', { count: sameServerGrouped.orphanSubs.length })}
+                          </button>
+                          {expanded && sameServerGrouped.orphanSubs.map((s) => renderCandidateRow(s, true))}
+                        </div>
+                      );
+                    })()}
                   </>
                 )
               ) : (
                 filteredRemoteServers.length === 0 ? (
                   <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
                 ) : (
-                  filteredRemoteServers.map((srv) => {
-                    const grouped = groupSessions(srv.sessions);
-                    return (
-                      <div key={srv.serverId} class="quick-collab-server-group">
-                        <div class="quick-collab-server-header">
-                          <span class={`quick-collab-dot${srv.online ? ' is-online' : ''}`} />
-                          <span>{srv.serverName}</span>
-                          {!srv.online && <span class="quick-collab-offline-tag">{t('quick_collab.offline')}</span>}
-                        </div>
-                        {grouped.mains.map((m) => {
-                          const pKey = `${m.serverId}\0${m.sessionKey}`;
-                          const subs = grouped.subsByParent.get(pKey) ?? [];
-                          const expanded = Boolean(expandedParents[pKey] || needle);
-                          return (
-                            <div key={pKey} class="quick-collab-parent-group">
-                              {renderCandidateRow(m)}
-                              {subs.length > 0 && (
-                                <button
-                                  type="button"
-                                  class="quick-collab-expand-btn"
-                                  onClick={() => setExpandedParents((prev) => ({ ...prev, [pKey]: !prev[pKey] }))}
-                                >
-                                  {expanded ? '▾' : '▸'} {t('quick_collab.sub_sessions_count', { count: subs.length })}
-                                </button>
-                              )}
-                              {expanded && subs.map((s) => renderCandidateRow(s, true))}
-                            </div>
-                          );
-                        })}
-                        {grouped.orphanSubs.map((s) => renderCandidateRow(s))}
+                  filteredRemoteServers.map(({ srv, serverMatches, grouped }) => (
+                    <div key={srv.serverId} class="quick-collab-server-group">
+                      <div class="quick-collab-server-header">
+                        <span class={`quick-collab-dot${srv.online ? ' is-online' : ''}`} />
+                        <span>{srv.serverName}</span>
+                        {!srv.online && <span class="quick-collab-offline-tag">{t('quick_collab.offline')}</span>}
                       </div>
-                    );
-                  })
+                      {grouped.mains.map((m) => {
+                        const pKey = `${m.serverId}\0${m.sessionKey}`;
+                        const subs = grouped.subsByParent.get(pKey) ?? [];
+                        const expanded = Boolean(expandedParents[pKey] || (needle && !serverMatches && subs.length > 0));
+                        return (
+                          <div key={pKey} class="quick-collab-parent-group">
+                            {renderCandidateRow(m)}
+                            {subs.length > 0 && (
+                              <button
+                                type="button"
+                                class="quick-collab-expand-btn"
+                                data-testid={`quick-collab-expand-${m.serverId}-${m.sessionKey}`}
+                                onClick={() => setExpandedParents((prev) => ({ ...prev, [pKey]: !prev[pKey] }))}
+                              >
+                                {expanded ? '▾' : '▸'} {t('quick_collab.sub_sessions_count', { count: subs.length })}
+                              </button>
+                            )}
+                            {expanded && subs.map((s) => renderCandidateRow(s, true))}
+                          </div>
+                        );
+                      })}
+                      {grouped.orphanSubs.length > 0 && (() => {
+                        const orphanKey = `__orphans_remote_${srv.serverId}`;
+                        const expanded = Boolean(expandedParents[orphanKey] || (needle && !serverMatches));
+                        return (
+                          <div key={orphanKey} class="quick-collab-parent-group" data-testid={`quick-collab-orphan-group-${srv.serverId}`}>
+                            <button
+                              type="button"
+                              class="quick-collab-expand-btn is-orphan"
+                              data-testid={`quick-collab-orphan-toggle-${srv.serverId}`}
+                              onClick={() => setExpandedParents((prev) => ({ ...prev, [orphanKey]: !prev[orphanKey] }))}
+                            >
+                              {expanded ? '▾' : '▸'} {t('quick_collab.other_sub_sessions_count', { count: grouped.orphanSubs.length })}
+                            </button>
+                            {expanded && grouped.orphanSubs.map((s) => renderCandidateRow(s, true))}
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  ))
                 )
               )}
             </div>

@@ -7380,6 +7380,7 @@
     "alias_placeholder": "Alias personalizado (opcional)",
     "candidates_empty": "No hay sesiones coincidentes.",
     "sub_sessions_count": "{{count}} subsesiones",
+    "other_sub_sessions_count": "{{count}} otras subsesiones",
     "add": "Añadir",
     "added": "Añadido",
     "rename": "Renombrar",

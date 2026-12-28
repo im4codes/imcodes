@@ -7380,6 +7380,7 @@
     "alias_placeholder": "自訂暱稱（選填）",
     "candidates_empty": "沒有符合的會話。",
     "sub_sessions_count": "{{count}} 個子會話",
+    "other_sub_sessions_count": "其他子會話 ({{count}})",
     "add": "新增",
     "added": "已新增",
     "rename": "改名",

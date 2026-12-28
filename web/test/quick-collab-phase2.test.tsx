@@ -489,4 +489,196 @@ describe('Quick-Collab Phase 2', () => {
     expect(openSpy).toHaveBeenCalledTimes(1);
     window.removeEventListener(QUICK_COLLAB_OPEN_MANAGER_EVENT, openSpy);
   });
+
+  it('QuickCollabAgentsModal collapses parented, orphan, and version-skew deck_sub_* items by default, counts only mains on tab_same_server, and auto-expands matching parents on search', async () => {
+    const candidates: QuickCollabCandidatesResponse = {
+      currentSubs: [],
+      sameServer: [
+        {
+          serverId: 'srv-host',
+          serverName: 'Host',
+          online: true,
+          sessionKey: 'deck_ops_brain',
+          sessionId: 'ops1',
+          kind: 'main',
+          sessionLabel: 'Ops',
+          projectName: 'ops',
+          subLabel: null,
+          parentSession: null,
+          state: 'idle',
+          agentType: 'codex',
+          defaultName: 'Host:Ops',
+          alreadyAdded: false,
+        },
+        {
+          serverId: 'srv-host',
+          serverName: 'Host',
+          online: true,
+          sessionKey: 'deck_sub_ops_child',
+          sessionId: 'ops_child',
+          kind: 'sub',
+          sessionLabel: 'Ops',
+          projectName: 'ops',
+          subLabel: 'DeployBot',
+          parentSession: 'deck_ops_brain',
+          state: 'idle',
+          agentType: 'codex-sdk',
+          defaultName: 'Host:Ops:DeployBot',
+          alreadyAdded: false,
+        },
+        // Version-skew item from an older server: kind='main' but sessionKey starts with deck_sub_
+        {
+          serverId: 'srv-host',
+          serverName: 'Host',
+          online: true,
+          sessionKey: 'deck_sub_skew_ag15',
+          sessionId: 'skew_ag15',
+          kind: 'main',
+          sessionLabel: 'Legacy',
+          projectName: 'legacy',
+          subLabel: null,
+          parentSession: null,
+          state: 'idle',
+          agentType: 'codex-sdk',
+          defaultName: 'Host:Ag15',
+          alreadyAdded: false,
+        },
+        {
+          serverId: 'srv-host',
+          serverName: 'Host',
+          online: true,
+          sessionKey: 'deck_sub_direct_share',
+          sessionId: 'direct_share',
+          kind: 'sub',
+          sessionLabel: null,
+          projectName: null,
+          subLabel: 'SharedSub',
+          parentSession: 'deck_missing_parent_brain',
+          state: null,
+          agentType: 'claude-code',
+          defaultName: 'Host:SharedSub',
+          alreadyAdded: false,
+        },
+      ],
+      remoteServers: [{
+        serverId: 'srv-2',
+        serverName: 'Remote',
+        online: true,
+        sessions: [
+          {
+            serverId: 'srv-2',
+            serverName: 'Remote',
+            online: true,
+            sessionKey: 'deck_web_brain',
+            sessionId: 'web1',
+            kind: 'main',
+            sessionLabel: 'Web',
+            projectName: 'web',
+            subLabel: null,
+            parentSession: null,
+            state: 'idle',
+            agentType: 'claude-code',
+            defaultName: 'Remote:Web',
+            alreadyAdded: false,
+          },
+          {
+            serverId: 'srv-2',
+            serverName: 'Remote',
+            online: true,
+            sessionKey: 'deck_sub_web_qa',
+            sessionId: 'web_qa',
+            kind: 'sub',
+            sessionLabel: 'Web',
+            projectName: 'web',
+            subLabel: 'QAWorker',
+            parentSession: 'deck_web_brain',
+            state: 'idle',
+            agentType: 'agy-sdk',
+            defaultName: 'Remote:Web:QAWorker',
+            alreadyAdded: false,
+          },
+          {
+            serverId: 'srv-2',
+            serverName: 'Remote',
+            online: true,
+            sessionKey: 'deck_sub_rem_orphan',
+            sessionId: 'rem_orphan',
+            kind: 'main',
+            sessionLabel: null,
+            projectName: null,
+            subLabel: 'OrphanAg',
+            parentSession: null,
+            state: null,
+            agentType: 'codex-sdk',
+            defaultName: 'Remote:OrphanAg',
+            alreadyAdded: false,
+          },
+        ],
+      }],
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => candidates,
+    })));
+
+    render(
+      <QuickCollabAgentsModal
+        open={true}
+        hostServerId="srv-host"
+        hostSessionKey="deck_app_brain"
+        agents={[]}
+        onClose={vi.fn()}
+        onAdd={vi.fn(async () => null)}
+        onUpdate={vi.fn(async () => null)}
+        onRemove={vi.fn(async () => true)}
+      />,
+    );
+
+    // tab_same_server counts ONLY main sessions (1), NOT collapsed/orphan/version-skew subs
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-tab-sameServer').textContent).toContain('(1)');
+    });
+
+    // Switch to sameServer: ONLY main row visible by default; ALL subs collapsed
+    fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_ops_brain')).toBeTruthy();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_ops_child')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_skew_ag15')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_direct_share')).toBeNull();
+
+    // Expand parent reveals parented sub
+    fireEvent.click(screen.getByTestId('quick-collab-expand-srv-host-deck_ops_brain'));
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_ops_child')).toBeTruthy();
+
+    // Expand orphan group reveals version-skew deck_sub_skew_ag15 badged as Sub (never Main!)
+    const orphanToggle = screen.getByTestId('quick-collab-orphan-toggle-same');
+    expect(orphanToggle.textContent).toContain('2');
+    fireEvent.click(orphanToggle);
+    const skewRow = screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_skew_ag15');
+    expect(skewRow.textContent).toContain('Sub');
+    expect(skewRow.textContent).not.toContain('Main');
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_direct_share')).toBeTruthy();
+
+    // Collapse back, then search for DeployBot -> parent stays visible and auto-expands with matching sub nested
+    fireEvent.click(screen.getByTestId('quick-collab-expand-srv-host-deck_ops_brain'));
+    fireEvent.click(orphanToggle);
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_ops_child')).toBeNull();
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: 'DeployBot' } });
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_ops_brain')).toBeTruthy();
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_ops_child')).toBeTruthy();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_skew_ag15')).toBeNull();
+
+    // Clear search and check remoteServers tab defaults to collapsed parented + orphan subs
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: '' } });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-remoteServers'));
+    expect(screen.getByTestId('quick-collab-candidate-srv-2-deck_web_brain')).toBeTruthy();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_web_qa')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_rem_orphan')).toBeNull();
+    fireEvent.click(screen.getByTestId('quick-collab-orphan-toggle-srv-2'));
+    const remOrphan = screen.getByTestId('quick-collab-candidate-srv-2-deck_sub_rem_orphan');
+    expect(remOrphan.textContent).toContain('Sub');
+    expect(remOrphan.textContent).not.toContain('Main');
+  });
 });

@@ -18651,6 +18651,13 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   flex-wrap: wrap;
   font-size: 13px;
   font-weight: 500;
+  min-width: 0;
+}
+.quick-collab-candidate-name > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 .quick-collab-kind-badge,
 .quick-collab-offline-tag,
@@ -18711,8 +18718,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   width: 100%;
 }
 .quick-collab-alias-input {
-  width: 124px;
-  min-width: 84px;
+  flex: 0 1 116px;
+  min-width: 72px;
 }
 .quick-collab-btn {
   padding: 5px 10px;
@@ -18725,6 +18732,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .quick-collab-btn:disabled {
   opacity: 0.55;
@@ -18755,6 +18763,9 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   font: inherit;
   font-size: 11px;
   cursor: pointer;
+}
+.quick-collab-expand-btn.is-orphan {
+  margin-left: 2px;
 }
 .quick-collab-server-group {
   display: flex;

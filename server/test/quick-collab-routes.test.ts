@@ -230,10 +230,16 @@ function createFakeQuickCollabDb() {
     }
     if (s.includes('FROM sessions WHERE server_id = ANY($1::text[])')) {
       const ids = params[0] as string[];
-      return sessions.filter((r) => ids.includes(r.server_id)) as T[];
+      return sessions.filter((r) => (
+        ids.includes(r.server_id)
+        && (!s.includes("name NOT LIKE 'deck_sub_%'") || !String(r.name).startsWith('deck_sub_'))
+      )) as T[];
     }
     if (s.includes('FROM sessions WHERE server_id = $1')) {
-      return sessions.filter((r) => r.server_id === params[0]) as T[];
+      return sessions.filter((r) => (
+        r.server_id === params[0]
+        && (!s.includes("name NOT LIKE 'deck_sub_%'") || !String(r.name).startsWith('deck_sub_'))
+      )) as T[];
     }
     if (s.includes('FROM sub_sessions WHERE server_id = $1 AND id = $2')) {
       return subSessions.filter((r) => r.server_id === params[0] && r.id === params[1]) as T[];
@@ -244,7 +250,11 @@ function createFakeQuickCollabDb() {
       return subSessions.filter((r) => ids.includes(r.server_id) && subIds.includes(r.id)) as T[];
     }
     if (s.includes('FROM sub_sessions WHERE server_id = $1 AND closed_at IS NULL')) {
-      return subSessions.filter((r) => r.server_id === params[0] && r.closed_at == null) as T[];
+      return subSessions.filter((r) => (
+        r.server_id === params[0]
+        && r.closed_at == null
+        && (!s.includes('execution_clone_metadata IS NULL') || r.execution_clone_metadata == null)
+      )) as T[];
     }
 
     // quick_collab_agents
@@ -1097,6 +1107,56 @@ describe('Quick-Collab @Agent server routes', () => {
       }),
     });
     expect([403, 404]).toContain(crossAdd.status);
+  });
+
+  it('excludes legacy deck_sub_* rows, unlabelled workers, and execution clones; resolves nested & cyclic sub-sessions to root main sessions', async () => {
+    fake.sessions.push(
+      { id: 'sess-legacy-sub', server_id: 'srv-1', name: 'deck_sub_ag15', project_name: 'legacy', label: 'Ag15', role: 'brain', agent_type: 'codex-sdk', state: 'idle', created_at: 10 },
+      { id: 'sess-legacy-worker', server_id: 'srv-1', name: 'deck_foo_w1', project_name: 'foo', label: null, role: 'w1', agent_type: 'claude-code', state: 'idle', created_at: 11 },
+    );
+    fake.subSessions.push(
+      { id: 'clone1', server_id: 'srv-1', type: 'codex-sdk', label: 'EphemeralClone', parent_session: 'deck_cd_brain', closed_at: null, execution_clone_metadata: { kind: 'execution_clone', parentRunId: 'run-1' }, created_at: 10 },
+      { id: 'grand_cd', server_id: 'srv-1', type: 'agy-sdk', label: 'GrandChildCD', parent_session: 'deck_sub_sub1', closed_at: null, created_at: 11 },
+      { id: 'ops_child', server_id: 'srv-1', type: 'codex-sdk', label: 'OpsChild', parent_session: 'deck_ops_brain', closed_at: null, created_at: 12 },
+      { id: 'ops_grand', server_id: 'srv-1', type: 'agy-sdk', label: 'OpsGrand', parent_session: 'deck_sub_ops_child', closed_at: null, created_at: 13 },
+      { id: 'cyc_a', server_id: 'srv-1', type: 'codex-sdk', label: 'CycleA', parent_session: 'deck_sub_cyc_b', closed_at: null, created_at: 14 },
+      { id: 'cyc_b', server_id: 'srv-1', type: 'codex-sdk', label: 'CycleB', parent_session: 'deck_sub_cyc_a', closed_at: null, created_at: 15 },
+    );
+
+    const res = await app.request(
+      `${QUICK_COLLAB_API_PATH}/candidates?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as any;
+    const allKeys = [
+      ...json.currentSubs.map((s: any) => s.sessionKey),
+      ...json.sameServer.map((s: any) => s.sessionKey),
+    ];
+    expect(allKeys).not.toContain('deck_sub_ag15');
+    expect(allKeys).not.toContain('deck_foo_w1');
+    expect(allKeys).not.toContain('deck_sub_clone1');
+    expect(json.currentSubs.map((s: any) => s.sessionKey)).toEqual(['deck_sub_sub1', 'deck_sub_grand_cd']);
+    expect(json.currentSubs.every((s: any) => s.parentSession === 'deck_cd_brain')).toBe(true);
+
+    const sameMains = json.sameServer.filter((s: any) => s.kind === 'main');
+    expect(sameMains.map((s: any) => s.sessionKey)).toEqual(['deck_ops_brain']);
+    const opsGrand = json.sameServer.find((s: any) => s.sessionKey === 'deck_sub_ops_grand');
+    expect(opsGrand).toMatchObject({ kind: 'sub', parentSession: 'deck_ops_brain' });
+    expect(json.sameServer.find((s: any) => s.sessionKey === 'deck_sub_cyc_a')).toMatchObject({ kind: 'sub', parentSession: 'deck_sub_cyc_b' });
+    expect(json.sameServer.find((s: any) => s.sessionKey === 'deck_sub_cyc_b')).toMatchObject({ kind: 'sub', parentSession: 'deck_sub_cyc_a' });
+
+    // Host itself is a sub-session: its own descendants stay in currentSubs and its root main stays visible in sameServer
+    const subHostRes = await app.request(
+      `${QUICK_COLLAB_API_PATH}/candidates?hostServerId=srv-1&hostSessionKey=deck_sub_sub1`,
+      { headers: userHeaders(user1Jwt) },
+    );
+    expect(subHostRes.status).toBe(200);
+    const subHostJson = (await subHostRes.json()) as any;
+    expect(subHostJson.currentSubs.map((s: any) => s.sessionKey)).toEqual(['deck_sub_grand_cd']);
+    expect(subHostJson.sameServer.filter((s: any) => s.kind === 'main').map((s: any) => s.sessionKey)).toContain('deck_cd_brain');
+    expect(subHostJson.sameServer.map((s: any) => s.sessionKey)).not.toContain('deck_sub_sub1');
+    expect(subHostJson.currentSubs.map((s: any) => s.sessionKey)).not.toContain('deck_sub_sub1');
   });
 
   it('dispatches multi-target send (sub + same-server + remote + offline), emits canonical outbound markers, and enforces strict 1-hop mirror-reply', async () => {

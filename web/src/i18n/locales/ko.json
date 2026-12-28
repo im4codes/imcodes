@@ -7380,6 +7380,7 @@
     "alias_placeholder": "사용자 별칭 (선택)",
     "candidates_empty": "일치하는 세션이 없습니다.",
     "sub_sessions_count": "하위 세션 {{count}}개",
+    "other_sub_sessions_count": "기타 하위 세션 ({{count}})",
     "add": "추가",
     "added": "추가됨",
     "rename": "이름 변경",
