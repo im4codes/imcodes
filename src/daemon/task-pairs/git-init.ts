@@ -92,7 +92,7 @@ export async function isImcodesInitRepo(root: string): Promise<boolean> {
 // ── .gitignore block ────────────────────────────────────────────────────────
 
 /** A path as a literal .gitignore pattern (glob characters and a leading `#`/`!`/space escaped). */
-function escapePattern(path: string): string {
+export function escapeGitignorePattern(path: string): string {
   return path.replace(/([\\*?[\]])/g, '\\$1').replace(/^([#! ])/, '\\$1');
 }
 
@@ -101,7 +101,7 @@ export function buildGitignoreBlock(heavyDirs: readonly string[], largeFiles: re
     TASK_PAIR_GITIGNORE_BLOCK_START,
     '# Rebuildable directories and files over ' + `${Math.round(thresholdBytes / 1024 / 1024)} MiB are not tracked by the local repository IM.codes created for its task pairs.`,
     ...heavyDirs.map((name) => `${name}/`),
-    ...(largeFiles.length > 0 ? ['# Large files (listed explicitly):', ...largeFiles.map((path) => `/${escapePattern(path)}`)] : []),
+    ...(largeFiles.length > 0 ? ['# Large files (listed explicitly):', ...largeFiles.map((path) => `/${escapeGitignorePattern(path)}`)] : []),
     TASK_PAIR_GITIGNORE_BLOCK_END,
   ].join('\n');
 }
@@ -315,7 +315,7 @@ async function commitCurrentState(root: string, taskId: string, largeBytes: numb
     const gitignorePath = join(root, '.gitignore');
     const current = await readFile(gitignorePath, 'utf8').catch(() => '');
     const lineEnd = current.includes('\r\n') ? '\r\n' : '\n';
-    const extra = large.map((path) => `/${escapePattern(path)}`).join(lineEnd);
+    const extra = large.map((path) => `/${escapeGitignorePattern(path)}`).join(lineEnd);
     const end = current.indexOf(TASK_PAIR_GITIGNORE_BLOCK_END);
     await writeFile(gitignorePath, end >= 0 ? `${current.slice(0, end)}${extra}${lineEnd}${current.slice(end)}` : `${current}${current && !current.endsWith('\n') ? lineEnd : ''}${extra}${lineEnd}`);
   }
