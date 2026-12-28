@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -130,6 +130,7 @@ export function evaluateMaxLinesRatchet({
   rootDir = DEFAULT_REPO_ROOT,
   files = listTrackedFiles(rootDir),
   baseline,
+  strict = false,
 }) {
   const limits = normalizeLimits(baseline?.defaultLimits);
   const baselineFiles = {};
@@ -201,11 +202,21 @@ export function evaluateMaxLinesRatchet({
     }
   }
 
+  const errors = strict
+    ? violations
+    : violations.filter((v) => v.type === 'NEW_OVER_LIMIT');
+  const warnings = strict
+    ? []
+    : violations.filter((v) => v.type === 'GREW_PAST_BASELINE');
+
   return {
-    ok: violations.length === 0,
+    ok: errors.length === 0,
+    strict,
     checkedCount,
     baselinedCount: Object.keys(baselineFiles).length,
     violations,
+    errors,
+    warnings,
     prunable,
     limits,
     observedCounts,
@@ -247,8 +258,9 @@ export function pruneBaseline({
   rootDir = DEFAULT_REPO_ROOT,
   files = listTrackedFiles(rootDir),
   baseline,
+  strict = false,
 }) {
-  const evaluation = evaluateMaxLinesRatchet({ rootDir, files, baseline });
+  const evaluation = evaluateMaxLinesRatchet({ rootDir, files, baseline, strict });
   const currentFiles = baseline?.files ?? {};
   const nextFiles = {};
   let changed = false;
@@ -285,17 +297,19 @@ export function pruneBaseline({
   };
 }
 
-function formatViolation(v) {
+function formatViolation(v, isWarning = false) {
+  const prefix = isWarning ? 'WARN ' : '';
   if (v.type === 'NEW_OVER_LIMIT') {
-    return `NEW_OVER_LIMIT ${v.path} (${v.kind}): ${v.lines} lines > ${v.limit} limit (+${v.delta}). Split into smaller modules.`;
+    return `${prefix}NEW_OVER_LIMIT ${v.path} (${v.kind}): ${v.lines} lines > ${v.limit} limit (+${v.delta}). Split into smaller modules.`;
   }
-  return `GREW_PAST_BASELINE ${v.path} (${v.kind}): ${v.lines} lines > ${v.limit} baseline (+${v.delta}). Extract code into a focused module instead of growing this file.`;
+  return `${prefix}GREW_PAST_BASELINE ${v.path} (${v.kind}): ${v.lines} lines > ${v.limit} baseline (+${v.delta}). Extract code into a focused module per AGENTS.md instead of growing this file.`;
 }
 
 function main() {
   const args = new Set(process.argv.slice(2));
   const initMode = args.has('--init-baseline');
   const pruneMode = args.has('--prune');
+  const strictMode = args.has('--strict');
 
   if (initMode) {
     const baseline = buildBaseline({ rootDir: DEFAULT_REPO_ROOT });
@@ -312,6 +326,7 @@ function main() {
     const { ok, changed, nextBaseline, evaluation } = pruneBaseline({
       rootDir: DEFAULT_REPO_ROOT,
       baseline,
+      strict: strictMode,
     });
     if (changed) {
       writeFileSync(DEFAULT_BASELINE_PATH, serializeBaseline(nextBaseline), 'utf8');
@@ -323,29 +338,40 @@ function main() {
         `max-lines-ratchet: baseline already tight (${Object.keys(nextBaseline.files).length} entries).`,
       );
     }
+    for (const v of evaluation.warnings) {
+      console.warn(formatViolation(v, true));
+    }
     if (!ok) {
-      for (const v of evaluation.violations) {
-        console.error(formatViolation(v));
+      for (const v of evaluation.errors) {
+        console.error(formatViolation(v, false));
       }
       process.exitCode = 1;
     }
     return;
   }
 
-  const evaluation = evaluateMaxLinesRatchet({ rootDir: DEFAULT_REPO_ROOT, baseline });
+  const evaluation = evaluateMaxLinesRatchet({
+    rootDir: DEFAULT_REPO_ROOT,
+    baseline,
+    strict: strictMode,
+  });
+  for (const v of evaluation.warnings) {
+    console.warn(formatViolation(v, true));
+  }
   if (!evaluation.ok) {
-    for (const v of evaluation.violations) {
-      console.error(formatViolation(v));
+    for (const v of evaluation.errors) {
+      console.error(formatViolation(v, false));
     }
     console.error(
-      `max-lines-ratchet: FAILED (${evaluation.violations.length} violation(s) across ${evaluation.checkedCount} checked files).`,
+      `max-lines-ratchet: FAILED (${evaluation.errors.length} error(s), ${evaluation.warnings.length} warning(s) across ${evaluation.checkedCount} checked files).`,
     );
     process.exitCode = 1;
     return;
   }
 
+  const warnSuffix = evaluation.warnings.length > 0 ? `, ${evaluation.warnings.length} warning(s)` : '';
   console.log(
-    `max-lines-ratchet: ok (${evaluation.checkedCount} files checked, ${evaluation.baselinedCount} baselined).`,
+    `max-lines-ratchet: ok (${evaluation.checkedCount} files checked, ${evaluation.baselinedCount} baselined${warnSuffix}).`,
   );
   if (evaluation.prunable.length > 0) {
     console.log(
@@ -354,9 +380,14 @@ function main() {
   }
 }
 
-const isDirectExecution = Boolean(
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
-);
+const isDirectExecution = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(path.resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
 if (isDirectExecution) {
   main();
 }

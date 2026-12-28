@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -122,25 +122,46 @@ describe('check-max-lines-ratchet', () => {
     ]);
   });
 
-  it('rejects baselined files that grow past their grandfathered cap while passing exact matches', () => {
+  it('warns without failing on legacy baseline growth in default mode, and fails under --strict', () => {
     const root = makeTempRepo();
     writeLines(root, 'src/exact.ts', 1800);
     writeLines(root, 'src/grew.ts', 1801);
 
-    const result = evaluateMaxLinesRatchet({
+    const baseline = {
+      defaultLimits: DEFAULT_LIMITS,
+      files: {
+        'src/exact.ts': 1800,
+        'src/grew.ts': 1800,
+      },
+    };
+
+    const defaultResult = evaluateMaxLinesRatchet({
       rootDir: root,
       files: ['src/exact.ts', 'src/grew.ts'],
-      baseline: {
-        defaultLimits: DEFAULT_LIMITS,
-        files: {
-          'src/exact.ts': 1800,
-          'src/grew.ts': 1800,
-        },
-      },
+      baseline,
     });
+    expect(defaultResult.ok).toBe(true);
+    expect(defaultResult.errors).toEqual([]);
+    expect(defaultResult.warnings).toEqual([
+      expect.objectContaining({
+        type: 'GREW_PAST_BASELINE',
+        path: 'src/grew.ts',
+        kind: 'production',
+        lines: 1801,
+        limit: 1800,
+        delta: 1,
+      }),
+    ]);
 
-    expect(result.ok).toBe(false);
-    expect(result.violations).toEqual([
+    const strictResult = evaluateMaxLinesRatchet({
+      rootDir: root,
+      files: ['src/exact.ts', 'src/grew.ts'],
+      baseline,
+      strict: true,
+    });
+    expect(strictResult.ok).toBe(false);
+    expect(strictResult.warnings).toEqual([]);
+    expect(strictResult.errors).toEqual([
       expect.objectContaining({
         type: 'GREW_PAST_BASELINE',
         path: 'src/grew.ts',
@@ -152,13 +173,12 @@ describe('check-max-lines-ratchet', () => {
     ]);
   });
 
-  it('prunes only by shrinking or removing entries and never adds or raises violating files', () => {
+  it('prunes only by shrinking or removing entries, never adds or raises, and respects default vs --strict exit status', () => {
     const root = makeTempRepo();
     writeLines(root, 'src/shrank.ts', 1700);
     writeLines(root, 'src/now-small.ts', 1500);
     writeLines(root, 'src/unchanged.ts', 1900);
     writeLines(root, 'src/grew.ts', 2100);
-    writeLines(root, 'src/new-big.ts', 1600);
 
     const baseline = {
       defaultLimits: DEFAULT_LIMITS,
@@ -171,22 +191,91 @@ describe('check-max-lines-ratchet', () => {
       },
     };
 
-    const pruned = pruneBaseline({
+    // Only legacy growth present: default prune succeeds while tightening and NOT raising grown entry
+    const prunedLegacyOnly = pruneBaseline({
       rootDir: root,
-      files: ['src/shrank.ts', 'src/now-small.ts', 'src/unchanged.ts', 'src/grew.ts', 'src/new-big.ts'],
+      files: ['src/shrank.ts', 'src/now-small.ts', 'src/unchanged.ts', 'src/grew.ts'],
       baseline,
     });
-
-    expect(pruned.ok).toBe(false);
-    expect(pruned.changed).toBe(true);
-    expect(pruned.nextBaseline.files).toEqual({
+    expect(prunedLegacyOnly.ok).toBe(true);
+    expect(prunedLegacyOnly.changed).toBe(true);
+    expect(prunedLegacyOnly.evaluation.warnings).toEqual([
+      expect.objectContaining({ type: 'GREW_PAST_BASELINE', path: 'src/grew.ts', delta: 100 }),
+    ]);
+    expect(prunedLegacyOnly.nextBaseline.files).toEqual({
       'src/grew.ts': 2000, // never raised
       'src/shrank.ts': 1700, // tightened
       'src/unchanged.ts': 1900, // preserved
     });
-    expect(pruned.nextBaseline.files).not.toHaveProperty('src/deleted.ts');
-    expect(pruned.nextBaseline.files).not.toHaveProperty('src/now-small.ts');
-    expect(pruned.nextBaseline.files).not.toHaveProperty('src/new-big.ts');
+
+    // Strict prune fails on legacy growth without raising baseline
+    const prunedStrict = pruneBaseline({
+      rootDir: root,
+      files: ['src/shrank.ts', 'src/now-small.ts', 'src/unchanged.ts', 'src/grew.ts'],
+      baseline,
+      strict: true,
+    });
+    expect(prunedStrict.ok).toBe(false);
+    expect(prunedStrict.nextBaseline.files['src/grew.ts']).toBe(2000);
+
+    // Unbaselined oversized file causes prune to fail and is NEVER added to baseline
+    writeLines(root, 'src/new-big.ts', 1600);
+    const prunedWithNew = pruneBaseline({
+      rootDir: root,
+      files: ['src/shrank.ts', 'src/now-small.ts', 'src/unchanged.ts', 'src/grew.ts', 'src/new-big.ts'],
+      baseline,
+    });
+    expect(prunedWithNew.ok).toBe(false);
+    expect(prunedWithNew.nextBaseline.files).not.toHaveProperty('src/deleted.ts');
+    expect(prunedWithNew.nextBaseline.files).not.toHaveProperty('src/now-small.ts');
+    expect(prunedWithNew.nextBaseline.files).not.toHaveProperty('src/new-big.ts');
+  });
+
+  it('enforces exit codes via CLI for default warning, --strict failure, and NEW_OVER_LIMIT failure', () => {
+    const root = makeTempRepo();
+    const scriptsDir = path.join(root, 'scripts');
+    mkdirSync(scriptsDir, { recursive: true });
+    copyFileSync(
+      path.join(path.dirname(DEFAULT_BASELINE_PATH), 'check-max-lines-ratchet.mjs'),
+      path.join(scriptsDir, 'check-max-lines-ratchet.mjs'),
+    );
+    execFileSync('git', ['init'], { cwd: root });
+    writeLines(root, 'src/legacy.ts', 1601);
+    writeFileSync(
+      path.join(scriptsDir, 'max-lines-ratchet-baseline.json'),
+      serializeBaseline({ defaultLimits: DEFAULT_LIMITS, files: { 'src/legacy.ts': 1600 } }),
+      'utf8',
+    );
+    execFileSync('git', ['add', '.'], { cwd: root });
+
+    // Default mode warns on legacy growth and exits 0
+    const warnRun = spawnSync(process.execPath, [path.join(scriptsDir, 'check-max-lines-ratchet.mjs')], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    expect(warnRun.status).toBe(0);
+    expect(warnRun.stderr).toContain('WARN GREW_PAST_BASELINE src/legacy.ts');
+    expect(warnRun.stdout).toContain('1 warning(s)');
+
+    // --strict fails non-zero on legacy growth
+    const strictRun = spawnSync(
+      process.execPath,
+      [path.join(scriptsDir, 'check-max-lines-ratchet.mjs'), '--strict'],
+      { cwd: root, encoding: 'utf8' },
+    );
+    expect(strictRun.status).toBe(1);
+    expect(strictRun.stderr).toContain('GREW_PAST_BASELINE src/legacy.ts');
+
+    // New unbaselined oversized file fails non-zero even in default mode
+    writeLines(root, 'src/new-huge.ts', 1501);
+    execFileSync('git', ['add', 'src/new-huge.ts'], { cwd: root });
+    const newRun = spawnSync(process.execPath, [path.join(scriptsDir, 'check-max-lines-ratchet.mjs')], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    expect(newRun.status).toBe(1);
+    expect(newRun.stderr).toContain('NEW_OVER_LIMIT src/new-huge.ts');
+    expect(newRun.stderr).toContain('WARN GREW_PAST_BASELINE src/legacy.ts');
   });
 
   it('builds a sorted baseline via git ls-files -z including paths with spaces', () => {
