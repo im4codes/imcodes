@@ -134,31 +134,33 @@ describe('cloud-docs-window helpers & blocked notice', () => {
   });
 
   it('routes ?cloudDocs=1 in main entrypoint without rcc_auth and renders standalone CloudDocsPanel', async () => {
-    vi.resetModules();
-    const renderSpy = vi.fn();
-    vi.doMock('preact', async () => {
-      const actual = await vi.importActual<typeof import('preact')>('preact');
-      return { ...actual, render: renderSpy };
-    });
-    vi.doMock('../src/i18n/index.js', () => ({ initialLocaleReady: Promise.resolve() }));
-    vi.doMock('../src/styles.css', () => ({}));
-    vi.doMock('../src/app.js', () => ({ App: () => null }));
-    vi.doMock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null }));
-    vi.doMock('../src/components/DownloadTransferCenter.js', () => ({ DownloadTransferCenter: () => null }));
-    vi.doMock('../src/components/GlobalInlineVoiceController.js', () => ({ GlobalInlineVoiceController: () => null }));
-    vi.doMock('../src/pwa-install.js', () => ({
-      ensureRemoteDesktopAppManifestLink: () => {},
-      installPwaInstallCapture: () => {},
-      isStandaloneDisplayMode: () => false,
-    }));
-
-    document.documentElement.className = '';
     const appRoot = document.createElement('div');
     appRoot.id = 'app';
-    document.body.appendChild(appRoot);
-    window.history.replaceState({}, '', '/?cloudDocs=1&cloudDocsTab=shared&cloudDocsFolder=fld-9&cloudDocsDoc=doc-7');
+    const previousClassName = document.documentElement.className;
+    const renderSpy = vi.fn();
 
     try {
+      vi.resetModules();
+      vi.doMock('preact', async () => {
+        const actual = await vi.importActual<typeof import('preact')>('preact');
+        return { ...actual, render: renderSpy };
+      });
+      vi.doMock('../src/i18n/index.js', () => ({ initialLocaleReady: Promise.resolve() }));
+      vi.doMock('../src/styles.css', () => ({}));
+      vi.doMock('../src/app.js', () => ({ App: () => null }));
+      vi.doMock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null }));
+      vi.doMock('../src/components/DownloadTransferCenter.js', () => ({ DownloadTransferCenter: () => null }));
+      vi.doMock('../src/components/GlobalInlineVoiceController.js', () => ({ GlobalInlineVoiceController: () => null }));
+      vi.doMock('../src/pwa-install.js', () => ({
+        ensureRemoteDesktopAppManifestLink: () => {},
+        installPwaInstallCapture: () => {},
+        isStandaloneDisplayMode: () => false,
+      }));
+
+      document.documentElement.className = '';
+      document.body.appendChild(appRoot);
+      window.history.replaceState({}, '', '/?cloudDocs=1&cloudDocsTab=shared&cloudDocsFolder=fld-9&cloudDocsDoc=doc-7');
+
       await import('../src/main.js');
       await vi.dynamicImportSettled();
 
@@ -178,18 +180,21 @@ describe('cloud-docs-window helpers & blocked notice', () => {
       const { GlobalInlineVoiceController } = await import('../src/components/GlobalInlineVoiceController.js');
       expect(children[2]?.type).toBe(GlobalInlineVoiceController);
     } finally {
-      appRoot.remove();
-      document.documentElement.className = '';
-      window.history.replaceState({}, '', '/');
-      vi.doUnmock('preact');
-      vi.doUnmock('../src/i18n/index.js');
-      vi.doUnmock('../src/styles.css');
-      vi.doUnmock('../src/app.js');
-      vi.doUnmock('../src/components/CloudDocsPanel.js');
-      vi.doUnmock('../src/components/DownloadTransferCenter.js');
-      vi.doUnmock('../src/components/GlobalInlineVoiceController.js');
-      vi.doUnmock('../src/pwa-install.js');
-      vi.resetModules();
+      try {
+        appRoot.remove();
+        document.documentElement.className = previousClassName;
+        vi.doUnmock('preact');
+        vi.doUnmock('../src/i18n/index.js');
+        vi.doUnmock('../src/styles.css');
+        vi.doUnmock('../src/app.js');
+        vi.doUnmock('../src/components/CloudDocsPanel.js');
+        vi.doUnmock('../src/components/DownloadTransferCenter.js');
+        vi.doUnmock('../src/components/GlobalInlineVoiceController.js');
+        vi.doUnmock('../src/pwa-install.js');
+        vi.resetModules();
+      } finally {
+        window.history.replaceState({}, '', '/');
+      }
     }
   });
 
