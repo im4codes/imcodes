@@ -7384,7 +7384,7 @@
     "pinned_section": "Fijados en esta ventana",
     "pinned_empty": "Aún no hay agentes fijados. Añade uno abajo.",
     "add_section": "Añadir agente",
-    "show_sub_sessions": "Mostrar subsesiones",
+    "show_sub_sessions": "Mostrar subsesiones externas",
     "tab_current_subs": "Subsesiones",
     "tab_same_server": "Este servidor",
     "tab_remote_servers": "Otros dispositivos",

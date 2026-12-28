@@ -7384,7 +7384,7 @@
     "pinned_section": "このウィンドウに追加済み",
     "pinned_empty": "まだ追加されていません。下から追加してください。",
     "add_section": "エージェントを追加",
-    "show_sub_sessions": "サブセッションを表示",
+    "show_sub_sessions": "外部サブセッションを表示",
     "tab_current_subs": "サブセッション",
     "tab_same_server": "このサーバー",
     "tab_remote_servers": "他のデバイス",

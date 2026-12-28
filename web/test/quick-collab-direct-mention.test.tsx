@@ -285,17 +285,14 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
       />,
     );
 
-    await waitFor(() => {
-      expect(screen.getByTestId('quick-collab-tab-sameServer').textContent).toContain('(1)');
-    });
-    expect(screen.queryByTestId('quick-collab-tab-currentSubs')).toBeNull();
-
-    // Enable showSubSessions to inspect currentSubs and nested sameServer sub-sessions
-    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
-    fireEvent.click(screen.getByTestId('quick-collab-tab-currentSubs'));
+    // Default open: currentSubs is active and visible without checking external toggle
     await waitFor(() => {
       expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur_1')).toBeTruthy();
     });
+    expect((screen.getByTestId('quick-collab-show-subs-toggle') as HTMLInputElement).checked).toBe(false);
+
+    // Enable showSubSessions to inspect nested external sub-sessions in sameServer
+    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
 
     expect(screen.getByTestId('quick-collab-tab-currentSubs').textContent).toContain('(2)');
     expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_w1')).toBeTruthy();
@@ -402,8 +399,9 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
       />,
     );
 
+    // Default open: currentSubs is active immediately without checking external toggle
     await waitFor(() => {
-      expect(screen.getByTestId('quick-collab-mention-srv-host-deck_ops_brain')).toBeTruthy();
+      expect(screen.getByTestId('quick-collab-mention-srv-host-deck_sub_cur')).toBeTruthy();
     });
 
     // Missing pinned member disables @
@@ -418,9 +416,8 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // Enable showSubSessions to mention unadded current sub
+    // Enable showSubSessions for later external sub-session expansion on sameServer/remoteServers
     fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
-    fireEvent.click(screen.getByTestId('quick-collab-tab-currentSubs'));
     const curRow = screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur');
     fireEvent.input(curRow.querySelector('input')!, { target: { value: '@@@' } });
     fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_sub_cur'));
@@ -536,13 +533,8 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
     const input = view.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
     expect(input).not.toBeNull();
 
-    // 1. Open from 👥 button with 0 pinned agents, enable Show sub-sessions, and click @ on unpinned sub
+    // 1. Open from 👥 button with 0 pinned agents and click @ on unpinned current sub (visible by default)
     fireEvent.click(view.getByTestId('quick-collab-trigger-desktop'));
-    await waitFor(() => {
-      expect(screen.getByTestId('quick-collab-show-subs-toggle')).toBeTruthy();
-    });
-    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
-    fireEvent.click(screen.getByTestId('quick-collab-tab-currentSubs'));
     await waitFor(() => {
       expect(screen.getByTestId('quick-collab-mention-srv-host-deck_sub_helper')).toBeTruthy();
     });

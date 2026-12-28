@@ -7384,7 +7384,7 @@
     "pinned_section": "이 창에 추가됨",
     "pinned_empty": "아직 빠른 협업 에이전트가 없습니다. 아래에서 추가하세요.",
     "add_section": "에이전트 추가",
-    "show_sub_sessions": "하위 세션 표시",
+    "show_sub_sessions": "외부 하위 세션 표시",
     "tab_current_subs": "하위 세션",
     "tab_same_server": "이 서버",
     "tab_remote_servers": "다른 기기",

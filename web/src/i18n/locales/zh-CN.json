@@ -7384,7 +7384,7 @@
     "pinned_section": "当前窗口已添加",
     "pinned_empty": "还没有添加快速协作智能体，请在下方添加。",
     "add_section": "添加智能体",
-    "show_sub_sessions": "显示子会话",
+    "show_sub_sessions": "显示外部子会话",
     "tab_current_subs": "当前子会话",
     "tab_same_server": "本机其他项目",
     "tab_remote_servers": "跨设备会话",

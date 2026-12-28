@@ -339,7 +339,7 @@ export function QuickCollabAgentsModal({
   tRef.current = t;
   const onRefreshAgentsRef = useRef(onRefreshAgents);
   onRefreshAgentsRef.current = onRefreshAgents;
-  const [tab, setTab] = useState<AddTab>('sameServer');
+  const [tab, setTab] = useState<AddTab>('currentSubs');
   const [showSubSessions, setShowSubSessions] = useState(false);
   const [candidates, setCandidates] = useState<QuickCollabCandidatesResponse>({
     currentSubs: [],
@@ -389,7 +389,7 @@ export function QuickCollabAgentsModal({
   useEffect(() => {
     if (!open) return;
     setShowSubSessions(false);
-    setTab('sameServer');
+    setTab('currentSubs');
     setSearch('');
     setEditingId(null);
     setIdentityAgent(null);
@@ -860,29 +860,23 @@ export function QuickCollabAgentsModal({
                   data-testid="quick-collab-show-subs-toggle"
                   checked={showSubSessions}
                   onChange={(e) => {
-                    const checked = (e.target as HTMLInputElement).checked;
-                    setShowSubSessions(checked);
-                    if (!checked && tab === 'currentSubs') {
-                      setTab('sameServer');
-                    }
+                    setShowSubSessions((e.target as HTMLInputElement).checked);
                   }}
                 />
                 <span>{t('quick_collab.show_sub_sessions')}</span>
               </label>
             </div>
             <div class="quick-collab-tabs" role="tablist">
-              {showSubSessions && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'currentSubs'}
-                  data-testid="quick-collab-tab-currentSubs"
-                  class={`quick-collab-tab${tab === 'currentSubs' ? ' is-active' : ''}`}
-                  onClick={() => setTab('currentSubs')}
-                >
-                  {t('quick_collab.tab_current_subs')} ({normalizedCandidates.currentSubs.length})
-                </button>
-              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'currentSubs'}
+                data-testid="quick-collab-tab-currentSubs"
+                class={`quick-collab-tab${tab === 'currentSubs' ? ' is-active' : ''}`}
+                onClick={() => setTab('currentSubs')}
+              >
+                {t('quick_collab.tab_current_subs')} ({normalizedCandidates.currentSubs.length})
+              </button>
               <button
                 type="button"
                 role="tab"
@@ -915,7 +909,7 @@ export function QuickCollabAgentsModal({
             <div class="quick-collab-candidate-list">
               {candLoading ? (
                 <div class="quick-collab-empty">{t('common.loading')}</div>
-              ) : showSubSessions && tab === 'currentSubs' ? (
+              ) : tab === 'currentSubs' ? (
                 filteredCurrentSubs.length === 0 ? (
                   <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
                 ) : (
