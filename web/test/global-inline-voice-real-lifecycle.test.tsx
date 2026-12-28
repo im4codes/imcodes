@@ -298,4 +298,80 @@ describe('GlobalInlineVoiceController real VoiceInput lifecycle', () => {
     expect(changes).toEqual(['A开场B', 'A开场你好世界B']);
     expect(VoiceInput.hasActiveVoiceSession()).toBe(false);
   });
+
+  it('flushes buffered opening utterance once and stays idle when Web recognition ends naturally before click', async () => {
+    const instances = browser({ autoStart: true });
+    render(
+      <div>
+        <input data-testid="inp" type="text" defaultValue="AB" />
+        <GlobalInlineVoiceController />
+      </div>,
+    );
+
+    const inp = screen.getByTestId('inp') as HTMLInputElement;
+    const changes: string[] = [];
+    inp.addEventListener('change', () => changes.push(inp.value));
+    setMockRect(inp, { top: 100, left: 40, width: 260, height: 36 });
+    inp.setSelectionRange(1, 1);
+    fireFocusIn(inp);
+    const btn = await screen.findByTestId('global-inline-voice-btn');
+
+    btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    expect(instances).toHaveLength(1);
+    const rec = instances[0];
+    act(() => {
+      emitFinal(rec, '开场');
+      rec.onend?.();
+    });
+    expect(inp.value).toBe('AB');
+    expect(VoiceInput.hasActiveVoiceSession()).toBe(false);
+
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    fireEvent.click(btn);
+    await act(async () => { await Promise.resolve(); });
+
+    expect(instances).toHaveLength(1);
+    expect(inp.value).toBe('A开场B');
+    expect(changes).toEqual(['A开场B']);
+    expect(VoiceInput.hasActiveVoiceSession()).toBe(false);
+    expect(rec.stop).toHaveBeenCalledTimes(0);
+  });
+
+  it('discards naturally ended buffered utterance without calling global stop if an external session starts before click', async () => {
+    const instances = browser({ autoStart: true });
+    render(
+      <div>
+        <input data-testid="inp" type="text" defaultValue="" />
+        <GlobalInlineVoiceController />
+      </div>,
+    );
+
+    const inp = screen.getByTestId('inp') as HTMLInputElement;
+    setMockRect(inp, { top: 100, left: 40, width: 260, height: 36 });
+    fireFocusIn(inp);
+    const btn = await screen.findByTestId('global-inline-voice-btn');
+
+    btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    act(() => {
+      emitFinal(instances[0], '开场');
+      instances[0].onend?.();
+    });
+
+    const extResults = vi.fn();
+    await expect(VoiceInput.startListening(extResults)).resolves.toBe(true);
+    const extRec = instances[instances.length - 1];
+
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+    fireEvent.click(btn);
+    await act(async () => { await Promise.resolve(); });
+
+    expect(inp.value).toBe('');
+    expect(extRec.stop).toHaveBeenCalledTimes(0);
+    expect(extRec.abort).toHaveBeenCalledTimes(0);
+    expect(VoiceInput.isListening()).toBe(true);
+
+    // Also verify blur does not touch the external session.
+    fireFocusOut(inp);
+    expect(extRec.stop).toHaveBeenCalledTimes(0);
+  });
 });

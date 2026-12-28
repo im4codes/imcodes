@@ -36,6 +36,8 @@ interface ActiveInlineVoiceSession {
   confirmed: boolean;
   draining: boolean;
   pendingGestureConfirm: boolean;
+  endedNaturally: boolean;
+  sawServiceNullAfterNaturalEnd: boolean;
   bufferedTranscript: { text: string; isFinal: boolean } | null;
   detachPendingPointerListeners: (() => void) | null;
   sawActiveService: boolean;
@@ -257,13 +259,16 @@ export function GlobalInlineVoiceController() {
     if (options.abort || options.invalidateToken || session.pendingGestureConfirm) {
       // Abort / teardown / unconfirmed gesture cancel: drop buffered text and
       // invalidate token immediately so late callbacks never write into the input.
+      const shouldStopEngine = !session.endedNaturally;
       clearPrimeTimer();
       session.bufferedTranscript = null;
       detachSessionListeners(session);
       sessionTokenRef.current += 1;
       activeSessionRef.current = null;
       resetUiStatus();
-      void VoiceInput.stopListening({ abort: options.abort || session.pendingGestureConfirm });
+      if (shouldStopEngine) {
+        void VoiceInput.stopListening({ abort: options.abort || session.pendingGestureConfirm });
+      }
       return;
     }
 
@@ -357,6 +362,8 @@ export function GlobalInlineVoiceController() {
       confirmed: false,
       draining: false,
       pendingGestureConfirm,
+      endedNaturally: false,
+      sawServiceNullAfterNaturalEnd: false,
       bufferedTranscript: null,
       detachPendingPointerListeners: null,
       // When adopting a prime in the same synchronous pointerdown stack,
@@ -411,12 +418,19 @@ export function GlobalInlineVoiceController() {
     session.serviceUnsub = VoiceInput.subscribeActiveVoiceService((info) => {
       if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
       if (info !== null) {
-        // If another session claims the engine after our draining service cleared, drop ownership.
-        if (session.draining && session.sawServiceNullWhileDraining) {
+        // External session claimed the engine after our draining or naturally ended capture cleared.
+        if (
+          (session.draining && session.sawServiceNullWhileDraining)
+          || (session.endedNaturally && session.sawServiceNullAfterNaturalEnd)
+        ) {
           invalidateSessionLocalOnly(session);
           return;
         }
         session.sawActiveService = true;
+        return;
+      }
+      if (session.endedNaturally) {
+        session.sawServiceNullAfterNaturalEnd = true;
         return;
       }
       if (!session.sawActiveService) return;
@@ -437,6 +451,7 @@ export function GlobalInlineVoiceController() {
     void VoiceInput.startListening(
       (text, isFinal) => {
         if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+        if (session.endedNaturally) return;
         if (session.pendingGestureConfirm) {
           // Buffer opening transcripts captured between pointerdown and click;
           // they flush immediately on click confirmation or drop on cancel.
@@ -454,9 +469,18 @@ export function GlobalInlineVoiceController() {
           }
           return;
         }
-        if (!session.pendingGestureConfirm) {
-          resetUiStatus();
+        if (session.pendingGestureConfirm && !session.draining) {
+          if (session.bufferedTranscript?.text) {
+            // Engine ended naturally BEFORE click confirmation (VoiceInput emits
+            // listening=false before service=null). Keep the buffered transcript
+            // bound to this gesture until click flushes it or cancel discards it.
+            session.endedNaturally = true;
+            return;
+          }
+          invalidateSessionLocalOnly(session);
+          return;
         }
+        resetUiStatus();
         // While draining an explicit stopListening({ abort: false }), keep the
         // session target & snapshot alive until stopListening's promise settles
         // so trailing finals delivered after `false` still land in the control.
@@ -804,9 +828,21 @@ export function GlobalInlineVoiceController() {
         detachSessionPendingListeners(current);
         current.pendingGestureConfirm = false;
         suppressedAutoFocusTargetRef.current = null;
-        setStatus(current.confirmed ? 'listening' : 'starting');
         const buffered = current.bufferedTranscript;
         current.bufferedTranscript = null;
+        if (current.endedNaturally) {
+          // Engine already finished naturally: consume the buffered opening result
+          // once (with isFinal=true) and return to idle without starting a second session.
+          detachSessionListeners(current);
+          sessionTokenRef.current += 1;
+          activeSessionRef.current = null;
+          resetUiStatus();
+          if (buffered?.text) {
+            applyTranscriptToSession(current, buffered.text, true);
+          }
+          return;
+        }
+        setStatus(current.confirmed ? 'listening' : 'starting');
         if (buffered) {
           applyTranscriptToSession(current, buffered.text, buffered.isFinal);
         }
