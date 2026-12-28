@@ -132,6 +132,8 @@ import { PostgresPortForwardClusterStore } from './ws/port-forward-cluster.js';
 import { PORT_FORWARD_API_PATH } from '../../shared/port-forward.js';
 import { serverRoutes } from './routes/server.js';
 import { webhookRoutes } from './routes/webhook.js';
+import { automationWebhookApiRoutes } from './routes/automation-webhooks.js';
+import { AUTOMATION_WEBHOOK_API_PATH } from '../../shared/automation-webhooks.js';
 import { outboundRoutes } from './routes/outbound.js';
 import { botRoutes } from './routes/bot.js';
 import { teamRoutes } from './routes/team.js';
@@ -1099,6 +1101,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(PORT_FORWARD_API_PATH, portForwardRoutes);
   app.route('/api/server', serverRoutes);
   app.route('/webhook', webhookRoutes);
+  app.route(AUTOMATION_WEBHOOK_API_PATH, automationWebhookApiRoutes);
   app.route('/api/outbound', outboundRoutes);
   app.route('/api/bot', botRoutes);
   app.route('/api/team', teamRoutes);

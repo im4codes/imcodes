@@ -7,9 +7,13 @@ import { getHandler } from '../platform/registry.js';
 import { decryptBotConfig } from '../security/crypto.js';
 import { rateLimiter } from '../security/lockout.js';
 import { routeInbound } from './outbound.js';
+import { automationWebhookInboundRoutes } from './automation-webhooks.js';
+import { AUTOMATION_WEBHOOK_INBOUND_SUBPATH } from '../../../shared/automation-webhooks.js';
 import logger from '../util/logger.js';
 
 export const webhookRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+
+webhookRoutes.route(AUTOMATION_WEBHOOK_INBOUND_SUBPATH, automationWebhookInboundRoutes);
 
 /**
  * POST /webhook/:platform/:botId
