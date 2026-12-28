@@ -61,6 +61,14 @@ function candidateMatches(c: QuickCollabCandidateSession, needle: string): boole
   );
 }
 
+function subSessionMatchesOwnText(c: QuickCollabCandidateSession, needle: string): boolean {
+  if (!needle) return false;
+  return (
+    c.sessionKey.toLowerCase().includes(needle)
+    || (c.subLabel?.toLowerCase().includes(needle) ?? false)
+  );
+}
+
 function formatAgentSubtitle(a: QuickCollabAgentDto): string {
   if (a.targetKind === QUICK_COLLAB_TARGET_KINDS.SUB) {
     return `${a.serverName} · ${a.parentSession ?? a.projectName ?? ''} · ${a.subLabel ?? a.targetSessionKey}`.replace(/\s*·\s*·\s*/g, ' · ');
@@ -173,7 +181,7 @@ export function QuickCollabAgentsModal({
     [candidates.currentSubs, needle],
   );
 
-  const groupSessions = useCallback((list: QuickCollabCandidateSession[], skipFilter = false) => {
+  const groupSessions = useCallback((list: QuickCollabCandidateSession[], keepAllOnServerMatch = false) => {
     const allMains = list
       .filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN)
       .sort((a, b) => Number(b.online) - Number(a.online) || a.defaultName.localeCompare(b.defaultName));
@@ -191,23 +199,48 @@ export function QuickCollabAgentsModal({
         allOrphanSubs.push(c);
       }
     }
-    if (skipFilter || !needle) {
-      return { mains: allMains, subsByParent: allSubsByParent, orphanSubs: allOrphanSubs };
+    const autoExpandedParents = new Set<string>();
+    if (!needle) {
+      return {
+        mains: allMains,
+        subsByParent: allSubsByParent,
+        orphanSubs: allOrphanSubs,
+        autoExpandedParents,
+        autoExpandOrphans: false,
+      };
     }
     const mains: QuickCollabCandidateSession[] = [];
     const subsByParent = new Map<string, QuickCollabCandidateSession[]>();
     for (const m of allMains) {
       const pKey = `${m.serverId}\0${m.sessionKey}`;
-      const matchingSubs = (allSubsByParent.get(pKey) ?? []).filter((s) => candidateMatches(s, needle));
-      if (candidateMatches(m, needle) || matchingSubs.length > 0) {
+      const allSubs = allSubsByParent.get(pKey) ?? [];
+      const matchingSubs = allSubs.filter((s) => subSessionMatchesOwnText(s, needle));
+      if (matchingSubs.length > 0) {
+        autoExpandedParents.add(pKey);
+      }
+      if (keepAllOnServerMatch) {
+        mains.push(m);
+        if (matchingSubs.length > 0) {
+          subsByParent.set(pKey, matchingSubs);
+        } else if (allSubs.length > 0) {
+          subsByParent.set(pKey, allSubs);
+        }
+      } else if (candidateMatches(m, needle) || matchingSubs.length > 0) {
         mains.push(m);
         if (matchingSubs.length > 0) {
           subsByParent.set(pKey, matchingSubs);
         }
       }
     }
-    const orphanSubs = allOrphanSubs.filter((s) => candidateMatches(s, needle));
-    return { mains, subsByParent, orphanSubs };
+    const matchingOrphans = allOrphanSubs.filter((s) => subSessionMatchesOwnText(s, needle));
+    const orphanSubs = keepAllOnServerMatch ? allOrphanSubs : matchingOrphans;
+    return {
+      mains,
+      subsByParent,
+      orphanSubs,
+      autoExpandedParents,
+      autoExpandOrphans: matchingOrphans.length > 0,
+    };
   }, [needle]);
 
   const sameServerMainCount = useMemo(
@@ -539,7 +572,7 @@ export function QuickCollabAgentsModal({
                     {sameServerGrouped.mains.map((m) => {
                       const pKey = `${m.serverId}\0${m.sessionKey}`;
                       const subs = sameServerGrouped.subsByParent.get(pKey) ?? [];
-                      const expanded = Boolean(expandedParents[pKey] || (needle && subs.length > 0));
+                      const expanded = Boolean(expandedParents[pKey] || sameServerGrouped.autoExpandedParents.has(pKey));
                       return (
                         <div key={pKey} class="quick-collab-parent-group">
                           {renderCandidateRow(m)}
@@ -559,7 +592,7 @@ export function QuickCollabAgentsModal({
                     })}
                     {sameServerGrouped.orphanSubs.length > 0 && (() => {
                       const orphanKey = '__orphans_same__';
-                      const expanded = Boolean(expandedParents[orphanKey] || needle);
+                      const expanded = Boolean(expandedParents[orphanKey] || sameServerGrouped.autoExpandOrphans);
                       return (
                         <div key={orphanKey} class="quick-collab-parent-group" data-testid="quick-collab-orphan-group-same">
                           <button
@@ -580,7 +613,7 @@ export function QuickCollabAgentsModal({
                 filteredRemoteServers.length === 0 ? (
                   <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
                 ) : (
-                  filteredRemoteServers.map(({ srv, serverMatches, grouped }) => (
+                  filteredRemoteServers.map(({ srv, grouped }) => (
                     <div key={srv.serverId} class="quick-collab-server-group">
                       <div class="quick-collab-server-header">
                         <span class={`quick-collab-dot${srv.online ? ' is-online' : ''}`} />
@@ -590,7 +623,7 @@ export function QuickCollabAgentsModal({
                       {grouped.mains.map((m) => {
                         const pKey = `${m.serverId}\0${m.sessionKey}`;
                         const subs = grouped.subsByParent.get(pKey) ?? [];
-                        const expanded = Boolean(expandedParents[pKey] || (needle && !serverMatches && subs.length > 0));
+                        const expanded = Boolean(expandedParents[pKey] || grouped.autoExpandedParents.has(pKey));
                         return (
                           <div key={pKey} class="quick-collab-parent-group">
                             {renderCandidateRow(m)}
@@ -610,7 +643,7 @@ export function QuickCollabAgentsModal({
                       })}
                       {grouped.orphanSubs.length > 0 && (() => {
                         const orphanKey = `__orphans_remote_${srv.serverId}`;
-                        const expanded = Boolean(expandedParents[orphanKey] || (needle && !serverMatches));
+                        const expanded = Boolean(expandedParents[orphanKey] || grouped.autoExpandOrphans);
                         return (
                           <div key={orphanKey} class="quick-collab-parent-group" data-testid={`quick-collab-orphan-group-${srv.serverId}`}>
                             <button

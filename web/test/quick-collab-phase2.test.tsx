@@ -601,16 +601,32 @@ describe('Quick-Collab Phase 2', () => {
             serverId: 'srv-2',
             serverName: 'Remote',
             online: true,
+            sessionKey: 'deck_sub_web_ag2',
+            sessionId: 'web_ag2',
+            kind: 'sub',
+            sessionLabel: 'Web',
+            projectName: 'web',
+            subLabel: 'Ag2',
+            parentSession: 'deck_web_brain',
+            state: 'idle',
+            agentType: 'codex-sdk',
+            defaultName: 'Remote:Web:Ag2',
+            alreadyAdded: false,
+          },
+          {
+            serverId: 'srv-2',
+            serverName: 'Remote',
+            online: true,
             sessionKey: 'deck_sub_rem_orphan',
             sessionId: 'rem_orphan',
             kind: 'main',
             sessionLabel: null,
             projectName: null,
-            subLabel: 'OrphanAg',
+            subLabel: 'OrphanAg2',
             parentSession: null,
             state: null,
             agentType: 'codex-sdk',
-            defaultName: 'Remote:OrphanAg',
+            defaultName: 'Remote:OrphanAg2',
             alreadyAdded: false,
           },
         ],
@@ -675,8 +691,22 @@ describe('Quick-Collab Phase 2', () => {
     fireEvent.click(screen.getByTestId('quick-collab-tab-remoteServers'));
     expect(screen.getByTestId('quick-collab-candidate-srv-2-deck_web_brain')).toBeTruthy();
     expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_web_qa')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_web_ag2')).toBeNull();
     expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_rem_orphan')).toBeNull();
-    fireEvent.click(screen.getByTestId('quick-collab-orphan-toggle-srv-2'));
+
+    // Searching remote server name ONLY ('Remote') keeps parent & orphan groups collapsed by default
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: 'Remote' } });
+    expect(screen.getByTestId('quick-collab-candidate-srv-2-deck_web_brain')).toBeTruthy();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_web_qa')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_web_ag2')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_rem_orphan')).toBeNull();
+
+    // Searching '2' matches BOTH serverId ('srv-2') AND sub names ('Ag2' / 'OrphanAg2'):
+    // MUST auto-expand matching parent & orphan groups and show ONLY matching subs nested
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: '2' } });
+    expect(screen.getByTestId('quick-collab-candidate-srv-2-deck_web_brain')).toBeTruthy();
+    expect(screen.getByTestId('quick-collab-candidate-srv-2-deck_sub_web_ag2')).toBeTruthy();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_web_qa')).toBeNull();
     const remOrphan = screen.getByTestId('quick-collab-candidate-srv-2-deck_sub_rem_orphan');
     expect(remOrphan.textContent).toContain('Sub');
     expect(remOrphan.textContent).not.toContain('Main');

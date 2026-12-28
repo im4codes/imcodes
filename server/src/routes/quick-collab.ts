@@ -14,9 +14,13 @@ import {
 } from '../security/collab-access.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../../shared/shared-machine-authority.js';
 import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-auth.js';
-import { resolveEffectiveShareCoverage } from '../db/tab-sharing.js';
+import { resolveEffectiveShareCoverage, listActiveSharesForUser } from '../db/tab-sharing.js';
 import { isExecutionCloneRow } from '../db/queries.js';
-import { isEligibleCollabTargetSession } from '../../../shared/cross-server-collab.js';
+import { loadUserAccess } from '../security/user-status.js';
+import { COLLAB_ERRORS, isEligibleCollabTargetSession } from '../../../shared/cross-server-collab.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import { SUBSESSION_NAME_PREFIX } from '../../../shared/task-pair.js';
+import { isUserStatusActive } from '../../../shared/user-status.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -337,6 +341,269 @@ function resolveRootMainSession(
   return cur;
 }
 
+function isActiveNonCloneSubSession(sub: SubSessionLookupRow | null | undefined): sub is SubSessionLookupRow {
+  return Boolean(
+    sub
+    && sub.closed_at == null
+    && !isExecutionCloneRow({ execution_clone_metadata: sub.execution_clone_metadata ?? null }),
+  );
+}
+
+/**
+ * Iteratively load active, non-execution-clone ancestor sub-sessions for `serverId`
+ * into `subById` so discovery, authorization, and enrichment share the exact same
+ * effective parent-chain graph (cycle-safe, bounded per server).
+ */
+async function loadSubSessionAncestors(
+  db: Database,
+  serverId: string,
+  subById: Map<string, SubSessionLookupRow>,
+  initialSubs: readonly SubSessionLookupRow[],
+): Promise<void> {
+  const attempted = new Set<string>();
+  for (const id of subById.keys()) attempted.add(id);
+
+  const collectMissingIds = (rows: readonly SubSessionLookupRow[]): string[] => {
+    const missing: string[] = [];
+    for (const row of rows) {
+      const parentKey = row.parent_session?.trim();
+      if (!parentKey || !isQuickCollabSubSessionKey(parentKey)) continue;
+      const parentId = extractQuickCollabSubSessionId(parentKey);
+      if (!parentId || attempted.has(parentId)) continue;
+      attempted.add(parentId);
+      missing.push(parentId);
+    }
+    return missing;
+  };
+
+  let pendingIds = collectMissingIds(initialSubs);
+  while (pendingIds.length > 0) {
+    const rows = await db.query<SubSessionLookupRow>(
+      `SELECT id, server_id, type, label, parent_session, closed_at, execution_clone_metadata
+         FROM sub_sessions
+        WHERE server_id = $1
+          AND id = ANY($2::text[])`,
+      [serverId, pendingIds],
+    );
+    const validAdded: SubSessionLookupRow[] = [];
+    for (const row of rows) {
+      if (!isActiveNonCloneSubSession(row)) continue;
+      subById.set(row.id, row);
+      validAdded.push(row);
+    }
+    pendingIds = collectMissingIds(validAdded);
+  }
+}
+
+async function resolveQuickCollabServerAccess(
+  db: Database,
+  serverId: string,
+  userId: string,
+  now: number,
+  targetSubId?: string | null,
+): Promise<{ ok: true; access: CollabAuthorizedServerAccess } | { ok: false; status: 403 | 404; error: string; message: string }> {
+  const accessRes = await resolveCollabServerAccess(db, serverId, userId, now);
+  if (accessRes.ok) {
+    return { ok: true, access: accessRes.access };
+  }
+  if (
+    targetSubId
+    && accessRes.status === 403
+    && accessRes.error === COLLAB_ERRORS.PARTICIPANT_FORBIDDEN
+  ) {
+    const userAccess = await loadUserAccess(db, userId);
+    if (userAccess && isUserStatusActive(userAccess.status)) {
+      const server = await db.queryOne<CollabServerRecord>(
+        `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+           FROM servers
+          WHERE id = $1
+          LIMIT 1`,
+        [serverId],
+      );
+      if (server && server.revoked_at == null && server.node_role !== NODE_ROLE.CONTROLLED) {
+        const ownerAccess = await loadUserAccess(db, server.user_id);
+        if (ownerAccess && isUserStatusActive(ownerAccess.status)) {
+          const directSub = await resolveEffectiveShareCoverage(db, {
+            userId,
+            target: { kind: 'subsession', serverId: server.id, subSessionId: targetSubId },
+            now,
+          });
+          if (directSub?.effectiveRole === 'participant') {
+            return {
+              ok: true,
+              access: {
+                server,
+                accessKind: 'session_share',
+                scope: 'sessions',
+                allowedSessions: new Set(),
+              },
+            };
+          }
+        }
+      }
+    }
+  }
+  return {
+    ok: false,
+    status: accessRes.status,
+    error: accessRes.status === 403 ? QUICK_COLLAB_ERRORS.FORBIDDEN : QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND,
+    message: accessRes.message,
+  };
+}
+
+/**
+ * List authorized servers for Quick-Collab candidates: includes every server from
+ * `listAuthorizedCollabServersForUser` plus active non-controlled servers where the
+ * user holds an active direct `sub_session_shares(participant)` grant (with an empty
+ * `allowedSessions` set so NO main session is exposed).
+ */
+async function listAuthorizedQuickCollabServersForUser(
+  db: Database,
+  userId: string,
+  now: number,
+): Promise<CollabAuthorizedServerAccess[]> {
+  const authorized = await listAuthorizedCollabServersForUser(db, userId, null, now);
+  if (!userId) return authorized;
+  const userAccess = await loadUserAccess(db, userId);
+  if (!userAccess || !isUserStatusActive(userAccess.status)) return [];
+
+  const existingIds = new Set(authorized.map((a) => a.server.id));
+  const activeShares = await listActiveSharesForUser(db, userId, now);
+  const subSharesByServer = new Map<string, string[]>();
+  for (const share of activeShares) {
+    if (share.target.kind !== 'subsession' || share.role !== 'participant') continue;
+    if (existingIds.has(share.serverId)) continue;
+    const arr = subSharesByServer.get(share.serverId) ?? [];
+    arr.push(share.target.subSessionId);
+    subSharesByServer.set(share.serverId, arr);
+  }
+  if (subSharesByServer.size === 0) return authorized;
+
+  const extraServerIds = [...subSharesByServer.keys()];
+  const extraServers = await db.query<CollabServerRecord>(
+    `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
+       FROM servers
+      WHERE id = ANY($1::text[])
+        AND revoked_at IS NULL
+        AND (node_role IS NULL OR node_role <> $2)
+      ORDER BY created_at ASC`,
+    [extraServerIds, NODE_ROLE.CONTROLLED],
+  );
+  const ownerActiveCache = new Map<string, boolean>([[userId, true]]);
+  const result = [...authorized];
+  for (const server of extraServers) {
+    if (!server || server.revoked_at != null || server.node_role === NODE_ROLE.CONTROLLED) continue;
+    let ownerActive = ownerActiveCache.get(server.user_id);
+    if (ownerActive === undefined) {
+      const ownerAccess = await loadUserAccess(db, server.user_id);
+      ownerActive = Boolean(ownerAccess && isUserStatusActive(ownerAccess.status));
+      ownerActiveCache.set(server.user_id, ownerActive);
+    }
+    if (!ownerActive) continue;
+    const subIds = subSharesByServer.get(server.id) ?? [];
+    let hasValidSubShare = false;
+    for (const subSessionId of subIds) {
+      const coverage = await resolveEffectiveShareCoverage(db, {
+        userId,
+        target: { kind: 'subsession', serverId: server.id, subSessionId },
+        now,
+      });
+      if (coverage?.effectiveRole === 'participant') {
+        hasValidSubShare = true;
+        break;
+      }
+    }
+    if (!hasValidSubShare) continue;
+    result.push({
+      server,
+      accessKind: 'session_share',
+      scope: 'sessions',
+      allowedSessions: new Set(),
+    });
+  }
+  return result;
+}
+
+interface ResolvedQuickCollabSubAccess {
+  allowed: boolean;
+  resolvedRootMain: string | null;
+  parentSession: string | null;
+  parentRow: SessionLookupRow | null;
+  defaultNameSessionKey: string;
+}
+
+async function resolveQuickCollabSubSessionAccess(
+  db: Database,
+  params: {
+    access: CollabAuthorizedServerAccess;
+    userId: string;
+    sub: SubSessionLookupRow;
+    subById: ReadonlyMap<string, SubSessionLookupRow>;
+    getMainRow: (name: string) => Promise<SessionLookupRow | null>;
+    allowedMainNames?: ReadonlySet<string>;
+    viewerDowngrades?: ReadonlySet<string>;
+    now: number;
+  },
+): Promise<ResolvedQuickCollabSubAccess> {
+  const { access, userId, sub, subById, getMainRow, allowedMainNames, viewerDowngrades, now } = params;
+  const sessionKey = `${SUBSESSION_NAME_PREFIX}${sub.id}`;
+  const isFull = access.accessKind === 'owner' || access.accessKind === 'server_member';
+  const resolvedRootMain = resolveRootMainSession(sub.parent_session, subById);
+  const rootMainRow = resolvedRootMain && isEligibleCollabTargetSession({ name: resolvedRootMain })
+    ? await getMainRow(resolvedRootMain)
+    : null;
+
+  if (isFull) {
+    return {
+      allowed: true,
+      resolvedRootMain,
+      parentSession: rootMainRow ? resolvedRootMain : (resolvedRootMain ?? sub.parent_session),
+      parentRow: rootMainRow,
+      defaultNameSessionKey: resolvedRootMain ?? sub.parent_session ?? sessionKey,
+    };
+  }
+
+  const parentOk = Boolean(
+    rootMainRow
+    && resolvedRootMain
+    && (allowedMainNames
+      ? allowedMainNames.has(resolvedRootMain)
+      : await canUserAccessCollabSession(db, access, userId, resolvedRootMain, now, viewerDowngrades)),
+  );
+  if (parentOk) {
+    return {
+      allowed: true,
+      resolvedRootMain,
+      parentSession: resolvedRootMain,
+      parentRow: rootMainRow,
+      defaultNameSessionKey: resolvedRootMain ?? sessionKey,
+    };
+  }
+
+  const direct = await resolveEffectiveShareCoverage(db, {
+    userId,
+    target: { kind: 'subsession', serverId: sub.server_id, subSessionId: sub.id },
+    now,
+  });
+  if (direct?.effectiveRole === 'participant') {
+    return {
+      allowed: true,
+      resolvedRootMain,
+      parentSession: null,
+      parentRow: null,
+      defaultNameSessionKey: sessionKey,
+    };
+  }
+
+  return {
+    allowed: false,
+    resolvedRootMain,
+    parentSession: null,
+    parentRow: null,
+    defaultNameSessionKey: sessionKey,
+  };
+}
+
 interface QuickCollabRuntimeDeps {
   getBridge: (serverId: string) => ReturnType<typeof WsBridge.get>;
   publishNotify: typeof daemonPodRebalancer.publishQuickCollabNotify;
@@ -420,31 +687,32 @@ async function authorizeQuickCollabSession(
       message: 'Invalid serverId or sessionKey',
     };
   }
-  const accessRes = await resolveCollabServerAccess(db, trimmedServerId, userId, now);
+  const isSubTarget = isQuickCollabSubSessionKey(trimmedKey);
+  const targetSubId = isSubTarget ? extractQuickCollabSubSessionId(trimmedKey) : null;
+  if (isSubTarget && !targetSubId) {
+    return { ok: false, status: 404, error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND, message: 'Sub-session not found' };
+  }
+  const accessRes = await resolveQuickCollabServerAccess(db, trimmedServerId, userId, now, targetSubId);
   if (!accessRes.ok) {
     return {
       ok: false,
       status: accessRes.status,
-      error: accessRes.status === 403 ? QUICK_COLLAB_ERRORS.FORBIDDEN : QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND,
+      error: accessRes.error,
       message: accessRes.message,
     };
   }
   const access = accessRes.access;
   const isFullAccess = access.accessKind === 'owner' || access.accessKind === 'server_member';
 
-  if (isQuickCollabSubSessionKey(trimmedKey)) {
-    const subId = extractQuickCollabSubSessionId(trimmedKey);
-    if (!subId) {
-      return { ok: false, status: 404, error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND, message: 'Sub-session not found' };
-    }
+  if (isSubTarget && targetSubId) {
     const sub = await db.queryOne<SubSessionLookupRow>(
-      `SELECT id, server_id, type, label, parent_session, closed_at
+      `SELECT id, server_id, type, label, parent_session, closed_at, execution_clone_metadata
          FROM sub_sessions
         WHERE server_id = $1 AND id = $2
         LIMIT 1`,
-      [trimmedServerId, subId],
+      [trimmedServerId, targetSubId],
     );
-    if (!sub || sub.closed_at != null) {
+    if (!isActiveNonCloneSubSession(sub)) {
       if (options?.allowMissingHost && isFullAccess) {
         const defaultName = buildQuickCollabDefaultName({
           serverName: access.server.name,
@@ -457,7 +725,7 @@ async function authorizeQuickCollabSession(
           info: {
             access,
             kind: QUICK_COLLAB_TARGET_KINDS.SUB,
-            sessionId: subId,
+            sessionId: targetSubId,
             sessionKey: trimmedKey,
             sessionLabel: null,
             projectName: null,
@@ -469,42 +737,46 @@ async function authorizeQuickCollabSession(
       }
       return { ok: false, status: 404, error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND, message: 'Sub-session not found' };
     }
-    if (!isFullAccess) {
-      // Shared users must hold participant access on the parent main session (or direct sub-session participant share).
-      const parentOk = sub.parent_session
-        ? await canUserAccessCollabSession(db, access, userId, sub.parent_session, now)
-        : false;
-      if (!parentOk) {
-        const directSubCoverage = await resolveEffectiveShareCoverage(db, {
-          userId,
-          target: { kind: 'subsession', serverId: trimmedServerId, subSessionId: subId },
-          now,
-        });
-        if (directSubCoverage?.effectiveRole !== 'participant') {
-          return {
-            ok: false,
-            status: 403,
-            error: QUICK_COLLAB_ERRORS.FORBIDDEN,
-            message: 'Participant access to this sub-session is required',
-          };
-        }
-      }
-    }
-    const parentRow = sub.parent_session
-      ? await db.queryOne<SessionLookupRow>(
+    const subById = new Map<string, SubSessionLookupRow>([[sub.id, sub]]);
+    await loadSubSessionAncestors(db, trimmedServerId, subById, [sub]);
+    const mainCache = new Map<string, SessionLookupRow | null>();
+    const resolvedSub = await resolveQuickCollabSubSessionAccess(db, {
+      access,
+      userId,
+      sub,
+      subById,
+      getMainRow: async (name) => {
+        if (mainCache.has(name)) return mainCache.get(name) ?? null;
+        const row = await db.queryOne<SessionLookupRow>(
           `SELECT id, server_id, name, project_name, label, role, agent_type, state
              FROM sessions
-            WHERE server_id = $1 AND name = $2
+            WHERE server_id = $1 AND name = $2 AND NOT starts_with(name, $3)
             LIMIT 1`,
-          [trimmedServerId, sub.parent_session],
-        )
-      : null;
+          [trimmedServerId, name, SUBSESSION_NAME_PREFIX],
+        );
+        const eligible = row && isEligibleCollabTargetSession({ name: row.name, role: row.role, label: row.label })
+          ? row
+          : null;
+        mainCache.set(name, eligible);
+        return eligible;
+      },
+      now,
+    });
+    if (!resolvedSub.allowed) {
+      return {
+        ok: false,
+        status: 403,
+        error: QUICK_COLLAB_ERRORS.FORBIDDEN,
+        message: 'Participant access to this sub-session is required',
+      };
+    }
+    const parentRow = resolvedSub.parentRow;
     const defaultName = buildQuickCollabDefaultName({
       serverName: access.server.name,
       serverId: access.server.id,
       sessionLabel: parentRow?.label ?? null,
       projectName: parentRow?.project_name ?? null,
-      sessionKey: sub.parent_session ?? trimmedKey,
+      sessionKey: resolvedSub.defaultNameSessionKey,
       subLabel: sub.label ?? sub.type,
       targetKind: QUICK_COLLAB_TARGET_KINDS.SUB,
     });
@@ -518,7 +790,7 @@ async function authorizeQuickCollabSession(
         sessionLabel: parentRow?.label ?? null,
         projectName: parentRow?.project_name ?? null,
         subLabel: sub.label ?? sub.type,
-        parentSession: sub.parent_session,
+        parentSession: resolvedSub.parentSession,
         defaultName,
       },
     };
@@ -617,12 +889,13 @@ async function enrichQuickCollabAgents(
     `SELECT id, server_id, name, project_name, label, role, agent_type, state
        FROM sessions
       WHERE server_id = ANY($1::text[])
-        AND name NOT LIKE 'deck_sub_%'`,
-    [serverIds],
+        AND NOT starts_with(name, $2)`,
+    [serverIds, SUBSESSION_NAME_PREFIX],
   );
   const sessionByKey = new Map<string, SessionLookupRow>();
   for (const s of sessionRows) {
     if (isQuickCollabSubSessionKey(s.name)) continue;
+    if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
     sessionByKey.set(`${s.server_id}\0${s.name}`, s);
   }
 
@@ -631,9 +904,10 @@ async function enrichQuickCollabAgents(
     .map((r) => r.target_session_id || extractQuickCollabSubSessionId(r.target_session_key))
     .filter((id): id is string => Boolean(id));
   const subByKey = new Map<string, SubSessionLookupRow>();
+  const activeSubsByServer = new Map<string, Map<string, SubSessionLookupRow>>();
   if (subIds.length > 0) {
     const subRows = await db.query<SubSessionLookupRow>(
-      `SELECT id, server_id, type, label, parent_session, closed_at
+      `SELECT id, server_id, type, label, parent_session, closed_at, execution_clone_metadata
          FROM sub_sessions
         WHERE server_id = ANY($1::text[])
           AND id = ANY($2::text[])`,
@@ -641,6 +915,17 @@ async function enrichQuickCollabAgents(
     );
     for (const sub of subRows) {
       subByKey.set(`${sub.server_id}\0${sub.id}`, sub);
+      if (isActiveNonCloneSubSession(sub)) {
+        let perServer = activeSubsByServer.get(sub.server_id);
+        if (!perServer) {
+          perServer = new Map<string, SubSessionLookupRow>();
+          activeSubsByServer.set(sub.server_id, perServer);
+        }
+        perServer.set(sub.id, sub);
+      }
+    }
+    for (const [serverId, perServer] of activeSubsByServer) {
+      await loadSubSessionAncestors(db, serverId, perServer, [...perServer.values()]);
     }
   }
 
@@ -650,13 +935,21 @@ async function enrichQuickCollabAgents(
   const viewerDowngradesCache = new Map<string, Set<string>>();
   const results: QuickCollabAgentDto[] = [];
   for (const row of rows) {
+    const subId = row.target_kind === QUICK_COLLAB_TARGET_KINDS.SUB
+      ? (row.target_session_id || extractQuickCollabSubSessionId(row.target_session_key))
+      : null;
     let access = accessCache.get(row.target_server_id);
     if (access === undefined) {
       const res = await resolveCollabServerAccess(db, row.target_server_id, userId, now);
       access = res.ok ? res.access : null;
       accessCache.set(row.target_server_id, access);
     }
-    const serverAuthorized = access !== null;
+    let rowAccess: CollabAuthorizedServerAccess | null = access;
+    if (!rowAccess && subId) {
+      const subRes = await resolveQuickCollabServerAccess(db, row.target_server_id, userId, now, subId);
+      if (subRes.ok) rowAccess = subRes.access;
+    }
+    const serverAuthorized = rowAccess !== null;
     const server = serverAuthorized ? serverMap.get(row.target_server_id) : undefined;
     const serverName = server && server.revoked_at == null ? server.name : row.target_server_id;
     const online = server && server.revoked_at == null ? (onlineMap.get(server.id) ?? false) : false;
@@ -669,8 +962,8 @@ async function enrichQuickCollabAgents(
     let state: string | null = null;
     let agentType: string | null = null;
 
-    if (!missing && access) {
-      const isFull = access.accessKind === 'owner' || access.accessKind === 'server_member';
+    if (!missing && rowAccess) {
+      const isFull = rowAccess.accessKind === 'owner' || rowAccess.accessKind === 'server_member';
       let viewerDowngrades: Set<string> | undefined;
       if (!isFull) {
         viewerDowngrades = viewerDowngradesCache.get(row.target_server_id);
@@ -681,40 +974,30 @@ async function enrichQuickCollabAgents(
       }
 
       if (row.target_kind === QUICK_COLLAB_TARGET_KINDS.SUB) {
-        const subId = row.target_session_id || extractQuickCollabSubSessionId(row.target_session_key);
         const sub = subId ? subByKey.get(`${row.target_server_id}\0${subId}`) : undefined;
-        if (!sub || sub.closed_at != null) {
+        if (!isActiveNonCloneSubSession(sub)) {
           missing = true;
         } else {
-          let allowed = isFull;
-          if (!allowed) {
-            const parentOk = sub.parent_session
-              ? await canUserAccessCollabSession(db, access, userId, sub.parent_session, now, viewerDowngrades)
-              : false;
-            if (parentOk) {
-              allowed = true;
-            } else {
-              const direct = await resolveEffectiveShareCoverage(db, {
-                userId,
-                target: { kind: 'subsession', serverId: row.target_server_id, subSessionId: sub.id },
-                now,
-              });
-              allowed = direct?.effectiveRole === 'participant';
-            }
-          }
-          if (!allowed) {
+          const perServer = activeSubsByServer.get(row.target_server_id) ?? new Map([[sub.id, sub]]);
+          const resolvedSub = await resolveQuickCollabSubSessionAccess(db, {
+            access: rowAccess,
+            userId,
+            sub,
+            subById: perServer,
+            getMainRow: async (name) => sessionByKey.get(`${row.target_server_id}\0${name}`) ?? null,
+            viewerDowngrades,
+            now,
+          });
+          if (!resolvedSub.allowed) {
             missing = true;
           } else {
             subLabel = sub.label ?? sub.type;
-            parentSession = sub.parent_session;
+            parentSession = resolvedSub.parentSession;
             agentType = sub.type;
-            const parent = sub.parent_session
-              ? sessionByKey.get(`${row.target_server_id}\0${sub.parent_session}`)
-              : undefined;
-            if (parent) {
-              sessionLabel = parent.label;
-              projectName = parent.project_name;
-              state = parent.state;
+            if (resolvedSub.parentRow) {
+              sessionLabel = resolvedSub.parentRow.label;
+              projectName = resolvedSub.parentRow.project_name;
+              state = resolvedSub.parentRow.state;
             }
           }
         }
@@ -725,7 +1008,7 @@ async function enrichQuickCollabAgents(
         } else {
           const allowed = isFull
             ? true
-            : await canUserAccessCollabSession(db, access, userId, main.name, now, viewerDowngrades);
+            : await canUserAccessCollabSession(db, rowAccess, userId, main.name, now, viewerDowngrades);
           if (!allowed) {
             missing = true;
           } else {
@@ -1672,7 +1955,7 @@ async function buildCandidatesForWindow(
   );
   const existingSet = new Set(existingRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
 
-  const accesses = await listAuthorizedCollabServersForUser(db, userId, null, now);
+  const accesses = await listAuthorizedQuickCollabServersForUser(db, userId, now);
   const currentSubs: QuickCollabCandidateSession[] = [];
   const sameServer: QuickCollabCandidateSession[] = [];
   const remoteServers: QuickCollabCandidateServerGroup[] = [];
@@ -1689,9 +1972,9 @@ async function buildCandidatesForWindow(
       `SELECT id, server_id, name, project_name, label, role, agent_type, state
          FROM sessions
         WHERE server_id = $1
-          AND name NOT LIKE 'deck_sub_%'
+          AND NOT starts_with(name, $2)
         ORDER BY created_at ASC`,
-      [server.id],
+      [server.id, SUBSESSION_NAME_PREFIX],
     );
     const sessionByName = new Map<string, SessionLookupRow>();
     const allowedMainNames = new Set<string>();
@@ -1749,31 +2032,20 @@ async function buildCandidatesForWindow(
       : null;
 
     for (const sub of subs) {
-      const sessionKey = `deck_sub_${sub.id}`;
+      const sessionKey = `${SUBSESSION_NAME_PREFIX}${sub.id}`;
       if (server.id === hostServerId && sessionKey === hostSessionKey) continue;
-      const resolvedRootMain = resolveRootMainSession(sub.parent_session, subById);
-      if (!isFull) {
-        const parentOk = Boolean(
-          (resolvedRootMain && allowedMainNames.has(resolvedRootMain))
-          || (sub.parent_session && allowedMainNames.has(sub.parent_session)),
-        );
-        if (!parentOk) {
-          const direct = await resolveEffectiveShareCoverage(db, {
-            userId,
-            target: { kind: 'subsession', serverId: server.id, subSessionId: sub.id },
-            now,
-          });
-          if (direct?.effectiveRole !== 'participant') continue;
-        }
-      }
-      const hasAllowedRootMain = Boolean(resolvedRootMain && allowedMainNames.has(resolvedRootMain));
-      const candidateParentSession = hasAllowedRootMain
-        ? resolvedRootMain
-        : sub.parent_session;
-      const parentLookupKey = hasAllowedRootMain ? resolvedRootMain : sub.parent_session;
-      const parent = parentLookupKey && (isFull || allowedMainNames.has(parentLookupKey))
-        ? sessionByName.get(parentLookupKey)
-        : undefined;
+      const resolvedSub = await resolveQuickCollabSubSessionAccess(db, {
+        access,
+        userId,
+        sub,
+        subById,
+        getMainRow: async (name) => sessionByName.get(name) ?? null,
+        allowedMainNames,
+        viewerDowngrades,
+        now,
+      });
+      if (!resolvedSub.allowed) continue;
+      const parent = resolvedSub.parentRow;
       const cand: QuickCollabCandidateSession = {
         serverId: server.id,
         serverName: server.name,
@@ -1784,7 +2056,7 @@ async function buildCandidatesForWindow(
         sessionLabel: parent?.label ?? null,
         projectName: parent?.project_name ?? null,
         subLabel: sub.label ?? sub.type,
-        parentSession: candidateParentSession,
+        parentSession: resolvedSub.parentSession,
         state: parent?.state ?? null,
         agentType: sub.type,
         defaultName: buildQuickCollabDefaultName({
@@ -1792,7 +2064,7 @@ async function buildCandidatesForWindow(
           serverId: server.id,
           sessionLabel: parent?.label ?? null,
           projectName: parent?.project_name ?? null,
-          sessionKey: parentLookupKey ?? sessionKey,
+          sessionKey: resolvedSub.defaultNameSessionKey,
           subLabel: sub.label ?? sub.type,
           targetKind: QUICK_COLLAB_TARGET_KINDS.SUB,
         }),
@@ -1800,7 +2072,7 @@ async function buildCandidatesForWindow(
       };
       const isCurrentProjectSub = server.id === hostServerId && (
         sub.parent_session === hostSessionKey
-        || (hostRootMainSession !== null && resolvedRootMain === hostRootMainSession)
+        || (hostRootMainSession !== null && resolvedSub.resolvedRootMain === hostRootMainSession)
       );
       if (isCurrentProjectSub) {
         currentSubs.push(cand);

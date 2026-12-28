@@ -130,6 +130,27 @@ interface SessionShareRow {
   revoked_at: number | null;
 }
 
+interface SubSessionShareRow {
+  id: string;
+  server_id: string;
+  sub_session_id: string;
+  target_user_id: string;
+  role: 'viewer' | 'participant';
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+}
+
+function sqlLikeToRegExp(pattern: string): RegExp {
+  const escaped = pattern
+    .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/%/g, '.*')
+    .replace(/_/g, '.');
+  return new RegExp(`^${escaped}$`);
+}
+
 function createFakeQuickCollabDb() {
   const servers: ServerRow[] = [];
   const sessions: SessionRow[] = [];
@@ -138,6 +159,7 @@ function createFakeQuickCollabDb() {
   const messages: MessageRow[] = [];
   const threads: ThreadRow[] = [];
   const sessionShares: SessionShareRow[] = [];
+  const subSessionShares: SubSessionShareRow[] = [];
 
   const runQuery = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
     const s = sql.replace(/\s+/g, ' ').trim();
@@ -147,9 +169,28 @@ function createFakeQuickCollabDb() {
     if (s.includes('UNION ALL') && s.includes('FROM session_shares')) {
       const uid = params[1] as string;
       const nowParam = params[0] as number;
-      return sessionShares
+      const mainRows = sessionShares
         .filter((r) => r.target_user_id === uid && r.revoked_at == null && (r.expires_at == null || r.expires_at > nowParam))
-        .map((r) => ({ target_kind: 'main', ...r, sub_session_id: null })) as T[];
+        .map((r) => ({ target_kind: 'main', ...r, sub_session_id: null }));
+      const subRows = subSessionShares
+        .filter((r) => r.target_user_id === uid && r.revoked_at == null && (r.expires_at == null || r.expires_at > nowParam))
+        .map((r) => ({ target_kind: 'subsession', ...r, session_name: null }));
+      return [...mainRows, ...subRows] as T[];
+    }
+    if (s.includes('FROM sub_session_shares') && s.includes('sub_session_id = $4')) {
+      const nowParam = params[0] as number;
+      const uid = params[1] as string;
+      const sid = params[2] as string;
+      const subId = params[3] as string;
+      return subSessionShares
+        .filter(
+          (r) => r.server_id === sid
+            && r.target_user_id === uid
+            && r.sub_session_id === subId
+            && r.revoked_at == null
+            && (r.expires_at == null || r.expires_at > nowParam),
+        )
+        .map((r) => ({ target_kind: 'subsession', ...r, session_name: null })) as T[];
     }
     if (s.includes('FROM session_shares') && s.includes("role = 'viewer'")) {
       const sid = params[0] as string;
@@ -192,7 +233,12 @@ function createFakeQuickCollabDb() {
     }
     if (s.startsWith('SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at FROM servers WHERE id = ANY($1::text[])')) {
       const ids = params[0] as string[];
-      return servers.filter((r) => ids.includes(r.id)) as T[];
+      const excludeRole = s.includes('node_role <> $2') ? params[1] as string : null;
+      return servers.filter((r) => (
+        ids.includes(r.id)
+        && (!s.includes('revoked_at IS NULL') || r.revoked_at == null)
+        && (excludeRole === null || r.node_role !== excludeRole)
+      )) as T[];
     }
     if (s.startsWith('SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at FROM servers WHERE user_id = $1')) {
       return servers.filter((r) => r.user_id === params[0] && r.revoked_at == null) as T[];
@@ -226,23 +272,40 @@ function createFakeQuickCollabDb() {
       return servers.filter((r) => r.id === params[0]).map((r) => ({ user_id: r.user_id })) as T[];
     }
     if (s.includes('FROM sessions WHERE server_id = $1 AND name = $2')) {
-      return sessions.filter((r) => r.server_id === params[0] && r.name === params[1]) as T[];
+      const prefixExclude = s.includes('NOT starts_with(name, $3)') ? String(params[2]) : null;
+      return sessions.filter((r) => (
+        r.server_id === params[0]
+        && r.name === params[1]
+        && (prefixExclude === null || !String(r.name).startsWith(prefixExclude))
+      )) as T[];
     }
     if (s.includes('FROM sessions WHERE server_id = ANY($1::text[])')) {
       const ids = params[0] as string[];
+      const prefixExclude = s.includes('NOT starts_with(name, $2)') ? String(params[1]) : null;
+      const likeMatch = s.match(/name NOT LIKE '([^']+)'/);
+      const likeRe = likeMatch ? sqlLikeToRegExp(likeMatch[1]!) : null;
       return sessions.filter((r) => (
         ids.includes(r.server_id)
-        && (!s.includes("name NOT LIKE 'deck_sub_%'") || !String(r.name).startsWith('deck_sub_'))
+        && (prefixExclude === null || !String(r.name).startsWith(prefixExclude))
+        && (likeRe === null || !likeRe.test(String(r.name)))
       )) as T[];
     }
     if (s.includes('FROM sessions WHERE server_id = $1')) {
+      const prefixExclude = s.includes('NOT starts_with(name, $2)') ? String(params[1]) : null;
+      const likeMatch = s.match(/name NOT LIKE '([^']+)'/);
+      const likeRe = likeMatch ? sqlLikeToRegExp(likeMatch[1]!) : null;
       return sessions.filter((r) => (
         r.server_id === params[0]
-        && (!s.includes("name NOT LIKE 'deck_sub_%'") || !String(r.name).startsWith('deck_sub_'))
+        && (prefixExclude === null || !String(r.name).startsWith(prefixExclude))
+        && (likeRe === null || !likeRe.test(String(r.name)))
       )) as T[];
     }
     if (s.includes('FROM sub_sessions WHERE server_id = $1 AND id = $2')) {
       return subSessions.filter((r) => r.server_id === params[0] && r.id === params[1]) as T[];
+    }
+    if (s.includes('FROM sub_sessions WHERE server_id = $1 AND id = ANY($2::text[])')) {
+      const subIds = params[1] as string[];
+      return subSessions.filter((r) => r.server_id === params[0] && subIds.includes(r.id)) as T[];
     }
     if (s.includes('FROM sub_sessions WHERE server_id = ANY($1::text[])')) {
       const ids = params[0] as string[];
@@ -905,7 +968,7 @@ function createFakeQuickCollabDb() {
     transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
   } as unknown as Database;
 
-  return { db, servers, sessions, subSessions, agents, messages, threads, sessionShares };
+  return { db, servers, sessions, subSessions, agents, messages, threads, sessionShares, subSessionShares };
 }
 
 describe('Quick-Collab @Agent server routes', () => {
@@ -1109,10 +1172,12 @@ describe('Quick-Collab @Agent server routes', () => {
     expect([403, 404]).toContain(crossAdd.status);
   });
 
-  it('excludes legacy deck_sub_* rows, unlabelled workers, and execution clones; resolves nested & cyclic sub-sessions to root main sessions', async () => {
+  it('excludes legacy deck_sub_* rows, unlabelled workers, and execution clones; preserves deck_submit_brain/deck_subject_brain; resolves nested & cyclic sub-sessions to root main sessions', async () => {
     fake.sessions.push(
       { id: 'sess-legacy-sub', server_id: 'srv-1', name: 'deck_sub_ag15', project_name: 'legacy', label: 'Ag15', role: 'brain', agent_type: 'codex-sdk', state: 'idle', created_at: 10 },
       { id: 'sess-legacy-worker', server_id: 'srv-1', name: 'deck_foo_w1', project_name: 'foo', label: null, role: 'w1', agent_type: 'claude-code', state: 'idle', created_at: 11 },
+      { id: 'sess-submit', server_id: 'srv-1', name: 'deck_submit_brain', project_name: 'submit', label: 'Submit', role: 'brain', agent_type: 'codex-sdk', state: 'idle', created_at: 12 },
+      { id: 'sess-subject', server_id: 'srv-1', name: 'deck_subject_brain', project_name: 'subject', label: 'Subject', role: 'brain', agent_type: 'claude-code', state: 'idle', created_at: 13 },
     );
     fake.subSessions.push(
       { id: 'clone1', server_id: 'srv-1', type: 'codex-sdk', label: 'EphemeralClone', parent_session: 'deck_cd_brain', closed_at: null, execution_clone_metadata: { kind: 'execution_clone', parentRunId: 'run-1' }, created_at: 10 },
@@ -1140,11 +1205,34 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(json.currentSubs.every((s: any) => s.parentSession === 'deck_cd_brain')).toBe(true);
 
     const sameMains = json.sameServer.filter((s: any) => s.kind === 'main');
-    expect(sameMains.map((s: any) => s.sessionKey)).toEqual(['deck_ops_brain']);
+    expect(sameMains.map((s: any) => s.sessionKey)).toEqual(['deck_ops_brain', 'deck_submit_brain', 'deck_subject_brain']);
     const opsGrand = json.sameServer.find((s: any) => s.sessionKey === 'deck_sub_ops_grand');
     expect(opsGrand).toMatchObject({ kind: 'sub', parentSession: 'deck_ops_brain' });
     expect(json.sameServer.find((s: any) => s.sessionKey === 'deck_sub_cyc_a')).toMatchObject({ kind: 'sub', parentSession: 'deck_sub_cyc_b' });
     expect(json.sameServer.find((s: any) => s.sessionKey === 'deck_sub_cyc_b')).toMatchObject({ kind: 'sub', parentSession: 'deck_sub_cyc_a' });
+
+    // Adding deck_submit_brain keeps missing: false in GET /agents (never filtered out by LIKE '_' wildcard)
+    const addSubmit = await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_submit_brain',
+      }),
+    });
+    expect(addSubmit.status).toBe(201);
+    const addSubmitJson = (await addSubmit.json()) as any;
+    expect(addSubmitJson.agent).toMatchObject({ targetSessionKey: 'deck_submit_brain', missing: false });
+
+    const listSubmit = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    );
+    expect(listSubmit.status).toBe(200);
+    const listSubmitJson = (await listSubmit.json()) as any;
+    expect(listSubmitJson.agents.find((a: any) => a.targetSessionKey === 'deck_submit_brain')).toMatchObject({ missing: false });
 
     // Host itself is a sub-session: its own descendants stay in currentSubs and its root main stays visible in sameServer
     const subHostRes = await app.request(
@@ -1157,6 +1245,227 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(subHostJson.sameServer.filter((s: any) => s.kind === 'main').map((s: any) => s.sessionKey)).toContain('deck_cd_brain');
     expect(subHostJson.sameServer.map((s: any) => s.sessionKey)).not.toContain('deck_sub_sub1');
     expect(subHostJson.currentSubs.map((s: any) => s.sessionKey)).not.toContain('deck_sub_sub1');
+  });
+
+  it('supports direct sub-session participant shares without leaking parent metadata, and enforces unified ancestor-chain auth for nested shared subs', async () => {
+    // 1. Direct sub-session participant share ONLY (no server/main share on srv-other)
+    fake.subSessionShares.push({
+      id: 'subsh-1', server_id: 'srv-other', sub_session_id: 'subu2', target_user_id: 'u1',
+      role: 'participant', created_by: 'u2', created_at: now, updated_at: now, expires_at: null, revoked_at: null,
+    });
+    // Also add a viewer-only share on another sub-session & a controlled node with a sub share
+    fake.subSessions.push(
+      { id: 'subu2_view', server_id: 'srv-other', type: 'claude-code', label: 'ViewerOnlySub', parent_session: 'deck_priv_brain', closed_at: null, created_at: 20 },
+      { id: 'subu2_deep', server_id: 'srv-other', type: 'codex-sdk', label: 'DeepChild', parent_session: 'deck_sub_subu2', closed_at: null, created_at: 21 },
+    );
+    fake.subSessionShares.push({
+      id: 'subsh-view', server_id: 'srv-other', sub_session_id: 'subu2_view', target_user_id: 'u1',
+      role: 'viewer', created_by: 'u2', created_at: now, updated_at: now, expires_at: null, revoked_at: null,
+    });
+    fake.servers.push({
+      id: 'srv-ctrl', node_id: 'node-ctrl', user_id: 'u2', team_id: null, name: 'ctrl-box',
+      token_hash: sha256Hex('tok-srv-ctrl'), node_role: 'controlled', revoked_at: null,
+      status: 'online', last_heartbeat_at: now,
+    });
+    fake.subSessions.push({
+      id: 'sub_ctrl', server_id: 'srv-ctrl', type: 'codex-sdk', label: 'CtrlSub', parent_session: 'deck_ctrl_brain', closed_at: null, created_at: 22,
+    });
+    fake.subSessionShares.push({
+      id: 'subsh-ctrl', server_id: 'srv-ctrl', sub_session_id: 'sub_ctrl', target_user_id: 'u1',
+      role: 'participant', created_by: 'u2', created_at: now, updated_at: now, expires_at: null, revoked_at: null,
+    });
+
+    const candOnly = await app.request(
+      `${QUICK_COLLAB_API_PATH}/candidates?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    );
+    expect(candOnly.status).toBe(200);
+    const candOnlyJson = (await candOnly.json()) as any;
+    expect(candOnlyJson.remoteServers.some((r: any) => r.serverId === 'srv-ctrl')).toBe(false);
+    const otherOnly = candOnlyJson.remoteServers.find((r: any) => r.serverId === 'srv-other');
+    expect(otherOnly).toBeTruthy();
+    expect(otherOnly.sessions.map((s: any) => s.sessionKey)).toEqual(['deck_sub_subu2']);
+    expect(otherOnly.sessions[0]).toMatchObject({
+      kind: 'sub',
+      parentSession: null,
+      sessionLabel: null,
+      projectName: null,
+      state: null,
+    });
+
+    const addDirect = await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-other',
+        targetSessionKey: 'deck_sub_subu2',
+      }),
+    });
+    expect(addDirect.status).toBe(201);
+    const addDirectJson = (await addDirect.json()) as any;
+    expect(addDirectJson.agent).toMatchObject({
+      targetSessionKey: 'deck_sub_subu2',
+      missing: false,
+      parentSession: null,
+      sessionLabel: null,
+      projectName: null,
+      state: null,
+    });
+
+    // Viewer-only sub, unshared main, and controlled-node sub remain forbidden
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-other', targetSessionKey: 'deck_sub_subu2_view' }),
+    })).status).toBe(403);
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-other', targetSessionKey: 'deck_priv_brain' }),
+    })).status).toBe(403);
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-ctrl', targetSessionKey: 'deck_sub_sub_ctrl' }),
+    })).status).toBe(403);
+
+    // 2. Granting an UNRELATED main share (deck_public_brain) must STILL NOT leak deck_priv_brain metadata
+    fake.sessions.push({
+      id: 'sess-u2-pub', server_id: 'srv-other', name: 'deck_public_brain', project_name: 'pub',
+      label: 'Public', role: 'brain', agent_type: 'claude-code', state: 'idle', created_at: 30,
+    });
+    fake.sessionShares.push({
+      id: 'sh-pub', server_id: 'srv-other', session_name: 'deck_public_brain', target_user_id: 'u1',
+      role: 'participant', created_by: 'u2', created_at: now, updated_at: now, expires_at: null, revoked_at: null,
+    });
+    const reAddDirect = await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-other',
+        targetSessionKey: 'deck_sub_subu2',
+        customAlias: 'helper',
+      }),
+    });
+    expect(reAddDirect.status).toBe(200);
+    expect(((await reAddDirect.json()) as any).agent).toMatchObject({
+      targetSessionKey: 'deck_sub_subu2',
+      missing: false,
+      parentSession: null,
+      sessionLabel: null,
+      projectName: null,
+      state: null,
+    });
+
+    // Revoke direct sub-session share -> disappears from candidates, flips to missing, re-add 403
+    fake.subSessionShares[0]!.revoked_at = now;
+    const afterRevokeCand = await (await app.request(
+      `${QUICK_COLLAB_API_PATH}/candidates?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    )).json() as any;
+    const otherAfterRevoke = afterRevokeCand.remoteServers.find((r: any) => r.serverId === 'srv-other');
+    expect(otherAfterRevoke.sessions.map((s: any) => s.sessionKey)).toEqual(['deck_public_brain']);
+    const afterRevokeList = await (await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    )).json() as any;
+    expect(afterRevokeList.agents.find((a: any) => a.targetSessionKey === 'deck_sub_subu2')).toMatchObject({
+      missing: true,
+      parentSession: null,
+      sessionLabel: null,
+      projectName: null,
+    });
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-other', targetSessionKey: 'deck_sub_subu2' }),
+    })).status).toBe(403);
+
+    // 3. Root main participant share ONLY on deck_priv_brain authorizes grandchild deck_sub_subu2_deep -> deck_sub_subu2 -> deck_priv_brain
+    fake.sessionShares.push({
+      id: 'sh-priv', server_id: 'srv-other', session_name: 'deck_priv_brain', target_user_id: 'u1',
+      role: 'participant', created_by: 'u2', created_at: now, updated_at: now, expires_at: null, revoked_at: null,
+    });
+    const deepCandJson = await (await app.request(
+      `${QUICK_COLLAB_API_PATH}/candidates?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    )).json() as any;
+    const otherWithPriv = deepCandJson.remoteServers.find((r: any) => r.serverId === 'srv-other');
+    expect(otherWithPriv.sessions.find((s: any) => s.sessionKey === 'deck_sub_subu2_deep')).toMatchObject({
+      kind: 'sub',
+      parentSession: 'deck_priv_brain',
+      sessionLabel: 'Priv',
+      projectName: 'priv',
+    });
+
+    const addDeep = await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-other',
+        targetSessionKey: 'deck_sub_subu2_deep',
+      }),
+    });
+    expect(addDeep.status).toBe(201);
+    expect(((await addDeep.json()) as any).agent).toMatchObject({
+      targetSessionKey: 'deck_sub_subu2_deep',
+      missing: false,
+      parentSession: 'deck_priv_brain',
+      sessionLabel: 'Priv',
+      projectName: 'priv',
+    });
+
+    const listDeep = await (await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    )).json() as any;
+    expect(listDeep.agents.find((a: any) => a.targetSessionKey === 'deck_sub_subu2_deep')).toMatchObject({
+      missing: false,
+      parentSession: 'deck_priv_brain',
+      sessionLabel: 'Priv',
+    });
+
+    // Closing intermediate ancestor breaks root inheritance consistently across discovery, add, and list
+    const midSub = fake.subSessions.find((s) => s.id === 'subu2')!;
+    midSub.closed_at = now;
+    const afterMidCloseList = await (await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    )).json() as any;
+    expect(afterMidCloseList.agents.find((a: any) => a.targetSessionKey === 'deck_sub_subu2_deep')).toMatchObject({
+      missing: true,
+      parentSession: null,
+      sessionLabel: null,
+    });
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-other', targetSessionKey: 'deck_sub_subu2_deep' }),
+    })).status).toBe(403);
+
+    // Reopen midSub, then revoke root main share -> deep flips back to missing & 403
+    midSub.closed_at = null;
+    fake.sessionShares.find((s) => s.id === 'sh-priv')!.revoked_at = now;
+    const afterRootRevoke = await (await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: userHeaders(user1Jwt) },
+    )).json() as any;
+    expect(afterRootRevoke.agents.find((a: any) => a.targetSessionKey === 'deck_sub_subu2_deep')).toMatchObject({
+      missing: true,
+      parentSession: null,
+      sessionLabel: null,
+    });
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({ hostServerId: 'srv-1', hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-other', targetSessionKey: 'deck_sub_subu2_deep' }),
+    })).status).toBe(403);
   });
 
   it('dispatches multi-target send (sub + same-server + remote + offline), emits canonical outbound markers, and enforces strict 1-hop mirror-reply', async () => {
