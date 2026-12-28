@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +10,7 @@ import {
   resolveCollabTargetServerId,
 } from '../../src/daemon/collab-attachment-relay.js';
 import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
-import { COLLAB_ATTACHMENT_RELAY_LIMITS } from '../../shared/cross-server-collab.js';
+import { COLLAB_ATTACHMENT_RELAY_LIMITS, scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
 
 describe('collab-attachment-relay', () => {
   const tempDirs: string[] = [];
@@ -242,15 +242,18 @@ describe('collab-attachment-relay', () => {
     ]);
   });
 
-  it('resolves targetServerId uniquely and returns null for ambiguous or failing lookups', async () => {
+  it('resolves targetServerId uniquely and returns null for stale/ambiguous/failing lookups', async () => {
     const uuid = '11111111-2222-3333-4444-555555555555';
     expect(await resolveCollabTargetServerId('mini', { explicitServerId: 'srv-explicit', cachedServerId: 'srv-cache' })).toBe('srv-explicit');
     expect(await resolveCollabTargetServerId('mini', { cachedServerId: 'srv-cache' })).toBe('srv-cache');
     expect(await resolveCollabTargetServerId(uuid)).toBe(uuid);
+    // When listTargets is available, cachedServerId is only a hint — live lookup wins.
     expect(await resolveCollabTargetServerId('Mini', {
+      cachedServerId: 'srv-stale',
       listTargets: async () => ({ servers: [{ serverId: 'srv-mini', serverName: 'mini' }] }),
     })).toBe('srv-mini');
     expect(await resolveCollabTargetServerId('mini', {
+      cachedServerId: 'srv-stale',
       listTargets: async () => ({
         servers: [
           { serverId: 'srv-1', serverName: 'mini' },
@@ -267,8 +270,81 @@ describe('collab-attachment-relay', () => {
       }),
     })).toBe('srv-exact');
     expect(await resolveCollabTargetServerId('mini', {
+      cachedServerId: 'srv-stale',
       listTargets: async () => { throw new Error('offline'); },
     })).toBeNull();
+  });
+
+  it('counterexample (P0 #1): scans balanced parens, aliases paren filenames safely, and rejects unclosed/unrepresentable paths', async () => {
+    const dir = makeTempDir('collab-relay-parens-');
+    const parenFile = join(dir, 'shot (1).png');
+    const nestedFile = join(dir, 'a (b (c)).png');
+    const decoysPrefixFile = join(dir, 'shot (1');
+    writeFileSync(parenFile, 'REAL-SHOT');
+    writeFileSync(nestedFile, 'NESTED-SHOT');
+    writeFileSync(decoysPrefixFile, 'DECOY-PREFIX');
+
+    // Scanner checks: balanced, nested, outer prose parens, and unclosed tags.
+    const scanned = scanTaggedAttachmentReferences(`(see #1:(${parenFile})) #2:(${nestedFile}) #3:(${dir}/unclosed (1.png`);
+    expect(scanned.refs.map((r) => r.rawPath)).toEqual([parenFile, nestedFile]);
+    expect(scanned.unclosed).toHaveLength(1);
+    expect(scanned.unclosed[0]?.sequence).toBe(3);
+
+    const seenByContent = new Map<string, { path: string; name: string }>();
+    const sendFile = vi.fn(async (transferPath: string) => {
+      const name = transferPath.split('/').pop()!;
+      const content = readFileSync(transferPath, 'utf8');
+      seenByContent.set(content, { path: transferPath, name });
+      expect(name).not.toMatch(/[()]/);
+      return {
+        remotePath: `/remote/.imcodes/uploads/att/${name}`,
+        attachmentId: name,
+        size: 9,
+        transport: 'direct',
+      };
+    });
+
+    const result = await relayMessageAttachmentsToServer({
+      message: `Check #1:(${parenFile}) #2:(${nestedFile}) #3:(${dir}/shot (1.png`,
+      files: [parenFile], // combined body + files[] MUST dedup and send once
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile,
+    });
+
+    expect(sendFile).toHaveBeenCalledTimes(2);
+    const realTransfer = seenByContent.get('REAL-SHOT');
+    const nestedTransfer = seenByContent.get('NESTED-SHOT');
+    expect(realTransfer?.name).toMatch(/\.png$/);
+    expect(nestedTransfer?.name).toMatch(/\.png$/);
+    // Temp alias directories must be cleaned up after send completes.
+    expect(existsSync(realTransfer!.path)).toBe(false);
+    expect(existsSync(nestedTransfer!.path)).toBe(false);
+    expect(result.relayed.map((r) => r.sourcePath)).toEqual([parenFile, nestedFile]);
+    expect(result.failed).toEqual([
+      { sourcePath: `${dir}/shot (1.png`, reason: 'unbalanced_attachment_reference' },
+    ]);
+    expect(result.message).toBe(
+      `Check #1:(/remote/.imcodes/uploads/att/${realTransfer!.name}) #2:(/remote/.imcodes/uploads/att/${nestedTransfer!.name}) #3:(${dir}/shot (1.png`,
+    );
+
+    // If a receiver still returns a remotePath containing parens, fail gracefully instead of emitting an unparseable tag.
+    const badRemoteRes = await relayMessageAttachmentsToServer({
+      message: `Look #1:(${parenFile})`,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: async () => ({
+        remotePath: '/remote/.imcodes/uploads/att/shot (1).png',
+        attachmentId: 'bad',
+        size: 9,
+        transport: 'relay',
+      }),
+    });
+    expect(badRemoteRes.relayed).toEqual([]);
+    expect(badRemoteRes.failed).toEqual([
+      { sourcePath: parenFile, reason: 'remote_path_unrepresentable' },
+    ]);
+    expect(badRemoteRes.message).toBe(`Look #1:(${parenFile})`);
   });
 
   it('retries sendFileToMachine once when confirmed 403 authority invalidation refreshes the token', async () => {

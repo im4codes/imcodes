@@ -96,9 +96,93 @@ export const COLLAB_ATTACHMENT_RELAY_LIMITS = Object.freeze({
   MAX_CONCURRENCY: 3,
 } as const);
 
-/** Source pattern matching `#N:(path)` tagged upload/attachment references (consistent across daemon & web). */
+/** Source pattern matching simple `#N:(path)` references without nested parentheses (legacy compatibility). */
 export const TAGGED_ATTACHMENT_REFERENCE_SOURCE = '#(\\d+):\\(([^)\\r\\n]+)\\)' as const;
 export const TAGGED_ATTACHMENT_REFERENCE_RE = new RegExp(TAGGED_ATTACHMENT_REFERENCE_SOURCE, 'g');
+
+export interface TaggedAttachmentReferenceSpan {
+  fullMatch: string;
+  sequence: number;
+  rawPath: string;
+  start: number;
+  end: number;
+}
+
+export interface ScannedTaggedAttachmentReferences {
+  refs: TaggedAttachmentReferenceSpan[];
+  unclosed: TaggedAttachmentReferenceSpan[];
+}
+
+const TAGGED_ATTACHMENT_OPEN_RE = /#(\d+):\(/g;
+
+/**
+ * Balanced-parenthesis scanner for `#N:(path)` attachment tags on a single line.
+ * Handles filenames with balanced parentheses (e.g. `#1:(/tmp/shot (1).png)`)
+ * without truncating at the first `)`, and reports unclosed tags separately so
+ * callers never guess or upload a truncated prefix.
+ */
+export function scanTaggedAttachmentReferences(text: string): ScannedTaggedAttachmentReferences {
+  const refs: TaggedAttachmentReferenceSpan[] = [];
+  const unclosed: TaggedAttachmentReferenceSpan[] = [];
+  if (!text || !text.includes('#')) return { refs, unclosed };
+
+  const openRe = new RegExp(TAGGED_ATTACHMENT_OPEN_RE.source, 'g');
+  let cursor = 0;
+  while (cursor < text.length) {
+    openRe.lastIndex = cursor;
+    const match = openRe.exec(text);
+    if (!match) break;
+    const start = match.index;
+    const seqRaw = match[1];
+    const sequence = seqRaw ? Number.parseInt(seqRaw, 10) : NaN;
+    const pathStart = start + match[0].length;
+    if (!Number.isFinite(sequence) || sequence < 1) {
+      cursor = pathStart;
+      continue;
+    }
+
+    let depth = 1;
+    let i = pathStart;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '\r' || ch === '\n') break;
+      if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      i += 1;
+    }
+
+    if (depth === 0) {
+      const rawPath = text.slice(pathStart, i);
+      const end = i + 1;
+      if (rawPath.length > 0) {
+        refs.push({
+          fullMatch: text.slice(start, end),
+          sequence,
+          rawPath,
+          start,
+          end,
+        });
+      }
+      cursor = end;
+    } else {
+      const rawPath = text.slice(pathStart, i);
+      unclosed.push({
+        fullMatch: text.slice(start, i),
+        sequence,
+        rawPath,
+        start,
+        end: i,
+      });
+      cursor = i < text.length ? i + 1 : text.length;
+    }
+  }
+
+  return { refs, unclosed };
+}
 
 export interface CollabRelayedAttachment {
   sourcePath: string;

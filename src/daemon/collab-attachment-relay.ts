@@ -1,24 +1,22 @@
-import { isAbsolute, resolve } from 'node:path';
+import { copyFile, link, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, extname, isAbsolute, join, resolve } from 'node:path';
 import {
   COLLAB_ATTACHMENT_RELAY_LIMITS,
-  TAGGED_ATTACHMENT_REFERENCE_SOURCE,
+  scanTaggedAttachmentReferences,
   type CollabFailedAttachment,
   type CollabRelayedAttachment,
   type CollabTargetServer,
+  type TaggedAttachmentReferenceSpan,
 } from '../../shared/cross-server-collab.js';
+import { sanitizeUploadFilename } from '../../shared/upload-filename.js';
 import { expandFilePreviewPath } from './file-preview-path-policy.js';
 import { classifyAuthorityDenial, MachineControlPlaneError } from './machine-exec-client.js';
 import { resolveReadableRegularFile, sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
 import { withSharedMachineAuthorityRetry, type RefreshSharedMachineAuthorityFn } from './shared-machine-authority.js';
 import type { DaemonCredential } from './machine-mcp-deps.js';
 
-export interface TaggedAttachmentReference {
-  fullMatch: string;
-  sequence: number;
-  rawPath: string;
-  start: number;
-  end: number;
-}
+export type TaggedAttachmentReference = TaggedAttachmentReferenceSpan;
 
 export interface RelayAttachmentSendResult {
   remotePath?: string;
@@ -29,6 +27,7 @@ export interface RelayAttachmentSendResult {
 
 export interface ResolveCollabTargetServerIdOptions {
   explicitServerId?: string | null;
+  /** Hint only — when `listTargets` is provided and target is not an explicit ID/UUID, a live lookup verifies uniqueness. */
   cachedServerId?: string | null;
   listTargets?: () => Promise<{ servers: readonly Pick<CollabTargetServer, 'serverId' | 'serverName'>[] }>;
 }
@@ -64,6 +63,7 @@ export interface RelayMessageAttachmentsResult {
 
 const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UNREPRESENTABLE_TAG_CHARS_RE = /[()\r\n]/;
 
 function sanitizeFailureReason(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
@@ -80,33 +80,16 @@ export function isLikelyLocalAttachmentPath(rawPath: string): boolean {
 }
 
 export function extractTaggedAttachmentReferences(message: string): TaggedAttachmentReference[] {
-  const refs: TaggedAttachmentReference[] = [];
-  if (!message || !message.includes('#')) return refs;
-  const re = new RegExp(TAGGED_ATTACHMENT_REFERENCE_SOURCE, 'g');
-  for (const match of message.matchAll(re)) {
-    const fullMatch = match[0];
-    const seqRaw = match[1];
-    const rawPath = match[2];
-    const start = match.index;
-    if (!fullMatch || !seqRaw || rawPath === undefined || start === undefined) continue;
-    const sequence = Number.parseInt(seqRaw, 10);
-    if (!Number.isFinite(sequence) || sequence < 1) continue;
-    refs.push({
-      fullMatch,
-      sequence,
-      rawPath,
-      start,
-      end: start + fullMatch.length,
-    });
-  }
-  return refs;
+  return scanTaggedAttachmentReferences(message).refs;
 }
 
 export function hasPotentialLocalAttachmentRefs(message: string, files?: readonly string[]): boolean {
   if (Array.isArray(files) && files.some((entry) => typeof entry === 'string' && entry.trim().length > 0)) {
     return true;
   }
-  return extractTaggedAttachmentReferences(message).some((ref) => isLikelyLocalAttachmentPath(ref.rawPath));
+  const scanned = scanTaggedAttachmentReferences(message);
+  return scanned.refs.some((ref) => isLikelyLocalAttachmentPath(ref.rawPath))
+    || scanned.unclosed.some((ref) => isLikelyLocalAttachmentPath(ref.rawPath));
 }
 
 export async function resolveCollabTargetServerId(
@@ -115,24 +98,70 @@ export async function resolveCollabTargetServerId(
 ): Promise<string | null> {
   const explicit = options.explicitServerId?.trim();
   if (explicit) return explicit;
-  const cached = options.cachedServerId?.trim();
-  if (cached) return cached;
   const rawTarget = targetServer.trim();
   if (!rawTarget) return null;
   if (UUID_RE.test(rawTarget)) return rawTarget;
-  if (!options.listTargets) return null;
+  // When a live directory lookup is available, always verify name-to-serverId
+  // uniqueness live instead of trusting a potentially stale cached mapping.
+  if (options.listTargets) {
+    try {
+      const listing = await options.listTargets();
+      const servers = Array.isArray(listing?.servers) ? listing.servers : [];
+      const exactIdMatches = servers.filter((s) => s.serverId?.trim() === rawTarget);
+      if (exactIdMatches.length === 1) return exactIdMatches[0]!.serverId.trim();
+      if (exactIdMatches.length > 1) return null;
+      const lowered = rawTarget.toLowerCase();
+      const exactNameMatches = servers.filter((s) => s.serverName?.trim().toLowerCase() === lowered);
+      if (exactNameMatches.length === 1) return exactNameMatches[0]!.serverId.trim();
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  const cached = options.cachedServerId?.trim();
+  return cached || null;
+}
+
+function buildParenSafeBasename(filePath: string): string {
+  const original = basename(filePath);
+  const ext = extname(original);
+  const stem = ext ? original.slice(0, -ext.length) : original;
+  const safeStem = stem
+    .replace(/\s*[()\r\n]+\s*/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'file';
+  const safeExt = ext.replace(/[()\r\n]+/g, '');
+  const candidate = sanitizeUploadFilename(`${safeStem}${safeExt}`);
+  return UNREPRESENTABLE_TAG_CHARS_RE.test(candidate)
+    ? candidate.replace(/[()\r\n]+/g, '_')
+    : candidate;
+}
+
+/**
+ * Legacy `#N:(path)` parsers split on the first `)`. When a local filename
+ * contains parentheses or newlines, transfer it via a temporary hardlink
+ * (copy fallback across filesystems) with a paren-safe basename so the target
+ * `remotePath` stays representable on older daemons and web clients.
+ */
+async function withParenSafeTransferPath<T>(
+  canonicalPath: string,
+  useAlias: boolean,
+  run: (transferPath: string) => Promise<T>,
+): Promise<T> {
+  if (!useAlias || !UNREPRESENTABLE_TAG_CHARS_RE.test(basename(canonicalPath))) {
+    return run(canonicalPath);
+  }
+  const aliasDir = await mkdtemp(join(tmpdir(), 'imcodes-relay-'));
+  const aliasPath = join(aliasDir, buildParenSafeBasename(canonicalPath));
   try {
-    const listing = await options.listTargets();
-    const servers = Array.isArray(listing?.servers) ? listing.servers : [];
-    const exactIdMatches = servers.filter((s) => s.serverId?.trim() === rawTarget);
-    if (exactIdMatches.length === 1) return exactIdMatches[0]!.serverId.trim();
-    if (exactIdMatches.length > 1) return null;
-    const lowered = rawTarget.toLowerCase();
-    const exactNameMatches = servers.filter((s) => s.serverName?.trim().toLowerCase() === lowered);
-    if (exactNameMatches.length === 1) return exactNameMatches[0]!.serverId.trim();
-    return null;
-  } catch {
-    return null;
+    try {
+      await link(canonicalPath, aliasPath);
+    } catch {
+      await copyFile(canonicalPath, aliasPath);
+    }
+    return await run(aliasPath);
+  } finally {
+    await rm(aliasDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -149,10 +178,10 @@ function defaultAllowedFileCheck(expandedPath: string): Promise<{ path: string }
 }
 
 /**
- * Extract `#N:(/abs/path)` body references and merge explicit `files[]`, deduplicate
- * by canonical path, validate regular-file safety, transfer unique files to `targetServerId`
- * with bounded concurrency, rewrite body references to target `remotePath`, and prepend
- * sequential `#K:(<remotePath>)` tags for explicit `files[]` not already referenced in body.
+ * Extract `#N:(/abs/path)` body references (balanced parentheses) and merge explicit `files[]`,
+ * deduplicate by canonical path, validate regular-file safety, transfer unique files to
+ * `targetServerId` with bounded concurrency, rewrite body references to target `remotePath`,
+ * and prepend sequential `#K:(<remotePath>)` tags for explicit `files[]` not already referenced.
  */
 export async function relayMessageAttachmentsToServer(
   input: RelayMessageAttachmentsInput,
@@ -168,9 +197,13 @@ export async function relayMessageAttachmentsToServer(
     };
   }
 
-  const allRefs = extractTaggedAttachmentReferences(input.message);
+  const scanned = scanTaggedAttachmentReferences(input.message);
+  const allRefs = scanned.refs;
   let maxSeq = 0;
   for (const ref of allRefs) {
+    if (ref.sequence > maxSeq) maxSeq = ref.sequence;
+  }
+  for (const ref of scanned.unclosed) {
     if (ref.sequence > maxSeq) maxSeq = ref.sequence;
   }
 
@@ -181,8 +214,9 @@ export async function relayMessageAttachmentsToServer(
   const localRefs = allRefs
     .map((ref, idx) => ({ ref, idx }))
     .filter(({ ref }) => isLikelyLocalAttachmentPath(ref.rawPath));
+  const localUnclosed = scanned.unclosed.filter((ref) => isLikelyLocalAttachmentPath(ref.rawPath));
 
-  if (localRefs.length === 0 && rawFiles.length === 0) {
+  if (localRefs.length === 0 && localUnclosed.length === 0 && rawFiles.length === 0) {
     return {
       message: input.message,
       targetServerId: initialTargetServerId,
@@ -199,6 +233,17 @@ export async function relayMessageAttachmentsToServer(
   const candidateIndexByKey = new Map<string, number>();
   const refToCandidateIndex = new Map<number, number>();
   const preFailedByKey = new Map<string, CollabFailedAttachment>();
+
+  for (const badRef of localUnclosed) {
+    const trimmed = badRef.rawPath.trim();
+    const key = `unclosed:${trimmed}`;
+    if (!preFailedByKey.has(key)) {
+      preFailedByKey.set(key, {
+        sourcePath: trimmed,
+        reason: 'unbalanced_attachment_reference',
+      });
+    }
+  }
 
   const validateAndRegister = async (rawPath: string, bodyRefIdx: number | null): Promise<void> => {
     const trimmed = rawPath.trim();
@@ -310,6 +355,9 @@ export async function relayMessageAttachmentsToServer(
     });
   }
 
+  // Only create a real filesystem alias when using the default real-file checker
+  // (custom unit-test checkers may pass synthetic non-existent paths).
+  const useFilesystemAlias = input.allowedFileCheck === undefined;
   const sendOutcomes = new Array<{ relayed?: CollabRelayedAttachment; failed?: CollabFailedAttachment }>(toSend.length);
   let nextIndex = 0;
   const workerCount = Math.min(maxConcurrency, toSend.length);
@@ -319,13 +367,26 @@ export async function relayMessageAttachmentsToServer(
       if (idx >= toSend.length) return;
       const candidate = toSend[idx]!;
       try {
-        const res = await input.sendFile(candidate.canonicalPath!, resolvedTargetServerId);
+        const res = await withParenSafeTransferPath(
+          candidate.canonicalPath!,
+          useFilesystemAlias,
+          (transferPath) => input.sendFile(transferPath, resolvedTargetServerId),
+        );
         const remotePath = res?.remotePath?.trim();
         if (!remotePath) {
           sendOutcomes[idx] = {
             failed: {
               sourcePath: candidate.displayPath,
               reason: 'missing_remote_path',
+            },
+          };
+          continue;
+        }
+        if (UNREPRESENTABLE_TAG_CHARS_RE.test(remotePath)) {
+          sendOutcomes[idx] = {
+            failed: {
+              sourcePath: candidate.displayPath,
+              reason: 'remote_path_unrepresentable',
             },
           };
           continue;
@@ -420,10 +481,9 @@ export interface RelayCollabSendAttachmentsOptions {
 
 /**
  * Convenience wrapper for `collab_send` (and future cross-machine callers):
- * resolves credentials, lazily resolves `targetServerId`, forwards files via
- * `sendFileToMachine` with `sharedMachineAuthority` retry parity, and returns
- * the rewritten message plus relayed/failed summaries. Never throws for
- * per-file failures or unresolved target servers.
+ * resolves credentials, lazily verifies `targetServerId` live when files exist,
+ * forwards files via `sendFileToMachine` with `sharedMachineAuthority` retry parity,
+ * and returns the rewritten message, bound `targetServerId`, and relayed/failed summaries.
  */
 export async function relayCollabSendAttachments(
   options: RelayCollabSendAttachmentsOptions,

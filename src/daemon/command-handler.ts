@@ -1,5 +1,5 @@
 import { R2_RELAY_MSG } from '../../shared/r2-relay.js';
-import { TAGGED_ATTACHMENT_REFERENCE_RE } from '../../shared/cross-server-collab.js';
+import { scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import {
@@ -1273,9 +1273,9 @@ function prepareProcessPreferenceProviderText(input: {
 function buildAttachmentRetentionPreamble(text: string, now = Date.now()): string | undefined {
   const labels: string[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(TAGGED_ATTACHMENT_REFERENCE_RE)) {
-    const sequence = match[1];
-    const daemonPath = match[2];
+  for (const ref of scanTaggedAttachmentReferences(text).refs) {
+    const sequence = String(ref.sequence);
+    const daemonPath = ref.rawPath;
     if (!sequence || !daemonPath) continue;
     const entry = lookupAttachment(daemonPath);
     if (!entry || entry.source !== 'upload' || entry.expiresAt <= now) continue;

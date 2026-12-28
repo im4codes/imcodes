@@ -8590,6 +8590,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const knownServerIdsByName = getKnownServerIdsMap(actorKey);
           const cachedServerId = knownServerIdsByName.get(nameKey);
           let outboundMessage = message;
+          let boundTargetServerId: string | undefined;
           let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
           let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
           if (hasPotentialLocalAttachmentRefs(message, files)) {
@@ -8615,6 +8616,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             outboundMessage = relayRes.message;
             relayedAttachments = relayRes.relayed;
             failedAttachments = relayRes.failed;
+            if (relayedAttachments.length > 0 && relayRes.targetServerId?.trim()) {
+              boundTargetServerId = relayRes.targetServerId.trim();
+            }
             if (collabUtf8ByteLength(outboundMessage) > COLLAB_LIMITS.MAX_BODY_BYTES) {
               return error(
                 MCP_ERROR_REASONS.VALIDATION_FAILED,
@@ -8624,6 +8628,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           }
           const buildSendPayload = (stickyId?: string) => ({
             targetServer,
+            ...(boundTargetServerId ? { targetServerId: boundTargetServerId } : {}),
             ...(stickyId ? { stickyServerId: stickyId } : {}),
             message: outboundMessage,
             ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
@@ -8641,9 +8646,11 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
             let res;
             try {
-              res = await sendFn(buildSendPayload(cachedServerId), deps.collabDeps?.clientDeps);
+              res = await sendFn(buildSendPayload(boundTargetServerId ?? cachedServerId), deps.collabDeps?.clientDeps);
             } catch (err) {
-              if (!cachedServerId) throw err;
+              // Once attachments have landed on `boundTargetServerId`, never clear
+              // target binding and retry (that would send A's paths to machine B).
+              if (boundTargetServerId || !cachedServerId) throw err;
               knownServerIdsByName.delete(nameKey);
               const isStaleStickyError = err instanceof CollabClientError
                 && err.code === COLLAB_ERRORS.INVALID_REQUEST
