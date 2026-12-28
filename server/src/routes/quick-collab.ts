@@ -58,6 +58,7 @@ import {
   type QuickCollabDeliverPayload,
   type QuickCollabMirrorReplyFrame,
   type QuickCollabMirrorReplyPayload,
+  type QuickCollabOriginAttachment,
   type QuickCollabOutboundFrame,
   type QuickCollabRecentContextItem,
   type QuickCollabRosterMember,
@@ -67,6 +68,8 @@ import {
   type QuickCollabTargetKind,
   type QuickCollabThreadClosedFrame,
 } from '../../../shared/quick-collab-agents.js';
+import { COLLAB_ATTACHMENT_RELAY_LIMITS } from '../../../shared/cross-server-collab.js';
+import { FILE_TRANSFER_PATH_MAX_BYTES } from '../../../shared/transport/file-transfer.js';
 
 interface QuickCollabAgentRow {
   id: string;
@@ -105,6 +108,9 @@ interface QuickCollabMessageRow {
   target_kind: QuickCollabTargetKind;
   target_alias: string;
   body: string;
+  origin_body?: string | null;
+  origin_display_text?: string | null;
+  origin_attachments?: QuickCollabOriginAttachment[] | string | null;
   reply_text: string | null;
   status: string;
   hop_count: number;
@@ -1114,6 +1120,118 @@ function resolveWakeupCoverage(
   return {};
 }
 
+function parseStoredOriginAttachments(raw: QuickCollabOriginAttachment[] | string | null | undefined): QuickCollabOriginAttachment[] | undefined {
+  if (!raw) return undefined;
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return undefined;
+  const out: QuickCollabOriginAttachment[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const seq = typeof obj.seq === 'number' && Number.isInteger(obj.seq) && obj.seq >= 1 ? obj.seq : 0;
+    const path = typeof obj.path === 'string' ? obj.path.trim() : '';
+    if (!seq || !path || quickCollabUtf8ByteLength(path) > FILE_TRANSFER_PATH_MAX_BYTES) continue;
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 255) : undefined;
+    const attachmentId = typeof obj.attachmentId === 'string' && obj.attachmentId.trim() ? obj.attachmentId.trim().slice(0, 128) : undefined;
+    out.push({
+      seq,
+      path,
+      ...(name ? { name } : {}),
+      ...(attachmentId ? { attachmentId } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeOriginAttachmentsInput(
+  raw: unknown,
+): { ok: true; value: QuickCollabOriginAttachment[] | undefined } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+  if (!Array.isArray(raw)) return { ok: false, message: 'originAttachments must be an array' };
+  if (raw.length === 0) return { ok: true, value: undefined };
+  if (raw.length > COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE) {
+    return { ok: false, message: `originAttachments exceeds limit (${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE})` };
+  }
+  const out: QuickCollabOriginAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, message: 'Invalid originAttachments entry' };
+    }
+    const obj = item as Record<string, unknown>;
+    const seq = obj.seq;
+    const rawPath = obj.path;
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1 || seq > 1000) {
+      return { ok: false, message: 'Invalid originAttachments seq' };
+    }
+    if (typeof rawPath !== 'string' || !rawPath.trim() || quickCollabUtf8ByteLength(rawPath.trim()) > FILE_TRANSFER_PATH_MAX_BYTES) {
+      return { ok: false, message: 'Invalid originAttachments path' };
+    }
+    const path = rawPath.trim();
+    if (/[\u0000-\u001f\u007f]/.test(path)) {
+      return { ok: false, message: 'Invalid control character in originAttachments path' };
+    }
+    let name: string | undefined;
+    if (obj.name !== undefined && obj.name !== null) {
+      if (typeof obj.name !== 'string' || obj.name.length > 255 || /[\u0000-\u001f\u007f]/.test(obj.name)) {
+        return { ok: false, message: 'Invalid originAttachments name' };
+      }
+      if (obj.name.trim()) name = obj.name.trim();
+    }
+    let attachmentId: string | undefined;
+    if (obj.attachmentId !== undefined && obj.attachmentId !== null) {
+      if (typeof obj.attachmentId !== 'string' || obj.attachmentId.length > 128 || /[\u0000-\u001f\u007f/\\]/.test(obj.attachmentId)) {
+        return { ok: false, message: 'Invalid originAttachments attachmentId' };
+      }
+      if (obj.attachmentId.trim()) attachmentId = obj.attachmentId.trim();
+    }
+    out.push({
+      seq,
+      path,
+      ...(name ? { name } : {}),
+      ...(attachmentId ? { attachmentId } : {}),
+    });
+  }
+  return { ok: true, value: out };
+}
+
+function normalizeBodyByServerMap(
+  raw: unknown,
+): { ok: true; map: Map<string, string> | null } | { ok: false; status: 400 | 413; error: string; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, map: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'bodyByServer must be an object' };
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND) {
+    return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED, message: 'Too many bodyByServer entries' };
+  }
+  const map = new Map<string, string>();
+  for (const [k, v] of entries) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const serverId = k.trim();
+    if (!serverId || serverId.length > QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS) {
+      return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid serverId in bodyByServer' };
+    }
+    if (typeof v !== 'string') {
+      return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'bodyByServer values must be strings' };
+    }
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    if (quickCollabUtf8ByteLength(trimmed) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+      return { ok: false, status: 413, error: QUICK_COLLAB_ERRORS.BODY_TOO_LARGE, message: 'Per-server message body exceeds limit' };
+    }
+    map.set(serverId, trimmed);
+  }
+  return { ok: true, map: map.size > 0 ? map : null };
+}
+
 function buildDeliverPayloadFromRow(
   row: QuickCollabMessageRow,
   extras?: {
@@ -1129,6 +1247,7 @@ function buildDeliverPayloadFromRow(
 ): QuickCollabDeliverPayload {
   const turnSeq = row.turn_seq !== undefined && row.turn_seq !== null ? toNum(row.turn_seq) : undefined;
   const isWakeup = isWakeupBatchId(row.batch_id);
+  const originAttachments = parseStoredOriginAttachments(row.origin_attachments);
   return {
     messageId: row.id,
     correlationId: row.correlation_id,
@@ -1150,6 +1269,7 @@ function buildDeliverPayloadFromRow(
     targetKind: row.target_kind,
     targetAlias: row.target_alias,
     body: row.body,
+    ...(originAttachments ? { originAttachments } : {}),
     ...(extras?.roster && extras.roster.length > 0 ? { roster: extras.roster } : {}),
     ...(extras?.recentContext && extras.recentContext.length > 0 ? { recentContext: extras.recentContext } : {}),
     ...(extras?.coveredReplyMessageIds && extras.coveredReplyMessageIds.length > 0
@@ -1285,13 +1405,16 @@ async function loadThreadContext(
         ts: toNum(r.mirrored_at ?? r.updated_at),
         kind: 'reply',
       });
-    } else if (r.body && r.body.trim()) {
-      recentContext.push({
-        senderAlias: r.origin_alias || r.origin_session_key,
-        text: r.body,
-        ts: toNum(r.created_at),
-        kind: 'outbound',
-      });
+    } else {
+      const hostBody = r.origin_body ?? r.body;
+      if (hostBody && hostBody.trim()) {
+        recentContext.push({
+          senderAlias: r.origin_alias || r.origin_session_key,
+          text: hostBody,
+          ts: toNum(r.created_at),
+          kind: 'outbound',
+        });
+      }
     }
   }
   return { thread, hostLabel, roster, recentContext: recentContext.slice(-QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT) };
@@ -1451,6 +1574,11 @@ async function deliverQuickCollabOutboundOnPod(
   );
   if (rows.length === 0) return false;
   const first = rows[0]!;
+  const hostBody = first.origin_body ?? first.body;
+  const hostDisplayText = first.origin_display_text && first.origin_display_text.trim()
+    ? first.origin_display_text
+    : `${rows.map((r) => buildQuickCollabComposerReference(r.target_server_id, r.target_session_key, r.target_alias)).join(' ')} ${hostBody}`.trim();
+  const originAttachments = parseStoredOriginAttachments(first.origin_attachments);
   const frame: QuickCollabOutboundFrame = {
     type: QUICK_COLLAB_WS_MSG.OUTBOUND,
     payload: {
@@ -1460,8 +1588,9 @@ async function deliverQuickCollabOutboundOnPod(
       ...(first.wake_host_on_reply ? { wakeHostOnReply: true } : {}),
       originServerId: first.origin_server_id,
       originSessionKey: first.origin_session_key,
-      displayText: `${rows.map((r) => buildQuickCollabComposerReference(r.target_server_id, r.target_session_key, r.target_alias)).join(' ')} ${first.body}`.trim(),
-      body: first.body,
+      displayText: hostDisplayText,
+      body: hostBody,
+      ...(originAttachments ? { originAttachments } : {}),
       targets: rows.map((r) => ({
         messageId: r.id,
         serverId: r.target_server_id,
@@ -2065,6 +2194,14 @@ export function getQuickCollabRuntimeDeps(): QuickCollabRuntimeDeps {
   return runtimeDeps;
 }
 
+export async function __deliverQuickCollabOutboundOnPodForTests(
+  db: Database,
+  correlationId: string,
+  originServerId: string,
+): Promise<boolean> {
+  return deliverQuickCollabOutboundOnPod(db, correlationId, originServerId);
+}
+
 setDefaultQuickCollabNotifyHandler(async (db, payload) => {
   try {
     if (payload.kind === QUICK_COLLAB_NOTIFY_KINDS.DELIVER) {
@@ -2546,6 +2683,8 @@ export async function executeQuickCollabSendBatch(
     hostServerId: string;
     hostSessionKey: string;
     messageBody: string;
+    bodyByServer?: unknown;
+    originAttachments?: QuickCollabOriginAttachment[];
     rawDisplayText?: string;
     rawTargets?: unknown[];
     all?: boolean;
@@ -2570,6 +2709,8 @@ export async function executeQuickCollabSendBatch(
     hostServerId,
     hostSessionKey,
     messageBody,
+    bodyByServer,
+    originAttachments,
     rawDisplayText,
     rawTargets,
     all,
@@ -2584,6 +2725,16 @@ export async function executeQuickCollabSendBatch(
   if (quickCollabUtf8ByteLength(messageBody) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
     return { ok: false, status: 413, error: QUICK_COLLAB_ERRORS.BODY_TOO_LARGE };
   }
+  const normalizedBodyByServer = normalizeBodyByServerMap(bodyByServer);
+  if (!normalizedBodyByServer.ok) {
+    return {
+      ok: false,
+      status: normalizedBodyByServer.status,
+      error: normalizedBodyByServer.error,
+      message: normalizedBodyByServer.message,
+    };
+  }
+  const bodyByServerMap = normalizedBodyByServer.map;
   const hostAuth = await authorizeQuickCollabSession(db, userId, hostServerId, hostSessionKey, now, {
     allowMissingHost: true,
   });
@@ -2607,7 +2758,8 @@ export async function executeQuickCollabSendBatch(
   const seenTargets = new Set<string>();
   const resolvedTargets: Array<{ info: AuthorizedTargetInfo; alias: string }> = [];
 
-  if (all) {
+  const hasBoundAllSnapshot = all && Array.isArray(rawTargets) && rawTargets.length > 0;
+  if (all && !hasBoundAllSnapshot) {
     const agentRows = await db.query<QuickCollabAgentRow>(
       `SELECT *
          FROM quick_collab_agents
@@ -2671,6 +2823,27 @@ export async function executeQuickCollabSendBatch(
     }
   }
 
+  // Guard against roster drift during attachment upload on @all broadcasts:
+  // every remote target must have a corresponding entry in bodyByServer so a
+  // newly added member can never receive a foreign host local path.
+  if (all && bodyByServerMap) {
+    const missingServer = resolvedTargets.find(
+      (t) => t.info.access.server.id !== hostServerId && !bodyByServerMap.has(t.info.access.server.id),
+    );
+    if (missingServer) {
+      return {
+        ok: false,
+        status: 409,
+        error: QUICK_COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'Quick-collab roster changed during attachment upload; please retry',
+      };
+    }
+  }
+
+  const canonicalDisplayText = rawDisplayText && rawDisplayText.includes('@(')
+    ? rawDisplayText
+    : `${resolvedTargets.map((t) => buildQuickCollabComposerReference(t.info.access.server.id, t.info.sessionKey, t.alias)).join(' ')} ${messageBody}`.trim();
+
   const correlationId = `qcc_${randomUUID()}`;
   const shouldFanIn = Boolean(wakeHostOnReply);
   const batchId = shouldFanIn ? `qcb_${randomUUID()}` : undefined;
@@ -2708,14 +2881,16 @@ export async function executeQuickCollabSendBatch(
     const rows: Array<{ messageId: string; info: AuthorizedTargetInfo; alias: string }> = [];
     for (const { info, alias } of resolvedTargets) {
       const messageId = `qcm_${randomUUID()}`;
+      const targetBody = bodyByServerMap?.get(info.access.server.id) ?? messageBody;
       const inserted = await tx.queryOne<QuickCollabMessageRow>(
         `INSERT INTO quick_collab_messages (
            id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
            fan_in_deadline_at, user_id,
            origin_server_id, origin_server_name, origin_session_key, origin_alias,
            target_server_id, target_session_key, target_kind, target_alias,
-           body, status, hop_count, expires_at, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19)
+           body, status, hop_count, expires_at, created_at, updated_at,
+           origin_body, origin_display_text, origin_attachments
+         ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19, $20, $21, $22)
          RETURNING *`,
         [
           messageId,
@@ -2733,10 +2908,13 @@ export async function executeQuickCollabSendBatch(
           info.sessionKey,
           info.kind,
           alias,
-          messageBody,
+          targetBody,
           QUICK_COLLAB_MESSAGE_STATUS.PENDING,
           expiresAt,
           now,
+          messageBody,
+          canonicalDisplayText,
+          originAttachments && originAttachments.length > 0 ? JSON.stringify(originAttachments) : null,
         ],
       );
       if (inserted) {
@@ -2801,9 +2979,6 @@ export async function executeQuickCollabSendBatch(
     };
   });
 
-  const canonicalDisplayText = rawDisplayText && rawDisplayText.includes('@(')
-    ? rawDisplayText
-    : `${resolvedTargets.map((t) => buildQuickCollabComposerReference(t.info.access.server.id, t.info.sessionKey, t.alias)).join(' ')} ${messageBody}`.trim();
   const outboundFrame: QuickCollabOutboundFrame = {
     type: QUICK_COLLAB_WS_MSG.OUTBOUND,
     payload: {
@@ -2816,6 +2991,7 @@ export async function executeQuickCollabSendBatch(
       originSessionKey: hostSessionKey,
       displayText: canonicalDisplayText,
       body: messageBody,
+      ...(originAttachments && originAttachments.length > 0 ? { originAttachments } : {}),
       targets: outboundTargets,
       createdAt: now,
     },
@@ -2862,12 +3038,18 @@ quickCollabRoutes.post('/send', requireAuth(), async (c) => {
   const wakeHostOnReply = body.wakeHostOnReply !== false;
   const requestedThreadId = typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined;
   const rawTargets = Array.isArray(body.targets) ? body.targets : undefined;
+  const normalizedOriginAttachments = normalizeOriginAttachmentsInput(body.originAttachments);
+  if (!normalizedOriginAttachments.ok) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: normalizedOriginAttachments.message }, 400);
+  }
 
   const outcome = await executeQuickCollabSendBatch(c.env.DB, {
     userId,
     hostServerId,
     hostSessionKey,
     messageBody,
+    bodyByServer: body.bodyByServer,
+    originAttachments: normalizedOriginAttachments.value,
     rawDisplayText,
     rawTargets,
     all,
@@ -4011,15 +4193,24 @@ quickCollabRoutes.post('/mcp/send', async (c) => {
     return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'targetSessionKey is required unless all=true' }, 400);
   }
 
+  const rawSnapshotTargets = all && Array.isArray(body.targets) && body.targets.length > 0 ? body.targets : undefined;
+  const normalizedOriginAttachments = normalizeOriginAttachmentsInput(body.originAttachments);
+  if (!normalizedOriginAttachments.ok) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: normalizedOriginAttachments.message }, 400);
+  }
   const outcome = await executeQuickCollabSendBatch(c.env.DB, {
     userId: resolved.actingUserId,
     hostServerId: resolved.serverId,
     hostSessionKey: resolved.hostSessionKey,
     messageBody,
+    bodyByServer: body.bodyByServer,
+    originAttachments: normalizedOriginAttachments.value,
     all,
     wakeHostOnReply,
     requestedThreadId,
-    rawTargets: all ? undefined : [{ serverId: targetServerId, sessionKey: targetSessionKey, ...(alias ? { alias } : {}) }],
+    rawTargets: all
+      ? rawSnapshotTargets
+      : [{ serverId: targetServerId, sessionKey: targetSessionKey, ...(alias ? { alias } : {}) }],
     now: resolved.now,
   });
   if (!outcome.ok) {

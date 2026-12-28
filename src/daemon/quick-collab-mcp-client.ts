@@ -1,8 +1,12 @@
+/**
+ * Daemon-authenticated HTTP client helpers for Quick-Collab MCP endpoints.
+ */
 import {
   QUICK_COLLAB_API_PATH,
   type QuickCollabAgentDto,
   type QuickCollabCandidatesResponse,
   type QuickCollabSendStatus,
+  type QuickCollabSendTargetInput,
 } from '../../shared/quick-collab-agents.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
 import { resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
@@ -107,6 +111,8 @@ export async function quickCollabMcpSend(
     targetServerId?: string;
     targetSessionKey?: string;
     message?: string;
+    bodyByServer?: Record<string, string>;
+    targets?: QuickCollabSendTargetInput[];
     alias?: string;
     all?: boolean;
     wakeHostOnReply?: boolean;

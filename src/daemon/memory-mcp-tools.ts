@@ -58,7 +58,11 @@ import {
 } from '../../shared/cross-server-collab.js';
 import { loadDaemonCredential } from './machine-mcp-deps.js';
 import type { sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
-import { hasPotentialLocalAttachmentRefs, relayCollabSendAttachments } from './collab-attachment-relay.js';
+import {
+  createConcurrencyLimiter,
+  hasPotentialLocalAttachmentRefs,
+  relayCollabSendAttachments,
+} from './collab-attachment-relay.js';
 import {
   CollabClientError,
   collabCreateSession as clientCollabCreateSession,
@@ -8606,6 +8610,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               cachedServerId,
               message,
               files,
+              allowHttpRelay: false,
               loadCredential: deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential,
               listTargets: () => listFn({
                 sameProjectOnly: false,
@@ -8896,6 +8901,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'targetServerId',
             'targetSessionKey',
             'message',
+            'files',
             'alias',
             'all',
             'wakeHostOnReply',
@@ -8905,11 +8911,22 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const targetServerId = stringArg(args, 'targetServerId');
           const targetSessionKey = stringArg(args, 'targetSessionKey');
           const message = stringArg(args, 'message');
+          const files = Array.isArray(args.files)
+            ? args.files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+            : undefined;
           const alias = stringArg(args, 'alias');
           const all = args.all === true;
           const wakeHostOnReply = typeof args.wakeHostOnReply === 'boolean' ? args.wakeHostOnReply : undefined;
           const threadId = stringArg(args, 'threadId');
           const closeThread = args.closeThread === true;
+          if (args.files !== undefined) {
+            if (!Array.isArray(args.files) || args.files.some((entry) => typeof entry !== 'string' || entry.trim().length === 0)) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'files must be an array of non-empty paths');
+            }
+            if (args.files.length > COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `files exceeds ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE} item limit`);
+            }
+          }
           if (closeThread) {
             if (!threadId) {
               return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'threadId is required when closeThread=true');
@@ -8922,6 +8939,74 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey and message are required');
           }
           try {
+            const daemonDeps = { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() };
+            let bodyByServer: Record<string, string> | undefined;
+            let snapshotTargets: Array<{ serverId: string; sessionKey: string; alias?: string }> | undefined;
+            let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
+            let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+            if (!closeThread && message && hasPotentialLocalAttachmentRefs(message, files)) {
+              const loadCred = daemonDeps.loadCredential ?? loadDaemonCredential;
+              const creds = await loadCred().catch(() => null);
+              const selfServerId = creds?.serverId?.trim() || '';
+              const remoteServerIds = new Set<string>();
+              if (all) {
+                const listFn = deps.quickCollabDeps?.list ?? clientQuickCollabList;
+                const listed = await listFn({ hostSessionKey: caller.sessionName }, daemonDeps);
+                const liveMembers = listed.agents.filter((a) => !a.missing);
+                if (liveMembers.length > 0) {
+                  snapshotTargets = liveMembers.map((a) => ({
+                    serverId: a.targetServerId,
+                    sessionKey: a.targetSessionKey,
+                    ...(a.effectiveAlias ? { alias: a.effectiveAlias } : {}),
+                  }));
+                }
+                for (const agent of liveMembers) {
+                  if (agent.targetServerId && (!selfServerId || agent.targetServerId !== selfServerId)) {
+                    remoteServerIds.add(agent.targetServerId);
+                  }
+                }
+              } else if (targetServerId && (!selfServerId || targetServerId !== selfServerId)) {
+                remoteServerIds.add(targetServerId);
+              }
+              if (remoteServerIds.size > 0) {
+                const nextBodyByServer: Record<string, string> = {};
+                const sharedLimiter = createConcurrencyLimiter(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
+                const perServer = await Promise.all(
+                  [...remoteServerIds].map(async (remoteServerId) => {
+                    const relayRes = await relayCollabSendAttachments({
+                      targetServer: remoteServerId,
+                      targetServerId: remoteServerId,
+                      message,
+                      files,
+                      allowHttpRelay: false,
+                      withTransferSlot: sharedLimiter,
+                      loadCredential: loadCred,
+                      sendFileToMachine: deps.quickCollabDeps?.daemonDeps?.sendFileToMachine ?? deps.collabDeps?.sendFileToMachine,
+                      fetchImpl: daemonDeps.fetchImpl,
+                      ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
+                      loadSharedMachineAuthority: daemonDeps.loadSharedMachineAuthority,
+                      refreshSharedMachineAuthority: daemonDeps.refreshSharedMachineAuthority,
+                      allowedFileCheck: daemonDeps.allowedFileCheck,
+                    });
+                    return { remoteServerId, relayRes };
+                  }),
+                );
+                for (const { remoteServerId, relayRes } of perServer) {
+                  if (collabUtf8ByteLength(relayRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                    return error(
+                      MCP_ERROR_REASONS.VALIDATION_FAILED,
+                      `message with rewritten attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
+                    );
+                  }
+                  nextBodyByServer[remoteServerId] = relayRes.message;
+                  relayedAttachments = relayedAttachments.concat(relayRes.relayed);
+                  failedAttachments = failedAttachments.concat(relayRes.failed);
+                }
+                if (Object.keys(nextBodyByServer).length > 0) {
+                  bodyByServer = nextBodyByServer;
+                }
+              }
+            }
             const sendFn = deps.quickCollabDeps?.send ?? clientQuickCollabSend;
             const res = await sendFn(
               {
@@ -8929,13 +9014,15 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 ...(targetServerId ? { targetServerId } : {}),
                 ...(targetSessionKey ? { targetSessionKey } : {}),
                 ...(message ? { message } : {}),
+                ...(bodyByServer ? { bodyByServer } : {}),
+                ...(snapshotTargets ? { targets: snapshotTargets } : {}),
                 ...(alias ? { alias } : {}),
                 ...(all ? { all: true } : {}),
                 ...(wakeHostOnReply !== undefined ? { wakeHostOnReply } : {}),
                 ...(threadId ? { threadId } : {}),
                 ...(closeThread ? { closeThread: true } : {}),
               },
-              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+              daemonDeps,
             );
             return {
               status: 'ok',
@@ -8945,6 +9032,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(res.batchId ? { batchId: res.batchId } : {}),
               ...(res.deliveryStatus ? { deliveryStatus: res.deliveryStatus } : {}),
               ...(res.closed ? { closed: true } : {}),
+              ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
+              ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
             };
           } catch (err) {
             if (err instanceof QuickCollabClientError) {
@@ -9800,6 +9889,7 @@ const schemas = {
     targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
     targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
     message: z.string().min(1).optional(),
+    files: z.array(z.string().min(1)).max(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE).optional(),
     alias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
     all: z.boolean().optional(),
     wakeHostOnReply: z.boolean().optional(),
@@ -9905,7 +9995,11 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     remotePath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
     attachmentId: z.string().min(1).max(128),
     size: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
-    transport: z.enum([MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT, MACHINE_FILE_TRANSFER_TRANSPORT.RELAY]),
+    transport: z.enum([
+      MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT,
+      MACHINE_FILE_TRANSFER_TRANSPORT.R2_RELAY,
+      MACHINE_FILE_TRANSFER_TRANSPORT.RELAY,
+    ]),
   }),
   [MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE]: z.strictObject({
     status: z.literal('ok'),
@@ -9913,7 +10007,11 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     destinationPath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
     attachmentId: z.string().min(1).max(128),
     size: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
-    transport: z.enum([MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT, MACHINE_FILE_TRANSFER_TRANSPORT.RELAY]),
+    transport: z.enum([
+      MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT,
+      MACHINE_FILE_TRANSFER_TRANSPORT.R2_RELAY,
+      MACHINE_FILE_TRANSFER_TRANSPORT.RELAY,
+    ]),
   }),
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS]: z.strictObject({
     status: z.literal('ok'),
@@ -10104,6 +10202,8 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     batchId: z.string().min(1).optional(),
     deliveryStatus: z.enum(['delivered', 'queued', 'failed']).optional(),
     closed: z.boolean().optional(),
+    relayedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
+    failedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: z.strictObject({
     status: z.literal('ok'),

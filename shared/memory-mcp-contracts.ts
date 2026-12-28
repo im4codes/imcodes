@@ -2170,11 +2170,17 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
-    description: 'Send quick-collab message (all=true, wakeHostOnReply, threadId, closeThread=true).',
+    description: 'Send quick-collab message (files, all=true, wakeHostOnReply, threadId, closeThread=true).',
     inputSchema: objectSchema({
       targetServerId: stringSchema('Server id.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
       targetSessionKey: stringSchema('Session/sub key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
       message: stringSchema('Body (<=32 KiB).', { minLength: 1 }),
+      files: {
+        type: 'array',
+        description: `Local files to relay (<= ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE}).`,
+        items: stringSchema('Local file path.', { minLength: 1 }),
+        maxItems: COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE,
+      },
       alias: stringSchema('Alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
       all: booleanSchema('Broadcast to roster.'),
       wakeHostOnReply: booleanSchema('Fan-in wake host.'),

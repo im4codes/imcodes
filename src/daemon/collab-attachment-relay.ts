@@ -45,6 +45,8 @@ export interface RelayMessageAttachmentsInput {
   resolveTargetServerId?: () => Promise<string | null>;
   /** Invoked for each unique validated local regular file to transfer it to `targetServerId`. */
   sendFile: (sourcePath: string, targetServerId: string) => Promise<RelayAttachmentSendResult>;
+  /** Optional shared concurrency gate across multiple target servers for one message. */
+  withTransferSlot?: <T>(fn: () => Promise<T>) => Promise<T>;
   /**
    * Validates that a candidate path is a readable local regular file within policy boundaries.
    * Defaults to `resolveReadableRegularFile` from `machine-file-client.ts`.
@@ -64,6 +66,33 @@ export interface RelayMessageAttachmentsResult {
 const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const UNREPRESENTABLE_TAG_CHARS_RE = /[()\r\n]/;
+
+/**
+ * Shared FIFO concurrency limiter so a multi-server broadcast shares ONE
+ * `COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY` cap instead of multiplying
+ * concurrency by the number of target machines.
+ */
+export function createConcurrencyLimiter(maxConcurrency: number): <T>(fn: () => Promise<T>) => Promise<T> {
+  const limit = Math.max(1, Math.trunc(maxConcurrency));
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const release = () => {
+    active -= 1;
+    const next = queue.shift();
+    if (next) next();
+  };
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= limit) {
+      await new Promise<void>((resolve) => { queue.push(resolve); });
+    }
+    active += 1;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
 
 function sanitizeFailureReason(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
@@ -369,10 +398,11 @@ export async function relayMessageAttachmentsToServer(
       if (idx >= toSend.length) return;
       const candidate = toSend[idx]!;
       try {
+        const invokeSend = (transferPath: string) => input.sendFile(transferPath, resolvedTargetServerId);
         const res = await withParenSafeTransferPath(
           candidate.canonicalPath!,
           useFilesystemAlias,
-          (transferPath) => input.sendFile(transferPath, resolvedTargetServerId),
+          (transferPath) => (input.withTransferSlot ? input.withTransferSlot(() => invokeSend(transferPath)) : invokeSend(transferPath)),
         );
         const remotePath = res?.remotePath?.trim();
         if (!remotePath) {
@@ -479,6 +509,9 @@ export interface RelayCollabSendAttachmentsOptions {
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>;
+  withTransferSlot?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Defaults to `false`: cross-machine message attachment relays must never use Server HTTP byte relay. */
+  allowHttpRelay?: boolean;
 }
 
 /**
@@ -513,6 +546,7 @@ export async function relayCollabSendAttachments(
     sourceServerId: creds?.serverId ?? '',
     targetServerId: options.targetServerId?.trim() || null,
     allowedFileCheck: options.allowedFileCheck,
+    withTransferSlot: options.withTransferSlot,
     resolveTargetServerId: async () => resolveCollabTargetServerId(options.targetServer, {
       explicitServerId: options.targetServerId,
       cachedServerId: options.cachedServerId,
@@ -541,6 +575,7 @@ export async function relayCollabSendAttachments(
               sourceToken: creds.token,
               targetServerId,
               sourcePath,
+              allowHttpRelay: options.allowHttpRelay === true,
               ...(authority ? { sharedMachineAuthority: authority } : {}),
               ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
             });

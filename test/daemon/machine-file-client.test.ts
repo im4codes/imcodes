@@ -64,6 +64,9 @@ describe('machine file client', () => {
           init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')), { once: true });
         });
       }
+      if (pathname.includes('/r2-relay/')) {
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
       return Promise.resolve(new Response(JSON.stringify({
         ok: true,
         attachment: attachment('s'.repeat(32), '/staging/stall.txt'),
@@ -76,7 +79,7 @@ describe('machine file client', () => {
     });
     await expect(resultPromise).resolves.toMatchObject({ transport: 'relay', attachmentId: 's'.repeat(32) });
     expect(close).toHaveBeenCalledOnce();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('keeps a slow direct transfer alive while progress continues', async () => {
@@ -326,6 +329,9 @@ describe('machine file client', () => {
         directClientUploadId = String(body.clientUploadId);
         return new Response(JSON.stringify({ error: 'capability_unavailable' }), { status: 409 });
       }
+      if (pathname.includes('/r2-relay/')) {
+        return new Response(null, { status: 204 });
+      }
       expect(pathname).toBe('/api/server/controlled-1/upload');
       expect(init?.body).toBeInstanceOf(FormData);
       expect((init?.body as FormData).get('clientUploadId')).toBe(directClientUploadId);
@@ -336,7 +342,7 @@ describe('machine file client', () => {
       serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token', targetServerId: 'controlled-1', sourcePath,
       fetchImpl: fetchMock as typeof fetch,
     })).resolves.toMatchObject({ attachmentId: 'd'.repeat(32), transport: 'relay', remotePath: '/staging/fallback.txt' });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(close).toHaveBeenCalledOnce();
   });
 
@@ -352,6 +358,7 @@ describe('machine file client', () => {
     });
     const fetchMock = vi.fn(async (url: string | URL | Request) => {
       const pathname = new URL(String(url)).pathname;
+      if (pathname.includes('/r2-relay/')) return new Response(null, { status: 204 });
       return pathname.endsWith('/machine-direct-upload')
         ? new Response(JSON.stringify({ error: 'direct_timeout' }), { status: 504 })
         : new Response(JSON.stringify({ error: 'relay_denied' }), { status: 400 });
@@ -364,7 +371,7 @@ describe('machine file client', () => {
     expect(error).toMatchObject({ kind: 'http_status' });
     expect(error.message).toContain('direct upload rejected at control response: direct_timeout');
     expect(error.message).toContain('relay upload rejected at 0/5 bytes: relay_denied');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('falls back when a direct success response is correlated to another request', async () => {
@@ -387,6 +394,9 @@ describe('machine file client', () => {
           attachment: attachment('f'.repeat(32), '/uploads/wrong.txt'),
         }), { status: 200 });
       }
+      if (pathname.includes('/r2-relay/')) {
+        return new Response(null, { status: 204 });
+      }
       return new Response(JSON.stringify({
         ok: true,
         attachment: attachment('a'.repeat(32), '/staging/mismatch.txt'),
@@ -397,7 +407,7 @@ describe('machine file client', () => {
       serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'token', targetServerId: 'controlled-1', sourcePath,
       fetchImpl: fetchMock as typeof fetch,
     })).resolves.toMatchObject({ attachmentId: 'a'.repeat(32), transport: 'relay', remotePath: '/staging/mismatch.txt' });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(close).toHaveBeenCalledOnce();
   });
 
@@ -446,6 +456,7 @@ describe('machine file client', () => {
         attachment: attachment('b'.repeat(32), 'C:\\Temp\\a.txt'),
         sourceIdentity: sourceIdentity(),
       }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response('hello', { status: 200, headers: { 'content-length': '5' } }));
 
     await expect(fetchFileFromMachine({
@@ -482,6 +493,9 @@ describe('machine file client', () => {
           sourceIdentity: sourceIdentity(),
         }), { status: 200 });
       }
+      if (pathname.includes('/r2-relay/')) {
+        return new Response(null, { status: 204 });
+      }
       expect(pathname).toContain('/uploads/');
       return new Response('hello', { status: 200, headers: { 'content-length': '5' } });
     });
@@ -490,7 +504,7 @@ describe('machine file client', () => {
       sourcePath: '/tmp/source.txt', destinationPath, fetchImpl: fetchImpl as typeof fetch,
     })).resolves.toEqual({ size: 5, attachmentId: 'b'.repeat(32), transport: 'relay', destinationPath });
     await expect(readFile(destinationPath, 'utf8')).resolves.toBe('hello');
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
     expect(close).toHaveBeenCalledOnce();
   });
 
@@ -534,6 +548,9 @@ describe('machine file client', () => {
             attachment: attachment('c'.repeat(32), '/tmp/source.txt'),
             sourceIdentity: sourceIdentity(),
           }), { status: 200 });
+        }
+        if (pathname.includes('/r2-relay/')) {
+          return new Response(null, { status: 204 });
         }
         calls.download += 1;
         if (downloadLeft > 0) { downloadLeft -= 1; throw connectTimeout(); }
@@ -632,6 +649,9 @@ describe('machine file client', () => {
           sourceIdentity: sourceIdentity(sourceVersion),
         }), { status: 200 });
       }
+      if (pathname.includes('/r2-relay/')) {
+        return new Response(null, { status: 204 });
+      }
       downloadAttempt += 1;
       if (downloadAttempt === 1) {
         let sentPrefix = false;
@@ -684,6 +704,7 @@ describe('machine file client', () => {
         attachment: attachment('b'.repeat(32), '/tmp/source.txt'),
         sourceIdentity: sourceIdentity(),
       }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockImplementationOnce(async (_url: string | URL | Request, init?: RequestInit) => {
         expect(new Headers(init?.headers).has('range')).toBe(false);
         return new Response('fresh', { status: 200, headers: { 'content-length': '5' } });
@@ -806,6 +827,7 @@ describe('machine file client', () => {
       attachment: { ...attachment('c'.repeat(32), '/tmp/new.txt'), size: 9 },
       sourceIdentity: sourceIdentity(1, 9),
       }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response('new-value', { status: 200, headers: { 'content-length': '9' } }));
 
     await expect(fetchFileFromMachine({
@@ -950,6 +972,7 @@ describe('machine file client', () => {
         attachment: { ...attachment(pthId, '/tmp/edge.log'), size: 8 },
         sourceIdentity: sourceIdentity(1, 8),
       }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response('edge-log', { status: 200, headers: { 'content-length': '8' } }));
 
     await expect(fetchFileFromMachine({
@@ -961,8 +984,8 @@ describe('machine file client', () => {
       destinationPath,
       fetchImpl: fetchMock as typeof fetch,
     })).resolves.toMatchObject({ transport: 'relay', attachmentId: pthId, size: 8, destinationPath });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(String(fetchMock.mock.calls[1]![0])).toContain(`/api/server/controlled-1/uploads/${pthId}/download`);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(String(fetchMock.mock.calls[2]![0])).toContain(`/api/server/controlled-1/uploads/${pthId}/download`);
     await expect(readFile(destinationPath, 'utf8')).resolves.toBe('edge-log');
   });
 
@@ -992,6 +1015,7 @@ describe('machine file client', () => {
           inode: '57420895249428693',
         },
       }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response('world', {
         status: 206,
         headers: {
@@ -1009,8 +1033,8 @@ describe('machine file client', () => {
       destinationPath,
       fetchImpl: fetchMock as typeof fetch,
     })).resolves.toMatchObject({ transport: 'relay', attachmentId: pthId, size: 11, destinationPath });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect((fetchMock.mock.calls[1]![1]?.headers as Record<string, string>)?.range).toBe('bytes=6-');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect((fetchMock.mock.calls[2]![1]?.headers as Record<string, string>)?.range).toBe('bytes=6-');
     await expect(readFile(destinationPath, 'utf8')).resolves.toBe('hello-world');
   });
 });

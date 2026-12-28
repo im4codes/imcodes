@@ -162,6 +162,11 @@ import {
   useQuickCollabAgents,
 } from '../hooks/useQuickCollabAgents.js';
 import { sendQuickCollabMessage } from '../api/quick-collab.js';
+import {
+  buildQuickCollabOriginAttachments,
+  injectAttachmentRefsIntoDisplayText,
+  prependAttachmentRefsToBody,
+} from '../util/quick-collab-attachment-fanout.js';
 import { buildQuickCollabSendExtra } from '../util/quick-collab-send.js';
 import { QuickCollabAgentsModal } from './QuickCollabAgentsModal.js';
 import {
@@ -11307,12 +11312,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           kind: a.targetKind,
           effectiveAlias: a.effectiveAlias,
           defaultName: a.defaultName,
+          missing: a.missing,
         }));
         const parsedLead = parseLeadingQuickCollabMentions(rawBody, parsedMembers);
-        if (parsedLead.targets.length > 0 && parsedLead.body.length > 0) {
+        if (parsedLead.targets.length > 0 && (parsedLead.body.length > 0 || attachments.length > 0 || uploading)) {
           if (
-            attachments.length > 0
-            || uploading
+            uploading
             || (quotes?.length ?? 0) > 0
             || Boolean(taskQuote)
             || mountedSkills.length > 0
@@ -11330,23 +11335,37 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const hostServerId = serverId;
           const hostSessionKey = activeSession.name;
           const sentDraftKey = draftKey;
+          const sentAttachmentDraftKey = attachmentDraftKey;
           const sentRawBody = rawBody;
           const sentWakeHost = quickCollabWakeHost;
+          const sentAttachments = attachments.slice();
+          const hasAttachments = sentAttachments.length > 0;
+          const hostBody = hasAttachments
+            ? prependAttachmentRefsToBody(parsedLead.body, sentAttachments)
+            : parsedLead.body;
+          const hostDisplayText = hasAttachments
+            ? injectAttachmentRefsIntoDisplayText(parsedLead.displayText, parsedLead.body, sentAttachments)
+            : parsedLead.displayText;
+          const originAttachments = hasAttachments
+            ? buildQuickCollabOriginAttachments(sentAttachments)
+            : undefined;
+          const bindTargetsSnapshot = !parsedLead.isAll || hasAttachments;
           void sendQuickCollabMessage(
             {
               hostServerId,
               hostSessionKey,
-              body: parsedLead.body,
-              displayText: parsedLead.displayText,
+              body: hostBody,
+              displayText: hostDisplayText,
+              ...(originAttachments ? { originAttachments } : {}),
               ...(parsedLead.isAll ? { all: true } : {}),
               wakeHostOnReply: sentWakeHost,
-              targets: parsedLead.isAll
-                ? []
-                : parsedLead.targets.map((tgt) => ({
+              targets: bindTargetsSnapshot
+                ? parsedLead.targets.map((tgt) => ({
                     serverId: tgt.serverId,
                     sessionKey: tgt.sessionKey,
                     alias: tgt.effectiveAlias,
-                  })),
+                  }))
+                : [],
             },
             {
               relayOrigin: quickCollabExternalRelayOrigin,
@@ -11362,6 +11381,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setHasText(false);
               publishComposerText('');
               if (sentDraftKey) safeSessionStorageRemoveItem(sentDraftKey);
+            }
+            const sameAttachments = attachmentDraftRef.current.length === sentAttachments.length
+              && attachmentDraftRef.current.every((a, i) => a.path === sentAttachments[i]?.path && a.id === sentAttachments[i]?.id);
+            if (sameWindow && hasAttachments && sameAttachments) {
+              setAttachments([]);
+              setAttachmentsExpanded(false);
+              attachmentDraftRef.current = [];
+              if (sentAttachmentDraftKey) safeSessionStorageRemoveItem(sentAttachmentDraftKey);
             }
             if (!sameWindow) return;
             clearSendWarning();
@@ -11395,7 +11422,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         focusComposerForTyping({ moveCursorToEnd: true });
       }
     }
-  }, [activeSession?.name, attachments.length, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
+  }, [activeSession?.name, attachmentDraftKey, attachments, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
 
   const handleQuickAgentDelegationDispatch = useCallback((input: {
     sessionName: string;

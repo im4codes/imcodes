@@ -5754,6 +5754,7 @@
             "type": "string",
             "enum": [
               "direct",
+              "r2_relay",
               "relay"
             ]
           }
@@ -5828,6 +5829,7 @@
             "type": "string",
             "enum": [
               "direct",
+              "r2_relay",
               "relay"
             ]
           }
@@ -7592,7 +7594,7 @@
     },
     {
       "name": "quick_collab_send",
-      "description": "Send quick-collab message (all=true, wakeHostOnReply, threadId, closeThread=true).",
+      "description": "Send quick-collab message (files, all=true, wakeHostOnReply, threadId, closeThread=true).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7609,6 +7611,14 @@
           "message": {
             "type": "string",
             "minLength": 1
+          },
+          "files": {
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           },
           "alias": {
             "type": "string",
@@ -7665,6 +7675,26 @@
           },
           "closed": {
             "type": "boolean"
+          },
+          "relayedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "failedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
           }
         },
         "required": [

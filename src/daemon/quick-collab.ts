@@ -39,8 +39,15 @@ export {
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
 import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
+import { hasPotentialLocalAttachmentRefs, relayCollabSendAttachments } from './collab-attachment-relay.js';
+import type { finalizeDirectUploadedFile } from './file-transfer-handler.js';
+import type {
+  fetchFileFromMachine as clientFetchFileFromMachine,
+  sendFileToMachine as clientSendFileToMachine,
+} from './machine-file-client.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
-import { resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import { materializeQuickCollabInboundAttachments } from './quick-collab-inbound-attachments.js';
+import { resolveDaemonServerAuthHeaders, type RefreshSharedMachineAuthorityFn } from './shared-machine-authority.js';
 import type { ServerLink } from './server-link.js';
 import {
   dispatchSessionMessage,
@@ -84,6 +91,13 @@ export interface QuickCollabDaemonDeps {
     meta?: { source: 'daemon'; confidence: 'high'; eventId?: string },
   ) => unknown;
   loadCredential?: () => Promise<DaemonCredential | null>;
+  sendFileToMachine?: typeof clientSendFileToMachine;
+  fetchFileFromMachine?: typeof clientFetchFileFromMachine;
+  finalizeInboundUpload?: typeof finalizeDirectUploadedFile;
+  prepareInboundDestination?: (safeName: string, storageId: string) => Promise<string>;
+  allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>;
+  loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   readActivityEpoch?: (sessionId: string) => number | null | undefined;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -718,6 +732,40 @@ async function sendMirrorReplyAsync(
     clearMirrorReplyRetry(entry.messageId);
     return false;
   }
+  let outboundReplyText = trimmed;
+  if (
+    attempt === 0
+    && entry.originServerId
+    && (!entry.targetServerId || entry.originServerId !== entry.targetServerId)
+    && hasPotentialLocalAttachmentRefs(outboundReplyText)
+  ) {
+    try {
+      const relayRes = await relayCollabSendAttachments({
+        targetServer: entry.originServerId,
+        targetServerId: entry.originServerId,
+        message: outboundReplyText,
+        allowHttpRelay: false,
+        loadCredential: deps?.loadCredential ?? loadDaemonCredential,
+        sendFileToMachine: deps?.sendFileToMachine,
+        fetchImpl: deps?.fetchImpl,
+        allowedFileCheck: deps?.allowedFileCheck,
+        loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+      });
+      outboundReplyText = relayRes.message;
+      if (relayRes.failed.length > 0) {
+        logger.debug(
+          { messageId: entry.messageId, failed: relayRes.failed },
+          'Quick-collab mirror-reply attachment relay had partial failures; preserving reply text',
+        );
+      }
+    } catch (err) {
+      logger.warn(
+        { err, messageId: entry.messageId, originServerId: entry.originServerId },
+        'Quick-collab mirror-reply attachment relay failed; falling back to text-only reply',
+      );
+    }
+  }
   const res = await postDaemonQuickCollabJsonWithStatus(
     '/mirror-reply',
     {
@@ -727,7 +775,7 @@ async function sendMirrorReplyAsync(
       originSessionKey: entry.originSessionKey,
       fromServerId: entry.targetServerId,
       fromSessionKey: entry.targetSessionKey,
-      replyText: clampUtf8Chars(trimmed, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+      replyText: clampUtf8Chars(outboundReplyText, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
       hopCount: 1,
     },
     deps,
@@ -741,7 +789,8 @@ async function sendMirrorReplyAsync(
     clearMirrorReplyRetry(entry.messageId);
     return false;
   }
-  scheduleMirrorReplyRetry(entry, trimmed, attempt, deps);
+  // Cache already-rewritten text across retries so attachments are never transferred twice.
+  scheduleMirrorReplyRetry(entry, outboundReplyText, attempt, deps);
   return false;
 }
 
@@ -1107,7 +1156,38 @@ export async function deliverQuickCollabPayload(
   const includeRoster = Boolean(
     targetRosterFp && lastSentTargetRosterFingerprint.get(targetFpKey) !== targetRosterFp,
   );
-  const inboundText = buildQuickCollabInboundText(payload, { includeRoster });
+  let effectivePayload = payload;
+  if (
+    Array.isArray(payload.originAttachments)
+    && payload.originAttachments.length > 0
+    && payload.originServerId
+    && payload.originServerId !== payload.targetServerId
+  ) {
+    try {
+      const pullRes = await materializeQuickCollabInboundAttachments({
+        body: payload.body,
+        messageId: payload.messageId,
+        originServerId: payload.originServerId,
+        selfServerId: payload.targetServerId,
+        targetSessionName: target.name,
+        originAttachments: payload.originAttachments,
+        loadCredential: deps?.loadCredential ?? loadDaemonCredential,
+        fetchFileFromMachine: deps?.fetchFileFromMachine,
+        finalizeUploadedFile: deps?.finalizeInboundUpload,
+        prepareDestination: deps?.prepareInboundDestination,
+        fetchImpl: deps?.fetchImpl,
+        loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+      });
+      effectivePayload = { ...payload, body: pullRes.body };
+    } catch (err) {
+      logger.warn(
+        { err, messageId: payload.messageId, originServerId: payload.originServerId },
+        'Quick-collab inbound attachment materialization failed; continuing with text body',
+      );
+    }
+  }
+  const inboundText = buildQuickCollabInboundText(effectivePayload, { includeRoster });
   const wakeupCoverage = (() => {
     if (!isSelfHostWakeup) return undefined;
     const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)

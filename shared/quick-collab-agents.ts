@@ -285,6 +285,13 @@ export interface QuickCollabWakeupCoverage {
   correlationIds?: string[];
 }
 
+export interface QuickCollabOriginAttachment {
+  seq: number;
+  path: string;
+  name?: string;
+  attachmentId?: string;
+}
+
 export interface QuickCollabDeliverPayload {
   messageId: string;
   correlationId: string;
@@ -306,6 +313,7 @@ export interface QuickCollabDeliverPayload {
   targetKind: QuickCollabTargetKind;
   targetAlias: string;
   body: string;
+  originAttachments?: QuickCollabOriginAttachment[];
   roster?: QuickCollabRosterMember[];
   recentContext?: QuickCollabRecentContextItem[];
   hopCount: 1;
@@ -332,6 +340,7 @@ export interface QuickCollabOutboundPayload {
   originSessionKey: string;
   displayText: string;
   body: string;
+  originAttachments?: QuickCollabOriginAttachment[];
   targets: Array<{
     messageId: string;
     serverId: string;
@@ -407,6 +416,21 @@ export interface QuickCollabSendTargetInput {
   serverId: string;
   sessionKey: string;
   alias?: string;
+}
+
+export interface QuickCollabSendRequest {
+  hostServerId: string;
+  hostSessionKey: string;
+  body: string;
+  /** Optional per-target-server message body overrides (e.g. rewritten local attachment paths). */
+  bodyByServer?: Record<string, string>;
+  /** Lightweight host attachment metadata so remote daemons pull directly via P2P or R2 (no server byte relay). */
+  originAttachments?: QuickCollabOriginAttachment[];
+  displayText?: string;
+  targets?: QuickCollabSendTargetInput[];
+  all?: boolean;
+  wakeHostOnReply?: boolean;
+  threadId?: string;
 }
 
 export interface QuickCollabSendTargetResult {

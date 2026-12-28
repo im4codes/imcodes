@@ -18,6 +18,7 @@ export {
 
 export const MACHINE_FILE_TRANSFER_TRANSPORT = {
   DIRECT: 'direct',
+  R2_RELAY: 'r2_relay',
   RELAY: 'relay',
 } as const;
 
