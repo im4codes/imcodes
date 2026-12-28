@@ -80,6 +80,8 @@ export async function listWorkPlans(filter: WorkPlanListFilter = {}): Promise<Wo
   return apiFetch<WorkPlanListResponse>(qs ? `${WORK_PLANS_API_PATH}?${qs}` : WORK_PLANS_API_PATH);
 }
 
+const WORK_PLAN_SCAN_MAX_ATTEMPTS = 3;
+
 async function fetchPagesForQuery(
   baseFilter: Omit<WorkPlanListFilter, 'page' | 'pageSize'>,
   options: { needed?: number; fromTs?: number },
@@ -91,40 +93,78 @@ async function fetchPagesForQuery(
 }> {
   const { needed, fromTs } = options;
   const hasFromTs = typeof fromTs === 'number' && Number.isFinite(fromTs);
-  const collected: WorkPlanRecord[] = [];
   const fixedPageSize = WORK_PLAN_LIMITS.MAX_PAGE_SIZE;
-  let page = 1;
-  let total = 0;
-  let firstRes: WorkPlanListResponse | null = null;
-  while (hasFromTs || collected.length < (needed ?? fixedPageSize)) {
-    const res = await listWorkPlans({
-      ...baseFilter,
-      ...(hasFromTs ? { starredFirst: false } : {}),
-      page,
-      pageSize: fixedPageSize,
-    });
-    if (!firstRes) firstRes = res;
-    total = res.total;
-    if (hasFromTs) {
-      const matched = res.items.filter((item) => item.updatedAt >= fromTs);
-      collected.push(...matched);
-      // With `starredFirst: false`, the server orders strictly by `updated_at DESC, id DESC`.
-      // Stop once the page tail drops below `fromTs` or there are no more pages.
-      const lastItem = res.items[res.items.length - 1];
-      if (res.items.length < fixedPageSize || !lastItem || lastItem.updatedAt < fromTs) break;
-      if (page * fixedPageSize >= res.total) break;
-    } else {
-      collected.push(...res.items);
-      if (res.items.length < fixedPageSize || collected.length >= res.total) break;
+
+  for (let attempt = 1; attempt <= WORK_PLAN_SCAN_MAX_ATTEMPTS; attempt += 1) {
+    const collected: WorkPlanRecord[] = [];
+    const seenIds = new Set<string>();
+    let prevUpdatedAt: number | null = null;
+    let expectedTotal: number | null = null;
+    let firstRes: WorkPlanListResponse | null = null;
+    let page = 1;
+    let drifted = false;
+
+    while (hasFromTs || collected.length < (needed ?? fixedPageSize)) {
+      const res = await listWorkPlans({
+        ...baseFilter,
+        ...(hasFromTs ? { starredFirst: false } : {}),
+        page,
+        pageSize: fixedPageSize,
+      });
+      if (!firstRes) {
+        firstRes = res;
+        expectedTotal = res.total;
+      } else if (res.total !== expectedTotal) {
+        drifted = true;
+        break;
+      }
+
+      const fetchedCountBefore = (page - 1) * fixedPageSize;
+      if (res.items.length < fixedPageSize && fetchedCountBefore + res.items.length < expectedTotal!) {
+        drifted = true;
+        break;
+      }
+
+      for (const item of res.items) {
+        if (seenIds.has(item.id)) {
+          drifted = true;
+          break;
+        }
+        if (hasFromTs && prevUpdatedAt !== null && item.updatedAt > prevUpdatedAt) {
+          drifted = true;
+          break;
+        }
+        seenIds.add(item.id);
+        prevUpdatedAt = item.updatedAt;
+        if (!hasFromTs || item.updatedAt >= fromTs) {
+          collected.push(item);
+        }
+      }
+      if (drifted) break;
+
+      if (hasFromTs) {
+        // With `starredFirst: false`, the server orders strictly by `updated_at DESC, id DESC`.
+        // Stop once the page tail drops strictly below `fromTs` or there are no more pages.
+        const lastItem = res.items[res.items.length - 1];
+        if (res.items.length < fixedPageSize || !lastItem || lastItem.updatedAt < fromTs) break;
+        if (page * fixedPageSize >= expectedTotal!) break;
+      } else if (res.items.length < fixedPageSize || collected.length >= expectedTotal!) {
+        break;
+      }
+      page += 1;
     }
-    page += 1;
+
+    if (!drifted) {
+      return {
+        items: collected,
+        total: hasFromTs ? collected.length : expectedTotal!,
+        counts: firstRes!.counts,
+        groups: firstRes!.groups,
+      };
+    }
   }
-  return {
-    items: collected,
-    total: hasFromTs ? collected.length : total,
-    counts: firstRes!.counts,
-    groups: firstRes!.groups,
-  };
+
+  throw new Error('Work plans changed while loading; please retry.');
 }
 
 function sortWorkPlansDesc(list: WorkPlanRecord[]): WorkPlanRecord[] {

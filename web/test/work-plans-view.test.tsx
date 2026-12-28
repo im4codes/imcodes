@@ -54,7 +54,10 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => stableUseTranslationResult,
 }));
 
-import { WORK_PLAN_DETAIL_POLL_MS } from '../src/components/WorkPlansView.js';
+import {
+  WORK_PLAN_DETAIL_POLL_MS,
+} from '../src/components/WorkPlansView.js';
+import { listDraftAndPausedWorkPlans, listWorkPlansInDateRange } from '../src/api/work-plans.js';
 import { encodeWorkPlanTarget } from '../src/api/work-plans.js';
 import { WorkReportsView } from '../src/components/WorkReportsView.js';
 import { configureApiKey } from '../src/api.js';
@@ -1358,6 +1361,91 @@ describe('WorkPlans closed-loop UI', () => {
       expect(screen.getByTestId('work-plans-pagination').textContent).toContain('1 / 6');
     });
     expect(screen.queryByTestId('work-plan-card-wp_old_0')).toBeNull();
+  });
+
+  it('retries date-range and draft+paused scans from page 1 when concurrent updates shift rows across pages, and errors on persistent drift', async () => {
+    const now = Date.now();
+    const baseTs = now - 60 * 60 * 1000;
+    const fromTs = now - 24 * 60 * 60 * 1000;
+    // Build 101 in-range plans ordered by updatedAt DESC.
+    const plans = Array.from({ length: 101 }, (_, i) => makePlan({
+      id: `wp_${i}`,
+      title: `Plan ${i}`,
+      status: i % 2 === 0 ? WORK_PLAN_STATUSES.DRAFT : WORK_PLAN_STATUSES.PAUSED,
+      updatedAt: baseTs - i * 1000,
+    }));
+
+    // Simulate wp_100 moving to index 0 right before the first page=2 fetch.
+    let shiftedOnce = false;
+    let pageCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const parsed = new URL(String(input), 'http://localhost');
+      const pg = Number(parsed.searchParams.get('page') ?? '1');
+      const ps = Number(parsed.searchParams.get('pageSize') ?? '100');
+      pageCalls += 1;
+      if (pg === 2 && !shiftedOnce) {
+        shiftedOnce = true;
+        const moved = plans.pop()!;
+        moved.updatedAt = baseTs + 5_000;
+        plans.unshift(moved);
+      }
+      const start = (pg - 1) * ps;
+      return jsonResponse({
+        items: plans.slice(start, start + ps),
+        total: plans.length,
+        page: pg,
+        pageSize: ps,
+        counts: makePlanCounts({ total: plans.length }),
+        groups: [],
+      } satisfies WorkPlanListResponse);
+    }));
+
+    const res = await listWorkPlansInDateRange({ scope: 'mine' }, fromTs, 6, 20);
+    expect(shiftedOnce).toBe(true);
+    // Retried from page 1 after detecting duplicate wp_99 on page 2.
+    expect(pageCalls).toBe(4);
+    expect(res.total).toBe(101);
+    expect(res.items.map((p) => p.id)).toEqual(['wp_99']);
+
+    // Verify page 1 contains moved wp_100 and never duplicates wp_99.
+    const page1 = await listWorkPlansInDateRange({ scope: 'mine' }, fromTs, 1, 20);
+    expect(page1.items[0]!.id).toBe('wp_100');
+    expect(new Set(page1.items.map((p) => p.id)).size).toBe(20);
+
+    // Persistent drift across all retry attempts rejects cleanly (surfaces UI error + Retry).
+    let driftTick = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const parsed = new URL(String(input), 'http://localhost');
+      const pg = Number(parsed.searchParams.get('page') ?? '1');
+      const ps = Number(parsed.searchParams.get('pageSize') ?? '100');
+      if (pg === 2) {
+        driftTick += 1;
+        return jsonResponse({
+          items: [plans[0]!], // Always duplicate wp_100 from page 1
+          total: plans.length,
+          page: pg,
+          pageSize: ps,
+          counts: makePlanCounts({ total: plans.length }),
+          groups: [],
+        } satisfies WorkPlanListResponse);
+      }
+      return jsonResponse({
+        items: plans.slice(0, ps),
+        total: plans.length,
+        page: pg,
+        pageSize: ps,
+        counts: makePlanCounts({ total: plans.length }),
+        groups: [],
+      } satisfies WorkPlanListResponse);
+    }));
+
+    await expect(listWorkPlansInDateRange({ scope: 'mine' }, fromTs, 1, 20)).rejects.toThrow();
+    expect(driftTick).toBe(3);
+
+    // Draft + paused combined scan also rejects on persistent drift.
+    driftTick = 0;
+    await expect(listDraftAndPausedWorkPlans({ scope: 'mine' }, 1, 20, fromTs)).rejects.toThrow();
+    expect(driftTick).toBeGreaterThanOrEqual(3);
   });
 
   it('maintains 100% workPlans key parity across all 7 locale files', () => {
