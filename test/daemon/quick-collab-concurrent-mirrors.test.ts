@@ -8,6 +8,7 @@ import {
   activateQuickCollabMirrorTurn,
   bindQuickCollabMirrorBatch,
   deliverQuickCollabPayload,
+  getPendingMirrorReplyRetryCount,
   getPendingQuickCollabMirrorCount,
   handleQuickCollabTimelineEvent,
   quickCollabDispatchMessageId,
@@ -382,5 +383,123 @@ describe('Quick-Collab concurrent mirrors & loop-free self-host wakeups', () => 
     } finally {
       await rt.kill().catch(() => {});
     }
+  });
+
+  it('retries settled /mirror-reply on 5xx and network error with same messageId, and stops on 409/410/expiry/exhaustion', async () => {
+    const target = makeSession('deck_sub_retry');
+    const makeMsg = (messageId: string, expiresAt = 200_000) => ({
+      messageId,
+      correlationId: `qcc_${messageId}`,
+      originServerId: 'srv-host',
+      originServerName: 'host',
+      originSessionKey: 'deck_host_brain',
+      originAlias: 'host',
+      targetServerId: 'srv-1',
+      targetSessionKey: target.name,
+      targetKind: 'sub' as const,
+      targetAlias: 'retry',
+      body: 'hi',
+      hopCount: 1 as const,
+      expiresAt,
+      createdAt: 10_000,
+    });
+
+    // 1) First attempt returns 500 (e.g. server tx rollback), second throws network error, third returns 200
+    const seenAttempts: Array<{ messageId: string; replyText: string }> = [];
+    let callIdx = 0;
+    const deps500 = {
+      getSession: (name: string) => (name === target.name ? target : null),
+      dispatchMessage: vi.fn().mockResolvedValue('sent'),
+      loadCredential: async () => ({ serverId: 'srv-1', serverUrl: 'https://im.example', token: 'tok' }),
+      mirrorRetryDelaysMs: [5, 5, 5],
+      fetchImpl: vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith('/mirror-reply') && init?.body) {
+          seenAttempts.push(JSON.parse(String(init.body)) as { messageId: string; replyText: string });
+          callIdx += 1;
+          if (callIdx === 1) return new Response(JSON.stringify({ error: 'db_error' }), { status: 500 });
+          if (callIdx === 2) throw new Error('ECONNRESET');
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 10_000,
+    };
+
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_retry_ok'), deps500)).toBe('delivered');
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'user.message', payload: { clientMessageId: quickCollabDispatchMessageId('qcm_retry_ok') } } as any, deps500);
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'assistant.text', payload: { text: 'auto retried reply', streaming: false } } as any, deps500);
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'session.state', payload: { state: 'idle' } } as any, deps500);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(callIdx).toBe(3);
+    expect(seenAttempts).toHaveLength(3);
+    expect(seenAttempts.every((a) => a.messageId === 'qcm_retry_ok' && a.replyText === 'auto retried reply')).toBe(true);
+    expect(getPendingMirrorReplyRetryCount()).toBe(0);
+
+    // 2) Terminal 409 (already mirrored duplicate) & 410 (expired) stop immediately with 0 retries
+    for (const status of [409, 410, 404]) {
+      let attempts = 0;
+      const depsTerm = {
+        ...deps500,
+        fetchImpl: vi.fn(async (url: string) => {
+          if (String(url).endsWith('/mirror-reply')) {
+            attempts += 1;
+            return new Response(JSON.stringify({ error: 'terminal' }), { status });
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }) as typeof fetch,
+      };
+      const mid = `qcm_term_${status}`;
+      expect(await deliverQuickCollabPayload(makeMsg(mid), depsTerm)).toBe('delivered');
+      handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'user.message', payload: { clientMessageId: quickCollabDispatchMessageId(mid) } } as any, depsTerm);
+      handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'assistant.text', payload: { text: 'done', streaming: false } } as any, depsTerm);
+      handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'session.state', payload: { state: 'idle' } } as any, depsTerm);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(attempts).toBe(1);
+      expect(getPendingMirrorReplyRetryCount()).toBe(0);
+    }
+
+    // 3) Retry stops cleanly once bounded delays are exhausted
+    let exhaustAttempts = 0;
+    const depsExhaust = {
+      ...deps500,
+      mirrorRetryDelaysMs: [5, 5],
+      fetchImpl: vi.fn(async (url: string) => {
+        if (String(url).endsWith('/mirror-reply')) {
+          exhaustAttempts += 1;
+          return new Response(JSON.stringify({ error: 'still_down' }), { status: 503 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    };
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_exhaust'), depsExhaust)).toBe('delivered');
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'user.message', payload: { clientMessageId: quickCollabDispatchMessageId('qcm_exhaust') } } as any, depsExhaust);
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'assistant.text', payload: { text: 'reply', streaming: false } } as any, depsExhaust);
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'session.state', payload: { state: 'idle' } } as any, depsExhaust);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(exhaustAttempts).toBe(3); // initial + 2 retries
+    expect(getPendingMirrorReplyRetryCount()).toBe(0);
+
+    // 4) Retry stops cleanly when message expires before next backoff delay
+    let expiryAttempts = 0;
+    const depsExpiry = {
+      ...deps500,
+      mirrorRetryDelaysMs: [500],
+      now: () => 199_900,
+      fetchImpl: vi.fn(async (url: string) => {
+        if (String(url).endsWith('/mirror-reply')) {
+          expiryAttempts += 1;
+          return new Response(JSON.stringify({ error: 'transient' }), { status: 500 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+    };
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_exp', 200_000), depsExpiry)).toBe('delivered');
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'user.message', payload: { clientMessageId: quickCollabDispatchMessageId('qcm_exp') } } as any, depsExpiry);
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'assistant.text', payload: { text: 'reply', streaming: false } } as any, depsExpiry);
+    handleQuickCollabTimelineEvent({ sessionId: target.name, type: 'session.state', payload: { state: 'idle' } } as any, depsExpiry);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(expiryAttempts).toBe(1);
+    expect(getPendingMirrorReplyRetryCount()).toBe(0);
   });
 });

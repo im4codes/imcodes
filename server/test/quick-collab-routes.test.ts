@@ -11,6 +11,13 @@ import {
   QUICK_COLLAB_WS_MSG,
 } from '../../shared/quick-collab-agents.js';
 import {
+  __resetQuickCollabDaemonStateForTests,
+  deliverQuickCollabPayload,
+  getPendingMirrorReplyRetryCount,
+  handleQuickCollabTimelineEvent,
+  quickCollabDispatchMessageId,
+} from '../../src/daemon/quick-collab.js';
+import {
   __clearQuickCollabFanInTimersForTests,
   __setQuickCollabRuntimeDepsForTests,
   sweepDueQuickCollabFanInBatches,
@@ -3223,47 +3230,85 @@ describe('Quick-Collab @Agent server routes', () => {
 
     try {
       framesByServer.clear();
-      const failedAttempt = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
-        method: 'POST',
-        headers: daemonHeaders('srv-1', 'tok-srv-1'),
-        body: JSON.stringify({
-          messageId: faultMsgId,
-          correlationId: faultJson.correlationId,
-          originServerId: 'srv-1',
-          originSessionKey: 'deck_cd_brain',
-          fromServerId: 'srv-1',
-          fromSessionKey: 'deck_sub_sub1',
-          replyText: 'late reply surviving tx rollback',
-          hopCount: 1,
-        }),
-      });
-      expect(failedAttempt.status).toBe(500);
-      const rolledBackSource = fake.messages.find((m) => m.id === faultMsgId)!;
-      expect(rolledBackSource.mirrored_at).toBeNull();
-      expect(rolledBackSource.reply_text).toBeNull();
-      expect(fake.messages.filter((m) => m.batch_id === `host-relay:${faultMsgId}`)).toHaveLength(0);
+      __resetQuickCollabDaemonStateForTests();
+      const targetRec = {
+        name: 'deck_sub_sub1',
+        projectName: 'cd',
+        role: 'sub',
+        agentType: 'claude-code',
+        projectDir: '/tmp/cd',
+        state: 'idle',
+        restarts: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const daemonStatuses: number[] = [];
+      const daemonDeps = {
+        getSession: (name: string) => (name === 'deck_sub_sub1' ? (targetRec as any) : null),
+        dispatchMessage: async () => 'sent' as const,
+        loadCredential: async () => ({ serverId: 'srv-1', serverUrl: 'http://local.test', token: 'tok-srv-1' }),
+        mirrorRetryDelaysMs: [10, 20],
+        now: () => now,
+        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+          const urlStr = String(url);
+          const reqPath = urlStr.replace('http://local.test', '');
+          const res = await app.request(reqPath, {
+            method: init?.method ?? 'POST',
+            headers: daemonHeaders('srv-1', 'tok-srv-1'),
+            body: typeof init?.body === 'string' ? init.body : undefined,
+          });
+          if (reqPath.endsWith('/mirror-reply')) daemonStatuses.push(res.status);
+          return res;
+        }) as typeof fetch,
+      };
 
-      // Retry succeeds cleanly and produces EXACTLY ONE host-relay row
-      const retryAttempt = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
-        method: 'POST',
-        headers: daemonHeaders('srv-1', 'tok-srv-1'),
-        body: JSON.stringify({
-          messageId: faultMsgId,
-          correlationId: faultJson.correlationId,
-          originServerId: 'srv-1',
-          originSessionKey: 'deck_cd_brain',
-          fromServerId: 'srv-1',
-          fromSessionKey: 'deck_sub_sub1',
-          replyText: 'late reply surviving tx rollback',
-          hopCount: 1,
-        }),
-      });
-      expect(retryAttempt.status).toBe(200);
+      // Deliver through real daemon, let target complete turn -> daemon hits 500 rollback
+      // and AUTOMATICALLY retries with the same messageId until 200 succeeds (exact 1 host-relay).
+      expect(await deliverQuickCollabPayload({
+        messageId: faultMsgId,
+        correlationId: faultJson.correlationId,
+        threadId: faultJson.threadId,
+        batchId: faultJson.batchId,
+        wakeHostOnReply: true,
+        originServerId: 'srv-1',
+        originServerName: 'mini',
+        originSessionKey: 'deck_cd_brain',
+        originAlias: 'cd',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        targetKind: 'sub',
+        targetAlias: 'alpha',
+        body: 'fault injection late reply',
+        hopCount: 1,
+        expiresAt: now + 60_000,
+        createdAt: now,
+      }, daemonDeps)).toBe('delivered');
+
+      handleQuickCollabTimelineEvent({
+        sessionId: 'deck_sub_sub1',
+        type: 'user.message',
+        payload: { clientMessageId: quickCollabDispatchMessageId(faultMsgId) },
+      } as any, daemonDeps);
+      handleQuickCollabTimelineEvent({
+        sessionId: 'deck_sub_sub1',
+        type: 'assistant.text',
+        payload: { text: 'late reply surviving tx rollback', streaming: false },
+      } as any, daemonDeps);
+      handleQuickCollabTimelineEvent({
+        sessionId: 'deck_sub_sub1',
+        type: 'session.state',
+        payload: { state: 'idle' },
+      } as any, daemonDeps);
+
+      await new Promise((r) => setTimeout(r, 80));
+      expect(daemonStatuses).toEqual([500, 200]);
+      expect(getPendingMirrorReplyRetryCount()).toBe(0);
       expect(fake.messages.filter((m) => m.batch_id === `host-relay:${faultMsgId}`)).toHaveLength(1);
       const retriedDelivers = (framesByServer.get('srv-1') ?? []).filter(
         (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.batchId === `host-relay:${faultMsgId}`,
       );
       expect(retriedDelivers).toHaveLength(1);
+      __resetQuickCollabDaemonStateForTests();
     } finally {
       (fake.db as any).transaction = origTransaction;
       (fake.db as any).queryOne = origQueryOne;

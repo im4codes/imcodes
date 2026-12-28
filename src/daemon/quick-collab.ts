@@ -69,6 +69,16 @@ export interface QuickCollabDaemonDeps {
   fetchImpl?: typeof fetch;
   now?: () => number;
   retryDelayMs?: number;
+  mirrorRetryDelaysMs?: readonly number[];
+}
+
+const MIRROR_REPLY_RETRY_DELAYS_MS = [500, 1_500, 4_000, 10_000, 30_000] as const;
+
+interface PendingMirrorReplyRetry {
+  entry: PendingMirrorEntry;
+  replyText: string;
+  attempt: number;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 interface PendingMirrorEntry extends QuickCollabMirrorContext {
@@ -88,6 +98,40 @@ const waitingMirrorsByDispatchId = new Map<string, PendingMirrorEntry>();
 const activeMirrorsBySession = new Map<string, PendingMirrorEntry[]>();
 // Sessions driven directly by TransportSessionRuntime turn-boundary hooks (immune to mixed-batch user.message clearing and idle-less back-to-back turns).
 const transportManagedSessions = new Set<string>();
+// Bounded retry queue for completed /mirror-reply POSTs that hit transient 5xx/timeout/network failures.
+const pendingMirrorReplyRetries = new Map<string, PendingMirrorReplyRetry>();
+
+function clearMirrorReplyRetry(messageId: string): void {
+  const existing = pendingMirrorReplyRetries.get(messageId);
+  if (!existing) return;
+  if (existing.timer) clearTimeout(existing.timer);
+  pendingMirrorReplyRetries.delete(messageId);
+}
+
+function clearAllMirrorReplyRetries(): void {
+  for (const entry of pendingMirrorReplyRetries.values()) {
+    if (entry.timer) clearTimeout(entry.timer);
+  }
+  pendingMirrorReplyRetries.clear();
+}
+
+function pruneMirrorReplyRetries(now: number): void {
+  for (const [id, retry] of pendingMirrorReplyRetries) {
+    if (retry.entry.expiresAt <= now) {
+      if (retry.timer) clearTimeout(retry.timer);
+      pendingMirrorReplyRetries.delete(id);
+    }
+  }
+  while (pendingMirrorReplyRetries.size > QUICK_COLLAB_LIMITS.MAX_PENDING_MIRRORS) {
+    const oldest = pendingMirrorReplyRetries.keys().next().value;
+    if (oldest === undefined) break;
+    clearMirrorReplyRetry(oldest);
+  }
+}
+
+export function getPendingMirrorReplyRetryCount(): number {
+  return pendingMirrorReplyRetries.size;
+}
 // Accepted deliveries (ACK allowed on replay).
 const seenDeliveries = new Map<string, number>();
 // Deliveries currently awaiting dispatchMessage() settlement (replay must NOT ACK yet).
@@ -261,6 +305,7 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   waitingMirrorsByDispatchId.clear();
   activeMirrorsBySession.clear();
   transportManagedSessions.clear();
+  clearAllMirrorReplyRetries();
   mirrorHookDepsOverride = undefined;
   seenDeliveries.clear();
   inFlightDeliveries.clear();
@@ -559,14 +604,20 @@ export function getPendingQuickCollabMirrorCount(sessionKey?: string): number {
   return total;
 }
 
-async function postDaemonQuickCollabJson(
+interface DaemonPostResult {
+  ok: boolean;
+  /** HTTP status code, or null on network error/timeout; 'no_cred' when unbound. */
+  status: number | null | 'no_cred';
+}
+
+async function postDaemonQuickCollabJsonWithStatus(
   path: string,
   body: Record<string, unknown>,
   deps?: QuickCollabDaemonDeps,
-): Promise<boolean> {
+): Promise<DaemonPostResult> {
   const loadCred = deps?.loadCredential ?? loadDaemonCredential;
   const cred = await loadCred();
-  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return false;
+  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return { ok: false, status: 'no_cred' };
   const fetchFn = deps?.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
@@ -581,23 +632,73 @@ async function postDaemonQuickCollabJson(
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    return res.ok;
+    return { ok: res.ok, status: res.status };
   } catch (err) {
     logger.debug({ err, path }, 'Quick-collab daemon HTTP POST failed');
-    return false;
+    return { ok: false, status: null };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function postDaemonQuickCollabJson(
+  path: string,
+  body: Record<string, unknown>,
+  deps?: QuickCollabDaemonDeps,
+): Promise<boolean> {
+  return (await postDaemonQuickCollabJsonWithStatus(path, body, deps)).ok;
+}
+
+function isRetryableMirrorReplyStatus(status: number | null | 'no_cred'): boolean {
+  if (status === 'no_cred') return false;
+  if (status === null) return true; // network error / timeout / disconnect
+  return status >= 500 || status === 408 || status === 429;
+}
+
+function scheduleMirrorReplyRetry(
+  entry: PendingMirrorEntry,
+  replyText: string,
+  attempt: number,
+  deps?: QuickCollabDaemonDeps,
+): void {
+  const now = (deps?.now ?? Date.now)();
+  pruneMirrorReplyRetries(now);
+  const delays = deps?.mirrorRetryDelaysMs ?? MIRROR_REPLY_RETRY_DELAYS_MS;
+  if (attempt >= delays.length || now >= entry.expiresAt) {
+    clearMirrorReplyRetry(entry.messageId);
+    return;
+  }
+  const delayMs = Math.max(0, delays[attempt]!);
+  if (now + delayMs >= entry.expiresAt) {
+    clearMirrorReplyRetry(entry.messageId);
+    return;
+  }
+  clearMirrorReplyRetry(entry.messageId);
+  const timer = setTimeout(() => {
+    const current = pendingMirrorReplyRetries.get(entry.messageId);
+    if (!current) return;
+    current.timer = null;
+    void sendMirrorReplyAsync(current.entry, current.replyText, deps, current.attempt + 1);
+  }, delayMs);
+  timer.unref?.();
+  pendingMirrorReplyRetries.set(entry.messageId, { entry, replyText, attempt, timer });
+  pruneMirrorReplyRetries(now);
 }
 
 async function sendMirrorReplyAsync(
   entry: PendingMirrorEntry,
   replyText: string,
   deps?: QuickCollabDaemonDeps,
+  attempt = 0,
 ): Promise<boolean> {
   const trimmed = replyText.trim();
   if (!trimmed) return false;
-  return postDaemonQuickCollabJson(
+  const now = (deps?.now ?? Date.now)();
+  if (now >= entry.expiresAt) {
+    clearMirrorReplyRetry(entry.messageId);
+    return false;
+  }
+  const res = await postDaemonQuickCollabJsonWithStatus(
     '/mirror-reply',
     {
       messageId: entry.messageId,
@@ -611,6 +712,17 @@ async function sendMirrorReplyAsync(
     },
     deps,
   );
+  if (res.ok) {
+    clearMirrorReplyRetry(entry.messageId);
+    return true;
+  }
+  if (!isRetryableMirrorReplyStatus(res.status)) {
+    // Terminal response (409 already-used duplicate, 410 expired, 404, 400/401/403, or unbound): stop retrying.
+    clearMirrorReplyRetry(entry.messageId);
+    return false;
+  }
+  scheduleMirrorReplyRetry(entry, trimmed, attempt, deps);
+  return false;
 }
 
 function readUserMessageDispatchId(payload: Record<string, unknown> | undefined): string | null {
