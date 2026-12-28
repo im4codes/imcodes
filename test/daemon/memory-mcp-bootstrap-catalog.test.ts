@@ -8,6 +8,7 @@ import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { CAPABILITY_MCP_TOOL, CAPABILITY_MCP_TOOL_CONTRACTS } from '../../shared/capability-management.js';
 import { CAPABILITY_MCP_INPUT_SCHEMAS } from '../../src/daemon/capability-mcp-tools.js';
+import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
 
 async function liveCatalog(mode?: 'static_full') {
   const server = createMemoryMcpServerFromEnv({
@@ -38,6 +39,13 @@ describe('memory MCP bootstrap catalog', () => {
       expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(delivTool);
       expect(catalog.dynamic.map((tool) => tool.name)).toContain(delivTool);
       expect(catalog.static_full.map((tool) => tool.name)).toContain(delivTool);
+    }
+    const workReportsGroup = MCP_TOOL_GROUPS.find((group) => group.id === 'work-reports')?.tools ?? [];
+    for (const wrTool of WORK_REPORT_MCP_TOOL_NAME_LIST) {
+      expect(workReportsGroup).toContain(wrTool);
+      expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(wrTool);
+      expect(catalog.dynamic.map((tool) => tool.name)).toContain(wrTool);
+      expect(catalog.static_full.map((tool) => tool.name)).toContain(wrTool);
     }
     expect(mcpToolSurfaceBytes(catalog.dynamic)).toBeLessThanOrEqual(MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES);
     expect(staticFull.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining([
@@ -111,10 +119,10 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after adding ui_tree_blocklist_get/set to file-transfer-computer-use:
-    // 86,260 bytes raw / 74,236 bytes authored (dynamic bootstrap 29,869 <= 34,000 bytes).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(86_500);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(74_500);
+    // Measured after adding work-reports tools (submit_work_report, list_work_reports, delete_work_report):
+    // 89,683 bytes raw / 77,383 bytes authored (dynamic bootstrap 33,288 <= 34,000 bytes).
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(90_000);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(78_000);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };

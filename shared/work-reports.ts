@@ -9,6 +9,15 @@ export const WORK_REPORT_MCP_TOOLS = {
   DELETE: 'delete_work_report',
 } as const;
 
+export type WorkReportMcpToolName =
+  (typeof WORK_REPORT_MCP_TOOLS)[keyof typeof WORK_REPORT_MCP_TOOLS];
+
+export const WORK_REPORT_MCP_TOOL_NAME_LIST: readonly WorkReportMcpToolName[] = Object.freeze([
+  WORK_REPORT_MCP_TOOLS.SUBMIT,
+  WORK_REPORT_MCP_TOOLS.LIST,
+  WORK_REPORT_MCP_TOOLS.DELETE,
+]);
+
 export const WORK_REPORT_CATEGORIES = {
   TASK_RESULT: 'task_result',
   CRON_REPORT: 'cron_report',

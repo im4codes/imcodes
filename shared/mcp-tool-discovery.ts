@@ -4,6 +4,7 @@ import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from './computer-use.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
 import { DELIVERABLE_MCP_TOOL_NAME_LIST } from './deliverables.js';
+import { WORK_REPORT_MCP_TOOL_NAME_LIST } from './work-reports.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
@@ -123,6 +124,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     aliases: Object.freeze(['deliverable', 'deliverables', '交付物', '最近交付物']),
     summary: 'Save, list, search, and remove user deliverables (single files, docs, URLs, or groups).',
     tools: Object.freeze([...DELIVERABLE_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
+    id: 'work-reports',
+    aliases: Object.freeze(['work report', 'work reports', 'work-reports', '工作汇报', '汇报', '日报', '周报']),
+    summary: 'Submit, list, search, and delete structured work reports in the Work Reports Center.',
+    tools: Object.freeze([...WORK_REPORT_MCP_TOOL_NAME_LIST]),
   }),
   Object.freeze({
     id: 'aliases-pins',
@@ -288,6 +295,8 @@ export const MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE: readonly string[] = Object.freez
   MEMORY_MCP_TOOL_NAMES.ASK_USER,
   // Core deliverables tracking stays always-active without discovery round-trips.
   ...DELIVERABLE_MCP_TOOL_NAME_LIST,
+  // Work reports submission and lookup stay always-active without discovery round-trips.
+  ...WORK_REPORT_MCP_TOOL_NAME_LIST,
 ]);
 
 export function isDefaultActiveMcpTool(name: string): boolean {
