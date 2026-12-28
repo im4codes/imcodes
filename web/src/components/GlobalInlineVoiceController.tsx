@@ -33,7 +33,11 @@ interface ActiveInlineVoiceSession {
   token: number;
   target: EditableVoiceControl;
   snapshot: InlineVoiceSnapshot;
+  confirmed: boolean;
   draining: boolean;
+  sawActiveService: boolean;
+  sawServiceNullWhileDraining: boolean;
+  serviceUnsub: (() => void) | null;
   insertedAny: boolean;
   lastEmittedValue: string | null;
   lastDispatchedChangeValue: string | null;
@@ -155,6 +159,7 @@ export function GlobalInlineVoiceController() {
   const primeSeqRef = useRef(0);
   const gesturePrimeRef = useRef<GesturePrimeState | null>(null);
   const primeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const primeWindowCleanupRef = useRef<(() => void) | null>(null);
   const suppressedAutoFocusTargetRef = useRef<EditableVoiceControl | null>(null);
   const rafRef = useRef<number | null>(null);
   const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -176,6 +181,20 @@ export function GlobalInlineVoiceController() {
     }
   }, []);
 
+  const detachPrimeWindowListeners = useCallback(() => {
+    const cleanup = primeWindowCleanupRef.current;
+    if (!cleanup) return;
+    primeWindowCleanupRef.current = null;
+    cleanup();
+  }, []);
+
+  const detachSessionServiceListener = useCallback((session: ActiveInlineVoiceSession) => {
+    const unsub = session.serviceUnsub;
+    if (!unsub) return;
+    session.serviceUnsub = null;
+    unsub();
+  }, []);
+
   const resetUiStatus = useCallback(() => {
     if (!mountedRef.current) return;
     setStatus('idle');
@@ -195,13 +214,24 @@ export function GlobalInlineVoiceController() {
 
   const cancelOwnPrime = useCallback(() => {
     clearPrimeTimer();
+    detachPrimeWindowListeners();
     const prime = gesturePrimeRef.current;
     if (!prime) return;
     gesturePrimeRef.current = null;
     VoiceInput.cancelVoiceGesturePrime();
-  }, [clearPrimeTimer]);
+  }, [clearPrimeTimer, detachPrimeWindowListeners]);
+
+  const invalidateSessionLocalOnly = useCallback((session: ActiveInlineVoiceSession) => {
+    detachSessionServiceListener(session);
+    if (activeSessionRef.current?.token === session.token) {
+      sessionTokenRef.current += 1;
+      activeSessionRef.current = null;
+      resetUiStatus();
+    }
+  }, [detachSessionServiceListener, resetUiStatus]);
 
   const finalizeSessionOnce = useCallback((session: ActiveInlineVoiceSession) => {
+    detachSessionServiceListener(session);
     if (activeSessionRef.current?.token === session.token) {
       activeSessionRef.current = null;
     }
@@ -216,7 +246,7 @@ export function GlobalInlineVoiceController() {
       session.lastDispatchedChangeValue = session.lastEmittedValue;
       dispatchInlineVoiceChange(session.target);
     }
-  }, []);
+  }, [detachSessionServiceListener]);
 
   const stopOwnedSession = useCallback((options: { abort: boolean; invalidateToken?: boolean }) => {
     cancelOwnPrime();
@@ -225,6 +255,7 @@ export function GlobalInlineVoiceController() {
 
     if (options.abort || options.invalidateToken) {
       // Abort / teardown: invalidate token immediately so late callbacks are dropped.
+      detachSessionServiceListener(session);
       sessionTokenRef.current += 1;
       activeSessionRef.current = null;
       resetUiStatus();
@@ -244,7 +275,7 @@ export function GlobalInlineVoiceController() {
           finalizeSessionOnce(session);
         }
       });
-  }, [cancelOwnPrime, finalizeSessionOnce, resetUiStatus]);
+  }, [cancelOwnPrime, detachSessionServiceListener, finalizeSessionOnce, resetUiStatus]);
 
   const startDictationForTarget = useCallback((target: EditableVoiceControl) => {
     if (!target.isConnected || !isEligibleGlobalInlineVoiceTarget(target)) {
@@ -260,16 +291,11 @@ export function GlobalInlineVoiceController() {
       return;
     }
 
-    clearPrimeTimer();
-    const ownPrime = gesturePrimeRef.current;
-    const adoptingOwnPrime = Boolean(ownPrime && ownPrime.target === target);
-    if (ownPrime && !adoptingOwnPrime) {
-      cancelOwnPrime();
-    } else {
-      gesturePrimeRef.current = null;
-    }
-
-    if (!adoptingOwnPrime && VoiceInput.hasActiveVoiceSession()) {
+    // Never unconditionally adopt a cross-event prime: VoiceInput.cancelVoiceGesturePrime()
+    // only aborts an un-adopted prime (preserving any external caller that already took over
+    // Web/native capture), and rejectIfBusy: true prevents stealing any active session.
+    cancelOwnPrime();
+    if (VoiceInput.hasActiveVoiceSession()) {
       return;
     }
 
@@ -281,13 +307,37 @@ export function GlobalInlineVoiceController() {
       token,
       target,
       snapshot: captureInlineVoiceSnapshot(target),
+      confirmed: false,
       draining: false,
+      sawActiveService: false,
+      sawServiceNullWhileDraining: false,
+      serviceUnsub: null,
       insertedAny: false,
       lastEmittedValue: null,
       lastDispatchedChangeValue: null,
       abortedByExternalEdit: false,
     };
     activeSessionRef.current = session;
+    session.serviceUnsub = VoiceInput.subscribeActiveVoiceService((info) => {
+      if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+      if (info !== null) {
+        // If another session claims the engine after our draining service cleared, drop ownership.
+        if (session.draining && session.sawServiceNullWhileDraining) {
+          invalidateSessionLocalOnly(session);
+          return;
+        }
+        session.sawActiveService = true;
+        return;
+      }
+      if (!session.sawActiveService) return;
+      if (session.draining) {
+        session.sawServiceNullWhileDraining = true;
+        return;
+      }
+      // Our owner was retired externally (including before onListeningChange(true));
+      // clear local ownership without calling global stopListening.
+      invalidateSessionLocalOnly(session);
+    });
     setStatus('starting');
     setLevel(0);
 
@@ -328,6 +378,7 @@ export function GlobalInlineVoiceController() {
       (listening) => {
         if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
         if (listening) {
+          session.confirmed = true;
           if (!session.draining && mountedRef.current) {
             setStatus('listening');
           }
@@ -343,14 +394,16 @@ export function GlobalInlineVoiceController() {
       },
       (rawError) => {
         if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+        detachSessionServiceListener(session);
         activeSessionRef.current = null;
         resetUiStatus();
         showError(formatVoiceError(rawError, tRef.current));
       },
       {
-        rejectIfBusy: !adoptingOwnPrime,
+        rejectIfBusy: true,
         onBusy: () => {
           if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+          detachSessionServiceListener(session);
           activeSessionRef.current = null;
           resetUiStatus();
         },
@@ -365,16 +418,18 @@ export function GlobalInlineVoiceController() {
       },
     ).then((started) => {
       if (started || sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+      detachSessionServiceListener(session);
       activeSessionRef.current = null;
       resetUiStatus();
     }).catch((err) => {
       if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+      detachSessionServiceListener(session);
       activeSessionRef.current = null;
       resetUiStatus();
       const msg = err instanceof Error && err.message ? err.message : String(err);
       showError(formatVoiceError(msg, tRef.current));
     });
-  }, [cancelOwnPrime, clearErrorTimer, clearPrimeTimer, finalizeSessionOnce, resetUiStatus, showError, stopOwnedSession]);
+  }, [cancelOwnPrime, clearErrorTimer, detachSessionServiceListener, finalizeSessionOnce, invalidateSessionLocalOnly, resetUiStatus, showError, stopOwnedSession]);
 
   const measureNow = useCallback(() => {
     const el = activeTargetRef.current;
@@ -394,7 +449,13 @@ export function GlobalInlineVoiceController() {
         stopOwnedSession({ abort: false });
       }
     }
-    setAnchor(computeAnchorRect(el));
+    const nextAnchor = computeAnchorRect(el);
+    if (!nextAnchor) {
+      // When the anchor hides (e.g. scrolled out of view), no click can follow:
+      // release any un-adopted prime immediately without disturbing confirmed dictation.
+      cancelOwnPrime();
+    }
+    setAnchor(nextAnchor);
   }, [cancelOwnPrime, stopOwnedSession]);
 
   const scheduleMeasure = useCallback(() => {
@@ -605,56 +666,69 @@ export function GlobalInlineVoiceController() {
     ) {
       if (VoiceInput.primeVoiceGesture({ deferAudioPause: false, projectKey: null })) {
         clearPrimeTimer();
-        gesturePrimeRef.current = {
-          id: ++primeSeqRef.current,
-          target,
-          pointerId: 'pointerId' in e && typeof (e as PointerEvent).pointerId === 'number'
-            ? (e as PointerEvent).pointerId
-            : null,
+        detachPrimeWindowListeners();
+        const primeId = ++primeSeqRef.current;
+        const pointerId = 'pointerId' in e && typeof (e as PointerEvent).pointerId === 'number'
+          ? (e as PointerEvent).pointerId
+          : null;
+        gesturePrimeRef.current = { id: primeId, target, pointerId };
+
+        const matchesPointer = (ev: Event): boolean => {
+          if (pointerId === null) return true;
+          return !('pointerId' in ev)
+            || typeof (ev as PointerEvent).pointerId !== 'number'
+            || (ev as PointerEvent).pointerId === pointerId;
+        };
+
+        const onWinPointerCancel = (ev: Event) => {
+          if (!matchesPointer(ev)) return;
+          if (gesturePrimeRef.current?.id === primeId) {
+            cancelOwnPrime();
+          }
+        };
+
+        const onWinPointerUp = (ev: Event) => {
+          if (!matchesPointer(ev)) return;
+          if (gesturePrimeRef.current?.id !== primeId) return;
+          detachPrimeWindowListeners();
+          // Release the mic automatically if no click arrives to consume this gesture prime.
+          clearPrimeTimer();
+          primeTimerRef.current = setTimeout(() => {
+            primeTimerRef.current = null;
+            if (gesturePrimeRef.current?.id === primeId) {
+              cancelOwnPrime();
+            }
+          }, PRIME_ADOPT_TIMEOUT_MS);
+        };
+
+        // Bind pointerup/pointercancel to the prime lifecycle (not [anchor]) so
+        // scrolling the target out of view before release cannot orphan the mic.
+        window.addEventListener('pointercancel', onWinPointerCancel);
+        window.addEventListener('pointerup', onWinPointerUp);
+        primeWindowCleanupRef.current = () => {
+          window.removeEventListener('pointercancel', onWinPointerCancel);
+          window.removeEventListener('pointerup', onWinPointerUp);
         };
       }
     }
-  }, [clearPrimeTimer]);
-
-  const handlePointerCancel = useCallback(() => {
-    cancelOwnPrime();
-  }, [cancelOwnPrime]);
-
-  const handlePointerUp = useCallback(() => {
-    const prime = gesturePrimeRef.current;
-    if (!prime) return;
-    // Release the mic automatically if no click arrives to adopt this gesture prime.
-    clearPrimeTimer();
-    const primeId = prime.id;
-    primeTimerRef.current = setTimeout(() => {
-      primeTimerRef.current = null;
-      if (gesturePrimeRef.current?.id === primeId) {
-        cancelOwnPrime();
-      }
-    }, PRIME_ADOPT_TIMEOUT_MS);
-  }, [cancelOwnPrime, clearPrimeTimer]);
+  }, [cancelOwnPrime, clearPrimeTimer, detachPrimeWindowListeners]);
 
   const handleMouseDown = useCallback((e: Event) => {
     e.preventDefault();
   }, []);
 
-  // Attach native lowercase pointer/mouse listeners so preventDefault() and
-  // gesture-prime cleanup work identically across real WebViews and jsdom.
+  // Attach native lowercase pointerdown/mousedown listeners on the button so
+  // preventDefault() works identically across real WebViews and jsdom.
   useEffect(() => {
     const btn = btnRef.current;
     if (!btn) return;
     btn.addEventListener('pointerdown', handlePointerDown);
     btn.addEventListener('mousedown', handleMouseDown);
-    // Listen on window for cancel/up so dragging off the button still releases our prime.
-    window.addEventListener('pointercancel', handlePointerCancel);
-    window.addEventListener('pointerup', handlePointerUp);
     return () => {
       btn.removeEventListener('pointerdown', handlePointerDown);
       btn.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('pointercancel', handlePointerCancel);
-      window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [anchor, handleMouseDown, handlePointerCancel, handlePointerDown, handlePointerUp]);
+  }, [anchor, handleMouseDown, handlePointerDown]);
 
   const handleClick = (e: MouseEvent) => {
     e.preventDefault();

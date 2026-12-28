@@ -61,6 +61,7 @@ vi.mock('../src/components/VoiceInput.js', () => ({
     mockVoice.cancelPrimeCalls += 1;
     mockVoice.activeSession = false;
   },
+  subscribeActiveVoiceService: () => () => {},
   isVoicePermissionErrorText: (raw: string | null | undefined) =>
     typeof raw === 'string' && /permission|notallowed|speech.*denied/i.test(raw),
   startListening: async (
