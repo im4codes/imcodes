@@ -84,6 +84,12 @@ import {
   type QuickCollabDaemonDeps,
 } from './quick-collab.js';
 import {
+  QUICK_COLLAB_VOTE_ACTIONS,
+  QUICK_COLLAB_VOTE_ERRORS,
+  QUICK_COLLAB_VOTE_LIMITS,
+} from '../../shared/quick-collab-votes.js';
+import { executeQuickCollabVoteMcp } from './quick-collab-vote-mcp.js';
+import {
   SESSION_CREATE_ERROR,
   SESSION_LABEL_MAX_CHARS,
   SESSION_RENAME_ERROR,
@@ -8958,6 +8964,58 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return mapCollabError(err);
           }
         },
+        [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: async (input) => {
+          const denied = assertCollabAllowed();
+          if (denied) return denied;
+          if (!caller.sessionName) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
+          }
+          const args = pickAllowedMcpArgs(input, [
+            'action',
+            'question',
+            'options',
+            'threadId',
+            'voteId',
+            'optionIndex',
+            'reason',
+          ]);
+          const action = stringArg(args, 'action') as (typeof QUICK_COLLAB_VOTE_ACTIONS)[number];
+          const options = Array.isArray(args.options)
+            ? args.options.filter((item): item is string => typeof item === 'string')
+            : undefined;
+          const optionIndex = typeof args.optionIndex === 'number' ? args.optionIndex : undefined;
+          try {
+            const res = await executeQuickCollabVoteMcp(
+              caller.sessionName,
+              {
+                action,
+                ...(stringArg(args, 'question') ? { question: stringArg(args, 'question') } : {}),
+                ...(options ? { options } : {}),
+                ...(stringArg(args, 'threadId') ? { threadId: stringArg(args, 'threadId') } : {}),
+                ...(stringArg(args, 'voteId') ? { voteId: stringArg(args, 'voteId') } : {}),
+                ...(optionIndex !== undefined ? { optionIndex } : {}),
+                ...(stringArg(args, 'reason') ? { reason: stringArg(args, 'reason') } : {}),
+              },
+              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+            );
+            return { status: 'ok', vote: res.vote as unknown as Record<string, unknown> };
+          } catch (err) {
+            if (err instanceof QuickCollabClientError) {
+              const reason: MCPErrorReason = err.code === QUICK_COLLAB_VOTE_ERRORS.FORBIDDEN || err.httpStatus === 403
+                ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                : err.code === QUICK_COLLAB_VOTE_ERRORS.NOT_FOUND || err.httpStatus === 404
+                  ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
+                  : err.code === QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST
+                    || err.code === QUICK_COLLAB_VOTE_ERRORS.CLOSED
+                    || err.code === QUICK_COLLAB_VOTE_ERRORS.NO_ELIGIBLE_VOTERS
+                    || err.code === 'validation_failed'
+                    ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                    : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              return error(reason, err.message);
+            }
+            return mapCollabError(err);
+          }
+        },
       };
     })(),
   };
@@ -9748,6 +9806,15 @@ const schemas = {
     threadId: z.string().min(1).max(128).optional(),
     closeThread: z.boolean().optional(),
   }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: z.strictObject({
+    action: z.enum(QUICK_COLLAB_VOTE_ACTIONS),
+    question: z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS).optional(),
+    options: z.array(z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS)).min(QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS).optional(),
+    threadId: z.string().min(1).max(128).optional(),
+    voteId: z.string().min(1).max(128).optional(),
+    optionIndex: z.number().int().min(0).optional(),
+    reason: z.string().max(QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS).optional(),
+  }),
 } as const;
 
 /**
@@ -10037,6 +10104,10 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     batchId: z.string().min(1).optional(),
     deliveryStatus: z.enum(['delivered', 'queued', 'failed']).optional(),
     closed: z.boolean().optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: z.strictObject({
+    status: z.literal('ok'),
+    vote: z.record(z.string(), z.unknown()),
   }),
 } as const;
 

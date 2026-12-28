@@ -7622,5 +7622,24 @@
     "noFeedbackReports": "この計画に紐づく結果報告はまだありません。",
     "notePlaceholder": "この計画の個人メモ…",
     "viewerReadOnlyHint": "閲覧専用の共有計画です。編集・実行・手順更新は所有者のみ可能です。"
+  },
+  "quick_collab_vote": {
+    "badge": "投票",
+    "card_aria": "グループ投票：{{question}}",
+    "status_open": "投票中",
+    "status_closed": "終了",
+    "progress": "{{voted}}/{{total}} 投票済み",
+    "outcome_none": "投票なし",
+    "outcome_tie": "同票",
+    "outcome_winner": "決定：{{option}}",
+    "close_button": "投票を終了",
+    "closing": "終了中…",
+    "winner_tag": "勝者",
+    "tie_tag": "同票",
+    "your_vote_tag": "投票済み",
+    "option_count": "{{count}} 票 ({{percent}}%)",
+    "human_label": "オーナー",
+    "ai_label": "AI",
+    "action_failed": "投票操作に失敗しました"
   }
 }

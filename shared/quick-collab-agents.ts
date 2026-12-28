@@ -77,6 +77,7 @@ export const QUICK_COLLAB_MCP_TOOLS = Object.freeze({
   ADD: 'quick_collab_add',
   REMOVE: 'quick_collab_remove',
   SEND: 'quick_collab_send',
+  VOTE: 'quick_collab_vote',
 } as const);
 
 export type QuickCollabMcpToolName =
@@ -87,6 +88,7 @@ export const QUICK_COLLAB_MCP_TOOL_NAME_LIST = Object.freeze([
   QUICK_COLLAB_MCP_TOOLS.ADD,
   QUICK_COLLAB_MCP_TOOLS.REMOVE,
   QUICK_COLLAB_MCP_TOOLS.SEND,
+  QUICK_COLLAB_MCP_TOOLS.VOTE,
 ] as const);
 
 export const QUICK_COLLAB_WS_MSG = Object.freeze({
@@ -108,6 +110,7 @@ export const QUICK_COLLAB_NOTIFY_KINDS = Object.freeze({
   MIRROR_REPLY: 'mirror_reply',
   AGENTS_UPDATED: 'agents_updated',
   THREAD_CLOSED: 'thread_closed',
+  VOTE_UPDATED: 'vote_updated',
 } as const);
 export type QuickCollabNotifyKind =
   (typeof QUICK_COLLAB_NOTIFY_KINDS)[keyof typeof QUICK_COLLAB_NOTIFY_KINDS];
@@ -384,6 +387,7 @@ export interface QuickCollabNotifyPayload {
   count?: number;
   closedBy?: string | null;
   closedReason?: string | null;
+  voteId?: string;
 }
 
 export interface QuickCollabSendTargetInput {

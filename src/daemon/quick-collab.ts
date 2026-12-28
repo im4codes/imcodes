@@ -1387,10 +1387,11 @@ export class QuickCollabClientError extends Error {
   }
 }
 
-async function callQuickCollabMcpApi<T>(
+export async function callQuickCollabMcpApi<T>(
   path: string,
-  body: Record<string, unknown>,
+  body: Record<string, unknown> | undefined,
   deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
+  options?: { basePath?: string; method?: 'GET' | 'POST' },
 ): Promise<T> {
   const loadCred = deps?.loadCredential ?? loadDaemonCredential;
   const cred = await loadCred();
@@ -1400,6 +1401,8 @@ async function callQuickCollabMcpApi<T>(
   const fetchFn = deps?.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
+  const method = options?.method ?? 'POST';
+  const basePath = options?.basePath ?? QUICK_COLLAB_API_PATH;
   try {
     const headers = await resolveDaemonServerAuthHeaders(
       {
@@ -1407,12 +1410,12 @@ async function callQuickCollabMcpApi<T>(
         token: cred.token,
         ...(deps?.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: deps.sharedMachineAuthority } : {}),
       },
-      { extraHeaders: { 'Content-Type': 'application/json' } },
+      { extraHeaders: method === 'POST' ? { 'Content-Type': 'application/json' } : {} },
     );
-    const res = await fetchFn(`${cred.serverUrl.replace(/\/+$/, '')}${QUICK_COLLAB_API_PATH}${path}`, {
-      method: 'POST',
+    const res = await fetchFn(`${cred.serverUrl.replace(/\/+$/, '')}${basePath}${path}`, {
+      method,
       headers,
-      body: JSON.stringify(body),
+      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
       signal: controller.signal,
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;

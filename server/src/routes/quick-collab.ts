@@ -666,7 +666,7 @@ interface AuthorizedTargetInfo {
   defaultName: string;
 }
 
-async function authorizeQuickCollabSession(
+export async function authorizeQuickCollabSession(
   db: Database,
   userId: string,
   serverId: string,
@@ -1246,7 +1246,7 @@ async function loadThreadContext(
   return { thread, hostLabel, roster, recentContext: recentContext.slice(-QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT) };
 }
 
-async function deliverQuickCollabMessageOnPod(
+export async function deliverQuickCollabMessageOnPod(
   db: Database,
   messageId: string,
   targetServerId: string,
@@ -1422,7 +1422,7 @@ async function deliverQuickCollabOutboundOnPod(
   return bridge.trySendQuickCollabFrame(frame as unknown as Record<string, unknown>);
 }
 
-async function ensureActiveQuickCollabThread(
+export async function ensureActiveQuickCollabThread(
   db: Database,
   userId: string,
   hostServerId: string,
@@ -1942,6 +1942,17 @@ async function closeQuickCollabThread(
   return row;
 }
 
+type QuickCollabVoteNotifyHandler = (db: Database, voteId: string, serverId: string) => Promise<void>;
+let voteNotifyHandler: QuickCollabVoteNotifyHandler | null = null;
+
+export function setQuickCollabVoteNotifyHandler(handler: QuickCollabVoteNotifyHandler | null): void {
+  voteNotifyHandler = handler;
+}
+
+export function getQuickCollabRuntimeDeps(): QuickCollabRuntimeDeps {
+  return runtimeDeps;
+}
+
 setDefaultQuickCollabNotifyHandler(async (db, payload) => {
   try {
     if (payload.kind === QUICK_COLLAB_NOTIFY_KINDS.DELIVER) {
@@ -1970,6 +1981,8 @@ setDefaultQuickCollabNotifyHandler(async (db, payload) => {
         closedReason: payload.closedReason ?? null,
         closedAt: payload.ts,
       });
+    } else if (payload.kind === QUICK_COLLAB_NOTIFY_KINDS.VOTE_UPDATED && payload.voteId) {
+      await voteNotifyHandler?.(db, payload.voteId, payload.serverId);
     }
   } catch (err) {
     logger.warn({ err, payload }, 'Quick-collab cross-pod notify handler failed');
@@ -2414,7 +2427,7 @@ quickCollabRoutes.delete('/agents/:id', requireAuth(), async (c) => {
 });
 
 // 6. Multi-target quick-collab send (supports @all broadcast with bounded concurrency, threads & fan-in).
-async function executeQuickCollabSendBatch(
+export async function executeQuickCollabSendBatch(
   db: Database,
   input: {
     userId: string;
@@ -3573,7 +3586,7 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
 });
 
 // 10. Daemon-authenticated MCP helpers: auto pull/kick (拉人/踢人) strictly scoped to caller's own window.
-async function resolveMcpQuickCollabCaller(
+export async function resolveMcpQuickCollabCaller(
   c: { env: Env; req: { header: (name: string) => string | undefined }; json: (body: unknown, status?: number) => Response },
   requestedHostSessionKey: string,
 ): Promise<

@@ -7622,5 +7622,24 @@
     "noFeedbackReports": "No execution feedback reports linked to this plan yet.",
     "notePlaceholder": "Add a personal note about this plan…",
     "viewerReadOnlyHint": "Read-only shared plan. Only the owner can edit, execute, or update steps."
+  },
+  "quick_collab_vote": {
+    "badge": "Vote",
+    "card_aria": "Group vote: {{question}}",
+    "status_open": "Open",
+    "status_closed": "Closed",
+    "progress": "{{voted}}/{{total}} voted",
+    "outcome_none": "No votes cast",
+    "outcome_tie": "Tie",
+    "outcome_winner": "Winner: {{option}}",
+    "close_button": "End vote",
+    "closing": "Closing…",
+    "winner_tag": "Winner",
+    "tie_tag": "Tie",
+    "your_vote_tag": "Your vote",
+    "option_count": "{{count}} ({{percent}}%)",
+    "human_label": "Owner",
+    "ai_label": "AI",
+    "action_failed": "Vote action failed"
   }
 }

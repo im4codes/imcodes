@@ -33,6 +33,7 @@ import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
 import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
 import { COLLAB_API_PATH } from './cross-server-collab.js';
 import { QUICK_COLLAB_API_PATH } from './quick-collab-agents.js';
+import { QUICK_COLLAB_VOTE_API_PATH } from './quick-collab-votes.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
@@ -134,6 +135,10 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${QUICK_COLLAB_API_PATH}/mcp/remove`),
   full('POST', `${QUICK_COLLAB_API_PATH}/mcp/send`),
   full('POST', `${QUICK_COLLAB_API_PATH}/threads/:threadId/close`),
+  full('POST', `${QUICK_COLLAB_VOTE_API_PATH}/create`),
+  full('GET', `${QUICK_COLLAB_VOTE_API_PATH}/:id`),
+  full('POST', `${QUICK_COLLAB_VOTE_API_PATH}/:id/cast`),
+  full('POST', `${QUICK_COLLAB_VOTE_API_PATH}/:id/close`),
   full('POST', `${COLLAB_API_PATH}${SESSION_CONTROL_COLLAB_PATHS.RENAME}`),
   full('POST', `${COLLAB_API_PATH}${SESSION_CONTROL_COLLAB_PATHS.CREATE}`),
   { method: 'POST', path: `${server}/heartbeat`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },

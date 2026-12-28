@@ -7622,5 +7622,24 @@
     "noFeedbackReports": "이 계획에 연결된 결과 보고가 아직 없습니다.",
     "notePlaceholder": "이 계획에 대한 개인 메모…",
     "viewerReadOnlyHint": "읽기 전용 공유 계획입니다. 소유자만 편집, 실행 및 단계 업데이트를 할 수 있습니다."
+  },
+  "quick_collab_vote": {
+    "badge": "투표",
+    "card_aria": "그룹 투표: {{question}}",
+    "status_open": "진행 중",
+    "status_closed": "마감",
+    "progress": "{{voted}}/{{total}} 투표함",
+    "outcome_none": "투표 없음",
+    "outcome_tie": "동점",
+    "outcome_winner": "선정: {{option}}",
+    "close_button": "투표 종료",
+    "closing": "종료 중…",
+    "winner_tag": "선정",
+    "tie_tag": "동점",
+    "your_vote_tag": "내 투표",
+    "option_count": "{{count}}표 ({{percent}}%)",
+    "human_label": "소유자",
+    "ai_label": "AI",
+    "action_failed": "투표 작업에 실패했습니다"
   }
 }

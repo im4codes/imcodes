@@ -7622,5 +7622,24 @@
     "noFeedbackReports": "По этому плану пока нет связанных отчётов.",
     "notePlaceholder": "Личная заметка по плану…",
     "viewerReadOnlyHint": "План доступен только для чтения. Менять и запускать его может только владелец."
+  },
+  "quick_collab_vote": {
+    "badge": "Голосование",
+    "card_aria": "Групповое голосование: {{question}}",
+    "status_open": "Открыто",
+    "status_closed": "Закрыто",
+    "progress": "Проголосовали {{voted}}/{{total}}",
+    "outcome_none": "Нет голосов",
+    "outcome_tie": "Ничья",
+    "outcome_winner": "Победил: {{option}}",
+    "close_button": "Завершить",
+    "closing": "Закрытие…",
+    "winner_tag": "Победитель",
+    "tie_tag": "Ничья",
+    "your_vote_tag": "Ваш голос",
+    "option_count": "{{count}} ({{percent}}%)",
+    "human_label": "Владелец",
+    "ai_label": "ИИ",
+    "action_failed": "Ошибка голосования"
   }
 }

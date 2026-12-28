@@ -173,6 +173,7 @@ describe('memory MCP shared contracts', () => {
       'quick_collab_add',
       'quick_collab_remove',
       'quick_collab_send',
+      'quick_collab_vote',
     ]);
     expect(VOICE_HOTWORDS_MCP_TOOL_CONTRACTS.voice_hotwords_get.inputSchema.properties?.scope?.enum).toEqual([
       'all', 'project', 'user',

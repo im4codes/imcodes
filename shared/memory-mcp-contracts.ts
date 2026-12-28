@@ -231,6 +231,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   QUICK_COLLAB_ADD: QUICK_COLLAB_MCP_TOOLS.ADD,
   QUICK_COLLAB_REMOVE: QUICK_COLLAB_MCP_TOOLS.REMOVE,
   QUICK_COLLAB_SEND: QUICK_COLLAB_MCP_TOOLS.SEND,
+  QUICK_COLLAB_VOTE: QUICK_COLLAB_MCP_TOOLS.VOTE,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -338,6 +339,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -416,6 +418,7 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -2186,6 +2189,23 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       deliveryStatus: stringSchema('Outcome.', { enum: ['delivered', 'queued', 'failed'] }),
       closed: booleanSchema('Thread closed.'),
     }, ['status']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
+    description: 'Group vote (create/cast/status/close).',
+    inputSchema: objectSchema({
+      action: stringSchema('create|cast|status|close', { enum: ['create', 'cast', 'status', 'close'] }),
+      question: stringSchema('Question.'),
+      options: { type: 'array', description: '2-8 choices.', items: { type: 'string' } },
+      threadId: stringSchema('Thread id.'),
+      voteId: stringSchema('Vote id.'),
+      optionIndex: numberSchema('0-based choice.'),
+      reason: stringSchema('Brief reason.'),
+    }, ['action']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      vote: { type: 'object', additionalProperties: true, description: 'Vote record.' },
+    }, ['status', 'vote']),
   },
 };
 

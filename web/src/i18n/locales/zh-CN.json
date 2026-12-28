@@ -7622,5 +7622,24 @@
     "noFeedbackReports": "此计划暂未收到关联的执行结果汇报。",
     "notePlaceholder": "记录此计划的个人备注…",
     "viewerReadOnlyHint": "只读共享计划，仅所有者可编辑、派发执行或更新步骤。"
+  },
+  "quick_collab_vote": {
+    "badge": "投票",
+    "card_aria": "群聊投票：{{question}}",
+    "status_open": "进行中",
+    "status_closed": "已结票",
+    "progress": "已投 {{voted}}/{{total}}",
+    "outcome_none": "无人投票",
+    "outcome_tie": "平票",
+    "outcome_winner": "胜出：{{option}}",
+    "close_button": "结束投票",
+    "closing": "结票中…",
+    "winner_tag": "胜出",
+    "tie_tag": "平票",
+    "your_vote_tag": "已选",
+    "option_count": "{{count}} 票 ({{percent}}%)",
+    "human_label": "人类",
+    "ai_label": "AI",
+    "action_failed": "投票操作失败"
   }
 }

@@ -226,7 +226,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   Object.freeze({
     id: 'collab',
     aliases: Object.freeze(['cross server', 'cross machine', 'collab', 'quick collab', '@agent', '跨机器', '跨server', '跨机协作', '拉人', '踢人', '快速协作']),
-    summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster (collab_*, quick_collab_list, quick_collab_add, quick_collab_remove, quick_collab_send).',
+    summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster/votes (collab_*, quick_collab_*).',
     tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST, ...QUICK_COLLAB_MCP_TOOL_NAME_LIST]),
   }),
 ]);

@@ -7622,5 +7622,24 @@
     "noFeedbackReports": "此計畫尚未收到關聯的執行結果匯報。",
     "notePlaceholder": "記錄此計畫的個人備註…",
     "viewerReadOnlyHint": "唯讀共享計畫，僅擁有者可編輯、派發執行或更新步驟。"
+  },
+  "quick_collab_vote": {
+    "badge": "投票",
+    "card_aria": "群聊投票：{{question}}",
+    "status_open": "進行中",
+    "status_closed": "已結票",
+    "progress": "已投 {{voted}}/{{total}}",
+    "outcome_none": "無人投票",
+    "outcome_tie": "平票",
+    "outcome_winner": "勝出：{{option}}",
+    "close_button": "結束投票",
+    "closing": "結票中…",
+    "winner_tag": "勝出",
+    "tie_tag": "平票",
+    "your_vote_tag": "已選",
+    "option_count": "{{count}} 票 ({{percent}}%)",
+    "human_label": "人類",
+    "ai_label": "AI",
+    "action_failed": "投票操作失敗"
   }
 }

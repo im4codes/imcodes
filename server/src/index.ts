@@ -160,7 +160,9 @@ import { onlyofficeRoutes } from './routes/onlyoffice.js';
 import { collabRoutes } from './routes/collab.js';
 import { COLLAB_API_PATH } from '../../shared/cross-server-collab.js';
 import { quickCollabRoutes, startQuickCollabFanInSweeper } from './routes/quick-collab.js';
+import { quickCollabVoteRoutes } from './routes/quick-collab-votes.js';
 import { QUICK_COLLAB_API_PATH } from '../../shared/quick-collab-agents.js';
+import { QUICK_COLLAB_VOTE_API_PATH } from '../../shared/quick-collab-votes.js';
 import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
 import { createCollaboraBrowserProxyRoutes } from './routes/collabora-proxy.js';
@@ -1128,6 +1130,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api', tabSharingRoutes);
   app.route('/api', onlyofficeRoutes);
   app.route(COLLAB_API_PATH, collabRoutes);
+  app.route(QUICK_COLLAB_VOTE_API_PATH, quickCollabVoteRoutes);
   app.route(QUICK_COLLAB_API_PATH, quickCollabRoutes);
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),

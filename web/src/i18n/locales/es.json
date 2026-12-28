@@ -7622,5 +7622,24 @@
     "noFeedbackReports": "Aún no hay informes vinculados a este plan.",
     "notePlaceholder": "Añade una nota personal sobre este plan…",
     "viewerReadOnlyHint": "Plan compartido de solo lectura. Solo el propietario puede editar, ejecutar o cambiar pasos."
+  },
+  "quick_collab_vote": {
+    "badge": "Votación",
+    "card_aria": "Votación de grupo: {{question}}",
+    "status_open": "Abierta",
+    "status_closed": "Cerrada",
+    "progress": "{{voted}}/{{total}} votos",
+    "outcome_none": "Sin votos",
+    "outcome_tie": "Empate",
+    "outcome_winner": "Ganador: {{option}}",
+    "close_button": "Finalizar",
+    "closing": "Cerrando…",
+    "winner_tag": "Ganador",
+    "tie_tag": "Empate",
+    "your_vote_tag": "Tu voto",
+    "option_count": "{{count}} ({{percent}}%)",
+    "human_label": "Propietario",
+    "ai_label": "IA",
+    "action_failed": "No se pudo completar la votación"
   }
 }

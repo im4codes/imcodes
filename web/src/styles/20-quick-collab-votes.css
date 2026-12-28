@@ -1,0 +1,202 @@
+/* Quick-Collab structured group voting card */
+.chat-quick-collab-vote-card {
+  gap: 8px;
+  border-color: rgba(139, 92, 246, 0.38);
+  background: rgba(139, 92, 246, 0.08);
+}
+
+.chat-quick-collab-vote-card.is-closed {
+  border-color: rgba(148, 163, 184, 0.32);
+  background: rgba(15, 23, 42, 0.38);
+}
+
+.chat-quick-collab-card-badge.is-vote {
+  background: rgba(139, 92, 246, 0.24);
+  color: #ddd6fe;
+}
+
+.chat-quick-collab-vote-status {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.chat-quick-collab-vote-status.is-open {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+
+.chat-quick-collab-vote-status.is-closed {
+  background: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+.chat-quick-collab-vote-outcome {
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+}
+
+.chat-quick-collab-vote-question {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #f8fafc);
+  line-height: 1.4;
+}
+
+.chat-quick-collab-vote-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-quick-collab-vote-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chat-quick-collab-vote-option-btn {
+  position: relative;
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 23, 42, 0.45);
+  color: var(--text, #f8fafc);
+  padding: 7px 10px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.chat-quick-collab-vote-option-btn:hover:not(:disabled) {
+  border-color: rgba(139, 92, 246, 0.65);
+}
+
+.chat-quick-collab-vote-option-btn:disabled {
+  cursor: default;
+}
+
+.chat-quick-collab-vote-option.is-selected .chat-quick-collab-vote-option-btn {
+  border-color: rgba(56, 189, 248, 0.72);
+}
+
+.chat-quick-collab-vote-option.is-winner .chat-quick-collab-vote-option-btn {
+  border-color: rgba(16, 185, 129, 0.72);
+}
+
+.chat-quick-collab-vote-option.is-tie .chat-quick-collab-vote-option-btn {
+  border-color: rgba(245, 158, 11, 0.65);
+}
+
+.chat-quick-collab-vote-option-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  background: rgba(139, 92, 246, 0.22);
+  pointer-events: none;
+  transition: width 180ms ease;
+}
+
+.chat-quick-collab-vote-option.is-winner .chat-quick-collab-vote-option-bar {
+  background: rgba(16, 185, 129, 0.24);
+}
+
+.chat-quick-collab-vote-option.is-tie .chat-quick-collab-vote-option-bar {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.chat-quick-collab-vote-option-content {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chat-quick-collab-vote-option-label {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.chat-quick-collab-vote-option-index {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
+.chat-quick-collab-vote-option-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #cbd5e1);
+  white-space: nowrap;
+}
+
+.chat-quick-collab-vote-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+}
+
+.chat-quick-collab-vote-tag.is-winner {
+  background: rgba(16, 185, 129, 0.26);
+  color: #a7f3d0;
+}
+
+.chat-quick-collab-vote-tag.is-tie {
+  background: rgba(245, 158, 11, 0.24);
+  color: #fde68a;
+}
+
+.chat-quick-collab-vote-tag.is-you {
+  background: rgba(56, 189, 248, 0.24);
+  color: #bae6fd;
+}
+
+.chat-quick-collab-vote-voters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-left: 6px;
+}
+
+.chat-quick-collab-vote-voter {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text, #e2e8f0);
+}
+
+.chat-quick-collab-vote-voter.is-human {
+  background: rgba(56, 189, 248, 0.18);
+}
+
+.chat-quick-collab-vote-voter-name {
+  font-weight: 600;
+}
+
+.chat-quick-collab-vote-voter-kind {
+  font-size: 10px;
+  opacity: 0.72;
+}
+
+.chat-quick-collab-vote-voter-reason {
+  color: var(--text-muted, #cbd5e1);
+}
+
+.chat-quick-collab-vote-error {
+  font-size: 11px;
+  color: #fca5a5;
+}

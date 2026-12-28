@@ -1,0 +1,87 @@
+/* Light theme overrides for Quick-Collab structured group voting card */
+html[data-theme="light"] .chat-quick-collab-vote-card {
+  border-color: rgba(124, 58, 237, 0.28);
+  background: rgba(124, 58, 237, 0.06);
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-card.is-closed {
+  border-color: rgba(100, 116, 139, 0.28);
+  background: rgba(241, 245, 249, 0.82);
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge.is-vote {
+  background: rgba(124, 58, 237, 0.14);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-status.is-open {
+  background: rgba(5, 150, 105, 0.14);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-status.is-closed {
+  background: rgba(100, 116, 139, 0.16);
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-outcome {
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-question {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-option-btn {
+  border-color: rgba(100, 116, 139, 0.26);
+  background: rgba(255, 255, 255, 0.88);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-option-bar {
+  background: rgba(124, 58, 237, 0.14);
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-option.is-winner .chat-quick-collab-vote-option-bar {
+  background: rgba(5, 150, 105, 0.16);
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-option.is-tie .chat-quick-collab-vote-option-bar {
+  background: rgba(217, 119, 6, 0.16);
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-option-count {
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-tag.is-winner {
+  background: rgba(5, 150, 105, 0.16);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-tag.is-tie {
+  background: rgba(217, 119, 6, 0.18);
+  color: #92400e;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-tag.is-you {
+  background: rgba(2, 132, 199, 0.16);
+  color: #075985;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-voter {
+  background: rgba(148, 163, 184, 0.18);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-voter.is-human {
+  background: rgba(2, 132, 199, 0.14);
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-voter-reason {
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-error {
+  color: #b91c1c;
+}

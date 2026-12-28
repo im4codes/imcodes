@@ -55,7 +55,7 @@ import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@sh
 import { PROVIDER_ERROR_CODES } from '@shared/provider-error-codes.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
-import { buildTargetAccountKey, getCurrentAuthScope, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
+import { buildTargetAccountKey, getCurrentAuthScope, getCurrentAuthUserId, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -216,6 +216,14 @@ import {
   type QuickCollabMirrorReplyPayload,
   type QuickCollabOutboundPayload,
 } from '@shared/quick-collab-agents.js';
+import {
+  QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  QUICK_COLLAB_VOTE_WS_MSG,
+  type QuickCollabVoteRecord,
+  type QuickCollabVoteUpdatedFrame,
+} from '@shared/quick-collab-votes.js';
+import { QuickCollabVoteCard } from './QuickCollabVoteCard.js';
+import { setQuickCollabVoteUpdate } from '../stores/quick-collab-vote-store.js';
 import { closeQuickCollabThread } from '../api/quick-collab.js';
 import {
   markQuickCollabThreadClosed,
@@ -4724,6 +4732,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if ((msg as { type?: unknown }).type === QUICK_COLLAB_WS_MSG.THREAD_CLOSED) {
         const tid = (msg as { threadId?: unknown }).threadId;
         if (typeof tid === 'string' && tid) markQuickCollabThreadClosed(tid);
+        return;
+      }
+      if ((msg as { type?: unknown }).type === QUICK_COLLAB_VOTE_WS_MSG) {
+        const vote = (msg as unknown as Partial<QuickCollabVoteUpdatedFrame>).vote;
+        if (vote && typeof vote.id === 'string') {
+          setQuickCollabVoteUpdate(vote, {
+            serverId: serverId ?? vote.hostServerId,
+            relayOrigin: normalizedPropRelayOrigin,
+          });
+        }
         return;
       }
       if (msg.type !== 'fs.read_response') return;
@@ -12138,6 +12156,21 @@ const ChatEvent = memo(function ChatEvent({
           )}
           {hasTime && <ChatTime ts={event.ts} />}
         </section>
+      );
+    }
+
+    case QUICK_COLLAB_VOTE_TIMELINE_EVENT: {
+      const payload = event.payload as unknown as { vote?: QuickCollabVoteRecord } | null;
+      if (!payload?.vote || typeof payload.vote.id !== 'string') return null;
+      return (
+        <QuickCollabVoteCard
+          eventId={event.eventId}
+          initialVote={payload.vote}
+          serverId={serverId ?? payload.vote.hostServerId}
+          relayOrigin={externalRelayOrigin ?? null}
+          currentUserId={getCurrentAuthUserId()}
+          ts={event.ts}
+        />
       );
     }
 

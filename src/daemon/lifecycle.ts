@@ -41,6 +41,8 @@ import { handleWebCommand, handoffSessionConversation, getSessionHandoffStopGene
 import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import { QUICK_COLLAB_WS_MSG } from '../../shared/quick-collab-agents.js';
+import { QUICK_COLLAB_VOTE_WS_MSG } from '../../shared/quick-collab-votes.js';
+import { handleQuickCollabVoteUpdatedFrame } from './quick-collab-vote-mcp.js';
 import {
   cancelPendingCollabDrainRetry,
   drainPendingCollabOnReconnect,
@@ -1447,6 +1449,10 @@ export async function startup(): Promise<DaemonContext> {
       }
       if (type === QUICK_COLLAB_WS_MSG.THREAD_CLOSED) {
         handleQuickCollabThreadClosedFrame(msg);
+        return;
+      }
+      if (type === QUICK_COLLAB_VOTE_WS_MSG) {
+        handleQuickCollabVoteUpdatedFrame(msg);
         return;
       }
       handleWebCommand(msg, serverLink!);
