@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import {
   WORK_REPORT_ACCESS_ROLES,
   WORK_REPORT_VIEW_SCOPES,
+  computeLocalDayStartMs,
   type WorkReportGroupInfo,
   type WorkReportRecord,
   type WorkReportViewScope,
@@ -25,11 +26,13 @@ import {
   getWorkPlan,
   listDraftAndPausedWorkPlans,
   listWorkPlans,
+  listWorkPlansInDateRange,
   sendWorkPlanExecutionPrompt,
   updateWorkPlan,
   type ExecuteWorkPlanInSessionOptions,
   type WorkPlanSessionOption,
 } from '../api/work-plans.js';
+import { getLocalTzOffsetMinutes } from '../api/work-reports.js';
 import { getWorkReportsStoreEpoch } from '../work-reports-store.js';
 import {
   WorkPlanDetailDrawer,
@@ -62,7 +65,9 @@ export interface WorkPlansViewProps {
 }
 
 const SEARCH_DEBOUNCE_MS = 250;
+const DAY_MS = 24 * 60 * 60 * 1000;
 export const WORK_PLAN_DETAIL_POLL_MS = 10_000;
+export type WorkPlansDateRange = 'today' | '7d' | '30d' | 'all';
 
 function emptyCounts(): WorkPlanCounts {
   return {
@@ -117,6 +122,7 @@ export function WorkPlansView({
   const [selectedGroupId, setSelectedGroupId] = useState('');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [dateRange, setDateRange] = useState<WorkPlansDateRange>('all');
   const [statusFilter, setStatusFilter] = useState<WorkPlanStatus | ''>('');
   const [draftOrPausedOnly, setDraftOrPausedOnly] = useState(false);
   const [cadenceFilter, setCadenceFilter] = useState<WorkPlanCadence | ''>('');
@@ -249,6 +255,15 @@ export function WorkPlansView({
     return filter;
   }, [cadenceFilter, debouncedQuery, draftOrPausedOnly, projectName, scope, selectedGroupId, statusFilter, starredOnly]);
 
+  const resolveFromTs = useCallback((): number | undefined => {
+    if (dateRange === 'all') return undefined;
+    const now = Date.now();
+    const tz = getLocalTzOffsetMinutes();
+    if (dateRange === 'today') return computeLocalDayStartMs(now, tz);
+    if (dateRange === '7d') return computeLocalDayStartMs(now - 6 * DAY_MS, tz);
+    return computeLocalDayStartMs(now - 29 * DAY_MS, tz);
+  }, [dateRange]);
+
   useEffect(() => {
     let active = true;
     const seq = ++reqSeqRef.current;
@@ -256,9 +271,12 @@ export function WorkPlansView({
     setLoading(true);
     setError(null);
     const filter = buildFilter();
+    const fromTs = resolveFromTs();
     const request = draftOrPausedOnly
-      ? listDraftAndPausedWorkPlans(filter, page, pageSize)
-      : listWorkPlans({ ...filter, page, pageSize });
+      ? listDraftAndPausedWorkPlans(filter, page, pageSize, fromTs)
+      : fromTs !== undefined
+        ? listWorkPlansInDateRange(filter, fromTs, page, pageSize)
+        : listWorkPlans({ ...filter, page, pageSize });
 
     void request
       .then((res) => {
@@ -290,7 +308,7 @@ export function WorkPlansView({
       active = false;
       reqSeqRef.current += 1;
     };
-  }, [buildFilter, draftOrPausedOnly, externalRefreshTick, onProposedCountChange, page, pageSize, refreshTick, scope]);
+  }, [buildFilter, draftOrPausedOnly, externalRefreshTick, onProposedCountChange, page, pageSize, refreshTick, resolveFromTs, scope]);
 
   const replacePlanLocal = useCallback((updated: WorkPlanRecord) => {
     setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
@@ -594,13 +612,15 @@ export function WorkPlansView({
 
   const hasActiveFilters = Boolean(
     searchInput.trim()
+    || dateRange !== 'all'
     || statusFilter
     || draftOrPausedOnly
     || cadenceFilter
     || projectName
     || starredOnly,
   );
-  const collapsibleFilterCount = Number(Boolean(statusFilter || draftOrPausedOnly))
+  const activeFilterCount = Number(dateRange !== 'all')
+    + Number(Boolean(statusFilter || draftOrPausedOnly))
     + Number(Boolean(cadenceFilter))
     + Number(Boolean(projectName))
     + Number(starredOnly);
@@ -608,6 +628,7 @@ export function WorkPlansView({
   const clearFilters = () => {
     setSearchInput('');
     setDebouncedQuery('');
+    setDateRange('all');
     setStatusFilter('');
     setDraftOrPausedOnly(false);
     setCadenceFilter('');
@@ -733,15 +754,15 @@ export function WorkPlansView({
             />
             <button
               type="button"
-              class={`work-report-btn work-reports-filter-toggle${filtersExpanded || collapsibleFilterCount > 0 ? ' is-active' : ''}`}
+              class={`work-report-btn work-reports-filter-toggle${filtersExpanded || activeFilterCount > 0 ? ' is-active' : ''}`}
               data-testid="work-plans-filter-toggle"
               aria-expanded={filtersExpanded}
               onClick={() => setFiltersExpanded((prev) => !prev)}
             >
               <span>{t('workReports.filters')}</span>
-              {collapsibleFilterCount > 0 && (
+              {activeFilterCount > 0 && (
                 <span class="work-reports-filter-badge" data-testid="work-plans-filter-badge">
-                  {collapsibleFilterCount}
+                  {activeFilterCount}
                 </span>
               )}
             </button>
@@ -759,6 +780,22 @@ export function WorkPlansView({
 
           {filtersExpanded && (
             <div class="work-reports-filter-panel" data-testid="work-plans-filter-panel">
+              <div class="work-reports-date-pills">
+                {(['today', '7d', '30d', 'all'] as const).map((range) => (
+                  <button
+                    key={range}
+                    type="button"
+                    data-testid={`work-plans-date-${range}`}
+                    class={`work-reports-seg-btn${dateRange === range ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setDateRange(range);
+                      setPage(1);
+                    }}
+                  >
+                    {t(`workReports.date_${range}`)}
+                  </button>
+                ))}
+              </div>
               <select
                 class="work-reports-select"
                 data-testid="work-plans-status-select"
@@ -891,6 +928,7 @@ export function WorkPlansView({
                   sessionName: plan.sessionName,
                 });
                 const canJumpOrigin = Boolean(isOwner && plan.serverId && plan.sessionName && onJumpToSession);
+                const originDisplay = originLabel || (canJumpOrigin ? t('workReports.jumpToSession') : '');
                 const progressPct = plan.stepCounts.total > 0
                   ? Math.round((plan.stepCounts.done / plan.stepCounts.total) * 100)
                   : 0;
@@ -939,7 +977,7 @@ export function WorkPlansView({
 
                     <h3 class="work-report-card-title">{plan.title}</h3>
 
-                    {originLabel && (
+                    {originDisplay && (
                       canJumpOrigin ? (
                         <button
                           type="button"
@@ -950,10 +988,10 @@ export function WorkPlansView({
                             onJumpToSession!(plan.serverId!, plan.sessionName!, plan.title);
                           }}
                         >
-                          {originLabel}
+                          {originDisplay}
                         </button>
                       ) : (
-                        <div class="work-report-card-origin">{originLabel}</div>
+                        <div class="work-report-card-origin">{originDisplay}</div>
                       )
                     )}
 

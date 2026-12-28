@@ -5,15 +5,24 @@
 
 const DECK_PREFIX = 'deck_';
 const DECK_SUB_PREFIX = 'deck_sub_';
-const UNICODE_TOKEN_RE = /^u([0-9a-fA-F]{4})$/;
+// Matches variable-length lowercase/uppercase hex code points emitted by `shared/sanitize-project-name.ts`
+// (e.g. `u3b1`, `u5bf9`, `u20bb7`). Only decodes non-ASCII scalar values (>= 0x80) to avoid altering ASCII tokens.
+const UNICODE_TOKEN_RE = /^u([0-9a-fA-F]{2,6})$/;
 const ROLE_SUFFIX_RE = /_(?:brain|main|w\d+|worker\d*)$/i;
+
+function decodeCodePointHex(hex: string): string | null {
+  const code = Number.parseInt(hex, 16);
+  if (!Number.isFinite(code) || code < 0x80 || code > 0x10ffff) return null;
+  if (code >= 0xd800 && code <= 0xdfff) return null;
+  return String.fromCodePoint(code);
+}
 
 function decodeEncodedSegment(segment: string): { text: string; isUnicode: boolean } {
   const m = UNICODE_TOKEN_RE.exec(segment);
   if (m) {
-    const code = Number.parseInt(m[1]!, 16);
-    if (Number.isFinite(code) && code >= 0x20 && code !== 0x7f) {
-      return { text: String.fromCharCode(code), isUnicode: true };
+    const ch = decodeCodePointHex(m[1]!);
+    if (ch !== null) {
+      return { text: ch, isUnicode: true };
     }
   }
   return { text: segment, isUnicode: false };
@@ -36,7 +45,9 @@ export function decodeDeckSessionName(raw: string | null | undefined): string {
   // Also decode literal \uXXXX escapes if present.
   const normalized = withoutRole.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => {
     const code = Number.parseInt(hex, 16);
-    return Number.isFinite(code) && code >= 0x20 && code !== 0x7f ? String.fromCharCode(code) : '';
+    if (!Number.isFinite(code) || code < 0x20 || code === 0x7f) return '';
+    if (code >= 0xd800 && code <= 0xdfff) return '';
+    return String.fromCodePoint(code);
   });
 
   const parts = normalized.split('_').filter(Boolean);

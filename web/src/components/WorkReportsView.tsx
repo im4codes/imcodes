@@ -148,6 +148,7 @@ export function WorkReportsView({
   const mountedRef = useRef(true);
   const queryVersionRef = useRef(0);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const autoReadInFlightRef = useRef<Set<string>>(new Set());
   const tRef = useRef(t);
   tRef.current = t;
@@ -170,23 +171,37 @@ export function WorkReportsView({
     return () => clearTimeout(timer);
   }, [searchInput]);
 
+  const closeMoreMenu = useCallback((restoreFocus = false) => {
+    setMoreMenuOpen(false);
+    if (restoreFocus) {
+      moreMenuBtnRef.current?.focus();
+    }
+  }, []);
+
+  const getEnabledMoreMenuItems = useCallback((): HTMLButtonElement[] => {
+    if (!moreMenuRef.current) return [];
+    return [...moreMenuRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+  }, []);
+
   useEffect(() => {
     if (!moreMenuOpen) return;
+    const enabled = getEnabledMoreMenuItems();
+    enabled[0]?.focus();
     const onPointerDown = (e: MouseEvent) => {
       if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false);
+        closeMoreMenu(false);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
     return () => document.removeEventListener('mousedown', onPointerDown);
-  }, [moreMenuOpen]);
+  }, [closeMoreMenu, getEnabledMoreMenuItems, moreMenuOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (moreMenuOpen) {
         e.preventDefault();
-        setMoreMenuOpen(false);
+        closeMoreMenu(true);
         return;
       }
       if (selectedReport) {
@@ -202,7 +217,42 @@ export function WorkReportsView({
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, moreMenuOpen, onClose, plansDrawerOpen, selectedReport]);
+  }, [activeTab, closeMoreMenu, moreMenuOpen, onClose, plansDrawerOpen, selectedReport]);
+
+  const handleMoreMenuKeyDown = useCallback((e: KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMoreMenu(true);
+      return;
+    }
+    if (e.key === 'Tab') {
+      closeMoreMenu(false);
+      return;
+    }
+    const items = getEnabledMoreMenuItems();
+    if (items.length === 0) return;
+    const activeIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(activeIdx + 1 + items.length) % items.length]?.focus();
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(activeIdx - 1 + items.length) % items.length]?.focus();
+      return;
+    }
+    if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+      return;
+    }
+    if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  }, [closeMoreMenu, getEnabledMoreMenuItems]);
 
   const handleConsumeOpenPlanRequest = useCallback((seq: number) => {
     setOpenPlanRequest((prev) => (prev?.seq === seq ? null : prev));
@@ -337,10 +387,16 @@ export function WorkReportsView({
     || todayDoneOnly
     || failedOrAttentionOnly,
   );
-  const collapsibleFilterCount = Number(dateRange !== 'all')
+  // Count effective active filters (excluding search input), covering KPI toggles
+  // and recognizing that `todayDoneOnly` overrides `dateRange`.
+  const activeFilterCount = Number(!todayDoneOnly && dateRange !== 'all')
     + Number(Boolean(category))
     + Number(Boolean(projectName))
-    + Number(starredOnly);
+    + Number(starredOnly)
+    + Number(needsDecisionOnly)
+    + Number(unreadOnly)
+    + Number(todayDoneOnly)
+    + Number(failedOrAttentionOnly);
 
   const clearFilters = () => {
     setSearchInput('');
@@ -549,7 +605,7 @@ export function WorkReportsView({
         kind: 'ok',
         text: t('workReports.digestGenerated', { count: res.sourceCount, title: res.report.title }),
       });
-      setSelectedReport(res.report);
+      handleOpenReport(res.report);
       notifyWorkReportsChanged();
       triggerReload();
     } catch (err) {
@@ -648,6 +704,7 @@ export function WorkReportsView({
       sessionName: report.sessionName,
     });
     const canJumpOrigin = Boolean(isOwner && report.serverId && report.sessionName && onJumpToSession);
+    const originDisplay = originLabel || (canJumpOrigin ? t('workReports.jumpToSession') : '');
     const previewMetrics = (report.structuredBody?.metrics ?? []).slice(0, 4);
     const delItems: Array<{ del: DeliverableRecord; item: DeliverableItem }> = [];
     for (const del of report.linkedDeliverables) {
@@ -703,7 +760,7 @@ export function WorkReportsView({
 
         <h3 class="work-report-card-title">{report.title}</h3>
 
-        {originLabel && (
+        {originDisplay && (
           canJumpOrigin ? (
             <button
               type="button"
@@ -714,10 +771,10 @@ export function WorkReportsView({
                 onJumpToSession!(report.serverId!, report.sessionName!, report.title);
               }}
             >
-              {originLabel}
+              {originDisplay}
             </button>
           ) : (
-            <div class="work-report-card-origin">{originLabel}</div>
+            <div class="work-report-card-origin">{originDisplay}</div>
           )
         )}
 
@@ -878,6 +935,7 @@ export function WorkReportsView({
           {activeTab === 'reports' ? (
             <div class="work-reports-more-wrap" ref={moreMenuRef}>
               <button
+                ref={moreMenuBtnRef}
                 type="button"
                 class="work-report-icon-btn work-reports-more-btn"
                 data-testid="work-reports-more-btn"
@@ -885,6 +943,12 @@ export function WorkReportsView({
                 aria-haspopup="menu"
                 aria-expanded={moreMenuOpen}
                 onClick={() => setMoreMenuOpen((prev) => !prev)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setMoreMenuOpen(true);
+                  }
+                }}
               >
                 ⋯
               </button>
@@ -894,6 +958,7 @@ export function WorkReportsView({
                   data-testid="work-reports-more-menu"
                   role="menu"
                   aria-label={t('workReports.moreActions')}
+                  onKeyDown={handleMoreMenuKeyDown}
                 >
                   <button
                     type="button"
@@ -1109,15 +1174,15 @@ export function WorkReportsView({
               />
               <button
                 type="button"
-                class={`work-report-btn work-reports-filter-toggle${filtersExpanded || collapsibleFilterCount > 0 ? ' is-active' : ''}`}
+                class={`work-report-btn work-reports-filter-toggle${filtersExpanded || activeFilterCount > 0 ? ' is-active' : ''}`}
                 data-testid="work-reports-filter-toggle"
                 aria-expanded={filtersExpanded}
                 onClick={() => setFiltersExpanded((prev) => !prev)}
               >
                 <span>{t('workReports.filters')}</span>
-                {collapsibleFilterCount > 0 && (
+                {activeFilterCount > 0 && (
                   <span class="work-reports-filter-badge" data-testid="work-reports-filter-badge">
-                    {collapsibleFilterCount}
+                    {activeFilterCount}
                   </span>
                 )}
               </button>

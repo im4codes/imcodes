@@ -80,71 +80,115 @@ export async function listWorkPlans(filter: WorkPlanListFilter = {}): Promise<Wo
   return apiFetch<WorkPlanListResponse>(qs ? `${WORK_PLANS_API_PATH}?${qs}` : WORK_PLANS_API_PATH);
 }
 
-async function fetchStatusUpTo(
-  baseFilter: Omit<WorkPlanListFilter, 'status' | 'page' | 'pageSize'>,
-  status: typeof WORK_PLAN_STATUSES.DRAFT | typeof WORK_PLAN_STATUSES.PAUSED,
-  needed: number,
+async function fetchPagesForQuery(
+  baseFilter: Omit<WorkPlanListFilter, 'page' | 'pageSize'>,
+  options: { needed?: number; fromTs?: number },
 ): Promise<{
   items: WorkPlanRecord[];
   total: number;
   counts: WorkPlanListResponse['counts'];
   groups: WorkPlanListResponse['groups'];
 }> {
+  const { needed, fromTs } = options;
+  const hasFromTs = typeof fromTs === 'number' && Number.isFinite(fromTs);
   const collected: WorkPlanRecord[] = [];
   const fixedPageSize = WORK_PLAN_LIMITS.MAX_PAGE_SIZE;
   let page = 1;
   let total = 0;
   let firstRes: WorkPlanListResponse | null = null;
-  while (collected.length < needed) {
+  while (hasFromTs || collected.length < (needed ?? fixedPageSize)) {
     const res = await listWorkPlans({
       ...baseFilter,
-      status,
+      ...(hasFromTs ? { starredFirst: false } : {}),
       page,
       pageSize: fixedPageSize,
     });
     if (!firstRes) firstRes = res;
     total = res.total;
-    collected.push(...res.items);
-    if (res.items.length < fixedPageSize || collected.length >= res.total) break;
+    if (hasFromTs) {
+      const matched = res.items.filter((item) => item.updatedAt >= fromTs);
+      collected.push(...matched);
+      // With `starredFirst: false`, the server orders strictly by `updated_at DESC, id DESC`.
+      // Stop once the page tail drops below `fromTs` or there are no more pages.
+      const lastItem = res.items[res.items.length - 1];
+      if (res.items.length < fixedPageSize || !lastItem || lastItem.updatedAt < fromTs) break;
+      if (page * fixedPageSize >= res.total) break;
+    } else {
+      collected.push(...res.items);
+      if (res.items.length < fixedPageSize || collected.length >= res.total) break;
+    }
     page += 1;
   }
   return {
     items: collected,
-    total,
+    total: hasFromTs ? collected.length : total,
     counts: firstRes!.counts,
     groups: firstRes!.groups,
+  };
+}
+
+function sortWorkPlansDesc(list: WorkPlanRecord[]): WorkPlanRecord[] {
+  return list.sort((a, b) => (
+    b.updatedAt !== a.updatedAt ? b.updatedAt - a.updatedAt : b.id.localeCompare(a.id)
+  ));
+}
+
+/**
+ * Lists work plans filtered by `updatedAt >= fromTs` across all pages so
+ * total count and pagination remain exact without requiring server changes.
+ */
+export async function listWorkPlansInDateRange(
+  filter: Omit<WorkPlanListFilter, 'page' | 'pageSize'>,
+  fromTs: number,
+  page: number,
+  pageSize: number,
+): Promise<WorkPlanListResponse> {
+  const safePage = Math.max(1, Math.trunc(page));
+  const safePageSize = Math.min(WORK_PLAN_LIMITS.MAX_PAGE_SIZE, Math.max(1, Math.trunc(pageSize)));
+  const res = await fetchPagesForQuery(filter, { fromTs });
+  const sorted = sortWorkPlansDesc([...res.items]);
+  const start = (safePage - 1) * safePageSize;
+  return {
+    items: sorted.slice(start, start + safePageSize),
+    total: sorted.length,
+    page: safePage,
+    pageSize: safePageSize,
+    counts: res.counts,
+    groups: res.groups,
   };
 }
 
 /**
  * Matches the combined `draft + paused` KPI card exactly while keeping
  * server-side OFFSET pagination non-overlapping via fixed `MAX_PAGE_SIZE`.
+ * When `fromTs` is specified, collects all matching rows with `updatedAt >= fromTs`
+ * across both statuses so filtered totals and pagination stay exact.
  */
 export async function listDraftAndPausedWorkPlans(
   filter: Omit<WorkPlanListFilter, 'status' | 'page' | 'pageSize'>,
   page: number,
   pageSize: number,
+  fromTs?: number,
 ): Promise<WorkPlanListResponse> {
   const safePage = Math.max(1, Math.trunc(page));
   const safePageSize = Math.min(WORK_PLAN_LIMITS.MAX_PAGE_SIZE, Math.max(1, Math.trunc(pageSize)));
   const needed = safePage * safePageSize;
+  const hasFromTs = typeof fromTs === 'number' && Number.isFinite(fromTs);
 
   const [draftRes, pausedRes] = await Promise.all([
-    fetchStatusUpTo(filter, WORK_PLAN_STATUSES.DRAFT, needed),
-    fetchStatusUpTo(filter, WORK_PLAN_STATUSES.PAUSED, needed),
+    fetchPagesForQuery({ ...filter, status: WORK_PLAN_STATUSES.DRAFT }, hasFromTs ? { fromTs } : { needed }),
+    fetchPagesForQuery({ ...filter, status: WORK_PLAN_STATUSES.PAUSED }, hasFromTs ? { fromTs } : { needed }),
   ]);
 
   const byId = new Map<string, WorkPlanRecord>();
   for (const item of [...draftRes.items, ...pausedRes.items]) {
     if (!byId.has(item.id)) byId.set(item.id, item);
   }
-  const merged = [...byId.values()].sort((a, b) => (
-    b.updatedAt !== a.updatedAt ? b.updatedAt - a.updatedAt : b.id.localeCompare(a.id)
-  ));
+  const merged = sortWorkPlansDesc([...byId.values()]);
   const start = (safePage - 1) * safePageSize;
   return {
     items: merged.slice(start, start + safePageSize),
-    total: draftRes.total + pausedRes.total,
+    total: hasFromTs ? merged.length : draftRes.total + pausedRes.total,
     page: safePage,
     pageSize: safePageSize,
     counts: draftRes.counts,

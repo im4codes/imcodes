@@ -14,6 +14,7 @@ import {
   type WorkReportListResponse,
   type WorkReportRecord,
 } from '@shared/work-reports.js';
+import { sanitizeProjectName } from '@shared/sanitize-project-name.js';
 import enLocale from '../src/i18n/locales/en.json';
 import zhCNLocale from '../src/i18n/locales/zh-CN.json';
 import zhTWLocale from '../src/i18n/locales/zh-TW.json';
@@ -322,11 +323,18 @@ describe('Work Reports Center', () => {
     fireEvent.click(screen.getByTestId('work-reports-filter-toggle'));
     expect(screen.getByTestId('work-reports-filter-panel')).toBeTruthy();
 
-    // KPI click adds needsDecisionOnly=true.
+    // KPI click adds needsDecisionOnly=true and shows badge count 1.
     fireEvent.click(screen.getByTestId('work-reports-kpi-needsDecision'));
     await waitFor(() => {
       expect(calls.some((u) => u.includes('needsDecisionOnly=true'))).toBe(true);
     });
+    expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('1');
+
+    // Selecting 7d then clicking todayDone (which overrides dateRange) must not double-count dateRange.
+    fireEvent.click(screen.getByTestId('work-reports-date-7d'));
+    expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('2');
+    fireEvent.click(screen.getByTestId('work-reports-kpi-todayDone'));
+    expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('1');
 
     // Category, source, starred, active badge count, and clear filters.
     fireEvent.change(screen.getByTestId('work-reports-category-select'), { target: { value: 'cron_report' } });
@@ -338,7 +346,7 @@ describe('Work Reports Center', () => {
       expect(last).toContain('projectName=Beta');
       expect(last).toContain('starredOnly=true');
     });
-    expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('3');
+    expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('4');
 
     // Clear filters removes active facets.
     fireEvent.click(screen.getByTestId('work-reports-clear-filters'));
@@ -1109,5 +1117,116 @@ describe('Work Reports Center', () => {
     // With menu and drawer closed, Escape closes the overlay.
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports More menu keyboard navigation/focus restore, decodes variable-length Unicode project keys, keeps opaque jump fallback, and auto-marks generated digest read', async () => {
+    const greekKey = `deck_${sanitizeProjectName('αβ')}_brain`;
+    const astralKey = `deck_${sanitizeProjectName('𠮷')}_brain`;
+    const greekReport = makeReport({
+      id: 'wr_greek',
+      title: 'Greek Project',
+      serverName: 'mini',
+      projectName: null,
+      sessionLabel: null,
+      sessionName: greekKey,
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ,
+    });
+    const astralReport = makeReport({
+      id: 'wr_astral',
+      title: 'Astral Project',
+      serverName: 'mini',
+      projectName: null,
+      sessionLabel: null,
+      sessionName: astralKey,
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ,
+    });
+    const opaqueReport = makeReport({
+      id: 'wr_opaque',
+      title: 'Opaque Sub Session',
+      serverName: null,
+      projectName: null,
+      sessionLabel: null,
+      sessionName: 'deck_sub_opaque123',
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ,
+    });
+    const digestReport = makeReport({
+      id: 'wr_digest_new',
+      title: 'Daily Digest',
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD,
+      category: 'digest',
+    });
+
+    const patchCalls: Array<{ url: string; body: string }> = [];
+    let resolvePatch!: (res: Response) => void;
+    const patchPromise = new Promise<Response>((resolve) => { resolvePatch = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/digest') && method === 'POST') {
+        return jsonResponse({ report: digestReport, sourceCount: 3 });
+      }
+      if (method === 'PATCH' && url.endsWith('/wr_digest_new')) {
+        patchCalls.push({ url, body: typeof init?.body === 'string' ? init.body : '' });
+        return patchPromise;
+      }
+      return jsonResponse({
+        items: [greekReport, astralReport, opaqueReport],
+        total: 3,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts({ unread: 0 }),
+        groups: [],
+      } satisfies WorkReportListResponse);
+    }));
+
+    const onClose = vi.fn();
+    const onJumpToSession = vi.fn();
+    render(<WorkReportsView onClose={onClose} onJumpToSession={onJumpToSession} />);
+    await screen.findByTestId('work-report-card-wr_greek');
+
+    // Variable-length Unicode keys from sanitizeProjectName decode cleanly.
+    expect(screen.getByTestId('work-report-origin-btn-wr_greek').textContent).toBe('αβ · mini');
+    expect(screen.getByTestId('work-report-origin-btn-wr_astral').textContent).toBe('𠮷 · mini');
+
+    // Opaque deck_sub_* with zero display labels still keeps a clickable localized jump button.
+    const opaqueBtn = screen.getByTestId('work-report-origin-btn-wr_opaque');
+    expect(opaqueBtn.textContent).not.toContain('deck_sub_');
+    expect(opaqueBtn.textContent?.trim().length).toBeGreaterThan(0);
+    fireEvent.click(opaqueBtn);
+    expect(onJumpToSession).toHaveBeenCalledWith('srv-1', 'deck_sub_opaque123', 'Opaque Sub Session');
+    expect(screen.getByTestId('work-report-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+
+    // Keyboard open on More menu skips disabled batch-read item (counts.unread === 0),
+    // navigates with ArrowDown/ArrowUp/Home/End, and Escape closes menu + restores trigger focus.
+    const moreBtn = screen.getByTestId('work-reports-more-btn');
+    moreBtn.focus();
+    fireEvent.keyDown(moreBtn, { key: 'ArrowDown' });
+    const menu = await screen.findByTestId('work-reports-more-menu');
+    expect(document.activeElement).toBe(screen.getByTestId('work-reports-digest-daily'));
+    fireEvent.keyDown(menu, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(screen.getByTestId('work-reports-digest-weekly'));
+    fireEvent.keyDown(menu, { key: 'End' });
+    expect(document.activeElement).toBe(screen.getByTestId('work-reports-export-cloud-doc'));
+    fireEvent.keyDown(menu, { key: 'Home' });
+    expect(document.activeElement).toBe(screen.getByTestId('work-reports-digest-daily'));
+    fireEvent.keyDown(menu, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(screen.getByTestId('work-reports-export-cloud-doc'));
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    expect(screen.queryByTestId('work-reports-more-menu')).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Generating an unread owner digest opens the drawer immediately AND fires auto-mark-read PATCH.
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByTestId('work-reports-digest-daily'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-detail-drawer').classList.contains('is-open')).toBe(true);
+      expect(patchCalls).toHaveLength(1);
+      expect(patchCalls[0]!.body).toContain('"reviewStatus":"read"');
+    });
+    await act(async () => {
+      resolvePatch(jsonResponse({ report: { ...digestReport, reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ } }));
+      await Promise.resolve();
+    });
   });
 });

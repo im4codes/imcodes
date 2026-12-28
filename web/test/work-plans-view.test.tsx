@@ -1296,6 +1296,70 @@ describe('WorkPlans closed-loop UI', () => {
     expect(onJumpToSession).toHaveBeenCalledWith('srv-1', 'deck_u5bf9_u63a5_brain', 'Encoded Plan Origin');
   });
 
+  it('filters plans by date range across multiple pages with exact totals and keeps opaque jump fallback', async () => {
+    const now = Date.now();
+    const recentTs = now - 2 * 60 * 60 * 1000;
+    const oldTs = now - 40 * 24 * 60 * 60 * 1000;
+    // 102 recent plans + 3 old plans spanning 2 MAX_PAGE_SIZE=100 pages (sorted updatedAt DESC).
+    const allPlans = [
+      ...Array.from({ length: 102 }, (_, i) => makePlan({
+        id: `wp_recent_${i}`,
+        title: `Recent Plan ${i}`,
+        updatedAt: recentTs - i * 1000,
+        serverName: i === 0 ? null : 'srv',
+        projectName: null,
+        sessionLabel: null,
+        sessionName: i === 0 ? 'deck_sub_plan_opaque' : 'deck_alpha_brain',
+      })),
+      ...Array.from({ length: 3 }, (_, i) => makePlan({
+        id: `wp_old_${i}`,
+        title: `Old Plan ${i}`,
+        updatedAt: oldTs - i * 1000,
+      })),
+    ];
+
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      const parsed = new URL(url, 'http://localhost');
+      const pg = Number(parsed.searchParams.get('page') ?? '1');
+      const ps = Number(parsed.searchParams.get('pageSize') ?? '20');
+      const status = parsed.searchParams.get('status');
+      const source = status ? allPlans.filter((p) => p.status === status) : allPlans;
+      const start = (pg - 1) * ps;
+      return jsonResponse({
+        items: source.slice(start, start + ps),
+        total: source.length,
+        page: pg,
+        pageSize: ps,
+        counts: makePlanCounts({ total: allPlans.length }),
+        groups: [],
+      } satisfies WorkPlanListResponse);
+    }));
+
+    const onJumpToSession = vi.fn();
+    render(<WorkReportsView onClose={vi.fn()} initialTab="plans" onJumpToSession={onJumpToSession} />);
+    await screen.findByTestId('work-plan-card-wp_recent_0');
+
+    // Opaque deck_sub_* plan with zero display labels still exposes a clickable jump button.
+    const opaqueBtn = screen.getByTestId('work-plan-origin-btn-wp_recent_0');
+    expect(opaqueBtn.textContent).not.toContain('deck_sub_');
+    fireEvent.click(opaqueBtn);
+    expect(onJumpToSession).toHaveBeenCalledWith('srv-1', 'deck_sub_plan_opaque', 'Recent Plan 0');
+
+    // Expand filter panel and select 7d date range -> scans page 1 & page 2 with starredFirst=false,
+    // yields exact 102 total (6 pages of 20), and updates active filter badge to 1.
+    fireEvent.click(screen.getByTestId('work-plans-filter-toggle'));
+    fireEvent.click(screen.getByTestId('work-plans-date-7d'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plans-filter-badge').textContent).toBe('1');
+      expect(calls.some((u) => u.includes('starredFirst=false') && u.includes('page=2'))).toBe(true);
+      expect(screen.getByTestId('work-plans-pagination').textContent).toContain('1 / 6');
+    });
+    expect(screen.queryByTestId('work-plan-card-wp_old_0')).toBeNull();
+  });
+
   it('maintains 100% workPlans key parity across all 7 locale files', () => {
     const locales = {
       en: enLocale.workPlans,
