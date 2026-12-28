@@ -7,6 +7,7 @@ import {
   WORK_REPORT_VIEW_SCOPES,
   type WorkReportRecord,
 } from '@shared/work-reports.js';
+import { WORK_PLAN_SUBJECT_KIND } from '@shared/work-plans.js';
 import {
   DELIVERABLE_ITEM_KINDS,
   isSafeDeliverableUrl,
@@ -66,6 +67,7 @@ export interface WorkReportDetailDrawerProps {
   onDelete: (id: string) => Promise<boolean>;
   onReportReplaced: (next: WorkReportRecord) => void;
   onJumpToSession?: (serverId: string, sessionName: string, title?: string) => void;
+  onOpenWorkPlan?: (planId: string) => void;
   onOpenCloudDoc?: (docId: string) => void;
   onOpenLocalDeliverable?: (item: DeliverableItem, deliverable: DeliverableRecord) => void;
 }
@@ -87,6 +89,7 @@ interface WorkReportDetailDrawerBodyProps {
   onDelete: WorkReportDetailDrawerProps['onDelete'];
   onReportReplaced: WorkReportDetailDrawerProps['onReportReplaced'];
   onJumpToSession?: WorkReportDetailDrawerProps['onJumpToSession'];
+  onOpenWorkPlan?: WorkReportDetailDrawerProps['onOpenWorkPlan'];
   onOpenCloudDoc?: WorkReportDetailDrawerProps['onOpenCloudDoc'];
   onOpenLocalDeliverable?: WorkReportDetailDrawerProps['onOpenLocalDeliverable'];
 }
@@ -104,6 +107,7 @@ function WorkReportDetailDrawerBody({
   onDelete,
   onReportReplaced,
   onJumpToSession,
+  onOpenWorkPlan,
   onOpenCloudDoc,
   onOpenLocalDeliverable,
 }: WorkReportDetailDrawerBodyProps) {
@@ -313,6 +317,16 @@ function WorkReportDetailDrawerBody({
               {t('workReports.archive')}
             </button>
           </>
+        )}
+        {report.subjectKind === WORK_PLAN_SUBJECT_KIND && report.subjectId && onOpenWorkPlan && (
+          <button
+            type="button"
+            class="work-report-plan-link-pill"
+            data-testid="work-report-drawer-open-plan"
+            onClick={() => onOpenWorkPlan(report.subjectId!)}
+          >
+            {t('workPlans.viewParentPlan')}
+          </button>
         )}
         <button
           type="button"
@@ -580,6 +594,7 @@ export function WorkReportDetailDrawer({
   onDelete,
   onReportReplaced,
   onJumpToSession,
+  onOpenWorkPlan,
   onOpenCloudDoc,
   onOpenLocalDeliverable,
 }: WorkReportDetailDrawerProps) {
@@ -612,6 +627,7 @@ export function WorkReportDetailDrawer({
             onDelete={onDelete}
             onReportReplaced={onReportReplaced}
             onJumpToSession={onJumpToSession}
+            onOpenWorkPlan={onOpenWorkPlan}
             onOpenCloudDoc={onOpenCloudDoc}
             onOpenLocalDeliverable={onOpenLocalDeliverable}
           />

@@ -30387,6 +30387,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         >
           <WorkReportsView
             onClose={() => setShowWorkReports(false)}
+            availableSessions={selectedServerId ? sessions.filter((s) => !s.incognito).map((s) => ({
+              serverId: selectedServerId,
+              serverName: resolvedSelectedServerName || selectedServerId,
+              sessionName: s.name,
+              sessionLabel: s.label || s.name,
+              projectName: s.project || null,
+              projectDir: s.projectDir || null,
+            })) : []}
+            defaultTarget={selectedServerId && activeSession ? (() => {
+              const cur = sessions.find((s) => s.name === activeSession && !s.incognito);
+              if (!cur) return null;
+              return {
+                serverId: selectedServerId,
+                serverName: resolvedSelectedServerName || selectedServerId,
+                sessionName: cur.name,
+                sessionLabel: cur.label || cur.name,
+                projectName: cur.project || null,
+                projectDir: cur.projectDir || null,
+              };
+            })() : null}
             onJumpToSession={(srvId, sessName, title) => {
               setShowWorkReports(false);
               handleJumpToGlobalTaskSession(srvId, sessName, title ? { title } : undefined);

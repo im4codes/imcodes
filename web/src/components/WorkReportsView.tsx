@@ -24,6 +24,7 @@ import {
   type DeliverableItem,
   type DeliverableRecord,
 } from '@shared/deliverables.js';
+import { WORK_PLAN_SUBJECT_KIND } from '@shared/work-plans.js';
 import {
   batchMarkWorkReportsRead,
   deleteWorkReport,
@@ -45,16 +46,22 @@ import {
   WorkReportDetailDrawer,
   openWorkReportDeliverableItem,
 } from './WorkReportDetailDrawer.js';
+import { WorkPlansView } from './WorkPlansView.js';
+import { listWorkPlans, type WorkPlanSessionOption } from '../api/work-plans.js';
 import { WorkReportsGlyphIcon } from './WorkReportsEntryButton.js';
 
 export type WorkReportsViewMode = 'timeline' | 'by_project' | 'compact';
 export type WorkReportsDateRange = 'today' | '7d' | '30d' | 'all';
+export type WorkReportsCenterTab = 'reports' | 'plans';
 
 export interface WorkReportsViewProps {
   onClose: () => void;
   onJumpToSession?: (serverId: string, sessionName: string, title?: string) => void;
   onOpenCloudDoc?: (docId: string) => void;
   onOpenLocalDeliverable?: (item: DeliverableItem, deliverable: DeliverableRecord) => void;
+  initialTab?: WorkReportsCenterTab;
+  availableSessions?: WorkPlanSessionOption[];
+  defaultTarget?: WorkPlanSessionOption | null;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -94,9 +101,17 @@ export function WorkReportsView({
   onJumpToSession,
   onOpenCloudDoc,
   onOpenLocalDeliverable,
+  initialTab = 'reports',
+  availableSessions = [],
+  defaultTarget = null,
 }: WorkReportsViewProps) {
   const { t } = useTranslation();
 
+  const [activeTab, setActiveTab] = useState<WorkReportsCenterTab>(initialTab);
+  const [proposedPlansCount, setProposedPlansCount] = useState(0);
+  const [plansDrawerOpen, setPlansDrawerOpen] = useState(false);
+  const [openPlanRequest, setOpenPlanRequest] = useState<{ planId: string; seq: number } | null>(null);
+  const [plansExternalRefreshTick, setPlansExternalRefreshTick] = useState(0);
   const [viewMode, setViewMode] = useState<WorkReportsViewMode>('timeline');
   const [scope, setScope] = useState<WorkReportViewScope>(WORK_REPORT_VIEW_SCOPES.MINE);
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
@@ -150,16 +165,28 @@ export function WorkReportsView({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      e.preventDefault();
       if (selectedReport) {
+        e.preventDefault();
         setSelectedReport(null);
-      } else {
-        onClose();
+        return;
       }
+      if (activeTab === 'plans' && plansDrawerOpen) {
+        return;
+      }
+      e.preventDefault();
+      onClose();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [onClose, selectedReport]);
+  }, [activeTab, onClose, plansDrawerOpen, selectedReport]);
+
+  const handleOpenWorkPlan = useCallback((planId: string) => {
+    const trimmed = planId.trim();
+    if (!trimmed) return;
+    setSelectedReport(null);
+    setActiveTab('plans');
+    setOpenPlanRequest((prev) => ({ planId: trimmed, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
 
   const buildActiveFilter = useCallback((): WorkReportListFilter => {
     const filter: WorkReportListFilter = {
@@ -250,6 +277,27 @@ export function WorkReportsView({
     };
   }, [buildActiveFilter, page, pageSize, refreshTick, scope, todayDoneOnly]);
 
+  // Seed the pending `proposed` plan badge after dispatching the initial reports load
+  // so reports always get first request priority on mount.
+  useEffect(() => {
+    let active = true;
+    const startEpoch = getWorkReportsStoreEpoch();
+    void listWorkPlans({ scope: WORK_REPORT_VIEW_SCOPES.MINE, page: 1, pageSize: 1 })
+      .then((res) => {
+        if (!active || !mountedRef.current || getWorkReportsStoreEpoch() !== startEpoch) return;
+        const proposed = res?.counts?.proposed;
+        if (typeof proposed === 'number' && Number.isFinite(proposed)) {
+          setProposedPlansCount(Math.max(0, Math.trunc(proposed)));
+        }
+      })
+      .catch(() => {
+        // Non-blocking badge hydration; Plans tab surfaces any load error directly.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const hasActiveFilters = Boolean(
     searchInput.trim()
     || dateRange !== 'all'
@@ -311,7 +359,10 @@ export function WorkReportsView({
   }, []);
 
   const triggerReload = useCallback(() => {
-    if (mountedRef.current) setRefreshTick((n) => n + 1);
+    if (mountedRef.current) {
+      setRefreshTick((n) => n + 1);
+      setPlansExternalRefreshTick((n) => n + 1);
+    }
   }, []);
 
   const handleUpdateReport = useCallback(async (
@@ -636,48 +687,57 @@ export function WorkReportsView({
           </div>
         )}
 
-        {isOwner && (
-          <div
-            class="work-report-card-actions"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <div class="work-report-card-actions" onClick={(e) => e.stopPropagation()}>
+          {report.subjectKind === WORK_PLAN_SUBJECT_KIND && report.subjectId && (
             <button
               type="button"
-              class="work-report-mini-btn"
-              data-testid={`work-report-read-btn-${report.id}`}
-              disabled={actionBusy}
-              onClick={() => {
-                const next = report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
-                  ? WORK_REPORT_REVIEW_STATUSES.READ
-                  : WORK_REPORT_REVIEW_STATUSES.UNREAD;
-                void handleUpdateReport(report.id, { reviewStatus: next });
-              }}
+              class="work-report-plan-link-pill"
+              data-testid={`work-report-open-plan-${report.id}`}
+              onClick={() => handleOpenWorkPlan(report.subjectId!)}
             >
-              {report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
-                ? t('workReports.markRead')
-                : t('workReports.markUnread')}
+              {t('workPlans.viewParentPlan')}
             </button>
-            <button
-              type="button"
-              class={`work-report-mini-btn${report.starred ? ' is-starred' : ''}`}
-              data-testid={`work-report-star-btn-${report.id}`}
-              disabled={actionBusy}
-              onClick={() => { void handleUpdateReport(report.id, { starred: !report.starred }); }}
-            >
-              {report.starred ? '★' : '☆'} {t('workReports.star')}
-            </button>
-            {report.serverId && report.sessionName && onJumpToSession && (
+          )}
+          {isOwner && (
+            <>
               <button
                 type="button"
                 class="work-report-mini-btn"
-                data-testid={`work-report-jump-btn-${report.id}`}
-                onClick={() => onJumpToSession(report.serverId!, report.sessionName!, report.title)}
+                data-testid={`work-report-read-btn-${report.id}`}
+                disabled={actionBusy}
+                onClick={() => {
+                  const next = report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
+                    ? WORK_REPORT_REVIEW_STATUSES.READ
+                    : WORK_REPORT_REVIEW_STATUSES.UNREAD;
+                  void handleUpdateReport(report.id, { reviewStatus: next });
+                }}
               >
-                {t('workReports.jumpToSession')}
+                {report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
+                  ? t('workReports.markRead')
+                  : t('workReports.markUnread')}
               </button>
-            )}
-          </div>
-        )}
+              <button
+                type="button"
+                class={`work-report-mini-btn${report.starred ? ' is-starred' : ''}`}
+                data-testid={`work-report-star-btn-${report.id}`}
+                disabled={actionBusy}
+                onClick={() => { void handleUpdateReport(report.id, { starred: !report.starred }); }}
+              >
+                {report.starred ? '★' : '☆'} {t('workReports.star')}
+              </button>
+              {report.serverId && report.sessionName && onJumpToSession && (
+                <button
+                  type="button"
+                  class="work-report-mini-btn"
+                  data-testid={`work-report-jump-btn-${report.id}`}
+                  onClick={() => onJumpToSession(report.serverId!, report.sessionName!, report.title)}
+                >
+                  {t('workReports.jumpToSession')}
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </article>
     );
   };
@@ -688,69 +748,100 @@ export function WorkReportsView({
         <div class="work-reports-header-left">
           <WorkReportsGlyphIcon size={18} />
           <h1 class="work-reports-title">{t('workReports.title')}</h1>
+          <div class="work-reports-tabs" role="tablist" aria-label={t('workReports.title')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'reports'}
+              data-testid="work-reports-tab-reports"
+              class={`work-reports-tab-btn${activeTab === 'reports' ? ' is-active' : ''}`}
+              onClick={() => setActiveTab('reports')}
+            >
+              {t('workPlans.tabReports')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'plans'}
+              data-testid="work-reports-tab-plans"
+              class={`work-reports-tab-btn${activeTab === 'plans' ? ' is-active' : ''}`}
+              onClick={() => setActiveTab('plans')}
+            >
+              <span>{t('workPlans.tabPlans')}</span>
+              {proposedPlansCount > 0 && (
+                <span class="work-reports-tab-badge" data-testid="work-reports-tab-plans-badge">
+                  {proposedPlansCount > 99 ? '99+' : proposedPlansCount}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
         <div class="work-reports-header-actions">
-          <div class="work-reports-view-toggle" role="tablist" aria-label={t('workReports.viewMode')}>
-            {(['timeline', 'by_project', 'compact'] as const).map((mode) => (
+          {activeTab === 'reports' && (
+            <>
+              <div class="work-reports-view-toggle" role="tablist" aria-label={t('workReports.viewMode')}>
+                {(['timeline', 'by_project', 'compact'] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="tab"
+                    aria-selected={viewMode === mode}
+                    data-testid={`work-reports-mode-${mode}`}
+                    class={`work-reports-seg-btn${viewMode === mode ? ' is-active' : ''}`}
+                    onClick={() => setViewMode(mode)}
+                  >
+                    {t(`workReports.mode_${mode}`)}
+                  </button>
+                ))}
+              </div>
               <button
-                key={mode}
                 type="button"
-                role="tab"
-                aria-selected={viewMode === mode}
-                data-testid={`work-reports-mode-${mode}`}
-                class={`work-reports-seg-btn${viewMode === mode ? ' is-active' : ''}`}
-                onClick={() => setViewMode(mode)}
+                class="work-report-btn"
+                data-testid="work-reports-batch-read"
+                disabled={actionBusy || counts.unread === 0}
+                onClick={() => { void handleBatchMarkRead(); }}
               >
-                {t(`workReports.mode_${mode}`)}
+                {t('workReports.markAllRead')}
               </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            class="work-report-btn"
-            data-testid="work-reports-batch-read"
-            disabled={actionBusy || counts.unread === 0}
-            onClick={() => { void handleBatchMarkRead(); }}
-          >
-            {t('workReports.markAllRead')}
-          </button>
-          <button
-            type="button"
-            class="work-report-btn"
-            data-testid="work-reports-digest-daily"
-            disabled={actionBusy}
-            onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.DAILY); }}
-          >
-            {t('workReports.generateDailyDigest')}
-          </button>
-          <button
-            type="button"
-            class="work-report-btn"
-            data-testid="work-reports-digest-weekly"
-            disabled={actionBusy}
-            onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.WEEKLY); }}
-          >
-            {t('workReports.generateWeeklyDigest')}
-          </button>
-          <button
-            type="button"
-            class="work-report-btn"
-            data-testid="work-reports-export-md"
-            disabled={actionBusy}
-            onClick={() => { void handleExportMarkdown(); }}
-          >
-            {t('workReports.exportMarkdown')}
-          </button>
-          <button
-            type="button"
-            class="work-report-btn is-primary"
-            data-testid="work-reports-export-cloud-doc"
-            disabled={actionBusy}
-            onClick={() => { void handleExportCloudDoc(); }}
-          >
-            {t('workReports.exportCloudDoc')}
-          </button>
+              <button
+                type="button"
+                class="work-report-btn"
+                data-testid="work-reports-digest-daily"
+                disabled={actionBusy}
+                onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.DAILY); }}
+              >
+                {t('workReports.generateDailyDigest')}
+              </button>
+              <button
+                type="button"
+                class="work-report-btn"
+                data-testid="work-reports-digest-weekly"
+                disabled={actionBusy}
+                onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.WEEKLY); }}
+              >
+                {t('workReports.generateWeeklyDigest')}
+              </button>
+              <button
+                type="button"
+                class="work-report-btn"
+                data-testid="work-reports-export-md"
+                disabled={actionBusy}
+                onClick={() => { void handleExportMarkdown(); }}
+              >
+                {t('workReports.exportMarkdown')}
+              </button>
+              <button
+                type="button"
+                class="work-report-btn is-primary"
+                data-testid="work-reports-export-cloud-doc"
+                disabled={actionBusy}
+                onClick={() => { void handleExportCloudDoc(); }}
+              >
+                {t('workReports.exportCloudDoc')}
+              </button>
+            </>
+          )}
           <button
             type="button"
             class="work-report-icon-btn"
@@ -762,6 +853,23 @@ export function WorkReportsView({
           </button>
         </div>
       </header>
+
+      {activeTab === 'plans' ? (
+        <WorkPlansView
+          availableSessions={availableSessions}
+          defaultTarget={defaultTarget}
+          openPlanRequest={openPlanRequest}
+          externalRefreshTick={plansExternalRefreshTick}
+          onProposedCountChange={setProposedPlansCount}
+          onOpenReport={(rep) => setSelectedReport(rep)}
+          onDismissOverlay={onClose}
+          onJumpToSession={onJumpToSession}
+          onOpenCloudDoc={onOpenCloudDoc}
+          onOpenLocalDeliverable={onOpenLocalDeliverable}
+          onDrawerOpenChange={setPlansDrawerOpen}
+        />
+      ) : (
+        <>
 
       {/* Neutral optional group-scope bar — rendered ONLY when groups are returned */}
       {groups.length > 0 && (
@@ -1037,6 +1145,8 @@ export function WorkReportsView({
           </div>
         )}
       </div>
+        </>
+      )}
 
       <WorkReportDetailDrawer
         open={Boolean(selectedReport)}
@@ -1051,6 +1161,7 @@ export function WorkReportsView({
           notifyWorkReportsChanged();
         }}
         onJumpToSession={onJumpToSession}
+        onOpenWorkPlan={handleOpenWorkPlan}
         onOpenCloudDoc={onOpenCloudDoc}
         onOpenLocalDeliverable={onOpenLocalDeliverable}
       />

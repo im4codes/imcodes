@@ -1,0 +1,166 @@
+/* Work Plans closed-loop UI — light theme overrides */
+
+html[data-theme="light"] .work-reports-tabs {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .work-reports-tab-btn {
+  color: #475569;
+}
+
+html[data-theme="light"] .work-reports-tab-btn:hover {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-reports-tab-btn.is-active {
+  background: #ffffff;
+  color: #0369a1;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .work-report-plan-link-pill {
+  background: #ede9fe;
+  border-color: rgba(109, 40, 217, 0.35);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .work-report-plan-link-pill:hover {
+  background: #ddd6fe;
+  color: #4c1d95;
+}
+
+html[data-theme="light"] .work-plan-status-pill.is-proposed {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+html[data-theme="light"] .work-plan-status-pill.is-active {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-plan-status-pill.is-completed {
+  background: #dcfce7;
+  color: #166534;
+}
+
+html[data-theme="light"] .work-plan-status-pill.is-paused {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+html[data-theme="light"] .work-plan-status-pill.is-draft {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .work-plan-status-pill.is-cancelled {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .work-plan-cadence-pill {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+html[data-theme="light"] .work-plan-progress-track {
+  background: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .work-plan-progress-text,
+html[data-theme="light"] .work-plan-feedback-latest,
+html[data-theme="light"] .work-plan-step-detail {
+  color: #475569;
+}
+
+html[data-theme="light"] .work-plan-feedback-pill {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #334155;
+}
+
+html[data-theme="light"] .work-plan-execute-btn {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-plan-execute-btn:hover:not(:disabled) {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .work-plan-dispatch-target {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-plan-dispatch-input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-plan-step-row,
+html[data-theme="light"] .work-plan-feedback-item,
+html[data-theme="light"] .work-plan-editor-step {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .work-plan-feedback-item:hover {
+  background: #f0f9ff;
+  border-color: rgba(2, 132, 199, 0.45);
+}
+
+html[data-theme="light"] .work-plan-step-title,
+html[data-theme="light"] .work-plan-feedback-item-title,
+html[data-theme="light"] .work-plan-modal-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-plan-step-note {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-plan-feedback-item-summary,
+html[data-theme="light"] .work-plan-field-label {
+  color: #334155;
+}
+
+html[data-theme="light"] .work-plan-step-status-badge {
+  background: #e2e8f0;
+  color: #334155;
+}
+
+html[data-theme="light"] .work-plan-step-status-badge.is-done {
+  background: #dcfce7;
+  color: #166534;
+}
+
+html[data-theme="light"] .work-plan-step-status-badge.is-in_progress {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-plan-step-status-badge.is-blocked {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+html[data-theme="light"] .work-plan-modal-backdrop {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .work-plan-modal-panel {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-plan-modal-head,
+html[data-theme="light"] .work-plan-modal-foot {
+  border-color: rgba(15, 23, 42, 0.12);
+}
