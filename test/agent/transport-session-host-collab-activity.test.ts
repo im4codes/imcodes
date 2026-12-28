@@ -612,4 +612,91 @@ describe('TransportSessionRuntime hostCollabActivity & wakeup coverage lifecycle
       await runtime.kill().catch(() => undefined);
     }
   });
+
+  it('splits mixed SYSTEM+USER batches in FIFO drain and native batch APPEND without leaking activity to SYSTEM', async () => {
+    const now = Date.now();
+    let releaseBlocking!: () => void;
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    const appendedTexts: string[] = [];
+    const { provider } = makeProvider(
+      async (sessionId, payload, completeCb) => {
+        seenPayloads.push(payload);
+        if (String(payload.userMessage ?? '').includes('block mixed')) {
+          await new Promise<void>((resolve) => { releaseBlocking = resolve; });
+        }
+        queueMicrotask(() => {
+          completeCb?.(sessionId, {
+            role: 'assistant',
+            content: 'ok',
+            timestamp: Date.now(),
+          } as unknown as AgentMessage);
+        });
+      },
+      async (_sid, notification) => {
+        appendedTexts.push(notification.text);
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      },
+    );
+
+    const sessionName = 'deck_hc_mixed_brain';
+    sessionRecords.set(sessionName, makeSessionRecord(sessionName));
+    const runtime = new TransportSessionRuntime(provider, sessionName);
+    try {
+      await runtime.initialize({ sessionKey: sessionName, sessionName, label: 'Brain' });
+
+      // 1. Mixed FIFO drain: [SYSTEM cron, USER] -> SYSTEM runs first WITHOUT activity, USER runs next WITH activity once.
+      expect(runtime.send('block mixed fifo', 'cmd-mb-1', undefined, undefined, { commandMode: true })).toBe('sent');
+      await flush();
+      recordQuickCollabHostOutbound(sessionName, {
+        id: 'qcc_mixed_fifo',
+        targets: ['mini'],
+        body: 'mixed fifo activity',
+        ts: now,
+      }, now);
+      expect(runtime.send('cron job msg', 'cmd-mf-sys', undefined, undefined, {
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      })).toBe('queued');
+      expect(runtime.send('user followup msg', 'cmd-mf-user')).toBe('queued');
+      releaseBlocking();
+      await flush();
+      await flush();
+
+      const sysTurn = seenPayloads.find((p) => String(p.userMessage ?? '').includes('cron job msg'));
+      const userTurn = seenPayloads.find((p) => String(p.userMessage ?? '').includes('user followup msg'));
+      expect(sysTurn).toBeTruthy();
+      expect(userTurn).toBeTruthy();
+      expect(String(sysTurn!.messagePreamble ?? '')).not.toContain('mixed fifo activity');
+      expect(String(userTurn!.messagePreamble ?? '')).toContain('mixed fifo activity');
+      expect(prepareQuickCollabHostActivityPreamble(sessionName, { now: now + 10 })).toBeUndefined();
+
+      // 2. Mixed native batch APPEND: [SYSTEM cron, USER] -> SYSTEM append stays clean, USER append receives activity once.
+      expect(runtime.send('block mixed append', 'cmd-mb-2', undefined, undefined, { commandMode: true })).toBe('sent');
+      await flush();
+      recordQuickCollabHostOutbound(sessionName, {
+        id: 'qcc_mixed_append',
+        targets: ['mini'],
+        body: 'mixed append activity',
+        ts: now + 20,
+      }, now + 20);
+      expect(runtime.send('append cron msg', 'cmd-ma-sys', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      })).toBe('queued');
+      expect(runtime.send('append user msg', 'cmd-ma-user', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      })).toBe('queued');
+
+      const res = await runtime.appendPendingMessagesToActiveTurn(['cmd-ma-sys', 'cmd-ma-user'], 'notif-mixed');
+      expect(res.status).toBe('delivered');
+      expect(appendedTexts).toHaveLength(2);
+      expect(appendedTexts[0]).toContain('append cron msg');
+      expect(appendedTexts[0]).not.toContain('mixed append activity');
+      expect(appendedTexts[1]).toContain('append user msg');
+      expect(appendedTexts[1]).toContain('mixed append activity');
+      expect(prepareQuickCollabHostActivityPreamble(sessionName, { now: now + 30 })).toBeUndefined();
+    } finally {
+      releaseBlocking?.();
+      await runtime.kill().catch(() => undefined);
+    }
+  });
 });

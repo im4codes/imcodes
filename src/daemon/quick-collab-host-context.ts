@@ -276,6 +276,15 @@ export function markQuickCollabHostActivitySeen(
   }
 }
 
+export function hasUnseenQuickCollabHostActivity(sessionKey: string, now = Date.now()): boolean {
+  const key = sessionKey.trim();
+  if (!key) return false;
+  const entries = unseenByHostSession.get(key);
+  if (!entries || entries.length === 0) return false;
+  const cutoff = now - QUICK_COLLAB_HOST_CONTEXT_LIMITS.TTL_MS;
+  return entries.some((entry) => entry.ts >= cutoff);
+}
+
 export function prepareQuickCollabHostActivityPreamble(
   sessionKey: string,
   options?: {

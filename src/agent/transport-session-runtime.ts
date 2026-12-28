@@ -205,6 +205,7 @@ import {
   type QuickCollabWakeupCoverage,
 } from '../../shared/quick-collab-agents.js';
 import {
+  hasUnseenQuickCollabHostActivity,
   markQuickCollabHostActivitySeen,
   prepareQuickCollabHostActivityPreamble,
   type PreparedQuickCollabHostActivity,
@@ -923,14 +924,17 @@ function takeDrainBatch(
     || entry.askAnswer === true
     || isSlashControlCommandText(entry.text.trim())
   ),
+  splitBy?: (entry: PendingTransportMessage) => boolean,
 ): PendingTransportMessage[] {
   if (entries.length === 0) return [];
   if (isolate(entries[0]!)) return [entries[0]!];
   const headTarget = pendingTargetMachineKey(entries[0]);
+  const headSplit = splitBy?.(entries[0]!);
   const splitIndex = entries.findIndex((entry, index) => (
     index > 0 && (
       isolate(entry)
       || pendingTargetMachineKey(entry) !== headTarget
+      || (splitBy !== undefined && splitBy(entry) !== headSplit)
     )
   ));
   if (splitIndex < 0) return entries;
@@ -3541,27 +3545,40 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
   }
 
+  private isEntryEligibleForHostCollabActivity(entry: PendingTransportMessage): boolean {
+    if (
+      entry.peerAudit
+      || entry.delegationReply
+      || entry.commandMode === true
+      || entry.askQuestionAutoNudge === true
+    ) {
+      return false;
+    }
+    if (isSlashControlCommandText(entry.text.trim())) return false;
+    const origin = classifyUserMessageOrigin({
+      text: entry.text,
+      ...(entry.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: entry.messageOrigin } : {}),
+    });
+    return origin === CHAT_MESSAGE_ORIGINS.USER;
+  }
+
+  private hostCollabActivitySplitFn(
+    entries: readonly PendingTransportMessage[],
+  ): ((entry: PendingTransportMessage) => boolean) | undefined {
+    if (entries.length <= 1 || !hasUnseenQuickCollabHostActivity(this.sessionKey)) return undefined;
+    const firstEligible = this.isEntryEligibleForHostCollabActivity(entries[0]!);
+    const hasMixed = entries.some(
+      (entry, index) => index > 0 && this.isEntryEligibleForHostCollabActivity(entry) !== firstEligible,
+    );
+    return hasMixed ? (entry) => this.isEntryEligibleForHostCollabActivity(entry) : undefined;
+  }
+
   private shouldInjectHostCollabActivity(
     entries: readonly PendingTransportMessage[] | undefined,
     suppressTurnContext = false,
   ): boolean {
     if (suppressTurnContext || !entries || entries.length === 0) return false;
-    return entries.every((entry) => {
-      if (
-        entry.peerAudit
-        || entry.delegationReply
-        || entry.commandMode === true
-        || entry.askQuestionAutoNudge === true
-      ) {
-        return false;
-      }
-      if (isSlashControlCommandText(entry.text.trim())) return false;
-      const origin = classifyUserMessageOrigin({
-        text: entry.text,
-        ...(entry.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: entry.messageOrigin } : {}),
-      });
-      return origin === CHAT_MESSAGE_ORIGINS.USER;
-    });
+    return entries.every((entry) => this.isEntryEligibleForHostCollabActivity(entry));
   }
 
   private mergeWakeupCoverages(
@@ -5315,7 +5332,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       || isDelegationUnsupportedControlText(entry.text)
       || this.hasUnsupportedAppendAttachments(entry.attachments)
       || !this.canAppendEntriesToCurrentThread([entry]);
-    if (selected.length > 1 && selected.some(needsOwnAdmission)) {
+    const appendActivitySplit = this.hostCollabActivitySplitFn(selected);
+    if (selected.length > 1 && (selected.some(needsOwnAdmission) || appendActivitySplit !== undefined)) {
       let remaining = selected;
       const delivered: PendingTransportMessage[] = [];
       const deliveryFacts: QueueDeliveryFact[] = [];
@@ -5324,7 +5342,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
           return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
         }
-        const batch = takeDrainBatch(remaining, needsOwnAdmission);
+        const batch = takeDrainBatch(remaining, needsOwnAdmission, appendActivitySplit);
         remaining = remaining.slice(batch.length);
         const result = await this.appendPendingMessagesToActiveTurn(
           batch.map((entry) => entry.clientMessageId),
@@ -8749,16 +8767,18 @@ export class TransportSessionRuntime implements SessionRuntime {
         // The user removed the whole retried turn during backoff. Its timer no
         // longer owns the queue; drain the next target-consistent batch while
         // preserving target-machine boundaries across queued entries.
-        messages = takeDrainBatch(authorizedIds
+        const drainCandidates = authorizedIds
           ? this._pendingMessages.filter((entry) => authorizedIds!.has(entry.clientMessageId))
-          : [...this._pendingMessages]);
+          : [...this._pendingMessages];
+        messages = takeDrainBatch(drainCandidates, undefined, this.hostCollabActivitySplitFn(drainCandidates));
         const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
         this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
       }
     } else {
-      messages = takeDrainBatch(authorizedIds
+      const drainCandidates = authorizedIds
         ? this._pendingMessages.filter((entry) => authorizedIds!.has(entry.clientMessageId))
-        : [...this._pendingMessages]);
+        : [...this._pendingMessages];
+      messages = takeDrainBatch(drainCandidates, undefined, this.hostCollabActivitySplitFn(drainCandidates));
       const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
       this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
     }
