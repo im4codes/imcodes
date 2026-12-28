@@ -41,6 +41,9 @@ import {
   CRON_RECEIPT_STATES as REEXPORTED_CRON_RECEIPT_STATES,
   applyCronExecutionResult,
 } from '../src/cron/execution-result.js';
+import { dispatchJobNow } from '../src/cron/job-dispatch.js';
+import type { Env } from '../src/env.js';
+import type { DbCronJob } from '../src/db/queries.js';
 
 function makeTaskRow(overrides: Partial<GlobalTaskSummaryRow> = {}): GlobalTaskSummaryRow {
   return {
@@ -354,6 +357,87 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
         input: expect.objectContaining({ dedupKey: 'cron_exec:exec-legacy-7', outcome: 'failed' }),
       }),
     );
+  });
+
+  it('dispatchJobNow ingests manual prepareCronAction error once when INSERT succeeds and 0 times when INSERT fails', async () => {
+    const baseJob = {
+      id: 'job-manual-err',
+      server_id: 'srv-1',
+      user_id: 'user-a',
+      name: 'Manual Broken Job',
+      cron_expr: '0 9 * * *',
+      action: '{not-valid-json',
+      enabled: 1,
+      status: 'active',
+      target_role: 'brain',
+      target_session_name: 'deck_ops_brain',
+      project_name: 'ops',
+      last_run_at: null,
+      next_run_at: null,
+      created_at: 1000,
+      updated_at: 1000,
+    } as unknown as DbCronJob;
+
+    const insertedIds: string[] = [];
+    const okDb = {
+      query: async () => [],
+      exec: async () => {},
+      close: async () => {},
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM cron_jobs')) return { id: baseJob.id, user_id: baseJob.user_id, server_id: baseJob.server_id, name: baseJob.name, action: baseJob.action };
+        if (sql.includes('FROM servers')) return { name: 'AlphaBox' };
+        if (sql.includes('FROM users')) return { id: 'user-a', status: 'active' };
+        return null;
+      }),
+      execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO cron_executions')) {
+          insertedIds.push(String(params[0]));
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      }),
+    } as unknown as Database;
+
+    await expect(
+      dispatchJobNow(
+        { DB: okDb } as unknown as Env,
+        baseJob,
+        { skipReload: true, verifiedProvenance: { ok: true, row: { creator_user_id: 'user-a', shared: false } } },
+      ),
+    ).rejects.toThrow();
+    expect(insertedIds).toHaveLength(1);
+    expect(createOrUpsertWorkReportMock).toHaveBeenCalledTimes(1);
+    expect(createOrUpsertWorkReportMock).toHaveBeenCalledWith(
+      okDb,
+      expect.objectContaining({
+        input: expect.objectContaining({
+          dedupKey: `cron_exec:${insertedIds[0]}`,
+          outcome: 'failed',
+          category: 'incident_alert',
+        }),
+      }),
+    );
+
+    // When INSERT throws, logExecution returns false and MUST emit 0 work reports!
+    createOrUpsertWorkReportMock.mockClear();
+    const failDb = {
+      ...okDb,
+      execute: vi.fn(async (sql: string) => {
+        if (sql.includes('INSERT INTO cron_executions')) {
+          throw new Error('insert failed');
+        }
+        return { changes: 0 };
+      }),
+    } as unknown as Database;
+
+    await expect(
+      dispatchJobNow(
+        { DB: failDb } as unknown as Env,
+        baseJob,
+        { skipReload: true, verifiedProvenance: { ok: true, row: { creator_user_id: 'user-a', shared: false } } },
+      ),
+    ).rejects.toThrow();
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
   });
 
   it('deletes CloudDoc blob ONLY on definite pre-commit errors, never on unknown commit outcomes, and rejects unauthorized folderId', async () => {

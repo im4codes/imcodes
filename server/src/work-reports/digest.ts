@@ -153,15 +153,23 @@ export async function generateWorkReportDigest(
 
     const callerParam = values.length + 1;
     const delRows = await tx.query<{ deliverable_id: string }>(
-      `SELECT DISTINCT elem AS deliverable_id
+      `SELECT deliverable_id
          FROM (
-           SELECT wr.deliverable_ids_json, wr.reported_at, wr.id
-             FROM work_reports wr
-            WHERE ${nonDigestWhere}
-              AND wr.user_id = $${callerParam}
-            ORDER BY wr.reported_at DESC, wr.id DESC
-         ) own_wr,
-         LATERAL unnest(work_report_extract_deliverable_ids(own_wr.deliverable_ids_json)) AS elem
+           SELECT DISTINCT ON (elem.val)
+                  elem.val AS deliverable_id,
+                  own_wr.reported_at,
+                  own_wr.id AS report_id,
+                  elem.ord
+             FROM (
+               SELECT wr.deliverable_ids_json, wr.reported_at, wr.id
+                 FROM work_reports wr
+                WHERE ${nonDigestWhere}
+                  AND wr.user_id = $${callerParam}
+             ) own_wr,
+             LATERAL unnest(work_report_extract_deliverable_ids(own_wr.deliverable_ids_json)) WITH ORDINALITY AS elem(val, ord)
+            ORDER BY elem.val, own_wr.reported_at DESC, own_wr.id DESC, elem.ord ASC
+         ) deduped
+        ORDER BY reported_at DESC, report_id DESC, ord ASC
         LIMIT ${WORK_REPORT_LIMITS.MAX_DELIVERABLE_IDS}`,
       [...values, params.userId],
     );

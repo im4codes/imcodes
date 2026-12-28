@@ -375,6 +375,64 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           expect(customB.report.id).not.toBe(fullDigest.report.id);
         }
 
+        // Round 2 P0 regression on real PG: digest picks the exact 20 most recent distinct deliverables
+        // deterministically (WITH ORDINALITY + DISTINCT ON), even with reverse ID order and duplicates.
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-d');
+          INSERT INTO deliverables (id, user_id, title, summary, created_at, updated_at)
+          SELECT
+            'del_r_' || LPAD(gs::text, 2, '0'),
+            'user-d',
+            'Deliverable ' || gs,
+            '',
+            ${winStart},
+            ${winStart}
+          FROM generate_series(1, 22) AS gs;
+          -- Newest report carries del_r_22 (highest ID) AND duplicate del_r_21; oldest carries del_r_01 & del_r_02.
+          INSERT INTO work_reports (
+            id, user_id, project_name, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          )
+          SELECT
+            'wr_ord_' || LPAD(gs::text, 2, '0'),
+            'user-d',
+            'ord-proj',
+            'task_pair',
+            'task_result',
+            'success',
+            'Order Report ' || gs,
+            '',
+            '{}',
+            CASE
+              WHEN gs = 22 THEN '["del_r_22","del_r_22","del_r_21"]'
+              WHEN gs = 1 THEN '["del_r_01","del_r_22"]'
+              ELSE '["del_r_' || LPAD(gs::text, 2, '0') || '"]'
+            END,
+            '[]',
+            ${winStart} + gs * 1000,
+            ${winStart},
+            ${winStart}
+          FROM generate_series(1, 22) AS gs;
+        `]);
+        const expectedLatest20 = Array.from({ length: 20 }, (_, i) => `del_r_${String(22 - i).padStart(2, '0')}`);
+        const d1 = await generateWorkReportDigest(db, {
+          userId: 'user-d',
+          input: { period: 'custom', fromTs: winStart, toTs: winStart + 30_000 },
+        });
+        const d2 = await generateWorkReportDigest(db, {
+          userId: 'user-d',
+          input: { period: 'custom', fromTs: winStart, toTs: winStart + 30_000 },
+        });
+        expect(d1.status).toBe('ok');
+        expect(d2.status).toBe('ok');
+        if (d1.status === 'ok' && d2.status === 'ok') {
+          expect(d1.report.deliverableIds).toEqual(expectedLatest20);
+          expect(d2.report.deliverableIds).toEqual(expectedLatest20);
+          expect(d1.report.id).toBe(d2.report.id);
+          expect(d1.report.deliverableIds).not.toContain('del_r_01');
+          expect(d1.report.deliverableIds).not.toContain('del_r_02');
+        }
+
         // Concurrent dedup upsert produces exactly 1 row
         const concurrent = await Promise.all(
           Array.from({ length: 4 }, () =>
