@@ -2,8 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
-import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
+import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_DISCOVERY_NAME, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
+import {
+  AUTHORITY_DENIAL_HEADER,
+  SHARED_MACHINE_AUTHORITY_HEADER,
+  TURN_AUTHORITY_INVALIDATED_REASON,
+} from '../../shared/shared-machine-authority.js';
 import {
   WORK_REPORTS_API_PATH,
   WORK_REPORT_CATEGORIES,
@@ -20,6 +25,7 @@ import {
 } from '../../shared/work-reports.js';
 import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
+import { DaemonSharedMachineAuthorityError } from '../../src/daemon/shared-machine-authority.js';
 import { createWorkReportMcpToolHandlers } from '../../src/daemon/work-report-mcp-tools.js';
 import {
   workReportMcpDelete,
@@ -320,5 +326,177 @@ describe('work report MCP tools', () => {
   it('fails closed cleanly when daemon credentials are missing', async () => {
     const res = await workReportMcpSubmit({ title: 'No Creds' }, { endpoint: null });
     expect(res).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.IDENTITY_REJECTED });
+  });
+
+  it('forwards per-turn shared-machine authority from cronOptions across all 3 registered tools, blocks on load failure, and refreshes on 403 invalidation', async () => {
+    const seenHeaders: Array<{ method: string; url: string; authority: string | null }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (url, init) => {
+      const headers = new Headers(init?.headers);
+      const method = init?.method ?? 'GET';
+      const authority = headers.get(SHARED_MACHINE_AUTHORITY_HEADER);
+      seenHeaders.push({ method, url: String(url), authority });
+      if (method === 'POST') {
+        if (authority === 'trg_stale_token') {
+          return new Response(
+            JSON.stringify({ error: TURN_AUTHORITY_INVALIDATED_REASON }),
+            { status: 403, headers: { [AUTHORITY_DENIAL_HEADER]: TURN_AUTHORITY_INVALIDATED_REASON } },
+          );
+        }
+        return new Response(JSON.stringify({ report: sampleReport(), created: true, updated: false }), { status: 201 });
+      }
+      if (method === 'GET') {
+        return new Response(JSON.stringify({
+          items: [sampleReport()],
+          total: 1,
+          page: 1,
+          pageSize: 20,
+          counts: {
+            total: 1,
+            unread: 1,
+            needsDecision: 0,
+            todayDone: 1,
+            failedOrAttention: 0,
+            starred: 0,
+            byCategory: emptyWorkReportCategoryCounts(),
+            byProject: [],
+          },
+          groups: [],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, deleted: true }), { status: 200 });
+    });
+
+    const loadSharedMachineAuthority = vi.fn<() => Promise<string | null>>()
+      .mockResolvedValueOnce('trg_participant_post')
+      .mockResolvedValueOnce('trg_participant_get')
+      .mockResolvedValueOnce('trg_participant_delete')
+      .mockRejectedValueOnce(new DaemonSharedMachineAuthorityError('participant authority unavailable'))
+      .mockResolvedValueOnce('trg_stale_token');
+
+    const refreshSharedMachineAuthority = vi.fn(async () => ({
+      retry: true as const,
+      authority: 'trg_refreshed_token',
+    }));
+
+    const server = createMemoryMcpServer(
+      makeCaller({ isParticipantTurn: true }),
+      {
+        cronOptions: {
+          loadSharedMachineAuthority,
+          refreshSharedMachineAuthority,
+        },
+      },
+      {
+        workReportClientOptions: {
+          endpoint: ENDPOINT,
+          fetchImpl: fetchMock,
+        },
+      },
+    );
+    const client = new Client({ name: 'wr-auth-test', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const sub = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+        arguments: { title: 'Participant Report', summary: 'Scoped' },
+      });
+      expect(sub.isError).not.toBe(true);
+      expect(seenHeaders[0]).toMatchObject({ method: 'POST', authority: 'trg_participant_post' });
+
+      const lst = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.LIST,
+        arguments: { q: 'Participant' },
+      });
+      expect(lst.isError).not.toBe(true);
+      expect(seenHeaders[1]).toMatchObject({ method: 'GET', authority: 'trg_participant_get' });
+
+      const del = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.DELETE,
+        arguments: { id: 'wr-1' },
+      });
+      expect(del.isError).not.toBe(true);
+      expect(seenHeaders[2]).toMatchObject({ method: 'DELETE', authority: 'trg_participant_delete' });
+
+      // Load failure fails closed with zero HTTP request
+      const callsBeforeFail = fetchMock.mock.calls.length;
+      const failLoad = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+        arguments: { title: 'Should Not Send' },
+      });
+      expect(failLoad.isError).toBe(true);
+      expect(failLoad.structuredContent).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN });
+      expect(fetchMock.mock.calls.length).toBe(callsBeforeFail);
+
+      // 403 invalidation refreshes and retries with the NEW authority token (never falls back to owner)
+      const refreshed = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+        arguments: { title: 'Refreshed Report' },
+      });
+      expect(refreshed.isError).not.toBe(true);
+      expect(refreshSharedMachineAuthority).toHaveBeenCalledTimes(1);
+      expect(seenHeaders[3]).toMatchObject({ method: 'POST', authority: 'trg_stale_token' });
+      expect(seenHeaders[4]).toMatchObject({ method: 'POST', authority: 'trg_refreshed_token' });
+      expect(loadSharedMachineAuthority).toHaveBeenCalledTimes(5);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('returns structured VALIDATION_FAILED without hitting network for registered Client.callTool and fallbackCall schema failures', async () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const server = createMemoryMcpServer(
+      makeCaller(),
+      {},
+      {
+        workReportClientOptions: {
+          endpoint: ENDPOINT,
+          fetchImpl: fetchMock,
+        },
+      },
+    );
+    const client = new Client({ name: 'wr-validation-test', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const invalidDirectCalls: Array<{ name: string; arguments: Record<string, unknown> }> = [
+        { name: WORK_REPORT_MCP_TOOLS.SUBMIT, arguments: { title: 'x'.repeat(WORK_REPORT_LIMITS.MAX_TITLE_CHARS + 1) } },
+        { name: WORK_REPORT_MCP_TOOLS.SUBMIT, arguments: { title: 'Ok', summary: 's'.repeat(WORK_REPORT_LIMITS.MAX_SUMMARY_CHARS + 1) } },
+        { name: WORK_REPORT_MCP_TOOLS.SUBMIT, arguments: { title: 'Ok', metrics: Array.from({ length: WORK_REPORT_LIMITS.MAX_METRICS + 1 }, (_, i) => ({ label: `m${i}`, value: '1' })) } },
+        { name: WORK_REPORT_MCP_TOOLS.SUBMIT, arguments: { title: 'Ok', tags: Array.from({ length: WORK_REPORT_LIMITS.MAX_TAGS + 1 }, (_, i) => `t${i}`) } },
+        { name: WORK_REPORT_MCP_TOOLS.SUBMIT, arguments: { title: 'Ok', deliverableIds: Array.from({ length: WORK_REPORT_LIMITS.MAX_DELIVERABLE_IDS + 1 }, (_, i) => `d${i}`) } },
+        { name: WORK_REPORT_MCP_TOOLS.SUBMIT, arguments: { title: 'Ok', sessionName: 'deck_spoof_brain' } },
+        { name: WORK_REPORT_MCP_TOOLS.LIST, arguments: { pageSize: WORK_REPORT_LIMITS.MAX_PAGE_SIZE + 1 } },
+        { name: WORK_REPORT_MCP_TOOLS.DELETE, arguments: { id: '' } },
+      ];
+      for (const call of invalidDirectCalls) {
+        const res = await client.callTool(call);
+        expect(res.isError).toBe(true);
+        expect(res.structuredContent).toMatchObject({
+          status: 'error',
+          reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+        });
+      }
+
+      const fallbackRes = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: WORK_REPORT_MCP_TOOLS.SUBMIT,
+          fallbackCall: {
+            name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+            arguments: { title: 'y'.repeat(WORK_REPORT_LIMITS.MAX_TITLE_CHARS + 1) },
+          },
+        },
+      });
+      expect(fallbackRes.isError).toBe(true);
+      expect(fallbackRes.structuredContent).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
   });
 });

@@ -621,22 +621,31 @@ export function createMemoryMcpServer(
   ]);
   // Exact server-backed stores share this MCP server surface but stay outside
   // the fuzzy-memory contract list and schema firewall.
+  const sharedAuthorityOptions = {
+    ...(toolDeps.cronOptions?.loadSharedMachineAuthority
+      ? { loadSharedMachineAuthority: toolDeps.cronOptions.loadSharedMachineAuthority }
+      : {}),
+    ...(toolDeps.cronOptions?.refreshSharedMachineAuthority
+      ? { refreshSharedMachineAuthority: toolDeps.cronOptions.refreshSharedMachineAuthority }
+      : {}),
+  };
+  const fallbackLoadAuthority = exactStoreToolDeps.clientOptions?.loadSharedMachineAuthority
+    ?? toolDeps.cronOptions?.loadSharedMachineAuthority;
+  const fallbackRefreshAuthority = exactStoreToolDeps.clientOptions?.refreshSharedMachineAuthority
+    ?? toolDeps.cronOptions?.refreshSharedMachineAuthority;
+  const mergedWorkReportClientOptions = {
+    ...(fallbackLoadAuthority ? { loadSharedMachineAuthority: fallbackLoadAuthority } : {}),
+    ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
+    ...exactStoreToolDeps.workReportClientOptions,
+  };
   const effectiveExactStoreToolDeps: ExactStoreMcpToolDeps = {
     ...(toolDeps.aliasClientOptions ? { aliasClientOptions: toolDeps.aliasClientOptions } : {}),
     ...(toolDeps.voiceHotwordsClientOptions ? { voiceHotwordsClientOptions: toolDeps.voiceHotwordsClientOptions } : {}),
-    ...(toolDeps.cronOptions?.loadSharedMachineAuthority || toolDeps.cronOptions?.refreshSharedMachineAuthority
-      ? {
-          clientOptions: {
-            ...(toolDeps.cronOptions?.loadSharedMachineAuthority
-              ? { loadSharedMachineAuthority: toolDeps.cronOptions.loadSharedMachineAuthority }
-              : {}),
-            ...(toolDeps.cronOptions?.refreshSharedMachineAuthority
-              ? { refreshSharedMachineAuthority: toolDeps.cronOptions.refreshSharedMachineAuthority }
-              : {}),
-          },
-        }
-      : {}),
+    ...(Object.keys(sharedAuthorityOptions).length > 0 ? { clientOptions: sharedAuthorityOptions } : {}),
     ...exactStoreToolDeps,
+    ...(Object.keys(mergedWorkReportClientOptions).length > 0
+      ? { workReportClientOptions: mergedWorkReportClientOptions }
+      : {}),
   };
   for (const [name, tool] of registerAliasMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMessagePinMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
