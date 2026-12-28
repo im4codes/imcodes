@@ -1,6 +1,7 @@
-import { copyFile, link, mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { copyFile, link, mkdir, mkdtemp, rm, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, extname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import {
   COLLAB_ATTACHMENT_RELAY_LIMITS,
   scanTaggedAttachmentReferences,
@@ -11,6 +12,13 @@ import {
 } from '../../shared/cross-server-collab.js';
 import { sanitizeUploadFilename } from '../../shared/upload-filename.js';
 import { expandFilePreviewPath } from './file-preview-path-policy.js';
+import {
+  createDirectUploadFilename,
+  ensureUploadDirectory,
+  finalizeDirectUploadedFile,
+  initFileTransfer,
+  resolveUploadPathForName,
+} from './file-transfer-handler.js';
 import { classifyAuthorityDenial, MachineControlPlaneError } from './machine-exec-client.js';
 import { resolveReadableRegularFile, sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
 import { withSharedMachineAuthorityRetry, type RefreshSharedMachineAuthorityFn } from './shared-machine-authority.js';
@@ -132,6 +140,10 @@ export async function buildLocalMessageWithFiles(
   files: readonly string[] | undefined,
   allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>,
   maxFiles = COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE,
+  options?: {
+    sessionName?: string;
+    createLocalAlias?: (canonicalPath: string, sessionName?: string) => Promise<string>;
+  },
 ): Promise<{ message: string; failed: CollabFailedAttachment[] }> {
   const rawFiles = Array.isArray(files)
     ? files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map((entry) => entry.trim())
@@ -184,14 +196,25 @@ export async function buildLocalMessageWithFiles(
       failed.push({ sourcePath: rawFile, reason: 'max_files_exceeded' });
       continue;
     }
-    if (UNREPRESENTABLE_TAG_CHARS_RE.test(checked.path)) {
-      failed.push({ sourcePath: rawFile, reason: 'local_path_unrepresentable' });
-      continue;
+    let tagPath = checked.path;
+    if (UNREPRESENTABLE_TAG_CHARS_RE.test(tagPath)) {
+      const createAlias = options?.createLocalAlias ?? defaultCreateManagedLocalAlias;
+      try {
+        const aliasPath = (await createAlias(checked.path, options?.sessionName)).trim();
+        if (!aliasPath || UNREPRESENTABLE_TAG_CHARS_RE.test(aliasPath)) {
+          failed.push({ sourcePath: rawFile, reason: 'local_path_unrepresentable' });
+          continue;
+        }
+        tagPath = aliasPath;
+      } catch (err) {
+        failed.push({ sourcePath: rawFile, reason: sanitizeFailureReason(err) });
+        continue;
+      }
     }
     seenCanonical.add(checked.path);
     acceptedCount += 1;
     maxSeq += 1;
-    prependedTags.push(`#${maxSeq}:(${checked.path})`);
+    prependedTags.push(`#${maxSeq}:(${tagPath})`);
   }
 
   if (prependedTags.length === 0) {
@@ -246,6 +269,58 @@ function buildParenSafeBasename(filePath: string): string {
   return UNREPRESENTABLE_TAG_CHARS_RE.test(candidate)
     ? candidate.replace(/[()\r\n]+/g, '_')
     : candidate;
+}
+
+/**
+ * Create a paren/newline-safe local alias inside the managed upload directory
+ * (hardlink preferred, copy fallback across filesystems) and register it via
+ * `finalizeDirectUploadedFile` so host/same-server consumers can read it under
+ * the normal upload TTL lifecycle without deleting it on return.
+ */
+async function defaultCreateManagedLocalAlias(
+  canonicalPath: string,
+  sessionName?: string,
+): Promise<string> {
+  await initFileTransfer();
+  const root = await ensureUploadDirectory();
+  const safeName = buildParenSafeBasename(canonicalPath);
+  const storageId = createDirectUploadFilename(safeName);
+  const dest = resolveUploadPathForName(storageId, safeName, root);
+  if (UNREPRESENTABLE_TAG_CHARS_RE.test(dest)) {
+    throw new Error('local_path_unrepresentable');
+  }
+  await mkdir(dirname(dest), { recursive: true });
+  let created = false;
+  try {
+    try {
+      await link(canonicalPath, dest);
+    } catch {
+      await copyFile(canonicalPath, dest);
+    }
+    created = true;
+    const st = await stat(dest);
+    const clientUploadId = createHash('sha256')
+      .update(JSON.stringify(['qc_local_alias', canonicalPath, storageId, st.size, st.mtimeMs]))
+      .digest('base64url');
+    const attachment = await finalizeDirectUploadedFile({
+      clientUploadId,
+      filename: storageId,
+      originalName: safeName,
+      resolved: dest,
+      size: st.size,
+      ...(sessionName ? { sessionName } : {}),
+    });
+    const finalPath = attachment.daemonPath?.trim() || dest;
+    if (UNREPRESENTABLE_TAG_CHARS_RE.test(finalPath)) {
+      throw new Error('local_path_unrepresentable');
+    }
+    return finalPath;
+  } catch (err) {
+    if (created) {
+      await unlink(dest).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 /**

@@ -8979,6 +8979,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                   message,
                   files,
                   daemonDeps.allowedFileCheck,
+                  undefined,
+                  { sessionName: caller.sessionName },
                 );
                 if (collabUtf8ByteLength(localRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
                   return error(
@@ -8987,8 +8989,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                   );
                 }
                 hostMessage = localRes.message;
-                if (remoteServerIds.size === 0 && localRes.failed.length > 0) {
-                  failedAttachments = localRes.failed;
+                if (localRes.failed.length > 0) {
+                  failedAttachments = failedAttachments.concat(localRes.failed);
                 }
               }
               if (remoteServerIds.size > 0) {
@@ -9023,7 +9025,11 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                   }
                   nextBodyByServer[remoteServerId] = relayRes.message;
                   relayedAttachments = relayedAttachments.concat(relayRes.relayed);
-                  failedAttachments = failedAttachments.concat(relayRes.failed);
+                  for (const entry of relayRes.failed) {
+                    if (!failedAttachments.some((prev) => prev.sourcePath === entry.sourcePath && prev.reason === entry.reason)) {
+                      failedAttachments.push(entry);
+                    }
+                  }
                 }
                 if (Object.keys(nextBodyByServer).length > 0) {
                   bodyByServer = nextBodyByServer;

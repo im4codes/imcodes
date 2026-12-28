@@ -206,7 +206,8 @@ async function uploadMultipartPartsToR2(params: {
                 break;
               }
               if (isForbiddenResponse(putRes)) {
-                const err = buildForbiddenError('r2 relay part PUT rejected: ', await readJsonSafe(putRes), putRes);
+                const err = buildForbiddenError('r2 relay part PUT rejected: ', {}, putRes);
+                void putRes.body?.cancel?.().catch(() => {});
                 forbiddenError = err;
                 batchAbort.abort(err);
                 throw err;
@@ -323,7 +324,9 @@ export async function trySendFileViaR2Relay(params: {
         makeBoundedSignal(auth.signal, Math.max(auth.timeoutMs, R2_RELAY_LIMITS.PART_STALL_TIMEOUT_MS)),
       );
       if (isForbiddenResponse(putRes)) {
-        throw buildForbiddenError('r2 relay PUT rejected: ', await readJsonSafe(putRes), putRes);
+        const err = buildForbiddenError('r2 relay PUT rejected: ', {}, putRes);
+        void putRes.body?.cancel?.().catch(() => {});
+        throw err;
       }
       if (!putRes.ok) {
         return { kind: 'failed', reason: `r2 relay PUT failed: http_${putRes.status}` };
@@ -449,7 +452,9 @@ async function streamR2UrlToTempFile(params: {
     signal: makeBoundedSignal(params.signal, params.timeoutMs),
   });
   if (isForbiddenResponse(res)) {
-    throw buildForbiddenError('r2 relay GET rejected: ', await readJsonSafe(res), res);
+    const err = buildForbiddenError('r2 relay GET rejected: ', {}, res);
+    void res.body?.cancel?.().catch(() => {});
+    throw err;
   }
   if (!res.ok || !res.body) {
     throw new Error(`r2_get_http_${res.status}`);

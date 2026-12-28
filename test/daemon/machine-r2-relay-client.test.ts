@@ -552,4 +552,171 @@ describe('machine-file-client Tier 2 R2 relay & allowHttpRelay guard', () => {
     await expect(access(dest)).rejects.toThrow();
     await expect(access(`${dest}.part`)).rejects.toThrow();
   });
+
+  it('sendFileToMachine aborts multipart immediately when 403 headers arrive even if body stalls and another part finishes (part 4 never starts)', async () => {
+    const bigFile = join(dir, 'big-stalled-403.bin');
+    const totalSize = 16 * 1024 * 1024;
+    const partSize = 5 * 1024 * 1024;
+    await writeFile(bigFile, '');
+    await truncate(bigFile, totalSize);
+
+    const calls: Array<{ url: string; method: string }> = [];
+    const partPutAttempts = new Map<number, number>();
+    let cancelled403Body = false;
+    let notifyPart1HeadersReturned!: () => void;
+    const part1HeadersReturned = new Promise<void>((resolve) => {
+      notifyPart1HeadersReturned = resolve;
+    });
+    let notifyPart2And3Started!: () => void;
+    const part2And3Started = new Promise<void>((resolve) => {
+      notifyPart2And3Started = resolve;
+    });
+
+    const stalledForbiddenResponse = () => new Response(new ReadableStream({
+      cancel() {
+        cancelled403Body = true;
+      },
+      // Intentionally never enqueue/close: simulates a stalled 403 response body.
+    }), {
+      status: 403,
+      headers: { 'content-type': 'application/xml' },
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method });
+      if (url.endsWith('/api/server/srv-b/r2-relay/uploads')) {
+        return jsonResponse({
+          id: 'upl_mp_stall_403',
+          mode: 'multipart',
+          partSize,
+          totalParts: 4,
+          uploadedParts: [],
+          resumed: false,
+        });
+      }
+      if (url.endsWith('/api/server/srv-b/r2-relay/uploads/upl_mp_stall_403/parts')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { partNumbers: number[] };
+        return jsonResponse({
+          parts: body.partNumbers.map((partNumber) => ({
+            partNumber,
+            url: `https://r2.example.invalid/put/stall-part-${partNumber}`,
+            contentLength: partNumber < 4 ? partSize : totalSize - partSize * 3,
+          })),
+        });
+      }
+      const partMatch = url.match(/\/put\/stall-part-(\d+)$/);
+      if (partMatch && method === 'PUT') {
+        const partNumber = Number(partMatch[1]);
+        partPutAttempts.set(partNumber, (partPutAttempts.get(partNumber) ?? 0) + 1);
+        if (partNumber === 1) {
+          await part2And3Started;
+          // Resolve response headers immediately; body stalls forever.
+          queueMicrotask(() => notifyPart1HeadersReturned());
+          return stalledForbiddenResponse();
+        }
+        if (partNumber === 2) {
+          if (partPutAttempts.has(2) && partPutAttempts.has(3)) {
+            notifyPart2And3Started();
+          }
+          // Complete cleanly right AFTER part 1's 403 response headers have arrived.
+          await part1HeadersReturned;
+          return new Response(null, { status: 200 });
+        }
+        if (partNumber === 3) {
+          if (partPutAttempts.has(2) && partPutAttempts.has(3)) {
+            notifyPart2And3Started();
+          }
+          await new Promise<void>((_resolve, reject) => {
+            if (init?.signal?.aborted) {
+              reject(init.signal.reason ?? new Error('aborted'));
+              return;
+            }
+            init?.signal?.addEventListener('abort', () => {
+              reject(init.signal?.reason ?? new Error('aborted'));
+            }, { once: true });
+          });
+        }
+        return new Response(null, { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    };
+
+    await expect(sendFileToMachine({
+      serverUrl: 'https://srv.example.invalid',
+      sourceServerId: 'srv-a',
+      sourceToken: 'tok-a',
+      targetServerId: 'srv-b',
+      sourcePath: bigFile,
+      fetchImpl,
+    })).rejects.toThrow(/403|forbidden|rejected/i);
+
+    expect(partPutAttempts.get(1)).toBe(1);
+    expect(partPutAttempts.get(4)).toBeUndefined();
+    expect(cancelled403Body).toBe(true);
+    expect(calls.some((c) => c.url.endsWith('/commit'))).toBe(false);
+    expect(calls.some((c) => c.url.endsWith('/upload'))).toBe(false);
+  });
+
+  it('single PUT and presigned GET fail immediately on 403 headers with stalled bodies', async () => {
+    let putCancelled = false;
+    const putCalls: string[] = [];
+    const putFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      putCalls.push(url);
+      if (url.endsWith('/api/server/srv-b/r2-relay/uploads')) {
+        return jsonResponse({ id: 'upl_single_stall_403', url: 'https://r2.example.invalid/put/stall-single' });
+      }
+      if (url === 'https://r2.example.invalid/put/stall-single' && init?.method === 'PUT') {
+        return new Response(new ReadableStream({
+          cancel() { putCancelled = true; },
+        }), { status: 403, headers: { 'content-type': 'application/xml' } });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    await expect(sendFileToMachine({
+      serverUrl: 'https://srv.example.invalid',
+      sourceServerId: 'srv-a',
+      sourceToken: 'tok-a',
+      targetServerId: 'srv-b',
+      sourcePath: sourceFile,
+      fetchImpl: putFetch,
+    })).rejects.toThrow(/403|forbidden|rejected/i);
+    expect(putCancelled).toBe(true);
+    expect(putCalls.some((u) => u.endsWith('/upload'))).toBe(false);
+
+    let getCancelled = false;
+    const dest = join(dir, 'stall-get-403.txt');
+    const getCalls: string[] = [];
+    const getFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      getCalls.push(url);
+      if (url.endsWith('/api/server/srv-a/r2-relay/downloads/att_stall_403')) {
+        return ndjsonResponse([{ phase: 'ready', url: 'https://r2.example.invalid/get/stall-403' }]);
+      }
+      if (url === 'https://r2.example.invalid/get/stall-403') {
+        return new Response(new ReadableStream({
+          cancel() { getCancelled = true; },
+        }), { status: 403, headers: { 'content-type': 'application/xml' } });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+
+    await expect(fetchFileFromMachine({
+      serverUrl: 'https://srv.example.invalid',
+      sourceServerId: 'srv-b',
+      sourceToken: 'tok-b',
+      targetServerId: 'srv-a',
+      sourcePath: '/host/uploads/att_stall_403/secret.txt',
+      sourceAttachmentId: 'att_stall_403',
+      destinationPath: dest,
+      fetchImpl: getFetch,
+    })).rejects.toThrow(/403|forbidden|rejected/i);
+    expect(getCancelled).toBe(true);
+    expect(getCalls.some((u) => u.endsWith('/machine-file-handle'))).toBe(false);
+    expect(getCalls.some((u) => /\/uploads\/[^/]+\/download$/.test(u))).toBe(false);
+    await expect(access(dest)).rejects.toThrow();
+  });
 });

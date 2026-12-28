@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -608,5 +608,149 @@ describe('quick-collab cross-machine attachments (allowHttpRelay=false)', () => 
     expect(missingRes.status).toBe('error');
     expect(missingRes.reason).toBe(MCP_ERROR_REASONS.MACHINE_NOT_FOUND);
     expect(missingSend).not.toHaveBeenCalled();
+  });
+
+  it('quick_collab_send creates a persistent paren-safe managed upload alias for paren+space files[] on same-server and mixed broadcasts', async () => {
+    const prevImcodesHome = process.env.IMCODES_HOME;
+    const tempHome = await mkdtemp(join(tmpdir(), 'imcodes-qc-alias-home-'));
+    const srcDir = await mkdtemp(join(tmpdir(), 'imcodes-qc-alias-src-'));
+    const parenFile = join(srcDir, 'shot (1).png');
+    await writeFile(parenFile, 'png-paren-bytes', 'utf8');
+    const srcStat = await stat(parenFile);
+    process.env.IMCODES_HOME = tempHome;
+    try {
+      const seenSameServer: Array<Record<string, unknown>> = [];
+      const sameServerHandlers = createMemoryMcpToolHandlers(
+        { sessionName: 'deck_app_brain', role: 'brain' },
+        {
+          quickCollabDeps: {
+            send: async (params) => {
+              seenSameServer.push(params as unknown as Record<string, unknown>);
+              return { correlationId: 'qcc_alias_same', deliveryStatus: 'delivered' };
+            },
+            daemonDeps: {
+              loadCredential: async () => makeCred('srv-host'),
+              allowedFileCheck: async (p) => ({ path: p }),
+              sendFileToMachine: async () => {
+                throw new Error('must_not_transfer_same_server');
+              },
+            },
+          },
+        },
+      );
+
+      const sameRes = await sameServerHandlers.quick_collab_send({
+        targetServerId: 'srv-host',
+        targetSessionKey: 'deck_peer_brain',
+        message: 'look',
+        files: [parenFile],
+      }) as Record<string, unknown>;
+
+      expect(sameRes.status).toBe('ok');
+      expect(sameRes.failedAttachments).toBeUndefined();
+      const sameMsg = String(seenSameServer[0]?.message ?? '');
+      const sameMatch = sameMsg.match(/^#1:\(([^)\r\n]+)\)\n\nlook$/);
+      expect(sameMatch).not.toBeNull();
+      const aliasPath = sameMatch![1]!;
+      expect(aliasPath.startsWith(join(tempHome, 'uploads'))).toBe(true);
+      expect(aliasPath).not.toMatch(/[()\r\n]/);
+      expect(await readFile(aliasPath, 'utf8')).toBe('png-paren-bytes');
+      const aliasStat = await stat(aliasPath);
+      expect(aliasStat.ino).toBe(srcStat.ino);
+
+      const seenMixed: Array<Record<string, unknown>> = [];
+      const mixedHandlers = createMemoryMcpToolHandlers(
+        { sessionName: 'deck_app_brain', role: 'brain' },
+        {
+          quickCollabDeps: {
+            list: async () => ({
+              agents: [
+                {
+                  id: 'local-1',
+                  hostServerId: 'srv-host',
+                  hostSessionKey: 'deck_app_brain',
+                  targetServerId: 'srv-host',
+                  targetSessionKey: 'deck_local_brain',
+                  targetKind: 'main' as const,
+                  effectiveAlias: 'local',
+                  defaultName: 'local',
+                  serverName: 'host',
+                  online: true,
+                  missing: false,
+                  sortOrder: 0,
+                },
+                {
+                  id: 'remote-1',
+                  hostServerId: 'srv-host',
+                  hostSessionKey: 'deck_app_brain',
+                  targetServerId: 'srv-r1',
+                  targetSessionKey: 'deck_r1_brain',
+                  targetKind: 'main' as const,
+                  effectiveAlias: 'r1',
+                  defaultName: 'r1',
+                  serverName: 'r1',
+                  online: true,
+                  missing: false,
+                  sortOrder: 1,
+                },
+              ],
+            }),
+            send: async (params) => {
+              seenMixed.push(params as unknown as Record<string, unknown>);
+              return { correlationId: 'qcc_alias_mixed', deliveryStatus: 'delivered' };
+            },
+            daemonDeps: {
+              loadCredential: async () => makeCred('srv-host'),
+              allowedFileCheck: async (p) => ({ path: p }),
+              sendFileToMachine: async () => ({
+                size: 15,
+                attachmentId: 'att_remote_paren',
+                transport: 'r2_relay',
+                remotePath: '/remote/shot_1.png',
+              }),
+            },
+          },
+        },
+      );
+
+      const mixedRes = await mixedHandlers.quick_collab_send({
+        all: true,
+        message: 'Please review',
+        files: [parenFile],
+      }) as Record<string, unknown>;
+
+      expect(mixedRes.status).toBe('ok');
+      expect(mixedRes.failedAttachments).toBeUndefined();
+      const mixedCall = seenMixed[0]!;
+      const mixedHostMsg = String(mixedCall.message ?? '');
+      const mixedMatch = mixedHostMsg.match(/^#1:\(([^)\r\n]+)\)\n\nPlease review$/);
+      expect(mixedMatch).not.toBeNull();
+      expect(await readFile(mixedMatch![1]!, 'utf8')).toBe('png-paren-bytes');
+      expect((mixedCall.bodyByServer as Record<string, string>)['srv-r1']).toBe('#1:(/remote/shot_1.png)\n\nPlease review');
+
+      // Mixed broadcast must preserve local failures even when remote relay succeeds.
+      const parenHome = await mkdtemp(join(tmpdir(), 'imcodes-qc-paren(home)-'));
+      process.env.IMCODES_HOME = parenHome;
+      try {
+        const preservedRes = await mixedHandlers.quick_collab_send({
+          all: true,
+          message: 'Please review',
+          files: [parenFile],
+        }) as Record<string, unknown>;
+
+        expect(preservedRes.status).toBe('ok');
+        expect((preservedRes.relayedAttachments as Array<unknown>)?.length).toBe(1);
+        expect(preservedRes.failedAttachments).toEqual([
+          { sourcePath: parenFile, reason: 'local_path_unrepresentable' },
+        ]);
+      } finally {
+        await rm(parenHome, { recursive: true, force: true });
+      }
+    } finally {
+      if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevImcodesHome;
+      await rm(tempHome, { recursive: true, force: true });
+      await rm(srcDir, { recursive: true, force: true });
+    }
   });
 });
