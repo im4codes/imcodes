@@ -5,6 +5,7 @@ import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
 import { DELIVERABLE_MCP_TOOL_NAME_LIST } from './deliverables.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from './work-reports.js';
+import { WORK_PLAN_MCP_TOOL_NAME_LIST } from './work-plans.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
@@ -130,6 +131,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     aliases: Object.freeze(['work report', 'work reports', 'work-reports', '工作汇报', '汇报', '日报', '周报']),
     summary: 'Submit, list, search, and delete structured work reports in the Work Reports Center.',
     tools: Object.freeze([...WORK_REPORT_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
+    id: 'work-plans',
+    aliases: Object.freeze(['work plan', 'work plans', 'work-plans', '工作计划', '计划']),
+    summary: 'Create, update, list, and delete structured Work Plans linked to Work Reports.',
+    tools: Object.freeze([...WORK_PLAN_MCP_TOOL_NAME_LIST]),
   }),
   Object.freeze({
     id: 'aliases-pins',

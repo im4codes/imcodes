@@ -145,6 +145,7 @@ import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
 import { deliverablesRoutes } from './routes/deliverables.js';
 import { createWorkReportsRoutes } from './routes/work-reports.js';
+import { workPlansRoutes } from './routes/work-plans.js';
 import { capabilityRoutes } from './routes/capabilities.js';
 import { memoryRoutes } from './routes/memory.js';
 import { mcpExtensionsRoutes } from './routes/mcp-extensions.js';
@@ -1140,6 +1141,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   });
   app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
   app.route('/api', createWorkReportsRoutes(cloudDocStorage));
+  app.route('/api', workPlansRoutes);
   app.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { hub: activeHub }));
   app.route('/collabora/browser', createCollaboraBrowserProxyRoutes());
   app.route('/api', documentSharingRoutes);

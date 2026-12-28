@@ -78,14 +78,15 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // 86,260 raw / 74,236 authored bytes (88,408 raw / 76,292 authored on full
 // stdio across all groups). Keep bounded reviewable headroom while leaving
 // the dynamic bootstrap ceiling unchanged.
-// Adding the 3 work-reports tools (`submit_work_report`, `list_work_reports`,
-// `delete_work_report` + group:work-reports) brings the 119-tool static_full
-// catalog to 89,683 raw / 77,383 authored bytes (dynamic bootstrap 33,288 <=
+// Adding the 4 work-plans tools (`submit_work_plan`, `update_work_plan`,
+// `list_work_plans`, `delete_work_plan` + discoverable `group:work-plans`)
+// brings the 123-tool static_full catalog to 93,997 raw / 81,329 authored bytes
+// (96,145 raw over full stdio across all groups; dynamic bootstrap 33,292 <=
 // 34,000 bytes, leaving the bootstrap ceiling unchanged). Keep bounded
-// reviewable headroom for the full surface across all groups.
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 80_500;
-// Raw = authored + the MCP SDK framing (within 93,000 bytes across all groups).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 93_000;
+// reviewable headroom for the full surface.
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 84_500;
+// Raw = authored + the MCP SDK framing (within 97,500 bytes across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 97_500;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

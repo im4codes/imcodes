@@ -28,6 +28,7 @@ import { MEMORY_MCP_ENV_KEYS, buildMemoryMcpServerEnv } from '../../shared/memor
 import { MEMORY_MCP_TOOL_NAME_LIST, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { DELIVERABLE_MCP_TOOL_NAME_LIST } from '../../shared/deliverables.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
+import { WORK_PLAN_MCP_TOOL_NAME_LIST } from '../../shared/work-plans.js';
 import { ALIAS_MCP_TOOLS } from '../../shared/alias-types.js';
 import { MESSAGE_PIN_MCP_TOOLS } from '../../shared/message-pins.js';
 import { CAPABILITY_MCP_TOOL_NAMES } from '../../shared/capability-management.js';
@@ -662,6 +663,7 @@ describe('memory MCP stdio server', () => {
         ...Object.values(MESSAGE_PIN_MCP_TOOLS),
         ...DELIVERABLE_MCP_TOOL_NAME_LIST,
         ...WORK_REPORT_MCP_TOOL_NAME_LIST,
+        ...WORK_PLAN_MCP_TOOL_NAME_LIST,
         ...Object.values(VOICE_HOTWORDS_MCP_TOOLS),
         ...P2P_MCP_TOOL_NAME_LIST,
         ...CAPABILITY_MCP_TOOL_NAMES,

@@ -30,6 +30,7 @@ import {
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
+import { WORK_PLAN_MCP_TOOL_NAME_LIST } from '../../shared/work-plans.js';
 import {
   REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS,
   type RemoteMcpExtensionCatalogResponse,
@@ -51,7 +52,10 @@ import {
 import logger from '../util/logger.js';
 import { IMCODES_MEMORY_MCP_BACKEND_ENV } from './mcp-stdio-lifecycle.js';
 
-const WORK_REPORT_TOOL_NAME_SET: ReadonlySet<string> = new Set(WORK_REPORT_MCP_TOOL_NAME_LIST);
+const WORK_REPORT_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  ...WORK_REPORT_MCP_TOOL_NAME_LIST,
+  ...WORK_PLAN_MCP_TOOL_NAME_LIST,
+]);
 
 const REMOTE_INVOCATION_LOCK_SYMBOL = Symbol('imcodesRemoteInvocationLock');
 const REMOTE_INVOCATION_LOCK_SKIP_SYMBOLS: ReadonlySet<symbol> = new Set([REMOTE_INVOCATION_LOCK_SYMBOL]);
