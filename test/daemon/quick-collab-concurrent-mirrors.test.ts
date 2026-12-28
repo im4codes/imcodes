@@ -351,6 +351,34 @@ describe('Quick-Collab concurrent mirrors & loop-free self-host wakeups', () => 
         { messageId: 'qcm_rt_m2', replyText: 'answer for mixed' },
       ]);
       expect(getPendingQuickCollabMirrorCount(sessionKey)).toBe(0);
+
+      // 3) final:true assistant.text followed by empty onComplete MUST still mirror the finalized reply
+      //    while ignoring streaming/automation/memoryExcluded assistant.text events.
+      mirrorCalls.length = 0;
+      const idEmpty = quickCollabDispatchMessageId('qcm_rt_empty_comp');
+      registerWaitingQuickCollabMirror(sessionKey, idEmpty, makeMirror('qcm_rt_empty_comp'), 30_050);
+      expect(rt.send('msg empty completion', idEmpty)).toBe('sent');
+      handleQuickCollabTimelineEvent({
+        sessionId: sessionKey,
+        type: 'assistant.text',
+        payload: { text: 'streaming partial', streaming: true },
+      } as any, hookDeps);
+      handleQuickCollabTimelineEvent({
+        sessionId: sessionKey,
+        type: 'assistant.text',
+        payload: { text: 'already finalized', streaming: false },
+      } as any, hookDeps);
+      handleQuickCollabTimelineEvent({
+        sessionId: sessionKey,
+        type: 'assistant.text',
+        payload: { text: 'automation noise', streaming: false, automation: true },
+      } as any, hookDeps);
+      onCompleteCb!(providerSessionId, { id: 'asst-empty', role: 'assistant', content: '', timestamp: 30_060 });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(mirrorCalls).toEqual([
+        { messageId: 'qcm_rt_empty_comp', replyText: 'already finalized' },
+      ]);
+      expect(getPendingQuickCollabMirrorCount(sessionKey)).toBe(0);
     } finally {
       await rt.kill().catch(() => {});
     }

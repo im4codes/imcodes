@@ -3176,5 +3176,97 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(lateBeta).toHaveLength(1);
     expect(lateBeta[0].message.batchId).toBe(`host-relay:${betaMsg.messageId}`);
     expect(lateBeta[0].message.body).toBe('beta late after partial timeout');
+
+    // 4. Fault injection: if inserting the host-relay row fails inside /mirror-reply, the entire
+    //    transaction rolls back (source row stays un-mirrored) so retry creates exactly ONE host relay row.
+    const faultSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'fault injection late reply',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' }],
+      }),
+    });
+    const faultJson = (await faultSend.json()) as any;
+    const faultMsgId = faultJson.results[0].messageId;
+    for (const m of fake.messages) {
+      if (m.batch_id === faultJson.batchId) {
+        m.fan_in_flushed_at = 5_000;
+      }
+    }
+
+    const origTransaction = fake.db.transaction;
+    const origQueryOne = fake.db.queryOne;
+    let shouldFailHostRelayInsert = true;
+    (fake.db as any).transaction = async (fn: (tx: any) => Promise<any>) => {
+      const snapshot = fake.messages.map((m) => ({ ...m }));
+      try {
+        return await fn(fake.db);
+      } catch (err) {
+        fake.messages.splice(0, fake.messages.length, ...snapshot);
+        throw err;
+      }
+    };
+    (fake.db as any).queryOne = async (sql: string, params: unknown[] = []) => {
+      if (
+        shouldFailHostRelayInsert
+        && sql.includes('INSERT INTO quick_collab_messages')
+        && params[3] === `host-relay:${faultMsgId}`
+      ) {
+        shouldFailHostRelayInsert = false;
+        throw new Error('simulated host-relay insert failure');
+      }
+      return origQueryOne.call(fake.db, sql, params);
+    };
+
+    try {
+      framesByServer.clear();
+      const failedAttempt = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+        method: 'POST',
+        headers: daemonHeaders('srv-1', 'tok-srv-1'),
+        body: JSON.stringify({
+          messageId: faultMsgId,
+          correlationId: faultJson.correlationId,
+          originServerId: 'srv-1',
+          originSessionKey: 'deck_cd_brain',
+          fromServerId: 'srv-1',
+          fromSessionKey: 'deck_sub_sub1',
+          replyText: 'late reply surviving tx rollback',
+          hopCount: 1,
+        }),
+      });
+      expect(failedAttempt.status).toBe(500);
+      const rolledBackSource = fake.messages.find((m) => m.id === faultMsgId)!;
+      expect(rolledBackSource.mirrored_at).toBeNull();
+      expect(rolledBackSource.reply_text).toBeNull();
+      expect(fake.messages.filter((m) => m.batch_id === `host-relay:${faultMsgId}`)).toHaveLength(0);
+
+      // Retry succeeds cleanly and produces EXACTLY ONE host-relay row
+      const retryAttempt = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+        method: 'POST',
+        headers: daemonHeaders('srv-1', 'tok-srv-1'),
+        body: JSON.stringify({
+          messageId: faultMsgId,
+          correlationId: faultJson.correlationId,
+          originServerId: 'srv-1',
+          originSessionKey: 'deck_cd_brain',
+          fromServerId: 'srv-1',
+          fromSessionKey: 'deck_sub_sub1',
+          replyText: 'late reply surviving tx rollback',
+          hopCount: 1,
+        }),
+      });
+      expect(retryAttempt.status).toBe(200);
+      expect(fake.messages.filter((m) => m.batch_id === `host-relay:${faultMsgId}`)).toHaveLength(1);
+      const retriedDelivers = (framesByServer.get('srv-1') ?? []).filter(
+        (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.batchId === `host-relay:${faultMsgId}`,
+      );
+      expect(retriedDelivers).toHaveLength(1);
+    } finally {
+      (fake.db as any).transaction = origTransaction;
+      (fake.db as any).queryOne = origQueryOne;
+    }
   });
 });

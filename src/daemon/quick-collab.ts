@@ -693,10 +693,11 @@ export function settleQuickCollabMirrorBatch(
     }
   }
 
-  const trimmed = finalReplyText.trim();
-  if (trimmed) {
-    for (const entry of toSend) {
-      void sendMirrorReplyAsync(entry, trimmed, deps);
+  const completionText = finalReplyText.trim();
+  for (const entry of toSend) {
+    const replyToSend = completionText || entry.latestReplyText.trim();
+    if (replyToSend) {
+      void sendMirrorReplyAsync(entry, replyToSend, deps);
     }
   }
   return toSend.length;
@@ -722,8 +723,9 @@ export function handleQuickCollabTimelineEvent(
   }
 
   // TransportSessionRuntime binds and settles mirrors atomically on exact turn boundaries
-  // (immune to mixed batches and idle-less back-to-back turns).
-  if (transportManagedSessions.has(event.sessionId)) {
+  // (immune to mixed batches and idle-less back-to-back turns), while still capturing
+  // finalized non-streaming assistant.text so empty onComplete after final:true preserves the reply.
+  if (transportManagedSessions.has(event.sessionId) && event.type !== 'assistant.text') {
     return;
   }
 
