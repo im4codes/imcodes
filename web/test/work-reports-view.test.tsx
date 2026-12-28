@@ -51,6 +51,10 @@ import {
   getWorkReportsBadgeState,
   setWorkReportsAuthScope,
 } from '../src/work-reports-store.js';
+import {
+  listTodayDoneWorkReportIdsForExport,
+  listTodayDoneWorkReports,
+} from '../src/api/work-reports.js';
 import { configureApiKey } from '../src/api.js';
 import { subscribeDeliverableOpenRemote } from '../src/deliverable-navigation.js';
 
@@ -687,6 +691,187 @@ describe('Work Reports Center', () => {
     });
     expect(urls.some((u) => u.includes('outcome=success') && u.includes('fromTs='))).toBe(true);
     expect(urls.some((u) => u.includes('outcome=partial') && u.includes('fromTs='))).toBe(true);
+  });
+
+  it('paginates todayDone accurately at page 6 (120 items) with constant pageSize and exports up to 200 ids', async () => {
+    const now = Date.now();
+    const successRows = Array.from({ length: 120 }, (_, i) => makeReport({
+      id: `wr_s_${String(i).padStart(3, '0')}`,
+      outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+      reportedAt: now - i * 1000,
+    }));
+    const seenPageSizes: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      const outcome = url.searchParams.get('outcome');
+      const page = Number(url.searchParams.get('page') ?? '1');
+      const pageSize = Number(url.searchParams.get('pageSize') ?? '20');
+      seenPageSizes.push(pageSize);
+      const source = outcome === 'success' ? successRows : [];
+      const offset = (page - 1) * pageSize;
+      return jsonResponse({
+        items: source.slice(offset, offset + pageSize),
+        total: source.length,
+        page,
+        pageSize,
+        counts: makeCounts({ todayDone: 120 }),
+        groups: [],
+      });
+    }));
+
+    const page6 = await listTodayDoneWorkReports({}, 6, 20);
+    expect(page6.total).toBe(120);
+    expect(page6.items).toHaveLength(20);
+    expect(page6.items[0]!.id).toBe('wr_s_100');
+    expect(page6.items[19]!.id).toBe('wr_s_119');
+    expect(new Set(seenPageSizes)).toEqual(new Set([100]));
+
+    // 140 success + 100 partial -> export returns full 200 ids (never capped at 100)
+    const expSuccess = Array.from({ length: 140 }, (_, i) => makeReport({
+      id: `wr_es_${String(i).padStart(3, '0')}`,
+      outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+      reportedAt: now - i * 2000,
+    }));
+    const expPartial = Array.from({ length: 100 }, (_, i) => makeReport({
+      id: `wr_ep_${String(i).padStart(3, '0')}`,
+      outcome: WORK_REPORT_OUTCOMES.PARTIAL,
+      reportedAt: now - (i * 2000 + 1000),
+    }));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      const outcome = url.searchParams.get('outcome');
+      const page = Number(url.searchParams.get('page') ?? '1');
+      const pageSize = Number(url.searchParams.get('pageSize') ?? '20');
+      const source = outcome === 'success' ? expSuccess : expPartial;
+      const offset = (page - 1) * pageSize;
+      return jsonResponse({
+        items: source.slice(offset, offset + pageSize),
+        total: source.length,
+        page,
+        pageSize,
+        counts: makeCounts({ todayDone: 240 }),
+        groups: [],
+      });
+    }));
+
+    const exportIds = await listTodayDoneWorkReportIdsForExport({}, 200);
+    expect(exportIds).toHaveLength(200);
+    expect(new Set(exportIds).size).toBe(200);
+    expect(exportIds[0]).toBe('wr_es_000');
+    expect(exportIds[1]).toBe('wr_ep_000');
+  });
+
+  it('blocks empty todayDone exports and splits todayDone batch-read strictly into success/partial with partial-failure handling', async () => {
+    const failedRow = makeReport({
+      id: 'wr_only_fail',
+      outcome: WORK_REPORT_OUTCOMES.FAILED,
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD,
+    });
+    const exportRequests: string[] = [];
+    const batchReadBodies: Array<Record<string, unknown>> = [];
+    let partialBatchShouldFail = true;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/export?') || url.includes('/export-cloud-doc')) {
+        exportRequests.push(url);
+        return jsonResponse({ docId: 'unexpected' });
+      }
+      if (url.includes('/batch-read') && method === 'POST') {
+        const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+        batchReadBodies.push(parsed);
+        const f = parsed.filter as Record<string, unknown> | undefined;
+        if (partialBatchShouldFail && f?.outcome === 'partial') {
+          return jsonResponse({ error: 'partial_failed' }, 500);
+        }
+        return jsonResponse({ updatedCount: 3 });
+      }
+      if (url.includes('outcome=success') || url.includes('outcome=partial')) {
+        return jsonResponse({ items: [], total: 0, page: 1, pageSize: 20, counts: makeCounts({ unread: 1, todayDone: 0 }), groups: [] });
+      }
+      return jsonResponse({ items: [failedRow], total: 1, page: 1, pageSize: 20, counts: makeCounts({ unread: 1, todayDone: 0 }), groups: [] });
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} />);
+    await screen.findByTestId('work-report-card-wr_only_fail');
+
+    fireEvent.click(screen.getByTestId('work-reports-kpi-todayDone'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-reports-empty')).toBeTruthy();
+    });
+
+    // Empty todayDone must NOT call either export endpoint (otherwise server dumps full history).
+    fireEvent.click(screen.getByTestId('work-reports-export-md'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-reports-notice').textContent).toContain('No work reports match');
+    });
+    expect(exportRequests).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId('work-reports-export-cloud-doc'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-reports-notice').textContent).toContain('No work reports match');
+    });
+    expect(exportRequests).toHaveLength(0);
+
+    // Batch-read under todayDone sends separate success & partial requests (never bare fromTs),
+    // and reports partial failure honestly while preserving fulfilled updatedCount.
+    fireEvent.click(screen.getByTestId('work-reports-batch-read'));
+    await waitFor(() => {
+      expect(batchReadBodies).toHaveLength(2);
+    });
+    const outcomes = batchReadBodies.map((b) => (b.filter as Record<string, unknown> | undefined)?.outcome).sort();
+    expect(outcomes).toEqual(['partial', 'success']);
+    await waitFor(() => {
+      const noticeText = screen.getByTestId('work-reports-notice').textContent ?? '';
+      expect(noticeText).toContain('3');
+      expect(screen.getByTestId('work-reports-notice').classList.contains('is-error')).toBe(true);
+    });
+  });
+
+  it('aborts todayDone export when account scope changes while resolving ids', async () => {
+    setWorkReportsAuthScope({ userId: 'u1', baseUrl: 'http://localhost' });
+    let resolveIds!: (res: Response) => void;
+    const exportRequests: string[] = [];
+    let isExportResolvePhase = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/export?') || url.includes('/export-cloud-doc')) {
+        exportRequests.push(url);
+        return jsonResponse({ docId: 'should-not-run' });
+      }
+      if (isExportResolvePhase && (url.includes('outcome=success') || url.includes('outcome=partial'))) {
+        return new Promise<Response>((resolve) => {
+          resolveIds = resolve;
+        });
+      }
+      if (url.includes('outcome=success')) {
+        return jsonResponse({ items: [makeReport({ id: 'wr_exp_1', outcome: WORK_REPORT_OUTCOMES.SUCCESS })], total: 1, page: 1, pageSize: 20, counts: makeCounts(), groups: [] });
+      }
+      if (url.includes('outcome=partial')) {
+        return jsonResponse({ items: [], total: 0, page: 1, pageSize: 20, counts: makeCounts(), groups: [] });
+      }
+      return jsonResponse({ items: [makeReport({ id: 'wr_exp_1' })], total: 1, page: 1, pageSize: 20, counts: makeCounts(), groups: [] });
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} />);
+    await screen.findByTestId('work-report-card-wr_exp_1');
+    fireEvent.click(screen.getByTestId('work-reports-kpi-todayDone'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-report-card-wr_exp_1')).toBeTruthy();
+    });
+
+    isExportResolvePhase = true;
+    fireEvent.click(screen.getByTestId('work-reports-export-md'));
+    // Switch account while export IDs are still resolving.
+    setWorkReportsAuthScope({ userId: 'u2', baseUrl: 'http://localhost' });
+    await act(async () => {
+      resolveIds?.(jsonResponse({ items: [makeReport({ id: 'wr_exp_1' })], total: 1, page: 1, pageSize: 100, counts: makeCounts(), groups: [] }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(exportRequests).toHaveLength(0);
   });
 
   it('drops stale in-flight mine responses so they never overwrite a new account badge or newer list', async () => {

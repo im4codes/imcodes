@@ -5,6 +5,7 @@ import {
   WORK_REPORT_CATEGORY_LIST,
   WORK_REPORT_DIGEST_PERIODS,
   WORK_REPORT_LIMITS,
+  WORK_REPORT_OUTCOMES,
   WORK_REPORT_REVIEW_STATUSES,
   WORK_REPORT_VIEW_SCOPES,
   computeLocalDayStartMs,
@@ -30,6 +31,7 @@ import {
   exportWorkReportsToCloudDoc,
   generateWorkReportDigest,
   getLocalTzOffsetMinutes,
+  listTodayDoneWorkReportIdsForExport,
   listTodayDoneWorkReports,
   listWorkReports,
   updateWorkReport,
@@ -370,6 +372,45 @@ export function WorkReportsView({
     setNotice(null);
     try {
       const filter = buildActiveFilter();
+      if (todayDoneOnly) {
+        const baseFilter = { ...filter };
+        delete baseFilter.outcome;
+        const results = await Promise.allSettled([
+          batchMarkWorkReportsRead({ filter: { ...baseFilter, outcome: WORK_REPORT_OUTCOMES.SUCCESS } }),
+          batchMarkWorkReportsRead({ filter: { ...baseFilter, outcome: WORK_REPORT_OUTCOMES.PARTIAL } }),
+        ]);
+        if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
+        let updatedCount = 0;
+        let failureCount = 0;
+        let firstError: string | null = null;
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            updatedCount += r.value.updatedCount;
+          } else {
+            failureCount += 1;
+            if (!firstError) {
+              firstError = r.reason instanceof Error && r.reason.message
+                ? r.reason.message
+                : t('workReports.actionFailed');
+            }
+          }
+        }
+        if (failureCount === results.length) {
+          setNotice({ kind: 'error', text: firstError ?? t('workReports.actionFailed') });
+          return;
+        }
+        if (failureCount > 0) {
+          setNotice({
+            kind: 'error',
+            text: `${t('workReports.batchReadDone', { count: updatedCount })} (${firstError ?? t('workReports.actionFailed')})`,
+          });
+        } else {
+          setNotice({ kind: 'ok', text: t('workReports.batchReadDone', { count: updatedCount }) });
+        }
+        notifyWorkReportsChanged();
+        triggerReload();
+        return;
+      }
       const res = await batchMarkWorkReportsRead({ filter });
       if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
       setNotice({ kind: 'ok', text: t('workReports.batchReadDone', { count: res.updatedCount }) });
@@ -423,10 +464,10 @@ export function WorkReportsView({
     if (!todayDoneOnly) {
       return { filter };
     }
-    const res = await listTodayDoneWorkReports(filter, 1, WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS);
+    const ids = await listTodayDoneWorkReportIdsForExport(filter, WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS);
     return {
       filter: { scope: filter.scope, ...(filter.groupId ? { groupId: filter.groupId } : {}) },
-      ids: res.items.map((it) => it.id),
+      ids,
     };
   };
 
@@ -436,6 +477,11 @@ export function WorkReportsView({
     setNotice(null);
     try {
       const payload = await resolveExportPayload();
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
+      if (payload.ids !== undefined && payload.ids.length === 0) {
+        setNotice({ kind: 'error', text: t('workReports.emptyFiltered') });
+        return;
+      }
       await downloadWorkReportsMarkdown({
         filter: payload.filter,
         ...(payload.ids ? { ids: payload.ids } : {}),
@@ -458,6 +504,11 @@ export function WorkReportsView({
     setNotice(null);
     try {
       const payload = await resolveExportPayload();
+      if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
+      if (payload.ids !== undefined && payload.ids.length === 0) {
+        setNotice({ kind: 'error', text: t('workReports.emptyFiltered') });
+        return;
+      }
       const res = await exportWorkReportsToCloudDoc({
         filter: payload.filter,
         ...(payload.ids ? { reportIds: payload.ids } : {}),

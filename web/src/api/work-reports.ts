@@ -91,21 +91,23 @@ async function fetchOutcomeUpTo(
   needed: number,
 ): Promise<{ items: WorkReportRecord[]; total: number; counts: WorkReportListResponse['counts']; groups: WorkReportListResponse['groups'] }> {
   const collected: WorkReportRecord[] = [];
+  // Keep `pageSize` constant across every page so server-side OFFSET `(page - 1) * pageSize`
+  // never overlaps or skips rows when `needed` is not a multiple of MAX_PAGE_SIZE (e.g. 120 -> p1:1..100, p2:101..200).
+  const fixedPageSize = WORK_REPORT_LIMITS.MAX_PAGE_SIZE;
   let page = 1;
   let total = 0;
   let firstRes: WorkReportListResponse | null = null;
   while (collected.length < needed) {
-    const batchSize = Math.min(WORK_REPORT_LIMITS.MAX_PAGE_SIZE, Math.max(1, needed - collected.length));
     const res = await listWorkReports({
       ...baseFilter,
       outcome,
       page,
-      pageSize: batchSize,
+      pageSize: fixedPageSize,
     });
     if (!firstRes) firstRes = res;
     total = res.total;
     collected.push(...res.items);
-    if (res.items.length < batchSize || collected.length >= res.total) break;
+    if (res.items.length < fixedPageSize || collected.length >= res.total) break;
     page += 1;
   }
   return {
@@ -116,22 +118,17 @@ async function fetchOutcomeUpTo(
   };
 }
 
-/**
- * Matches server-side `counts.todayDone` semantics exactly:
- * `reportedAt >= localDayStart` AND `outcome IN ('success', 'partial')`,
- * sorted by `reportedAt DESC, id DESC` with accurate merged pagination.
- */
-export async function listTodayDoneWorkReports(
+async function fetchMergedTodayDone(
   filter: WorkReportExportFilter,
-  page: number,
-  pageSize: number,
-): Promise<WorkReportListResponse> {
+  needed: number,
+): Promise<{
+  merged: WorkReportRecord[];
+  total: number;
+  counts: WorkReportListResponse['counts'];
+  groups: WorkReportListResponse['groups'];
+}> {
   const tzOffsetMinutes = filter.tzOffsetMinutes ?? getLocalTzOffsetMinutes();
   const dayStartMs = computeLocalDayStartMs(Date.now(), tzOffsetMinutes);
-  const safePage = Math.max(1, Math.trunc(page));
-  const safePageSize = Math.min(WORK_REPORT_LIMITS.MAX_PAGE_SIZE, Math.max(1, Math.trunc(pageSize)));
-  const needed = safePage * safePageSize;
-
   const baseFilter: WorkReportListFilter = {
     ...filter,
     fromTs: dayStartMs,
@@ -151,15 +148,50 @@ export async function listTodayDoneWorkReports(
   const merged = [...byId.values()].sort((a, b) => (
     b.reportedAt !== a.reportedAt ? b.reportedAt - a.reportedAt : b.id.localeCompare(a.id)
   ));
-  const start = (safePage - 1) * safePageSize;
   return {
-    items: merged.slice(start, start + safePageSize),
+    merged,
     total: successRes.total + partialRes.total,
-    page: safePage,
-    pageSize: safePageSize,
     counts: successRes.counts,
     groups: successRes.groups,
   };
+}
+
+/**
+ * Matches server-side `counts.todayDone` semantics exactly:
+ * `reportedAt >= localDayStart` AND `outcome IN ('success', 'partial')`,
+ * sorted by `reportedAt DESC, id DESC` with accurate merged pagination.
+ */
+export async function listTodayDoneWorkReports(
+  filter: WorkReportExportFilter,
+  page: number,
+  pageSize: number,
+): Promise<WorkReportListResponse> {
+  const safePage = Math.max(1, Math.trunc(page));
+  const safePageSize = Math.min(WORK_REPORT_LIMITS.MAX_PAGE_SIZE, Math.max(1, Math.trunc(pageSize)));
+  const needed = safePage * safePageSize;
+  const { merged, total, counts, groups } = await fetchMergedTodayDone(filter, needed);
+  const start = (safePage - 1) * safePageSize;
+  return {
+    items: merged.slice(start, start + safePageSize),
+    total,
+    page: safePage,
+    pageSize: safePageSize,
+    counts,
+    groups,
+  };
+}
+
+/**
+ * Collect up to `MAX_EXPORT_REPORTS` (200) matching `todayDone` report IDs
+ * without being capped at `MAX_PAGE_SIZE` (100).
+ */
+export async function listTodayDoneWorkReportIdsForExport(
+  filter: WorkReportExportFilter,
+  limit: number = WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS,
+): Promise<string[]> {
+  const safeLimit = Math.min(WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS, Math.max(1, Math.trunc(limit)));
+  const { merged } = await fetchMergedTodayDone(filter, safeLimit);
+  return merged.slice(0, safeLimit).map((it) => it.id);
 }
 
 export async function getWorkReport(id: string): Promise<WorkReportRecord> {
