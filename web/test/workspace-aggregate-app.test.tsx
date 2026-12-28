@@ -10268,4 +10268,114 @@ describe('App Workspace Aggregate integration', () => {
       }
     }
   }, 25_000);
+
+  it('bounds mounted same-server SessionPanes in aggregate mode via LRU and trims on background-trim and memory-warning while preserving active pane', async () => {
+    const names = Array.from({ length: 6 }, (_, i) => `deck_lru_${i}_brain`);
+    srv1SessionsState.length = 0;
+    for (let i = 0; i < names.length; i += 1) {
+      srv1SessionsState.push({
+        name: names[i]!,
+        project_name: `lru${i}`,
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        label: `LRU ${i}`,
+      });
+    }
+    serverPrefs.set(WORKSPACE_AGGREGATE_PREF_KEY, JSON.stringify({
+      v: {
+        version: 1,
+        items: names.map((sessionName, idx) => ({
+          serverId: 'srv-1',
+          sessionName,
+          serverName: 'k1-srv',
+          label: `LRU ${idx}`,
+          project: `lru${idx}`,
+          agentType: 'claude-code',
+          addedAt: idx + 1,
+        })),
+      },
+      t: Date.now(),
+    }));
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    const countSrv1Panes = () => view.container.querySelectorAll('[data-server-id="srv-1"][data-testid^="session-pane-deck_lru_"]').length;
+
+    await waitFor(() => {
+      expect(view.container.querySelector(`[data-testid="session-pane-${names[0]}"]`)?.getAttribute('data-active')).toBe('true');
+    });
+    const wsBtn = await screen.findByTestId('server-icon-workspace');
+    fireEvent.click(wsBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId(`workspace-tab-server-srv-1::${names[1]}`)).toBeTruthy();
+    });
+
+    // Visit tabs 0..5 sequentially; at most 4 same-server SessionPanes stay mounted.
+    for (let i = 1; i < names.length; i += 1) {
+      fireEvent.click(screen.getByTestId(`workspace-tab-server-srv-1::${names[i]}`).closest('[role="tab"]')!);
+      await waitFor(() => {
+        expect(view.container.querySelector(`[data-testid="session-pane-${names[i]}"]`)?.getAttribute('data-active')).toBe('true');
+      });
+    }
+    await waitFor(() => {
+      expect(countSrv1Panes()).toBeLessThanOrEqual(4);
+      expect(view.container.querySelector(`[data-testid="session-pane-${names[0]}"]`)).toBeNull();
+      expect(view.container.querySelector(`[data-testid="session-pane-${names[1]}"]`)).toBeNull();
+      expect(view.container.querySelector(`[data-testid="session-pane-${names[5]}"]`)?.getAttribute('data-active')).toBe('true');
+    });
+
+    // background-trim shrinks mounted same-server panes down to at most 2 (active + 1 recent).
+    act(() => {
+      window.dispatchEvent(new CustomEvent('imcodes:background-trim'));
+    });
+    await waitFor(() => {
+      expect(countSrv1Panes()).toBeLessThanOrEqual(2);
+      expect(view.container.querySelector(`[data-testid="session-pane-${names[5]}"]`)?.getAttribute('data-active')).toBe('true');
+    });
+
+    // memory-warning shrinks mounted same-server panes to active pane only.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+    });
+    await waitFor(() => {
+      expect(countSrv1Panes()).toBe(1);
+      expect(view.container.querySelector(`[data-testid="session-pane-${names[5]}"]`)?.getAttribute('data-active')).toBe('true');
+    });
+  }, 20_000);
+
+  it('invalidates in-flight aggregate prewarm on imcodes:memory-warning so late ready callbacks never remount cross-server panes', async () => {
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_alpha_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+    });
+    const wsBtn = await screen.findByTestId('server-icon-workspace');
+    fireEvent.click(wsBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
+    });
+
+    // Fire memory-warning while aggregate prewarm for srv-2 is pending/scheduled.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+    });
+
+    // Wait past the 150ms + 120ms prewarm window and verify srv-2 stays unmounted.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    const srv2Ws = wsInstances.find((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin);
+    if (srv2Ws) {
+      act(() => {
+        srv2Ws.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      });
+    }
+    expect(view.container.querySelector('[data-testid="session-pane-deck_beta_brain"][data-server-id="srv-2"]')).toBeNull();
+    expect(view.container.querySelector('[data-testid="session-pane-deck_alpha_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+  }, 20_000);
 });

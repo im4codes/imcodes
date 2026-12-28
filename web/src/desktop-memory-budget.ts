@@ -1,4 +1,5 @@
 import { isConstrainedMobileRuntime } from './native-platform.js';
+import { isMobileDevice } from './mobile-device.js';
 
 /**
  * Desktop/PC App renderer memory budgets and pure LRU helpers.
@@ -148,10 +149,14 @@ function readDefaultBrowserMemory(): BrowserMemorySample | undefined {
   return perf?.memory;
 }
 
+function isDefaultMobileRuntime(): boolean {
+  return isConstrainedMobileRuntime() || isMobileDevice();
+}
+
 /**
  * Install the desktop browser memory watchdog emitting `imcodes:background-trim`
  * and `imcodes:memory-warning`. Complete no-op on constrained mobile runtimes
- * (WKWebView / Capacitor shells already dispatch native memory events).
+ * and mobile browsers (phones/tablets).
  */
 export function installBrowserMemoryWatchdog(options?: {
   targetWindow?: Window;
@@ -159,7 +164,7 @@ export function installBrowserMemoryWatchdog(options?: {
   readMemory?: () => BrowserMemorySample | undefined;
   now?: () => number;
 }): () => void {
-  const isMobile = options?.isMobileRuntime ?? isConstrainedMobileRuntime;
+  const isMobile = options?.isMobileRuntime ?? isDefaultMobileRuntime;
   if (isMobile()) return () => {};
   const targetWin = options?.targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
   if (!targetWin) return () => {};

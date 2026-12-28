@@ -136,6 +136,50 @@ describe('desktop-memory-budget helpers and watchdog', () => {
     }
   });
 
+  it('installBrowserMemoryWatchdog uses real default mobile classification (no-op on iPhone Safari UA) and still trims desktop browsers without performance.memory', () => {
+    vi.useFakeTimers();
+    const origUa = navigator.userAgent;
+    const origPerfMemory = (performance as Performance & { memory?: unknown }).memory;
+    const bgSpy = vi.fn();
+    const memSpy = vi.fn();
+    window.addEventListener('imcodes:background-trim', bgSpy);
+    window.addEventListener('imcodes:memory-warning', memSpy);
+    try {
+      // iPhone Safari UA: ordinary mobile browser -> MUST be a complete no-op (0 timers).
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+        configurable: true,
+      });
+      const setIntervalSpy = vi.spyOn(window, 'setInterval');
+      const disposeMobile = installBrowserMemoryWatchdog();
+      expect(setIntervalSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(BROWSER_MEMORY_PERIODIC_TRIM_INTERVAL_MS * 2);
+      expect(bgSpy).not.toHaveBeenCalled();
+      expect(memSpy).not.toHaveBeenCalled();
+      disposeMobile();
+
+      // Desktop Safari/Firefox without performance.memory -> still fires 5m periodic background-trim.
+      setIntervalSpy.mockClear();
+      Object.defineProperty(navigator, 'userAgent', {
+        value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+        configurable: true,
+      });
+      Object.defineProperty(performance, 'memory', { value: undefined, configurable: true });
+      const disposeDesktop = installBrowserMemoryWatchdog();
+      expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+      expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), BROWSER_MEMORY_PERIODIC_TRIM_INTERVAL_MS);
+      vi.advanceTimersByTime(BROWSER_MEMORY_PERIODIC_TRIM_INTERVAL_MS);
+      expect(bgSpy).toHaveBeenCalledTimes(1);
+      expect(memSpy).not.toHaveBeenCalled();
+      disposeDesktop();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { value: origUa, configurable: true });
+      Object.defineProperty(performance, 'memory', { value: origPerfMemory, configurable: true });
+      window.removeEventListener('imcodes:background-trim', bgSpy);
+      window.removeEventListener('imcodes:memory-warning', memSpy);
+    }
+  });
+
   it('installBrowserMemoryWatchdog emits periodic trim, honors 60s cooldown, and escalates soft->hard immediately', () => {
     vi.useFakeTimers();
     const bgSpy = vi.fn();
