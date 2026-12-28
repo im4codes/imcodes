@@ -5125,19 +5125,23 @@ async function applyTransportModelSwitch(
   const validated = await resolveValidatedModelList(record);
   const requiresConfirmedOwner = agentType === AGY_SDK_PROVIDER_ID
     || (agentType === HERMES_AGENT_PROVIDER_ID && Boolean(record.ccPreset));
-  if (requiresConfirmedOwner) {
-    if (!currentOwner()) return modelOwnerChanged(sessionName);
-    // Validation yielded. Preserve native-start/info/queue updates from the
-    // current owner rather than writing back the pre-await record snapshot.
-    record = getSession(sessionName)!;
-    transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
-  } else {
-    const currentRecord = getSession(sessionName);
-    if (!isSameModelControlInstance(currentRecord, capturedRecord)) {
-      return modelOwnerChanged(sessionName);
+  const rebindBeforeCommit = (): boolean => {
+    if (requiresConfirmedOwner) {
+      if (!currentOwner()) return false;
+      const latest = getSession(sessionName);
+      if (!latest) return false;
+      record = latest;
+      transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+      return true;
     }
+    const currentRecord = getSession(sessionName);
+    if (!isSameModelControlInstance(currentRecord, capturedRecord)) return false;
     record = currentRecord;
     transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+    return true;
+  };
+  if (!rebindBeforeCommit()) {
+    return modelOwnerChanged(sessionName);
   }
   if (agentType === 'qwen') {
     const runtimeConfig = validated?.qwenRuntime ?? null;
@@ -5156,13 +5160,16 @@ async function applyTransportModelSwitch(
       );
     }
     let presetContextWindow = record.presetContextWindow;
+    let presetSystemPrompt: string | undefined;
     if (record.ccPreset) {
       const { getQwenPresetTransportConfig } = await import('./cc-presets.js');
       const presetConfig = await getQwenPresetTransportConfig(record.ccPreset, requestedModel);
       presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-      if (presetConfig.systemPrompt) {
-        transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
-      }
+      presetSystemPrompt = presetConfig.systemPrompt;
+      if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+    }
+    if (presetSystemPrompt) {
+      transportRuntime?.setSystemPrompt?.(presetSystemPrompt);
     }
     transportRuntime?.setAgentId(requestedModel);
     // Merge runtime models INTO the session's list (union) so preset models
@@ -5189,6 +5196,8 @@ async function applyTransportModelSwitch(
     ({ contextWindow, contextWindowSource } = resolveModelSwitchContextWindow(presetContextWindow, requestedModel));
   } else if (isClaudeCodeSdkAgentType(agentType)) {
     let presetContextWindow = record.presetContextWindow;
+    let presetSystemPrompt: string | undefined;
+    let hasPresetSystemPrompt = false;
     let selectedModel: string | undefined;
     const presetModels = validated?.models ?? [];
     if (record.ccPreset) {
@@ -5197,7 +5206,8 @@ async function applyTransportModelSwitch(
       if (selectedModel) {
         const presetOverrides = await getPresetTransportOverrides(record.ccPreset, selectedModel);
         presetContextWindow = presetOverrides.contextWindow ?? presetContextWindow;
-        transportRuntime?.setSystemPrompt?.(presetOverrides.systemPrompt ?? '');
+        presetSystemPrompt = presetOverrides.systemPrompt ?? '';
+        hasPresetSystemPrompt = true;
       }
     } else {
       const { resolveClaudeExecutionModelForSwitch } = await import('../../shared/supervision-execution-pool.js');
@@ -5211,8 +5221,12 @@ async function applyTransportModelSwitch(
         presetModels,
       );
     }
-    transportRuntime?.setAgentId(normalizeClaudeSdkModelForProvider(selectedModel));
     const sdkDisplay = await getClaudeSdkRuntimeConfig(true).catch(() => ({}) as import('../agent/sdk-runtime-config.js').SdkRuntimeConfig);
+    if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+    if (hasPresetSystemPrompt) {
+      transportRuntime?.setSystemPrompt?.(presetSystemPrompt ?? '');
+    }
+    transportRuntime?.setAgentId(normalizeClaudeSdkModelForProvider(selectedModel));
     nextRecord = {
       ...record,
       requestedModel: selectedModel,
@@ -5227,7 +5241,6 @@ async function applyTransportModelSwitch(
   } else if (agentType === 'codex-sdk') {
     let presetContextWindow = record.presetContextWindow;
     const sdkRuntime = await getCodexRuntimeConfig(true).catch(() => ({}) as import('../agent/codex-runtime-config.js').CodexRuntimeConfig);
-    const sdkDisplay = mergeCodexDisplayMetadata(sdkRuntime, record);
     const availableModels = validated?.models ?? [];
     if (!availableModels.includes(requestedModel) && (Boolean(record.ccPreset) || !looksLikeCodexModelId(requestedModel))) {
       return refuse(
@@ -5237,15 +5250,19 @@ async function applyTransportModelSwitch(
         availableModels,
       );
     }
-    transportRuntime?.setAgentId(requestedModel);
+    let presetSystemPrompt: string | undefined;
     if (record.ccPreset) {
       const { getPresetTransportOverrides } = await import('./cc-presets.js');
       const presetOverrides = await getPresetTransportOverrides(record.ccPreset, requestedModel);
       presetContextWindow = presetOverrides.contextWindow ?? presetContextWindow;
-      if (presetOverrides.systemPrompt) {
-        transportRuntime?.setSystemPrompt?.(presetOverrides.systemPrompt);
-      }
+      presetSystemPrompt = presetOverrides.systemPrompt;
     }
+    if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
+    const sdkDisplay = mergeCodexDisplayMetadata(sdkRuntime, record);
+    if (presetSystemPrompt) {
+      transportRuntime?.setSystemPrompt?.(presetSystemPrompt);
+    }
+    transportRuntime?.setAgentId(requestedModel);
     nextRecord = {
       ...record,
       ...sdkDisplay,
@@ -5392,22 +5409,23 @@ async function applyTransportModelSwitch(
       }
     }
     let effectiveModel = requestedModel;
+    let genericSystemPrompt: string | undefined;
     if (record.ccPreset) {
       if (agentType === 'deepseek-harness') {
         const { getDshPresetTransportConfig } = await import('./cc-presets.js');
         const presetConfig = await getDshPresetTransportConfig(record.ccPreset, requestedModel);
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+        genericSystemPrompt = presetConfig.systemPrompt;
       } else if (agentType === 'pi') {
         const { getPiPresetTransportConfig } = await import('./cc-presets.js');
         const presetConfig = await getPiPresetTransportConfig(record.ccPreset, requestedModel);
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+        genericSystemPrompt = presetConfig.systemPrompt;
       } else if (agentType === 'kimi-sdk') {
         const { getKimiPresetTransportConfig } = await import('./cc-presets.js');
         const presetConfig = await getKimiPresetTransportConfig(record.ccPreset, requestedModel);
         presetContextWindow = presetConfig.contextWindow ?? presetContextWindow;
-        if (presetConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(presetConfig.systemPrompt);
+        genericSystemPrompt = presetConfig.systemPrompt;
       } else if (agentType === OPENCODE_SDK_AGENT_TYPE) {
         const { buildOpencodeRuntimeFactsPrompt, getOpencodePresetTransportConfig } = await import('./cc-presets.js');
         const boundPreset = transportRuntime?.getOpencodePreset?.();
@@ -5441,12 +5459,12 @@ async function applyTransportModelSwitch(
             effectiveModel = canonicalInBound;
             presetContextWindow = boundPreset.contextWindow ?? presetContextWindow;
             if (boundPreset.presetName && boundPreset.baseUrl) {
-              transportRuntime?.setSystemPrompt?.(buildOpencodeRuntimeFactsPrompt({
+              genericSystemPrompt = buildOpencodeRuntimeFactsPrompt({
                 presetName: boundPreset.presetName,
                 baseUrl: boundPreset.baseUrl,
                 bareModel: bareRequested,
                 canonicalModel: effectiveModel,
-              }));
+              });
             }
           } else {
             const msg = diskError instanceof Error && diskError.message
@@ -5473,10 +5491,12 @@ async function applyTransportModelSwitch(
           }
           effectiveModel = diskConfig.model;
           presetContextWindow = diskConfig.contextWindow ?? presetContextWindow;
-          if (diskConfig.systemPrompt) transportRuntime?.setSystemPrompt?.(diskConfig.systemPrompt);
+          genericSystemPrompt = diskConfig.systemPrompt;
         }
       }
+      if (!rebindBeforeCommit()) return modelOwnerChanged(sessionName);
     }
+    if (genericSystemPrompt) transportRuntime?.setSystemPrompt?.(genericSystemPrompt);
     transportRuntime?.setAgentId(effectiveModel);
     nextRecord = {
       ...record,

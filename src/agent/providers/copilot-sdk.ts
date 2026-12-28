@@ -453,6 +453,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
   private sdk: typeof import('@microsoft/copilot-sdk') | null = null;
   private client: CopilotClientLike | null = null;
+  private clientGeneration = 0;
   private modelCapabilities = new Map<string, CopilotModelCapability>();
   private sessions = new Map<string, CopilotSessionState>();
   private routeEpochs = new Map<string, number>();
@@ -540,6 +541,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       }
       this.sdk = sdk;
       this.client = client;
+      this.clientGeneration += 1;
       this.config = config;
       this.approvalTimeoutMs = this.resolveApprovalTimeoutMs(config);
       logger.info({ provider: this.id, binary: resolvedBinary ?? 'default' }, 'Copilot SDK provider connected');
@@ -609,6 +611,7 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     }
     this.sessions.clear();
     this.modelCapabilities.clear();
+    this.clientGeneration += 1;
     this.routeEpochs.clear();
     this.poisonedSessionIds.clear();
     if (this.client) {
@@ -1223,11 +1226,14 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   }
 
   async listModels(force?: boolean): Promise<ProviderModelList> {
+    const capturedClient = this.client;
+    const capturedGeneration = this.clientGeneration;
     try {
-      const { getCopilotRuntimeConfig, getCachedCopilotRawModelCapabilities } = await import('../copilot-runtime-config.js');
+      const { getCopilotRuntimeConfig, getCopilotRawModelCapabilitiesForConfig } = await import('../copilot-runtime-config.js');
       const cfg = await getCopilotRuntimeConfig(force ?? false);
-      if (!cfg.isColdFallback && !cfg.probeError && cfg.models.length > 0) {
-        const rawCaps = getCachedCopilotRawModelCapabilities();
+      if (this.client === capturedClient && this.clientGeneration === capturedGeneration
+        && !cfg.isColdFallback && !cfg.probeError && cfg.models.length > 0) {
+        const rawCaps = getCopilotRawModelCapabilitiesForConfig(cfg);
         if (rawCaps.size > 0) {
           const next = new Map<string, CopilotModelCapability>();
           for (const model of cfg.models) {

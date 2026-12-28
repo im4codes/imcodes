@@ -1039,22 +1039,25 @@ describe('CopilotSdkProvider', () => {
     // listModels() while connected refreshes capabilities from the SAME probed catalog
     // returned to the UI — never overwritten by a stale client.listModels() cache.
     const runtimeConfigMod = await import('../../../src/agent/copilot-runtime-config.js');
-    const getRuntimeConfigSpy = vi.spyOn(runtimeConfigMod, 'getCopilotRuntimeConfig').mockResolvedValueOnce({
+    const probedCfg = {
       availableModels: ['gemini-helium', 'kimi-k3.1-pro', 'claude-haiku-4.5'],
       models: [
-        { id: 'gemini-helium', supportsReasoningEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] },
-        { id: 'kimi-k3.1-pro', supportsReasoningEffort: true, supportedEffortLevels: ['low', 'high', 'max'] },
+        { id: 'gemini-helium', supportsReasoningEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] as const },
+        { id: 'kimi-k3.1-pro', supportsReasoningEffort: true, supportedEffortLevels: ['low', 'high', 'max'] as const },
         { id: 'claude-haiku-4.5' },
       ],
       isAuthenticated: true,
-    });
-    const getRawCapsSpy = vi.spyOn(runtimeConfigMod, 'getCachedCopilotRawModelCapabilities').mockReturnValueOnce(
-      new Map([
-        ['gemini-helium', { supportsReasoningEffort: true, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] }],
-        ['kimi-k3.1-pro', { supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'high', 'max'] }],
-        ['claude-haiku-4.5', { supportsReasoningEffort: false }],
-      ]),
-    );
+    };
+    const getRuntimeConfigSpy = vi.spyOn(runtimeConfigMod, 'getCopilotRuntimeConfig').mockResolvedValueOnce(probedCfg as any);
+    const getRawCapsSpy = vi.spyOn(runtimeConfigMod, 'getCopilotRawModelCapabilitiesForConfig').mockImplementationOnce((cfg) => (
+      cfg === probedCfg
+        ? new Map([
+            ['gemini-helium', { supportsReasoningEffort: true, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] }],
+            ['kimi-k3.1-pro', { supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'high', 'max'] }],
+            ['claude-haiku-4.5', { supportsReasoningEffort: false }],
+          ])
+        : new Map()
+    ));
     // Keep session client returning a stale Free-plan `auto` catalog to prove stale cache cannot win
     harness.setModels([{ id: 'auto' }]);
     try {
@@ -1070,6 +1073,36 @@ describe('CopilotSdkProvider', () => {
     expect(kimiSession?.setModel).toHaveBeenLastCalledWith('kimi-k3.1-pro', { reasoningEffort: 'max' });
     provider.setSessionAgentId(kimiRoute, 'claude-haiku-4.5');
     expect(kimiSession?.setModel).toHaveBeenLastCalledWith('claude-haiku-4.5', {});
+
+    // Stale in-flight listModels() crossing disconnect()+connect() must NOT overwrite new client's capabilities
+    const lateCfgDeferred = deferred<any>();
+    const lateCfg = {
+      availableModels: ['claude-haiku-4.5'],
+      models: [{ id: 'claude-haiku-4.5' }],
+      isAuthenticated: true,
+    };
+    const lateSpy = vi.spyOn(runtimeConfigMod, 'getCopilotRuntimeConfig').mockReturnValueOnce(lateCfgDeferred.promise);
+    const lateCapsSpy = vi.spyOn(runtimeConfigMod, 'getCopilotRawModelCapabilitiesForConfig').mockReturnValueOnce(
+      new Map([['claude-haiku-4.5', { supportsReasoningEffort: false }]]),
+    );
+    const staleListPromise = provider.listModels(true);
+    harness.setModels([
+      { id: 'claude-haiku-4.5', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['high'] },
+    ]);
+    await provider.disconnect();
+    await provider.connect({ binaryPath: 'copilot' });
+    lateCfgDeferred.resolve(lateCfg);
+    await staleListPromise;
+    lateSpy.mockRestore();
+    lateCapsSpy.mockRestore();
+
+    await provider.createSession({
+      sessionKey: 'route-after-stale-list',
+      cwd: '/tmp/project',
+      agentId: 'claude-haiku-4.5',
+      effort: 'max',
+    });
+    expect(harness.createdConfigs.at(-1)?.inference).toEqual({ reasoningEffort: 'high' });
 
     // disconnect() clears cached capabilities so reconnect picks up fresh state (including empty list)
     harness.setModels([]);

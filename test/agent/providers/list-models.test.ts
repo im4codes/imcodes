@@ -97,7 +97,7 @@ describe('CopilotSdkProvider.listModels', () => {
         isAuthenticated: true,
         availableModels: ['gpt-5.4'],
       }),
-      getCachedCopilotRawModelCapabilities: vi.fn(() => new Map()),
+      getCopilotRawModelCapabilitiesForConfig: vi.fn(() => new Map()),
     }));
     const { CopilotSdkProvider } = await import('../../../src/agent/providers/copilot-sdk.js');
     const provider = new CopilotSdkProvider();

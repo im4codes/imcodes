@@ -202,10 +202,14 @@ export interface CopilotRuntimeConfig {
 }
 
 let cached: { expiresAt: number; value: CopilotRuntimeConfig } | null = null;
-let cachedRawCapabilities: ReadonlyMap<string, CopilotRawModelCapability> = new Map();
+const EMPTY_RAW_CAPABILITIES: ReadonlyMap<string, CopilotRawModelCapability> = new Map();
+const configRawCapabilities = new WeakMap<CopilotRuntimeConfig, ReadonlyMap<string, CopilotRawModelCapability>>();
 
-export function getCachedCopilotRawModelCapabilities(): ReadonlyMap<string, CopilotRawModelCapability> {
-  return cachedRawCapabilities;
+/** Look up raw SDK capability metadata bound to the exact `CopilotRuntimeConfig` instance. */
+export function getCopilotRawModelCapabilitiesForConfig(
+  config: CopilotRuntimeConfig | null | undefined,
+): ReadonlyMap<string, CopilotRawModelCapability> {
+  return (config && configRawCapabilities.get(config)) ?? EMPTY_RAW_CAPABILITIES;
 }
 
 // ── Singleton CopilotClient ──────────────────────────────────────────────────
@@ -359,19 +363,21 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
       logger.warn({ err }, 'Copilot listModels probe failed — falling back to defaults');
     }
     lastProbeDegraded = !isAuthenticated || listModelsFailed || models.length === 0;
-    cachedRawCapabilities = models.length > 0 ? nextRawCapabilities : new Map();
     const availableModels = models.length > 0
       ? [...new Set(models.map((m) => m.id))]
       : [...COPILOT_FALLBACK_MODEL_IDS];
-    return {
+    const result: CopilotRuntimeConfig = {
       availableModels,
       models: models.length > 0 ? models : availableModels.map((id) => ({ id })),
       isAuthenticated,
       ...(cliVersion ? { cliVersion } : {}),
     };
+    if (models.length > 0) {
+      configRawCapabilities.set(result, nextRawCapabilities);
+    }
+    return result;
   } catch (err) {
     lastProbeDegraded = true;
-    cachedRawCapabilities = new Map();
     const message = err instanceof Error ? err.message : String(err);
     logger.warn({ err }, 'Copilot SDK probe failed — returning fallback config');
     return {
@@ -444,7 +450,6 @@ export { COPILOT_FALLBACK_MODEL_IDS };
 export const __copilotRuntimeConfigInternals = {
   clearCache: () => {
     cached = null;
-    cachedRawCapabilities = new Map();
     inFlightProbe = null;
     clientPromise = null;
     lastProbeDegraded = false;

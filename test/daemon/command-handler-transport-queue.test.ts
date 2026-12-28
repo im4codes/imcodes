@@ -10229,6 +10229,82 @@ describe('handleWebCommand transport queue behavior', () => {
     clearAllResend();
   });
 
+  it('rebinds latest record and runtime when launch completes during Qwen preset lookup after model validation', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'error',
+      ccPreset: 'my-qwen-preset',
+      providerSessionId: 'old-qwen-preset-sid',
+      runtimeEpoch: 'old-qwen-preset-epoch',
+      requestedModel: 'qwen-a',
+      qwenAvailableModels: ['qwen-a', 'qwen-b'],
+      sessionInstanceId: 'inst-qwen-preset-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-qwen-preset-sid',
+      runtimeEpoch: 'new-qwen-preset-epoch',
+    };
+    const setAgentId = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+    getQwenRuntimeConfigMock.mockResolvedValue({ availableModels: ['qwen-a', 'qwen-b'] });
+
+    let resolvePresetLookup!: (val: any) => void;
+    getPresetMock.mockImplementationOnce(() => new Promise((resolve) => {
+      // Runs inside getQwenPresetTransportConfig AFTER resolveValidatedModelList resolved
+      resolvePresetLookup = resolve;
+    }));
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model qwen-b',
+      commandId: 'cmd-offline-qwen-preset-rebind',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolvePresetLookup).toBeDefined());
+
+    // Launch completes during preset lookup
+    currentRecord = launchedRecord;
+    currentRuntime = { providerSessionId: 'new-qwen-preset-sid', setAgentId };
+    resolvePresetLookup({
+      name: 'my-qwen-preset',
+      env: {},
+      contextWindow: 512_000,
+      availableModels: [{ id: 'qwen-a' }, { id: 'qwen-b' }],
+      defaultModel: 'qwen-a',
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setAgentId).toHaveBeenCalledWith('qwen-b');
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      requestedModel: 'qwen-b',
+      activeModel: 'qwen-b',
+      providerSessionId: 'new-qwen-preset-sid',
+      runtimeEpoch: 'new-qwen-preset-epoch',
+      state: 'idle',
+      presetContextWindow: 512_000,
+    }));
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-qwen-preset-rebind',
+      status: 'accepted',
+    }));
+    clearAllResend();
+  });
+
   it('switches model for kimi-sdk transport sessions via /model', async () => {
     const setAgentId = vi.fn();
     getSessionMock.mockReturnValue({

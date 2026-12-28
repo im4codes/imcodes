@@ -35,7 +35,7 @@ vi.mock('@microsoft/copilot-sdk', () => ({
 
 import {
   getCopilotRuntimeConfig,
-  getCachedCopilotRawModelCapabilities,
+  getCopilotRawModelCapabilitiesForConfig,
   normalizeCopilotSupportedEfforts,
   __copilotRuntimeConfigInternals,
   COPILOT_FALLBACK_MODEL_IDS,
@@ -465,8 +465,9 @@ describe('getCopilotRuntimeConfig', () => {
     }
   });
 
-  it('preserves raw model capabilities (explicit false and raw effort labels) and wires them into CopilotSdkProvider.listModels', async () => {
+  it('binds raw model capabilities to each CopilotRuntimeConfig instance so overlapping reads never mix catalogs', async () => {
     let clientIdx = 0;
+    let releaseForceListModels!: (models: unknown[]) => void;
     sdkMock.clientFactory.mockImplementation(() => {
       clientIdx += 1;
       if (clientIdx === 1) {
@@ -475,7 +476,9 @@ describe('getCopilotRuntimeConfig', () => {
           stop: vi.fn().mockResolvedValue(undefined),
           getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
           getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: false }),
-          listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+          listModels: vi.fn().mockResolvedValue([
+            { id: 'gemini-helium', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'high'] },
+          ]),
         };
       }
       return {
@@ -483,27 +486,42 @@ describe('getCopilotRuntimeConfig', () => {
         stop: vi.fn().mockResolvedValue(undefined),
         getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
         getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
-        listModels: vi.fn().mockResolvedValue([
-          { id: 'claude-haiku-4.5', capabilities: { supports: { reasoningEffort: false } } },
-          { id: 'kimi-k3.1-pro', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'high', 'max'] },
-          { id: 'gemini-helium', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] },
-          { id: 'gpt-5.3-codex', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
-        ]),
+        listModels: vi.fn(() => new Promise<unknown[]>((resolve) => { releaseForceListModels = resolve; })),
       };
     });
 
-    await getCopilotRuntimeConfig(true);
-    expect(getCachedCopilotRawModelCapabilities().get('auto')).toEqual({});
+    const oldCfg = await getCopilotRuntimeConfig(true);
+    expect(getCopilotRawModelCapabilitiesForConfig(oldCfg).get('gemini-helium')).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['low', 'high'],
+    });
 
-    await getCopilotRuntimeConfig(true);
-    const caps = getCachedCopilotRawModelCapabilities();
-    expect(caps.get('claude-haiku-4.5')).toEqual({ supportsReasoningEffort: false });
-    expect(caps.get('kimi-k3.1-pro')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'high', 'max'] });
-    expect(caps.get('gemini-helium')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] });
-    expect(caps.get('gpt-5.3-codex')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] });
+    // Start overlapping forced refresh while old cache is still valid
+    const forcePromise = getCopilotRuntimeConfig(true);
+    await vi.waitFor(() => expect(releaseForceListModels).toBeDefined());
 
-    // End-to-end: clearCache resets raw capability cache
-    __copilotRuntimeConfigInternals.clearCache();
-    expect(getCachedCopilotRawModelCapabilities().size).toBe(0);
+    // Ordinary read during in-flight force refresh still sees oldCfg with its OWN raw capabilities
+    const concurrentOldCfg = await getCopilotRuntimeConfig(false);
+    expect(concurrentOldCfg).toBe(oldCfg);
+
+    releaseForceListModels([
+      { id: 'claude-haiku-4.5', capabilities: { supports: { reasoningEffort: false } } },
+      { id: 'kimi-k3.1-pro', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'high', 'max'] },
+      { id: 'gemini-helium', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] },
+      { id: 'gpt-5.3-codex', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+    ]);
+    const newCfg = await forcePromise;
+
+    // Each config retains strictly its own raw capability map (no cross-talk)
+    expect(getCopilotRawModelCapabilitiesForConfig(oldCfg).get('gemini-helium')).toEqual({
+      supportsReasoningEffort: true,
+      supportedReasoningEfforts: ['low', 'high'],
+    });
+    const newCaps = getCopilotRawModelCapabilitiesForConfig(newCfg);
+    expect(newCaps.get('claude-haiku-4.5')).toEqual({ supportsReasoningEffort: false });
+    expect(newCaps.get('kimi-k3.1-pro')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'high', 'max'] });
+    expect(newCaps.get('gemini-helium')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] });
+    expect(newCaps.get('gpt-5.3-codex')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] });
+    expect(getCopilotRawModelCapabilitiesForConfig(undefined).size).toBe(0);
   });
 });
