@@ -1,0 +1,288 @@
+/* ==========================================================================
+ * Quick-Collab Light Mode Overrides
+ * Strictly scoped under `html[data-theme="light"]` so Dark Mode stays untouched.
+ * ========================================================================== */
+
+/* Modal & header */
+html[data-theme="light"] .quick-collab-modal-backdrop {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .quick-collab-modal-card {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .quick-collab-modal-header {
+  border-bottom-color: var(--light-border-soft);
+}
+
+html[data-theme="light"] .quick-collab-modal-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-modal-count {
+  background: rgba(124, 58, 237, 0.12);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .quick-collab-close-btn {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .quick-collab-close-btn:hover {
+  background: var(--light-bg-hover);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-error {
+  background: var(--light-danger-bg);
+  border-color: rgba(220, 38, 38, 0.28);
+  color: var(--light-danger);
+}
+
+html[data-theme="light"] .quick-collab-section-title {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .quick-collab-empty {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .quick-collab-server-header {
+  color: var(--light-text-secondary);
+}
+
+/* Rows & metadata */
+html[data-theme="light"] .quick-collab-pinned-row,
+html[data-theme="light"] .quick-collab-candidate-row {
+  background: var(--light-bg-subtle);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .quick-collab-pinned-jump {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .quick-collab-pinned-jump:hover {
+  color: #4c1d95;
+}
+
+html[data-theme="light"] .quick-collab-pinned-sub,
+html[data-theme="light"] .quick-collab-candidate-sub {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .quick-collab-candidate-name {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-kind-badge {
+  background: rgba(124, 58, 237, 0.10);
+  border-color: rgba(124, 58, 237, 0.24);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .quick-collab-offline-tag {
+  background: var(--light-bg-muted);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .quick-collab-missing-tag {
+  background: var(--light-danger-bg);
+  color: var(--light-danger);
+}
+
+/* Tabs & inputs */
+html[data-theme="light"] .quick-collab-tab {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .quick-collab-tab:hover {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-tab.is-active {
+  border-color: #7c3aed;
+  background: rgba(124, 58, 237, 0.12);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .quick-collab-search-input,
+html[data-theme="light"] .quick-collab-alias-input {
+  background: var(--light-input-bg);
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-search-input::placeholder,
+html[data-theme="light"] .quick-collab-alias-input::placeholder {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .quick-collab-search-input:focus,
+html[data-theme="light"] .quick-collab-alias-input:focus {
+  border-color: #7c3aed;
+}
+
+/* Buttons */
+html[data-theme="light"] .quick-collab-btn {
+  background: var(--light-bg-elevated);
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-btn:hover:not(:disabled) {
+  background: var(--light-bg-muted);
+  border-color: var(--light-border-strong);
+}
+
+html[data-theme="light"] .quick-collab-btn.is-primary {
+  background: #7c3aed;
+  border-color: #7c3aed;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .quick-collab-btn.is-primary:hover:not(:disabled) {
+  background: #6d28d9;
+  border-color: #6d28d9;
+}
+
+html[data-theme="light"] .quick-collab-btn.is-danger {
+  background: var(--light-danger-bg);
+  border-color: rgba(220, 38, 38, 0.34);
+  color: var(--light-danger);
+}
+
+html[data-theme="light"] .quick-collab-btn.is-danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.14);
+  border-color: rgba(220, 38, 38, 0.48);
+}
+
+html[data-theme="light"] .quick-collab-btn.is-added {
+  background: rgba(22, 163, 74, 0.10);
+  border-color: rgba(22, 163, 74, 0.32);
+  color: var(--light-success);
+}
+
+html[data-theme="light"] .quick-collab-expand-btn {
+  color: var(--light-info);
+}
+
+html[data-theme="light"] .quick-collab-expand-btn:hover {
+  color: #075985;
+}
+
+/* Strip, wake toggle, chat chips & chat cards */
+html[data-theme="light"] .quick-collab-strip-chip {
+  border-color: rgba(124, 58, 237, 0.30);
+  background: rgba(124, 58, 237, 0.08);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-collab-strip-divider {
+  background: var(--light-border);
+}
+
+html[data-theme="light"] .quick-collab-wake-toggle {
+  border-color: rgba(124, 58, 237, 0.30);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .quick-collab-wake-toggle.is-active {
+  border-color: rgba(2, 132, 199, 0.42);
+  background: rgba(14, 165, 233, 0.14);
+  color: var(--light-info);
+}
+
+html[data-theme="light"] .chat-quick-collab-chip {
+  border-color: rgba(124, 58, 237, 0.30);
+  background: rgba(124, 58, 237, 0.10);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .chat-quick-collab-chip:hover:not(:disabled) {
+  border-color: rgba(124, 58, 237, 0.48);
+  background: rgba(124, 58, 237, 0.16);
+}
+
+html[data-theme="light"] .chat-quick-collab-chip-icon {
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .chat-quick-collab-chip.is-all {
+  border-color: rgba(2, 132, 199, 0.34);
+  background: rgba(14, 165, 233, 0.10);
+  color: var(--light-info);
+}
+
+html[data-theme="light"] .chat-quick-collab-chip.is-all .chat-quick-collab-chip-icon {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .chat-quick-collab-card {
+  border-color: rgba(124, 58, 237, 0.24);
+  background: rgba(124, 58, 237, 0.05);
+}
+
+html[data-theme="light"] .chat-quick-collab-reply {
+  border-color: rgba(2, 132, 199, 0.28);
+  background: rgba(14, 165, 233, 0.06);
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge {
+  background: rgba(124, 58, 237, 0.12);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge.is-reply {
+  background: rgba(14, 165, 233, 0.14);
+  color: var(--light-info);
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge.is-closed {
+  background: var(--light-bg-muted);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .chat-quick-collab-card-woke {
+  border-color: rgba(2, 132, 199, 0.30);
+  background: rgba(14, 165, 233, 0.12);
+  color: var(--light-info);
+}
+
+html[data-theme="light"] .chat-quick-collab-end-btn {
+  border-color: rgba(220, 38, 38, 0.32);
+  background: var(--light-danger-bg);
+  color: var(--light-danger);
+}
+
+html[data-theme="light"] .chat-quick-collab-end-btn:hover:not(:disabled) {
+  border-color: rgba(220, 38, 38, 0.48);
+  background: rgba(220, 38, 38, 0.14);
+}
+
+html[data-theme="light"] .chat-quick-collab-status-dot {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .chat-quick-collab-status-dot.is-delivered {
+  color: var(--light-success);
+}
+
+html[data-theme="light"] .chat-quick-collab-status-dot.is-queued {
+  color: var(--light-warn);
+}
+
+html[data-theme="light"] .chat-quick-collab-status-dot.is-failed {
+  color: var(--light-danger);
+}
+
+html[data-theme="light"] .chat-quick-collab-card-server {
+  color: var(--light-text-secondary);
+}

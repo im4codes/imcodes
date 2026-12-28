@@ -1340,6 +1340,12 @@ html[data-theme="light"] .pinch-task-mode-kbd {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .pinch-task-mode-hint-kbd {
+  background: var(--light-bg-muted);
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
 html[data-theme="light"] .pinch-task-mode-hint-dismiss {
   color: var(--light-text-secondary);
 }
