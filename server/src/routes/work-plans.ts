@@ -5,8 +5,8 @@ import {
   WORK_PLAN_LIMITS,
   isWorkPlanCadence,
   isWorkPlanStatus,
+  normalizeWorkPlanStepInputs,
   normalizeWorkPlanStepPatch,
-  normalizeWorkPlanSteps,
   type MarkWorkPlanExecutedInput,
   type SubmitWorkPlanInput,
   type UpdateWorkPlanInput,
@@ -21,7 +21,7 @@ import {
 import {
   createOrUpsertWorkPlan,
   deleteWorkPlan,
-  getWorkPlan,
+  getWorkPlanAccessResult,
   listWorkPlans,
   markWorkPlanExecuted,
   updateWorkPlan,
@@ -207,26 +207,45 @@ workPlansRoutes.get(WORK_PLANS_SUBPATH, requireAuth(), async (c) => {
   return c.json(result);
 });
 
+async function readOptionalJsonObject(
+  req: { text: () => Promise<string> },
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {
+  let raw: string;
+  try {
+    raw = await req.text();
+  } catch {
+    return { ok: false };
+  }
+  if (!raw.trim()) return { ok: true, body: {} };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false };
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false };
+  }
+}
+
 workPlansRoutes.get(`${WORK_PLANS_SUBPATH}/:id`, requireAuth(), async (c) => {
   const id = readId(c.req.param('id'));
   if (!id) return c.json({ error: WORK_PLAN_ERRORS.NOT_FOUND }, 404);
   const authority = await resolveDaemonCallerAuthority(c, { allowOwnerCrossServer: true });
   if (!authority.ok) return daemonScopeFailure(c, authority);
 
+  const { restrictServerId, restrictSessionName } = getParticipantRestrictions(authority);
   const extraAccess = authority.kind === 'participant_daemon'
     ? []
     : await resolveEnterpriseWorkReportExtraAccess(c.env.DB, authority.actorUserId);
-  const detail = await getWorkPlan(c.env.DB, { id, userId: authority.actorUserId, extraAccess });
-  if (!detail) return c.json({ error: WORK_PLAN_ERRORS.NOT_FOUND }, 404);
-
-  const { restrictServerId, restrictSessionName } = getParticipantRestrictions(authority);
-  if (restrictServerId && detail.plan.serverId !== restrictServerId) {
-    return c.json({ error: WORK_PLAN_ERRORS.FORBIDDEN }, 403);
-  }
-  if (restrictSessionName && detail.plan.sessionName !== restrictSessionName) {
-    return c.json({ error: WORK_PLAN_ERRORS.FORBIDDEN }, 403);
-  }
-  return c.json(detail);
+  const res = await getWorkPlanAccessResult(c.env.DB, {
+    id,
+    userId: authority.actorUserId,
+    restrictServerId,
+    restrictSessionName,
+    extraAccess,
+  });
+  if (res.status === 'not_found') return c.json({ error: WORK_PLAN_ERRORS.NOT_FOUND }, 404);
+  if (res.status === 'forbidden') return c.json({ error: WORK_PLAN_ERRORS.FORBIDDEN }, 403);
+  return c.json(res.detail);
 });
 
 workPlansRoutes.post(WORK_PLANS_SUBPATH, requireAuth(), async (c) => {
@@ -284,7 +303,7 @@ workPlansRoutes.post(WORK_PLANS_SUBPATH, requireAuth(), async (c) => {
   if (body.starred !== undefined && typeof body.starred !== 'boolean') {
     return c.json({ error: WORK_PLAN_ERRORS.INVALID_PAYLOAD, detail: 'invalid starred' }, 400);
   }
-  const rawSteps = body.steps !== undefined ? normalizeWorkPlanSteps(body.steps) : undefined;
+  const rawSteps = body.steps !== undefined ? normalizeWorkPlanStepInputs(body.steps) : undefined;
   if (body.steps !== undefined && !rawSteps) {
     return c.json({ error: WORK_PLAN_ERRORS.INVALID_PAYLOAD, detail: 'invalid steps' }, 400);
   }
@@ -382,7 +401,7 @@ workPlansRoutes.patch(`${WORK_PLANS_SUBPATH}/:id`, requireAuth(), async (c) => {
   const subjectIdRes = readOptionalBoundedString(body.subjectId, WORK_PLAN_LIMITS.MAX_SUBJECT_ID_CHARS, true);
   if (!subjectIdRes.ok) return c.json({ error: WORK_PLAN_ERRORS.INVALID_PAYLOAD, detail: 'invalid subjectId' }, 400);
 
-  const rawSteps = body.steps !== undefined ? normalizeWorkPlanSteps(body.steps) : undefined;
+  const rawSteps = body.steps !== undefined ? normalizeWorkPlanStepInputs(body.steps) : undefined;
   if (body.steps !== undefined && !rawSteps) {
     return c.json({ error: WORK_PLAN_ERRORS.INVALID_PAYLOAD, detail: 'invalid steps' }, 400);
   }
@@ -441,10 +460,11 @@ workPlansRoutes.patch(`${WORK_PLANS_SUBPATH}/:id`, requireAuth(), async (c) => {
 workPlansRoutes.post(`${WORK_PLANS_SUBPATH}/:id/mark-executed`, requireAuth(), async (c) => {
   const id = readId(c.req.param('id'));
   if (!id) return c.json({ error: WORK_PLAN_ERRORS.NOT_FOUND }, 404);
-  const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return c.json({ error: WORK_PLAN_ERRORS.INVALID_PAYLOAD }, 400);
+  const parsedBody = await readOptionalJsonObject(c.req);
+  if (!parsedBody.ok) {
+    return c.json({ error: WORK_PLAN_ERRORS.INVALID_PAYLOAD, detail: 'invalid JSON body' }, 400);
   }
+  const body = parsedBody.body;
   const authority = await resolveDaemonCallerAuthority(c, { allowOwnerCrossServer: true });
   if (!authority.ok) return daemonScopeFailure(c, authority);
 

@@ -75,6 +75,8 @@ const schemas: Record<WorkReportMcpToolName, z.ZodTypeAny> = {
     reportId: z.string().min(1).max(WORK_REPORT_LIMITS.MAX_ID_CHARS).optional(),
     sourceKind: z.enum(WORK_REPORT_SOURCE_KIND_LIST as [WorkReportSourceKind, ...WorkReportSourceKind[]]).optional(),
     sourceRef: z.string().min(1).max(WORK_REPORT_LIMITS.MAX_SOURCE_REF_CHARS).optional(),
+    subjectKind: z.string().max(WORK_REPORT_LIMITS.MAX_SUBJECT_KIND_CHARS).optional(),
+    subjectId: z.string().max(WORK_REPORT_LIMITS.MAX_SUBJECT_ID_CHARS).optional(),
     reportedAt: z.number().int().safe().nonnegative().optional(),
     projectName: z.string().min(1).max(WORK_REPORT_LIMITS.MAX_PROJECT_NAME_CHARS).optional(),
     sessionLabel: z.string().min(1).max(WORK_REPORT_LIMITS.MAX_SESSION_LABEL_CHARS).optional(),
@@ -153,6 +155,8 @@ export function createWorkReportMcpToolHandlers(
         reportId?: string;
         sourceKind?: WorkReportSourceKind;
         sourceRef?: string;
+        subjectKind?: string;
+        subjectId?: string;
         reportedAt?: number;
         projectName?: string;
         sessionLabel?: string;
@@ -164,6 +168,8 @@ export function createWorkReportMcpToolHandlers(
         ['dedupKey', args.dedupKey],
         ['reportId', args.reportId],
         ['sourceRef', args.sourceRef],
+        ['subjectKind', args.subjectKind],
+        ['subjectId', args.subjectId],
         ['projectName', args.projectName],
         ['sessionLabel', args.sessionLabel],
         ['detailsMarkdown', args.detailsMarkdown],
@@ -229,6 +235,8 @@ export function createWorkReportMcpToolHandlers(
         ...(tags !== undefined ? { tags } : {}),
         ...(args.sourceKind !== undefined ? { sourceKind: args.sourceKind } : (includeOrigin ? { sourceKind: WORK_REPORT_SOURCE_KINDS.MCP } : {})),
         ...(sourceRef !== undefined ? { sourceRef } : {}),
+        ...(args.subjectKind !== undefined ? { subjectKind: textArg(args.subjectKind) ?? null } : {}),
+        ...(args.subjectId !== undefined ? { subjectId: textArg(args.subjectId) ?? null } : {}),
         ...(args.reportedAt !== undefined ? { reportedAt: args.reportedAt } : {}),
         ...(sessionLabel !== undefined ? { sessionLabel } : {}),
         ...(includeOrigin ? {

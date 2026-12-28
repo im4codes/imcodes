@@ -115,8 +115,18 @@ describe('work-plan MCP client & tools', () => {
 
     await handlers[WORK_PLAN_MCP_TOOLS.SUBMIT]({
       title: 'My Plan',
-      steps: [{ title: 'Step 1' }],
+      steps: [
+        { id: 's1', title: 'Step 1' },
+        { id: 's2', title: 'Step 2', status: 'pending' },
+      ],
     });
+    const firstSubmitCall = submitWorkPlan.mock.calls[0]![0] as { steps?: Array<Record<string, unknown>> };
+    expect(firstSubmitCall.steps).toEqual([
+      { id: 's1', title: 'Step 1' },
+      { id: 's2', title: 'Step 2', status: 'pending' },
+    ]);
+    expect('status' in firstSubmitCall.steps![0]!).toBe(false);
+    expect('status' in firstSubmitCall.steps![1]!).toBe(true);
     expect(submitWorkPlan).toHaveBeenCalledWith(expect.objectContaining({
       serverId: 'srv-local',
       sessionName: 'deck_proj_brain',

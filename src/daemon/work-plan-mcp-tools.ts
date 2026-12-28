@@ -10,13 +10,13 @@ import {
   WORK_PLAN_MCP_TOOL_NAME_LIST,
   WORK_PLAN_STATUS_LIST,
   WORK_PLAN_STEP_STATUS_LIST,
+  normalizeWorkPlanStepInputs,
   normalizeWorkPlanStepPatch,
-  normalizeWorkPlanSteps,
   type UpdateWorkPlanInput,
   type WorkPlanCadence,
   type WorkPlanMcpToolName,
   type WorkPlanStatus,
-  type WorkPlanStep,
+  type WorkPlanStepInput,
   type WorkPlanStepPatch,
   type WorkPlanStepStatus,
 } from '../../shared/work-plans.js';
@@ -160,7 +160,7 @@ export function createWorkPlanMcpToolHandlers(
         goal?: string;
         cadence?: WorkPlanCadence;
         status?: WorkPlanStatus;
-        steps?: WorkPlanStep[];
+        steps?: WorkPlanStepInput[];
         deliverableIds?: string[];
         tags?: string[];
         subjectKind?: string;
@@ -191,9 +191,9 @@ export function createWorkPlanMcpToolHandlers(
         return validation('title is required when creating a work plan');
       }
 
-      let steps: WorkPlanStep[] | undefined;
+      let steps: WorkPlanStepInput[] | undefined;
       if (args.steps !== undefined) {
-        const normalized = normalizeWorkPlanSteps(args.steps);
+        const normalized = normalizeWorkPlanStepInputs(args.steps);
         if (!normalized) return validation('steps are invalid');
         steps = normalized;
       }
@@ -243,7 +243,7 @@ export function createWorkPlanMcpToolHandlers(
         goal?: string;
         cadence?: WorkPlanCadence;
         status?: WorkPlanStatus;
-        steps?: WorkPlanStep[];
+        steps?: WorkPlanStepInput[];
         stepPatch?: WorkPlanStepPatch;
         deliverableIds?: string[];
         tags?: string[];
@@ -256,9 +256,9 @@ export function createWorkPlanMcpToolHandlers(
       const planId = textArg(args.planId);
       if (!planId) return validation('planId is required');
 
-      let steps: WorkPlanStep[] | undefined;
+      let steps: WorkPlanStepInput[] | undefined;
       if (args.steps !== undefined) {
-        const normalized = normalizeWorkPlanSteps(args.steps);
+        const normalized = normalizeWorkPlanStepInputs(args.steps);
         if (!normalized) return validation('steps are invalid');
         steps = normalized;
       }

@@ -7,13 +7,15 @@ import {
   WORK_PLANS_API_PATH,
   WORK_PLANS_SUBPATH,
   WORK_PLAN_ERRORS,
+  WORK_PLAN_MCP_TOOLS,
   WORK_PLAN_SUBJECT_KIND,
   buildWorkPlanExecutionPrompt,
   type WorkPlanRecord,
 } from '../../shared/work-plans.js';
+import { WORK_REPORT_MCP_TOOLS } from '../../shared/work-reports.js';
 
 const listWorkPlansMock = vi.fn();
-const getWorkPlanMock = vi.fn();
+const getWorkPlanAccessResultMock = vi.fn();
 const createOrUpsertWorkPlanMock = vi.fn();
 const updateWorkPlanMock = vi.fn();
 const markWorkPlanExecutedMock = vi.fn();
@@ -49,7 +51,7 @@ vi.mock('../src/enterprise-host.js', () => ({
 
 vi.mock('../src/db/work-plans.js', () => ({
   listWorkPlans: (...args: unknown[]) => listWorkPlansMock(...args),
-  getWorkPlan: (...args: unknown[]) => getWorkPlanMock(...args),
+  getWorkPlanAccessResult: (...args: unknown[]) => getWorkPlanAccessResultMock(...args),
   createOrUpsertWorkPlan: (...args: unknown[]) => createOrUpsertWorkPlanMock(...args),
   updateWorkPlan: (...args: unknown[]) => updateWorkPlanMock(...args),
   markWorkPlanExecuted: (...args: unknown[]) => markWorkPlanExecutedMock(...args),
@@ -212,14 +214,37 @@ describe('work-plans HTTP routes, daemon allowlist, and execution prompt helper'
     expect(fullPrompt).toContain('Execute Work Plan: Launch v2 (id=wp_1, cadence=one_shot)');
     expect(fullPrompt).toContain('Double check logs');
     expect(fullPrompt).toContain(`subjectKind="${WORK_PLAN_SUBJECT_KIND}", subjectId="wp_1"`);
-    expect(fullPrompt).toContain('update_work_plan(planId="wp_1"');
+    expect(fullPrompt).toContain(`${WORK_PLAN_MCP_TOOLS.UPDATE}(planId="wp_1"`);
+    expect(fullPrompt).toContain(`${WORK_REPORT_MCP_TOOLS.SUBMIT}(subjectKind="${WORK_PLAN_SUBJECT_KIND}", subjectId="wp_1"`);
 
     const stepPrompt = buildWorkPlanExecutionPrompt(plan, { stepId: 's2' });
     expect(stepPrompt).toContain('Focus Step [s2] (in_progress): Deploy API');
     expect(stepPrompt).toContain('Roll out canary first');
   });
 
-  it('returns plan and executionPrompt on mark-executed and rejects invalid payloads', async () => {
+  it('passes participant restrictions to GET /:id before loading detail and returns 403 on forbidden', async () => {
+    const { app, env } = makeApp();
+    resolveDaemonCallerAuthorityMock.mockResolvedValueOnce({
+      ok: true,
+      kind: 'participant_daemon',
+      actorUserId: 'user-owner',
+      sourceServerId: 'srv-1',
+      claims: { shareTarget: { kind: 'session' }, sessionName: 'deck_proj_a' },
+    });
+    getWorkPlanAccessResultMock.mockResolvedValueOnce({ status: 'forbidden' });
+
+    const forbiddenRes = await app.request(`/api${WORK_PLANS_SUBPATH}/wp_other`, {}, env);
+    expect(forbiddenRes.status).toBe(403);
+    expect(getWorkPlanAccessResultMock).toHaveBeenCalledWith(env.DB, expect.objectContaining({
+      id: 'wp_other',
+      userId: 'user-owner',
+      restrictServerId: 'srv-1',
+      restrictSessionName: 'deck_proj_a',
+      extraAccess: [],
+    }));
+  });
+
+  it('returns plan and executionPrompt on mark-executed, accepts empty body, and rejects malformed non-empty JSON', async () => {
     const plan = samplePlan();
     const executionPrompt = buildWorkPlanExecutionPrompt(plan, { stepId: 's2' });
     markWorkPlanExecutedMock.mockResolvedValueOnce({ status: 'ok', plan, executionPrompt });
@@ -234,6 +259,29 @@ describe('work-plans HTTP routes, daemon allowlist, and execution prompt helper'
     const json = await res.json() as { plan: WorkPlanRecord; executionPrompt: string };
     expect(json.plan.id).toBe('wp_1');
     expect(json.executionPrompt).toContain('Focus Step [s2]');
+
+    // Empty body activates the whole plan normally
+    markWorkPlanExecutedMock.mockResolvedValueOnce({ status: 'ok', plan, executionPrompt: 'full' });
+    const emptyRes = await app.request(`/api${WORK_PLANS_SUBPATH}/wp_1/mark-executed`, {
+      method: 'POST',
+    }, env);
+    expect(emptyRes.status).toBe(200);
+    expect(markWorkPlanExecutedMock).toHaveBeenLastCalledWith(env.DB, expect.objectContaining({
+      id: 'wp_1',
+      input: {},
+    }));
+
+    // Corrupted / truncated / non-object JSON MUST return 400 and NEVER call markWorkPlanExecuted
+    const callsBeforeBadJson = markWorkPlanExecutedMock.mock.calls.length;
+    for (const badBody of ['{"stepId":"s2"', '[]', 'null', '123', '"str"']) {
+      const badRes = await app.request(`/api${WORK_PLANS_SUBPATH}/wp_1/mark-executed`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: badBody,
+      }, env);
+      expect(badRes.status).toBe(400);
+    }
+    expect(markWorkPlanExecutedMock).toHaveBeenCalledTimes(callsBeforeBadJson);
 
     expect((await app.request(`/api${WORK_PLANS_SUBPATH}`, {
       method: 'POST',

@@ -6,7 +6,7 @@ import type {
   WorkReportRecord,
   WorkReportViewScope,
 } from './work-reports.js';
-import { hasUnsafeJsonbCodeUnit } from './work-reports.js';
+import { WORK_REPORT_MCP_TOOLS, hasUnsafeJsonbCodeUnit } from './work-reports.js';
 
 export const WORK_PLANS_SUBPATH = '/work-plans' as const;
 export const WORK_PLANS_API_PATH = '/api/work-plans' as const;
@@ -120,6 +120,14 @@ export const WORK_PLAN_LIMITS = {
   DEFAULT_PAGE_SIZE: 20,
   MAX_PAGE_SIZE: 100,
 } as const;
+
+export interface WorkPlanStepInput {
+  id?: string;
+  title: string;
+  detail?: string;
+  status?: WorkPlanStepStatus;
+  note?: string;
+}
 
 export interface WorkPlanStep {
   id: string;
@@ -250,7 +258,7 @@ export interface SubmitWorkPlanInput {
   goal?: string;
   cadence?: WorkPlanCadence;
   status?: WorkPlanStatus;
-  steps?: WorkPlanStep[];
+  steps?: WorkPlanStepInput[];
   deliverableIds?: string[];
   tags?: string[];
   subjectKind?: string | null;
@@ -264,7 +272,7 @@ export interface UpdateWorkPlanInput {
   goal?: string;
   cadence?: WorkPlanCadence;
   status?: WorkPlanStatus;
-  steps?: WorkPlanStep[];
+  steps?: WorkPlanStepInput[];
   stepPatch?: WorkPlanStepPatch;
   deliverableIds?: string[];
   tags?: string[];
@@ -335,12 +343,12 @@ export function computeWorkPlanStepCounts(steps: readonly WorkPlanStep[]): WorkP
   return counts;
 }
 
-export function normalizeWorkPlanSteps(raw: unknown): WorkPlanStep[] | null {
+export function normalizeWorkPlanStepInputs(raw: unknown): WorkPlanStepInput[] | null {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) return null;
   if (raw.length > WORK_PLAN_LIMITS.MAX_STEPS) return null;
   const seen = new Set<string>();
-  const out: WorkPlanStep[] = [];
+  const out: WorkPlanStepInput[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const entry = raw[i];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
@@ -349,47 +357,104 @@ export function normalizeWorkPlanSteps(raw: unknown): WorkPlanStep[] | null {
     const title = rec.title.trim();
     if (!title || title.length > WORK_PLAN_LIMITS.MAX_STEP_TITLE_CHARS) return null;
 
-    let id = `step-${i + 1}`;
+    let explicitId: string | undefined;
     if (rec.id !== undefined && rec.id !== null) {
       if (typeof rec.id !== 'string' || hasUnsafeJsonbCodeUnit(rec.id)) return null;
       const trimmedId = rec.id.trim();
       if (!trimmedId || trimmedId.length > WORK_PLAN_LIMITS.MAX_STEP_ID_CHARS) return null;
-      id = trimmedId;
+      explicitId = trimmedId;
     }
-    if (seen.has(id)) return null;
-    seen.add(id);
+    const effectiveId = explicitId ?? `step-${i + 1}`;
+    if (seen.has(effectiveId)) return null;
+    seen.add(effectiveId);
 
-    let status: WorkPlanStepStatus = WORK_PLAN_STEP_STATUSES.PENDING;
+    let status: WorkPlanStepStatus | undefined;
     if (rec.status !== undefined) {
       if (!isWorkPlanStepStatus(rec.status)) return null;
       status = rec.status;
     }
 
     let detail: string | undefined;
-    if (rec.detail !== undefined && rec.detail !== null) {
-      if (typeof rec.detail !== 'string' || hasUnsafeJsonbCodeUnit(rec.detail)) return null;
-      const trimmed = rec.detail.trim();
-      if (trimmed.length > WORK_PLAN_LIMITS.MAX_STEP_DETAIL_CHARS) return null;
-      if (trimmed) detail = trimmed;
+    if (rec.detail !== undefined) {
+      if (rec.detail === null) {
+        detail = '';
+      } else {
+        if (typeof rec.detail !== 'string' || hasUnsafeJsonbCodeUnit(rec.detail)) return null;
+        const trimmed = rec.detail.trim();
+        if (trimmed.length > WORK_PLAN_LIMITS.MAX_STEP_DETAIL_CHARS) return null;
+        detail = trimmed;
+      }
     }
 
     let note: string | undefined;
-    if (rec.note !== undefined && rec.note !== null) {
-      if (typeof rec.note !== 'string' || hasUnsafeJsonbCodeUnit(rec.note)) return null;
-      const trimmed = rec.note.trim();
-      if (trimmed.length > WORK_PLAN_LIMITS.MAX_STEP_DETAIL_CHARS) return null;
-      if (trimmed) note = trimmed;
+    if (rec.note !== undefined) {
+      if (rec.note === null) {
+        note = '';
+      } else {
+        if (typeof rec.note !== 'string' || hasUnsafeJsonbCodeUnit(rec.note)) return null;
+        const trimmed = rec.note.trim();
+        if (trimmed.length > WORK_PLAN_LIMITS.MAX_STEP_DETAIL_CHARS) return null;
+        note = trimmed;
+      }
     }
 
     out.push({
-      id,
+      id: effectiveId,
       title,
-      status,
+      ...(status !== undefined ? { status } : {}),
       ...(detail !== undefined ? { detail } : {}),
       ...(note !== undefined ? { note } : {}),
     });
   }
   return out;
+}
+
+export function normalizeWorkPlanSteps(raw: unknown): WorkPlanStep[] | null {
+  const inputs = normalizeWorkPlanStepInputs(raw);
+  if (!inputs) return null;
+  return inputs.map((step, i) => {
+    const id = step.id ?? `step-${i + 1}`;
+    const detail = step.detail?.trim() || undefined;
+    const note = step.note?.trim() || undefined;
+    return {
+      id,
+      title: step.title,
+      status: step.status ?? WORK_PLAN_STEP_STATUSES.PENDING,
+      ...(detail !== undefined ? { detail } : {}),
+      ...(note !== undefined ? { note } : {}),
+    };
+  });
+}
+
+/**
+ * Merge incoming step inputs against existing stored steps by stable `id`.
+ * Omitted optional fields (`status`, `detail`, `note`) preserve existing progress;
+ * explicit values overwrite (empty `detail`/`note` clears); new step IDs default to `pending`.
+ */
+export function mergeWorkPlanSteps(
+  existingSteps: readonly WorkPlanStep[],
+  incomingSteps: readonly WorkPlanStepInput[],
+): WorkPlanStep[] {
+  const existingById = new Map<string, WorkPlanStep>();
+  for (const step of existingSteps) {
+    existingById.set(step.id, step);
+  }
+  return incomingSteps.map((inc, i) => {
+    const id = inc.id ?? `step-${i + 1}`;
+    const prev = existingById.get(id);
+    const status = inc.status !== undefined
+      ? inc.status
+      : (prev?.status ?? WORK_PLAN_STEP_STATUSES.PENDING);
+    const detail = (inc.detail !== undefined ? inc.detail.trim() : prev?.detail) || undefined;
+    const note = (inc.note !== undefined ? inc.note.trim() : prev?.note) || undefined;
+    return {
+      id,
+      title: inc.title,
+      status,
+      ...(detail !== undefined ? { detail } : {}),
+      ...(note !== undefined ? { note } : {}),
+    };
+  });
 }
 
 export function normalizeWorkPlanStepPatch(raw: unknown): WorkPlanStepPatch | null {
@@ -462,8 +527,8 @@ export function buildWorkPlanExecutionPrompt(
   lines.push(
     '',
     'Feedback Loop (required):',
-    `1. Update step progress via update_work_plan(planId="${plan.id}", stepPatch={stepId, status, note}).`,
-    `2. Report execution results back via submit_work_report(subjectKind="${WORK_PLAN_SUBJECT_KIND}", subjectId="${plan.id}", title=..., summary=..., outcome=...).`,
+    `1. Update step progress via ${WORK_PLAN_MCP_TOOLS.UPDATE}(planId="${plan.id}", stepPatch={stepId, status, note}).`,
+    `2. Report execution results back via ${WORK_REPORT_MCP_TOOLS.SUBMIT}(subjectKind="${WORK_PLAN_SUBJECT_KIND}", subjectId="${plan.id}", title=..., summary=..., outcome=...).`,
   );
   return lines.join('\n');
 }

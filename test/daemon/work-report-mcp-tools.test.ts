@@ -499,4 +499,86 @@ describe('work report MCP tools', () => {
       await client.close();
     }
   });
+
+  it('forwards optional subjectKind and subjectId through direct and fallbackCall submit_work_report to HTTP', async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.body) seenBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return new Response(JSON.stringify({
+        report: sampleReport({ subjectKind: 'work_plan', subjectId: 'wp_123' }),
+        created: true,
+        updated: false,
+      }), { status: 201 });
+    });
+
+    const server = createMemoryMcpServer(
+      makeCaller(),
+      {},
+      { workReportClientOptions: { endpoint: ENDPOINT, fetchImpl: fetchMock } },
+    );
+    const client = new Client({ name: 'wr-subject-link-test', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const directRes = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+        arguments: {
+          title: 'Plan step 1 finished',
+          subjectKind: 'work_plan',
+          subjectId: 'wp_123',
+        },
+      });
+      expect(directRes.isError).not.toBe(true);
+      expect(seenBodies[0]).toMatchObject({
+        title: 'Plan step 1 finished',
+        subjectKind: 'work_plan',
+        subjectId: 'wp_123',
+      });
+
+      const fallbackRes = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: {
+          query: WORK_REPORT_MCP_TOOLS.SUBMIT,
+          fallbackCall: {
+            name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+            arguments: {
+              title: 'Plan step 2 finished',
+              subjectKind: 'work_plan',
+              subjectId: 'wp_123',
+            },
+          },
+        },
+      });
+      expect(fallbackRes.isError).not.toBe(true);
+      expect(seenBodies[1]).toMatchObject({
+        title: 'Plan step 2 finished',
+        subjectKind: 'work_plan',
+        subjectId: 'wp_123',
+      });
+
+      // Invalid / unsafe subject fields rejected without hitting HTTP
+      const callsBeforeBad = fetchMock.mock.calls.length;
+      const badSubject = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+        arguments: { title: 'Bad subject', subjectKind: 'work\u0000plan' },
+      });
+      expect(badSubject.isError).toBe(true);
+      expect(badSubject.structuredContent).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      });
+      const overLongSubjectId = await client.callTool({
+        name: WORK_REPORT_MCP_TOOLS.SUBMIT,
+        arguments: { title: 'Too long', subjectId: 'x'.repeat(WORK_REPORT_LIMITS.MAX_SUBJECT_ID_CHARS + 1) },
+      });
+      expect(overLongSubjectId.isError).toBe(true);
+      expect(overLongSubjectId.structuredContent).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      });
+      expect(fetchMock.mock.calls.length).toBe(callsBeforeBad);
+    } finally {
+      await client.close();
+    }
+  });
 });

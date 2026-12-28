@@ -18,6 +18,8 @@ import {
   emptyWorkPlanFeedbackSummary,
   isWorkPlanCadence,
   isWorkPlanStatus,
+  mergeWorkPlanSteps,
+  normalizeWorkPlanStepInputs,
   normalizeWorkPlanStepPatch,
   normalizeWorkPlanSteps,
   type MarkWorkPlanExecutedInput,
@@ -337,18 +339,35 @@ async function fetchDeliverablesMapForPlans(
   return map;
 }
 
+interface FeedbackRestrictions {
+  restrictServerId?: string;
+  restrictSessionName?: string;
+}
+
 /**
  * Aggregate linked work_reports feedback strictly keyed by `(plan.user_id, plan.id)`
- * so another user reporting with `subject_id = plan.id` can never inject forged feedback.
+ * so another user reporting with `subject_id = plan.id` can never inject forged feedback,
+ * and participant callers only see feedback within their authorized server/session scope.
  */
 async function fetchFeedbackSummariesForPlans(
   tx: Database,
   rows: readonly WorkPlanRow[],
+  restrictions?: FeedbackRestrictions,
 ): Promise<Map<string, WorkPlanFeedbackSummary>> {
   const map = new Map<string, WorkPlanFeedbackSummary>();
   if (rows.length === 0) return map;
   const ownerIds = [...new Set(rows.map((r) => r.user_id))];
   const planIds = [...new Set(rows.map((r) => r.id))];
+  const values: unknown[] = [WORK_PLAN_SUBJECT_KIND, ownerIds, planIds];
+  const extraClauses: string[] = [];
+  if (restrictions?.restrictServerId) {
+    values.push(restrictions.restrictServerId);
+    extraClauses.push(`AND r.server_id = $${values.length}`);
+  }
+  if (restrictions?.restrictSessionName) {
+    values.push(restrictions.restrictSessionName);
+    extraClauses.push(`AND r.session_name = $${values.length}`);
+  }
   const aggRows = await tx.query<{
     user_id: string;
     subject_id: string;
@@ -372,8 +391,9 @@ async function fetchFeedbackSummariesForPlans(
      WHERE r.subject_kind = $1
        AND r.user_id = ANY($2::text[])
        AND r.subject_id = ANY($3::text[])
+       ${extraClauses.join('\n       ')}
      GROUP BY r.user_id, r.subject_id`,
-    [WORK_PLAN_SUBJECT_KIND, ownerIds, planIds],
+    values,
   );
   for (const agg of aggRows) {
     const rawOutcome = agg.latest_outcome;
@@ -448,11 +468,12 @@ async function hydrateRows(
   rows: readonly WorkPlanRow[],
   indexedExtra: IndexedExtraAccess,
   preferredGroupId?: string,
+  restrictions?: FeedbackRestrictions,
 ): Promise<WorkPlanRecord[]> {
   if (rows.length === 0) return [];
   const [deliverableMap, feedbackMap] = await Promise.all([
     fetchDeliverablesMapForPlans(tx, rows),
-    fetchFeedbackSummariesForPlans(tx, rows),
+    fetchFeedbackSummariesForPlans(tx, rows, restrictions),
   ]);
   return rows.map((row) =>
     toWorkPlanRecord(row, deliverableMap, feedbackMap, callerUserId, indexedExtra, preferredGroupId),
@@ -588,7 +609,14 @@ export async function listWorkPlans(
         LIMIT $${pagedValues.length - 1} OFFSET $${pagedValues.length}`,
       pagedValues,
     );
-    const items = await hydrateRows(tx, params.userId, rows, indexedExtra, params.groupId);
+    const items = await hydrateRows(
+      tx,
+      params.userId,
+      rows,
+      indexedExtra,
+      params.groupId,
+      { restrictServerId: params.restrictServerId, restrictSessionName: params.restrictSessionName },
+    );
 
     const callerParam = scopeValues.length + 1;
     const kpiRow = await tx.queryOne<{
@@ -673,16 +701,31 @@ export async function listWorkPlans(
   });
 }
 
-export async function getWorkPlan(
+export type GetWorkPlanAccessResult =
+  | { status: 'ok'; detail: WorkPlanDetailResponse }
+  | { status: 'not_found' }
+  | { status: 'forbidden' };
+
+export async function getWorkPlanAccessResult(
   db: Database,
   params: {
     id: string;
     userId: string;
+    restrictServerId?: string;
+    restrictSessionName?: string;
     extraAccess?: readonly WorkReportExtraAccessEntry[];
   },
-): Promise<WorkPlanDetailResponse | null> {
+): Promise<GetWorkPlanAccessResult> {
+  const restrictions: FeedbackRestrictions = {
+    restrictServerId: params.restrictServerId,
+    restrictSessionName: params.restrictSessionName,
+  };
   const indexedExtra = indexExtraAccess(params.userId, params.extraAccess);
-  const plan = await withWorkReportReadSnapshot(db, async (tx) => {
+  const lookup = await withWorkReportReadSnapshot(db, async (tx): Promise<
+    | { status: 'ok'; plan: WorkPlanRecord }
+    | { status: 'not_found' }
+    | { status: 'forbidden' }
+  > => {
     const allowedOwnerIds = [params.userId, ...indexedExtra.byOwner.keys()];
     const row = allowedOwnerIds.length === 1
       ? await tx.queryOne<WorkPlanRow>(
@@ -693,27 +736,52 @@ export async function getWorkPlan(
           `SELECT ${WORK_PLAN_COLUMNS} FROM work_plans WHERE id = $1 AND user_id = ANY($2::text[])`,
           [params.id, allowedOwnerIds],
         );
-    if (!row) return null;
-    const [hydrated] = await hydrateRows(tx, params.userId, [row], indexedExtra);
-    return hydrated ?? null;
+    if (!row) return { status: 'not_found' };
+    if (params.restrictServerId && row.server_id !== params.restrictServerId) {
+      return { status: 'forbidden' };
+    }
+    if (params.restrictSessionName && row.session_name !== params.restrictSessionName) {
+      return { status: 'forbidden' };
+    }
+    const [hydrated] = await hydrateRows(tx, params.userId, [row], indexedExtra, undefined, restrictions);
+    return hydrated ? { status: 'ok', plan: hydrated } : { status: 'not_found' };
   });
-  if (!plan) return null;
+  if (lookup.status !== 'ok') return lookup;
 
-  const isOwner = plan.ownerUserId === params.userId;
+  const isOwner = lookup.plan.ownerUserId === params.userId;
   const feedbackList = await listWorkReports(db, {
     userId: params.userId,
     scope: isOwner ? WORK_REPORT_VIEW_SCOPES.MINE : WORK_REPORT_VIEW_SCOPES.ALL,
-    ownerUserId: plan.ownerUserId,
+    ownerUserId: lookup.plan.ownerUserId,
     subjectKind: WORK_PLAN_SUBJECT_KIND,
-    subjectId: plan.id,
+    subjectId: lookup.plan.id,
+    restrictServerId: params.restrictServerId,
+    restrictSessionName: params.restrictSessionName,
     page: 1,
     pageSize: WORK_PLAN_LIMITS.MAX_FEEDBACK_REPORTS,
     extraAccess: params.extraAccess,
   });
   return {
-    plan,
-    feedbackReports: feedbackList.items as WorkReportRecord[],
+    status: 'ok',
+    detail: {
+      plan: lookup.plan,
+      feedbackReports: feedbackList.items as WorkReportRecord[],
+    },
   };
+}
+
+export async function getWorkPlan(
+  db: Database,
+  params: {
+    id: string;
+    userId: string;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+    extraAccess?: readonly WorkReportExtraAccessEntry[];
+  },
+): Promise<WorkPlanDetailResponse | null> {
+  const res = await getWorkPlanAccessResult(db, params);
+  return res.status === 'ok' ? res.detail : null;
 }
 
 export type CreateOrUpsertWorkPlanResult =
@@ -804,10 +872,15 @@ export async function createOrUpsertWorkPlan(
         : (existing ? parseJsonStringArray(existing.tags_json) : []);
       if (!nextTags) return { status: 'invalid', message: 'invalid tags' };
 
-      const nextSteps = input.steps !== undefined
-        ? normalizeWorkPlanSteps(input.steps)
-        : (existing ? parseSteps(existing.steps_json) : []);
-      if (!nextSteps) return { status: 'invalid', message: 'invalid steps' };
+      const existingSteps = existing ? parseSteps(existing.steps_json) : [];
+      let nextSteps: WorkPlanStep[];
+      if (input.steps !== undefined) {
+        const parsedStepInputs = normalizeWorkPlanStepInputs(input.steps);
+        if (!parsedStepInputs) return { status: 'invalid', message: 'invalid steps' };
+        nextSteps = mergeWorkPlanSteps(existingSteps, parsedStepInputs);
+      } else {
+        nextSteps = existingSteps;
+      }
 
       const nextTitle = input.title !== undefined ? input.title.trim() : (existing?.title ?? '');
       if (!nextTitle || nextTitle.length > WORK_PLAN_LIMITS.MAX_TITLE_CHARS) {
@@ -880,7 +953,10 @@ export async function createOrUpsertWorkPlan(
           ],
         );
         if (!inserted) throw new Error('work_plan_insert_missing_row');
-        const [hydrated] = await hydrateRows(tx, userId, [inserted], emptyExtra);
+        const [hydrated] = await hydrateRows(tx, userId, [inserted], emptyExtra, undefined, {
+          restrictServerId: params.restrictServerId,
+          restrictSessionName: params.restrictSessionName,
+        });
         return { status: 'ok', plan: hydrated!, created: true, updated: true };
       }
 
@@ -908,7 +984,10 @@ export async function createOrUpsertWorkPlan(
       const metaChanged = nextStarred !== Boolean(existing.starred) || nextUserNote !== existing.user_note;
 
       if (!contentChanged && !metaChanged) {
-        const [hydrated] = await hydrateRows(tx, userId, [existing], emptyExtra);
+        const [hydrated] = await hydrateRows(tx, userId, [existing], emptyExtra, undefined, {
+          restrictServerId: params.restrictServerId,
+          restrictSessionName: params.restrictSessionName,
+        });
         return { status: 'ok', plan: hydrated!, created: false, updated: false };
       }
 
@@ -953,7 +1032,10 @@ export async function createOrUpsertWorkPlan(
         ],
       );
       if (!updated) return { status: 'not_found' };
-      const [hydrated] = await hydrateRows(tx, userId, [updated], emptyExtra);
+      const [hydrated] = await hydrateRows(tx, userId, [updated], emptyExtra, undefined, {
+        restrictServerId: params.restrictServerId,
+        restrictSessionName: params.restrictSessionName,
+      });
       return { status: 'ok', plan: hydrated!, created: false, updated: true };
     });
 
@@ -1029,12 +1111,13 @@ export async function updateWorkPlan(
     if (!nextTags) return { status: 'invalid', message: 'invalid tags' };
 
     let nextSteps: WorkPlanStep[];
+    const existingSteps = parseSteps(existing.steps_json);
     if (patch.steps !== undefined) {
-      const parsed = normalizeWorkPlanSteps(patch.steps);
-      if (!parsed) return { status: 'invalid', message: 'invalid steps' };
-      nextSteps = parsed;
+      const parsedInputs = normalizeWorkPlanStepInputs(patch.steps);
+      if (!parsedInputs) return { status: 'invalid', message: 'invalid steps' };
+      nextSteps = mergeWorkPlanSteps(existingSteps, parsedInputs);
     } else {
-      nextSteps = parseSteps(existing.steps_json);
+      nextSteps = existingSteps;
     }
 
     if (patch.stepPatch !== undefined) {
@@ -1125,7 +1208,10 @@ export async function updateWorkPlan(
       ],
     );
     if (!updated) return { status: 'not_found' };
-    const [hydrated] = await hydrateRows(tx, params.userId, [updated], emptyExtra);
+    const [hydrated] = await hydrateRows(tx, params.userId, [updated], emptyExtra, undefined, {
+      restrictServerId: params.restrictServerId,
+      restrictSessionName: params.restrictSessionName,
+    });
     return { status: 'ok', plan: hydrated! };
   });
 }

@@ -10,6 +10,7 @@ import {
   createOrUpsertWorkPlan,
   deleteWorkPlan,
   getWorkPlan,
+  getWorkPlanAccessResult,
   listWorkPlans,
   markWorkPlanExecuted,
   updateWorkPlan,
@@ -75,7 +76,9 @@ describe('work_plans DB & migration 168 on real PostgreSQL', () => {
           CREATE TABLE users (id TEXT PRIMARY KEY);
           CREATE TABLE servers (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), name TEXT);
           INSERT INTO users (id) VALUES ('user-a'), ('user-b');
-          INSERT INTO servers (id, user_id, name) VALUES ('srv-1', 'user-a', 'AlphaBox');
+          INSERT INTO servers (id, user_id, name) VALUES
+            ('srv-1', 'user-a', 'AlphaBox'),
+            ('srv-2', 'user-a', 'BetaBox');
           CREATE TABLE enterprise_dummy (id TEXT);
         `]);
         psqlExec('test_work_plans', ['-f', MIGRATION_161]);
@@ -135,7 +138,14 @@ describe('work_plans DB & migration 168 on real PostgreSQL', () => {
         const planId = created.plan.id;
 
         // Idempotent upsert preserves starred, userNote, and existing steps when omitted
-        await updateWorkPlan(db, { id: planId, userId: 'user-a', patch: { starred: true } });
+        await updateWorkPlan(db, {
+          id: planId,
+          userId: 'user-a',
+          patch: {
+            starred: true,
+            stepPatch: { stepId: 's1', status: 'done', note: 'Verified backup OK' },
+          },
+        });
         const reup = await createOrUpsertWorkPlan(db, {
           userId: 'user-a',
           input: {
@@ -149,7 +159,62 @@ describe('work_plans DB & migration 168 on real PostgreSQL', () => {
           expect(reup.plan.starred).toBe(true);
           expect(reup.plan.userNote).toBe('OWNER_SECRET_PLAN_NOTE');
           expect(reup.plan.steps).toHaveLength(2);
+          expect(reup.plan.steps.find((s) => s.id === 's1')).toMatchObject({ status: 'done', note: 'Verified backup OK' });
         }
+
+        // Replaying the original step list without status/note MUST preserve done status and note
+        const reupWithSteps = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'plan:q4-launch',
+            title: 'Q4 Launch Plan Updated',
+            steps: [
+              { id: 's1', title: 'Prep DB_100%' },
+              { id: 's2', title: 'Roll out API' },
+            ],
+          },
+        });
+        expect(reupWithSteps.status).toBe('ok');
+        if (reupWithSteps.status === 'ok') {
+          expect(reupWithSteps.created).toBe(false);
+          expect(reupWithSteps.plan.steps.find((s) => s.id === 's1')).toMatchObject({
+            status: 'done',
+            detail: 'Verify backup',
+            note: 'Verified backup OK',
+          });
+        }
+
+        // Explicit status='pending' resets step status, explicit note='' clears note, new step defaults pending
+        const explicitReset = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'plan:q4-launch',
+            title: 'Q4 Launch Plan Updated',
+            steps: [
+              { id: 's1', title: 'Prep DB_100%', status: 'pending', note: '' },
+              { id: 's2', title: 'Roll out API' },
+              { id: 's3', title: 'Post-launch check' },
+            ],
+          },
+        });
+        expect(explicitReset.status).toBe('ok');
+        if (explicitReset.status === 'ok') {
+          expect(explicitReset.plan.steps.find((s) => s.id === 's1')).toMatchObject({ status: 'pending' });
+          expect(explicitReset.plan.steps.find((s) => s.id === 's1')?.note).toBeUndefined();
+          expect(explicitReset.plan.steps.find((s) => s.id === 's3')).toMatchObject({ status: 'pending' });
+        }
+
+        // Restore original 2-step list with s1 back to pending before mark-executed check
+        await updateWorkPlan(db, {
+          id: planId,
+          userId: 'user-a',
+          patch: {
+            steps: [
+              { id: 's1', title: 'Prep DB_100%', detail: 'Verify backup', status: 'pending' },
+              { id: 's2', title: 'Roll out API', status: 'pending' },
+            ],
+          },
+        });
 
         // mark-executed activates plan and marks s1 in_progress
         const execRes = await markWorkPlanExecuted(db, {
@@ -257,6 +322,124 @@ describe('work_plans DB & migration 168 on real PostgreSQL', () => {
         );
         expect(concurrent.every((r) => r.status === 'ok')).toBe(true);
         expect(psqlExec('test_work_plans', ['-c', `SELECT COUNT(*) FROM work_plans WHERE dedup_key = 'concurrent:wp';`]).trim()).toBe('1');
+
+        // Participant restriction scopes BOTH feedbackSummary and feedbackReports across list/detail/writes
+        const scopedPlanRes = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: {
+            serverId: 'srv-1',
+            sessionName: 'deck_proj_a',
+            title: 'Scoped Plan A',
+            steps: [{ id: 's1', title: 'Run check' }],
+          },
+        });
+        expect(scopedPlanRes.status).toBe('ok');
+        if (scopedPlanRes.status !== 'ok') return;
+        const scopedPlanId = scopedPlanRes.plan.id;
+
+        await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            serverId: 'srv-1',
+            sessionName: 'deck_proj_a',
+            subjectKind: WORK_PLAN_SUBJECT_KIND,
+            subjectId: scopedPlanId,
+            title: 'IN_SCOPE_FEEDBACK',
+            outcome: 'success',
+            reportedAt: 1000,
+          },
+        });
+        await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            serverId: 'srv-1',
+            sessionName: 'deck_proj_b',
+            subjectKind: WORK_PLAN_SUBJECT_KIND,
+            subjectId: scopedPlanId,
+            title: 'OUT_OF_SCOPE_SESSION_FEEDBACK',
+            outcome: 'failed',
+            reportedAt: 2000,
+          },
+        });
+        await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            serverId: 'srv-2',
+            sessionName: 'deck_proj_a',
+            subjectKind: WORK_PLAN_SUBJECT_KIND,
+            subjectId: scopedPlanId,
+            title: 'OUT_OF_SCOPE_SERVER_FEEDBACK',
+            outcome: 'blocked',
+            reportedAt: 3000,
+          },
+        });
+
+        // Owner sees all 3 feedback reports
+        const ownerDetail = await getWorkPlan(db, { id: scopedPlanId, userId: 'user-a' });
+        expect(ownerDetail?.plan.feedbackSummary.reportCount).toBe(3);
+        expect(ownerDetail?.feedbackReports).toHaveLength(3);
+
+        // Participant scoped to (srv-1, deck_proj_a) sees ONLY IN_SCOPE_FEEDBACK everywhere
+        const pList = await listWorkPlans(db, {
+          userId: 'user-a',
+          restrictServerId: 'srv-1',
+          restrictSessionName: 'deck_proj_a',
+        });
+        expect(pList.items).toHaveLength(1);
+        expect(pList.items[0]!.feedbackSummary.reportCount).toBe(1);
+        expect(pList.items[0]!.feedbackSummary.latestReportTitle).toBe('IN_SCOPE_FEEDBACK');
+
+        const pDetail = await getWorkPlanAccessResult(db, {
+          id: scopedPlanId,
+          userId: 'user-a',
+          restrictServerId: 'srv-1',
+          restrictSessionName: 'deck_proj_a',
+        });
+        expect(pDetail.status).toBe('ok');
+        if (pDetail.status === 'ok') {
+          expect(pDetail.detail.plan.feedbackSummary.reportCount).toBe(1);
+          expect(pDetail.detail.plan.feedbackSummary.latestReportTitle).toBe('IN_SCOPE_FEEDBACK');
+          expect(pDetail.detail.feedbackReports.map((r) => r.title)).toEqual(['IN_SCOPE_FEEDBACK']);
+        }
+
+        const pWrite = await updateWorkPlan(db, {
+          id: scopedPlanId,
+          userId: 'user-a',
+          patch: { status: 'active' },
+          restrictServerId: 'srv-1',
+          restrictSessionName: 'deck_proj_a',
+        });
+        expect(pWrite.status).toBe('ok');
+        if (pWrite.status === 'ok') {
+          expect(pWrite.plan.feedbackSummary.reportCount).toBe(1);
+          expect(pWrite.plan.feedbackSummary.latestReportTitle).toBe('IN_SCOPE_FEEDBACK');
+        }
+
+        const pUpsert = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: { planId: scopedPlanId, title: 'Scoped Plan A' },
+          restrictServerId: 'srv-1',
+          restrictSessionName: 'deck_proj_a',
+        });
+        expect(pUpsert.status).toBe('ok');
+        if (pUpsert.status === 'ok') {
+          expect(pUpsert.plan.feedbackSummary.reportCount).toBe(1);
+          expect(pUpsert.plan.feedbackSummary.latestReportTitle).toBe('IN_SCOPE_FEEDBACK');
+        }
+
+        // Participant scoped to another session or server gets forbidden before loading feedback
+        expect((await getWorkPlanAccessResult(db, {
+          id: scopedPlanId,
+          userId: 'user-a',
+          restrictServerId: 'srv-1',
+          restrictSessionName: 'deck_proj_b',
+        })).status).toBe('forbidden');
+        expect((await getWorkPlanAccessResult(db, {
+          id: scopedPlanId,
+          userId: 'user-a',
+          restrictServerId: 'srv-2',
+          restrictSessionName: 'deck_proj_a',
+        })).status).toBe('forbidden');
       } finally {
         await db?.close().catch(() => {});
         try {

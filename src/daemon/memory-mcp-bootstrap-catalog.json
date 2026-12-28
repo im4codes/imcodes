@@ -2187,6 +2187,14 @@
             "minLength": 1,
             "maxLength": 255
           },
+          "subjectKind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "subjectId": {
+            "type": "string",
+            "maxLength": 128
+          },
           "reportedAt": {
             "type": "integer",
             "minimum": 0,
@@ -8152,6 +8160,14 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 255
+          },
+          "subjectKind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "subjectId": {
+            "type": "string",
+            "maxLength": 128
           },
           "reportedAt": {
             "type": "integer",
