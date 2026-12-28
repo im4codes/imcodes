@@ -1634,6 +1634,7 @@ export class TransportQueueStore {
     delete parsed.messagePreamble;
     delete parsed.aliasAudit;
     delete parsed.targetMachineNodeId;
+    delete parsed.quickCollabWakeupCoverage;
     this.stripRamAuthorityFields(parsed);
     parsed.text = text;
     if (replacement?.providerText != null) parsed.providerText = replacement.providerText;

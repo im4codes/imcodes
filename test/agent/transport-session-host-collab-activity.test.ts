@@ -24,6 +24,7 @@ vi.mock('../../src/store/session-store.js', async (importOriginal) => {
 });
 
 import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
+import { getTransportQueueStore } from '../../src/daemon/transport-queue-store.js';
 import {
   __resetQuickCollabHostContextForTests,
   prepareQuickCollabHostActivityPreamble,
@@ -424,6 +425,171 @@ describe('TransportSessionRuntime hostCollabActivity & wakeup coverage lifecycle
       }, now + 40);
       expect(prepareQuickCollabHostActivityPreamble(sessionName, { now: now + 50 })).toBeUndefined();
     } finally {
+      await runtime.kill().catch(() => undefined);
+    }
+  });
+
+  it('clears quickCollabWakeupCoverage in memory and SQLite when a queued fan-in is edited', async () => {
+    const now = Date.now();
+    let releaseFirstSend!: () => void;
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    const { provider } = makeProvider(async (sessionId, payload, completeCb) => {
+      seenPayloads.push(payload);
+      if (seenPayloads.length === 1) {
+        await new Promise<void>((resolve) => { releaseFirstSend = resolve; });
+      }
+      queueMicrotask(() => {
+        completeCb?.(sessionId, {
+          role: 'assistant',
+          content: 'ok',
+          timestamp: Date.now(),
+        } as unknown as AgentMessage);
+      });
+    });
+
+    const sessionName = 'deck_hc_wk_edit_brain';
+    sessionRecords.set(sessionName, makeSessionRecord(sessionName));
+    const runtime = new TransportSessionRuntime(provider, sessionName);
+    const store = getTransportQueueStore();
+    try {
+      await runtime.initialize({ sessionKey: sessionName, sessionName, label: 'Brain' });
+      expect(runtime.send('blocking turn', 'cmd-wk-edit-block')).toBe('sent');
+      await flush();
+
+      recordQuickCollabHostOutbound(sessionName, {
+        id: 'qcc_wk_edit',
+        targets: ['mini'],
+        body: 'old wakeup prompt must survive edit',
+        ts: now,
+      }, now);
+      recordQuickCollabHostReply(sessionName, {
+        id: 'qcm_wk_edit',
+        correlationId: 'qcc_wk_edit',
+        fromAlias: 'mini',
+        replyText: 'old wakeup reply must survive edit',
+        ts: now + 10,
+      }, now + 10);
+
+      // Persist durable queue material so SQLite edit stripping is exercised directly.
+      const handoff = { handoffId: 'ho-wk-edit', clientMessageId: 'cmd-wk-edit' };
+      store.enqueue({
+        sessionName,
+        clientMessageId: 'cmd-wk-edit',
+        commandId: 'cmd-wk-edit',
+        text: 'fanin wakeup text',
+        placement: 'back',
+        privateMaterialJson: JSON.stringify({
+          clientMessageId: 'cmd-wk-edit',
+          text: 'fanin wakeup text',
+          quickCollabWakeupCoverage: { messageIds: ['qcm_wk_edit'], correlationIds: ['qcc_wk_edit'] },
+        }),
+      });
+      expect(runtime.send('fanin wakeup text', 'cmd-wk-edit', undefined, undefined, {
+        quickCollabWakeupCoverage: { messageIds: ['qcm_wk_edit'], correlationIds: ['qcc_wk_edit'] },
+        queueHandoff: handoff as any,
+      })).toBe('queued');
+
+      expect(runtime.editPendingMessage('cmd-wk-edit', 'brand new plain text')).toBe(true);
+      const afterEditMaterial = store.readPrivateDispatchMaterial(sessionName, 'cmd-wk-edit', null);
+      expect(afterEditMaterial).toBeTruthy();
+      expect(JSON.parse(afterEditMaterial!).quickCollabWakeupCoverage).toBeUndefined();
+
+      // In-memory entry no longer excludes old wakeup IDs — edited plain turn delivers them cleanly.
+      const pending = runtime.pendingEntriesForResend.find((e) => e.clientMessageId === 'cmd-wk-edit');
+      expect(pending?.quickCollabWakeupCoverage).toBeUndefined();
+      // Replace edited message with a commandMode turn check: edit stripping guarantees old IDs are NOT excluded.
+      releaseFirstSend();
+      await flush();
+      expect(String(seenPayloads.at(-1)?.userMessage ?? '')).toContain('brand new plain text');
+      expect(String(seenPayloads.at(-1)?.messagePreamble ?? '')).toContain('old wakeup reply must survive edit');
+    } finally {
+      releaseFirstSend?.();
+      await runtime.kill().catch(() => undefined);
+    }
+  });
+
+  it('never injects or consumes unseen activity for peerAudit, delegationReply, or commandMode (normal or native APPEND)', async () => {
+    const now = Date.now();
+    let releaseBlocking!: () => void;
+    const seenPayloads: Array<Record<string, unknown>> = [];
+    const appendedTexts: string[] = [];
+    const { provider } = makeProvider(
+      async (sessionId, payload, completeCb) => {
+        seenPayloads.push(payload);
+        if (String(payload.userMessage ?? '').includes('blocking active')) {
+          await new Promise<void>((resolve) => { releaseBlocking = resolve; });
+        }
+        queueMicrotask(() => {
+          completeCb?.(sessionId, {
+            role: 'assistant',
+            content: 'ok',
+            timestamp: Date.now(),
+          } as unknown as AgentMessage);
+        });
+      },
+      async (_sid, notification) => {
+        appendedTexts.push(notification.text);
+        return AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED;
+      },
+    );
+
+    const sessionName = 'deck_hc_private_brain';
+    sessionRecords.set(sessionName, makeSessionRecord(sessionName));
+    const runtime = new TransportSessionRuntime(provider, sessionName);
+    try {
+      await runtime.initialize({ sessionKey: sessionName, sessionName, label: 'Brain' });
+      recordQuickCollabHostOutbound(sessionName, {
+        id: 'qcc_priv_1',
+        targets: ['mini'],
+        body: 'private turns must not swallow this',
+        ts: now,
+      }, now);
+
+      // Normal dispatch: peerAudit, delegationReply, commandMode stay byte-clean.
+      expect(runtime.send('audit brief', 'cmd-pa-1', undefined, undefined, {
+        peerAudit: { auditId: 'pa-1', role: 'auditor' } as any,
+      })).toBe('sent');
+      await flush();
+      expect(runtime.send('delegation reply', 'cmd-dr-1', undefined, undefined, {
+        delegationReply: { delegationId: 'del-1' },
+      })).toBe('sent');
+      await flush();
+      expect(runtime.send('raw command', 'cmd-cm-1', undefined, undefined, {
+        commandMode: true,
+      })).toBe('sent');
+      await flush();
+      for (const payload of seenPayloads) {
+        expect(String(payload.messagePreamble ?? '')).not.toContain('private turns must not swallow this');
+      }
+      expect(prepareQuickCollabHostActivityPreamble(sessionName, { now: now + 10 })?.text).toContain('private turns must not swallow this');
+
+      // Native active-turn APPEND: peerAudit and commandMode stay byte-clean.
+      expect(runtime.send('blocking active', 'cmd-blk-priv', undefined, undefined, { commandMode: true })).toBe('sent');
+      await flush();
+      expect(runtime.send('audit append', 'cmd-pa-app', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        peerAudit: { auditId: 'pa-2', role: 'auditor' } as any,
+      })).toBe('queued');
+      expect(runtime.send('cmd append', 'cmd-cm-app', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        commandMode: true,
+      })).toBe('queued');
+      await runtime.appendPendingMessagesToActiveTurn(['cmd-pa-app'], 'n-pa');
+      await runtime.appendPendingMessagesToActiveTurn(['cmd-cm-app'], 'n-cm');
+      for (const t of appendedTexts) {
+        expect(t).not.toContain('private turns must not swallow this');
+      }
+      expect(prepareQuickCollabHostActivityPreamble(sessionName, { now: now + 20 })?.text).toContain('private turns must not swallow this');
+
+      releaseBlocking!();
+      await flush();
+      // Subsequent ordinary user send receives and commits the unseen activity.
+      expect(runtime.send('normal user message', 'cmd-norm-priv')).toBe('sent');
+      await flush();
+      expect(String(seenPayloads.at(-1)?.messagePreamble ?? '')).toContain('private turns must not swallow this');
+      expect(prepareQuickCollabHostActivityPreamble(sessionName, { now: now + 30 })).toBeUndefined();
+    } finally {
+      releaseBlocking?.();
       await runtime.kill().catch(() => undefined);
     }
   });

@@ -3541,6 +3541,19 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
   }
 
+  private shouldInjectHostCollabActivity(
+    entries: readonly PendingTransportMessage[] | undefined,
+    suppressTurnContext = false,
+  ): boolean {
+    if (suppressTurnContext || !entries || entries.length === 0) return false;
+    return entries.every((entry) =>
+      !entry.peerAudit
+      && !entry.delegationReply
+      && entry.commandMode !== true
+      && entry.askQuestionAutoNudge !== true,
+    ) && entries.some((entry) => !isSlashControlCommandText(entry.text.trim()));
+  }
+
   private mergeWakeupCoverages(
     entries: readonly PendingTransportMessage[] | undefined,
   ): QuickCollabWakeupCoverage | undefined {
@@ -5466,7 +5479,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ?? (entry.targetMachineNodeId ? buildTargetMachinePreamble({ nodeId: entry.targetMachineNodeId }) : undefined))
       .find(Boolean);
     const appendWakeupCoverage = this.mergeWakeupCoverages(selected);
-    const appendHostActivity = selected.some((entry) => !isSlashControlCommandText(entry.text.trim()))
+    const appendHostActivity = this.shouldInjectHostCollabActivity(selected)
       ? prepareQuickCollabHostActivityPreamble(
           this.sessionKey,
           appendWakeupCoverage
@@ -5736,6 +5749,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     entry.aliasAudit = expansion?.aliasAudit;
     entry.messagePreamble = preservedTargetPreamble;
     entry.targetMachineNodeId = preservedTargetMachineNodeId;
+    delete entry.quickCollabWakeupCoverage;
     try {
       getTransportQueueStore().edit(this.sessionKey, clientMessageId, nextText, undefined, {
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
@@ -7714,9 +7728,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         ? undefined
         : this.mergeMessagePreambles(dispatchedEntries, message, handoffPreamble);
       const dispatchWakeupCoverage = this.mergeWakeupCoverages(dispatchedEntries);
-      const hostCollabActivity = suppressTurnContext
-        ? undefined
-        : prepareQuickCollabHostActivityPreamble(
+      const hostCollabActivity = this.shouldInjectHostCollabActivity(dispatchedEntries, suppressTurnContext)
+        ? prepareQuickCollabHostActivityPreamble(
             this.sessionKey,
             dispatchWakeupCoverage
               ? {
@@ -7724,7 +7737,8 @@ export class TransportSessionRuntime implements SessionRuntime {
                   excludeCorrelationIds: dispatchWakeupCoverage.correlationIds,
                 }
               : undefined,
-          );
+          )
+        : undefined;
       this._activeDispatchHostCollabActivity = hostCollabActivity
         ? { dispatchId, handle: hostCollabActivity }
         : undefined;
