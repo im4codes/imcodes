@@ -3546,12 +3546,22 @@ export class TransportSessionRuntime implements SessionRuntime {
     suppressTurnContext = false,
   ): boolean {
     if (suppressTurnContext || !entries || entries.length === 0) return false;
-    return entries.every((entry) =>
-      !entry.peerAudit
-      && !entry.delegationReply
-      && entry.commandMode !== true
-      && entry.askQuestionAutoNudge !== true,
-    ) && entries.some((entry) => !isSlashControlCommandText(entry.text.trim()));
+    return entries.every((entry) => {
+      if (
+        entry.peerAudit
+        || entry.delegationReply
+        || entry.commandMode === true
+        || entry.askQuestionAutoNudge === true
+      ) {
+        return false;
+      }
+      if (isSlashControlCommandText(entry.text.trim())) return false;
+      const origin = classifyUserMessageOrigin({
+        text: entry.text,
+        ...(entry.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: entry.messageOrigin } : {}),
+      });
+      return origin === CHAT_MESSAGE_ORIGINS.USER;
+    });
   }
 
   private mergeWakeupCoverages(

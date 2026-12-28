@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMessage } from '../../shared/agent-message.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
+import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
 import {
   AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
   AGENT_DELEGATION_NOTIFICATION_RESULTS,
@@ -558,12 +559,20 @@ describe('TransportSessionRuntime hostCollabActivity & wakeup coverage lifecycle
         commandMode: true,
       })).toBe('sent');
       await flush();
+      expect(runtime.send('scheduled cron check', 'cmd-sys-1', undefined, undefined, {
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      })).toBe('sent');
+      await flush();
+      expect(runtime.send('peer group message', 'cmd-agent-1', undefined, undefined, {
+        messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+      })).toBe('sent');
+      await flush();
       for (const payload of seenPayloads) {
         expect(String(payload.messagePreamble ?? '')).not.toContain('private turns must not swallow this');
       }
       expect(prepareQuickCollabHostActivityPreamble(sessionName, { now: now + 10 })?.text).toContain('private turns must not swallow this');
 
-      // Native active-turn APPEND: peerAudit and commandMode stay byte-clean.
+      // Native active-turn APPEND: peerAudit, commandMode, SYSTEM cron, and AGENT peer stay byte-clean.
       expect(runtime.send('blocking active', 'cmd-blk-priv', undefined, undefined, { commandMode: true })).toBe('sent');
       await flush();
       expect(runtime.send('audit append', 'cmd-pa-app', undefined, undefined, {
@@ -574,8 +583,18 @@ describe('TransportSessionRuntime hostCollabActivity & wakeup coverage lifecycle
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
         commandMode: true,
       })).toBe('queued');
+      expect(runtime.send('cron append', 'cmd-sys-app', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      })).toBe('queued');
+      expect(runtime.send('peer append', 'cmd-agent-app', undefined, undefined, {
+        deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
+      })).toBe('queued');
       await runtime.appendPendingMessagesToActiveTurn(['cmd-pa-app'], 'n-pa');
       await runtime.appendPendingMessagesToActiveTurn(['cmd-cm-app'], 'n-cm');
+      await runtime.appendPendingMessagesToActiveTurn(['cmd-sys-app'], 'n-sys');
+      await runtime.appendPendingMessagesToActiveTurn(['cmd-agent-app'], 'n-agent');
       for (const t of appendedTexts) {
         expect(t).not.toContain('private turns must not swallow this');
       }
