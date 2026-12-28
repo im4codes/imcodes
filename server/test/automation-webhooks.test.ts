@@ -429,8 +429,9 @@ describe('automation-webhooks shared helpers', () => {
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
 
-  it('trims oversized metadata-only CJK/escaped payloads to stay strictly under PG NOTIFY limit', async () => {
+  it('trims oversized metadata-only CJK/escaped payloads while preserving owner instructions and event category', async () => {
     const heavy = '中文"引号"\\反斜杠'.repeat(60);
+    const ownerInstructions = 'Investigate this production alert and fix root cause.';
     const built = buildBoundedAutomationWebhookDaemonPayload({
       serverId: 'srv-1',
       sessionName: 'deck_app_brain',
@@ -440,6 +441,7 @@ describe('automation-webhooks shared helpers', () => {
         triggerName: heavy.slice(0, 120),
         provider: 'generic',
         sessionName: 'deck_app_brain',
+        promptTemplate: ownerInstructions,
         deliveryId: heavy.slice(0, 180),
         event: {
           event: heavy.slice(0, 100),
@@ -458,6 +460,9 @@ describe('automation-webhooks shared helpers', () => {
     });
     expect(built.envelopeBytes).toBeLessThanOrEqual(AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES);
     expect(built.envelopeBytes).toBeLessThanOrEqual(PG_CLUSTER_PUBSUB_MAX_PAYLOAD_BYTES);
+    expect(built.text).toContain(ownerInstructions);
+    expect(built.text).toContain(`<${AUTOMATION_WEBHOOK_TRIGGER_TAG} `);
+    expect(built.text).toContain('- event: ');
 
     const executeMock = vi.fn(async () => ({ changes: 1 }));
     const bus = new PostgresClusterPubSubBus({ execute: executeMock } as unknown as Database, 'pod-a');
@@ -468,17 +473,17 @@ describe('automation-webhooks shared helpers', () => {
     expect(executeMock).toHaveBeenCalledTimes(1);
   });
 
-  it('scrubs auth tokens from opening tag attributes and neutralizes inline markers for legacy daemons', () => {
+  it('scrubs auth tokens and neutralizes inline P2P/skill/@file markers in BOTH opening attributes and body for legacy daemons', () => {
     const triggerSecret = 'whsec_attr_secret_12345';
     const prompt = formatAutomationWebhookPrompt({
       triggerId: 'awh_attr',
-      triggerName: `Name Bearer SYNTH_ATTR_BEARER_999 ${triggerSecret}`,
+      triggerName: `Name Bearer SYNTH_ATTR_BEARER_999 ${triggerSecret} @@discuss(deck_x,audit) @src/a.ts`,
       provider: 'generic',
       sessionName: 'deck_app_brain',
-      deliveryId: 'd?access_token=SYNTH_ATTR_TOK_888',
+      deliveryId: 'd?access_token=SYNTH_ATTR_TOK_888 @README.md',
       event: {
-        event: 'Bearer SYNTH_EVT_BEARER_777',
-        title: 'Docs @@discuss(deck_other, audit) @@all(review) $$(review) ;;(prod) ^^(123) ::(srv)',
+        event: 'Bearer SYNTH_EVT_BEARER_777 @@all(review) @etc/passwd.conf',
+        title: 'Docs @@discuss(deck_other, audit) @@all(review) $$(review) ;;(prod) ^^(123) ::(srv) @secret/key.pem',
       },
       knownSecrets: [triggerSecret],
     });
@@ -492,6 +497,8 @@ describe('automation-webhooks shared helpers', () => {
     expect(prompt).not.toContain(';;(');
     expect(prompt).not.toContain('^^(');
     expect(prompt).not.toContain('::(');
+    // Legacy FILE_TOKEN_RE must find zero file references anywhere in the entire prompt (attributes + body).
+    expect(prompt).not.toMatch(/@(?:[a-zA-Z0-9_.\-/]+\/)*[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]+/);
   });
 });
 

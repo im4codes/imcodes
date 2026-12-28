@@ -513,14 +513,19 @@ function stripKnownSecrets(value: string, knownSecrets?: readonly string[]): str
   return out;
 }
 
+/** Canonical regex source shared with daemon `FILE_TOKEN_RE` so legacy neutralization never drifts. */
+export const INLINE_FILE_TOKEN_SOURCE = '@((?:[a-zA-Z0-9_.\\-/]+\\/)*[a-zA-Z0-9_.\\-]+\\.[a-zA-Z0-9]+)' as const;
+const INLINE_FILE_TOKEN_RE = new RegExp(INLINE_FILE_TOKEN_SOURCE, 'g');
 const INLINE_TRIGGER_MARKER_RE = /(@@(?:discuss|all|p2p-config)\()|(\$\$|;;|\^\^|::)\(/gi;
 
 export function neutralizeInlineTriggerMarkers(value: string): string {
-  return value.replace(INLINE_TRIGGER_MARKER_RE, (match, p2p?: string, prefix?: string) => {
-    if (p2p) return `@@\u2060${p2p.slice(2)}`;
-    if (prefix) return `${prefix}\u2060(`;
-    return match;
-  });
+  return value
+    .replace(INLINE_TRIGGER_MARKER_RE, (match, p2p?: string, prefix?: string) => {
+      if (p2p) return `@@\u2060${p2p.slice(2)}`;
+      if (prefix) return `${prefix}\u2060(`;
+      return match;
+    })
+    .replace(INLINE_FILE_TOKEN_RE, '@\u2060$1');
 }
 
 export function sanitizeWebhookTagContent(
@@ -539,8 +544,8 @@ export function sanitizeWebhookTagContent(
 
 /**
  * Sanitize an XML-like attribute value placed inside the opening wrapper tag.
- * Applies the same secret/auth scrubbing pipeline as tag content before stripping
- * quotes, angle brackets, and control characters.
+ * Applies the same secret/auth scrubbing AND legacy inline-marker neutralization
+ * as untrusted tag content before stripping quotes, angle brackets, and control chars.
  */
 export function sanitizeWebhookTagAttr(
   value: string,
@@ -555,7 +560,8 @@ export function sanitizeWebhookTagAttr(
     .replace(/[\r\n\t\0-\x1f\x7f]/g, ' ')
     .replace(/["<>]/g, '')
     .trim();
-  return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
+  const neutralized = neutralizeInlineTriggerMarkers(cleaned);
+  return neutralized.length > maxChars ? neutralized.slice(0, maxChars) : neutralized;
 }
 
 export interface FormatAutomationWebhookPromptInput {
@@ -722,40 +728,14 @@ export function buildBoundedAutomationWebhookDaemonPayload(input: {
     });
   }
 
-  // Step 3: shrink promptTemplate if still oversized.
-  const origTemplate = input.prompt.promptTemplate ?? '';
-  if (attempt.envelopeBytes > maxBytes && origTemplate) {
-    let lo = 0;
-    let hi = origTemplate.length;
-    let best: typeof attempt | null = null;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const nextTemplate = mid === 0 ? '' : truncateText(origTemplate, mid);
-      const candidate = encodeEnvelope({
-        ...input.prompt,
-        promptTemplate: nextTemplate,
-        event: { ...input.prompt.event, excerpt: undefined, summary: undefined },
-      });
-      if (candidate.envelopeBytes <= maxBytes) {
-        best = candidate;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    if (best) return best;
-  }
-
-  // Step 4: if metadata fields alone still exceed the UTF-8 cluster NOTIFY budget
-  // (e.g. heavy CJK/quotes/backslashes across title, labels, repository, branch, etc.),
-  // trim non-essential metadata fields until the real serialized envelope fits.
-  // Keep outer wrapper, event key, and runUrl intact as long as possible.
+  // Step 3: trim optional external metadata fields while keeping owner's FULL
+  // promptTemplate intact. Only fall back to shrinking promptTemplate in Step 4
+  // if even minimal event metadata + full template cannot fit under maxBytes.
+  const workingPrompt: FormatAutomationWebhookPromptInput = {
+    ...input.prompt,
+    event: { ...input.prompt.event, excerpt: undefined, summary: undefined },
+  };
   if (attempt.envelopeBytes > maxBytes) {
-    const workingPrompt: FormatAutomationWebhookPromptInput = {
-      ...input.prompt,
-      promptTemplate: '',
-      event: { ...input.prompt.event, excerpt: undefined, summary: undefined },
-    };
     const shrinkOrder: Array<() => number> = [
       () => {
         if (!workingPrompt.event.labels || workingPrompt.event.labels.length === 0) return 0;
@@ -847,6 +827,30 @@ export function buildBoundedAutomationWebhookDaemonPayload(input: {
       }
       if (!shrank) break;
     }
+  }
+
+  // Step 4 (last resort): shrink promptTemplate ONLY if minimal event metadata +
+  // full owner instructions still exceed maxBytes.
+  const origTemplate = workingPrompt.promptTemplate ?? '';
+  if (attempt.envelopeBytes > maxBytes && origTemplate) {
+    let lo = 0;
+    let hi = origTemplate.length;
+    let best: typeof attempt | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const nextTemplate = mid === 0 ? '' : truncateText(origTemplate, mid);
+      const candidate = encodeEnvelope({
+        ...workingPrompt,
+        promptTemplate: nextTemplate,
+      });
+      if (candidate.envelopeBytes <= maxBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) return best;
   }
 
   return attempt;

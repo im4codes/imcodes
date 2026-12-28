@@ -41,6 +41,7 @@ import { handleEnterpriseDelegation } from './enterprise-delegation-handler.js';
 import {
   AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD,
   AUTOMATION_WEBHOOK_SOURCE,
+  INLINE_FILE_TOKEN_SOURCE,
 } from '../../shared/automation-webhooks.js';
 import { queuedUserMessageAttribution } from '../agent/transport-queued-user-message.js';
 /**
@@ -775,7 +776,7 @@ const DISCUSS_TOKEN_RE = /@@discuss\(([^,]+),\s*([^)]+)\)/g;
 // @@all(mode) or @@all(mode, exclude-same-type)
 const ALL_TOKEN_RE = /@@all\(([^)]+)\)/g;
 const P2P_CONFIG_TOKEN_RE = /@@p2p-config\([^)]*\)/g;
-const FILE_TOKEN_RE = /@((?:[a-zA-Z0-9_.\-/]+\/)*[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]+)/g;
+const FILE_TOKEN_RE = new RegExp(INLINE_FILE_TOKEN_SOURCE, 'g');
 const PROCESS_MEMORY_RECALL_DEADLINE_MS = 2_500;
 const processDeliveryChains = new Map<string, Promise<void>>();
 const sessionDedups = new Map<string, CommandDedup>();
