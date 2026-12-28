@@ -49,6 +49,7 @@ import { buildTaskPairMarkerContract, type TaskPairEngineState } from '../../sha
 import {
   CRON_CONTROL_PROTOCOL,
   CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+  CRON_JOB_NAME_LANGUAGE_RULE,
   CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE,
 } from '../../shared/cron-types.js';
 import { BYOK_OCU_WEB_SEARCH_GUIDANCE } from '../../shared/cc-presets.js';
@@ -115,6 +116,8 @@ export interface TransportRuntimeAssemblyInput {
   nonDeveloperMode?: boolean;
   /** True only on turns immediately following a live mid-session Developer <-> Non-Developer toggle. */
   nonDeveloperModeTransition?: boolean;
+  /** Persisted user UI locale for this session (or inherited from parent session). */
+  uiLocale?: string | null;
   /** Full dynamic contracts that are not yet registered on this provider thread. */
   registeredSystemContractText?: string;
   attachments?: TransportAttachment[];
@@ -889,6 +892,9 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   const cronScriptFirstGuidance = input.suppressMcpMemorySearchGuidance
     ? undefined
     : CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE;
+  const cronJobNameLanguageRule = input.suppressMcpMemorySearchGuidance
+    ? undefined
+    : CRON_JOB_NAME_LANGUAGE_RULE;
   const automaticSupervision = input.automaticSupervisionEnabled === true;
   const taskPairEngine = input.taskPairEngine ?? 'pairs';
   // Task-pair markers are the sole active supervision protocol. A stale legacy
@@ -933,6 +939,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
         input.sessionIdentity.sessionName,
         input.sessionIdentity.label ?? undefined,
         input.sessionIdentity.role,
+        input.uiLocale,
       )
     : undefined;
   // The identity span is recorded here, from the lengths of the parts being
@@ -946,6 +953,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     mcpToolRefreshGuidance,
     cronControlTrustedSystemClause,
     cronScriptFirstGuidance,
+    cronJobNameLanguageRule,
     brainDelegationContract,
     userUiModeGuidance,
     input.registeredSystemContractText,

@@ -175,6 +175,14 @@ export const CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE =
 export const CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE =
   'Scheduled tasks: for deterministic/structured/repeatable work (health/log/file/repo/API checks, sync/cleanup, remote cmds), prefer script-first preCheck (cron_create_self/cron_update_self: script + triggerOn). No triggerOn match skips AI (0 tokens); non-zero exit, timeout, or matched output rule wakes AI with {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}; asyncCallback: true for >15m jobs. Controlled nodes (Host CLI Control/unshared owner host, exec on): CLI (`imcodes`/`$IMCODES_BIN`): `machines --json`, `exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)` (exit/124/125/1), `file send|fetch`, `port-forward open|list|close`, `rcu <nodeId> <tool>` (`shell_session1 -- <cmd>`). preCheck SDKs: Python `from imcodes import Imcodes` (`PYTHONPATH`/`$IMCODES_PYTHON_SDK`, `with im.port_forward(...)`, `exec_many(...)`); TS `imcodes/sdk` (`$IMCODES_TS_SDK`). No-preCheck cron: judgment/keepalive only.';
 
+/** Mandatory naming-language rule injected into managed session system prompts. */
+export const CRON_JOB_NAME_LANGUAGE_RULE =
+  'Scheduled task naming: whenever creating or renaming a scheduled task (cron_create, cron_create_self, cron_update, cron_update_self), always provide a short, clear, human-readable `name` in the user\'s selected UI language (matching `User UI language` in `IM.codes session identity`, or the user\'s conversation language when unset). Never use English kebab-case or snake_case slugs (e.g. `phase-keepalive`, `ci-watch`) when the user\'s UI language is non-English.';
+
+/** Concise shared schema description for cron `name` fields (stays within MCP catalog byte budgets). */
+export const CRON_JOB_NAME_FIELD_DESC =
+  'Short name in user\'s UI language (avoid English slugs for non-English UI).';
+
 /** Exact v1 registration retained solely for fail-closed, in-place migration. */
 export const LEGACY_CRON_CONTROL_CONTRACT_V1 = {
   contractId: 'supervision_cron_control_v1',

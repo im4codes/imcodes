@@ -233,6 +233,7 @@ import {
   type CronAction,
   type CronCompletionPolicy,
   type CronScriptPreCheck,
+  CRON_JOB_NAME_FIELD_DESC,
 } from '../../shared/cron-types.js';
 import { EXECUTION_CLONE_KIND, EXECUTION_CLONE_PARENT_STAGES, isExecutionCloneParentStage } from '../../shared/execution-clone.js';
 import {
@@ -9362,7 +9363,7 @@ const schemas = {
     cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason; >=20m default).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     message: z.string().describe('Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}.'),
-    name: z.string().optional(),
+    name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/ISO.'),
     completionPolicy: z.enum([
@@ -9390,7 +9391,7 @@ const schemas = {
     cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     message: z.string().optional(),
-    name: z.string().optional(),
+    name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/ISO.'),
     completionPolicy: z.enum([
@@ -9409,7 +9410,7 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_PAUSE_SELF]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_RESUME_SELF]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: z.object({
-    name: z.string(),
+    name: z.string().describe(CRON_JOB_NAME_FIELD_DESC),
     cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     projectName: z.string().optional(),
@@ -9429,7 +9430,7 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE]: z.object({
     id: z.string(),
-    name: z.string().optional(),
+    name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     projectName: z.string().optional(),

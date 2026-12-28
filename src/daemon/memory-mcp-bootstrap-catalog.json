@@ -1249,6 +1249,7 @@
             "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -1368,6 +1369,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -1450,7 +1452,8 @@
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI)."
           },
           "cronExpr": {
             "type": "string",
@@ -1542,6 +1545,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "cronExpr": {
@@ -4829,6 +4833,7 @@
             "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -4948,6 +4953,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -5030,7 +5036,8 @@
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI)."
           },
           "cronExpr": {
             "type": "string",
@@ -5122,6 +5129,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "cronExpr": {

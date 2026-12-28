@@ -153,9 +153,13 @@ import {
   SUPERVISION_CONTRACT_PREAMBLE_END,
   SUPERVISION_CONTRACT_PREAMBLE_START,
   SUPERVISION_CONTRACTS_IN_FORCE_REFERENCE,
+  TRANSPORT_CONFIG_UI_LOCALE_KEY,
+  extractSessionSupervisionSnapshot,
   isAutomaticSupervisionEnabled,
+  readTransportConfigUiLocale,
   type SessionSupervisionSnapshot,
 } from '../../shared/supervision-config.js';
+import { matchUiLocale } from '../../shared/ui-locale.js';
 import { clampUserSessionText } from '../../shared/user-session-text-caps.js';
 import { resolveRuntimeAuthoredContext, getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
 import {
@@ -1067,6 +1071,7 @@ export class TransportSessionRuntime implements SessionRuntime {
    */
   private _brainContractRegisteredVariant: string | null = null;
   private _lastDispatchedNonDeveloperMode: boolean | undefined = undefined;
+  private _lastDispatchedUiLocale: string | null | undefined = undefined;
   /**
    * Reads the session's CURRENT supervision snapshot. Consulted on every turn,
    * so a mode change takes effect on the next turn without a restart.
@@ -2133,6 +2138,29 @@ export class TransportSessionRuntime implements SessionRuntime {
       return resolveTaskPairTurnCwd(this.sessionKey)?.cwd;
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey }, 'pair turn cwd unavailable; the turn runs in the session cwd');
+      return undefined;
+    }
+  }
+  private resolveSessionUiLocale(): string | undefined {
+    try {
+      const visited = new Set<string>();
+      let currentKey: string | undefined = this.sessionKey;
+      while (currentKey && !visited.has(currentKey)) {
+        visited.add(currentKey);
+        const record = getSession(currentKey);
+        if (!record) break;
+        const cfg = record.transportConfig;
+        const rawTopLevel = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+          ? cfg[TRANSPORT_CONFIG_UI_LOCALE_KEY]
+          : undefined;
+        const normalized = matchUiLocale(readTransportConfigUiLocale(cfg))
+          ?? matchUiLocale(rawTopLevel)
+          ?? matchUiLocale(extractSessionSupervisionSnapshot(cfg)?.uiLocale);
+        if (normalized) return normalized;
+        currentKey = record.parentSession?.trim() || undefined;
+      }
+      return undefined;
+    } catch {
       return undefined;
     }
   }
@@ -4244,6 +4272,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (this.provider.id === AGY_SDK_PROVIDER_ID) this.provider.refreshSessionSystemText?.(this._providerSessionId);
       this._brainContractRegisteredVariant = null;
       this._lastDispatchedNonDeveloperMode = undefined;
+      this._lastDispatchedUiLocale = undefined;
       this._registeredSystemContractSignatures.clear();
       quickCollabRosterInvalidator?.(this.sessionKey);
     } finally {
@@ -7613,7 +7642,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         && this._sessionIdentity?.role === 'brain'
         && this._lastDispatchedNonDeveloperMode !== undefined
         && this._lastDispatchedNonDeveloperMode !== nonDeveloperMode;
-      if (nonDeveloperModeTransition && this._providerSessionId) {
+      const uiLocale = this.resolveSessionUiLocale();
+      const nextUiLocaleState = uiLocale ?? null;
+      const uiLocaleTransition = !suppressTurnContext
+        && this._lastDispatchedUiLocale !== undefined
+        && this._lastDispatchedUiLocale !== nextUiLocaleState;
+      if ((nonDeveloperModeTransition || uiLocaleTransition) && this._providerSessionId) {
         this.provider.refreshSessionSystemText?.(this._providerSessionId);
       }
       const brainContractVariant = brainContractVariantKey(automaticSupervisionEnabled, taskPairEngine, nonDeveloperMode);
@@ -7657,6 +7691,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         authoredContextLanguage: suppressTurnContext ? undefined : this._contextAuthoredContextLanguage,
         authoredContextFilePath: suppressTurnContext ? undefined : this._contextAuthoredContextFilePath,
         ...(this._sessionIdentity ? { sessionIdentity: this._sessionIdentity } : {}),
+        ...(uiLocale ? { uiLocale } : {}),
         automaticSupervisionEnabled,
         taskPairEngine,
         nonDeveloperMode,
@@ -7784,6 +7819,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       // the Brain contract registered on their behalf.
       if (!isTrueSlashControl) {
         this._brainContractRegisteredVariant = brainContractVariant;
+        this._lastDispatchedUiLocale = nextUiLocaleState;
         if (this._sessionIdentity?.role === 'brain') {
           this._lastDispatchedNonDeveloperMode = nonDeveloperMode;
         }
@@ -8337,6 +8373,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._providerSessionId) this.provider.refreshSessionSystemText?.(this._providerSessionId);
     this._brainContractRegisteredVariant = null;
     this._lastDispatchedNonDeveloperMode = undefined;
+    this._lastDispatchedUiLocale = undefined;
     this._registeredSystemContractSignatures.clear();
     quickCollabRosterInvalidator?.(this.sessionKey);
   }

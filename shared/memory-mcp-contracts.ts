@@ -86,7 +86,7 @@ import {
   VOICE_HOTWORDS_MCP_TOOLS,
 } from './voice-hotwords.js';
 export { VOICE_HOTWORDS_MCP_TOOLS };
-import { CRON_COMPLETION_POLICY, CRON_PRECHECK_DEFAULTS } from './cron-types.js';
+import { CRON_COMPLETION_POLICY, CRON_JOB_NAME_FIELD_DESC, CRON_PRECHECK_DEFAULTS } from './cron-types.js';
 import { AGENT_DELEGATION_PURPOSES, AGENT_DELEGATION_REPLY_RESULT_BYTES } from './agent-delegation.js';
 import {
   SUPERVISION_CI_SMOKE_STATUSES,
@@ -1507,7 +1507,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m keepalive default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       message: stringSchema('Wakeup message (supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} when preCheck triggers; otherwise summary + Result file path is auto-appended).'),
-      name: stringSchema('Optional job name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       timezone: stringSchema('Optional cron timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<= ${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d).`),
       completionPolicy: stringSchema('recurring or bounded until_complete (self-cancel only after overall goal completes).', {
@@ -1525,7 +1525,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       message: stringSchema('Replacement message (supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}).'),
-      name: stringSchema('Replacement name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       timezone: stringSchema('Replacement timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<= ${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d).`),
       completionPolicy: stringSchema('Lifecycle policy.', {
@@ -1551,7 +1551,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
     description: `Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
     inputSchema: objectSchema({
-      name: stringSchema('Job name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       projectName: stringSchema('Caller project.'),
@@ -1580,7 +1580,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     description: `Update cross-session cron (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
-      name: stringSchema('Replacement name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       projectName: stringSchema('Project filter.'),

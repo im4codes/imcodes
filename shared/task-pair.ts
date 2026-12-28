@@ -1076,7 +1076,9 @@ export const TASK_PAIR_MULTI_PHASE_CRON_RULE: string =
   + 'multi-phase or long-running tasks) to track phase advancement and recover '
   + 'stalls; a shorter than 20-minute interval is allowed ONLY when the user '
   + 'explicitly requests a special short timer or there is a compelling reason '
-  + 'documented in shortIntervalReason. Automatically cancel it via '
+  + 'documented in shortIntervalReason. Name the supervisor cron with a short, '
+  + 'human-readable title in the owner\'s UI language (never an English slug '
+  + 'when the user\'s UI language is non-English). Automatically cancel it via '
   + 'cron_cancel_self once all phases are complete.';
 
 /** Compact snake_case token used by the Brain duty tables in supervision-prompts.ts. */
