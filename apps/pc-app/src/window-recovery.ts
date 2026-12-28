@@ -204,15 +204,24 @@ export interface PcAppWindowRecoveryDeps {
   clearTimeoutImpl?: (handle: RecoveryTimerHandle) => void;
 }
 
+export interface RecoveryReloadRejectedParams {
+  epoch: number;
+  targetOrigin: string | null;
+  targetUrl: string | null;
+  error: unknown;
+}
+
 export interface PcAppWindowRecovery {
   isRecoveryPageActive: () => boolean;
+  getNavigationEpoch: () => number;
   getRecoveryTargetUrl: () => string | null;
   getRecoveryTargetOrigin: () => string | null;
   getLastKnownTrustedUrl: () => string | null;
   noteNavigation: () => void;
   onServerSelected: (origin: string) => void;
   onWelcomeScreenLoaded: () => void;
-  onExplicitNavigationOrReload: () => void;
+  onExplicitNavigationOrReload: () => number;
+  onRecoveryReloadRejected: (params: RecoveryReloadRejectedParams) => void;
   onRenderProcessGone: (details?: RenderProcessGoneDetails) => void;
   onDidFailLoad: (params: DidFailLoadParams) => void;
   onDidFinishLoad: () => void;
@@ -239,6 +248,7 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
   const log = deps.log ?? (() => {});
 
   let disposed = false;
+  let navigationEpoch = 0;
   let lastKnownTrustedUrl: string | null = null;
   let lastKnownTrustedOrigin: string | null = null;
   let recoveryPageActive = false;
@@ -297,26 +307,37 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
     return win;
   };
 
-  const showRecoveryPage = (kind: RecoveryPageKind, detail?: string) => {
+  const showRecoveryPage = (
+    kind: RecoveryPageKind,
+    detail?: string,
+    explicitTarget?: { targetOrigin?: string | null; targetUrl?: string | null },
+  ) => {
     const win = getLiveWindow();
     if (!win) return;
     cancelRetryTimer();
     cancelHealthyTimer();
     cancelProbeTimer();
     const activeOrigin = deps.getActiveOrigin();
-    recoveryTargetOrigin = activeOrigin ?? lastKnownTrustedOrigin;
-    recoveryTargetUrl = activeOrigin
-      ? (lastKnownTrustedOrigin === activeOrigin && lastKnownTrustedUrl ? lastKnownTrustedUrl : activeOrigin)
-      : null;
+    const resolvedOrigin = explicitTarget && explicitTarget.targetOrigin !== undefined
+      ? explicitTarget.targetOrigin
+      : (activeOrigin ?? lastKnownTrustedOrigin);
+    recoveryTargetOrigin = resolvedOrigin;
+    if (explicitTarget && explicitTarget.targetUrl !== undefined) {
+      recoveryTargetUrl = explicitTarget.targetUrl;
+    } else {
+      recoveryTargetUrl = resolvedOrigin
+        ? (lastKnownTrustedOrigin === resolvedOrigin && lastKnownTrustedUrl ? lastKnownTrustedUrl : resolvedOrigin)
+        : null;
+    }
     recoveryPageActive = true;
     const url = buildRecoveryDataUrl({
       locale: deps.getLocale(),
       kind,
-      origin: activeOrigin,
+      origin: resolvedOrigin,
       detail,
       theme: deps.getTheme(),
     });
-    log(`[pc-app recovery] showing recovery page kind=${kind} origin=${activeOrigin ?? 'welcome'} detail=${detail ?? ''}`);
+    log(`[pc-app recovery] showing recovery page kind=${kind} origin=${resolvedOrigin ?? 'welcome'} detail=${detail ?? ''}`);
     void Promise.resolve(win.loadURL(url)).catch((err) => {
       log(`[pc-app recovery] failed to load recovery page: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -378,6 +399,7 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
   };
 
   const onServerSelected = (origin: string) => {
+    navigationEpoch += 1;
     cancelAllTimers();
     recoveryPageActive = false;
     recoveryTargetOrigin = null;
@@ -389,6 +411,7 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
   };
 
   const onWelcomeScreenLoaded = () => {
+    navigationEpoch += 1;
     cancelAllTimers();
     recoveryPageActive = false;
     recoveryTargetOrigin = null;
@@ -399,11 +422,36 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
     loadFailCount = 0;
   };
 
-  const onExplicitNavigationOrReload = () => {
+  const onExplicitNavigationOrReload = (): number => {
+    navigationEpoch += 1;
     cancelAllTimers();
     recoveryPageActive = false;
     crashTimestamps = [];
     loadFailCount = 0;
+    return navigationEpoch;
+  };
+
+  const onRecoveryReloadRejected = (params: RecoveryReloadRejectedParams) => {
+    if (disposed || params.epoch !== navigationEpoch) return;
+    if (!getLiveWindow()) return;
+    const activeOrigin = deps.getActiveOrigin();
+    // If did-fail-load already scheduled a bounded retry and activeOrigin is still bound
+    // to the target server, keep that retry chain intact. Otherwise (no did-fail-load or
+    // trust rollback cleared activeOrigin), restore the actionable recovery page immediately
+    // with the original target preserved so Reload / Switch Server stay available.
+    if (
+      retryTimer !== null &&
+      params.targetOrigin !== null &&
+      activeOrigin === params.targetOrigin
+    ) {
+      return;
+    }
+    const detail = params.error instanceof Error ? params.error.message : String(params.error);
+    log(`[pc-app recovery] explicit recovery reload rejected origin=${params.targetOrigin ?? 'welcome'} detail=${detail}`);
+    showRecoveryPage('load-failed', detail, {
+      targetOrigin: params.targetOrigin,
+      targetUrl: params.targetUrl,
+    });
   };
 
   const onRenderProcessGone = (details?: RenderProcessGoneDetails) => {
@@ -561,18 +609,21 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
   };
 
   const onWindowClosed = () => {
+    navigationEpoch += 1;
     cancelAllTimers();
     recoveryPageActive = false;
   };
 
   const dispose = () => {
     disposed = true;
+    navigationEpoch += 1;
     cancelAllTimers();
     recoveryPageActive = false;
   };
 
   return {
     isRecoveryPageActive: () => recoveryPageActive,
+    getNavigationEpoch: () => navigationEpoch,
     getRecoveryTargetUrl: () => recoveryTargetUrl,
     getRecoveryTargetOrigin: () => recoveryTargetOrigin,
     getLastKnownTrustedUrl: () => lastKnownTrustedUrl,
@@ -580,6 +631,7 @@ export function createPcAppWindowRecovery(deps: PcAppWindowRecoveryDeps): PcAppW
     onServerSelected,
     onWelcomeScreenLoaded,
     onExplicitNavigationOrReload,
+    onRecoveryReloadRejected,
     onRenderProcessGone,
     onDidFailLoad,
     onDidFinishLoad,

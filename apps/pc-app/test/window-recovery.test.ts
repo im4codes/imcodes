@@ -713,4 +713,153 @@ describe('createPcAppShell window recovery integration', () => {
 
     await shell.dispose();
   });
+
+  it('keeps retry target and emits zero unhandled rejections when recovery reload fails offline (root and path URLs, with/without did-fail-load, stale switch ignored)', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const wcEmitter = new EventEmitter();
+      const winEmitter = new EventEmitter();
+      let currentUrl = 'data:text/html,welcome';
+      let offline = false;
+      let emitDidFailLoadOnOffline = true;
+      let lastMenuTemplate: Array<{ submenu?: Array<{ id?: string; click?: () => void }> }> = [];
+      let rejectDeferred: ((err: Error) => void) | null = null;
+      const serverLoadAttempts: string[] = [];
+
+      const findMenuClick = (id: string): (() => void) => {
+        for (const group of lastMenuTemplate) {
+          const item = group.submenu?.find((entry) => entry.id === id);
+          if (item?.click) return item.click;
+        }
+        throw new Error(`menu item not found: ${id}`);
+      };
+
+      const win: ShellWindowLike = {
+        on: (event, listener) => winEmitter.on(event, listener),
+        isDestroyed: () => false,
+        loadURL: async (url: string) => {
+          if (!url.startsWith('data:')) {
+            serverLoadAttempts.push(url);
+            if (rejectDeferred) {
+              return await new Promise<void>((_resolve, reject) => {
+                rejectDeferred = reject;
+              });
+            }
+            if (offline) {
+              currentUrl = 'chrome-error://chromewebdata/';
+              if (emitDidFailLoadOnOffline) {
+                wcEmitter.emit('did-fail-load', {}, -106, 'ERR_INTERNET_DISCONNECTED', url, true);
+              }
+              throw new Error('ERR_INTERNET_DISCONNECTED (-106)');
+            }
+          }
+          currentUrl = url;
+        },
+        webContents: {
+          getURL: () => currentUrl,
+          reload: vi.fn(),
+          reloadIgnoringCache: vi.fn(),
+          toggleDevTools: vi.fn(),
+          on: (event: string, listener: (...args: unknown[]) => void) => wcEmitter.on(event, listener),
+          session: {
+            setPermissionRequestHandler: vi.fn(),
+            setPermissionCheckHandler: vi.fn(),
+            setDevicePermissionHandler: vi.fn(),
+            on: vi.fn(),
+          },
+          setWindowOpenHandler: vi.fn(),
+        },
+      } as unknown as ShellWindowLike;
+
+      const shell = createPcAppShell({
+        platform: 'darwin',
+        appName: 'IM.codes',
+        userDataDir: tmpDir,
+        welcomeLocale: 'en',
+        createMainWindow: () => win,
+        setApplicationMenu: (template) => {
+          lastMenuTemplate = template as typeof lastMenuTemplate;
+        },
+        openExternal: vi.fn(),
+        showSaveDialogSync: vi.fn(),
+        showMessageBox: vi.fn(async () => ({ response: 0 })),
+        detectLocalBoundServer: () => null,
+      });
+
+      await shell.ensureWindow();
+      await shell.addAndSelectServer('https://app.im.codes');
+      await shell.addAndSelectServer('https://other.im.codes');
+      await shell.selectServer('https://app.im.codes');
+      expect(currentUrl).toBe('https://app.im.codes');
+
+      // 1) Root URL offline with did-fail-load + loadURL rejection
+      for (let i = 0; i <= RENDERER_CRASH_MAX_AUTO_RELOADS; i += 1) {
+        wcEmitter.emit('render-process-gone', {}, { reason: 'oom' });
+        await vi.advanceTimersByTimeAsync(RENDERER_CRASH_RETRY_DELAYS_MS[Math.min(i, RENDERER_CRASH_RETRY_DELAYS_MS.length - 1)]!);
+      }
+      expect(currentUrl.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+      serverLoadAttempts.length = 0;
+      offline = true;
+      emitDidFailLoadOnOffline = true;
+
+      wcEmitter.emit('will-navigate', { preventDefault: vi.fn() }, `${WELCOME_SUBMIT_ORIGIN}${RECOVERY_RELOAD_PATH}`);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(unhandled).toEqual([]);
+      expect(shell.controller.getActiveOrigin()).toBe('https://app.im.codes');
+      expect(serverLoadAttempts.length).toBe(LOAD_FAIL_MAX_AUTO_RETRIES + 1);
+      expect(serverLoadAttempts.every((u) => u === 'https://app.im.codes')).toBe(true);
+      expect(decodeURIComponent(currentUrl)).toContain(`${WELCOME_SUBMIT_ORIGIN}${RECOVERY_RELOAD_PATH}`);
+      expect(decodeURIComponent(currentUrl)).toContain(`${WELCOME_SUBMIT_ORIGIN}${RECOVERY_SERVERS_PATH}`);
+
+      // 2) Path URL offline WITHOUT did-fail-load -> immediate recovery page preserving path target
+      offline = false;
+      wcEmitter.emit('will-navigate', { preventDefault: vi.fn() }, `${WELCOME_SUBMIT_ORIGIN}${RECOVERY_RELOAD_PATH}`);
+      await vi.advanceTimersByTimeAsync(50);
+      currentUrl = 'https://app.im.codes/chat?session=main';
+      wcEmitter.emit('did-navigate');
+      for (let i = 0; i <= RENDERER_CRASH_MAX_AUTO_RELOADS; i += 1) {
+        wcEmitter.emit('render-process-gone', {}, { reason: 'oom' });
+        await vi.advanceTimersByTimeAsync(RENDERER_CRASH_RETRY_DELAYS_MS[Math.min(i, RENDERER_CRASH_RETRY_DELAYS_MS.length - 1)]!);
+      }
+      expect(currentUrl.startsWith('data:text/html;charset=utf-8,')).toBe(true);
+      serverLoadAttempts.length = 0;
+      offline = true;
+      emitDidFailLoadOnOffline = false;
+
+      findMenuClick('view:reload')();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(unhandled).toEqual([]);
+      expect(serverLoadAttempts).toEqual(['https://app.im.codes/chat?session=main']);
+      expect(decodeURIComponent(currentUrl)).toContain(`${WELCOME_SUBMIT_ORIGIN}${RECOVERY_RELOAD_PATH}`);
+
+      // Recover once network is back -> navigates straight back to the saved path URL
+      offline = false;
+      findMenuClick('view:force-reload')();
+      await vi.advanceTimersByTimeAsync(50);
+      expect(currentUrl).toBe('https://app.im.codes/chat?session=main');
+
+      // 3) Stale recovery reload rejection after switching server must NOT override the new server
+      for (let i = 0; i <= RENDERER_CRASH_MAX_AUTO_RELOADS; i += 1) {
+        wcEmitter.emit('render-process-gone', {}, { reason: 'oom' });
+        await vi.advanceTimersByTimeAsync(RENDERER_CRASH_RETRY_DELAYS_MS[Math.min(i, RENDERER_CRASH_RETRY_DELAYS_MS.length - 1)]!);
+      }
+      rejectDeferred = () => {};
+      findMenuClick('view:reload')();
+      await vi.advanceTimersByTimeAsync(10);
+      const staleReject = rejectDeferred;
+      rejectDeferred = null;
+      await shell.selectServer('https://other.im.codes');
+      expect(currentUrl).toBe('https://other.im.codes');
+      staleReject?.(new Error('late ERR_INTERNET_DISCONNECTED'));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(currentUrl).toBe('https://other.im.codes');
+      expect(unhandled).toEqual([]);
+
+      await shell.dispose();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

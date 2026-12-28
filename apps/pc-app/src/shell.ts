@@ -661,10 +661,12 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
   const selectTrustedServer = async (
     origin: string,
-    options?: { bypassLocalBundleOnce?: boolean },
+    options?: { bypassLocalBundleOnce?: boolean; preserveRecoveryEpoch?: boolean },
   ): Promise<string> => {
     bypassLocalBundleOnce = options?.bypassLocalBundleOnce === true;
-    windowRecovery.onServerSelected(origin);
+    if (!options?.preserveRecoveryEpoch) {
+      windowRecovery.onServerSelected(origin);
+    }
     resetMenuShortcutSuppression();
     try {
       webBundle.promotePendingForOrigin(origin);
@@ -918,27 +920,42 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const reloadFromRecoveryTarget = (win: ShellWindowLike, options: { ignoreCache: boolean }) => {
     const targetUrl = windowRecovery.getRecoveryTargetUrl();
     const targetOrigin = windowRecovery.getRecoveryTargetOrigin();
-    windowRecovery.onExplicitNavigationOrReload();
+    const attemptEpoch = windowRecovery.onExplicitNavigationOrReload();
     bypassLocalBundleOnce = options.ignoreCache;
     void (async () => {
       if (win.isDestroyed()) return;
-      if (targetOrigin && store.trustedOrigins().has(targetOrigin)) {
-        if (!options.ignoreCache) {
-          try {
-            webBundle.promotePendingForOrigin(targetOrigin);
-          } catch {
-            // Never block explicit reload on bundle cache errors.
+      try {
+        if (targetOrigin && store.trustedOrigins().has(targetOrigin)) {
+          if (!options.ignoreCache) {
+            try {
+              webBundle.promotePendingForOrigin(targetOrigin);
+            } catch {
+              // Never block explicit reload on bundle cache errors.
+            }
           }
-        }
-        if (targetUrl && targetUrl !== targetOrigin && controller.getActiveOrigin() === targetOrigin) {
-          await win.loadURL(targetUrl);
+          if (controller.getActiveOrigin() === targetOrigin) {
+            await win.loadURL(targetUrl ?? targetOrigin);
+          } else {
+            await selectTrustedServer(targetOrigin, {
+              bypassLocalBundleOnce: options.ignoreCache,
+              preserveRecoveryEpoch: true,
+            });
+          }
         } else {
-          await selectTrustedServer(targetOrigin, { bypassLocalBundleOnce: options.ignoreCache });
+          await loadWelcomeOrLastServer(win);
         }
-      } else {
-        await loadWelcomeOrLastServer(win);
+      } catch (err) {
+        windowRecovery.onRecoveryReloadRejected({
+          epoch: attemptEpoch,
+          targetOrigin,
+          targetUrl,
+          error: err,
+        });
+      } finally {
+        if (!win.isDestroyed()) {
+          rebuildMenu();
+        }
       }
-      rebuildMenu();
     })();
   };
 
