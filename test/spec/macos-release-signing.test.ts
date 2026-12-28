@@ -31,6 +31,7 @@ import {
   resolveMacosReleaseKeychainPath,
   runCodesignWithTimestampRetry,
   selectDeveloperIdSigningIdentity,
+  signInstallerPackage,
   stripMacosMetadataFiles,
   withKeychainSearchListLock,
 } from '../../scripts/macos-release-signing.mjs';
@@ -2626,6 +2627,235 @@ describe('macOS notarytool submit bounded backoff retry', () => {
     } finally {
       stderrSpy.mockRestore();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('signInstallerPackage transient TSA retry', () => {
+  const CI_8560_STDERR = [
+    '2026-12-28 12:00:22.344 productsign[87580:3441881] CMS signature encoding failed: The timestamp service is not available. (-67885)',
+    'Error signing data.',
+    'productsign: error: Failed to sign the product.',
+  ].join('\n');
+
+  const VALID_PKGUTIL_OUTPUT = 'Package "installer.pkg":\n   Status: signed by a developer certificate issued by Apple\n';
+
+  it('classifies the exact CI #8560 productsign -67885 output across string stderr, Buffer stderr, and message-only errors', () => {
+    const strErr = Object.assign(new Error('productsign failed'), { stderr: CI_8560_STDERR });
+    const bufErr = Object.assign(new Error('productsign failed'), { stderr: Buffer.from(CI_8560_STDERR, 'utf8') });
+    const msgErr = new Error(CI_8560_STDERR);
+    expect(isTransientCodesignTimestampFailure(strErr)).toBe(true);
+    expect(isTransientCodesignTimestampFailure(bufErr)).toBe(true);
+    expect(isTransientCodesignTimestampFailure(msgErr)).toBe(true);
+  });
+
+  it('retries the exact CI #8560 transient TSA error, cleans partial staged output, verifies pkgutil, and renames in place', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-productsign-retry-'));
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const pkgPath = join(dir, 'imcodes-desktop.pkg');
+      const stagedOut = `${pkgPath}.signed.tmp.pkg`;
+      writeFileSync(pkgPath, 'unsigned-pkg');
+      const calls: string[] = [];
+      const sleeps: number[] = [];
+      const removed: string[] = [];
+      const renamed: Array<[string, string]> = [];
+      let signCalls = 0;
+
+      const result = signInstallerPackage(
+        { pkgPath, identitySha1: 'A'.repeat(40), keychainPath: '/tmp/ci.keychain-db' },
+        {
+          run: (tool: string, args: string[]) => {
+            calls.push(tool);
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.productsign) {
+              expect(args).toEqual(['--sign', 'A'.repeat(40), '--keychain', '/tmp/ci.keychain-db', pkgPath, stagedOut]);
+              signCalls += 1;
+              if (signCalls === 1) {
+                writeFileSync(stagedOut, 'partial-pkg');
+                throw Object.assign(new Error('productsign failed'), { stderr: Buffer.from(CI_8560_STDERR, 'utf8') });
+              }
+              expect(existsSync(stagedOut)).toBe(false);
+              writeFileSync(stagedOut, 'signed-pkg');
+              return '';
+            }
+            expect(tool).toBe(MACOS_RELEASE_SIGNING_TOOLS.pkgutil);
+            expect(args).toEqual(['--check-signature', stagedOut]);
+            return VALID_PKGUTIL_OUTPUT;
+          },
+          sleep: (seconds: number) => {
+            sleeps.push(seconds);
+          },
+          rename: (from: string, to: string) => {
+            renamed.push([from, to]);
+          },
+          rm: (target: string) => {
+            removed.push(target);
+            rmSync(target, { force: true });
+          },
+        },
+      );
+
+      expect(signCalls).toBe(2);
+      expect(calls).toEqual([
+        MACOS_RELEASE_SIGNING_TOOLS.productsign,
+        MACOS_RELEASE_SIGNING_TOOLS.productsign,
+        MACOS_RELEASE_SIGNING_TOOLS.pkgutil,
+      ]);
+      expect(sleeps).toEqual([MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[0]]);
+      expect(removed).toEqual([stagedOut, stagedOut]);
+      expect(renamed).toEqual([[stagedOut, pkgPath]]);
+      expect(result).toEqual({ pkgPath, signatureReport: VALID_PKGUTIL_OUTPUT.trim() });
+      expect(stderrSpy).toHaveBeenCalledWith(
+        `[macOS productsign] transient TSA failure; retry 2/${MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS.length + 1} in ${MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS[0]}s\n`,
+      );
+    } finally {
+      stderrSpy.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports explicit outPath, exhausts configured retries, cleans stagedOut, and rethrows last error', () => {
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const pkgPath = '/tmp/in.pkg';
+      const outPath = '/tmp/out.pkg';
+      const stagedOut = `${outPath}.signed.tmp.pkg`;
+      const sleeps: number[] = [];
+      const removed: string[] = [];
+      let signCalls = 0;
+
+      expect(() => signInstallerPackage(
+        { pkgPath, outPath, identitySha1: 'B'.repeat(40) },
+        {
+          retryDelaysSeconds: [1, 3],
+          run: () => {
+            signCalls += 1;
+            throw new Error(`attempt-${signCalls}: ${CI_8560_STDERR}`);
+          },
+          sleep: (seconds: number) => sleeps.push(seconds),
+          rm: (target: string) => removed.push(target),
+        },
+      )).toThrow(/attempt-3:/u);
+
+      expect(signCalls).toBe(3);
+      expect(sleeps).toEqual([1, 3]);
+      expect(removed).toEqual([stagedOut, stagedOut, stagedOut, stagedOut]);
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('fails immediately without retrying on permanent productsign errors, mixed permanent+TSA diagnostics, empty delays, or invalid attempts', () => {
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const permanentCases = [
+        'productsign: error: Could not find appropriate signing identity for "A".',
+        'productsign: error: User interaction is not allowed.',
+        'productsign: error: errSecInternalComponent',
+        'productsign: error: No such file or directory',
+        `productsign: error: Could not find appropriate signing identity.\n${CI_8560_STDERR}`,
+      ];
+
+      for (const stderr of permanentCases) {
+        const pkgPath = '/tmp/perm.pkg';
+        const stagedOut = `${pkgPath}.signed.tmp.pkg`;
+        let signCalls = 0;
+        const sleeps: number[] = [];
+        const removed: string[] = [];
+        expect(() => signInstallerPackage(
+          { pkgPath, identitySha1: 'C'.repeat(40) },
+          {
+            run: () => {
+              signCalls += 1;
+              throw Object.assign(new Error('productsign failed'), { stderr });
+            },
+            sleep: (seconds: number) => sleeps.push(seconds),
+            rm: (target: string) => removed.push(target),
+          },
+        )).toThrow(/productsign failed/u);
+        expect(signCalls, stderr).toBe(1);
+        expect(sleeps, stderr).toEqual([]);
+        expect(removed, stderr).toEqual([stagedOut, stagedOut]);
+      }
+
+      // Empty retryDelaysSeconds and attempts: 1 fail without sleeping
+      for (const deps of [{ retryDelaysSeconds: [] as number[] }, { attempts: 1 }]) {
+        let signCalls = 0;
+        const sleeps: number[] = [];
+        expect(() => signInstallerPackage(
+          { pkgPath: '/tmp/once.pkg', identitySha1: 'D'.repeat(40) },
+          {
+            ...deps,
+            run: () => {
+              signCalls += 1;
+              throw Object.assign(new Error('tsa'), { stderr: CI_8560_STDERR });
+            },
+            sleep: (seconds: number) => sleeps.push(seconds),
+            rm: () => {},
+          },
+        )).toThrow(/tsa/u);
+        expect(signCalls).toBe(1);
+        expect(sleeps).toEqual([]);
+      }
+
+      // Invalid attempts fail fast instead of skipping signing or looping forever
+      for (const badAttempts of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const runSpy = vi.fn();
+        expect(() => signInstallerPackage(
+          { pkgPath: '/tmp/bad.pkg', identitySha1: 'E'.repeat(40) },
+          { attempts: badAttempts, run: runSpy, rm: () => {} },
+        )).toThrow(RangeError);
+        expect(runSpy).not.toHaveBeenCalled();
+      }
+    } finally {
+      stderrSpy.mockRestore();
+    }
+  });
+
+  it('never retries pkgutil verification failures (exit non-zero or missing developer signature) and cleans stagedOut', () => {
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const pkgPath = '/tmp/verify.pkg';
+      const stagedOut = `${pkgPath}.signed.tmp.pkg`;
+
+      // Case A: pkgutil throws even with TSA-like wording
+      const callsA: string[] = [];
+      const sleepsA: number[] = [];
+      const removedA: string[] = [];
+      expect(() => signInstallerPackage(
+        { pkgPath, identitySha1: 'F'.repeat(40) },
+        {
+          run: (tool: string) => {
+            callsA.push(tool);
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.productsign) return '';
+            throw Object.assign(new Error('pkgutil failed'), { stderr: CI_8560_STDERR });
+          },
+          sleep: (seconds: number) => sleepsA.push(seconds),
+          rm: (target: string) => removedA.push(target),
+        },
+      )).toThrow(/pkgutil failed/u);
+      expect(callsA).toEqual([MACOS_RELEASE_SIGNING_TOOLS.productsign, MACOS_RELEASE_SIGNING_TOOLS.pkgutil]);
+      expect(sleepsA).toEqual([]);
+      expect(removedA).toEqual([stagedOut, stagedOut]);
+
+      // Case B: pkgutil succeeds without developer signature line
+      const callsB: string[] = [];
+      const removedB: string[] = [];
+      expect(() => signInstallerPackage(
+        { pkgPath, identitySha1: 'F'.repeat(40) },
+        {
+          run: (tool: string) => {
+            callsB.push(tool);
+            if (tool === MACOS_RELEASE_SIGNING_TOOLS.productsign) return '';
+            return 'Status: unsigned package';
+          },
+          rm: (target: string) => removedB.push(target),
+        },
+      )).toThrow(/did not verify developer signature/u);
+      expect(callsB).toEqual([MACOS_RELEASE_SIGNING_TOOLS.productsign, MACOS_RELEASE_SIGNING_TOOLS.pkgutil]);
+      expect(removedB).toEqual([stagedOut, stagedOut]);
+    } finally {
+      stderrSpy.mockRestore();
     }
   });
 });

@@ -1430,8 +1430,19 @@ export function removeSigningMaterial(input) {
   });
 }
 
+const PRODUCTSIGN_PERMANENT_FAILURE =
+  /\b(?:Could not find appropriate signing identity|The specified item could not be found in the keychain|no identity found|User interaction is not allowed|errSecInternalComponent|No such file or directory|Operation not permitted|Permission denied|unable to (?:write|open|read|create)|cannot (?:open|read|write|create)|error:\s*Cannot read)\b/iu;
+
+function isTransientProductsignTimestampFailure(error) {
+  const diagnostic = errorText(error);
+  if (!diagnostic || PRODUCTSIGN_PERMANENT_FAILURE.test(diagnostic)) {
+    return false;
+  }
+  return isTransientCodesignTimestampFailure(error);
+}
+
 /** Sign a macOS .pkg installer with Developer ID Installer and verify its signature. */
-export function signInstallerPackage(input) {
+export function signInstallerPackage(input, dependencies = {}) {
   const { pkgPath, identitySha1, outPath, keychainPath } = input;
   if (!pkgPath || !pkgPath.endsWith('.pkg')) {
     throw new Error('signInstallerPackage requires a .pkg artifact path');
@@ -1444,16 +1455,46 @@ export function signInstallerPackage(input) {
   const args = ['--sign', identitySha1];
   if (keychainPath) args.push('--keychain', keychainPath);
   args.push(pkgPath, stagedOut);
+  const execute = dependencies.run ?? run;
+  const sleepSeconds = dependencies.sleep ?? defaultSleepSeconds;
+  const delays = Array.isArray(dependencies.retryDelaysSeconds)
+    ? dependencies.retryDelaysSeconds
+    : MACOS_CODESIGN_TIMESTAMP_RETRY_DELAYS_SECONDS;
+  const attempts = dependencies.attempts ?? delays.length + 1;
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new RangeError('signInstallerPackage attempts must be a positive integer');
+  }
+  const rename = dependencies.rename ?? renameSync;
+  const remove = dependencies.rm ?? ((path) => rmSync(path, { force: true }));
   try {
-    run(MACOS_RELEASE_SIGNING_TOOLS.productsign, args);
-    const sigCheck = run(MACOS_RELEASE_SIGNING_TOOLS.pkgutil, ['--check-signature', stagedOut]);
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      remove(stagedOut);
+      let productsignError;
+      try {
+        execute(MACOS_RELEASE_SIGNING_TOOLS.productsign, args);
+        break;
+      } catch (error) {
+        productsignError = error;
+      }
+      if (attempt >= attempts || !isTransientProductsignTimestampFailure(productsignError)) {
+        throw productsignError;
+      }
+      const delay = delays[attempt - 1] ?? delays.at(-1) ?? 0;
+      process.stderr.write(`[macOS productsign] transient TSA failure; retry ${attempt + 1}/${attempts} in ${delay}s\n`);
+      try {
+        if (delay > 0) sleepSeconds(delay);
+      } catch {
+        // ignore sleep error
+      }
+    }
+    const sigCheck = execute(MACOS_RELEASE_SIGNING_TOOLS.pkgutil, ['--check-signature', stagedOut]);
     if (!sigCheck.includes('signed by a developer certificate')) {
       throw new Error(`pkgutil --check-signature did not verify developer signature for ${stagedOut}`);
     }
-    renameSync(stagedOut, targetOut);
+    rename(stagedOut, targetOut);
     return { pkgPath: targetOut, signatureReport: sigCheck.trim() };
   } catch (err) {
-    rmSync(stagedOut, { force: true });
+    remove(stagedOut);
     throw err;
   }
 }
