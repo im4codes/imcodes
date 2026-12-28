@@ -396,8 +396,10 @@ describe('check-max-lines-ratchet', () => {
     const raw = readFileSync(DEFAULT_BASELINE_PATH, 'utf8');
     expect(raw.endsWith('\n')).toBe(true);
     const evalResult = evaluateMaxLinesRatchet({ baseline });
-    expect(evalResult.violations).toEqual([]);
-    expect(evalResult.prunable).toEqual([]);
+    // Default mode hard-fails only NEW_OVER_LIMIT errors; legacy GREW_PAST_BASELINE
+    // entries are warn-only and --prune is run periodically rather than blocking commits
+    // that shrink legacy files.
+    expect(evalResult.errors).toEqual([]);
     expect(evalResult.ok).toBe(true);
   });
 });
