@@ -2440,12 +2440,32 @@ export async function executeQuickCollabSendBatch(
     wakeHostOnReply?: boolean;
     requestedThreadId?: string;
     now: number;
+    /** Optional hook invoked inside Phase A's transaction after the thread is locked active and targets are resolved. */
+    beforeInsertMessages?: (
+      tx: Database,
+      args: {
+        threadId: string;
+        targets: Array<{ serverId: string; sessionKey: string; alias: string }>;
+      },
+    ) => Promise<void>;
   },
 ): Promise<
   | { ok: true; response: QuickCollabSendResponse }
   | { ok: false; status: 400 | 403 | 404 | 409 | 413; error: string; message?: string; target?: { serverId: string; sessionKey: string } }
 > {
-  const { userId, hostServerId, hostSessionKey, messageBody, rawDisplayText, rawTargets, all, wakeHostOnReply, requestedThreadId, now } = input;
+  const {
+    userId,
+    hostServerId,
+    hostSessionKey,
+    messageBody,
+    rawDisplayText,
+    rawTargets,
+    all,
+    wakeHostOnReply,
+    requestedThreadId,
+    now,
+    beforeInsertMessages,
+  } = input;
   if (!messageBody) {
     return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Message body is required' };
   }
@@ -2562,6 +2582,16 @@ export async function executeQuickCollabSendBatch(
     );
     if (!lockedThread || lockedThread.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
       return null;
+    }
+    if (beforeInsertMessages) {
+      await beforeInsertMessages(tx, {
+        threadId: thread.thread_id,
+        targets: resolvedTargets.map(({ info, alias }) => ({
+          serverId: info.access.server.id,
+          sessionKey: info.sessionKey,
+          alias,
+        })),
+      });
     }
     const rows: Array<{ messageId: string; info: AuthorizedTargetInfo; alias: string }> = [];
     for (const { info, alias } of resolvedTargets) {

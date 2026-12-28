@@ -14,13 +14,21 @@ export const QUICK_COLLAB_VOTE_STATUS = Object.freeze({
 export type QuickCollabVoteStatus =
   (typeof QUICK_COLLAB_VOTE_STATUS)[keyof typeof QUICK_COLLAB_VOTE_STATUS];
 
+export const QUICK_COLLAB_VOTE_ACTION = Object.freeze({
+  CREATE: 'create',
+  CAST: 'cast',
+  STATUS: 'status',
+  CLOSE: 'close',
+} as const);
+export type QuickCollabVoteAction =
+  (typeof QUICK_COLLAB_VOTE_ACTION)[keyof typeof QUICK_COLLAB_VOTE_ACTION];
+
 export const QUICK_COLLAB_VOTE_ACTIONS = Object.freeze([
-  'create',
-  'cast',
-  'status',
-  'close',
+  QUICK_COLLAB_VOTE_ACTION.CREATE,
+  QUICK_COLLAB_VOTE_ACTION.CAST,
+  QUICK_COLLAB_VOTE_ACTION.STATUS,
+  QUICK_COLLAB_VOTE_ACTION.CLOSE,
 ] as const);
-export type QuickCollabVoteAction = (typeof QUICK_COLLAB_VOTE_ACTIONS)[number];
 
 export const QUICK_COLLAB_VOTE_LIMITS = Object.freeze({
   MIN_OPTIONS: 2,
@@ -86,6 +94,7 @@ export interface QuickCollabVoteRecord {
   ballots: QuickCollabVoteBallot[];
   status: QuickCollabVoteStatus;
   winnerIndex: number | null;
+  version?: number;
   createdAt: number;
   closedAt: number | null;
   tally: QuickCollabVoteTally;
@@ -110,6 +119,141 @@ export function quickCollabVoteOwnerKey(userId: string): string {
 
 export function quickCollabVoteWakeupBatchId(voteId: string): string {
   return `wakeup:vote:${voteId}`;
+}
+
+function codePointLength(value: string): number {
+  return [...value].length;
+}
+
+export function validateQuickCollabVoteCreateInput(input: {
+  question: unknown;
+  options: unknown;
+}):
+  | { ok: true; question: string; options: string[] }
+  | { ok: false; message: string } {
+  if (typeof input.question !== 'string') {
+    return { ok: false, message: 'question is required' };
+  }
+  const question = input.question.trim();
+  const questionLen = codePointLength(question);
+  if (questionLen === 0) {
+    return { ok: false, message: 'question is required' };
+  }
+  if (questionLen > QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS) {
+    return {
+      ok: false,
+      message: `question must be at most ${QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS} characters`,
+    };
+  }
+  if (!Array.isArray(input.options)) {
+    return {
+      ok: false,
+      message: `options must contain ${QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS}-${QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS} non-empty items`,
+    };
+  }
+  if (
+    input.options.length < QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS
+    || input.options.length > QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS
+  ) {
+    return {
+      ok: false,
+      message: `options must contain ${QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS}-${QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS} non-empty items`,
+    };
+  }
+  const options: string[] = [];
+  for (let i = 0; i < input.options.length; i += 1) {
+    const raw = input.options[i];
+    if (typeof raw !== 'string') {
+      return { ok: false, message: `options[${i}] must be a non-empty string` };
+    }
+    const trimmed = raw.trim();
+    const len = codePointLength(trimmed);
+    if (len === 0) {
+      return { ok: false, message: `options[${i}] must be non-empty` };
+    }
+    if (len > QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS) {
+      return {
+        ok: false,
+        message: `options[${i}] must be at most ${QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS} characters`,
+      };
+    }
+    options.push(trimmed);
+  }
+  return { ok: true, question, options };
+}
+
+export function validateQuickCollabVoteReason(raw: unknown):
+  | { ok: true; reason: string | undefined }
+  | { ok: false; message: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, reason: undefined };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, message: 'reason must be a string' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, reason: undefined };
+  }
+  if (codePointLength(trimmed) > QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS) {
+    return {
+      ok: false,
+      message: `reason must be at most ${QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS} characters`,
+    };
+  }
+  return { ok: true, reason: trimmed };
+}
+
+function validVersion(vote: QuickCollabVoteRecord): number | null {
+  return typeof vote.version === 'number' && Number.isFinite(vote.version) && vote.version > 0
+    ? Math.floor(vote.version)
+    : null;
+}
+
+function maxBallotTimestamp(vote: QuickCollabVoteRecord): number {
+  let max = 0;
+  for (const b of vote.ballots ?? []) {
+    if (typeof b.votedAt === 'number' && Number.isFinite(b.votedAt) && b.votedAt > max) {
+      max = b.votedAt;
+    }
+  }
+  return max;
+}
+
+/**
+ * Monotonic snapshot guard shared across daemon, web store, and vote card.
+ * Rejects stale/out-of-order vote snapshots so a delayed create or cast response
+ * can never revert a newer ballot or reopen a closed vote.
+ */
+export function shouldAcceptQuickCollabVoteSnapshot(
+  current: QuickCollabVoteRecord | null | undefined,
+  incoming: QuickCollabVoteRecord | null | undefined,
+): boolean {
+  if (!incoming || typeof incoming.id !== 'string' || !incoming.id.trim()) return false;
+  if (!current) return true;
+  if (incoming.id !== current.id) return false;
+
+  const curVer = validVersion(current);
+  const nextVer = validVersion(incoming);
+  const curClosed = current.status === QUICK_COLLAB_VOTE_STATUS.CLOSED;
+  const nextClosed = incoming.status === QUICK_COLLAB_VOTE_STATUS.CLOSED;
+
+  if (curVer !== null && nextVer !== null) {
+    if (nextVer !== curVer) return nextVer > curVer;
+    return !curClosed && nextClosed;
+  }
+  if (curVer !== null && nextVer === null) {
+    return !curClosed && nextClosed;
+  }
+  if (curVer === null && nextVer !== null) {
+    return !(curClosed && !nextClosed);
+  }
+  // Both legacy unversioned snapshots.
+  if (curClosed !== nextClosed) return nextClosed;
+  const curLen = Array.isArray(current.ballots) ? current.ballots.length : 0;
+  const nextLen = Array.isArray(incoming.ballots) ? incoming.ballots.length : 0;
+  if (curLen !== nextLen) return nextLen > curLen;
+  return maxBallotTimestamp(incoming) > maxBallotTimestamp(current);
 }
 
 export function computeQuickCollabVoteTally(

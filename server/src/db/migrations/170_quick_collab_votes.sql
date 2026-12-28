@@ -13,9 +13,14 @@ CREATE TABLE IF NOT EXISTS quick_collab_votes (
   ballots_json         TEXT NOT NULL DEFAULT '[]',
   status               TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
   winner_index         INTEGER,
+  version              BIGINT NOT NULL DEFAULT 1,
   created_at           BIGINT NOT NULL,
   closed_at            BIGINT
 );
+
+-- Idempotent upgrade path for databases created before version column existed.
+ALTER TABLE quick_collab_votes
+  ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
 
 CREATE INDEX IF NOT EXISTS idx_quick_collab_votes_host_created
   ON quick_collab_votes (user_id, host_server_id, host_session_key, created_at DESC);

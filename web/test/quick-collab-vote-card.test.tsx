@@ -10,6 +10,7 @@ import {
   QUICK_COLLAB_VOTE_WS_MSG,
   computeQuickCollabVoteTally,
   quickCollabVoteOwnerKey,
+  shouldAcceptQuickCollabVoteSnapshot,
   type QuickCollabVoteRecord,
 } from '@shared/quick-collab-votes.js';
 
@@ -35,6 +36,7 @@ vi.mock('react-i18next', () => ({
 import { QuickCollabVoteCard } from '../src/components/QuickCollabVoteCard.js';
 import {
   __resetQuickCollabVoteStoreForTests,
+  getQuickCollabVoteUpdate,
   setQuickCollabVoteUpdate,
 } from '../src/stores/quick-collab-vote-store.js';
 
@@ -67,6 +69,7 @@ function makeVote(overrides?: Partial<QuickCollabVoteRecord>): QuickCollabVoteRe
     ballots,
     status,
     winnerIndex: tally.winnerIndex,
+    version: overrides && 'version' in overrides ? overrides.version : 1,
     createdAt: 1000,
     closedAt: status === QUICK_COLLAB_VOTE_STATUS.CLOSED ? 2000 : null,
     tally,
@@ -86,8 +89,9 @@ describe('QuickCollabVoteCard', () => {
   });
 
   it('renders open vote with progress, voter badges, reasons, and handles owner vote/recast & close', async () => {
-    const initial = makeVote();
+    const initial = makeVote({ version: 1 });
     const afterOwnerVote = makeVote({
+      version: 2,
       ballots: [
         ...initial.ballots,
         {
@@ -100,6 +104,7 @@ describe('QuickCollabVoteCard', () => {
       ],
     });
     const afterClose = makeVote({
+      version: 3,
       ballots: afterOwnerVote.ballots,
       status: QUICK_COLLAB_VOTE_STATUS.CLOSED,
     });
@@ -136,7 +141,7 @@ describe('QuickCollabVoteCard', () => {
     });
   });
 
-  it('updates live via both ws.onMessage and fine-grained vote store', async () => {
+  it('updates live via ws/store and drops stale snapshots from HTTP, WS, store, and initialVote prop', async () => {
     let listener: ((msg: unknown) => void) | null = null;
     const ws = {
       onMessage: (handler: (msg: unknown) => void) => {
@@ -144,8 +149,11 @@ describe('QuickCollabVoteCard', () => {
         return () => { listener = null; };
       },
     };
-    const initial = makeVote();
-    const { getByText, getAllByText } = render(
+    let resolveDelayedCast!: (v: QuickCollabVoteRecord) => void;
+    mockCast.mockReturnValueOnce(new Promise<QuickCollabVoteRecord>((res) => { resolveDelayedCast = res; }));
+
+    const initial = makeVote({ version: 1 });
+    const { getByText, getAllByText, getAllByRole, queryByText, rerender } = render(
       <QuickCollabVoteCard
         eventId="quick-collab-vote:qcv_test_1"
         initialVote={initial}
@@ -154,7 +162,12 @@ describe('QuickCollabVoteCard', () => {
       />,
     );
 
-    const updated = makeVote({
+    // Start an owner cast whose HTTP response (open v2) will resolve AFTER closed v3 arrives.
+    const optionButtons = getAllByRole('button').filter((b) => b.className.includes('option-btn'));
+    fireEvent.click(optionButtons[0]!);
+
+    const closedV3 = makeVote({
+      version: 3,
       ballots: [
         ...initial.ballots,
         {
@@ -168,20 +181,51 @@ describe('QuickCollabVoteCard', () => {
       ],
       status: QUICK_COLLAB_VOTE_STATUS.CLOSED,
     });
-    listener?.({ type: QUICK_COLLAB_VOTE_WS_MSG, vote: updated });
+    listener?.({ type: QUICK_COLLAB_VOTE_WS_MSG, vote: closedV3 });
     await waitFor(() => {
       expect(getByText('Bob')).toBeTruthy();
       expect(getAllByText('quick_collab_vote.winner_tag')).toHaveLength(1);
     });
 
-    const storeUpdated = makeVote({
-      question: 'Updated via store?',
-      status: QUICK_COLLAB_VOTE_STATUS.CLOSED,
+    // Resolve delayed cast HTTP response with older OPEN v2: MUST NOT reopen closed card.
+    resolveDelayedCast(makeVote({ version: 2, status: QUICK_COLLAB_VOTE_STATUS.OPEN, question: 'Stale open?' }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(queryByText('Stale open?')).toBeNull();
+    expect(getByText('quick_collab_vote.status_closed')).toBeTruthy();
+
+    // Stale initialVote prop downgrade (v1) must also be ignored.
+    rerender(
+      <QuickCollabVoteCard
+        eventId="quick-collab-vote:qcv_test_1"
+        initialVote={makeVote({ version: 1, question: 'Downgraded?' })}
+        serverId="srv_1"
+        ws={ws}
+      />,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(queryByText('Downgraded?')).toBeNull();
+
+    // Store rejects stale v2 recast after v3 closed, and accepts newer v4.
+    setQuickCollabVoteUpdate(closedV3, { serverId: 'srv_1', relayOrigin: null });
+    setQuickCollabVoteUpdate(makeVote({ version: 2, status: QUICK_COLLAB_VOTE_STATUS.OPEN, question: 'Old recast?' }), {
+      serverId: 'srv_1',
+      relayOrigin: null,
     });
-    setQuickCollabVoteUpdate(storeUpdated, { serverId: 'srv_1', relayOrigin: null });
+    expect(getQuickCollabVoteUpdate('qcv_test_1', { serverId: 'srv_1', relayOrigin: null })?.version).toBe(3);
+
+    setQuickCollabVoteUpdate(makeVote({ version: 4, question: 'Updated v4?', status: QUICK_COLLAB_VOTE_STATUS.CLOSED }), {
+      serverId: 'srv_1',
+      relayOrigin: null,
+    });
     await waitFor(() => {
-      expect(getByText('Updated via store?')).toBeTruthy();
+      expect(getByText('Updated v4?')).toBeTruthy();
     });
+
+    // Legacy unversioned compatibility: closed beats open.
+    const legacyOpen = makeVote({ version: undefined, status: QUICK_COLLAB_VOTE_STATUS.OPEN });
+    const legacyClosed = makeVote({ version: undefined, status: QUICK_COLLAB_VOTE_STATUS.CLOSED });
+    expect(shouldAcceptQuickCollabVoteSnapshot(legacyOpen, legacyClosed)).toBe(true);
+    expect(shouldAcceptQuickCollabVoteSnapshot(legacyClosed, legacyOpen)).toBe(false);
   });
 
   it('surfaces errors cleanly when vote API fails', async () => {

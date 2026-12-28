@@ -17,6 +17,8 @@
 import { neutralizeUnbalancedParens } from './machine-reference.js';
 import { SERVER_MARKER_PREFIX } from './server-reference.js';
 
+import { QUICK_COLLAB_VOTE_MCP_TOOL } from './quick-collab-votes.js';
+
 export const QUICK_COLLAB_API_PATH = '/api/quick-collab' as const;
 export const QUICK_COLLAB_MARKER_PREFIX = '@(' as const;
 export const QUICK_COLLAB_SEND_FIELD = 'resolvedQuickCollabAgents' as const;
@@ -77,7 +79,7 @@ export const QUICK_COLLAB_MCP_TOOLS = Object.freeze({
   ADD: 'quick_collab_add',
   REMOVE: 'quick_collab_remove',
   SEND: 'quick_collab_send',
-  VOTE: 'quick_collab_vote',
+  VOTE: QUICK_COLLAB_VOTE_MCP_TOOL,
 } as const);
 
 export type QuickCollabMcpToolName =

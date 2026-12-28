@@ -4,12 +4,15 @@
  */
 
 import {
-  QUICK_COLLAB_VOTE_API_PATH,
+  QUICK_COLLAB_VOTE_ACTION,
   QUICK_COLLAB_VOTE_ACTIONS,
-  QUICK_COLLAB_VOTE_LIMITS,
+  QUICK_COLLAB_VOTE_API_PATH,
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
   QUICK_COLLAB_VOTE_WS_MSG,
   quickCollabVoteTimelineEventId,
+  shouldAcceptQuickCollabVoteSnapshot,
+  validateQuickCollabVoteCreateInput,
+  validateQuickCollabVoteReason,
   type QuickCollabVoteAction,
   type QuickCollabVoteRecord,
   type QuickCollabVoteUpdatedFrame,
@@ -107,25 +110,19 @@ export async function executeQuickCollabVoteMcp(
   if (!(QUICK_COLLAB_VOTE_ACTIONS as readonly string[]).includes(action)) {
     throw new QuickCollabClientError('validation_failed', `Unsupported vote action: ${String(action)}`);
   }
-  if (action === 'create') {
-    const question = typeof input.question === 'string' ? input.question.trim() : '';
-    const options = Array.isArray(input.options)
-      ? input.options.map((o) => (typeof o === 'string' ? o.trim() : '')).filter(Boolean)
-      : [];
-    if (!question) {
-      throw new QuickCollabClientError('validation_failed', 'question is required for action="create"');
-    }
-    if (options.length < QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS || options.length > QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS) {
-      throw new QuickCollabClientError(
-        'validation_failed',
-        `options must have ${QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS}-${QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS} non-empty items`,
-      );
+  if (action === QUICK_COLLAB_VOTE_ACTION.CREATE) {
+    const validated = validateQuickCollabVoteCreateInput({
+      question: input.question,
+      options: input.options,
+    });
+    if (!validated.ok) {
+      throw new QuickCollabClientError('validation_failed', validated.message);
     }
     return clientQuickCollabVoteCreate(
       {
         hostSessionKey: sessionName,
-        question,
-        options,
+        question: validated.question,
+        options: validated.options,
         ...(input.threadId ? { threadId: input.threadId } : {}),
       },
       deps,
@@ -135,29 +132,41 @@ export async function executeQuickCollabVoteMcp(
   if (!voteId) {
     throw new QuickCollabClientError('validation_failed', `voteId is required for action="${action}"`);
   }
-  if (action === 'cast') {
+  if (action === QUICK_COLLAB_VOTE_ACTION.CAST) {
     if (typeof input.optionIndex !== 'number' || !Number.isInteger(input.optionIndex) || input.optionIndex < 0) {
       throw new QuickCollabClientError('validation_failed', 'optionIndex must be a non-negative integer for action="cast"');
+    }
+    const reasonRes = validateQuickCollabVoteReason(input.reason);
+    if (!reasonRes.ok) {
+      throw new QuickCollabClientError('validation_failed', reasonRes.message);
     }
     return clientQuickCollabVoteCast(
       {
         voteId,
         voterSessionKey: sessionName,
         optionIndex: input.optionIndex,
-        ...(typeof input.reason === 'string' && input.reason.trim() ? { reason: input.reason.trim() } : {}),
+        ...(reasonRes.reason ? { reason: reasonRes.reason } : {}),
       },
       deps,
     );
   }
-  if (action === 'status') {
+  if (action === QUICK_COLLAB_VOTE_ACTION.STATUS) {
     return clientQuickCollabVoteStatus({ voteId, sessionKey: sessionName }, deps);
   }
   return clientQuickCollabVoteClose({ voteId, hostSessionKey: sessionName }, deps);
 }
 
+const MAX_TRACKED_VOTES = 500;
+const latestVoteSnapshots = new Map<string, QuickCollabVoteRecord>();
+
+export function __resetQuickCollabVoteSnapshotsForTests(): void {
+  latestVoteSnapshots.clear();
+}
+
 /**
  * Emit/update the deterministic `quick_collab.vote` timeline event on the host
  * session so the live vote card updates in place instead of appending duplicates.
+ * Drops stale/out-of-order snapshots via the shared monotonic guard.
  */
 export function handleQuickCollabVoteUpdatedFrame(
   msg: unknown,
@@ -176,6 +185,17 @@ export function handleQuickCollabVoteUpdatedFrame(
   ) {
     return false;
   }
+  const previous = latestVoteSnapshots.get(vote.id);
+  if (!shouldAcceptQuickCollabVoteSnapshot(previous, vote)) {
+    return false;
+  }
+  latestVoteSnapshots.delete(vote.id);
+  latestVoteSnapshots.set(vote.id, vote);
+  if (latestVoteSnapshots.size > MAX_TRACKED_VOTES) {
+    const oldestKey = latestVoteSnapshots.keys().next().value;
+    if (oldestKey !== undefined) latestVoteSnapshots.delete(oldestKey);
+  }
+
   const emitFn = deps?.emitTimeline ?? timelineEmitter.emit.bind(timelineEmitter);
   emitFn(
     vote.hostSessionKey,

@@ -5,6 +5,7 @@ import {
   QUICK_COLLAB_VOTE_WS_MSG,
   computeQuickCollabVoteTally,
   quickCollabVoteOwnerKey,
+  shouldAcceptQuickCollabVoteSnapshot,
   type QuickCollabVoteRecord,
   type QuickCollabVoteUpdatedFrame,
 } from '@shared/quick-collab-votes.js';
@@ -52,14 +53,22 @@ export function QuickCollabVoteCard({
     relayOrigin: relayOrigin ?? null,
   });
 
+  const applySnapshot = (next: QuickCollabVoteRecord, clearError = false) => {
+    const normalized = normalizeVote(next);
+    setVote((prev) => {
+      if (prev.id !== normalized.id) return normalized;
+      return shouldAcceptQuickCollabVoteSnapshot(prev, normalized) ? normalized : prev;
+    });
+    if (clearError) setErrorText(null);
+  };
+
   useEffect(() => {
-    setVote(normalizeVote(initialVote));
+    applySnapshot(initialVote);
   }, [initialVote]);
 
   useEffect(() => {
     if (!storeVote || storeVote.id !== initialVote.id) return;
-    setVote(normalizeVote(storeVote));
-    setErrorText(null);
+    applySnapshot(storeVote, true);
   }, [storeVote, initialVote.id]);
 
   useEffect(() => {
@@ -68,8 +77,7 @@ export function QuickCollabVoteCard({
       const frame = msg as Partial<QuickCollabVoteUpdatedFrame> | null;
       if (!frame || frame.type !== QUICK_COLLAB_VOTE_WS_MSG || !frame.vote) return;
       if (frame.vote.id !== vote.id) return;
-      setVote(normalizeVote(frame.vote));
-      setErrorText(null);
+      applySnapshot(frame.vote, true);
     });
   }, [vote.id, ws]);
 
@@ -92,7 +100,7 @@ export function QuickCollabVoteCard({
         serverId: effectiveServerId,
         relayOrigin: relayOrigin ?? null,
       });
-      setVote(normalizeVote(updated));
+      applySnapshot(updated);
     } catch (err) {
       setErrorText(err instanceof Error && err.message ? err.message : t('quick_collab_vote.action_failed'));
     } finally {
@@ -106,7 +114,7 @@ export function QuickCollabVoteCard({
     setErrorText(null);
     try {
       const updated = await closeQuickCollabVote(vote.id, effectiveServerId, relayOrigin ?? null);
-      setVote(normalizeVote(updated));
+      applySnapshot(updated);
     } catch (err) {
       setErrorText(err instanceof Error && err.message ? err.message : t('quick_collab_vote.action_failed'));
     } finally {

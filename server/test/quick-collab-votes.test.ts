@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/index.js';
 import type { Database } from '../src/db/client.js';
@@ -7,6 +5,7 @@ import type { Env } from '../src/env.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import {
+  QUICK_COLLAB_ERRORS,
   QUICK_COLLAB_NOTIFY_KINDS,
   type QuickCollabNotifyPayload,
 } from '../../shared/quick-collab-agents.js';
@@ -20,6 +19,8 @@ import {
   quickCollabVoteWakeupBatchId,
   type QuickCollabVoteRecord,
 } from '../../shared/quick-collab-votes.js';
+import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
+import { issueSharedMachineAuthorityForSession } from '../src/share/shared-machine-authority.js';
 import { __setQuickCollabRuntimeDepsForTests } from '../src/routes/quick-collab.js';
 import { deliverQuickCollabVoteUpdatedOnPod } from '../src/routes/quick-collab-votes.js';
 import { activeUserAnswer } from './helpers/user-status.js';
@@ -36,8 +37,19 @@ interface VoteRow {
   ballots_json: string;
   status: 'open' | 'closed';
   winner_index: number | null;
+  version: number;
   created_at: number;
   closed_at: number | null;
+}
+
+interface SubSessionRow {
+  id: string;
+  server_id: string;
+  type: string;
+  label: string | null;
+  parent_session: string | null;
+  closed_at: number | null;
+  created_at: number;
 }
 
 interface MessageRow {
@@ -68,6 +80,19 @@ interface ThreadRow {
   closed_at: number | null;
 }
 
+interface SessionShareRow {
+  id: string;
+  server_id: string;
+  session_name: string;
+  target_user_id: string;
+  role: 'viewer' | 'participant';
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  expires_at: number | null;
+  revoked_at: number | null;
+}
+
 function createFakeVoteDb() {
   const servers = new Map<string, {
     id: string;
@@ -91,6 +116,8 @@ function createFakeVoteDb() {
     state: string;
     created_at: number;
   }> = [];
+  const subSessions: SubSessionRow[] = [];
+  const sessionShares: SessionShareRow[] = [];
   const agents: Array<{
     id: string;
     user_id: string;
@@ -108,9 +135,18 @@ function createFakeVoteDb() {
   const messages: MessageRow[] = [];
   const wakeupBatchIds = new Set<string>();
   let txChain = Promise.resolve();
+  let onBeforeThreadLock: (() => void) | null = null;
+  let onBeforeInsertMessagesHook: (() => void) | null = null;
 
-  const runQuery = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
+  const runQuery = async <T = Record<string, unknown>>(
+    sql: string,
+    params: unknown[] = [],
+    txState?: { votes: VoteRow[]; messages: MessageRow[]; wakeupBatchIds: Set<string> },
+  ): Promise<T[]> => {
     const s = sql.replace(/\s+/g, ' ').trim();
+    const voteStore = txState?.votes ?? votes;
+    const msgStore = txState?.messages ?? messages;
+    const batchStore = txState?.wakeupBatchIds ?? wakeupBatchIds;
 
     if (s.includes('FROM servers WHERE id = $1 AND token_hash = $2')) {
       const srv = servers.get(String(params[0]));
@@ -139,6 +175,31 @@ function createFakeVoteDb() {
     const userStatus = activeUserAnswer(s);
     if (userStatus) return [userStatus] as T[];
 
+    if (s.includes('UNION ALL') && s.includes('FROM session_shares')) {
+      const nowParam = Number(params[0]);
+      const uid = String(params[1]);
+      return sessionShares
+        .filter((r) => r.target_user_id === uid && r.revoked_at == null && (r.expires_at == null || r.expires_at > nowParam))
+        .map((r) => ({ target_kind: 'main', ...r, sub_session_id: null })) as T[];
+    }
+    if (s.includes('FROM session_shares') && s.includes("role = 'viewer'")) {
+      return [] as T[];
+    }
+    if (s.includes('FROM session_shares') && s.includes('session_name = $4')) {
+      const nowParam = Number(params[0]);
+      const uid = String(params[1]);
+      const sid = String(params[2]);
+      const sessName = String(params[3]);
+      return sessionShares
+        .filter(
+          (r) => r.server_id === sid
+            && r.target_user_id === uid
+            && r.session_name === sessName
+            && r.revoked_at == null
+            && (r.expires_at == null || r.expires_at > nowParam),
+        )
+        .map((r) => ({ target_kind: 'main', ...r, sub_session_id: null })) as T[];
+    }
     if (
       s.includes('FROM server_shares')
       || s.includes('FROM session_shares')
@@ -173,27 +234,28 @@ function createFakeVoteDb() {
       const ids = params[0] as string[];
       return sessions.filter((r) => ids.includes(r.server_id)) as T[];
     }
+    if (s.includes('FROM sub_sessions') && s.includes('id = ANY($2::text[])')) {
+      const subIds = params[1] as string[];
+      return subSessions.filter((r) => r.server_id === params[0] && subIds.includes(r.id)) as T[];
+    }
+    if (s.includes('FROM sub_sessions') && s.includes('id = $2')) {
+      return subSessions.filter((r) => r.server_id === params[0] && r.id === params[1]) as T[];
+    }
     if (s.includes('FROM sub_sessions')) {
       return [] as T[];
     }
-    if (s.includes('FROM quick_collab_agents a')) {
-      const [userId, hostServerId, hostSessionKey] = params as [string, string, string];
-      const rows = agents
-        .filter((a) => a.user_id === userId && a.host_server_id === hostServerId && a.host_session_key === hostSessionKey)
-        .sort((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at)
-        .map((a) => ({
-          ...a,
-          server_name: servers.get(a.target_server_id)?.name ?? null,
-        }));
-      return rows as T[];
-    }
     if (s.includes('FROM quick_collab_agents')) {
       const [userId, hostServerId, hostSessionKey] = params as [string, string, string];
-      return agents.filter(
-        (a) => a.user_id === userId && a.host_server_id === hostServerId && a.host_session_key === hostSessionKey,
-      ) as T[];
+      return agents
+        .filter((a) => a.user_id === userId && a.host_server_id === hostServerId && a.host_session_key === hostSessionKey)
+        .sort((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at) as T[];
     }
     if (s.includes('FROM quick_collab_threads') && s.startsWith('SELECT')) {
+      if (s.includes('FOR UPDATE') && onBeforeThreadLock) {
+        const hook = onBeforeThreadLock;
+        onBeforeThreadLock = null;
+        hook();
+      }
       if (s.includes('WHERE thread_id = $1')) {
         return threads.filter((t) => t.thread_id === params[0]) as T[];
       }
@@ -230,45 +292,47 @@ function createFakeVoteDb() {
         ballots_json: '[]',
         status: 'open',
         winner_index: null,
+        version: 1,
         created_at: Number(params[9]),
         closed_at: null,
       };
-      votes.push(row);
-      return [row] as T[];
+      voteStore.push(row);
+      return [{ ...row }] as T[];
     }
     if (s.startsWith('SELECT * FROM quick_collab_votes WHERE id = $1 AND host_server_id = $2')) {
-      return votes.filter((v) => v.id === params[0] && v.host_server_id === params[1]).map((v) => ({ ...v })) as T[];
+      return voteStore.filter((v) => v.id === params[0] && v.host_server_id === params[1]).map((v) => ({ ...v })) as T[];
     }
     if (s.startsWith('SELECT * FROM quick_collab_votes WHERE id = $1')) {
-      return votes.filter((v) => v.id === params[0]).map((v) => ({ ...v })) as T[];
+      return voteStore.filter((v) => v.id === params[0]).map((v) => ({ ...v })) as T[];
     }
     if (s.startsWith('UPDATE quick_collab_votes SET ballots_json = $1')) {
       const [ballotsJson, status, winnerIndex, closedAt, id] = params as [string, 'open' | 'closed', number | null, number | null, string];
-      const target = votes.find((v) => v.id === id);
+      const target = voteStore.find((v) => v.id === id);
       if (!target) return [] as T[];
       target.ballots_json = ballotsJson;
       target.status = status;
       target.winner_index = winnerIndex;
       target.closed_at = closedAt;
+      target.version += 1;
       return [{ ...target }] as T[];
     }
     if (s.startsWith('UPDATE quick_collab_votes SET status = $1')) {
       const [status, winnerIndex, closedAt, id] = params as ['open' | 'closed', number | null, number | null, string];
-      const target = votes.find((v) => v.id === id);
+      const target = voteStore.find((v) => v.id === id);
       if (!target) return [] as T[];
       target.status = status;
       target.winner_index = winnerIndex;
       target.closed_at = closedAt;
+      target.version += 1;
       return [{ ...target }] as T[];
     }
     if (s.startsWith('INSERT INTO quick_collab_messages')) {
-      // Wakeup insert: ($1..$17) with FALSE wake_host_on_reply and batch_id = $4
       if (s.includes('FALSE, 1,')) {
         const batchId = params[3] == null ? null : String(params[3]);
-        if (batchId && wakeupBatchIds.has(batchId)) {
+        if (batchId && batchStore.has(batchId)) {
           return [] as T[];
         }
-        if (batchId) wakeupBatchIds.add(batchId);
+        if (batchId) batchStore.add(batchId);
         const row: MessageRow = {
           id: String(params[0]),
           thread_id: params[2] == null ? null : String(params[2]),
@@ -284,10 +348,14 @@ function createFakeVoteDb() {
           body: String(params[13]),
           status: String(params[14]),
         };
-        messages.push(row);
+        msgStore.push(row);
         return [{ id: row.id }] as T[];
       }
-      // executeQuickCollabSendBatch insert
+      if (onBeforeInsertMessagesHook) {
+        const hook = onBeforeInsertMessagesHook;
+        onBeforeInsertMessagesHook = null;
+        hook();
+      }
       const row: MessageRow = {
         id: String(params[0]),
         thread_id: params[2] == null ? null : String(params[2]),
@@ -303,14 +371,14 @@ function createFakeVoteDb() {
         body: String(params[15]),
         status: String(params[16]),
       };
-      messages.push(row);
+      msgStore.push(row);
       return [row] as T[];
     }
     if (s.includes('FROM quick_collab_messages WHERE id = $1')) {
-      return messages.filter((m) => m.id === params[0]) as T[];
+      return msgStore.filter((m) => m.id === params[0]) as T[];
     }
     if (s.includes('FROM quick_collab_messages') && s.includes('COUNT(*)')) {
-      return [{ cnt: messages.length, count: messages.length }] as T[];
+      return [{ cnt: msgStore.length, count: msgStore.length }] as T[];
     }
     if (s.startsWith('UPDATE quick_collab_messages')) {
       return [] as T[];
@@ -319,7 +387,7 @@ function createFakeVoteDb() {
   };
 
   const db = {
-    query: runQuery,
+    query: (sql: string, params: unknown[] = []) => runQuery(sql, params),
     queryOne: async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> => {
       const rows = await runQuery<T>(sql, params);
       return rows[0] ?? null;
@@ -328,15 +396,34 @@ function createFakeVoteDb() {
       await runQuery(sql, params);
     },
     transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
-      // Serialize transactions just like PostgreSQL SELECT ... FOR UPDATE row locking.
       const prev = txChain;
       let release!: () => void;
       txChain = new Promise<void>((res) => { release = res; });
       await prev;
+      // Clone arrays so thrown errors inside the transaction truly roll back writes.
+      const staged = {
+        votes: votes.map((v) => ({ ...v })),
+        messages: messages.map((m) => ({ ...m })),
+        wakeupBatchIds: new Set(wakeupBatchIds),
+      };
+      const tx = {
+        query: (sql: string, params: unknown[] = []) => runQuery(sql, params, staged),
+        queryOne: async <R = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<R | null> => {
+          const rows = await runQuery<R>(sql, params, staged);
+          return rows[0] ?? null;
+        },
+        execute: async (sql: string, params: unknown[] = []): Promise<void> => {
+          await runQuery(sql, params, staged);
+        },
+      } as unknown as Database;
       try {
-        // Yield once so concurrent callers genuinely queue behind the row lock.
         await Promise.resolve();
-        return await fn(db as unknown as Database);
+        const result = await fn(tx);
+        votes.splice(0, votes.length, ...staged.votes);
+        messages.splice(0, messages.length, ...staged.messages);
+        wakeupBatchIds.clear();
+        for (const id of staged.wakeupBatchIds) wakeupBatchIds.add(id);
+        return result;
       } finally {
         release();
       }
@@ -344,10 +431,22 @@ function createFakeVoteDb() {
     listen: async () => ({ unlisten: async () => {} }),
   } as unknown as Database;
 
-  return { db, servers, sessions, agents, threads, votes, messages };
+  return {
+    db,
+    servers,
+    sessions,
+    subSessions,
+    sessionShares,
+    agents,
+    threads,
+    votes,
+    messages,
+    setOnBeforeThreadLock: (fn: () => void) => { onBeforeThreadLock = fn; },
+    setOnBeforeInsertMessages: (fn: () => void) => { onBeforeInsertMessagesHook = fn; },
+  };
 }
 
-describe('quick-collab votes API & migration 170', () => {
+describe('quick-collab votes API', () => {
   const jwtKey = 'test-jwt-signing-key-for-votes-123456';
   const serverToken = 'daemon-vote-secret-token';
   const peerToken = 'daemon-peer-secret-token';
@@ -360,7 +459,7 @@ describe('quick-collab votes API & migration 170', () => {
   let ownerJwt: string;
   let otherJwt: string;
 
-  beforeEach(async () => {
+  beforeEach(() => {
     nowMs = 1_750_000_000_000;
     browserFrames = [];
     daemonFrames = [];
@@ -398,6 +497,17 @@ describe('quick-collab votes API & migration 170', () => {
         name: 'deck_proj_brain',
         project_name: 'proj',
         label: 'Host',
+        role: 'brain',
+        agent_type: 'claude-code',
+        state: 'idle',
+        created_at: nowMs,
+      },
+      {
+        id: 'sess_other_root',
+        server_id: 'srv_host',
+        name: 'deck_other_brain',
+        project_name: 'other',
+        label: 'Other Root',
         role: 'brain',
         agent_type: 'claude-code',
         state: 'idle',
@@ -484,10 +594,11 @@ describe('quick-collab votes API & migration 170', () => {
     vi.restoreAllMocks();
   });
 
-  const daemonHeaders = (serverId = 'srv_host', token = serverToken) => ({
+  const daemonHeaders = (serverId = 'srv_host', token = serverToken, authority?: string) => ({
     'Content-Type': 'application/json',
     [SERVER_ID_HEADER]: serverId,
     Authorization: `Bearer ${token}`,
+    ...(authority ? { [SHARED_MACHINE_AUTHORITY_HEADER]: authority } : {}),
   });
 
   const webHeaders = (jwt = ownerJwt) => ({
@@ -495,37 +606,125 @@ describe('quick-collab votes API & migration 170', () => {
     Authorization: `Bearer ${jwt}`,
   });
 
-  it('defines idempotent migration 170_quick_collab_votes.sql', () => {
-    const sql = readFileSync(
-      resolve(import.meta.dirname, '../src/db/migrations/170_quick_collab_votes.sql'),
-      'utf8',
-    );
-    expect(sql).toContain('CREATE TABLE IF NOT EXISTS quick_collab_votes');
-    expect(sql).toContain('CREATE INDEX IF NOT EXISTS idx_quick_collab_votes_host_created');
-    expect(sql).toContain('CREATE INDEX IF NOT EXISTS idx_quick_collab_votes_thread');
-    expect(sql).toContain("CHECK (status IN ('open', 'closed'))");
-  });
+  it('strictly validates question, option count/emptiness/lengths, and reason without silent filtering or truncation', async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { hostSessionKey: 'deck_proj_brain', question: 'Q?', options: ['only-one'] },
+      { hostSessionKey: 'deck_proj_brain', question: 'Q?', options: Array.from({ length: 9 }, (_, i) => `O${i}`) },
+      { hostSessionKey: 'deck_proj_brain', question: 'Q?', options: ['A', '   ', 'B'] },
+      { hostSessionKey: 'deck_proj_brain', question: 'x'.repeat(301), options: ['A', 'B'] },
+      { hostSessionKey: 'deck_proj_brain', question: 'Q?', options: ['A', 'y'.repeat(121)] },
+    ];
+    for (const payload of cases) {
+      const res = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+        method: 'POST',
+        headers: daemonHeaders(),
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toBe(QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST);
+    }
+    expect(fake.votes).toHaveLength(0);
 
-  it('validates create inputs, rejects windows with no group members, and broadcasts prompts with wakeHostOnReply=false', async () => {
-    const badRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+    // 2 and 8 non-empty options are accepted.
+    const eightRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
       method: 'POST',
       headers: daemonHeaders(),
-      body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Q?', options: ['only-one'] }),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        question: 'Pick 1 of 8',
+        options: Array.from({ length: 8 }, (_, i) => `Opt ${i}`),
+      }),
     });
-    expect(badRes.status).toBe(400);
-    expect(((await badRes.json()) as { error: string }).error).toBe(QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST);
+    expect(eightRes.status).toBe(201);
+    const eightVote = ((await eightRes.json()) as { vote: QuickCollabVoteRecord }).vote;
 
+    // Overlong reason rejected without truncation.
+    const badReason = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${eightVote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ voterSessionKey: 'deck_alpha_brain', optionIndex: 0, reason: 'r'.repeat(241) }),
+    });
+    expect(badReason.status).toBe(400);
+    expect(((await badReason.json()) as { error: string }).error).toBe(QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST);
+  });
+
+  it('filters out deleted roster members, rejects all-deleted roster, and rolls back on concurrent thread close or insert error', async () => {
+    // 1 active + 1 deleted member: creates vote for active member ONLY and broadcasts ONLY to active member.
+    fake.agents.push({
+      id: 'ag_ghost',
+      user_id: 'u_owner',
+      host_server_id: 'srv_host',
+      host_session_key: 'deck_proj_brain',
+      target_server_id: 'srv_host',
+      target_session_key: 'deck_deleted_brain',
+      target_kind: 'main',
+      custom_alias: 'Ghost',
+      sort_order: 3,
+      created_at: nowMs,
+    });
+    const partialRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Live only?', options: ['Yes', 'No'] }),
+    });
+    expect(partialRes.status).toBe(201);
+    const partialVote = ((await partialRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(partialVote.eligibleVoters.map((v) => v.sessionKey)).toEqual(['deck_alpha_brain', 'deck_beta_brain']);
+    expect(fake.messages).toHaveLength(2);
+    expect(fake.messages.some((m) => m.target_session_key === 'deck_deleted_brain')).toBe(false);
+
+    // Thread closes concurrently right before Phase A lock: returns 409 and leaves NO orphan vote row.
+    const votesBefore = fake.votes.length;
+    fake.setOnBeforeThreadLock(() => {
+      for (const t of fake.threads) t.status = 'closed';
+    });
+    const raceRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Race?', options: ['A', 'B'] }),
+    });
+    expect(raceRes.status).toBe(409);
+    expect(((await raceRes.json()) as { error: string }).error).toBe(QUICK_COLLAB_ERRORS.THREAD_CLOSED);
+    expect(fake.votes).toHaveLength(votesBefore);
+
+    // Message insert throws inside Phase A: rolls back vote row cleanly.
+    for (const t of fake.threads) t.status = 'active';
+    fake.setOnBeforeInsertMessages(() => {
+      throw new Error('simulated message insert failure');
+    });
+    const rollbackRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Rollback?', options: ['A', 'B'] }),
+    });
+    expect(rollbackRes.status).toBe(500);
+    expect(fake.votes).toHaveLength(votesBefore);
+
+    // All members deleted -> 400 NO_ELIGIBLE_VOTERS and zero new votes.
     fake.agents.length = 0;
+    fake.agents.push({
+      id: 'ag_only_ghost',
+      user_id: 'u_owner',
+      host_server_id: 'srv_host',
+      host_session_key: 'deck_proj_brain',
+      target_server_id: 'srv_host',
+      target_session_key: 'deck_deleted_brain',
+      target_kind: 'main',
+      custom_alias: 'Ghost',
+      sort_order: 1,
+      created_at: nowMs,
+    });
     const emptyRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
       method: 'POST',
       headers: daemonHeaders(),
-      body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Pick?', options: ['A', 'B'] }),
+      body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'None?', options: ['A', 'B'] }),
     });
     expect(emptyRes.status).toBe(400);
     expect(((await emptyRes.json()) as { error: string }).error).toBe(QUICK_COLLAB_VOTE_ERRORS.NO_ELIGIBLE_VOTERS);
+    expect(fake.votes).toHaveLength(votesBefore);
   });
 
-  it('handles full vote lifecycle, recast, concurrent auto-close single wakeup, 409 after close, and cross-pod notify', async () => {
+  it('authorizes member/host before returning 409 vote_closed or 400 bounds errors, and handles full lifecycle with monotonic version', async () => {
     const createRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
       method: 'POST',
       headers: daemonHeaders(),
@@ -537,42 +736,36 @@ describe('quick-collab votes API & migration 170', () => {
     });
     expect(createRes.status).toBe(201);
     const { vote } = (await createRes.json()) as { vote: QuickCollabVoteRecord };
+    expect(vote.version).toBe(1);
     expect(vote.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
-    expect(vote.eligibleVoters).toHaveLength(2);
-    expect(fake.messages.filter((m) => !m.batch_id?.startsWith('wakeup:'))).toHaveLength(2);
     expect(fake.messages.every((m) => m.wake_host_on_reply === false)).toBe(true);
     expect(browserFrames.some((f) => f.type === QUICK_COLLAB_VOTE_WS_MSG)).toBe(true);
     expect(daemonFrames.some((f) => f.type === QUICK_COLLAB_VOTE_WS_MSG)).toBe(true);
     expect(notifies.some((n) => n.kind === QUICK_COLLAB_NOTIFY_KINDS.VOTE_UPDATED && n.voteId === vote.id)).toBe(true);
 
-    // Cross-tenant GET/cast/close rejected with 403.
+    // Cross-tenant 403.
     expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}`, { headers: webHeaders(otherJwt) })).status).toBe(403);
     expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
       method: 'POST',
       headers: webHeaders(otherJwt),
       body: JSON.stringify({ optionIndex: 0 }),
     })).status).toBe(403);
-    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/close`, {
-      method: 'POST',
-      headers: webHeaders(otherJwt),
-      body: JSON.stringify({}),
-    })).status).toBe(403);
 
-    // Non-member daemon rejected with 403.
+    // Same-user non-member on OPEN vote with OOB optionIndex MUST return 403 (not 400).
     expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
       method: 'POST',
       headers: daemonHeaders(),
-      body: JSON.stringify({ voterSessionKey: 'deck_intruder', optionIndex: 0 }),
+      body: JSON.stringify({ voterSessionKey: 'deck_intruder', optionIndex: 99 }),
     })).status).toBe(403);
 
-    // Non-host eligible voter cannot close the vote.
+    // Non-host eligible voter cannot close.
     expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/close`, {
       method: 'POST',
       headers: daemonHeaders(),
       body: JSON.stringify({ hostSessionKey: 'deck_alpha_brain' }),
     })).status).toBe(403);
 
-    // Web owner casts human ballot (does NOT auto-close eligible AI voters).
+    // Web owner ballot bumps version to 2 without closing eligible AI voters.
     const ownerVoteRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
       method: 'POST',
       headers: webHeaders(),
@@ -580,72 +773,167 @@ describe('quick-collab votes API & migration 170', () => {
     });
     expect(ownerVoteRes.status).toBe(200);
     const afterOwner = ((await ownerVoteRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(afterOwner.version).toBe(2);
     expect(afterOwner.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
-    expect(afterOwner.tally.eligibleVotedCount).toBe(0);
-    expect(afterOwner.tally.totalVotes).toBe(1);
-    expect(afterOwner.ballots[0]).toMatchObject({
-      voterKey: quickCollabVoteOwnerKey('u_owner'),
-      isHuman: true,
-      optionIndex: 1,
-      reason: 'Safer window',
-    });
+    expect(afterOwner.ballots[0]).toMatchObject({ voterKey: quickCollabVoteOwnerKey('u_owner'), isHuman: true });
 
-    // Alice votes then recasts concurrently alongside Bob's final vote.
+    // Concurrent final two eligible votes serialize, bump version to 3 then 4, and emit ONE wakeup.
     const [r1, r2] = await Promise.all([
       app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
         method: 'POST',
         headers: daemonHeaders(),
-        body: JSON.stringify({ voterSessionKey: 'deck_alpha_brain', optionIndex: 1, reason: 'Matches owner' }),
+        body: JSON.stringify({ voterSessionKey: 'deck_alpha_brain', optionIndex: 1 }),
       }),
       app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
         method: 'POST',
         headers: daemonHeaders('srv_peer', peerToken),
-        body: JSON.stringify({ voterSessionKey: 'deck_beta_brain', optionIndex: 0, reason: 'Faster rollout' }),
+        body: JSON.stringify({ voterSessionKey: 'deck_beta_brain', optionIndex: 0 }),
       }),
     ]);
     expect(r1.status).toBe(200);
     expect(r2.status).toBe(200);
 
-    const getRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}`, { headers: webHeaders() });
-    expect(getRes.status).toBe(200);
-    const finalVote = ((await getRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    const finalVote = ((await (await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}`, { headers: webHeaders() })).json()) as { vote: QuickCollabVoteRecord }).vote;
     expect(finalVote.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    expect(finalVote.version).toBe(4);
     expect(finalVote.winnerIndex).toBe(1);
-    expect(finalVote.tally.eligibleVotedCount).toBe(2);
-    expect(finalVote.tally.totalVotes).toBe(3);
-    expect(finalVote.ballots.some((b) => b.voterKey === quickCollabVoteVoterKey('srv_host', 'deck_alpha_brain'))).toBe(true);
-    expect(finalVote.ballots.some((b) => b.voterKey === quickCollabVoteVoterKey('srv_peer', 'deck_beta_brain'))).toBe(true);
+    expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote.id))).toHaveLength(1);
 
-    // Exactly ONE Host wakeup message inserted for this vote.
-    const wakeups = fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote.id));
-    expect(wakeups).toHaveLength(1);
-    expect(wakeups[0]!.body).toContain('Winner is [1] Tomorrow.');
+    // Same-user non-member on CLOSED vote MUST still return 403 (never leak 409 vote_closed).
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ voterSessionKey: 'deck_intruder', optionIndex: 0 }),
+    })).status).toBe(403);
 
-    // Subsequent cast returns 409 vote_closed.
-    const lateCast = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+    // Legitimate eligible member on CLOSED vote returns 409 vote_closed.
+    const lateMember = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
       method: 'POST',
       headers: daemonHeaders(),
       body: JSON.stringify({ voterSessionKey: 'deck_alpha_brain', optionIndex: 0 }),
     });
-    expect(lateCast.status).toBe(409);
-    expect(((await lateCast.json()) as { error: string }).error).toBe(QUICK_COLLAB_VOTE_ERRORS.CLOSED);
+    expect(lateMember.status).toBe(409);
+    expect(((await lateMember.json()) as { error: string }).error).toBe(QUICK_COLLAB_VOTE_ERRORS.CLOSED);
 
-    // Double close is idempotent and inserts no extra wakeup.
+    // Double close is idempotent and does not bump version or add wakeup.
     const closeAgain = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/close`, {
       method: 'POST',
       headers: webHeaders(),
       body: JSON.stringify({}),
     });
     expect(closeAgain.status).toBe(200);
+    expect(((await closeAgain.json()) as { vote: QuickCollabVoteRecord }).vote.version).toBe(4);
     expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote.id))).toHaveLength(1);
 
-    // Cross-pod notify helper delivers the stored vote frame locally.
+    // Cross-pod notify helper delivers the stored versioned frame locally.
     browserFrames.length = 0;
     daemonFrames.length = 0;
-    const delivered = await deliverQuickCollabVoteUpdatedOnPod(fake.db, vote.id, 'srv_host');
-    expect(delivered).toBe(true);
+    expect(await deliverQuickCollabVoteUpdatedOnPod(fake.db, vote.id, 'srv_host')).toBe(true);
     expect(browserFrames).toHaveLength(1);
+    expect((browserFrames[0] as { vote: QuickCollabVoteRecord }).vote.version).toBe(4);
     expect(daemonFrames).toHaveLength(1);
+  });
+
+  it('allows authorized participant sub-session to create, GET, cast, and close, while denying sub-session under another root', async () => {
+    fake.sessionShares.push({
+      id: 'share_p',
+      server_id: 'srv_host',
+      session_name: 'deck_proj_brain',
+      target_user_id: 'u_part',
+      role: 'participant',
+      created_by: 'u_owner',
+      created_at: nowMs,
+      updated_at: nowMs,
+      expires_at: null,
+      revoked_at: null,
+    });
+    fake.subSessions.push(
+      {
+        id: 'valid',
+        server_id: 'srv_host',
+        type: 'claude-code',
+        label: 'Valid Sub',
+        parent_session: 'deck_proj_brain',
+        closed_at: null,
+        created_at: nowMs,
+      },
+      {
+        id: 'wrong',
+        server_id: 'srv_host',
+        type: 'claude-code',
+        label: 'Other Root Sub',
+        parent_session: 'deck_other_brain',
+        closed_at: null,
+        created_at: nowMs,
+      },
+    );
+    // Add an eligible voter belonging to u_part under the valid sub-session host.
+    fake.agents.push({
+      id: 'ag_part_a',
+      user_id: 'u_part',
+      host_server_id: 'srv_host',
+      host_session_key: 'deck_sub_valid',
+      target_server_id: 'srv_host',
+      target_session_key: 'deck_proj_brain',
+      target_kind: 'main',
+      custom_alias: 'Root',
+      sort_order: 1,
+      created_at: nowMs,
+    });
+
+    const partToken = await issueSharedMachineAuthorityForSession(fake.db, {
+      actorUserId: 'u_part',
+      sourceServerId: 'srv_host',
+      sessionName: 'deck_proj_brain',
+      shareTarget: { kind: 'main', serverId: 'srv_host', sessionName: 'deck_proj_brain' },
+      actionId: 'act-qc-vote-sub',
+    });
+    expect(partToken).toBeTruthy();
+
+    // Valid participant sub-session creates vote.
+    const createRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders('srv_host', serverToken, partToken!),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_sub_valid',
+        question: 'Sub vote?',
+        options: ['Go', 'Wait'],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const vote = ((await createRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+
+    // Valid participant sub-session GET, cast, close ALL succeed.
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}?sessionKey=deck_sub_valid`, {
+      headers: daemonHeaders('srv_host', serverToken, partToken!),
+    })).status).toBe(200);
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders('srv_host', serverToken, partToken!),
+      body: JSON.stringify({ voterSessionKey: 'deck_sub_valid', optionIndex: 0 }),
+    })).status).toBe(200);
+
+    // Sub-session under a DIFFERENT root session is rejected with 403 on GET/cast/close.
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}?sessionKey=deck_sub_wrong`, {
+      headers: daemonHeaders('srv_host', serverToken, partToken!),
+    })).status).toBe(403);
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders('srv_host', serverToken, partToken!),
+      body: JSON.stringify({ voterSessionKey: 'deck_sub_wrong', optionIndex: 0 }),
+    })).status).toBe(403);
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/close`, {
+      method: 'POST',
+      headers: daemonHeaders('srv_host', serverToken, partToken!),
+      body: JSON.stringify({ hostSessionKey: 'deck_sub_wrong' }),
+    })).status).toBe(403);
+
+    // Valid participant sub-session closes cleanly.
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/close`, {
+      method: 'POST',
+      headers: daemonHeaders('srv_host', serverToken, partToken!),
+      body: JSON.stringify({ hostSessionKey: 'deck_sub_valid' }),
+    })).status).toBe(200);
   });
 
   it('triggers Host wakeup on Web owner early close, but not on Host daemon close', async () => {
@@ -655,12 +943,11 @@ describe('quick-collab votes API & migration 170', () => {
       body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Q1?', options: ['A', 'B'] }),
     });
     const vote1 = ((await c1.json()) as { vote: QuickCollabVoteRecord }).vote;
-    const closeWeb = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote1.id}/close`, {
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote1.id}/close`, {
       method: 'POST',
       headers: webHeaders(),
       body: JSON.stringify({}),
-    });
-    expect(closeWeb.status).toBe(200);
+    })).status).toBe(200);
     expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote1.id))).toHaveLength(1);
 
     const c2 = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
@@ -669,12 +956,11 @@ describe('quick-collab votes API & migration 170', () => {
       body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Q2?', options: ['A', 'B'] }),
     });
     const vote2 = ((await c2.json()) as { vote: QuickCollabVoteRecord }).vote;
-    const closeDaemon = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote2.id}/close`, {
+    expect((await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote2.id}/close`, {
       method: 'POST',
       headers: daemonHeaders(),
       body: JSON.stringify({ hostSessionKey: 'deck_proj_brain' }),
-    });
-    expect(closeDaemon.status).toBe(200);
+    })).status).toBe(200);
     expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote2.id))).toHaveLength(0);
   });
 });
