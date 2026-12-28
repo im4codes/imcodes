@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Database } from '../src/db/client.js';
 import {
+  buildUpsertOriginInput,
   decodeSanitizedProjectSlug,
   extractReadableNameFromDir,
   fallbackSessionLabelFromName,
@@ -14,10 +15,15 @@ import {
 describe('work-reports session-origin resolver', () => {
   it('decodes sanitized Unicode slugs safely without mangling ASCII or invalid code points', () => {
     expect(decodeSanitizedProjectSlug('u5bf9_u63a5')).toBe('对接');
+    expect(decodeSanitizedProjectSlug('u44f')).toBe('я');
+    expect(decodeSanitizedProjectSlug('udf')).toBe('ß');
     expect(decodeSanitizedProjectSlug('ai_u52a9_u624b')).toBe('ai_助手');
     expect(decodeSanitizedProjectSlug('my_app')).toBe('my_app');
+    expect(decodeSanitizedProjectSlug('deck_tools')).toBe('deck_tools');
     expect(decodeSanitizedProjectSlug('cd')).toBe('cd');
     expect(decodeSanitizedProjectSlug('ubuntu_test')).toBe('ubuntu_test');
+    expect(decodeSanitizedProjectSlug('u41')).toBe('u41');
+    expect(decodeSanitizedProjectSlug('u80')).toBe('u80');
     expect(decodeSanitizedProjectSlug('u0041_u0042')).toBe('u0041_u0042');
     expect(decodeSanitizedProjectSlug('ud800')).toBe('ud800');
     expect(decodeSanitizedProjectSlug('u999999')).toBe('u999999');
@@ -25,10 +31,13 @@ describe('work-reports session-origin resolver', () => {
     expect(decodeSanitizedProjectSlug(null)).toBe('');
   });
 
-  it('produces readable fallbacks for raw deck_* and deck_sub_* session names', () => {
+  it('produces readable fallbacks for raw deck_* and deck_sub_* session names without mangling deck_tools', () => {
     expect(isRawInternalSessionName('deck_u5bf9_u63a5_brain')).toBe(true);
+    expect(isRawInternalSessionName('deck_u5bf9_u63a5_w1')).toBe(true);
     expect(isRawInternalSessionName('deck_sub_pair_auto_123')).toBe(true);
+    expect(isRawInternalSessionName('deck_tools')).toBe(false);
     expect(isRawInternalSessionName('Alpha Brain')).toBe(false);
+    expect(isRawInternalSessionName('deck_proj_a', 'deck_proj_a')).toBe(true);
     expect(isRawSubSessionName('deck_sub_abc')).toBe(true);
     expect(isRawSubSessionName('deck_cd_brain')).toBe(false);
 
@@ -37,19 +46,74 @@ describe('work-reports session-origin resolver', () => {
     expect(extractReadableNameFromDir('~')).toBeNull();
     expect(extractReadableNameFromDir('/tmp/deck_sub_xyz')).toBeNull();
 
-    expect(fallbackSessionLabelFromName('deck_u5bf9_u63a5_brain')).toBe('对接');
+    // Missing label prefers directory basename over decoded slug and project_name
+    expect(fallbackSessionLabelFromName('deck_u5bf9_u63a5_brain', '/home/k/codes/RealDir', 'IgnoredProj')).toBe('RealDir');
+    expect(fallbackSessionLabelFromName('deck_u5bf9_u63a5_brain', null, 'IgnoredProj')).toBe('对接');
     expect(fallbackSessionLabelFromName('deck_u5bf9_u63a5_w1')).toBe('对接 · w1');
     expect(fallbackSessionLabelFromName('deck_cd_brain')).toBe('cd');
-    expect(fallbackSessionLabelFromName('deck_sub_pair_auto_abc', '/home/k/codes/demo')).toBe('demo · sub');
+    expect(fallbackSessionLabelFromName('deck_deck_tools_brain')).toBe('deck_tools');
+    expect(fallbackSessionLabelFromName('deck_sub_pair_auto_abc', '/home/k/codes/demo', 'IgnoredProj')).toBe('demo · sub');
     expect(fallbackSessionLabelFromName('deck_sub_pair_auto_abc', null, null)).toBe('Sub-session');
     expect(fallbackSessionLabelFromName('deck_sub_pair_auto_abc', null, null)?.startsWith('deck_')).toBe(false);
     expect(fallbackSessionLabelFromName(null)).toBeNull();
 
+    expect(resolveReadableProjectLabel('deck_tools')).toBe('deck_tools');
     expect(resolveReadableProjectLabel('u5bf9_u63a5')).toBe('对接');
     expect(resolveReadableProjectLabel('deck_u5bf9_u63a5_brain')).toBe('对接');
     expect(resolveReadableProjectLabel(null, 'deck_u5bf9_u63a5_brain')).toBe('对接');
     expect(resolveReadableProjectLabel(null, null, 'Ops Console')).toBe('Ops Console');
     expect(resolveReadableProjectLabel(null, null, null)).toBe('General');
+  });
+
+  it('clears stale origin metadata on rebind/unbind while preserving same-binding partial updates', () => {
+    const existing = {
+      server_id: 'srv-1',
+      server_name: 'AlphaBox',
+      session_name: 'deck_alpha_brain',
+      session_label: 'Alpha Label',
+      project_name: 'alpha',
+      project_dir: '/work/alpha',
+    };
+
+    // Same-binding partial update preserves existing metadata
+    expect(buildUpsertOriginInput(existing, {}, 'srv-1', 'deck_alpha_brain')).toEqual({
+      serverId: 'srv-1',
+      serverName: 'AlphaBox',
+      sessionName: 'deck_alpha_brain',
+      sessionLabel: 'Alpha Label',
+      projectName: 'alpha',
+      projectDir: '/work/alpha',
+    });
+
+    // Rebinding serverId + sessionName drops stale serverName/sessionLabel/projectName/projectDir
+    expect(buildUpsertOriginInput(existing, {}, 'srv-2', 'deck_beta_brain')).toEqual({
+      serverId: 'srv-2',
+      serverName: null,
+      sessionName: 'deck_beta_brain',
+      sessionLabel: null,
+      projectName: null,
+      projectDir: null,
+    });
+
+    // Unbinding sessionName clears sessionLabel while keeping unchanged serverName
+    expect(buildUpsertOriginInput(existing, {}, 'srv-1', null)).toEqual({
+      serverId: 'srv-1',
+      serverName: 'AlphaBox',
+      sessionName: null,
+      sessionLabel: null,
+      projectName: null,
+      projectDir: null,
+    });
+
+    // Unbinding serverId clears serverName
+    expect(buildUpsertOriginInput(existing, {}, null, null)).toEqual({
+      serverId: null,
+      serverName: null,
+      sessionName: null,
+      sessionLabel: null,
+      projectName: null,
+      projectDir: null,
+    });
   });
 
   it('executes zero SQL queries when rows already carry clean serverName and non-deck sessionLabel', async () => {
@@ -78,10 +142,10 @@ describe('work-reports session-origin resolver', () => {
     ]);
   });
 
-  it('batches lookups with ANY(...) for servers, sub_sessions parent tracing, sessions, and deleted fallback', async () => {
-    const executedSql: string[] = [];
-    const queryMock = vi.fn(async (sql: string) => {
-      executedSql.push(sql);
+  it('batches lookups with tuple-scoped unnest joins for servers, sub_sessions parent tracing, sessions, and deleted fallback', async () => {
+    const executedQueries: Array<{ sql: string; params: unknown[] }> = [];
+    const queryMock = vi.fn(async (sql: string, params: unknown[] = []) => {
+      executedQueries.push({ sql, params });
       if (sql.includes('FROM servers')) {
         return [{ id: 'srv-1', name: 'k1-srv' }];
       }
@@ -159,8 +223,10 @@ describe('work-reports session-origin resolver', () => {
       },
     ]);
 
-    // Exactly 1 batch query per table (servers, sub_sessions, sessions) — zero N+1!
-    expect(executedSql).toHaveLength(3);
+    // Exactly 1 tuple-scoped unnest batch query per table (servers, sub_sessions, sessions) — zero N+1!
+    expect(executedQueries).toHaveLength(3);
+    expect(executedQueries[1]!.sql).toContain('JOIN unnest($1::text[], $2::text[])');
+    expect(executedQueries[2]!.sql).toContain('JOIN unnest($1::text[], $2::text[])');
     expect(resolved[0]).toEqual({
       serverName: 'k1-srv',
       sessionLabel: '对接主控 · claude-code',

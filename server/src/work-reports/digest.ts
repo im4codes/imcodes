@@ -30,6 +30,8 @@ import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import { buildCloudDocStorageKey, type CloudDocStorage } from '../storage/cloud-doc-storage.js';
 import { resolveReadableProjectLabel } from './session-origin.js';
 
+const DIGEST_PROJECT_SOURCE_SQL = `COALESCE(NULLIF(BTRIM(wr.project_name), ''), NULLIF(BTRIM(wr.session_label), ''), NULLIF(BTRIM(wr.session_name), ''), 'General')`;
+
 export type GenerateDigestResult =
   | { status: 'ok'; report: WorkReportRecord; created: boolean; sourceCount: number }
   | { status: 'invalid'; message: string };
@@ -109,7 +111,7 @@ export async function generateWorkReportDigest(
            OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
          ) AS pending_decisions,
          COUNT(*) FILTER (WHERE wr.outcome IN ('${WORK_REPORT_OUTCOMES.FAILED}', '${WORK_REPORT_OUTCOMES.ATTENTION}')) AS failures,
-         COUNT(DISTINCT COALESCE(NULLIF(BTRIM(wr.project_name), ''), 'General')) AS project_count
+         COUNT(DISTINCT ${DIGEST_PROJECT_SOURCE_SQL}) AS project_count
        FROM work_reports wr
        WHERE ${nonDigestWhere}`,
       values,
@@ -122,7 +124,7 @@ export async function generateWorkReportDigest(
       issues: string | number;
     }>(
       `SELECT
-         COALESCE(NULLIF(BTRIM(wr.project_name), ''), 'General') AS proj,
+         ${DIGEST_PROJECT_SOURCE_SQL} AS proj,
          COUNT(*) AS total,
          COUNT(*) FILTER (WHERE wr.outcome IN ('${WORK_REPORT_OUTCOMES.SUCCESS}', '${WORK_REPORT_OUTCOMES.PARTIAL}')) AS done,
          COUNT(*) FILTER (WHERE

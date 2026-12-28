@@ -457,6 +457,52 @@ describe('work_plans DB & migration 168 on real PostgreSQL', () => {
           restrictServerId: 'srv-2',
           restrictSessionName: 'deck_proj_a',
         })).status).toBe('forbidden');
+
+        // Rebind & unbind upsert on real PostgreSQL must never keep stale server/session metadata
+        psqlExec('test_work_plans', ['-c', `
+          INSERT INTO sessions (server_id, name, project_name, project_dir, label) VALUES
+            ('srv-1', 'deck_alpha_brain', 'alpha', '/work/alpha', 'Alpha Main'),
+            ('srv-2', 'deck_beta_brain', 'beta', '/work/beta', 'Beta Main');
+        `]);
+        const planBound = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: { dedupKey: 'rebind:wp-1', serverId: 'srv-1', sessionName: 'deck_alpha_brain', title: 'Plan 1' },
+        });
+        expect(planBound.status).toBe('ok');
+        if (planBound.status === 'ok') {
+          expect(planBound.plan.serverName).toBe('AlphaBox');
+          expect(planBound.plan.sessionLabel).toBe('Alpha Main');
+        }
+        const planRebound = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: { dedupKey: 'rebind:wp-1', serverId: 'srv-2', sessionName: 'deck_beta_brain', title: 'Plan 1 Rebound' },
+        });
+        expect(planRebound.status).toBe('ok');
+        if (planRebound.status === 'ok') {
+          expect(planRebound.plan.serverName).toBe('BetaBox');
+          expect(planRebound.plan.sessionLabel).toBe('Beta Main');
+          expect(planRebound.plan.projectDir).toBe('/work/beta');
+        }
+        const planUnbound = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: { dedupKey: 'rebind:wp-1', sessionName: null, title: 'Plan 1 Unbound' },
+        });
+        expect(planUnbound.status).toBe('ok');
+        if (planUnbound.status === 'ok') {
+          expect(planUnbound.plan.serverName).toBe('BetaBox');
+          expect(planUnbound.plan.sessionName).toBeNull();
+          expect(planUnbound.plan.sessionLabel).toBeNull();
+        }
+        const planNoServer = await createOrUpsertWorkPlan(db, {
+          userId: 'user-a',
+          input: { dedupKey: 'rebind:wp-1', serverId: null, title: 'Plan 1 No Server' },
+        });
+        expect(planNoServer.status).toBe('ok');
+        if (planNoServer.status === 'ok') {
+          expect(planNoServer.plan.serverId).toBeNull();
+          expect(planNoServer.plan.serverName).toBeNull();
+          expect(planNoServer.plan.sessionLabel).toBeNull();
+        }
       } finally {
         await db?.close().catch(() => {});
         try {

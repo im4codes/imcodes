@@ -23,6 +23,7 @@ import {
 import type { Database } from '../db/client.js';
 import { createOrUpsertWorkReport } from '../db/work-reports.js';
 import logger from '../util/logger.js';
+import { isRawSubSessionName } from './session-origin.js';
 
 const CRON_SILENT_OR_TRANSIENT_STATUSES: ReadonlySet<string> = new Set([
   CRON_EXECUTION_STATUS_SKIPPED_OK,
@@ -358,9 +359,11 @@ export async function maybeAutoIngestCronReport(
       name: string | null;
       action: string | null;
       project_name?: string | null;
+      target_session_name?: string | null;
+      target_role?: string | null;
       completion_policy?: string | null;
     }>(
-      'SELECT id, user_id, server_id, name, action, project_name, completion_policy FROM cron_jobs WHERE id = $1 AND server_id = $2',
+      'SELECT id, user_id, server_id, name, action, project_name, target_session_name, target_role, completion_policy FROM cron_jobs WHERE id = $1 AND server_id = $2',
       [params.jobId, params.serverId],
     );
     if (!job?.user_id) {
@@ -385,12 +388,18 @@ export async function maybeAutoIngestCronReport(
     if (actionMeta.selfManaged) {
       return { ingested: false, reason: 'self_managed_cron' };
     }
-    const sessionName = actionMeta.sessionName;
-    if (sessionName && sessionName.startsWith('deck_sub_')) {
+    // Follow dispatcher target precedence (`target_session_name` overrides `action.sessionName`
+    // and `deck_<project_name>_<target_role>` fallback) — see `job-dispatch.ts`.
+    const targetSessionName = job.target_session_name?.trim() || null;
+    const sessionName = targetSessionName
+      || actionMeta.sessionName
+      || (job.project_name?.trim() ? `deck_${job.project_name.trim()}_${job.target_role?.trim() || 'brain'}` : null);
+    if (isRawSubSessionName(sessionName) || isRawSubSessionName(targetSessionName)) {
       return { ingested: false, reason: 'sub_session_cron' };
     }
     if (
       (sessionName && isKnownTestSessionName(sessionName))
+      || (actionMeta.sessionName && isKnownTestSessionName(actionMeta.sessionName))
       || (job.project_name && isKnownTestProjectName(job.project_name))
     ) {
       return { ingested: false, reason: 'test_session' };

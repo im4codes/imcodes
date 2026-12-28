@@ -50,6 +50,7 @@ import {
 } from '../../../shared/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import {
+  buildUpsertOriginInput,
   resolveSessionOrigin,
   resolveSessionOriginsBatch,
   type ResolvedSessionOrigin,
@@ -889,14 +890,10 @@ export async function createOrUpsertWorkPlan(
         return { status: 'invalid', message: 'goal too long' };
       }
 
-      const origin = await resolveSessionOrigin(tx, {
-        serverId: nextServerId,
-        serverName: input.serverName !== undefined ? (input.serverName?.trim() || null) : (existing?.server_name ?? null),
-        sessionName: nextSessionName,
-        sessionLabel: input.sessionLabel !== undefined ? (input.sessionLabel?.trim() || null) : (existing?.session_label ?? null),
-        projectName: input.projectName !== undefined ? (input.projectName?.trim() || null) : (existing?.project_name ?? null),
-        projectDir: input.projectDir !== undefined ? (input.projectDir?.trim() || null) : (existing?.project_dir ?? null),
-      });
+      const origin = await resolveSessionOrigin(
+        tx,
+        buildUpsertOriginInput(existing, input, nextServerId, nextSessionName),
+      );
       const { serverName: nextServerName, sessionLabel: nextSessionLabel, projectName: nextProjectName, projectDir: nextProjectDir } = origin;
       const nextSubjectKind = input.subjectKind !== undefined
         ? (input.subjectKind?.trim() || null)

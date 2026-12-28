@@ -524,6 +524,8 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           ) VALUES
             ('wr_noise_1', 'user-mig169', 'cron_job', 'incident_alert', 'failed', 'Noise 1', '', '{}', '[]', '[]', 'cron_exec:e1', ${now}, ${now}, ${now}),
             ('wr_noise_2', 'user-mig169', 'cron_job', 'cron_report', 'success', 'Noise 2', '', '{}', '[]', '[]', 'cron_exec:e2', ${now}, ${now}, ${now}),
+            ('wr_keep_dash_prefix', 'user-mig169', 'cron_job', 'cron_report', 'success', 'Dash Prefix', '', '{}', '[]', '[]', 'cron-exec:manual', ${now}, ${now}, ${now}),
+            ('wr_keep_x_prefix', 'user-mig169', 'cron_job', 'cron_report', 'success', 'X Prefix', '', '{}', '[]', '[]', 'cronXexec:foo', ${now}, ${now}, ${now}),
             ('wr_keep_ai_cron', 'user-mig169', 'cron_job', 'cron_report', 'success', 'AI Business Cron', '', '{}', '[]', '[]', 'custom:ai-cron-1', ${now}, ${now}, ${now}),
             ('wr_keep_ai_cron_null', 'user-mig169', 'cron_job', 'cron_report', 'success', 'AI Cron No Dedup', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
             ('wr_keep_mcp', 'user-mig169', 'mcp', 'task_result', 'success', 'MCP Report', '', '{}', '[]', '[]', 'cron_exec:not-cron-source', ${now}, ${now}, ${now}),
@@ -540,11 +542,128 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         expect(keptIds).toEqual([
           'wr_keep_ai_cron',
           'wr_keep_ai_cron_null',
+          'wr_keep_dash_prefix',
           'wr_keep_digest',
           'wr_keep_mcp',
           'wr_keep_pair',
           'wr_keep_webhook',
+          'wr_keep_x_prefix',
         ]);
+
+        // Digest grouping preserves distinct session_label values when project_name is empty
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-digest-origin');
+          INSERT INTO work_reports (
+            id, user_id, project_name, session_label, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_do_1', 'user-digest-origin', NULL, '甲', 'mcp', 'task_result', 'success', 'Task A', '', '{}', '[]', '[]', ${now}, ${now}, ${now}),
+            ('wr_do_2', 'user-digest-origin', NULL, '乙', 'mcp', 'task_result', 'success', 'Task B', '', '{}', '[]', '[]', ${now}, ${now}, ${now});
+        `]);
+        const originDigest = await generateWorkReportDigest(db, {
+          userId: 'user-digest-origin',
+          input: { period: 'custom', fromTs: now - 10_000, toTs: now + 10_000 },
+        });
+        expect(originDigest.status).toBe('ok');
+        if (originDigest.status === 'ok') {
+          expect(originDigest.report.structuredBody.metrics).toEqual(expect.arrayContaining([
+            { label: 'Projects', value: '2', tone: 'neutral' },
+          ]));
+          expect(originDigest.report.structuredBody.highlights).toEqual(expect.arrayContaining([
+            '甲: 1 reports (1 done)',
+            '乙: 1 reports (1 done)',
+          ]));
+        }
+
+        // Cross-server same-name tuple isolation on real PostgreSQL (no Cartesian read of srv-1/Y or srv-2/X)
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO sessions (server_id, name, project_name, project_dir, label) VALUES
+            ('srv-1', 'deck_shared_x_brain', 'x', '/x1', 'S1-X'),
+            ('srv-1', 'deck_shared_y_brain', 'y', '/y1', 'S1-Y-DECOY'),
+            ('srv-2', 'deck_shared_x_brain', 'x', '/x2', 'S2-X-DECOY'),
+            ('srv-2', 'deck_shared_y_brain', 'y', '/y2', 'S2-Y');
+          INSERT INTO sub_sessions (id, server_id, type, cwd, label, parent_session) VALUES
+            ('sub_same', 'srv-1', 'codex', '/s1', 'S1-SUB', 'deck_shared_x_brain'),
+            ('sub_same', 'srv-2', 'claude-code', '/s2', NULL, 'deck_shared_y_brain');
+        `]);
+        const { resolveSessionOriginsBatch } = await import('../src/work-reports/session-origin.js');
+        const executedBatchSql: string[] = [];
+        const spyDb = {
+          query: async <T>(sql: string, params?: unknown[]) => {
+            executedBatchSql.push(sql);
+            return db!.query<T>(sql, params);
+          },
+        } as typeof db;
+        const crossResolved = await resolveSessionOriginsBatch(spyDb, [
+          { serverId: 'srv-1', serverName: null, sessionName: 'deck_shared_x_brain', sessionLabel: null, projectName: null, projectDir: null },
+          { serverId: 'srv-2', serverName: null, sessionName: 'deck_shared_y_brain', sessionLabel: null, projectName: null, projectDir: null },
+          { serverId: 'srv-2', serverName: null, sessionName: 'deck_sub_sub_same', sessionLabel: null, projectName: null, projectDir: null },
+        ]);
+        expect(executedBatchSql.filter((s) => s.includes('FROM sessions'))).toHaveLength(1);
+        expect(crossResolved).toEqual([
+          { serverName: 'AlphaBox', sessionLabel: 'S1-X', projectName: 'x', projectDir: '/x1' },
+          { serverName: 'BetaBox', sessionLabel: 'S2-Y', projectName: 'y', projectDir: '/y2' },
+          { serverName: 'BetaBox', sessionLabel: 'S2-Y · claude-code', projectName: 'y', projectDir: '/y2' },
+        ]);
+
+        // Rebind & unbind upsert on real PostgreSQL must never keep stale server/session metadata
+        const boundReport = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            serverId: 'srv-1',
+            sessionName: 'deck_shared_x_brain',
+            title: 'Bound report',
+          },
+        });
+        expect(boundReport.status).toBe('ok');
+        if (boundReport.status === 'ok') {
+          expect(boundReport.report.serverName).toBe('AlphaBox');
+          expect(boundReport.report.sessionLabel).toBe('S1-X');
+        }
+        const reboundReport = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            serverId: 'srv-2',
+            sessionName: 'deck_shared_y_brain',
+            title: 'Rebound report',
+          },
+        });
+        expect(reboundReport.status).toBe('ok');
+        if (reboundReport.status === 'ok') {
+          expect(reboundReport.report.serverName).toBe('BetaBox');
+          expect(reboundReport.report.sessionLabel).toBe('S2-Y');
+          expect(reboundReport.report.projectDir).toBe('/y2');
+        }
+        const unboundSession = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            sessionName: null,
+            title: 'Unbound session report',
+          },
+        });
+        expect(unboundSession.status).toBe('ok');
+        if (unboundSession.status === 'ok') {
+          expect(unboundSession.report.serverName).toBe('BetaBox');
+          expect(unboundSession.report.sessionName).toBeNull();
+          expect(unboundSession.report.sessionLabel).toBeNull();
+        }
+        const unboundServer = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            serverId: null,
+            title: 'Unbound server report',
+          },
+        });
+        expect(unboundServer.status).toBe('ok');
+        if (unboundServer.status === 'ok') {
+          expect(unboundServer.report.serverId).toBeNull();
+          expect(unboundServer.report.serverName).toBeNull();
+          expect(unboundServer.report.sessionLabel).toBeNull();
+        }
       } finally {
         await db?.close().catch(() => {});
         try {

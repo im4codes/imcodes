@@ -1,8 +1,11 @@
+import { isInternalSessionDisplayValue } from '../../../shared/session-display.js';
 import type { Database } from '../db/client.js';
 
-const RAW_SESSION_PREFIX = 'deck_';
 const RAW_SUB_SESSION_PREFIX = 'deck_sub_';
-const UNICODE_SLUG_TOKEN_RE = /^u([0-9a-f]{4,6})$/;
+const RAW_DECK_PREFIX = 'deck_';
+const RAW_MAIN_SESSION_RE = /^deck_.+_(?:brain|w\d+)$/i;
+const RAW_SUB_SESSION_RE = /^deck_sub_[a-z0-9_-]+$/i;
+const UNICODE_SLUG_TOKEN_RE = /^u([0-9a-f]{2,6})$/;
 const MAX_UNICODE_CODE_POINT = 0x10ffff;
 const SURROGATE_START = 0xd800;
 const SURROGATE_END = 0xdfff;
@@ -21,6 +24,22 @@ export interface ResolvedSessionOrigin {
   sessionLabel: string | null;
   projectName: string | null;
   projectDir: string | null;
+}
+
+export interface ExistingOriginRow {
+  server_id: string | null;
+  server_name: string | null;
+  session_name: string | null;
+  session_label: string | null;
+  project_name: string | null;
+  project_dir: string | null;
+}
+
+export interface UpsertOriginPatch {
+  serverName?: string | null;
+  sessionLabel?: string | null;
+  projectName?: string | null;
+  projectDir?: string | null;
 }
 
 interface ServerNameRow {
@@ -45,6 +64,11 @@ interface SubSessionLookupRow {
   parent_session: string | null;
 }
 
+interface ScopedTuple {
+  serverId: string;
+  key: string;
+}
+
 function cleanText(value: string | null | undefined): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -55,14 +79,25 @@ function tupleKey(serverId: string, name: string): string {
   return `${serverId}\0${name}`;
 }
 
-export function isRawInternalSessionName(value: string | null | undefined): boolean {
+/**
+ * True only for canonical internal session keys (`deck_sub_*`, `deck_<project>_brain`,
+ * `deck_<project>_w<n>`, or matching `sessionName`). Does NOT misclassify legitimate
+ * project names such as `deck_tools`.
+ */
+export function isRawInternalSessionName(
+  value: string | null | undefined,
+  sessionName?: string | null,
+): boolean {
   const clean = cleanText(value);
-  return clean !== null && clean.startsWith(RAW_SESSION_PREFIX);
+  if (!clean) return false;
+  if (RAW_SUB_SESSION_RE.test(clean) || RAW_MAIN_SESSION_RE.test(clean)) return true;
+  if (sessionName && isInternalSessionDisplayValue(clean, sessionName)) return true;
+  return false;
 }
 
 export function isRawSubSessionName(value: string | null | undefined): boolean {
   const clean = cleanText(value);
-  return clean !== null && clean.startsWith(RAW_SUB_SESSION_PREFIX);
+  return clean !== null && RAW_SUB_SESSION_RE.test(clean);
 }
 
 function decodeUnicodeSlugToken(token: string): string | null {
@@ -75,12 +110,15 @@ function decodeUnicodeSlugToken(token: string): string | null {
   if (cp >= SURROGATE_START && cp <= SURROGATE_END) {
     return null;
   }
-  return String.fromCodePoint(cp);
+  const ch = String.fromCodePoint(cp);
+  // Exact inverse of `shared/sanitize-project-name.ts`, which encodes only non-ASCII \p{L}|\p{N}.
+  return /\p{L}|\p{N}/u.test(ch) ? ch : null;
 }
 
 /**
  * Decode non-ASCII `u<hex>` slug tokens emitted by `shared/sanitize-project-name.ts`
- * back into readable text while preserving plain ASCII tokens verbatim.
+ * (unpadded hex, e.g. `u44f` -> `я`, `u5bf9_u63a5` -> `对接`) back into readable text
+ * while preserving plain ASCII tokens verbatim.
  */
 export function decodeSanitizedProjectSlug(raw: string | null | undefined): string {
   const clean = cleanText(raw);
@@ -119,8 +157,8 @@ export function extractReadableNameFromDir(dir: string | null | undefined): stri
   return decoded || null;
 }
 
-function splitRawDeckSession(sessionName: string): { projectSlug: string; role: string | null } {
-  const body = sessionName.slice(RAW_SESSION_PREFIX.length);
+function splitRawMainSession(sessionName: string): { projectSlug: string; role: string | null } {
+  const body = sessionName.slice(RAW_DECK_PREFIX.length);
   const lastSep = body.lastIndexOf('_');
   if (lastSep <= 0 || lastSep >= body.length - 1) {
     return { projectSlug: body, role: null };
@@ -140,9 +178,8 @@ function cleanReadableProject(
     const decoded = decodeSanitizedProjectSlug(rawProject);
     return decoded || rawProject;
   }
-  if (rawProject && isRawInternalSessionName(rawProject)) {
-    if (isRawSubSessionName(rawProject)) return extractReadableNameFromDir(projectDir);
-    const { projectSlug } = splitRawDeckSession(rawProject);
+  if (rawProject && RAW_MAIN_SESSION_RE.test(rawProject)) {
+    const { projectSlug } = splitRawMainSession(rawProject);
     const decoded = decodeSanitizedProjectSlug(projectSlug);
     if (decoded) return decoded;
   }
@@ -150,7 +187,9 @@ function cleanReadableProject(
 }
 
 /**
- * Produce a human-readable session label without exposing raw `deck_*` or `deck_sub_*` names.
+ * Produce a human-readable session label without exposing canonical raw `deck_*`
+ * or `deck_sub_*` session keys. Priority when label is missing:
+ * directory basename -> decoded session slug -> explicit clean projectName -> fallback.
  */
 export function fallbackSessionLabelFromName(
   sessionName: string | null | undefined,
@@ -159,19 +198,26 @@ export function fallbackSessionLabelFromName(
 ): string | null {
   const clean = cleanText(sessionName);
   if (!clean) return null;
-  if (!isRawInternalSessionName(clean)) return clean;
 
-  const readableProject = cleanReadableProject(projectName, projectDir);
   if (isRawSubSessionName(clean)) {
+    const dirName = extractReadableNameFromDir(projectDir);
+    if (dirName) return `${dirName} · sub`;
+    const readableProject = cleanReadableProject(projectName, null);
     return readableProject ? `${readableProject} · sub` : 'Sub-session';
   }
 
-  const { projectSlug, role } = splitRawDeckSession(clean);
-  const projectLabel = readableProject || decodeSanitizedProjectSlug(projectSlug) || null;
-  if (!projectLabel) {
-    return role && role !== 'brain' ? role : 'Session';
+  if (!RAW_MAIN_SESSION_RE.test(clean)) {
+    return clean;
   }
-  if (!role || role === 'brain') {
+
+  const { projectSlug, role } = splitRawMainSession(clean);
+  const dirName = extractReadableNameFromDir(projectDir);
+  const decodedSlug = decodeSanitizedProjectSlug(projectSlug) || null;
+  const projectLabel = dirName || decodedSlug || cleanReadableProject(projectName, null);
+  if (!projectLabel) {
+    return role && role.toLowerCase() !== 'brain' ? role : 'Session';
+  }
+  if (!role || role.toLowerCase() === 'brain') {
     return projectLabel;
   }
   return `${projectLabel} · ${role}`;
@@ -185,9 +231,50 @@ export function resolveReadableProjectLabel(
   const fromProject = cleanReadableProject(projectName, null);
   if (fromProject) return fromProject;
   const cleanLabel = cleanText(sessionLabel);
-  if (cleanLabel && !isRawInternalSessionName(cleanLabel)) return cleanLabel;
+  if (cleanLabel && !isRawInternalSessionName(cleanLabel, sessionName)) return cleanLabel;
   const fromSession = fallbackSessionLabelFromName(sessionName, null, null);
   return fromSession || 'General';
+}
+
+/**
+ * Build the origin input for `createOrUpsertWorkReport` / `createOrUpsertWorkPlan`.
+ * Only inherits metadata from `existing` when the corresponding binding is unchanged,
+ * preventing stale server/session labels from leaking across rebind or unbind operations.
+ */
+export function buildUpsertOriginInput(
+  existing: ExistingOriginRow | null,
+  input: UpsertOriginPatch,
+  nextServerId: string | null,
+  nextSessionName: string | null,
+): SessionOriginInput {
+  const serverChanged = (cleanText(existing?.server_id) ?? null) !== nextServerId;
+  const sessionChanged = (cleanText(existing?.session_name) ?? null) !== nextSessionName;
+  const bindingChanged = serverChanged || sessionChanged;
+
+  const serverName = input.serverName !== undefined
+    ? cleanText(input.serverName)
+    : (!nextServerId || serverChanged ? null : cleanText(existing?.server_name));
+
+  const sessionLabel = input.sessionLabel !== undefined
+    ? cleanText(input.sessionLabel)
+    : (!nextSessionName || bindingChanged ? null : cleanText(existing?.session_label));
+
+  const projectName = input.projectName !== undefined
+    ? cleanText(input.projectName)
+    : (bindingChanged ? null : cleanText(existing?.project_name));
+
+  const projectDir = input.projectDir !== undefined
+    ? cleanText(input.projectDir)
+    : (bindingChanged ? null : cleanText(existing?.project_dir));
+
+  return {
+    serverId: nextServerId,
+    serverName,
+    sessionName: nextSessionName,
+    sessionLabel,
+    projectName,
+    projectDir,
+  };
 }
 
 export function needsSessionOriginResolution(row: SessionOriginInput): boolean {
@@ -196,7 +283,7 @@ export function needsSessionOriginResolution(row: SessionOriginInput): boolean {
   if (sid && !cleanText(row.serverName)) return true;
   if (!sid || !sess) return false;
   const label = cleanText(row.sessionLabel);
-  if (!label || isRawInternalSessionName(label)) return true;
+  if (!label || isRawInternalSessionName(label, sess)) return true;
   if (isRawInternalSessionName(row.projectName)) return true;
   return false;
 }
@@ -238,25 +325,29 @@ function buildResolvedOriginFromLookups(
       ?? cleanReadableProject(parentSessionRow?.project_name, null)
       ?? extractReadableNameFromDir(projectDir)
       ?? (inputProject ? cleanReadableProject(inputProject, null) : null)
-      ?? (sess && !isRawSubSessionName(sess) ? cleanReadableProject(sess, null) : null);
+      ?? (sess && RAW_MAIN_SESSION_RE.test(sess) ? cleanReadableProject(sess, null) : null);
   }
 
   const inputLabel = cleanText(input.sessionLabel);
   let sessionLabel: string | null = null;
-  if (inputLabel && !isRawInternalSessionName(inputLabel)) {
+  if (!sess && !inputLabel) {
+    sessionLabel = null;
+  } else if (inputLabel && !isRawInternalSessionName(inputLabel, sess)) {
     sessionLabel = inputLabel;
   } else if (subRow) {
     const subLabel = cleanText(subRow.label);
-    if (subLabel && !isRawInternalSessionName(subLabel)) {
+    if (subLabel && !isRawInternalSessionName(subLabel, sess)) {
       sessionLabel = subLabel;
     } else {
       const subType = cleanText(subRow.type);
       const parentLabel = (() => {
         const pLabel = cleanText(parentSessionRow?.label);
-        if (pLabel && !isRawInternalSessionName(pLabel)) return pLabel;
-        const pProj = cleanReadableProject(parentSessionRow?.project_name, parentSessionRow?.project_dir);
-        if (pProj) return pProj;
-        return fallbackSessionLabelFromName(parentSessionName, parentSessionRow?.project_dir, parentSessionRow?.project_name);
+        if (pLabel && !isRawInternalSessionName(pLabel, parentSessionName)) return pLabel;
+        const pDir = extractReadableNameFromDir(parentSessionRow?.project_dir);
+        if (pDir) return pDir;
+        const pSlug = fallbackSessionLabelFromName(parentSessionName, parentSessionRow?.project_dir, parentSessionRow?.project_name);
+        if (pSlug && !isRawInternalSessionName(pSlug, parentSessionName)) return pSlug;
+        return cleanReadableProject(parentSessionRow?.project_name, null);
       })();
       if (parentLabel) {
         sessionLabel = subType ? `${parentLabel} · ${subType}` : parentLabel;
@@ -266,7 +357,7 @@ function buildResolvedOriginFromLookups(
     }
   } else if (directSessionRow) {
     const sLabel = cleanText(directSessionRow.label);
-    if (sLabel && !isRawInternalSessionName(sLabel)) {
+    if (sLabel && !isRawInternalSessionName(sLabel, sess)) {
       sessionLabel = sLabel;
     } else {
       sessionLabel = fallbackSessionLabelFromName(sess, projectDir, projectName);
@@ -278,9 +369,20 @@ function buildResolvedOriginFromLookups(
   return { serverName, sessionLabel, projectName, projectDir };
 }
 
+function splitScopedTuples(tuples: Map<string, ScopedTuple>): { serverIds: string[]; keys: string[] } {
+  const serverIds: string[] = [];
+  const keys: string[] = [];
+  for (const t of tuples.values()) {
+    serverIds.push(t.serverId);
+    keys.push(t.key);
+  }
+  return { serverIds, keys };
+}
+
 /**
- * Batch-resolve human-readable server/session/project origins using `ANY(...)` queries
- * with zero N+1 round-trips and zero SQL queries when rows already have clean origins.
+ * Batch-resolve human-readable server/session/project origins using parallel
+ * `unnest(...)` tuple joins — constant SQL round-trips, zero N+1, strictly scoped
+ * to authorized `(server_id, session_name/id)` pairs, and zero SQL when rows are clean.
  */
 export async function resolveSessionOriginsBatch(
   tx: Database,
@@ -289,10 +391,8 @@ export async function resolveSessionOriginsBatch(
   if (inputs.length === 0) return [];
 
   const serverIdsNeedingName = new Set<string>();
-  const regularServerIds = new Set<string>();
-  const regularSessionNames = new Set<string>();
-  const subServerIds = new Set<string>();
-  const subIds = new Set<string>();
+  const regularTuples = new Map<string, ScopedTuple>();
+  const subTuples = new Map<string, ScopedTuple>();
 
   for (const row of inputs) {
     if (!needsSessionOriginResolution(row)) continue;
@@ -301,16 +401,14 @@ export async function resolveSessionOriginsBatch(
     if (sid && !cleanText(row.serverName)) {
       serverIdsNeedingName.add(sid);
     }
-    if (sid && sess && (!cleanText(row.sessionLabel) || isRawInternalSessionName(row.sessionLabel) || isRawInternalSessionName(row.projectName))) {
+    if (sid && sess && (!cleanText(row.sessionLabel) || isRawInternalSessionName(row.sessionLabel, sess) || isRawInternalSessionName(row.projectName))) {
       if (isRawSubSessionName(sess)) {
         const subId = sess.slice(RAW_SUB_SESSION_PREFIX.length).trim();
         if (subId) {
-          subServerIds.add(sid);
-          subIds.add(subId);
+          subTuples.set(tupleKey(sid, subId), { serverId: sid, key: subId });
         }
       } else {
-        regularServerIds.add(sid);
-        regularSessionNames.add(sess);
+        regularTuples.set(tupleKey(sid, sess), { serverId: sid, key: sess });
       }
     }
   }
@@ -329,31 +427,32 @@ export async function resolveSessionOriginsBatch(
     }
   }
 
-  if (subIds.size > 0 && subServerIds.size > 0) {
+  if (subTuples.size > 0) {
+    const { serverIds, keys } = splitScopedTuples(subTuples);
     const rows = await tx.query<SubSessionLookupRow>(
-      `SELECT server_id, id, label, type, cwd, parent_session
-         FROM sub_sessions
-        WHERE server_id = ANY($1::text[])
-          AND id = ANY($2::text[])`,
-      [[...subServerIds], [...subIds]],
+      `SELECT t.server_id, t.id, t.label, t.type, t.cwd, t.parent_session
+         FROM sub_sessions t
+         JOIN unnest($1::text[], $2::text[]) AS k(server_id, id)
+           ON t.server_id = k.server_id AND t.id = k.id`,
+      [serverIds, keys],
     );
     for (const r of rows) {
       subSessionMap.set(tupleKey(r.server_id, r.id), r);
       const parent = cleanText(r.parent_session);
       if (parent && !isRawSubSessionName(parent)) {
-        regularServerIds.add(r.server_id);
-        regularSessionNames.add(parent);
+        regularTuples.set(tupleKey(r.server_id, parent), { serverId: r.server_id, key: parent });
       }
     }
   }
 
-  if (regularSessionNames.size > 0 && regularServerIds.size > 0) {
+  if (regularTuples.size > 0) {
+    const { serverIds, keys } = splitScopedTuples(regularTuples);
     const rows = await tx.query<SessionLookupRow>(
-      `SELECT server_id, name, label, project_name, project_dir
-         FROM sessions
-        WHERE server_id = ANY($1::text[])
-          AND name = ANY($2::text[])`,
-      [[...regularServerIds], [...regularSessionNames]],
+      `SELECT t.server_id, t.name, t.label, t.project_name, t.project_dir
+         FROM sessions t
+         JOIN unnest($1::text[], $2::text[]) AS k(server_id, name)
+           ON t.server_id = k.server_id AND t.name = k.name`,
+      [serverIds, keys],
     );
     for (const r of rows) {
       sessionMap.set(tupleKey(r.server_id, r.name), r);

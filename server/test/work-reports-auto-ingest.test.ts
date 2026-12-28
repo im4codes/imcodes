@@ -265,6 +265,9 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
       { ...baseJob, action: JSON.stringify({ sessionName: 'deck_ops_brain', message: '<imcodes-cron-control>tick</imcodes-cron-control>' }) },
       { ...baseJob, action: JSON.stringify({ sessionName: 'deck_ops_brain', type: 'supervision_cron_control' }) },
       { ...baseJob, action: JSON.stringify({ sessionName: 'deck_sub_pair_123' }) },
+      // target_session_name overrides missing or main-session action.sessionName (matches job-dispatch.ts precedence)
+      { ...baseJob, target_session_name: 'deck_sub_abc', action: '{}' },
+      { ...baseJob, target_session_name: 'deck_sub_abc', action: JSON.stringify({ sessionName: 'deck_ops_brain' }) },
     ];
     for (const job of blockedJobs) {
       const blockedDb = makeFakeDb({ cronJob: job, server: { name: 'AlphaBox' } });
@@ -272,13 +275,39 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
         serverId: 'srv-1',
         jobId: 'job-1',
         executionId: 'exec-ok',
-        status: 'dispatched',
+        status: 'completed',
         receiptState: 'confirmed',
         detail: 'ok',
       });
       expect(res.ingested).toBe(false);
     }
     expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+
+    // target_session_name pointing to a main session overrides action.sessionName
+    const mainOverrideDb = makeFakeDb({
+      cronJob: {
+        ...baseJob,
+        target_session_name: 'deck_ops_brain',
+        action: JSON.stringify({ sessionName: 'deck_sub_ignored' }),
+      },
+      server: { name: 'AlphaBox' },
+    });
+    const overrideRes = await maybeAutoIngestCronReport(mainOverrideDb, {
+      serverId: 'srv-1',
+      jobId: 'job-1',
+      executionId: 'exec-main-override',
+      status: 'completed',
+      receiptState: 'confirmed',
+      detail: 'Daily summary ready',
+    });
+    expect(overrideRes.ingested).toBe(true);
+    expect(createOrUpsertWorkReportMock).toHaveBeenLastCalledWith(
+      mainOverrideDb,
+      expect.objectContaining({
+        input: expect.objectContaining({ sessionName: 'deck_ops_brain' }),
+      }),
+    );
+    createOrUpsertWorkReportMock.mockClear();
 
     // Confirmed normal business cron still never populates risksOrDecisions
     const okRes = await maybeAutoIngestCronReport(db, {
