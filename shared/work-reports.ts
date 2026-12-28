@@ -603,15 +603,53 @@ export function buildDigestReportDedupKey(
   period: WorkReportDigestPeriod,
   fromTs: number,
   toTs: number,
-  scopeKey?: string,
+  scopeKey?: string | {
+    scope?: string;
+    groupId?: string;
+    ownerUserId?: string;
+    serverId?: string;
+    projectName?: string;
+    scopeHash?: string;
+  },
 ): string {
-  const fromDay = new Date(fromTs).toISOString().slice(0, 10);
-  const toDay = new Date(toTs).toISOString().slice(0, 10);
-  const scope = scopeKey?.trim() ? `:${scopeKey.trim()}` : '';
-  return `${WORK_REPORT_DEDUP_PREFIX.DIGEST}:${period}:${fromDay}:${toDay}${scope}`.slice(
-    0,
-    WORK_REPORT_LIMITS.MAX_DEDUP_KEY_CHARS,
-  );
+  const windowPart = period === WORK_REPORT_DIGEST_PERIODS.CUSTOM
+    ? `${Math.trunc(fromTs)}-${Math.trunc(toTs)}`
+    : `${new Date(fromTs).toISOString().slice(0, 10)}:${new Date(toTs).toISOString().slice(0, 10)}`;
+
+  let scopePart = '';
+  if (typeof scopeKey === 'string') {
+    const trimmed = scopeKey.trim();
+    if (trimmed) scopePart = `:${trimmed}`;
+  } else if (scopeKey && typeof scopeKey === 'object') {
+    if (scopeKey.scopeHash?.trim()) {
+      scopePart = `:h=${scopeKey.scopeHash.trim()}`;
+    } else {
+      const pairs = Object.entries({
+        groupId: scopeKey.groupId?.trim(),
+        ownerUserId: scopeKey.ownerUserId?.trim(),
+        projectName: scopeKey.projectName?.trim(),
+        scope: scopeKey.scope?.trim(),
+        serverId: scopeKey.serverId?.trim(),
+      })
+        .filter((entry): entry is [string, string] => Boolean(entry[1]))
+        .sort(([a], [b]) => a.localeCompare(b));
+      if (pairs.length > 0) {
+        scopePart = `:${JSON.stringify(Object.fromEntries(pairs))}`;
+      }
+    }
+  }
+  const full = `${WORK_REPORT_DEDUP_PREFIX.DIGEST}:${period}:${windowPart}${scopePart}`;
+  if (full.length <= WORK_REPORT_LIMITS.MAX_DEDUP_KEY_CHARS) return full;
+  // Deterministic dual-lane FNV-1a hex suffix when unhashed direct callers exceed max length.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < full.length; i += 1) {
+    const c = full.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  const suffix = `:overflow=${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  return `${full.slice(0, WORK_REPORT_LIMITS.MAX_DEDUP_KEY_CHARS - suffix.length)}${suffix}`;
 }
 
 export function sanitizeWorkReportExportFilename(raw: string, fallback = 'work-reports.md'): string {

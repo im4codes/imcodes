@@ -24,7 +24,7 @@ import type {
 } from './enterprise-contract.js';
 import type { TurnIceServerAuthority } from './ws/turn-credentials.js';
 import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
-import type { WorkReportRecord } from '../../shared/work-reports.js';
+import { WORK_REPORT_ACCESS_ROLES, type WorkReportRecord } from '../../shared/work-reports.js';
 import logger from './util/logger.js';
 import { MACHINE_LIST_MAX_ITEMS_HARD_CAP, NODE_ROLE } from '../../shared/remote-exec.js';
 import { isLiteralPluginDaemonTokenPath } from '../../shared/daemon-token-routes.js';
@@ -165,7 +165,7 @@ export async function resolveEnterpriseWorkReportExtraAccess(
     const entries = await hook(db, userId, now);
     if (!Array.isArray(entries)) return [];
     // Defensively enforce strictly read-only viewer role on plugin-supplied extra access.
-    return entries.map((entry) => ({ ...entry, role: 'viewer' as const }));
+    return entries.map((entry) => ({ ...entry, role: WORK_REPORT_ACCESS_ROLES.VIEWER }));
   } catch (err) {
     const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
     if (code !== '42P01') {

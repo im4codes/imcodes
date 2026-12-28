@@ -621,6 +621,9 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
       return c.json({ error: WORK_REPORT_ERRORS.FORBIDDEN }, 403);
     }
 
+    if (ids !== undefined && ids.length === 0) {
+      return c.json({ updatedCount: 0 });
+    }
     const { restrictServerId, restrictSessionName } = getParticipantRestrictions(authority);
     const res = await batchMarkWorkReportsRead(c.env.DB, {
       userId: authority.actorUserId,

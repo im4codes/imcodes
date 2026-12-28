@@ -3,13 +3,17 @@ import { Hono } from 'hono';
 import type { Env } from '../src/env.js';
 import type { CloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import {
+  WORK_REPORTS_API_PATH,
   WORK_REPORTS_SUBPATH,
   WORK_REPORT_ERRORS,
   WORK_REPORT_LIMITS,
+  buildDigestReportDedupKey,
   formatWorkReportsMarkdown,
   sanitizeWorkReportExportFilename,
   type WorkReportRecord,
 } from '../../shared/work-reports.js';
+import { matchDaemonTokenRoute } from '../../shared/daemon-token-routes.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
 
 const listWorkReportsMock = vi.fn();
 const listWorkReportsForExportMock = vi.fn();
@@ -299,5 +303,49 @@ describe('work-reports HTTP routes & shared helpers', () => {
       body: JSON.stringify({ summary: 'missing title without dedupKey' }),
     }, env);
     expect(noTitle.status).toBe(400);
+  });
+
+  it('registers minimal FULL daemon routes in DAEMON_TOKEN_ROUTES and denies non-FULL roles and privileged subpaths', () => {
+    expect(matchDaemonTokenRoute('GET', WORK_REPORTS_API_PATH, NODE_ROLE.FULL)).toBeDefined();
+    expect(matchDaemonTokenRoute('GET', `${WORK_REPORTS_API_PATH}/wr_1`, NODE_ROLE.FULL)).toBeDefined();
+    expect(matchDaemonTokenRoute('POST', WORK_REPORTS_API_PATH, NODE_ROLE.FULL)).toBeDefined();
+    expect(matchDaemonTokenRoute('PATCH', `${WORK_REPORTS_API_PATH}/wr_1`, NODE_ROLE.FULL)).toBeDefined();
+    expect(matchDaemonTokenRoute('DELETE', `${WORK_REPORTS_API_PATH}/wr_1`, NODE_ROLE.FULL)).toBeDefined();
+
+    expect(matchDaemonTokenRoute('POST', `${WORK_REPORTS_API_PATH}/digest`, NODE_ROLE.FULL)).toBeUndefined();
+    expect(matchDaemonTokenRoute('POST', `${WORK_REPORTS_API_PATH}/export-cloud-doc`, NODE_ROLE.FULL)).toBeUndefined();
+    expect(matchDaemonTokenRoute('POST', `${WORK_REPORTS_API_PATH}/batch-read`, NODE_ROLE.FULL)).toBeUndefined();
+
+    expect(matchDaemonTokenRoute('GET', WORK_REPORTS_API_PATH, NODE_ROLE.CONTROLLED)).toBeUndefined();
+    expect(matchDaemonTokenRoute('POST', WORK_REPORTS_API_PATH, NODE_ROLE.CONTROLLED)).toBeUndefined();
+    expect(matchDaemonTokenRoute('DELETE', `${WORK_REPORTS_API_PATH}/wr_1`, NODE_ROLE.CONTROLLED)).toBeUndefined();
+  });
+
+  it('returns 0 immediately for batch-read with explicit empty ids array and avoids mutating rows', async () => {
+    const { app, env } = makeApp();
+    const res = await app.request(`/api${WORK_REPORTS_SUBPATH}/batch-read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: [] }),
+    }, env);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ updatedCount: 0 });
+    expect(batchMarkWorkReportsReadMock).not.toHaveBeenCalled();
+  });
+
+  it('produces collision-free digest dedup keys for custom timestamps, named scope fields, and long values', () => {
+    expect(buildDigestReportDedupKey('custom', 1000, 2000)).not.toBe(
+      buildDigestReportDedupKey('custom', 3000, 4000),
+    );
+    expect(buildDigestReportDedupKey('daily', 1000, 86_400_000, { serverId: 'same' })).not.toBe(
+      buildDigestReportDedupKey('daily', 1000, 86_400_000, { projectName: 'same' }),
+    );
+    const longA = `${'a'.repeat(300)}_1`;
+    const longB = `${'a'.repeat(300)}_2`;
+    const kA = buildDigestReportDedupKey('daily', 1000, 86_400_000, { projectName: longA });
+    const kB = buildDigestReportDedupKey('daily', 1000, 86_400_000, { projectName: longB });
+    expect(kA.length).toBeLessThanOrEqual(WORK_REPORT_LIMITS.MAX_DEDUP_KEY_CHARS);
+    expect(kB.length).toBeLessThanOrEqual(WORK_REPORT_LIMITS.MAX_DEDUP_KEY_CHARS);
+    expect(kA).not.toBe(kB);
   });
 });

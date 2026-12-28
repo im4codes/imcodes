@@ -16,7 +16,7 @@ import type {
   RemoteMcpExtensionInvokeResponse,
 } from '../../shared/mcp-extensions.js';
 import type { GlobalTaskAuditSummary, GlobalTaskGroupMetadata, GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
-import type { WorkReportRecord } from '../../shared/work-reports.js';
+import type { WORK_REPORT_ACCESS_ROLES, WorkReportRecord } from '../../shared/work-reports.js';
 import type { TaskPairVerdictJudgement } from '../../shared/task-pair.js';
 import type {
   EnterpriseDelegationPayload,
@@ -299,7 +299,7 @@ export interface WorkReportExtraAccessEntry {
   parentGroupId?: string | null;
   groupPath?: string;
   /** Extra group oversight access is strictly read-only (`viewer`). */
-  role?: 'viewer';
+  role?: typeof WORK_REPORT_ACCESS_ROLES.VIEWER;
 }
 
 export interface EnterpriseMcpCallerContext {

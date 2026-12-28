@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   WORK_REPORT_CATEGORIES,
   WORK_REPORT_DIGEST_PERIODS,
@@ -21,8 +21,10 @@ import {
 import type { Database } from '../db/client.js';
 import { getCloudDocFolderById, insertCloudDoc, isDefinitelyUncommittedDbError } from '../db/cloud-docs.js';
 import {
+  buildWorkReportFilterWhere,
   createOrUpsertWorkReport,
   listWorkReportsForExport,
+  withWorkReportReadSnapshot,
 } from '../db/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import { buildCloudDocStorageKey, type CloudDocStorage } from '../storage/cloud-doc-storage.js';
@@ -73,67 +75,115 @@ export async function generateWorkReportDigest(
   const win = resolveDigestWindow(params.input, nowMs);
   if (!win.ok) return { status: 'invalid', message: win.message };
 
-  const allReports = await listWorkReportsForExport(db, {
-    userId: params.userId,
-    extraAccess: params.extraAccess,
-    limit: WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS,
-    filter: {
-      fromTs: win.fromTs,
-      toTs: win.toTs,
-      ...(params.input.scope ? { scope: params.input.scope } : {}),
-      ...(params.input.groupId ? { groupId: params.input.groupId } : {}),
-      ...(params.input.ownerUserId ? { ownerUserId: params.input.ownerUserId } : {}),
-      ...(params.input.projectName ? { projectName: params.input.projectName } : {}),
-      ...(params.input.serverId ? { serverId: params.input.serverId } : {}),
-    },
+  // Aggregate ALL non-digest reports across the full window in one MVCC snapshot
+  // so KPI counts never truncate at the export display cap.
+  const agg = await withWorkReportReadSnapshot(db, async (tx) => {
+    const { whereSql, values } = buildWorkReportFilterWhere(
+      params.userId,
+      {
+        fromTs: win.fromTs,
+        toTs: win.toTs,
+        ...(params.input.scope ? { scope: params.input.scope } : {}),
+        ...(params.input.groupId ? { groupId: params.input.groupId } : {}),
+        ...(params.input.ownerUserId ? { ownerUserId: params.input.ownerUserId } : {}),
+        ...(params.input.projectName ? { projectName: params.input.projectName } : {}),
+        ...(params.input.serverId ? { serverId: params.input.serverId } : {}),
+      },
+      params.extraAccess,
+    );
+    const nonDigestWhere = `${whereSql} AND wr.category <> '${WORK_REPORT_CATEGORIES.DIGEST}'`;
+
+    const kpiRow = await tx.queryOne<{
+      total: string | number;
+      completed: string | number;
+      pending_decisions: string | number;
+      failures: string | number;
+      project_count: string | number;
+    }>(
+      `SELECT
+         COUNT(*) AS total,
+         COUNT(*) FILTER (WHERE wr.outcome IN ('${WORK_REPORT_OUTCOMES.SUCCESS}', '${WORK_REPORT_OUTCOMES.PARTIAL}')) AS completed,
+         COUNT(*) FILTER (WHERE
+           wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
+           OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
+           OR work_report_has_risks_or_decisions(wr.structured_body_json)
+         ) AS pending_decisions,
+         COUNT(*) FILTER (WHERE wr.outcome IN ('${WORK_REPORT_OUTCOMES.FAILED}', '${WORK_REPORT_OUTCOMES.ATTENTION}')) AS failures,
+         COUNT(DISTINCT COALESCE(NULLIF(BTRIM(wr.project_name), ''), 'General')) AS project_count
+       FROM work_reports wr
+       WHERE ${nonDigestWhere}`,
+      values,
+    );
+
+    const projectRows = await tx.query<{
+      proj: string;
+      total: string | number;
+      done: string | number;
+      issues: string | number;
+    }>(
+      `SELECT
+         COALESCE(NULLIF(BTRIM(wr.project_name), ''), 'General') AS proj,
+         COUNT(*) AS total,
+         COUNT(*) FILTER (WHERE wr.outcome IN ('${WORK_REPORT_OUTCOMES.SUCCESS}', '${WORK_REPORT_OUTCOMES.PARTIAL}')) AS done,
+         COUNT(*) FILTER (WHERE
+           wr.outcome IN ('${WORK_REPORT_OUTCOMES.BLOCKED}', '${WORK_REPORT_OUTCOMES.FAILED}', '${WORK_REPORT_OUTCOMES.ATTENTION}')
+           OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
+           OR work_report_has_risks_or_decisions(wr.structured_body_json)
+         ) AS issues
+       FROM work_reports wr
+       WHERE ${nonDigestWhere}
+       GROUP BY proj
+       ORDER BY total DESC, proj ASC
+       LIMIT ${WORK_REPORT_LIMITS.MAX_BULLETS_PER_SECTION}`,
+      values,
+    );
+
+    const riskRows = await tx.query<{ outcome: string; title: string }>(
+      `SELECT wr.outcome, wr.title
+         FROM work_reports wr
+        WHERE ${nonDigestWhere}
+          AND (
+            wr.outcome IN ('${WORK_REPORT_OUTCOMES.BLOCKED}', '${WORK_REPORT_OUTCOMES.FAILED}')
+            OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
+          )
+        ORDER BY wr.reported_at DESC, wr.id DESC
+        LIMIT ${WORK_REPORT_LIMITS.MAX_BULLETS_PER_SECTION}`,
+      values,
+    );
+
+    const callerParam = values.length + 1;
+    const delRows = await tx.query<{ deliverable_id: string }>(
+      `SELECT DISTINCT elem AS deliverable_id
+         FROM (
+           SELECT wr.deliverable_ids_json, wr.reported_at, wr.id
+             FROM work_reports wr
+            WHERE ${nonDigestWhere}
+              AND wr.user_id = $${callerParam}
+            ORDER BY wr.reported_at DESC, wr.id DESC
+         ) own_wr,
+         LATERAL unnest(work_report_extract_deliverable_ids(own_wr.deliverable_ids_json)) AS elem
+        LIMIT ${WORK_REPORT_LIMITS.MAX_DELIVERABLE_IDS}`,
+      [...values, params.userId],
+    );
+
+    return {
+      total: Number(kpiRow?.total ?? 0),
+      completed: Number(kpiRow?.completed ?? 0),
+      pendingDecisions: Number(kpiRow?.pending_decisions ?? 0),
+      failures: Number(kpiRow?.failures ?? 0),
+      projectCount: Number(kpiRow?.project_count ?? 0),
+      projectRollups: projectRows.map((p) => {
+        const t = Number(p.total ?? 0);
+        const d = Number(p.done ?? 0);
+        const iss = Number(p.issues ?? 0);
+        return `${p.proj}: ${t} reports (${d} done${iss > 0 ? `, ${iss} attention` : ''})`;
+      }),
+      risksOrDecisions: riskRows.map((r) => `[${r.outcome}] ${r.title}`.slice(0, WORK_REPORT_LIMITS.MAX_BULLET_CHARS)),
+      deliverableIds: delRows.map((r) => r.deliverable_id).filter(Boolean).slice(0, WORK_REPORT_LIMITS.MAX_DELIVERABLE_IDS),
+    };
   });
 
-  // Aggregate non-digest reports so regenerating a digest never recursively eats prior digests.
-  const sources = allReports.filter((r) => r.category !== WORK_REPORT_CATEGORIES.DIGEST);
-
-  let completed = 0;
-  let pendingDecisions = 0;
-  let failures = 0;
-  const projectMap = new Map<string, { total: number; done: number; issues: number }>();
-  const risksOrDecisions: string[] = [];
-  const deliverableIdSet = new Set<string>();
-
-  for (const r of sources) {
-    const isCompleted = r.outcome === WORK_REPORT_OUTCOMES.SUCCESS || r.outcome === WORK_REPORT_OUTCOMES.PARTIAL;
-    const isBlocked = r.outcome === WORK_REPORT_OUTCOMES.BLOCKED
-      || r.category === WORK_REPORT_CATEGORIES.DECISION_REQUEST
-      || (r.structuredBody.risksOrDecisions?.length ?? 0) > 0;
-    const isFailed = r.outcome === WORK_REPORT_OUTCOMES.FAILED || r.outcome === WORK_REPORT_OUTCOMES.ATTENTION;
-
-    if (isCompleted) completed += 1;
-    if (isBlocked) pendingDecisions += 1;
-    if (isFailed) failures += 1;
-
-    const proj = r.projectName?.trim() || 'General';
-    const entry = projectMap.get(proj) ?? { total: 0, done: 0, issues: 0 };
-    entry.total += 1;
-    if (isCompleted) entry.done += 1;
-    if (isBlocked || isFailed) entry.issues += 1;
-    projectMap.set(proj, entry);
-
-    if ((r.outcome === WORK_REPORT_OUTCOMES.BLOCKED || r.outcome === WORK_REPORT_OUTCOMES.FAILED || r.category === WORK_REPORT_CATEGORIES.DECISION_REQUEST)
-      && risksOrDecisions.length < WORK_REPORT_LIMITS.MAX_BULLETS_PER_SECTION) {
-      risksOrDecisions.push(`[${r.outcome}] ${r.title}`.slice(0, WORK_REPORT_LIMITS.MAX_BULLET_CHARS));
-    }
-
-    if (r.ownerUserId === params.userId) {
-      for (const did of r.deliverableIds) {
-        if (deliverableIdSet.size < WORK_REPORT_LIMITS.MAX_DELIVERABLE_IDS) {
-          deliverableIdSet.add(did);
-        }
-      }
-    }
-  }
-
-  const projectRollups = [...projectMap.entries()]
-    .sort((a, b) => b[1].total - a[1].total || a[0].localeCompare(b[0]))
-    .slice(0, WORK_REPORT_LIMITS.MAX_BULLETS_PER_SECTION)
-    .map(([name, stats]) => `${name}: ${stats.total} reports (${stats.done} done${stats.issues > 0 ? `, ${stats.issues} attention` : ''})`);
+  const { total: sourceCount, completed, pendingDecisions, failures, projectCount, projectRollups, risksOrDecisions, deliverableIds } = agg;
 
   const nextSteps: string[] = [];
   if (pendingDecisions > 0) {
@@ -155,13 +205,13 @@ export async function generateWorkReportDigest(
   const dateLabel = fromDay === toDay ? toDay : `${fromDay} – ${toDay}`;
   const title = (params.input.title?.trim() || `${periodLabel} (${dateLabel})`).slice(0, WORK_REPORT_LIMITS.MAX_TITLE_CHARS);
 
-  const summary = sources.length === 0
+  const summary = sourceCount === 0
     ? `No work reports recorded between ${fromDay} and ${toDay}.`
-    : `${sources.length} reports across ${projectMap.size} project(s): ${completed} completed, ${pendingDecisions} pending decisions, ${failures} failures/alerts.`;
+    : `${sourceCount} reports across ${projectCount} project(s): ${completed} completed, ${pendingDecisions} pending decisions, ${failures} failures/alerts.`;
 
   const structuredBody: WorkReportStructuredBody = {
     metrics: [
-      { label: 'Total', value: String(sources.length), tone: WORK_REPORT_METRIC_TONES.NEUTRAL },
+      { label: 'Total', value: String(sourceCount), tone: WORK_REPORT_METRIC_TONES.NEUTRAL },
       { label: 'Completed', value: String(completed), tone: WORK_REPORT_METRIC_TONES.POSITIVE },
       {
         label: 'Decisions',
@@ -173,23 +223,30 @@ export async function generateWorkReportDigest(
         value: String(failures),
         tone: failures > 0 ? WORK_REPORT_METRIC_TONES.DANGER : WORK_REPORT_METRIC_TONES.NEUTRAL,
       },
-      { label: 'Projects', value: String(projectMap.size), tone: WORK_REPORT_METRIC_TONES.NEUTRAL },
+      { label: 'Projects', value: String(projectCount), tone: WORK_REPORT_METRIC_TONES.NEUTRAL },
     ],
     ...(projectRollups.length > 0 ? { highlights: projectRollups } : {}),
     ...(risksOrDecisions.length > 0 ? { risksOrDecisions } : {}),
     ...(nextSteps.length > 0 ? { nextSteps } : {}),
   };
 
-  const scopeKey = [
-    params.input.scope ?? '',
-    params.input.groupId ?? '',
-    params.input.ownerUserId ?? '',
-    params.input.serverId ?? '',
-    params.input.projectName ?? '',
-  ].filter(Boolean).join(':');
+  const canonicalScopeObj = {
+    ...(params.input.scope ? { scope: params.input.scope } : {}),
+    ...(params.input.groupId ? { groupId: params.input.groupId } : {}),
+    ...(params.input.ownerUserId ? { ownerUserId: params.input.ownerUserId } : {}),
+    ...(params.input.serverId ? { serverId: params.input.serverId } : {}),
+    ...(params.input.projectName ? { projectName: params.input.projectName } : {}),
+  };
+  const hasScopeFields = Object.keys(canonicalScopeObj).length > 0;
+  const scopeHash = hasScopeFields
+    ? createHash('sha256')
+        .update(JSON.stringify(Object.fromEntries(Object.entries(canonicalScopeObj).sort(([a], [b]) => a.localeCompare(b)))))
+        .digest('hex')
+        .slice(0, 24)
+    : undefined;
   const dedupKey = params.input.forceNew
     ? undefined
-    : buildDigestReportDedupKey(win.period, win.fromTs, win.toTs, scopeKey || undefined);
+    : buildDigestReportDedupKey(win.period, win.fromTs, win.toTs, scopeHash ? { scopeHash } : undefined);
 
   const saved = await createOrUpsertWorkReport(db, {
     userId: params.userId,
@@ -205,7 +262,7 @@ export async function generateWorkReportDigest(
       title,
       summary,
       structuredBody,
-      deliverableIds: [...deliverableIdSet],
+      deliverableIds,
       tags: ['digest', win.period],
       reportedAt: win.toTs,
     },
@@ -218,7 +275,7 @@ export async function generateWorkReportDigest(
     status: 'ok',
     report: saved.report,
     created: saved.created,
-    sourceCount: sources.length,
+    sourceCount,
   };
 }
 
@@ -303,10 +360,9 @@ export async function exportWorkReportsToCloudDoc(
       },
     };
   } catch (err) {
-    // Delete the newly written blob on DB failure when uncommitted (or when error lacks a PG code,
-    // e.g. unit-test/transient pre-commit errors before RETURNING).
-    const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
-    if (isDefinitelyUncommittedDbError(err) || typeof code !== 'string') {
+    // Only delete the newly written blob when the DB error proves the INSERT never committed.
+    // Unknown/connection-drop errors may follow a committed row, so keep the blob to prevent data loss.
+    if (isDefinitelyUncommittedDbError(err)) {
       await cloudDocStorage.delete(storageKey).catch(() => {});
     }
     return { status: 'error', code: WORK_REPORT_ERRORS.CLOUD_DOC_DB_ERROR };

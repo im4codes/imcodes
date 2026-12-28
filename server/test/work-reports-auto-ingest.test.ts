@@ -17,6 +17,8 @@ const getCloudDocFolderByIdMock = vi.fn();
 vi.mock('../src/db/work-reports.js', () => ({
   createOrUpsertWorkReport: (...args: unknown[]) => createOrUpsertWorkReportMock(...args),
   listWorkReportsForExport: (...args: unknown[]) => listWorkReportsForExportMock(...args),
+  buildWorkReportFilterWhere: () => ({ whereSql: 'wr.user_id = $1', values: ['user-a'], scopeWhereSql: 'wr.user_id = $1', scopeValues: ['user-a'] }),
+  withWorkReportReadSnapshot: async (db: Database, fn: (tx: Database) => Promise<unknown>) => fn(db),
 }));
 
 vi.mock('../src/db/cloud-docs.js', () => ({
@@ -34,6 +36,11 @@ import {
   maybeAutoIngestTaskPairReport,
 } from '../src/work-reports/auto-ingest.js';
 import { exportWorkReportsToCloudDoc, generateWorkReportDigest } from '../src/work-reports/digest.js';
+import { CRON_RECEIPT_STATES as SHARED_CRON_RECEIPT_STATES } from '../../shared/cron-types.js';
+import {
+  CRON_RECEIPT_STATES as REEXPORTED_CRON_RECEIPT_STATES,
+  applyCronExecutionResult,
+} from '../src/cron/execution-result.js';
 
 function makeTaskRow(overrides: Partial<GlobalTaskSummaryRow> = {}): GlobalTaskSummaryRow {
   return {
@@ -217,57 +224,40 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
   });
 
   it('aggregates daily digest accurately without recursively eating digests or leaking cross-owner deliverableIds', async () => {
-    const baseReport: WorkReportRecord = {
-      id: 'wr-1',
-      userId: 'user-a',
-      ownerUserId: 'user-a',
-      accessRole: 'owner',
-      serverId: 'srv-1',
-      serverName: 'Alpha',
-      sessionName: null,
-      sessionLabel: null,
-      projectName: 'alpha',
-      projectDir: null,
-      sourceKind: 'task_pair',
-      sourceRef: null,
-      subjectKind: null,
-      subjectId: null,
-      category: 'task_result',
-      outcome: 'success',
-      title: 'Done A',
-      summary: '',
-      structuredBody: {},
-      deliverableIds: ['del-own'],
-      linkedDeliverables: [],
-      tags: [],
-      dedupKey: null,
-      reviewStatus: 'read',
-      starred: false,
-      starredAt: null,
-      userNote: '',
-      reportedAt: 1_700_000_000_000,
-      createdAt: 1_700_000_000_000,
-      updatedAt: 1_700_000_000_000,
-    };
-    listWorkReportsForExportMock.mockResolvedValue([
-      baseReport,
-      { ...baseReport, id: 'wr-2', userId: 'user-b', ownerUserId: 'user-b', accessRole: 'viewer', outcome: 'blocked', category: 'decision_request', title: 'Need decision', deliverableIds: ['del-other'] },
-      { ...baseReport, id: 'wr-3', outcome: 'failed', category: 'incident_alert', title: 'Cron failed', deliverableIds: [] },
-      { ...baseReport, id: 'wr-prev-digest', category: 'digest', sourceKind: 'digest', title: 'Old digest' },
-    ]);
+    const digestDb = {
+      queryOne: vi.fn(async () => ({
+        total: 3,
+        completed: 1,
+        pending_decisions: 1,
+        failures: 1,
+        project_count: 1,
+      })),
+      query: vi.fn(async (sql: string) => {
+        if (sql.includes('GROUP BY proj')) {
+          return [{ proj: 'alpha', total: 3, done: 1, issues: 2 }];
+        }
+        if (sql.includes('SELECT wr.outcome, wr.title')) {
+          return [{ outcome: 'blocked', title: 'Need decision' }];
+        }
+        if (sql.includes('LATERAL unnest')) {
+          return [{ deliverable_id: 'del-own' }];
+        }
+        return [];
+      }),
+    } as unknown as Database;
 
-    const res = await generateWorkReportDigest({} as Database, {
+    const res = await generateWorkReportDigest(digestDb, {
       userId: 'user-a',
       nowMs: 1_700_086_400_000,
       input: { period: 'daily', scope: 'all' },
     });
     expect(res.status).toBe('ok');
     if (res.status === 'ok') {
-      expect(res.sourceCount).toBe(3); // excludes prior digest
+      expect(res.sourceCount).toBe(3);
     }
     const callInput = createOrUpsertWorkReportMock.mock.calls[0]![1].input;
     expect(callInput.outcome).toBe('blocked');
-    expect(callInput.deliverableIds).toEqual(['del-own']); // never attaches user-b's deliverable!
+    expect(callInput.deliverableIds).toEqual(['del-own']);
     expect(callInput.structuredBody.metrics).toEqual(expect.arrayContaining([
       { label: 'Total', value: '3', tone: 'neutral' },
       { label: 'Completed', value: '1', tone: 'positive' },
@@ -276,7 +266,97 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     ]));
   });
 
-  it('deletes orphaned CloudDoc blob when DB insert fails and rejects unauthorized folderId', async () => {
+  it('re-exports CRON_RECEIPT_STATES consistently and skips false cron ingest when conditional update loses race', async () => {
+    expect(REEXPORTED_CRON_RECEIPT_STATES).toBe(SHARED_CRON_RECEIPT_STATES);
+    const baseNow = 1_700_100_000_000;
+    const makeRaceDb = (updateChanges: number) => ({
+      query: async () => [],
+      exec: async () => {},
+      close: async () => {},
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('FROM cron_executions e')) {
+          return {
+            id: 'exec-race',
+            status: 'dispatched',
+            detail: null,
+            created_at: baseNow - 60_000,
+            receipt_state: SHARED_CRON_RECEIPT_STATES.ACCEPTED,
+            occurrence_meta: JSON.stringify({ triggerKind: 'scheduled', dispatchedAttemptAt: baseNow - 3_600_000 }),
+            next_run_at: baseNow - 10_000,
+            expires_at: null,
+            completion_policy: 'default',
+          };
+        }
+        if (sql.includes('FROM cron_jobs')) {
+          return { id: 'job-1', user_id: 'user-a', server_id: 'srv-1', name: 'Job', action: '{}' };
+        }
+        if (sql.includes('FROM servers')) {
+          return { name: 'AlphaBox' };
+        }
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: updateChanges })),
+    }) as unknown as Database;
+
+    // Lost race (changes === 0): MUST NOT emit a false failure report!
+    const lost = await applyCronExecutionResult(makeRaceDb(0), {
+      authenticatedServerId: 'srv-1',
+      jobId: 'job-1',
+      executionId: 'exec-race',
+      status: 'dispatched',
+      ledgerState: 'accepted',
+      detail: 'accepted',
+      now: baseNow,
+    });
+    expect(lost.updated).toBe(false);
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+
+    // Won race (changes === 1): emits exactly one failure report!
+    const won = await applyCronExecutionResult(makeRaceDb(1), {
+      authenticatedServerId: 'srv-1',
+      jobId: 'job-1',
+      executionId: 'exec-race',
+      status: 'dispatched',
+      ledgerState: 'accepted',
+      detail: 'accepted',
+      now: baseNow,
+    });
+    expect(won.updated).toBe(true);
+    expect(createOrUpsertWorkReportMock).toHaveBeenCalledTimes(1);
+
+    // Legacy no-executionId receipt uses RETURNING id and ingests report!
+    createOrUpsertWorkReportMock.mockClear();
+    const legacyDb = {
+      query: async () => [],
+      exec: async () => {},
+      close: async () => {},
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('RETURNING id')) return { id: 'exec-legacy-7' };
+        if (sql.includes('FROM cron_jobs')) {
+          return { id: 'job-1', user_id: 'user-a', server_id: 'srv-1', name: 'Legacy Job', action: '{}' };
+        }
+        if (sql.includes('FROM servers')) return { name: 'AlphaBox' };
+        return null;
+      }),
+      execute: vi.fn(async () => ({ changes: 1 })),
+    } as unknown as Database;
+    const legacyRes = await applyCronExecutionResult(legacyDb, {
+      authenticatedServerId: 'srv-1',
+      jobId: 'job-1',
+      status: 'error',
+      detail: 'legacy crash',
+      now: baseNow,
+    });
+    expect(legacyRes.updated).toBe(true);
+    expect(createOrUpsertWorkReportMock).toHaveBeenCalledWith(
+      legacyDb,
+      expect.objectContaining({
+        input: expect.objectContaining({ dedupKey: 'cron_exec:exec-legacy-7', outcome: 'failed' }),
+      }),
+    );
+  });
+
+  it('deletes CloudDoc blob ONLY on definite pre-commit errors, never on unknown commit outcomes, and rejects unauthorized folderId', async () => {
     const deleteMock = vi.fn().mockResolvedValue(undefined);
     const storage = {
       write: vi.fn().mockResolvedValue({ sizeBytes: 120, sha256: 'abc' }),
@@ -293,6 +373,7 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     expect(badFolder).toEqual({ status: 'forbidden' });
     expect(storage.write).not.toHaveBeenCalled();
 
+    // Definite pre-commit PG error (42P01) -> deletes orphaned blob
     listWorkReportsForExportMock.mockResolvedValueOnce([]);
     insertCloudDocMock.mockRejectedValueOnce(Object.assign(new Error('insert failed'), { code: '42P01' }));
     const failed = await exportWorkReportsToCloudDoc({} as Database, storage, {
@@ -301,6 +382,17 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     });
     expect(failed).toEqual({ status: 'error', code: 'cloud_doc_db_error' });
     expect(deleteMock).toHaveBeenCalledTimes(1);
+
+    // Unknown commit outcome (no PG code, e.g. connection dropped after commit) -> MUST keep blob!
+    deleteMock.mockClear();
+    listWorkReportsForExportMock.mockResolvedValueOnce([]);
+    insertCloudDocMock.mockRejectedValueOnce(new Error('connection terminated unexpectedly'));
+    const unknown = await exportWorkReportsToCloudDoc({} as Database, storage, {
+      userId: 'user-a',
+      input: { name: 'report.md' },
+    });
+    expect(unknown).toEqual({ status: 'error', code: 'cloud_doc_db_error' });
+    expect(deleteMock).not.toHaveBeenCalled();
   });
 
   it('degrades neutral optional plugin hooks cleanly when absent and forces viewer role when loaded', async () => {

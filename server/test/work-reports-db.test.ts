@@ -13,6 +13,7 @@ import {
   listWorkReports,
   updateWorkReport,
 } from '../src/db/work-reports.js';
+import { generateWorkReportDigest } from '../src/work-reports/digest.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
@@ -295,6 +296,84 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           extraAccess: extraGrant,
         });
         expect(badGroup.total).toBe(0);
+
+        // Finding 3 regression: caller (user-a) HAS unread row wr_corrupt;
+        // explicit empty ids, other-owner filter, and unauthorized group filter must update 0 rows!
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: { ids: [] },
+        })).updatedCount).toBe(0);
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: { filter: { ownerUserId: 'user-b' } },
+        })).updatedCount).toBe(0);
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: { filter: { scope: 'group', groupId: 'grp-eng' } },
+        })).updatedCount).toBe(0);
+        expect((await getWorkReport(db, { id: 'wr_corrupt', userId: 'user-a' }))?.reviewStatus).toBe('unread');
+        // Unfiltered batch-read still marks caller's own unread row read!
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: {},
+        })).updatedCount).toBe(1);
+        expect((await getWorkReport(db, { id: 'wr_corrupt', userId: 'user-a' }))?.reviewStatus).toBe('read');
+
+        // Finding 5 regression on real PG: 205 non-digest reports (oldest 1 is blocked) + 1 prior digest.
+        // Digest KPIs MUST count ALL 205 non-digest rows (no LIMIT 200 truncation!) and separate custom windows.
+        const winStart = 1_700_000_000_000;
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO work_reports (
+            id, user_id, project_name, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          )
+          SELECT
+            'wr_bulk_' || gs,
+            'user-c',
+            'scale-proj',
+            'task_pair',
+            CASE WHEN gs = 1 THEN 'decision_request' ELSE 'task_result' END,
+            CASE WHEN gs = 1 THEN 'blocked' ELSE 'success' END,
+            'Bulk report #' || gs,
+            '',
+            '{}',
+            '[]',
+            '[]',
+            ${winStart} + gs * 1000,
+            ${winStart},
+            ${winStart}
+          FROM generate_series(1, 205) AS gs;
+          INSERT INTO work_reports (
+            id, user_id, project_name, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          ) VALUES (
+            'wr_bulk_digest_old', 'user-c', 'scale-proj', 'digest', 'digest', 'success', 'Old Digest', '',
+            '{}', '[]', '[]', ${winStart + 206_000}, ${winStart}, ${winStart}
+          );
+        `]);
+        const fullDigest = await generateWorkReportDigest(db, {
+          userId: 'user-c',
+          input: { period: 'custom', fromTs: winStart, toTs: winStart + 300_000 },
+        });
+        expect(fullDigest.status).toBe('ok');
+        if (fullDigest.status === 'ok') {
+          expect(fullDigest.sourceCount).toBe(205);
+          expect(fullDigest.report.outcome).toBe('blocked');
+          expect(fullDigest.report.structuredBody.metrics).toEqual(expect.arrayContaining([
+            { label: 'Total', value: '205', tone: 'neutral' },
+            { label: 'Completed', value: '204', tone: 'positive' },
+            { label: 'Decisions', value: '1', tone: 'warning' },
+          ]));
+        }
+        // Same-day distinct custom windows produce distinct digest rows (no collision!)
+        const customB = await generateWorkReportDigest(db, {
+          userId: 'user-c',
+          input: { period: 'custom', fromTs: winStart + 10_000, toTs: winStart + 50_000 },
+        });
+        expect(customB.status).toBe('ok');
+        if (fullDigest.status === 'ok' && customB.status === 'ok') {
+          expect(customB.report.id).not.toBe(fullDigest.report.id);
+        }
 
         // Concurrent dedup upsert produces exactly 1 row
         const concurrent = await Promise.all(

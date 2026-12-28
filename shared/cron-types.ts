@@ -15,6 +15,15 @@ export const EXTERNAL_CLI_RESTRICTED_CRON_ACTION_VERSION = 1 as const;
  */
 export const CRON_EXECUTION_STATUS_SKIPPED_OK = 'skipped_ok' as const;
 
+export const CRON_RECEIPT_STATES = {
+  AWAITING_RECEIPT: 'awaiting_receipt',
+  ACCEPTED: 'accepted',
+  CONFIRMED: 'confirmed',
+  UNCERTAIN: 'uncertain',
+} as const;
+
+export type CronReceiptState = (typeof CRON_RECEIPT_STATES)[keyof typeof CRON_RECEIPT_STATES];
+
 export const CRON_PRECHECK_CALLBACK_PATH = '/cron-precheck-callback' as const;
 
 export const CRON_PRECHECK_DEFAULTS = {

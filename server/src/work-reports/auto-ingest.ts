@@ -1,4 +1,4 @@
-import { CRON_EXECUTION_STATUS_SKIPPED_OK } from '../../../shared/cron-types.js';
+import { CRON_EXECUTION_STATUS_SKIPPED_OK, CRON_RECEIPT_STATES } from '../../../shared/cron-types.js';
 import {
   isGlobalTaskAttentionNeeded,
   type GlobalTaskSummaryRow,
@@ -269,7 +269,7 @@ export function classifyCronExecutionForWorkReport(input: {
   if (!status || CRON_SILENT_OR_TRANSIENT_STATUSES.has(status)) {
     return null;
   }
-  if (CRON_FAILURE_STATUSES.has(status) || input.receiptState === 'uncertain') {
+  if (CRON_FAILURE_STATUSES.has(status) || input.receiptState === CRON_RECEIPT_STATES.UNCERTAIN) {
     return {
       category: WORK_REPORT_CATEGORIES.INCIDENT_ALERT,
       outcome: WORK_REPORT_OUTCOMES.FAILED,
@@ -284,7 +284,7 @@ export function classifyCronExecutionForWorkReport(input: {
   if (CRON_SUCCESS_STATUSES.has(status)) {
     // Only treat `dispatched` / `manual_trigger` as reportable when actually confirmed delivered
     // (skip initial unconfirmed sends so we never report a message before the daemon executes it).
-    if ((status === 'dispatched' || status === 'manual_trigger') && input.receiptState !== 'confirmed') {
+    if ((status === 'dispatched' || status === 'manual_trigger') && input.receiptState !== CRON_RECEIPT_STATES.CONFIRMED) {
       return null;
     }
     return {

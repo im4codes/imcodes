@@ -4,6 +4,7 @@ import { ALIAS_API_PATH } from './alias-types.js';
 import { VERIFICATION_MACHINE_API_PATH } from './verification-machine.js';
 import { MESSAGE_PINS_API_PATH } from './message-pins.js';
 import { DELIVERABLES_API_PATH } from './deliverables.js';
+import { WORK_REPORTS_API_PATH } from './work-reports.js';
 import { CAPABILITY_HTTP_PATH } from './capability-management.js';
 import {
   CLOUD_DOCS_API_PATH,
@@ -73,6 +74,11 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', DELIVERABLES_API_PATH),
   full('PATCH', `${DELIVERABLES_API_PATH}/:id`),
   full('DELETE', `${DELIVERABLES_API_PATH}/:id`),
+  full('GET', WORK_REPORTS_API_PATH),
+  full('GET', `${WORK_REPORTS_API_PATH}/:id`),
+  full('POST', WORK_REPORTS_API_PATH),
+  full('PATCH', `${WORK_REPORTS_API_PATH}/:id`),
+  full('DELETE', `${WORK_REPORTS_API_PATH}/:id`),
   full('GET', CAPABILITY_HTTP_PATH.LIST),
   full('POST', CAPABILITY_HTTP_PATH.INSTALL),
   full('GET', `${CAPABILITY_HTTP_PATH.MANAGE_PREFIX}/:capabilityId`),

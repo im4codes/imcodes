@@ -207,7 +207,7 @@ function indexExtraAccess(
       ownerUserId,
       groupId,
       groupName: raw.groupName?.trim() || groupId,
-      role: 'viewer',
+      role: WORK_REPORT_ACCESS_ROLES.VIEWER,
     };
     entries.push(entry);
     const oList = byOwner.get(ownerUserId) ?? [];
@@ -234,7 +234,7 @@ function pickExtraMeta(
   return list[0];
 }
 
-async function withReadSnapshot<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
+export async function withWorkReportReadSnapshot<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
   return db.transaction(async (conn) => {
     await conn.execute('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
     try {
@@ -460,27 +460,34 @@ function buildVisibilityClause(
   },
   push: (val: unknown) => string,
 ): string {
-  if (options.ownerOnly) {
-    return `wr.user_id = ${push(callerUserId)}`;
+  // Validate ownerUserId and groupId BEFORE pushing any SQL parameters so returning
+  // 'FALSE' never leaves an unused parameter placeholder in the bound values array.
+  const targetOwner = options.ownerUserId?.trim() || undefined;
+  if (targetOwner && targetOwner !== callerUserId && !indexedExtra.byOwner.has(targetOwner)) {
+    return 'FALSE';
   }
 
   const effectiveScope = options.scope
     ?? (options.groupId
       ? WORK_REPORT_VIEW_SCOPES.GROUP
-      : (options.ownerUserId && options.ownerUserId !== callerUserId
+      : (targetOwner && targetOwner !== callerUserId
         ? WORK_REPORT_VIEW_SCOPES.ALL
         : WORK_REPORT_VIEW_SCOPES.MINE));
+
+  let groupOwnerIds: string[] | null = null;
+  if (effectiveScope === WORK_REPORT_VIEW_SCOPES.GROUP) {
+    const groupEntries = options.groupId ? indexedExtra.byGroup.get(options.groupId) : undefined;
+    if (!groupEntries || groupEntries.length === 0) {
+      return 'FALSE';
+    }
+    groupOwnerIds = [...new Set(groupEntries.map((e) => e.ownerUserId))];
+  }
 
   let scopeClause: string;
   if (effectiveScope === WORK_REPORT_VIEW_SCOPES.MINE) {
     scopeClause = `wr.user_id = ${push(callerUserId)}`;
   } else if (effectiveScope === WORK_REPORT_VIEW_SCOPES.GROUP) {
-    const groupEntries = options.groupId ? indexedExtra.byGroup.get(options.groupId) : undefined;
-    if (!groupEntries || groupEntries.length === 0) {
-      return 'FALSE';
-    }
-    const groupOwnerIds = [...new Set(groupEntries.map((e) => e.ownerUserId))];
-    scopeClause = `wr.user_id = ANY(${push(groupOwnerIds)}::text[])`;
+    scopeClause = `wr.user_id = ANY(${push(groupOwnerIds!)}::text[])`;
   } else {
     const allOwnerIds = [callerUserId, ...indexedExtra.byOwner.keys()];
     scopeClause = allOwnerIds.length === 1
@@ -488,13 +495,16 @@ function buildVisibilityClause(
       : `wr.user_id = ANY(${push(allOwnerIds)}::text[])`;
   }
 
-  if (options.ownerUserId) {
-    const target = options.ownerUserId.trim();
-    const allowed = target === callerUserId || indexedExtra.byOwner.has(target);
-    if (!allowed) return 'FALSE';
-    return `(${scopeClause} AND wr.user_id = ${push(target)})`;
+  let finalClause = scopeClause;
+  if (targetOwner) {
+    finalClause = `(${finalClause} AND wr.user_id = ${push(targetOwner)})`;
   }
-  return scopeClause;
+  // Always intersect ownerOnly with the requested scope/groupId/ownerUserId filter
+  // so an unauthorized owner/group filter never silently widens back to caller's rows.
+  if (options.ownerOnly) {
+    return `(${finalClause} AND wr.user_id = ${push(callerUserId)})`;
+  }
+  return finalClause;
 }
 
 export function buildWorkReportFilterWhere(
@@ -631,7 +641,7 @@ export async function listWorkReports(
   const dayStartMs = computeLocalDayStartMs(params.nowMs ?? Date.now(), params.tzOffsetMinutes);
   const indexedExtra = indexExtraAccess(params.userId, params.extraAccess);
 
-  return withReadSnapshot(db, async (tx) => {
+  return withWorkReportReadSnapshot(db, async (tx) => {
     const { whereSql, values, scopeWhereSql, scopeValues } = buildWorkReportFilterWhere(
       params.userId,
       params,
@@ -788,7 +798,7 @@ export async function listWorkReportsForExport(
     Math.max(1, Math.trunc(params.limit ?? WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS)),
   );
   const indexedExtra = indexExtraAccess(params.userId, params.extraAccess);
-  return withReadSnapshot(db, async (tx) => {
+  return withWorkReportReadSnapshot(db, async (tx) => {
     const { whereSql, values } = buildWorkReportFilterWhere(
       params.userId,
       {
@@ -826,7 +836,7 @@ export async function getWorkReport(
   },
 ): Promise<WorkReportRecord | null> {
   const indexedExtra = indexExtraAccess(params.userId, params.extraAccess);
-  return withReadSnapshot(db, async (tx) => {
+  return withWorkReportReadSnapshot(db, async (tx) => {
     const allowedOwnerIds = [params.userId, ...indexedExtra.byOwner.keys()];
     const row = allowedOwnerIds.length === 1
       ? await tx.queryOne<WorkReportRow>(
@@ -1367,6 +1377,9 @@ export async function batchMarkWorkReportsRead(
     restrictSessionName?: string;
   },
 ): Promise<{ updatedCount: number }> {
+  if (params.input.ids !== undefined && params.input.ids.length === 0) {
+    return { updatedCount: 0 };
+  }
   // Strictly owner-only: never allow a viewer or scope=all/group filter to mark another user's rows read.
   const { whereSql, values } = buildWorkReportFilterWhere(params.userId, {
     ...(params.input.filter ?? {}),
