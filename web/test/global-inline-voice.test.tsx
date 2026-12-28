@@ -61,6 +61,7 @@ vi.mock('../src/components/VoiceInput.js', () => ({
     mockVoice.cancelPrimeCalls += 1;
     mockVoice.activeSession = false;
   },
+  getActiveVoiceService: () => (mockVoice.activeSession ? { kind: 'local', label: 'Local' } : null),
   subscribeActiveVoiceService: () => () => {},
   isVoicePermissionErrorText: (raw: string | null | undefined) =>
     typeof raw === 'string' && /permission|notallowed|speech.*denied/i.test(raw),
@@ -494,34 +495,37 @@ describe('GlobalInlineVoiceController', () => {
     fireFocusIn(ta);
     const btn = await screen.findByTestId('global-inline-voice-btn');
 
-    // pointerdown -> pointercancel releases prime immediately.
+    // pointerdown primes and synchronously adopts its own session; pointercancel aborts it.
     const pd = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
     btn.dispatchEvent(pd);
     expect(pd.defaultPrevented).toBe(true);
     expect(mockVoice.primeCalls).toHaveLength(1);
+    expect(mockVoice.startCalls).toHaveLength(1);
 
     btn.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
-    expect(mockVoice.cancelPrimeCalls).toBe(1);
+    expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: true });
 
     // An external voice session starts after cancel; clicking inline mic must NOT steal it.
     mockVoice.activeSession = true;
     fireEvent.click(btn);
-    expect(mockVoice.startCalls).toHaveLength(0);
+    expect(mockVoice.startCalls).toHaveLength(1);
 
-    // Test blur releasing an un-adopted prime.
+    // Test blur releasing an unconfirmed pointerdown capture.
     mockVoice.activeSession = false;
     btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
     expect(mockVoice.primeCalls).toHaveLength(2);
+    expect(mockVoice.startCalls).toHaveLength(2);
     fireFocusOut(ta);
-    expect(mockVoice.cancelPrimeCalls).toBe(2);
+    expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: true });
 
-    // Dragging off the button and firing pointercancel on window still releases prime.
+    // Dragging off the button and firing pointercancel on window still releases capture.
     fireFocusIn(ta);
     const btn2 = await screen.findByTestId('global-inline-voice-btn');
     btn2.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
     expect(mockVoice.primeCalls).toHaveLength(3);
+    expect(mockVoice.startCalls).toHaveLength(3);
     window.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
-    expect(mockVoice.cancelPrimeCalls).toBe(3);
+    expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: true });
   });
 
   it('hides and stops owned dictation immediately when .voice-overlay is added without scroll or blur', async () => {

@@ -144,14 +144,15 @@ describe('GlobalInlineVoiceController real VoiceInput lifecycle', () => {
     fireFocusIn(inp);
     const btn = await screen.findByTestId('global-inline-voice-btn');
 
-    // Step 1: inline button pointerdown primes VoiceInput.
+    // Step 1: inline button pointerdown primes and synchronously adopts its own session.
     btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
     expect(instances).toHaveLength(1);
-    const primedRec = instances[0];
 
-    // Step 2: external caller takes over the primed session before click.
+    // Step 2: external caller starts a session before click, retiring inline ownership.
     const extResults = vi.fn();
     await expect(VoiceInput.startListening(extResults)).resolves.toBe(true);
+    const countAfterExternal = instances.length;
+    const extRec = instances[countAfterExternal - 1];
     expect(VoiceInput.isListening()).toBe(true);
 
     // Step 3: pointerup + click on inline button must NOT abort or steal external session.
@@ -159,16 +160,16 @@ describe('GlobalInlineVoiceController real VoiceInput lifecycle', () => {
     fireEvent.click(btn);
     await act(async () => { await Promise.resolve(); });
 
-    expect(primedRec.abort).toHaveBeenCalledTimes(0);
-    expect(instances).toHaveLength(1);
+    expect(extRec.abort).toHaveBeenCalledTimes(0);
+    expect(instances).toHaveLength(countAfterExternal);
 
-    emitFinal(primedRec, 'external words');
+    emitFinal(extRec, 'external words');
     expect(extResults).toHaveBeenCalledWith('external words', true);
     expect(inp.value).toBe('');
 
     // Blurring the inline input must also NOT stop the external session.
     fireFocusOut(inp);
-    expect(primedRec.stop).toHaveBeenCalledTimes(0);
+    expect(extRec.stop).toHaveBeenCalledTimes(0);
   });
 
   it('invalidates unconfirmed inline ownership when an external caller replaces it (autoStart: false)', async () => {
@@ -189,8 +190,8 @@ describe('GlobalInlineVoiceController real VoiceInput lifecycle', () => {
     btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
     window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
     fireEvent.click(btn);
-    await waitFor(() => expect(instances.length).toBeGreaterThanOrEqual(2));
-    const inlineRec = instances[instances.length - 1];
+    await waitFor(() => expect(instances).toHaveLength(1));
+    const inlineRec = instances[0];
     expect(VoiceInput.isListening()).toBe(false);
 
     // Step 2: external caller starts a fresh session, retiring the unconfirmed inline owner.
@@ -240,7 +241,7 @@ describe('GlobalInlineVoiceController real VoiceInput lifecycle', () => {
     expect(instances[0].abort).toHaveBeenCalledTimes(1);
   });
 
-  it('completes normal pointerdown tap, streams text, and drains trailing finals on stop with real VoiceInput', async () => {
+  it('completes normal pointerdown tap with a single recognizer, preserves opening words, and drains trailing finals on stop', async () => {
     const instances = browser({ autoStart: true });
     render(
       <div>
@@ -257,31 +258,44 @@ describe('GlobalInlineVoiceController real VoiceInput lifecycle', () => {
     fireFocusIn(inp);
     const btn = await screen.findByTestId('global-inline-voice-btn');
 
-    // Normal tap: pointerdown -> pointerup -> click.
+    // Normal tap: opening words arrive BETWEEN pointerdown and click!
     btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    expect(instances).toHaveLength(1);
+    const rec = instances[0];
+    act(() => {
+      emitFinal(rec, '开场');
+    });
+    // Buffered until click confirms (not written early in case gesture cancels).
+    expect(inp.value).toBe('AB');
+
     window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
     fireEvent.click(btn);
-    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    await waitFor(() => expect(inp.value).toBe('A开场B'));
 
-    const activeRec = instances[instances.length - 1];
+    // Single recognizer reused with zero aborts!
+    expect(instances).toHaveLength(1);
+    expect(rec.abort).toHaveBeenCalledTimes(0);
+    expect(VoiceInput.isListening()).toBe(true);
+
     act(() => {
-      activeRec.onresult?.({ results: [Object.assign([{ transcript: '你好' }], { isFinal: false })] });
+      rec.onresult?.({ results: [Object.assign([{ transcript: '开场你好' }], { isFinal: false })] });
     });
-    expect(inp.value).toBe('A你好B');
+    expect(inp.value).toBe('A开场你好B');
 
     // Click Stop -> trailing final arrives before onend settles drain.
     fireEvent.click(btn);
-    expect(activeRec.stop).toHaveBeenCalledTimes(1);
+    expect(rec.stop).toHaveBeenCalledTimes(1);
     act(() => {
-      emitFinal(activeRec, '你好世界');
+      emitFinal(rec, '开场你好世界');
     });
-    expect(inp.value).toBe('A你好世界B');
+    expect(inp.value).toBe('A开场你好世界B');
 
     await act(async () => {
-      activeRec.onend?.();
+      rec.onend?.();
       await Promise.resolve();
     });
-    expect(changes).toEqual(['A你好世界B']);
+    // One change per distinct final value (opening final flushed on click + trailing final on drain), no duplicate on onend.
+    expect(changes).toEqual(['A开场B', 'A开场你好世界B']);
     expect(VoiceInput.hasActiveVoiceSession()).toBe(false);
   });
 });

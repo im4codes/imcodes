@@ -35,6 +35,9 @@ interface ActiveInlineVoiceSession {
   snapshot: InlineVoiceSnapshot;
   confirmed: boolean;
   draining: boolean;
+  pendingGestureConfirm: boolean;
+  bufferedTranscript: { text: string; isFinal: boolean } | null;
+  detachPendingPointerListeners: (() => void) | null;
   sawActiveService: boolean;
   sawServiceNullWhileDraining: boolean;
   serviceUnsub: (() => void) | null;
@@ -44,10 +47,11 @@ interface ActiveInlineVoiceSession {
   abortedByExternalEdit: boolean;
 }
 
-interface GesturePrimeState {
-  id: number;
-  target: EditableVoiceControl;
-  pointerId: number | null;
+interface StartDictationOptions {
+  /** True ONLY when called synchronously right after primeVoiceGesture() returned true. */
+  sameStackPrimeAdoption?: boolean;
+  pendingGestureConfirm?: boolean;
+  pointerId?: number | null;
 }
 
 type VoiceStatus = 'idle' | 'starting' | 'listening';
@@ -156,10 +160,7 @@ export function GlobalInlineVoiceController() {
   const activeTargetRef = useRef<EditableVoiceControl | null>(null);
   const sessionTokenRef = useRef(0);
   const activeSessionRef = useRef<ActiveInlineVoiceSession | null>(null);
-  const primeSeqRef = useRef(0);
-  const gesturePrimeRef = useRef<GesturePrimeState | null>(null);
   const primeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const primeWindowCleanupRef = useRef<(() => void) | null>(null);
   const suppressedAutoFocusTargetRef = useRef<EditableVoiceControl | null>(null);
   const rafRef = useRef<number | null>(null);
   const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -181,10 +182,10 @@ export function GlobalInlineVoiceController() {
     }
   }, []);
 
-  const detachPrimeWindowListeners = useCallback(() => {
-    const cleanup = primeWindowCleanupRef.current;
+  const detachSessionPendingListeners = useCallback((session: ActiveInlineVoiceSession) => {
+    const cleanup = session.detachPendingPointerListeners;
     if (!cleanup) return;
-    primeWindowCleanupRef.current = null;
+    session.detachPendingPointerListeners = null;
     cleanup();
   }, []);
 
@@ -194,6 +195,11 @@ export function GlobalInlineVoiceController() {
     session.serviceUnsub = null;
     unsub();
   }, []);
+
+  const detachSessionListeners = useCallback((session: ActiveInlineVoiceSession) => {
+    detachSessionPendingListeners(session);
+    detachSessionServiceListener(session);
+  }, [detachSessionPendingListeners, detachSessionServiceListener]);
 
   const resetUiStatus = useCallback(() => {
     if (!mountedRef.current) return;
@@ -212,31 +218,27 @@ export function GlobalInlineVoiceController() {
     }, ERROR_AUTO_DISMISS_MS);
   }, [clearErrorTimer]);
 
-  const cancelOwnPrime = useCallback(() => {
-    clearPrimeTimer();
-    detachPrimeWindowListeners();
-    const prime = gesturePrimeRef.current;
-    if (!prime) return;
-    gesturePrimeRef.current = null;
-    VoiceInput.cancelVoiceGesturePrime();
-  }, [clearPrimeTimer, detachPrimeWindowListeners]);
-
   const invalidateSessionLocalOnly = useCallback((session: ActiveInlineVoiceSession) => {
-    detachSessionServiceListener(session);
+    if (session.pendingGestureConfirm) {
+      clearPrimeTimer();
+    }
+    session.bufferedTranscript = null;
+    detachSessionListeners(session);
     if (activeSessionRef.current?.token === session.token) {
       sessionTokenRef.current += 1;
       activeSessionRef.current = null;
       resetUiStatus();
     }
-  }, [detachSessionServiceListener, resetUiStatus]);
+  }, [clearPrimeTimer, detachSessionListeners, resetUiStatus]);
 
   const finalizeSessionOnce = useCallback((session: ActiveInlineVoiceSession) => {
-    detachSessionServiceListener(session);
+    detachSessionListeners(session);
     if (activeSessionRef.current?.token === session.token) {
       activeSessionRef.current = null;
     }
     if (
-      !session.abortedByExternalEdit
+      !session.pendingGestureConfirm
+      && !session.abortedByExternalEdit
       && session.insertedAny
       && session.lastEmittedValue !== null
       && session.lastDispatchedChangeValue !== session.lastEmittedValue
@@ -246,20 +248,22 @@ export function GlobalInlineVoiceController() {
       session.lastDispatchedChangeValue = session.lastEmittedValue;
       dispatchInlineVoiceChange(session.target);
     }
-  }, [detachSessionServiceListener]);
+  }, [detachSessionListeners]);
 
   const stopOwnedSession = useCallback((options: { abort: boolean; invalidateToken?: boolean }) => {
-    cancelOwnPrime();
     const session = activeSessionRef.current;
     if (!session) return;
 
-    if (options.abort || options.invalidateToken) {
-      // Abort / teardown: invalidate token immediately so late callbacks are dropped.
-      detachSessionServiceListener(session);
+    if (options.abort || options.invalidateToken || session.pendingGestureConfirm) {
+      // Abort / teardown / unconfirmed gesture cancel: drop buffered text and
+      // invalidate token immediately so late callbacks never write into the input.
+      clearPrimeTimer();
+      session.bufferedTranscript = null;
+      detachSessionListeners(session);
       sessionTokenRef.current += 1;
       activeSessionRef.current = null;
       resetUiStatus();
-      void VoiceInput.stopListening({ abort: options.abort });
+      void VoiceInput.stopListening({ abort: options.abort || session.pendingGestureConfirm });
       return;
     }
 
@@ -275,27 +279,70 @@ export function GlobalInlineVoiceController() {
           finalizeSessionOnce(session);
         }
       });
-  }, [cancelOwnPrime, detachSessionServiceListener, finalizeSessionOnce, resetUiStatus]);
+  }, [clearPrimeTimer, detachSessionListeners, finalizeSessionOnce, resetUiStatus]);
 
-  const startDictationForTarget = useCallback((target: EditableVoiceControl) => {
+  const cancelPendingGestureSession = useCallback(() => {
+    const session = activeSessionRef.current;
+    if (!session || !session.pendingGestureConfirm) return;
+    stopOwnedSession({ abort: true, invalidateToken: true });
+  }, [stopOwnedSession]);
+
+  const applyTranscriptToSession = useCallback((
+    session: ActiveInlineVoiceSession,
+    text: string,
+    isFinal: boolean,
+  ) => {
+    const result = applyInlineVoiceTextToControl(session.target, session.snapshot, text, {
+      mode: 'cumulative',
+      isFinal,
+      dispatchChange: false,
+    });
+
+    if (result.status === 'aborted_external_edit' || result.status === 'aborted_target') {
+      session.abortedByExternalEdit = true;
+      stopOwnedSession({ abort: true, invalidateToken: true });
+      return;
+    }
+
+    session.snapshot = {
+      ...session.snapshot,
+      committed: result.nextCommitted,
+      lastWrittenValue: result.lastWrittenValue,
+      hasWritten: result.hasWritten,
+    };
+
+    if (result.status === 'applied') {
+      session.insertedAny = true;
+      session.lastEmittedValue = result.nextValue;
+      if (isFinal && result.nextValue !== session.lastDispatchedChangeValue) {
+        session.lastDispatchedChangeValue = result.nextValue;
+        dispatchInlineVoiceChange(session.target);
+      }
+    } else if (result.status === 'restored_empty') {
+      session.insertedAny = false;
+      session.lastEmittedValue = null;
+    }
+  }, [stopOwnedSession]);
+
+  const startDictationForTarget = useCallback((
+    target: EditableVoiceControl,
+    opts: StartDictationOptions = {},
+  ) => {
+    const sameStackPrimeAdoption = opts.sameStackPrimeAdoption === true;
+    const pendingGestureConfirm = opts.pendingGestureConfirm === true;
     if (!target.isConnected || !isEligibleGlobalInlineVoiceTarget(target)) {
-      cancelOwnPrime();
+      if (sameStackPrimeAdoption) VoiceInput.cancelVoiceGesturePrime();
       return;
     }
     if (isVoiceOverlayPresent() || !VoiceInput.isAvailable()) {
-      cancelOwnPrime();
+      if (sameStackPrimeAdoption) VoiceInput.cancelVoiceGesturePrime();
       return;
     }
     if (activeSessionRef.current !== null) {
-      cancelOwnPrime();
+      if (sameStackPrimeAdoption) VoiceInput.cancelVoiceGesturePrime();
       return;
     }
-
-    // Never unconditionally adopt a cross-event prime: VoiceInput.cancelVoiceGesturePrime()
-    // only aborts an un-adopted prime (preserving any external caller that already took over
-    // Web/native capture), and rejectIfBusy: true prevents stealing any active session.
-    cancelOwnPrime();
-    if (VoiceInput.hasActiveVoiceSession()) {
+    if (!sameStackPrimeAdoption && VoiceInput.hasActiveVoiceSession()) {
       return;
     }
 
@@ -309,7 +356,12 @@ export function GlobalInlineVoiceController() {
       snapshot: captureInlineVoiceSnapshot(target),
       confirmed: false,
       draining: false,
-      sawActiveService: false,
+      pendingGestureConfirm,
+      bufferedTranscript: null,
+      detachPendingPointerListeners: null,
+      // When adopting a prime in the same synchronous pointerdown stack,
+      // VoiceInput already set _activeService before we subscribed.
+      sawActiveService: Boolean(sameStackPrimeAdoption && VoiceInput.getActiveVoiceService() !== null),
       sawServiceNullWhileDraining: false,
       serviceUnsub: null,
       insertedAny: false,
@@ -318,6 +370,44 @@ export function GlobalInlineVoiceController() {
       abortedByExternalEdit: false,
     };
     activeSessionRef.current = session;
+
+    if (pendingGestureConfirm) {
+      const pointerId = opts.pointerId ?? null;
+      const matchesPointer = (ev: Event): boolean => {
+        if (pointerId === null) return true;
+        return !('pointerId' in ev)
+          || typeof (ev as PointerEvent).pointerId !== 'number'
+          || (ev as PointerEvent).pointerId === pointerId;
+      };
+      const onWinPointerCancel = (ev: Event) => {
+        if (!matchesPointer(ev)) return;
+        if (activeSessionRef.current?.token === token && session.pendingGestureConfirm) {
+          stopOwnedSession({ abort: true, invalidateToken: true });
+        }
+      };
+      const onWinPointerUp = (ev: Event) => {
+        if (!matchesPointer(ev)) return;
+        if (activeSessionRef.current?.token !== token || !session.pendingGestureConfirm) return;
+        detachSessionPendingListeners(session);
+        // Release the mic automatically if no click arrives to confirm this gesture.
+        clearPrimeTimer();
+        primeTimerRef.current = setTimeout(() => {
+          primeTimerRef.current = null;
+          if (activeSessionRef.current?.token === token && session.pendingGestureConfirm) {
+            stopOwnedSession({ abort: true, invalidateToken: true });
+          }
+        }, PRIME_ADOPT_TIMEOUT_MS);
+      };
+      // Bind pointerup/pointercancel to the pending session lifecycle (not [anchor])
+      // so scrolling the target out of view before release cannot orphan the mic.
+      window.addEventListener('pointercancel', onWinPointerCancel);
+      window.addEventListener('pointerup', onWinPointerUp);
+      session.detachPendingPointerListeners = () => {
+        window.removeEventListener('pointercancel', onWinPointerCancel);
+        window.removeEventListener('pointerup', onWinPointerUp);
+      };
+    }
+
     session.serviceUnsub = VoiceInput.subscribeActiveVoiceService((info) => {
       if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
       if (info !== null) {
@@ -334,57 +424,39 @@ export function GlobalInlineVoiceController() {
         session.sawServiceNullWhileDraining = true;
         return;
       }
-      // Our owner was retired externally (including before onListeningChange(true));
-      // clear local ownership without calling global stopListening.
+      // Our owner was retired externally (including before click confirmation or
+      // before onListeningChange(true)); drop local ownership without calling stopListening.
       invalidateSessionLocalOnly(session);
     });
-    setStatus('starting');
-    setLevel(0);
+
+    if (!pendingGestureConfirm) {
+      setStatus('starting');
+      setLevel(0);
+    }
 
     void VoiceInput.startListening(
       (text, isFinal) => {
         if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
-        const result = applyInlineVoiceTextToControl(session.target, session.snapshot, text, {
-          mode: 'cumulative',
-          isFinal,
-          dispatchChange: false,
-        });
-
-        if (result.status === 'aborted_external_edit' || result.status === 'aborted_target') {
-          session.abortedByExternalEdit = true;
-          stopOwnedSession({ abort: true, invalidateToken: true });
+        if (session.pendingGestureConfirm) {
+          // Buffer opening transcripts captured between pointerdown and click;
+          // they flush immediately on click confirmation or drop on cancel.
+          session.bufferedTranscript = { text, isFinal };
           return;
         }
-
-        session.snapshot = {
-          ...session.snapshot,
-          committed: result.nextCommitted,
-          lastWrittenValue: result.lastWrittenValue,
-          hasWritten: result.hasWritten,
-        };
-
-        if (result.status === 'applied') {
-          session.insertedAny = true;
-          session.lastEmittedValue = result.nextValue;
-          if (isFinal && result.nextValue !== session.lastDispatchedChangeValue) {
-            session.lastDispatchedChangeValue = result.nextValue;
-            dispatchInlineVoiceChange(session.target);
-          }
-        } else if (result.status === 'restored_empty') {
-          session.insertedAny = false;
-          session.lastEmittedValue = null;
-        }
+        applyTranscriptToSession(session, text, isFinal);
       },
       (listening) => {
         if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
         if (listening) {
           session.confirmed = true;
-          if (!session.draining && mountedRef.current) {
+          if (!session.pendingGestureConfirm && !session.draining && mountedRef.current) {
             setStatus('listening');
           }
           return;
         }
-        resetUiStatus();
+        if (!session.pendingGestureConfirm) {
+          resetUiStatus();
+        }
         // While draining an explicit stopListening({ abort: false }), keep the
         // session target & snapshot alive until stopListening's promise settles
         // so trailing finals delivered after `false` still land in the control.
@@ -394,48 +466,75 @@ export function GlobalInlineVoiceController() {
       },
       (rawError) => {
         if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
-        detachSessionServiceListener(session);
+        const wasPending = session.pendingGestureConfirm;
+        if (wasPending) clearPrimeTimer();
+        session.bufferedTranscript = null;
+        detachSessionListeners(session);
         activeSessionRef.current = null;
         resetUiStatus();
-        showError(formatVoiceError(rawError, tRef.current));
+        if (!wasPending) {
+          showError(formatVoiceError(rawError, tRef.current));
+        }
       },
       {
-        rejectIfBusy: true,
+        rejectIfBusy: !sameStackPrimeAdoption,
         onBusy: () => {
           if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
-          detachSessionServiceListener(session);
+          if (session.pendingGestureConfirm) clearPrimeTimer();
+          session.bufferedTranscript = null;
+          detachSessionListeners(session);
           activeSessionRef.current = null;
           resetUiStatus();
         },
         onLevel: (nextLevel) => {
-          if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining) return;
+          if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining || session.pendingGestureConfirm) return;
           if (mountedRef.current) setLevel(Math.max(0, Math.min(1, nextLevel)));
         },
         onModelLoading: (loading) => {
-          if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining) return;
+          if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining || session.pendingGestureConfirm) return;
           if (mountedRef.current) setModelLoading(Boolean(loading));
         },
       },
     ).then((started) => {
       if (started || sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
-      detachSessionServiceListener(session);
+      if (session.pendingGestureConfirm) clearPrimeTimer();
+      session.bufferedTranscript = null;
+      detachSessionListeners(session);
       activeSessionRef.current = null;
       resetUiStatus();
+      if (sameStackPrimeAdoption) {
+        VoiceInput.cancelVoiceGesturePrime();
+      }
     }).catch((err) => {
       if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
-      detachSessionServiceListener(session);
+      const wasPending = session.pendingGestureConfirm;
+      if (wasPending) clearPrimeTimer();
+      session.bufferedTranscript = null;
+      detachSessionListeners(session);
       activeSessionRef.current = null;
       resetUiStatus();
-      const msg = err instanceof Error && err.message ? err.message : String(err);
-      showError(formatVoiceError(msg, tRef.current));
+      if (!wasPending) {
+        const msg = err instanceof Error && err.message ? err.message : String(err);
+        showError(formatVoiceError(msg, tRef.current));
+      }
     });
-  }, [cancelOwnPrime, clearErrorTimer, detachSessionServiceListener, finalizeSessionOnce, invalidateSessionLocalOnly, resetUiStatus, showError, stopOwnedSession]);
+  }, [
+    applyTranscriptToSession,
+    clearErrorTimer,
+    clearPrimeTimer,
+    detachSessionListeners,
+    detachSessionPendingListeners,
+    finalizeSessionOnce,
+    invalidateSessionLocalOnly,
+    resetUiStatus,
+    showError,
+    stopOwnedSession,
+  ]);
 
   const measureNow = useCallback(() => {
     const el = activeTargetRef.current;
     if (!el) return;
     if (!el.isConnected) {
-      cancelOwnPrime();
       if (activeSessionRef.current && activeSessionRef.current.target === el) {
         stopOwnedSession({ abort: true, invalidateToken: true });
       }
@@ -444,7 +543,6 @@ export function GlobalInlineVoiceController() {
       return;
     }
     if (isVoiceOverlayPresent()) {
-      cancelOwnPrime();
       if (activeSessionRef.current && !activeSessionRef.current.draining) {
         stopOwnedSession({ abort: false });
       }
@@ -452,11 +550,11 @@ export function GlobalInlineVoiceController() {
     const nextAnchor = computeAnchorRect(el);
     if (!nextAnchor) {
       // When the anchor hides (e.g. scrolled out of view), no click can follow:
-      // release any un-adopted prime immediately without disturbing confirmed dictation.
-      cancelOwnPrime();
+      // abort any unconfirmed pointerdown capture without disturbing confirmed dictation.
+      cancelPendingGestureSession();
     }
     setAnchor(nextAnchor);
-  }, [cancelOwnPrime, stopOwnedSession]);
+  }, [cancelPendingGestureSession, stopOwnedSession]);
 
   const scheduleMeasure = useCallback(() => {
     if (rafRef.current !== null) return;
@@ -482,7 +580,6 @@ export function GlobalInlineVoiceController() {
         ) {
           return;
         }
-        cancelOwnPrime();
         if (activeSessionRef.current && !activeSessionRef.current.draining) {
           stopOwnedSession({ abort: false });
         }
@@ -494,9 +591,6 @@ export function GlobalInlineVoiceController() {
 
       if (target !== suppressedAutoFocusTargetRef.current) {
         suppressedAutoFocusTargetRef.current = null;
-      }
-      if (gesturePrimeRef.current && gesturePrimeRef.current.target !== target) {
-        cancelOwnPrime();
       }
       if (
         activeSessionRef.current
@@ -519,10 +613,9 @@ export function GlobalInlineVoiceController() {
         rafRef.current = null;
       }
       clearErrorTimer();
-      cancelOwnPrime();
       stopOwnedSession({ abort: true, invalidateToken: true });
     };
-  }, [cancelOwnPrime, clearErrorTimer, stopOwnedSession]);
+  }, [clearErrorTimer, stopOwnedSession]);
 
   // Active-only listeners: focusout, Escape, submit, visibilitychange, scroll, resize, visualViewport, UI_SCALE_EVENT, ResizeObserver, and scoped MutationObserver for .voice-overlay / target removal.
   useEffect(() => {
@@ -533,7 +626,6 @@ export function GlobalInlineVoiceController() {
       if (related && (related === activeTarget || related.closest?.('[data-global-inline-voice="true"]'))) {
         return;
       }
-      cancelOwnPrime();
       if (activeSessionRef.current && !activeSessionRef.current.draining) {
         stopOwnedSession({ abort: false });
       }
@@ -545,10 +637,8 @@ export function GlobalInlineVoiceController() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (gesturePrimeRef.current) {
-        cancelOwnPrime();
-      }
-      if (!activeSessionRef.current || activeSessionRef.current.draining) return;
+      const session = activeSessionRef.current;
+      if (!session || session.draining) return;
       e.preventDefault();
       e.stopPropagation();
       suppressedAutoFocusTargetRef.current = activeTarget;
@@ -556,7 +646,6 @@ export function GlobalInlineVoiceController() {
     };
 
     const onSubmit = (e: Event) => {
-      cancelOwnPrime();
       const session = activeSessionRef.current;
       if (!session || session.draining) return;
       const form = e.target as HTMLFormElement | null;
@@ -567,7 +656,7 @@ export function GlobalInlineVoiceController() {
 
     const onVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        cancelOwnPrime();
+        cancelPendingGestureSession();
       } else {
         scheduleMeasure();
       }
@@ -640,7 +729,7 @@ export function GlobalInlineVoiceController() {
       ro?.disconnect();
       mo?.disconnect();
     };
-  }, [activeTarget, cancelOwnPrime, measureNow, scheduleMeasure, stopOwnedSession]);
+  }, [activeTarget, cancelPendingGestureSession, measureNow, scheduleMeasure, stopOwnedSession]);
 
   // Auto-dictate on focus applies strictly to <textarea>, never single-line <input>,
   // and never restarts after manual stop during the same focus cycle.
@@ -660,58 +749,24 @@ export function GlobalInlineVoiceController() {
     if (!target || !target.isConnected || isVoiceOverlayPresent()) return;
     if (
       activeSessionRef.current === null
-      && !gesturePrimeRef.current
       && !VoiceInput.hasActiveVoiceSession()
       && VoiceInput.needsPointerDownGesturePrime()
     ) {
       if (VoiceInput.primeVoiceGesture({ deferAudioPause: false, projectKey: null })) {
-        clearPrimeTimer();
-        detachPrimeWindowListeners();
-        const primeId = ++primeSeqRef.current;
         const pointerId = 'pointerId' in e && typeof (e as PointerEvent).pointerId === 'number'
           ? (e as PointerEvent).pointerId
           : null;
-        gesturePrimeRef.current = { id: primeId, target, pointerId };
-
-        const matchesPointer = (ev: Event): boolean => {
-          if (pointerId === null) return true;
-          return !('pointerId' in ev)
-            || typeof (ev as PointerEvent).pointerId !== 'number'
-            || (ev as PointerEvent).pointerId === pointerId;
-        };
-
-        const onWinPointerCancel = (ev: Event) => {
-          if (!matchesPointer(ev)) return;
-          if (gesturePrimeRef.current?.id === primeId) {
-            cancelOwnPrime();
-          }
-        };
-
-        const onWinPointerUp = (ev: Event) => {
-          if (!matchesPointer(ev)) return;
-          if (gesturePrimeRef.current?.id !== primeId) return;
-          detachPrimeWindowListeners();
-          // Release the mic automatically if no click arrives to consume this gesture prime.
-          clearPrimeTimer();
-          primeTimerRef.current = setTimeout(() => {
-            primeTimerRef.current = null;
-            if (gesturePrimeRef.current?.id === primeId) {
-              cancelOwnPrime();
-            }
-          }, PRIME_ADOPT_TIMEOUT_MS);
-        };
-
-        // Bind pointerup/pointercancel to the prime lifecycle (not [anchor]) so
-        // scrolling the target out of view before release cannot orphan the mic.
-        window.addEventListener('pointercancel', onWinPointerCancel);
-        window.addEventListener('pointerup', onWinPointerUp);
-        primeWindowCleanupRef.current = () => {
-          window.removeEventListener('pointercancel', onWinPointerCancel);
-          window.removeEventListener('pointerup', onWinPointerUp);
-        };
+        // Adopt our own prime synchronously inside the exact same pointerdown stack
+        // with pendingGestureConfirm=true so opening words are buffered until click
+        // confirms (zero cross-event prime adoption and zero native _pendingStop race).
+        startDictationForTarget(target, {
+          sameStackPrimeAdoption: true,
+          pendingGestureConfirm: true,
+          pointerId,
+        });
       }
     }
-  }, [cancelOwnPrime, clearPrimeTimer, detachPrimeWindowListeners]);
+  }, [startDictationForTarget]);
 
   const handleMouseDown = useCallback((e: Event) => {
     e.preventDefault();
@@ -735,11 +790,28 @@ export function GlobalInlineVoiceController() {
     e.stopPropagation();
     const target = activeTargetRef.current;
     if (!target || !target.isConnected) {
-      cancelOwnPrime();
+      cancelPendingGestureSession();
       return;
     }
     const current = activeSessionRef.current;
     if (current) {
+      if (current.pendingGestureConfirm) {
+        if (current.target !== target) {
+          stopOwnedSession({ abort: true, invalidateToken: true });
+          return;
+        }
+        clearPrimeTimer();
+        detachSessionPendingListeners(current);
+        current.pendingGestureConfirm = false;
+        suppressedAutoFocusTargetRef.current = null;
+        setStatus(current.confirmed ? 'listening' : 'starting');
+        const buffered = current.bufferedTranscript;
+        current.bufferedTranscript = null;
+        if (buffered) {
+          applyTranscriptToSession(current, buffered.text, buffered.isFinal);
+        }
+        return;
+      }
       if (!current.draining) {
         suppressedAutoFocusTargetRef.current = target;
         stopOwnedSession({ abort: false });
