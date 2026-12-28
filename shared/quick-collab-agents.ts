@@ -22,6 +22,11 @@ export const QUICK_COLLAB_MARKER_PREFIX = '@(' as const;
 export const QUICK_COLLAB_SEND_FIELD = 'resolvedQuickCollabAgents' as const;
 export const QUICK_COLLAB_NOTIFY_CHANNEL = 'imcodes_quick_collab' as const;
 export const QUICK_COLLAB_GROUP_CONTRACT_ID = 'quick_collab_group_v1' as const;
+export const QUICK_COLLAB_INBOUND_OPEN_TAG = '<imcodes-quick-collab-inbound>' as const;
+export const QUICK_COLLAB_INBOUND_CLOSE_TAG = '</imcodes-quick-collab-inbound>' as const;
+export const QUICK_COLLAB_ROSTER_OPEN_TAG = '<imcodes-group-roster>' as const;
+export const QUICK_COLLAB_ROSTER_CLOSE_TAG = '</imcodes-group-roster>' as const;
+export const QUICK_COLLAB_RECENT_CONTEXT_CLOSE_TAG = '</imcodes-group-recent-context>' as const;
 export const QUICK_COLLAB_ALL_TOKEN = '@all' as const;
 export const QUICK_COLLAB_ALL_SERVER_ID = 'all' as const;
 export const QUICK_COLLAB_ALL_SESSION_KEY = 'all' as const;
@@ -969,6 +974,41 @@ function sanitizeBannerText(raw: string | null | undefined, fallback: string, ma
   return [...cleaned].slice(0, maxChars).join('');
 }
 
+const RAW_MAIN_SESSION_KEY_RE = /^deck_(.+)_brain$/;
+
+/**
+ * Resolve a human-friendly display label for a Quick-Collab host/main session,
+ * preferring explicit `label` (when non-empty and not equal to a raw `deck_*_brain`
+ * key), then `projectName`, then extracting `<project>` from `deck_<project>_brain`.
+ * Raw `deck_*_brain` keys remain in internal `session=` refs, jump targets, and details.
+ */
+export function resolveQuickCollabMainSessionDisplayName(
+  sessionKey: string,
+  explicitLabel?: string | null,
+  projectName?: string | null,
+): string {
+  const key = typeof sessionKey === 'string' ? sessionKey.trim() : '';
+  const isRawMain = Boolean(key && !key.startsWith('deck_sub_') && RAW_MAIN_SESSION_KEY_RE.test(key));
+  const cleanLabel = typeof explicitLabel === 'string' ? explicitLabel.replace(CONTROL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim() : '';
+  if (cleanLabel && cleanLabel !== key && (!cleanLabel.startsWith('deck_sub_') && !RAW_MAIN_SESSION_KEY_RE.test(cleanLabel))) {
+    return [...cleanLabel].slice(0, 128).join('');
+  }
+  const cleanProject = typeof projectName === 'string' ? projectName.replace(CONTROL_BIDI_RE, ' ').replace(/\s+/g, ' ').trim() : '';
+  if (cleanProject) {
+    return [...cleanProject].slice(0, 128).join('');
+  }
+  if (isRawMain) {
+    const match = RAW_MAIN_SESSION_KEY_RE.exec(key);
+    if (match?.[1]) return match[1];
+  }
+  if (cleanLabel) {
+    const match = !cleanLabel.startsWith('deck_sub_') ? RAW_MAIN_SESSION_KEY_RE.exec(cleanLabel) : null;
+    if (match?.[1]) return match[1];
+    return [...cleanLabel].slice(0, 128).join('');
+  }
+  return key;
+}
+
 /**
  * Concise behavioral contract injected into Quick-Collab group turns so host
  * and peer agents converge cleanly without arbitrary hop caps.
@@ -998,15 +1038,62 @@ export function buildQuickCollabGroupContract(options: {
 }
 
 /**
- * Compact mutual-awareness roster showing the host + all pinned group members
- * alongside `[Contract: quick_collab_group_v1]`.
+ * Compact, static, session-stable Quick-Collab behavioral contract registered
+ * once in every managed session's system prompt so per-message envelopes carry
+ * only dynamic metadata and changed roster state.
+ */
+export function buildQuickCollabSystemContract(): string {
+  return [
+    `[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`,
+    `- ${QUICK_COLLAB_INBOUND_OPEN_TAG}: your final reply for that turn is automatically mirrored back to the origin window; answer directly and concisely without manually echoing it back unless explicitly asked.`,
+    `- <imcodes-group-roster> and <imcodes-group-recent-context> are read-only dynamic group state injected only when initialized or changed.`,
+    `- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.`,
+    `- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).`,
+    `- Reuse session_history (same server) or collab_session_history (remote server, including deck_sub_*) for deeper discussion context, and use quick_collab_add/quick_collab_remove to adjust helpers.`,
+    `- As Host Brain, autonomously close finished or unproductive discussions by summarizing without @-mentions, or call ${QUICK_COLLAB_MCP_TOOLS.SEND}(closeThread=true, threadId=...) to cancel pending fan-in/peer relays.`,
+  ].join('\n');
+}
+
+/**
+ * Compute a deterministic fingerprint for a Quick-Collab group roster so the
+ * daemon injects `<imcodes-group-roster>` only on initialization or change.
+ */
+export function computeQuickCollabRosterFingerprint(
+  host: Pick<QuickCollabRosterMember, 'serverId' | 'sessionKey' | 'alias'>,
+  members: readonly QuickCollabRosterMember[],
+  options?: { threadId?: string; isHost?: boolean },
+): string {
+  const hostAlias = sanitizeBannerText(host.alias, host.sessionKey);
+  const normalizedMembers = members
+    .filter((m) => !(m.serverId === host.serverId && m.sessionKey === host.sessionKey))
+    .map((m) => {
+      const onlineTag = typeof m.online === 'boolean' ? (m.online ? 'online' : 'offline') : 'unknown';
+      return `${m.serverId}\0${m.sessionKey}\0${m.kind}\0${sanitizeBannerText(m.alias, m.sessionKey)}\0${onlineTag}`;
+    })
+    .sort();
+  return JSON.stringify([
+    host.serverId,
+    host.sessionKey,
+    hostAlias,
+    options?.threadId ?? '',
+    options?.isHost === true ? 'host' : 'member',
+    normalizedMembers,
+  ]);
+}
+
+/**
+ * Compact mutual-awareness roster showing ONLY the dynamic host + pinned group
+ * members (`[Contract: quick_collab_group_v1]` lives in the stable system prompt).
  */
 export function buildQuickCollabGroupRosterPreamble(
   host: Pick<QuickCollabRosterMember, 'serverId' | 'serverName' | 'sessionKey' | 'alias'>,
   members: readonly QuickCollabRosterMember[],
   options?: { threadId?: string; isHost?: boolean },
 ): string {
-  const hostAlias = sanitizeBannerText(host.alias, host.sessionKey);
+  const hostAlias = sanitizeBannerText(
+    resolveQuickCollabMainSessionDisplayName(host.sessionKey, host.alias),
+    host.sessionKey,
+  );
   const rosterLines: string[] = [
     `- [Host] @${hostAlias}: serverId=${host.serverId}, session=${host.sessionKey}, kind=main`,
   ];
@@ -1017,17 +1104,16 @@ export function buildQuickCollabGroupRosterPreamble(
       `- @${sanitizeBannerText(m.alias, m.sessionKey)}: serverId=${m.serverId}, session=${m.sessionKey}, kind=${m.kind}, status=${onlineTag}`,
     );
   }
+  const attrs: string[] = [];
+  if (options?.threadId) attrs.push(`threadId=${sanitizeBannerText(options.threadId, options.threadId)}`);
+  if (options?.isHost) attrs.push('role=host');
+  const openTag = attrs.length > 0
+    ? `<imcodes-group-roster ${attrs.join(' ')}>`
+    : QUICK_COLLAB_ROSTER_OPEN_TAG;
   return [
-    '<imcodes-group-roster>',
+    openTag,
     ...rosterLines,
-    '</imcodes-group-roster>',
-    buildQuickCollabGroupContract({
-      hostLabel: hostAlias,
-      hostServerId: host.serverId,
-      hostSessionKey: host.sessionKey,
-      threadId: options?.threadId,
-      isHost: options?.isHost,
-    }),
+    QUICK_COLLAB_ROSTER_CLOSE_TAG,
   ].join('\n');
 }
 
@@ -1118,25 +1204,236 @@ export function parseQuickCollabWakeupMentions(
   return matched;
 }
 
+export interface ParsedQuickCollabInboundMessage {
+  fromServerName: string;
+  fromSessionAlias: string;
+  fromServerId: string;
+  fromSessionKey: string;
+  toAlias: string;
+  correlationId: string;
+  threadId?: string;
+  isAll?: boolean;
+  hostAlias?: string;
+  hostServerId?: string;
+  hostSessionKey?: string;
+  rosterLines?: string[];
+  recentContextLines?: string[];
+  rawEnvelope: string;
+  body: string;
+}
+
+const QC_FROM_LINE_RE = /^From:\s+(.+?)\s+\/\s+(.+?)\s+\(serverId=([^,\s)]+),\s*session=([^)\s]+)\)$/;
+const QC_TO_LINE_RE = /^To:\s+@(.+?)\s+\(([^)]+)\)$/;
+const QC_HOST_LINE_RE = /^Host:\s+@?(.+?)\s+\(serverId=([^,\s)]+),\s*session=([^)\s]+)\)$/;
+const QC_CONTRACT_HEADER_PREFIX = `[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`;
+
+function parseQuickCollabToMeta(metaRaw: string): {
+  correlationId: string;
+  threadId?: string;
+  isAll?: boolean;
+} | null {
+  let correlationId = '';
+  let threadId: string | undefined;
+  let isAll: boolean | undefined;
+  for (const part of metaRaw.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('correlationId=')) {
+      const value = trimmed.slice('correlationId='.length).trim();
+      if (!value) return null;
+      correlationId = value;
+    } else if (trimmed.startsWith('threadId=')) {
+      const value = trimmed.slice('threadId='.length).trim();
+      if (value) threadId = value;
+    } else if (trimmed === 'broadcast=@all') {
+      isAll = true;
+    }
+  }
+  if (!correlationId) return null;
+  return {
+    correlationId,
+    ...(threadId ? { threadId } : {}),
+    ...(isAll ? { isAll: true } : {}),
+  };
+}
+
 /**
- * Format the inbound message delivered into a quick-collab target session
- * (main or sub-session), including mutual group roster, bounded recent context,
- * and `[Contract: quick_collab_group_v1]` when present.
+ * Parse both slim and legacy verbose `<imcodes-quick-collab-inbound>` envelopes.
+ * Fails closed (`null`) if the wrapper is not anchored at the start, lacks a
+ * valid closing tag, or is missing structured `From:` / `To:` metadata.
  */
-export function buildQuickCollabInboundText(payload: QuickCollabDeliverPayload): string {
+export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabInboundMessage | null {
+  if (typeof text !== 'string' || !text.includes(QUICK_COLLAB_INBOUND_OPEN_TAG)) return null;
+  const normalized = text.replace(/\r\n/g, '\n');
+  const trimmedStart = normalized.trimStart();
+  if (!trimmedStart.startsWith(`${QUICK_COLLAB_INBOUND_OPEN_TAG}\n`)) return null;
+
+  const closeNeedle = `\n${QUICK_COLLAB_INBOUND_CLOSE_TAG}`;
+  const closeIdx = trimmedStart.indexOf(closeNeedle, QUICK_COLLAB_INBOUND_OPEN_TAG.length);
+  if (closeIdx === -1) return null;
+
+  const innerLines = trimmedStart
+    .slice(QUICK_COLLAB_INBOUND_OPEN_TAG.length + 1, closeIdx)
+    .split('\n');
+  const fromLine = innerLines[0]?.trim() ?? '';
+  const toLine = innerLines[1]?.trim() ?? '';
+  const fromMatch = QC_FROM_LINE_RE.exec(fromLine);
+  const toMatch = QC_TO_LINE_RE.exec(toLine);
+  if (!fromMatch || !toMatch) return null;
+
+  const toMeta = parseQuickCollabToMeta(toMatch[2]!);
+  if (!toMeta) return null;
+
+  let hostAlias: string | undefined;
+  let hostServerId: string | undefined;
+  let hostSessionKey: string | undefined;
+  for (let i = 2; i < innerLines.length; i += 1) {
+    const line = innerLines[i]!.trim();
+    if (!line) continue;
+    const hostMatch = QC_HOST_LINE_RE.exec(line);
+    if (hostMatch) {
+      hostAlias = hostMatch[1]!.trim();
+      hostServerId = hostMatch[2]!.trim();
+      hostSessionKey = hostMatch[3]!.trim();
+    }
+  }
+
+  let cursor = closeIdx + closeNeedle.length;
+  let rosterLines: string[] | undefined;
+  let recentContextLines: string[] | undefined;
+
+  const consumeOptionalBlock = (
+    openPrefix: string,
+    closeTag: string,
+  ): string[] | undefined => {
+    const probe = trimmedStart.slice(cursor);
+    if (!probe.startsWith('\n')) return undefined;
+    const afterNl = probe.slice(1);
+    if (!afterNl.startsWith(openPrefix)) return undefined;
+    const openEnd = afterNl.indexOf('>');
+    if (openEnd === -1) return undefined;
+    const closeTagIdx = afterNl.indexOf(`\n${closeTag}`, openEnd + 1);
+    if (closeTagIdx === -1) return undefined;
+    const bodyLines = afterNl
+      .slice(openEnd + 1, closeTagIdx)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    cursor += 1 + closeTagIdx + 1 + closeTag.length;
+    return bodyLines;
+  };
+
+  // Optional <imcodes-group-roster[ ...]>...</imcodes-group-roster>
+  rosterLines = consumeOptionalBlock('<imcodes-group-roster', QUICK_COLLAB_ROSTER_CLOSE_TAG);
+
+  // Optional legacy [Contract: quick_collab_group_v1] block (ends before blank line or next XML block).
+  {
+    const probe = trimmedStart.slice(cursor);
+    if (probe.startsWith(`\n${QC_CONTRACT_HEADER_PREFIX}`)) {
+      let pos = 1;
+      const len = probe.length;
+      while (pos < len) {
+        const nl = probe.indexOf('\n', pos);
+        if (nl === -1) {
+          pos = len;
+          break;
+        }
+        const nextLine = probe.slice(nl + 1);
+        if (nextLine.startsWith('\n') || nextLine.startsWith('<imcodes-group-recent-context')) {
+          pos = nl;
+          break;
+        }
+        pos = nl + 1;
+      }
+      cursor += pos;
+    }
+  }
+
+  // Optional <imcodes-group-recent-context ...>...</imcodes-group-recent-context>
+  recentContextLines = consumeOptionalBlock('<imcodes-group-recent-context', QUICK_COLLAB_RECENT_CONTEXT_CLOSE_TAG);
+
+  // Envelope must end cleanly at EOF or blank-line separator `\n\n`.
+  const rest = trimmedStart.slice(cursor);
+  let body = '';
+  let rawEnvelope = trimmedStart.slice(0, cursor);
+  if (rest.length === 0) {
+    body = '';
+  } else if (rest.startsWith('\n\n')) {
+    body = rest.slice(2);
+  } else if (rest === '\n') {
+    body = '';
+  } else {
+    // Allow legacy single-newline separation only if no unparsed trailing wrapper follows;
+    // otherwise fail closed on malformed envelopes.
+    if (rest.startsWith('\n<imcodes-')) return null;
+    if (!rest.startsWith('\n')) return null;
+    body = rest.slice(1);
+    rawEnvelope = trimmedStart.slice(0, cursor);
+  }
+
+  return {
+    fromServerName: fromMatch[1]!.trim(),
+    fromSessionAlias: fromMatch[2]!.trim(),
+    fromServerId: fromMatch[3]!.trim(),
+    fromSessionKey: fromMatch[4]!.trim(),
+    toAlias: toMatch[1]!.trim(),
+    correlationId: toMeta.correlationId,
+    ...(toMeta.threadId ? { threadId: toMeta.threadId } : {}),
+    ...(toMeta.isAll ? { isAll: true } : {}),
+    ...(hostAlias ? { hostAlias } : {}),
+    ...(hostServerId ? { hostServerId } : {}),
+    ...(hostSessionKey ? { hostSessionKey } : {}),
+    ...(rosterLines && rosterLines.length > 0 ? { rosterLines } : {}),
+    ...(recentContextLines && recentContextLines.length > 0 ? { recentContextLines } : {}),
+    rawEnvelope,
+    body,
+  };
+}
+
+/**
+ * Format the slim inbound envelope delivered into a quick-collab target session
+ * (main or sub-session). Static mirroring instructions and
+ * `[Contract: quick_collab_group_v1]` live in the session's stable system prompt.
+ */
+export function buildQuickCollabInboundText(
+  payload: QuickCollabDeliverPayload,
+  options?: { includeRoster?: boolean },
+): string {
   const fromServer = sanitizeBannerText(payload.originServerName, payload.originServerId);
-  const fromSession = sanitizeBannerText(payload.originAlias || payload.originSessionKey, payload.originSessionKey);
+  const fromSession = sanitizeBannerText(
+    resolveQuickCollabMainSessionDisplayName(payload.originSessionKey, payload.originAlias),
+    payload.originSessionKey,
+  );
   const targetAlias = sanitizeBannerText(payload.targetAlias, payload.targetSessionKey);
   const threadTag = payload.threadId ? `, threadId=${payload.threadId}` : '';
   const allTag = payload.isAll ? ', broadcast=@all' : '';
-  const parts: string[] = [
-    '<imcodes-quick-collab-inbound>',
+  const lines: string[] = [
+    QUICK_COLLAB_INBOUND_OPEN_TAG,
     `From: ${fromServer} / ${fromSession} (serverId=${payload.originServerId}, session=${payload.originSessionKey})`,
     `To: @${targetAlias} (correlationId=${payload.correlationId}${threadTag}${allTag})`,
-    'Your final reply for this turn will be mirrored back to the origin window automatically. Answer directly and concisely; do not manually echo the same reply back unless explicitly asked.',
-    '</imcodes-quick-collab-inbound>',
   ];
-  if (payload.roster && payload.roster.length > 0 && payload.hostServerId && payload.hostSessionKey) {
+  const hasDistinctHost = Boolean(
+    payload.hostServerId
+    && payload.hostSessionKey
+    && (payload.hostServerId !== payload.originServerId || payload.hostSessionKey !== payload.originSessionKey),
+  );
+  if (hasDistinctHost) {
+    const hostAlias = sanitizeBannerText(
+      resolveQuickCollabMainSessionDisplayName(payload.hostSessionKey!, payload.hostLabel),
+      payload.hostSessionKey!,
+    );
+    lines.push(`Host: @${hostAlias} (serverId=${payload.hostServerId}, session=${payload.hostSessionKey})`);
+  }
+  lines.push(QUICK_COLLAB_INBOUND_CLOSE_TAG);
+
+  const parts: string[] = [lines.join('\n')];
+  if (
+    options?.includeRoster !== false
+    && payload.roster
+    && payload.roster.length > 0
+    && payload.hostServerId
+    && payload.hostSessionKey
+  ) {
     parts.push(
       buildQuickCollabGroupRosterPreamble(
         {
@@ -1145,7 +1442,10 @@ export function buildQuickCollabInboundText(payload: QuickCollabDeliverPayload):
           alias: payload.hostLabel ?? payload.originAlias ?? payload.hostSessionKey,
         },
         payload.roster,
-        { threadId: payload.threadId, isHost: payload.targetServerId === payload.hostServerId && payload.targetSessionKey === payload.hostSessionKey },
+        {
+          threadId: payload.threadId,
+          isHost: payload.targetServerId === payload.hostServerId && payload.targetSessionKey === payload.hostSessionKey,
+        },
       ),
     );
   }

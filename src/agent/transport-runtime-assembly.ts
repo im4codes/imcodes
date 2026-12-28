@@ -44,6 +44,7 @@ import {
   buildBrainWorkDelegationContractRef,
 } from '../daemon/supervision-prompts.js';
 import { buildAuditConvergenceContract } from '../../shared/audit-convergence.js';
+import { buildQuickCollabSystemContract } from '../../shared/quick-collab-agents.js';
 import { buildTaskPairMarkerContract, type TaskPairEngineState } from '../../shared/task-pair.js';
 import {
   CRON_CONTROL_PROTOCOL,
@@ -59,6 +60,7 @@ import {
 
 /** Stable text: rendered once, registered in every managed session's system prompt. */
 const AUDIT_CONVERGENCE_SYSTEM_CONTRACT = buildAuditConvergenceContract();
+const QUICK_COLLAB_SYSTEM_CONTRACT = buildQuickCollabSystemContract();
 // Both standalone contracts carry the canonical rule. Here REAL_DEVICE
 // already supplies it whenever the pair contract is enabled; inject it once.
 const TASK_PAIR_SYSTEM_CONTRACT = buildTaskPairMarkerContract({ nonDeveloperMode: false }).replace(SSH_TARGET_ROUTING_GUIDANCE, '');
@@ -878,6 +880,9 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   const auditConvergenceContract = input.suppressMcpMemorySearchGuidance
     ? undefined
     : AUDIT_CONVERGENCE_SYSTEM_CONTRACT;
+  const quickCollabContract = input.suppressMcpMemorySearchGuidance
+    ? undefined
+    : QUICK_COLLAB_SYSTEM_CONTRACT;
   // Execution authority is not optional MCP guidance. Keep it in the
   // provider's system/developer channel even for slash-control turns.
   const cronControlTrustedSystemClause = CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE;
@@ -952,6 +957,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     realDeviceTestingGuidance,
     auditConvergenceContract,
     taskPairContract,
+    quickCollabContract,
     memorySearchGuidance,
     byokOcuWebSearchGuidance,
     agentProgressGuidance,

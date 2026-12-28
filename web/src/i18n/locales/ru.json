@@ -7413,6 +7413,13 @@
     "thread_closed_badge": "Завершено",
     "end_discussion": "Завершить обсуждение",
     "end_discussion_done": "Обсуждение завершено.",
-    "end_discussion_error": "Не удалось завершить обсуждение."
+    "end_discussion_error": "Не удалось завершить обсуждение.",
+    "inbound_badge": "Быстрая коллаб.",
+    "inbound_aria": "Сообщение быстрой совместной работы от {{source}}",
+    "detail_to": "Кому",
+    "detail_thread_id": "ID ветки",
+    "detail_host": "Ведущий",
+    "detail_roster": "Состав группы",
+    "detail_recent_context": "Недавний контекст"
   }
 }

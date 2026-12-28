@@ -7413,6 +7413,13 @@
     "thread_closed_badge": "已结束",
     "end_discussion": "结束讨论",
     "end_discussion_done": "已结束讨论。",
-    "end_discussion_error": "结束讨论失败。"
+    "end_discussion_error": "结束讨论失败。",
+    "inbound_badge": "协作消息",
+    "inbound_aria": "来自 {{source}} 的快速协作消息",
+    "detail_to": "目标",
+    "detail_thread_id": "讨论串 ID",
+    "detail_host": "主控",
+    "detail_roster": "群成员",
+    "detail_recent_context": "近期上下文"
   }
 }

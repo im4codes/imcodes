@@ -8,7 +8,9 @@ import {
   buildQuickCollabInboundText,
   buildQuickCollabOriginMirrorBanner,
   clampUtf8Chars,
+  computeQuickCollabRosterFingerprint,
   parseQuickCollabMirrorPayload,
+  resolveQuickCollabMainSessionDisplayName,
   type QuickCollabAgentDto,
   type QuickCollabAgentsUpdatedFrame,
   type QuickCollabCandidatesResponse,
@@ -118,14 +120,45 @@ function rememberClosedThread(threadId: string): void {
 
 interface HostRosterCacheEntry {
   serverId: string;
-  hostLabel: string;
+  hostLabel?: string;
   members: QuickCollabRosterMember[];
   activeThreadId?: string;
   updatedAt: number;
 }
-// Synchronous host roster cache so host turns get <imcodes-group-roster> + contract with zero ack latency.
+// Synchronous host roster cache so host turns get <imcodes-group-roster> on init/change with zero ack latency.
 const hostRosterCache = new Map<string, HostRosterCacheEntry>();
 const hostRosterRefreshInFlight = new Set<string>();
+const MAX_ROSTER_FINGERPRINT_ENTRIES = 512;
+const lastSentHostRosterFingerprint = new Map<string, string>();
+const lastSentTargetRosterFingerprint = new Map<string, string>();
+
+function setBoundedFingerprint(map: Map<string, string>, key: string, value: string): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_ROSTER_FINGERPRINT_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function clearFingerprintsForSession(map: Map<string, string>, sessionKey: string): void {
+  const prefix = `${sessionKey}\0`;
+  for (const key of [...map.keys()]) {
+    if (key.startsWith(prefix)) map.delete(key);
+  }
+}
+
+/** Invalidate cached change-only roster fingerprints (e.g. after session restart/compaction). */
+export function invalidateQuickCollabRosterFingerprints(sessionKey?: string): void {
+  if (!sessionKey) {
+    lastSentHostRosterFingerprint.clear();
+    lastSentTargetRosterFingerprint.clear();
+    return;
+  }
+  clearFingerprintsForSession(lastSentHostRosterFingerprint, sessionKey);
+  clearFingerprintsForSession(lastSentTargetRosterFingerprint, sessionKey);
+}
 
 function pruneSeen(now: number): void {
   for (const [id, exp] of seenDeliveries) {
@@ -183,6 +216,8 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   clearOnlinePendingDrainRetryTimerForTests();
   hostRosterCache.clear();
   hostRosterRefreshInFlight.clear();
+  lastSentHostRosterFingerprint.clear();
+  lastSentTargetRosterFingerprint.clear();
   ensureQuickCollabResendRestoreHook();
 }
 
@@ -202,9 +237,12 @@ export function updateQuickCollabHostRosterCache(
   const nextActiveThreadId = entry.activeThreadId === null
     ? undefined
     : entry.activeThreadId ?? prev?.activeThreadId;
+  const rawNextLabel = entry.hostLabel ?? prev?.hostLabel;
+  const isRawKeyLabel = (v: string | undefined): boolean => !v || v === sessionKey || (!v.startsWith('deck_sub_') && /^deck_.+_brain$/.test(v));
+  const resolvedStoredLabel = isRawKeyLabel(rawNextLabel) ? undefined : rawNextLabel;
   hostRosterCache.set(sessionKey, {
     serverId: entry.serverId || prev?.serverId || '',
-    hostLabel: entry.hostLabel || prev?.hostLabel || sessionKey,
+    ...(resolvedStoredLabel ? { hostLabel: resolvedStoredLabel } : {}),
     members: nextMembers,
     ...(nextActiveThreadId ? { activeThreadId: nextActiveThreadId } : {}),
     updatedAt: now,
@@ -215,18 +253,28 @@ export function getActiveQuickCollabThreadId(sessionKey: string): string | undef
   return hostRosterCache.get(sessionKey)?.activeThreadId;
 }
 
-export function getCachedQuickCollabHostRosterPreamble(sessionKey: string): string | undefined {
+export function getCachedQuickCollabHostRosterPreamble(
+  sessionKey: string,
+  runtimeEpoch?: string,
+  displayOverride?: { label?: string | null; projectName?: string | null },
+): string | undefined {
   const entry = hostRosterCache.get(sessionKey);
   if (!entry || entry.members.length === 0 || !entry.serverId) return undefined;
-  return buildQuickCollabGroupRosterPreamble(
-    {
-      serverId: entry.serverId,
+  const hostInfo = {
+    serverId: entry.serverId,
+    sessionKey,
+    alias: resolveQuickCollabMainSessionDisplayName(
       sessionKey,
-      alias: entry.hostLabel || sessionKey,
-    },
-    entry.members,
-    { threadId: entry.activeThreadId, isHost: true },
-  );
+      displayOverride?.label ?? entry.hostLabel,
+      displayOverride?.projectName,
+    ),
+  };
+  const opts = { threadId: entry.activeThreadId, isHost: true as const };
+  const fp = computeQuickCollabRosterFingerprint(hostInfo, entry.members, opts);
+  const fpKey = `${sessionKey}\0${runtimeEpoch ?? ''}`;
+  if (lastSentHostRosterFingerprint.get(fpKey) === fp) return undefined;
+  setBoundedFingerprint(lastSentHostRosterFingerprint, fpKey, fp);
+  return buildQuickCollabGroupRosterPreamble(hostInfo, entry.members, opts);
 }
 
 /** Refresh a host window's cached group roster asynchronously (never blocks session.send). */
@@ -251,9 +299,14 @@ export async function refreshQuickCollabHostRosterCache(
         alias: a.effectiveAlias,
         online: a.online,
       }));
+    const hostRec = (deps?.getSession ?? defaultGetSession)(hostSessionKey);
     updateQuickCollabHostRosterCache(
       hostSessionKey,
-      { serverId: cred.serverId, members },
+      {
+        serverId: cred.serverId,
+        hostLabel: resolveQuickCollabMainSessionDisplayName(hostSessionKey, hostRec?.label, hostRec?.projectName),
+        members,
+      },
       (deps?.now ?? Date.now)(),
     );
     return true;
@@ -276,11 +329,12 @@ export function handleQuickCollabAgentsUpdatedFrame(
     const prev = hostRosterCache.get(frame.hostSessionKey);
     hostRosterCache.set(frame.hostSessionKey, {
       serverId: frame.hostServerId,
-      hostLabel: prev?.hostLabel ?? frame.hostSessionKey,
+      ...(prev?.hostLabel ? { hostLabel: prev.hostLabel } : {}),
       members: [],
       ...(prev?.activeThreadId ? { activeThreadId: prev.activeThreadId } : {}),
       updatedAt: (deps?.now ?? Date.now)(),
     });
+    clearFingerprintsForSession(lastSentHostRosterFingerprint, frame.hostSessionKey);
     return true;
   }
   void refreshQuickCollabHostRosterCache(frame.hostSessionKey, deps);
@@ -675,12 +729,18 @@ export async function deliverQuickCollabPayload(
     && payload.originServerId === payload.targetServerId
     && payload.originSessionKey === payload.targetSessionKey,
   );
-  if (payload.threadId && payload.hostSessionKey === target.name && payload.hostServerId === payload.targetServerId) {
+  const isTargetHost = payload.hostSessionKey === target.name && payload.hostServerId === payload.targetServerId;
+  const resolvedTargetHostLabel = resolveQuickCollabMainSessionDisplayName(
+    payload.hostSessionKey ?? target.name,
+    payload.hostLabel ?? (isTargetHost ? target.label : undefined),
+    isTargetHost ? target.projectName : undefined,
+  );
+  if (payload.threadId && isTargetHost && payload.hostServerId) {
     updateQuickCollabHostRosterCache(
       target.name,
       {
         serverId: payload.hostServerId,
-        hostLabel: payload.hostLabel ?? target.name,
+        hostLabel: resolvedTargetHostLabel,
         ...(payload.roster ? { members: payload.roster.filter((m) => !(m.serverId === payload.hostServerId && m.sessionKey === payload.hostSessionKey)) } : {}),
         activeThreadId: payload.threadId,
       },
@@ -706,7 +766,32 @@ export async function deliverQuickCollabPayload(
   }
 
   const dispatchFn = deps?.dispatchMessage ?? dispatchSessionMessage;
-  const inboundText = buildQuickCollabInboundText(payload);
+  const hasRoster = Boolean(
+    payload.roster && payload.roster.length > 0 && payload.hostServerId && payload.hostSessionKey,
+  );
+  const targetFpKey = `${target.name}\0${payload.threadId ?? ''}\0${target.runtimeEpoch ?? ''}`;
+  const targetRosterFp = hasRoster
+    ? computeQuickCollabRosterFingerprint(
+      {
+        serverId: payload.hostServerId!,
+        sessionKey: payload.hostSessionKey!,
+        alias: resolveQuickCollabMainSessionDisplayName(
+          payload.hostSessionKey!,
+          payload.hostLabel ?? payload.originAlias,
+          payload.hostSessionKey === target.name ? target.projectName : undefined,
+        ),
+      },
+      payload.roster!,
+      {
+        threadId: payload.threadId,
+        isHost: payload.targetServerId === payload.hostServerId && payload.targetSessionKey === payload.hostSessionKey,
+      },
+    )
+    : undefined;
+  const includeRoster = Boolean(
+    targetRosterFp && lastSentTargetRosterFingerprint.get(targetFpKey) !== targetRosterFp,
+  );
+  const inboundText = buildQuickCollabInboundText(payload, { includeRoster });
   let dispatchResult: SessionDispatchMessageResult | unknown;
   try {
     dispatchResult = await dispatchFn(target, inboundText, {
@@ -757,6 +842,9 @@ export async function deliverQuickCollabPayload(
   }
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
+  if (includeRoster && targetRosterFp) {
+    setBoundedFingerprint(lastSentTargetRosterFingerprint, targetFpKey, targetRosterFp);
+  }
   void postDaemonQuickCollabJson(
     '/ack',
     claimToken ? { messageId: payload.messageId, claimToken } : { messageId: payload.messageId },
@@ -793,6 +881,7 @@ export function handleQuickCollabOutboundFrame(
   const emitFn = deps?.emitTimeline ?? timelineEmitter.emit.bind(timelineEmitter);
   if (payload.originServerId && payload.originSessionKey) {
     const existing = hostRosterCache.get(payload.originSessionKey);
+    const originRec = (deps?.getSession ?? defaultGetSession)(payload.originSessionKey);
     const mergedMembers = existing?.members && existing.members.length > 0
       ? existing.members
       : payload.targets.map((t) => ({
@@ -805,6 +894,7 @@ export function handleQuickCollabOutboundFrame(
       payload.originSessionKey,
       {
         serverId: payload.originServerId,
+        hostLabel: resolveQuickCollabMainSessionDisplayName(payload.originSessionKey, originRec?.label ?? existing?.hostLabel, originRec?.projectName),
         members: mergedMembers,
         ...(payload.threadId ? { activeThreadId: payload.threadId } : {}),
       },

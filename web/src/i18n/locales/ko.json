@@ -7413,6 +7413,13 @@
     "thread_closed_badge": "종료됨",
     "end_discussion": "토론 종료",
     "end_discussion_done": "토론이 종료되었습니다.",
-    "end_discussion_error": "토론 종료에 실패했습니다."
+    "end_discussion_error": "토론 종료에 실패했습니다.",
+    "inbound_badge": "빠른 협업",
+    "inbound_aria": "{{source}}의 빠른 협업 메시지",
+    "detail_to": "대상",
+    "detail_thread_id": "스레드 ID",
+    "detail_host": "호스트",
+    "detail_roster": "그룹 구성원",
+    "detail_recent_context": "최근 맥락"
   }
 }

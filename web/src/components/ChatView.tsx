@@ -139,8 +139,10 @@ import {
 import { isInteractiveNonBlockingAskEvent, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
 import { parseCollabInboundMessage, type CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
+import { parseQuickCollabInboundMessage } from '@shared/quick-collab-agents.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { CollabMessageCard } from './CollabMessageCard.js';
+import { QuickCollabInboundCard } from './QuickCollabInboundCard.js';
 import { formatChatDateTime, resolveI18nLocale } from '../util/chat-datetime.js';
 import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
 import { findTaggedAttachmentCloseParen } from '../tagged-attachment.js';
@@ -11485,6 +11487,30 @@ const ChatEvent = memo(function ChatEvent({
           <div class={`chat-event chat-user chat-user-collab${originClass}`} data-event-id={event.eventId} data-message-origin={origin}>
             <CollabMessageCard
               message={collabMessage}
+              eventId={event.eventId}
+              ts={showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0 ? event.ts : undefined}
+              visible={visible}
+              onCollabJump={onCollabJump}
+              onPathClick={onPathClick}
+              onCloudDocClick={onCloudDocClick}
+              onRemoteDesktopClick={onRemoteDesktopClick}
+              onRemoteDesktopQuote={onRemoteDesktopQuote}
+              onUrlClick={onUrlClick}
+              onDownload={onDownload}
+              onHtmlPreview={onHtmlPreview}
+              onImagePreview={onImagePreview}
+              onOpenLocalWebPreview={onOpenLocalWebPreview}
+            />
+            {embeddedDeliverables}
+          </div>
+        );
+      }
+      const quickCollabInbound = parseQuickCollabInboundMessage(rawUserText);
+      if (quickCollabInbound) {
+        return (
+          <div class={`chat-event chat-user chat-user-collab chat-user-quick-collab-inbound${originClass}`} data-event-id={event.eventId} data-message-origin={origin}>
+            <QuickCollabInboundCard
+              message={quickCollabInbound}
               eventId={event.eventId}
               ts={showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0 ? event.ts : undefined}
               visible={visible}

@@ -7413,6 +7413,13 @@
     "thread_closed_badge": "Ended",
     "end_discussion": "End discussion",
     "end_discussion_done": "Discussion ended.",
-    "end_discussion_error": "Failed to end discussion."
+    "end_discussion_error": "Failed to end discussion.",
+    "inbound_badge": "Quick-Collab",
+    "inbound_aria": "Quick-collab message from {{source}}",
+    "detail_to": "To",
+    "detail_thread_id": "Thread ID",
+    "detail_host": "Host",
+    "detail_roster": "Group roster",
+    "detail_recent_context": "Recent context"
   }
 }

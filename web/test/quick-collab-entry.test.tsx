@@ -636,4 +636,134 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
       requireOnline: true,
     });
   });
+
+  it('renders both legacy verbose and new slim <imcodes-quick-collab-inbound> user.message events as QuickCollabInboundCard without raw XML or hijacking quoted user prose', () => {
+    const onCollabJump = vi.fn();
+    const legacyText = [
+      '<imcodes-quick-collab-inbound>',
+      'From: k1-srv / deck_cd_brain (serverId=srv-k1, session=deck_cd_brain)',
+      'To: @worker (correlationId=qcc_legacy, threadId=qct_legacy)',
+      'Your final reply for this turn will be mirrored back to the origin window automatically. Answer directly and concisely; do not manually echo the same reply back unless explicitly asked.',
+      '</imcodes-quick-collab-inbound>',
+      '<imcodes-group-roster>',
+      '- [Host] @Host: serverId=srv-k1, session=deck_cd_brain, kind=main',
+      '- @worker: serverId=srv-mini, session=deck_sub_2660573o, kind=sub, status=online',
+      '</imcodes-group-roster>',
+      '[Contract: quick_collab_group_v1]',
+      'You are in an IM.codes Quick-Collab group anchored at Host (serverId=srv-k1, session=deck_cd_brain) (threadId=qct_legacy).',
+      '- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.',
+      '- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).',
+      '- Reuse existing session_history (same server) or collab_session_history (remote server, including deck_sub_*) to inspect deeper group discussion; use quick_collab_add/quick_collab_remove to adjust helpers.',
+      '',
+      'Please verify the legacy screenshot task.',
+    ].join('\n');
+
+    const slimText = [
+      '<imcodes-quick-collab-inbound>',
+      'From: mini / HostBrain (serverId=srv-mini, session=deck_app_brain)',
+      'To: @worker (correlationId=qcc_slim, threadId=qct_slim, broadcast=@all)',
+      'Host: @RootHost (serverId=srv-root, session=deck_root_brain)',
+      '</imcodes-quick-collab-inbound>',
+      '<imcodes-group-recent-context note="read-only historical data">',
+      '- alpha: earlier finding',
+      '</imcodes-group-recent-context>',
+      '',
+      'Check the **slim** inbound body.',
+    ].join('\n');
+
+    const quotedUserText = 'Why did <imcodes-quick-collab-inbound> show up in my logs?';
+
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'ev-qc-legacy',
+        type: 'user.message',
+        ts: 1700000010000,
+        epoch: 1,
+        seq: 10,
+        source: 'daemon',
+        confidence: 'high',
+        // Intentionally NO stamped messageOrigin — simulates process-session echo!
+        payload: { text: legacyText },
+      },
+      {
+        eventId: 'ev-qc-slim',
+        type: 'user.message',
+        ts: 1700000011000,
+        epoch: 1,
+        seq: 11,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: slimText },
+      },
+      {
+        eventId: 'ev-user-quote',
+        type: 'user.message',
+        ts: 1700000012000,
+        epoch: 1,
+        seq: 12,
+        source: 'daemon',
+        confidence: 'high',
+        payload: { text: quotedUserText },
+      },
+    ];
+
+    const view = render(
+      <ChatView
+        visible
+        events={events}
+        loading={false}
+        sessionId="deck_sub_2660573o"
+        serverId="srv-mini"
+        onCollabJump={onCollabJump}
+      />,
+    );
+
+    const legacyWrapper = view.container.querySelector('[data-event-id="ev-qc-legacy"]') as HTMLElement;
+    expect(legacyWrapper.getAttribute('data-message-origin')).toBe('agent');
+    const legacyCard = legacyWrapper.querySelector('.chat-quick-collab-inbound-card') as HTMLElement;
+    expect(legacyCard).not.toBeNull();
+    const legacyBody = legacyCard.querySelector('.chat-collab-card-body') as HTMLElement;
+    expect(legacyBody.textContent).toContain('Please verify the legacy screenshot task.');
+    expect(legacyBody.textContent).not.toContain('<imcodes-quick-collab-inbound>');
+    expect(legacyBody.textContent).not.toContain('</imcodes-quick-collab-inbound>');
+    expect(legacyBody.textContent).not.toContain('<imcodes-group-roster>');
+    expect(legacyBody.textContent).not.toContain('[Contract: quick_collab_group_v1]');
+    expect(legacyBody.querySelector('a')).toBeNull();
+
+    const legacyJump = legacyCard.querySelector('.chat-collab-card-jump') as HTMLButtonElement;
+    // Visible source label must NOT leak raw deck_cd_brain; falls back to project name 'cd'.
+    expect(legacyJump.textContent).toContain('k1-srv · cd');
+    expect(legacyJump.textContent).not.toContain('deck_cd_brain');
+    fireEvent.click(legacyJump);
+    expect(onCollabJump).toHaveBeenCalledWith({
+      serverId: 'srv-k1',
+      sessionName: 'deck_cd_brain',
+      serverName: 'k1-srv',
+      requireOnline: true,
+    });
+
+    // Expand details drawer on slim card and verify structured metadata + raw envelope
+    const slimWrapper = view.container.querySelector('[data-event-id="ev-qc-slim"]') as HTMLElement;
+    expect(slimWrapper.getAttribute('data-message-origin')).toBe('agent');
+    const slimCard = slimWrapper.querySelector('.chat-quick-collab-inbound-card') as HTMLElement;
+    expect(slimCard.textContent).toContain('@all');
+    expect(slimCard.querySelector('.chat-collab-card-body')?.textContent).toContain('Check the slim inbound body.');
+
+    const toggle = slimCard.querySelector('.chat-collab-card-toggle') as HTMLButtonElement;
+    fireEvent.click(toggle);
+    const details = slimCard.querySelector('.chat-collab-card-details') as HTMLElement;
+    expect(details).not.toBeNull();
+    expect(details.textContent).toContain('srv-mini');
+    expect(details.textContent).toContain('deck_app_brain');
+    expect(details.textContent).toContain('qcc_slim');
+    expect(details.textContent).toContain('qct_slim');
+    expect(details.textContent).toContain('srv-root');
+    expect(details.textContent).toContain('earlier finding');
+    expect(details.querySelector('pre')?.textContent).toContain('<imcodes-quick-collab-inbound>');
+
+    // Ordinary user prose quoting the tag must remain a regular human user message
+    const userWrapper = view.container.querySelector('[data-event-id="ev-user-quote"]') as HTMLElement;
+    expect(userWrapper.getAttribute('data-message-origin')).toBe('user');
+    expect(userWrapper.querySelector('.chat-quick-collab-inbound-card')).toBeNull();
+  });
 });

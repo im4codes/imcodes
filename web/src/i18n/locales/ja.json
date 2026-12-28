@@ -7413,6 +7413,13 @@
     "thread_closed_badge": "終了済み",
     "end_discussion": "議論を終了",
     "end_discussion_done": "議論を終了しました。",
-    "end_discussion_error": "議論の終了に失敗しました。"
+    "end_discussion_error": "議論の終了に失敗しました。",
+    "inbound_badge": "クイック協業",
+    "inbound_aria": "{{source}} からのクイック協業メッセージ",
+    "detail_to": "宛先",
+    "detail_thread_id": "スレッド ID",
+    "detail_host": "ホスト",
+    "detail_roster": "グループメンバー",
+    "detail_recent_context": "直近の文脈"
   }
 }

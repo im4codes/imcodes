@@ -12052,6 +12052,35 @@ html.pro-unlocked .login-brand-logo {
   }
 }
 
+.chat-quick-collab-inbound-header-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.45rem;
+  min-width: 0;
+}
+.chat-quick-collab-inbound-target {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+}
+.chat-quick-collab-inbound-all {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  background: rgba(217, 119, 6, 0.18);
+  color: #fde68a;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.chat-quick-collab-inbound-card .chat-collab-card-detail-text {
+  white-space: pre-wrap;
+}
+
 /* Delegation authority badge — rendered only from the structured
    delegation-claim projection, never from assistant prose. Deliberately quiet:
    it states a fact about the turn, it is not a status banner. */

@@ -7118,7 +7118,10 @@ async function handleSendBound(
       );
   const hostGroupRosterPreamble = isControlOrVerbatimCommand
     ? undefined
-    : getCachedQuickCollabHostRosterPreamble(sessionName);
+    : getCachedQuickCollabHostRosterPreamble(sessionName, record?.runtimeEpoch, {
+        label: record?.label,
+        projectName: record?.projectName,
+      });
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;

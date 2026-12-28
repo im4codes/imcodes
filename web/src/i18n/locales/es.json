@@ -7413,6 +7413,13 @@
     "thread_closed_badge": "Finalizado",
     "end_discussion": "Finalizar discusión",
     "end_discussion_done": "Discusión finalizada.",
-    "end_discussion_error": "No se pudo finalizar la discusión."
+    "end_discussion_error": "No se pudo finalizar la discusión.",
+    "inbound_badge": "Colab rápida",
+    "inbound_aria": "Mensaje de colaboración rápida de {{source}}",
+    "detail_to": "Para",
+    "detail_thread_id": "ID de hilo",
+    "detail_host": "Anfitrión",
+    "detail_roster": "Lista del grupo",
+    "detail_recent_context": "Contexto reciente"
   }
 }

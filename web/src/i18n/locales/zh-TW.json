@@ -7413,6 +7413,13 @@
     "thread_closed_badge": "已結束",
     "end_discussion": "結束討論",
     "end_discussion_done": "已結束討論。",
-    "end_discussion_error": "結束討論失敗。"
+    "end_discussion_error": "結束討論失敗。",
+    "inbound_badge": "協作訊息",
+    "inbound_aria": "來自 {{source}} 的快速協作訊息",
+    "detail_to": "目標",
+    "detail_thread_id": "討論串 ID",
+    "detail_host": "主控",
+    "detail_roster": "群成員",
+    "detail_recent_context": "近期內容"
   }
 }
