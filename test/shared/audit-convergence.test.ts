@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AUDIT_ANTI_ROT_POLICY,
   AUDIT_BLOCKING_SEVERITIES,
   AUDIT_NON_FINDING_POLICY,
   AUDIT_DEFAULT_BLOCKING_SEVERITIES,
@@ -206,5 +207,23 @@ describe('audit convergence contract', () => {
     expect(contract.roles.auditor).toMatch(/AG \(agy-sdk\)/);
     expect(lines).toContain('Codex (codex or codex-sdk) as executor or auditor');
     expect(lines).toContain('AG (agy-sdk)');
+  });
+
+  it('includes a proportional universal anti-rot policy that protects legacy repositories', () => {
+    const raw = buildAuditConvergenceContract();
+    const contract = JSON.parse(raw);
+    expect(contract.antiRot).toEqual(AUDIT_ANTI_ROT_POLICY);
+    expect(contract.antiRot.rule).toMatch(/modularity and anti-rot proportionally/);
+    expect(contract.antiRot.rule).toMatch(/already-large host file/);
+    expect(contract.antiRot.rule).toMatch(/duplicates shared contracts/);
+    expect(contract.antiRot.severityBoundary).toMatch(/P0 only when/);
+    expect(contract.antiRot.severityBoundary).toMatch(/explicit brief acceptance criterion/);
+    expect(contract.antiRot.severityBoundary).toMatch(/repository-enforced line\/ratchet\/architecture gate/);
+    expect(contract.antiRot.severityBoundary).toMatch(/drift via duplicated shared contracts/);
+    expect(contract.antiRot.severityBoundary).toMatch(/P3 \(non-blocking follow-up, never REWORK\)/);
+    expect(contract.antiRot.legacyGuard).toMatch(/never demand unrequested big-bang refactors/);
+    expect(contract.antiRot.legacyGuard).toMatch(/never block legacy repositories solely for pre-existing file size/);
+    expect(contract.antiRot.legacyGuard).toMatch(/missing line-count ratchets/);
+    expect(contract.antiRot.legacyGuard).toMatch(/never require artificial micro-splitting/);
   });
 });
