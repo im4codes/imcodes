@@ -16,7 +16,6 @@
     "apps/pc-app/test/status-ticker.test.ts": 2723,
     "apps/pc-app/test/voice-ipc.test.ts": 4689,
     "crates/imcodes-edge/src/cli.rs": 5502,
-    "crates/imcodes-edge/src/computer_use.rs": 51085,
     "crates/imcodes-edge/src/enrollment.rs": 2079,
     "crates/imcodes-edge/src/exec.rs": 5656,
     "crates/imcodes-edge/src/external_mcp.rs": 4897,
