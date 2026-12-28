@@ -7,11 +7,12 @@ import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import type { Env } from '../src/env.js';
 import { createServer, createUser } from '../src/db/queries.js';
-import { sha256Hex } from '../src/security/crypto.js';
+import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import {
   QUICK_COLLAB_VOTE_API_PATH,
   QUICK_COLLAB_VOTE_STATUS,
+  quickCollabVoteOwnerKey,
   quickCollabVoteVoterKey,
   quickCollabVoteWakeupBatchId,
   type QuickCollabVoteRecord,
@@ -176,30 +177,54 @@ describe('quick_collab_votes migration 170 & production route concurrency (real 
     const vote = ((await createRes.json()) as { vote: QuickCollabVoteRecord }).vote;
     expect(vote.version).toBe(1);
 
-    // Same voter votes option 0, then recasts option 1 BEFORE closing vote.
-    const firstVote = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ voterSessionKey: 'deck_a_brain', optionIndex: 0, reason: 'Initial' }),
-    });
-    expect(firstVote.status).toBe(200);
-    expect(((await firstVote.json()) as { vote: QuickCollabVoteRecord }).vote.version).toBe(2);
+    const webJwt = signJwt({ sub: userId, role: 'owner', type: 'web' }, jwtKey, 3600);
+    const webHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${webJwt}`,
+    };
 
-    // Concurrent recast by Alice + closing vote by Bob through real production routes & PG row lock.
-    const [recastRes, bobRes] = await Promise.all([
+    // Web owner votes option 0, then recasts option 1 BEFORE either eligible AI votes.
+    // This leaves BOTH eligible AI voters unvoted so the concurrent cast below is 100% order-independent.
+    const ownerFirst = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: webHeaders,
+      body: JSON.stringify({ optionIndex: 0, reason: 'Initial owner' }),
+    });
+    expect(ownerFirst.status).toBe(200);
+    expect(((await ownerFirst.json()) as { vote: QuickCollabVoteRecord }).vote.version).toBe(2);
+
+    const ownerRecast = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: webHeaders,
+      body: JSON.stringify({ optionIndex: 1, reason: 'Changed mind' }),
+    });
+    expect(ownerRecast.status).toBe(200);
+    const afterOwnerRecast = ((await ownerRecast.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(afterOwnerRecast.version).toBe(3);
+    expect(afterOwnerRecast.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
+    expect(afterOwnerRecast.ballots).toHaveLength(1);
+    expect(afterOwnerRecast.ballots[0]).toMatchObject({
+      voterKey: quickCollabVoteOwnerKey(userId),
+      isHuman: true,
+      optionIndex: 1,
+      reason: 'Changed mind',
+    });
+
+    // Order-independent concurrent final two eligible AI votes through real production routes & PG row lock.
+    const [aliceRes, bobRes] = await Promise.all([
       app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ voterSessionKey: 'deck_a_brain', optionIndex: 1, reason: 'Changed mind' }),
+        body: JSON.stringify({ voterSessionKey: 'deck_a_brain', optionIndex: 1, reason: 'Hold for QA' }),
       }),
       app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ voterSessionKey: 'deck_b_brain', optionIndex: 1, reason: 'Agree to hold' }),
+        body: JSON.stringify({ voterSessionKey: 'deck_b_brain', optionIndex: 0, reason: 'Ship now' }),
       }),
     ]);
-    expect([recastRes.status, bobRes.status].sort()).toEqual([200, 200].sort());
-    expect(sawForUpdateCastLock).toBeGreaterThanOrEqual(3);
+    expect([aliceRes.status, bobRes.status]).toEqual([200, 200]);
+    expect(sawForUpdateCastLock).toBe(4);
 
     const statusRes = await app.request(
       `${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}?sessionKey=deck_host_brain`,
@@ -208,11 +233,15 @@ describe('quick_collab_votes migration 170 & production route concurrency (real 
     expect(statusRes.status).toBe(200);
     const finalVote = ((await statusRes.json()) as { vote: QuickCollabVoteRecord }).vote;
     expect(finalVote.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
-    expect(finalVote.version).toBe(4);
-    expect(finalVote.ballots).toHaveLength(2);
-    expect(finalVote.tally.totalVotes).toBe(2);
-    const aliceBallot = finalVote.ballots.find((b) => b.voterKey === quickCollabVoteVoterKey(serverId, 'deck_a_brain'));
-    expect(aliceBallot).toMatchObject({ optionIndex: 1, reason: 'Changed mind' });
+    expect(finalVote.version).toBe(5);
+    expect(finalVote.ballots).toHaveLength(3);
+    expect(finalVote.tally.totalVotes).toBe(3);
+    expect(finalVote.ballots.find((b) => b.voterKey === quickCollabVoteOwnerKey(userId)))
+      .toMatchObject({ optionIndex: 1, reason: 'Changed mind', isHuman: true });
+    expect(finalVote.ballots.find((b) => b.voterKey === quickCollabVoteVoterKey(serverId, 'deck_a_brain')))
+      .toMatchObject({ optionIndex: 1, reason: 'Hold for QA', isHuman: false });
+    expect(finalVote.ballots.find((b) => b.voterKey === quickCollabVoteVoterKey(serverId, 'deck_b_brain')))
+      .toMatchObject({ optionIndex: 0, reason: 'Ship now', isHuman: false });
     expect(finalVote.winnerIndex).toBe(1);
 
     const wakeupRows = await db.query<{ id: string }>(
