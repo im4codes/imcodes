@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 import { join } from 'node:path';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -385,7 +385,7 @@ describe('ChatView — collapsed quoted user messages', () => {
 
   it('keeps quote card styles overflow-safe, copy-ignored, and defines translations in all 7 locales', async () => {
     const cssPath = join(__dirname, '..', '..', 'src', 'styles.css');
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
     expect(css).toMatch(/\.chat-user-quote-card\s*\{[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;/);
     expect(css).toMatch(/\.chat-user-quote-preview\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/);
     expect(css).toMatch(/\.chat-user-quote-toggle[\s\S]*?user-select:\s*none;/);

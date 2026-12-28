@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { createPortal } from 'preact/compat';
@@ -118,6 +117,7 @@ import {
   setupAppShellAfterEach,
   setupKeyboardShortcutsBeforeEach,
 } from './helpers/app-shell-harness.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const {
   apiFetchMock,
@@ -2504,7 +2504,7 @@ describe('App shell keyboard shortcuts (touch nav, deep links, Pro & splash)', (
         expect(mobileBrandGroup?.parentElement).toBe(header);
         expect(mobileProBtn.previousElementSibling?.textContent?.trim()).toBe('IM.codes');
         expect(mobileBrandGroup?.nextElementSibling?.classList.contains('mobile-sidebar-actions')).toBe(true);
-        const css = readFileSync(process.cwd().split(/[\\/]/).pop() === 'web' ? 'src/styles.css' : 'web/src/styles.css', 'utf8');
+        const css = readStylesheetWithImports(process.cwd().split(/[\\/]/).pop() === 'web' ? 'src/styles.css' : 'web/src/styles.css');
         expect(css).toContain('.mobile-sidebar-brand-group,\n.sidebar-brand-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; white-space: nowrap; }');
 
         const overlay = mobileProBtn.closest('.mobile-sidebar-overlay');

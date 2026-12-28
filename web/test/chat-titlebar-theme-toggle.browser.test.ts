@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '../../shared/theme.js';
 import { TASK_PAIR_TIMELINE_EVENT } from '../../shared/task-pair.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chromium): string | null {
   const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
@@ -49,8 +50,8 @@ describe('ChatView titlebar theme toggle & branch chip narrow-width layout in Ch
     const webRoot = resolve(here, '..');
     const sharedDir = resolve(webRoot, '../shared');
 
-    const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(webRoot, 'src/styles-light.css'));
     const enLocale = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/en.json'), 'utf8')) as {
       deliverables: Record<string, string>;
       common: Record<string, string>;

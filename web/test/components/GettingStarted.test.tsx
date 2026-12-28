@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/preact';
@@ -27,6 +26,7 @@ vi.mock('../../src/api.js', () => ({
 
 import { GettingStarted } from '../../src/components/GettingStarted.js';
 import { CLIENT_DOWNLOAD_PATHS } from '../../src/client-downloads.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 describe('GettingStarted and shared bind command contract', () => {
   beforeEach(() => {
@@ -330,7 +330,7 @@ describe('GettingStarted and shared bind command contract', () => {
   });
 
   it('defines wrap-safe CSS rules for narrow mobile viewports', () => {
-    const css = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     expect(css).toMatch(/\.api-key-banner-code\s*\{[^}]*overflow-wrap:\s*anywhere/s);
     expect(css).toMatch(/\.daemon-guide-desktop-links\s*\{[^}]*flex-wrap:\s*wrap/s);
     expect(css).toMatch(/\.daemon-guide-download-link\s*\{[^}]*max-width:\s*100%/s);

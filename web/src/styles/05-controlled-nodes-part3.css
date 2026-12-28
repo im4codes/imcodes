@@ -1,0 +1,1090 @@
+/* Each OS gets both routes, labelled. The label is what makes "run as
+   administrator" attach to the right one -- it is the elevated terminal that
+   matters for the pasted command, and the launch method for the file. */
+.controlled-nodes-usage-route {
+  display: block;
+  margin-top: 4px;
+  color: #9fc2da;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.controlled-nodes-usage-route em {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 7px;
+  border: 1px solid rgba(125, 211, 252, 0.24);
+  border-radius: 999px;
+  color: #a5f3fc;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 750;
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
+
+.controlled-nodes-role-tag {
+  padding: 2px 8px;
+  border: 1px solid rgba(125, 211, 252, 0.2);
+  border-radius: 999px;
+  color: #8fb4d0;
+  font-size: 10.5px;
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
+
+.controlled-nodes-downloads {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  gap: 10px;
+}
+.controlled-nodes-auto-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+}
+.controlled-nodes-auto-group-label {
+  color: #f1f5f9;
+  font-size: 12px;
+  font-weight: 600;
+}
+.controlled-nodes-auto-group-select {
+  min-width: 180px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 5px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 7px;
+  background: var(--nd-bg, #080b10);
+  color: #f1f5f9;
+  font-size: 12px;
+}
+.controlled-nodes-auto-group-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  border-color: rgba(100, 116, 139, 0.25);
+  color: #94a3b8;
+}
+.controlled-nodes-auto-group-status {
+  display: flex;
+  flex: 1 1 240px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+}
+.controlled-nodes-auto-group-hint {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.controlled-nodes-auto-group-hint.is-pending {
+  color: #cbd5e1;
+}
+.controlled-nodes-auto-group-enable {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid rgba(34, 211, 238, 0.35);
+  border-radius: 7px;
+  background: rgba(8, 145, 178, 0.22);
+  color: #a5f3fc;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.controlled-nodes-auto-group-enable:hover:not(:disabled) {
+  border-color: rgba(34, 211, 238, 0.58);
+  background: rgba(8, 145, 178, 0.34);
+}
+.controlled-nodes-auto-group-enable:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.controlled-nodes-auto-group-error {
+  flex: 1 1 100%;
+  min-width: 0;
+  color: #fca5a5;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.controlled-nodes-stale-links {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  border-radius: 9px;
+  background: rgba(245, 158, 11, 0.06);
+}
+.controlled-nodes-stale-links-title {
+  margin: 0 0 8px;
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 600;
+}
+.controlled-nodes-stale-links-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.controlled-nodes-stale-link-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.controlled-nodes-stale-link-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+.controlled-nodes-revoke-stale-link-btn {
+  padding: 5px 10px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  border-radius: 7px;
+  background: rgba(127, 29, 29, 0.28);
+  color: #fecaca;
+  font-size: 12px;
+  cursor: pointer;
+}
+.controlled-nodes-revoke-stale-link-btn.is-armed,
+.controlled-nodes-revoke-stale-link-btn:hover:not(:disabled) {
+  border-color: rgba(251, 113, 133, 0.65);
+  background: rgba(153, 27, 27, 0.45);
+  color: #ffe4e6;
+}
+.controlled-nodes-revoke-stale-link-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.controlled-nodes-download-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 142px;
+  overflow: hidden;
+  padding: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(24, 28, 36, 0.92), rgba(14, 17, 22, 0.96));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.controlled-nodes-download-item::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 20%;
+  right: 20%;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(34, 211, 238, 0.55), transparent);
+}
+.controlled-nodes-download-item.is-mac::before { background: linear-gradient(90deg, transparent, rgba(167, 139, 250, 0.68), transparent); }
+.controlled-nodes-download-item.is-linux::before { background: linear-gradient(90deg, transparent, rgba(52, 211, 153, 0.62), transparent); }
+.controlled-nodes-platform {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-bottom: 13px;
+}
+.controlled-nodes-platform-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(34, 211, 238, 0.24);
+  border-radius: 9px;
+  background: rgba(8, 145, 178, 0.1);
+  color: #67e8f9;
+  font-size: 18px;
+  box-shadow: 0 0 15px rgba(34, 211, 238, 0.08);
+}
+.controlled-nodes-download-item.is-mac .controlled-nodes-platform-glyph {
+  border-color: rgba(167, 139, 250, 0.26);
+  background: rgba(124, 58, 237, 0.1);
+  color: #c4b5fd;
+  box-shadow: 0 0 15px rgba(167, 139, 250, 0.08);
+}
+.controlled-nodes-download-item.is-linux .controlled-nodes-platform-glyph {
+  border-color: rgba(52, 211, 153, 0.24);
+  background: rgba(5, 150, 105, 0.09);
+  color: #6ee7b7;
+  box-shadow: 0 0 15px rgba(52, 211, 153, 0.07);
+}
+.controlled-nodes-platform-copy { min-width: 0; }
+.controlled-nodes-platform-copy strong {
+  display: block;
+  color: #e2e8f0;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+}
+.controlled-nodes-artifact-meta {
+  display: block;
+  overflow: hidden;
+  margin-top: 4px;
+  color: #64748b;
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.controlled-nodes-edition-badge {
+  display: inline-block;
+  margin-top: 5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.3;
+  font-weight: 600;
+}
+.controlled-nodes-edition-badge.is-rd {
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(8, 145, 178, 0.16);
+  color: #a5f3fc;
+}
+.controlled-nodes-edition-badge.is-headless {
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: rgba(51, 65, 85, 0.35);
+  color: #cbd5e1;
+}
+.controlled-nodes-edition-badge.is-aikvm {
+  border: 1px solid rgba(52, 211, 153, 0.38);
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+.controlled-nodes-edition-hint {
+  display: block;
+  margin-top: 4px;
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.daemon-rd-setup-target-label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.daemon-rd-setup-target-label .controlled-nodes-edition-badge {
+  margin-top: 0;
+}
+.controlled-nodes-linux-edition {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.controlled-nodes-linux-edition-toggle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  background: rgba(12, 15, 21, 0.82);
+}
+.controlled-nodes-linux-edition-btn {
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  font: 600 10px/1.3 var(--imcodes-app-font-family);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.controlled-nodes-linux-edition-btn:hover {
+  color: #e2e8f0;
+}
+.controlled-nodes-linux-edition-btn.is-active {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(6, 78, 59, 0.45);
+  color: #a7f3d0;
+}
+.controlled-nodes-linux-edition-desc {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 10px;
+  line-height: 1.4;
+}
+/*
+ * Artifact actions share one grid. The container owns the width and push-to-
+ * bottom that the download button used to own alone; leaving `width:100%` and
+ * `margin-top:auto` on the button itself would force the pair to stack.
+ */
+.controlled-nodes-download-actions {
+  display: grid;
+  /* Download spans the primary row; copy actions share the second row and
+     explicit revocation spans the third, keeping narrow cards readable. */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+  margin-top: auto;
+}
+.controlled-nodes-download-actions > .controlled-nodes-download-btn {
+  grid-column: 1 / -1;
+}
+.controlled-nodes-download-actions > .controlled-nodes-revoke-link-btn {
+  grid-column: 1 / -1;
+}
+.controlled-nodes-download-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 7px 9px 7px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.11), rgba(255, 255, 255, 0.05));
+  color: #e2e8f0;
+  font: 650 10px/1.3 var(--imcodes-app-font-family);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s, background 0.16s, color 0.16s, box-shadow 0.16s, transform 0.16s;
+}
+.controlled-nodes-download-btn:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.18), rgba(255, 255, 255, 0.08));
+  color: #fff;
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.13);
+  transform: translateY(-1px);
+}
+.controlled-nodes-download-btn:disabled { cursor: wait; opacity: 0.58; }
+.controlled-nodes-download-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #7dd3fc;
+  font-size: 14px;
+}
+/* Secondary to the download button: visibly not the primary action. */
+.controlled-nodes-copy-link-btn,
+.controlled-nodes-copy-command-btn,
+.controlled-nodes-revoke-link-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 9px;
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.045);
+  color: #cbd5e1;
+  font: 600 10px/1.3 var(--imcodes-app-font-family);
+  text-align: center;
+  cursor: pointer;
+}
+.controlled-nodes-copy-link-btn:hover:not(:disabled),
+.controlled-nodes-copy-command-btn:hover:not(:disabled),
+.controlled-nodes-revoke-link-btn:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.34);
+  background: rgba(255, 255, 255, 0.10);
+  color: #fff;
+}
+.controlled-nodes-copy-link-btn:disabled,
+.controlled-nodes-copy-command-btn:disabled,
+.controlled-nodes-revoke-link-btn:disabled { cursor: wait; opacity: 0.58; }
+
+
+
+.controlled-nodes-revoke-link-btn {
+  border-color: rgba(251, 113, 133, 0.28);
+  color: #fecdd3;
+}
+.controlled-nodes-revoke-link-btn.is-armed,
+.controlled-nodes-revoke-link-btn:hover:not(:disabled) {
+  border-color: rgba(251, 113, 133, 0.58);
+  background: rgba(127, 29, 29, 0.2);
+  color: #ffe4e6;
+}
+@media (max-width: 420px) {
+  .controlled-nodes-download-actions { grid-template-columns: minmax(0, 1fr); }
+}
+.controlled-nodes-ticket-expiry {
+  display: block;
+  margin-top: 8px;
+  color: #5eead4;
+  font-size: 8px;
+  line-height: 1.35;
+}
+.controlled-nodes-win-notice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  margin-top: 11px;
+  padding: 11px 13px;
+  border: 1px solid rgba(251, 191, 36, 0.28);
+  border-left: 3px solid rgba(251, 191, 36, 0.72);
+  border-radius: 9px;
+  background: rgba(120, 53, 15, 0.16);
+}
+.controlled-nodes-win-notice-tag {
+  justify-self: start;
+  padding: 2px 9px;
+  border: 1px solid rgba(251, 191, 36, 0.38);
+  border-radius: 999px;
+  background: rgba(180, 83, 9, 0.24);
+  color: #fde68a;
+  font-size: 10.5px;
+  font-weight: 750;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+.controlled-nodes-win-notice p {
+  margin: 0;
+  color: #fef3c7;
+  font-size: 12px;
+  line-height: 1.65;
+}
+@media (max-width: 640px) {
+  .controlled-nodes-win-notice {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+}
+.controlled-nodes-usage {
+  display: grid;
+  /* Four steps forced into three columns left one orphaned on a second row and
+     every cell too narrow to read. Let the count decide the columns. */
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 9px;
+  counter-reset: controlled-node-step;
+}
+.controlled-nodes-usage li {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 12px 13px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+}
+.controlled-nodes-usage li > span {
+  color: #22d3ee;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.7;
+}
+.controlled-nodes-usage p {
+  margin: 0;
+  color: #a8bed2;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.controlled-nodes-usage-os {
+  display: grid;
+  gap: 6px;
+  margin-top: 10px;
+}
+/* One card per OS, and inside it one full-width row per install route. The
+   previous layout dropped both routes into a 64px grid column, so the text
+   wrapped at about a dozen characters and read as a vertical ribbon. */
+.controlled-nodes-usage-os li {
+  display: grid;
+  gap: 8px;
+  padding: 13px 15px;
+  border: 1px solid rgba(167, 139, 250, 0.2);
+  border-left-width: 3px;
+  border-radius: 10px;
+  background: linear-gradient(100deg, rgba(124, 58, 237, 0.09), rgba(255, 255, 255, 0.03) 70%);
+}
+
+.controlled-nodes-usage-os-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.controlled-nodes-usage-os-glyph {
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.85;
+}
+
+.controlled-nodes-usage-os strong {
+  color: #ddd6fe;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+
+/* The tag column is fixed so both routes line up; the text takes the rest and
+   is sized to be read, not squinted at. */
+.controlled-nodes-usage-route {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  align-items: start;
+  gap: 11px;
+}
+
+.controlled-nodes-usage-route p {
+  margin: 0;
+  color: #b6cbdd;
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+
+.controlled-nodes-usage-route-tag {
+  justify-self: start;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 750;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+/* The two routes are told apart by colour as well as by label: the pasted
+   command needs an already-elevated terminal, the file needs the launch itself
+   to elevate, and confusing them is the most common way an install fails. */
+.controlled-nodes-usage-route.is-command .controlled-nodes-usage-route-tag {
+  border: 1px solid rgba(34, 211, 238, 0.4);
+  background: rgba(8, 145, 178, 0.2);
+  color: #a5f3fc;
+}
+
+.controlled-nodes-usage-route.is-download .controlled-nodes-usage-route-tag {
+  border: 1px solid rgba(167, 139, 250, 0.4);
+  background: rgba(124, 58, 237, 0.2);
+  color: #ddd6fe;
+}
+
+@media (max-width: 640px) {
+  .controlled-nodes-usage-route {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+}
+
+.controlled-nodes-muted,
+.controlled-nodes-error,
+.verification-machines-error {
+  margin: 9px 0;
+  padding: 9px 11px;
+  border-radius: 7px;
+  font-size: 10px;
+  line-height: 1.45;
+}
+.controlled-nodes-muted {
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.035);
+  color: #94a3b8;
+}
+.controlled-nodes-error,
+.verification-machines-error {
+  border: 1px solid rgba(248, 113, 113, 0.24);
+  background: rgba(127, 29, 29, 0.13);
+  color: #fca5a5;
+  box-shadow: inset 2px 0 0 rgba(248, 113, 113, 0.5);
+}
+
+@media (max-width: 640px) {
+  .controlled-nodes-panel {
+    padding: 8px 10px calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+  .controlled-nodes-hero {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 8px;
+    padding: 10px 12px;
+    border-radius: 11px;
+  }
+  .controlled-nodes-kicker {
+    margin-bottom: 2px;
+    font-size: 8px;
+    letter-spacing: 0.14em;
+  }
+  .controlled-nodes-hero h2 {
+    font-size: 17px;
+    line-height: 1.15;
+  }
+  .controlled-nodes-metrics { width: 100%; min-width: 0; border-radius: 8px; }
+  .controlled-nodes-metric {
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 7px;
+  }
+  .controlled-nodes-metric strong { font-size: 14px; }
+  .controlled-nodes-metric span { margin-top: 0; font-size: 10px; }
+  .controlled-nodes-tabs {
+    gap: 4px;
+    padding: 3px;
+    margin-bottom: 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .controlled-nodes-tabs::-webkit-scrollbar { display: none; }
+  .controlled-nodes-tab {
+    flex: 1 0 auto;
+    min-height: 30px;
+    padding: 5px 9px;
+    font-size: 11.5px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  .controlled-nodes-section { margin-top: 0; padding: 10px; border-radius: 11px; }
+  .controlled-nodes-auto-group {
+    align-items: stretch;
+  }
+  .controlled-nodes-auto-group-select,
+  .controlled-nodes-auto-group-status {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .controlled-nodes-machine-list { gap: 8px; }
+  .controlled-nodes-machine-row {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+    gap: 7px;
+    padding: 10px 10px 10px 12px;
+    border-radius: 10px;
+  }
+  .controlled-nodes-machine-heading { gap: 6px; }
+  .controlled-nodes-machine-heading strong { font-size: 13.5px; }
+  .controlled-nodes-machine-meta { gap: 4px 6px; margin-top: 3px; font-size: 10.5px; }
+  /* Compact single-line header toolbar on phone width: keep heading concise and
+     prevent the trailing refresh button from stretching onto its own full row. */
+  .controlled-nodes-machines-header { flex-wrap: wrap; row-gap: 6px; margin-bottom: 8px; }
+  .controlled-nodes-machines-header .controlled-nodes-section-heading { flex: 1 1 100%; }
+  .controlled-nodes-machines-actions { width: 100%; flex-wrap: nowrap; gap: 5px; }
+  .controlled-nodes-machines-actions > button {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    min-height: 28px;
+    padding: 4px 8px;
+    gap: 4px;
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .controlled-nodes-machines-actions > .controlled-nodes-wall { flex: 1 1 auto; }
+  .controlled-nodes-machines-actions > .controlled-nodes-refresh { flex: 0 0 auto; padding-inline: 8px; }
+  .controlled-nodes-panel .controlled-nodes-group-filter {
+    flex-wrap: nowrap;
+    gap: 5px;
+    padding-top: 0;
+    margin-bottom: 7px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .controlled-nodes-panel .controlled-nodes-group-filter::-webkit-scrollbar { display: none; }
+  .controlled-nodes-panel .controlled-nodes-group-filter .controlled-nodes-team-chip {
+    flex: 0 0 auto;
+    min-height: 25px;
+    padding: 2px 8px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions { justify-content: flex-end; }
+  .controlled-nodes-machine-actions button { min-height: 30px; }
+  .controlled-nodes-control-toggle {
+    flex: 0 0 auto;
+    min-height: 30px;
+    padding: 4px 7px !important;
+    font-size: 11px !important;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-owner {
+    display: flex;
+    flex-flow: row nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .controlled-nodes-machine-actions.is-mobile > .controlled-nodes-remote-desktop:not(.is-permission-required) {
+    flex: 0 0 auto;
+    width: 30px;
+    min-width: 30px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-owner > .controlled-nodes-remote-desktop.is-permission-required {
+    flex: 1 1 84px;
+    min-width: 84px;
+    padding-inline: 8px;
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-upgrade > .controlled-nodes-compact-label,
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-install-worker > .controlled-nodes-compact-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-upgrade,
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-install-worker {
+    position: relative;
+    flex: 0 0 auto;
+    width: 30px;
+    min-width: 30px;
+    padding: 0;
+    display: inline-grid;
+    place-items: center;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-upgrade::before {
+    content: '↻';
+    font-size: 13px;
+    line-height: 1;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-install-worker::before {
+    content: '⬇';
+    font-size: 13px;
+    line-height: 1;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle {
+    flex: 0 1 auto;
+    min-width: 0;
+    padding: 4px 7px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track) {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-participant,
+  .controlled-nodes-machine-actions.is-mobile.is-viewer {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: flex-start;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-remote-desktop.is-permission-required {
+    flex: 0 0 auto;
+    width: auto;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-participant > .controlled-nodes-muted,
+  .controlled-nodes-machine-actions.is-mobile.is-viewer > .controlled-nodes-muted {
+    flex: 0 0 auto;
+    margin: 0;
+    padding: 5px 8px;
+    white-space: nowrap;
+  }
+  .controlled-nodes-mobile-menu-trigger {
+    flex: 0 0 auto;
+    display: inline-grid;
+    place-items: center;
+    width: 30px;
+    min-width: 30px;
+    height: 30px;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.07);
+    color: #e2e8f0;
+    font-size: 17px;
+    line-height: 1;
+  }
+  .controlled-nodes-mobile-menu-trigger[aria-expanded="true"] {
+    border-color: rgba(103, 232, 249, 0.72);
+    background: rgba(8, 145, 178, 0.24);
+    color: #ecfeff;
+    box-shadow: 0 0 15px rgba(34, 211, 238, 0.12);
+  }
+  .controlled-nodes-mobile-menu-panel.is-mobile {
+    width: min(272px, calc(100vw - 32px));
+    max-width: calc(100vw - 32px);
+    padding: 6px;
+  }
+  .controlled-nodes-mobile-menu-panel > button {
+    width: 100%;
+    min-height: 34px;
+    justify-content: flex-start;
+    padding-inline: 10px;
+    text-align: left;
+  }
+  .controlled-nodes-mobile-menu-panel > .controlled-nodes-rename {
+    display: flex;
+    gap: 8px;
+  }
+  .controlled-nodes-mobile-menu-panel .controlled-nodes-mobile-action-label { display: inline; }
+  .controlled-nodes-mobile-menu-panel > .controlled-nodes-auto-unlock-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 5px;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .controlled-nodes-mobile-menu-panel > .controlled-nodes-auto-unlock-form input {
+    width: 100%;
+    min-width: 0;
+  }
+  .controlled-nodes-filter-bar {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .controlled-nodes-search-wrap {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: none;
+  }
+  .controlled-nodes-search-input {
+    min-height: 30px;
+    padding: 4px 26px 4px 26px;
+    font-size: 11.5px;
+  }
+  .controlled-nodes-online-filter {
+    flex: 0 0 auto;
+    width: auto;
+    max-width: 100%;
+  }
+  .controlled-nodes-filter-pill {
+    flex: 0 0 auto;
+    gap: 4px;
+    min-height: 26px;
+    padding: 4px 7px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .controlled-nodes-exec-toggle { flex: 0 0 auto; justify-content: center; }
+  .controlled-nodes-revoke { flex: 0 0 auto; }
+  .controlled-nodes-downloads { grid-template-columns: minmax(0, 1fr); }
+  .controlled-nodes-download-item { min-height: 134px; }
+  .controlled-nodes-usage { grid-template-columns: minmax(0, 1fr); }
+  /* No column template here. This line used to set 58px + 1fr, a leftover of
+     the layout the base rule replaced: a card holds three children -- the OS
+     name and two install routes -- so the second route wrapped onto a new row
+     and landed in the 58px column, one or two characters per line, while the
+     OS name overlapped the first route's text. One column stacks them. */
+}
+
+@media (max-width: 480px) {
+  .controlled-nodes-machine-actions.is-mobile.is-owner:has(.controlled-nodes-remote-desktop) .controlled-nodes-exec-toggle {
+    position: relative;
+    flex: 0 0 auto;
+    padding: 4px 6px;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-owner:has(.controlled-nodes-remote-desktop) .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 380px) {
+  .controlled-nodes-kicker { font-size: 8px; letter-spacing: 0.12em; }
+  .controlled-nodes-machines-header { align-items: flex-start; }
+  .controlled-nodes-machines-header .controlled-nodes-section-heading::after { display: none; }
+  .controlled-nodes-machines-actions { flex-wrap: wrap; }
+  .controlled-nodes-machines-actions > button { flex: 1 1 auto; }
+  .controlled-nodes-machines-actions > .controlled-nodes-refresh { flex: 0 0 auto; padding-inline: 8px; }
+  .controlled-nodes-machine-heading { align-items: flex-start; flex-direction: column; gap: 5px; }
+  .controlled-nodes-machine-actions.is-mobile.is-owner {
+    flex-flow: row nowrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle {
+    position: relative;
+    flex: 0 0 auto;
+    max-width: none;
+    padding: 4px 6px;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-exec-toggle > span:not(.controlled-nodes-toggle-track),
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-control-toggle > .controlled-nodes-compact-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-control-toggle {
+    position: relative;
+    padding: 4px 6px !important;
+    gap: 3px;
+  }
+  .controlled-nodes-machine-actions.is-mobile .controlled-nodes-control-toggle::before {
+    content: '⚙';
+    font-size: 12px;
+    line-height: 1;
+  }
+  .controlled-nodes-machine-actions.is-mobile.is-participant,
+  .controlled-nodes-machine-actions.is-mobile.is-viewer {
+    flex-direction: row;
+  }
+  .controlled-nodes-mobile-menu-panel > .controlled-nodes-auto-unlock-form {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .controlled-nodes-mobile-menu-panel > .controlled-nodes-auto-unlock-form button:last-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .controlled-nodes-kicker-signal,
+  .controlled-nodes-empty-radar i,
+  .controlled-nodes-refresh-icon.is-spinning { animation: none; }
+  .controlled-nodes-machine-row,
+  .controlled-nodes-download-btn { transition: none; }
+}
+
+/* Shared Context management gets the same compact sci-fi chrome as the rest of the app. */
+.shared-context-floating-panel {
+  background: linear-gradient(180deg, #08111d 0%, #090e19 100%) !important;
+  border-color: rgba(34,211,238,0.24) !important;
+  box-shadow: 0 18px 48px rgba(0,0,0,0.48), 0 0 34px rgba(34,211,238,0.12) !important;
+}
+.shared-context-floating-panel .floating-panel-safe-area,
+.shared-context-floating-panel .floating-panel-titlebar {
+  background: linear-gradient(180deg, rgba(13,20,35,0.98), rgba(8,13,22,0.96)) !important;
+}
+.shared-context-floating-panel .floating-panel-titlebar {
+  border-bottom: 1px solid rgba(34,211,238,0.22) !important;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.04), 0 1px 18px rgba(34,211,238,0.08);
+}
+.shared-context-floating-panel .floating-panel-content {
+  background: #08111d !important;
+}
+.shared-context-shell-tech {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(34,211,238,0.42) transparent;
+}
+.shared-context-shell-tech::-webkit-scrollbar { width: 6px; }
+.shared-context-shell-tech::-webkit-scrollbar-track { background: transparent; }
+.shared-context-shell-tech::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, rgba(34,211,238,0.44), rgba(124,58,237,0.34));
+  border-radius: 999px;
+}
+.shared-context-shell-tech::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg, transparent, rgba(34,211,238,0.12), transparent) 0 0 / 100% 1px no-repeat,
+    radial-gradient(circle at 50% 0%, rgba(34,211,238,0.12), transparent 46%);
+  opacity: 0.8;
+  z-index: 0;
+}
+.shared-context-shell-tech > * {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+}
+.shared-context-hero-tech {
+  position: relative;
+}
+.shared-context-hero-tech::before {
+  content: '';
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(103,232,249,0.72), rgba(168,85,247,0.52), transparent);
+  pointer-events: none;
+}
+.shared-context-tabbar-tech {
+  position: relative;
+}
+.shared-context-tabbar-tech::before {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(34,211,238,0.52), transparent);
+  pointer-events: none;
+}
+.shared-context-tab-tech:hover {
+  color: #e0f2fe !important;
+  border-color: rgba(34,211,238,0.36) !important;
+  background: rgba(8,145,178,0.16) !important;
+  box-shadow: 0 0 14px rgba(34,211,238,0.10) !important;
+}
+.shared-context-tab-tech.is-active {
+  text-shadow: 0 0 10px rgba(34,211,238,0.24);
+}
+.shared-context-shell-tech input:focus,
+.shared-context-shell-tech select:focus,
+.shared-context-shell-tech textarea:focus {
+  border-color: rgba(34,211,238,0.70) !important;
+  box-shadow: 0 0 0 1px rgba(34,211,238,0.24), 0 0 18px rgba(34,211,238,0.13), inset 0 1px 0 rgba(255,255,255,0.06) !important;
+}
+.shared-context-shell-tech button:not(:disabled):hover {
+  border-color: rgba(34,211,238,0.44) !important;
+  filter: brightness(1.06);
+}
+.shared-context-shell-tech .capabilities-panel {
+  padding: 12px 14px;
+  margin: 0;
+  border-radius: 10px;
+}
+
+/* Mobile responsive */
+@media (max-width: 640px) {
+  .sidebar { display: none; }
+  /* NOTE: do NOT add `padding-top: env(safe-area-inset-top)` on `.main`
+     here. `.layout` already sets `margin-top: env(safe-area-inset-top)`
+     AND `height: calc(100dvh - env(safe-area-inset-top))` at the root
+     level — stacking another inset on `.main` causes a double-gap that
+     shows up as ~80-100px of black space under the iOS status bar on
+     iPhone X+ devices. Regression landed in commit 6f9a5e0 and reverted
+     here. */
+  /* Keep server selection above sub-session windows (6000), but below
+     full-screen mobile panels (7000+) and system dialogs (9999+). */
+  .mobile-server-bar { display: flex; }
+  .mobile-sidebar-toggle { display: block; }
+  .controls { padding: 5px 6px; gap: 4px; }
+  .controls-input { font-size: 16px; -webkit-touch-callout: none; } /* prevent iOS zoom & long-press callout */
+  .btn { padding: 7px 8px; font-size: 13px; }
+  .p2p-settings-btn { gap: 0; padding: 6px 6px; min-width: auto; }
+  .p2p-settings-label { display: none; }
+}
+

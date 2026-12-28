@@ -21,6 +21,7 @@ import { GettingStarted } from '../src/components/GettingStarted.js';
 import { LinuxDesktopManualInstallDialog } from '../src/components/LinuxDesktopManualInstallDialog.js';
 import { TaskCard } from '../src/components/TaskCard.js';
 import { P2pChainStatus } from '../src/components/P2pChainStatus.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const WEB_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -42,8 +43,8 @@ describe('inline theme tokens and dark-mode fallback preservation', () => {
   });
 
   it('uses only declared CSS custom properties in TSX files and keeps dark :root tokens non-conflicting', () => {
-    const darkCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles.css'), 'utf8');
-    const lightCss = fs.readFileSync(path.join(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+    const darkCss = readStylesheetWithImports(path.join(WEB_ROOT, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(path.join(WEB_ROOT, 'src/styles-light.css'));
 
     const rootVars = new Map<string, string>();
     const rootBlock = darkCss.match(/:root\s*\{([\s\S]*?)\}/);

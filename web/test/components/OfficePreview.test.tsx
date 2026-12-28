@@ -6,7 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 const i18nMockState = vi.hoisted(() => ({
   overrides: null as Record<string, string> | null,
 }));
@@ -1054,7 +1054,7 @@ describe('OfficePreview fallback document transitions', () => {
       }
 
       const testDir = dirname(fileURLToPath(import.meta.url));
-      const css = readFileSync(resolve(testDir, '../../src/styles.css'), 'utf8');
+      const css = readStylesheetWithImports(resolve(testDir, '../../src/styles.css'));
       const media600Idx = css.indexOf('@media (max-width: 600px)');
       expect(media600Idx).toBeGreaterThan(-1);
       expect(css.slice(0, media600Idx)).toContain('.office-preview-btn-icon {\n  display: none;\n}');

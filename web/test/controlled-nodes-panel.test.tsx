@@ -255,6 +255,7 @@ import {
 } from '../src/components/ControlledNodesPanel.js';
 import { AdminPage } from '../src/pages/AdminPage.js';
 import { MACHINE_GROUP_STORAGE_KEY } from '../src/machine-grouping.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 /** Set by the clipboard-denied test; `vi.unstubAllGlobals` does not cover
  *  properties defined directly on `document`. */
@@ -661,7 +662,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
     const read = (relative: string): string => readFileSync(resolve(webRoot, relative), 'utf8');
     const markup = read('src/components/ControlledNodesPanel.tsx');
-    const css = read('src/styles.css');
+    const css = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     expect(markup).toContain('class="controlled-nodes-download-actions"');
 
     // A selector may be declared alone or grouped with a peer that shares its
@@ -1188,7 +1189,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(actions.querySelector('.controlled-nodes-mobile-menu-trigger')).toBeNull();
 
     const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-    const css = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     const participantRuleStart = css.indexOf('.controlled-nodes-machine-actions.is-mobile.is-participant,');
     expect(participantRuleStart).toBeGreaterThanOrEqual(0);
     const participantRule = css.slice(participantRuleStart, css.indexOf('}', participantRuleStart));
@@ -1917,7 +1918,6 @@ describe('ControlledNodesPanel — copy install command', () => {
   });
 });
 
-
 describe('ControlledNodesPanel teams tab', () => {
   /** These actions change who can reach a machine, so they ask again first. */
   const confirmClick = async (el: HTMLButtonElement) => {
@@ -2227,7 +2227,7 @@ describe('ControlledNodesPanel install instructions', () => {
   });
 
   it('does not squeeze the instructions into a 64px track', async () => {
-    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'));
     const block = css.slice(css.indexOf('.controlled-nodes-usage-os li {'));
     // The old rule. Reintroducing it puts the text back in the ribbon.
     expect(block.slice(0, 400)).not.toContain('grid-template-columns: 64px');
@@ -2383,7 +2383,7 @@ describe('ControlledNodesPanel group rename and delete', () => {
   });
 
   it('keeps the controlled-node command deck dark, layered, and single-line for retry', () => {
-    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'));
     const panelStart = css.indexOf('.controlled-nodes-control-toggle,');
     expect(panelStart).toBeGreaterThanOrEqual(0);
     const panelSkin = css.slice(panelStart, css.indexOf('.controlled-nodes-upgrade-summary,', panelStart));

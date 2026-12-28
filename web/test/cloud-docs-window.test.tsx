@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +19,7 @@ import { resetCloudDocsWindowNoticeForTests } from '../src/cloud-docs-window-not
 import { CloudDocsWindowBlockedNotice } from '../src/components/CloudDocsWindowBlockedNotice.js';
 import { hydrateStandaloneAuthFromStorage } from '../src/standalone-auth.js';
 import * as api from '../src/api.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -31,7 +31,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const stylesCss = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+const stylesCss = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
 
 afterEach(() => {
   cleanup();

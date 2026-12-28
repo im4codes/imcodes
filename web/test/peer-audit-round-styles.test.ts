@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('peer audit round chip styles', () => {
-  const css = readFileSync(resolve(import.meta.dirname, '../src/styles.css'), 'utf8')
+  const css = readStylesheetWithImports(resolve(import.meta.dirname, '../src/styles.css'))
     .replace(/\/\*[\s\S]*?\*\//gu, '');
 
   it('keeps the result summary mobile-safe and the round chip compact', () => {

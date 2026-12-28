@@ -5,7 +5,7 @@ import { cleanGlobalTaskCardSummary } from '../../shared/global-task-mode.js';
 import en from '../src/i18n/locales/en.json';
 import { brainKey, clearGlobalTaskModeSessionState, globalTaskModeStore } from '../src/global-task-mode-store.js';
 import { resetNativeProTaskSummaryCacheForTesting, summarizeTaskSummaryViaNativePro } from '../src/pro-extension.js';
-
+import { readStylesheetWithImports } from './helpers/read-css.js';
 vi.mock('../src/components/VoiceOverlay.js', () => ({
   VoiceOverlay: () => null,
 }));
@@ -3240,7 +3240,7 @@ describe('GlobalTaskModeView smart summaries', () => {
   it('does not single-line clamp global-task or session-tree smart summaries in styles.css', async () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'));
 
     expect(css).toMatch(/\.global-task-live-summary\s*\{[^}]*display:\s*block;[^}]*overflow:\s*visible;/s);
     expect(css).not.toMatch(/\.global-task-live-summary\s*\{[^}]*-webkit-line-clamp:\s*1;/s);

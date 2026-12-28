@@ -7,7 +7,7 @@
  * without a reload. Inline validation errors surface via the shared reason
  * codes (localized under `alias.error.*`).
  */
-import { readFileSync } from 'node:fs';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 import { resolve } from 'node:path';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -333,7 +333,7 @@ describe('QuickInputPanel — 别名 tab', () => {
 
   it('satisfies CSS contract: .qp-alias-items uses 5-column CSS grid on desktop and 3-column (2-column when managing) on mobile, strictly single-row', () => {
     const cssPath = resolve(__dirname, '../src/styles.css');
-    const cssContent = readFileSync(cssPath, 'utf-8');
+    const cssContent = readStylesheetWithImports(cssPath);
 
     // .qp-alias-items must use equal-width CSS Grid (5 columns on desktop)
     expect(cssContent).toMatch(/\.qp-alias-items\s*\{[^}]*display:\s*grid/);

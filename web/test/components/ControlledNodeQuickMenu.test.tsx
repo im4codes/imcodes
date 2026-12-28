@@ -36,6 +36,7 @@ import { ControlledNodeMachineMenu } from '../../src/components/ControlledNodeMa
 import { MACHINE_GROUP_STORAGE_KEY } from '../../src/machine-grouping.js';
 import { RemoteDesktopWindowBlockedNotice } from '../../src/components/RemoteDesktopWindowBlockedNotice.js';
 import { resetRemoteDesktopWindowNoticeForTests } from '../../src/remote-desktop-window-notice.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 afterEach(() => {
   cleanup();
@@ -302,7 +303,7 @@ describe('ControlledNodeQuickMenu', () => {
       expect(wall.getAttribute('aria-label')).toBe('remote_desktop.wall_short_title');
 
       const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-      const css = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+      const css = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
       expect(css).toMatch(/\.controlled-node-quick-menu-head\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto minmax\(0, 1fr\)/);
       expect(css).toMatch(/@media \(max-width: 420px\)[\s\S]*?\.controlled-node-quick-wall\s*\{[^}]*max-width:/);
       expect(css).toMatch(/\.controlled-node-quick-wall:focus-visible\s*\{/);

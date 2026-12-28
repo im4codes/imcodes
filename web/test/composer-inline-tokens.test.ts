@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -32,6 +31,7 @@ import {
 } from '../src/util/composer-inline-tokens.js';
 import { readComposerElementText } from '../src/components/SessionControls.js';
 import { splitInlineReferenceTokens, type InlineReferenceTokenSegment } from '../src/util/inline-reference-tokens.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const ALL_FIVE_TOKENS = [
   {
@@ -353,8 +353,8 @@ describe('composer-inline-tokens', () => {
   });
 
   it('defines compact dark and light CSS rules for .controls-input .composer-token-chip', () => {
-    const darkCss = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const darkCss = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*display:\s*inline-block/);
     expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*max-width:\s*min\(260px,\s*75%\)/);
     expect(darkCss).toMatch(/\.controls-input \.composer-token-chip\s*\{[^}]*user-select:\s*none/);

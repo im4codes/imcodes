@@ -64,6 +64,7 @@ import { SessionControls, readComposerElementText } from '../src/components/Sess
 import { ChatView } from '../src/components/ChatView.js';
 import { useQuickCollabAgents, __resetQuickCollabAgentsCacheForTests } from '../src/hooks/useQuickCollabAgents.js';
 import { dispatchCollabJump } from '../src/util/collab-jump.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 function makeAgent(overrides: Partial<QuickCollabAgentDto> = {}): QuickCollabAgentDto {
   return {
@@ -773,8 +774,8 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     const path = await import('node:path');
     const { AtPicker } = await import('../src/components/AtPicker.js');
 
-    const darkCss = fs.readFileSync(path.resolve(__dirname, '../src/styles.css'), 'utf8');
-    const lightCss = fs.readFileSync(path.resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const darkCss = readStylesheetWithImports(path.resolve(__dirname, '../src/styles.css'));
+    const lightCss = readStylesheetWithImports(path.resolve(__dirname, '../src/styles-light.css'));
 
     // Preserve .chat-quick-collab-chip.is-all styling
     expect(darkCss).toContain('.chat-quick-collab-chip.is-all {');

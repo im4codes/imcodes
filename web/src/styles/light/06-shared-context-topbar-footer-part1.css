@@ -1,0 +1,1149 @@
+/* SharedContextManagementPanel light surface & text overrides */
+html[data-theme="light"] .shared-context-shell-tech {
+  background: #f4f6f9 !important;
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] .shared-context-hero-tech,
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(20,24,31"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(20, 24, 31"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(22,26,33"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(22, 26, 33"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(24,28,34"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(24, 28, 34"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(12,15,20"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(12, 15, 20"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(12,20,34"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(12, 20, 34"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(13,20,35"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(13, 20, 35"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(10,13,18"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(10, 13, 18"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(10,14,26"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(10, 14, 26"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(255,255,255,0.04"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(255, 255, 255, 0.04"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(255,255,255,0.06"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(255, 255, 255, 0.06"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="251, 191, 36, 0.06"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="52, 211, 153, 0.06"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="248, 113, 113, 0.05"] {
+  background: #ffffff !important;
+  border-color: rgba(15, 23, 42, 0.14) !important;
+  box-shadow: var(--light-shadow-sm) !important;
+  color: #0f172a !important;
+  opacity: 1 !important;
+}
+
+html[data-theme="light"] .shared-context-tabbar-tech,
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(14,17,22"],
+html[data-theme="light"] .shared-context-shell-tech div[style*="rgba(14, 17, 22"] {
+  background: #eef2f6 !important;
+  border-color: rgba(15, 23, 42, 0.14) !important;
+  box-shadow: none !important;
+}
+
+html[data-theme="light"] .shared-context-tab-tech {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .shared-context-tab-tech:hover {
+  background: rgba(255, 255, 255, 0.72) !important;
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] .shared-context-tab-tech.is-active {
+  background: #ffffff !important;
+  border-color: rgba(15, 23, 42, 0.16) !important;
+  color: #0369a1 !important;
+  box-shadow: var(--light-shadow-sm) !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech input,
+html[data-theme="light"] .shared-context-shell-tech select,
+html[data-theme="light"] .shared-context-shell-tech textarea {
+  background: #ffffff !important;
+  border-color: rgba(15, 23, 42, 0.22) !important;
+  color: #0f172a !important;
+  box-shadow: none !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech input::placeholder,
+html[data-theme="light"] .shared-context-shell-tech textarea::placeholder {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech button:not(.shared-context-tab-tech) {
+  background: #f8fafc !important;
+  border-color: rgba(15, 23, 42, 0.16) !important;
+  color: #0f172a !important;
+  box-shadow: none !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech button:not(.shared-context-tab-tech)[aria-pressed="true"],
+html[data-theme="light"] .shared-context-shell-tech button:not(.shared-context-tab-tech)[style*="14,165,233"],
+html[data-theme="light"] .shared-context-shell-tech button:not(.shared-context-tab-tech)[style*="14, 165, 233"] {
+  background: #0369a1 !important;
+  border-color: #0369a1 !important;
+  color: #ffffff !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech button:not(.shared-context-tab-tech):disabled {
+  background: #e2e8f0 !important;
+  border-color: rgba(15, 23, 42, 0.18) !important;
+  color: #334155 !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech [style*="230, 237, 243"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#e6edf3"],
+html[data-theme="light"] .shared-context-shell-tech [style*="248, 250, 252"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#f8fafc"] {
+  color: #0f172a !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech [style*="168, 179, 199"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#a8b3c7"],
+html[data-theme="light"] .shared-context-shell-tech [style*="203, 213, 225"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#cbd5e1"] {
+  color: #334155 !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech [style*="100, 116, 139"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#64748b"] {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech [style*="103, 232, 249"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#67e8f9"] {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech [style*="52, 211, 153"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#34d399"] {
+  color: #15803d !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech [style*="251, 191, 36"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#fbbf24"] {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech [style*="248, 113, 113"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#f87171"],
+html[data-theme="light"] .shared-context-shell-tech [style*="252, 165, 165"],
+html[data-theme="light"] .shared-context-shell-tech [style*="#fca5a5"] {
+  color: #b91c1c !important;
+}
+
+html[data-theme="light"] .shared-context-shell-tech span[style*="255, 255, 255, 0.06"],
+html[data-theme="light"] .shared-context-shell-tech span[style*="34,211,238"],
+html[data-theme="light"] .shared-context-shell-tech span[style*="34, 211, 238"] {
+  background: #e0f2fe !important;
+  border-color: rgba(2, 132, 199, 0.3) !important;
+  color: #0369a1 !important;
+}
+
+/* ── 22. Light Liquid Glass (iOS 26 / Frosted Translucent Craft & Mobile Multiline Composer) ── */
+html[data-theme="light"] {
+  --lg-backdrop: blur(20px) saturate(185%) brightness(1.03);
+  --lg-surface: linear-gradient(155deg, rgba(255, 255, 255, 0.78) 0%, rgba(244, 249, 255, 0.66) 55%, rgba(238, 245, 255, 0.72) 100%);
+  --lg-surface-strong: linear-gradient(155deg, rgba(255, 255, 255, 0.84) 0%, rgba(245, 250, 255, 0.74) 100%);
+  --lg-surface-chrome: linear-gradient(180deg, rgba(255, 255, 255, 0.76) 0%, rgba(243, 248, 255, 0.66) 100%);
+  --lg-surface-pill: linear-gradient(160deg, rgba(255, 255, 255, 0.84) 0%, rgba(240, 247, 255, 0.68) 100%);
+  --lg-surface-hover: linear-gradient(160deg, rgba(255, 255, 255, 0.94) 0%, rgba(235, 245, 255, 0.84) 100%);
+  --lg-surface-active: linear-gradient(155deg, rgba(224, 242, 254, 0.90) 0%, rgba(238, 246, 255, 0.82) 100%);
+  --lg-surface-user: linear-gradient(150deg, rgba(219, 242, 255, 0.84) 0%, rgba(236, 246, 255, 0.74) 52%, rgba(212, 236, 255, 0.80) 100%);
+  --lg-edge-border: rgba(255, 255, 255, 0.85);
+  --lg-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), inset 1px 0 0 rgba(255, 255, 255, 0.65), inset -1px 0 0 rgba(255, 255, 255, 0.45), inset 0 -1px 0 rgba(15, 23, 42, 0.04), 0 8px 26px -6px rgba(15, 23, 42, 0.10), 0 0 0 0.5px rgba(15, 23, 42, 0.08);
+  --lg-shadow-sm: inset 0 1.5px 0 rgba(255, 255, 255, 0.96), inset 1px 0 0 rgba(255, 255, 255, 0.60), inset -1px 0 0 rgba(255, 255, 255, 0.40), inset 0 -1px 0 rgba(15, 23, 42, 0.04), 0 4px 14px -4px rgba(15, 23, 42, 0.09), 0 0 0 0.5px rgba(15, 23, 42, 0.08);
+  --lg-shadow-active: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), inset 1px 0 0 rgba(255, 255, 255, 0.72), inset 0 -1px 0 rgba(2, 132, 199, 0.14), 0 6px 18px -4px rgba(2, 132, 199, 0.16), 0 0 0 0.5px rgba(2, 132, 199, 0.28);
+  --nd-glass: linear-gradient(155deg, rgba(255, 255, 255, 0.82), rgba(242, 248, 255, 0.70));
+  --nd-glass-strong: linear-gradient(155deg, rgba(255, 255, 255, 0.86), rgba(244, 249, 255, 0.76));
+  --nd-glass-edge: inset 0 1.5px 0 rgba(255, 255, 255, 0.96), inset 1px 0 0 rgba(255, 255, 255, 0.62), 0 4px 14px -4px rgba(15, 23, 42, 0.09), 0 0 0 0.5px rgba(15, 23, 42, 0.08);
+}
+
+/* Luminous cool ice-blue atmospheric canvas so translucent glass shows soft depth & color */
+html[data-theme="light"] body,
+html[data-theme="light"] #app,
+html[data-theme="light"] .layout,
+html[data-theme="light"] .main,
+html[data-theme="light"] .chat-main,
+html[data-theme="light"] .session-pane,
+html[data-theme="light"] .chat-view-wrap,
+html[data-theme="light"] .chat-view,
+html[data-theme="light"] .layout .chat-view {
+  background-color: #eff5fc;
+  background-image:
+    radial-gradient(920px 520px at 14% -6%, rgba(186, 230, 253, 0.45) 0%, rgba(224, 242, 254, 0.18) 48%, transparent 76%),
+    radial-gradient(760px 460px at 92% 8%, rgba(199, 210, 254, 0.30) 0%, rgba(224, 231, 255, 0.10) 52%, transparent 78%),
+    radial-gradient(840px 500px at 50% 106%, rgba(186, 230, 253, 0.32) 0%, transparent 72%),
+    linear-gradient(180deg, #eff5fc 0%, #f5f9fe 48%, #edf3fb 100%);
+}
+
+/* Top mobile header bar & header glass capsules */
+html[data-theme="light"] .layout .mobile-server-bar {
+  background: transparent;
+  background-image: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 4px 18px -6px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.07);
+}
+
+html[data-theme="light"] .layout .mobile-server-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: rgba(246, 250, 255, 0.72);
+  background-image: var(--lg-surface-chrome);
+}
+
+html[data-theme="light"] .layout .mobile-sidebar-toggle,
+html[data-theme="light"] .layout .mobile-server-btn,
+html[data-theme="light"] .layout .mobile-shared-return-btn,
+html[data-theme="light"] .layout .mobile-server-actions .view-toggle,
+html[data-theme="light"] .layout .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+html[data-theme="light"] .layout .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+  background-color: rgba(255, 255, 255, 0.78);
+  background-image: var(--lg-surface-pill);
+  border-color: var(--lg-edge-border);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow-sm);
+}
+
+/* Tab bar & clean rectangular light session tabs (glass on ::after so position:fixed .tab-context-menu stays viewport-anchored) */
+html[data-theme="light"] .tab-bar,
+html[data-theme="light"] .layout .tab-bar,
+html[data-theme="light"] .layout.layout-mobile .tab-bar,
+html[data-theme="light"].pro-unlocked .layout .tab-bar,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar,
+html[data-theme="light"][data-native-platform="android"] .tab-bar,
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar {
+  position: relative;
+  isolation: isolate;
+  min-height: 50px;
+  padding: 5px 8px;
+  gap: 6px;
+  align-items: center;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  background: transparent;
+  background-image: none;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 -1px 0 rgba(255, 255, 255, 0.78), 0 2px 8px -4px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .tab-bar::after,
+html[data-theme="light"] .layout .tab-bar::after,
+html[data-theme="light"] .layout.layout-mobile .tab-bar::after,
+html[data-theme="light"].pro-unlocked .layout .tab-bar::after,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar::after {
+  display: block;
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 1;
+  background-color: rgba(226, 234, 246, 0.80);
+  background-image: linear-gradient(180deg, rgba(232, 239, 249, 0.88) 0%, rgba(220, 230, 244, 0.84) 100%);
+}
+
+html[data-theme="light"] .tab-bar:has(.tab-context-menu),
+html[data-theme="light"] .layout .tab-bar:has(.tab-context-menu),
+html[data-theme="light"] .layout.layout-mobile .tab-bar:has(.tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout .tab-bar:has(.tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:has(.tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .tab-bar:has(.tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(.tab-context-menu),
+html[data-theme="light"] .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"] .layout .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"] .layout.layout-mobile .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .tab-bar:has(~ .tab-context-menu),
+html[data-theme="light"][data-native-platform="android"] .layout .tab-bar:has(~ .tab-context-menu) {
+  z-index: 100;
+}
+
+html[data-theme="light"] .tab,
+html[data-theme="light"] .layout .tab,
+html[data-theme="light"] .layout.layout-mobile .tab,
+html[data-theme="light"] .layout .tab:not(.incognito):not(.brain),
+html[data-theme="light"] .layout.layout-mobile .tab:not(.incognito):not(.brain),
+html[data-theme="light"].pro-unlocked .layout .tab:not(.incognito):not(.brain),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab:not(.incognito):not(.brain) {
+  min-height: 38px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  border-bottom-width: 1px;
+  background-color: rgba(244, 247, 252, 0.86);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.65) 0%, rgba(236, 241, 249, 0.72) 100%);
+  color: #475569;
+  font-weight: 550;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+}
+
+html[data-theme="light"] .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"] .layout .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"] .layout.layout-mobile .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"].pro-unlocked .layout .tab-bar:not(.is-workspace-aggregate) .tab,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab-bar:not(.is-workspace-aggregate) .tab {
+  padding: 18px 13px 4px;
+}
+
+html[data-theme="light"] .tab:hover,
+html[data-theme="light"] .layout .tab:hover,
+html[data-theme="light"] .layout .tab:not(.incognito):not(.brain):hover,
+html[data-theme="light"].pro-unlocked .layout .tab:not(.incognito):not(.brain):hover {
+  background-color: rgba(255, 255, 255, 0.94);
+  background-image: var(--lg-surface-hover);
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0f172a;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 1px 4px rgba(15, 23, 42, 0.07);
+}
+
+html[data-theme="light"] .tab.active,
+html[data-theme="light"] .layout .tab.active,
+html[data-theme="light"] .layout .tab.active:not(.incognito):not(.brain),
+html[data-theme="light"] .layout.layout-mobile .tab.active,
+html[data-theme="light"] .layout.layout-mobile .tab.active:not(.incognito):not(.brain),
+html[data-theme="light"].pro-unlocked .layout .tab.active,
+html[data-theme="light"].pro-unlocked .layout .tab.active:not(.incognito):not(.brain),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.active,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.active:not(.incognito):not(.brain) {
+  background-color: #fcfeff;
+  background-image: linear-gradient(180deg, #dff2fe 0%, #cfe8fe 100%);
+  border: 1px solid rgba(2, 132, 199, 0.88);
+  border-bottom-width: 1px;
+  border-radius: 6px;
+  color: #082f49;
+  font-weight: 700;
+  --tab-active-crown: var(--tab-pinned-edge, 0 0 0 transparent);
+  --tab-active-inner: inset 0 0 0 transparent;
+  box-shadow: var(--tab-active-crown), inset 0 -2.5px 0 #0284c7, 0 2px 6px rgba(2, 132, 199, 0.24);
+}
+
+html[data-theme="light"] .tab.active::before,
+html[data-theme="light"] .layout .tab.active::before,
+html[data-theme="light"].pro-unlocked .layout .tab.active::before {
+  display: none;
+  background: none;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .tab.brain:not(.active),
+html[data-theme="light"] .layout .tab.brain:not(.incognito):not(.active),
+html[data-theme="light"] .layout.layout-mobile .tab.brain:not(.incognito):not(.active),
+html[data-theme="light"].pro-unlocked .layout .tab.brain:not(.incognito):not(.active) {
+  background-color: rgba(244, 245, 252, 0.88);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.65) 0%, rgba(238, 240, 250, 0.76) 100%);
+  border: 1px solid rgba(100, 116, 139, 0.22);
+  border-bottom-width: 1px;
+  border-radius: 6px;
+  color: #475569;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+}
+
+html[data-theme="light"] .tab.brain:not(.active):hover,
+html[data-theme="light"] .layout .tab.brain:not(.incognito):not(.active):hover {
+  background-color: rgba(255, 255, 255, 0.94);
+  background-image: var(--lg-surface-hover);
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .tab.brain.active,
+html[data-theme="light"] .layout .tab.brain.active,
+html[data-theme="light"] .layout .tab.brain.active:not(.incognito),
+html[data-theme="light"] .layout.layout-mobile .tab.brain.active,
+html[data-theme="light"] .layout.layout-mobile .tab.brain.active:not(.incognito),
+html[data-theme="light"].pro-unlocked .layout .tab.brain.active,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.active:not(.incognito),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.brain.active,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.brain.active:not(.incognito) {
+  background-color: #fcfeff;
+  background-image: linear-gradient(180deg, #dff2fe 0%, #cfe8fe 100%);
+  border: 1px solid rgba(2, 132, 199, 0.90);
+  border-bottom-width: 1px;
+  border-radius: 6px;
+  color: #082f49;
+  font-weight: 700;
+  --tab-active-crown: var(--tab-pinned-edge, 0 0 0 transparent);
+  --tab-active-inner: inset 0 0 0 transparent;
+  box-shadow: var(--tab-active-crown), inset 0 -2.5px 0 #0284c7, 0 2px 6px rgba(2, 132, 199, 0.24);
+}
+
+html[data-theme="light"] .tab.brain.active::before,
+html[data-theme="light"] .layout .tab.brain.active::before,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.active::before {
+  display: none;
+  background: none;
+  box-shadow: none;
+}
+
+html[data-theme="light"].pro-unlocked .layout .tab.active:not(.brain):not(.incognito),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.active:not(.brain):not(.incognito) {
+  background-color: #fffbeb;
+  background-image: linear-gradient(180deg, #fef9c3 0%, #fde68a 100%);
+  border-color: rgba(180, 83, 9, 0.78);
+  color: #78350f;
+  box-shadow: var(--tab-active-crown), inset 0 -2.5px 0 #b45309, 0 2px 6px rgba(180, 83, 9, 0.20);
+}
+
+html[data-theme="light"].pro-unlocked .layout .tab.brain.active:not(.incognito),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.brain.active:not(.incognito) {
+  border-color: rgba(180, 83, 9, 0.76);
+  box-shadow: var(--tab-active-crown), inset 0 -2.5px 0 #b45309, 0 2px 6px rgba(180, 83, 9, 0.18);
+}
+
+/* Preserve 1px dashed 4-sided incognito tab distinction across regular/brain/active/hover/Pro states */
+html[data-theme="light"] .tab.incognito,
+html[data-theme="light"] .layout .tab.incognito,
+html[data-theme="light"] .layout.layout-mobile .tab.incognito,
+html[data-theme="light"] .tab.brain.incognito:not(.active),
+html[data-theme="light"] .layout .tab.brain.incognito:not(.active),
+html[data-theme="light"] .layout.layout-mobile .tab.brain.incognito:not(.active),
+html[data-theme="light"].pro-unlocked .layout .tab.incognito,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.incognito,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.incognito:not(.active),
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.brain.incognito:not(.active) {
+  border-style: dashed;
+  border-top-style: dashed;
+  border-right-style: dashed;
+  border-bottom-style: dashed;
+  border-left-style: dashed;
+  border-width: 1px;
+  border-color: rgba(124, 58, 237, 0.58);
+}
+
+html[data-theme="light"] .tab.incognito:not(.active):hover,
+html[data-theme="light"] .layout .tab.incognito:not(.active):hover,
+html[data-theme="light"] .tab.brain.incognito:not(.active):hover,
+html[data-theme="light"] .layout .tab.brain.incognito:not(.active):hover,
+html[data-theme="light"].pro-unlocked .layout .tab.incognito:not(.active):hover,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.incognito:not(.active):hover {
+  border-style: dashed;
+  border-top-style: dashed;
+  border-right-style: dashed;
+  border-bottom-style: dashed;
+  border-left-style: dashed;
+  border-width: 1px;
+  border-color: rgba(109, 40, 217, 0.76);
+}
+
+html[data-theme="light"] .tab.incognito.active,
+html[data-theme="light"] .layout .tab.incognito.active,
+html[data-theme="light"] .layout.layout-mobile .tab.incognito.active,
+html[data-theme="light"] .tab.brain.incognito.active,
+html[data-theme="light"] .layout .tab.brain.incognito.active,
+html[data-theme="light"] .layout.layout-mobile .tab.brain.incognito.active,
+html[data-theme="light"].pro-unlocked .layout .tab.incognito.active,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.incognito.active,
+html[data-theme="light"].pro-unlocked .layout .tab.brain.incognito.active,
+html[data-theme="light"].pro-unlocked .layout.layout-mobile .tab.brain.incognito.active {
+  border-style: dashed;
+  border-top-style: dashed;
+  border-right-style: dashed;
+  border-bottom-style: dashed;
+  border-left-style: dashed;
+  border-width: 1px;
+  border-bottom-width: 1px;
+  border-color: rgba(109, 40, 217, 0.90);
+  box-shadow: var(--tab-active-crown), inset 0 -2.5px 0 #6d28d9, 0 2px 6px rgba(109, 40, 217, 0.20);
+}
+
+/* Sidebar & server rail frosted glass */
+html[data-theme="light"] .sidebar,
+html[data-theme="light"] .layout .sidebar,
+html[data-theme="light"] .layout .server-icon-bar,
+html[data-theme="light"] .layout .sidebar-panel {
+  background-color: rgba(244, 249, 255, 0.76);
+  background-image: var(--lg-surface-chrome);
+  border-color: rgba(255, 255, 255, 0.78);
+  box-shadow: inset -1px 0 0 rgba(15, 23, 42, 0.08), inset 1px 0 0 rgba(255, 255, 255, 0.85);
+}
+
+html[data-theme="light"] .sidebar-header,
+html[data-theme="light"] .layout .sidebar-header,
+html[data-theme="light"] .layout .sidebar-panel-header,
+html[data-theme="light"] .sidebar-stats,
+html[data-theme="light"] .layout .sidebar-stats,
+html[data-theme="light"] .layout .sidebar-footer {
+  background-color: rgba(242, 247, 254, 0.72);
+  background-image: var(--lg-surface-chrome);
+  border-color: rgba(15, 23, 42, 0.09);
+}
+
+/* Bottom controls bar & unified desktop / mobile single-line / multi-line / expanded glass capsule.
+   Keep backdrop-filter on ::after so .controls-wrapper never creates a containing block for
+   position:fixed descendants (.controls-composer-mobile-expanded, .btn-input-expand-floating, etc.). */
+html[data-theme="light"] .controls-wrapper,
+html[data-theme="light"] .layout .controls-wrapper,
+html[data-theme="light"] .layout.layout-mobile .controls-wrapper,
+html[data-theme="light"].pro-unlocked .layout .controls-wrapper {
+  background: transparent;
+  background-image: none;
+  border-top: 1px solid rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88), 0 -4px 16px -4px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .controls-wrapper::after,
+html[data-theme="light"] .layout .controls-wrapper::after,
+html[data-theme="light"] .layout.layout-mobile .controls-wrapper::after,
+html[data-theme="light"].pro-unlocked .layout .controls-wrapper::after {
+  display: block;
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 1;
+  background-color: rgba(229, 238, 249, 0.86);
+  background-image: linear-gradient(180deg, rgba(235, 243, 253, 0.86) 0%, rgba(223, 234, 248, 0.90) 100%);
+}
+
+@media (min-width: 641px) {
+  html[data-theme="light"] .layout .controls {
+    background-color: rgba(255, 255, 255, 0.80);
+    background-image: var(--lg-surface-strong);
+    box-shadow: var(--lg-shadow);
+    color: var(--light-text);
+  }
+
+  html[data-theme="light"] .layout .controls:has(.controls-input:focus),
+  html[data-theme="light"] .layout .controls:has(.controls-input-file-drag-over),
+  html[data-theme="light"] .layout .controls:has(.controls-input-p2p) {
+    background-color: rgba(255, 255, 255, 0.88);
+    background-image: var(--lg-surface-strong);
+    box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), inset 1px 0 0 rgba(255, 255, 255, 0.72), 0 0 0 2px rgba(2, 132, 199, 0.14), 0 8px 24px -6px rgba(2, 132, 199, 0.16);
+  }
+
+  html[data-theme="light"] .layout .controls .controls-composer .controls-input,
+  html[data-theme="light"] .layout .controls .controls-composer .controls-input:focus {
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--light-text);
+  }
+}
+
+@media (max-width: 640px) {
+  html[data-theme="light"] .layout .controls-composer,
+  html[data-theme="light"] .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded),
+  html[data-theme="light"] .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded),
+  html[data-theme="light"] .layout .controls-composer.controls-composer-mobile-expanded {
+    background-color: rgba(255, 255, 255, 0.80);
+    background-image: var(--lg-surface-strong);
+    border: 1px solid var(--lg-edge-border);
+    box-shadow: var(--lg-shadow);
+    color: var(--light-text);
+  }
+
+  html[data-theme="light"] .layout .controls-composer:has(.controls-input:focus),
+  html[data-theme="light"] .layout .controls:has(.controls-input-file-drag-over) .controls-composer,
+  html[data-theme="light"] .layout .controls:has(.controls-input-p2p) .controls-composer,
+  html[data-theme="light"] .layout .controls-composer.controls-composer-voice-ready,
+  html[data-theme="light"] .layout .controls-composer.controls-composer-voice-holding {
+    background-color: rgba(255, 255, 255, 0.88);
+    background-image: var(--lg-surface-strong);
+    border-color: rgba(2, 132, 199, 0.42);
+    box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), inset 1px 0 0 rgba(255, 255, 255, 0.72), 0 0 0 2px rgba(2, 132, 199, 0.14), 0 8px 24px -6px rgba(2, 132, 199, 0.16);
+  }
+
+  html[data-theme="light"] .layout .controls-composer .controls-input,
+  html[data-theme="light"] .layout .controls-composer .controls-input:focus,
+  html[data-theme="light"] .layout .controls-mobile-dual-row .controls-composer:not(.controls-composer-mobile-expanded) .controls-input,
+  html[data-theme="light"] .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input,
+  html[data-theme="light"] .layout .controls-composer.controls-composer-mobile-expanded .controls-input,
+  html[data-theme="light"] .layout .controls-composer-voice-ready .controls-input,
+  html[data-theme="light"] .layout .controls-composer-voice-holding .controls-input {
+    background: transparent;
+    background-color: transparent;
+    background-image: none;
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--light-text);
+  }
+
+  html[data-theme="light"] .layout .controls-composer-quick-trigger {
+    background-color: rgba(255, 255, 255, 0.82);
+    background-image: var(--lg-surface-pill);
+    border: 1px solid var(--lg-edge-border);
+    box-shadow: var(--lg-shadow-sm);
+    color: #334155;
+  }
+
+  html[data-theme="light"] .layout .controls-composer-quick-trigger:active,
+  html[data-theme="light"] .layout .controls-composer-quick-trigger.is-active {
+    background-color: rgba(2, 132, 199, 0.14);
+    background-image: none;
+    border-color: rgba(2, 132, 199, 0.52);
+    color: #0369a1;
+  }
+}
+
+html[data-theme="light"] .layout .controls-composer .controls-input:empty::before {
+  color: #475569;
+}
+
+html[data-theme="light"] .layout .controls .btn-attachment-mobile-stacked {
+  background-color: rgba(255, 255, 255, 0.82);
+  background-image: var(--lg-surface-pill);
+  border: 1px solid var(--lg-edge-border);
+  box-shadow: var(--lg-shadow-sm);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .controls .btn-voice-embedded,
+html[data-theme="light"] .layout .controls .btn-attachment-embedded,
+html[data-theme="light"] .layout .controls .btn-paste-embedded,
+html[data-theme="light"] .layout .controls .btn-voice.btn-voice-embedded-compact {
+  background: rgba(15, 23, 42, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.86), 0 1px 3px rgba(15, 23, 42, 0.06);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .controls .btn-voice-embedded:hover,
+html[data-theme="light"] .layout .controls .btn-attachment-embedded:hover,
+html[data-theme="light"] .layout .controls .btn-paste-embedded:hover,
+html[data-theme="light"] .layout .controls .btn-voice.btn-voice-embedded-compact:hover {
+  background: rgba(15, 23, 42, 0.11);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .controls .btn.btn-primary.btn-send-embedded-compact:not(:disabled) {
+  background: linear-gradient(155deg, #0369a1 0%, #075985 100%);
+  background-color: #0369a1;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.40), 0 3px 10px rgba(3, 105, 161, 0.28);
+}
+
+html[data-theme="light"] .layout .shortcut-btn:where(:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending):not(.shortcut-btn-fast-warning):not(.shortcut-btn-tools.is-on):not(.shortcut-btn-target-machine.is-locked):not(.shortcut-btn-target-machine-clear):not(.shortcut-btn-nondev-supervision):not(.shortcut-btn-nondev-mode.is-on):not(.shortcut-btn-execution-clones):not(.shortcut-btn-auto-active)),
+html[data-theme="light"] .layout .controls .btn-voice,
+html[data-theme="light"] .layout .controls .btn-secondary,
+html[data-theme="light"] .layout .controlled-nodes-shortcut-main,
+html[data-theme="light"] .layout .controlled-nodes-quick-trigger {
+  background-color: rgba(255, 255, 255, 0.78);
+  background-image: var(--lg-surface-pill);
+  border-color: var(--lg-edge-border);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow-sm);
+}
+
+/* Floating timeline cards, chat bubbles & activity strips.
+   Keep .chat-titlebar glass on ::before so mobile fullscreen .task-pair-status-panel stays viewport-fixed. */
+html[data-theme="light"] .chat-titlebar {
+  background: transparent;
+  background-image: none;
+  isolation: isolate;
+  border-color: var(--lg-edge-border);
+  box-shadow: var(--lg-shadow);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-titlebar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-color: rgba(255, 255, 255, 0.76);
+  background-image: var(--lg-surface);
+}
+
+html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen)) {
+  z-index: 25;
+}
+
+html[data-theme="light"] .chat-titlebar:has(.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover) {
+  z-index: 60;
+}
+
+html[data-theme="light"] .chat-titlebar:has(.deliverables-panel) {
+  z-index: 60;
+}
+
+html[data-theme="light"] .chat-titlebar:has(> .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed)) {
+  isolation: auto;
+  z-index: auto;
+}
+
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar > .task-pair-status-panel:not(.is-collapsed):not(.is-fullscreen)) > .chat-top-actions,
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar :is(.message-pins-panel, .chat-tts-settings-popover, .font-prefs-popover)) > .chat-top-actions {
+  z-index: 61;
+}
+
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar .deliverables-panel) > .chat-top-actions {
+  z-index: 61;
+}
+
+html[data-theme="light"] .chat-view-wrap:has(> .chat-main > .chat-titlebar > .task-pair-status-panel.is-mobile.is-fullscreen:not(.is-collapsed)) > .chat-top-actions {
+  z-index: 10;
+}
+
+html[data-theme="light"] .chat-pinned-last-sent,
+html[data-theme="light"] .chat-scroll-btn,
+html[data-theme="light"] .chat-assistant,
+html[data-theme="light"] .chat-tool-activity,
+html[data-theme="light"] .task-pair-card,
+html[data-theme="light"] .task-pair-event-card,
+html[data-theme="light"] .chat-collab-card,
+html[data-theme="light"] .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"] .layout .chat-main > .task-pair-status-panel.is-collapsed {
+  background-color: rgba(255, 255, 255, 0.76);
+  background-image: var(--lg-surface);
+  border-color: var(--lg-edge-border);
+  box-shadow: var(--lg-shadow);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .chat-scroll-btn:hover {
+  background-color: rgba(224, 242, 254, 0.88);
+  background-image: var(--lg-surface-active);
+  border-color: rgba(255, 255, 255, 0.96);
+  color: #0369a1;
+  box-shadow: var(--lg-shadow-active);
+}
+
+html[data-theme="light"] .chat-user.chat-user-origin-user {
+  background-color: rgba(224, 242, 254, 0.84);
+  background-image: var(--lg-surface-user);
+  border: 1px solid rgba(2, 132, 199, 0.26);
+  border-right-width: 1px;
+  border-radius: 12px;
+  overflow: hidden;
+  color: var(--light-text);
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.96), inset -2.5px 0 0 rgba(2, 132, 199, 0.56), inset 1px 0 0 rgba(255, 255, 255, 0.65), 0 6px 20px -6px rgba(2, 132, 199, 0.14);
+}
+
+/* Popovers, dropdowns, dialogs, drawers & floating panels (non-remote-stage) */
+html[data-theme="light"] .layout .mobile-server-menu,
+html[data-theme="light"].pro-unlocked .layout .mobile-server-menu,
+html[data-theme="light"][data-native-platform="ios"] .layout .mobile-server-menu,
+html[data-theme="light"][data-native-platform="android"] .layout .mobile-server-menu,
+html[data-theme="light"] .layout .mobile-server-menu-language,
+html[data-theme="light"][data-native-platform="ios"] .layout .mobile-server-menu-language,
+html[data-theme="light"] .menu-dropdown,
+html[data-theme="light"] .menu-dropdown-models:has(.quick-sdk-model-split),
+html[data-theme="light"] .menu-dropdown-p2p,
+html[data-theme="light"] .chat-sel-menu,
+html[data-theme="light"][data-native-platform="ios"] .chat-sel-menu,
+html[data-theme="light"] .controlled-node-quick-menu,
+html[data-theme="light"] .controlled-nodes-mobile-menu-panel,
+html[data-theme="light"] .composer-upload-menu,
+html[data-theme="light"] .at-picker,
+html[data-theme="light"] .daemon-details-panel,
+html[data-theme="light"] .session-settings-dialog,
+html[data-theme="light"] .voice-overlay,
+html[data-theme="light"] .voice-hold-hud-transcript,
+html[data-theme="light"] .server-switch-watermark-card,
+html[data-theme="light"] .mobile-swipe-hud-card,
+html[data-theme="light"] .mobile-swipe-edge-indicator,
+html[data-theme="light"] .pinch-task-mode-indicator,
+html[data-theme="light"] .chat-tool-peek,
+html[data-theme="light"] .chat-history-overlay,
+html[data-theme="light"] .fb-lightbox-nav,
+html[data-theme="light"] .fb-lightbox-actions,
+html[data-theme="light"] .fb-context-menu,
+html[data-theme="light"] .cloud-docs-popover-menu,
+html[data-theme="light"] .cloud-docs-context-menu,
+html[data-theme="light"] .cc-preset-manager-dialog,
+html[data-theme="light"] .task-pair-card-hover-preview,
+html[data-theme="light"] .qp::before,
+html[data-theme="light"].pro-unlocked .qp-panel {
+  background-color: rgba(255, 255, 255, 0.80);
+  background-image: var(--lg-surface-strong);
+  border-color: var(--lg-edge-border);
+  box-shadow: var(--lg-shadow);
+  color: var(--light-text);
+}
+
+/* Keep .floating-panel glass on ::before so non-portalled position:fixed children
+   (.fb-lightbox, .fb-context-menu, .office-preview-embedded.is-fullscreen) remain viewport-fixed. */
+html[data-theme="light"] .floating-panel:not(.remote-desktop-floating-shell),
+html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell),
+html[data-theme="light"] .remote-desktop-floating-shell,
+html[data-theme="light"] .layout .remote-desktop-floating-shell,
+html[data-theme="light"] .controlled-nodes-floating-panel,
+html[data-theme="light"] .shared-context-floating-panel,
+html[data-theme="light"] .layout .shared-context-floating-panel,
+html[data-theme="light"] .cron-execution-detail-panel {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border-color: var(--lg-edge-border) !important;
+  box-shadow: var(--lg-shadow) !important;
+  color: var(--light-text) !important;
+}
+
+html[data-theme="light"] .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"] .remote-desktop-floating-shell::before,
+html[data-theme="light"] .layout .remote-desktop-floating-shell::before,
+html[data-theme="light"] .controlled-nodes-floating-panel::before,
+html[data-theme="light"] .shared-context-floating-panel::before,
+html[data-theme="light"] .layout .shared-context-floating-panel::before,
+html[data-theme="light"] .cron-execution-detail-panel::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background-color: rgba(255, 255, 255, 0.88);
+  background-image: var(--lg-surface-strong);
+}
+
+html[data-theme="light"] .floating-panel:not(.remote-desktop-floating-shell) > .floating-panel-content,
+html[data-theme="light"] .layout .floating-panel:not(.remote-desktop-floating-shell) > .floating-panel-content,
+html[data-theme="light"] .remote-desktop-floating-shell > .floating-panel-content,
+html[data-theme="light"] .layout .remote-desktop-floating-shell > .floating-panel-content,
+html[data-theme="light"] .controlled-nodes-floating-panel .floating-panel-content,
+html[data-theme="light"] .shared-context-floating-panel .floating-panel-content,
+html[data-theme="light"] .cron-form-panel .floating-panel-content,
+html[data-theme="light"] .cron-execution-detail-panel .floating-panel-content {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border-color: var(--lg-edge-border) !important;
+  box-shadow: none !important;
+  color: var(--light-text) !important;
+}
+
+html[data-theme="light"] .remote-desktop-floating-shell .floating-panel-safe-area,
+html[data-theme="light"] .floating-panel.is-mobile.remote-desktop-floating-shell .floating-panel-safe-area {
+  background-color: rgba(246, 250, 255, 0.96) !important;
+  background-image: var(--lg-surface-chrome) !important;
+}
+
+html[data-theme="light"] .floating-panel-titlebar,
+html[data-theme="light"] .layout .floating-panel-titlebar,
+html[data-theme="light"] .controlled-nodes-floating-panel .floating-panel-titlebar,
+html[data-theme="light"] .shared-context-floating-panel .floating-panel-titlebar,
+html[data-theme="light"] .cron-execution-detail-panel .floating-panel-titlebar {
+  background-color: rgba(246, 250, 255, 0.72) !important;
+  background-image: var(--lg-surface-chrome) !important;
+  border-bottom-color: rgba(15, 23, 42, 0.09) !important;
+  color: var(--light-text) !important;
+}
+
+/* Tactile :active feedback across Light Liquid Glass header capsules, shortcuts, subcards, and quick rows */
+html[data-theme="light"] .layout .mobile-sidebar-toggle:active,
+html[data-theme="light"] .layout .mobile-server-btn:active,
+html[data-theme="light"] .layout .mobile-shared-return-btn:active,
+html[data-theme="light"] .layout .mobile-server-actions .view-toggle:active,
+html[data-theme="light"] .layout .mobile-remote-desktop-group .daemon-remote-desktop-btn:active,
+html[data-theme="light"] .layout .mobile-remote-desktop-group .controlled-nodes-quick-trigger:active,
+html[data-theme="light"] .layout .shortcut-btn:where(:not(.shortcut-btn-stop):not(.shortcut-btn-stop-pending)):active:not(:disabled),
+html[data-theme="light"] .layout .controls .btn-attachment-mobile-stacked:active,
+html[data-theme="light"] .controlled-node-quick-row:active:not(.is-disabled),
+html[data-theme="light"] .subcard-shortcut-btn:active {
+  background-color: #e0f2fe;
+  background-image: var(--lg-surface-active);
+  border-color: rgba(2, 132, 199, 0.48);
+  color: #0369a1;
+  box-shadow: var(--lg-shadow-active);
+  transform: scale(0.95);
+}
+
+html[data-theme="light"] .supervision-task-console {
+  background: transparent;
+  background-image: none;
+  border-color: var(--lg-edge-border);
+  box-shadow: var(--lg-shadow);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .supervision-task-console::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background-color: rgba(255, 255, 255, 0.80);
+  background-image: var(--lg-surface-strong);
+}
+
+/* Enable real frosted glass refraction across desktop browsers, Android, and real iPhone iOS,
+   excluding only Mac desktop hosts (.native-ios-mac / .native-mac-desktop).
+   Wrappers that host position:fixed overlays blur on ::before / ::after so fixed descendants
+   always anchor to the visual viewport instead of a backdrop-filter containing block. */
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .mobile-server-bar::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .tab-bar::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .controls-wrapper::after,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .chat-titlebar::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .floating-panel:not(.remote-desktop-floating-shell)::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .remote-desktop-floating-shell::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .supervision-task-console::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) :is(
+  .controls-composer,
+  .layout .chat-main > .task-pair-status-panel.is-collapsed,
+  .chat-pinned-last-sent,
+  .chat-scroll-btn,
+  .daemon-details-panel,
+  .session-settings-dialog,
+  .remote-desktop-mobile-keyboard,
+  .remote-desktop-virtual-mouse,
+  .remote-desktop-macos-space-switcher:not(.is-toolbar),
+  .voice-overlay,
+  .voice-hold-hud,
+  .voice-hold-hud-card
+) {
+  -webkit-backdrop-filter: var(--lg-backdrop);
+  backdrop-filter: var(--lg-backdrop);
+}
+
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) .qp::before,
+html[data-theme="light"]:not(.native-ios-mac):not(.native-mac-desktop):not([data-native-platform="ios"]) :is(
+  .layout .mobile-server-menu,
+  .layout .mobile-server-menu-language,
+  .menu-dropdown,
+  .menu-dropdown-models:has(.quick-sdk-model-split),
+  .menu-dropdown-p2p,
+  .chat-sel-menu,
+  .controlled-node-quick-menu,
+  .controlled-nodes-mobile-menu-panel.is-desktop,
+  .composer-upload-menu,
+  .at-picker,
+  .chat-tool-peek,
+  .chat-history-overlay,
+  .fb-lightbox-nav,
+  .fb-lightbox-actions,
+  .fb-context-menu,
+  .cloud-docs-popover-menu,
+  .cloud-docs-context-menu,
+  .cc-preset-manager-dialog,
+  .server-switch-watermark-card,
+  .mobile-swipe-hud-card,
+  .mobile-swipe-edge-indicator,
+  .pinch-task-mode-indicator,
+  .chat-tts-settings-popover,
+  .task-pair-card-hover-preview,
+  .voice-hold-hud-atmosphere,
+  .voice-hold-hud-transcript,
+  .voice-hold-hud-close,
+  .voice-hold-zone,
+  .session-settings-footer,
+  .daemon-details-backdrop,
+  .session-settings-overlay,
+  .external-link-overlay,
+  .cc-preset-manager-overlay,
+  .openspec-auto-details-backdrop,
+  .peer-audit-overlay,
+  .client-downloads-overlay,
+  .voice-overlay-backdrop,
+  .cloud-docs-modal-backdrop,
+  .global-task-brief-hud-backdrop
+) {
+  -webkit-backdrop-filter: var(--lg-backdrop) !important;
+  backdrop-filter: var(--lg-backdrop) !important;
+}
+
+/* ── 23. High-Specificity Real-Device Light Parity (IMG_2386/2387/2388 + Remote Chips + Upload Progress) ── */
+
+/* Shortcut bar Audit / Supervised pill: never fall back to dark #230f33 / rgba(15,23,42,0.96) ::after */
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto {
+  --shortcut-auto-primary: #64748b;
+  --shortcut-auto-secondary: #94a3b8;
+  --shortcut-auto-panel: rgba(248, 250, 252, 0.94);
+  --shortcut-auto-scan: rgba(14, 165, 233, 0.14);
+  --shortcut-auto-glow: rgba(14, 165, 233, 0.14);
+  background-color: rgba(255, 255, 255, 0.84);
+  background-image: var(--lg-surface-pill);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+  text-shadow: none;
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active {
+  background-color: rgba(236, 254, 255, 0.92);
+  border-color: rgba(8, 145, 178, 0.42);
+  color: #0e7490;
+  text-shadow: none;
+  box-shadow: var(--lg-shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised,
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised:hover:not(:disabled),
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised:hover:not(:disabled),
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-supervised {
+  --shortcut-auto-primary: #0284c7;
+  --shortcut-auto-secondary: #059669;
+  --shortcut-auto-panel: rgba(236, 254, 255, 0.94);
+  --shortcut-auto-scan: rgba(14, 165, 233, 0.16);
+  --shortcut-auto-glow: rgba(2, 132, 199, 0.18);
+  background-color: #ecfeff;
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.90), rgba(224, 242, 254, 0.86));
+  border-color: rgba(8, 145, 178, 0.44);
+  color: #0e7490;
+  box-shadow: var(--lg-shadow-sm), 0 0 0 0.5px rgba(8, 145, 178, 0.22);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit,
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit:hover:not(:disabled),
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit:hover:not(:disabled),
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-audit {
+  --shortcut-auto-primary: #7c3aed;
+  --shortcut-auto-secondary: #d97706;
+  --shortcut-auto-panel: rgba(245, 243, 255, 0.94);
+  --shortcut-auto-scan: rgba(124, 58, 237, 0.14);
+  --shortcut-auto-glow: rgba(124, 58, 237, 0.16);
+  background-color: #f5f3ff;
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.90), rgba(237, 233, 254, 0.88));
+  border-color: rgba(124, 58, 237, 0.42);
+  color: #5b21b6;
+  box-shadow: var(--lg-shadow-sm), 0 0 0 0.5px rgba(124, 58, 237, 0.22);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::before,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::before,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::before {
+  opacity: 0.42;
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::after,
+html[data-theme="light"].pro-unlocked .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::after,
+html[data-theme="light"][data-native-platform="ios"] .layout .shortcut-btn.shortcut-btn-auto.shortcut-btn-auto-active::after {
+  background:
+    linear-gradient(105deg, transparent 34%, var(--shortcut-auto-scan) 49%, transparent 64%) 130% 0 / 220% 100% no-repeat,
+    linear-gradient(180deg, rgba(255, 255, 255, 0.72), rgba(255, 255, 255, 0.14)),
+    var(--shortcut-auto-panel);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90);
+}
+
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto .shortcut-btn-auto-label,
+html[data-theme="light"] .layout .shortcut-btn.shortcut-btn-auto .shortcut-btn-auto-caret {
+  color: inherit;
+  opacity: 1;
+}
+
+/* Chat top bar pills, pins summary, usage button, TTS control, panel toggles, SDK agent chips & task status badge */
+html[data-theme="light"] .layout .message-pins-summary,
+html[data-theme="light"].pro-unlocked .layout .message-pins-summary {
+  background-color: rgba(255, 251, 235, 0.92);
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.88), rgba(254, 243, 199, 0.76));
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .message-pins-summary:hover,
+html[data-theme="light"] .layout .message-pins-bar.expanded .message-pins-summary,
+html[data-theme="light"].pro-unlocked .layout .message-pins-summary:hover,
+html[data-theme="light"].pro-unlocked .layout .message-pins-bar.expanded .message-pins-summary {
+  background-color: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.56);
+  color: #78350f;
+}
+
+html[data-theme="light"] .layout .message-pins-count,
+html[data-theme="light"].pro-unlocked .layout .message-pins-count {
+  color: #92400e;
+}
+
+html[data-theme="light"] .layout .chat-session-usage-btn,
+html[data-theme="light"] .layout .chat-tts-control-group,
+html[data-theme="light"] .layout .chat-panel-toggle,
+html[data-theme="light"] .layout .chat-sdk-agents-toggle,
+html[data-theme="light"].pro-unlocked .layout .chat-session-usage-btn,
+html[data-theme="light"].pro-unlocked .layout .chat-tts-control-group,
+html[data-theme="light"].pro-unlocked .layout .chat-panel-toggle,
+html[data-theme="light"].pro-unlocked .layout .chat-sdk-agents-toggle {
+  background-color: rgba(255, 255, 255, 0.84);
+  background-image: var(--lg-surface-pill);
+  border-color: var(--lg-edge-border);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .chat-session-usage-btn:hover,
+html[data-theme="light"] .layout .chat-session-usage-btn:focus-visible,
+html[data-theme="light"] .layout .chat-panel-toggle:hover,
+html[data-theme="light"] .layout .chat-panel-toggle.is-active,
+html[data-theme="light"] .layout .chat-tts-autoread-btn:hover,
+html[data-theme="light"] .layout .chat-tts-autoread-btn:focus-visible,
+html[data-theme="light"] .layout .chat-tts-settings-btn:hover,
+html[data-theme="light"] .layout .chat-tts-settings-btn.is-open,
+html[data-theme="light"].pro-unlocked .layout .chat-session-usage-btn:hover,
+html[data-theme="light"].pro-unlocked .layout .chat-panel-toggle:hover,
+html[data-theme="light"].pro-unlocked .layout .chat-panel-toggle.is-active {
+  background-color: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .chat-tts-autoread-btn,
+html[data-theme="light"] .layout .chat-tts-settings-btn {
+  color: var(--light-text-secondary);
+  border-left-color: rgba(15, 23, 42, 0.10);
+}
+
+html[data-theme="light"] .layout .chat-tts-autoread-btn.is-active {
+  background-color: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .layout .chat-tts-autoread-btn.is-speaking {
+  background-color: #cffafe;
+  color: #0e7490;
+}
+
+html[data-theme="light"] .layout .chat-tts-control-group:has(.chat-tts-autoread-btn.is-active),
+html[data-theme="light"] .layout .chat-tts-control-group:has(.chat-tts-autoread-btn.is-speaking) {
+  border-color: rgba(2, 132, 199, 0.46);
+}
+
+html[data-theme="light"] .layout .chat-sdk-agents-toggle.active,
+html[data-theme="light"] .layout .chat-sdk-agents-toggle.active:hover {
+  background-color: #ecfdf5;
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.88), rgba(209, 250, 229, 0.78));
+  border-color: rgba(5, 150, 105, 0.40);
+  color: #065f46;
+}
+
+html[data-theme="light"] .layout .chat-sdk-agents-badge-zero,
+html[data-theme="light"].pro-unlocked .layout .chat-sdk-agents-badge-zero {
+  background-color: rgba(226, 232, 240, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"] .layout .chat-main > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"].pro-unlocked .layout .chat-titlebar > .task-pair-status-panel.is-collapsed,
+html[data-theme="light"].pro-unlocked .layout .chat-main > .task-pair-status-panel.is-collapsed {
+  background-color: rgba(255, 255, 255, 0.86);
+  background-image: var(--lg-surface-pill);
+  border-color: var(--lg-edge-border);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .layout .chat-titlebar > .task-pair-status-panel.is-mobile.is-collapsed .task-pair-status-compact {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .layout .task-pair-status-compact,
+html[data-theme="light"] .layout .task-pair-status-mobile-label {
+  color: var(--light-text);
+}
+

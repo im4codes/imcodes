@@ -1,12 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(here, '..');
@@ -23,7 +24,7 @@ describe('QuickInputPanel real-browser viewport containment and narrow-screen la
     }
 
     const { build } = require('esbuild') as typeof import('esbuild');
-    const css = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
 
     const stubFileBrowserPlugin = {
       name: 'stub-file-browser-lazy',

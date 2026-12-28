@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 interface LocaleStatusLabels {
   locale: string;
@@ -43,7 +44,7 @@ describe('controlled-node filter pill narrow viewport layout in Chromium', () =>
     }
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const locales = loadLocaleStatusLabels(resolve(here, '../src/i18n/locales'));
     expect(locales.length).toBe(7);
 

@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import { REMOTE_DESKTOP_CONFIGURING_CAPABILITY, REMOTE_DESKTOP_INSTALLABLE_CAPABILITY } from '../../shared/remote-desktop-install.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -30,7 +31,7 @@ describe('ControlledNodesPanel narrow mobile Chromium visibility while configuri
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
     const sharedDir = resolve(webDir, '../shared');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const enJson = JSON.parse(readFileSync(resolve(webDir, 'src/i18n/locales/en.json'), 'utf8'));
     const panelPath = resolve(webDir, 'src/components/ControlledNodesPanel.tsx');
 

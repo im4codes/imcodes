@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { URL } from 'node:url';
 import { h } from 'preact';
 import { act, render, screen, fireEvent, cleanup } from '@testing-library/preact';
@@ -29,6 +29,7 @@ vi.mock('../../src/api.js', () => ({
 import { SessionTabs } from '../../src/components/SessionTabs.js';
 import type { SessionInfo } from '../../src/types.js';
 import { setMobileSwipePreviewTab } from '../../src/mobile-swipe-tab-preview.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 const makeSessions = (overrides: Partial<SessionInfo>[] = []): SessionInfo[] =>
   overrides.map((o, i) => ({
@@ -51,7 +52,7 @@ const defaultProps = {
 
 const readTabStyles = (): string => {
   const relPath = '../../src/styles.css';
-  return readFileSync(new URL(relPath, import.meta.url), 'utf8');
+  return readStylesheetWithImports(fileURLToPath(new URL(relPath, import.meta.url)));
 };
 
 function firePointer(
@@ -539,7 +540,6 @@ describe('SessionTabs', () => {
     const button = screen.getByRole('tab');
     expect(button.className).toContain('busy');
   });
-
 
   it('shows sdk family badges for claude and codex tabs', () => {
     const sessions = makeSessions([

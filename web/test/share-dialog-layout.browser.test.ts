@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -28,7 +29,7 @@ describe('ShareSessionDialog mobile 375x667 & desktop layout in Chromium', () =>
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
     const sharedDir = resolve(webDir, '../shared');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const ruJson = JSON.parse(readFileSync(resolve(webDir, 'src/i18n/locales/ru.json'), 'utf8'));
     const dialogPath = resolve(webDir, 'src/components/ShareSessionDialog.tsx');
     const sharedMenuPath = resolve(webDir, 'src/components/MobileSharedEntriesMenu.tsx');

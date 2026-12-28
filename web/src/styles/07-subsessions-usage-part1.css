@@ -1,0 +1,889 @@
+/* Card scroll container */
+.subsession-row-with-close { display: flex; align-items: stretch; min-width: 0; position: relative; z-index: 1; }
+.subsession-row-with-close .subsession-bar,
+.subsession-row-with-close .subcard-scroll { flex: 1 1 auto; min-width: 0; }
+.subsession-close-all-strip { flex: 0 0 18px; width: 18px; min-height: 34px; margin: 7px 0 8px 8px; padding: 0; border: 1px solid rgba(34,211,238,0.28); border-radius: 8px; background: linear-gradient(180deg, rgba(15,23,42,0.82), rgba(8,47,73,0.34)); color: #67e8f9; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; box-shadow: inset 0 1px 0 rgba(255,255,255,0.05), 0 0 14px rgba(34,211,238,0.10); transition: color 0.14s, border-color 0.14s, background 0.14s, box-shadow 0.14s, transform 0.14s; }
+.subsession-close-all-strip:hover { color: #a7f3d0; border-color: rgba(52,211,153,0.62); background: linear-gradient(180deg, rgba(8,145,178,0.28), rgba(20,83,45,0.32)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.07), 0 0 18px rgba(52,211,153,0.18); transform: translateY(-1px); }
+.subsession-close-all-strip:active { transform: translateY(0); }
+.subsession-close-all-strip-restore { border-color: rgba(52,211,153,0.48); color: #a7f3d0; background: linear-gradient(180deg, rgba(6,95,70,0.28), rgba(8,47,73,0.34)); }
+.subsession-close-all-strip:disabled { cursor: not-allowed; color: #475569; border-color: rgba(71,85,105,0.34); background: rgba(15,23,42,0.38); box-shadow: inset 0 1px 0 rgba(255,255,255,0.025); transform: none; opacity: 0.72; }
+.subsession-close-all-strip:disabled:hover { color: #475569; border-color: rgba(71,85,105,0.34); background: rgba(15,23,42,0.38); box-shadow: inset 0 1px 0 rgba(255,255,255,0.025); transform: none; }
+.subsession-close-all-arrow { display: inline-block; font-size: 15px; line-height: 1; text-shadow: 0 0 10px rgba(34,211,238,0.5); }
+.subcard-scroll { padding: 7px 10px 8px; gap: 10px; overflow-x: auto; scrollbar-width: thin; scrollbar-color: #334155 transparent; overscroll-behavior-x: contain; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; touch-action: pan-x; position: relative; z-index: 1; }
+.subcard-scroll::-webkit-scrollbar { height: 4px; }
+.subcard-scroll::-webkit-scrollbar-thumb { background: #334155; border-radius: 2px; }
+.subcard-single { display: flex; flex-wrap: nowrap; }
+.subcard-double { display: grid; grid-template-rows: repeat(2, auto); grid-auto-flow: column; grid-auto-columns: 350px; }
+.subcard-drag-wrap { flex-shrink: 0; cursor: grab; transition: opacity 0.15s; }
+.subcard-drag-wrap:active { cursor: grabbing; }
+
+/* Individual card */
+.subcard { width: 350px; height: 250px; min-width: 350px; background: linear-gradient(180deg, #101826 0%, #0b0f18 100%); border: 1px solid rgba(125,211,252,0.16); border-top: 3px solid var(--subsession-accent-color, #38bdf8); border-radius: 8px; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s; display: flex; flex-direction: column; isolation: isolate; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }
+.subcard-header { border-radius: 8px 8px 0 0; overflow: hidden; }
+.subcard:hover { border-color: rgba(34,211,238,0.34); box-shadow: 0 2px 16px rgba(0,0,0,0.46), 0 0 18px rgba(34,211,238,0.08), inset 0 1px 0 rgba(255,255,255,0.04); transform: translateY(-1px); }
+.subcard-open { border-color: rgba(34,211,238,0.38); box-shadow: 0 4px 18px rgba(0,0,0,0.42), 0 0 18px rgba(34,211,238,0.10); }
+.subcard-quick-open { z-index: 300; }
+.subcard-overlay-open { z-index: 300; }
+/* tsk_5zv: running used a 3.6s whole-card border/glow pulse that was too slow to
+   identify at a glance. The running signal now lives on the BOTTOM edge as a fast
+   colour marquee. The top 3px is the session accent strip and stays completely
+   static and uncovered, so the marquee is bottom-anchored only. A repeating
+   gradient is used deliberately: a single band could translate fully off the
+   element, leaving a moment with no visible highlight. */
+.subcard-running-pulse { position: relative; border-bottom-color: rgba(34,211,238,0.75); }
+.subcard-running-pulse::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  z-index: 2;
+  pointer-events: none;
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
+  background-image: repeating-linear-gradient(90deg, rgba(34,211,238,0) 0px, rgba(34,211,238,0.95) 34px, rgba(129,140,248,0.95) 62px, rgba(34,211,238,0) 96px);
+  background-size: 96px 100%;
+  background-repeat: repeat-x;
+  transform-origin: 50% 50%;
+  contain: layout style paint;
+  will-change: transform, opacity;
+  animation: subcard-running-marquee 1s ease-in-out infinite;
+}
+@keyframes subcard-running-marquee {
+  0%, 100% { opacity: 0.45; transform: scaleX(0.76); }
+  50% { opacity: 1; transform: scaleX(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* tsk_5zv: motion stops, but the bottom edge stays visibly highlighted and the
+     static running dot/label keeps carrying the meaning. */
+  .subcard-running-pulse::after {
+    animation: none;
+    background-image: linear-gradient(90deg, rgba(34,211,238,0.9), rgba(129,140,248,0.9));
+  }
+}
+@keyframes subcard-focus-glow { 0%, 100% { box-shadow: 0 0 8px #60a5faaa, 0 0 20px #3b82f644; } 50% { box-shadow: 0 0 16px #60a5facc, 0 0 32px #3b82f666; } }
+.subcard-focused:not(.subcard-running-pulse) { border-color: #60a5fa; border-width: 2px; box-shadow: 0 0 8px #60a5faaa, 0 0 20px #3b82f644; }
+.subcard-focused.subcard-running-pulse { border-width: 2px; box-shadow: 0 0 12px #60a5faaa, 0 0 24px #3b82f644; }
+.subcard,
+.subcard:hover,
+.subcard-open,
+.subcard-focused,
+.subcard-running-pulse { border-top-color: var(--subsession-accent-color, #38bdf8) !important; border-top-width: 3px; }
+/* Active sub-session → SOLID 2px bottom accent, mirroring the top strip so the
+   active card is bracketed top + bottom by its own colour. The dock card uses
+   .subcard-focused; the collapsed bar button uses .focused. Desktop marks the
+   single active card via focusedSubId; mobile (only ever ONE open sub-session)
+   marks its open card .focused in JS so it lands here too. */
+.subcard-focused,
+.subsession-card.focused { border-bottom-color: var(--subsession-accent-color, #38bdf8) !important; border-bottom-width: 2px; border-bottom-style: solid; }
+/* Desktop can open MULTIPLE sub-sessions but only ONE is active. An opened-but-
+   not-active bar button gets a DASHED 2px bottom accent so it still reads as
+   "open" without competing with the active card's solid bar. */
+.subsession-card.open:not(.focused) { border-bottom-color: var(--subsession-accent-color, #38bdf8) !important; border-bottom-width: 2px; border-bottom-style: dashed; }
+.subcard:not(.subcard-running-pulse):not(.subcard-focused) { transition: border-color 0.3s ease-out, box-shadow 0.3s ease-out; }
+
+@keyframes idle-flash-opacity { 0%, 100% { opacity: 0; } 50% { opacity: 1; } }
+.idle-flash-layer { position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 4; contain: paint; will-change: opacity; }
+.idle-flash-layer--frame { border: 1px solid rgba(239,68,68,0.92); box-shadow: inset 0 0 0 1px rgba(248,113,113,0.28), 0 0 14px rgba(239,68,68,0.34); opacity: 0; animation: idle-flash-opacity 0.42s ease-in-out 6; }
+.idle-flash-layer--fill { background: rgba(239,68,68,0.16); box-shadow: inset 0 0 0 1px rgba(248,113,113,0.34); opacity: 0; animation: idle-flash-opacity 0.42s ease-in-out 6; z-index: 0; }
+
+.subcard-header { position: relative; display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: linear-gradient(180deg, rgba(17,27,45,0.96), rgba(12,18,31,0.96)); border-bottom: 1px solid rgba(125,211,252,0.14); flex-shrink: 0; font-size: 12px; color: #cbd5e1; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }
+.subcard-header.has-seq { padding-left: 28px; }
+.subcard-seq { position: absolute; bottom: 2px; left: 3px; font-size: 9px; font-weight: 700; line-height: 1; padding: 1px 4px; border-radius: 4px; background: rgba(15,23,42,0.94); border: 1px solid rgba(125,211,252,0.38); color: #bae6fd; z-index: 3; pointer-events: none; font-variant-numeric: tabular-nums; box-sizing: border-box; }
+.subcard-header > .share-state-indicator { margin-left: 2px; flex: 0 0 auto; }
+.subcard-icon { font-size: 13px; }
+.subcard-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.subcard-badge { font-size: 10px; color: #f59e0b; }
+.subcard-running { font-size: 8px; color: #4ade80; }
+
+/* Model label badge in card header */
+.subcard-model { font-size: 9px; color: #ddd6fe; background: rgba(76,29,149,0.42); border: 1px solid rgba(167,139,250,0.22); border-radius: 999px; padding: 0 5px; flex-shrink: 0; line-height: 14px; box-shadow: 0 0 8px rgba(167,139,250,0.12); }
+
+/* Custom API indicator — amber ◉ dot when session uses a CC preset */
+.subcard-custom-api { font-size: 10px; color: #f59e0b; flex-shrink: 0; }
+
+/* Context bar — mini, right ~1/3 of card header */
+.subcard-ctx-bar { position: relative; width: 32%; height: 5px; background: rgba(15,23,42,0.92); border: 1px solid rgba(125,211,252,0.14); border-radius: 999px; overflow: hidden; flex-shrink: 0; box-shadow: inset 0 0 8px rgba(0,0,0,0.42), 0 0 10px rgba(34,211,238,0.06); }
+.subcard-ctx-bar::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,0.22), transparent); opacity: 0.42; pointer-events: none; }
+.subcard-ctx-input { position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, var(--chrome-accent-2), var(--chrome-accent)); border-radius: 999px; box-shadow: 0 0 10px rgba(52,211,153,0.42); }
+.subcard-ctx-cache { position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, var(--chrome-accent-3), #818cf8); border-radius: 999px; box-shadow: 0 0 10px rgba(129,140,248,0.36); }
+
+.subcard-preview { flex: 1; overflow-y: auto; overflow-x: hidden; }
+/* A preview card is much narrower than a full chat window. Reuse the existing
+   Agents panel, but stack it below the chat so its 240-360px desktop sidebar
+   width cannot collapse the card's chat preview. The panel body remains
+   scrollable and is capped to preserve most of the card for conversation. */
+.subcard-preview .chat-view-wrap.chat-split { height: 100%; flex-direction: column !important; }
+.subcard-preview .chat-sdk-agents-panel { width: 100% !important; min-width: 0; min-height: 0; max-height: min(42%, 120px); flex-shrink: 0; border-left: 0; border-top: 1px solid #334155; }
+.subcard-preview-terminal { display: flex; min-height: 0; }
+.subcard-preview-terminal .terminal-wrap { width: 100%; height: 100%; min-height: 0; }
+.subcard-terminal-text-preview { flex: 1; min-width: 0; min-height: 0; margin: 0; padding: 8px 10px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #e2e8f0; background: #0f0f13; font: 12px/1.4 'Cascadia Code', 'Fira Code', 'SF Mono', monospace; }
+.subcard-scroll-bottom { position: absolute; bottom: 6px; right: 10px; width: 26px; height: 26px; border-radius: 50%; background: #334155; border: 1px solid #475569; color: #e2e8f0; font-size: 14px; cursor: pointer; display: flex; align-items: center; justify-content: center; z-index: 5; opacity: 0.8; transition: opacity 0.15s; line-height: 1; padding: 0; }
+.subcard-scroll-bottom:hover { opacity: 1; background: #3b82f6; border-color: #3b82f6; }
+.subcard-resize-handle { position: absolute; top: 0; right: -8px; width: 20px; height: 100%; cursor: ew-resize; background: transparent; z-index: 10; transition: background 0.15s; touch-action: none; }
+.subcard-resize-handle::after { content: '⋮'; position: absolute; right: 8px; top: 50%; transform: translateY(-50%); font-size: 12px; color: #334155; pointer-events: none; line-height: 1; }
+.subcard-resize-handle:hover, .subcard-resize-handle.is-pointer-hovered { background: rgba(59,130,246,0.4); }
+.subcard-resize-handle:hover::after, .subcard-resize-handle.is-pointer-hovered::after { color: #60a5fa; }
+.subcard-input-area { flex-shrink: 0; border-top: 1px solid rgba(125,211,252,0.12); background: linear-gradient(180deg, #0a101b, #080d16); padding: 5px 6px; display: flex; flex-direction: column; gap: 3px; border-radius: 0 0 8px 8px; cursor: default; user-select: text; -webkit-user-select: text; }
+.subcard-input-row { display: flex; align-items: stretch; gap: 6px; }
+.subcard-input-main { flex: 1; min-width: 0; }
+/* Card composers deliberately remain a single visible row. Full sessions
+   retain their resizable multi-line composer; compact cards never inherit its
+   saved height or resize affordance. Overflow scrolls rather than expanding. */
+.subcard .controls-input { min-height: calc(1.45em + 10px); max-height: calc(1.45em + 10px); }
+.subcard .controls-input.controls-input-inline-voice-expanded { min-height: calc(1.45em + 10px); max-height: min(160px, 35vh); }
+/* A phone user can still explicitly open the existing full-screen composer. */
+.subcard .controls-composer-mobile-expanded .controls-input { min-height: 100%; max-height: none; }
+/* Only used by the plain-input fallback. Cards with SessionControls reuse the
+   ordinary queue-aware Stop in the left toolbar above. */
+.subcard-stop-btn { flex: 0 0 auto; width: 28px; min-width: 28px; margin-left: 0; border-radius: 6px; border: 1px solid rgba(239,68,68,0.55); background: rgba(127,29,29,0.32); color: #f87171; cursor: pointer; font-size: 11px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; padding: 0; transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease; }
+.subcard-stop-btn:hover:not(:disabled) { background: rgba(127,29,29,0.48); border-color: rgba(248,113,113,0.8); color: #fca5a5; }
+.subsession-controls-deferred { flex: 0 0 42px; min-height: 42px; border-top: 1px solid rgba(125,211,252,0.12); background: linear-gradient(180deg, #0a101b, #080d16); border-radius: 0 0 8px 8px; pointer-events: none; }
+.subcard-stop-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.subcard-input-area .menu-dropdown { z-index: 10000; right: auto; left: 0; max-width: calc(var(--imcodes-ui-vw, 100vw) - 24px); }
+.subcard-input-area .attachment-badges { max-height: 60px; padding: 2px 2px 0; }
+.subcard-input-area .qp { z-index: 10002; }
+.subcard-shortcuts { display: flex; gap: 3px; }
+.subcard-shortcut-btn { background: #1a2233; border: 1px solid #334155; border-radius: 3px; color: #64748b; font-size: 10px; padding: 1px 5px; cursor: pointer; transition: all 0.12s; line-height: 1.4; }
+.subcard-shortcut-btn:hover { border-color: #475569; color: #94a3b8; }
+.subcard-shortcut-btn:active { background: #334155; }
+.subcard-input { width: 100%; background: rgba(15,23,42,0.78); border: 1px solid rgba(125,211,252,0.16); border-radius: 6px; color: #e2e8f0; padding: 4px 8px; font-size: 12px; font-family: inherit; outline: none; box-sizing: border-box; }
+.subcard-input:focus { border-color: rgba(34,211,238,0.62); box-shadow: 0 0 0 1px rgba(34,211,238,0.12), 0 0 12px rgba(34,211,238,0.10); }
+.subcard-input::placeholder { color: #475569; }
+.subcard-input:disabled { opacity: 0.5; cursor: not-allowed; }
+
+
+/* ── Sub-session collapsed bar (mobile compact buttons) ──────────────────── */
+.subsession-bar { display: flex; flex-wrap: nowrap; gap: 7px; padding: 10px 10px calc(8px + env(safe-area-inset-bottom, 0px)); background: linear-gradient(180deg, #0a1220 0%, #080d16 100%); border-top: 1px solid rgba(34,211,238,0.18); transition: max-height 0.2s, padding 0.2s, opacity 0.2s; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: pan-x; overscroll-behavior-x: contain; overscroll-behavior-y: auto; -webkit-overflow-scrolling: touch; }
+.subsession-bar::-webkit-scrollbar { display: none; }
+/* Mobile: when input/terminal gets focus, hide elements below input.
+   .input-focused is toggled instantly on focusin/focusout (no viewport delay).
+   .kb-open is kept as fallback for viewport-based detection. */
+@media (pointer: coarse) {
+  :root:not(.subcard-input-focused).input-focused .subcard-bar:not(:focus-within) { display: none; }
+  .input-focused .session-usage-footer { display: none; }
+  .input-focused .shell-terminal-pane .controls { display: none; }
+  .input-focused .shell-terminal-pane .attachment-badges { display: none; }
+  .input-focused .shell-terminal-pane .shell-quick-trigger { display: inline-flex !important; color: #fbbf24 !important; }
+}
+:root:not(.subcard-input-focused).kb-open .subcard-bar:not(:focus-within) { display: none; }
+.kb-open .session-usage-footer { display: none; }
+.kb-open .shell-terminal-pane .controls { display: none; }
+.kb-open .shell-terminal-pane .attachment-badges { display: none; }
+/* Quick input trigger in shortcuts row: hidden by default, shown when shell input is hidden */
+.shell-quick-trigger { display: none !important; }
+.kb-open .shell-terminal-pane .shell-quick-trigger { display: inline-flex !important; color: #fbbf24 !important; }
+.subsession-card { display: flex; width: var(--subsession-compact-card-width); min-width: var(--subsession-compact-card-width); flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 54px; padding: 6px 2px 9px; background: linear-gradient(180deg, rgba(17,27,45,0.92), rgba(10,16,27,0.92)); border: 1px solid rgba(125,211,252,0.16); border-top: 3px solid var(--subsession-accent-color, #38bdf8); border-radius: 8px; color: #94a3b8; cursor: pointer; font-family: inherit; font-size: 11px; transition: transform 0.15s, border-color 0.15s, background 0.15s, color 0.15s, box-shadow 0.15s; flex-shrink: 0; position: relative; isolation: isolate; overflow: visible; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }
+.subsession-card-seq { position: absolute; bottom: -4px; left: -3px; font-size: 9px; font-weight: 700; line-height: 1; padding: 1px 4px; border-radius: 4px; background: rgba(15,23,42,0.94); border: 1px solid rgba(125,211,252,0.38); color: #bae6fd; z-index: 3; pointer-events: none; font-variant-numeric: tabular-nums; box-sizing: border-box; }
+.subsession-card-team { position: absolute; bottom: -4px; right: -3px; font-size: 9px; font-weight: 700; line-height: 1; padding: 1px 4px; border-radius: 4px; color: #dbeafe; background: linear-gradient(180deg, rgba(59,130,246,0.85), rgba(37,99,235,0.68)); border: 1px solid rgba(125,211,252,0.32); box-shadow: 0 0 8px rgba(59,130,246,0.24); z-index: 3; pointer-events: none; box-sizing: border-box; }
+.subsession-card-pin { position: absolute; top: 2px; left: 3px; font-size: 9px; line-height: 1; z-index: 3; }
+.subsession-context-menu { min-width: 180px; max-width: min(260px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow-y: auto; padding: 5px; border: 1px solid rgba(255,255,255,0.16); border-radius: 9px; background: linear-gradient(180deg, rgba(26,30,37,0.98), rgba(14,17,22,0.98)); box-shadow: 0 12px 30px rgba(0,0,0,0.52), inset 0 1px 0 rgba(255,255,255,0.06); display: flex; flex-direction: column; gap: 2px; }
+.subsession-context-menu button { appearance: none; border: 0; border-radius: 6px; background: transparent; color: #f1f5f9; cursor: pointer; display: flex; align-items: center; gap: 10px; font: inherit; min-height: 38px; padding: 8px 10px; text-align: left; white-space: nowrap; width: 100%; box-sizing: border-box; }
+.subsession-context-menu button:hover, .subsession-context-menu button:focus-visible { background: rgba(255,255,255,0.12); outline: none; }
+.subsession-context-menu .subsession-context-menu-danger { color: #fca5a5; }
+.subsession-context-menu .subsession-context-menu-danger:hover,
+.subsession-context-menu .subsession-context-menu-danger:focus-visible { background: rgba(248,113,113,0.16); color: #fecaca; }
+.subsession-card > .share-state-indicator { position: absolute; top: -7px; right: -6px; z-index: 4; margin-left: 0; width: 14px; height: 14px; min-width: 14px; }
+.subsession-card > .share-state-indicator .share-state-icon { font-size: 8.5px; line-height: 1; }
+.subsession-card > .share-state-indicator .share-state-icon-return { width: 8.5px; height: 8.5px; }
+.subsession-card::before { content: ''; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(135deg, rgba(34,211,238,0.12), transparent 38%, rgba(52,211,153,0.08)); opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+.subsession-card:hover, .subsession-card.open { border-color: rgba(34,211,238,0.44); background: linear-gradient(180deg, rgba(15,40,62,0.92), rgba(10,20,34,0.94)); color: #dbeafe; }
+.subsession-card:hover::before, .subsession-card.open::before, .subsession-card.focused::before { opacity: 1; }
+.subsession-card.open { transform: scale(1.08); z-index: 1; box-shadow: 0 0 0 1px rgba(34,211,238,0.16), 0 0 16px rgba(34,211,238,0.24); }
+.subsession-card.focused { border-color: rgba(96,165,250,0.78); box-shadow: 0 0 0 1px rgba(96,165,250,0.28), 0 0 18px rgba(59,130,246,0.34); }
+.subsession-card,
+.subsession-card:hover,
+.subsession-card.open,
+.subsession-card.focused,
+.subsession-card.subcard-running-pulse { border-top-color: var(--subsession-accent-color, #38bdf8) !important; border-top-width: 3px; contain: layout style; }
+.subsession-card-icon { font-size: 13px; font-weight: 700; letter-spacing: 0; line-height: 1; position: relative; z-index: 1; }
+.subsession-card-label { font-size: 10px; color: #7b8797; position: relative; z-index: 1; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subsession-card.open .subsession-card-label { color: #bfdbfe; }
+.subsession-card-badge { font-size: 10px; color: #f59e0b; }
+.subsession-card-model { font-size: 9px; color: #818cf8; margin-left: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.subsession-card-custom-api { font-size: 9px; color: #f59e0b; margin-left: 2px; }
+.subsession-card-marks { display: inline-flex; align-items: center; justify-content: center; gap: 3px; max-width: 100%; line-height: 1; }
+.subsession-card-marks .subsession-card-custom-api { margin-left: 0; line-height: 1; }
+.subsession-card-marks .subcard-running,
+.subsession-card-marks .subsession-card-badge { line-height: 1; }
+.subsession-card-ctx { display: block; height: 3px; background: rgba(15,23,42,0.92); border-radius: 999px; overflow: hidden; margin-top: 2px; box-shadow: inset 0 0 5px rgba(0,0,0,0.42); }
+.subsession-card .subsession-card-ctx { position: absolute; left: 3px; right: 3px; bottom: 2px; width: auto !important; height: 4px; margin-top: 0; box-sizing: border-box; }
+.subsession-card-ctx-fill { display: block; height: 100%; background: linear-gradient(90deg, var(--chrome-accent), var(--chrome-accent-2)); border-radius: 999px; transition: width 0.3s; box-shadow: 0 0 8px rgba(34,211,238,0.5); }
+
+@media (max-width: 640px) {
+  .subsession-card:not(.subsession-card-rail) { min-height: 42px; gap: 1px; padding: 2px 1px; }
+  .subsession-bar { gap: 7px; padding: 9px 10px 4px; }
+}
+.subcard-bar-mobile .subcard-toolbar { padding: 0 8px; column-gap: 6px; row-gap: 0; }
+.subcard-bar-mobile .subcard-toolbar-btn { padding: 0 6px; line-height: 1.25; }
+.subcard-bar-mobile .subcard-toolbar-add { font-size: 15px; line-height: 1.15; }
+.subcard-bar-mobile-inline-footer {
+  padding-bottom: min(15px, max(1px, calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) * 0.45)));
+}
+.subcard-bar-mobile-inline-footer .subcard-toolbar {
+  column-gap: 2px;
+  row-gap: 0;
+  padding: 0 8px;
+  min-height: 17px;
+}
+.subcard-bar-mobile-inline-footer .subcard-toolbar-btn {
+  padding: 0 3px;
+  font-size: 11px;
+  line-height: 1.15;
+  margin-left: 0 !important;
+  flex-shrink: 0;
+}
+.subcard-bar-mobile-inline-footer .subcard-toolbar-label { display: none; }
+.subcard-bar-mobile-inline-footer .subcard-toolbar-add {
+  margin-left: 0;
+  padding: 0 4px;
+  font-size: 13px;
+  line-height: 1.05;
+  flex-shrink: 0;
+}
+.subcard-bar-mobile .subsession-close-all-strip { min-height: 30px; margin: 1px 0 1px 8px; }
+.subcard-bar-mobile .subsession-bar { gap: 7px; padding: 9px 10px 4px; }
+.subcard-bar-mobile .subcard-scroll { padding: 3px 10px 2px; }
+.subcard-bar-mobile-expanded .subcard {
+  max-height: calc(var(--subcard-h, 250px) - max(0px, calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) - 18px)));
+}
+.subcard-bar-mobile-expanded .subcard-preview { min-height: 0; }
+.subcard-bar-mobile .subcard-empty-state { padding: 0 10px; font-size: 11px; line-height: 1.15; }
+.subcard-bar-mobile-empty:not(.subcard-bar-mobile-inline-footer) .subcard-toolbar { padding: 0 8px; min-height: 20px; }
+.subcard-bar-mobile-empty:not(.subcard-bar-mobile-inline-footer) .subcard-toolbar-btn { padding: 0 5px; line-height: 1.2; }
+.subcard-bar-mobile-empty:not(.subcard-bar-mobile-inline-footer) .subcard-toolbar-add { line-height: 1.1; }
+.subcard-bar-mobile-empty:not(.subcard-bar-mobile-inline-footer) .subcard-mobile-footer-status {
+  padding: 0 8px max(1px, calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) - 18px));
+}
+.subcard-mobile-footer-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 1px 8px max(0px, calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) - 18px));
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.subcard-mobile-footer-status.subcard-mobile-footer-status-inline {
+  flex: 1 1 0%;
+  min-width: 0;
+  padding: 0 2px;
+  justify-content: center;
+}
+.subcard-mobile-footer-clock {
+  font-size: 9px;
+  line-height: 1;
+  padding-left: 0;
+  justify-content: center;
+  flex-shrink: 0;
+  gap: 0;
+}
+.subcard-mobile-footer-status .badge {
+  font-size: 9px;
+  padding: 0 5px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.subcard-mobile-footer-version {
+  font-size: 9px;
+  line-height: 1;
+  color: #475569;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 430px) {
+  .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock {
+    width: 5.6em;
+  }
+  .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock .daemon-local-clock-date,
+  .subcard-mobile-footer-status-inline .subcard-mobile-footer-clock .daemon-local-clock-space {
+    display: none;
+  }
+}
+
+/* Desktop vertical sub-session rail. It is an ordinary flex child between the
+   sidebar and main content or after main: never fixed/absolute and never overlays chat. */
+.subsession-vertical-rail-host { position: relative; display: flex; flex: 0 0 var(--subsession-compact-card-width); width: var(--subsession-compact-card-width); min-width: var(--subsession-compact-card-width); max-width: var(--subsession-compact-card-width); min-height: 0; overflow: hidden; background: repeating-linear-gradient(90deg, transparent 0 22px, rgba(125,211,252,0.025) 22px 23px), linear-gradient(180deg, #0b1422 0%, #070c15 100%); z-index: 1; }
+.subsession-vertical-rail-host:empty { display: none; }
+.subsession-vertical-rail-host-left { border-right: 1px solid rgba(34,211,238,0.20); box-shadow: inset -1px 0 0 rgba(255,255,255,0.035), 8px 0 24px rgba(0,0,0,0.22); }
+.subsession-vertical-rail-host-right { border-left: 1px solid rgba(34,211,238,0.20); box-shadow: inset 1px 0 0 rgba(255,255,255,0.035), -8px 0 24px rgba(0,0,0,0.22); }
+.subsession-vertical-rail { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }
+.subsession-vertical-rail-header { display: grid; flex: 0 0 auto; min-height: 34px; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 3px; padding: 4px; color: #a5f3fc; border-bottom: 1px solid rgba(34,211,238,0.18); background: linear-gradient(180deg, rgba(34,211,238,0.10), rgba(15,23,42,0.16)); font-size: 9px; font-weight: 700; letter-spacing: 0.025em; text-transform: uppercase; }
+.subsession-vertical-rail-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subsession-vertical-rail-count { display: inline-flex; min-width: 18px; height: 18px; align-items: center; justify-content: center; padding: 0 4px; border: 1px solid rgba(34,211,238,0.22); border-radius: 999px; color: #67e8f9; background: rgba(8,145,178,0.12); font-variant-numeric: tabular-nums; }
+.subsession-vertical-rail-actions { display: flex; grid-column: 1 / -1; min-width: 0; flex-wrap: wrap; align-items: center; justify-content: center; gap: 3px; }
+.subsession-vertical-rail-dock-controls { display: inline-flex; gap: 2px; }
+.subsession-vertical-rail-dock-button { display: inline-flex; width: 20px; height: 20px; align-items: center; justify-content: center; padding: 0; border: 1px solid rgba(34,211,238,0.24); border-radius: 5px; color: #7dd3fc; background: rgba(15,23,42,0.72); cursor: pointer; font: inherit; line-height: 1; }
+.subsession-vertical-rail-dock-button:hover { color: #ecfeff; border-color: rgba(34,211,238,0.58); background: rgba(8,145,178,0.22); }
+.subsession-vertical-rail-dock-button:focus-visible { outline: 2px solid #67e8f9; outline-offset: 1px; }
+.subsession-vertical-rail-dock-button[aria-pressed='true'] { color: #a7f3d0; border-color: rgba(52,211,153,0.55); background: rgba(6,95,70,0.32); }
+.subsession-vertical-rail-header .subsession-close-all-strip { flex: 0 0 20px; width: 20px; min-height: 20px; height: 20px; margin: 0; border-radius: 5px; }
+.subsession-vertical-rail-scroll { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; gap: 8px; padding: 8px 6px 8px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(34,211,238,0.38) transparent; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: pan-y; }
+.subsession-vertical-rail-scroll::-webkit-scrollbar { width: 5px; }
+.subsession-vertical-rail-scroll::-webkit-scrollbar-track { background: transparent; }
+.subsession-vertical-rail-scroll::-webkit-scrollbar-thumb { background: rgba(34,211,238,0.34); border-radius: 3px; }
+.subsession-card-rail { width: 100%; min-width: 0; min-height: 48px; box-sizing: border-box; flex-direction: column; justify-content: center; gap: 1px; padding: 4px 1px 5px; text-align: center; }
+.subsession-card-rail .subsession-card-seq { left: -2px; }
+.subsession-card-rail .subsession-card-team { right: -2px; }
+.subsession-card-rail.open { transform: scale(1.02); }
+.subsession-card-rail .subsession-card-icon { flex: 0 0 auto; }
+.subsession-card-rail .subsession-card-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subsession-card-rail .subsession-card-model { margin-left: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subsession-card-rail .subsession-card-ctx { position: absolute; left: 3px; right: 3px; bottom: 2px; width: auto !important; height: 4px; box-sizing: border-box; }
+.subcard-bar-vertical-mode .subcard-toolbar { min-height: 29px; }
+
+/* Team discussion layout mirrors the sub-session rail: a real root flex child
+   plus a portal, never a fixed overlay over chat or the composer. */
+.team-discussion-rail-host { position: relative; display: flex; flex: 0 0 var(--team-discussion-rail-width); width: var(--team-discussion-rail-width); min-width: var(--team-discussion-rail-width); max-width: var(--team-discussion-rail-width); min-height: 0; overflow: hidden; border-left: 1px solid rgba(96,165,250,0.24); background: linear-gradient(180deg, #0b1422 0%, #070c15 100%); box-shadow: inset 1px 0 0 rgba(255,255,255,0.035), -8px 0 24px rgba(0,0,0,0.22); z-index: 1; }
+.team-discussion-rail-host:empty { display: none; }
+.team-discussion-rail { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; }
+.team-discussion-rail-header { display: grid; flex: 0 0 auto; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; min-height: 38px; padding: 5px 6px; border-bottom: 1px solid rgba(96,165,250,0.20); background: linear-gradient(180deg, rgba(37,99,235,0.13), rgba(15,23,42,0.18)); }
+.team-discussion-rail-title { min-width: 0; overflow: hidden; color: #bfdbfe; font-size: 10px; font-weight: 800; letter-spacing: 0.04em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
+.team-discussion-rail-count { display: inline-flex; min-width: 20px; height: 20px; align-items: center; justify-content: center; padding: 0 5px; border: 1px solid rgba(96,165,250,0.28); border-radius: 999px; color: #bfdbfe; background: rgba(37,99,235,0.16); font-size: 9px; font-weight: 700; }
+.team-discussion-layout-controls { display: inline-flex; align-items: center; justify-content: flex-end; gap: 3px; }
+.team-discussion-rail-header .team-discussion-layout-controls { grid-column: 1 / -1; }
+.team-discussion-layout-button { display: inline-flex; width: 24px; height: 22px; align-items: center; justify-content: center; padding: 0; border: 1px solid rgba(96,165,250,0.28); border-radius: 5px; color: #93c5fd; background: rgba(15,23,42,0.74); cursor: pointer; font: inherit; font-size: 12px; line-height: 1; }
+.team-discussion-layout-button:hover { color: #eff6ff; border-color: rgba(96,165,250,0.62); background: rgba(37,99,235,0.24); }
+.team-discussion-layout-button:focus-visible { outline: 2px solid #60a5fa; outline-offset: 1px; }
+.team-discussion-layout-button[aria-pressed='true'] { color: #a7f3d0; border-color: rgba(52,211,153,0.56); background: rgba(6,95,70,0.30); }
+.team-discussion-rail-scroll { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(96,165,250,0.38) transparent; touch-action: pan-y; }
+.team-discussion-rail-scroll::-webkit-scrollbar { width: 5px; }
+.team-discussion-rail-scroll::-webkit-scrollbar-track { background: transparent; }
+.team-discussion-rail-scroll::-webkit-scrollbar-thumb { background: rgba(96,165,250,0.34); border-radius: 3px; }
+.team-discussion-bottom { border-top: 1px solid rgba(96,165,250,0.12); }
+.team-discussion-bottom > .team-discussion-layout-controls { width: 100%; padding: 4px 8px 0; }
+.discussion-panel-rail { gap: 6px; padding: 6px; overflow: visible; }
+.discussion-panel-rail .discussions-progress-card-mobile { min-width: 0 !important; padding: 6px !important; border-radius: 7px !important; }
+.discussion-panel-rail .discussions-progress-mobile-row { gap: 3px; }
+.discussion-panel-rail .discussions-progress-mobile-row .discussions-progress-kicker { display: none; }
+.discussion-panel-rail .discussions-progress-badge { padding: 1px 4px; }
+.discussion-panel-rail .p2p-timer-hop-compact,
+.discussion-panel-rail .controls-queued-item-actor { display: none; }
+.discussion-panel-rail .discussions-progress-mobile-title { overflow: hidden; color: #cbd5e1; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 1280px) {
+  .subcard-bar-vertical-mode .subcard-toolbar-btn-labeled { min-width: 30px; margin-left: 0; padding-left: 7px; padding-right: 7px; }
+  .subcard-bar-vertical-mode .subcard-toolbar-btn-label { display: none; }
+}
+
+/* ── Sub-session window ───────────────────────────────────────────────────── */
+.subsession-window { display: flex; flex-direction: column; background: linear-gradient(180deg, #0f1724, #090d15); border: 1px solid var(--subsession-accent-color, #38bdf8); border-radius: 14px; box-shadow: 0 12px 38px rgba(0,0,0,0.62), 0 0 0 1px rgba(255,255,255,0.025), 0 0 24px rgba(34,211,238,0.12); overflow: hidden; min-width: 300px; min-height: 200px; isolation: isolate; }
+.subsession-window::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--subsession-accent-color, #38bdf8); opacity: 0.45; box-shadow: 0 0 10px color-mix(in srgb, var(--subsession-accent-color, #38bdf8) 45%, transparent); pointer-events: none; z-index: 3; transition: height 0.15s, opacity 0.15s, box-shadow 0.15s; }
+.subsession-window-active { box-shadow: 0 14px 42px rgba(0,0,0,0.68), 0 0 0 1px rgba(96,165,250,0.22), 0 0 28px color-mix(in srgb, var(--subsession-accent-color, #38bdf8) 28%, transparent); }
+.subsession-window-active::before { height: 3px; opacity: 1; box-shadow: 0 0 14px color-mix(in srgb, var(--subsession-accent-color, #38bdf8) 72%, transparent); }
+/* Mirror the top accent strip onto the BOTTOM edge of an active sub-session
+   window so the focused window is bracketed top + bottom by its own colour,
+   matching the dock card (.subcard) / bar button (.subsession-card). 2px is
+   enough for the bottom — the top strip stays the dominant 5px indicator. */
+.subsession-window-active::after { content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 2px; background: var(--subsession-accent-color, #38bdf8); opacity: 1; box-shadow: 0 0 12px color-mix(in srgb, var(--subsession-accent-color, #38bdf8) 60%, transparent); pointer-events: none; z-index: 3; }
+.subsession-window-maximized { border: 2px solid var(--subsession-accent-color, #38bdf8); box-shadow: 0 0 0 1px rgba(15,23,42,0.75), 0 8px 32px rgba(0,0,0,0.6), 0 0 24px rgba(34,211,238,0.12); box-sizing: border-box; }
+.subsession-header { display: flex; align-items: center; gap: 8px; padding: 7px 10px; background: linear-gradient(180deg, rgba(17,27,45,0.98), rgba(10,16,27,0.98)); border-bottom: 1px solid rgba(125,211,252,0.16); border-top-left-radius: inherit; border-top-right-radius: inherit; cursor: move; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; flex-shrink: 0; box-shadow: inset 0 1px 0 rgba(255,255,255,0.04); }
+.subsession-header *,
+.floating-panel-titlebar,
+.floating-panel-titlebar * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+html.imcodes-window-dragging,
+html.imcodes-window-dragging * { -webkit-user-select: none !important; user-select: none !important; -webkit-touch-callout: none !important; }
+html.imcodes-window-dragging iframe { pointer-events: none !important; }
+.subsession-drag-icon { color: rgba(34,211,238,0.48); font-size: 16px; cursor: grab; text-shadow: 0 0 8px rgba(34,211,238,0.16); }
+.subsession-title-group { min-width: 0; flex: 1; display: flex; align-items: baseline; gap: 6px; overflow: hidden; }
+.subsession-title-group.is-pair { display: flex; flex-direction: column; align-items: flex-start; gap: 0; line-height: 1.15; }
+.subsession-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: #dbeafe; font-weight: 700; }
+.subsession-subtitle { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: rgba(191,219,254,0.68); font-size: 9px; font-weight: 500; }
+.subsession-pair-role { flex: 0 0 auto; border: 1px solid rgba(125,211,252,0.4); border-radius: 999px; padding: 1px 6px; color: #bae6fd; font-size: 9px; font-weight: 700; line-height: 1.3; white-space: nowrap; }
+.subsession-pair-role.is-auditor { border-color: rgba(196,181,253,0.5); color: #ddd6fe; }
+.subsession-mode-btn { background: rgba(15,23,42,0.55); border: 1px solid rgba(125,211,252,0.14); border-radius: 6px; color: #7b8797; cursor: pointer; font-size: 13px; padding: 2px 6px; transition: color 0.15s, border-color 0.15s, background 0.15s, box-shadow 0.15s; }
+.subsession-mode-btn:hover { border-color: rgba(34,211,238,0.42); color: #dbeafe; background: rgba(8,145,178,0.14); }
+.subsession-mode-btn.active { border-color: rgba(34,211,238,0.6); color: var(--chrome-accent); background: rgba(8,145,178,0.22); box-shadow: 0 0 12px rgba(34,211,238,0.14); }
+.subsession-minimize-btn { background: rgba(15,23,42,0.35); border: 1px solid transparent; border-radius: 6px; color: #7b8797; cursor: pointer; font-size: 16px; padding: 3px 10px; line-height: 1; transition: color 0.15s, border-color 0.15s, background 0.15s; }
+.subsession-minimize-btn:hover { color: #dbeafe; border-color: rgba(125,211,252,0.18); background: rgba(8,145,178,0.12); }
+.subsession-close-btn { background: none; border: none; color: #64748b; cursor: pointer; font-size: 16px; padding: 4px 12px; line-height: 1; transition: color 0.15s; }
+.subsession-close-btn:hover { color: #ef4444; }
+.subsession-close-confirm-label { font-size: 11px; color: #f87171; padding: 0 2px; }
+.subsession-session-surface { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+.subsession-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+/* Usage footer — between chat/terminal and input controls */
+.session-usage-footer { flex-shrink: 0; padding: 5px 10px 4px; background: linear-gradient(180deg, rgba(17,27,45,0.88), rgba(8,13,22,0.96)); border-top: 1px solid rgba(34,211,238,0.16); box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }
+.session-ctx-bar { position: relative; width: 100%; height: 6px; background: rgba(15,23,42,0.92); border: 1px solid rgba(125,211,252,0.14); border-radius: 999px; overflow: hidden; margin-bottom: 4px; box-shadow: inset 0 0 8px rgba(0,0,0,0.48), 0 0 10px rgba(34,211,238,0.06); }
+.session-ctx-bar::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,0.22), transparent); opacity: 0.45; pointer-events: none; }
+.session-repo-branch-summary-chat-titlebar { min-width: 20px; max-width: 180px; flex-shrink: 1; overflow: hidden; }
+.session-usage-meta { display: flex; flex-direction: column; min-width: 0; }
+.session-usage-codex-row { display: flex; gap: 6px; flex-wrap: nowrap; margin-bottom: 4px; align-items: flex-start; justify-content: flex-end; min-width: 0; }
+.session-usage-codex-quota { display: flex; flex-direction: row; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: 1px 5px; margin-bottom: 2px; min-width: 0; max-width: 100%; }
+@media (min-width: 641px) {
+  .session-usage-meta { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 3px 12px; }
+  .session-usage-meta > .session-usage-codex-row { order: 2; flex: 0 0 auto; max-width: 100%; margin-bottom: 0; align-items: center; }
+  .session-usage-meta > .session-usage-codex-row .session-usage-codex-quota { margin-bottom: 0; }
+  .session-usage-meta > .session-usage-stats { order: 1; flex: 1 0 auto; max-width: 100%; }
+}
+.session-usage-codex-line { color: #64748b; font-size: 9px; line-height: 1.2; text-align: right; }
+.session-usage-codex-line-compact { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: normal; word-break: normal; }
+.session-usage-codex-line-grouped { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-usage-weekly-authorize { background: none; border: none; padding: 0; margin: 0; font: inherit; font-size: 9px; line-height: 1.2; text-align: right; color: var(--chrome-accent, #22d3ee); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.session-usage-weekly-authorize:hover { color: #67e8f9; }
+.codex-credits { position: relative; display: inline-flex; flex: 0 0 auto; }
+.codex-credits-trigger { background: none; border: none; cursor: pointer; color: #a78bfa; font-size: 10px; line-height: 1.2; padding: 0 2px; white-space: nowrap; }
+.codex-credits-trigger:hover { color: #c4b5fd; }
+.codex-credits-panel { position: fixed; z-index: 10000; width: 260px; min-width: min(220px, calc(var(--imcodes-ui-vw, 100vw) - 16px)); box-sizing: border-box; overflow: auto; background: #1f2937; border: 1px solid #374151; border-radius: 6px; padding: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.4); font-size: 11px; text-align: left; }
+.codex-credits-panel-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.codex-credits-panel-title { min-width: 0; color: #e5e7eb; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.codex-credits-panel-actions { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; }
+.codex-credits-refresh,
+.codex-credits-close { flex: 0 0 auto; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; background: rgba(55,65,81,0.92); border: 1px solid rgba(148,163,184,0.24); border-radius: 5px; color: #c4b5fd; cursor: pointer; font-size: 12px; line-height: 1; padding: 0; }
+.codex-credits-close { width: 28px; min-width: 28px; height: 28px; min-height: 28px; color: #cbd5e1; font-size: 15px; }
+.codex-credits-refresh:hover:not(:disabled),
+.codex-credits-close:hover { color: #ede9fe; border-color: rgba(196,181,253,0.5); background: rgba(76,29,149,0.5); }
+.codex-credits-refresh:disabled { cursor: not-allowed; opacity: 0.45; }
+.reset-credits-count-badge { display: inline-flex; align-items: center; padding: 0 5px; border-radius: 999px; background: rgba(139,92,246,0.22); border: 1px solid rgba(167,139,250,0.4); color: #ddd6fe; font-size: 9px; line-height: 1.4; font-weight: 600; }
+.reset-credits-buckets { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.reset-credits-bucket-tag { display: inline-block; padding: 1px 5px; border-radius: 4px; background: rgba(51,65,85,0.8); border: 1px solid rgba(148,163,184,0.2); color: #cbd5e1; font-size: 9px; line-height: 1.3; }
+.reset-credits-auth-banner { margin-bottom: 6px; padding: 6px; border-radius: 4px; background: rgba(15,23,42,0.72); border: 1px solid rgba(56,189,248,0.24); }
+.reset-credits-auth-desc { color: #cbd5e1; font-size: 10px; line-height: 1.35; margin-bottom: 5px; }
+.reset-credits-auth-btn { background: rgba(8,145,178,0.35); border: 1px solid rgba(34,211,238,0.45); color: #67e8f9; border-radius: 4px; padding: 3px 8px; cursor: pointer; font-size: 10px; }
+.reset-credits-auth-btn:hover:not(:disabled) { background: rgba(8,145,178,0.52); color: #cffafe; }
+.reset-credits-auth-btn:disabled { cursor: not-allowed; opacity: 0.5; }
+.reset-credits-auth-active { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #34d399; font-size: 10px; }
+.reset-credits-auth-revoke { background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 10px; text-decoration: underline; padding: 0; }
+.reset-credits-auth-revoke:hover:not(:disabled) { color: #f87171; }
+.reset-credits-disabled-btn { background: #1f2937; color: #6b7280; border: 1px solid #374151; border-radius: 4px; padding: 2px 8px; cursor: not-allowed; font-size: 10px; }
+.reset-credits-ineligible-reason { margin-top: 3px; color: #9ca3af; font-size: 10px; line-height: 1.3; }
+.codex-credit-balance { position: relative; display: inline-flex; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+.codex-credit-balance-trigger { background: none; border: none; cursor: pointer; color: #34d399; font-size: 10px; line-height: 1.2; padding: 0 2px; white-space: nowrap; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.codex-credit-balance-trigger:hover { color: #6ee7b7; }
+.codex-credit-balance-panel { position: fixed; z-index: 10000; width: 280px; min-width: min(220px, calc(var(--imcodes-ui-vw, 100vw) - 16px)); box-sizing: border-box; overflow: auto; background: #1f2937; border: 1px solid #374151; border-radius: 6px; padding: 8px; box-shadow: 0 4px 16px rgba(0,0,0,0.4); font-size: 11px; text-align: left; }
+.codex-credit-balance-panel-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.codex-credit-balance-panel-title { min-width: 0; color: #e5e7eb; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.codex-credit-balance-refresh { flex: 0 0 auto; width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center; background: rgba(55,65,81,0.92); border: 1px solid rgba(148,163,184,0.24); border-radius: 5px; color: #6ee7b7; cursor: pointer; font-size: 12px; line-height: 1; padding: 0; }
+.codex-credit-balance-refresh:hover:not(:disabled) { color: #d1fae5; border-color: rgba(110,231,183,0.5); background: rgba(6,78,59,0.5); }
+.codex-credit-balance-refresh:disabled { cursor: not-allowed; opacity: 0.45; }
+.session-ctx-input { position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, var(--chrome-accent-2), var(--chrome-accent)); border-radius: 999px; box-shadow: 0 0 10px rgba(52,211,153,0.42); }
+.session-ctx-cache { position: absolute; left: 0; top: 0; height: 100%; background: linear-gradient(90deg, var(--chrome-accent-3), #818cf8); border-radius: 999px; box-shadow: 0 0 10px rgba(129,140,248,0.36); }
+
+/* Tech-style context meters. Keep these static: ctx bars are numerous on
+   mobile, and continuous animation here would compete with chat scrolling. */
+.session-ctx-bar,
+.subcard-ctx-bar,
+.subsession-card-ctx {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid rgba(125,211,252,0.28);
+  border-radius: 999px;
+  background:
+    linear-gradient(180deg, rgba(15,23,42,0.96), rgba(3,7,18,0.94)),
+    repeating-linear-gradient(90deg, transparent 0 8px, rgba(125,211,252,0.10) 8px 9px);
+  box-shadow:
+    inset 0 0 0 1px rgba(255,255,255,0.035),
+    inset 0 0 12px rgba(0,0,0,0.62),
+    0 0 14px rgba(34,211,238,0.16);
+  isolation: isolate;
+}
+.session-usage-footer .session-ctx-bar { height: 8px; margin-bottom: 5px; }
+.session-ctx-wrap .session-ctx-bar { width: 68px; height: 7px; margin-bottom: 0; }
+.subcard-ctx-bar { width: 34%; height: 7px; }
+.subsession-card-ctx { height: 4px; }
+.session-ctx-bar::before,
+.subcard-ctx-bar::before,
+.subsession-card-ctx::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(90deg, rgba(191,219,254,0.34) 0 1px, transparent 1px 8px),
+    linear-gradient(180deg, rgba(255,255,255,0.18), transparent 45%, rgba(15,23,42,0.28));
+  opacity: 0.42;
+}
+.session-ctx-bar::after,
+.subcard-ctx-bar::after,
+.subsession-card-ctx::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent 0 18%, rgba(255,255,255,0.28) 44%, transparent 72%);
+  opacity: 0.22;
+}
+.session-ctx-input,
+.subcard-ctx-input,
+.subsession-card-ctx-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background:
+    repeating-linear-gradient(135deg, rgba(255,255,255,0.20) 0 3px, transparent 3px 7px),
+    linear-gradient(90deg, var(--chrome-accent-2), var(--chrome-accent), #60a5fa);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,0.22),
+    0 0 14px rgba(34,211,238,0.45);
+  transition: width 0.58s cubic-bezier(0.22, 0.72, 0.22, 1), left 0.58s cubic-bezier(0.22, 0.72, 0.22, 1);
+  z-index: 2;
+}
+.subcard-ctx-input,
+.subsession-card-ctx-fill {
+  background:
+    repeating-linear-gradient(135deg, rgba(255,255,255,0.18) 0 3px, transparent 3px 7px),
+    linear-gradient(90deg, var(--subsession-accent-color, #38bdf8), var(--chrome-accent-2), var(--chrome-accent));
+}
+.session-ctx-cache,
+.subcard-ctx-cache {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background:
+    repeating-linear-gradient(135deg, rgba(255,255,255,0.18) 0 3px, rgba(255,255,255,0.04) 3px 6px, transparent 6px 9px),
+    linear-gradient(90deg, #c084fc, #a855f7, #7c3aed);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,0.24),
+    0 0 14px rgba(168,85,247,0.56);
+  transition: width 0.58s cubic-bezier(0.22, 0.72, 0.22, 1), left 0.58s cubic-bezier(0.22, 0.72, 0.22, 1);
+  z-index: 1;
+}
+.session-usage-footer .session-ctx-bar.is-burning {
+  overflow: visible;
+}
+.session-usage-footer .session-ctx-bar.is-burning .session-ctx-cache,
+.session-usage-footer .session-ctx-bar.is-burning .session-ctx-input {
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,0.28),
+    0 0 16px rgba(34,211,238,0.54),
+    0 0 12px rgba(251,191,36,0.38);
+}
+.session-ctx-burn {
+  position: absolute;
+  left: 0;
+  top: -7px;
+  height: 13px;
+  z-index: 6;
+  pointer-events: none;
+  border-radius: 999px;
+  overflow: hidden;
+  mix-blend-mode: screen;
+}
+.session-ctx-burn::before,
+.session-ctx-burn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.session-ctx-burn::before {
+  opacity: 0;
+  background:
+    linear-gradient(100deg, transparent 0 12%, rgba(251,191,36,0.62) 34%, rgba(34,211,238,0.72) 48%, rgba(248,113,113,0.38) 58%, transparent 76%),
+    linear-gradient(180deg, rgba(255,255,255,0.18), transparent 58%);
+  animation: ctx-energy-scan 0.78s ease-out both;
+}
+.session-ctx-burn::after {
+  opacity: 0;
+  background:
+    radial-gradient(circle at 7% 72%, rgba(251,191,36,0.98) 0 1px, transparent 2px),
+    radial-gradient(circle at 16% 28%, rgba(34,211,238,0.92) 0 1px, transparent 2px),
+    radial-gradient(circle at 29% 64%, rgba(248,113,113,0.86) 0 1px, transparent 2px),
+    radial-gradient(circle at 43% 24%, rgba(253,224,71,0.92) 0 1px, transparent 2px),
+    radial-gradient(circle at 58% 70%, rgba(34,211,238,0.86) 0 1px, transparent 2px),
+    radial-gradient(circle at 72% 34%, rgba(251,146,60,0.94) 0 1px, transparent 2px),
+    radial-gradient(circle at 88% 62%, rgba(125,211,252,0.86) 0 1px, transparent 2px),
+    linear-gradient(90deg, transparent, rgba(251,191,36,0.34), rgba(34,211,238,0.28), transparent);
+  filter: drop-shadow(0 0 5px rgba(251,146,60,0.62)) drop-shadow(0 0 8px rgba(34,211,238,0.34));
+  animation: ctx-burn-sparks 0.78s ease-out both;
+}
+.session-ctx-burn-edge {
+  position: absolute;
+  top: 50%;
+  width: 5px;
+  height: 16px;
+  z-index: 7;
+  pointer-events: none;
+  border-radius: 999px;
+  background: #fef3c7;
+  box-shadow:
+    0 0 5px rgba(255,255,255,0.96),
+    0 0 11px rgba(251,191,36,0.92),
+    0 0 17px rgba(34,211,238,0.72);
+  transform: translate(-50%, -50%);
+  animation: ctx-burn-edge 1.2s ease-out both;
+}
+@keyframes ctx-energy-scan {
+  0% { opacity: 0; transform: translateX(-18%); }
+  18% { opacity: 0.95; }
+  70% { opacity: 0.48; }
+  100% { opacity: 0; transform: translateX(18%); }
+}
+@keyframes ctx-burn-sparks {
+  0% { opacity: 0; transform: translateY(4px) scaleX(0.96); }
+  16% { opacity: 1; }
+  46% { opacity: 0.86; }
+  100% { opacity: 0; transform: translateY(-5px) scaleX(1.02); }
+}
+@keyframes ctx-burn-edge {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(0.55); }
+  18% { opacity: 1; transform: translate(-50%, -50%) scale(1.28); }
+  58% { opacity: 0.88; transform: translate(-50%, -50%) scale(0.92); }
+  100% { opacity: 0; transform: translate(-50%, -50%) scale(0.72); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-ctx-burn::before,
+  .session-ctx-burn::after,
+  .session-ctx-burn-edge {
+    animation: none;
+    opacity: 0;
+  }
+}
+.session-usage-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; justify-content: space-between; min-width: 0; overflow: visible; font-size: 10px; color: #475569; }
+.session-live-status-inline { display: inline-flex; align-items: center; justify-content: flex-start; gap: 3px; min-width: 0; max-width: 100%; flex: 0 1 auto; overflow: visible; color: #818cf8; }
+.session-live-status-inline.thinking { flex: 0 0 auto; max-width: 100%; }
+.session-live-status-emoji { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; min-width: 16px; min-height: 16px; padding: 1px 2px; font-size: 12px; line-height: 1.3; overflow: visible; }
+.session-live-status-emoji.robot { transform: translateY(0.2px); }
+.session-live-status-robot-avatar { width: 16px; height: 16px; min-width: 16px; min-height: 16px; padding: 0; flex: 0 0 auto; object-fit: contain; filter: saturate(1.08) drop-shadow(0 0 4px rgba(34,211,238,0.34)); transform-origin: 50% 50%; }
+.session-live-status-emoji.robot.session-live-status-robot-avatar { transform: translateY(0.2px); }
+.session-live-status-text { color: #818cf8; font-size: 10px; line-height: 1.25; margin-left: 3px; min-width: 0; white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; font-variant-numeric: tabular-nums; opacity: 0.92; }
+.session-live-status-text.session-live-status-thinking { display: inline-flex; align-items: center; flex: 0 0 auto; white-space: nowrap; overflow: visible; text-overflow: clip; }
+.session-live-status-thinking-sec { display: inline-flex; align-items: center; justify-content: flex-start; contain: strict; width: 5.5ch; height: 1.25em; line-height: 1.25; text-align: left; font-variant-numeric: tabular-nums; transform: translateZ(0); white-space: nowrap; overflow: hidden; }
+.session-live-status-inline.running .session-live-status-emoji.gear { animation: status-gear-spin 0.8s linear infinite; transform-origin: 50% 50%; }
+.session-live-status-inline.thinking .session-live-status-emoji.thought { font-size: 10px; transform: translateY(-2px) translateX(-1px); opacity: 0.94; animation: status-thought-breathe 1.8s ease-in-out infinite; transform-origin: 50% 100%; }
+.session-live-status-inline.tool .session-live-status-emoji.tool { animation: status-tool-peek 1.15s ease-in-out infinite; transform-origin: 50% 50%; }
+.session-live-status-inline.waiting .session-live-status-emoji.wait { animation: status-wait-flip 1.2s ease-in-out infinite; transform-origin: 50% 50%; }
+.session-live-status-inline.result { color: #34d399; }
+.session-live-status-inline.error,
+.session-live-status-inline.error .session-live-status-text { color: #f87171; }
+.session-live-status-inline.idle .session-live-status-emoji.sleep { font-size: 9px; transform: translateY(-3px) translateX(-1px); opacity: 0.9; animation: status-sleep-breathe 1.8s ease-in-out infinite; transform-origin: 50% 100%; }
+.session-usage-model { color: #c4b5fd; font-size: 10px; font-weight: 600; margin-right: 6px; text-shadow: 0 0 8px rgba(167,139,250,0.18); }
+.session-usage-tokens { color: #7b8797; }
+.session-usage-badge { color: #93c5fd; border: 1px solid rgba(34,211,238,0.28); background: rgba(8,145,178,0.10); border-radius: 999px; padding: 1px 6px; line-height: 1.4; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); }
+.session-usage-quota-inline { color: #64748b; font-size: 9px; line-height: 1.4; white-space: nowrap; }
+.session-usage-cost { color: #94a3b8; }
+@keyframes status-gear-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+@keyframes status-thought-breathe {
+  0%, 100% { transform: translateY(-2px) translateX(-1px) scale(0.9); opacity: 0.72; }
+  50% { transform: translateY(-3px) translateX(-1px) scale(1.06); opacity: 1; }
+}
+@keyframes status-tool-peek {
+  0%, 100% { transform: translateX(0) rotate(0deg) scale(0.98); }
+  35% { transform: translateX(0.5px) rotate(-8deg) scale(1.03); }
+  65% { transform: translateX(0.5px) rotate(8deg) scale(1.03); }
+}
+@keyframes status-wait-flip {
+  0%, 100% { transform: rotate(0deg) scale(0.95); opacity: 0.76; }
+  50% { transform: rotate(180deg) scale(1.08); opacity: 1; }
+}
+@keyframes status-sleep-breathe {
+  0%, 100% { transform: translateY(-3px) translateX(-1px) scale(0.88); opacity: 0.72; }
+  50% { transform: translateY(-4px) translateX(-1px) scale(1.08); opacity: 1; }
+}
+.subsession-input-bar { display: flex; gap: 6px; padding: 6px 8px; background: linear-gradient(180deg, rgba(17,27,45,0.88), rgba(8,13,22,0.96)); border-top: 1px solid rgba(34,211,238,0.16); box-shadow: inset 0 1px 0 rgba(255,255,255,0.035); flex-shrink: 0; }
+.subsession-input { flex: 1; background: linear-gradient(180deg, rgba(15,23,42,0.92), rgba(8,13,22,0.94)); border: 1px solid rgba(125,211,252,0.18); border-radius: 7px; color: #e2e8f0; font-family: inherit; font-size: 13px; padding: 6px 10px; outline: none; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035), inset 0 0 18px rgba(34,211,238,0.025); transition: border-color 0.14s, box-shadow 0.14s, background 0.14s; }
+.subsession-input:focus { border-color: rgba(34,211,238,0.62); box-shadow: 0 0 0 1px rgba(34,211,238,0.14), 0 0 16px rgba(34,211,238,0.12), inset 0 1px 0 rgba(255,255,255,0.055); background: linear-gradient(180deg, rgba(15,40,62,0.72), rgba(8,13,22,0.94)); }
+.subsession-send-btn { flex-shrink: 0; font-size: 12px; padding: 4px 12px; }
+
+/* ── Resize handles ───────────────────────────────────────────────────────── */
+/* Shared by `.subsession-window` and `.floating-panel`. Both used to render
+   4-5px transparent strips whose only styling was a `cursor`, so a window gave
+   no hint it was resizable until the pointer happened to land on one — and even
+   then the cursor was the sole feedback and the frame never reacted.
+   Three things fix that, in layers:
+
+     1. the hit strip is widened (4px → 6px edges, 12px → 16px corners) but kept
+        under the app's 6px scrollbars' comfort zone, so widening never steals
+        drags from a panel's own scrollbar;
+     2. the *drawn* indicator is decoupled from the hit box onto ::after — it
+        stays a thin 2px line so it never crowds content, and is invisible at
+        rest, fading in only on hover/drag;
+     3. the whole window frame lights up (see the outline rule below), so the
+        "resizable" signal is not confined to the few pixels under the cursor. */
+.resize-handle {
+  position: absolute;
+  z-index: 10000;
+  /* Keep the hit surface painted even though it is visually transparent.
+     Blink/WebKit can prune an empty transparent layer from hit testing (most
+     noticeable over the content/footer at the bottom of a floating window),
+     which leaves only the top corner handles responding to hover/drag. */
+  /* Keep a real, non-zero paint after production minification.  Alpha values
+     below 1/255 quantize to #0000 in Lightning CSS, which removes the layer
+     from Blink hit testing (the old 0.1% value caused bottom handles to die
+     only in the built app). */
+  background: rgb(0 0 0 / 1%);
+  pointer-events: auto;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* The layer is a final direct child of each floating window.  It covers the
+   frame without intercepting anything except its own handle children, so
+   composer/footer/task-panel stacking contexts cannot sit above bottom grips. */
+.resize-handle-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 9999;
+  pointer-events: none;
+}
+
+/* The visible mark. Hidden at rest; revealed on hover, and kept lit for the
+   whole drag via `.is-resizing` — during a resize the pointer routinely leaves
+   the 6px strip, and without that class the indicator would flicker off exactly
+   while the user is using it. */
+.resize-handle::after {
+  content: '';
+  position: absolute;
+  opacity: 0;
+  background: var(--subsession-accent-color, #38bdf8);
+  transition: opacity 0.14s ease, box-shadow 0.14s ease;
+  pointer-events: none;
+}
+.resize-handle:hover::after,
+.resize-handle.is-pointer-hovered::after,
+.resize-handle.is-resizing::after {
+  opacity: 0.9;
+  box-shadow: 0 0 10px color-mix(in srgb, var(--subsession-accent-color, #38bdf8) 55%, transparent);
+}
+
+/* Edges: 6px grab strip, 2px lit line pinned to the outer edge. Inset by the
+   corner size so an edge never sits on top of a corner's diagonal target. */
+.resize-n, .resize-s { left: 16px; right: 16px; height: 6px; }
+.resize-e, .resize-w { top: 16px; bottom: 16px; width: 6px; }
+.resize-n  { top: 0; cursor: n-resize; }
+.resize-s  { bottom: 0; cursor: s-resize; }
+.resize-e  { right: 0; cursor: e-resize; }
+.resize-w  { left: 0; cursor: w-resize; }
+.resize-n::after, .resize-s::after { left: 0; right: 0; height: 2px; }
+.resize-e::after, .resize-w::after { top: 0; bottom: 0; width: 2px; }
+.resize-n::after { top: 0; }
+.resize-s::after { bottom: 0; }
+.resize-e::after { right: 0; }
+.resize-w::after { left: 0; }
+
+/* Corners: the largest targets, drawn as an L-bracket so the diagonal grab
+   point reads as a grip instead of two edges crossing. Above the edges in the
+   stack because the two overlap along the first 16px of every side. */
+.resize-ne, .resize-nw, .resize-se, .resize-sw { width: 16px; height: 16px; z-index: 10001; }
+.resize-nw { top: 0; left: 0; cursor: nw-resize; }
+.resize-ne { top: 0; right: 0; cursor: ne-resize; }
+.resize-sw { bottom: 0; left: 0; cursor: sw-resize; }
+.resize-se { bottom: 0; right: 0; cursor: se-resize; }
+/* The corner mark is drawn flush to the corner and *thicker* than the frame
+   ring (3px vs 2px) in the same brightened tint, so the corner reads as a
+   heavier, grabbable elbow. An inset accent-coloured bracket was tried first
+   and was unusable: sitting a same-hue 2px line beside the ring made the two
+   indistinguishable. Weight, not position, is what separates them. */
+.resize-ne::after, .resize-nw::after, .resize-se::after, .resize-sw::after {
+  width: 14px; height: 14px;
+  background: none;
+  border: 3px solid color-mix(in srgb, var(--subsession-accent-color, #38bdf8) 45%, #ffffff);
+}
+.resize-nw::after { top: 0; left: 0; border-right: none; border-bottom: none; border-top-left-radius: 8px; }
+.resize-ne::after { top: 0; right: 0; border-left: none; border-bottom: none; border-top-right-radius: 8px; }
+.resize-sw::after { bottom: 0; left: 0; border-right: none; border-top: none; border-bottom-left-radius: 8px; }
+.resize-se::after { bottom: 0; right: 0; border-left: none; border-top: none; border-bottom-right-radius: 8px; }
+
+/* Hovering widens the grab strip inward — 6px → 12px on edges, 16px → 22px on
+   corners — and it stays wide for the whole drag.
+
+   Why not just make it wide all the time: `.chat-view` renders a thin scrollbar
+   flush against the window's right edge, so a permanently fat `.resize-e` would
+   swallow it. Widening only once the pointer is already inside the strip keeps
+   the scrollbar reachable at rest while making the handle far harder to slip
+   off in the moment between seeing the cue and pressing the button.
+
+   The enlarged box is a strict superset of the resting one, so losing hover
+   also means leaving the small box — there is no grow/shrink oscillation.
+
+   Deliberately NOT transitioned: an animated hit area would trail the pointer
+   and reintroduce exactly the slipperiness this is meant to remove. Only the
+   drawn indicator on ::after animates. */
+.resize-n:hover, .resize-s:hover,
+.resize-n.is-pointer-hovered, .resize-s.is-pointer-hovered,
+.resize-n.is-resizing, .resize-s.is-resizing { height: 12px; }
+.resize-e:hover, .resize-w:hover,
+.resize-e.is-pointer-hovered, .resize-w.is-pointer-hovered,
+.resize-e.is-resizing, .resize-w.is-resizing { width: 12px; }
+.resize-ne:hover, .resize-nw:hover, .resize-se:hover, .resize-sw:hover,
+.resize-ne.is-pointer-hovered, .resize-nw.is-pointer-hovered,
+.resize-se.is-pointer-hovered, .resize-sw.is-pointer-hovered,
+.resize-ne.is-resizing, .resize-nw.is-resizing,
+.resize-se.is-resizing, .resize-sw.is-resizing { width: 22px; height: 22px; }
+
+/* Frame state. `outline` rather than `border` because `.floating-panel` sets
+   its border inline from the component, which no stylesheet rule could
+   override; outline also draws without reflowing the window, and follows the
+   8px corner radius on its own. `:has()` covers hover; `.is-resizing` keeps the
+   frame lit once the pointer has left the strip mid-drag.
+
+   The ring is 2px and *brightened* toward white rather than plain accent: a
+   `.subsession-window` already draws a 1px accent-coloured border at rest, so a
+   same-hue ring would have been invisible on exactly the window type that
+   needed the cue most. Mixing toward white separates the two states by
+   thickness and luminance instead of hue, which also keeps the change legible
+   on `.floating-panel`, whose resting border is dim slate. */
+.subsession-window:has(.resize-handle:hover),
+.floating-panel:has(.resize-handle:hover),
+.subsession-window:has(.resize-handle.is-pointer-hovered),
+.floating-panel:has(.resize-handle.is-pointer-hovered),
+.subsession-window.is-resizing,
+.floating-panel.is-resizing {
+  outline: 2px solid color-mix(in srgb, var(--subsession-accent-color, #38bdf8) 45%, #ffffff);
+  outline-offset: -2px;
+}
+
+/* Coarse pointers have no hover and resize by dragging the corner directly;
+   a permanently-lit frame would just be noise there. */
+@media (hover: none) {
+  .resize-handle::after { display: none; }
+}
+
+/* ── Generic dialog overlay ──────────────────────────────────────────────── */
+/* Padding bakes in iOS safe-area insets so the dialog never touches the
+   status bar/notch or the home-indicator. Dialog itself is capped to the
+   remaining vertical space and split into flex-column header/body so the
+   body scrolls while the header stays pinned — required because some
+   dialogs (SessionSettingsDialog) are taller than the viewport on mobile. */
+.dialog-overlay {
+  position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); box-sizing: border-box; background: rgba(0,0,0,0.6);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 9999;
+  padding: calc(var(--sat, 0px) + 16px) 16px calc(env(safe-area-inset-bottom, 0px) + 16px);
+}
+/* Settings can be opened from controls whose portaled menus/backdrops use the
+   maximum application stack. Keep this modal in the same top stack; the
+   component itself is portaled after the invoking controls so it receives
+   pointer/touch events instead of an older invisible backdrop. */
+.session-settings-overlay { z-index: 2147483647; }
+.session-settings-overlay.has-child-dialog { z-index: 2147483646; }
+.session-settings-child-overlay { z-index: 2147483647; }
+.dialog {
+  background: linear-gradient(180deg, #1b1f26, #12161c); border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 12px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  width: 100%;
+  max-width: calc(var(--imcodes-ui-vw, 100vw) - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px) - 32px);
+  min-width: 0;
+  box-sizing: border-box;
+  max-height: 100%;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+.dialog, .dialog * { box-sizing: border-box; }
+.dialog-header { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px 0; flex-shrink: 0; }
+.dialog-header h2 { margin: 0; font-size: 15px; color: #f1f5f9; }
+.dialog-close { background: none; border: none; color: #64748b; font-size: 20px; cursor: pointer; line-height: 1; padding: 0; }
+.dialog-close:hover { color: #e2e8f0; }
+.dialog-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+

@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 import { createRequire } from 'node:module';
-import { readFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
@@ -17,9 +17,10 @@ import {
 } from '../src/unified-server-projection.js';
 import type { SharedEntrySummary } from '../src/api.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const require = createRequire(import.meta.url);
-const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({

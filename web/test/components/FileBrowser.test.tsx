@@ -111,6 +111,7 @@ import {
   getDownloadTransfers,
   retryDownloadTransfer,
 } from '../../src/download-transfer-store.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 // Cleanup DOM/timers after each test
 afterEach(() => {
@@ -535,7 +536,7 @@ describe('FileBrowser', () => {
   });
 
   it.each([320, 375, 390])('keeps preview actions usable at %dpx narrow widths', (width) => {
-    const styles = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const styles = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     const narrowStyles = styles.slice(styles.indexOf('@media (max-width: 640px)'));
     expect(narrowStyles).toContain('.fb-preview-header { flex-wrap: wrap;');
     expect(narrowStyles).toContain('.fb-preview-actions { order: 3; flex: 1 1 100%; width: 100%;');
@@ -544,7 +545,7 @@ describe('FileBrowser', () => {
   });
 
   it('applies --sat safe-area top at most once across mobile fullscreen preview pane and header', () => {
-    const styles = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const styles = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     expect(styles).not.toMatch(/\.fb-body-split\s+\.fb-preview\s*\{[^}]*--sat/);
 
     const allPreviewSatLines = styles
@@ -842,7 +843,6 @@ describe('FileBrowser', () => {
   });
 
   // ── Layout ─────────────────────────────────────────────────────────────
-
 
   it('requests lightweight directory listings even when hidden files are visible by default', () => {
     const { ws, fsListDir } = makeWsFactory();
@@ -2026,7 +2026,7 @@ describe('FileBrowser', () => {
     const { resolve } = await import('node:path');
     const fbSrc = readFileSync(resolve(__dirname, '../../src/components/FileBrowser.tsx'), 'utf8');
     const chatSrc = readFileSync(resolve(__dirname, '../../src/components/ChatView.tsx'), 'utf8');
-    const cssSrc = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const cssSrc = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     expect(fbSrc).toContain("from './ActionIcons.js'");
     expect(chatSrc).toContain("from './ActionIcons.js'");
     expect(cssSrc).not.toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.fb-breadcrumb-actions\s*\{\s*display:\s*none/);

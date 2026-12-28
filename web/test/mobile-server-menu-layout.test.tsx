@@ -8,12 +8,13 @@ import { MobileServerMenu } from '../src/components/MobileServerMenu.js';
 import { MobileServerMenuToolbar } from '../src/components/MobileServerMenuToolbar.js';
 import { MobileSharedEntriesMenu } from '../src/components/MobileSharedEntriesMenu.js';
 import type { SharedEntrySummary } from '../src/api.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string, opt?: { defaultValue?: string }) => opt?.defaultValue ?? key }),
 }));
 const require = createRequire(import.meta.url);
-const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
 const entries: SharedEntrySummary[] = Array.from({ length: 36 }, (_, index) => ({
   id: `shared-${index}`, serverId: `server-${index}`, serverName: `Server ${index}`,
   targetLabel: index === 0 ? '共享项目 very-long-name-without-spaces-0123456789' : `Shared ${index}`,

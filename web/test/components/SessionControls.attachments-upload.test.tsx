@@ -133,6 +133,7 @@ import {
   setupSessionControlsAfterEach,
   setupSessionControlsBeforeEach,
 } from './helpers/session-controls-harness.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 const {
   mockI18n,
@@ -183,7 +184,6 @@ async function openVoiceComboConfirmation(ws: ReturnType<typeof makeWs>, session
   const dialog = screen.getByText('combo_send_confirm_title').closest('.dialog') as HTMLElement;
   return { attachmentPath, dialog, onSend, voiceSend };
 }
-
 
 describe('SessionControls (attachments & uploads)', () => {
   afterEach(() => setupSessionControlsAfterEach(__resetPrefCacheForTests));
@@ -2147,7 +2147,7 @@ describe('SessionControls (attachments & uploads)', () => {
       expect(messages.upload?.attachments_collapse_title).toContain('{{total}}');
     }
 
-    const css = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     expect(css).toMatch(/\.attachment-badges\s*\{[^}]*max-height:\s*112px[^}]*overflow-y:\s*auto/);
     expect(css).toMatch(/@media\s*\(max-width:\s*640px\)\s*\{\s*\.controls-composer-resize-edge[^}]*\}\s*\.attachment-badges\s*\{\s*max-height:\s*84px;\s*\}/);
     expect(css).toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{\s*\.attachment-badges\s*\{\s*max-height:\s*84px;\s*\}\s*\}/);

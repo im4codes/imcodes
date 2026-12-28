@@ -1,11 +1,12 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const require = createRequire(import.meta.url);
 
@@ -38,7 +39,7 @@ describe('composer caret positioning under UI zoom (real Chromium)', () => {
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const hereDir = import.meta.dirname;
-    const css = readFileSync(resolve(hereDir, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(hereDir, '../src/styles.css'));
     const uiScalePath = resolve(hereDir, '../src/ui-scale.ts');
     const zoomCaretPath = resolve(hereDir, '../src/zoom-caret.ts');
     const coordsPath = resolve(hereDir, '../src/remote-desktop-coords.ts');
@@ -335,7 +336,7 @@ describe('composer caret positioning under UI zoom (real Chromium)', () => {
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const hereDir = import.meta.dirname;
-    const css = readFileSync(resolve(hereDir, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(hereDir, '../src/styles.css'));
     const uiScalePath = resolve(hereDir, '../src/ui-scale.ts');
     const zoomCaretPath = resolve(hereDir, '../src/zoom-caret.ts');
     const coordsPath = resolve(hereDir, '../src/remote-desktop-coords.ts');

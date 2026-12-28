@@ -108,6 +108,7 @@ vi.mock('@xterm/addon-web-links', () => {
 
 import { TerminalView } from '../src/components/TerminalView.js';
 import { SettingsPage } from '../src/pages/SettingsPage.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('global font scaling', () => {
   beforeEach(() => {
@@ -225,7 +226,7 @@ describe('global font scaling', () => {
   });
 
   it('transforms all rem and px selectors in src/styles.css including cron labels and reflects +/-1 root delta', () => {
-    const rawStyles = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const rawStyles = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
     const transformed = transformCssFontSizes(rawStyles);
 
     expect(transformed).toMatch(/\.chat-cron-run-chip\s*\{[^}]*font-size:\s*max\(8px,\s*calc\(0\.75rem \+ var\(--imcodes-global-font-delta, 0px\)\)\)/);
@@ -367,7 +368,7 @@ describe('global font scaling', () => {
   });
 
   it('does not override ChatView font preferences with hardcoded native-ios-mac / android px rules', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
     expect(css).toContain(`font-size: var(${CHAT_FONT_SIZE_VAR}, 16px);`);
     expect(css).toContain(`font-size: max(8px, calc(var(${CHAT_FONT_SIZE_VAR}, 16px) - 1px));`);
     expect(css).toContain(`font-size: max(8px, calc(var(${CHAT_FONT_SIZE_VAR}, 16px) - 3px));`);

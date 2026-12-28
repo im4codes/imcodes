@@ -48,6 +48,7 @@ import {
   createRemoteDesktopWorkspaceState,
   openRemoteDesktopWorkspaceHost,
 } from '../src/remote-desktop-workspace-state.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const require = createRequire(import.meta.url);
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -254,7 +255,7 @@ describe('remote desktop 16.3 workspace accessibility and locale qualification',
   it('runs the locally available Chromium and WebKit browser mechanics without claiming real network qualification', async () => {
     const { chromium, webkit } = require('playwright') as { chromium: BrowserType; webkit: BrowserType };
     const workspaceMarkup = productionWorkspaceMarkup();
-    const productionCss = `${read('src/styles.css')}\n${read('src/components/remote-desktop-workspace.css')}`;
+    const productionCss = `${readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'))}\n${read('src/components/remote-desktop-workspace.css')}`;
     const results = await Promise.all([
       browserSmoke(chromium, 'chromium', workspaceMarkup, productionCss),
       browserSmoke(webkit, 'webkit', workspaceMarkup, productionCss),

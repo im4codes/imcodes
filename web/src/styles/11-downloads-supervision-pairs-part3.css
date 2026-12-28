@@ -1,0 +1,1081 @@
+/* Controlled-node command deck -------------------------------------------------
+   Keep the management surface on the same dark glass language as the machine
+   cards.  This block intentionally lives after the legacy fallback rules above
+   so a browser's default button skin can never leak into the control deck. */
+.controlled-nodes-control-panel {
+  position: relative;
+  overflow: hidden;
+  gap: 10px;
+  margin-top: 9px;
+  padding: 12px;
+  border: 1px solid rgb(103 232 249 / 20%);
+  border-radius: 10px;
+  background:
+    linear-gradient(135deg, rgb(12 36 55 / 88%), rgb(8 17 31 / 96%) 58%, rgb(31 20 61 / 78%));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 6%),
+    0 8px 24px rgb(0 0 0 / 24%),
+    0 0 22px rgb(34 211 238 / 6%);
+}
+.controlled-nodes-control-panel::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(90deg, rgb(103 232 249 / 70%), rgb(167 139 250 / 45%), transparent 80%);
+  pointer-events: none;
+}
+.controlled-nodes-upgrade-summary,
+.controlled-nodes-connection-controls,
+.controlled-nodes-control-links {
+  position: relative;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border: 1px solid rgb(125 211 252 / 10%);
+  border-radius: 7px;
+  background: rgb(2 12 24 / 38%);
+}
+.controlled-nodes-upgrade-summary > span,
+.controlled-nodes-connection-controls > span,
+.controlled-nodes-control-links > span {
+  min-width: 0;
+  color: #b9cde0;
+  font-size: 10px;
+  line-height: 1.35;
+}
+.controlled-nodes-upgrade-summary strong,
+.controlled-nodes-control-label {
+  color: #e2f6ff;
+  font-weight: 750;
+  letter-spacing: .015em;
+}
+.controlled-nodes-control-panel button,
+.controlled-nodes-machine-actions button {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 31px;
+  padding: 6px 10px;
+  border: 1px solid rgb(125 211 252 / 24%);
+  border-radius: 7px;
+  background: linear-gradient(180deg, rgb(25 52 76 / 94%), rgb(10 26 43 / 96%));
+  color: #cfeaff;
+  font: 650 10.5px/1.2 var(--imcodes-app-font-family);
+  text-shadow: 0 1px 1px rgb(0 0 0 / 28%);
+  cursor: pointer;
+  transition: border-color .16s ease, background .16s ease, color .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+.controlled-nodes-control-panel button:hover:not(:disabled),
+.controlled-nodes-machine-actions button:hover:not(:disabled) {
+  border-color: rgb(103 232 249 / 58%);
+  background: linear-gradient(180deg, rgb(31 70 96 / 96%), rgb(11 35 56 / 98%));
+  color: #ecfeff;
+  box-shadow: 0 0 14px rgb(34 211 238 / 13%), inset 0 1px 0 rgb(255 255 255 / 7%);
+  transform: translateY(-1px);
+}
+.controlled-nodes-control-panel button:focus-visible,
+.controlled-nodes-machine-actions button:focus-visible {
+  outline: 2px solid rgb(103 232 249 / 82%);
+  outline-offset: 2px;
+}
+.controlled-nodes-control-panel button:disabled,
+.controlled-nodes-machine-actions button:disabled {
+  border-color: rgb(100 116 139 / 18%);
+  background: rgb(15 23 42 / 46%);
+  color: #64748b;
+  cursor: not-allowed;
+  opacity: .62;
+  transform: none;
+  box-shadow: none;
+}
+.controlled-nodes-control-toggle {
+  margin-left: 0;
+  border-color: rgb(103 232 249 / 24%) !important;
+  border-radius: 8px !important;
+  padding-inline: 10px !important;
+  background: rgb(6 23 40 / 74%) !important;
+  color: #9edff2 !important;
+  font-size: 11px !important;
+  font-weight: 600;
+  letter-spacing: .01em;
+  white-space: nowrap;
+}
+.controlled-nodes-control-toggle:hover:not(:disabled),
+.controlled-nodes-control-toggle[aria-expanded="true"] {
+  border-color: rgb(103 232 249 / 68%) !important;
+  background: linear-gradient(180deg, rgb(8 91 117 / 42%), rgb(7 37 59 / 72%)) !important;
+  color: #ecfeff !important;
+  box-shadow: 0 0 14px rgb(34 211 238 / 15%);
+}
+.controlled-nodes-upgrade-retry,
+.controlled-nodes-upgrade {
+  margin-left: auto;
+  border-color: rgb(245 179 74 / 48%) !important;
+  background: linear-gradient(180deg, rgb(91 60 18 / 88%), rgb(48 29 9 / 95%)) !important;
+  color: #ffe7b0 !important;
+}
+.controlled-nodes-upgrade-retry:hover:not(:disabled),
+.controlled-nodes-upgrade:hover:not(:disabled) {
+  border-color: rgb(255 207 112 / 82%) !important;
+  background: linear-gradient(180deg, rgb(121 78 21 / 92%), rgb(65 39 10 / 98%)) !important;
+  color: #fff5d6 !important;
+  box-shadow: 0 0 15px rgb(245 179 74 / 18%) !important;
+}
+.controlled-nodes-connection-toggle {
+  border-color: rgb(45 212 191 / 38%) !important;
+  color: #a7f3d0 !important;
+}
+.controlled-nodes-control-open {
+  border-color: rgb(103 232 249 / 48%) !important;
+  background: linear-gradient(180deg, rgb(9 79 104 / 92%), rgb(7 37 59 / 98%)) !important;
+  color: #bff7ff !important;
+  font-weight: 750 !important;
+}
+.controlled-nodes-control-share {
+  border-color: rgb(167 139 250 / 38%) !important;
+  background: linear-gradient(180deg, rgb(55 35 92 / 78%), rgb(29 20 55 / 94%)) !important;
+  color: #ddd6fe !important;
+}
+.controlled-nodes-disconnect,
+.controlled-nodes-danger-action,
+.controlled-nodes-revoke {
+  border-color: rgb(248 113 113 / 38%) !important;
+  background: linear-gradient(180deg, rgb(83 28 42 / 82%), rgb(45 16 28 / 96%)) !important;
+  color: #fda4af !important;
+}
+.controlled-nodes-disconnect:hover:not(:disabled),
+.controlled-nodes-danger-action:hover:not(:disabled),
+.controlled-nodes-revoke.is-armed,
+.controlled-nodes-revoke:hover:not(:disabled) {
+  border-color: rgb(251 113 133 / 72%) !important;
+  background: linear-gradient(180deg, rgb(116 35 53 / 88%), rgb(65 19 35 / 98%)) !important;
+  color: #ffe4e8 !important;
+  box-shadow: 0 0 14px rgb(244 63 94 / 16%) !important;
+}
+.controlled-nodes-upgrade-status.is-terminal_blocked,
+.controlled-nodes-upgrade-status.is-failed,
+.controlled-nodes-upgrade-error { color: #fda4af !important; }
+.controlled-nodes-upgrade-status.is-upgrading,
+.controlled-nodes-upgrade-status.is-deferred { color: #fcd34d !important; }
+.controlled-nodes-upgrade-status.is-sent,
+.controlled-nodes-upgrade-status.is-completed { color: #6ee7b7 !important; }
+
+/* The desktop action rail is a compact command deck, not a row of native
+   buttons. Keep long translations inside their grid cells. */
+.controlled-nodes-machine-actions button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.controlled-nodes-machine-actions .controlled-nodes-remote-desktop {
+  border-color: rgb(103 232 249 / 54%) !important;
+  background: linear-gradient(180deg, rgb(16 83 111 / 96%), rgb(8 42 66 / 98%)) !important;
+  color: #d5fbff !important;
+  font-weight: 750;
+}
+.controlled-nodes-machine-actions .controlled-nodes-remote-desktop:hover:not(:disabled) {
+  border-color: rgb(165 243 252 / 88%) !important;
+  background: linear-gradient(180deg, rgb(22 111 139 / 98%), rgb(9 56 84 / 98%)) !important;
+  box-shadow: 0 0 17px rgb(34 211 238 / 22%) !important;
+}
+.controlled-nodes-rd-split > .controlled-nodes-rd-window {
+  border-color: rgb(103 232 249 / 40%) !important;
+  background: rgb(7 37 59 / 98%) !important;
+  color: #a5f3fc !important;
+}
+.controlled-nodes-machine-actions .controlled-nodes-install-worker {
+  border-color: rgb(245 179 74 / 55%) !important;
+  background: linear-gradient(180deg, rgb(83 55 15 / 94%), rgb(48 31 10 / 98%)) !important;
+  color: #ffe7b0 !important;
+}
+.controlled-nodes-mobile-menu-trigger {
+  border-color: rgb(103 232 249 / 34%) !important;
+  background: linear-gradient(180deg, rgb(20 48 70 / 96%), rgb(8 25 42 / 98%)) !important;
+  color: #cfeaff !important;
+}
+.controlled-nodes-mobile-menu-panel {
+  border-color: rgb(103 232 249 / 26%) !important;
+  background: linear-gradient(160deg, rgb(9 22 38 / 98%), rgb(7 13 24 / 99%)) !important;
+  box-shadow: 0 16px 38px rgb(0 0 0 / 50%), inset 0 1px 0 rgb(255 255 255 / 6%);
+}
+.controlled-nodes-mobile-menu-panel > button.controlled-nodes-menu-item {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: #dbeafe !important;
+  text-shadow: none;
+  box-shadow: none !important;
+}
+.controlled-nodes-mobile-menu-panel > button.controlled-nodes-menu-item:hover:not(:disabled) {
+  border-color: rgb(34 211 238 / 22%) !important;
+  background: rgb(34 211 238 / 12%) !important;
+  color: #f0f9ff !important;
+  transform: none;
+}
+.controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item {
+  border-color: transparent !important;
+  background: transparent !important;
+  color: #f87171 !important;
+}
+.controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item.is-armed,
+.controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item:hover:not(:disabled) {
+  border-color: rgb(248 113 113 / 44%) !important;
+  background: rgb(239 68 68 / 18%) !important;
+  color: #fecdd3 !important;
+}
+
+@media (max-width: 640px) {
+  .controlled-nodes-control-panel { padding: 10px; gap: 8px; }
+  .controlled-nodes-upgrade-summary,
+  .controlled-nodes-connection-controls,
+  .controlled-nodes-control-links { align-items: stretch; padding: 8px; }
+  .controlled-nodes-upgrade-summary > span,
+  .controlled-nodes-connection-controls > span { flex: 1 1 100%; }
+  .controlled-nodes-upgrade-summary button,
+  .controlled-nodes-connection-controls button,
+  .controlled-nodes-control-links button { flex: 1 1 auto; min-width: 0; }
+  .controlled-nodes-upgrade,
+  .controlled-nodes-upgrade-retry { margin-left: 0; }
+  .controlled-nodes-machine-actions button { white-space: normal; overflow-wrap: anywhere; }
+  .controlled-nodes-machine-actions .controlled-nodes-exec-toggle,
+  .controlled-nodes-machine-actions .controlled-nodes-control-toggle,
+  .controlled-nodes-machine-actions .controlled-nodes-remote-desktop { white-space: nowrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .controlled-nodes-control-panel button,
+  .controlled-nodes-machine-actions button { transition: none; }
+}
+
+/* Upgrade retry is an atomic command: preserve its label on one horizontal
+   line even when the surrounding mobile flex row is narrow. Ellipsis keeps a
+   long translation inside the card instead of turning it into a letter stack. */
+.controlled-nodes-upgrade-retry,
+.controlled-nodes-upgrade {
+  flex: 0 1 auto !important;
+  min-width: 0 !important;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap !important;
+}
+
+/* ── Blocked-window notice ───────────────────────────────────────────── */
+.remote-desktop-window-blocked-dismiss {
+  flex: none;
+  min-width: 22px;
+  min-height: 22px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: .75;
+}
+.remote-desktop-window-blocked-dismiss:hover { opacity: 1; }
+.remote-desktop-window-blocked {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  z-index: 10100;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  max-width: min(560px, calc(var(--imcodes-ui-vw, 100vw) - 24px));
+  padding: 10px 12px;
+  transform: translateX(-50%);
+  border: 1px solid rgb(251 191 36 / 55%);
+  border-radius: 10px;
+  background: rgb(36 26 6 / 96%);
+  color: #fde7a8;
+  font: 600 13px/1.4 var(--imcodes-app-font-family);
+  box-shadow: 0 12px 34px rgb(0 0 0 / 50%);
+}
+
+/* Task-bound decisions remain readable in narrow cards and never overflow the task pane. */
+.task-pair-decision { margin: 8px 0; padding: 9px; min-width: 0; border: 1px solid rgb(251 191 36 / 35%); border-radius: 8px; background: rgb(120 53 15 / 12%); font-size: 12px; overflow-wrap: anywhere; }
+.task-pair-decision p { margin: 6px 0; white-space: pre-wrap; }
+.task-pair-decision small { color: #94a3b8; }
+.task-pair-decision-time { display: block; margin: 4px 0; }
+.task-pair-decision-copy { margin: 6px 0; }
+.task-pair-decision-copy .expandable-task-objective-text { display: block; width: 100%; font-weight: normal; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; scrollbar-width: thin; user-select: text; -webkit-user-select: text; }
+.task-pair-decision-copy .expandable-task-objective-text.is-clamped,
+.task-pair-decision-copy .expandable-task-objective-text.is-measuring-clamped { display: block; max-height: 7.5em; min-height: 0; -webkit-line-clamp: unset; overflow-y: auto; }
+/* Contain only overflowing copy, not short text: outside gestures must still reach the task list. */
+.task-pair-decision-copy[data-objective-overflow="true"] .expandable-task-objective-text { overscroll-behavior-y: contain; }
+.task-pair-decision-copy .expandable-task-objective-text:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
+.task-pair-decision-records { margin: 0; padding-left: 22px; }
+.task-pair-decision textarea { display: block; width: 100%; min-height: 64px; max-height: 200px; margin: 7px 0; resize: vertical; box-sizing: border-box; border: 1px solid #475569; border-radius: 6px; padding: 7px; background: #0f172a; color: #e2e8f0; font: inherit; }
+.task-pair-decision-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.task-pair-decision button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; color: #e0f2fe; background: #1e293b; cursor: pointer; font: inherit; }
+.task-pair-decision button:disabled { opacity: .5; cursor: default; }
+.task-pair-decision details { margin-top: 8px; }
+.task-pair-decision details > summary { cursor: pointer; color: #7dd3fc; }
+.task-pair-decision article { margin-top: 8px; padding-top: 6px; border-top: 1px solid #334155; }
+
+/* Desktop event summaries use high-density flex layout; mobile stays opt-in. */
+.task-pair-card-overview {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px 10px;
+  font-size: 11px;
+  line-height: 20px;
+  min-height: 20px;
+  margin: 0;
+  overflow: hidden;
+}
+.task-pair-card-overview .task-pair-card-event-meta {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: #c4b5fd;
+  flex: 0 0 auto;
+  line-height: 20px;
+}
+.task-pair-card-overview-roles {
+  min-width: 0;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px 10px;
+  overflow: hidden;
+  flex: 0 1 auto;
+  min-height: 20px;
+}
+.task-pair-card-overview .task-pair-card-role {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 20px;
+  line-height: 20px;
+}
+.task-pair-card-overview .task-pair-card-role-label {
+  font-size: 10px;
+  font-weight: 700;
+  color: #64748b;
+  text-transform: uppercase;
+  flex: 0 0 auto;
+  line-height: 20px;
+}
+.task-pair-card-overview .task-pair-chip-session {
+  font-size: 11px;
+  padding: 1px 6px;
+  min-height: 20px;
+  height: 20px;
+  box-sizing: border-box;
+  max-width: 140px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+}
+.task-pair-card-overview .task-pair-card-unassigned {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  line-height: 20px;
+  font-size: 11px;
+}
+.task-pair-card-overview .task-pair-card-role-model {
+  font-size: 11px;
+  color: #a5f3fc;
+  flex-basis: auto;
+  max-width: 140px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+  line-height: 20px;
+}
+.task-pair-card-overview-note {
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 260px;
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 11px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-pair-card-overview:has(> .task-pair-card-overview-note.is-ai-summary) {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  overflow: visible;
+}
+.task-pair-card-overview-note.is-ai-summary {
+  flex: 1 1 100%;
+  width: 100%;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.4;
+}
+.task-pair-card-decision-loading { color: #94a3b8; }
+.task-pair-card-decision-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+.task-pair-card-hover-preview .task-pair-chip-session { font-size: 11px; padding: 2px 7px; min-height: 21px; }
+.task-pair-card-hover-preview-body { overscroll-behavior: contain; }
+@media (min-width: 721px) {
+  .task-pair-card-top-row { gap: 6px 8px; }
+  .task-pair-card-progression { flex-wrap: nowrap; max-width: 100%; overflow: visible; }
+  .task-pair-card-progression-trail { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .task-pair-progression-latest { flex: 0 0 auto; }
+  .task-pair-card-progression-trail::-webkit-scrollbar { display: none; }
+  .task-pair-event-card:not(.is-expanded) .task-pair-chip-task strong {
+    display: block;
+    -webkit-line-clamp: unset;
+    line-clamp: unset;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* Shared sub-session title: one existing header line, status remains visible. */
+.subsession-task-title { display: inline-flex; width: 100%; min-width: 0; max-width: 100%; align-items: center; gap: 6px; vertical-align: middle; }
+.subsession-task-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subsession-task-state { flex: 0 1 auto; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #67e8f9; font-size: 10px; }
+
+.incognito-create-option { padding: 6px 16px; border-top: 1px dashed rgba(167, 139, 250, 0.42); background: linear-gradient(135deg, rgba(76, 29, 149, 0.28), rgba(30, 27, 75, 0.42)); color: #ddd6fe; font-size: 12px; transition: background 0.15s, border-color 0.15s, box-shadow 0.15s; }
+.incognito-create-option.is-active { background: linear-gradient(135deg, rgba(109, 40, 217, 0.44), rgba(76, 29, 149, 0.52)); border-top-color: rgba(196, 181, 253, 0.72); box-shadow: inset 0 1px 0 rgba(221, 214, 254, 0.18), 0 0 16px rgba(139, 92, 246, 0.22); }
+.incognito-create-option-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.incognito-toggle-btn { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 6px; border: 1px dashed rgba(167, 139, 250, 0.6); background: rgba(76, 29, 149, 0.56); color: #ede9fe; font-size: 11px; line-height: 1.25; font-weight: 600; cursor: pointer; transition: background 0.15s, border-color 0.15s, box-shadow 0.15s; }
+.incognito-toggle-btn input[type="checkbox"] { width: 13px; height: 13px; margin: 0; accent-color: #8b5cf6; cursor: pointer; }
+.incognito-toggle-btn input[type="checkbox"]:disabled { cursor: not-allowed; }
+.incognito-toggle-btn:hover { background: rgba(91, 33, 182, 0.72); border-color: rgba(196, 181, 253, 0.85); }
+.incognito-toggle-btn.is-active { background: linear-gradient(135deg, #7c3aed, #5b21b6); border-color: #ddd6fe; color: #ffffff; box-shadow: 0 0 14px rgba(139, 92, 246, 0.5); }
+.incognito-help-toggle { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border-radius: 999px; border: 1px solid rgba(167, 139, 250, 0.45); background: rgba(30, 27, 75, 0.52); color: #c4b5fd; font-size: 11px; line-height: 1; font-weight: 600; cursor: pointer; flex-shrink: 0; transition: background 0.15s, border-color 0.15s, color 0.15s; }
+.incognito-help-toggle:hover,
+.incognito-help-toggle[aria-expanded="true"] { background: rgba(91, 33, 182, 0.64); border-color: rgba(196, 181, 253, 0.8); color: #ede9fe; }
+.incognito-help-body { margin-top: 6px; }
+.incognito-create-option p { margin: 4px 0 0; font-size: 11px; line-height: 1.4; color: #c4b5fd; opacity: 0.88; }
+.incognito-create-option .incognito-help-body p:first-child { margin-top: 0; }
+.btn-primary.incognito-launch-btn { background: linear-gradient(180deg, rgba(139, 92, 246, 0.96), rgba(91, 33, 182, 0.96)); border-style: dashed; border-color: rgba(221, 214, 254, 0.72); box-shadow: 0 0 16px rgba(139, 92, 246, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.18); }
+.btn-primary.incognito-launch-btn:hover:not(:disabled) { background: linear-gradient(180deg, rgba(167, 139, 250, 0.98), rgba(109, 40, 217, 0.98)); border-color: rgba(237, 233, 254, 0.9); box-shadow: 0 0 22px rgba(139, 92, 246, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.24); }
+.incognito-session-badge { align-self: flex-start; margin: 4px 12px; padding: 4px 10px; border-radius: 999px; border: 1px dashed #8b5cf6; color: #ddd6fe; background: #2e1065; font-size: 12px; }
+
+/* Dashed border indicators for all incognito session containers */
+.tab.incognito { border-style: dashed; border-color: rgba(167, 139, 250, 0.58); border-bottom-style: none; }
+.tab.incognito:hover,
+.tab.incognito.active { border-style: dashed; border-bottom-style: none; border-color: rgba(196, 181, 253, 0.82); }
+.tab.brain.incognito.active { border-style: dashed; border-top-style: dashed; border-bottom-style: dashed; border-color: rgba(196, 181, 253, 0.78); border-bottom-width: 2px; border-bottom-color: #a78bfa; }
+
+.subsession-card.incognito,
+.subsession-card.incognito:hover,
+.subsession-card.incognito.open,
+.subsession-card.incognito.focused,
+.subsession-card-rail.incognito,
+.subcard.incognito,
+.subcard.incognito:hover,
+.subcard.incognito.subcard-open,
+.subcard.incognito.subcard-focused,
+.subsession-window.incognito,
+.subsession-window.incognito.subsession-window-active,
+.subsession-window.incognito.subsession-window-maximized {
+  border-style: dashed !important;
+  border-top-style: dashed !important;
+  border-bottom-style: dashed !important;
+}
+
+.sidebar-pinned-panel.incognito { border: 1px dashed rgba(167, 139, 250, 0.62); }
+
+/* SettingsPage & GuidePage — mobile-first scrolling overlay and structured guide */
+.settings-page-root {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--nd-bg, #080b10);
+  color: #e2e8f0;
+  box-sizing: border-box;
+}
+
+.settings-page-header {
+  flex: 0 0 auto;
+  background: linear-gradient(180deg, rgba(20, 24, 31, 0.96), rgba(14, 18, 24, 0.96));
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  padding: 12px 12px 10px;
+  min-width: 0;
+}
+
+.settings-page-header-inner {
+  max-width: 920px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.settings-page-header-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.settings-page-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: #f1f5f9;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 12px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  box-sizing: border-box;
+}
+
+.settings-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-tab-btn {
+  flex: 1 0 auto;
+  min-height: 40px;
+  padding: 8px 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  white-space: nowrap;
+}
+
+.settings-tab-btn.is-active {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.20);
+  color: #f8fafc;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.settings-page-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+
+.settings-page-inner {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 14px 12px 28px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.settings-card {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  padding: 16px;
+  margin-bottom: 14px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.settings-card-heading {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0 0 12px;
+  color: #cbd5e1;
+}
+
+.settings-page-inner .passkey-manager {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  padding: 16px;
+  margin-bottom: 14px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.settings-page-inner .passkey-manager .dashboard-card-header {
+  margin-bottom: 12px;
+}
+
+.settings-page-inner .passkey-manager .dashboard-card-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.settings-page-inner .passkey-manager .dashboard-inline-form {
+  margin-top: 4px;
+}
+
+.settings-page-inner .passkey-manager .input {
+  min-height: 44px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+  color: #f1f5f9;
+  font-size: 16px;
+  box-sizing: border-box;
+}
+
+.settings-identity-value {
+  font-size: 15px;
+  margin-bottom: 14px;
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.settings-identity-inline {
+  margin-bottom: 0;
+  flex: 1 1 auto;
+}
+
+.settings-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.settings-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-input {
+  width: 100%;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+  color: #f1f5f9;
+  font-size: 16px;
+  margin-bottom: 10px;
+  box-sizing: border-box;
+}
+
+.settings-btn-primary,
+.settings-btn-secondary {
+  min-height: 42px;
+  padding: 10px 16px;
+  border: none;
+  border-radius: 9px;
+  cursor: pointer;
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.settings-btn-primary {
+  background: #3b82f6;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.settings-btn-secondary {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
+  font-weight: 500;
+}
+
+.settings-btn-secondary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.settings-back-btn {
+  flex: 0 0 auto;
+  padding: 8px 14px;
+}
+
+.settings-sidebar-btn {
+  flex: 0 0 auto;
+  min-width: 42px;
+  padding: 8px 12px;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.settings-submit-btn {
+  width: 100%;
+}
+
+.settings-checkbox-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  cursor: pointer;
+  padding: 10px 12px;
+  min-height: 44px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.settings-checkbox-row input[type="checkbox"] {
+  color-scheme: dark;
+  accent-color: #38bdf8;
+}
+
+.settings-checkbox-row-security {
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.settings-legal-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px 20px;
+  margin-top: 22px;
+  margin-bottom: 8px;
+}
+
+.settings-legal-link {
+  color: #64748b;
+  font-size: 13px;
+  text-decoration: none;
+  padding: 6px 4px;
+}
+
+/* Keyboard Shortcuts Settings */
+.settings-shortcuts-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.settings-shortcuts-desc {
+  color: #94a3b8;
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 0;
+}
+
+.settings-shortcuts-secondary-desc {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.settings-shortcuts-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-shortcuts-platform-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #93c5fd;
+  background: rgba(37, 99, 235, 0.16);
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}
+
+.settings-shortcuts-notice {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.settings-shortcuts-notice.is-info {
+  color: #93c5fd;
+  background: rgba(37, 99, 235, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}
+
+.settings-shortcuts-notice.is-err {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.settings-shortcuts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-shortcut-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.settings-shortcut-row.is-recording {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+}
+
+.settings-shortcut-row.has-conflict {
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.settings-shortcut-info {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.settings-shortcut-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+.settings-shortcut-desc {
+  font-size: 12px;
+  color: #94a3b8;
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.settings-shortcut-conflict {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #fbbf24;
+}
+
+.settings-shortcut-slots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 360px;
+}
+
+.settings-shortcut-slot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.settings-shortcut-slot-label {
+  min-width: 72px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.settings-shortcut-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-shortcut-capture-btn {
+  min-width: 148px;
+  min-height: 38px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f1f5f9;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.settings-shortcut-capture-btn:hover {
+  border-color: #60a5fa;
+}
+
+.settings-shortcut-capture-btn.is-recording {
+  border-color: #60a5fa;
+  background: rgba(37, 99, 235, 0.22);
+  color: #bfdbfe;
+}
+
+.settings-shortcut-keycaps {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.settings-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-bottom-width: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.settings-shortcut-unassigned {
+  color: #64748b;
+  font-style: italic;
+}
+
+.settings-shortcut-recording-label {
+  font-weight: 600;
+}
+
+.settings-shortcut-mini-btn {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.settings-shortcuts-subsession {
+  margin-top: 12px;
+}
+
+.settings-shortcut-row-subsession {
+  align-items: flex-start;
+}
+
+.settings-shortcut-subsession-previews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  margin-top: 10px;
+}
+
+.settings-shortcut-preview-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-shortcut-preview-label {
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.settings-shortcut-subsession-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 1 1 320px;
+}
+
+.settings-shortcut-modifier-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-shortcut-mod-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.settings-shortcut-mod-btn:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.settings-shortcut-mod-btn.is-active {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.settings-shortcut-mod-btn:disabled {
+  opacity: 0.78;
+  cursor: default;
+}
+
+.settings-shortcuts-footnote {
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.45;
+}
+

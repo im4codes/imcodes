@@ -2,7 +2,6 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { h } from 'preact';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
@@ -121,6 +120,7 @@ import {
 } from '../../src/hooks/useTimeline.js';
 import { CloudDocsMainChatFloat, type CloudDocsMainChatContext } from '../../src/components/CloudDocsMainChatFloat.js';
 import { REMOTE_DESKTOP_OVERLAY_CLASS } from '../../src/remote-desktop-pointer-overlay.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 function createSharedMockWs() {
   const listeners = new Set<(msg: ServerMessage) => void>();
@@ -572,7 +572,7 @@ describe('CloudDocsMainChatFloat', () => {
     const stylesPath = process.cwd().endsWith('/web')
       ? resolve(process.cwd(), 'src/styles.css')
       : resolve(process.cwd(), 'web/src/styles.css');
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     const fabSection = css.slice(css.indexOf('.cloud-docs-fab {'), css.indexOf('.cloud-docs-mini-chat {'));
 
     expect(fabSection).toContain('overflow: visible;');
@@ -829,7 +829,7 @@ describe('CloudDocsMainChatFloat', () => {
     const stylesPath = process.cwd().endsWith('/web')
       ? resolve(process.cwd(), 'src/styles.css')
       : resolve(process.cwd(), 'web/src/styles.css');
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     expect(css).toMatch(/html\.imcodes-window-dragging\s+iframe\s*\{\s*pointer-events:\s*none\s*!important;\s*\}/);
     expect(css).toContain('.cloud-docs-mini-chat-interaction-shield');
     expect(css).toMatch(/\.cloud-docs-mini-chat\.is-positioned\s*\{\s*left:\s*auto;\s*top:\s*auto;/);

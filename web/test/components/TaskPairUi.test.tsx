@@ -51,6 +51,7 @@ import {
   TASK_PAIR_WORKSPACE_EFFECTS,
   TASK_PAIR_WORKSPACE_EVENT_VERB,
 } from '../../../shared/task-pair.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 describe('TaskPairEventChip', () => {
   afterEach(() => { vi.useRealTimers(); cleanup(); });
@@ -1392,7 +1393,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('shrinks a collapsed titlebar panel to its strip instead of keeping the expanded height', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     const desktop = cssRule(css, '.chat-titlebar > .task-pair-status-panel.is-collapsed');
     expect(desktop).toMatch(/height:\s*auto/);
     expect(desktop).toMatch(/max-height:\s*none/);
@@ -1403,7 +1404,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('keeps the collapsed mobile strip borderless and no taller than the titlebar line', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     // Keyed on .is-mobile, not a width query: wide mobile WebViews must match too.
     const mobile = css.slice(0, css.indexOf('@media (max-width: 720px) {\n  .task-pair-status-panel {'));
     const container = cssRule(mobile, '.task-pair-status-panel.is-mobile.is-collapsed');
@@ -1418,7 +1419,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('fills its parent height with the rows list owning the scroll, not a fixed height on the panel', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     const panelRule = cssRule(css, '.task-pair-status-panel');
     expect(panelRule).toMatch(/bottom:\s*0/);
     expect(panelRule).toMatch(/display:\s*flex/);
@@ -1432,7 +1433,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('anchors the expanded panel to chat-main and reserves scroll room for the final row', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     const directPanel = /\.chat-main > \.task-pair-status-panel:not\(\.is-collapsed\) \{([^}]*)\}/.exec(css)?.[1] ?? '';
     expect(directPanel).toMatch(/top:\s*40px/);
     expect(directPanel).toMatch(/bottom:\s*0/);
@@ -1445,7 +1446,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('starts below the sidebar toolbar cluster instead of z-index-stacking over it (which would still block its clicks)', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     // .chat-top-actions floats at top:6px, its tallest button is 24px, and the
     // count badge extends 4px above that -- roughly y=2..30. The panel must
     // start at or below that band so the toolbar's buttons stay reachable
@@ -1458,7 +1459,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('keeps the desktop collapsed toolbar in titlebar flow while expanding below controls', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     expect(css).toMatch(/\.chat-titlebar > \.task-pair-status-panel\.is-collapsed\s*\{[^}]*position:\s*static/);
     expect(css).toMatch(/\.chat-titlebar > \.task-pair-status-panel\.is-collapsed\s*\{[^}]*margin:\s*0 0 0 auto/);
     expect(css).toMatch(/\.chat-titlebar > \.task-pair-status-panel\.is-collapsed\s*\{[^}]*max-width:\s*100%/);
@@ -1471,7 +1472,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('gives the panel an opaque background from tokens that are actually defined, so it never renders transparent over the toolbar or chat text', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     const rootVars = new Set(
       [...cssRule(css, ':root').matchAll(/--([\w-]+):/g)].map((match) => match[1]),
     );
@@ -1574,7 +1575,7 @@ describe('TaskPairStatusPanel', () => {
 
   it('derives the panel width, .chat-view padding-right, and the pinned "last sent" margin-right from one shared token, so they can never drift apart again', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     const varRef = (rule: string) => /var\(\s*(--[\w-]+)/.exec(rule)?.[1];
     const panelRule = cssRule(css, '.task-pair-status-panel');
     // Both the panel's own max-width and its min()-clamped width must read the
@@ -1978,7 +1979,7 @@ describe('formatElapsedDuration', () => {
 describe('TaskPairEventChip status colours', () => {
   afterEach(() => cleanup());
   const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-  const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+  const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
   /** The `--task-pair-status-text` value a status class sets, e.g. `var(--status-pass-text)`. */
   const statusTextToken = (status: string): string | undefined => {
     const rule = new RegExp(`\\.task-pair-chip--${status} \\{([^}]*)\\}`).exec(css)?.[1];
@@ -2802,7 +2803,6 @@ describe('TaskPairSettingsSection', () => {
     }
   });
 });
-
 
 describe('Pair concrete event actions', () => {
   afterEach(cleanup);
@@ -4134,7 +4134,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     }
 
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
       <div class="layout" data-testid="layout">
         <div class="chat-view-wrap" data-testid="wrap" style="--task-pair-panel-width:300px;width:480px;height:600px;">
@@ -4264,7 +4264,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     }
 
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
       <aside class="task-pair-status-panel is-desktop" style="width:240px;--task-pair-panel-width:240px;">
         <div class="task-pair-status-body">
@@ -4473,7 +4473,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
 
   it('keeps status badges single-line without squeezing progression trails on narrow viewports', () => {
     const webRoot = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(webRoot, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(webRoot, 'src/styles.css'));
 
     const progressionRule = /\.task-pair-card-progression\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
     expect(progressionRule).not.toContain('flex: 1 1 0%');
@@ -4611,7 +4611,7 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     expect(plainNote?.classList.contains('is-ai-summary')).toBe(false);
     unmountPlainDesktop();
 
-    const css = readFileSync(join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css'));
     expect(css).toMatch(/\.task-pair-card-overview:has\(>\s*\.task-pair-card-overview-note\.is-ai-summary\)\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow:\s*visible;/s);
     expect(css).toMatch(/\.task-pair-card-overview-note\.is-ai-summary\s*\{[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;[^}]*overflow:\s*visible;[^}]*text-overflow:\s*clip;/s);
     expect(css).toMatch(/\.task-pair-card-overview-note\s*\{[^}]*max-width:\s*260px;[^}]*white-space:\s*nowrap;/s);

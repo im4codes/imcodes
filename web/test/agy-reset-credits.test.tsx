@@ -2,7 +2,6 @@
  * @vitest-environment jsdom
  */
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AGY_SDK_PROVIDER_ID } from '@shared/agy-agent.js';
@@ -68,6 +67,7 @@ import ja from '../src/i18n/locales/ja.json';
 import ko from '../src/i18n/locales/ko.json';
 import es from '../src/i18n/locales/es.json';
 import ru from '../src/i18n/locales/ru.json';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('AgyResetCredits & UsageFooter integration', () => {
   beforeEach(() => {
@@ -518,7 +518,7 @@ describe('AgyResetCredits & UsageFooter integration', () => {
     expect(view.container.querySelector('.codex-credits-panel')).toBeNull();
 
     // 6. Close button CSS guarantees >= 28x28px touch target
-    const css = readFileSync(resolve(import.meta.dirname, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(import.meta.dirname, '../src/styles.css'));
     expect(css).toMatch(/\.codex-credits-close\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*min-height:\s*28px;/);
   });
 });

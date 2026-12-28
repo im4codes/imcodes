@@ -10,12 +10,13 @@
  *      target re-binding after virtualized unmount/remount.
  *   4. Clean re-engagement when scrolling back down to the bottom.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 describe('ChatView — mobile touch (390x844) real Chromium end-to-end verification', () => {
   it('stays smooth across streaming, same-touch reversal, slow upward drag, banner transitions, virtualizer remount, and bottom re-engage', { timeout: 60000 }, async () => {
@@ -29,7 +30,7 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const compiled = await build({
       absWorkingDir: webDir,
@@ -429,7 +430,7 @@ describe('ChatView — mobile touch (390x844) real Chromium end-to-end verificat
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const compiled = await build({
       absWorkingDir: webDir,

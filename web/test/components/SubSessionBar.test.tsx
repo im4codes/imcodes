@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { readFileSync } from 'node:fs';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h, type ComponentProps } from 'preact';
@@ -291,7 +292,7 @@ describe('SubSessionBar', () => {
     expect((view.container.querySelector('.subsession-card') as HTMLButtonElement).title).toContain('gemini-4-hydrogen-high · gemini-2.5-pro');
 
     const cssPath = join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css');
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
     const cardModelRule = /^\.subsession-card-model \{([^}]*)\}/m.exec(css)?.[1] ?? '';
     expect(cardModelRule).toMatch(/white-space:\s*nowrap/);
     expect(cardModelRule).toMatch(/overflow:\s*hidden/);
@@ -1312,7 +1313,6 @@ describe('SubSessionBar', () => {
       expect(vi.mocked(reorderSubSessions)).toHaveBeenCalledWith('srv-1', ['sub-b', 'sub-a']);
     });
   });
-
 
   function touchReorderSessions() {
     return [
@@ -3061,7 +3061,7 @@ describe('SubSessionBar', () => {
     const p2pSet = new Set([teamSub.sessionName]);
 
     const cssPath = join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css');
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
     const cardCssRules = [
       css.match(/\.subsession-card\s*\{[^}]*\}/)?.[0],
       css.match(/\.subsession-card-seq\s*\{[^}]*\}/)?.[0],
@@ -3467,7 +3467,7 @@ describe('SubSessionBar', () => {
 
   it('adds .incognito class on SubSessionBar buttons and applies dashed border + distinct incognito control styles in CSS', () => {
     const cssPath = join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css');
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
     expect(css).toContain('.tab.incognito');
     expect(css).toContain('border-style: dashed');
     expect(css).toContain('.subsession-card.incognito');
@@ -3582,7 +3582,7 @@ describe('SubSessionBar', () => {
     const pinnedSet = new Set([sharedOutSub.id, sharedAccessSub.id]);
 
     const cssPath = join(process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web'), 'src/styles.css');
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
     const cardCssRules = [
       css.match(/\.share-state-indicator\s*\{[^}]*\}/)?.[0],
       css.match(/\.share-state-indicator-icon-only\s*\{[^}]*\}/)?.[0],

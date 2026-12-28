@@ -1,0 +1,1248 @@
+/* ── 11. Cloud Docs Shell ──────────────────────────────────────────────── */
+html[data-theme="light"] .cloud-docs-body,
+html[data-theme="light"] .cloud-docs-panel,
+html[data-theme="light"] .cloud-docs-sidebar,
+html[data-theme="light"] .cloud-docs-toolbar,
+html[data-theme="light"] .cloud-docs-header {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-brand-title,
+html[data-theme="light"] .cloud-docs-crumb,
+html[data-theme="light"] .cloud-docs-row-title,
+html[data-theme="light"] .cloud-docs-item-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-empty,
+html[data-theme="light"] .cloud-docs-muted,
+html[data-theme="light"] .cloud-docs-meta {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cloud-docs-btn,
+html[data-theme="light"] .cloud-docs-account-pill,
+html[data-theme="light"] .cloud-docs-account-switcher,
+html[data-theme="light"] .cloud-docs-badge,
+html[data-theme="light"] .cloud-docs-context-menu {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .cloud-docs-context-menu button {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cloud-docs-context-menu button:hover {
+  background: var(--light-bg-muted);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-banner {
+  background: #eff6ff;
+  border-color: rgba(2, 132, 199, 0.28);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cloud-docs-standalone-root,
+html[data-theme="light"] .cloud-docs-share-panel,
+html[data-theme="light"] .cloud-docs-popover-menu,
+html[data-theme="light"] .cloud-docs-preview-more-menu,
+html[data-theme="light"] .cloud-docs-mini-chat,
+html[data-theme="light"] .cloud-docs-mini-chat-doc-strip {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .cloud-docs-modal-backdrop,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop, [data-native-platform="ios"]) .cloud-docs-modal-backdrop {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .cloud-docs-mini-chat-header,
+html[data-theme="light"] .cloud-docs-preview-header,
+html[data-theme="light"] .cloud-docs-list-head,
+html[data-theme="light"] .cloud-docs-gallery-section,
+html[data-theme="light"] .cloud-docs-tabs {
+  background: #f8fafc;
+  border-color: var(--light-border-soft);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-mini-chat-title,
+html[data-theme="light"] .cloud-docs-preview-title,
+html[data-theme="light"] .cloud-docs-share-title,
+html[data-theme="light"] .cloud-docs-share-principal,
+html[data-theme="light"] .cloud-docs-gallery-title,
+html[data-theme="light"] .cloud-docs-popover-item {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-popover-item:hover {
+  background: #eef2f6;
+}
+
+html[data-theme="light"] .cloud-docs-template-card,
+html[data-theme="light"] .cloud-docs-search-pill,
+html[data-theme="light"] .cloud-docs-select,
+html[data-theme="light"] .cloud-docs-input,
+html[data-theme="light"] .cloud-docs-view-toggle,
+html[data-theme="light"] .cloud-docs-icon-btn,
+html[data-theme="light"] .cloud-docs-link-btn,
+html[data-theme="light"] .cloud-docs-tab,
+html[data-theme="light"] .cloud-docs-mobile-mode-toggle,
+html[data-theme="light"] .cloud-docs-mobile-mode-btn,
+html[data-theme="light"] .cloud-docs-mini-chat-close,
+html[data-theme="light"] .cloud-docs-mini-chat-reattach-btn,
+html[data-theme="light"] .cloud-docs-preview-title-input {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cloud-docs-tab.is-active,
+html[data-theme="light"] .cloud-docs-mobile-mode-btn.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cloud-docs-path,
+html[data-theme="light"] .cloud-docs-time,
+html[data-theme="light"] .cloud-docs-row-subtitle,
+html[data-theme="light"] .cloud-docs-row-sub,
+html[data-theme="light"] .cloud-docs-share-hint,
+html[data-theme="light"] .cloud-docs-share-no-teams,
+html[data-theme="light"] .cloud-docs-preview-save-state,
+html[data-theme="light"] .cloud-docs-preview-edit-hint,
+html[data-theme="light"] .cloud-docs-search-icon,
+html[data-theme="light"] .cloud-docs-loading {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cloud-docs-team-chip,
+html[data-theme="light"] .cloud-docs-tab-count,
+html[data-theme="light"] .cloud-docs-template-ext {
+  background: #eef2f6;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .btn.desktop-cloud-docs-marquee-btn,
+html[data-theme="light"].native-ios-mac .btn.desktop-cloud-docs-marquee-btn,
+html[data-theme="light"] .view-toggle.mobile-cloud-docs-marquee-btn,
+html[data-theme="light"].native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
+  color: #0f172a;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(2, 132, 199, 0.16);
+}
+
+html[data-theme="light"] .btn.desktop-cloud-docs-marquee-btn::after,
+html[data-theme="light"] .view-toggle.mobile-cloud-docs-marquee-btn::after,
+html[data-theme="light"] .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn::after {
+  background: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+html[data-theme="light"] .btn.desktop-cloud-docs-marquee-btn:hover:not(:disabled)::after,
+html[data-theme="light"] .view-toggle.mobile-cloud-docs-marquee-btn:hover:not(:disabled)::after {
+  background: #f0f9ff;
+}
+
+html[data-theme="light"] .btn.desktop-cloud-docs-marquee-btn:hover:not(:disabled),
+html[data-theme="light"] .view-toggle.mobile-cloud-docs-marquee-btn:hover:not(:disabled) {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .btn.desktop-cloud-docs-marquee-btn[aria-pressed='true'],
+html[data-theme="light"] .view-toggle.mobile-cloud-docs-marquee-btn[aria-pressed='true'],
+html[data-theme="light"] .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[aria-pressed='true'] {
+  color: #ffffff;
+}
+
+html[data-theme="light"] .btn.desktop-cloud-docs-marquee-btn[aria-pressed='true']::after,
+html[data-theme="light"] .view-toggle.mobile-cloud-docs-marquee-btn[aria-pressed='true']::after,
+html[data-theme="light"] .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[aria-pressed='true']::after {
+  background: #0369a1;
+}
+
+html[data-theme="light"] .cloud-docs-fab {
+  color: #0f172a;
+  box-shadow: 0 4px 16px rgba(2, 132, 199, 0.24), 0 2px 8px rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .cloud-docs-fab-ring::after {
+  background: linear-gradient(155deg, #ffffff 0%, #f1f5f9 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+html[data-theme="light"] .cloud-docs-fab-busy-dot {
+  border-color: #ffffff;
+}
+
+/* ── 12. Controlled Nodes, Menus, Daemon Setup & Access Shell ──────────── */
+html[data-theme="light"] .controlled-nodes-floating-panel .floating-panel-safe-area,
+html[data-theme="light"] .controlled-nodes-floating-panel .floating-panel-titlebar,
+html[data-theme="light"] .controlled-nodes-panel,
+html[data-theme="light"].pro-unlocked .controlled-nodes-panel,
+html[data-theme="light"] .controlled-nodes-section,
+html[data-theme="light"] .controlled-nodes-card,
+html[data-theme="light"].pro-unlocked .controlled-nodes-card,
+html[data-theme="light"] .controlled-nodes-row,
+html[data-theme="light"] .controlled-nodes-machine-row,
+html[data-theme="light"] .controlled-node-quick-menu,
+html[data-theme="light"] .target-machine-menu,
+html[data-theme="light"] .daemon-rd-setup-section,
+html[data-theme="light"] .remote-desktop-access,
+html[data-theme="light"] .remote-desktop-access-card,
+html[data-theme="light"] .remote-desktop-guest-card,
+html[data-theme="light"] .remote-desktop-wall-picker,
+html[data-theme="light"] .remote-desktop-wall-context-menu,
+html[data-theme="light"] .remote-desktop-file-drawer,
+html[data-theme="light"] .remote-desktop-quality-popover,
+html[data-theme="light"] .remote-desktop-resolution-menu,
+html[data-theme="light"] .remote-desktop-minimized-dock,
+html[data-theme="light"] .remote-desktop-readiness,
+html[data-theme="light"] .remote-desktop-workspace,
+html[data-theme="light"] .remote-desktop-workspace-wall {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .controlled-nodes-panel {
+  background: #f6f7f9;
+  scrollbar-color: rgba(100, 116, 139, 0.38) transparent;
+}
+
+html[data-theme="light"] .controlled-nodes-grid {
+  background-image: linear-gradient(rgba(15, 23, 42, 0.04) 1px, transparent 1px), linear-gradient(90deg, rgba(15, 23, 42, 0.04) 1px, transparent 1px);
+  opacity: 0.5;
+}
+
+html[data-theme="light"] .controlled-nodes-metrics,
+html[data-theme="light"] .controlled-nodes-saved-remote,
+html[data-theme="light"] .controlled-nodes-control-panel,
+html[data-theme="light"] .controlled-nodes-download-item,
+html[data-theme="light"] .controlled-nodes-team-block,
+html[data-theme="light"] .controlled-nodes-stale-links,
+html[data-theme="light"] .remote-desktop-file-pane,
+html[data-theme="light"] .remote-desktop-file-pane-head,
+html[data-theme="light"] .remote-desktop-readiness-permissions > span,
+html[data-theme="light"] .remote-desktop-wall-header,
+html[data-theme="light"] .remote-desktop-workspace-tabbar,
+html[data-theme="light"] .remote-desktop-wall-tile,
+html[data-theme="light"] .remote-desktop-file-drawer-head {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-control-toggle,
+html[data-theme="light"] .controlled-nodes-control-panel button,
+html[data-theme="light"] .controlled-nodes-wall,
+html[data-theme="light"] .controlled-nodes-refresh,
+html[data-theme="light"] .controlled-nodes-tabs,
+html[data-theme="light"] .controlled-nodes-tab,
+html[data-theme="light"] .controlled-nodes-input,
+html[data-theme="light"] .controlled-nodes-action-btn,
+html[data-theme="light"] .controlled-nodes-role-select,
+html[data-theme="light"] .controlled-nodes-auto-group-select,
+html[data-theme="light"] .controlled-nodes-download-btn,
+html[data-theme="light"] .controlled-nodes-copy-link-btn,
+html[data-theme="light"] .controlled-nodes-copy-command-btn,
+html[data-theme="light"] .controlled-nodes-linux-edition-btn,
+html[data-theme="light"] .controlled-nodes-rename-input,
+html[data-theme="light"] .controlled-nodes-rename-save,
+html[data-theme="light"] .controlled-nodes-rename-cancel,
+html[data-theme="light"] .controlled-nodes-search-input,
+html[data-theme="light"] .controlled-nodes-filter-pill,
+html[data-theme="light"] .controlled-nodes-section-index,
+html[data-theme="light"] .remote-desktop-file-control,
+html[data-theme="light"] .remote-desktop-quality-mode,
+html[data-theme="light"] .remote-desktop-workspace-tab,
+html[data-theme="light"] .remote-desktop-workspace-icon-button,
+html[data-theme="light"] .remote-desktop-workspace-chrome-button,
+html[data-theme="light"] .remote-desktop-wall-retry-all,
+html[data-theme="light"] .remote-desktop-wall-tile-retry,
+html[data-theme="light"] .remote-desktop-wall-add-slot {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-machine-name,
+html[data-theme="light"] .controlled-nodes-group-dialog-title,
+html[data-theme="light"] .controlled-nodes-team-name,
+html[data-theme="light"] .remote-desktop-quality-popover-title,
+html[data-theme="light"] .remote-desktop-wall-tile-title,
+html[data-theme="light"] .remote-desktop-file-path,
+html[data-theme="light"] .remote-desktop-file-drawer-copy {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta,
+html[data-theme="light"] .controlled-nodes-machine-remark,
+html[data-theme="light"] .controlled-nodes-version,
+html[data-theme="light"] .controlled-nodes-muted,
+html[data-theme="light"] .controlled-nodes-artifact-meta,
+html[data-theme="light"] .controlled-nodes-ticket-expiry,
+html[data-theme="light"] .controlled-nodes-linux-edition-desc,
+html[data-theme="light"] .controlled-nodes-group-dialog-hint,
+html[data-theme="light"] .controlled-nodes-auto-group-hint,
+html[data-theme="light"] .remote-desktop-quality-mode-hint,
+html[data-theme="light"] .remote-desktop-quality-popover-note,
+html[data-theme="light"] .remote-desktop-readiness-unsupported,
+html[data-theme="light"] .remote-desktop-minimized-copy small,
+html[data-theme="light"] .remote-desktop-file-empty,
+html[data-theme="light"] .remote-desktop-transfer-empty,
+html[data-theme="light"] .remote-desktop-wall-state-copy {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-nodes-online-filter,
+html[data-theme="light"] .controlled-node-quick-status-filter {
+  background: #eef2f6;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill {
+  background: transparent;
+  border-color: transparent;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill:hover {
+  background: #e2e8f0;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill-count,
+html[data-theme="light"] .controlled-nodes-team-chip-count {
+  background: rgba(15, 23, 42, 0.08);
+  color: #334155;
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill:hover .controlled-nodes-filter-pill-count,
+html[data-theme="light"] .controlled-nodes-team-chip:hover .controlled-nodes-team-chip-count {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .controlled-nodes-tab.is-active,
+html[data-theme="light"] .controlled-nodes-filter-pill.is-active,
+html[data-theme="light"] .controlled-nodes-linux-edition-btn.is-active,
+html[data-theme="light"] .controlled-nodes-team-chip,
+html[data-theme="light"] .controlled-nodes-role-tag,
+html[data-theme="light"] .controlled-nodes-edition-badge,
+html[data-theme="light"] .controlled-nodes-auto-unlock-badge,
+html[data-theme="light"] .controlled-nodes-other-group-badge,
+html[data-theme="light"] .controlled-node-other-group-badge,
+html[data-theme="light"] .controlled-nodes-remote-desktop,
+html[data-theme="light"] .controlled-nodes-install-worker {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-team-chip {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #334155;
+}
+
+html[data-theme="light"] .controlled-nodes-team-chip:hover {
+  background: #eef2f6;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .controlled-nodes-team-chip.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-filter-pill.is-active .controlled-nodes-filter-pill-count,
+html[data-theme="light"] .controlled-nodes-team-chip.is-active .controlled-nodes-team-chip-count {
+  background: rgba(2, 132, 199, 0.16);
+  color: #075985;
+}
+
+html[data-theme="light"] .controlled-nodes-danger-btn,
+html[data-theme="light"] .controlled-nodes-danger-action,
+html[data-theme="light"] .controlled-nodes-revoke,
+html[data-theme="light"] .controlled-nodes-revoke-link-btn,
+html[data-theme="light"] .controlled-nodes-revoke-stale-link-btn,
+html[data-theme="light"] .controlled-nodes-disconnect,
+html[data-theme="light"] .controlled-nodes-error,
+html[data-theme="light"] .controlled-nodes-upgrade-error,
+html[data-theme="light"] .remote-desktop-file-control.is-close {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .remote-desktop-quality-relay-cap,
+html[data-theme="light"] .controlled-nodes-win-notice {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .remote-desktop-quality-popover button,
+html[data-theme="light"] .remote-desktop-resolution-menu button {
+  background: #f8fafc;
+  color: var(--light-text);
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .controlled-nodes-hero {
+  background: linear-gradient(155deg, #ffffff, #f1f5f9);
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-hero h2,
+html[data-theme="light"] .controlled-nodes-section h3,
+html[data-theme="light"] .controlled-nodes-saved-remote h4,
+html[data-theme="light"] .controlled-nodes-team-block h4,
+html[data-theme="light"] .controlled-nodes-team-list .controlled-nodes-team-name,
+html[data-theme="light"] .controlled-nodes-upgrade-summary strong,
+html[data-theme="light"] .controlled-nodes-control-label,
+html[data-theme="light"] .controlled-nodes-platform-copy strong,
+html[data-theme="light"] .controlled-nodes-usage-os strong,
+html[data-theme="light"] .controlled-nodes-metric strong,
+html[data-theme="light"] .controlled-node-quick-menu-head,
+html[data-theme="light"] .controlled-node-quick-menu-title,
+html[data-theme="light"] .controlled-node-quick-identity,
+html[data-theme="light"] .controlled-node-quick-title-row strong,
+html[data-theme="light"] .controlled-node-quick-identity > strong,
+html[data-theme="light"] .target-machine-row-title,
+html[data-theme="light"] .daemon-rd-setup-section h3,
+html[data-theme="light"] .daemon-rd-setup-machine {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-node-quick-wall {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .controlled-node-quick-wall:hover,
+html[data-theme="light"] .controlled-node-quick-wall:active {
+  background: #075985;
+  border-color: #075985;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .controlled-node-quick-count {
+  background: #eef2f6;
+  border: 1px solid var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-node-quick-other-group {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .controlled-node-quick-notice {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .controlled-node-quick-state {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-node-quick-state.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .controlled-nodes-metric.is-online strong {
+  color: #0f766e;
+  text-shadow: none;
+}
+
+html[data-theme="light"] .controlled-nodes-metric.is-exec strong {
+  color: #6d28d9;
+  text-shadow: none;
+}
+
+html[data-theme="light"] .controlled-nodes-kicker,
+html[data-theme="light"] .controlled-nodes-metric span,
+html[data-theme="light"] .controlled-node-quick-remark,
+html[data-theme="light"] .controlled-node-quick-other-group,
+html[data-theme="light"] .target-machine-row-sub,
+html[data-theme="light"] .target-machine-row-remark,
+html[data-theme="light"] .daemon-rd-setup .dialog-body,
+html[data-theme="light"] .daemon-rd-setup-intro,
+html[data-theme="light"] .daemon-rd-setup-note,
+html[data-theme="light"] .remote-desktop-wall-picker-remark {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-node-quick-row,
+html[data-theme="light"] .controlled-node-quick-terminal,
+html[data-theme="light"] .controlled-node-quick-window,
+html[data-theme="light"] .controlled-node-quick-cite,
+html[data-theme="light"] .controlled-node-quick-copy-link,
+html[data-theme="light"] .controlled-node-quick-search-input,
+html[data-theme="light"] .controlled-node-quick-search-clear,
+html[data-theme="light"] .controlled-nodes-saved-remote li > button,
+html[data-theme="light"] .target-machine-rd-btn,
+html[data-theme="light"] .daemon-rd-setup-link-row select,
+html[data-theme="light"] .daemon-rd-setup-secondary,
+html[data-theme="light"] .remote-desktop-wall-picker > button,
+html[data-theme="light"] .remote-desktop-wall-context-menu button {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-node-quick-search-input::placeholder {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .controlled-node-quick-cite {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-node-quick-identity code,
+html[data-theme="light"] .controlled-nodes-machine-presence dt,
+html[data-theme="light"] .controlled-nodes-machine-presence dd,
+html[data-theme="light"] .controlled-nodes-machine-meta code,
+html[data-theme="light"] .controlled-nodes-machine-meta span,
+html[data-theme="light"] .controlled-nodes-control-links > span,
+html[data-theme="light"] .controlled-nodes-upgrade-summary > span,
+html[data-theme="light"] .controlled-nodes-usage p,
+html[data-theme="light"] .controlled-nodes-usage-route,
+html[data-theme="light"] .controlled-nodes-usage-route p,
+html[data-theme="light"] .controlled-nodes-group-option-role {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta code,
+html[data-theme="light"] .controlled-nodes-machine-meta span {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-role-tag {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-auto-unlock-badge,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-upgrade-status.is-failed,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-upgrade-reason {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-remote-access-paused,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-rd-configuring,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-version.is-outdated,
+html[data-theme="light"] .controlled-nodes-machine-meta span.controlled-nodes-upgrade-status {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .controlled-node-quick-row:hover,
+html[data-theme="light"] .controlled-node-quick-window:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-cite:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-copy-link:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-terminal:hover:not(.is-disabled),
+html[data-theme="light"] .controlled-node-quick-search-clear:hover,
+html[data-theme="light"] .controlled-nodes-saved-remote li > button:hover,
+html[data-theme="light"] .remote-desktop-wall-picker > button:hover,
+html[data-theme="light"] .remote-desktop-wall-context-menu button:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-node-quick-row.is-other-group {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.38);
+}
+
+html[data-theme="light"] .controlled-node-quick-row.is-disabled,
+html[data-theme="light"] .controlled-node-quick-terminal.is-disabled,
+html[data-theme="light"] .controlled-node-quick-window.is-disabled,
+html[data-theme="light"] .controlled-node-quick-cite.is-disabled,
+html[data-theme="light"] .controlled-node-quick-copy-link.is-disabled {
+  opacity: 1 !important;
+  background: #f1f5f9 !important;
+  border-color: rgba(15, 23, 42, 0.22) !important;
+  border-style: dashed;
+  color: #475569 !important;
+  cursor: not-allowed;
+}
+
+html[data-theme="light"] .controlled-node-quick-row.is-disabled .controlled-node-quick-identity > strong,
+html[data-theme="light"] .controlled-node-quick-row.is-disabled .controlled-node-quick-title-row strong {
+  color: #334155 !important;
+}
+
+html[data-theme="light"] .controlled-node-quick-row.is-disabled .controlled-node-quick-remark,
+html[data-theme="light"] .controlled-node-quick-row.is-disabled .controlled-node-quick-identity code {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .daemon-rd-setup-primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .daemon-rd-setup-usage {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .daemon-details-header,
+html[data-theme="light"] .daemon-details-card-load,
+html[data-theme="light"] .daemon-details-direct-diagnostics,
+html[data-theme="light"] .daemon-details-health-row {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .daemon-details-kicker,
+html[data-theme="light"] .daemon-details-direct-result,
+html[data-theme="light"] .target-machine-install-error {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .daemon-details-close {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .verification-machine-ssh-form,
+html[data-theme="light"] .verification-machines-purpose {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .verification-machines-section select {
+  background-color: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  background-image: linear-gradient(45deg, transparent 50%, #334155 50%), linear-gradient(135deg, #334155 50%, transparent 50%);
+}
+
+html[data-theme="light"] .verification-machines-scope,
+html[data-theme="light"] .verification-machine-id,
+html[data-theme="light"] .verification-machine-kind,
+html[data-theme="light"] .verification-machine-status {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .verification-machine-add,
+html[data-theme="light"] .verification-machine-save {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .verification-machine-delete {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .verification-machines-error {
+  color: #b91c1c;
+}
+
+/* ── 13. Team, Discussions, P2P & Peer Audit ───────────────────────────── */
+html[data-theme="light"] .discussion-panel-rail,
+html[data-theme="light"] .discussions-layout,
+html[data-theme="light"] .discussions-list,
+html[data-theme="light"] .discussions-list-item,
+html[data-theme="light"] .discussion-card,
+html[data-theme="light"] .team-discussion-guide,
+html[data-theme="light"] .peer-audit-modal,
+html[data-theme="light"] .peer-audit-chooser,
+html[data-theme="light"] .peer-audit-chooser-row {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussion-card-title,
+html[data-theme="light"] .discussions-conclusion-text,
+html[data-theme="light"] .discussions-file-content,
+html[data-theme="light"] .team-discussion-guide-title,
+html[data-theme="light"] .peer-audit-chooser h3,
+html[data-theme="light"] .peer-audit-chooser-row-label,
+html[data-theme="light"] .p2p-dropdown-intro-title,
+html[data-theme="light"] .p2p-dropdown-combo-name {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussion-status,
+html[data-theme="light"] .discussion-conclusion,
+html[data-theme="light"] .discussions-conclusion-label,
+html[data-theme="light"] .discussions-detail-meta,
+html[data-theme="light"] .team-discussion-guide-kicker,
+html[data-theme="light"] .team-discussion-guide-body,
+html[data-theme="light"] .peer-audit-chooser p,
+html[data-theme="light"] .peer-audit-chooser-reason,
+html[data-theme="light"] .peer-audit-chooser-row-meta,
+html[data-theme="light"] .peer-audit-chooser-row-model,
+html[data-theme="light"] .peer-audit-chooser-empty,
+html[data-theme="light"] .peer-audit-chooser-loading,
+html[data-theme="light"] .p2p-dropdown-intro-body,
+html[data-theme="light"] .p2p-dropdown-rounds-hint,
+html[data-theme="light"] .p2p-alpha-notice,
+html[data-theme="light"] .p2p-menu-section-label {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] button.peer-audit-chooser-row,
+html[data-theme="light"] .peer-audit-chooser-actions button,
+html[data-theme="light"] .peer-audit-modal > [data-testid="peer-audit-pending"] button,
+html[data-theme="light"] .peer-audit-modal > [data-testid="peer-audit-result"] button,
+html[data-theme="light"] .peer-audit-modal > [data-testid="peer-audit-error"] button,
+html[data-theme="light"] button.quick-agent-delegation-preset {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] button.peer-audit-chooser-row:hover,
+html[data-theme="light"] .peer-audit-chooser-actions button:hover {
+  background: #eef2f6;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] button.peer-audit-chooser-row[aria-pressed="true"],
+html[data-theme="light"] button.quick-agent-delegation-preset.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.44);
+  color: #0369a1;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .p2p-mode-btn-solo {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text) !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="245, 158, 11"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#f59e0b"] {
+  color: #b45309 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="59, 130, 246"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#3b82f6"] {
+  color: #1d4ed8 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="6, 182, 212"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#06b6d4"] {
+  color: #0e7490 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="167, 139, 250"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#a78bfa"] {
+  color: #6d28d9 !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="34, 197, 94"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#22c55e"] {
+  color: #15803d !important;
+}
+
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="148, 163, 184"],
+html[data-theme="light"] .p2p-mode-btn:not(.p2p-mode-btn-solo)[style*="#94a3b8"] {
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .shortcut-btn[style*="249, 115, 22"],
+html[data-theme="light"] .shortcut-btn[style*="#f97316"] {
+  color: #c2410c !important;
+}
+
+html[data-theme="light"] .shortcut-btn[style*="56, 189, 248"],
+html[data-theme="light"] .shortcut-btn[style*="#38bdf8"] {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .p2p-settings-btn,
+html[data-theme="light"] .p2p-dropdown-round,
+html[data-theme="light"] .discussions-copy-btn,
+html[data-theme="light"] .discussions-copy-menu,
+html[data-theme="light"] .team-discussion-guide-action,
+html[data-theme="light"] .team-discussion-guide-close,
+html[data-theme="light"] .team-discussion-layout-button {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .p2p-mode-btn-solo:hover:not(:disabled),
+html[data-theme="light"] .p2p-dropdown-round:hover,
+html[data-theme="light"] .p2p-dropdown-tab.menu-item-active,
+html[data-theme="light"] .discussions-copy-menu-item:hover {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"].pro-unlocked .discussions-list,
+html[data-theme="light"].pro-unlocked .discussions-list-tabs,
+html[data-theme="light"].pro-unlocked .discussions-detail-header,
+html[data-theme="light"].pro-unlocked .discussion-card:not(.running):not(.verdict):not(.done):not(.failed),
+html[data-theme="light"].pro-unlocked .discussions-round,
+html[data-theme="light"].pro-unlocked .discussions-list-tab {
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"].pro-unlocked .discussions-list-tab.active:not(:first-child) {
+  border-color: rgba(2, 132, 199, 0.42);
+  box-shadow: none;
+}
+
+html[data-theme="light"].pro-unlocked .discussions-list,
+html[data-theme="light"].pro-unlocked .discussions-rounds,
+html[data-theme="light"].pro-unlocked .discussion-conclusion {
+  scrollbar-color: rgba(100, 116, 139, 0.38) transparent;
+}
+
+html[data-theme="light"] .discussions-progress-strip,
+html[data-theme="light"] .discussions-progress-card,
+html[data-theme="light"] .discussions-progress-node,
+html[data-theme="light"] .team-discussion-rail-host,
+html[data-theme="light"] .team-discussion-rail-header {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussions-progress-segment {
+  opacity: 1;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-done {
+  background: #dcfce7 !important;
+  border-color: #4ade80 !important;
+  box-shadow: none !important;
+  color: #166534 !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-done .discussions-progress-segment-index {
+  color: #166534 !important;
+  text-shadow: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-active,
+html[data-theme="light"] .discussions-progress-segment.is-active-static,
+html[data-theme="light"].pro-unlocked .discussions-progress-segment.is-active,
+html[data-theme="light"].pro-unlocked .discussions-progress-segment.is-active-static {
+  background: #dbeafe !important;
+  border-color: #3b82f6 !important;
+  outline: 1px solid rgba(37, 99, 235, 0.45) !important;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.16) !important;
+  color: #1d4ed8 !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-active .discussions-progress-segment-index,
+html[data-theme="light"] .discussions-progress-segment.is-active-static .discussions-progress-segment-index {
+  color: #1d4ed8 !important;
+  text-shadow: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-skipped {
+  background: #fee2e2 !important;
+  border-color: #f87171 !important;
+  box-shadow: none !important;
+  color: #991b1b !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-skipped .discussions-progress-segment-index {
+  color: #991b1b !important;
+  text-shadow: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-pending {
+  background: #f1f5f9 !important;
+  border-color: #cbd5e1 !important;
+  box-shadow: none !important;
+  color: #475569 !important;
+}
+
+html[data-theme="light"] .discussions-progress-segment.is-pending .discussions-progress-segment-index {
+  color: #475569 !important;
+  text-shadow: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-done {
+  background: #dcfce7;
+  border-color: rgba(22, 163, 74, 0.36);
+  color: #166534;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-done .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-node.is-done .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node.is-done .discussions-progress-node-phase {
+  color: #166534;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-active,
+html[data-theme="light"] .discussions-progress-node.is-active-static {
+  background: #dbeafe !important;
+  border-color: rgba(37, 99, 235, 0.42) !important;
+  color: #1d4ed8 !important;
+  box-shadow: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-active-static {
+  animation: none !important;
+  opacity: 1 !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-active .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-node.is-active .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node.is-active .discussions-progress-node-phase,
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-phase {
+  color: #1d4ed8 !important;
+  filter: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node.is-active-static .discussions-progress-node-phase {
+  animation: none !important;
+  opacity: 1 !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-active .discussions-progress-node-dot {
+  filter: none !important;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-skipped {
+  background: #fee2e2;
+  border-color: rgba(220, 38, 38, 0.36);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-skipped .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-node.is-skipped .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node.is-skipped .discussions-progress-node-phase {
+  color: #991b1b;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-pending {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+
+html[data-theme="light"] .discussions-progress-node.is-pending .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-node.is-pending .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node.is-pending .discussions-progress-node-phase {
+  color: #475569;
+}
+
+html[data-theme="light"] .discussions-progress-strip-title,
+html[data-theme="light"] .discussions-progress-title,
+html[data-theme="light"] .discussions-progress-mobile-title,
+html[data-theme="light"] .discussions-progress-node-label,
+html[data-theme="light"] .discussions-progress-line-value,
+html[data-theme="light"] .team-discussion-rail-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussions-progress-kicker,
+html[data-theme="light"] .discussions-progress-line-label,
+html[data-theme="light"] .discussions-progress-slogan,
+html[data-theme="light"] .discussions-progress-node-mode,
+html[data-theme="light"] .discussions-progress-node-phase,
+html[data-theme="light"] .team-discussion-rail-count {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .discussions-progress-badge,
+html[data-theme="light"] .discussions-progress-badge-mode,
+html[data-theme="light"] .discussions-progress-badge-phase,
+html[data-theme="light"] .discussions-scroll-btn,
+html[data-theme="light"] .discussions-progress-strip-toggle {
+  background: #eef2f6;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .discussion-progress-bar,
+html[data-theme="light"] .discussions-progress-bar,
+html[data-theme="light"].pro-unlocked .discussion-progress-bar,
+html[data-theme="light"].pro-unlocked .discussions-progress-bar {
+  background: #e2e8f0;
+}
+
+html[data-theme="light"] .discussion-progress-fill,
+html[data-theme="light"] .discussions-progress-fill,
+html[data-theme="light"].pro-unlocked .discussion-progress-fill,
+html[data-theme="light"].pro-unlocked .discussions-progress-fill {
+  background: #0369a1;
+}
+
+html[data-theme="light"] .p2p-ring-status {
+  background: #eef2f6;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+/* ── 14. Capabilities, MCP, CC Presets & Quick SDK ─────────────────────── */
+html[data-theme="light"] .capabilities-panel,
+html[data-theme="light"] .shared-context-shell-tech .capabilities-panel,
+html[data-theme="light"] .capabilities-panel-header,
+html[data-theme="light"] .capability-card-section,
+html[data-theme="light"] .capability-item,
+html[data-theme="light"] .capability-operation-card,
+html[data-theme="light"] .capability-confirm-dialog,
+html[data-theme="light"] .cc-preset-editor,
+html[data-theme="light"] .cc-preset-import-panel {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .capabilities-panel-header h2,
+html[data-theme="light"] .capability-operation-header h3,
+html[data-theme="light"] .capability-item h3,
+html[data-theme="light"] .capability-confirm-dialog h3,
+html[data-theme="light"] .capability-card-section h4,
+html[data-theme="light"] .agent-skills-featured-header h4,
+html[data-theme="light"] .capability-binding-row,
+html[data-theme="light"] .capability-facts,
+html[data-theme="light"] .capability-facts dd,
+html[data-theme="light"] .capability-warning,
+html[data-theme="light"] .capability-finding,
+html[data-theme="light"] .capability-ask-ai > label,
+html[data-theme="light"] .capability-manual-form label,
+html[data-theme="light"] .capability-confirm-dialog label,
+html[data-theme="light"] .cc-preset-field-label,
+html[data-theme="light"] .cc-preset-editor-title,
+html[data-theme="light"] .quick-sdk-col-title,
+html[data-theme="light"] .quick-sdk-col-header-models {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .capabilities-panel-header p,
+html[data-theme="light"] .capability-status-detail,
+html[data-theme="light"] .capability-confirm-dialog p,
+html[data-theme="light"] .capability-muted,
+html[data-theme="light"] .capability-empty,
+html[data-theme="light"] .capability-state,
+html[data-theme="light"] .capability-chip-row > *,
+html[data-theme="light"] .capability-binding-row > div,
+html[data-theme="light"] .capability-machine-target-remark {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .capability-source-row input,
+html[data-theme="light"] .capability-manual-form textarea,
+html[data-theme="light"] .capability-manual-form select,
+html[data-theme="light"] .capability-inventory-toolbar input,
+html[data-theme="light"] .capability-inventory-toolbar select,
+html[data-theme="light"] .capability-confirm-dialog select {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .capability-command {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .capability-update-target {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .capability-eyebrow,
+html[data-theme="light"] .capability-kind,
+html[data-theme="light"] .agent-skills-featured-tab.is-active {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .capability-state-rework,
+html[data-theme="light"] .capability-state-failed,
+html[data-theme="light"] .capability-state-degraded,
+html[data-theme="light"] .capability-finding-severity {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .capability-state-awaiting_confirmation,
+html[data-theme="light"] .capability-state-runtime_pending,
+html[data-theme="light"] .capability-risk-summary,
+html[data-theme="light"] .capability-credential-note {
+  color: #92400e;
+}
+
+html[data-theme="light"] .capability-confirm-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .capability-button,
+html[data-theme="light"] .capability-link-button,
+html[data-theme="light"] .cc-preset-btn-secondary,
+html[data-theme="light"] .cc-preset-btn-discover,
+html[data-theme="light"] .cc-preset-btn-ghost,
+html[data-theme="light"] .cc-preset-add-env-btn,
+html[data-theme="light"] .quick-sdk-install-btn,
+html[data-theme="light"] .quick-sdk-byok-toggle {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .capability-button-primary,
+html[data-theme="light"] .cc-preset-btn-primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .capability-button-danger,
+html[data-theme="light"] .cc-preset-env-remove-btn {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .capability-operation-close {
+  background: #f1f5f9;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .capability-operation-close:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .capability-inline-alert,
+html[data-theme="light"] .cc-preset-alert {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .cc-preset-empty,
+html[data-theme="light"] .quick-sdk-empty-hint,
+html[data-theme="light"] .quick-sdk-install-progress {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .quick-sdk-default-tag {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cc-preset-manager-overlay,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop, [data-native-platform="ios"]) .cc-preset-manager-overlay {
+  background: rgba(15, 23, 42, 0.36);
+}
+
+html[data-theme="light"] .cc-preset-manager-dialog,
+html[data-theme="light"].pro-unlocked .cc-preset-manager-dialog,
+html[data-theme="light"] .cc-preset-row,
+html[data-theme="light"] .menu-dropdown-models:has(.quick-sdk-model-split) {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-lg);
+}
+
+html[data-theme="light"] .cc-preset-manager-header,
+html[data-theme="light"] .cc-preset-manager-footer,
+html[data-theme="light"] .cc-preset-storage-hint,
+html[data-theme="light"] .quick-sdk-model-sdks,
+html[data-theme="light"] .quick-sdk-preset-bar {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cc-preset-manager-title,
+html[data-theme="light"] .cc-preset-row-name,
+html[data-theme="light"] .cc-preset-env-key,
+html[data-theme="light"] .quick-sdk-model-split,
+html[data-theme="light"] .quick-sdk-model-item {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cc-preset-manager-subtitle,
+html[data-theme="light"] .cc-preset-saved-count,
+html[data-theme="light"] .cc-preset-row-proto,
+html[data-theme="light"] .cc-preset-row-model,
+html[data-theme="light"] .quick-sdk-preset-label,
+html[data-theme="light"] .quick-sdk-item,
+html[data-theme="light"] .quick-sdk-status-row,
+html[data-theme="light"] .quick-sdk-empty-row {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cc-preset-input,
+html[data-theme="light"] .cc-preset-select,
+html[data-theme="light"] .cc-preset-textarea,
+html[data-theme="light"] .cc-preset-manager-close,
+html[data-theme="light"] .cc-preset-row-btn,
+html[data-theme="light"] .quick-sdk-preset-select,
+html[data-theme="light"] .quick-sdk-preset-manage-btn,
+html[data-theme="light"] .quick-sdk-refresh-btn {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cc-preset-context-badge,
+html[data-theme="light"] .cc-preset-protocol-pill,
+html[data-theme="light"] .cc-preset-status-banner,
+html[data-theme="light"] .quick-sdk-handoff-badge {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .quick-sdk-error-row {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .cc-preset-manager-body,
+html[data-theme="light"].pro-unlocked .cc-preset-manager-body {
+  scrollbar-color: rgba(100, 116, 139, 0.38) transparent;
+}
+

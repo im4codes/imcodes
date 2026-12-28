@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { h } from 'preact';
@@ -12,6 +11,7 @@ import {
   SERVER_SWITCH_WATERMARK_HOLD_MS,
   ServerSwitchWatermark,
 } from '../../src/components/ServerSwitchWatermark.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 describe('ServerSwitchWatermark', () => {
   afterEach(() => {
@@ -265,7 +265,7 @@ describe('ServerSwitchWatermark', () => {
 
   it('defines large-font, distinct server/session colored borders, dark/light contrast, mobile, and reduced-motion CSS rules', () => {
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../../src/styles.css'));
     const blockStart = css.indexOf('.server-switch-watermark {');
     expect(blockStart).toBeGreaterThan(-1);
     const tail = css.slice(blockStart);

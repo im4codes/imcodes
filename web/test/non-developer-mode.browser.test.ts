@@ -1,13 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
-
+import { readStylesheetWithImports } from './helpers/read-css.js';
 const TEST_HTML = `<!doctype html>
 <html>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
@@ -43,7 +43,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const usageFooterPath = resolve(here, '../src/components/UsageFooter.tsx');
     const sessionControlsPath = resolve(here, '../src/components/SessionControls.tsx');
     const subSessionBarPath = resolve(here, '../src/components/SubSessionBar.tsx');
@@ -729,7 +729,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     if (!executablePath) return;
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const buildShellHtml = (withSharedReturn: boolean, nativePlatform?: 'android') => `<!doctype html>
       <html${nativePlatform ? ` data-native-platform="${nativePlatform}"` : ''}>
         <head>
@@ -981,7 +981,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     if (!executablePath) return;
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const buildCardsHtml = (nonDev: boolean, androidNarrow = false) => `<!doctype html>
       <html ${androidNarrow ? 'data-native-platform="android"' : ''}>
         <head>
@@ -1216,7 +1216,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     if (!executablePath) return;
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const buildDesktopHtml = (nonDevMode: boolean) => `<!doctype html>
       <html>
         <head>
@@ -1504,7 +1504,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     if (!executablePath) return;
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const buildHtml = (opts: {
       sab: number;
       capSafeBottom?: number;
@@ -1693,7 +1693,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     if (!executablePath) return;
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
       for (const width of [320, 360, 375, 390]) {
@@ -1803,8 +1803,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const darkCss = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(here, '../src/styles-light.css'), 'utf8');
+    const darkCss = readStylesheetWithImports(resolve(here, '../src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(here, '../src/styles-light.css'));
     const sessionControlsPath = resolve(here, '../src/components/SessionControls.tsx');
     const subSessionWindowPath = resolve(here, '../src/components/SubSessionWindow.tsx');
     const remoteVoiceClientPath = resolve(here, '../src/remote-voice-client.ts');

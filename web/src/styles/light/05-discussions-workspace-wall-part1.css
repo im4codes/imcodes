@@ -1,0 +1,746 @@
+/* Discussions, P2P, Cron, Pins, Share */
+html[data-theme="light"] .discussions-page,
+html[data-theme="light"] .discussions-layout .discussions-detail-fullscreen,
+html[data-theme="light"] .discussions-list-tabs,
+html[data-theme="light"] .discussions-nav-row {
+  background: #f8fafc;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussions-list-tab,
+html[data-theme="light"] .discussions-file-content summary,
+html[data-theme="light"] .discussions-participant-tag,
+html[data-theme="light"] .discussions-follow-toggle {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .discussions-list-tab:hover,
+html[data-theme="light"] .discussions-list-tab.active,
+html[data-theme="light"] .discussions-copy-btn:hover,
+html[data-theme="light"] .discussions-copy-menu-item,
+html[data-theme="light"] .discussions-progress-strip-toggle:hover,
+html[data-theme="light"] .discussions-scroll-btn:active,
+html[data-theme="light"] .discussions-round-body,
+html[data-theme="light"] .discussions-file-content pre,
+html[data-theme="light"] .discussion-panel-rail .discussions-progress-mobile-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .discussions-list-tab.active:first-child {
+  background: #dcfce7;
+  color: #166534;
+}
+
+html[data-theme="light"] .discussions-progress-stop,
+html[data-theme="light"] .discussions-progress-node.is-skipped,
+html[data-theme="light"] .discussion-status.failed {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .discussions-progress-segment-index {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .team-discussion-guide-arrow {
+  background: #ffffff;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .team-discussion-guide-close:hover,
+html[data-theme="light"] .team-discussion-guide-action:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .menu-dropdown-p2p,
+html[data-theme="light"] .menu-dropdown-p2p .p2p-dropdown-rounds {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .menu-dropdown-p2p .p2p-dropdown-rounds .p2p-menu-section-label {
+  color: #166534;
+}
+
+html[data-theme="light"] .p2p-dropdown-tab.menu-item,
+html[data-theme="light"] .p2p-ring-text,
+html[data-theme="light"] .p2p-ring-label {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .p2p-dropdown-tab.menu-item:hover,
+html[data-theme="light"] .p2p-settings-btn:hover:not(:disabled) {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .p2p-tag {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .p2p-alpha-badge {
+  color: #92400e;
+}
+
+html[data-theme="light"] .p2p-timer-hop,
+html[data-theme="light"] .p2p-timer-hop-compact {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .cron-form-scroll,
+html[data-theme="light"] .cron-history-panel {
+  background: var(--light-canvas);
+}
+
+html[data-theme="light"] .cron-btn,
+html[data-theme="light"] .cron-segmented-btn:hover,
+html[data-theme="light"] .cron-segmented-btn.is-active,
+html[data-theme="light"] .cron-form-title,
+html[data-theme="light"] .cron-form-title-accent,
+html[data-theme="light"] .cron-preset-btn.is-selected,
+html[data-theme="light"] .cron-checkbox-row,
+html[data-theme="light"] .cron-task-title,
+html[data-theme="light"] .cron-task-expr,
+html[data-theme="light"] .cron-picker-mode-btn,
+html[data-theme="light"] .cron-execution-hero-icon,
+html[data-theme="light"] .cron-execution-hero-copy strong,
+html[data-theme="light"] .cron-execution-detail-action,
+html[data-theme="light"] .cron-execution-detail-action:hover,
+html[data-theme="light"] .cron-execution-copy-btn:hover,
+html[data-theme="light"] .cron-execution-expand-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cron-input,
+html[data-theme="light"] .cron-select {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cron-segmented-btn,
+html[data-theme="light"] .cron-preset-btn,
+html[data-theme="light"] .cron-checkbox-row--disabled,
+html[data-theme="light"] .cron-history-summary-grid b,
+html[data-theme="light"] .cron-history-summary-grid code,
+html[data-theme="light"] .cron-scope-toggle,
+html[data-theme="light"] .cron-task-meta,
+html[data-theme="light"] .cron-task-scope-chip,
+html[data-theme="light"] .cron-task-target,
+html[data-theme="light"] .cron-task-policy,
+html[data-theme="light"] .cron-task-action-summary,
+html[data-theme="light"] .cron-field-label,
+html[data-theme="light"] .cron-picker-preview,
+html[data-theme="light"] .cron-legacy-send,
+html[data-theme="light"] .cron-execution-hero-copy span,
+html[data-theme="light"] .cron-execution-target-badge {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cron-task-readonly-pill,
+html[data-theme="light"] .cron-task-readonly-note,
+html[data-theme="light"] .cron-char-counter.is-over {
+  color: #92400e;
+}
+
+html[data-theme="light"] .cron-error-banner,
+html[data-theme="light"] .cron-btn--danger.is-armed,
+html[data-theme="light"] .cron-btn--danger:hover:not(:disabled) {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .cron-execution-output-heading {
+  color: #166534;
+}
+
+html[data-theme="light"] .cron-execution-link:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cron-creator-chip--participant .cron-creator-icon,
+html[data-theme="light"] .cron-creator-role.is-participant {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .message-pins-tabs button,
+html[data-theme="light"] .message-pin-meta {
+  background: #f8fafc;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .message-pins-tabs button.active {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .message-pins-filters input,
+html[data-theme="light"] .message-pins-filters select {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .message-pin-session {
+  color: #92400e;
+}
+
+html[data-theme="light"] .message-pin-remove:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .share-dialog-tab:hover,
+html[data-theme="light"] .share-dialog-tab.is-active,
+html[data-theme="light"] .shared-entries-header,
+html[data-theme="light"] .shared-entries-toggle:hover,
+html[data-theme="light"] .shared-entries-refresh,
+html[data-theme="light"] .shared-entries-refresh:hover,
+html[data-theme="light"] .share-private-device-toggle,
+html[data-theme="light"] .share-private-device-toggle-title,
+html[data-theme="light"] .shared-private-policy-label {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .share-dialog-tab.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .share-scope-hint:hover {
+  background: #eef2f6;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .share-private-device-toggle-help,
+html[data-theme="light"] .shared-private-policy-row,
+html[data-theme="light"] .shared-private-policy-server,
+html[data-theme="light"] .share-list-meta {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .share-security-warning-icon {
+  color: #92400e;
+}
+
+html[data-theme="light"] .share-security-warning.is-participant,
+html[data-theme="light"] .share-security-warning.is-participant .share-security-warning-icon,
+html[data-theme="light"] .share-revoke-btn,
+html[data-theme="light"] .share-revoke-btn.is-armed,
+html[data-theme="light"] .share-revoke-btn.is-armed:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.36);
+  color: #b91c1c;
+}
+
+/* CC Presets, Quick SDK, OpenSpec, Session Dialogs, Credits, Verification & Machine Terminal */
+html[data-theme="light"] .cc-preset-protocol-pill:hover,
+html[data-theme="light"] .cc-preset-protocol-pill.is-active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cc-preset-btn-secondary:not(:disabled):hover,
+html[data-theme="light"] .cc-preset-btn-ghost:not(:disabled):hover,
+html[data-theme="light"] .cc-preset-manager-close:hover {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .cc-preset-saved-header {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .cc-preset-row-btn-delete,
+html[data-theme="light"] .cc-preset-env-remove-btn:hover {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .quick-sdk-col-header,
+html[data-theme="light"] .quick-sdk-byok-toggle:hover,
+html[data-theme="light"] .quick-sdk-refresh-btn:hover:not(:disabled),
+html[data-theme="light"] .quick-sdk-preset-manage-btn:hover:not(:disabled),
+html[data-theme="light"] .quick-sdk-item:hover:not(:disabled),
+html[data-theme="light"] .quick-sdk-item.is-preview,
+html[data-theme="light"] .menu-dropdown-models .quick-sdk-model-item:hover:not(:disabled) {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .quick-sdk-item.is-current:not(.is-preview) {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .menu-dropdown-models .quick-sdk-default-item,
+html[data-theme="light"] .menu-dropdown-models .quick-sdk-default-item:hover:not(:disabled) {
+  color: #166534;
+}
+
+html[data-theme="light"] .quick-sdk-install-btn:hover:not(:disabled) {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .quick-sdk-install-btn.is-retry,
+html[data-theme="light"] .quick-sdk-install-btn.is-retry:hover:not(:disabled) {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .quick-sdk-install-progress {
+  background: #f8fafc;
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .openspec-auto-details-panel .openspec-auto-details-head {
+  background: #f8fafc;
+  border-bottom-color: var(--light-border);
+}
+
+html[data-theme="light"] .openspec-auto-preset small,
+html[data-theme="light"] .openspec-auto-hero-score-pending strong {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .openspec-change-toggle:hover,
+html[data-theme="light"] .openspec-change-toggle:active,
+html[data-theme="light"] .openspec-auto-icon-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .openspec-change-ref-prefix,
+html[data-theme="light"] .openspec-change-row-expanded .openspec-change-toggle,
+html[data-theme="light"] .openspec-auto-warning-subtle {
+  color: #92400e;
+}
+
+html[data-theme="light"] .session-launch-dialog .dialog-header h2,
+html[data-theme="light"] .session-launch-dialog .dialog-header > span,
+html[data-theme="light"] .session-agent-card-icon,
+html[data-theme="light"] .session-agent-card:hover:not(:disabled),
+html[data-theme="light"] .session-agent-card.active,
+html[data-theme="light"] .session-agent-refresh-btn:hover:not(:disabled),
+html[data-theme="light"] .subsession-type-btn:hover,
+html[data-theme="light"] .subsession-type-btn.active,
+html[data-theme="light"] .stop-session-dialog-body strong {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .session-agent-card.active .session-agent-card-icon {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .session-agent-group-title,
+html[data-theme="light"] .session-settings-pool-option-copy span,
+html[data-theme="light"] .session-settings-pool-option-provider,
+html[data-theme="light"] .session-settings-pool-quick-feedback,
+html[data-theme="light"] .session-agent-refresh-btn,
+html[data-theme="light"] .single-agent-dialog-checkbox {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .session-settings-pool-model-select {
+  color: var(--light-text);
+  opacity: 1;
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+}
+
+html[data-theme="light"] .session-settings-pool-model-select:disabled {
+  cursor: default;
+}
+
+html[data-theme="light"] .session-settings-pool-quick-feedback.is-success {
+  color: #15803d;
+}
+
+html[data-theme="light"] .session-settings-pool-quick-feedback.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .session-settings-pool-option.is-switching {
+  border-color: #38bdf8;
+  background: #f0f9ff;
+}
+
+html[data-theme="light"] .session-settings-pool-switching-badge {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .session-identity-tab-list button.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .session-usage-backdrop {
+  background: rgba(15, 23, 42, 0.32);
+}
+
+html[data-theme="light"] .session-usage-badge {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .incognito-create-option {
+  background: #f5f3ff;
+  border-color: rgba(109, 40, 217, 0.30);
+  color: #4c1d95;
+}
+
+html[data-theme="light"] .incognito-create-option p,
+html[data-theme="light"] .incognito-toggle-btn,
+html[data-theme="light"] .incognito-toggle-btn.is-active,
+html[data-theme="light"] .incognito-session-badge {
+  background: #f5f3ff;
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .incognito-help-toggle,
+html[data-theme="light"] .incognito-help-toggle:hover,
+html[data-theme="light"] .incognito-help-toggle[aria-expanded="true"] {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .codex-credits-trigger:hover,
+html[data-theme="light"] .codex-credits-refresh:hover:not(:disabled),
+html[data-theme="light"] .codex-credits-close:hover,
+html[data-theme="light"] .reset-credits-count-badge {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .reset-credits-bucket-tag {
+  background: #eef2f6;
+  color: #334155;
+}
+
+html[data-theme="light"] .reset-credits-disabled-btn {
+  background: #e2e8f0;
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .reset-credits-auth-btn:hover:not(:disabled),
+html[data-theme="light"] .codex-credit-balance-refresh:hover:not(:disabled) {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .reset-credits-auth-revoke:hover:not(:disabled) {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .verification-machine-ssh-form input,
+html[data-theme="light"] .verification-machine-alias {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .verification-machine-status.is-verified {
+  background: #ecfdf5;
+  border-color: rgba(22, 163, 74, 0.34);
+  color: #166534;
+}
+
+html[data-theme="light"] .verification-machine-status.is-unverified {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .verification-machine-status.is-unreachable,
+html[data-theme="light"] .verification-machine-status.is-unauthorized {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .verification-machine-add:hover,
+html[data-theme="light"] .verification-machine-add[aria-expanded="true"] {
+  background: #bae6fd;
+  border-color: rgba(2, 132, 199, 0.56);
+}
+
+html[data-theme="light"] .verification-machine-delete:hover:not(:disabled) {
+  background: #fee2e2;
+  border-color: rgba(220, 38, 38, 0.54);
+}
+
+html[data-theme="light"] .client-downloads-header h2,
+html[data-theme="light"] .client-downloads-btn:hover,
+html[data-theme="light"] .client-downloads-variant-btn.active {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .client-downloads-variant-btn.active {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.40);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .qr-scanner-status-overlay {
+  background: #ffffff;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .qr-scanner-status-overlay.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .pro-prestige-btn,
+html[data-theme="light"] .btn.desktop-pro-settings-btn,
+html[data-theme="light"] .mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn {
+  background: linear-gradient(135deg, #fef3c7, #fffbeb);
+  border-color: rgba(180, 130, 24, 0.42);
+  color: #78350f;
+}
+
+html[data-theme="light"] .pro-prestige-btn.is-pro-locked,
+html[data-theme="light"] .btn.desktop-pro-settings-btn.is-pro-locked,
+html[data-theme="light"] .mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn.is-pro-locked {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: #475569;
+}
+
+html[data-theme="light"] .pro-prestige-btn:hover,
+html[data-theme="light"] .pro-prestige-btn:focus-visible,
+html[data-theme="light"] .btn.desktop-pro-settings-btn:hover,
+html[data-theme="light"] .mobile-sidebar-hdr-btn.mobile-sidebar-pro-btn:active {
+  background: linear-gradient(135deg, #fde68a, #fef3c7);
+  color: #78350f;
+}
+
+html[data-theme="light"] .workspace-picker-tab:hover,
+html[data-theme="light"] .workspace-picker-group-header {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .workspace-picker-tab.is-active,
+html[data-theme="light"] .workspace-picker-tab-shared {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .workspace-picker-group-status,
+html[data-theme="light"] .workspace-empty-state,
+html[data-theme="light"] .workspace-degraded-state,
+html[data-theme="light"] .workspace-picker-item-sub,
+html[data-theme="light"] .workspace-picker-selected-count {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .ask-source-kind.is-subsession {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .ask-btn-jump:hover,
+html[data-theme="light"] .ask-btn-clear:hover,
+html[data-theme="light"] .ask-pager-btn:not(:disabled):hover,
+html[data-theme="light"] .upload-choice-relay-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .ask-question-compact-badge.is-unanswered {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .download-transfer-actions button:hover,
+html[data-theme="light"] .download-transfer-clear:hover {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .download-transfer-status-line,
+html[data-theme="light"] .download-transfer-details {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .download-transfer-route.route-http,
+html[data-theme="light"] .download-transfer-row[data-status='paused'] .download-transfer-status-line {
+  color: #92400e;
+}
+
+html[data-theme="light"] .download-transfer-route.route-browser {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .download-transfer-row[data-status='failed'] .download-transfer-status-line {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .machine-terminal-tab-close,
+html[data-theme="light"] .machine-terminal-shell-wrap {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .machine-terminal-tab-add:hover,
+html[data-theme="light"] .machine-terminal-tab-add:focus-visible,
+html[data-theme="light"] .machine-terminal-tab-add[aria-expanded="true"],
+html[data-theme="light"] .machine-terminal-banner-btn:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .machine-terminal-status-pill.is-reconnecting,
+html[data-theme="light"] .machine-terminal-status-pill.is-exited,
+html[data-theme="light"] .machine-terminal-banner.is-exited,
+html[data-theme="light"] .machine-terminal-quick-btn.is-active {
+  background: #fffbeb;
+  color: #92400e;
+}
+
+html[data-theme="light"] .machine-terminal-status-pill.is-open {
+  background: #ecfdf5;
+  color: #166534;
+}
+
+html[data-theme="light"] .machine-terminal-status-pill.is-error {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .controlled-nodes-control-panel button,
+html[data-theme="light"] .controlled-nodes-machine-actions button,
+html[data-theme="light"] .controlled-nodes-terminal,
+html[data-theme="light"] .controlled-nodes-terminal-split > .controlled-nodes-terminal-window {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  text-shadow: none;
+}
+
+html[data-theme="light"] .controlled-nodes-control-panel button:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-machine-actions button:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-terminal:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-terminal-split > .controlled-nodes-terminal-window:hover,
+html[data-theme="light"] .controlled-nodes-machine-actions .controlled-nodes-remote-desktop:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-control-toggle:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-control-toggle[aria-expanded="true"] {
+  background: #e0f2fe !important;
+  border-color: rgba(2, 132, 199, 0.44) !important;
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .controlled-nodes-control-panel button:disabled,
+html[data-theme="light"] .controlled-nodes-machine-actions button:disabled {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .controlled-nodes-control-links,
+html[data-theme="light"] .controlled-nodes-upgrade-summary,
+html[data-theme="light"] .controlled-nodes-connection-controls,
+html[data-theme="light"] .controlled-nodes-linux-edition-toggle {
+  background: #f8fafc;
+  border-color: var(--light-border);
+}
+
+html[data-theme="light"] .controlled-nodes-connection-controls > span,
+html[data-theme="light"] .controlled-nodes-terminal-hint,
+html[data-theme="light"] .controlled-nodes-empty,
+html[data-theme="light"] .controlled-nodes-status,
+html[data-theme="light"] .controlled-nodes-auto-group-select:disabled,
+html[data-theme="light"] .controlled-nodes-auto-group-hint.is-pending,
+html[data-theme="light"] .controlled-nodes-inline-rename,
+html[data-theme="light"] .controlled-nodes-inline-remark-btn,
+html[data-theme="light"] .controlled-nodes-inline-remark-btn.is-add,
+html[data-theme="light"] .controlled-nodes-rename,
+html[data-theme="light"] .controlled-nodes-remark-count,
+html[data-theme="light"] .controlled-nodes-remark-clear,
+html[data-theme="light"] .controlled-nodes-copy-ref-btn,
+html[data-theme="light"] .controlled-nodes-group-dialog-close,
+html[data-theme="light"] .controlled-nodes-install-manual-btn {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .controlled-nodes-rename:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-rename-save:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-rename-cancel:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-group-dialog-close:hover,
+html[data-theme="light"] .controlled-nodes-group-option,
+html[data-theme="light"] .controlled-nodes-remark-clear:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-copy-ref-btn:hover,
+html[data-theme="light"] .controlled-nodes-copy-link-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-copy-command-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-inline-rename:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-inline-remark-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-stale-link-copy,
+html[data-theme="light"] .controlled-nodes-share.share-revoke-btn,
+html[data-theme="light"] .controlled-nodes-share.share-revoke-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-wall:hover,
+html[data-theme="light"] .controlled-nodes-refresh:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-tab:hover,
+html[data-theme="light"] .controlled-nodes-action-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-linux-edition-btn:hover,
+html[data-theme="light"] .controlled-nodes-search-clear,
+html[data-theme="light"] .controlled-nodes-search-clear:hover {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-auto-unlock-form input {
+  background: #ffffff;
+  border-color: var(--light-border-strong);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .controlled-nodes-auto-group-label,
+html[data-theme="light"] .controlled-nodes-auto-group-enable {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .controlled-nodes-auto-group-error,
+html[data-theme="light"] .controlled-nodes-remark-error,
+html[data-theme="light"] .controlled-nodes-upgrade-status.is-terminal_blocked,
+html[data-theme="light"] .controlled-nodes-upgrade-status.is-failed,
+html[data-theme="light"] .controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item.is-armed,
+html[data-theme="light"] .controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-revoke-stale-link-btn.is-armed,
+html[data-theme="light"] .controlled-nodes-revoke-stale-link-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-revoke-link-btn:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-revoke-link-btn.is-armed {
+  background: #fef2f2 !important;
+  border-color: rgba(220, 38, 38, 0.44) !important;
+  color: #b91c1c !important;
+}
+
+html[data-theme="light"] .controlled-nodes-upgrade-status.is-upgrading,
+html[data-theme="light"] .controlled-nodes-status.upgrading,
+html[data-theme="light"] .controlled-nodes-stale-links-title,
+html[data-theme="light"] .controlled-nodes-win-notice-tag,
+html[data-theme="light"] .controlled-nodes-win-notice p {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .controlled-nodes-upgrade-retry,
+html[data-theme="light"] .controlled-nodes-upgrade-retry:hover:not(:disabled),
+html[data-theme="light"] .controlled-nodes-upgrade:hover:not(:disabled) {
+  background: #fef3c7 !important;
+  border-color: rgba(217, 119, 6, 0.46) !important;
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .controlled-nodes-machine-row.is-other-group {
+  background: #fffbeb;
+}
+
+html[data-theme="light"] .controlled-nodes-edition-badge.is-headless {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+html[data-theme="light"] .controlled-nodes-edition-badge.is-aikvm {
+  border-color: rgba(5, 150, 105, 0.38);
+  background: #d1fae5;
+  color: #065f46;
+}
+
+html[data-theme="light"] .controlled-nodes-edition-hint {
+  color: #475569;
+}
+
+html[data-theme="light"] .controlled-nodes-mobile-menu-trigger[aria-expanded="true"] {
+  background: #bae6fd !important;
+  color: #0369a1 !important;
+}
+

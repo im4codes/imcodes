@@ -6,7 +6,6 @@
  * - Compact merged footer containing the fold toggle and timestamp on the same row
  * - Preserved status flags (pending, queued, failed retry) and no impact on human messages
  */
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -38,6 +37,7 @@ import { ChatView, __ChatEventForTests as ChatEvent } from '../../src/components
 import type { TimelineEvent } from '../../src/ws-client.js';
 import { AGENT_DELEGATION_SENDER_MARKER } from '../../../shared/agent-delegation.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../../shared/chat-message-origin.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 let seq = 0;
 function makeMessage(payload: Record<string, unknown>, ts = 1_700_000_000_000): TimelineEvent {
@@ -192,7 +192,7 @@ describe('Incoming agent message card compression & footer merge', () => {
 
   it('verifies CSS rules in stylesheet for full-width agent card and 7-line fold', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
 
     // Agent message full width
     expect(css).toMatch(/\.chat-user\.chat-user-origin-agent\s*\{[^}]*width:\s*100%;/);

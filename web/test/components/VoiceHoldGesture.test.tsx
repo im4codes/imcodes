@@ -159,7 +159,7 @@ import { focusComposerElement } from '../../src/util/composer-focus.js';
 import { applyUiScale } from '../../src/ui-scale.js';
 import { getNodeBuiltinBrowserStubSubprocessSource } from '../helpers/esbuild-browser-stubs.js';
 import type { SessionInfo } from '../../src/types.js';
-
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 const uploadFileMock = vi.mocked(uploadFile);
 const getUserPrefMock = vi.mocked(getUserPref);
 
@@ -1181,7 +1181,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
 
   it('uses distinct emerald-green aurora palette for edit zone contrasting send (blue) and cancel (red)', () => {
     const stylesPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css');
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     const readRule = (selector: string): string => {
       const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
@@ -1524,7 +1524,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       return;
     }
     const stylesPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css');
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     const localesDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/i18n/locales');
     const locales = ['en', 'es', 'ja', 'ko', 'ru', 'zh-CN', 'zh-TW'].map((code) => ({
       code,
@@ -1984,7 +1984,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     if (!existsSync(browserType.executablePath())) {
       return;
     }
-    const stylesCss = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css'));
     expect(stylesCss).toContain('-webkit-touch-callout: none');
     const browser = await browserType.launch({ headless: true });
     try {
@@ -2083,7 +2083,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     }
     const testDir = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(testDir, '../..');
-    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const entrySource = `
       import { h, render } from 'preact';
@@ -4261,7 +4261,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
 
     // 5. CSS keyframe progressive shrink (scale(1) -> scale(0.7) -> scale(0.46) -> scale(0.35) over 300ms) & reduced-motion disable rule
     const stylesPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css');
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     expect(css).toContain('@keyframes voice-hold-transcript-drop');
     expect(css).toContain('scale(0.7)');
     expect(css).toContain('scale(0.35)');
@@ -4744,7 +4744,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       return;
     }
     const stylesPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css');
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     const barsHtml = Array.from({ length: 28 }, () => '<span class="voice-hold-hud-bar" style="height: 16px; opacity: 0.8"></span>').join('');
     const browser = await browserType.launch({ headless: true });
     try {
@@ -4978,7 +4978,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
   });
 
   it('stacks the service badge on its own dedicated line, keeps ambient wave across zero frames, and preserves live bar transforms across re-renders', async () => {
-    const css = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     const holdHeaderRule = css.match(/\.voice-hold-hud-header\s*\{[^}]*\}/)?.[0] ?? '';
     expect(holdHeaderRule).toMatch(/flex-direction:\s*column/);
     expect(css).toMatch(/\.voice-waveform-bg\.is-ambient-wave\s+\.voice-waveform-bar/);
@@ -5554,7 +5554,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     }
     const testDir = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(testDir, '../..');
-    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const entrySource = `
       import { h, render } from 'preact';
@@ -5699,7 +5699,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     }
     const testDir = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(testDir, '../..');
-    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const entrySource = `
       import { h, render } from 'preact';
@@ -5973,7 +5973,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     }
     const testDir = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(testDir, '../..');
-    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const entrySource = `
       import { h, render } from 'preact';

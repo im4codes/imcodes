@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const REPO_WEB_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
-const STYLES_CSS = readFileSync(join(REPO_WEB_DIR, 'src', 'styles.css'), 'utf8');
+const STYLES_CSS = readStylesheetWithImports(join(REPO_WEB_DIR, 'src', 'styles.css'));
 const SYSTEM_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 function normalizeCss(raw: string): string {

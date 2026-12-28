@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import { readFileSync } from 'node:fs';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act, cleanup, fireEvent, render } from '@testing-library/preact';
@@ -2147,9 +2148,8 @@ describe('RemoteDesktopPanel mobile gestures', () => {
   it('keeps the mobile IME focused and commits composed text once', async () => {
     const { container, getByRole } = await renderPanel();
     const keyboardButton = getByRole('button', { name: 'remote_desktop.mobile_keyboard' });
-    const stylesheet = readFileSync(
+    const stylesheet = readStylesheetWithImports(
       resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'),
-      'utf8',
     );
     expect(keyboardButton.textContent).toBe('⌨');
     expect(keyboardButton.closest('.remote-desktop-stage')).not.toBeNull();
@@ -2373,9 +2373,8 @@ describe('RemoteDesktopPanel mobile gestures', () => {
 
   it('gives the remote screen the hint and statistics space while the mobile keyboard is open', async () => {
     const { container, getByRole, queryByRole } = await renderPanel();
-    const stylesheet = readFileSync(
+    const stylesheet = readStylesheetWithImports(
       resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'),
-      'utf8',
     );
     expect((container.querySelector('.remote-desktop-touch-hint') as HTMLElement).hidden).toBe(true);
     expect(container.querySelector('.remote-desktop-stats')).not.toBeNull();
@@ -2413,9 +2412,8 @@ describe('RemoteDesktopPanel mobile gestures', () => {
 
   it('auto-collapses the whole toolbar for the mobile keyboard and lets it be expanded and folded again', async () => {
     const { container, getByRole, queryByRole } = await renderPanel();
-    const stylesheet = readFileSync(
+    const stylesheet = readStylesheetWithImports(
       resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'),
-      'utf8',
     );
     const toolbar = container.querySelector('.remote-desktop-toolbar') as HTMLElement;
     const keyboardButton = getByRole('button', { name: 'remote_desktop.mobile_keyboard' }) as HTMLButtonElement;
@@ -4762,9 +4760,8 @@ describe('RemoteDesktopPanel mobile gestures', () => {
 });
 
 describe('RemoteDesktopPanel in a window of its own', () => {
-  const styles = readFileSync(
+  const styles = readStylesheetWithImports(
     resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'),
-    'utf8',
   );
 
   it('fills the window immediately instead of opening a panel to maximise', async () => {
@@ -4827,9 +4824,8 @@ function quickDataWithText(textValue: string): UseQuickDataResult {
 describe('RemoteDesktopPanel quick input', () => {
   const exactText = `printf '%s\\n' "a&b; c"
 next --flag='x:y'`;
-  const styles = readFileSync(
+  const styles = readStylesheetWithImports(
     resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'),
-    'utf8',
   );
 
   const setFullscreenElement = (element: Element) => {
@@ -5763,9 +5759,8 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
 
     it('cycles shared global and Page 0 modifiers through oneshot -> locked -> off, handles mixed/shifted chords, and cleans up on tab switch, close, and inputEnabled=false', async () => {
       const { container, getByRole, unmount } = await renderPanel(undefined, [...LINUX_TARGET_CAPABILITIES]);
-      const cssSource = readFileSync(
+      const cssSource = readStylesheetWithImports(
         resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'),
-        'utf8',
       );
       expect(cssSource).toMatch(/\.remote-desktop-combo-bar\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/);
       expect(cssSource).toMatch(/\.remote-desktop-combo-spacer\s*\{[^}]*flex:\s*1 1 0;/);
@@ -6171,9 +6166,8 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
     });
 
     it('strictly aligns .remote-desktop-combo-dpad with .remote-desktop-voice-trigger horizontally across viewports and UI scales in real Chromium without modifier button intrusion', { timeout: 45000 }, async () => {
-      const cssSource = readFileSync(
+      const cssSource = readStylesheetWithImports(
         resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css'),
-        'utf8',
       );
       // CSS contract guards:
       expect(cssSource).toMatch(/--rd-kb-close-w:\s*30px;/);

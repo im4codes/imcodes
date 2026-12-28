@@ -1816,7 +1816,6 @@ describe('SharedContextManagementPanel', () => {
     expect(screen.getAllByText('/work/repo').length).toBeGreaterThan(0);
   });
 
-
   it('exposes post-1.1 preference, skill, markdown, and observation management controls', async () => {
     const sent: Array<Record<string, unknown>> = [];
     const messageHandlers = new Set<(message: unknown) => void>();
@@ -2678,9 +2677,10 @@ describe('SharedContextManagementPanel', () => {
     await flush();
 
     // 1. Verify CSS rule in styles.css
-    const { existsSync, readFileSync } = await import('node:fs');
+    const { existsSync } = await import('node:fs');
+    const { readStylesheetWithImports } = await import('../helpers/read-css.js');
     const cssPath = existsSync('src/styles.css') ? 'src/styles.css' : 'web/src/styles.css';
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
     const shellChildrenBlock = css.match(/\.shared-context-shell-tech\s*>\s*\*\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(shellChildrenBlock).toMatch(/flex-shrink:\s*0/);
 

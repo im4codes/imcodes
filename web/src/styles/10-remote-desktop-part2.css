@@ -1,0 +1,929 @@
+/* Standalone actions share the exact restrained dark-glass HUD housing. */
+.remote-desktop-toolbar .remote-desktop-files-trigger,
+.remote-desktop-toolbar .remote-desktop-unlock-trigger,
+.remote-desktop-toolbar .remote-desktop-quick-input,
+.remote-desktop-toolbar .remote-desktop-tools-trigger,
+.remote-desktop-toolbar .remote-desktop-audio-retry-quick {
+  border: 1px solid rgb(148 163 184 / 15%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 4%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%);
+}
+
+.remote-desktop-toolbar .remote-desktop-tools-trigger {
+  gap: 5px;
+  min-width: 30px;
+  padding-inline: 8px;
+}
+
+.remote-desktop-toolbar .remote-desktop-tools-trigger.has-active {
+  border-color: rgb(34 211 238 / 28%);
+}
+
+.remote-desktop-toolbar .remote-desktop-tools-trigger.has-warning {
+  border-color: rgb(245 158 11 / 52%);
+  color: #fde68a;
+}
+
+.remote-desktop-tools-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.remote-desktop-tools-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+}
+
+.remote-desktop-tools-dots > span.is-cyan {
+  background: #22d3ee;
+  box-shadow: 0 0 6px rgb(34 211 238 / 75%);
+}
+
+.remote-desktop-tools-dots > span.is-emerald {
+  background: #34d399;
+  box-shadow: 0 0 6px rgb(52 211 153 / 75%);
+}
+
+.remote-desktop-tools-dots > span.is-amber {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgb(245 158 11 / 85%);
+}
+
+.remote-desktop-toolbar .remote-desktop-audio-retry-quick {
+  color: #fde68a;
+  border-color: rgb(245 158 11 / 52%);
+  background: rgb(120 53 15 / 42%);
+  padding-inline: 8px;
+  font-weight: 600;
+}
+
+.remote-desktop-quick-input {
+  display: inline-flex;
+  flex: 0 0 auto;
+  overflow: hidden;
+}
+
+.remote-desktop-toolbar .remote-desktop-unlock-trigger {
+  color: #fde68a;
+  border-color: rgb(245 158 11 / 52%);
+  background: linear-gradient(180deg, rgb(120 53 15 / 44%) 0%, rgb(69 26 3 / 58%) 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(253 230 138 / 18%),
+    inset 0 -1px 0 rgb(0 0 0 / 38%),
+    0 0 14px rgb(245 158 11 / 18%);
+}
+
+.remote-desktop-toolbar .remote-desktop-unlock-trigger:hover:not(:disabled) {
+  color: #fef3c7;
+  border-color: rgb(245 158 11 / 78%);
+  background: linear-gradient(180deg, rgb(146 64 14 / 52%) 0%, rgb(84 35 6 / 66%) 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(253 230 138 / 24%),
+    0 0 16px rgb(245 158 11 / 28%);
+}
+
+.remote-desktop-toolbar .remote-desktop-unlock-trigger:disabled {
+  opacity: 0.45;
+  box-shadow: none;
+}
+
+.remote-desktop-file-badge {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  color: #d9edff;
+  background: rgb(5 23 38 / 88%);
+  border: 1px solid rgb(99 201 255 / 45%);
+  border-radius: 50%;
+  box-shadow: 0 6px 18px rgb(2 12 22 / 55%);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.remote-desktop-file-badge svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+
+.remote-desktop-file-badge-track {
+  fill: none;
+  stroke: rgb(99 201 255 / 22%);
+  stroke-width: 3;
+}
+
+.remote-desktop-file-badge-ring {
+  fill: none;
+  stroke: #57a9ff;
+  stroke-width: 3;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 200ms linear;
+}
+
+.remote-desktop-file-drawer-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.remote-desktop-transfer-meta {
+  color: #9bdfff;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.remote-desktop-input-blocked {
+  color: #ffb057;
+}
+
+.remote-desktop-retry-reason {
+  display: block;
+  margin-top: 4px;
+  color: #ffb057;
+  font-size: 11px;
+}
+
+.remote-desktop-resolution-menu {
+  position: fixed;
+  z-index: 10020;
+  width: auto;
+  min-width: min(390px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.7), 520px);
+  overflow-y: auto;
+  padding: 8px;
+  color: #e9f7ff;
+  background: rgb(5 19 32 / 98%);
+  border: 1px solid rgb(99 201 255 / 48%);
+  border-radius: 10px;
+  box-shadow: 0 16px 42px rgb(0 0 0 / 58%);
+}
+
+.remote-desktop-display-menu-columns {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.remote-desktop-resolution-col {
+  flex: 1 1 180px;
+  min-width: 170px;
+  max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.7) - 18px, 420px);
+  overflow-y: auto;
+}
+
+.remote-desktop-dpi-col {
+  flex: 1 0 196px;
+  min-width: 196px;
+  padding-left: 10px;
+  border-left: 1px solid rgb(99 201 255 / 18%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.remote-desktop-resolution-menu strong {
+  display: block;
+  padding: 4px 6px 6px;
+  overflow: hidden;
+  color: #b9dcf3;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-resolution-menu button {
+  width: 100%;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px;
+  color: #e9f7ff;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+  text-align: left;
+}
+
+.remote-desktop-resolution-menu button:hover,
+.remote-desktop-resolution-menu button:focus-visible {
+  background: rgb(99 201 255 / 14%);
+  outline: none;
+}
+
+.remote-desktop-resolution-menu button[aria-checked="true"] {
+  color: #06131d;
+  background: #63c9ff;
+}
+
+.remote-desktop-resolution-menu button:disabled {
+  opacity: .42;
+}
+
+.remote-desktop-resolution-menu small {
+  color: inherit;
+  opacity: .72;
+}
+
+.remote-desktop-resolution-menu .remote-desktop-dpi-auto {
+  min-height: 32px;
+  justify-content: center;
+  padding: 5px 8px;
+  border: 1px solid rgb(99 201 255 / 26%);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.remote-desktop-dpi-options {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.remote-desktop-resolution-menu .remote-desktop-dpi-options button {
+  min-height: 32px;
+  justify-content: center;
+  padding: 5px 3px;
+}
+
+@media (max-width: 460px) {
+  .remote-desktop-dpi-col {
+    padding-left: 0;
+    padding-top: 8px;
+    border-left: 0;
+    border-top: 1px solid rgb(99 201 255 / 18%);
+  }
+}
+
+.remote-desktop-clipboard-switch {
+  position: relative;
+}
+
+.remote-desktop-toolbar .remote-desktop-clipboard-switch button {
+  min-height: 30px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+}
+
+.remote-desktop-toolbar .remote-desktop-audio-switch button {
+  min-height: 30px;
+  padding: 4px 7px;
+  font-size: 11.5px;
+}
+
+.remote-desktop-audio-switch {
+  align-items: center;
+  gap: 6px;
+  padding-right: 7px;
+}
+
+.remote-desktop-audio-toggle {
+  gap: 5px;
+}
+
+.remote-desktop-audio-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.remote-desktop-audio-toggle.is-blocked {
+  color: #fde68a;
+}
+
+.remote-desktop-toolbar .remote-desktop-audio-retry {
+  color: #fde68a;
+  background: rgb(120 53 15 / 38%);
+}
+
+.remote-desktop-audio-volume {
+  width: 50px;
+  height: 14px;
+  accent-color: #38bdf8;
+  cursor: pointer;
+}
+
+/* A result toast, not a reserved toolbar column: floated right below the
+   toolbar shell so overflow scrolling or a collapsed mobile tools tray never hides it. */
+.remote-desktop-clipboard-toast {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 10px;
+  padding: 3px 9px;
+  border: 1px solid rgb(148 163 184 / 22%);
+  border-radius: 7px;
+  background: rgb(9 15 26 / 94%);
+  color: #a5f3fc;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 48%);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 35;
+  animation: toast-in .18s ease-out;
+}
+
+.remote-desktop-resolution-note {
+  display: block;
+  padding: 4px 8px 2px;
+  color: #9aa7b8;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.remote-desktop-control-notice {
+  grid-row: 2;
+  margin: 0 12px 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(255, 176, 87, 0.45);
+  border-radius: 8px;
+  background: rgba(84, 51, 12, 0.55);
+  color: #ffd7a8;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.remote-desktop-stage {
+  /* Keep the optional control notice from changing which track receives the
+     stage.  Without an explicit row, omitting that notice places this item in
+     the second auto track and leaves the footer in the 1fr track. */
+  grid-row: 3;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #02050a;
+  outline: none;
+  touch-action: none;
+  /* touch-action:none alone does not stop iOS Safari's own long-press
+     callout (the "Copy"/selection loupe, or a system haptic) from firing on
+     a touch that our JS reads perfectly correctly as a long-press-to-
+     right-click gesture: the two are separate mechanisms, and the native
+     callout intercepting the gesture is what made it look like long-press
+     simply did nothing. Same suppression this codebase already uses for
+     every other custom touch-gesture surface (.chat-view, .subsession-bar). */
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.remote-desktop-panel input,
+.remote-desktop-panel textarea {
+  /* Keyboard/file fields still need a caret and range selection. Their
+     native long-press callout remains disabled by the rule above; explicit
+     copy/paste controls continue to own clipboard actions. */
+  -webkit-user-select: text !important;
+  user-select: text !important;
+}
+
+.remote-desktop-panel .remote-desktop-external-ime-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  resize: none;
+}
+
+.remote-desktop-mobile-keyboard {
+  /* A grid row of its own (see .remote-desktop-panel), not an overlay: opening
+     it shrinks the video area above instead of covering it. */
+  --rd-kb-close-w: 30px;
+  --rd-kb-head-gap: 8px;
+  --rd-kb-tab-gap: 6px;
+  --rd-kb-center-w: 40px;
+  position: relative;
+  grid-row: 4;
+  width: 100%;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  max-height: calc(var(--imcodes-ui-vh, 100vh) * 0.45);
+  overflow-y: auto;
+  padding: 8px;
+  display: grid;
+  gap: 7px;
+  color: #e8f8ff;
+  background:
+    linear-gradient(145deg, rgb(10 31 48 / 96%), rgb(3 14 25 / 97%)),
+    repeating-linear-gradient(90deg, transparent 0 23px, rgb(94 214 255 / 4%) 24px);
+  border-top: 1px solid rgb(99 213 255 / 58%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%);
+}
+
+.remote-desktop-mobile-keyboard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--rd-kb-head-gap, 8px);
+  color: #79ddff;
+  font-size: 18px;
+}
+
+.remote-desktop-mobile-keyboard-tabs {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: var(--rd-kb-tab-gap, 6px);
+}
+
+.remote-desktop-mobile-keyboard-tabs button {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 12px;
+  font-size: 13px;
+  color: #9fd6ee;
+  text-align: center;
+  background: rgb(15 41 59 / 70%);
+  border: 1px solid rgb(101 207 255 / 24%);
+  border-radius: 7px;
+}
+
+.remote-desktop-mobile-keyboard-tabs button.is-active {
+  color: #03131d;
+  background: #6bd9ff;
+  border-color: #6bd9ff;
+}
+
+.remote-desktop-mobile-keyboard-head button,
+.remote-desktop-file-drawer-head button {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: #cceeff;
+  background: rgb(29 74 101 / 55%);
+  border: 1px solid rgb(101 207 255 / 36%);
+  border-radius: 7px;
+  font-size: 20px;
+}
+
+.remote-desktop-mobile-keyboard-head > button {
+  flex: 0 0 var(--rd-kb-close-w, 30px);
+  width: var(--rd-kb-close-w, 30px);
+}
+
+.remote-desktop-mobile-keyboard-head .remote-desktop-mobile-keyboard-tabs .remote-desktop-voice-trigger {
+  flex: 0 0 var(--rd-kb-center-w, 40px);
+  width: var(--rd-kb-center-w, 40px);
+  min-width: var(--rd-kb-center-w, 40px);
+  height: 30px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #eaffff;
+  background: linear-gradient(145deg, rgb(14 57 78 / 92%), rgb(5 27 42 / 94%));
+  border: 1px solid rgb(95 218 255 / 52%);
+  border-radius: 7px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+/* Focus/IME-composition target only -- what is typed goes straight to the
+   remote screen, so there is nothing here worth showing locally. Kept out of
+   `display: none` / `visibility: hidden`, both of which stop a programmatic
+   .focus() from raising the OS keyboard at all. */
+.remote-desktop-mobile-hidden-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.remote-desktop-computer-keyboard {
+  display: grid;
+  gap: 6px;
+}
+
+.remote-desktop-combo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--rd-kb-tab-gap, 6px);
+  min-width: 0;
+}
+
+.remote-desktop-combo-spacer {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.remote-desktop-combo-quick-keys {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.remote-desktop-combo-modifiers {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: 1 1 calc(var(--rd-kb-close-w, 30px) + var(--rd-kb-head-gap, 8px));
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.remote-desktop-combo-quick-keys button,
+.remote-desktop-combo-modifiers button {
+  min-height: 28px;
+  padding: 4px 7px;
+  color: #dff7ff;
+  background: linear-gradient(180deg, #153b54, #0b2639);
+  border: 1px solid #326d8f;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition: transform 80ms ease, border-color 80ms ease, box-shadow 80ms ease, background 80ms ease;
+}
+
+@container (max-width: 180px) {
+  .remote-desktop-combo-quick-keys,
+  .remote-desktop-combo-modifiers {
+    gap: 3px;
+  }
+  .remote-desktop-combo-quick-keys button,
+  .remote-desktop-combo-modifiers button {
+    padding: 4px 4px;
+    font-size: 10px;
+  }
+}
+
+@container (max-width: 145px) {
+  .remote-desktop-combo-quick-keys,
+  .remote-desktop-combo-modifiers {
+    gap: 2px;
+  }
+  .remote-desktop-combo-quick-keys button,
+  .remote-desktop-combo-modifiers button {
+    padding: 4px 2px;
+    font-size: 9px;
+    letter-spacing: -0.3px;
+  }
+}
+
+@container (max-width: 115px) {
+  .remote-desktop-combo-quick-keys,
+  .remote-desktop-combo-modifiers {
+    gap: 2px;
+  }
+  .remote-desktop-combo-quick-keys button,
+  .remote-desktop-combo-modifiers button {
+    padding: 4px 1px;
+    font-size: 8px;
+    letter-spacing: -0.5px;
+  }
+}
+
+.remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
+.remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
+.remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled) {
+  transition: none;
+  color: #03131d;
+  background: linear-gradient(180deg, #a5f3fc, #38bdf8);
+  background-color: #38bdf8;
+  border-color: #e0f2fe;
+  transform: translateY(-1px) scale(0.94);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
+}
+
+.remote-desktop-combo-modifiers button.is-held {
+  color: #03131d;
+  background: #ffb84d;
+  border-color: #ffb84d;
+}
+
+.remote-desktop-combo-modifiers button.is-locked {
+  color: #03131d;
+  background: #46e3ff;
+  border-color: #9bf1ff;
+  box-shadow: inset 0 -2px 0 #023347, 0 0 0 1px rgb(70 227 255 / 45%);
+}
+
+.remote-desktop-combo-quick-keys button:disabled,
+.remote-desktop-combo-modifiers button:disabled {
+  opacity: 0.45;
+}
+
+.remote-desktop-combo-bar .remote-desktop-combo-dpad {
+  flex: 0 0 var(--rd-kb-center-w, 40px);
+  width: var(--rd-kb-center-w, 40px);
+  min-width: var(--rd-kb-center-w, 40px);
+  height: 28px;
+  border-radius: 7px;
+  color: #dff7ff;
+  background: linear-gradient(180deg, #153b54, #0b2639);
+  border: 1px solid #326d8f;
+  transition: transform 80ms ease, border-color 80ms ease, box-shadow 80ms ease, background 80ms ease;
+}
+
+.remote-desktop-combo-bar .remote-desktop-combo-dpad .dpad-arrow {
+  color: #8fd2ee;
+}
+
+.remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active {
+  border-color: rgb(101 207 255 / 72%);
+  background: linear-gradient(180deg, #1c4e6f, #0d324a);
+  box-shadow: 0 0 10px rgb(107 217 255 / 24%);
+}
+
+.remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-up .dpad-arrow-up,
+.remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-down .dpad-arrow-down,
+.remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-left .dpad-arrow-left,
+.remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-right .dpad-arrow-right {
+  color: #eaffff;
+  text-shadow: 0 0 6px rgb(107 217 255 / 80%);
+}
+
+.layout .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
+.remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) {
+  transition: none;
+  color: #03131d;
+  background: linear-gradient(180deg, #a5f3fc, #38bdf8);
+  background-color: #38bdf8;
+  border-color: #e0f2fe;
+  transform: translateY(-1px) scale(0.94);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
+}
+
+.layout .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) .dpad-arrow,
+.remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) .dpad-arrow {
+  color: #03131d;
+}
+
+/* Swipeable pages (modifiers/F-keys/navigation, then the full alphanumeric
+   layout): a fixed-width track holding every page side by side, panned by
+   percentage of its own width so it works at any panel width, with the
+   live drag offset (px) added on top while a swipe is in progress. */
+.remote-desktop-computer-keyboard-pages {
+  overflow: hidden;
+  touch-action: pan-y;
+}
+
+.remote-desktop-computer-keyboard-track {
+  display: flex;
+}
+
+.remote-desktop-computer-keyboard-page {
+  flex: none;
+  display: grid;
+  gap: 6px;
+}
+
+.remote-desktop-computer-keyboard-dots {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.remote-desktop-computer-keyboard-dots button {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(159 214 238 / 35%);
+}
+
+.remote-desktop-computer-keyboard-dots button.is-active {
+  background: #6bd9ff;
+}
+
+.remote-desktop-computer-keyboard-row {
+  display: grid;
+  gap: 6px;
+}
+
+.remote-desktop-computer-keyboard-row button {
+  min-height: 34px;
+  padding: 5px 4px;
+  color: #dff7ff;
+  background: linear-gradient(180deg, #153b54, #0b2639);
+  border: 1px solid #326d8f;
+  border-radius: 8px;
+  font-size: 13px;
+  transition: transform 80ms ease, border-color 80ms ease, box-shadow 80ms ease, background 80ms ease;
+}
+
+/* Keys with a shift-layer glyph: drawn small in the top-right corner (absolute,
+   so the cap keeps its height) and reached by swiping up. touch-action:none
+   keeps the browser from turning that vertical drag into a scroll/cancel. */
+.remote-desktop-computer-keyboard-row button.has-upper {
+  position: relative;
+  touch-action: none;
+}
+
+/* Swiping up on a key that carries a shift-layer glyph: the cap lifts with
+   the finger, then lights up with the glyph it will send once the swipe is
+   far enough -- without it nothing says whether the gesture took. */
+.remote-desktop-computer-keyboard-row button.has-upper.is-swiping {
+  transform: translateY(-2px);
+  border-color: rgb(125 211 252 / 45%);
+}
+
+.remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed {
+  transform: translateY(-4px);
+  border-color: rgb(125 211 252 / 90%);
+  background: linear-gradient(180deg, rgb(28 86 140 / 92%), rgb(9 38 66 / 94%));
+  box-shadow: 0 0 0 1px rgb(125 211 252 / 45%), 0 -4px 12px rgb(56 189 248 / 38%);
+}
+
+.remote-desktop-computer-keyboard-row button.has-upper.is-swiping
+  .remote-desktop-computer-key-upper {
+  opacity: 1;
+  color: #d8f4ff;
+}
+
+.remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed
+  .remote-desktop-computer-key-upper {
+  top: 50%;
+  right: 50%;
+  transform: translate(50%, -50%) scale(2.3);
+  color: #eaf9ff;
+  opacity: 1;
+  text-shadow: 0 0 10px rgb(56 189 248 / 60%);
+}
+
+/* The arrow names the gesture that is about to fire. */
+.remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed::after {
+  content: '↑';
+  position: absolute;
+  top: 1px;
+  left: 4px;
+  font-size: 10px;
+  line-height: 1;
+  color: #9fe7ff;
+}
+
+.remote-desktop-computer-key-upper {
+  position: absolute;
+  top: 1px;
+  right: 3px;
+  font-size: 8px;
+  line-height: 1;
+  color: #9fd6ee;
+  opacity: 0.85;
+  transition: transform 80ms ease, color 80ms ease, opacity 80ms ease, top 80ms ease, right 80ms ease;
+  pointer-events: none;
+}
+
+.remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled) {
+  transition: none;
+  color: #03131d;
+  background: linear-gradient(180deg, #a5f3fc, #38bdf8);
+  background-color: #38bdf8;
+  border-color: #e0f2fe;
+  transform: translateY(-1px) scale(0.94);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.65);
+}
+
+.remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled) .remote-desktop-computer-key-upper {
+  color: #03131d;
+  opacity: 1;
+}
+
+.remote-desktop-computer-keyboard-row button.is-held {
+  color: #03131d;
+  background: #ffb84d;
+  border-color: #ffb84d;
+}
+
+.remote-desktop-computer-keyboard-row button.is-locked {
+  color: #03131d;
+  background: #46e3ff;
+  border-color: #9bf1ff;
+  box-shadow: inset 0 -2px 0 #023347, 0 0 0 1px rgb(70 227 255 / 45%);
+}
+
+.remote-desktop-computer-keyboard-row button:disabled {
+  opacity: 0.45;
+}
+
+.session-pane:has(.shell-mobile-keyboard) > div:has(> .terminal-container),
+.subsession-session-surface:has(.shell-mobile-keyboard) > .subsession-content {
+  min-height: 48px;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) > * {
+  flex-shrink: 0;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) .controls,
+.controls-wrapper:has(.shell-mobile-keyboard) .attachment-badges {
+  display: none;
+}
+
+.controls-wrapper:has(.shell-mobile-keyboard) .shell-quick-trigger {
+  display: inline-flex !important;
+  color: #fbbf24 !important;
+}
+
+.controls-wrapper .remote-desktop-mobile-keyboard {
+  grid-row: auto;
+  flex: 0 1 auto;
+  min-height: 0;
+}
+
+.remote-desktop-stage.is-controlling {
+  cursor: default;
+  box-shadow: inset 0 0 0 2px #46d78d;
+}
+
+.remote-desktop-stage.is-fit video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.remote-desktop-stage.is-actual {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+/* The keyboard is open: the picture keeps the size it had before (see
+   keyboardFitSize) and stays centred in what remains, clipped rather than
+   re-fitted -- so the remote screen never rescales under the finger. */
+.remote-desktop-stage.is-keyboard-locked {
+  overflow: hidden;
+}
+
+.remote-desktop-stage video,
+.remote-desktop-last-frame {
+  display: block;
+  flex: none;
+  max-width: none;
+  max-height: none;
+}
+
+.remote-desktop-stage video {
+  background: #000;
+  /* The video is a presentation surface, never an input surface. Native video
+     elements do not deliver uncaptured hover movement consistently across
+     desktop engines, while pointer capture made drags appear to work. Keep the
+     stage as the direct hit target so hover, click and wheel share one path. */
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* The native video remains the live fast path. This canvas contains one
+   bounded last-presented sample and is composited only while the browser says
+   its live media surface is temporarily unavailable. */
+.remote-desktop-last-frame {
+  position: absolute;
+  z-index: 2;
+  opacity: 0;
+  object-fit: contain;
+  pointer-events: none;
+  filter: brightness(.72) blur(1.25px);
+  transition: opacity 160ms ease-out, filter 220ms ease-out;
+}
+
+.remote-desktop-stage.is-fit .remote-desktop-last-frame {
+  width: 100%;
+  height: 100%;
+}
+

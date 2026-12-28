@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { readSource } from '../helpers/read-source.js';
+import { readStylesheetWithImports } from '../../web/test/helpers/read-css.js';
 
 const ROOT = resolve(__dirname, '..', '..');
 
@@ -32,7 +33,7 @@ describe('SessionTabs mobile context menu regression', () => {
   });
 
   it('prevents the mobile long-press menu from being swallowed by native callouts', () => {
-    const css = read('web/src/styles.css');
+    const css = readStylesheetWithImports(resolve(ROOT, 'web/src/styles.css'));
 
     expect(css).toMatch(/@media \(pointer: coarse\)\s*\{\s*\.tab\s*\{[^}]*-webkit-touch-callout:\s*none/);
     expect(css).toMatch(/@media \(pointer: coarse\)\s*\{\s*\.tab\s*\{[^}]*touch-action:\s*pan-x/);

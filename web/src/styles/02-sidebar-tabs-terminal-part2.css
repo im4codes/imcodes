@@ -1,0 +1,1287 @@
+/* Mobile arrow D-pad — replaces the separate up/down buttons on small screens.
+ * Drag toward a direction to send that arrow key. touch-action:none keeps the
+ * drag from scrolling the page; the four glyphs sit around a center. */
+.shortcut-dpad { position: relative; width: 36px; min-width: 36px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+.shortcut-dpad .dpad-arrow { position: absolute; font-size: 7px; line-height: 1; color: #5b6573; pointer-events: none; transition: color 0.1s, text-shadow 0.1s; }
+.shortcut-dpad .dpad-arrow-up { top: 3px; left: 50%; transform: translateX(-50%); }
+.shortcut-dpad .dpad-arrow-down { bottom: 3px; left: 50%; transform: translateX(-50%); }
+.shortcut-dpad .dpad-arrow-left { left: 4px; top: 50%; transform: translateY(-50%); }
+.shortcut-dpad .dpad-arrow-right { right: 4px; top: 50%; transform: translateY(-50%); }
+.shortcut-dpad.shortcut-dpad-active { border-color: rgba(34,211,238,0.5); background: rgba(8,145,178,0.16); box-shadow: 0 0 12px rgba(34,211,238,0.14), inset 0 1px 0 rgba(255,255,255,0.05); }
+.shortcut-dpad.dpad-dir-up .dpad-arrow-up,
+.shortcut-dpad.dpad-dir-down .dpad-arrow-down,
+.shortcut-dpad.dpad-dir-left .dpad-arrow-left,
+.shortcut-dpad.dpad-dir-right .dpad-arrow-right { color: #67e8f9; text-shadow: 0 0 6px rgba(34,211,238,0.7); }
+.shortcut-dpad[data-disabled="true"] { opacity: 0.4; pointer-events: none; }
+/* Tool-call toggle wrench (UsageFooter). Three visual states correspond to
+ * the show_tool_calls preference:
+ *   - off  → grey border, dim icon (default tool-row hidden state)
+ *   - on   → green border, full-color icon (developer view active)
+ *   - undecided → grey border with a pulsing green ring (drawing the user's
+ *                 eye to make the first-run choice). */
+.shortcut-btn-tools { font-size: 13px; line-height: 1; opacity: 0.68; filter: grayscale(0.45); border-color: rgba(125,211,252,0.18); }
+.shortcut-btn-nondev-mode {
+  color: #94a3b8;
+  opacity: 0.8;
+}
+.shortcut-btn-nondev-mode:hover:not(:disabled),
+.shortcut-btn-nondev-mode.is-on {
+  opacity: 1;
+}
+.shortcut-btn-nondev-mode.is-on {
+  border-color: rgba(34,211,238,0.65);
+  background: rgba(12,74,110,0.34);
+  color: #67e8f9;
+  box-shadow: 0 0 0 1px rgba(34,211,238,0.16);
+}
+.shortcut-btn-nondev-supervision {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.shortcut-btn-nondev-supervision.is-on {
+  color: #a7f3d0;
+  border-color: rgba(52,211,153,0.55);
+  background: rgba(6,78,59,0.28);
+}
+.shortcut-btn-nondev-supervision.is-on .shortcut-btn-auto-dot {
+  background: #34d399;
+}
+.shortcut-btn-nondev-supervision.is-off {
+  color: #94a3b8;
+  border-color: rgba(148,163,184,0.25);
+}
+.shortcut-btn-nondev-supervision.is-off .shortcut-btn-auto-dot {
+  background: #64748b;
+}
+.nondev-active-automation-stop-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.nondev-active-automation-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fecaca;
+  border-color: rgba(248,113,113,0.5);
+  background: rgba(127,29,29,0.32);
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+.shortcut-btn-tools:hover:not(:disabled) { opacity: 1; filter: none; border-color: rgba(34,211,238,0.42); color: #dbeafe; background: rgba(8,145,178,0.14); }
+.shortcut-btn-tools.is-on { background: rgba(20,83,45,0.28); border-color: rgba(52,211,153,0.62); color: #86efac; opacity: 1; filter: none; box-shadow: 0 0 0 1px rgba(52,211,153,0.18), 0 0 12px rgba(52,211,153,0.16); }
+.shortcut-btn-tools.is-on:hover:not(:disabled) { background: rgba(20,83,45,0.42); border-color: rgba(74,222,128,0.78); color: #bbf7d0; }
+.shortcut-btn-tools.is-undecided { box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.2); contain: layout style; isolation: isolate; will-change: opacity; animation: shortcut-btn-tools-pulse 2.4s ease-in-out infinite; }
+.shortcut-btn-execution-clones { position: relative; font-size: 13px; line-height: 1; border-color: rgba(168,85,247,0.32); color: #ddd6fe; }
+.shortcut-btn-execution-clones:hover:not(:disabled) { background: rgba(88,28,135,0.22); border-color: rgba(192,132,252,0.62); color: #f5f3ff; box-shadow: 0 0 12px rgba(168,85,247,0.14), inset 0 1px 0 rgba(255,255,255,0.05); }
+.shortcut-btn-execution-clones.is-busy { box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.2); contain: layout style; isolation: isolate; will-change: opacity; animation: shortcut-btn-tools-pulse 1.4s ease-in-out infinite; }
+.shortcut-btn-execution-clones-wrapper { position: relative; display: inline-flex; align-items: center; }
+.shortcut-btn-execution-clones-feedback { position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 8; width: max-content; max-width: min(280px, calc(var(--imcodes-ui-vw, 100vw) - 24px)); padding: 5px 9px; border: 1px solid rgba(192,132,252,0.65); border-radius: 6px; background: #2e1065; color: #ede9fe; box-shadow: 0 4px 14px rgba(0,0,0,0.42); font-size: 11px; font-weight: 600; line-height: 1.3; white-space: normal; pointer-events: none; }
+.shortcut-btn-execution-clones-feedback::after { content: ''; position: absolute; top: 100%; right: 9px; border: 5px solid transparent; border-top-color: currentColor; opacity: 0.55; }
+.shortcut-btn-execution-clones-feedback.success { border-color: rgba(52,211,153,0.72); background: #052e24; color: #a7f3d0; }
+.shortcut-btn-execution-clones-feedback.error { border-color: rgba(248,113,113,0.75); background: #450a0a; color: #fecaca; }
+.shortcut-btn-mini-count { position: absolute; right: -5px; bottom: -4px; padding: 0 3px; min-width: 12px; height: 12px; border-radius: 999px; background: rgba(88,28,135,0.95); border: 1px solid rgba(216,180,254,0.72); color: #f5f3ff; font-size: 8px; line-height: 10px; font-weight: 700; }
+@keyframes shortcut-btn-tools-pulse {
+  0%, 100% { opacity: 0.6; }
+  50%      { opacity: 1; }
+}
+/* Wrapper lets us anchor the undecided-state bubble above the button. */
+.shortcut-btn-tools-wrapper { position: relative; display: inline-flex; align-items: center; }
+/* Speech bubble that prompts the user to make the first-run choice. Sits
+ * above the wrench, with a tail pointing down to the button. Removed from
+ * the DOM the moment the show_tool_calls preference is set. */
+.shortcut-btn-tools-bubble {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 9px;
+  background: #14532d;
+  border: 1px solid #22c55e;
+  border-radius: 6px;
+  color: #bbf7d0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(34, 197, 94, 0.25);
+  animation: shortcut-btn-tools-bubble-bob 2.4s ease-in-out infinite;
+  z-index: 5;
+}
+.shortcut-btn-tools-bubble::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-top-color: #22c55e;
+  filter: drop-shadow(0 1px 0 #14532d);
+}
+.shortcut-btn-tools-bubble::before {
+  content: '';
+  position: absolute;
+  top: calc(100% - 1px);
+  left: 50%;
+  transform: translateX(-50%);
+  border: 4px solid transparent;
+  border-top-color: #14532d;
+  z-index: 1;
+}
+@keyframes shortcut-btn-tools-bubble-bob {
+  0%, 100% { transform: translateX(-50%) translateY(0); }
+  50%      { transform: translateX(-50%) translateY(-2px); }
+}
+
+/* First-time tool-call view chooser shown above the chat timeline. */
+.chat-tool-chooser { margin: 12px 16px; padding: 14px 16px; background: linear-gradient(180deg, #0f1d33 0%, #0d1729 100%); border: 1px solid #1e3a5f; border-radius: 8px; color: #cbd5e1; }
+.chat-tool-chooser-title { font-size: 13px; font-weight: 600; color: #e2e8f0; margin-bottom: 2px; }
+.chat-tool-chooser-subtitle { font-size: 11px; color: #94a3b8; margin-bottom: 12px; }
+.chat-tool-chooser-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.chat-tool-chooser-btn { flex: 1 1 180px; min-width: 160px; display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; column-gap: 10px; align-items: center; padding: 10px 12px; background: #0b1729; border: 1px solid #334155; border-radius: 6px; color: #cbd5e1; cursor: pointer; transition: all 0.12s; text-align: left; font-family: inherit; }
+.chat-tool-chooser-btn:hover { background: #142845; border-color: #3b82f6; color: #e2e8f0; }
+.chat-tool-chooser-btn-icon { grid-row: 1 / span 2; font-size: 22px; line-height: 1; }
+.chat-tool-chooser-btn-label { font-size: 12px; font-weight: 600; color: #e2e8f0; }
+.chat-tool-chooser-btn-hint { font-size: 11px; color: #94a3b8; }
+.chat-tool-chooser-btn-developer:hover { border-color: #60a5fa; }
+.chat-tool-chooser-footnote { font-size: 10px; color: #64748b; margin-top: 10px; }
+.shortcut-btn-auto {
+  --shortcut-auto-primary: #94a3b8;
+  --shortcut-auto-secondary: #64748b;
+  --shortcut-auto-panel: rgba(15,23,42,0.96);
+  --shortcut-auto-scan: rgba(226,232,240,0.14);
+  --shortcut-auto-glow: rgba(148,163,184,0.16);
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  contain: layout style paint;
+  display: inline-flex;
+  height: 26px;
+  box-sizing: border-box;
+  align-items: center;
+  gap: 5px;
+  padding-left: 8px;
+  padding-right: 8px;
+  font-weight: 600;
+}
+.shortcut-btn-auto > * { position: relative; z-index: 2; }
+.shortcut-btn-auto-active {
+  border-color: transparent;
+  color: #e6fbff;
+  text-shadow: 0 0 9px var(--shortcut-auto-glow);
+  box-shadow: 0 0 12px var(--shortcut-auto-glow), inset 0 0 9px var(--shortcut-auto-glow);
+}
+.shortcut-btn-auto-active:hover:not(:disabled) {
+  border-color: transparent;
+  background: transparent;
+  color: #fff;
+  box-shadow: 0 0 17px var(--shortcut-auto-glow), inset 0 0 12px var(--shortcut-auto-glow);
+}
+.shortcut-btn-auto-active::before {
+  content: '';
+  position: absolute;
+  z-index: 0;
+  inset: auto;
+  left: 50%;
+  top: 50%;
+  width: max(68px, 128%);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  background: conic-gradient(
+    from 0turn,
+    transparent 0 10%,
+    var(--shortcut-auto-primary) 18%,
+    var(--shortcut-auto-secondary) 27%,
+    transparent 37% 60%,
+    var(--shortcut-auto-secondary) 69%,
+    var(--shortcut-auto-primary) 77%,
+    transparent 87% 100%
+  );
+  animation: shortcut-btn-auto-orbit 2.15s linear infinite;
+  will-change: transform;
+  contain: strict;
+}
+.shortcut-btn-auto-active::after {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  inset: 1px;
+  border-radius: 5px;
+  pointer-events: none;
+  background:
+    linear-gradient(105deg, transparent 34%, var(--shortcut-auto-scan) 49%, transparent 64%),
+    linear-gradient(180deg, rgba(255,255,255,0.055), transparent 48%),
+    var(--shortcut-auto-panel);
+  box-shadow: inset 0 0 10px var(--shortcut-auto-glow);
+  animation: shortcut-btn-auto-scan 1.7s ease-in-out infinite;
+  will-change: opacity;
+  contain: strict;
+}
+.shortcut-btn-auto-supervised {
+  --shortcut-auto-primary: #22d3ee;
+  --shortcut-auto-secondary: #34d399;
+  --shortcut-auto-panel: rgba(5,31,42,0.96);
+  --shortcut-auto-scan: rgba(165,243,252,0.28);
+  --shortcut-auto-glow: rgba(34,211,238,0.38);
+}
+.shortcut-btn-auto-audit {
+  --shortcut-auto-primary: #c084fc;
+  --shortcut-auto-secondary: #f59e0b;
+  --shortcut-auto-panel: rgba(35,15,51,0.96);
+  --shortcut-auto-scan: rgba(244,114,182,0.30);
+  --shortcut-auto-glow: rgba(192,132,252,0.42);
+}
+@keyframes shortcut-btn-auto-orbit {
+  0% { transform: translate(-50%, -50%) rotate(0turn); }
+  100% { transform: translate(-50%, -50%) rotate(1turn); }
+}
+@keyframes shortcut-btn-auto-scan {
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
+}
+.shortcut-btn-skills { width: auto; min-width: 28px; height: 26px; box-sizing: border-box; gap: 5px; padding-inline: 7px; color: #94a3b8; }
+.shortcut-btn-skills-icon { width: 15px; height: 15px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
+.shortcut-btn-skills-label { font-size: 10px; font-weight: 650; line-height: 1; white-space: nowrap; }
+.shortcut-btn-skills-count { display: inline-flex; align-items: center; justify-content: center; min-width: 14px; height: 14px; padding: 0 4px; border-radius: 999px; background: rgba(56, 189, 248, 0.22); border: 1px solid rgba(56, 189, 248, 0.5); color: #bae6fd; font-size: 9px; font-weight: 700; line-height: 1; }
+.shortcut-btn-skills.is-active,
+.shortcut-btn-skills.has-mounted { border-color: rgba(56, 189, 248, 0.58); background: rgba(14, 116, 144, 0.24); color: #e0f2fe; }
+.shortcut-btn-skills:hover:not(:disabled) { color: #e0f2fe; }
+.shortcut-btn-auto-dot { width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; background: var(--shortcut-auto-primary); box-shadow: 0 0 0 1px rgba(255,255,255,0.08); }
+.shortcut-btn-auto-active .shortcut-btn-auto-dot { box-shadow: 0 0 7px var(--shortcut-auto-primary), 0 0 13px var(--shortcut-auto-secondary); animation: shortcut-btn-auto-dot-pulse 1.05s ease-in-out infinite; will-change: transform, opacity; contain: layout style paint; }
+@keyframes shortcut-btn-auto-dot-pulse {
+  0%, 100% { opacity: 0.72; transform: scale(0.82); }
+  50% { opacity: 1; transform: scale(1.2); }
+}
+.shortcut-btn-auto-label { letter-spacing: 0.01em; }
+.shortcut-btn-auto-caret { font-size: 10px; line-height: 1; opacity: 0.85; }
+@media (prefers-reduced-motion: reduce) {
+  .shortcut-btn-auto-active::before,
+  .shortcut-btn-auto-active::after,
+  .shortcut-btn-auto-active .shortcut-btn-auto-dot { animation: none; }
+}
+.p2p-mode-btn { letter-spacing: 0.01em; }
+.p2p-mode-btn-solo { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.14); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+.p2p-mode-btn-solo:hover:not(:disabled) { background: rgba(255, 255, 255, 0.12); border-color: rgba(255, 255, 255, 0.26); color: #f8fafc; }
+.p2p-settings-btn { display: inline-flex; align-items: center; gap: 0; padding: 4px 6px; min-width: auto; color: #dbe7f5; }
+.p2p-settings-btn:hover:not(:disabled) { color: #eff6ff; }
+.p2p-settings-icon { font-size: 12px; line-height: 1; }
+.p2p-settings-label { display: none; }
+.controls { padding: 6px 8px; display: flex; gap: 6px; align-items: center; position: relative; z-index: 1; background: linear-gradient(180deg, rgba(8,13,22,0.12), rgba(8,13,22,0.36)); }
+.resize-hover-surface {
+  /* Keep the drag target on its own compositor layer. Its visible background
+     remains owned by the specific handle so hover colours are not overridden. */
+  transform: translateZ(0);
+}
+.controls-composer { position: relative; flex: 1; min-width: 0; display: flex; align-items: stretch; }
+.controls-composer-resize-edge {
+  position: absolute;
+  top: -4px;
+  right: 8px;
+  left: 8px;
+  z-index: 3;
+  height: 9px;
+  cursor: ns-resize;
+  touch-action: none;
+  outline: none;
+}
+.controls-composer-resize-edge::after {
+  position: absolute;
+  top: 4px;
+  right: 0;
+  left: 0;
+  height: 1px;
+  border-radius: 1px;
+  background: rgba(103,232,249,0.7);
+  content: '';
+  opacity: 0;
+  transition: opacity 0.14s, box-shadow 0.14s;
+}
+.controls-composer-resize-edge:hover::after,
+.controls-composer-resize-edge.is-pointer-hovered::after,
+.controls-composer-resize-edge:focus-visible::after,
+.composer-height-resizing-top .controls-composer-resize-edge::after {
+  opacity: 0.52;
+  box-shadow: 0 0 5px rgba(34,211,238,0.26);
+}
+.composer-height-resizing { user-select: none !important; }
+.composer-height-resizing-top { cursor: ns-resize !important; }
+.controls-composer-backdrop {
+  position: fixed;
+  inset: 0;
+  width: var(--imcodes-ui-vw, 100%);
+  height: var(--vvh, var(--imcodes-ui-dvh));
+  background: rgba(4, 6, 10, 0.72);
+  z-index: 4090;
+}
+.btn-input-expand {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid rgba(255,255,255,0.14);
+  color: #cbd5e1;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
+}
+.btn-input-expand:hover,
+.btn-input-expand:active {
+  background: rgba(255,255,255,0.15);
+  border-color: rgba(255,255,255,0.26);
+  color: #f8fafc;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.12);
+}
+.btn-input-expand-floating {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 2;
+}
+.controls-composer-trailing-actions {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 1;
+  display: inline-flex;
+  align-items: stretch;
+  gap: 4px;
+}
+.btn-voice-embedded,
+.btn-attachment-embedded {
+  position: static;
+  transform: none;
+}
+.btn-paste-embedded {
+  position: static;
+  transform: none;
+}
+.btn-voice.btn-voice-embedded-compact {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  font-size: 13px;
+  line-height: 1;
+  align-self: flex-end;
+}
+
+.composer-delivery-mode {
+  min-height: 30px;
+  padding: 4px 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 8px;
+  background: rgba(255,255,255,0.06);
+  color: #cbd5e1;
+  font: 700 11px/1 inherit;
+  cursor: pointer;
+  transition: color .16s, border-color .16s, background .16s, box-shadow .16s, transform .16s;
+}
+.composer-delivery-mode:hover:not(:disabled) { transform: translateY(-1px); }
+.composer-delivery-mode:disabled { opacity: .45; cursor: default; }
+.composer-delivery-mode.is-queue {
+  color: #fbbf24;
+  border-color: rgba(251,191,36,.34);
+  background: linear-gradient(180deg, rgba(120,53,15,.22), rgba(30,41,59,.78));
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.04);
+}
+.composer-delivery-mode.is-append {
+  color: #67e8f9;
+  border-color: rgba(34,211,238,.58);
+  background: linear-gradient(180deg, rgba(8,145,178,.28), rgba(30,64,175,.22));
+  box-shadow: 0 0 14px rgba(34,211,238,.16), inset 0 1px 0 rgba(255,255,255,.08);
+}
+.composer-delivery-mode-icon {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.composer-mobile-side-actions {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.composer-delivery-mode-mobile { width: 38px; height: 38px; padding: 0; border-radius: 10px; }
+.composer-upload-menu-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+}
+.composer-upload-menu-anchor.composer-upload-split {
+  gap: 6px;
+}
+.composer-upload-menu-anchor.composer-upload-split > .btn-voice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.composer-upload-plus-icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.composer-upload-relay-icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.composer-upload-menu {
+  box-sizing: border-box;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  right: auto;
+  z-index: 60;
+  min-width: 168px;
+  max-width: calc(var(--imcodes-ui-vw, 100vw) - 24px);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 10px;
+  background: linear-gradient(175deg, rgba(17, 27, 45, 0.98) 0%, rgba(10, 16, 27, 0.98) 100%);
+  border: 1px solid rgba(125, 211, 252, 0.28);
+  box-shadow: 0 12px 28px rgba(2, 6, 23, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.composer-upload-menu.is-align-left {
+  left: 0;
+  right: auto;
+}
+.composer-upload-menu.is-align-right {
+  left: auto;
+  right: 0;
+}
+.composer-upload-menu.is-open-up {
+  bottom: calc(100% + 6px);
+  top: auto;
+}
+.composer-upload-menu.is-open-down {
+  bottom: auto;
+  top: calc(100% + 6px);
+}
+.composer-upload-menu-item {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #e2e8f0;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.25;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.composer-upload-menu-item:hover:not(:disabled),
+.composer-upload-menu-item:active:not(:disabled),
+.composer-upload-menu-item:focus-visible {
+  background: rgba(8, 145, 178, 0.2);
+  border-color: rgba(34, 211, 238, 0.42);
+  color: #f8fafc;
+  outline: none;
+}
+.composer-upload-menu-icon {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  color: #67e8f9;
+  font-size: 14px;
+  line-height: 1;
+}
+.composer-upload-menu-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-upload-trigger {
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.composer-upload-trigger.has-default-transport {
+  position: relative;
+}
+.composer-upload-default-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #818cf8;
+  pointer-events: none;
+}
+.composer-upload-default-dot.is-relay {
+  background: #38bdf8;
+}
+.composer-upload-menu-item.is-active-default {
+  color: #f8fafc;
+  background: rgba(56, 189, 248, 0.1);
+}
+.composer-upload-menu-divider {
+  height: 1px;
+  margin: 2px 4px;
+  background: rgba(148, 163, 184, 0.2);
+}
+.composer-upload-menu-checkbox {
+  color: #cbd5e1;
+  font-size: 12px;
+}
+.composer-upload-menu-check {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  background: #38bdf8;
+  color: #0f172a;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.controls-queued-hint {
+  margin: 0 8px 8px;
+  padding: 8px 10px;
+  color: #fbbf24;
+  font-size: 12px;
+  line-height: 1.35;
+  background: linear-gradient(135deg, rgba(30, 41, 59, 0.9), rgba(15, 23, 42, 0.92));
+  border: 1px solid rgba(251, 191, 36, 0.52);
+  border-radius: 12px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.26), inset 0 0 0 1px rgba(251, 191, 36, 0.15);
+  position: relative;
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+.controls-queued-hint::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 12px;
+  background: linear-gradient(120deg, transparent 45%, rgba(251, 191, 36, 0.13), transparent 62%);
+  transform: translateX(-120%);
+  animation: controls-queued-hint-shine 4.8s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes controls-queued-hint-shine {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(120%); }
+}
+/* Collapsed-state pill: just a count chip, shown only when the user has
+   chosen to hide the full queue list. Keeps vertical space above the
+   composer minimal (the full hint was previously taking 3+ lines). */
+.controls-queued-pill {
+  align-self: flex-start;
+  margin: 0 8px 6px;
+  padding: 3px 10px 3px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: max-content;
+  background: linear-gradient(130deg, rgba(15, 23, 42, 0.9), rgba(30, 41, 59, 0.9));
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  border-radius: 999px;
+  color: #fbbf24;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  pointer-events: auto;
+  font-family: inherit;
+}
+.controls-queued-pill::before {
+  content: '';
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: #fbbf24;
+  flex-shrink: 0;
+}
+.controls-queued-pill::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  opacity: 0.45;
+  pointer-events: none;
+  contain: layout style;
+  will-change: opacity;
+  animation: controls-queued-pill-border 2.8s linear infinite;
+}
+
+.controls-queued-pill:hover { color: #fde68a; border-color: rgba(251, 191, 36, 0.7); }
+.controls-queued-pill:hover::before { background: #fde68a; }
+.controls-queued-pill:hover::after { opacity: 0.78; }
+.controls-queued-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.controls-queued-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.controls-queued-toggle {
+  border: none;
+  background: transparent;
+  color: #fcd34d;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+.controls-queued-toggle:hover { color: #fde68a; }
+.controls-queued-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.controls-queued-summary {
+  color: #cbd5e1;
+  font-size: 11px;
+}
+.controls-queued-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: linear-gradient(140deg, rgba(30, 41, 59, 0.9), rgba(15, 23, 42, 0.92));
+  border: 1px solid rgba(251, 191, 36, 0.26);
+  box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.08), 0 4px 12px rgba(0, 0, 0, 0.22);
+  color: #e2e8f0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: calc(1.35em * 2 + 14px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.controls-queued-item-text {
+  flex: 1;
+  min-width: 0;
+}
+.controls-queued-item-status {
+  width: 8px;
+  height: 8px;
+  margin-top: 4px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #fbbf24;
+}
+.controls-queued-item-status-sending {
+  background: #38bdf8;
+  animation: queued-status-pulse 1s ease-in-out infinite;
+}
+.controls-queued-item-status-failed {
+  background: #fb7185;
+}
+@keyframes queued-status-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+.controls-queued-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.controls-queued-action {
+  border: none;
+  background: transparent;
+  color: #fcd34d;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+  border-radius: 4px;
+  position: relative;
+  z-index: 0;
+}
+.controls-queued-action:hover { color: #fde68a; }
+.controls-queued-action-append { color: #67e8f9; }
+.controls-queued-action-append:hover { color: #a5f3fc; }
+.controls-queued-action-danger { color: #fda4af; }
+.controls-queued-action-danger:hover { color: #fecdd3; }
+.controls-queued-action:active { transform: translateY(1px); }
+
+@keyframes controls-queued-pill-border {
+  0%, 100% { opacity: 0.28; }
+  50% { opacity: 0.72; }
+}
+.controls-queued-editing {
+  margin: 0 8px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+.attachment-badges { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 4px; padding: 4px 8px 2px; position: relative; z-index: 1; max-height: 112px; overflow-y: auto; overscroll-behavior: contain; }
+.composer-upload-list {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  gap: 6px;
+  margin: 0 8px 5px;
+}
+.composer-upload-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  align-items: center;
+  min-height: 30px;
+  padding: 5px 7px;
+  column-gap: 9px;
+  row-gap: 5px;
+  border: 1px solid rgba(100, 116, 139, 0.22);
+  border-radius: 7px;
+  background: linear-gradient(100deg, rgba(15, 23, 42, 0.78), rgba(15, 23, 42, 0.46));
+}
+.composer-upload-name {
+  min-width: 0;
+  overflow: hidden;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-upload-transport {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 18px;
+  padding: 1px 7px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  border-radius: 999px;
+  background: rgba(51, 65, 85, 0.42);
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 750;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.composer-upload-transport-signal {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 7px currentColor;
+}
+.composer-upload-row-connecting,
+.composer-upload-row-direct {
+  border-color: rgba(34, 197, 94, 0.2);
+  background: linear-gradient(100deg, rgba(6, 78, 59, 0.2), rgba(15, 23, 42, 0.54));
+}
+.composer-upload-transport-connecting {
+  border-color: rgba(34, 211, 238, 0.34);
+  background: rgba(8, 145, 178, 0.13);
+  color: #67e8f9;
+}
+.composer-upload-transport-direct {
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(22, 163, 74, 0.14);
+  color: #86efac;
+}
+.composer-upload-row-falling_back,
+.composer-upload-row-relay,
+.composer-upload-row-recovering {
+  border-color: rgba(245, 158, 11, 0.2);
+  background: linear-gradient(100deg, rgba(120, 53, 15, 0.18), rgba(15, 23, 42, 0.54));
+}
+.composer-upload-transport-falling_back,
+.composer-upload-transport-relay,
+.composer-upload-transport-recovering {
+  border-color: rgba(245, 158, 11, 0.38);
+  background: rgba(180, 83, 9, 0.14);
+  color: #fcd34d;
+}
+.composer-upload-transport-connecting .composer-upload-transport-signal,
+.composer-upload-transport-falling_back .composer-upload-transport-signal,
+.composer-upload-transport-recovering .composer-upload-transport-signal {
+  animation: composer-upload-signal 1.1s ease-in-out infinite;
+}
+.composer-upload-progress-track {
+  grid-column: 1 / 3;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+}
+.composer-upload-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #0ea5e9, #22d3ee);
+  box-shadow: 0 0 7px rgba(34, 211, 238, 0.45);
+  transition: width 0.2s ease;
+}
+.composer-upload-row-direct .composer-upload-progress-fill {
+  background: linear-gradient(90deg, #16a34a, #4ade80);
+  box-shadow: 0 0 7px rgba(74, 222, 128, 0.42);
+}
+.composer-upload-row-falling_back .composer-upload-progress-fill,
+.composer-upload-row-relay .composer-upload-progress-fill,
+.composer-upload-row-recovering .composer-upload-progress-fill {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+  box-shadow: 0 0 7px rgba(251, 191, 36, 0.38);
+}
+.composer-upload-progress-fill-error {
+  background: #ef4444 !important;
+  box-shadow: 0 0 7px rgba(239, 68, 68, 0.4) !important;
+}
+.composer-upload-progress-value {
+  color: #94a3b8;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.composer-upload-cancel {
+  appearance: none;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid rgba(248, 113, 113, 0.34);
+  border-radius: 999px;
+  background: rgba(127, 29, 29, 0.18);
+  color: #fca5a5;
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+}
+.composer-upload-cancel:hover,
+.composer-upload-cancel:focus-visible {
+  border-color: rgba(248, 113, 113, 0.7);
+  background: rgba(153, 27, 27, 0.32);
+  color: #fecaca;
+}
+.composer-upload-error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.composer-upload-retry,
+.composer-upload-dismiss {
+  appearance: none;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid rgba(96, 165, 250, 0.42);
+  border-radius: 999px;
+  background: rgba(30, 64, 175, 0.2);
+  color: #bfdbfe;
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+}
+.composer-upload-dismiss {
+  border-color: rgba(148, 163, 184, 0.32);
+  background: rgba(51, 65, 85, 0.2);
+  color: #cbd5e1;
+}
+.composer-upload-retry:hover,
+.composer-upload-retry:focus-visible {
+  border-color: rgba(96, 165, 250, 0.78);
+  background: rgba(30, 64, 175, 0.38);
+}
+.composer-upload-dismiss:hover,
+.composer-upload-dismiss:focus-visible {
+  border-color: rgba(148, 163, 184, 0.64);
+  background: rgba(51, 65, 85, 0.4);
+}
+.composer-upload-stats {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  min-width: 0;
+  color: #94a3b8;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+.composer-upload-stats span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .controls-composer-resize-edge { display: none; }
+  .attachment-badges { max-height: 84px; }
+  .composer-upload-stats {
+    gap: 4px 8px;
+  }
+}
+@media (pointer: coarse) {
+  .attachment-badges { max-height: 84px; }
+}
+@keyframes composer-upload-signal {
+  0%, 100% { opacity: 0.45; transform: scale(0.82); }
+  50% { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-upload-transport-signal { animation: none !important; }
+}
+.attachment-badge { display: inline-flex; align-items: center; gap: 4px; background: rgba(15,23,42,0.72); border: 1px solid rgba(125,211,252,0.16); border-radius: 999px; padding: 2px 8px 2px 6px; font-size: 12px; color: #94a3b8; max-width: 200px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.03); }
+.attachment-badge-icon { font-size: 11px; flex-shrink: 0; }
+.attachment-badge-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-badge-main { display: inline-flex; align-items: center; gap: 4px; min-width: 0; padding: 0; background: none; border: none; color: inherit; font: inherit; cursor: zoom-in; }
+.attachment-badge.is-previewable:hover { border-color: rgba(125,211,252,0.45); color: #cbd5e1; }
+.attachment-badge-toggle { cursor: pointer; border-color: rgba(56,189,248,0.36); background: rgba(14,116,144,0.24); color: #7dd3fc; font-family: inherit; font-weight: 600; padding: 2px 9px; white-space: nowrap; flex-shrink: 0; }
+.attachment-badge-toggle:hover { border-color: rgba(56,189,248,0.62); background: rgba(14,116,144,0.36); color: #e0f2fe; }
+.attachment-badge-toggle:focus-visible { outline: 2px solid rgba(56,189,248,0.65); outline-offset: 1px; }
+/* Hover preview: fixed so the (overflow-clipped) badge row can't cut it off. */
+.attachment-hover-preview { position: fixed; z-index: var(--layer-attachment-preview); display: grid; gap: 4px; max-width: calc(var(--imcodes-ui-vw, 100vw) - 24px); pointer-events: none; padding: 6px; background: #0b1220; border: 1px solid rgba(125,211,252,0.35); border-radius: 10px; box-shadow: 0 12px 32px rgba(0,0,0,0.55); pointer-events: none; }
+/* The picture is sized by script from the viewport and its own pixels (attachment-preview-size.ts); until it has loaded it is measured out of sight. */
+.attachment-hover-preview img { display: block; max-width: none; object-fit: contain; border-radius: 6px; background: #020617; pointer-events: none; }
+.attachment-hover-preview img.is-measuring { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.attachment-hover-preview-state { padding: 18px 22px; font-size: 12px; color: #94a3b8; }
+.attachment-hover-preview-caption { font-size: 11px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-lightbox-pending { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); z-index: var(--layer-attachment-preview); display: flex; align-items: center; justify-content: center; background: rgba(2,6,23,0.8); color: #cbd5e1; font-size: 14px; }
+/* The chip's overlays (hover popover, lightbox, loading cover) live in <body> (see ComposerAttachmentBadge) and rank above the app
+   bars, composer, floating windows and sheets (all <= 14744 or 2147483xxx menus); only the settings / OpenSpec dialogs, which sit at
+   2147483646+, stay above. On a phone the box follows the visual viewport (--vvh), so the soft keyboard never covers the picture or
+   its Save / Copy row. */
+:root { --layer-attachment-preview: 2147483100; }
+.fb-lightbox.attachment-preview-layer, .attachment-lightbox-pending.attachment-preview-layer { z-index: var(--layer-attachment-preview); top: 0; right: 0; bottom: auto; left: 0; width: var(--imcodes-ui-vw, 100%); height: var(--imcodes-ui-vh, 100vh); height: var(--vvh, var(--imcodes-ui-dvh)); }
+.attachment-badge-remove { background: none; border: none; color: #64748b; cursor: pointer; font-size: 14px; padding: 0 2px; line-height: 1; }
+.attachment-badge-remove:hover { color: #ef4444; }
+.attachment-badge-remove:disabled { cursor: wait; opacity: 0.45; }
+.quote-badge { border-color: rgba(167,139,250,0.42); background: rgba(76,29,149,0.28); }
+.quote-badge .attachment-badge-icon { color: #a78bfa; }
+.quote-badge.task-quote-badge { border-color: rgba(56,189,248,0.48); background: rgba(14,116,144,0.28); }
+.quote-badge.task-quote-badge .attachment-badge-icon { color: #38bdf8; }
+.mounted-skill-badge { border-color: rgba(56, 189, 248, 0.36); background: rgba(14, 116, 144, 0.22); color: #cbd5e1; }
+.mounted-skill-badge .mounted-skill-badge-icon { display: inline-flex; align-items: center; color: #38bdf8; }
+.mounted-skill-badge-svg { width: 12px; height: 12px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.controls-target-bubble {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(320px, calc(var(--imcodes-ui-vw, 100vw) - 96px));
+  height: 28px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 10px 0 8px;
+  overflow: hidden;
+  border: 1px solid rgba(34, 211, 238, 0.38);
+  border-radius: 999px;
+  background:
+    linear-gradient(90deg, rgba(8, 47, 73, 0.92), rgba(15, 23, 42, 0.94) 58%, rgba(49, 46, 129, 0.72)),
+    repeating-linear-gradient(90deg, transparent 0 12px, rgba(125, 211, 252, 0.05) 12px 13px);
+  box-shadow:
+    0 0 14px rgba(34, 211, 238, 0.13),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+  pointer-events: auto;
+}
+.controls-target-bubble::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 18%, rgba(103, 232, 249, 0.13) 42%, transparent 66%);
+  transform: translateX(-130%);
+  animation: controls-target-scan 2.8s ease-in-out infinite;
+  pointer-events: none;
+}
+.controls-target-pulse {
+  position: relative;
+  z-index: 1;
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border: 1px solid #67e8f9;
+  border-radius: 50%;
+  background: #0e7490;
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.10), 0 0 9px rgba(34, 211, 238, 0.72);
+  animation: controls-target-pulse 1.45s ease-in-out infinite;
+}
+.controls-target-label {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 auto;
+  color: #7dd3fc;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.11em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+.controls-target-name {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: #eefcff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  text-overflow: ellipsis;
+  text-shadow: 0 0 9px rgba(125, 211, 252, 0.34);
+  white-space: nowrap;
+}
+.controls-target-parent { color: #bae6fd; }
+.controls-target-arrow {
+  margin: 0 5px;
+  color: #a78bfa;
+  text-shadow: 0 0 8px rgba(167, 139, 250, 0.72);
+}
+.controls-target-child { color: #ffffff; }
+@keyframes controls-target-scan {
+  0%, 55% { transform: translateX(-130%); opacity: 0; }
+  68% { opacity: 1; }
+  100% { transform: translateX(130%); opacity: 0; }
+}
+@keyframes controls-target-pulse {
+  0%, 100% { opacity: 0.68; transform: scale(0.82); }
+  50% { opacity: 1; transform: scale(1.08); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .controls-target-bubble::after,
+  .controls-target-pulse { animation: none; }
+}
+.controls-input { flex: 1; min-width: 0; background: linear-gradient(180deg, rgba(15,23,42,0.92), rgba(8,13,22,0.94)); border: 1px solid rgba(125,211,252,0.18); color: #e2e8f0; padding: 7px 11px; border-radius: 7px; font-family: inherit; font-size: 13px; outline: none; overflow-y: auto; min-height: 32px; max-height: 120px; line-height: 1.45; word-break: break-word; white-space: pre-wrap; text-align: left !important; direction: ltr; box-shadow: inset 0 1px 0 rgba(255,255,255,0.035), inset 0 0 18px rgba(34,211,238,0.025); transition: border-color 0.14s, box-shadow 0.14s, background 0.14s; }
+.controls-input[contenteditable="true"] { user-select: text; -webkit-user-select: text; -webkit-user-modify: read-write-plaintext-only; }
+.controls-input[contenteditable="false"],
+.controls-input.controls-input-disabled { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-user-modify: read-only; }
+.controls-input:focus { border-color: rgba(34,211,238,0.62); box-shadow: 0 0 0 1px rgba(34,211,238,0.14), 0 0 16px rgba(34,211,238,0.12), inset 0 1px 0 rgba(255,255,255,0.055); background: linear-gradient(180deg, rgba(15,40,62,0.72), rgba(8,13,22,0.94)); }
+.controls-input-file-drag-over { border-color: rgba(96,165,250,0.82); box-shadow: 0 0 0 1px rgba(96,165,250,0.42), 0 0 18px rgba(59,130,246,0.2), inset 0 1px 0 rgba(255,255,255,0.06); background: linear-gradient(180deg, rgba(20,53,82,0.74), rgba(8,13,22,0.94)); }
+.controls-input-p2p { background: linear-gradient(180deg, rgba(44,27,60,0.64), rgba(15,18,32,0.94)); }
+.controls-input-p2p:focus { border-color: inherit; }
+.controls-input-disabled { opacity: 0.4; pointer-events: none; }
+.controls-input.controls-input-with-trailing-1 { padding-right: 54px; }
+.controls-input.controls-input-with-trailing-2 { padding-right: 96px; }
+.controls-input.controls-input-with-trailing-3 { padding-right: 138px; }
+.controls-input.controls-input-with-trailing-4 { padding-right: 164px; }
+.controls-input.controls-input-with-trailing-5 { padding-right: 196px; }
+/* ── Desktop composer: one box, controls tucked underneath ────────────────
+   The buttons live in the DOM as SIBLINGS of `.controls-composer`, not inside
+   it, so this needs no markup change: letting `.controls` wrap and giving the
+   composer a full-width row with `order: -1` pushes every button onto a second
+   line by itself. Keeping the DOM untouched matters — the alias and machine
+   pickers are absolutely positioned against `.controls`, and a new positioned
+   wrapper would silently re-anchor them.
+
+   The visible box moves from the input to `.controls` so the input and its
+   controls read as one surface. The input's own border is then transparent,
+   and its focus and file-drag states are mirrored onto the box with `:has()`.
+
+   Scoped to min-width 641px because the mobile layout is the 640px override of
+   this same base, and must keep its side-by-side row untouched. */
+@media (min-width: 641px) {
+  /* The composer box is inset from the wrapper by its own margin, so the
+     toolbar above has to start at the same x or the Stop button hangs out past
+     the box's left edge.
+
+     `.shortcuts-transport` is listed explicitly: transport sessions add that
+     class and it zeroes `padding-left`, which is exactly the case that shows a
+     Stop button. Matching only `.shortcuts` would leave the one session type
+     this is meant to fix still misaligned.
+
+     One variable because the inset and the box margin are only ever correct
+     together. */
+  .controls-wrapper { --composer-inset: 8px; }
+  .shortcuts,
+  .shortcuts-transport { padding-left: var(--composer-inset); }
+
+  .controls {
+    flex-wrap: wrap;
+    row-gap: 6px;
+    align-items: center;
+    padding: 7px 8px;
+    border: 1px solid rgba(125,211,252,0.18);
+    border-radius: 9px;
+    margin: 0 8px 8px;
+    background: linear-gradient(180deg, rgba(15,23,42,0.92), rgba(8,13,22,0.94));
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.035), inset 0 0 18px rgba(34,211,238,0.025);
+    transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+  }
+
+  /* Full width and first, so everything else wraps beneath it. */
+  .controls-composer { flex: 0 0 100%; order: -1; }
+
+  /* The input is now part of the box rather than a box of its own. */
+  .controls-input {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    padding: 5px 3px;
+    /* The box rests three rows tall in total, and the control row underneath
+       is the third of them -- so the input itself gets two. Expressed in em so
+       it tracks the font size rather than pinning a pixel count that drifts if
+       the type scale changes. Dragging the top edge moves this. */
+    min-height: calc((2 * 1.45em) + 10px);
+    max-height: 240px;
+    scrollbar-width: none;
+  }
+  .controls-input::-webkit-scrollbar {
+    display: none;
+  }
+  .controls-input:focus {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  /* State feedback moves to the box, since the input no longer draws one. */
+  .controls:has(.controls-input:focus) {
+    border-color: rgba(34,211,238,0.62);
+    box-shadow: 0 0 0 1px rgba(34,211,238,0.14), 0 0 16px rgba(34,211,238,0.12), inset 0 1px 0 rgba(255,255,255,0.055);
+    background: linear-gradient(180deg, rgba(15,40,62,0.72), rgba(8,13,22,0.94));
+  }
+  .controls:has(.controls-input-file-drag-over) {
+    border-color: rgba(96,165,250,0.82);
+    box-shadow: 0 0 0 1px rgba(96,165,250,0.42), 0 0 18px rgba(59,130,246,0.2), inset 0 1px 0 rgba(255,255,255,0.06);
+    background: linear-gradient(180deg, rgba(20,53,82,0.74), rgba(8,13,22,0.94));
+  }
+  .controls:has(.controls-input-p2p) {
+    background: linear-gradient(180deg, rgba(44,27,60,0.64), rgba(15,18,32,0.94));
+  }
+
+  /* Send is the primary action, so it anchors the right end of the row while
+     the utilities stay left. `order` rather than a DOM move, again to leave
+     the markup and its tests alone. */
+  .controls .btn-primary { order: 1; margin-left: auto; }
+
+  /* The resize edge anchors to the whole box, not the input.
+
+     `.controls-composer` drops out of the positioning chain here so the
+     absolutely-positioned edge resolves against `.controls` instead, putting
+     it on the box's own top border. Anchored to the input it would sit inside
+     the box padding, below the border the user is aiming at.
+
+     Nothing else needs `.controls-composer` positioned on desktop: its only
+     other absolute child is the embedded voice button, which is mobile-only. */
+  .controls-composer { position: static; }
+  .controls-composer-trailing-actions {
+    position: static;
+    transform: none;
+    align-self: flex-end;
+    align-items: center;
+    padding: 0 2px 2px 4px;
+    flex-shrink: 0;
+  }
+  .controls-input.controls-input-with-trailing-1 {
+    padding-right: 4px;
+  }
+
+  /* The top border is the resize target.
+
+     Two mechanisms draw the same highlight, deliberately:
+
+       - the strip's own ::after, driven by a plain `:hover` on the strip;
+       - `.controls:has(...)`, which restyles the box's real border.
+
+     The `::after` is the one that has to work. Ancestor `:has(:hover)`
+     re-evaluation is not dependable across engines, and the symptom is
+     exactly what was reported here: the highlight appears sometimes and not
+     others, in both main and sub sessions. A plain `:hover` on the hovered
+     element itself has no such ambiguity, so the affordance no longer rests
+     on the fragile one -- `:has()` only deepens it when it does fire.
+
+     The ::after sits at the strip's own midpoint, which is laid over the
+     border, so thickening it reads as the border getting heavier rather than
+     as a separate line floating inside the box. */
+  .controls-composer-resize-edge { top: -5px; right: 0; left: 0; height: 20px; }
+  .controls-composer-resize-edge::after {
+    top: 4px;
+    right: 0;
+    left: 0;
+    height: 1px;
+    border-radius: 0;
+    background: rgba(103,232,249,0.95);
+    opacity: 0;
+    display: block;
+  }
+  .controls-composer-resize-edge:hover::after,
+  .controls-composer-resize-edge.is-pointer-hovered::after,
+  .controls-composer-resize-edge:focus-visible::after,
+  .composer-height-resizing-top .controls-composer-resize-edge::after {
+    top: 3px;
+    height: 3px;
+    opacity: 1;
+    box-shadow: 0 0 10px rgba(34,211,238,0.6);
+  }
+
+  .controls:has(.controls-composer-resize-edge:hover),
+  .controls:has(.controls-composer-resize-edge.is-pointer-hovered),
+  .controls:has(.controls-composer-resize-edge:focus-visible) {
+    border-top-color: rgba(103,232,249,0.95);
+  }
+  .composer-height-resizing-top .controls {
+    border-top-color: rgba(103,232,249,0.95);
+  }
+
+}
+

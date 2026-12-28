@@ -1,12 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const require = createRequire(import.meta.url);
 
@@ -39,8 +40,8 @@ describe('SessionControls composer inline reference capsules (real Chromium)', (
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const darkCss = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(here, '../src/styles-light.css'), 'utf8');
+    const darkCss = readStylesheetWithImports(resolve(here, '../src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(here, '../src/styles-light.css'));
     const sessionControlsPath = resolve(here, '../src/components/SessionControls.tsx');
 
     const bundleResult = await build({

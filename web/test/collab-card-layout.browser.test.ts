@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildCollabInboundMessageText } from '../../shared/cross-server-collab.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -29,7 +30,7 @@ describe('CollabMessageCard mobile 390px & desktop layout in Chromium', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
     const sharedDir = resolve(webDir, '../shared');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const zhJson = JSON.parse(readFileSync(resolve(webDir, 'src/i18n/locales/zh-CN.json'), 'utf8'));
     const cardPath = resolve(webDir, 'src/components/CollabMessageCard.tsx');
     const parserPath = resolve(sharedDir, 'cross-server-collab-markers.ts');

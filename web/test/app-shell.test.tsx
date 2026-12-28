@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { createPortal } from 'preact/compat';
@@ -118,6 +117,7 @@ import {
   setupAppShellAfterEach,
   setupKeyboardShortcutsBeforeEach,
 } from './helpers/app-shell-harness.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const {
   apiFetchMock,
@@ -2586,7 +2586,7 @@ describe('App shell', () => {
       fireEvent.click(screen.getByText('remote-desktop-wall-close'));
       await waitFor(() => expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(false));
 
-      const css = readFileSync(process.cwd().split(/[\\/]/).pop() === 'web' ? 'src/styles.css' : 'web/src/styles.css', 'utf8');
+      const css = readStylesheetWithImports(process.cwd().split(/[\\/]/).pop() === 'web' ? 'src/styles.css' : 'web/src/styles.css');
       expect(css).toMatch(/\.layout-mobile\.layout-mobile-remote-surface-active\s*>\s*\.main\s*{[^}]*display:\s*none/s);
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
