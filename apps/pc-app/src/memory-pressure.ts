@@ -25,13 +25,23 @@ export interface ProcessMetricLike {
   };
 }
 
+export interface MemoryPressureFrameLike {
+  readonly origin?: string;
+  readonly url?: string;
+  readonly osProcessId?: number;
+  readonly detached?: boolean;
+  isDestroyed?(): boolean;
+  executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
+}
+
 export interface MemoryPressureWindowLike {
   isDestroyed(): boolean;
   webContents: {
     getOSProcessId?(): number;
     isCrashed?(): boolean;
     isDestroyed?(): boolean;
-    executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
+    isLoadingMainFrame?(): boolean;
+    mainFrame?: MemoryPressureFrameLike | null;
   };
 }
 
@@ -42,7 +52,7 @@ export interface MemoryPressureTimerHandle {
 export interface PcAppMemoryPressureMonitorOptions {
   getAppMetrics: () => ProcessMetricLike[];
   getMainWindow: () => MemoryPressureWindowLike | null;
-  hasTrustedOrigin: () => boolean;
+  getTrustedOrigin: () => string | null;
   log?: (message: string) => void;
   pollIntervalMs?: number;
   softThresholdKiB?: number;
@@ -51,6 +61,18 @@ export interface PcAppMemoryPressureMonitorOptions {
   now?: () => number;
   setIntervalFn?: (fn: () => void, ms: number) => MemoryPressureTimerHandle;
   clearIntervalFn?: (handle: MemoryPressureTimerHandle) => void;
+}
+
+function normalizeHttpOrigin(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (!parsed.origin || parsed.origin === 'null') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
 }
 
 export interface PcAppMemoryPressureMonitor {
@@ -77,17 +99,35 @@ export function createPcAppMemoryPressureMonitor(
 
   const checkNow = (): MemoryPressureLevel | null => {
     if (disposed) return null;
-    if (!options.hasTrustedOrigin()) return null;
+
+    const trustedOrigin = normalizeHttpOrigin(options.getTrustedOrigin());
+    if (!trustedOrigin) return null;
 
     const win = options.getMainWindow();
     if (!win || win.isDestroyed()) return null;
 
     const wc = win.webContents;
     if (!wc || wc.isDestroyed?.() || wc.isCrashed?.()) return null;
-    if (typeof wc.executeJavaScript !== 'function') return null;
+    // Skip polling while the main frame is navigating so we never schedule a
+    // script while a recovery/welcome/untrusted page is about to commit.
+    if (wc.isLoadingMainFrame?.()) return null;
+
+    // Bind strictly to the confirmed `WebFrameMain` instance rather than
+    // `WebContents.executeJavaScript`, which suspends during navigation and
+    // executes against whichever document finishes loading next.
+    const mainFrame = wc.mainFrame;
+    if (!mainFrame || mainFrame.isDestroyed?.() || mainFrame.detached) return null;
+    if (typeof mainFrame.executeJavaScript !== 'function') return null;
+
+    const frameOrigin = normalizeHttpOrigin(mainFrame.origin);
+    const frameUrlOrigin = normalizeHttpOrigin(mainFrame.url);
+    if (frameOrigin !== trustedOrigin || frameUrlOrigin !== trustedOrigin) return null;
 
     const pid = wc.getOSProcessId?.();
     if (typeof pid !== 'number' || !Number.isFinite(pid) || pid <= 0) return null;
+    if (typeof mainFrame.osProcessId === 'number' && mainFrame.osProcessId > 0 && mainFrame.osProcessId !== pid) {
+      return null;
+    }
 
     let metrics: ProcessMetricLike[];
     try {
@@ -127,9 +167,11 @@ export function createPcAppMemoryPressureMonitor(
       `[memory-pressure] level=${level} pid=${pid} workingSet=${workingSetMiB}MiB event=${eventName}`,
     );
 
-    const script = `window.dispatchEvent(new Event(${JSON.stringify(eventName)}))`;
+    // Re-check origin inside the evaluated script as defense-in-depth against
+    // same-process document swaps between queueing and execution.
+    const script = `if (window.location && window.location.origin === ${JSON.stringify(trustedOrigin)}) { window.dispatchEvent(new Event(${JSON.stringify(eventName)})); }`;
     try {
-      const pending = wc.executeJavaScript(script, false);
+      const pending = mainFrame.executeJavaScript(script, false);
       if (pending && typeof (pending as Promise<unknown>).catch === 'function') {
         (pending as Promise<unknown>).catch(() => {
           // Swallow transient navigation / renderer teardown rejections.

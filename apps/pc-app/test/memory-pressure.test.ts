@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_MEMORY_POLL_INTERVAL_MS,
@@ -7,28 +8,71 @@ import {
   MEMORY_WARNING_EVENT_NAME,
   SOFT_TRIM_THRESHOLD_KIB,
   createPcAppMemoryPressureMonitor,
+  type MemoryPressureFrameLike,
   type MemoryPressureWindowLike,
   type ProcessMetricLike,
 } from '../src/memory-pressure.js';
 
+const TRUSTED_ORIGIN = 'https://app.im.codes';
+
+function expectedScript(origin: string, eventName: string): string {
+  return `if (window.location && window.location.origin === ${JSON.stringify(origin)}) { window.dispatchEvent(new Event(${JSON.stringify(eventName)})); }`;
+}
+
 function createFakeWindow(options: {
   pid?: number;
+  framePid?: number;
   destroyed?: boolean;
   crashed?: boolean;
   wcDestroyed?: boolean;
+  loadingMainFrame?: boolean;
+  frameOrigin?: string;
+  frameUrl?: string;
+  frameDetached?: boolean;
+  frameDestroyed?: boolean;
+  missingMainFrame?: boolean;
   executeJavaScript?: (code: string, userGesture?: boolean) => Promise<unknown>;
 } = {}) {
   const exec = options.executeJavaScript ?? vi.fn(async () => undefined);
+  const pid = options.pid ?? 4242;
+  const origin = options.frameOrigin ?? TRUSTED_ORIGIN;
+  const mainFrame: MemoryPressureFrameLike | null = options.missingMainFrame
+    ? null
+    : {
+      origin,
+      url: options.frameUrl ?? `${origin}/session/abc`,
+      osProcessId: options.framePid ?? pid,
+      detached: options.frameDetached ?? false,
+      isDestroyed: () => options.frameDestroyed ?? false,
+      executeJavaScript: exec,
+    };
   const win: MemoryPressureWindowLike = {
     isDestroyed: () => options.destroyed ?? false,
     webContents: {
-      getOSProcessId: () => options.pid ?? 4242,
+      getOSProcessId: () => pid,
       isCrashed: () => options.crashed ?? false,
       isDestroyed: () => options.wcDestroyed ?? false,
-      executeJavaScript: exec,
+      isLoadingMainFrame: () => options.loadingMainFrame ?? false,
+      mainFrame,
     },
   };
   return { win, exec };
+}
+
+function runScriptAgainstOrigin(script: string, origin: string): string[] {
+  const dispatched: string[] = [];
+  class FakeEvent {
+    constructor(readonly type: string) {}
+  }
+  const fakeWindow = {
+    location: { origin },
+    dispatchEvent: (ev: FakeEvent) => {
+      dispatched.push(ev.type);
+      return true;
+    },
+  };
+  runInNewContext(script, { window: fakeWindow, Event: FakeEvent });
+  return dispatched;
 }
 
 describe('createPcAppMemoryPressureMonitor', () => {
@@ -45,7 +89,7 @@ describe('createPcAppMemoryPressureMonitor', () => {
     const monitor = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => [{ pid: 1001, type: 'Tab', memory: { workingSetSize: SOFT_TRIM_THRESHOLD_KIB - 1 } }],
       getMainWindow: () => win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
       log: (m) => logs.push(m),
     });
 
@@ -54,21 +98,21 @@ describe('createPcAppMemoryPressureMonitor', () => {
     expect(logs).toEqual([]);
   });
 
-  it('dispatches soft trim at >= 1.2 GiB KiB, respects cooldown, and fires again after cooldown', () => {
+  it('dispatches soft trim at >= 1.2 GiB KiB via mainFrame, respects cooldown, and fires again after cooldown', () => {
     let clock = 100_000;
     const { win, exec } = createFakeWindow({ pid: 2002 });
     const logs: string[] = [];
     const monitor = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => [{ pid: 2002, type: 'Tab', memory: { workingSetSize: SOFT_TRIM_THRESHOLD_KIB } }],
       getMainWindow: () => win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
       log: (m) => logs.push(m),
       now: () => clock,
     });
 
     expect(monitor.checkNow()).toBe('soft');
     expect(exec).toHaveBeenCalledTimes(1);
-    expect(exec).toHaveBeenLastCalledWith(`window.dispatchEvent(new Event("${MEMORY_TRIM_EVENT_NAME}"))`, false);
+    expect(exec).toHaveBeenLastCalledWith(expectedScript(TRUSTED_ORIGIN, MEMORY_TRIM_EVENT_NAME), false);
     expect(logs[0]).toContain('1200MiB');
 
     clock += MEMORY_PRESSURE_COOLDOWN_MS - 1;
@@ -88,21 +132,21 @@ describe('createPcAppMemoryPressureMonitor', () => {
     const monitor = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => [{ pid: 3003, type: 'Tab', memory: { workingSetSize } }],
       getMainWindow: () => win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
       log: (m) => logs.push(m),
       now: () => clock,
     });
 
     expect(monitor.checkNow()).toBe('soft');
     expect(exec).toHaveBeenCalledTimes(1);
-    expect(exec).toHaveBeenLastCalledWith(`window.dispatchEvent(new Event("${MEMORY_TRIM_EVENT_NAME}"))`, false);
+    expect(exec).toHaveBeenLastCalledWith(expectedScript(TRUSTED_ORIGIN, MEMORY_TRIM_EVENT_NAME), false);
 
     // 5s later (still well inside soft's 60s cooldown), escalate straight to hard warning.
     clock += 5_000;
     workingSetSize = HARD_WARNING_THRESHOLD_KIB;
     expect(monitor.checkNow()).toBe('hard');
     expect(exec).toHaveBeenCalledTimes(2);
-    expect(exec).toHaveBeenLastCalledWith(`window.dispatchEvent(new Event("${MEMORY_WARNING_EVENT_NAME}"))`, false);
+    expect(exec).toHaveBeenLastCalledWith(expectedScript(TRUSTED_ORIGIN, MEMORY_WARNING_EVENT_NAME), false);
     expect(logs[1]).toContain('1800MiB');
 
     // Hard cooldown suppresses repeated hard warnings within 60s.
@@ -130,7 +174,7 @@ describe('createPcAppMemoryPressureMonitor', () => {
     const monitor = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => metrics,
       getMainWindow: () => win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
     });
 
     expect(monitor.checkNow()).toBeNull();
@@ -142,72 +186,138 @@ describe('createPcAppMemoryPressureMonitor', () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
-  it('fails closed when window is missing, destroyed, crashed, or origin is untrusted', () => {
+  it('fails closed when window is missing, destroyed, crashed, frame invalid, or origin is untrusted', () => {
     const highMetrics = () => [{ pid: 5005, type: 'Tab', memory: { workingSetSize: 2_500 * 1024 } }];
 
     const untrusted = createFakeWindow({ pid: 5005 });
     expect(createPcAppMemoryPressureMonitor({
       getAppMetrics: highMetrics,
       getMainWindow: () => untrusted.win,
-      hasTrustedOrigin: () => false,
+      getTrustedOrigin: () => null,
     }).checkNow()).toBeNull();
     expect(untrusted.exec).not.toHaveBeenCalled();
 
     expect(createPcAppMemoryPressureMonitor({
       getAppMetrics: highMetrics,
       getMainWindow: () => null,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
     }).checkNow()).toBeNull();
 
-    const destroyed = createFakeWindow({ pid: 5005, destroyed: true });
-    expect(createPcAppMemoryPressureMonitor({
-      getAppMetrics: highMetrics,
-      getMainWindow: () => destroyed.win,
-      hasTrustedOrigin: () => true,
-    }).checkNow()).toBeNull();
-    expect(destroyed.exec).not.toHaveBeenCalled();
-
-    const crashed = createFakeWindow({ pid: 5005, crashed: true });
-    expect(createPcAppMemoryPressureMonitor({
-      getAppMetrics: highMetrics,
-      getMainWindow: () => crashed.win,
-      hasTrustedOrigin: () => true,
-    }).checkNow()).toBeNull();
-    expect(crashed.exec).not.toHaveBeenCalled();
-
-    const wcDestroyed = createFakeWindow({ pid: 5005, wcDestroyed: true });
-    expect(createPcAppMemoryPressureMonitor({
-      getAppMetrics: highMetrics,
-      getMainWindow: () => wcDestroyed.win,
-      hasTrustedOrigin: () => true,
-    }).checkNow()).toBeNull();
-    expect(wcDestroyed.exec).not.toHaveBeenCalled();
+    for (const opts of [
+      { destroyed: true },
+      { crashed: true },
+      { wcDestroyed: true },
+      { missingMainFrame: true },
+      { frameDetached: true },
+      { frameDestroyed: true },
+      { frameOrigin: 'null', frameUrl: 'data:text/html,recovery' },
+      { frameOrigin: 'https://evil.example', frameUrl: 'https://evil.example/' },
+      { frameOrigin: TRUSTED_ORIGIN, frameUrl: 'data:text/html,recovery' },
+      { framePid: 9999 },
+    ]) {
+      const candidate = createFakeWindow({ pid: 5005, ...opts });
+      expect(createPcAppMemoryPressureMonitor({
+        getAppMetrics: highMetrics,
+        getMainWindow: () => candidate.win,
+        getTrustedOrigin: () => TRUSTED_ORIGIN,
+      }).checkNow()).toBeNull();
+      expect(candidate.exec).not.toHaveBeenCalled();
+    }
   });
 
-  it('swallows synchronous throws and async rejections from executeJavaScript and getAppMetrics', async () => {
-    const rejectedExec = vi.fn(() => Promise.reject(new Error('renderer navigated away')));
+  it('skips scheduling during navigation into recovery page and notifies once stably back on trusted origin', () => {
+    let clock = 200_000;
+    let loadingMainFrame = false;
+    let trustedOrigin: string | null = TRUSTED_ORIGIN;
+    let frameOrigin = TRUSTED_ORIGIN;
+    let frameUrl = `${TRUSTED_ORIGIN}/chat`;
+    const exec = vi.fn(async () => undefined);
+    const wcExec = vi.fn(async () => undefined);
+    const win: MemoryPressureWindowLike & { webContents: { executeJavaScript: typeof wcExec } } = {
+      isDestroyed: () => false,
+      webContents: {
+        getOSProcessId: () => 5555,
+        isCrashed: () => false,
+        isDestroyed: () => false,
+        isLoadingMainFrame: () => loadingMainFrame,
+        executeJavaScript: wcExec,
+        mainFrame: {
+          get origin() {
+            return frameOrigin;
+          },
+          get url() {
+            return frameUrl;
+          },
+          osProcessId: 5555,
+          detached: false,
+          isDestroyed: () => false,
+          executeJavaScript: exec,
+        },
+      },
+    };
+    const monitor = createPcAppMemoryPressureMonitor({
+      getAppMetrics: () => [{ pid: 5555, type: 'Tab', memory: { workingSetSize: HARD_WARNING_THRESHOLD_KIB } }],
+      getMainWindow: () => win,
+      getTrustedOrigin: () => trustedOrigin,
+      now: () => clock,
+    });
+
+    // 1. Recovery loadURL has started: getURL/trustedOrigin still reports old trusted page,
+    //    but main frame is loading -> MUST NOT schedule script or consume cooldown.
+    loadingMainFrame = true;
+    expect(monitor.checkNow()).toBeNull();
+    expect(exec).not.toHaveBeenCalled();
+    expect(wcExec).not.toHaveBeenCalled();
+
+    // 2. Recovery page finishes committing (data: URL, opaque origin).
+    loadingMainFrame = false;
+    trustedOrigin = null;
+    frameOrigin = 'null';
+    frameUrl = 'data:text/html,recovery';
+    expect(monitor.checkNow()).toBeNull();
+    expect(exec).not.toHaveBeenCalled();
+    expect(wcExec).not.toHaveBeenCalled();
+
+    // 3. User reloads back onto the trusted page: dispatches immediately without waiting for cooldown.
+    clock += 1_000;
+    trustedOrigin = TRUSTED_ORIGIN;
+    frameOrigin = TRUSTED_ORIGIN;
+    frameUrl = `${TRUSTED_ORIGIN}/chat`;
+    expect(monitor.checkNow()).toBe('hard');
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(wcExec).not.toHaveBeenCalled();
+
+    // 4. Generated script itself refuses to dispatch if a same-process swap lands on recovery/untrusted origin.
+    const script = String(exec.mock.calls[0]![0]);
+    expect(runScriptAgainstOrigin(script, 'null')).toEqual([]);
+    expect(runScriptAgainstOrigin(script, 'https://evil.example')).toEqual([]);
+    expect(runScriptAgainstOrigin(script, TRUSTED_ORIGIN)).toEqual([MEMORY_WARNING_EVENT_NAME]);
+  });
+
+  it('swallows synchronous throws and async rejections from mainFrame.executeJavaScript and getAppMetrics', async () => {
+    const rejectedExec = vi.fn(() => Promise.reject(new Error('frame navigated away')));
     const rejectedWin = createFakeWindow({ pid: 6006, executeJavaScript: rejectedExec });
     const m1 = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => [{ pid: 6006, type: 'Tab', memory: { workingSetSize: HARD_WARNING_THRESHOLD_KIB } }],
       getMainWindow: () => rejectedWin.win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
     });
     expect(m1.checkNow()).toBe('hard');
     await Promise.resolve();
 
-    const throwingExec = vi.fn(() => { throw new Error('webContents destroyed'); });
+    const throwingExec = vi.fn(() => { throw new Error('frame destroyed'); });
     const throwingWin = createFakeWindow({ pid: 6007, executeJavaScript: throwingExec });
     const m2 = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => [{ pid: 6007, type: 'Tab', memory: { workingSetSize: SOFT_TRIM_THRESHOLD_KIB } }],
       getMainWindow: () => throwingWin.win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
     });
     expect(m2.checkNow()).toBe('soft');
 
     const m3 = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => { throw new Error('metrics unavailable'); },
       getMainWindow: () => createFakeWindow({ pid: 6008 }).win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
     });
     expect(m3.checkNow()).toBeNull();
   });
@@ -226,7 +336,7 @@ describe('createPcAppMemoryPressureMonitor', () => {
     const monitor = createPcAppMemoryPressureMonitor({
       getAppMetrics: () => [{ pid: 7007, type: 'Tab', memory: { workingSetSize: HARD_WARNING_THRESHOLD_KIB } }],
       getMainWindow: () => win,
-      hasTrustedOrigin: () => true,
+      getTrustedOrigin: () => TRUSTED_ORIGIN,
       setIntervalFn,
       clearIntervalFn,
     });

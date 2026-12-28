@@ -366,7 +366,7 @@ export async function startPcApp(): Promise<void> {
   memoryPressureMonitor = createPcAppMemoryPressureMonitor({
     getAppMetrics: () => app.getAppMetrics(),
     getMainWindow: () => pcShell.getMainWindow() as unknown as MemoryPressureWindowLike | null,
-    hasTrustedOrigin: () => Boolean(pcShell.controller.currentTrustedOrigin()),
+    getTrustedOrigin: () => pcShell.controller.currentTrustedOrigin(),
     log: (message) => pcShell.voice.appendLog(message),
   });
 
