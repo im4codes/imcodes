@@ -653,5 +653,59 @@ describe('web/src/subsession-pin-sync (P0-5, P0-6, P0-7, P0-8)', () => {
     });
     expect(ownerPatch).toHaveBeenCalledTimes(1);
     expect(ownerPatch).toHaveBeenCalledWith('deck_sub_abc', true);
+
+    // Round 4 P0-2: partial list receiving remote unpin for an unloaded row MUST still
+    // remove that event's explicit legacy full-name key, while loaded colliding rows keep theirs.
+    expect(
+      removeSubSessionPinFromLegacy(
+        ['deck_sub_abc', 'other'],
+        'abc',
+        'deck_sub_abc',
+        [{ id: 'other', sessionName: 'deck_sub_other', state: 'idle' }],
+      ),
+    ).toEqual(['other']);
+    // When colliding B (id='deck_sub_abc') IS loaded, unpinning unloaded A keeps B's key.
+    expect(
+      removeSubSessionPinFromLegacy(
+        ['abc', 'deck_sub_abc'],
+        'abc',
+        'deck_sub_abc',
+        [authB],
+      ),
+    ).toEqual(['deck_sub_abc']);
+
+    const otherRow: SubSessionPinCandidate = { id: 'other', sessionName: 'deck_sub_other', state: 'idle' };
+    const laterLoadedA: SubSessionPinCandidate = { id: 'abc', sessionName: 'deck_sub_abc', state: 'idle', transportConfig: { pinned: false } };
+    let partialLegacy = ['deck_sub_abc', 'other'];
+    const setPartialLegacy = vi.fn((updater: string[] | ((prev: string[]) => string[])) => {
+      partialLegacy = typeof updater === 'function' ? updater(partialLegacy) : updater;
+    });
+    const partialHook = renderHook(
+      (props: { subs: SubSessionPinCandidate[]; legacy: string[] }) => useSubSessionPinSync({
+        serverId: 'srv-1',
+        subSessions: props.subs,
+        rawSubSessions: props.subs,
+        rawSubSessionsRef: { current: props.subs },
+        subSessionsAuthoritativelyLoaded: true,
+        canPersistSubSessionPin: true,
+        legacyPinnedArr: props.legacy,
+        legacyPinnedHydrated: true,
+        setLegacyPinnedArr: setPartialLegacy,
+        setSubSessionPinned: vi.fn(async () => ({ ok: false, confirmed: false, error: 'defer_migration' })),
+      }),
+      { initialProps: { subs: [otherRow], legacy: partialLegacy } },
+    );
+    await act(async () => {
+      partialHook.result.current.handleRemotePinUpdated({
+        id: 'abc',
+        sessionName: 'deck_sub_abc',
+        pinned: false,
+        incognito: false,
+      });
+    });
+    expect(partialLegacy).toEqual(['other']);
+    partialHook.rerender({ subs: [otherRow, laterLoadedA], legacy: partialLegacy });
+    expect(partialHook.result.current.pinnedSubSessionIds.has('abc')).toBe(false);
+    expect(findLegacySubSessionsToMigrate([otherRow, laterLoadedA], partialLegacy).map((s) => s.id)).toEqual(['other']);
   });
 });

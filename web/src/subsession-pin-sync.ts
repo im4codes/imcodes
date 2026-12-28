@@ -112,6 +112,14 @@ export function removeSubSessionPinFromLegacy(
   if (prev.length === 0) return prev as string[];
   if (subSessions && subSessions.length > 0 && id) {
     const { byId, bySessionName } = indexSubSessionsByIdentity(subSessions);
+    // Include the explicit event identity even when that row is not loaded yet,
+    // while keeping already-loaded rows' exact `id` / `sessionName` ownership intact.
+    if (!byId.has(id)) {
+      byId.set(id, { id, sessionName: sessionName ?? '' });
+    }
+    if (sessionName && !bySessionName.has(sessionName)) {
+      bySessionName.set(sessionName, { id, sessionName });
+    }
     const next = prev.filter((entry) => resolveLegacyPinOwnerKey(entry, byId, bySessionName) !== id);
     return next.length === prev.length ? (prev as string[]) : next;
   }
@@ -207,7 +215,14 @@ export function applySubSessionPinWireUpdate<T extends SubSessionPinCandidate>(
   const applied = typeof msg.applied === 'boolean' ? msg.applied : undefined;
   const error = typeof msg.error === 'string' && msg.error ? msg.error : undefined;
   const isUnappliedFailure = applied === false || (ok === false && applied !== true && error !== 'pin_state_mismatch');
-  const idx = prev.findIndex((s) => s.id === targetId || s.sessionName === sessionName);
+  const findIdx = () => {
+    const exactBoth = prev.findIndex((s) => s.id === targetId && s.sessionName === sessionName);
+    if (exactBoth >= 0) return exactBoth;
+    const exactId = prev.findIndex((s) => s.id === targetId);
+    if (exactId >= 0) return exactId;
+    return prev.findIndex((s) => s.sessionName === sessionName);
+  };
+  const idx = findIdx();
   const existing = idx >= 0 ? prev[idx] : undefined;
   const incognito = msg.incognito === true || Boolean(existing?.incognito);
   const incomingConfig = !isUnappliedFailure && msg.transportConfig !== undefined

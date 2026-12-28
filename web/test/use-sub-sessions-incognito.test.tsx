@@ -751,4 +751,75 @@ describe('useSubSessions incognito lifecycle', () => {
     expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfig).toEqual({ uiLocale: 'ko' });
     expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfigVersion).toBe(12);
   });
+
+  it('prefers exact id over colliding sessionName in setSubSessionPinned and subsession.pin_updated', async () => {
+    vi.mocked(listSubSessions).mockResolvedValueOnce([
+      {
+        id: 'abc',
+        server_id: 'srv1',
+        type: 'claude-code-sdk',
+        shell_bin: null,
+        cwd: '/tmp/a',
+        label: 'A',
+        closed_at: null,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_main_brain',
+        transportConfig: { pinned: true },
+        transportConfigVersion: 2,
+      } as any,
+      {
+        id: 'deck_sub_abc',
+        server_id: 'srv1',
+        type: 'claude-code-sdk',
+        shell_bin: null,
+        cwd: '/tmp/b',
+        label: 'B',
+        closed_at: null,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_main_brain',
+        transportConfig: { pinned: false },
+        transportConfigVersion: 3,
+      } as any,
+    ]);
+    vi.mocked(patchSubSession).mockClear();
+    vi.mocked(patchSubSession).mockResolvedValueOnce({
+      ok: true,
+      transportConfig: { pinned: true },
+      transportConfigVersion: 4,
+    } as any);
+
+    const { ws, emit } = createMockWs();
+    render(<Harness serverId="srv1" ws={ws} connected={true} />);
+    await waitFor(() => expect(apiRef?.subSessions.length).toBe(2));
+    // Ensure A precedes B in list order so a naive `id === x || sessionName === x` would hit A first.
+    expect(apiRef!.subSessions.map((s) => s.id)).toEqual(['abc', 'deck_sub_abc']);
+
+    await act(async () => {
+      await apiRef!.setSubSessionPinned('deck_sub_abc', true);
+    });
+    expect(patchSubSession).toHaveBeenCalledTimes(1);
+    expect(patchSubSession).toHaveBeenCalledWith('srv1', 'deck_sub_abc', { pinned: true });
+    expect(apiRef!.subSessions.find((s) => s.id === 'abc')?.transportConfigVersion).toBe(2);
+    expect(apiRef!.subSessions.find((s) => s.id === 'abc')?.transportConfig).toEqual({ pinned: true });
+    expect(apiRef!.subSessions.find((s) => s.id === 'deck_sub_abc')?.transportConfigVersion).toBe(4);
+    expect(apiRef!.subSessions.find((s) => s.id === 'deck_sub_abc')?.transportConfig).toEqual({ pinned: true });
+
+    // WS pin_updated for B must update only B, leaving A untouched.
+    act(() => {
+      emit({
+        type: 'subsession.pin_updated',
+        id: 'deck_sub_abc',
+        sessionName: 'deck_sub_deck_sub_abc',
+        pinned: false,
+        transportConfig: { pinned: false },
+        transportConfigVersion: 5,
+      });
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'abc')?.transportConfigVersion).toBe(2);
+    expect(apiRef!.subSessions.find((s) => s.id === 'abc')?.transportConfig).toEqual({ pinned: true });
+    expect(apiRef!.subSessions.find((s) => s.id === 'deck_sub_abc')?.transportConfigVersion).toBe(5);
+    expect(apiRef!.subSessions.find((s) => s.id === 'deck_sub_abc')?.transportConfig).toEqual({ pinned: false });
+  });
 });

@@ -1374,7 +1374,8 @@ export function useSubSessions(
   const setSubSessionPinned = useCallback(async (id: string, pinned: boolean): Promise<PersistSubSessionPinResult> => {
     const targetServerId = serverId;
     if (!targetServerId) return { ok: false, confirmed: false, error: 'no_server' };
-    const sub = rawSubSessionsSnapshotRef.current.find((s) => s.id === id || s.sessionName === id);
+    const sub = rawSubSessionsSnapshotRef.current.find((s) => s.id === id)
+      ?? rawSubSessionsSnapshotRef.current.find((s) => s.sessionName === id);
     if (!sub) return { ok: false, confirmed: false, error: 'session_not_found' };
     const opSeq = (pinOpSeqRef.current.get(sub.id) ?? 0) + 1;
     pinOpSeqRef.current.set(sub.id, opSeq);
