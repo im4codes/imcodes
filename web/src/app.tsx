@@ -2159,7 +2159,11 @@ export function App() {
     return <ExternalDocShareSpace token={externalDocShareToken} />;
   }
 
-  return <InternalMainApp key={accountRemountKey} onRemountAccountRoot={() => setAccountRemountKey((k) => k + 1)} />;
+  return (
+    <ErrorBoundary fullScreen>
+      <InternalMainApp key={accountRemountKey} onRemountAccountRoot={() => setAccountRemountKey((k) => k + 1)} />
+    </ErrorBoundary>
+  );
 }
 
 function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () => void }) {

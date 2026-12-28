@@ -13,6 +13,7 @@ import {
   nativeTheme,
   net,
   Notification,
+  powerMonitor,
   safeStorage,
   screen,
   shell,
@@ -537,6 +538,21 @@ export async function startPcApp(): Promise<void> {
   statusTicker?.setLocale(pcShell.getLocale());
   statusTicker?.start();
 
+  const handleChildProcessGone = (_event: Electron.Event, details: Electron.Details) => {
+    if (details?.type === 'GPU' && details.reason !== 'clean-exit') {
+      void pcShell.recoverMainWindowIfNeeded('gpu-gone', details.reason);
+    }
+  };
+  const handlePowerResume = () => {
+    void pcShell.recoverMainWindowIfNeeded('power-resume');
+  };
+  const handleScreenUnlock = () => {
+    void pcShell.recoverMainWindowIfNeeded('screen-unlock');
+  };
+  app.on('child-process-gone', handleChildProcessGone);
+  powerMonitor?.on?.('resume', handlePowerResume);
+  powerMonitor?.on?.('unlock-screen', handleScreenUnlock);
+
   try {
     await pcShell.ensureWindow();
     if (pcShell.deepLink.peekPendingTargetOrigin() !== null) {
@@ -549,6 +565,9 @@ export async function startPcApp(): Promise<void> {
   autoUpdaterController.start();
 
   app.on('before-quit', () => {
+    app.off?.('child-process-gone', handleChildProcessGone);
+    powerMonitor?.off?.('resume', handlePowerResume);
+    powerMonitor?.off?.('unlock-screen', handleScreenUnlock);
     unwireBeforeQuitForUpdate();
     disposeAuxiliaryControllers();
     autoUpdaterController.dispose();

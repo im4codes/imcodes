@@ -55,6 +55,13 @@ import {
   type PcAppSpeechModelStatus,
 } from './speech-models.js';
 import { TrustedOriginController, type TrustedWindowLike } from './trust.js';
+import {
+  createPcAppWindowRecovery,
+  RECOVERY_RELOAD_PATH,
+  RECOVERY_SERVERS_PATH,
+  type PcAppRecoveryTrigger,
+  type RenderProcessGoneDetails,
+} from './window-recovery.js';
 import type { PcAppAutoUpdaterController } from './auto-updater.js';
 import {
   createPcAppAuthController,
@@ -209,6 +216,8 @@ export interface ShellWindowLike extends TrustedWindowLike {
     ): unknown;
     reload(): void;
     reloadIgnoringCache(): void;
+    isCrashed?(): boolean;
+    invalidate?(): void;
     toggleDevTools(): void;
     setIgnoreMenuShortcuts?(ignore: boolean): void;
     executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
@@ -421,6 +430,7 @@ export interface PcAppShellInstance {
   removeServer: (origin: string) => Promise<boolean>;
   rebuildMenu: () => void;
   checkLaunchAgent: () => Promise<LaunchAgentIssue>;
+  recoverMainWindowIfNeeded: (trigger: PcAppRecoveryTrigger, reason?: string) => Promise<void>;
   dispose: () => Promise<void>;
 }
 
@@ -442,6 +452,31 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   let relayBridgeRef: PcAppRelayBridge | null = null;
   let activePrimaryAccountUserId: string | null = null;
   let bypassLocalBundleOnce = false;
+  let activeTheme: PcAppResolvedTheme = 'dark';
+  let voiceRef: ReturnType<typeof createPcAppVoiceController> | null = null;
+  const windowRecovery = createPcAppWindowRecovery({
+    getWindow: () => mainWindow,
+    getActiveOrigin: () => controller.getActiveOrigin(),
+    currentTrustedOrigin: () => controller.currentTrustedOrigin(),
+    getLocale: () => activeLocale,
+    getTheme: () => activeTheme,
+    loadWelcomeScreen: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        return loadWelcomeScreen(mainWindow);
+      }
+      return undefined;
+    },
+    setBypassLocalBundleOnce: (bypass) => {
+      bypassLocalBundleOnce = bypass;
+    },
+    log: (message) => {
+      if (voiceRef) {
+        voiceRef.appendLog(message);
+      } else {
+        console.warn(message);
+      }
+    },
+  });
 
   const handleGlobalVoiceBeforeInput = (
     event: { preventDefault?: () => void } | null | undefined,
@@ -626,6 +661,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
   const selectTrustedServer = async (origin: string): Promise<string> => {
     bypassLocalBundleOnce = false;
+    windowRecovery.onServerSelected(origin);
     resetMenuShortcutSuppression();
     try {
       webBundle.promotePendingForOrigin(origin);
@@ -647,6 +683,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
   ) => {
     bypassLocalBundleOnce = false;
+    windowRecovery.onWelcomeScreenLoaded();
     resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
@@ -875,6 +912,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const handleReload = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     bypassLocalBundleOnce = false;
+    windowRecovery.onExplicitNavigationOrReload();
     const origin = controller.currentTrustedOrigin();
     if (origin) {
       try {
@@ -889,6 +927,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const handleForceReload = () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     bypassLocalBundleOnce = true;
+    windowRecovery.onExplicitNavigationOrReload();
     mainWindow.webContents.reloadIgnoringCache();
   };
 
@@ -994,6 +1033,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getLocale: () => activeLocale,
     stopListening: (options) => voice.stopListening({ ...options, source: 'in-app' }),
   });
+  voiceRef = voice;
   const allowedDownloadWebContents = new Set<unknown>();
   const downloads = createPcAppDownloadController({
     isAllowedWebContents: (sender) => {
@@ -1652,6 +1692,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
             ? record.resolved
             : null;
         if (!mode || !resolved) return false;
+        activeTheme = resolved;
         deps.onSyncTheme?.(mode, resolved, mainWindow && !mainWindow.isDestroyed() ? mainWindow : null);
         return true;
       },
@@ -1925,8 +1966,36 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         return;
       }
       event.preventDefault();
+      const currentUrl = win.webContents.getURL();
+      if (currentUrl.startsWith('data:text/html') && windowRecovery.isRecoveryPageActive()) {
+        if (parsed.pathname === RECOVERY_RELOAD_PATH) {
+          const targetUrl = windowRecovery.getRecoveryTargetUrl();
+          const targetOrigin = windowRecovery.getRecoveryTargetOrigin();
+          windowRecovery.onExplicitNavigationOrReload();
+          void (async () => {
+            if (targetOrigin && store.trustedOrigins().has(targetOrigin)) {
+              if (targetUrl && targetUrl !== targetOrigin && controller.getActiveOrigin() === targetOrigin) {
+                bypassLocalBundleOnce = false;
+                await win.loadURL(targetUrl);
+              } else {
+                await selectTrustedServer(targetOrigin);
+              }
+            } else {
+              await loadWelcomeOrLastServer(win);
+            }
+            rebuildMenu();
+          })();
+          return;
+        }
+        if (parsed.pathname === RECOVERY_SERVERS_PATH) {
+          windowRecovery.onExplicitNavigationOrReload();
+          void showServerPicker();
+          return;
+        }
+        return;
+      }
       // Only honor welcome virtual navigation while on the sandboxed welcome data: page (no active remote origin).
-      if (controller.getActiveOrigin() !== null || !win.webContents.getURL().startsWith('data:text/html')) {
+      if (controller.getActiveOrigin() !== null || !currentUrl.startsWith('data:text/html')) {
         return;
       }
 
@@ -2010,22 +2079,27 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       void authController.dispose('navigation');
       void tcpTunnelController.closeAll();
       localNodeController.invalidateOriginContext();
+      windowRecovery.noteNavigation();
       rebuildMenu();
     });
 
-    (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
-      mainAltGraphTracker.reset();
-      resetWindowMenuShortcutSuppression(mainWebContents);
-      reconcileChildShortcutCapture();
-      deepLinkController.clearRendererReady();
-      clearGlobalVoiceTargetAndPending('renderer_gone');
-      activePrimaryAccountUserId = null;
-      relayBridgeRef?.onActiveScopeChanged();
-      void voice.stopRemoteSession({ sessionId: '*', abort: true });
-      void voice.revokeRendererCaptures?.();
-      void authController.dispose('renderer_gone');
-      void tcpTunnelController.closeAll();
-    });
+    (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
+      'render-process-gone',
+      (_event, rawDetails) => {
+        mainAltGraphTracker.reset();
+        resetWindowMenuShortcutSuppression(mainWebContents);
+        reconcileChildShortcutCapture();
+        deepLinkController.clearRendererReady();
+        clearGlobalVoiceTargetAndPending('renderer_gone');
+        activePrimaryAccountUserId = null;
+        relayBridgeRef?.onActiveScopeChanged();
+        void voice.stopRemoteSession({ sessionId: '*', abort: true });
+        void voice.revokeRendererCaptures?.();
+        void authController.dispose('renderer_gone');
+        void tcpTunnelController.closeAll();
+        windowRecovery.onRenderProcessGone(rawDetails as RenderProcessGoneDetails | undefined);
+      },
+    );
 
     win.webContents.on('did-finish-load', () => {
       const origin = controller.currentTrustedOrigin();
@@ -2034,6 +2108,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         void syncLocaleFromOriginCookies(origin);
         void webBundle.checkAndStageOrigin(origin).catch(() => {});
       }
+      windowRecovery.onDidFinishLoad();
       deepLinkController.onDidFinishLoad(origin);
       localNodeController.notifyChanged();
       deps.onMainWindowDidFinishLoad?.();
@@ -2041,7 +2116,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
     (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
       'did-fail-load',
-      (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+      (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
         if (isMainFrame === false || errorCode === -3) return;
         const activeOrigin = controller.getActiveOrigin();
         if (!activeOrigin) return;
@@ -2053,9 +2128,17 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
           }
         }
         bypassLocalBundleOnce = false;
-        if (webBundle.hasActiveBundle(activeOrigin)) {
+        const wasActiveBundle = webBundle.hasActiveBundle(activeOrigin);
+        if (wasActiveBundle) {
           webBundle.invalidateActiveForOrigin(activeOrigin);
         }
+        windowRecovery.onDidFailLoad({
+          errorCode: Number(errorCode),
+          errorDescription: typeof errorDescription === 'string' ? errorDescription : undefined,
+          validatedURL: typeof validatedURL === 'string' ? validatedURL : undefined,
+          isMainFrame: typeof isMainFrame === 'boolean' ? isMainFrame : undefined,
+          invalidatedActiveBundle: wasActiveBundle,
+        });
       },
     );
 
@@ -2168,6 +2251,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (mainWindow === win) {
         mainWindow = null;
       }
+      windowRecovery.onWindowClosed();
       deps.onMainWindowClosed?.();
     });
 
@@ -2194,6 +2278,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const dispose = async (): Promise<void> => {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
+      windowRecovery.dispose();
       deepLinkController.clearPending();
       clearGlobalVoiceTargetAndPending('disposed');
       activePrimaryAccountUserId = null;
@@ -2276,6 +2361,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
     rebuildMenu,
     checkLaunchAgent: () => bind.checkLaunchAgentOnStartup(),
+    recoverMainWindowIfNeeded: (trigger, reason) => windowRecovery.recoverMainWindowIfNeeded(trigger, reason),
     dispose,
   };
 }
