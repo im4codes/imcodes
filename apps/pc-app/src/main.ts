@@ -39,6 +39,11 @@ import {
   createPcAppMacosMenuBarTicker,
   type PcAppMacosMenuBarTickerController,
 } from './macos-menu-bar-ticker.js';
+import {
+  createPcAppMemoryPressureMonitor,
+  type MemoryPressureWindowLike,
+  type PcAppMemoryPressureMonitor,
+} from './memory-pressure.js';
 import { createAltGraphStateTracker } from './menu.js';
 import { createPcAppShell, type PcAppShellInstance } from './shell.js';
 import { PcAppStatusTickerStore } from './status-ticker-core.js';
@@ -144,6 +149,7 @@ export async function startPcApp(): Promise<void> {
   let statusTicker: (PcAppMacosMenuBarTickerController | PcAppWinStatusPillController) | null = null;
   let macosTicker: PcAppMacosMenuBarTickerController | null = null;
   let winStatusPill: PcAppWinStatusPillController | null = null;
+  let memoryPressureMonitor: PcAppMemoryPressureMonitor | null = null;
   let detachDisplayGeometryListeners: (() => void) | null = null;
   const statusTickerStore = new PcAppStatusTickerStore(app.getPath('userData'));
   const voiceHud = createPcAppVoiceHud({
@@ -155,6 +161,7 @@ export async function startPcApp(): Promise<void> {
   });
   const disposeAuxiliaryControllers = (): void => {
     detachDisplayGeometryListeners?.();
+    memoryPressureMonitor?.dispose();
     statusTicker?.dispose();
     void globalVoice?.dispose();
     voiceHud.dispose();
@@ -163,6 +170,7 @@ export async function startPcApp(): Promise<void> {
     prepareAuxiliaryWindowsForUpdateQuit({
       disposeControllers: [
         () => detachDisplayGeometryListeners?.(),
+        () => memoryPressureMonitor?.dispose(),
         () => statusTicker?.dispose(),
         () => {
           void globalVoice?.dispose();
@@ -355,6 +363,12 @@ export async function startPcApp(): Promise<void> {
 
   shellInstance = pcShell;
   voiceHud.setLocale(pcShell.getLocale());
+  memoryPressureMonitor = createPcAppMemoryPressureMonitor({
+    getAppMetrics: () => app.getAppMetrics(),
+    getMainWindow: () => pcShell.getMainWindow() as unknown as MemoryPressureWindowLike | null,
+    hasTrustedOrigin: () => Boolean(pcShell.controller.currentTrustedOrigin()),
+    log: (message) => pcShell.voice.appendLog(message),
+  });
 
   const getWorkAreaForAnchor = (anchor?: { x: number; y: number; width: number; height: number }) => {
     if (anchor) {
@@ -555,6 +569,7 @@ export async function startPcApp(): Promise<void> {
 
   try {
     await pcShell.ensureWindow();
+    memoryPressureMonitor.start();
     if (pcShell.deepLink.peekPendingTargetOrigin() !== null) {
       await pcShell.focusWindow();
     }
