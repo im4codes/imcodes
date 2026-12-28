@@ -80,15 +80,76 @@ function pickPreferredCandidate(
   };
 }
 
-function normalizeCandidateList(list: readonly QuickCollabCandidateSession[]): QuickCollabCandidateSession[] {
-  const byKey = new Map<string, QuickCollabCandidateSession>();
-  for (const c of list) {
-    if (!isQuickCollabSubSessionKey(c.sessionKey) && isWorkerSessionName(c.sessionKey)) continue;
-    const key = `${c.serverId}\0${c.sessionKey}`;
-    const prev = byKey.get(key);
-    byKey.set(key, prev ? pickPreferredCandidate(prev, c) : c);
+function mergeIntoCandidateBucket(
+  globalByKey: Map<string, { bucket: string; candidate: QuickCollabCandidateSession }>,
+  buckets: Map<string, QuickCollabCandidateSession[]>,
+  bucketId: string,
+  candidate: QuickCollabCandidateSession,
+): void {
+  if (!isQuickCollabSubSessionKey(candidate.sessionKey) && isWorkerSessionName(candidate.sessionKey)) {
+    return;
   }
-  return [...byKey.values()];
+  const key = `${candidate.serverId}\0${candidate.sessionKey}`;
+  const existing = globalByKey.get(key);
+  if (existing) {
+    const merged = pickPreferredCandidate(existing.candidate, candidate);
+    existing.candidate = merged;
+    const ownerList = buckets.get(existing.bucket);
+    if (ownerList) {
+      const idx = ownerList.findIndex((item) => item.serverId === candidate.serverId && item.sessionKey === candidate.sessionKey);
+      if (idx >= 0) ownerList[idx] = merged;
+    }
+    return;
+  }
+  let list = buckets.get(bucketId);
+  if (!list) {
+    list = [];
+    buckets.set(bucketId, list);
+  }
+  list.push(candidate);
+  globalByKey.set(key, { bucket: bucketId, candidate });
+}
+
+function normalizeCandidatesResponse(response: QuickCollabCandidatesResponse): QuickCollabCandidatesResponse {
+  const globalByKey = new Map<string, { bucket: string; candidate: QuickCollabCandidateSession }>();
+  const buckets = new Map<string, QuickCollabCandidateSession[]>();
+  const CURRENT_BUCKET = '__currentSubs__';
+  const SAME_BUCKET = '__sameServer__';
+
+  for (const c of response.currentSubs) {
+    mergeIntoCandidateBucket(globalByKey, buckets, CURRENT_BUCKET, c);
+  }
+  for (const c of response.sameServer) {
+    mergeIntoCandidateBucket(globalByKey, buckets, SAME_BUCKET, c);
+  }
+  const remoteGroups: QuickCollabCandidatesResponse['remoteServers'] = [];
+  const remoteMetaByServer = new Map<string, { serverId: string; serverName: string; online: boolean; bucketId: string }>();
+  for (const srv of response.remoteServers) {
+    const bucketId = `__remote__${srv.serverId}`;
+    let meta = remoteMetaByServer.get(srv.serverId);
+    if (!meta) {
+      meta = { serverId: srv.serverId, serverName: srv.serverName, online: srv.online, bucketId };
+      remoteMetaByServer.set(srv.serverId, meta);
+      remoteGroups.push({ serverId: srv.serverId, serverName: srv.serverName, online: srv.online, sessions: [] });
+    } else {
+      meta.online = meta.online || srv.online;
+    }
+    for (const c of srv.sessions) {
+      mergeIntoCandidateBucket(globalByKey, buckets, meta.bucketId, c);
+    }
+  }
+
+  return {
+    currentSubs: buckets.get(CURRENT_BUCKET) ?? [],
+    sameServer: buckets.get(SAME_BUCKET) ?? [],
+    remoteServers: remoteGroups
+      .map((srv) => {
+        const meta = remoteMetaByServer.get(srv.serverId)!;
+        const sessions = buckets.get(meta.bucketId) ?? [];
+        return { ...srv, online: meta.online, sessions };
+      })
+      .filter((srv) => srv.sessions.length > 0),
+  };
 }
 
 function candidateMatches(c: QuickCollabCandidateSession, needle: string): boolean {
@@ -367,25 +428,19 @@ export function QuickCollabAgentsModal({
 
   const needle = search.trim().toLowerCase();
 
-  const normalizedCurrentSubs = useMemo(
-    () => normalizeCandidateList(candidates.currentSubs),
-    [candidates.currentSubs],
-  );
-
-  const normalizedSameServer = useMemo(
-    () => normalizeCandidateList(candidates.sameServer),
-    [candidates.sameServer],
+  const normalizedCandidates = useMemo(
+    () => normalizeCandidatesResponse(candidates),
+    [candidates],
   );
 
   const filteredCurrentSubs = useMemo(
-    () => normalizedCurrentSubs
+    () => normalizedCandidates.currentSubs
       .filter((c) => candidateMatches(c, needle))
       .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b))),
-    [normalizedCurrentSubs, needle],
+    [normalizedCandidates.currentSubs, needle],
   );
 
-  const groupSessions = useCallback((rawList: QuickCollabCandidateSession[], keepAllOnServerMatch = false) => {
-    const list = normalizeCandidateList(rawList);
+  const groupSessions = useCallback((list: QuickCollabCandidateSession[], keepAllOnServerMatch = false) => {
     const allMains = list
       .filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN)
       .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b)));
@@ -451,22 +506,19 @@ export function QuickCollabAgentsModal({
   }, [needle]);
 
   const sameServerMainCount = useMemo(
-    () => normalizedSameServer.filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN).length,
-    [normalizedSameServer],
+    () => normalizedCandidates.sameServer.filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN).length,
+    [normalizedCandidates.sameServer],
   );
 
   const sameServerGrouped = useMemo(
-    () => groupSessions(normalizedSameServer),
-    [normalizedSameServer, groupSessions],
+    () => groupSessions(normalizedCandidates.sameServer),
+    [normalizedCandidates.sameServer, groupSessions],
   );
 
-  const normalizedRemoteServerCount = useMemo(
-    () => candidates.remoteServers.filter((srv) => normalizeCandidateList(srv.sessions).length > 0).length,
-    [candidates.remoteServers],
-  );
+  const normalizedRemoteServerCount = normalizedCandidates.remoteServers.length;
 
   const filteredRemoteServers = useMemo(() => (
-    candidates.remoteServers
+    normalizedCandidates.remoteServers
       .map((srv) => {
         const serverMatches = Boolean(needle && (
           srv.serverName.toLowerCase().includes(needle)
@@ -476,7 +528,7 @@ export function QuickCollabAgentsModal({
       })
       .filter(({ grouped }) => grouped.mains.length > 0 || grouped.orphanSubs.length > 0)
       .sort((a, b) => Number(b.srv.online) - Number(a.srv.online) || a.srv.serverName.localeCompare(b.srv.serverName))
-  ), [candidates.remoteServers, groupSessions, needle]);
+  ), [normalizedCandidates.remoteServers, groupSessions, needle]);
 
   const handleAdd = async (c: QuickCollabCandidateSession) => {
     const key = `${c.serverId}\0${c.sessionKey}`;
@@ -794,7 +846,7 @@ export function QuickCollabAgentsModal({
                 class={`quick-collab-tab${tab === 'currentSubs' ? ' is-active' : ''}`}
                 onClick={() => setTab('currentSubs')}
               >
-                {t('quick_collab.tab_current_subs')} ({normalizedCurrentSubs.length})
+                {t('quick_collab.tab_current_subs')} ({normalizedCandidates.currentSubs.length})
               </button>
               <button
                 type="button"

@@ -160,11 +160,11 @@ afterEach(() => {
 });
 
 describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', () => {
-  it('deduplicates version-skew deck_sub_* entries in both orderings, filters deck_*_wN workers, and keeps tab counts accurate', async () => {
+  it('deduplicates version-skew deck_sub_* entries in both orderings and across buckets, filters deck_*_wN workers, and keeps tab counts accurate', async () => {
     const candidates: QuickCollabCandidatesResponse = {
       currentSubs: [
         {
-          serverId: 'srv-host', serverName: 'Host', online: true,
+          serverId: 'srv-host', serverName: 'Host', online: false,
           sessionKey: 'deck_sub_cur_1', sessionId: 'cur_1', kind: 'sub',
           sessionLabel: 'App', projectName: 'app', subLabel: 'CurBot',
           parentSession: 'deck_app_brain', state: 'idle', agentType: 'codex-sdk',
@@ -186,6 +186,15 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
         },
       ],
       sameServer: [
+        // Cross-bucket version-skew duplicate: fake main projection of deck_sub_cur_1
+        // carrying online=true & alreadyAdded=true must merge into currentSubs ONLY.
+        {
+          serverId: 'srv-host', serverName: 'Host', online: true,
+          sessionKey: 'deck_sub_cur_1', sessionId: 'cur_1', kind: 'main',
+          sessionLabel: null, projectName: null, subLabel: null,
+          parentSession: null, state: 'idle', agentType: 'codex-sdk',
+          defaultName: 'Host:deck_sub_cur_1', alreadyAdded: true,
+        },
         {
           serverId: 'srv-host', serverName: 'Host', online: true,
           sessionKey: 'deck_ops_brain', sessionId: 'ops1', kind: 'main',
@@ -282,12 +291,18 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
 
     expect(screen.getByTestId('quick-collab-tab-currentSubs').textContent).toContain('(2)');
     expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_w1')).toBeTruthy();
+    // Cross-bucket merge keeps real CurBot in currentSubs with merged online=true & alreadyAdded=true
+    const cur1Row = screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur_1');
+    expect(cur1Row.textContent).toContain('CurBot');
+    expect(cur1Row.querySelector('.quick-collab-dot.is-online')).not.toBeNull();
+    expect((screen.getByTestId('quick-collab-add-srv-host-deck_sub_cur_1') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByTestId('quick-collab-tab-sameServer').textContent).toContain('(1)');
     expect(screen.getByTestId('quick-collab-tab-remoteServers').textContent).toContain('(1)');
     expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_app_w1')).toBeNull();
 
     fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
     expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_cd_w132')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_cur_1')).toBeNull();
     expect(screen.queryByTestId('quick-collab-orphan-group-same')).toBeNull();
 
     fireEvent.click(screen.getByTestId('quick-collab-expand-srv-host-deck_ops_brain'));
@@ -588,7 +603,7 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
     expect(afterAtPicker).toContain(ref2);
     expect(afterAtPicker).not.toMatch(/^@op\b/);
 
-    // 5. Stale inline trigger falls back cleanly without silently no-oping
+    // 5. Stale inline trigger falls back cleanly without silently no-oping or stripping trailing email
     input.textContent = '@';
     setCaretEnd(input);
     fireEvent.input(input);
@@ -599,8 +614,8 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
       expect(view.getByTestId('mock-at-picker-open-manager')).toBeTruthy();
     });
     fireEvent.click(view.getByTestId('mock-at-picker-open-manager'));
-    // Mutate composer text so the recorded '@op' trigger range is now stale
-    input.textContent = 'fresh text';
+    // Mutate composer text so the recorded '@op' trigger range is now stale and ends with an email
+    input.textContent = '联系 alice@example.com';
     setCaretEnd(input);
     fireEvent.input(input);
     await waitFor(() => {
@@ -612,7 +627,40 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
       expect(screen.queryByTestId('quick-collab-modal')).toBeNull();
     });
     const afterStale = readComposerElementText(input);
-    expect(afterStale).toContain('fresh text');
+    expect(afterStale).toContain('联系 alice@example.com');
     expect(afterStale).toContain(ref2);
+
+    // 6. Direct open from 👥 preserves trailing email verbatim (never strips @example.com)
+    input.textContent = '联系 alice@example.com';
+    setCaretEnd(input);
+    fireEvent.input(input);
+    fireEvent.click(view.getByTestId('quick-collab-trigger-desktop'));
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-tab-sameServer')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
+    fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_ops_brain'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('quick-collab-modal')).toBeNull();
+    });
+    const afterEmailDirect = readComposerElementText(input);
+    expect(afterEmailDirect).toBe(`联系 alice@example.com ${ref2} `);
+
+    // 7. Direct open from 👥 preserves existing canonical @ capsule with NO trailing space
+    const existingFirst = buildQuickCollabComposerReference('srv-host', 'deck_sub_first', 'First');
+    input.textContent = existingFirst;
+    setCaretEnd(input);
+    fireEvent.input(input);
+    fireEvent.click(view.getByTestId('quick-collab-trigger-desktop'));
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-tab-sameServer')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
+    fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_ops_brain'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('quick-collab-modal')).toBeNull();
+    });
+    const afterNoSpaceRef = readComposerElementText(input);
+    expect(afterNoSpaceRef).toBe(`${existingFirst} ${ref2} `);
   });
 });

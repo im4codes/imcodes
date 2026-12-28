@@ -5955,9 +5955,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     relayCacheScope: quickCollabRelayCacheScope,
     enabled: quickCollabAvailable,
   });
+  const quickCollabOpenedFromAtPickerRef = useRef(false);
   useEffect(() => {
     if (!quickCollabAvailable && quickCollabModalOpen) {
       setQuickCollabModalOpen(false);
+    }
+    if (!quickCollabModalOpen) {
+      quickCollabOpenedFromAtPickerRef.current = false;
     }
   }, [quickCollabAvailable, quickCollabModalOpen]);
   const lastQuickCollabOpenNonceRef = useRef<number>(quickCollabOpenNonce ?? 0);
@@ -11237,6 +11241,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       savedButtonSelection?: SavedPickerSelection | null;
       activeTrigger?: ActiveButtonTrigger | null;
       recordedRange?: RecordedInlineTriggerRange | null;
+      preserveTrailingText?: boolean;
     },
   ): string | null => {
     const marker = buildQuickCollabComposerReference(
@@ -11244,9 +11249,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       agent.targetSessionKey,
       agent.effectiveAlias,
     );
-    const range = resolveTriggerReplaceRange('at', options?.activeTrigger ?? null, {
-      recorded: options?.recordedRange ?? null,
-    });
+    const shouldResolveRange = !options?.preserveTrailingText
+      || options.activeTrigger?.kind === 'at'
+      || options.recordedRange?.kind === 'at';
+    const range = shouldResolveRange
+      ? resolveTriggerReplaceRange('at', options?.activeTrigger ?? null, {
+          recorded: options?.recordedRange ?? null,
+        })
+      : null;
     if (range?.stale) return null;
     if (range) {
       return replaceComposerRange(range.start, range.end, marker, {
@@ -11259,7 +11269,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     const el = divRef.current;
     const text = el ? readComposerElementText(el) : '';
-    const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+    const before = options?.preserveTrailingText ? text : text.replace(TRAILING_AT_TRIGGER_RE, '');
     const nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
     if (el) {
       writeComposerManualText(el, nextText);
@@ -19172,6 +19182,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
             } : undefined}
             onOpenQuickCollabManager={quickCollabAvailable ? () => {
+              quickCollabOpenedFromAtPickerRef.current = true;
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               setQuickCollabModalOpen(true);
@@ -21312,22 +21323,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ws={ws}
         agents={quickCollab.agents}
         loading={quickCollab.loading}
-        onClose={() => setQuickCollabModalOpen(false)}
+        onClose={() => {
+          quickCollabOpenedFromAtPickerRef.current = false;
+          setQuickCollabModalOpen(false);
+        }}
         onAdd={quickCollab.addAgent}
         onUpdate={quickCollab.updateAgent}
         onRemove={quickCollab.removeAgent}
         onJump={onCollabJump}
         onMention={(target) => {
-          const savedButtonSelection = consumeButtonPickerSelection('at');
-          const activeTrigger = consumeActiveButtonTrigger('at');
-          const recordedRange = consumeInlineTriggerRange('at', ['at']);
-          const nextText = insertQuickCollabMarker(target, {
-            savedButtonSelection,
-            activeTrigger,
-            recordedRange,
-          });
+          const openedFromAtPicker = quickCollabOpenedFromAtPickerRef.current;
+          quickCollabOpenedFromAtPickerRef.current = false;
+          const savedButtonSelection = openedFromAtPicker ? consumeButtonPickerSelection('at') : null;
+          const activeTrigger = openedFromAtPicker ? consumeActiveButtonTrigger('at') : null;
+          const recordedRange = openedFromAtPicker ? consumeInlineTriggerRange('at', ['at']) : null;
+          const nextText = openedFromAtPicker && (savedButtonSelection || activeTrigger || recordedRange)
+            ? insertQuickCollabMarker(target, {
+                savedButtonSelection,
+                activeTrigger,
+                recordedRange,
+                preserveTrailingText: true,
+              })
+            : null;
           if (nextText === null) {
-            insertQuickCollabMarker(target);
+            insertQuickCollabMarker(target, { preserveTrailingText: true });
           }
           setQuickCollabModalOpen(false);
         }}
