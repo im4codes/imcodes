@@ -1,0 +1,77 @@
+/* Global inline voice dictation button anchored inside focused inputs/textareas */
+
+.global-inline-voice-anchor {
+  position: fixed;
+  z-index: 10055;
+  width: 28px;
+  height: 28px;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.global-inline-voice-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--chrome-line);
+  background: var(--chrome-panel-2);
+  color: var(--supervision-idle-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  transform: translateZ(0);
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease, transform 0.08s ease;
+}
+
+.global-inline-voice-btn:hover {
+  border-color: var(--status-active-border);
+  color: var(--status-active-text);
+  background: var(--status-active-bg);
+}
+
+.global-inline-voice-btn.is-listening {
+  border-color: var(--status-active-border);
+  color: var(--status-active-text);
+  background: var(--status-active-bg);
+}
+
+.global-inline-voice-toast {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  max-width: min(260px, 78vw);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--status-cancelled-border);
+  background: var(--chrome-panel);
+  color: var(--status-cancelled-text);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: normal;
+  pointer-events: auto;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+}
+
+.global-inline-voice-toast-close {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+
+.global-inline-voice-toast-close:hover {
+  opacity: 1;
+}

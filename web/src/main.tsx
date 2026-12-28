@@ -1,6 +1,7 @@
 import { render } from 'preact';
 import { marked } from 'marked';
 import { App } from './app.js';
+import { GlobalInlineVoiceController } from './components/GlobalInlineVoiceController.js';
 import { applyNativePlatformClasses, NATIVE_HOST_EVENT } from './native-platform.js';
 import { initGlobalFontScale } from './global-font.js';
 import { initAppTheme } from './theme.js';
@@ -110,6 +111,7 @@ async function mountApp(): Promise<void> {
           initialDocId={cloudDocsParams.docId ?? null}
         />
         <DownloadTransferCenter />
+        <GlobalInlineVoiceController />
       </>,
       document.getElementById('app')!,
     );
@@ -126,7 +128,13 @@ async function mountApp(): Promise<void> {
       document.getElementById('app')!,
     );
   } else {
-    render(<App />, document.getElementById('app')!);
+    render(
+      <>
+        <App />
+        <GlobalInlineVoiceController />
+      </>,
+      document.getElementById('app')!,
+    );
   }
 
   if (remoteDesktopNativeStepUpEntry || remoteDesktopGuestEntry || remoteDesktopServerId || remoteDesktopWallEntry || cloudDocsStandaloneEntry || machineTerminalParams) {
