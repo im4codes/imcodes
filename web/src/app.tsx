@@ -7100,8 +7100,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     : null;
   const activeSameServerPaneKeyRef = useRef<string | null>(activeSameServerPaneKey);
   activeSameServerPaneKeyRef.current = activeSameServerPaneKey;
+  const aggregateNavKey = [
+    aggregateViewActive ? '1' : '0',
+    showTaskMode ? '1' : '0',
+    selectedServerId ?? '',
+    activeSession ?? '',
+    activeAggregateRelayUrl ?? '',
+    selectedShareTarget
+      ? `${selectedShareTarget.kind}:${selectedShareTarget.serverId}:${selectedShareTarget.kind === 'main' ? selectedShareTarget.sessionName : selectedShareTarget.kind === 'subsession' ? selectedShareTarget.subSessionId : ''}`
+      : '',
+  ].join('\0');
+  const aggregateNavKeyRef = useRef<string>(aggregateNavKey);
+  aggregateNavKeyRef.current = aggregateNavKey;
   const memoryWarningEpochRef = useRef(0);
+  const memoryWarningPausedNavKeyRef = useRef<string | null>(null);
+  const [memoryWarningResumeSeq, setMemoryWarningResumeSeq] = useState(0);
   const cancelAggregatePrewarmRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (memoryWarningPausedNavKeyRef.current !== null && memoryWarningPausedNavKeyRef.current !== aggregateNavKey) {
+      memoryWarningPausedNavKeyRef.current = null;
+    }
+  }, [aggregateNavKey]);
 
   useEffect(() => {
     if (!activeSameServerPaneKey) return;
@@ -7120,6 +7140,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     const onMemoryWarning = () => {
       memoryWarningEpochRef.current += 1;
+      memoryWarningPausedNavKeyRef.current = aggregateNavKeyRef.current;
       cancelAggregatePrewarmRef.current?.();
       pruneHiddenRetained(0);
       setAggregateResidentPanes((prev) => {
@@ -7441,6 +7462,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!auth || orderedServers.length === 0) return;
     if (isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop())) return;
+    if (memoryWarningPausedNavKeyRef.current === aggregateNavKeyRef.current) return;
     // Prioritize every server's remembered active session first so bounded
     // background prewarming never starves later servers behind multi-tab lists.
     const rememberedTargets: { serverId: string; sessionId: string }[] = [];
@@ -7459,8 +7481,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const targets = [...rememberedTargets, ...secondaryTargets];
     if (targets.length === 0) return;
     let cancelled = false;
+    const startWarningEpoch = memoryWarningEpochRef.current;
     const run = () => {
-      if (!cancelled) void prewarmTimelineCacheFromDb(targets, { limit: DESKTOP_PREWARM_TARGET_LIMIT });
+      if (
+        !cancelled
+        && memoryWarningEpochRef.current === startWarningEpoch
+        && memoryWarningPausedNavKeyRef.current !== aggregateNavKeyRef.current
+      ) {
+        void prewarmTimelineCacheFromDb(targets, { limit: DESKTOP_PREWARM_TARGET_LIMIT });
+      }
     };
     if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
       const idleId = window.requestIdleCallback(run, { timeout: 1_500 });
@@ -23208,6 +23237,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // (including bounded mobile prewarm strictly within MAX_MOBILE_CACHED_SESSIONS).
   useEffect(() => {
     if (!auth || !aggregateViewActive || resolvedAggregateTabs.length === 0) return;
+    if (memoryWarningPausedNavKeyRef.current === aggregateNavKey) return;
     const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
     const maxPoolEntries = getAggregateWsPoolMax(isMobilePoolRuntime);
     const maxPrewarmTargets = isMobilePoolRuntime ? 4 : DESKTOP_PREWARM_TARGET_LIMIT;
@@ -23241,7 +23271,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     let seedsSettled = false;
     let idleId: number | undefined;
     const startWarningEpoch = memoryWarningEpochRef.current;
-    const isPrewarmAlive = () => !cancelled && memoryWarningEpochRef.current === startWarningEpoch;
+    const isPrewarmAlive = () => (
+      !cancelled
+      && memoryWarningEpochRef.current === startWarningEpoch
+      && memoryWarningPausedNavKeyRef.current !== aggregateNavKeyRef.current
+    );
     const timers: ReturnType<typeof setTimeout>[] = [];
     const registeredReadyKeys = new Set<string>();
     const abortController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -23374,7 +23408,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         cancelAggregatePrewarmRef.current = null;
       }
     };
-  }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId, attachBackgroundSubSessionRefresher]);
+  }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId, attachBackgroundSubSessionRefresher, aggregateNavKey, memoryWarningResumeSeq]);
 
   // Bounded LRU resident cross-server `<SessionPane>` pool for aggregate workbench.
   useEffect(() => {
@@ -24012,6 +24046,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const enterWorkspaceAggregateView = useStableCallback(() => {
     const wasAggregateView = aggregateViewActiveRef.current;
+    if (memoryWarningPausedNavKeyRef.current !== null) {
+      memoryWarningPausedNavKeyRef.current = null;
+      setMemoryWarningResumeSeq((seq) => seq + 1);
+    }
     setMobileSidebarOpen(false);
     dismissAppLevelNavigationOverlays();
     closeMobileServerMenu();

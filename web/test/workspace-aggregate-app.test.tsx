@@ -10345,7 +10345,7 @@ describe('App Workspace Aggregate integration', () => {
     });
   }, 20_000);
 
-  it('invalidates in-flight aggregate prewarm on imcodes:memory-warning so late ready callbacks never remount cross-server panes', async () => {
+  it('invalidates in-flight aggregate prewarm on imcodes:memory-warning so late ready callbacks and catalog updates never remount cross-server panes until explicit navigation', async () => {
     const { App } = await import('../src/app.js');
     const view = render(<App />);
     await waitFor(() => {
@@ -10362,6 +10362,17 @@ describe('App Workspace Aggregate integration', () => {
       window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
     });
 
+    // Ordinary srv-1 session_list catalog update (label change only) recomputes
+    // resolvedAggregateTabs on the same navigation identity and must NOT restart prewarm.
+    const srv1Ws = wsInstances.findLast((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin);
+    expect(srv1Ws).toBeTruthy();
+    act(() => {
+      srv1Ws!.emitMessage({
+        type: 'session_list',
+        sessions: srv1SessionsState.map((s) => (s.name === 'deck_alpha_brain' ? { ...s, label: 'Alpha Renamed' } : s)),
+      });
+    });
+
     // Wait past the 150ms + 120ms prewarm window and verify srv-2 stays unmounted.
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 450));
@@ -10369,6 +10380,7 @@ describe('App Workspace Aggregate integration', () => {
     const srv2Ws = wsInstances.find((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin);
     if (srv2Ws) {
       act(() => {
+        srv2Ws.emitMessage({ type: 'session.event', event: 'connected' });
         srv2Ws.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
       });
       await act(async () => {
@@ -10377,5 +10389,19 @@ describe('App Workspace Aggregate integration', () => {
     }
     expect(view.container.querySelector('[data-testid="session-pane-deck_beta_brain"][data-server-id="srv-2"]')).toBeNull();
     expect(view.container.querySelector('[data-testid="session-pane-deck_alpha_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
+
+    // Explicit user re-entry into Workspace Aggregate clears the pause and allows prewarm again.
+    fireEvent.click(screen.getByTestId('server-icon-workspace'));
+    await waitFor(() => {
+      expect(wsInstances.some((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)).toBe(true);
+    }, { timeout: 3_000 });
+    act(() => {
+      const resumedSrv2 = wsInstances.findLast((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)!;
+      resumedSrv2.emitMessage({ type: 'session.event', event: 'connected' });
+      resumedSrv2.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+    });
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-testid="session-pane-deck_beta_brain"][data-server-id="srv-2"]')).toBeTruthy();
+    }, { timeout: 3_000 });
   }, 20_000);
 });
