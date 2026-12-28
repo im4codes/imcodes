@@ -1503,8 +1503,13 @@ describe('App Workspace Aggregate integration', () => {
   it('does not let removing currently active Alpha preempt in-flight Shared B toward Shared A (both 403 and 200)', async () => {
     const runScenario = async (mode: 'fail403' | 'succeed200') => {
       cleanup();
+      vi.resetModules();
+      vi.clearAllMocks();
       localStorage.clear();
       sessionStorage.clear();
+      resetSessionTabsTransientStateForTests();
+      resetAggregateWsPoolForTests();
+      resetNavDebugForTests();
       wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
     useRealUsePref.enabled = false;
