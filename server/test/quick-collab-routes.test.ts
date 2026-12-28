@@ -824,6 +824,11 @@ function createFakeQuickCollabDb() {
         .filter((m) => m.batch_id === params[0] && m.wake_host_on_reply)
         .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id)) as T[];
     }
+    if (s.startsWith('SELECT id, reply_text FROM quick_collab_messages WHERE batch_id = $1 AND wake_host_on_reply = TRUE')) {
+      return messages
+        .filter((m) => m.batch_id === params[0] && m.wake_host_on_reply)
+        .map((m) => ({ id: m.id, reply_text: m.reply_text })) as T[];
+    }
     if (s.startsWith('SELECT * FROM quick_collab_messages WHERE thread_id = $1 AND id <> $2 ORDER BY created_at DESC')) {
       return messages
         .filter((m) => m.thread_id === params[0] && m.id !== params[1])
@@ -3082,6 +3087,8 @@ describe('Quick-Collab @Agent server routes', () => {
     ) as any[];
     expect(fullFanIn).toHaveLength(1);
     expect(fullFanIn[0].message.originAlias).toBe('alpha');
+    expect(fullFanIn[0].message.coveredReplyMessageIds).toEqual([fullSendJson.results[0].messageId]);
+    expect(fullFanIn[0].message.coveredOutboundCorrelationIds).toEqual([fullSendJson.correlationId]);
     expect([...fullFanIn[0].message.body].length).toBeLessThanOrEqual(QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS);
     expect(fullFanIn[0].message.body).toContain('Original message to @alpha: send 8000 chars');
     expect(fullFanIn[0].message.body).toContain('Reply from @alpha: MMM');
@@ -3124,6 +3131,8 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(lateSingle).toHaveLength(1);
     expect(lateSingle[0].message.batchId).toBe(`host-relay:${singleTimeoutJson.results[0].messageId}`);
     expect(lateSingle[0].message.isWakeup).toBe(true);
+    expect(lateSingle[0].message.coveredReplyMessageIds).toEqual([singleTimeoutJson.results[0].messageId]);
+    expect(lateSingle[0].message.coveredOutboundCorrelationIds).toBeUndefined();
     expect(lateSingle[0].message.body).toBe('Relay from @alpha (mini):\nlate reply after 90s timeout');
 
     // 3. Multi-target partial timeout: alpha replied in fan-in, beta arrives late -> only beta delivered via host-relay:
@@ -3183,6 +3192,8 @@ describe('Quick-Collab @Agent server routes', () => {
     ) as any[];
     expect(lateBeta).toHaveLength(1);
     expect(lateBeta[0].message.batchId).toBe(`host-relay:${betaMsg.messageId}`);
+    expect(lateBeta[0].message.coveredReplyMessageIds).toEqual([betaMsg.messageId]);
+    expect(lateBeta[0].message.coveredOutboundCorrelationIds).toBeUndefined();
     expect(lateBeta[0].message.body).toBe('Relay from @beta (linux):\nbeta late after partial timeout');
 
     // 4. Fault injection: if inserting the host-relay row fails inside /mirror-reply, the entire

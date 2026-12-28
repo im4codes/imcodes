@@ -304,6 +304,10 @@ export interface QuickCollabDeliverPayload {
   hopCount: 1;
   expiresAt: number;
   createdAt: number;
+  /** Exact mirrored reply messageIds covered by this host wakeup (any arrival order). */
+  coveredReplyMessageIds?: string[];
+  /** Exact outbound correlationIds whose original prompt is included in this host wakeup. */
+  coveredOutboundCorrelationIds?: string[];
 }
 
 export interface QuickCollabDeliverFrame {

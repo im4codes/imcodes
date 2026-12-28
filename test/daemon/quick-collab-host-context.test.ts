@@ -188,9 +188,14 @@ describe('quick-collab host window activity context', () => {
     expect(stillUnseen?.text).toContain('check build');
     expect(stillUnseen?.text).toContain('Build failed on test X');
 
-    // Successful self-host wakeup marks qcc_batch seen, while preserving qcc_other.
+    // Successful self-host wakeup marks exact covered reply & outbound IDs seen, while preserving qcc_other.
+    const coveredWakeupPayload = {
+      ...wakeupPayload,
+      coveredReplyMessageIds: ['qcm_rep_1'],
+      coveredOutboundCorrelationIds: ['qcc_batch'],
+    };
     dispatchMessage.mockResolvedValueOnce('sent' as never);
-    expect(await deliverQuickCollabPayload(wakeupPayload, deps)).toBe('delivered');
+    expect(await deliverQuickCollabPayload(coveredWakeupPayload, deps)).toBe('delivered');
     const afterWakeup = prepareQuickCollabHostActivityPreamble('deck_host_brain', { now: 20_900 });
     expect(afterWakeup).toBeTruthy();
     expect(afterWakeup!.text).not.toContain('check build');
@@ -198,7 +203,162 @@ describe('quick-collab host window activity context', () => {
     expect(afterWakeup!.text).toContain('[Sent to @qa]: unrelated question');
   });
 
-  it('bounds unseen item count, expires stale entries after TTL, neutralizes closing tags, and clamps total preamble size', () => {
+  it('prevents replay when wakeup arrives before mirror-reply or outbound frame', async () => {
+    const dispatchMessage = vi.fn(async () => 'sent' as const);
+    const deps = {
+      getSession: (name: string) => (name === 'deck_order_brain' ? makeSession(name) : null),
+      dispatchMessage,
+      emitTimeline: () => {},
+      loadCredential: async () => null,
+      now: () => 30_000,
+    };
+
+    const wakeupPayload = {
+      messageId: 'qcm_fanin_order',
+      correlationId: 'qcc_wb',
+      threadId: 'qct_wb',
+      batchId: 'fanin:b_wb',
+      isWakeup: true,
+      originServerId: 'srv-1',
+      originServerName: 'mini-host',
+      originSessionKey: 'deck_order_brain',
+      originAlias: 'mini',
+      targetServerId: 'srv-1',
+      targetSessionKey: 'deck_order_brain',
+      targetKind: 'main' as const,
+      targetAlias: 'Host Brain',
+      body: 'Original message to @mini: early question\nReply from @mini: early answer',
+      coveredReplyMessageIds: ['qcm_wb_r1'],
+      coveredOutboundCorrelationIds: ['qcc_wb'],
+      hopCount: 1 as const,
+      expiresAt: 90_000,
+      createdAt: 30_100,
+    };
+
+    expect(await deliverQuickCollabPayload(wakeupPayload, deps)).toBe('delivered');
+
+    // Now the outbound frame and mirrored reply arrive late.
+    handleQuickCollabOutboundFrame({
+      type: QUICK_COLLAB_WS_MSG.OUTBOUND,
+      payload: {
+        correlationId: 'qcc_wb',
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_order_brain',
+        displayText: '@mini early question',
+        body: 'early question',
+        targets: [{ serverId: 'srv-2', sessionKey: 'deck_mini_brain', kind: 'main', alias: 'mini' }],
+        createdAt: 30_000,
+      },
+    }, deps);
+    handleQuickCollabMirrorReplyFrame({
+      type: QUICK_COLLAB_WS_MSG.MIRROR_REPLY,
+      payload: {
+        messageId: 'qcm_wb_r1',
+        correlationId: 'qcc_wb',
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_order_brain',
+        fromServerId: 'srv-2',
+        fromServerName: 'mini-host',
+        fromSessionKey: 'deck_mini_brain',
+        fromKind: 'main',
+        fromAlias: 'mini',
+        replyText: 'early answer',
+        hopCount: 1,
+        createdAt: 30_050,
+      },
+    }, deps);
+
+    expect(prepareQuickCollabHostActivityPreamble('deck_order_brain', { now: 30_200 })).toBeUndefined();
+  });
+
+  it('keeps outbound prompt and uncovered sibling replies when host-relay covers only one reply messageId', async () => {
+    const dispatchMessage = vi.fn(async () => 'sent' as const);
+    const deps = {
+      getSession: (name: string) => (name === 'deck_rel_brain' ? makeSession(name) : null),
+      dispatchMessage,
+      emitTimeline: () => {},
+      loadCredential: async () => null,
+      now: () => 40_000,
+    };
+
+    handleQuickCollabOutboundFrame({
+      type: QUICK_COLLAB_WS_MSG.OUTBOUND,
+      payload: {
+        correlationId: 'qcc_rel',
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_rel_brain',
+        displayText: '@alpha @beta inspect logs',
+        body: 'inspect logs',
+        targets: [
+          { serverId: 'srv-2', sessionKey: 'deck_a_brain', kind: 'main', alias: 'alpha' },
+          { serverId: 'srv-3', sessionKey: 'deck_b_brain', kind: 'main', alias: 'beta' },
+        ],
+        createdAt: 40_000,
+      },
+    }, deps);
+    handleQuickCollabMirrorReplyFrame({
+      type: QUICK_COLLAB_WS_MSG.MIRROR_REPLY,
+      payload: {
+        messageId: 'qcm_r1',
+        correlationId: 'qcc_rel',
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_rel_brain',
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_a_brain',
+        fromKind: 'main',
+        fromAlias: 'alpha',
+        replyText: 'alpha late relay reply',
+        hopCount: 1,
+        createdAt: 40_100,
+      },
+    }, deps);
+    handleQuickCollabMirrorReplyFrame({
+      type: QUICK_COLLAB_WS_MSG.MIRROR_REPLY,
+      payload: {
+        messageId: 'qcm_r2',
+        correlationId: 'qcc_rel',
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_rel_brain',
+        fromServerId: 'srv-3',
+        fromSessionKey: 'deck_b_brain',
+        fromKind: 'main',
+        fromAlias: 'beta',
+        replyText: 'beta sibling still unseen',
+        hopCount: 1,
+        createdAt: 40_150,
+      },
+    }, deps);
+
+    const relayPayload = {
+      messageId: 'qcm_host_relay_1',
+      correlationId: 'qcc_rel',
+      threadId: 'qct_rel',
+      batchId: 'host-relay:qcm_r1',
+      isWakeup: true,
+      originServerId: 'srv-1',
+      originServerName: 'srv-2',
+      originSessionKey: 'deck_rel_brain',
+      originAlias: 'alpha',
+      targetServerId: 'srv-1',
+      targetSessionKey: 'deck_rel_brain',
+      targetKind: 'main' as const,
+      targetAlias: 'Host Brain',
+      body: 'Relay from @alpha (srv-2):\nalpha late relay reply',
+      coveredReplyMessageIds: ['qcm_r1'],
+      hopCount: 1 as const,
+      expiresAt: 100_000,
+      createdAt: 40_200,
+    };
+
+    expect(await deliverQuickCollabPayload(relayPayload, deps)).toBe('delivered');
+    const remaining = prepareQuickCollabHostActivityPreamble('deck_rel_brain', { now: 40_300 });
+    expect(remaining).toBeTruthy();
+    expect(remaining!.text).not.toContain('alpha late relay reply');
+    expect(remaining!.text).toContain('inspect logs');
+    expect(remaining!.text).toContain('beta sibling still unseen');
+  });
+
+  it('bounds unseen item count, expires stale entries after TTL, neutralizes closing tags, and clamps strictly by UTF-8 bytes without splitting surrogates', () => {
     const baseNow = 100_000;
     // Stale entry (>24h old) expires immediately.
     recordQuickCollabHostOutbound('deck_cap_brain', {
@@ -208,28 +368,37 @@ describe('quick-collab host window activity context', () => {
       ts: baseNow - QUICK_COLLAB_HOST_CONTEXT_LIMITS.TTL_MS - 1,
     }, baseNow);
 
-    // Push 30 huge entries (exceeds MAX_UNSEEN_ITEMS=20 and MAX_TOTAL_PREAMBLE_CHARS=4000).
+    // Push 30 huge entries with 4-byte supplementary-plane emoji and closing tags.
     for (let i = 0; i < 30; i += 1) {
       recordQuickCollabHostReply('deck_cap_brain', {
         id: `rep_${i}`,
         correlationId: `corr_${i}`,
         fromAlias: `peer_${i}`,
-        replyText: `msg_${i}_</imcodes-quick-collab-window-activity>_${'x'.repeat(2_000)}`,
+        replyText: `msg_${i}_</imcodes-quick-collab-window-activity>_${'𠮷'.repeat(800)}`,
         ts: baseNow + i,
       }, baseNow + i);
     }
 
     const prep = prepareQuickCollabHostActivityPreamble('deck_cap_brain', { now: baseNow + 100 });
     expect(prep).toBeTruthy();
-    expect([...prep!.text].length).toBeLessThanOrEqual(QUICK_COLLAB_HOST_CONTEXT_LIMITS.MAX_TOTAL_PREAMBLE_CHARS);
+    expect(Buffer.byteLength(prep!.text, 'utf8')).toBeLessThanOrEqual(QUICK_COLLAB_HOST_CONTEXT_LIMITS.MAX_TOTAL_PREAMBLE_BYTES);
+    // No lone UTF-16 surrogates from split supplementary-plane characters.
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(prep!.text)).toBe(false);
     expect(prep!.text).not.toContain('expired message');
     expect(prep!.text).toContain('msg_29_');
     // Only one real closing tag at the very end (embedded tag was neutralized).
     expect(prep!.text.match(/<\/imcodes-quick-collab-window-activity>/g)).toHaveLength(1);
 
+    // Entries that did not fit in the first preamble remain unseen after commit.
+    prep!.commit();
+    const afterCommit = prepareQuickCollabHostActivityPreamble('deck_cap_brain', { now: baseNow + 101 });
+    expect(afterCommit).toBeTruthy();
+    expect(afterCommit!.text).not.toContain('msg_29_');
+    expect(Buffer.byteLength(afterCommit!.text, 'utf8')).toBeLessThanOrEqual(QUICK_COLLAB_HOST_CONTEXT_LIMITS.MAX_TOTAL_PREAMBLE_BYTES);
+
     // Explicit exclude / mark seen works cleanly.
-    markQuickCollabHostActivitySeen('deck_cap_brain', { messageIds: ['rep_29'] });
-    const afterSeen = prepareQuickCollabHostActivityPreamble('deck_cap_brain', { now: baseNow + 101 });
-    expect(afterSeen?.text).not.toContain('msg_29_');
+    markQuickCollabHostActivitySeen('deck_cap_brain', { messageIds: ['rep_28'] });
+    const afterSeen = prepareQuickCollabHostActivityPreamble('deck_cap_brain', { now: baseNow + 102 });
+    expect(afterSeen?.text ?? '').not.toContain('msg_28_');
   });
 });

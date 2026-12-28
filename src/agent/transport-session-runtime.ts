@@ -1173,6 +1173,7 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   /** Messages queued while a turn is in flight. Drained and merged on turn completion. */
   private _pendingMessages: PendingTransportMessage[] = [];
+  private _hostCollabActivityByMsgId = new Map<string, { commit: () => void }>();
   private readonly _queuedViaRuntimeIds = new Set<string>();
   /**
    * Monotonic version of the pending-queue, bumped on EVERY mutation
@@ -1476,6 +1477,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // before onComplete releases the active entries instead.
         if (this._activeDispatchId !== null && !this._activeDispatchProviderAccepted) {
           this._activeDispatchProviderAccepted = true;
+          this.commitHostCollabActivities(this._activeDispatchEntries.map((e) => e.clientMessageId));
           this.recordDirectDispatchDelivery(this._activeDispatchId);
         }
         this._sending = false;
@@ -3521,6 +3523,35 @@ export class TransportSessionRuntime implements SessionRuntime {
     );
   }
 
+  registerHostCollabActivity(clientMessageId: string, handle: { commit: () => void }): void {
+    if (!clientMessageId) return;
+    this._hostCollabActivityByMsgId.set(clientMessageId, handle);
+  }
+
+  releaseHostCollabActivity(clientMessageId: string): void {
+    if (!clientMessageId) return;
+    this._hostCollabActivityByMsgId.delete(clientMessageId);
+  }
+
+  private commitHostCollabActivities(clientMessageIds: readonly string[]): void {
+    for (const id of clientMessageIds) {
+      const handle = this._hostCollabActivityByMsgId.get(id);
+      if (!handle) continue;
+      this._hostCollabActivityByMsgId.delete(id);
+      try {
+        handle.commit();
+      } catch (err) {
+        logger.debug({ err, sessionKey: this.sessionKey, clientMessageId: id }, 'hostCollabActivity commit failed');
+      }
+    }
+  }
+
+  private releaseHostCollabActivities(clientMessageIds: readonly string[]): void {
+    for (const id of clientMessageIds) {
+      this._hostCollabActivityByMsgId.delete(id);
+    }
+  }
+
   /**
    * Settle pre-acceptance active entries when the runtime permanently abandons
    * them without a retry timer, FIFO requeue, or CONNECTION_LOST/busy relaunch.
@@ -3569,6 +3600,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         );
       }
     }
+    this.releaseHostCollabActivities(entries.map((e) => e.clientMessageId));
   }
 
   /**
@@ -6114,6 +6146,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._pendingMessages.length === 0) return [];
     const removed = [...this._pendingMessages];
     this._pendingMessages = [];
+    this.releaseHostCollabActivities(removed.map((e) => e.clientMessageId));
     this._pendingAuthorityRetryAttempts.clear();
     try {
       getTransportQueueStore().dropAll(this.sessionKey, reason);
@@ -6266,6 +6299,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._pendingMessages = this._pendingMessages.filter(
           (entry) => !retriedEntryIds.has(entry.clientMessageId),
         );
+        this.releaseHostCollabActivities(droppedRetries.map((e) => e.clientMessageId));
         this.cancelDroppedCollabEntries(droppedRetries, 'stop_during_retry');
         this._pendingVersion++;
       }
@@ -6555,6 +6589,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         this._pendingVersion++;
       }
+      this.releaseHostCollabActivities(this._pendingMessages.map((e) => e.clientMessageId));
       this._pendingMessages = [];
       this.setStatus('idle');
       // Per-session memory injection history is daemon-scoped to this session;
@@ -7059,6 +7094,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
       }
       this.cancelDroppedCollabEntries(droppedEntries, 'capacity_retry_cancelled');
+      this.releaseHostCollabActivities(droppedEntries.map((e) => e.clientMessageId));
       this._pendingVersion++;
     }
     this._capacityRetryEntryIds = [];
@@ -7834,6 +7870,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       // recoverable-retry streak so a later failure starts with a full budget.
       if (this._activeDispatchId === dispatchId) {
         this._activeDispatchProviderAccepted = true;
+        this.commitHostCollabActivities(this._activeDispatchEntries.map((e) => e.clientMessageId));
         // A direct dispatch never passed through the durable queue, so nothing
         // else records that it arrived. Without this, "has this message been
         // delivered?" is unanswerable for the ordinary idle send, and a caller
@@ -8312,6 +8349,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         continue;
       }
       this.publishAcceptedAppend(result);
+      this.commitHostCollabActivities([entry.clientMessageId]);
     }
   }
 

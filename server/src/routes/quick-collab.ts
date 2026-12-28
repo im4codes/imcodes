@@ -1071,6 +1071,40 @@ function isWakeupBatchId(batchId: string | null | undefined): boolean {
   );
 }
 
+async function resolveWakeupCoverage(
+  db: Database,
+  row: QuickCollabMessageRow,
+): Promise<{ coveredReplyMessageIds?: string[]; coveredOutboundCorrelationIds?: string[] }> {
+  const batchId = row.batch_id;
+  if (!batchId) return {};
+  if (batchId.startsWith('host-relay:')) {
+    const sourceReplyId = batchId.slice('host-relay:'.length).trim();
+    return sourceReplyId ? { coveredReplyMessageIds: [sourceReplyId] } : {};
+  }
+  if (batchId.startsWith('fanin:')) {
+    const origBatchId = batchId.slice('fanin:'.length).trim();
+    if (!origBatchId) {
+      return { coveredOutboundCorrelationIds: [row.correlation_id] };
+    }
+    const batchRows = await db.query<{ id: string; reply_text: string | null }>(
+      `SELECT id, reply_text
+         FROM quick_collab_messages
+        WHERE batch_id = $1
+          AND wake_host_on_reply = TRUE`,
+      [origBatchId],
+    );
+    const replyIds = batchRows
+      .filter((r) => typeof r.reply_text === 'string' && r.reply_text.trim().length > 0)
+      .map((r) => r.id)
+      .filter(Boolean);
+    return {
+      ...(replyIds.length > 0 ? { coveredReplyMessageIds: replyIds } : {}),
+      coveredOutboundCorrelationIds: [row.correlation_id],
+    };
+  }
+  return {};
+}
+
 function buildDeliverPayloadFromRow(
   row: QuickCollabMessageRow,
   extras?: {
@@ -1080,6 +1114,8 @@ function buildDeliverPayloadFromRow(
     roster?: QuickCollabRosterMember[];
     recentContext?: QuickCollabRecentContextItem[];
     isAll?: boolean;
+    coveredReplyMessageIds?: string[];
+    coveredOutboundCorrelationIds?: string[];
   },
 ): QuickCollabDeliverPayload {
   const turnSeq = row.turn_seq !== undefined && row.turn_seq !== null ? toNum(row.turn_seq) : undefined;
@@ -1107,6 +1143,12 @@ function buildDeliverPayloadFromRow(
     body: row.body,
     ...(extras?.roster && extras.roster.length > 0 ? { roster: extras.roster } : {}),
     ...(extras?.recentContext && extras.recentContext.length > 0 ? { recentContext: extras.recentContext } : {}),
+    ...(extras?.coveredReplyMessageIds && extras.coveredReplyMessageIds.length > 0
+      ? { coveredReplyMessageIds: extras.coveredReplyMessageIds }
+      : {}),
+    ...(extras?.coveredOutboundCorrelationIds && extras.coveredOutboundCorrelationIds.length > 0
+      ? { coveredOutboundCorrelationIds: extras.coveredOutboundCorrelationIds }
+      : {}),
     hopCount: 1,
     expiresAt: toNum(row.expires_at),
     createdAt: toNum(row.created_at),
@@ -1302,6 +1344,10 @@ export async function deliverQuickCollabMessageOnPod(
     );
     return false;
   }
+  const isSelfHostWakeup = isWakeupBatchId(row.batch_id)
+    && row.origin_server_id === row.target_server_id
+    && row.origin_session_key === row.target_session_key;
+  const coverage = isSelfHostWakeup ? await resolveWakeupCoverage(db, row) : {};
   const frame: QuickCollabDeliverFrame = {
     type: QUICK_COLLAB_WS_MSG.DELIVER,
     message: buildDeliverPayloadFromRow(row, {
@@ -1313,6 +1359,7 @@ export async function deliverQuickCollabMessageOnPod(
       roster: threadCtx.roster,
       recentContext: threadCtx.recentContext,
       isAll: options?.isAll,
+      ...coverage,
     }),
   };
   return bridge.trySendQuickCollabFrame(frame as unknown as Record<string, unknown>);
@@ -3041,7 +3088,11 @@ quickCollabRoutes.get('/pending', async (c) => {
         );
         continue;
       }
-      messages.push(buildDeliverPayloadFromRow(row));
+      const isSelfHostWakeup = isWakeupBatchId(row.batch_id)
+        && row.origin_server_id === row.target_server_id
+        && row.origin_session_key === row.target_session_key;
+      const coverage = isSelfHostWakeup ? await resolveWakeupCoverage(c.env.DB, row) : {};
+      messages.push(buildDeliverPayloadFromRow(row, coverage));
     }
     if (hasMore && pageRows.length > 0) {
       const last = pageRows[pageRows.length - 1]!;

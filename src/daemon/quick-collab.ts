@@ -1159,10 +1159,32 @@ export async function deliverQuickCollabPayload(
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
   if (isSelfHostWakeup) {
-    markQuickCollabHostActivitySeen(target.name, {
-      correlationIds: [payload.correlationId],
-      messageIds: [payload.messageId],
-    });
+    const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)
+      || Array.isArray(payload.coveredOutboundCorrelationIds);
+    if (hasExplicitCoverage) {
+      markQuickCollabHostActivitySeen(
+        target.name,
+        {
+          messageIds: payload.coveredReplyMessageIds ?? [],
+          correlationIds: payload.coveredOutboundCorrelationIds ?? [],
+        },
+        now,
+      );
+    } else if (payload.batchId?.startsWith('host-relay:')) {
+      const sourceReplyId = payload.batchId.slice('host-relay:'.length).trim();
+      markQuickCollabHostActivitySeen(
+        target.name,
+        { messageIds: sourceReplyId ? [sourceReplyId] : [] },
+        now,
+      );
+    } else if (payload.batchId?.startsWith('fanin:')) {
+      // Legacy server fallback without explicit coverage fields.
+      markQuickCollabHostActivitySeen(
+        target.name,
+        { correlationIds: [payload.correlationId] },
+        now,
+      );
+    }
   }
   if (includeRoster && targetRosterFp) {
     setBoundedFingerprint(lastSentTargetRosterFingerprint, targetFpKey, targetRosterFp);

@@ -1,4 +1,5 @@
 import { DEFAULT_AGY_CONTEXT_MODEL } from '../../shared/shared-context-runtime-config.js';
+import { QUICK_COLLAB_TIMELINE_EVENTS } from '../../shared/quick-collab-agents.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import type { TimelineEvent } from '../../src/daemon/timeline-event.js';
@@ -1366,6 +1367,67 @@ describe('LiveContextIngestion', () => {
       primaryContextModel: 'haiku',
       backupContextBackend: 'agy-sdk',
       backupContextModel: DEFAULT_AGY_CONTEXT_MODEL,
+    });
+  });
+
+  it('maps quick-collab outbound and reply timeline events while dropping memoryExcluded and deleted rows', async () => {
+    const ingestion = new LiveContextIngestion({
+      compressor: localOnlyCompressor,
+      thresholds: { eventCount: 99, idleMs: 60_000, scheduleMs: 60_000 },
+      sessionLookup: () => session,
+      resolveBootstrap: async () => ({ namespace, diagnostics: ['test'] }),
+    });
+
+    await ingestion.handleTimelineEvent(makeEvent(QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND, 200, {
+      displayText: '@mini check CI',
+      body: 'check CI',
+      correlationId: 'qcc_mem_1',
+    }));
+    await ingestion.handleTimelineEvent(makeEvent(QUICK_COLLAB_TIMELINE_EVENTS.REPLY, 210, {
+      messageId: 'qcm_mem_1',
+      correlationId: 'qcc_mem_1',
+      fromAlias: 'mini',
+      banner: '@mini (mini-host)',
+      replyText: 'CI is red on lint',
+    }));
+    await ingestion.handleTimelineEvent(makeEvent(QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND, 220, {
+      displayText: '@mini secret excluded',
+      memoryExcluded: true,
+    }));
+    await ingestion.handleTimelineEvent(makeEvent(QUICK_COLLAB_TIMELINE_EVENTS.REPLY, 230, {
+      fromAlias: 'mini',
+      replyText: 'legacy excluded reply',
+      memoryExcluded: true,
+    }));
+    await ingestion.handleTimelineEvent({
+      ...makeEvent(QUICK_COLLAB_TIMELINE_EVENTS.REPLY, 240, {
+        fromAlias: 'mini',
+        replyText: 'deleted reply',
+        userDeleted: true,
+      }),
+      hidden: true,
+    });
+
+    const events = listContextEvents({ namespace, kind: 'session', sessionName: session.name });
+    expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({
+      eventType: 'user.turn',
+      content: '[Quick-Collab Outbound] @mini check CI',
+      metadata: expect.objectContaining({
+        timelineType: QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
+        quickCollab: true,
+        correlationId: 'qcc_mem_1',
+      }),
+    });
+    expect(events[1]).toMatchObject({
+      eventType: 'assistant.turn',
+      content: '[Quick-Collab Reply from @mini (mini-host)]: CI is red on lint',
+      metadata: expect.objectContaining({
+        timelineType: QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
+        quickCollab: true,
+        messageId: 'qcm_mem_1',
+        correlationId: 'qcc_mem_1',
+      }),
     });
   });
 });

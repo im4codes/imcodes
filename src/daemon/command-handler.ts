@@ -7832,30 +7832,38 @@ async function handleSendBound(
             ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
           }
         : undefined;
-      const result = agentMessagePreamble
-        ? (sendMetadata
-            ? transportRuntime.send(
-              displayText,
-              effectiveId,
-              attachments.length > 0 ? attachments : undefined,
-              agentMessagePreamble,
-              sendMetadata,
-            )
-            : transportRuntime.send(
-              displayText,
-              effectiveId,
-              attachments.length > 0 ? attachments : undefined,
-              agentMessagePreamble,
-            ))
-        : (attachments.length > 0
-            ? (sendMetadata
-                ? transportRuntime.send(displayText, effectiveId, attachments, undefined, sendMetadata)
-                : transportRuntime.send(displayText, effectiveId, attachments))
-            : (sendMetadata
-                ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
-                : transportRuntime.send(displayText, effectiveId)));
+      if (hostCollabActivity) {
+        transportRuntime.registerHostCollabActivity(effectiveId, hostCollabActivity);
+      }
+      let result: ReturnType<TransportSessionRuntime['send']>;
+      try {
+        result = agentMessagePreamble
+          ? (sendMetadata
+              ? transportRuntime.send(
+                displayText,
+                effectiveId,
+                attachments.length > 0 ? attachments : undefined,
+                agentMessagePreamble,
+                sendMetadata,
+              )
+              : transportRuntime.send(
+                displayText,
+                effectiveId,
+                attachments.length > 0 ? attachments : undefined,
+                agentMessagePreamble,
+              ))
+          : (attachments.length > 0
+              ? (sendMetadata
+                  ? transportRuntime.send(displayText, effectiveId, attachments, undefined, sendMetadata)
+                  : transportRuntime.send(displayText, effectiveId, attachments))
+              : (sendMetadata
+                  ? transportRuntime.send(displayText, effectiveId, undefined, undefined, sendMetadata)
+                  : transportRuntime.send(displayText, effectiveId)));
+      } catch (err) {
+        transportRuntime.releaseHostCollabActivity(effectiveId);
+        throw err;
+      }
       hostGroupRoster?.commit();
-      hostCollabActivity?.commit();
       authorityBinding.dispatchOutcome = result === 'queued' ? 'queued' : 'sent';
       if (shouldTrackSupervisionTaskRun && supervisionSnapshot) {
         // A busy-turn Append is an extension of the task already being
