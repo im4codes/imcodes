@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a reproducible bug in IM.codes
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of IM.codes is affected?
+      options:
+        - Daemon / CLI
+        - Self-hosted Server
+        - Web UI
+        - iOS / Android App
+        - PC App (Desktop)
+        - Controlled Node / Remote Desktop / RCU
+        - AIKVM
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: IM.codes Version
+      description: Run `imcodes --version` or provide the exact commit SHA / image tag.
+      placeholder: e.g., v0.1.2 or abc1234
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node/Docker version, browser/device, agent type (and `tmux -V` if applicable).
+      placeholder: e.g., Ubuntu 24.04, Node 22, Chrome 131, claude-code, tmux 3.4
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe the bug clearly and list the minimal steps needed to reproduce it.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / Error Output
+      description: Paste any relevant logs or error output. Please redact secrets, API keys, and tokens before submitting.
+      render: shell
+    validations:
+      required: false
