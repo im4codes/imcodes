@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import {
+  QUICK_COLLAB_LIMITS,
   QUICK_COLLAB_TARGET_KINDS,
   isQuickCollabSubSessionKey,
   type QuickCollabAgentDto,
@@ -55,8 +56,10 @@ function getEffectiveCandidateKind(c: QuickCollabCandidateSession): QuickCollabC
 
 function candidateMatches(c: QuickCollabCandidateSession, needle: string): boolean {
   if (!needle) return true;
+  const displayName = formatCandidateDisplayName(c).toLowerCase();
   return (
-    c.defaultName.toLowerCase().includes(needle)
+    displayName.includes(needle)
+    || c.defaultName.toLowerCase().includes(needle)
     || c.sessionKey.toLowerCase().includes(needle)
     || c.serverName.toLowerCase().includes(needle)
     || (c.sessionLabel?.toLowerCase().includes(needle) ?? false)
@@ -68,7 +71,7 @@ function candidateMatches(c: QuickCollabCandidateSession, needle: string): boole
 function candidateMatchesWithoutServer(c: QuickCollabCandidateSession, needle: string): boolean {
   if (!needle) return false;
   const serverLabel = (c.serverName || c.serverId).toLowerCase();
-  const displayLower = c.defaultName.toLowerCase();
+  const displayLower = formatCandidateDisplayName(c).toLowerCase();
   const serverPrefix = `${serverLabel}:`;
   const displayWithoutServer = displayLower.startsWith(serverPrefix)
     ? displayLower.slice(serverPrefix.length)
@@ -85,21 +88,122 @@ function candidateMatchesWithoutServer(c: QuickCollabCandidateSession, needle: s
 const RAW_MAIN_SESSION_KEY_RE = /^deck_(.+)_brain$/;
 const QUICK_COLLAB_IDENTITY_SCOPES = [SESSION_IDENTITY_SCOPES.SESSION] as const;
 
+function cleanDisplaySegment(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .normalize('NFC')
+    .trim()
+    .replace(/[:@]/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
 function formatMainDisplayLabel(
   sessionKey: string | null | undefined,
   sessionLabel?: string | null,
   projectName?: string | null,
 ): string {
   const cleanLabel = sessionLabel?.trim();
-  if (cleanLabel && !cleanLabel.startsWith('deck_sub_') && !RAW_MAIN_SESSION_KEY_RE.test(cleanLabel)) {
+  if (cleanLabel && !isQuickCollabSubSessionKey(cleanLabel) && !RAW_MAIN_SESSION_KEY_RE.test(cleanLabel)) {
     return cleanLabel;
   }
   const cleanProject = projectName?.trim();
   if (cleanProject) return cleanProject;
   const cleanKey = sessionKey?.trim() ?? '';
-  const match = !cleanKey.startsWith('deck_sub_') ? RAW_MAIN_SESSION_KEY_RE.exec(cleanKey) : null;
+  const match = !isQuickCollabSubSessionKey(cleanKey) ? RAW_MAIN_SESSION_KEY_RE.exec(cleanKey) : null;
   if (match?.[1]) return match[1];
   return cleanKey;
+}
+
+function formatDisplayDefaultName(input: {
+  defaultName: string;
+  serverName?: string | null;
+  serverId?: string | null;
+  sessionKey: string;
+  parentSession?: string | null;
+  sessionLabel?: string | null;
+  projectName?: string | null;
+}): string {
+  const raw = input.defaultName;
+  if (!raw) return raw;
+  const serverPart = cleanDisplaySegment(input.serverName) || cleanDisplaySegment(input.serverId);
+  const rawMainCandidates = [
+    cleanDisplaySegment(input.sessionLabel),
+    cleanDisplaySegment(input.parentSession),
+    cleanDisplaySegment(input.sessionKey),
+  ].filter((v) => Boolean(v) && !isQuickCollabSubSessionKey(v) && RAW_MAIN_SESSION_KEY_RE.test(v));
+  const humanMain = cleanDisplaySegment(
+    formatMainDisplayLabel(input.parentSession ?? input.sessionKey, input.sessionLabel, input.projectName),
+  );
+
+  if (serverPart && humanMain) {
+    for (const rawMain of rawMainCandidates) {
+      const exact = `${serverPart}:${rawMain}`;
+      if (raw === exact) return `${serverPart}:${humanMain}`;
+      if (raw.startsWith(`${exact}:`)) return `${serverPart}:${humanMain}${raw.slice(exact.length)}`;
+    }
+  }
+
+  const parts = raw.split(':');
+  if (parts.length >= 2) {
+    const match = !isQuickCollabSubSessionKey(parts[1]!) ? RAW_MAIN_SESSION_KEY_RE.exec(parts[1]!) : null;
+    if (match?.[1]) {
+      const replacement = cleanDisplaySegment(input.projectName) || match[1];
+      if (replacement) {
+        parts[1] = replacement;
+        return parts.join(':');
+      }
+    }
+    if (
+      serverPart
+      && humanMain
+      && parts.length === 2
+      && parts[0] === serverPart
+      && [...raw].length >= QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS
+      && rawMainCandidates.some((rawMain) => rawMain.startsWith(parts[1]!))
+    ) {
+      return `${parts[0]!}:${humanMain}`;
+    }
+  }
+  return raw;
+}
+
+function formatCandidateDisplayName(c: QuickCollabCandidateSession): string {
+  return formatDisplayDefaultName({
+    defaultName: c.defaultName,
+    serverName: c.serverName,
+    serverId: c.serverId,
+    sessionKey: c.sessionKey,
+    parentSession: c.parentSession,
+    sessionLabel: c.sessionLabel,
+    projectName: c.projectName,
+  });
+}
+
+function formatAgentDefaultDisplayName(a: QuickCollabAgentDto): string {
+  return formatDisplayDefaultName({
+    defaultName: a.defaultName,
+    serverName: a.serverName,
+    serverId: a.targetServerId,
+    sessionKey: a.targetSessionKey,
+    parentSession: a.parentSession,
+    sessionLabel: a.sessionLabel,
+    projectName: a.projectName,
+  });
+}
+
+function formatAgentDisplayAlias(a: QuickCollabAgentDto): string {
+  if (a.customAlias?.trim()) return a.effectiveAlias;
+  return formatDisplayDefaultName({
+    defaultName: a.effectiveAlias || a.defaultName,
+    serverName: a.serverName,
+    serverId: a.targetServerId,
+    sessionKey: a.targetSessionKey,
+    parentSession: a.parentSession,
+    sessionLabel: a.sessionLabel,
+    projectName: a.projectName,
+  });
 }
 
 function formatAgentSubtitle(a: QuickCollabAgentDto): string {
@@ -228,14 +332,14 @@ export function QuickCollabAgentsModal({
   const filteredCurrentSubs = useMemo(
     () => candidates.currentSubs
       .filter((c) => candidateMatches(c, needle))
-      .sort((a, b) => Number(b.online) - Number(a.online) || a.defaultName.localeCompare(b.defaultName)),
+      .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b))),
     [candidates.currentSubs, needle],
   );
 
   const groupSessions = useCallback((list: QuickCollabCandidateSession[], keepAllOnServerMatch = false) => {
     const allMains = list
       .filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN)
-      .sort((a, b) => Number(b.online) - Number(a.online) || a.defaultName.localeCompare(b.defaultName));
+      .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b)));
     const allSubsByParent = new Map<string, QuickCollabCandidateSession[]>();
     const allOrphanSubs: QuickCollabCandidateSession[] = [];
     const allMainKeys = new Set(allMains.map((m) => `${m.serverId}\0${m.sessionKey}`));
@@ -377,6 +481,7 @@ export function QuickCollabAgentsModal({
     const key = `${c.serverId}\0${c.sessionKey}`;
     const alreadyAdded = c.alreadyAdded || pinnedKeySet.has(key);
     const isBusy = busyKey === key;
+    const displayName = formatCandidateDisplayName(c);
     return (
       <div
         key={key}
@@ -389,7 +494,7 @@ export function QuickCollabAgentsModal({
         />
         <div class="quick-collab-candidate-info">
           <div class="quick-collab-candidate-name">
-            <span>{c.defaultName}</span>
+            <span>{displayName}</span>
             <span class="quick-collab-kind-badge">
               {getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.SUB ? t('quick_collab.kind_sub') : t('quick_collab.kind_main')}
             </span>
@@ -401,7 +506,7 @@ export function QuickCollabAgentsModal({
           <input
             type="text"
             class="quick-collab-alias-input"
-            placeholder={c.defaultName}
+            placeholder={displayName}
             aria-label={t('quick_collab.alias_placeholder')}
             value={aliasDraft[key] ?? ''}
             onInput={(e) => {
@@ -470,6 +575,8 @@ export function QuickCollabAgentsModal({
                 {agents.map((a) => {
                   const isEditing = editingId === a.id;
                   const isBusy = busyKey === a.id;
+                  const displayAlias = formatAgentDisplayAlias(a);
+                  const displayDefaultName = formatAgentDefaultDisplayName(a);
                   return (
                     <div key={a.id} class="quick-collab-pinned-row" data-testid={`quick-collab-pinned-${a.id}`}>
                       <span
@@ -482,7 +589,7 @@ export function QuickCollabAgentsModal({
                             <input
                               type="text"
                               class="quick-collab-alias-input"
-                              placeholder={a.defaultName}
+                              placeholder={displayDefaultName}
                               value={editingAlias}
                               data-testid={`quick-collab-rename-input-${a.id}`}
                               onInput={(e) => setEditingAlias((e.target as HTMLInputElement).value)}
@@ -521,13 +628,13 @@ export function QuickCollabAgentsModal({
                             <button
                               type="button"
                               class="quick-collab-pinned-jump"
-                              title={t('quick_collab.jump_title', { target: a.effectiveAlias })}
+                              title={t('quick_collab.jump_title', { target: displayAlias })}
                               onClick={() => {
                                 onJump?.({ serverId: a.targetServerId, sessionName: a.targetSessionKey, serverName: a.serverName, requireOnline: true });
                                 onClose();
                               }}
                             >
-                              <span class="quick-collab-pinned-alias">@{a.effectiveAlias}</span>
+                              <span class="quick-collab-pinned-alias">@{displayAlias}</span>
                               {a.missing && <span class="quick-collab-missing-tag">{t('quick_collab.target_missing')}</span>}
                             </button>
                             <div class="quick-collab-pinned-sub">{formatAgentSubtitle(a)}</div>
@@ -540,7 +647,7 @@ export function QuickCollabAgentsModal({
                             type="button"
                             class="quick-collab-btn"
                             disabled={a.missing || isBusy}
-                            title={t('quick_collab.identity_title', { target: a.effectiveAlias })}
+                            title={t('quick_collab.identity_title', { target: displayAlias })}
                             data-testid={`quick-collab-identity-btn-${a.id}`}
                             onClick={() => setIdentityAgent(a)}
                           >
@@ -730,12 +837,14 @@ export function QuickCollabAgentsModal({
           </section>
         </div>
       </div>
-      {identityAgent && (
+      {identityAgent && (() => {
+        const identityDisplayAlias = formatAgentDisplayAlias(identityAgent);
+        return (
         <div
           class="quick-collab-modal-backdrop quick-collab-identity-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label={t('quick_collab.identity_modal_title', { target: identityAgent.effectiveAlias })}
+          aria-label={t('quick_collab.identity_modal_title', { target: identityDisplayAlias })}
           data-testid="quick-collab-identity-modal"
           onClick={(e) => {
             if (e.target === e.currentTarget) setIdentityAgent(null);
@@ -745,7 +854,7 @@ export function QuickCollabAgentsModal({
             <header class="quick-collab-modal-header">
               <div class="quick-collab-modal-title-wrap quick-collab-identity-title-wrap">
                 <h2 class="quick-collab-modal-title">
-                  {t('quick_collab.identity_modal_title', { target: identityAgent.effectiveAlias })}
+                  {t('quick_collab.identity_modal_title', { target: identityDisplayAlias })}
                 </h2>
                 <div class="quick-collab-identity-sub">{formatAgentSubtitle(identityAgent)}</div>
               </div>
@@ -771,7 +880,8 @@ export function QuickCollabAgentsModal({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 

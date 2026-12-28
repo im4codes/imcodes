@@ -7,6 +7,7 @@ import {
   QUICK_COLLAB_WS_MSG,
   buildQuickCollabAllComposerReference,
   buildQuickCollabComposerReference,
+  buildQuickCollabDefaultName,
   type QuickCollabAgentDto,
   type QuickCollabCandidatesResponse,
 } from '@shared/quick-collab-agents.js';
@@ -754,6 +755,247 @@ describe('Quick-Collab Phase 2', () => {
     expect(remOrphan.textContent).toContain('Sub');
     expect(remOrphan.textContent).not.toContain('Main');
     expect(screen.queryByTestId('quick-collab-candidate-srv-2-deck_sub_rem_other')).toBeNull();
+  });
+
+  it('QuickCollabAgentsModal formats raw deck_<project>_brain in auto-generated aliases, candidates, placeholders, titles, subtitles, and Identity modal while preserving custom aliases and canonical jump keys', async () => {
+    const rawMainDefault = buildQuickCollabDefaultName({
+      serverName: 'remote',
+      serverId: 'srv-remote',
+      sessionLabel: 'deck_cd_brain',
+      projectName: 'MyProject',
+      sessionKey: 'deck_cd_brain',
+      targetKind: 'main',
+    });
+    const rawSubDefault = buildQuickCollabDefaultName({
+      serverName: 'remote',
+      serverId: 'srv-remote',
+      sessionLabel: 'deck_cd_brain',
+      projectName: 'MyProject',
+      sessionKey: 'deck_cd_brain',
+      subLabel: 'Ag3',
+      targetKind: 'sub',
+    });
+    const longRawLabel = 'deck_very_long_project_name_that_forces_alias_truncation_limit_brain';
+    const rawTruncatedDefault = buildQuickCollabDefaultName({
+      serverName: 'remote',
+      serverId: 'srv-remote',
+      sessionLabel: longRawLabel,
+      projectName: 'ShortProj',
+      sessionKey: longRawLabel,
+      targetKind: 'main',
+    });
+    // Confirm the real helper still emits raw main keys (proving this test catches the exact P0 class).
+    expect(rawMainDefault).toBe('remote:deck_cd_brain');
+    expect(rawSubDefault).toBe('remote:deck_cd_brain:Ag3');
+    expect(rawTruncatedDefault.length).toBe(64);
+    expect(rawTruncatedDefault.startsWith('remote:deck_very_long_')).toBe(true);
+
+    const rawCandMainDefault = buildQuickCollabDefaultName({
+      serverName: 'remote',
+      serverId: 'srv-remote',
+      sessionLabel: 'deck_ops_brain',
+      projectName: 'OpsProject',
+      sessionKey: 'deck_ops_brain',
+      targetKind: 'main',
+    });
+    const rawCandSubDefault = buildQuickCollabDefaultName({
+      serverName: 'remote',
+      serverId: 'srv-remote',
+      sessionLabel: 'deck_ops_brain',
+      projectName: 'OpsProject',
+      sessionKey: 'deck_ops_brain',
+      subLabel: 'OpsWorker',
+      targetKind: 'sub',
+    });
+    expect(rawCandMainDefault).toBe('remote:deck_ops_brain');
+    expect(rawCandSubDefault).toBe('remote:deck_ops_brain:OpsWorker');
+
+    const candidates: QuickCollabCandidatesResponse = {
+      currentSubs: [],
+      sameServer: [],
+      remoteServers: [{
+        serverId: 'srv-remote',
+        serverName: 'remote',
+        online: true,
+        sessions: [
+          {
+            serverId: 'srv-remote',
+            serverName: 'remote',
+            online: true,
+            sessionKey: 'deck_ops_brain',
+            sessionId: 'ops1',
+            kind: 'main',
+            sessionLabel: 'deck_ops_brain',
+            projectName: 'OpsProject',
+            subLabel: null,
+            parentSession: null,
+            state: 'idle',
+            agentType: 'claude-code',
+            defaultName: rawCandMainDefault,
+            alreadyAdded: false,
+          },
+          {
+            serverId: 'srv-remote',
+            serverName: 'remote',
+            online: true,
+            sessionKey: 'deck_sub_ops_worker',
+            sessionId: 'opsw',
+            kind: 'sub',
+            sessionLabel: 'deck_ops_brain',
+            projectName: 'OpsProject',
+            subLabel: 'OpsWorker',
+            parentSession: 'deck_ops_brain',
+            state: 'idle',
+            agentType: 'codex-sdk',
+            defaultName: rawCandSubDefault,
+            alreadyAdded: false,
+          },
+        ],
+      }],
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(candidates), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })));
+
+    const autoMain = makeAgent({
+      id: 'qca_auto_main',
+      targetServerId: 'srv-remote',
+      targetSessionKey: 'deck_cd_brain',
+      targetKind: 'main',
+      serverName: 'remote',
+      sessionLabel: 'deck_cd_brain',
+      projectName: 'MyProject',
+      subLabel: null,
+      parentSession: null,
+      customAlias: null,
+      defaultName: rawMainDefault,
+      effectiveAlias: rawMainDefault,
+    });
+    const autoSub = makeAgent({
+      id: 'qca_auto_sub',
+      targetServerId: 'srv-remote',
+      targetSessionKey: 'deck_sub_ag3',
+      targetKind: 'sub',
+      serverName: 'remote',
+      sessionLabel: 'deck_cd_brain',
+      projectName: 'MyProject',
+      subLabel: 'Ag3',
+      parentSession: 'deck_cd_brain',
+      customAlias: null,
+      defaultName: rawSubDefault,
+      effectiveAlias: rawSubDefault,
+    });
+    const explicitCustom = makeAgent({
+      id: 'qca_custom',
+      targetServerId: 'srv-remote',
+      targetSessionKey: 'deck_cd_brain',
+      targetKind: 'main',
+      serverName: 'remote',
+      sessionLabel: 'deck_cd_brain',
+      projectName: 'MyProject',
+      customAlias: 'CustomBot',
+      defaultName: rawMainDefault,
+      effectiveAlias: 'CustomBot',
+    });
+    const autoTruncated = makeAgent({
+      id: 'qca_trunc',
+      targetServerId: 'srv-remote',
+      targetSessionKey: longRawLabel,
+      targetKind: 'main',
+      serverName: 'remote',
+      sessionLabel: longRawLabel,
+      projectName: 'ShortProj',
+      customAlias: null,
+      defaultName: rawTruncatedDefault,
+      effectiveAlias: rawTruncatedDefault,
+    });
+
+    const onJump = vi.fn();
+    render(
+      <QuickCollabAgentsModal
+        open={true}
+        hostServerId="srv-host"
+        hostSessionKey="deck_app_brain"
+        agents={[autoMain, autoSub, explicitCustom, autoTruncated]}
+        onClose={vi.fn()}
+        onAdd={vi.fn(async () => null)}
+        onUpdate={vi.fn(async () => null)}
+        onRemove={vi.fn(async () => true)}
+        onJump={onJump}
+      />,
+    );
+
+    // Pinned list visible text never leaks raw main session IDs for auto aliases.
+    const pinnedList = screen.getByTestId('quick-collab-pinned-list');
+    expect(pinnedList.textContent).toContain('@remote:MyProject');
+    expect(pinnedList.textContent).toContain('@remote:MyProject:Ag3');
+    expect(pinnedList.textContent).toContain('@CustomBot');
+    expect(pinnedList.textContent).toContain('@remote:ShortProj');
+    expect(pinnedList.textContent).not.toContain('deck_cd_brain');
+    expect(pinnedList.textContent).not.toContain('deck_very_long_');
+
+    // Jump & identity button titles use human-readable alias; jump still sends canonical sessionKey.
+    const mainRow = screen.getByTestId('quick-collab-pinned-qca_auto_main');
+    const mainJump = mainRow.querySelector('.quick-collab-pinned-jump') as HTMLButtonElement;
+    expect(mainJump.title).toBe('Open @remote:MyProject');
+    expect((screen.getByTestId('quick-collab-identity-btn-qca_auto_main') as HTMLButtonElement).title).toBe(
+      'Edit session identity for @remote:MyProject',
+    );
+    fireEvent.click(mainJump);
+    expect(onJump).toHaveBeenCalledWith(expect.objectContaining({
+      serverId: 'srv-remote',
+      sessionName: 'deck_cd_brain',
+    }));
+
+    const subRow = screen.getByTestId('quick-collab-pinned-qca_auto_sub');
+    const subJump = subRow.querySelector('.quick-collab-pinned-jump') as HTMLButtonElement;
+    expect(subJump.title).toBe('Open @remote:MyProject:Ag3');
+    expect((screen.getByTestId('quick-collab-identity-btn-qca_auto_sub') as HTMLButtonElement).title).toBe(
+      'Edit session identity for @remote:MyProject:Ag3',
+    );
+    fireEvent.click(subJump);
+    expect(onJump).toHaveBeenCalledWith(expect.objectContaining({
+      serverId: 'srv-remote',
+      sessionName: 'deck_sub_ag3',
+    }));
+
+    // Inline rename placeholder shows formatted default name (no raw deck_cd_brain).
+    fireEvent.click(screen.getByTestId('quick-collab-rename-btn-qca_custom'));
+    const renameInput = screen.getByTestId('quick-collab-rename-input-qca_custom') as HTMLInputElement;
+    expect(renameInput.value).toBe('CustomBot');
+    expect(renameInput.placeholder).toBe('remote:MyProject');
+
+    // Identity sub-modal aria-label, title, and subtitle use formatted alias & project name.
+    fireEvent.click(screen.getByTestId('quick-collab-identity-btn-qca_auto_main'));
+    const idModal = screen.getByTestId('quick-collab-identity-modal');
+    expect(idModal.getAttribute('aria-label')).toBe('Session Identity · @remote:MyProject');
+    expect(idModal.textContent).toContain('Session Identity · @remote:MyProject');
+    expect(idModal.textContent).toContain('remote · MyProject');
+    expect(idModal.textContent).not.toContain('deck_cd_brain');
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // Candidates (main + expanded sub) visible text and alias placeholders use formatted names;
+    // search still matches both formatted 'OpsProject' and raw 'deck_ops_brain'.
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-tab-remoteServers').textContent).toContain('(1)');
+    });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-remoteServers'));
+    const mainCand = screen.getByTestId('quick-collab-candidate-srv-remote-deck_ops_brain');
+    expect(mainCand.textContent).toContain('remote:OpsProject');
+    expect(mainCand.textContent).not.toContain('deck_ops_brain');
+    expect((mainCand.querySelector('.quick-collab-alias-input') as HTMLInputElement).placeholder).toBe('remote:OpsProject');
+
+    fireEvent.click(screen.getByTestId('quick-collab-expand-srv-remote-deck_ops_brain'));
+    const subCand = screen.getByTestId('quick-collab-candidate-srv-remote-deck_sub_ops_worker');
+    expect(subCand.textContent).toContain('remote:OpsProject:OpsWorker');
+    expect(subCand.textContent).not.toContain('deck_ops_brain');
+    expect((subCand.querySelector('.quick-collab-alias-input') as HTMLInputElement).placeholder).toBe('remote:OpsProject:OpsWorker');
+
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: 'remote:OpsProject:OpsWorker' } });
+    expect(screen.getByTestId('quick-collab-candidate-srv-remote-deck_sub_ops_worker')).toBeTruthy();
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: 'deck_ops_brain' } });
+    expect(screen.getByTestId('quick-collab-candidate-srv-remote-deck_ops_brain')).toBeTruthy();
   });
 
   it('QuickCollabAgentsModal hides raw deck_<project>_brain labels in subtitles, preserves canonical jump keys, and opens session-only Identity modal with cross-server ws isolation', async () => {
