@@ -2,6 +2,11 @@ import type { ChatLocalImagePreviewResult } from './components/ChatLocalImagePre
 import { IDB_OPEN_TIMEOUT_MS, IDB_TX_TIMEOUT_MS } from '../../shared/scale-limits.js';
 import { isMissingFileReadError } from '../../shared/fs-read-error-codes.js';
 import { isConstrainedMobileRuntime } from './native-platform.js';
+import {
+  DESKTOP_IMAGE_CACHE_BACKGROUND_TRIM_LIMIT,
+  DESKTOP_IMAGE_CACHE_LIMIT,
+  DESKTOP_IMAGE_CACHE_MEMORY_WARNING_LIMIT,
+} from './desktop-memory-budget.js';
 
 /** Persisted local cache TTL for materialized images (at least 48 hours). */
 export const CHAT_IMAGE_CACHE_TTL_MS = 48 * 60 * 60 * 1000;
@@ -15,7 +20,7 @@ export const CHAT_IMAGE_UNMATERIALIZED_TTL_MS = 30 * 60 * 1000;
 /** Short cooldown window deduplicating rapid scroll/remount revalidation checks. */
 export const CHAT_IMAGE_REVALIDATE_COOLDOWN_MS = 1_500;
 
-export const CHAT_IMAGE_MEMORY_CACHE_LIMIT = 256;
+export const CHAT_IMAGE_MEMORY_CACHE_LIMIT = DESKTOP_IMAGE_CACHE_LIMIT;
 export const CHAT_IMAGE_MOBILE_MEMORY_CACHE_LIMIT = 48;
 export const CHAT_IMAGE_IDB_DB_NAME = 'imcodes-chat-image-cache';
 export const CHAT_IMAGE_IDB_DB_VERSION = 1;
@@ -678,14 +683,14 @@ export function trimChatImagePreviewMemoryCache(maxEntries = 0): void {
 
 if (typeof window !== 'undefined') {
   window.addEventListener('imcodes:background-trim', () => {
-    if (isConstrainedMobileRuntime()) {
-      trimChatImagePreviewMemoryCache(12);
-    }
+    trimChatImagePreviewMemoryCache(
+      isConstrainedMobileRuntime() ? 12 : DESKTOP_IMAGE_CACHE_BACKGROUND_TRIM_LIMIT,
+    );
   });
   window.addEventListener('imcodes:memory-warning', () => {
-    if (isConstrainedMobileRuntime()) {
-      trimChatImagePreviewMemoryCache(0);
-    }
+    trimChatImagePreviewMemoryCache(
+      isConstrainedMobileRuntime() ? 0 : DESKTOP_IMAGE_CACHE_MEMORY_WARNING_LIMIT,
+    );
   });
 }
 

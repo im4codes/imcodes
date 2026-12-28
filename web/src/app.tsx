@@ -850,6 +850,15 @@ import {
   removeTransportPendingEntryForUserMessage,
 } from './transport-queue.js';
 import {
+  DESKTOP_BACKGROUND_TRIM_HIDDEN_SUB_WINDOWS,
+  DESKTOP_BACKGROUND_TRIM_KEEPALIVE_PANES,
+  DESKTOP_MAX_HIDDEN_RETAINED_SUB_WINDOWS,
+  DESKTOP_MAX_SAME_SERVER_KEEPALIVE_PANES,
+  DESKTOP_PREWARM_TARGET_LIMIT,
+  pruneHiddenRetainedIds,
+  updateRecentPaneKeys,
+} from './desktop-memory-budget.js';
+import {
   getCachedTimelineEvents,
   ingestTimelineEventForCache,
   requestActiveTimelineRefresh,
@@ -7070,39 +7079,62 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         updated.delete(id);
         updated.add(id);
       }
+      const mobileBounded = isConstrainedMobileRuntime() || (isNative() && !isNativeMacDesktop()) || isMobileDevice();
+      const capped = mobileBounded
+        ? updated
+        : pruneHiddenRetainedIds(updated, next, DESKTOP_MAX_HIDDEN_RETAINED_SUB_WINDOWS);
       const prevOrder = [...retained];
-      const nextOrder = [...updated];
+      const nextOrder = [...capped];
       if (nextOrder.length === prevOrder.length && nextOrder.every((id, index) => id === prevOrder[index])) {
         return retained;
       }
-      return updated;
+      return capped as Set<string>;
     });
     setOpenSubIdsRaw(next);
   });
 
+  const [recentSameServerPaneKeys, setRecentSameServerPaneKeys] = useState<readonly string[]>([]);
+  const recentSameServerPaneKeySet = useMemo(() => new Set(recentSameServerPaneKeys), [recentSameServerPaneKeys]);
+  const activeSameServerPaneKey = !showTaskMode && selectedServerId && activeSession
+    ? buildPaneSessionKey(selectedServerId, activeSession, activeAggregateRelayUrl)
+    : null;
+  const activeSameServerPaneKeyRef = useRef<string | null>(activeSameServerPaneKey);
+  activeSameServerPaneKeyRef.current = activeSameServerPaneKey;
+
   useEffect(() => {
+    if (!activeSameServerPaneKey) return;
+    const mobileBounded = isConstrainedMobileRuntime() || (isNative() && !isNativeMacDesktop()) || isMobileDevice();
+    const maxRecent = mobileBounded ? 2 : DESKTOP_MAX_SAME_SERVER_KEEPALIVE_PANES;
+    setRecentSameServerPaneKeys((prev) => updateRecentPaneKeys(prev, activeSameServerPaneKey, maxRecent));
+  }, [activeSameServerPaneKey]);
+
+  useEffect(() => {
+    const isMobileBounded = () => isConstrainedMobileRuntime() || (isNative() && !isNativeMacDesktop()) || isMobileDevice();
     const pruneHiddenRetained = (maxHiddenToKeep = 0) => {
       setRetainedOpenSubIds((retained) => {
-        const currentOpen = openSubIdsRef.current;
-        const hiddenIds: string[] = [];
-        for (const id of retained) {
-          if (!currentOpen.has(id)) hiddenIds.push(id);
-        }
-        if (hiddenIds.length <= maxHiddenToKeep) return retained;
-        const keptHidden = new Set(maxHiddenToKeep > 0 ? hiddenIds.slice(-maxHiddenToKeep) : []);
-        const next = new Set<string>();
-        for (const id of retained) {
-          if (currentOpen.has(id) || keptHidden.has(id)) next.add(id);
-        }
-        return next;
+        const pruned = pruneHiddenRetainedIds(retained, openSubIdsRef.current, maxHiddenToKeep);
+        return pruned === retained ? retained : (pruned as Set<string>);
       });
     };
     const onMemoryWarning = () => {
       pruneHiddenRetained(0);
+      setAggregateResidentPanes((prev) => {
+        if (prev.length === 0) return prev;
+        aggregateResidentPanesRef.current = [];
+        return [];
+      });
+      setRecentSameServerPaneKeys((prev) => {
+        const activeKey = activeSameServerPaneKeyRef.current;
+        return updateRecentPaneKeys(prev, activeKey, activeKey ? 1 : 0);
+      });
     };
     const onRoutineHide = () => {
-      if (!isConstrainedMobileRuntime() && !(isNative() && !isNativeMacDesktop()) && !isMobileDevice()) return;
-      pruneHiddenRetained(1);
+      const mobileBounded = isMobileBounded();
+      pruneHiddenRetained(mobileBounded ? 1 : DESKTOP_BACKGROUND_TRIM_HIDDEN_SUB_WINDOWS);
+      setRecentSameServerPaneKeys((prev) => {
+        const activeKey = activeSameServerPaneKeyRef.current;
+        return updateRecentPaneKeys(prev, activeKey, mobileBounded ? 1 : DESKTOP_BACKGROUND_TRIM_KEEPALIVE_PANES);
+      });
     };
     const onVisibilityChange = () => {
       if (document.visibilityState !== 'hidden') return;
@@ -7398,7 +7430,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     if (targets.length > 0) {
       const mobileBounded = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
-      void prewarmTimelineCacheFromDb(targets, mobileBounded ? { limit: 2 } : undefined);
+      void prewarmTimelineCacheFromDb(targets, { limit: mobileBounded ? 2 : DESKTOP_PREWARM_TARGET_LIMIT });
     }
   }, []);
 
@@ -7424,7 +7456,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (targets.length === 0) return;
     let cancelled = false;
     const run = () => {
-      if (!cancelled) void prewarmTimelineCacheFromDb(targets);
+      if (!cancelled) void prewarmTimelineCacheFromDb(targets, { limit: DESKTOP_PREWARM_TARGET_LIMIT });
     };
     if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
       const idleId = window.requestIdleCallback(run, { timeout: 1_500 });
@@ -28668,7 +28700,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ws={paneWs}
                 connected={paneConnected}
                 isActive={isActivePane}
-                keepAlive={Boolean(aggregateViewActive && !selectedShareTarget && (isCrossServerResident || isActiveServerOwnedOrCompanion))}
+                keepAlive={Boolean(
+                  aggregateViewActive
+                  && !selectedShareTarget
+                  && (
+                    isCrossServerResident
+                    || (isActiveServerOwnedOrCompanion && (isActivePane || recentSameServerPaneKeySet.has(paneSessionKey)))
+                  ),
+                )}
                 prewarmMount={Boolean(aggregateViewActive && !selectedShareTarget && isCrossServerResident)}
                 keyboardActive={isActivePane && openSubIds.size === 0}
                 viewMode={resolveSessionViewMode(
