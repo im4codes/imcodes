@@ -33,6 +33,7 @@ import { resolve as resolvePath } from 'node:path';
 import { getSession, listSessions, type SessionRecord } from '../../store/session-store.js';
 import { getTransportRuntime, isStoredTransportSession, restartSession } from '../../agent/session-manager.js';
 import { isUnrecoverableAgySession } from '../../../shared/agy-agent.js';
+import { isSubSessionPinned } from '../../../shared/subsession-pin.js';
 import {
   TASK_PAIR_AGGREGATE_NOTICE_ID,
   TASK_PAIR_BOTH_IDLE_NUDGE_MS,
@@ -2243,6 +2244,9 @@ export class TaskPairAutomation implements TaskPairScheduler {
 
   #isUnusableCandidate(candidate: string, exclude: ReadonlySet<string>, exceptTaskId: string, dependsOn?: readonly string[]): boolean {
     const record = getSession(candidate);
+    if (record && isSubSessionPinned(record)) {
+      return true;
+    }
     if (record && isUnrecoverableAgySession({ ...record, hasLiveRuntime: () => Boolean(getTransportRuntime(candidate)?.providerSessionId) })) {
       return true;
     }

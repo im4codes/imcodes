@@ -173,6 +173,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   SESSION_CLOSE: 'session_close',
   SESSION_MODEL: 'session_model',
   SESSION_RENAME: 'session_rename',
+  SESSION_PIN: 'session_pin',
   SESSION_CREATE: 'session_create',
   SEND_MESSAGE: 'send_message',
   SEND_IM_MESSAGE: 'send_im_message',
@@ -286,6 +287,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
   MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
   MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+  MEMORY_MCP_TOOL_NAMES.SESSION_PIN,
   MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
   MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE,
@@ -474,6 +476,7 @@ export const MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH = '/session/models' as cons
 export const MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH = '/session/model' as const;
 /** Local daemon ingress for `session_rename` (sub-session or main session display label). */
 export const MEMORY_MCP_SESSION_RENAME_HOOK_PATH = '/session/rename' as const;
+export { MEMORY_MCP_SESSION_PIN_HOOK_PATH } from './subsession-pin.js';
 /** Local daemon ingress for `session_create` (launch a new main session, Brain-only). */
 export const MEMORY_MCP_SESSION_CREATE_HOOK_PATH = '/session/create' as const;
 
@@ -1004,6 +1007,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
             }, ['taskId', 'role', 'status', 'round']),
           },
           inOpenPair: booleanSchema('In open pair.'),
+          pinned: booleanSchema('Pinned (excluded from Task Pairs).'),
           providerFamily: stringSchema('Observed provider family used by audit/task policy.'),
           availability: stringSchema('Authoritative delegation availability.'),
           eligiblePools: {
@@ -1290,6 +1294,15 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       targetServer: stringSchema('Remote server name or id.'),
       targetServerId: stringSchema('Exact remote server id.'),
     }, ['label']),
+    outputSchema: statusSchema,
+  },
+  [MEMORY_MCP_TOOL_NAMES.SESSION_PIN]: {
+    name: MEMORY_MCP_TOOL_NAMES.SESSION_PIN,
+    description: 'Pin/unpin a sub-session (pinned excludes from Task Pairs, keeps normal chat). Brain: project sub-session; sub-session: self.',
+    inputSchema: objectSchema({
+      target: stringSchema('Exact sub-session name; defaults to caller.'),
+      pinned: booleanSchema('True pins and excludes from Task Pairs; false unpins.'),
+    }, ['pinned']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: {

@@ -30,6 +30,7 @@ import { cleanupTcpTunnelsForLink } from './tcp-tunnel-relay.js';
 import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
 import { flushPendingSubSessionClosedNotices, setActiveServerLink } from './active-server-link.js';
+import { flushPendingSubSessionPinSyncs } from './subsession-pin.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { getDefaultUpgradeBlockedOutbox } from './upgrade-blocked-outbox.js';
 import { getEmbeddingStatus } from '../context/embedding.js';
@@ -833,6 +834,7 @@ export class ServerLink {
       // Same link for code that is not handed one, plus a replay of any sub-session close the server missed while we were offline.
       setActiveServerLink(this);
       flushPendingSubSessionClosedNotices(this);
+      flushPendingSubSessionPinSyncs(this);
       void refreshDaemonCliControlState().catch(() => {});
       this.startHeartbeat(useCoreLaneWorker);
       this.startWatchdog(useCoreLaneWorker);

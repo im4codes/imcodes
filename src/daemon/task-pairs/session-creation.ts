@@ -1,3 +1,4 @@
+import { isSubSessionPinned } from '../../../shared/subsession-pin.js';
 import { taskPairSessionLabel } from '../../../shared/task-pair-display.js';
 /**
  * Sub-sessions that pair_create creates for a pair.
@@ -514,6 +515,8 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
  */
 export async function discardCreatedPairSessions(created: readonly CreatedPairSession[], deps: Pick<PairSessionCreationDeps, 'stopSession'> = {}): Promise<void> {
   for (const entry of created) {
+    // Never stop a session that was pinned after creation.
+    if (isSubSessionPinned(getSession(entry.session))) continue;
     try { await (deps.stopSession ?? testDeps.stopSession ?? defaultStop)(entry.session); } catch { /* best effort */ }
   }
 }

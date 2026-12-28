@@ -90,6 +90,13 @@ import {
   type SessionRenameRequest,
   type SessionRenameResult,
 } from '../../shared/session-mcp-control.js';
+import {
+  SESSION_PIN_ERROR,
+  isSubSessionPinned,
+  normalizeSubSessionPinInput,
+  type SubSessionPinInput,
+  type SubSessionPinResponse,
+} from '../../shared/subsession-pin.js';
 import { isSessionAgentType } from '../../shared/agent-types.js';
 import { isSubSessionName } from '../../shared/session-scope.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
@@ -599,6 +606,8 @@ export interface MemoryMcpToolDeps {
   closeSession?: (request: SessionCloseRequest) => Promise<SessionCloseResult> | SessionCloseResult;
   /** Daemon-owned local rename of a sub-session or main session display label. */
   renameSession?: (request: SessionRenameRequest) => Promise<SessionRenameResult> | SessionRenameResult;
+  /** Daemon-owned update of a sub-session's `pinned` flag. */
+  setSubSessionPin?: (request: SubSessionPinInput) => Promise<SubSessionPinResponse> | SubSessionPinResponse;
   /** Daemon-owned local creation of a main session (Brain-only). */
   createSession?: (request: SessionCreateRequest) => Promise<SessionCreateResult> | SessionCreateResult;
   /** Daemon-owned model control by exact session name (no ownership check). */
@@ -3111,6 +3120,13 @@ function createPairSupportHelpers(
       const executionPool = stringArg(args, 'executionPool') as 'primary' | 'economy' | undefined;
       for (const [role, named] of [['executor', executorArg], ['auditor', auditorArg]] as const) {
         if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
+        const namedRecord = getSession(named);
+        if (namedRecord && isSubSessionPinned(namedRecord)) {
+          return error(
+            MCP_ERROR_REASONS.VALIDATION_FAILED,
+            `cannot assign ${role} '${named}': '${named}' is pinned and excluded from task pairs; unpin via session_pin(target="${named}", pinned=false) or choose another sub-session`,
+          );
+        }
         const conflict = openPairParticipantConflict(named, taskId, dependencies);
         if (conflict) return openPairReuseError(role, named, conflict);
       }
@@ -5734,6 +5750,38 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(renameError));
       }
     },
+    [MEMORY_MCP_TOOL_NAMES.SESSION_PIN]: async (input) => {
+      if (!caller.sessionName) return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'session_pin requires a scoped caller');
+      const args = pickAllowedMcpArgs(input, ['target', 'pinned']);
+      const normalized = normalizeSubSessionPinInput(args);
+      if (!normalized.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, normalized.error);
+      if (!deps.setSubSessionPin) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'daemon session pin control is unavailable');
+      }
+      try {
+        const result = await deps.setSubSessionPin(normalized.value);
+        if (!result.ok) {
+          const reason = result.error === SESSION_PIN_ERROR.SCOPE_FORBIDDEN
+            ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+            : result.error === SESSION_PIN_ERROR.SESSION_NOT_FOUND
+              ? MCP_ERROR_REASONS.TARGET_UNAVAILABLE
+              : result.error === SESSION_PIN_ERROR.INTERNAL_ERROR
+                ? MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE
+                : MCP_ERROR_REASONS.VALIDATION_FAILED;
+          return error(reason, result.message);
+        }
+        return {
+          status: 'ok',
+          target: result.target,
+          pinned: result.pinned,
+          changed: result.changed,
+          ...(result.syncPending ? { syncPending: true } : {}),
+          ...(result.activeOpenPairs?.length ? { activeOpenPairs: result.activeOpenPairs } : {}),
+        };
+      } catch (pinError) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(pinError));
+      }
+    },
     [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: async (input) => {
       const args = pickAllowedMcpArgs(input, ['project', 'dir', 'agentType', 'label', 'model', 'effort', 'targetServer', 'targetServerId']);
       if (!caller.sessionName) return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'session_create requires a scoped caller');
@@ -6498,9 +6546,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       for (const role of ['executor', 'auditor'] as const) {
         const named = attrs[role];
         if (!named || named === TASK_PAIR_NO_AUDITOR || replay) continue;
+        const namedRecord = getSession(named);
+        if (namedRecord && isSubSessionPinned(namedRecord)) {
+          return error(
+            MCP_ERROR_REASONS.VALIDATION_FAILED,
+            `cannot reassign ${role} to '${named}': '${named}' is pinned and excluded from task pairs; unpin via session_pin(target="${named}", pinned=false) or choose another sub-session`,
+          );
+        }
         const conflict = openPairParticipantConflict(named, taskId, stored?.state.scheduling?.dependsOn ?? []);
         if (conflict) return openPairReuseError(role, named, conflict);
-        const problem = pairSessionNotLiveReason(getSession(named), () => true);
+        const problem = pairSessionNotLiveReason(namedRecord, () => true);
         if (problem) namedProblems.push({ role, session: named, problem });
       }
       if (namedProblems.length > 0) return sessionNotLiveError(taskId, namedProblems, { nothingChanged: true });
@@ -9155,6 +9210,10 @@ const schemas = {
     label: z.union([z.string().max(SESSION_LABEL_MAX_CHARS), z.null()]),
     targetServer: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
     targetServerId: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
+  }).strict(),
+  [MEMORY_MCP_TOOL_NAMES.SESSION_PIN]: z.object({
+    target: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SESSION_CHARS).optional(),
+    pinned: z.boolean(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: z.object({
     project: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS),

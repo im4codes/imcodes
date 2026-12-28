@@ -94,6 +94,7 @@ import {
   MEMORY_MCP_SESSION_RESTART_BATCH_HOOK_PATH,
   MEMORY_MCP_SESSION_CLOSE_HOOK_PATH,
   MEMORY_MCP_SESSION_RENAME_HOOK_PATH,
+  MEMORY_MCP_SESSION_PIN_HOOK_PATH,
   MEMORY_MCP_SESSION_CREATE_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH,
@@ -1315,6 +1316,8 @@ export interface HookServerOptions {
   closeSession?: (callerSessionName: string, request: import('../../shared/session-close.js').SessionCloseRequest) => Promise<import('../../shared/session-close.js').SessionCloseResult>;
   /** Test seam; production is renameSessionFromMcp. */
   renameSession?: (callerSessionName: string, request: { target?: string; label: unknown }) => Promise<import('../../shared/session-mcp-control.js').SessionRenameResult>;
+  /** Test seam; production is setSubSessionPinOnDaemon. */
+  setSubSessionPin?: (callerSessionName: string, request: { target?: string; pinned: unknown }) => Promise<import('../../shared/subsession-pin.js').SubSessionPinResponse>;
   /** Test seam; production is createMainSessionFromMcp. */
   createSession?: (callerSessionName: string, request: import('../../shared/session-mcp-control.js').SessionCreateRequest) => Promise<import('../../shared/session-mcp-control.js').SessionCreateResult>;
   /** Test seam; production schedules the command-handler's exclusive relaunch. */
@@ -2855,6 +2858,45 @@ export async function startHookServer(
         const result = await rename(from, {
           ...(typeof body.target === 'string' && body.target.trim() ? { target: body.target.trim() } : {}),
           label: body.label,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+      }
+      return;
+    }
+
+    if (url === MEMORY_MCP_SESSION_PIN_HOOK_PATH) {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 16 * 1024)) as Record<string, unknown>;
+        const senderHeader = req.headers['x-imcodes-session'];
+        const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+        const from = typeof body.from === 'string' ? body.from.trim() : '';
+        if (!from || authenticatedSender !== from || typeof body.pinned !== 'boolean') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid session pin request' }));
+          return;
+        }
+        const update = options.setSubSessionPin ?? (async (callerName, request) => {
+          const { setSubSessionPinOnDaemon } = await import('./subsession-pin.js');
+          return setSubSessionPinOnDaemon({
+            callerName,
+            target: request.target,
+            pinned: request.pinned,
+          });
+        });
+        const result = await update(from, {
+          ...(typeof body.target === 'string' && body.target.trim() ? { target: body.target.trim() } : {}),
+          pinned: body.pinned,
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));

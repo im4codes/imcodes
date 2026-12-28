@@ -52,6 +52,7 @@ import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { resolveEffectiveSessionModel } from '../../shared/session-model.js';
 import { getCachedNonDeveloperMode } from './supervisor-defaults-cache.js';
 import { resolveUserUiMode, type UserUiMode } from '../../shared/non-developer-mode.js';
+import { isSubSessionPinned } from '../../shared/subsession-pin.js';
 import {
   DELEGATION_AVAILABILITY,
   delegationLimitGroup,
@@ -299,6 +300,8 @@ export interface SendTargetInfo {
    * task/audit send.
    */
   eligiblePools?: SupervisionExecutionPoolKind[];
+  /** True when the sub-session is pinned (excluded from Task Pairs). */
+  pinned?: boolean;
   /** Effective pool role permission across eligible configured pools (or requested pool), or null if outside pool. */
   poolRole?: SupervisionExecutionPoolRole | null;
   /** Per-pool configured role permissions keyed by primary/economy when configured. */
@@ -1166,14 +1169,16 @@ export function listSendTargets(
   // exact target below and never trust this projection as authority.
   const candidates = getSiblingSessions({ ...caller, projectName: callerProjectName }, allSessions)
     .map((target) => {
+      const pinned = isSubSessionPinned(target);
       const actual = supervisionObservedIdentityForTarget(target);
       return {
         target,
-        eligiblePools: eligibleSupervisionPoolsForTarget(executionPools, target, actual),
-        poolRoles: configuredPoolRolesForTarget(executionPools, target, actual),
+        pinned,
+        eligiblePools: pinned ? [] : eligibleSupervisionPoolsForTarget(executionPools, target, actual),
+        poolRoles: pinned ? {} : configuredPoolRolesForTarget(executionPools, target, actual),
       };
     })
-    .filter(({ eligiblePools }) => requestedPool === undefined || eligiblePools.includes(requestedPool));
+    .filter(({ pinned, eligiblePools }) => requestedPool === undefined || (!pinned && eligiblePools.includes(requestedPool)));
   const filtered = query
     ? candidates.filter(({ target }) => [
         target.name,
@@ -1211,7 +1216,7 @@ export function listSendTargets(
     nonDeveloperMode,
     userUiMode: resolveUserUiMode(nonDeveloperMode),
     ...(requestedPool === undefined ? {} : { appliedExecutionPool: requestedPool }),
-    items: filtered.slice(0, limit).map(({ target, eligiblePools, poolRoles }) => toTargetInfo(
+    items: filtered.slice(0, limit).map(({ target, pinned, eligiblePools, poolRoles }) => toTargetInfo(
       target,
       availability.get(target.name) ?? {
         availability: DELEGATION_AVAILABILITY.UNKNOWN,
@@ -1219,10 +1224,11 @@ export function listSendTargets(
       },
       executionPools.state === 'configured' ? eligiblePools : undefined,
       // No pool configured: a sub-session of the Brain that the no-pool default would use (same provider family, secondary tier).
-      executionPools.state !== 'configured' && isNoPoolDefaultTarget(allSessions, callerProjectName, target),
+      executionPools.state !== 'configured' && !pinned && isNoPoolDefaultTarget(allSessions, callerProjectName, target),
       input.participantView === true,
       executionPools.state === 'configured' ? poolRoles : undefined,
       requestedPool,
+      pinned,
     )),
   };
 }
@@ -6371,6 +6377,7 @@ function toTargetInfo(
   participantView = false,
   poolRoles?: Partial<Record<SupervisionExecutionPoolKind, SupervisionExecutionPoolRole>>,
   requestedPool?: SupervisionExecutionPoolKind,
+  pinned = isSubSessionPinned(s),
 ): SendTargetInfo {
   // Session model discovery keeps its existing policy; Pair metadata is shared equally within the admitted project.
   const model = participantView ? undefined : resolveEffectiveSessionModel(s);
@@ -6405,6 +6412,7 @@ function toTargetInfo(
     ...(activity?.lastMessageAt === undefined ? {} : { lastMessageAt: activity.lastMessageAt }),
     ...(activity?.lastToolCallAt === undefined ? {} : { lastToolCallAt: activity.lastToolCallAt }),
     ...(openPairs.length === 0 ? {} : { openPairs, inOpenPair: true }),
+    ...(pinned ? { pinned: true } : {}),
     ...(creationMarker ? { autoCreated: { createdBy: creationMarker.createdBy, ...(creationMarker.pairTaskId ? { pairTaskId: creationMarker.pairTaskId } : {}) } } : {}),
     providerFamily: resolvePeerAuditProviderFamily(s),
     availability: availability.availability,

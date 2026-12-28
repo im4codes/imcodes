@@ -517,4 +517,238 @@ describe('useSubSessions incognito lifecycle', () => {
     expect(apiRef!.subSessions.some((s) => s.id === 'subchatinc')).toBe(false);
     expect(isIncognitoTimelineSession('srv1', 'deck_sub_subchatinc')).toBe(false);
   });
+
+  it('audit pin cross tab: committed WS pin invalidates older in-flight timeout and negative ACK rollback while solo timeout still rolls back', async () => {
+    vi.mocked(createSubSession).mockResolvedValue({
+      id: 'subinc01',
+      sessionName: 'deck_sub_subinc01',
+      subSession: {
+        id: 'subinc01',
+        server_id: 'srv1',
+        type: 'claude-code-sdk',
+        shell_bin: null,
+        cwd: '/tmp/secret',
+        label: 'Secret',
+        closed_at: null,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_main_brain',
+        incognito: true,
+      },
+    } as any);
+
+    const { ws, emit } = createMockWs();
+    const sentFrames: Array<Record<string, unknown>> = [];
+    ws.connected = true;
+    ws.sendChecked = vi.fn((frame: Record<string, unknown>) => {
+      sentFrames.push(frame);
+      return true;
+    });
+
+    render(<Harness ws={ws} connected={true} />);
+    await waitFor(() => expect(apiRef).toBeTruthy());
+
+    await act(async () => {
+      await apiRef!.create('claude-code-sdk', undefined, '/tmp/secret', 'Secret', {
+        parentSession: 'deck_main_brain',
+        incognito: true,
+      });
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subinc01')?.transportConfig).toBeNull();
+
+    // 1. Tab A initiates pin=true (ACK lost). While A waits, Tab B commits { pinned: true, uiLocale: 'ja' }.
+    // When A times out locally at 5s, committed state from B MUST remain intact!
+    vi.useFakeTimers();
+    try {
+      let pA!: Promise<{ ok: boolean; confirmed: boolean; error?: string }>;
+      act(() => {
+        pA = apiRef!.setSubSessionPinned('subinc01', true);
+      });
+      expect(sentFrames).toHaveLength(1);
+      act(() => {
+        emit({
+          type: 'subsession.pin_updated',
+          id: 'subinc01',
+          sessionName: 'deck_sub_subinc01',
+          incognito: true,
+          applied: true,
+          ok: true,
+          pinned: true,
+          transportConfig: { pinned: true, uiLocale: 'ja' },
+          pinOpId: 'tabB',
+        });
+      });
+      expect(apiRef!.subSessions.find((s) => s.id === 'subinc01')?.transportConfig).toEqual({ pinned: true, uiLocale: 'ja' });
+
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+        await pA;
+      });
+      expect(apiRef!.subSessions.find((s) => s.id === 'subinc01')?.transportConfig).toEqual({ pinned: true, uiLocale: 'ja' });
+
+      // 2. Tab A initiates unpin=false. Tab B commits { pinned: true, uiLocale: 'ko' }.
+      // Tab A receives unapplied negative ACK -> MUST NOT roll back B's commit!
+      let pA2!: Promise<{ ok: boolean; confirmed: boolean; error?: string }>;
+      act(() => {
+        pA2 = apiRef!.setSubSessionPinned('subinc01', false);
+      });
+      const opA2 = sentFrames[1]?.pinOpId;
+      act(() => {
+        emit({
+          type: 'subsession.pin_updated',
+          id: 'subinc01',
+          sessionName: 'deck_sub_subinc01',
+          incognito: true,
+          applied: true,
+          ok: true,
+          pinned: true,
+          transportConfig: { pinned: true, uiLocale: 'ko' },
+          pinOpId: 'tabB2',
+        });
+      });
+      await act(async () => {
+        emit({
+          type: 'subsession.pin_updated',
+          id: 'subinc01',
+          sessionName: 'deck_sub_subinc01',
+          incognito: true,
+          applied: false,
+          ok: false,
+          error: 'daemon_rejected',
+          pinOpId: opA2,
+        });
+        await pA2;
+      });
+      expect(apiRef!.subSessions.find((s) => s.id === 'subinc01')?.transportConfig).toEqual({ pinned: true, uiLocale: 'ko' });
+
+      // 3. No competing B commit: Tab A initiates unpin=false, times out locally -> MUST roll back to prevPinned=true!
+      let pSolo!: Promise<{ ok: boolean; confirmed: boolean; error?: string }>;
+      act(() => {
+        pSolo = apiRef!.setSubSessionPinned('subinc01', false);
+      });
+      expect(apiRef!.subSessions.find((s) => s.id === 'subinc01')?.transportConfig).toEqual({ uiLocale: 'ko' });
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+        await pSolo;
+      });
+      expect(apiRef!.subSessions.find((s) => s.id === 'subinc01')?.transportConfig).toEqual({ uiLocale: 'ko', pinned: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('audit duplicate version rollback: duplicate v11 or stale v10 WS frame does not cancel failed non-incognito PATCH rollback, while newer v12 prevents rollback', async () => {
+    vi.mocked(createSubSession).mockResolvedValue({
+      id: 'subnorm01',
+      sessionName: 'deck_sub_subnorm01',
+      subSession: {
+        id: 'subnorm01',
+        server_id: 'srv1',
+        type: 'claude-code-sdk',
+        shell_bin: null,
+        cwd: '/tmp/norm',
+        label: 'Normal',
+        closed_at: null,
+        cc_session_id: null,
+        gemini_session_id: null,
+        parent_session: 'deck_main_brain',
+        incognito: false,
+      },
+    } as any);
+
+    const { ws, emit } = createMockWs();
+    render(<Harness ws={ws} connected={true} />);
+    await waitFor(() => expect(apiRef).toBeTruthy());
+
+    await act(async () => {
+      await apiRef!.create('claude-code-sdk', undefined, '/tmp/norm', 'Normal', {
+        parentSession: 'deck_main_brain',
+      });
+    });
+
+    // Establish authoritative v11 { pinned: true, uiLocale: 'ja' }
+    act(() => {
+      emit({
+        type: 'subsession.pin_updated',
+        id: 'subnorm01',
+        sessionName: 'deck_sub_subnorm01',
+        pinned: true,
+        transportConfig: { pinned: true, uiLocale: 'ja' },
+        transportConfigVersion: 11,
+      });
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfig).toEqual({ pinned: true, uiLocale: 'ja' });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfigVersion).toBe(11);
+
+    // 1. Duplicate v11 WS frame during pending unpin PATCH that subsequently fails -> MUST roll back to pinned:true
+    let rejectPatch1!: (err: Error) => void;
+    vi.mocked(patchSubSession).mockImplementationOnce(() => new Promise((_res, rej) => { rejectPatch1 = rej; }));
+    let p1!: Promise<{ ok: boolean; confirmed: boolean; error?: string }>;
+    act(() => {
+      p1 = apiRef!.setSubSessionPinned('subnorm01', false);
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfig).toEqual({ uiLocale: 'ja' });
+    act(() => {
+      emit({
+        type: 'subsession.pin_updated',
+        id: 'subnorm01',
+        sessionName: 'deck_sub_subnorm01',
+        pinned: true,
+        transportConfig: { pinned: true, uiLocale: 'ja' },
+        transportConfigVersion: 11,
+      });
+    });
+    await act(async () => {
+      rejectPatch1(new Error('network_down'));
+      await p1;
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfig).toEqual({ uiLocale: 'ja', pinned: true });
+
+    // 2. Stale v10 WS frame during pending unpin PATCH that fails -> MUST roll back to pinned:true
+    let rejectPatch2!: (err: Error) => void;
+    vi.mocked(patchSubSession).mockImplementationOnce(() => new Promise((_res, rej) => { rejectPatch2 = rej; }));
+    let p2!: Promise<{ ok: boolean; confirmed: boolean; error?: string }>;
+    act(() => {
+      p2 = apiRef!.setSubSessionPinned('subnorm01', false);
+    });
+    act(() => {
+      emit({
+        type: 'subsession.pin_updated',
+        id: 'subnorm01',
+        sessionName: 'deck_sub_subnorm01',
+        pinned: true,
+        transportConfig: { pinned: true, uiLocale: 'en' },
+        transportConfigVersion: 10,
+      });
+    });
+    await act(async () => {
+      rejectPatch2(new Error('network_down'));
+      await p2;
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfig).toEqual({ uiLocale: 'ja', pinned: true });
+
+    // 3. Newer v12 WS frame during pending unpin PATCH that fails -> MUST preserve newer v12 { uiLocale: 'ko' } (no rollback!)
+    let rejectPatch3!: (err: Error) => void;
+    vi.mocked(patchSubSession).mockImplementationOnce(() => new Promise((_res, rej) => { rejectPatch3 = rej; }));
+    let p3!: Promise<{ ok: boolean; confirmed: boolean; error?: string }>;
+    act(() => {
+      p3 = apiRef!.setSubSessionPinned('subnorm01', false);
+    });
+    act(() => {
+      emit({
+        type: 'subsession.pin_updated',
+        id: 'subnorm01',
+        sessionName: 'deck_sub_subnorm01',
+        pinned: false,
+        transportConfig: { uiLocale: 'ko' },
+        transportConfigVersion: 12,
+      });
+    });
+    await act(async () => {
+      rejectPatch3(new Error('network_down'));
+      await p3;
+    });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfig).toEqual({ uiLocale: 'ko' });
+    expect(apiRef!.subSessions.find((s) => s.id === 'subnorm01')?.transportConfigVersion).toBe(12);
+  });
 });

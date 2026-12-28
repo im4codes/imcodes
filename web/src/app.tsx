@@ -646,6 +646,7 @@ import {
 } from './preferences/p2p-config-pref.js';
 import { readHashState, readTabRouteState, resolveInitialRouteState, writeHashState } from './hooks/useHashState.js';
 import { useSubSessions, mergeLoadedSubSession, type SubSession } from './hooks/useSubSessions.js';
+import { useSubSessionPinSync } from './hooks/useSubSessionPinSync.js';
 import { useProviderStatus } from './hooks/useProviderStatus.js';
 import { getCurrentAuthScopeKey } from './stores/auth-scope.js';
 import { useProgressiveMount } from './hooks/useProgressiveMount.js';
@@ -1715,6 +1716,7 @@ interface ServerInfo {
   latestDaemonVersion?: string | null;
   createdAt: number;
   isOwner?: boolean;
+  memberRole?: 'owner' | 'admin' | 'member' | 'none';
   blockMyPrivateDevices?: boolean;
   accountUserId?: string;
   accountBadge?: string;
@@ -7165,15 +7167,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => resolveMacVoiceInlineModifier(shortcutOverrides),
     [shortcutOverrides],
   );
-  const [pinnedSubSessionArr, setPinnedSubSessionArr] = useSyncedPreference<string[]>('subsession_pinned', [], 0, undefined, { enabled: Boolean(auth?.userId) });
-  const pinnedSubSessionIds = useMemo(() => new Set(pinnedSubSessionArr), [pinnedSubSessionArr]);
-  const togglePinnedSubSession = useStableCallback((id: string) => {
-    setPinnedSubSessionArr((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      return [...next];
-    });
-  });
+  const [pinnedSubSessionArr, setPinnedSubSessionArr, pinnedSubSessionHydrated] = useSyncedPreference<string[]>('subsession_pinned', [], 0, undefined, { enabled: Boolean(auth?.userId) });
+  const handleRemotePinUpdatedRef = useRef<(update: import('./subsession-pin-sync.js').SubSessionPinWireUpdate) => void>(() => {});
   const togglePinnedTab = useStableCallback((name: string) => {
     setScopedPinnedTabsArr((prev) => {
       const set = new Set(prev);
@@ -11283,6 +11278,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     close: closeSubSession,
     restart: restartSubSession,
     rename: renameSubSession,
+    setSubSessionPinned,
     updateLocal: updateSubLocal,
     hydrateShared: hydrateSharedSubSessions,
     seedServerSnapshot: seedSubSessionsSnapshot,
@@ -11295,6 +11291,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     Boolean(selectedShareTarget) && !activeAggregateRelayUrl,
     showErrorToast,
     activeAggregateRelayUrl,
+    (update) => {
+      handleRemotePinUpdatedRef.current(update);
+    },
   );
   rawSubSessionsRef.current = rawSubSessions;
   useEffect(() => {
@@ -18886,6 +18885,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (selectedShareTarget !== null) return true;
     return !ownedServerIdsRef.current.has(selectedServerId) && unifiedServers.some((s) => s.id === selectedServerId && s.isSharedIn);
   }, [selectedServerId, selectedShareTarget, unifiedServers]);
+  const selectedServerPinInfo = useMemo(
+    () => servers.find((s) => s.id === selectedServerId) ?? null,
+    [servers, selectedServerId],
+  );
+  const canPersistSubSessionPin = !selectedServerIsSharedIn
+    && !selectedShareTarget
+    && (selectedServerPinInfo?.isOwner === true || selectedServerPinInfo?.memberRole === 'admin');
+  const {
+    pinnedSubSessionIds,
+    togglePinnedSubSession,
+    handleRemotePinUpdated,
+  } = useSubSessionPinSync({
+    serverId: selectedServerId,
+    subSessions,
+    rawSubSessions,
+    rawSubSessionsRef,
+    subSessionsAuthoritativelyLoaded,
+    canPersistSubSessionPin,
+    legacyPinnedArr: pinnedSubSessionArr,
+    legacyPinnedHydrated: pinnedSubSessionHydrated,
+    setLegacyPinnedArr: setPinnedSubSessionArr,
+    setSubSessionPinned,
+  });
+  handleRemotePinUpdatedRef.current = handleRemotePinUpdated;
 
   /**
    * The single consumer of route changes this document did not initiate.
@@ -29154,6 +29177,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onErrorToast={showErrorToast}
                 onSuccessToast={showSuccessToast}
                 pinnedSubSessionIds={pinnedSubSessionIds}
+                pinExcludesPairs={canPersistSubSessionPin}
                 onToggleSubSessionPin={togglePinnedSubSession}
                 onNew={canCreateSubSession ? () => setShowSubDialog(true) : undefined}
                 onViewDiscussions={() => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(null); setShowDiscussionsPage(true); })}

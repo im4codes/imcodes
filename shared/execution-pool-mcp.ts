@@ -95,6 +95,8 @@ export const EXECUTION_POOL_SESSION_SWITCH_SKIP_REASONS = [
   'already_on_target_model',
   'session_busy',
   'session_not_found',
+  'session_pinned',
+  'session_instance_changed',
 ] as const;
 export type ExecutionPoolSessionSwitchSkipReason = typeof EXECUTION_POOL_SESSION_SWITCH_SKIP_REASONS[number];
 

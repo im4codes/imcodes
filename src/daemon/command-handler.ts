@@ -10,6 +10,8 @@ import {
   type SessionRenameResult,
 } from '../../shared/session-mcp-control.js';
 import { isSubSessionName } from '../../shared/session-scope.js';
+import { isSubSessionPinned, patchTransportConfigPinned, SUBSESSION_PIN_WIRE_MSG } from '../../shared/subsession-pin.js';
+import { acknowledgeSubSessionPinSync, discardPendingSubSessionPinSync, getPendingSubSessionPinSync } from './subsession-pin.js';
 import { finalizeRemoteLabelOnDaemon, renameSessionOnDaemon } from './session-rename.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { TASK_PAIR_DECISION_MSG } from '../../shared/task-pair-decision.js';
@@ -1589,8 +1591,24 @@ async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, 
   await handleGetSessions(serverLink);
 }
 
-async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+export async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = cmd.sessionName as string | undefined;
+  const echoOpId = typeof cmd.pinOpId === 'string' && cmd.pinOpId ? cmd.pinOpId : undefined;
+  const echoInstanceId = typeof cmd.pinInstanceId === 'string' && cmd.pinInstanceId ? cmd.pinInstanceId : undefined;
+  const sendPinAck = (payload: { ok: boolean; pinned?: boolean; transportConfig?: Record<string, unknown> | null; error?: string }) => {
+    if (!echoOpId || !sessionName || cmd.incognito !== true) return;
+    try {
+      serverLink.send({
+        type: SUBSESSION_PIN_WIRE_MSG.ACK,
+        id: sessionName.replace(/^deck_sub_/, ''),
+        sessionName,
+        pinOpId: echoOpId,
+        ...payload,
+      });
+    } catch {
+      // not connected
+    }
+  };
   if (!sessionName) {
     logger.warn('subsession.update_transport_config: missing sessionName');
     return;
@@ -1598,6 +1616,20 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
   const record = getSession(sessionName);
   if (!record) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: session not found in store');
+    sendPinAck({ ok: false, error: 'session_not_found' });
+    return;
+  }
+  // Drop the entire frame when it explicitly targets an older replaced instance.
+  if (echoInstanceId && record.sessionInstanceId && echoInstanceId !== record.sessionInstanceId) {
+    const stalePending = getPendingSubSessionPinSync(sessionName);
+    if (stalePending?.instanceId && stalePending.instanceId !== record.sessionInstanceId) {
+      discardPendingSubSessionPinSync(sessionName);
+    }
+    logger.debug(
+      { sessionName, echoInstanceId, currentInstanceId: record.sessionInstanceId },
+      'subsession.update_transport_config: stale pinInstanceId — ignoring entire frame',
+    );
+    sendPinAck({ ok: false, error: 'session_instance_changed' });
     return;
   }
   const versionCheck = isStaleTransportConfigVersion(record, cmd);
@@ -1606,20 +1638,45 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
       { sessionName, incomingVersion: versionCheck.incomingVersion, currentVersion: record.transportConfigVersion },
       'subsession.update_transport_config: stale configVersion — ignoring',
     );
+    sendPinAck({ ok: false, error: 'stale_version' });
     return;
   }
   if (!('transportConfig' in cmd)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: missing transportConfig field — ignoring');
+    sendPinAck({ ok: false, error: 'missing_transport_config' });
     return;
   }
-  const nextTransportConfig = normalizeTransportConfigUpdate(cmd.transportConfig);
+  const rawNextTransportConfig = normalizeTransportConfigUpdate(cmd.transportConfig);
+  const existingPending = getPendingSubSessionPinSync(sessionName);
+  let effectivePending = existingPending;
+  if (existingPending) {
+    // Discard stale pending intent if the session name now points to a replaced instance.
+    if (existingPending.instanceId && record.sessionInstanceId && existingPending.instanceId !== record.sessionInstanceId) {
+      discardPendingSubSessionPinSync(sessionName);
+      effectivePending = undefined;
+    } else if (cmd.pinExplicit === true) {
+      // Explicit Web PATCH { pinned } is an authoritative newer user mutation and supersedes older pending MCP sync.
+      discardPendingSubSessionPinSync(sessionName);
+      effectivePending = undefined;
+    } else if (acknowledgeSubSessionPinSync(sessionName, echoOpId, record.sessionInstanceId, echoInstanceId)) {
+      effectivePending = undefined;
+    }
+  }
+  // When a newer local pin sync is still unconfirmed, merge sibling fields and
+  // version from the incoming frame while preserving the pending local `pinned`
+  // intent so an older/unrelated echo never reverts Pair exclusion.
+  const nextTransportConfig = effectivePending
+    ? patchTransportConfigPinned(rawNextTransportConfig, effectivePending.pinned)
+    : rawNextTransportConfig;
   if (hasInvalidSessionSupervisionSnapshot(nextTransportConfig ?? null)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: invalid supervision snapshot — ignoring');
+    sendPinAck({ ok: false, error: 'invalid_supervision_config' });
     return;
   }
   const nextSupervision = extractSessionSupervisionSnapshot(nextTransportConfig ?? null);
   if (isAutomaticSupervisionEnabled(nextSupervision)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: automatic supervision requires Brain session — ignoring');
+    sendPinAck({ ok: false, error: 'brain_session_required' });
     return;
   }
   const nextRecord: SessionRecord = {
@@ -1630,6 +1687,11 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
   };
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
+  sendPinAck({
+    ok: true,
+    pinned: isSubSessionPinned({ transportConfig: nextTransportConfig }),
+    transportConfig: nextTransportConfig ?? null,
+  });
   supervisionAutomation.applySnapshotUpdate(sessionName, nextSupervision);
   invalidateTransportListModelsCache('subsession_transport_config_update');
   const id = sessionName.replace(/^deck_sub_/, '');
@@ -10694,6 +10756,9 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
       ccInitPrompt: subCcInitPrompt,
       description,
       effort,
+      ...(Object.prototype.hasOwnProperty.call(cmd, 'transportConfig') && cmd.transportConfig !== undefined
+        ? { transportConfig: cmd.transportConfig as Record<string, unknown> | null }
+        : {}),
     });
     // Sync to server DB so frontend can see the sub-session
     try {

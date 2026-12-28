@@ -3412,6 +3412,7 @@ export async function patchSubSession(
     requestedModel?: string | null;
     activeModel?: string | null;
     effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null;
+    pinned?: boolean;
     transportConfig?: Record<string, unknown> | null;
   },
 ): Promise<{
@@ -3421,6 +3422,8 @@ export async function patchSubSession(
   error?: string;
   errorCode?: string;
   requestId?: string;
+  transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number;
   applied?: import('../../shared/session-restart-contract.js').AppliedSessionRestartState | null;
 }> {
   return apiFetch(`/api/server/${serverId}/sub-sessions/${subId}`, {

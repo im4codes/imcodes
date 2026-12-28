@@ -55,6 +55,7 @@ import { getTransportRuntime } from '../../agent/session-manager.js';
 import { describeSessionWork, isSessionWorking } from '../session-working.js';
 import type { TransportRuntimeDiagnosticSnapshot } from '../../agent/transport-session-runtime.js';
 import { TASK_PAIR_CREATED_SESSION_REASONS, TASK_PAIR_NO_AUDITOR, TASK_PAIR_STALE_RESIDUAL_WORK_MS, type TaskPairState } from '../../../shared/task-pair.js';
+import { isSubSessionPinned } from '../../../shared/subsession-pin.js';
 import { getTaskPairStore } from './store.js';
 
 export type TaskPairPickRole = 'executor' | 'auditor';
@@ -80,7 +81,7 @@ function defaultHasPendingMessages(sessionName: string): boolean {
 export function poolOfSession(brain: string, sessionName: string, deps: TaskPairPoolDeps = {}): SupervisionExecutionPoolKind | undefined {
   const parent = (deps.getSession ?? getSession)(brain);
   const session = (deps.getSession ?? getSession)(sessionName);
-  if (!parent || !session) return undefined;
+  if (!parent || !session || isSubSessionPinned(session)) return undefined;
   for (const pool of ['primary', 'economy'] as const) {
     const definition = poolDefinition(parent, pool);
     if (definition?.configs.some((config) => configMatchesSession(config, session))) return pool;
@@ -100,7 +101,7 @@ export function brainHasConfiguredPools(brain: string, deps: TaskPairPoolDeps = 
  * would spend quota the owner did not name.
  */
 export function isDefaultSecondarySession(parent: SessionRecord, session: SessionRecord): boolean {
-  if (session.parentSession !== parent.name || session.role === 'brain' || session.executionCloneMetadata) return false;
+  if (session.parentSession !== parent.name || session.role === 'brain' || session.executionCloneMetadata || isSubSessionPinned(session)) return false;
   return isDefaultSecondaryTierTarget({
     brainFamily: sessionProviderFamily(parent),
     targetFamily: sessionProviderFamily(session),
@@ -142,7 +143,7 @@ export function resolveBrainIdenticalProvisionConfig(parent: SessionRecord): Sup
 
 /** True when `session` is a sub-session of `parent` running the Brain's exact own agentType + model. */
 export function isBrainIdenticalSession(parent: SessionRecord, session: SessionRecord): boolean {
-  if (session.parentSession !== parent.name || session.role === 'brain' || session.executionCloneMetadata) return false;
+  if (session.parentSession !== parent.name || session.role === 'brain' || session.executionCloneMetadata || isSubSessionPinned(session)) return false;
   const brainConfig = resolveBrainIdenticalProvisionConfig(parent);
   if (!brainConfig) return false;
   const targetModel = resolveEffectiveSessionModel(session);
@@ -378,6 +379,7 @@ export function listTaskPairCandidates(input: {
       session.parentSession === parent.name
       && session.role !== 'brain'
       && !session.executionCloneMetadata
+      && !isSubSessionPinned(session)
       && !input.exclude.has(session.name)
       && !SUPERVISION_DEFAULT_EXCLUDED_DEVELOPMENT_SESSIONS.includes(session.name)
       && !isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '')
@@ -581,6 +583,7 @@ export function describeLimitedProviderFamilies(input: {
     session.parentSession === parent.name
     && session.role !== 'brain'
     && !session.executionCloneMetadata
+    && !isSubSessionPinned(session)
     && !input.exclude.has(session.name)
     && !SUPERVISION_DEFAULT_EXCLUDED_DEVELOPMENT_SESSIONS.includes(session.name)
     && !isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '')

@@ -30,6 +30,7 @@ import {
 import type { SessionRecord } from '../store/session-store.js';
 import { getSession, listSessions } from '../store/session-store.js';
 import { resolvePeerAuditProviderFamily } from './peer-audit-candidates.js';
+import { isSubSessionPinned } from '../../shared/subsession-pin.js';
 import { delegationTargetInputs } from './delegation-admission.js';
 import { startSubSession, stopSubSession, type SubSessionRecord } from './subsession-manager.js';
 import { getActiveServerLink } from './active-server-link.js';
@@ -242,6 +243,7 @@ function matchingChildren(
     session.parentSession === parent.name
     && session.role !== 'brain'
     && !session.executionCloneMetadata
+    && !isSubSessionPinned(session)
     && configMatchesSession(config, session, identityPrompt)
   ));
 }
@@ -402,28 +404,43 @@ async function reapOneIdleAutomaticChild(
   parent: SessionRecord,
   request: SupervisionAutoProvisionRequest,
   deps: Required<Pick<SupervisionAutoProvisionDeps,
-    'now' | 'listSessions' | 'stopSubSession' | 'hasActiveSupervisionLease' | 'idleReapMs'>>,
+    'now' | 'listSessions' | 'getSession' | 'stopSubSession' | 'hasActiveSupervisionLease' | 'idleReapMs'>>,
 ): Promise<void> {
   const cutoff = deps.now() - deps.idleReapMs;
   const excluded = new Set(request.excludeSessionNames ?? []);
   const candidates = deps.listSessions()
     .filter((session) => childConsumesPool(parent, session, request.pool)
       && !excluded.has(session.name)
+      && !isSubSessionPinned(session)
       && session.state === 'idle'
       && session.updatedAt <= cutoff)
     .sort((a, b) => a.updatedAt - b.updatedAt || a.name.localeCompare(b.name));
   let reaped = 0;
   for (const candidate of candidates) {
     if (await deps.hasActiveSupervisionLease(candidate.name)) continue;
+    // Re-read the live record after the async lease check so a session pinned,
+    // replaced, or woken while waiting is never reaped.
+    const latest = deps.getSession(candidate.name);
+    if (!latest
+      || latest.state !== 'idle'
+      || latest.updatedAt > cutoff
+      || isSubSessionPinned(latest)
+      || (candidate.sessionInstanceId && latest.sessionInstanceId && latest.sessionInstanceId !== candidate.sessionInstanceId)) {
+      continue;
+    }
     if (await deps.stopSubSession(candidate.name)) reaped += 1;
     if (reaped >= SUPERVISION_AUTO_PROVISION_MAX_REAPS_PER_ATTEMPT) break;
   }
 }
 
 async function discardHalfMade(
-  deps: Required<Pick<SupervisionAutoProvisionDeps, 'stopSubSession'>>,
+  deps: Required<Pick<SupervisionAutoProvisionDeps, 'getSession' | 'stopSubSession'>>,
   sessionName: string,
+  expectedInstanceId?: string,
 ): Promise<void> {
+  const latest = deps.getSession(sessionName);
+  if (latest && isSubSessionPinned(latest)) return;
+  if (expectedInstanceId && latest?.sessionInstanceId && latest.sessionInstanceId !== expectedInstanceId) return;
   try { await deps.stopSubSession(sessionName); } catch (error) {
     logger.warn({ err: error, sessionName }, 'forced auto-provision: could not remove a half-made session');
   }
@@ -471,7 +488,8 @@ async function provisionConfig(
     }
     const identity = attemptIdentity(request, config);
     const existing = deps.getSession(identity.sessionName);
-    if (existing && (!configMatchesSession(config, existing, request.identityPrompt)
+    if (existing && (isSubSessionPinned(existing)
+      || !configMatchesSession(config, existing, request.identityPrompt)
       || existing.parentSession !== parent.name || existing.role === 'brain'
       || request.excludeSessionNames?.includes(existing.name))) {
       return {
@@ -483,6 +501,8 @@ async function provisionConfig(
         }),
       };
     }
+    const createdByAttempt = !existing;
+    let createdInstanceId: string | undefined;
 
     if (force) {
       // An explicit creation is not pool work: the pool's work-concurrency and spawn gates, and reaping another session to make room,
@@ -557,7 +577,7 @@ async function provisionConfig(
         if (!force && !onDemand) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
         // A launch that threw may still have left a record behind: no failure leaves a half-made session. The slot is released only
         // after it is gone, so a half-made session never makes room for one more.
-        if (force || onDemand) await discardHalfMade(deps, identity.sessionName);
+        if ((force || onDemand) && createdByAttempt) await discardHalfMade(deps, identity.sessionName, createdInstanceId);
         releaseAutoCreatedSlot(identity.sessionName);
         return {
           ok: false,
@@ -572,6 +592,21 @@ async function provisionConfig(
 
     const deadline = deps.now() + deps.readyTimeoutMs;
     do {
+      const latestRecord = deps.getSession(identity.sessionName);
+      if (createdByAttempt && !createdInstanceId && latestRecord?.sessionInstanceId) {
+        createdInstanceId = latestRecord.sessionInstanceId;
+      }
+      if (latestRecord && isSubSessionPinned(latestRecord)) {
+        releaseAutoCreatedSlot(identity.sessionName);
+        return {
+          ok: false,
+          reason: 'identity_collision',
+          evidence: failureEvidence(selectedPool, 'identity_collision', config, {
+            provisionAttemptId: identity.attemptId,
+            createdSessionName: identity.sessionName,
+          }),
+        };
+      }
       const current = readyChildren(deps.listSessions(), parent, config, deps.now(), request.identityPrompt)
         .find((candidate) => candidate.name === identity.sessionName);
       if (current) {
@@ -582,7 +617,7 @@ async function provisionConfig(
           evidence: {
             selectedPool,
             selectedConfig: config,
-            origin: 'spawned',
+            origin: createdByAttempt ? 'spawned' : 'reused',
             provisionAttemptId: identity.attemptId,
             createdSessionName: identity.sessionName,
           },
@@ -592,7 +627,9 @@ async function provisionConfig(
       await deps.wait(SUPERVISION_AUTO_PROVISION_POLL_MS);
     } while (deps.now() <= deadline);
     if (!force && !onDemand) cooldownUntil.set(`${parent.name}\0${request.pool}`, deps.now() + deps.cooldownMs);
-    if (force || onDemand) await discardHalfMade(deps, identity.sessionName);
+    if ((force || onDemand) && createdByAttempt) {
+      await discardHalfMade(deps, identity.sessionName, createdInstanceId);
+    }
     releaseAutoCreatedSlot(identity.sessionName);
     return {
       ok: false,
@@ -751,31 +788,45 @@ export async function createPairSubSession(
   const parent = deps.getSession(request.parentSessionName);
   if (!parent || parent.role !== 'brain') return { ok: false, reason: 'parent_unavailable' };
   const { subId, sessionName } = pairSessionIdentity(request);
-  const discard = async (): Promise<void> => {
+  const discard = async (expectedInstanceId?: string): Promise<void> => {
+    const latest = deps.getSession(sessionName);
+    if (latest && isSubSessionPinned(latest)) return;
+    if (expectedInstanceId && latest?.sessionInstanceId && latest.sessionInstanceId !== expectedInstanceId) return;
     try { await deps.stopSubSession(sessionName); } catch (error) {
       logger.warn({ err: error, sessionName }, 'pair session creation: could not remove a half-made session');
     }
   };
   // The last gate before "created": the record is still in the store and has its runtime, then the server is told. Any miss removes the
-  // session (a session this call did not create is left alone) and reports it, so no caller ever holds a name that is not a live session.
-  const finishLive = async (ready: SessionRecord, created: boolean): Promise<PairSubSessionResult> => {
-    const notLive = pairSessionNotLiveReason(deps.getSession(sessionName) ?? undefined, deps.hasRuntime, deps.hasRuntime);
+  // session (a session this call did not create or that was pinned meanwhile is left alone) and reports it.
+  const finishLive = async (ready: SessionRecord, created: boolean, expectedInstanceId?: string): Promise<PairSubSessionResult> => {
+    const preAnnounce = deps.getSession(sessionName) ?? undefined;
+    if (preAnnounce && isSubSessionPinned(preAnnounce)) {
+      return { ok: false, reason: 'identity_collision', detail: sessionName };
+    }
+    const notLive = pairSessionNotLiveReason(preAnnounce, deps.hasRuntime, deps.hasRuntime);
     if (notLive) {
-      if (created) await discard();
+      if (created) await discard(expectedInstanceId);
       return { ok: false, reason: 'session_not_live', detail: `${sessionName}: ${notLive}` };
     }
     const outcome = await deps.announce(sessionName, subId);
+    const postAnnounce = deps.getSession(sessionName) ?? undefined;
+    if (postAnnounce && isSubSessionPinned(postAnnounce)) {
+      return { ok: false, reason: 'identity_collision', detail: sessionName };
+    }
     if (outcome === 'failed') {
-      if (created) await discard();
+      if (created) await discard(expectedInstanceId);
       return { ok: false, reason: 'announce_failed', detail: sessionName };
     }
-    return { ok: true, target: deps.getSession(sessionName) ?? ready, created, live: true, announced: outcome === 'announced' };
+    return { ok: true, target: postAnnounce ?? ready, created, live: true, announced: outcome === 'announced' };
   };
   const sessions = deps.listSessions();
   const existing = deps.getSession(sessionName);
+  const createdByAttempt = !existing;
+  let createdInstanceId: string | undefined;
   if (existing) {
-    // A retry of the same create: the same pair and role already made this session.
-    if (existing.parentSession !== parent.name || existing.role === 'brain'
+    // A retry of the same create: never adopt, stop, or discard a pinned session.
+    if (isSubSessionPinned(existing)
+      || existing.parentSession !== parent.name || existing.role === 'brain'
       || existing.pairCreatedMetadata?.pairTaskId !== request.metadata.pairTaskId) {
       return { ok: false, reason: 'identity_collision', detail: sessionName };
     }
@@ -815,7 +866,7 @@ export async function createPairSubSession(
       releaseAutoCreatedSlot(sessionName);
     } catch (error) {
       logger.warn({ err: error, parentSessionName: parent.name, sessionName, model: request.config.model }, 'pair session creation: launch failed');
-      await discard();
+      if (createdByAttempt) await discard(createdInstanceId);
       releaseAutoCreatedSlot(sessionName);
       return { ok: false, reason: 'launch_failed', detail: error instanceof Error ? error.message : String(error) };
     }
@@ -823,6 +874,13 @@ export async function createPairSubSession(
   const deadline = deps.now() + deps.readyTimeoutMs;
   do {
     const current = deps.getSession(sessionName);
+    if (createdByAttempt && !createdInstanceId && current?.sessionInstanceId) {
+      createdInstanceId = current.sessionInstanceId;
+    }
+    if (current && isSubSessionPinned(current)) {
+      releaseAutoCreatedSlot(sessionName);
+      return { ok: false, reason: 'identity_collision', detail: sessionName };
+    }
     if (current && sessionIsReady(
       current,
       resolveDelegationTargets(
@@ -830,12 +888,14 @@ export async function createPairSubSession(
         deps.now(),
       ).get(sessionName)?.availability,
     )) {
-      return finishLive(current, !existing);
+      return finishLive(current, createdByAttempt, createdInstanceId);
     }
     if (deps.now() >= deadline) break;
     await deps.wait(SUPERVISION_AUTO_PROVISION_POLL_MS);
   } while (deps.now() <= deadline);
-  await discard();
+  if (createdByAttempt) {
+    await discard(createdInstanceId);
+  }
   return { ok: false, reason: 'readiness_timeout', detail: sessionName };
 }
 

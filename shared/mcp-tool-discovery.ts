@@ -58,7 +58,7 @@ export interface McpToolGroupDefinition {
 export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze([
   Object.freeze({
     id: 'supervision',
-    aliases: Object.freeze(['rename session', 'create session', '改名', '创建会话', 'session_rename', 'session_create']),
+    aliases: Object.freeze(['rename session', 'create session', 'pin session', '改名', '创建会话', '置顶', '不参与pair', 'session_rename', 'session_pin', 'session_create']),
     summary: 'Delegate work, report audits, and operate the supervised task lifecycle.',
     tools: Object.freeze([
       MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE, MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE, MEMORY_MCP_TOOL_NAMES.SEND_LIST_TARGETS,
@@ -75,6 +75,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
       MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
       MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+      MEMORY_MCP_TOOL_NAMES.SESSION_PIN,
       MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
       MEMORY_MCP_TOOL_NAMES.DELEGATION_REPLY,
       MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE,

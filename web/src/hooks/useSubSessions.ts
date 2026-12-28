@@ -47,6 +47,8 @@ import { isValidTransportQueueWireEvent } from '@shared/transport-queue-wire.js'
 import { isActiveTurnFinishedError, resolveTimelineSessionStatePatch } from '../session-live-status.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
 import { SESSION_CONTROL_RPC_MSG } from '@shared/session-mcp-control.js';
+import { SUBSESSION_PIN_WIRE_MSG, isSubSessionPinned, patchTransportConfigPinned } from '@shared/subsession-pin.js';
+import { applySubSessionPinWireUpdate, createIncognitoPinAckWaiter, persistSubSessionPinChange, resolveIncognitoPinAck, rollbackSubSessionPinOnly, type IncognitoPinAckWaiterMap, type PersistSubSessionPinResult, type SubSessionPinWireUpdate } from '../subsession-pin-sync.js';
 import { SESSION_INCOGNITO_UNSUPPORTED } from '@shared/session-incognito-types.js';
 import { forgetIncognitoTimelineSessions, registerIncognitoTimelineSession } from './useTimeline.js';
 
@@ -102,8 +104,12 @@ export function mergeLoadedSubSession(s: SubSessionData, existing?: SubSession):
   };
   if (!existing) return base;
   const preserveCodexDisplay = isQuotaPreservingSubSessionType(base.type);
+  const existingCfgVer = normalizeTransportConfigVersion(existing.transportConfigVersion);
+  const incomingCfgVer = normalizeTransportConfigVersion(s.transportConfigVersion);
+  const keepNewerConfig = existingCfgVer !== undefined && (incomingCfgVer === undefined || incomingCfgVer < existingCfgVer);
   return {
     ...base,
+    ...(keepNewerConfig ? { transportConfig: existing.transportConfig ?? null, transportConfigVersion: existingCfgVer } : {}),
     state: existing.state !== 'unknown' ? existing.state : base.state,
     ...(existing.activityGeneration !== undefined ? { activityGeneration: existing.activityGeneration } : {}),
     ...(existing.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: existing.authoritativeIdleAt } : {}),
@@ -205,6 +211,7 @@ export function useSubSessions(
   disableHttpLoad = false,
   onCreateError?: (message: string) => void,
   externalRelayOrigin: string | null = null,
+  onSubSessionPinUpdated?: (update: SubSessionPinWireUpdate) => void,
 ) {
   const normalizedRelayOrigin = externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null;
   const cacheScopeKeyFor = useCallback((sid: string, relayOrigin: string | null = normalizedRelayOrigin): string => (
@@ -264,6 +271,10 @@ export function useSubSessions(
   disableHttpLoadRef.current = disableHttpLoad;
   const onCreateErrorRef = useRef(onCreateError);
   onCreateErrorRef.current = onCreateError;
+  const onSubSessionPinUpdatedRef = useRef(onSubSessionPinUpdated);
+  onSubSessionPinUpdatedRef.current = onSubSessionPinUpdated;
+  const pinOpSeqRef = useRef<Map<string, number>>(new Map());
+  const pendingIncognitoPinAcksRef = useRef<IncognitoPinAckWaiterMap>(new Map());
   const prevDisableHttpLoadRef = useRef(disableHttpLoad);
   const prevScopeInputsRef = useRef<{ serverId: string | null; relayOrigin: string | null; connected: boolean; disableHttpLoad: boolean }>({
     serverId,
@@ -822,6 +833,21 @@ export function useSubSessions(
         return;
       }
 
+      if (msg.type === SUBSESSION_PIN_WIRE_MSG.UPDATED) {
+        let update: SubSessionPinWireUpdate | null = null;
+        let committedId = '';
+        setSubSessions((prev) => {
+          const applied = applySubSessionPinWireUpdate(prev, msg as Record<string, unknown>, mergeWireSubSessionTransportConfig);
+          update = applied.update;
+          if (applied.committedId) committedId = applied.committedId;
+          return applied.next as SubSession[];
+        });
+        if (committedId) pinOpSeqRef.current.set(committedId, (pinOpSeqRef.current.get(committedId) ?? 0) + 1);
+        resolveIncognitoPinAck(pendingIncognitoPinAcksRef.current, update);
+        if (update) onSubSessionPinUpdatedRef.current?.(update);
+        return;
+      }
+
       // Sub-session removed by daemon (stopped/cleaned up server-side)
       if (msg.type === 'subsession.removed') {
         const m = msg as { id?: unknown; sessionName?: unknown };
@@ -1256,27 +1282,8 @@ export function useSubSessions(
       if (requestWs.targetsServer && !requestWs.targetsServer(requestServerId)) {
         return sub;
       }
-      // Ask daemon to start it — transport providers may need extra fields
-      // ALL transport agent types (qwen/openclaw/copilot-sdk/cursor-headless/
-      // claude-code-sdk/codex-sdk) need the full subsession.start message so the
-      // daemon receives transport fields (requestedModel, thinking/effort,
-      // transportConfig, ccSessionId, etc.). Previously only qwen/openclaw used ws.send;
-      // copilot-sdk/cursor-headless fell through to subSessionStart which omits those
-      // fields, causing chat subscriptions to appear "stuck" (no model → no response).
-      // Use `isTransportSessionAgentType(type)` as the primary guard (not && extra)
-      // so that copilot/cursor work even when extra is falsy.
-      if (isTransportSessionAgentType(type)) {
-        requestWs.send({
-          type: 'subsession.start',
-          id: sub.id,
-          sessionType: type,
-          cwd,
-          ccSessionId,
-          parentSession: effectiveParentSession,
-          ...(wsExtras ?? {}),
-        });
-      } else if (extra?.ccPreset || extra?.ccInitPrompt) {
-        // Plain claude-code with preset — no transport provider but has CC extras
+      // Send full subsession.start for transport agents or process agents with CC/transportConfig extras.
+      if (isTransportSessionAgentType(type) || extra?.ccPreset || extra?.ccInitPrompt || extra?.transportConfig) {
         requestWs.send({
           type: 'subsession.start',
           id: sub.id,
@@ -1363,6 +1370,28 @@ export function useSubSessions(
       s.id === id ? { ...s, label } : s,
     ), targetServerId);
   }, [serverId, subSessions, ws, setSubSessions]);
+
+  const setSubSessionPinned = useCallback(async (id: string, pinned: boolean): Promise<PersistSubSessionPinResult> => {
+    const targetServerId = serverId;
+    if (!targetServerId) return { ok: false, confirmed: false, error: 'no_server' };
+    const sub = rawSubSessionsSnapshotRef.current.find((s) => s.id === id || s.sessionName === id);
+    if (!sub) return { ok: false, confirmed: false, error: 'session_not_found' };
+    const opSeq = (pinOpSeqRef.current.get(sub.id) ?? 0) + 1;
+    pinOpSeqRef.current.set(sub.id, opSeq);
+    const opEpoch = scopeEpochRef.current;
+    const prevPinned = isSubSessionPinned(sub);
+    const baseVersion = normalizeTransportConfigVersion(sub.transportConfigVersion);
+    setSubSessions((prev) => prev.map((s) => (s.id === sub.id ? { ...s, transportConfig: patchTransportConfigPinned(s.transportConfig, pinned) ?? null } : s)), targetServerId);
+    const waitForIncognitoAck = sub.incognito ? createIncognitoPinAckWaiter(pendingIncognitoPinAcksRef.current, { subId: sub.id, sessionName: sub.sessionName, expectedPinned: pinned }) : undefined;
+    const res = await persistSubSessionPinChange({ serverId: targetServerId, sub, pinned, relayOrigin: relayOriginRef.current, ws, waitForIncognitoAck });
+    if (res.ok && res.confirmed && !sub.incognito && opEpoch === scopeEpochRef.current && res.transportConfig !== undefined) {
+      setSubSessions((prev) => prev.map((s) => (s.id === sub.id ? { ...s, ...mergeWireSubSessionTransportConfig(s, res) } : s)), targetServerId);
+    } else if ((!res.ok || !res.confirmed) && opEpoch === scopeEpochRef.current) {
+      setSubSessions((prev) => rollbackSubSessionPinOnly(prev, { subId: sub.id, expectedInstanceId: sub.sessionInstanceId, opSeq, latestOpSeq: pinOpSeqRef.current.get(sub.id), baseVersion, prevPinned }) as SubSession[], targetServerId);
+      if (!res.ok && res.error && res.error !== 'ws_unavailable') onCreateErrorRef.current?.(i18next.t('session.pin_save_failed', { error: res.error }));
+    }
+    return res;
+  }, [serverId, ws, setSubSessions]);
 
   /** Update local state for a sub-session (does NOT write to DB — caller handles that). */
   const updateLocal = useCallback((
@@ -1465,5 +1494,5 @@ export function useSubSessions(
     [],
   );
 
-  return { subSessions: effectiveSubSessions, visibleSubSessions, loadedServerId: effectiveLoadedServerId, loadedRelayOrigin, authoritativeLoadedServerId, create, close, restart, rename, updateLocal, hydrateShared, seedServerSnapshot, getSnapshotById };
+  return { subSessions: effectiveSubSessions, visibleSubSessions, loadedServerId: effectiveLoadedServerId, loadedRelayOrigin, authoritativeLoadedServerId, create, close, restart, rename, setSubSessionPinned, updateLocal, hydrateShared, seedServerSnapshot, getSnapshotById };
 }

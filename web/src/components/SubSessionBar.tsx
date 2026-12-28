@@ -153,6 +153,7 @@ interface CollapsedSubSessionButtonProps {
   onEntryDragEnd: (id: string, event: JSX.TargetedDragEvent<HTMLButtonElement>) => void;
   onContextMenu: (id: string, event: JSX.TargetedMouseEvent<HTMLElement>) => void;
   pinned: boolean;
+  pinExcludesPairs?: boolean;
   t: (key: string, vars?: Record<string, unknown>) => string;
 }
 
@@ -183,6 +184,7 @@ interface Props {
   onRestart: (id: string) => void;
   onRenameSubSession?: (id: string, label: string | null) => void;
   pinnedSubSessionIds?: ReadonlySet<string>;
+  pinExcludesPairs?: boolean;
   onToggleSubSessionPin?: (id: string) => void;
   onNew?: () => void;
   onViewDiscussions?: () => void;
@@ -450,7 +452,7 @@ export function selectPrioritizedExpandedSessions(
   return { cardSessions, overflowSessions };
 }
 
-function CollapsedSubSessionButtonImpl({ sub, accentColor, sequenceNumber, isOpen, isFocused, idleFlashToken, usage, sharedState, inP2p, draggable, onEntryPointerDown, onEntryTouchStart, onEntryClick, onEntryDoubleClick, onEntryDragStart, onEntryDragOver, onEntryDragEnd, onContextMenu, pinned, t, detectedModel, orientation = 'horizontal', extraClass }: CollapsedSubSessionButtonProps) {
+function CollapsedSubSessionButtonImpl({ sub, accentColor, sequenceNumber, isOpen, isFocused, idleFlashToken, usage, sharedState, inP2p, draggable, onEntryPointerDown, onEntryTouchStart, onEntryClick, onEntryDoubleClick, onEntryDragStart, onEntryDragOver, onEntryDragEnd, onContextMenu, pinned, pinExcludesPairs = false, t, detectedModel, orientation = 'horizontal', extraClass }: CollapsedSubSessionButtonProps) {
   const activeIdleFlashToken = useIdleFlashPlayback(idleFlashToken);
   const agentTag = sub.type === 'shell' ? (sub.shellBin?.split(/[/\\]/).pop() ?? 'shell') : sub.type;
   const label = sub.label ? `${formatLabel(sub.label)} · ${agentTag}` : agentTag;
@@ -470,10 +472,15 @@ function CollapsedSubSessionButtonImpl({ sub, accentColor, sequenceNumber, isOpe
   }
 
   const p2pTagLabel = inP2p ? t('session.p2p_tag') : '';
+  const pinnedText = pinExcludesPairs
+    ? t('session.pinned_excludes_pairs', { defaultValue: 'Pinned (excluded from Task Pairs)' })
+    : t('session.pinned', { defaultValue: 'Pinned' });
+  const pinnedLabel = pinned ? pinnedText : '';
   const buttonTitle = label
     + (modelTitle ? ` · ${modelTitle}` : '')
     + (ctxPct > 0 ? ` · ctx ${ctxPct.toFixed(0)}%` : '')
-    + (p2pTagLabel ? ` · ${p2pTagLabel}` : '');
+    + (p2pTagLabel ? ` · ${p2pTagLabel}` : '')
+    + (pinnedLabel ? ` · ${pinnedLabel}` : '');
 
   return (
     <button
@@ -521,7 +528,15 @@ function CollapsedSubSessionButtonImpl({ sub, accentColor, sequenceNumber, isOpe
           )}
         </span>
       )}
-      {pinned && <span class="subsession-card-pin" aria-label={t('session.pinned', { defaultValue: 'Pinned' })}>📌</span>}
+      {pinned && (
+        <span
+          class="subsession-card-pin"
+          aria-label={pinnedText}
+          title={pinnedText}
+        >
+          📌
+        </span>
+      )}
       {ctxPct > 0 && (
         <span class="subsession-card-ctx" style={{ width: '100%' }}>
           <span class="subsession-card-ctx-fill" style={{ width: `${ctxPct}%` }} />
@@ -567,6 +582,7 @@ const CollapsedSubSessionButton = memo(CollapsedSubSessionButtonImpl, (prev, nex
   && prev.onEntryDragEnd === next.onEntryDragEnd
   && prev.onContextMenu === next.onContextMenu
   && prev.pinned === next.pinned
+  && prev.pinExcludesPairs === next.pinExcludesPairs
   && prev.t === next.t
   && prev.detectedModel === next.detectedModel
   && prev.orientation === next.orientation
@@ -908,7 +924,7 @@ function DaemonStatsModal({
   );
 }
 
-export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, externalRelayOrigin: externalRelayOriginProp, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
+export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, pinExcludesPairs = false, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, externalRelayOrigin: externalRelayOriginProp, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const activeDiscussions = useMemo(
     () => (nonDevActiveDiscussions ?? discussions).filter(isBarActiveDiscussion),
@@ -1893,6 +1909,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       onEntryDragEnd={handleCollapsedEntryDragEnd}
       onContextMenu={handleSubSessionContextMenu}
       pinned={!!pinnedSubSessionIds?.has(sub.id) || !!pinnedSubSessionIds?.has(sub.sessionName)}
+      pinExcludesPairs={pinExcludesPairs}
       t={t}
     />
   ));
@@ -2646,6 +2663,11 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                 role="menuitem"
                 class="session-action-menu-item"
                 data-testid="subsession-context-pin"
+                title={pinExcludesPairs
+                  ? (isContextPinned
+                    ? t('session.unpin_allows_pairs_hint', { defaultValue: 'Unpin and allow Task Pair participation' })
+                    : t('session.pin_excludes_pairs_hint', { defaultValue: 'Pin to front and exclude from Task Pairs' }))
+                  : (isContextPinned ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin'))}
                 onClick={() => {
                   onToggleSubSessionPin(contextSubSession.id);
                   closeSubSessionContextMenu();

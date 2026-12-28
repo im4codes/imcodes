@@ -928,7 +928,7 @@ serverRoutes.get('/', requireAuth({ refuseDaemonCredential: true }), async (c) =
     nowMs,
   );
 
-  const servers = dbServers.map((s) => {
+  const servers = await Promise.all(dbServers.map(async (s) => {
     let lastHeartbeatAt = effectivePresenceById.get(s.id)?.lastHeartbeatAt ?? s.last_heartbeat_at;
     if (s.status !== 'offline') {
       const bridge = WsBridge.find(s.id);
@@ -940,6 +940,7 @@ serverRoutes.get('/', requireAuth({ refuseDaemonCredential: true }), async (c) =
       }
     }
     const isOwner = s.user_id === userId;
+    const memberRole = isOwner ? 'owner' : await resolveServerMembershipRole(c.env.DB, s.id, userId);
     const remark = sanitizeServerRemarkForRead(s.remark);
     return {
       id: s.id,
@@ -951,6 +952,7 @@ serverRoutes.get('/', requireAuth({ refuseDaemonCredential: true }), async (c) =
       latestDaemonVersion: process.env.APP_VERSION ?? null,
       createdAt: s.created_at,
       isOwner,
+      memberRole,
       blockMyPrivateDevices: blockedServerIds.has(s.id),
       ...(isOwner
         ? {
@@ -967,7 +969,7 @@ serverRoutes.get('/', requireAuth({ refuseDaemonCredential: true }), async (c) =
           }
         : {}),
     };
-  });
+  }));
 
   return c.json({ servers });
 });

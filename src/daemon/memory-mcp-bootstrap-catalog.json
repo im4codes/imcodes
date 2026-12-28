@@ -3992,6 +3992,31 @@
       }
     },
     {
+      "name": "session_pin",
+      "description": "Pin/unpin a sub-session (pinned excludes from Task Pairs, keeps normal chat). Brain: project sub-session; sub-session: self.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "pinned": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pinned"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "session_create",
       "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).",
       "inputSchema": {

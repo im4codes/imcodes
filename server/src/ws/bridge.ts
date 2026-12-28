@@ -53,6 +53,13 @@ import { ACCOUNT_WS_CLOSE_CODE, USER_STATUS, isUserStatusActive, userStatusDenia
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { applyCronExecutionResult } from '../cron/execution-result.js';
 import {
+  clearPendingIncognitoPinsForHost,
+  handleBrowserIncognitoTransportConfigUpdate,
+  handleDaemonSubSessionPinAck,
+  handleDaemonSubSessionPinSync,
+  type PendingIncognitoPin,
+} from './subsession-pin-sync.js';
+import {
   CONTROLLED_NODE_ACK_SERVER_URLS_FIELD,
   CONTROLLED_NODE_PUBLIC_URLS_ENV,
   parseControlledNodePublicUrls,
@@ -5150,6 +5157,8 @@ export class WsBridge {
     clientRequestId?: string;
     timer: ReturnType<typeof setTimeout>;
   }>();
+  /** Pending incognito pin ACKs scoped strictly to this bridge instance and daemon generation. */
+  private pendingIncognitoPins = new Map<string, PendingIncognitoPin>();
 
   // ── Command ack reliability (see shared/ack-protocol.ts) ────────────────
   /** commandId → inflight state; sticky-pod makes this authoritative per daemon. */
@@ -8600,6 +8609,7 @@ export class WsBridge {
         clearTimeout(pending.timer);
       }
       this.pendingTerminalReplayRequests.clear();
+      clearPendingIncognitoPinsForHost(this.subSessionPinSyncHost(), 'daemon_disconnected', replacedGeneration);
       defaultPortForwardRouter.onDaemonDisconnected(this.serverId, replacedGeneration);
       revokeAllTurnAuthorityGrantsForServer(this.serverId);
       const oldWs = this.daemonWs;
@@ -10575,6 +10585,7 @@ export class WsBridge {
         clearTimeout(pending.timer);
       }
       this.pendingTerminalReplayRequests.clear();
+        clearPendingIncognitoPinsForHost(this.subSessionPinSyncHost(), 'daemon_disconnected', connectionGeneration);
         this.rejectAllPendingMemorySourcesRequests('daemon_disconnected');
         this.rejectAllPendingHttpTimelineRequests('daemon_disconnected');
         this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
@@ -10720,6 +10731,7 @@ export class WsBridge {
       if (this.daemonWs !== ws || this.daemonGeneration !== connectionGeneration) return;
       logger.error({ serverId: this.serverId, err }, 'Daemon WS error');
       this.rejectAllPendingFileTransfers('daemon_error');
+      clearPendingIncognitoPinsForHost(this.subSessionPinSyncHost(), 'daemon_error', connectionGeneration);
       this.rejectAllPendingMemorySourcesRequests('daemon_error');
       this.rejectAllPendingHttpTimelineRequests('daemon_error');
       this.rejectAllPendingAgyBankedResetsRequests(AGY_BANKED_RESETS_ERROR.OFFLINE);
@@ -11946,6 +11958,11 @@ export class WsBridge {
       }
       if (msg.type === SUPERVISION_TASK_CONSOLE_MSG.SUBSCRIBE || msg.type === SUPERVISION_TASK_CONSOLE_MSG.UNSUBSCRIBE) {
         this.trackBrowserConsoleSubscription(ws, msg);
+      }
+      if (handleBrowserIncognitoTransportConfigUpdate(this.subSessionPinSyncHost(), msg, {
+        isShareActor: Boolean(this.browserShareStates.get(ws)),
+      })) {
+        return;
       }
       if (browserMessageType === 'subsession.start' && msg.incognito === true && typeof msg.id === 'string' && msg.id) {
         const agentType = typeof msg.sessionType === 'string' && msg.sessionType ? msg.sessionType : undefined;
@@ -15948,6 +15965,10 @@ export class WsBridge {
           }
         },
       ).catch((e) => logger.error({ err: e, count: eligibleItems.length, type }, 'Failed to sync sub-sessions to DB'));
+      return;
+    }
+    if (handleDaemonSubSessionPinSync(this.subSessionPinSyncHost(), msg)
+      || handleDaemonSubSessionPinAck(this.subSessionPinSyncHost(), msg)) {
       return;
     }
     if (type === SESSION_CONTROL_RPC_MSG.RELABEL_SYNC) {
@@ -20602,6 +20623,7 @@ export class WsBridge {
         clearTimeout(pending.timer);
       }
       this.pendingTerminalReplayRequests.clear();
+      clearPendingIncognitoPinsForHost(this.subSessionPinSyncHost(), 'daemon_disconnected', closingGeneration);
       this.daemonWs = null;
       this.authenticated = false;
       this.taskPairEngineEnvDisabled = false;
@@ -24725,6 +24747,43 @@ export class WsBridge {
     return this.machineConfigRequests.request(frame.requestId, timeoutMs, () => {
       this.daemonWs!.send(JSON.stringify(frame));
     });
+  }
+
+  private subSessionPinSyncHost() {
+    return {
+      db: this.db,
+      serverId: this.serverId,
+      daemonNodeRole: this.daemonNodeRole,
+      daemonGeneration: this.daemonGeneration,
+      pendingIncognitoPins: this.pendingIncognitoPins,
+      incognitoSessions: this.incognitoSessions,
+      incognitoSubSessionMetadata: this.incognitoSubSessionMetadata,
+      runSerializedSessionDbMutation: <T>(sessionName: string, fn: () => Promise<T>) => this.runSerializedSessionDbMutation(sessionName, fn),
+      sendToDaemon: (payload: string) => this.sendToDaemon(payload),
+      sendToDaemonDirect: (payload: string) => this.sendToDaemonDirect(payload),
+      broadcastToBrowsers: (payload: string) => this.broadcastToBrowsers(payload),
+    };
+  }
+
+  /**
+   * Send immediately ONLY when the daemon WS is open and authenticated.
+   * Never pushes into `this.queue` (prevents offline replay of failed incognito pins).
+   */
+  public sendToDaemonDirect(message: string): boolean {
+    if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      this.daemonWs.send(this.adaptOutgoingDaemonMessage(message));
+      return true;
+    } catch (err) {
+      logger.error({ serverId: this.serverId, err }, 'Failed direct send to daemon');
+      return false;
+    }
+  }
+
+  public broadcastSubSessionPinUpdated(payload: Record<string, unknown>): void {
+    this.broadcastToBrowsers(JSON.stringify(payload));
   }
 
   private runSerializedSessionDbMutation<T>(sessionName: string, fn: () => Promise<T>): Promise<T> {

@@ -82,6 +82,7 @@ import {
   MEMORY_MCP_SESSION_RESTART_BATCH_HOOK_PATH,
   MEMORY_MCP_SESSION_CLOSE_HOOK_PATH,
   MEMORY_MCP_SESSION_RENAME_HOOK_PATH,
+  MEMORY_MCP_SESSION_PIN_HOOK_PATH,
   MEMORY_MCP_SESSION_CREATE_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH,
@@ -1165,6 +1166,24 @@ export function mergeDefaultToolDeps(
       } catch (hookError) {
         if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
           throw new Error('this daemon does not support session_rename; upgrade the daemon');
+        }
+        throw hookError;
+      }
+    }),
+    setSubSessionPin: toolDeps.setSubSessionPin ?? (async (request) => {
+      const port = await resolveHookPort();
+      if (!port) throw new Error('daemon session pin control is unavailable');
+      if (!caller.sessionName) throw new Error('session_pin requires a scoped caller');
+      try {
+        const response = await postHookSend(port, {
+          from: caller.sessionName,
+          ...(request.target ? { target: request.target } : {}),
+          pinned: request.pinned,
+        }, MEMORY_MCP_SESSION_PIN_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
+        return response as unknown as import('../../shared/subsession-pin.js').SubSessionPinResponse;
+      } catch (hookError) {
+        if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
+          throw new Error('this daemon does not support session_pin; upgrade the daemon');
         }
         throw hookError;
       }

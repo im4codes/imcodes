@@ -21,6 +21,7 @@ import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
 import { DELEGATION_AVAILABILITY, type DelegationTargetAvailability } from '../../shared/delegation-availability.js';
+import { isSubSessionPinned } from '../../shared/subsession-pin.js';
 import type { SupervisionAuditDegradedReason } from '../../shared/supervision-execution-pool.js';
 
 const UNKNOWN_DIMENSION = PEER_AUDIT_UNKNOWN_IDENTITY;
@@ -227,6 +228,9 @@ export function resolvePeerAuditCandidate(
   if (target.parentSession !== owningMain.name || target.role === 'brain') {
     return { ok: true, owningMain, audited, candidate: ineligible(target, PEER_AUDIT_CANDIDATE_REASONS.NOT_DIRECT_CHILD, metadata) };
   }
+  if (isSubSessionPinned(target)) {
+    return { ok: true, owningMain, audited, candidate: ineligible(target, PEER_AUDIT_CANDIDATE_REASONS.NOT_DIRECT_CHILD, metadata) };
+  }
   if (!target.sessionInstanceId || !target.runtimeEpoch) {
     return { ok: true, owningMain, audited, candidate: ineligible(target, PEER_AUDIT_CANDIDATE_REASONS.UNKNOWN_IDENTITY, metadata) };
   }
@@ -303,7 +307,8 @@ export function resolvePeerAuditCandidateList(
     .filter((session) => session.name !== audited.name
       && session.parentSession === owningMain.name
       && session.role !== 'brain'
-      && !session.executionCloneMetadata)
+      && !session.executionCloneMetadata
+      && !isSubSessionPinned(session))
     .map((session) => resolvePeerAuditCandidate({
       auditedSessionName: audited.name,
       targetSessionName: session.name,
@@ -409,6 +414,7 @@ function automaticAuditTransportCandidates(
     && target.parentSession === owningMain.name
     && target.role !== 'brain'
     && !target.executionCloneMetadata
+    && !isSubSessionPinned(target)
     && Boolean(target.sessionInstanceId?.trim())
     && Boolean(target.runtimeEpoch?.trim())
     && (target.runtimeType ?? getSessionRuntimeType(target.agentType)) === 'transport'
