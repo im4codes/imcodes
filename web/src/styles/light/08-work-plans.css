@@ -19,6 +19,12 @@ html[data-theme="light"] .work-reports-tab-btn.is-active {
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
+html[data-theme="light"] .work-reports-header-create-btn {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
 html[data-theme="light"] .work-report-plan-link-pill {
   background: #ede9fe;
   border-color: rgba(109, 40, 217, 0.35);

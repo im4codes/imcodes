@@ -38,6 +38,10 @@ import {
   type WorkPlanPendingRetry,
 } from './WorkPlanDetailDrawer.js';
 import { WorkPlanEditorModal } from './WorkPlanEditorModal.js';
+import {
+  formatWorkReportOriginLabel,
+  formatWorkReportSourceFilterOption,
+} from '../util/work-report-origin.js';
 
 export interface WorkPlansViewProps {
   availableSessions?: WorkPlanSessionOption[];
@@ -45,6 +49,8 @@ export interface WorkPlansViewProps {
   openPlanRequest?: { planId: string; seq: number } | null;
   onConsumeOpenPlanRequest?: (seq: number) => void;
   externalRefreshTick?: number;
+  createPlanTriggerSeq?: number;
+  showInlineCreateButton?: boolean;
   reportDrawerOpen?: boolean;
   onProposedCountChange?: (count: number) => void;
   onOpenReport: (report: WorkReportRecord) => void;
@@ -94,6 +100,8 @@ export function WorkPlansView({
   openPlanRequest = null,
   onConsumeOpenPlanRequest,
   externalRefreshTick = 0,
+  createPlanTriggerSeq = 0,
+  showInlineCreateButton = false,
   reportDrawerOpen = false,
   onProposedCountChange,
   onOpenReport,
@@ -114,6 +122,7 @@ export function WorkPlansView({
   const [cadenceFilter, setCadenceFilter] = useState<WorkPlanCadence | ''>('');
   const [projectName, setProjectName] = useState('');
   const [starredOnly, setStarredOnly] = useState(false);
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [page, setPage] = useState(1);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -186,6 +195,13 @@ export function WorkPlansView({
   useEffect(() => {
     onDrawerOpenChange?.(Boolean(selectedPlan) || editorState.open);
   }, [editorState.open, onDrawerOpenChange, selectedPlan]);
+
+  const lastCreateTriggerRef = useRef(createPlanTriggerSeq);
+  useEffect(() => {
+    if (createPlanTriggerSeq === lastCreateTriggerRef.current) return;
+    lastCreateTriggerRef.current = createPlanTriggerSeq;
+    setEditorState({ open: true, mode: 'create', plan: null });
+  }, [createPlanTriggerSeq]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -584,6 +600,10 @@ export function WorkPlansView({
     || projectName
     || starredOnly,
   );
+  const collapsibleFilterCount = Number(Boolean(statusFilter || draftOrPausedOnly))
+    + Number(Boolean(cadenceFilter))
+    + Number(Boolean(projectName))
+    + Number(starredOnly);
 
   const clearFilters = () => {
     setSearchInput('');
@@ -600,368 +620,424 @@ export function WorkPlansView({
 
   return (
     <div class="work-plans-panel" data-testid="work-plans-view">
-      {groups.length > 0 && (
-        <div class="work-reports-scope-bar" data-testid="work-plans-scope-bar" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === WORK_REPORT_VIEW_SCOPES.MINE}
-            data-testid="work-plans-scope-mine"
-            class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.MINE ? ' is-active' : ''}`}
-            onClick={() => {
-              setScope(WORK_REPORT_VIEW_SCOPES.MINE);
-              setSelectedGroupId('');
-              setPage(1);
-            }}
-          >
-            {t('workPlans.scopeMine')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === WORK_REPORT_VIEW_SCOPES.ALL}
-            data-testid="work-plans-scope-all"
-            class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.ALL ? ' is-active' : ''}`}
-            onClick={() => {
-              setScope(WORK_REPORT_VIEW_SCOPES.ALL);
-              setSelectedGroupId('');
-              setPage(1);
-            }}
-          >
-            {t('workReports.scopeAll')}
-          </button>
-          {groups.map((g) => (
+      <div class="work-reports-content" data-testid="work-plans-scroll-container">
+        {groups.length > 0 && (
+          <div class="work-reports-scope-bar" data-testid="work-plans-scope-bar" role="tablist">
             <button
-              key={g.groupId}
               type="button"
               role="tab"
-              aria-selected={scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId}
-              data-testid={`work-plans-scope-group-${g.groupId}`}
-              class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId ? ' is-active' : ''}`}
+              aria-selected={scope === WORK_REPORT_VIEW_SCOPES.MINE}
+              data-testid="work-plans-scope-mine"
+              class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.MINE ? ' is-active' : ''}`}
               onClick={() => {
-                setScope(WORK_REPORT_VIEW_SCOPES.GROUP);
-                setSelectedGroupId(g.groupId);
+                setScope(WORK_REPORT_VIEW_SCOPES.MINE);
+                setSelectedGroupId('');
                 setPage(1);
               }}
             >
-              <span>{g.groupName}</span>
-              <span class="work-reports-scope-count">{g.count}</span>
+              {t('workPlans.scopeMine')}
             </button>
-          ))}
-        </div>
-      )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scope === WORK_REPORT_VIEW_SCOPES.ALL}
+              data-testid="work-plans-scope-all"
+              class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.ALL ? ' is-active' : ''}`}
+              onClick={() => {
+                setScope(WORK_REPORT_VIEW_SCOPES.ALL);
+                setSelectedGroupId('');
+                setPage(1);
+              }}
+            >
+              {t('workReports.scopeAll')}
+            </button>
+            {groups.map((g) => (
+              <button
+                key={g.groupId}
+                type="button"
+                role="tab"
+                aria-selected={scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId}
+                data-testid={`work-plans-scope-group-${g.groupId}`}
+                class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId ? ' is-active' : ''}`}
+                onClick={() => {
+                  setScope(WORK_REPORT_VIEW_SCOPES.GROUP);
+                  setSelectedGroupId(g.groupId);
+                  setPage(1);
+                }}
+              >
+                <span>{g.groupName}</span>
+                <span class="work-reports-scope-count">{g.count}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
-      <div class="work-plan-kpi-grid" data-testid="work-plans-kpi-grid">
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-warning${!draftOrPausedOnly && statusFilter === WORK_PLAN_STATUSES.PROPOSED ? ' is-active' : ''}`}
-          data-testid="work-plans-kpi-proposed"
-          onClick={() => toggleKpi('proposed')}
-        >
-          <span class="work-reports-kpi-label">{t('workPlans.kpiProposed')}</span>
-          <strong class="work-reports-kpi-value">{counts.proposed}</strong>
-        </button>
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-accent${!draftOrPausedOnly && statusFilter === WORK_PLAN_STATUSES.ACTIVE ? ' is-active' : ''}`}
-          data-testid="work-plans-kpi-active"
-          onClick={() => toggleKpi('active')}
-        >
-          <span class="work-reports-kpi-label">{t('workPlans.kpiActive')}</span>
-          <strong class="work-reports-kpi-value">{counts.active}</strong>
-        </button>
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-positive${!draftOrPausedOnly && statusFilter === WORK_PLAN_STATUSES.COMPLETED ? ' is-active' : ''}`}
-          data-testid="work-plans-kpi-completed"
-          onClick={() => toggleKpi('completed')}
-        >
-          <span class="work-reports-kpi-label">{t('workPlans.kpiCompleted')}</span>
-          <strong class="work-reports-kpi-value">{counts.completed}</strong>
-        </button>
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-danger${draftOrPausedOnly ? ' is-active' : ''}`}
-          data-testid="work-plans-kpi-draftPaused"
-          onClick={() => toggleKpi('draftOrPaused')}
-        >
-          <span class="work-reports-kpi-label">{t('workPlans.kpiDraftOrPaused')}</span>
-          <strong class="work-reports-kpi-value">{counts.draft + counts.paused}</strong>
-        </button>
-      </div>
-
-      <div class="work-reports-filter-bar" data-testid="work-plans-filter-bar">
-        <button
-          type="button"
-          class="work-report-btn is-primary"
-          data-testid="work-plans-create-btn"
-          onClick={() => setEditorState({ open: true, mode: 'create', plan: null })}
-        >
-          + {t('workPlans.newPlan')}
-        </button>
-        <input
-          type="search"
-          class="work-reports-search"
-          data-testid="work-plans-search"
-          placeholder={t('workPlans.searchPlaceholder')}
-          value={searchInput}
-          onInput={(e) => setSearchInput((e.currentTarget as HTMLInputElement).value)}
-        />
-        <select
-          class="work-reports-select"
-          data-testid="work-plans-status-select"
-          aria-label={t('workPlans.fieldStatus')}
-          value={draftOrPausedOnly ? '' : statusFilter}
-          onChange={(e) => {
-            setDraftOrPausedOnly(false);
-            setStatusFilter((e.currentTarget as HTMLSelectElement).value as WorkPlanStatus | '');
-            setPage(1);
-          }}
-        >
-          <option value="">{t('workPlans.allStatuses')}</option>
-          {WORK_PLAN_STATUS_LIST.map((st) => (
-            <option key={st} value={st}>{t(`workPlans.status_${st}`)}</option>
-          ))}
-        </select>
-        <select
-          class="work-reports-select"
-          data-testid="work-plans-cadence-select"
-          aria-label={t('workPlans.fieldCadence')}
-          value={cadenceFilter}
-          onChange={(e) => {
-            setCadenceFilter((e.currentTarget as HTMLSelectElement).value as WorkPlanCadence | '');
-            setPage(1);
-          }}
-        >
-          <option value="">{t('workPlans.allCadences')}</option>
-          {WORK_PLAN_CADENCE_LIST.map((cad) => (
-            <option key={cad} value={cad}>{t(`workPlans.cadence_${cad}`)}</option>
-          ))}
-        </select>
-        <select
-          class="work-reports-select"
-          data-testid="work-plans-project-select"
-          aria-label={t('workReports.filterProject')}
-          value={projectName}
-          onChange={(e) => {
-            setProjectName((e.currentTarget as HTMLSelectElement).value);
-            setPage(1);
-          }}
-        >
-          <option value="">{t('workReports.allProjects')}</option>
-          {counts.byProject.map((p) => (
-            <option key={p.projectName} value={p.projectName}>
-              {p.projectName} ({p.count})
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          class={`work-report-btn${starredOnly ? ' is-starred' : ''}`}
-          data-testid="work-plans-starred-toggle"
-          onClick={() => {
-            setStarredOnly((prev) => !prev);
-            setPage(1);
-          }}
-        >
-          {starredOnly ? '★' : '☆'} {t('workReports.starredOnly')}
-        </button>
-        {hasActiveFilters && (
+        <div class="work-plan-kpi-grid" data-testid="work-plans-kpi-grid">
           <button
             type="button"
-            class="work-report-btn"
-            data-testid="work-plans-clear-filters"
-            onClick={clearFilters}
+            class={`work-reports-kpi-card is-warning${!draftOrPausedOnly && statusFilter === WORK_PLAN_STATUSES.PROPOSED ? ' is-active' : ''}`}
+            data-testid="work-plans-kpi-proposed"
+            onClick={() => toggleKpi('proposed')}
           >
-            {t('workReports.clearFilters')}
+            <span class="work-reports-kpi-label">{t('workPlans.kpiProposed')}</span>
+            <strong class="work-reports-kpi-value">{counts.proposed}</strong>
           </button>
-        )}
-      </div>
+          <button
+            type="button"
+            class={`work-reports-kpi-card is-accent${!draftOrPausedOnly && statusFilter === WORK_PLAN_STATUSES.ACTIVE ? ' is-active' : ''}`}
+            data-testid="work-plans-kpi-active"
+            onClick={() => toggleKpi('active')}
+          >
+            <span class="work-reports-kpi-label">{t('workPlans.kpiActive')}</span>
+            <strong class="work-reports-kpi-value">{counts.active}</strong>
+          </button>
+          <button
+            type="button"
+            class={`work-reports-kpi-card is-positive${!draftOrPausedOnly && statusFilter === WORK_PLAN_STATUSES.COMPLETED ? ' is-active' : ''}`}
+            data-testid="work-plans-kpi-completed"
+            onClick={() => toggleKpi('completed')}
+          >
+            <span class="work-reports-kpi-label">{t('workPlans.kpiCompleted')}</span>
+            <strong class="work-reports-kpi-value">{counts.completed}</strong>
+          </button>
+          <button
+            type="button"
+            class={`work-reports-kpi-card is-danger${draftOrPausedOnly ? ' is-active' : ''}`}
+            data-testid="work-plans-kpi-draftPaused"
+            onClick={() => toggleKpi('draftOrPaused')}
+          >
+            <span class="work-reports-kpi-label">{t('workPlans.kpiDraftOrPaused')}</span>
+            <strong class="work-reports-kpi-value">{counts.draft + counts.paused}</strong>
+          </button>
+        </div>
 
-      {notice && (
-        <div
-          class={`work-reports-notice is-${notice.kind === 'ok' ? 'ok' : 'error'}`}
-          data-testid="work-plans-notice"
-          role="status"
-        >
-          <span>{notice.text}</span>
-          <div class="work-reports-notice-actions">
-            {notice.kind === 'error' && pendingRetry && notice.planId === pendingRetry.planId && (
+        <div class="work-reports-filter-bar" data-testid="work-plans-filter-bar">
+          <div class="work-reports-filter-row">
+            {showInlineCreateButton && (
               <button
                 type="button"
                 class="work-report-btn is-primary"
-                data-testid="work-plans-retry-send"
-                disabled={dispatching}
-                onClick={() => { void handleRetryPendingSend(); }}
+                data-testid="work-plans-create-btn"
+                onClick={() => setEditorState({ open: true, mode: 'create', plan: null })}
               >
-                {t('workPlans.retrySend')}
+                + {t('workPlans.newPlan')}
               </button>
             )}
+            <input
+              type="search"
+              class="work-reports-search"
+              data-testid="work-plans-search"
+              placeholder={t('workPlans.searchPlaceholder')}
+              value={searchInput}
+              onInput={(e) => setSearchInput((e.currentTarget as HTMLInputElement).value)}
+            />
             <button
               type="button"
-              class="work-report-icon-btn"
-              aria-label={t('common.close')}
-              onClick={() => {
-                if (notice.planId && pendingRetryRef.current?.planId === notice.planId) {
-                  pendingRetryRef.current = null;
-                  setPendingRetry(null);
-                  setDispatchFeedback((prev) => (prev?.planId === notice.planId ? null : prev));
-                }
-                setNotice(null);
-              }}
+              class={`work-report-btn work-reports-filter-toggle${filtersExpanded || collapsibleFilterCount > 0 ? ' is-active' : ''}`}
+              data-testid="work-plans-filter-toggle"
+              aria-expanded={filtersExpanded}
+              onClick={() => setFiltersExpanded((prev) => !prev)}
             >
-              ✕
+              <span>{t('workReports.filters')}</span>
+              {collapsibleFilterCount > 0 && (
+                <span class="work-reports-filter-badge" data-testid="work-plans-filter-badge">
+                  {collapsibleFilterCount}
+                </span>
+              )}
             </button>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                class="work-report-btn"
+                data-testid="work-plans-clear-filters"
+                onClick={clearFilters}
+              >
+                {t('workReports.clearFilters')}
+              </button>
+            )}
           </div>
+
+          {filtersExpanded && (
+            <div class="work-reports-filter-panel" data-testid="work-plans-filter-panel">
+              <select
+                class="work-reports-select"
+                data-testid="work-plans-status-select"
+                aria-label={t('workPlans.fieldStatus')}
+                value={draftOrPausedOnly ? '' : statusFilter}
+                onChange={(e) => {
+                  setDraftOrPausedOnly(false);
+                  setStatusFilter((e.currentTarget as HTMLSelectElement).value as WorkPlanStatus | '');
+                  setPage(1);
+                }}
+              >
+                <option value="">{t('workPlans.allStatuses')}</option>
+                {WORK_PLAN_STATUS_LIST.map((st) => (
+                  <option key={st} value={st}>{t(`workPlans.status_${st}`)}</option>
+                ))}
+              </select>
+              <select
+                class="work-reports-select"
+                data-testid="work-plans-cadence-select"
+                aria-label={t('workPlans.fieldCadence')}
+                value={cadenceFilter}
+                onChange={(e) => {
+                  setCadenceFilter((e.currentTarget as HTMLSelectElement).value as WorkPlanCadence | '');
+                  setPage(1);
+                }}
+              >
+                <option value="">{t('workPlans.allCadences')}</option>
+                {WORK_PLAN_CADENCE_LIST.map((cad) => (
+                  <option key={cad} value={cad}>{t(`workPlans.cadence_${cad}`)}</option>
+                ))}
+              </select>
+              <select
+                class="work-reports-select"
+                data-testid="work-plans-project-select"
+                aria-label={t('workReports.filterSource')}
+                value={projectName}
+                onChange={(e) => {
+                  setProjectName((e.currentTarget as HTMLSelectElement).value);
+                  setPage(1);
+                }}
+              >
+                <option value="">{t('workReports.allSources')}</option>
+                {counts.byProject.map((p) => {
+                  const label = formatWorkReportSourceFilterOption(p.projectName, p.count);
+                  if (!label) return null;
+                  return (
+                    <option key={p.projectName} value={p.projectName}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+              <button
+                type="button"
+                class={`work-report-btn${starredOnly ? ' is-starred' : ''}`}
+                data-testid="work-plans-starred-toggle"
+                onClick={() => {
+                  setStarredOnly((prev) => !prev);
+                  setPage(1);
+                }}
+              >
+                {starredOnly ? '★' : '☆'} {t('workReports.starredOnly')}
+              </button>
+            </div>
+          )}
         </div>
-      )}
 
-      <div class="work-reports-content">
-        {loading ? (
-          <div class="work-reports-state" data-testid="work-plans-loading">
-            {t('common.loading')}
-          </div>
-        ) : error ? (
-          <div class="work-reports-state is-error" data-testid="work-plans-error">
-            <span>{error}</span>
-            <button type="button" class="work-report-btn" onClick={triggerReload}>
-              {t('workReports.retry')}
-            </button>
-          </div>
-        ) : items.length === 0 ? (
-          <div class="work-reports-state" data-testid="work-plans-empty">
-            {hasActiveFilters ? t('workPlans.emptyFiltered') : t('workPlans.empty')}
-          </div>
-        ) : (
-          <div class="work-reports-list" data-testid="work-plans-list">
-            {items.map((plan) => {
-              const isOwner = plan.accessRole === WORK_REPORT_ACCESS_ROLES.OWNER;
-              const originParts = [plan.serverName, plan.projectName, plan.sessionLabel || plan.sessionName]
-                .filter(Boolean);
-              const progressPct = plan.stepCounts.total > 0
-                ? Math.round((plan.stepCounts.done / plan.stepCounts.total) * 100)
-                : 0;
-              const isPaused = plan.status === WORK_PLAN_STATUSES.PAUSED;
-
-              return (
-                <article
-                  key={plan.id}
-                  class="work-report-card"
-                  data-testid={`work-plan-card-${plan.id}`}
-                  onClick={() => { void loadPlanDetail(plan.id, { fallbackPlan: plan }); }}
+        {notice && (
+          <div
+            class={`work-reports-notice is-${notice.kind === 'ok' ? 'ok' : 'error'}`}
+            data-testid="work-plans-notice"
+            role="status"
+          >
+            <span>{notice.text}</span>
+            <div class="work-reports-notice-actions">
+              {notice.kind === 'error' && pendingRetry && notice.planId === pendingRetry.planId && (
+                <button
+                  type="button"
+                  class="work-report-btn is-primary"
+                  data-testid="work-plans-retry-send"
+                  disabled={dispatching}
+                  onClick={() => { void handleRetryPendingSend(); }}
                 >
-                  <div class="work-report-card-top">
-                    <div class="work-report-badges-row">
-                      <span class={`work-plan-status-pill is-${plan.status}`}>
-                        {t(`workPlans.status_${plan.status}`)}
-                      </span>
-                      <span class="work-plan-cadence-pill">
-                        {t(`workPlans.cadence_${plan.cadence}`)}
-                      </span>
-                      {!isOwner && (
-                        <span class="work-report-viewer-pill" data-testid={`work-plan-owner-badge-${plan.id}`}>
-                          {plan.ownerDisplayName || plan.groupName || t('workReports.readOnly')}
+                  {t('workPlans.retrySend')}
+                </button>
+              )}
+              <button
+                type="button"
+                class="work-report-icon-btn"
+                aria-label={t('common.close')}
+                onClick={() => {
+                  if (notice.planId && pendingRetryRef.current?.planId === notice.planId) {
+                    pendingRetryRef.current = null;
+                    setPendingRetry(null);
+                    setDispatchFeedback((prev) => (prev?.planId === notice.planId ? null : prev));
+                  }
+                  setNotice(null);
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div class="work-reports-list-wrap">
+          {loading ? (
+            <div class="work-reports-state" data-testid="work-plans-loading">
+              {t('common.loading')}
+            </div>
+          ) : error ? (
+            <div class="work-reports-state is-error" data-testid="work-plans-error">
+              <span>{error}</span>
+              <button type="button" class="work-report-btn" onClick={triggerReload}>
+                {t('workReports.retry')}
+              </button>
+            </div>
+          ) : items.length === 0 ? (
+            <div class="work-reports-state" data-testid="work-plans-empty">
+              {hasActiveFilters ? t('workPlans.emptyFiltered') : t('workPlans.empty')}
+            </div>
+          ) : (
+            <div class="work-reports-list" data-testid="work-plans-list">
+              {items.map((plan) => {
+                const isOwner = plan.accessRole === WORK_REPORT_ACCESS_ROLES.OWNER;
+                const originLabel = formatWorkReportOriginLabel({
+                  serverName: plan.serverName,
+                  projectName: plan.projectName,
+                  sessionLabel: plan.sessionLabel,
+                  sessionName: plan.sessionName,
+                });
+                const canJumpOrigin = Boolean(isOwner && plan.serverId && plan.sessionName && onJumpToSession);
+                const progressPct = plan.stepCounts.total > 0
+                  ? Math.round((plan.stepCounts.done / plan.stepCounts.total) * 100)
+                  : 0;
+                const isPaused = plan.status === WORK_PLAN_STATUSES.PAUSED;
+
+                return (
+                  <article
+                    key={plan.id}
+                    class="work-report-card"
+                    data-testid={`work-plan-card-${plan.id}`}
+                    onClick={() => { void loadPlanDetail(plan.id, { fallbackPlan: plan }); }}
+                  >
+                    <div class="work-report-card-top">
+                      <div class="work-report-badges-row">
+                        <span class={`work-plan-status-pill is-${plan.status}`}>
+                          {t(`workPlans.status_${plan.status}`)}
                         </span>
+                        <span class="work-plan-cadence-pill">
+                          {t(`workPlans.cadence_${plan.cadence}`)}
+                        </span>
+                        {!isOwner && (
+                          <span class="work-report-viewer-pill" data-testid={`work-plan-owner-badge-${plan.id}`}>
+                            {plan.ownerDisplayName || plan.groupName || t('workReports.readOnly')}
+                          </span>
+                        )}
+                      </div>
+                      <div class="work-report-card-top-right">
+                        <span class="work-report-card-time">{formatRelativeTime(plan.updatedAt, t)}</span>
+                        {isOwner && (
+                          <button
+                            type="button"
+                            class={`work-report-star-icon-btn${plan.starred ? ' is-starred' : ''}`}
+                            data-testid={`work-plan-star-btn-${plan.id}`}
+                            aria-label={plan.starred ? t('workReports.unstar') : t('workReports.star')}
+                            disabled={actionBusy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleUpdatePlan(plan.id, { starred: !plan.starred });
+                            }}
+                          >
+                            {plan.starred ? '★' : '☆'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <h3 class="work-report-card-title">{plan.title}</h3>
+
+                    {originLabel && (
+                      canJumpOrigin ? (
+                        <button
+                          type="button"
+                          class="work-report-card-origin is-clickable"
+                          data-testid={`work-plan-origin-btn-${plan.id}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onJumpToSession!(plan.serverId!, plan.sessionName!, plan.title);
+                          }}
+                        >
+                          {originLabel}
+                        </button>
+                      ) : (
+                        <div class="work-report-card-origin">{originLabel}</div>
+                      )
+                    )}
+
+                    {plan.goal.trim() && (
+                      <p class="work-report-card-summary">{plan.goal}</p>
+                    )}
+
+                    <div class="work-plan-progress" data-testid={`work-plan-progress-${plan.id}`}>
+                      <div class="work-plan-progress-track">
+                        <div class="work-plan-progress-fill" style={{ width: `${progressPct}%` }} />
+                      </div>
+                      <span class="work-plan-progress-text">
+                        {t('workPlans.stepProgress', { done: plan.stepCounts.done, total: plan.stepCounts.total })}
+                      </span>
+                    </div>
+
+                    <div class="work-plan-feedback-pill" data-testid={`work-plan-feedback-summary-${plan.id}`}>
+                      {plan.feedbackSummary.latestReportOutcome && (
+                        <span class={`work-plan-feedback-dot is-${plan.feedbackSummary.latestReportOutcome}`} />
+                      )}
+                      <span>{t('workPlans.feedbackRollup', { count: plan.feedbackSummary.reportCount })}</span>
+                      {plan.feedbackSummary.latestReportTitle && (
+                        <span class="work-plan-feedback-latest">· {plan.feedbackSummary.latestReportTitle}</span>
                       )}
                     </div>
-                    <span class="work-report-card-time">{formatRelativeTime(plan.updatedAt, t)}</span>
-                  </div>
 
-                  <h3 class="work-report-card-title">{plan.title}</h3>
-
-                  {originParts.length > 0 && (
-                    <div class="work-report-card-origin">{originParts.join(' · ')}</div>
-                  )}
-
-                  {plan.goal.trim() && (
-                    <p class="work-report-card-summary">{plan.goal}</p>
-                  )}
-
-                  <div class="work-plan-progress" data-testid={`work-plan-progress-${plan.id}`}>
-                    <div class="work-plan-progress-track">
-                      <div class="work-plan-progress-fill" style={{ width: `${progressPct}%` }} />
-                    </div>
-                    <span class="work-plan-progress-text">
-                      {t('workPlans.stepProgress', { done: plan.stepCounts.done, total: plan.stepCounts.total })}
-                    </span>
-                  </div>
-
-                  <div class="work-plan-feedback-pill" data-testid={`work-plan-feedback-summary-${plan.id}`}>
-                    {plan.feedbackSummary.latestReportOutcome && (
-                      <span class={`work-plan-feedback-dot is-${plan.feedbackSummary.latestReportOutcome}`} />
+                    {isOwner && (
+                      <div
+                        class="work-report-card-actions"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          class="work-plan-execute-btn"
+                          data-testid={`work-plan-exec-btn-${plan.id}`}
+                          disabled={dispatching}
+                          onClick={() => { void handleExecutePlan(plan); }}
+                        >
+                          {t('workPlans.putIntoExecution')}
+                        </button>
+                        <button
+                          type="button"
+                          class="work-report-mini-btn work-report-card-desktop-action"
+                          data-testid={`work-plan-pause-btn-${plan.id}`}
+                          disabled={actionBusy}
+                          onClick={() => {
+                            const next = isPaused ? WORK_PLAN_STATUSES.ACTIVE : WORK_PLAN_STATUSES.PAUSED;
+                            void handleUpdatePlan(plan.id, { status: next });
+                          }}
+                        >
+                          {isPaused ? t('workPlans.resume') : t('workPlans.pause')}
+                        </button>
+                      </div>
                     )}
-                    <span>{t('workPlans.feedbackRollup', { count: plan.feedbackSummary.reportCount })}</span>
-                    {plan.feedbackSummary.latestReportTitle && (
-                      <span class="work-plan-feedback-latest">· {plan.feedbackSummary.latestReportTitle}</span>
-                    )}
-                  </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
 
-                  {isOwner && (
-                    <div
-                      class="work-report-card-actions"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        class="work-plan-execute-btn"
-                        data-testid={`work-plan-exec-btn-${plan.id}`}
-                        disabled={dispatching}
-                        onClick={() => { void handleExecutePlan(plan); }}
-                      >
-                        {t('workPlans.putIntoExecution')}
-                      </button>
-                      <button
-                        type="button"
-                        class={`work-report-mini-btn${plan.starred ? ' is-starred' : ''}`}
-                        data-testid={`work-plan-star-btn-${plan.id}`}
-                        disabled={actionBusy}
-                        onClick={() => { void handleUpdatePlan(plan.id, { starred: !plan.starred }); }}
-                      >
-                        {plan.starred ? '★' : '☆'} {t('workReports.star')}
-                      </button>
-                      <button
-                        type="button"
-                        class="work-report-mini-btn"
-                        data-testid={`work-plan-pause-btn-${plan.id}`}
-                        disabled={actionBusy}
-                        onClick={() => {
-                          const next = isPaused ? WORK_PLAN_STATUSES.ACTIVE : WORK_PLAN_STATUSES.PAUSED;
-                          void handleUpdatePlan(plan.id, { status: next });
-                        }}
-                      >
-                        {isPaused ? t('workPlans.resume') : t('workPlans.pause')}
-                      </button>
-                    </div>
-                  )}
-                </article>
-              );
-            })}
-          </div>
-        )}
-
-        {!loading && !error && totalPages > 1 && (
-          <div class="work-reports-pagination" data-testid="work-plans-pagination">
-            <button
-              type="button"
-              class="work-report-btn"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-            >
-              {t('workReports.prevPage')}
-            </button>
-            <span class="work-reports-page-info">
-              {page} / {totalPages}
-            </span>
-            <button
-              type="button"
-              class="work-report-btn"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            >
-              {t('workReports.nextPage')}
-            </button>
-          </div>
-        )}
+          {!loading && !error && totalPages > 1 && (
+            <div class="work-reports-pagination" data-testid="work-plans-pagination">
+              <button
+                type="button"
+                class="work-report-btn"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                {t('workReports.prevPage')}
+              </button>
+              <span class="work-reports-page-info">
+                {page} / {totalPages}
+              </span>
+              <button
+                type="button"
+                class="work-report-btn"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                {t('workReports.nextPage')}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       <WorkPlanDetailDrawer

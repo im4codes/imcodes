@@ -306,13 +306,29 @@ describe('Work Reports Center', () => {
     expect(drawer.getAttribute('aria-hidden')).toBe('true');
     expect(drawer.classList.contains('is-open')).toBe(false);
 
+    // Unified scroll container holds KPI strip, filter bar, and report list.
+    const scrollContainer = screen.getByTestId('work-reports-scroll-container');
+    expect(scrollContainer.contains(screen.getByTestId('work-reports-kpi-grid'))).toBe(true);
+    expect(scrollContainer.contains(screen.getByTestId('work-reports-filter-bar'))).toBe(true);
+    expect(scrollContainer.contains(screen.getByTestId('work-reports-list'))).toBe(true);
+
+    // Removed 3-mode view toggle (timeline / by_project / compact).
+    expect(screen.queryByTestId('work-reports-mode-timeline')).toBeNull();
+    expect(screen.queryByTestId('work-reports-mode-by_project')).toBeNull();
+    expect(screen.queryByTestId('work-reports-mode-compact')).toBeNull();
+
+    // Filter panel is collapsed by default; opening it reveals category, source, date, and starred controls.
+    expect(screen.queryByTestId('work-reports-filter-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('work-reports-filter-toggle'));
+    expect(screen.getByTestId('work-reports-filter-panel')).toBeTruthy();
+
     // KPI click adds needsDecisionOnly=true.
     fireEvent.click(screen.getByTestId('work-reports-kpi-needsDecision'));
     await waitFor(() => {
       expect(calls.some((u) => u.includes('needsDecisionOnly=true'))).toBe(true);
     });
 
-    // Category, project, starred, and clear filters.
+    // Category, source, starred, active badge count, and clear filters.
     fireEvent.change(screen.getByTestId('work-reports-category-select'), { target: { value: 'cron_report' } });
     fireEvent.change(screen.getByTestId('work-reports-project-select'), { target: { value: 'Beta' } });
     fireEvent.click(screen.getByTestId('work-reports-starred-toggle'));
@@ -322,19 +338,12 @@ describe('Work Reports Center', () => {
       expect(last).toContain('projectName=Beta');
       expect(last).toContain('starredOnly=true');
     });
-
-    // Switch view modes: by_project -> compact -> timeline.
-    fireEvent.click(screen.getByTestId('work-reports-mode-by_project'));
-    const grouped = await screen.findByTestId('work-reports-grouped-list');
-    expect(grouped).toBeTruthy();
-    expect(grouped.textContent).toContain('Alpha');
-    expect(grouped.textContent).toContain('Beta');
-    fireEvent.click(screen.getByTestId('work-reports-mode-compact'));
-    expect(screen.getByTestId('work-reports-list').classList.contains('is-compact')).toBe(true);
+    expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('3');
 
     // Clear filters removes active facets.
     fireEvent.click(screen.getByTestId('work-reports-clear-filters'));
     expect(screen.queryByTestId('work-reports-clear-filters')).toBeNull();
+    expect(screen.queryByTestId('work-reports-filter-badge')).toBeNull();
 
     // Debounced search query sends q=backup.
     fireEvent.input(screen.getByTestId('work-reports-search'), { target: { value: 'backup' } });
@@ -534,19 +543,22 @@ describe('Work Reports Center', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.getByTestId('work-report-detail-drawer').getAttribute('aria-hidden')).toBe('true');
 
-    // Phase 3: Daily digest + authenticated Markdown export + Cloud Doc export + Open button.
+    // Phase 3: More menu hosts Daily digest, authenticated Markdown export, and Cloud Doc export.
     configureApiKey('native-token-bulk');
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     const bulkExportBtn = screen.getByTestId('work-reports-export-md');
     fireEvent.click(bulkExportBtn);
     await waitFor(() => {
       expect(fetchCalls.some((c) => c.method === 'GET' && c.url.includes(`${WORK_REPORTS_API_PATH}/export?format=markdown`))).toBe(true);
     });
 
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(screen.getByTestId('work-reports-digest-daily'));
     await waitFor(() => {
       expect(fetchCalls.some((c) => c.method === 'POST' && c.url.includes('/digest') && c.body?.includes('"period":"daily"'))).toBe(true);
     });
 
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(screen.getByTestId('work-reports-export-cloud-doc'));
     await waitFor(() => {
       expect(screen.getByTestId('work-reports-open-cloud-doc')).toBeTruthy();
@@ -811,12 +823,14 @@ describe('Work Reports Center', () => {
     });
 
     // Empty todayDone must NOT call either export endpoint (otherwise server dumps full history).
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(screen.getByTestId('work-reports-export-md'));
     await waitFor(() => {
       expect(screen.getByTestId('work-reports-notice').textContent).toContain('No work reports match');
     });
     expect(exportRequests).toHaveLength(0);
 
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(screen.getByTestId('work-reports-export-cloud-doc'));
     await waitFor(() => {
       expect(screen.getByTestId('work-reports-notice').textContent).toContain('No work reports match');
@@ -825,6 +839,7 @@ describe('Work Reports Center', () => {
 
     // Batch-read under todayDone sends separate success & partial requests (never bare fromTs),
     // and reports partial failure honestly while preserving fulfilled updatedCount.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(screen.getByTestId('work-reports-batch-read'));
     await waitFor(() => {
       expect(batchReadBodies).toHaveLength(2);
@@ -872,6 +887,7 @@ describe('Work Reports Center', () => {
     });
 
     isExportResolvePhase = true;
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(screen.getByTestId('work-reports-export-md'));
     // Switch account while export IDs are still resolving.
     setWorkReportsAuthScope({ userId: 'u2', baseUrl: 'http://localhost' });
@@ -985,5 +1001,113 @@ describe('Work Reports Center', () => {
     const apiSource = readFileSync(resolve(__dirname, '../src/api/work-reports.ts'), 'utf8');
     expect(apiSource).not.toMatch(/^\s*import\b[^;]*['"](?:@capacitor\/core|\.\.\/browser-download(?:\.js)?)['"]/m);
     expect(apiSource).not.toMatch(/URL\.createObjectURL\s*\(/);
+  });
+
+  it('keeps header single-row without duplicate h1, layers Escape across More menu/drawer/overlay, sanitizes deck_* origins, jumps on origin click, and auto-marks unread owner reports read without touching viewer reports', async () => {
+    const encodedOwner = makeReport({
+      id: 'wr_enc',
+      title: 'Encoded Origin Report',
+      serverName: 'k1-srv',
+      projectName: null,
+      sessionLabel: null,
+      sessionName: 'deck_u5bf9_u63a5_brain',
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD,
+    });
+    const subOrigin = makeReport({
+      id: 'wr_sub',
+      title: 'Sub Origin Report',
+      serverName: 'mini',
+      projectName: null,
+      sessionLabel: null,
+      sessionName: 'deck_sub_xyz123',
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ,
+    });
+    const viewerUnread = makeViewerReport({
+      id: 'wr_v_unread',
+      title: 'Viewer Unread',
+      reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD,
+    });
+
+    const patchCalls: Array<{ url: string; body: string }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'PATCH') {
+        const body = typeof init?.body === 'string' ? init.body : '';
+        patchCalls.push({ url, body });
+        return jsonResponse({ report: { ...encodedOwner, reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ } });
+      }
+      return jsonResponse({
+        items: [encodedOwner, subOrigin, viewerUnread],
+        total: 3,
+        page: 1,
+        pageSize: 20,
+        counts: makeCounts({ unread: 1 }),
+        groups: [],
+      } satisfies WorkReportListResponse);
+    }));
+
+    const onClose = vi.fn();
+    const onJumpToSession = vi.fn();
+    const onSwitchToTaskMode = vi.fn();
+    render(
+      <WorkReportsView
+        onClose={onClose}
+        onJumpToSession={onJumpToSession}
+        onSwitchToTaskMode={onSwitchToTaskMode}
+      />,
+    );
+
+    await screen.findByTestId('work-report-card-wr_enc');
+
+    // No duplicate <h1> title beside the Reports tab.
+    expect(document.querySelector('h1.work-reports-title')).toBeNull();
+    // Optional Task Mode button wired cleanly.
+    fireEvent.click(screen.getByTestId('work-reports-switch-task-mode'));
+    expect(onSwitchToTaskMode).toHaveBeenCalledTimes(1);
+
+    // Readable origin formatting: decodes deck_u5bf9_u63a5_brain -> 对接 · k1-srv, omits deck_sub_*.
+    const encOriginBtn = screen.getByTestId('work-report-origin-btn-wr_enc');
+    expect(encOriginBtn.textContent).toBe('对接 · k1-srv');
+    expect(encOriginBtn.textContent).not.toContain('deck_');
+    const subCard = screen.getByTestId('work-report-card-wr_sub');
+    expect(subCard.textContent).toContain('mini');
+    expect(subCard.textContent).not.toContain('deck_sub_');
+
+    // Clicking origin pill jumps directly to session without opening detail drawer.
+    fireEvent.click(encOriginBtn);
+    expect(onJumpToSession).toHaveBeenCalledWith('srv-1', 'deck_u5bf9_u63a5_brain', 'Encoded Origin Report');
+    expect(screen.getByTestId('work-report-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+
+    // Escape layering: More menu -> closes menu only (NOT overlay).
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    expect(screen.getByTestId('work-reports-more-menu')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('work-reports-more-menu')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Opening unread owner report auto-marks it read via non-blocking PATCH.
+    fireEvent.click(screen.getByTestId('work-report-card-wr_enc'));
+    await waitFor(() => {
+      expect(patchCalls.some((c) => c.url.endsWith('/wr_enc') && c.body.includes('"reviewStatus":"read"'))).toBe(true);
+    });
+    // Drawer open -> Escape closes drawer first (NOT overlay).
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByTestId('work-report-detail-drawer').getAttribute('aria-hidden')).toBe('true');
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Opening read-only viewer report MUST NOT trigger auto-mark-read PATCH.
+    const countBeforeViewer = patchCalls.length;
+    fireEvent.click(screen.getByTestId('work-report-card-wr_v_unread'));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(patchCalls).toHaveLength(countBeforeViewer);
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // With menu and drawer closed, Escape closes the overlay.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

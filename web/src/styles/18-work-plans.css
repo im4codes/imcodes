@@ -3,25 +3,26 @@
 .work-reports-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   padding: 2px;
-  margin-left: 6px;
   border-radius: 9px;
   background: rgba(2, 6, 23, 0.52);
   border: 1px solid rgba(148, 163, 184, 0.22);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .work-reports-tab-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 11px;
+  gap: 5px;
+  padding: 5px 11px;
   border: none;
   border-radius: 7px;
   background: transparent;
   color: #94a3b8;
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -411,8 +412,8 @@
 .work-plan-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-  padding: 12px 18px 8px;
+  gap: 8px;
+  padding: 10px 0 6px;
 }
 
 /* Editor modal (visibility: hidden when closed for WKWebView perf hygiene) */
@@ -556,14 +557,10 @@
 }
 
 @media (max-width: 640px) {
-  .work-reports-tabs {
-    margin-left: 0;
-  }
-
   .work-plan-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    padding: 10px 12px 6px;
-    gap: 8px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    padding: 8px 0 6px;
   }
 
   .work-plan-field-row {

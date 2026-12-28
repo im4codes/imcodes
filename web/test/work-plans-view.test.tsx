@@ -1254,6 +1254,48 @@ describe('WorkPlans closed-loop UI', () => {
     });
   });
 
+  it('places scope bar, KPI strip, filter bar, and list inside one scroll container with collapsible filters and readable origins', async () => {
+    const encodedPlan = makePlan({
+      id: 'wp_enc',
+      title: 'Encoded Plan Origin',
+      serverName: 'server',
+      projectName: null,
+      sessionLabel: null,
+      sessionName: 'deck_u5bf9_u63a5_brain',
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      items: [encodedPlan],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+      counts: makePlanCounts({ byProject: [{ projectName: 'deck_sub_hidden', count: 1 }, { projectName: 'Alpha', count: 2 }] }),
+      groups: [{ groupId: 'grp_1', groupName: 'Ops', count: 1 }],
+    } satisfies WorkPlanListResponse)));
+
+    const onJumpToSession = vi.fn();
+    render(<WorkReportsView onClose={vi.fn()} initialTab="plans" onJumpToSession={onJumpToSession} />);
+    await screen.findByTestId('work-plan-card-wp_enc');
+
+    const scrollContainer = screen.getByTestId('work-plans-scroll-container');
+    expect(scrollContainer.contains(screen.getByTestId('work-plans-scope-bar'))).toBe(true);
+    expect(scrollContainer.contains(screen.getByTestId('work-plans-kpi-grid'))).toBe(true);
+    expect(scrollContainer.contains(screen.getByTestId('work-plans-filter-bar'))).toBe(true);
+    expect(scrollContainer.contains(screen.getByTestId('work-plans-list'))).toBe(true);
+
+    // Filter panel is collapsed by default; opening it hides opaque deck_sub_* source options.
+    expect(screen.queryByTestId('work-plans-filter-panel')).toBeNull();
+    fireEvent.click(screen.getByTestId('work-plans-filter-toggle'));
+    const select = screen.getByTestId('work-plans-project-select');
+    expect(select.textContent).toContain('Alpha (2)');
+    expect(select.textContent).not.toContain('deck_sub_hidden');
+
+    // Readable decoded origin pill jumps straight to session.
+    const originBtn = screen.getByTestId('work-plan-origin-btn-wp_enc');
+    expect(originBtn.textContent).toBe('对接 · server');
+    fireEvent.click(originBtn);
+    expect(onJumpToSession).toHaveBeenCalledWith('srv-1', 'deck_u5bf9_u63a5_brain', 'Encoded Plan Origin');
+  });
+
   it('maintains 100% workPlans key parity across all 7 locale files', () => {
     const locales = {
       en: enLocale.workPlans,

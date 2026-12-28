@@ -39,9 +39,53 @@ html[data-theme="light"] .work-report-drawer-title {
   color: #0f172a;
 }
 
-html[data-theme="light"] .work-reports-scope-bar {
+html[data-theme="light"] .work-reports-more-menu {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .work-reports-more-item {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .work-reports-more-item:hover:not(:disabled) {
   background: #f1f5f9;
-  border-color: rgba(15, 23, 42, 0.1);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-reports-more-item.is-primary {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-reports-filter-panel {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .work-reports-filter-toggle.is-active {
+  border-color: rgba(2, 132, 199, 0.55);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-report-star-icon-btn {
+  color: #64748b;
+}
+
+html[data-theme="light"] .work-report-star-icon-btn.is-starred {
+  color: #d97706;
+}
+
+html[data-theme="light"] .work-report-card-origin.is-clickable {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-report-card-origin.is-clickable:hover {
+  color: #075985;
+}
+
+html[data-theme="light"] .work-reports-scope-bar {
+  background: transparent;
 }
 
 html[data-theme="light"] .work-reports-scope-pill {
@@ -55,7 +99,6 @@ html[data-theme="light"] .work-reports-scope-pill.is-active {
   color: #0369a1;
 }
 
-html[data-theme="light"] .work-reports-view-toggle,
 html[data-theme="light"] .work-reports-date-pills {
   background: #f1f5f9;
   border-color: rgba(15, 23, 42, 0.14);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   WORK_REPORT_ACCESS_ROLES,
@@ -48,9 +48,11 @@ import {
 } from './WorkReportDetailDrawer.js';
 import { WorkPlansView } from './WorkPlansView.js';
 import { listWorkPlans, type WorkPlanSessionOption } from '../api/work-plans.js';
-import { WorkReportsGlyphIcon } from './WorkReportsEntryButton.js';
+import {
+  formatWorkReportOriginLabel,
+  formatWorkReportSourceFilterOption,
+} from '../util/work-report-origin.js';
 
-export type WorkReportsViewMode = 'timeline' | 'by_project' | 'compact';
 export type WorkReportsDateRange = 'today' | '7d' | '30d' | 'all';
 export type WorkReportsCenterTab = 'reports' | 'plans';
 
@@ -59,6 +61,7 @@ export interface WorkReportsViewProps {
   onJumpToSession?: (serverId: string, sessionName: string, title?: string) => void;
   onOpenCloudDoc?: (docId: string) => void;
   onOpenLocalDeliverable?: (item: DeliverableItem, deliverable: DeliverableRecord) => void;
+  onSwitchToTaskMode?: () => void;
   initialTab?: WorkReportsCenterTab;
   availableSessions?: WorkPlanSessionOption[];
   defaultTarget?: WorkPlanSessionOption | null;
@@ -101,6 +104,7 @@ export function WorkReportsView({
   onJumpToSession,
   onOpenCloudDoc,
   onOpenLocalDeliverable,
+  onSwitchToTaskMode,
   initialTab = 'reports',
   availableSessions = [],
   defaultTarget = null,
@@ -110,9 +114,11 @@ export function WorkReportsView({
   const [activeTab, setActiveTab] = useState<WorkReportsCenterTab>(initialTab);
   const [proposedPlansCount, setProposedPlansCount] = useState(0);
   const [plansDrawerOpen, setPlansDrawerOpen] = useState(false);
+  const [createPlanTriggerSeq, setCreatePlanTriggerSeq] = useState(0);
   const [openPlanRequest, setOpenPlanRequest] = useState<{ planId: string; seq: number } | null>(null);
   const [plansExternalRefreshTick, setPlansExternalRefreshTick] = useState(0);
-  const [viewMode, setViewMode] = useState<WorkReportsViewMode>('timeline');
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [filtersExpanded, setFiltersExpanded] = useState(false);
   const [scope, setScope] = useState<WorkReportViewScope>(WORK_REPORT_VIEW_SCOPES.MINE);
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [searchInput, setSearchInput] = useState('');
@@ -141,6 +147,8 @@ export function WorkReportsView({
   const reqSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const queryVersionRef = useRef(0);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const autoReadInFlightRef = useRef<Set<string>>(new Set());
   const tRef = useRef(t);
   tRef.current = t;
   const pageSize = WORK_REPORT_LIMITS.DEFAULT_PAGE_SIZE;
@@ -163,8 +171,24 @@ export function WorkReportsView({
   }, [searchInput]);
 
   useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [moreMenuOpen]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (moreMenuOpen) {
+        e.preventDefault();
+        setMoreMenuOpen(false);
+        return;
+      }
       if (selectedReport) {
         e.preventDefault();
         setSelectedReport(null);
@@ -178,7 +202,7 @@ export function WorkReportsView({
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [activeTab, onClose, plansDrawerOpen, selectedReport]);
+  }, [activeTab, moreMenuOpen, onClose, plansDrawerOpen, selectedReport]);
 
   const handleConsumeOpenPlanRequest = useCallback((seq: number) => {
     setOpenPlanRequest((prev) => (prev?.seq === seq ? null : prev));
@@ -313,6 +337,10 @@ export function WorkReportsView({
     || todayDoneOnly
     || failedOrAttentionOnly,
   );
+  const collapsibleFilterCount = Number(dateRange !== 'all')
+    + Number(Boolean(category))
+    + Number(Boolean(projectName))
+    + Number(starredOnly);
 
   const clearFilters = () => {
     setSearchInput('');
@@ -368,6 +396,28 @@ export function WorkReportsView({
       setPlansExternalRefreshTick((n) => n + 1);
     }
   }, []);
+
+  const handleOpenReport = useCallback((report: WorkReportRecord) => {
+    setSelectedReport(report);
+    const isOwner = report.accessRole === WORK_REPORT_ACCESS_ROLES.OWNER;
+    if (!isOwner || report.reviewStatus !== WORK_REPORT_REVIEW_STATUSES.UNREAD) return;
+    if (autoReadInFlightRef.current.has(report.id)) return;
+    autoReadInFlightRef.current.add(report.id);
+    const startStoreEpoch = getWorkReportsStoreEpoch();
+    void updateWorkReport(report.id, { reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ })
+      .then((updated) => {
+        if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
+        replaceReportLocal(updated);
+        notifyWorkReportsChanged();
+        triggerReload();
+      })
+      .catch(() => {
+        // Best-effort auto-mark-read on open; never blocks inspecting the report.
+      })
+      .finally(() => {
+        autoReadInFlightRef.current.delete(report.id);
+      });
+  }, [replaceReportLocal, triggerReload]);
 
   const handleUpdateReport = useCallback(async (
     id: string,
@@ -586,24 +636,18 @@ export function WorkReportsView({
     }
   };
 
-  const groupedByProject = useMemo(() => {
-    const map = new Map<string, WorkReportRecord[]>();
-    for (const item of items) {
-      const key = item.projectName?.trim() || t('workReports.noProject');
-      const arr = map.get(key) ?? [];
-      arr.push(item);
-      map.set(key, arr);
-    }
-    return [...map.entries()];
-  }, [items, t]);
-
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
   const renderCard = (report: WorkReportRecord) => {
     const isOwner = report.accessRole === WORK_REPORT_ACCESS_ROLES.OWNER;
     const isUnread = isOwner && report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD;
-    const originParts = [report.serverName, report.projectName, report.sessionLabel || report.sessionName]
-      .filter(Boolean);
+    const originLabel = formatWorkReportOriginLabel({
+      serverName: report.serverName,
+      projectName: report.projectName,
+      sessionLabel: report.sessionLabel,
+      sessionName: report.sessionName,
+    });
+    const canJumpOrigin = Boolean(isOwner && report.serverId && report.sessionName && onJumpToSession);
     const previewMetrics = (report.structuredBody?.metrics ?? []).slice(0, 4);
     const delItems: Array<{ del: DeliverableRecord; item: DeliverableItem }> = [];
     for (const del of report.linkedDeliverables) {
@@ -613,13 +657,14 @@ export function WorkReportsView({
       }
       if (delItems.length >= 4) break;
     }
+    const hasPlanLink = Boolean(report.subjectKind === WORK_PLAN_SUBJECT_KIND && report.subjectId);
 
     return (
       <article
         key={report.id}
-        class={`work-report-card${isUnread ? ' is-unread' : ''}${viewMode === 'compact' ? ' is-compact' : ''}`}
+        class={`work-report-card${isUnread ? ' is-unread' : ''}`}
         data-testid={`work-report-card-${report.id}`}
-        onClick={() => setSelectedReport(report)}
+        onClick={() => handleOpenReport(report)}
       >
         <div class="work-report-card-top">
           <div class="work-report-badges-row">
@@ -636,20 +681,51 @@ export function WorkReportsView({
               </span>
             )}
           </div>
-          <span class="work-report-card-time">{formatRelativeTime(report.reportedAt, t)}</span>
+          <div class="work-report-card-top-right">
+            <span class="work-report-card-time">{formatRelativeTime(report.reportedAt, t)}</span>
+            {isOwner && (
+              <button
+                type="button"
+                class={`work-report-star-icon-btn${report.starred ? ' is-starred' : ''}`}
+                data-testid={`work-report-star-btn-${report.id}`}
+                aria-label={report.starred ? t('workReports.unstar') : t('workReports.star')}
+                disabled={actionBusy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleUpdateReport(report.id, { starred: !report.starred });
+                }}
+              >
+                {report.starred ? '★' : '☆'}
+              </button>
+            )}
+          </div>
         </div>
 
         <h3 class="work-report-card-title">{report.title}</h3>
 
-        {originParts.length > 0 && (
-          <div class="work-report-card-origin">{originParts.join(' · ')}</div>
+        {originLabel && (
+          canJumpOrigin ? (
+            <button
+              type="button"
+              class="work-report-card-origin is-clickable"
+              data-testid={`work-report-origin-btn-${report.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onJumpToSession!(report.serverId!, report.sessionName!, report.title);
+              }}
+            >
+              {originLabel}
+            </button>
+          ) : (
+            <div class="work-report-card-origin">{originLabel}</div>
+          )
         )}
 
-        {viewMode !== 'compact' && report.summary.trim() && (
+        {report.summary.trim() && (
           <p class="work-report-card-summary">{report.summary}</p>
         )}
 
-        {viewMode !== 'compact' && previewMetrics.length > 0 && (
+        {previewMetrics.length > 0 && (
           <div class="work-report-metric-row">
             {previewMetrics.map((m, idx) => (
               <span key={`${m.label}-${idx}`} class={`work-report-metric-capsule is-${m.tone ?? 'neutral'}`}>
@@ -660,7 +736,7 @@ export function WorkReportsView({
           </div>
         )}
 
-        {viewMode !== 'compact' && delItems.length > 0 && (
+        {delItems.length > 0 && (
           <div
             class="work-report-card-deliverables"
             onClick={(e) => e.stopPropagation()}
@@ -691,67 +767,61 @@ export function WorkReportsView({
           </div>
         )}
 
-        <div class="work-report-card-actions" onClick={(e) => e.stopPropagation()}>
-          {report.subjectKind === WORK_PLAN_SUBJECT_KIND && report.subjectId && (
-            <button
-              type="button"
-              class="work-report-plan-link-pill"
-              data-testid={`work-report-open-plan-${report.id}`}
-              onClick={() => handleOpenWorkPlan(report.subjectId!)}
-            >
-              {t('workPlans.viewParentPlan')}
-            </button>
-          )}
-          {isOwner && (
-            <>
+        {(hasPlanLink || isOwner) && (
+          <div
+            class={`work-report-card-actions${hasPlanLink ? '' : ' is-desktop-only'}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {hasPlanLink && (
               <button
                 type="button"
-                class="work-report-mini-btn"
-                data-testid={`work-report-read-btn-${report.id}`}
-                disabled={actionBusy}
-                onClick={() => {
-                  const next = report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
-                    ? WORK_REPORT_REVIEW_STATUSES.READ
-                    : WORK_REPORT_REVIEW_STATUSES.UNREAD;
-                  void handleUpdateReport(report.id, { reviewStatus: next });
-                }}
+                class="work-report-plan-link-pill"
+                data-testid={`work-report-open-plan-${report.id}`}
+                onClick={() => handleOpenWorkPlan(report.subjectId!)}
               >
-                {report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
-                  ? t('workReports.markRead')
-                  : t('workReports.markUnread')}
+                {t('workPlans.viewParentPlan')}
               </button>
-              <button
-                type="button"
-                class={`work-report-mini-btn${report.starred ? ' is-starred' : ''}`}
-                data-testid={`work-report-star-btn-${report.id}`}
-                disabled={actionBusy}
-                onClick={() => { void handleUpdateReport(report.id, { starred: !report.starred }); }}
-              >
-                {report.starred ? '★' : '☆'} {t('workReports.star')}
-              </button>
-              {report.serverId && report.sessionName && onJumpToSession && (
+            )}
+            {isOwner && (
+              <>
                 <button
                   type="button"
-                  class="work-report-mini-btn"
-                  data-testid={`work-report-jump-btn-${report.id}`}
-                  onClick={() => onJumpToSession(report.serverId!, report.sessionName!, report.title)}
+                  class="work-report-mini-btn work-report-card-desktop-action"
+                  data-testid={`work-report-read-btn-${report.id}`}
+                  disabled={actionBusy}
+                  onClick={() => {
+                    const next = report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
+                      ? WORK_REPORT_REVIEW_STATUSES.READ
+                      : WORK_REPORT_REVIEW_STATUSES.UNREAD;
+                    void handleUpdateReport(report.id, { reviewStatus: next });
+                  }}
                 >
-                  {t('workReports.jumpToSession')}
+                  {report.reviewStatus === WORK_REPORT_REVIEW_STATUSES.UNREAD
+                    ? t('workReports.markRead')
+                    : t('workReports.markUnread')}
                 </button>
-              )}
-            </>
-          )}
-        </div>
+                {report.serverId && report.sessionName && onJumpToSession && (
+                  <button
+                    type="button"
+                    class="work-report-mini-btn work-report-card-desktop-action"
+                    data-testid={`work-report-jump-btn-${report.id}`}
+                    onClick={() => onJumpToSession(report.serverId!, report.sessionName!, report.title)}
+                  >
+                    {t('workReports.jumpToSession')}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </article>
     );
   };
 
   return (
     <div class="work-reports-view" data-testid="work-reports-view">
-      <header class="work-reports-header">
+      <header class="work-reports-header" aria-label={t('workReports.title')}>
         <div class="work-reports-header-left">
-          <WorkReportsGlyphIcon size={18} />
-          <h1 class="work-reports-title">{t('workReports.title')}</h1>
           <div class="work-reports-tabs" role="tablist" aria-label={t('workReports.title')}>
             <button
               type="button"
@@ -759,7 +829,10 @@ export function WorkReportsView({
               aria-selected={activeTab === 'reports'}
               data-testid="work-reports-tab-reports"
               class={`work-reports-tab-btn${activeTab === 'reports' ? ' is-active' : ''}`}
-              onClick={() => setActiveTab('reports')}
+              onClick={() => {
+                setMoreMenuOpen(false);
+                setActiveTab('reports');
+              }}
             >
               {t('workPlans.tabReports')}
             </button>
@@ -769,7 +842,10 @@ export function WorkReportsView({
               aria-selected={activeTab === 'plans'}
               data-testid="work-reports-tab-plans"
               class={`work-reports-tab-btn${activeTab === 'plans' ? ' is-active' : ''}`}
-              onClick={() => setActiveTab('plans')}
+              onClick={() => {
+                setMoreMenuOpen(false);
+                setActiveTab('plans');
+              }}
             >
               <span>{t('workPlans.tabPlans')}</span>
               {proposedPlansCount > 0 && (
@@ -782,73 +858,124 @@ export function WorkReportsView({
         </div>
 
         <div class="work-reports-header-actions">
-          {activeTab === 'reports' && (
-            <>
-              <div class="work-reports-view-toggle" role="tablist" aria-label={t('workReports.viewMode')}>
-                {(['timeline', 'by_project', 'compact'] as const).map((mode) => (
+          {onSwitchToTaskMode && (
+            <button
+              type="button"
+              class="work-report-icon-btn work-reports-task-mode-btn"
+              data-testid="work-reports-switch-task-mode"
+              aria-label={t('workReports.switchToTaskMode')}
+              title={t('workReports.switchToTaskMode')}
+              onClick={onSwitchToTaskMode}
+            >
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="2.5" width="5" height="5" rx="1" />
+                <rect x="9" y="2.5" width="5" height="5" rx="1" />
+                <rect x="2" y="9" width="5" height="4.5" rx="1" />
+                <rect x="9" y="9" width="5" height="4.5" rx="1" />
+              </svg>
+            </button>
+          )}
+          {activeTab === 'reports' ? (
+            <div class="work-reports-more-wrap" ref={moreMenuRef}>
+              <button
+                type="button"
+                class="work-report-icon-btn work-reports-more-btn"
+                data-testid="work-reports-more-btn"
+                aria-label={t('workReports.moreActions')}
+                aria-haspopup="menu"
+                aria-expanded={moreMenuOpen}
+                onClick={() => setMoreMenuOpen((prev) => !prev)}
+              >
+                ⋯
+              </button>
+              {moreMenuOpen && (
+                <div
+                  class="work-reports-more-menu"
+                  data-testid="work-reports-more-menu"
+                  role="menu"
+                  aria-label={t('workReports.moreActions')}
+                >
                   <button
-                    key={mode}
                     type="button"
-                    role="tab"
-                    aria-selected={viewMode === mode}
-                    data-testid={`work-reports-mode-${mode}`}
-                    class={`work-reports-seg-btn${viewMode === mode ? ' is-active' : ''}`}
-                    onClick={() => setViewMode(mode)}
+                    role="menuitem"
+                    class="work-reports-more-item"
+                    data-testid="work-reports-batch-read"
+                    disabled={actionBusy || counts.unread === 0}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleBatchMarkRead();
+                    }}
                   >
-                    {t(`workReports.mode_${mode}`)}
+                    {t('workReports.markAllRead')}
                   </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                class="work-report-btn"
-                data-testid="work-reports-batch-read"
-                disabled={actionBusy || counts.unread === 0}
-                onClick={() => { void handleBatchMarkRead(); }}
-              >
-                {t('workReports.markAllRead')}
-              </button>
-              <button
-                type="button"
-                class="work-report-btn"
-                data-testid="work-reports-digest-daily"
-                disabled={actionBusy}
-                onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.DAILY); }}
-              >
-                {t('workReports.generateDailyDigest')}
-              </button>
-              <button
-                type="button"
-                class="work-report-btn"
-                data-testid="work-reports-digest-weekly"
-                disabled={actionBusy}
-                onClick={() => { void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.WEEKLY); }}
-              >
-                {t('workReports.generateWeeklyDigest')}
-              </button>
-              <button
-                type="button"
-                class="work-report-btn"
-                data-testid="work-reports-export-md"
-                disabled={actionBusy}
-                onClick={() => { void handleExportMarkdown(); }}
-              >
-                {t('workReports.exportMarkdown')}
-              </button>
-              <button
-                type="button"
-                class="work-report-btn is-primary"
-                data-testid="work-reports-export-cloud-doc"
-                disabled={actionBusy}
-                onClick={() => { void handleExportCloudDoc(); }}
-              >
-                {t('workReports.exportCloudDoc')}
-              </button>
-            </>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="work-reports-more-item"
+                    data-testid="work-reports-digest-daily"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.DAILY);
+                    }}
+                  >
+                    {t('workReports.generateDailyDigest')}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="work-reports-more-item"
+                    data-testid="work-reports-digest-weekly"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleGenerateDigest(WORK_REPORT_DIGEST_PERIODS.WEEKLY);
+                    }}
+                  >
+                    {t('workReports.generateWeeklyDigest')}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="work-reports-more-item"
+                    data-testid="work-reports-export-md"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleExportMarkdown();
+                    }}
+                  >
+                    {t('workReports.exportMarkdown')}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="work-reports-more-item is-primary"
+                    data-testid="work-reports-export-cloud-doc"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      void handleExportCloudDoc();
+                    }}
+                  >
+                    {t('workReports.exportCloudDoc')}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              class="work-report-btn is-primary work-reports-header-create-btn"
+              data-testid="work-plans-create-btn"
+              onClick={() => setCreatePlanTriggerSeq((n) => n + 1)}
+            >
+              + {t('workPlans.newPlanShort')}
+            </button>
           )}
           <button
             type="button"
-            class="work-report-icon-btn"
+            class="work-report-icon-btn work-reports-close-btn"
             data-testid="work-reports-close"
             aria-label={t('common.close')}
             onClick={onClose}
@@ -865,9 +992,10 @@ export function WorkReportsView({
           openPlanRequest={openPlanRequest}
           onConsumeOpenPlanRequest={handleConsumeOpenPlanRequest}
           externalRefreshTick={plansExternalRefreshTick}
+          createPlanTriggerSeq={createPlanTriggerSeq}
           reportDrawerOpen={Boolean(selectedReport)}
           onProposedCountChange={setProposedPlansCount}
-          onOpenReport={(rep) => setSelectedReport(rep)}
+          onOpenReport={(rep) => handleOpenReport(rep)}
           onDismissOverlay={onClose}
           onJumpToSession={onJumpToSession}
           onOpenCloudDoc={onOpenCloudDoc}
@@ -875,283 +1003,292 @@ export function WorkReportsView({
           onDrawerOpenChange={setPlansDrawerOpen}
         />
       ) : (
-        <>
-
-      {/* Neutral optional group-scope bar — rendered ONLY when groups are returned */}
-      {groups.length > 0 && (
-        <div class="work-reports-scope-bar" data-testid="work-reports-scope-bar" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === WORK_REPORT_VIEW_SCOPES.MINE}
-            data-testid="work-reports-scope-mine"
-            class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.MINE ? ' is-active' : ''}`}
-            onClick={() => {
-              setScope(WORK_REPORT_VIEW_SCOPES.MINE);
-              setSelectedGroupId('');
-              setPage(1);
-            }}
-          >
-            {t('workReports.scopeMine')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={scope === WORK_REPORT_VIEW_SCOPES.ALL}
-            data-testid="work-reports-scope-all"
-            class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.ALL ? ' is-active' : ''}`}
-            onClick={() => {
-              setScope(WORK_REPORT_VIEW_SCOPES.ALL);
-              setSelectedGroupId('');
-              setPage(1);
-            }}
-          >
-            {t('workReports.scopeAll')}
-          </button>
-          {groups.map((g) => (
-            <button
-              key={g.groupId}
-              type="button"
-              role="tab"
-              aria-selected={scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId}
-              data-testid={`work-reports-scope-group-${g.groupId}`}
-              class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId ? ' is-active' : ''}`}
-              onClick={() => {
-                setScope(WORK_REPORT_VIEW_SCOPES.GROUP);
-                setSelectedGroupId(g.groupId);
-                setPage(1);
-              }}
-            >
-              <span>{g.groupName}</span>
-              <span class="work-reports-scope-count">{g.count}</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* Top 4 KPI summary cards */}
-      <div class="work-reports-kpi-grid" data-testid="work-reports-kpi-grid">
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-warning${needsDecisionOnly ? ' is-active' : ''}`}
-          data-testid="work-reports-kpi-needsDecision"
-          onClick={() => toggleKpiFilter('needsDecision')}
-        >
-          <span class="work-reports-kpi-label">{t('workReports.kpiNeedsDecision')}</span>
-          <strong class="work-reports-kpi-value">{counts.needsDecision}</strong>
-        </button>
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-accent${unreadOnly ? ' is-active' : ''}`}
-          data-testid="work-reports-kpi-unread"
-          onClick={() => toggleKpiFilter('unread')}
-        >
-          <span class="work-reports-kpi-label">{t('workReports.kpiUnread')}</span>
-          <strong class="work-reports-kpi-value">{counts.unread}</strong>
-        </button>
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-positive${todayDoneOnly ? ' is-active' : ''}`}
-          data-testid="work-reports-kpi-todayDone"
-          onClick={() => toggleKpiFilter('todayDone')}
-        >
-          <span class="work-reports-kpi-label">{t('workReports.kpiTodayDone')}</span>
-          <strong class="work-reports-kpi-value">{counts.todayDone}</strong>
-        </button>
-        <button
-          type="button"
-          class={`work-reports-kpi-card is-danger${failedOrAttentionOnly ? ' is-active' : ''}`}
-          data-testid="work-reports-kpi-failed"
-          onClick={() => toggleKpiFilter('failed')}
-        >
-          <span class="work-reports-kpi-label">{t('workReports.kpiFailedOrAttention')}</span>
-          <strong class="work-reports-kpi-value">{counts.failedOrAttention}</strong>
-        </button>
-      </div>
-
-      {/* Search & facet filter bar */}
-      <div class="work-reports-filter-bar" data-testid="work-reports-filter-bar">
-        <input
-          type="search"
-          class="work-reports-search"
-          data-testid="work-reports-search"
-          placeholder={t('workReports.searchPlaceholder')}
-          value={searchInput}
-          onInput={(e) => setSearchInput((e.currentTarget as HTMLInputElement).value)}
-        />
-        <div class="work-reports-date-pills">
-          {(['today', '7d', '30d', 'all'] as const).map((range) => (
-            <button
-              key={range}
-              type="button"
-              data-testid={`work-reports-date-${range}`}
-              class={`work-reports-seg-btn${!todayDoneOnly && dateRange === range ? ' is-active' : ''}`}
-              onClick={() => {
-                setTodayDoneOnly(false);
-                setDateRange(range);
-                setPage(1);
-              }}
-            >
-              {t(`workReports.date_${range}`)}
-            </button>
-          ))}
-        </div>
-        <select
-          class="work-reports-select"
-          data-testid="work-reports-category-select"
-          aria-label={t('workReports.filterCategory')}
-          value={category}
-          onInput={(e) => {
-            setCategory((e.currentTarget as HTMLSelectElement).value as WorkReportCategory | '');
-            setPage(1);
-          }}
-          onChange={(e) => {
-            setCategory((e.currentTarget as HTMLSelectElement).value as WorkReportCategory | '');
-            setPage(1);
-          }}
-        >
-          <option value="">{t('workReports.allCategories')}</option>
-          {WORK_REPORT_CATEGORY_LIST.map((cat) => (
-            <option key={cat} value={cat}>{t(`workReports.category_${cat}`)}</option>
-          ))}
-        </select>
-        <select
-          class="work-reports-select"
-          data-testid="work-reports-project-select"
-          aria-label={t('workReports.filterProject')}
-          value={projectName}
-          onInput={(e) => {
-            setProjectName((e.currentTarget as HTMLSelectElement).value);
-            setPage(1);
-          }}
-          onChange={(e) => {
-            setProjectName((e.currentTarget as HTMLSelectElement).value);
-            setPage(1);
-          }}
-        >
-          <option value="">{t('workReports.allProjects')}</option>
-          {counts.byProject.map((p) => (
-            <option key={p.projectName} value={p.projectName}>
-              {p.projectName} ({p.count})
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          class={`work-report-btn${starredOnly ? ' is-starred' : ''}`}
-          data-testid="work-reports-starred-toggle"
-          onClick={() => {
-            setStarredOnly((prev) => !prev);
-            setPage(1);
-          }}
-        >
-          {starredOnly ? '★' : '☆'} {t('workReports.starredOnly')}
-        </button>
-        {hasActiveFilters && (
-          <button
-            type="button"
-            class="work-report-btn"
-            data-testid="work-reports-clear-filters"
-            onClick={clearFilters}
-          >
-            {t('workReports.clearFilters')}
-          </button>
-        )}
-      </div>
-
-      {notice && (
-        <div
-          class={`work-reports-notice is-${notice.kind}`}
-          data-testid="work-reports-notice"
-          role="status"
-        >
-          <span>{notice.text}</span>
-          <div class="work-reports-notice-actions">
-            {notice.docId && onOpenCloudDoc && (
+        <div class="work-reports-content" data-testid="work-reports-scroll-container">
+          {/* Neutral optional group-scope bar — rendered ONLY when groups are returned */}
+          {groups.length > 0 && (
+            <div class="work-reports-scope-bar" data-testid="work-reports-scope-bar" role="tablist">
               <button
                 type="button"
-                class="work-report-btn is-primary"
-                data-testid="work-reports-open-cloud-doc"
-                onClick={() => onOpenCloudDoc(notice.docId!)}
+                role="tab"
+                aria-selected={scope === WORK_REPORT_VIEW_SCOPES.MINE}
+                data-testid="work-reports-scope-mine"
+                class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.MINE ? ' is-active' : ''}`}
+                onClick={() => {
+                  setScope(WORK_REPORT_VIEW_SCOPES.MINE);
+                  setSelectedGroupId('');
+                  setPage(1);
+                }}
               >
-                {t('workReports.openCloudDoc')}
+                {t('workReports.scopeMine')}
               </button>
-            )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={scope === WORK_REPORT_VIEW_SCOPES.ALL}
+                data-testid="work-reports-scope-all"
+                class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.ALL ? ' is-active' : ''}`}
+                onClick={() => {
+                  setScope(WORK_REPORT_VIEW_SCOPES.ALL);
+                  setSelectedGroupId('');
+                  setPage(1);
+                }}
+              >
+                {t('workReports.scopeAll')}
+              </button>
+              {groups.map((g) => (
+                <button
+                  key={g.groupId}
+                  type="button"
+                  role="tab"
+                  aria-selected={scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId}
+                  data-testid={`work-reports-scope-group-${g.groupId}`}
+                  class={`work-reports-scope-pill${scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId === g.groupId ? ' is-active' : ''}`}
+                  onClick={() => {
+                    setScope(WORK_REPORT_VIEW_SCOPES.GROUP);
+                    setSelectedGroupId(g.groupId);
+                    setPage(1);
+                  }}
+                >
+                  <span>{g.groupName}</span>
+                  <span class="work-reports-scope-count">{g.count}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Compact 1-row 4-column KPI strip */}
+          <div class="work-reports-kpi-grid" data-testid="work-reports-kpi-grid">
             <button
               type="button"
-              class="work-report-icon-btn"
-              aria-label={t('common.close')}
-              onClick={() => setNotice(null)}
+              class={`work-reports-kpi-card is-warning${needsDecisionOnly ? ' is-active' : ''}`}
+              data-testid="work-reports-kpi-needsDecision"
+              onClick={() => toggleKpiFilter('needsDecision')}
             >
-              ✕
+              <span class="work-reports-kpi-label">{t('workReports.kpiNeedsDecision')}</span>
+              <strong class="work-reports-kpi-value">{counts.needsDecision}</strong>
             </button>
+            <button
+              type="button"
+              class={`work-reports-kpi-card is-accent${unreadOnly ? ' is-active' : ''}`}
+              data-testid="work-reports-kpi-unread"
+              onClick={() => toggleKpiFilter('unread')}
+            >
+              <span class="work-reports-kpi-label">{t('workReports.kpiUnread')}</span>
+              <strong class="work-reports-kpi-value">{counts.unread}</strong>
+            </button>
+            <button
+              type="button"
+              class={`work-reports-kpi-card is-positive${todayDoneOnly ? ' is-active' : ''}`}
+              data-testid="work-reports-kpi-todayDone"
+              onClick={() => toggleKpiFilter('todayDone')}
+            >
+              <span class="work-reports-kpi-label">{t('workReports.kpiTodayDone')}</span>
+              <strong class="work-reports-kpi-value">{counts.todayDone}</strong>
+            </button>
+            <button
+              type="button"
+              class={`work-reports-kpi-card is-danger${failedOrAttentionOnly ? ' is-active' : ''}`}
+              data-testid="work-reports-kpi-failed"
+              onClick={() => toggleKpiFilter('failed')}
+            >
+              <span class="work-reports-kpi-label">{t('workReports.kpiFailedOrAttention')}</span>
+              <strong class="work-reports-kpi-value">{counts.failedOrAttention}</strong>
+            </button>
+          </div>
+
+          {/* Search & collapsible facet filter bar */}
+          <div class="work-reports-filter-bar" data-testid="work-reports-filter-bar">
+            <div class="work-reports-filter-row">
+              <input
+                type="search"
+                class="work-reports-search"
+                data-testid="work-reports-search"
+                placeholder={t('workReports.searchPlaceholder')}
+                value={searchInput}
+                onInput={(e) => setSearchInput((e.currentTarget as HTMLInputElement).value)}
+              />
+              <button
+                type="button"
+                class={`work-report-btn work-reports-filter-toggle${filtersExpanded || collapsibleFilterCount > 0 ? ' is-active' : ''}`}
+                data-testid="work-reports-filter-toggle"
+                aria-expanded={filtersExpanded}
+                onClick={() => setFiltersExpanded((prev) => !prev)}
+              >
+                <span>{t('workReports.filters')}</span>
+                {collapsibleFilterCount > 0 && (
+                  <span class="work-reports-filter-badge" data-testid="work-reports-filter-badge">
+                    {collapsibleFilterCount}
+                  </span>
+                )}
+              </button>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  class="work-report-btn"
+                  data-testid="work-reports-clear-filters"
+                  onClick={clearFilters}
+                >
+                  {t('workReports.clearFilters')}
+                </button>
+              )}
+            </div>
+
+            {filtersExpanded && (
+              <div class="work-reports-filter-panel" data-testid="work-reports-filter-panel">
+                <div class="work-reports-date-pills">
+                  {(['today', '7d', '30d', 'all'] as const).map((range) => (
+                    <button
+                      key={range}
+                      type="button"
+                      data-testid={`work-reports-date-${range}`}
+                      class={`work-reports-seg-btn${!todayDoneOnly && dateRange === range ? ' is-active' : ''}`}
+                      onClick={() => {
+                        setTodayDoneOnly(false);
+                        setDateRange(range);
+                        setPage(1);
+                      }}
+                    >
+                      {t(`workReports.date_${range}`)}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  class="work-reports-select"
+                  data-testid="work-reports-category-select"
+                  aria-label={t('workReports.filterCategory')}
+                  value={category}
+                  onInput={(e) => {
+                    setCategory((e.currentTarget as HTMLSelectElement).value as WorkReportCategory | '');
+                    setPage(1);
+                  }}
+                  onChange={(e) => {
+                    setCategory((e.currentTarget as HTMLSelectElement).value as WorkReportCategory | '');
+                    setPage(1);
+                  }}
+                >
+                  <option value="">{t('workReports.allCategories')}</option>
+                  {WORK_REPORT_CATEGORY_LIST.map((cat) => (
+                    <option key={cat} value={cat}>{t(`workReports.category_${cat}`)}</option>
+                  ))}
+                </select>
+                <select
+                  class="work-reports-select"
+                  data-testid="work-reports-project-select"
+                  aria-label={t('workReports.filterSource')}
+                  value={projectName}
+                  onInput={(e) => {
+                    setProjectName((e.currentTarget as HTMLSelectElement).value);
+                    setPage(1);
+                  }}
+                  onChange={(e) => {
+                    setProjectName((e.currentTarget as HTMLSelectElement).value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">{t('workReports.allSources')}</option>
+                  {counts.byProject.map((p) => {
+                    const label = formatWorkReportSourceFilterOption(p.projectName, p.count);
+                    if (!label) return null;
+                    return (
+                      <option key={p.projectName} value={p.projectName}>
+                        {label}
+                      </option>
+                    );
+                  })}
+                </select>
+                <button
+                  type="button"
+                  class={`work-report-btn${starredOnly ? ' is-starred' : ''}`}
+                  data-testid="work-reports-starred-toggle"
+                  onClick={() => {
+                    setStarredOnly((prev) => !prev);
+                    setPage(1);
+                  }}
+                >
+                  {starredOnly ? '★' : '☆'} {t('workReports.starredOnly')}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {notice && (
+            <div
+              class={`work-reports-notice is-${notice.kind}`}
+              data-testid="work-reports-notice"
+              role="status"
+            >
+              <span>{notice.text}</span>
+              <div class="work-reports-notice-actions">
+                {notice.docId && onOpenCloudDoc && (
+                  <button
+                    type="button"
+                    class="work-report-btn is-primary"
+                    data-testid="work-reports-open-cloud-doc"
+                    onClick={() => onOpenCloudDoc(notice.docId!)}
+                  >
+                    {t('workReports.openCloudDoc')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  class="work-report-icon-btn"
+                  aria-label={t('common.close')}
+                  onClick={() => setNotice(null)}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Main chronological report list */}
+          <div class="work-reports-list-wrap">
+            {loading ? (
+              <div class="work-reports-state" data-testid="work-reports-loading">
+                {t('common.loading')}
+              </div>
+            ) : error ? (
+              <div class="work-reports-state is-error" data-testid="work-reports-error">
+                <span>{error}</span>
+                <button type="button" class="work-report-btn" onClick={triggerReload}>
+                  {t('workReports.retry')}
+                </button>
+              </div>
+            ) : items.length === 0 ? (
+              <div class="work-reports-state" data-testid="work-reports-empty">
+                {hasActiveFilters ? t('workReports.emptyFiltered') : t('workReports.empty')}
+              </div>
+            ) : (
+              <div class="work-reports-list" data-testid="work-reports-list">
+                {items.map(renderCard)}
+              </div>
+            )}
+
+            {!loading && !error && totalPages > 1 && (
+              <div class="work-reports-pagination" data-testid="work-reports-pagination">
+                <button
+                  type="button"
+                  class="work-report-btn"
+                  disabled={page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  {t('workReports.prevPage')}
+                </button>
+                <span class="work-reports-page-info">
+                  {page} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  class="work-report-btn"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  {t('workReports.nextPage')}
+                </button>
+              </div>
+            )}
           </div>
         </div>
-      )}
-
-      {/* Main content area */}
-      <div class="work-reports-content">
-        {loading ? (
-          <div class="work-reports-state" data-testid="work-reports-loading">
-            {t('common.loading')}
-          </div>
-        ) : error ? (
-          <div class="work-reports-state is-error" data-testid="work-reports-error">
-            <span>{error}</span>
-            <button type="button" class="work-report-btn" onClick={triggerReload}>
-              {t('workReports.retry')}
-            </button>
-          </div>
-        ) : items.length === 0 ? (
-          <div class="work-reports-state" data-testid="work-reports-empty">
-            {hasActiveFilters ? t('workReports.emptyFiltered') : t('workReports.empty')}
-          </div>
-        ) : viewMode === 'by_project' ? (
-          <div class="work-reports-grouped" data-testid="work-reports-grouped-list">
-            {groupedByProject.map(([proj, list]) => (
-              <section key={proj} class="work-reports-project-group">
-                <header class="work-reports-project-group-head">
-                  <h2>{proj}</h2>
-                  <span class="work-reports-scope-count">{list.length}</span>
-                </header>
-                <div class="work-reports-list">{list.map(renderCard)}</div>
-              </section>
-            ))}
-          </div>
-        ) : (
-          <div
-            class={`work-reports-list${viewMode === 'compact' ? ' is-compact' : ''}`}
-            data-testid="work-reports-list"
-          >
-            {items.map(renderCard)}
-          </div>
-        )}
-
-        {!loading && !error && totalPages > 1 && (
-          <div class="work-reports-pagination" data-testid="work-reports-pagination">
-            <button
-              type="button"
-              class="work-report-btn"
-              disabled={page <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-            >
-              {t('workReports.prevPage')}
-            </button>
-            <span class="work-reports-page-info">
-              {page} / {totalPages}
-            </span>
-            <button
-              type="button"
-              class="work-report-btn"
-              disabled={page >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            >
-              {t('workReports.nextPage')}
-            </button>
-          </div>
-        )}
-      </div>
-        </>
       )}
 
       <WorkReportDetailDrawer

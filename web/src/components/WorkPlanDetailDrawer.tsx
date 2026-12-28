@@ -30,6 +30,10 @@ import {
 } from '../api/work-plans.js';
 import { openWorkReportDeliverableItem } from './WorkReportDetailDrawer.js';
 import { DeliverableItemGlyph } from './DeliverableInlineCapsules.js';
+import {
+  formatWorkReportOriginLabel,
+  formatWorkReportReadableSession,
+} from '../util/work-report-origin.js';
 
 export interface WorkPlanPendingRetry {
   planId: string;
@@ -183,8 +187,17 @@ function WorkPlanDetailDrawerBody({
     }
   }, [plan.userNote]);
 
-  const originParts = [plan.serverName, plan.projectName, plan.sessionLabel || plan.sessionName]
-    .filter(Boolean);
+  const originLabel = formatWorkReportOriginLabel({
+    serverName: plan.serverName,
+    projectName: plan.projectName,
+    sessionLabel: plan.sessionLabel,
+    sessionName: plan.sessionName,
+  });
+  const readableSession = formatWorkReportReadableSession({
+    sessionLabel: plan.sessionLabel,
+    projectName: plan.projectName,
+    sessionName: plan.sessionName,
+  });
   const progressPct = plan.stepCounts.total > 0
     ? Math.round((plan.stepCounts.done / plan.stepCounts.total) * 100)
     : 0;
@@ -339,7 +352,7 @@ function WorkPlanDetailDrawerBody({
           </div>
           <h2 class="work-report-drawer-title">{plan.title}</h2>
           <div class="work-report-drawer-meta">
-            {originParts.length > 0 && <span>{originParts.join(' · ')}</span>}
+            {originLabel && <span>{originLabel}</span>}
             <span>{formatFullTimestamp(plan.updatedAt)}</span>
           </div>
         </div>
@@ -438,8 +451,8 @@ function WorkPlanDetailDrawerBody({
               {hasBoundSession ? (
                 <div class="work-plan-dispatch-target">
                   <span>{t('workPlans.targetLabel')}:</span>
-                  <strong>{plan.sessionLabel || plan.sessionName}</strong>
-                  {plan.serverName && <span>({plan.serverName})</span>}
+                  <strong>{readableSession || plan.serverName || ''}</strong>
+                  {readableSession && plan.serverName && <span>({plan.serverName})</span>}
                 </div>
               ) : (
                 <div class="work-plan-dispatch-row">
@@ -461,9 +474,12 @@ function WorkPlanDetailDrawerBody({
                       <option value="">{t('workPlans.selectTargetPlaceholder')}</option>
                       {availableSessions.map((opt) => {
                         const val = makeTargetValue(opt.serverId, opt.sessionName);
-                        const label = [opt.serverName || opt.serverId, opt.projectName, opt.sessionLabel || opt.sessionName]
-                          .filter(Boolean)
-                          .join(' · ');
+                        const label = formatWorkReportOriginLabel({
+                          serverName: opt.serverName || opt.serverId,
+                          projectName: opt.projectName,
+                          sessionLabel: opt.sessionLabel,
+                          sessionName: opt.sessionName,
+                        }) || opt.serverName || opt.serverId;
                         return <option key={val} value={val}>{label}</option>;
                       })}
                     </select>

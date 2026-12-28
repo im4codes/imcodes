@@ -20,6 +20,10 @@ import {
 } from '../api/work-reports.js';
 import { requestDeliverableOpenRemote } from '../deliverable-navigation.js';
 import { DeliverableItemGlyph } from './DeliverableInlineCapsules.js';
+import {
+  formatWorkReportOriginLabel,
+  formatWorkReportReadableSession,
+} from '../util/work-report-origin.js';
 
 export interface OpenWorkReportDeliverableCallbacks {
   onOpenCloudDoc?: (docId: string) => void;
@@ -149,8 +153,17 @@ function WorkReportDetailDrawerBody({
   const highlights = body.highlights ?? [];
   const risks = body.risksOrDecisions ?? [];
   const nextSteps = body.nextSteps ?? [];
-  const originParts = [report.serverName, report.projectName, report.sessionLabel || report.sessionName]
-    .filter(Boolean);
+  const originLabel = formatWorkReportOriginLabel({
+    serverName: report.serverName,
+    projectName: report.projectName,
+    sessionLabel: report.sessionLabel,
+    sessionName: report.sessionName,
+  });
+  const readableSession = formatWorkReportReadableSession({
+    sessionLabel: report.sessionLabel,
+    projectName: report.projectName,
+    sessionName: report.sessionName,
+  });
 
   const handleSaveNote = async () => {
     if (!isOwner || noteSaving) return;
@@ -262,7 +275,7 @@ function WorkReportDetailDrawerBody({
           </div>
           <h2 class="work-report-drawer-title">{report.title}</h2>
           <div class="work-report-drawer-meta">
-            {originParts.length > 0 && <span>{originParts.join(' · ')}</span>}
+            {originLabel && <span>{originLabel}</span>}
             <span>{formatFullTimestamp(report.reportedAt)}</span>
           </div>
         </div>
@@ -537,7 +550,7 @@ function WorkReportDetailDrawerBody({
             <>
               <div class="work-report-reply-label">
                 {t('workReports.replyToOrigin', {
-                  session: report.sessionLabel || report.sessionName || '',
+                  session: readableSession,
                 })}
               </div>
               <div class="work-report-reply-row">
