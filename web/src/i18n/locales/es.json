@@ -7425,6 +7425,7 @@
     "detail_recent_context": "Contexto reciente",
     "identity": "Identidad",
     "identity_title": "Editar identidad de sesión de @{{target}}",
-    "identity_modal_title": "Identidad de sesión · @{{target}}"
+    "identity_modal_title": "Identidad de sesión · @{{target}}",
+    "mention_title": "Mencionar a @{{target}} en el mensaje"
   }
 }

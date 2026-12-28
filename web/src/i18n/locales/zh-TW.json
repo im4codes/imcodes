@@ -7425,6 +7425,7 @@
     "detail_thread_id": "討論串 ID",
     "detail_host": "主控",
     "detail_roster": "群成員",
-    "detail_recent_context": "近期內容"
+    "detail_recent_context": "近期內容",
+    "mention_title": "在訊息中 @{{target}}"
   }
 }

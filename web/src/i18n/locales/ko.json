@@ -7425,6 +7425,7 @@
     "detail_recent_context": "최근 맥락",
     "identity": "정체성",
     "identity_title": "@{{target}}의 세션별 정체성 설정",
-    "identity_modal_title": "세션 정체성 · @{{target}}"
+    "identity_modal_title": "세션 정체성 · @{{target}}",
+    "mention_title": "메시지에서 @{{target}} 멘션"
   }
 }

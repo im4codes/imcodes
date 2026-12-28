@@ -248,6 +248,7 @@
   color: #fca5a5;
 }
 .quick-collab-pinned-actions,
+.quick-collab-candidate-actions,
 .quick-collab-rename-row {
   display: flex;
   align-items: center;
@@ -328,6 +329,20 @@
   border-color: rgba(34, 197, 94, 0.36);
   color: #86efac;
 }
+.quick-collab-btn.is-mention {
+  min-width: 28px;
+  padding: 5px 8px;
+  border-color: rgba(139, 92, 246, 0.45);
+  background: rgba(139, 92, 246, 0.16);
+  color: #ddd6fe;
+  font-weight: 700;
+  text-align: center;
+}
+.quick-collab-btn.is-mention:hover:not(:disabled) {
+  border-color: #a78bfa;
+  background: rgba(139, 92, 246, 0.28);
+  color: #ffffff;
+}
 .quick-collab-expand-btn {
   align-self: flex-start;
   margin: 2px 0 4px 18px;
@@ -368,6 +383,9 @@
   }
   .quick-collab-candidate-row {
     flex-wrap: wrap;
+  }
+  .quick-collab-candidate-actions {
+    margin-left: auto;
   }
   .quick-collab-alias-input {
     width: 100%;

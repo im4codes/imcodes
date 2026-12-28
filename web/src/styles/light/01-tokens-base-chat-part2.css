@@ -716,6 +716,18 @@ html[data-theme="light"] .quick-collab-strip-add:hover {
   color: #4c1d95;
 }
 
+html[data-theme="light"] .quick-collab-btn.is-mention {
+  border-color: rgba(124, 58, 237, 0.38);
+  background: rgba(139, 92, 246, 0.12);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .quick-collab-btn.is-mention:hover:not(:disabled) {
+  border-color: #7c3aed;
+  background: rgba(139, 92, 246, 0.22);
+  color: #4c1d95;
+}
+
 /* Inline Task-Pair event cards, status panel & hover preview */
 html[data-theme="light"] .task-pair-event-card,
 html[data-theme="light"] .task-pair-status-panel,

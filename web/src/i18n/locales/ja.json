@@ -7425,6 +7425,7 @@
     "detail_recent_context": "直近の文脈",
     "identity": "アイデンティティ",
     "identity_title": "@{{target}} のセッション別アイデンティティを編集",
-    "identity_modal_title": "セッションアイデンティティ · @{{target}}"
+    "identity_modal_title": "セッションアイデンティティ · @{{target}}",
+    "mention_title": "メッセージで @{{target}} をメンション"
   }
 }

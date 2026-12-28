@@ -21317,6 +21317,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         onUpdate={quickCollab.updateAgent}
         onRemove={quickCollab.removeAgent}
         onJump={onCollabJump}
+        onMention={(target) => {
+          const savedButtonSelection = consumeButtonPickerSelection('at');
+          const activeTrigger = consumeActiveButtonTrigger('at');
+          const recordedRange = consumeInlineTriggerRange('at', ['at']);
+          const nextText = insertQuickCollabMarker(target, {
+            savedButtonSelection,
+            activeTrigger,
+            recordedRange,
+          });
+          if (nextText === null) {
+            insertQuickCollabMarker(target);
+          }
+          setQuickCollabModalOpen(false);
+        }}
         onRefreshAgents={quickCollab.refetch}
       />
     )}

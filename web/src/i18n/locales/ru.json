@@ -7425,6 +7425,7 @@
     "detail_recent_context": "Недавний контекст",
     "identity": "Идентичность",
     "identity_title": "Настроить идентичность сеанса для @{{target}}",
-    "identity_modal_title": "Идентичность сеанса · @{{target}}"
+    "identity_modal_title": "Идентичность сеанса · @{{target}}",
+    "mention_title": "Упомянуть @{{target}} в сообщении"
   }
 }

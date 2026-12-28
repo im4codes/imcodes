@@ -17,7 +17,12 @@ import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-
 import { resolveEffectiveShareCoverage, listActiveSharesForUser } from '../db/tab-sharing.js';
 import { isExecutionCloneRow } from '../db/queries.js';
 import { loadUserAccess } from '../security/user-status.js';
-import { COLLAB_ERRORS, isEligibleCollabTargetSession } from '../../../shared/cross-server-collab.js';
+import { COLLAB_ERRORS } from '../../../shared/cross-server-collab.js';
+import {
+  isNavigableMainSession,
+  isSubSessionName,
+  isWorkerSessionName,
+} from '../../../shared/session-scope.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { SUBSESSION_NAME_PREFIX } from '../../../shared/task-pair.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
@@ -549,7 +554,7 @@ async function resolveQuickCollabSubSessionAccess(
   const sessionKey = `${SUBSESSION_NAME_PREFIX}${sub.id}`;
   const isFull = access.accessKind === 'owner' || access.accessKind === 'server_member';
   const resolvedRootMain = resolveRootMainSession(sub.parent_session, subById);
-  const rootMainRow = resolvedRootMain && isEligibleCollabTargetSession({ name: resolvedRootMain })
+  const rootMainRow = resolvedRootMain && !isSubSessionName(resolvedRootMain) && !isWorkerSessionName(resolvedRootMain)
     ? await getMainRow(resolvedRootMain)
     : null;
 
@@ -754,7 +759,7 @@ async function authorizeQuickCollabSession(
             LIMIT 1`,
           [trimmedServerId, name, SUBSESSION_NAME_PREFIX],
         );
-        const eligible = row && isEligibleCollabTargetSession({ name: row.name, role: row.role, label: row.label })
+        const eligible = row && isNavigableMainSession({ name: row.name, role: row.role })
           ? row
           : null;
         mainCache.set(name, eligible);
@@ -804,8 +809,8 @@ async function authorizeQuickCollabSession(
       LIMIT 1`,
     [trimmedServerId, trimmedKey],
   );
-  if (!main) {
-    if (options?.allowMissingHost && isFullAccess) {
+  if (!main || !isNavigableMainSession({ name: main.name, role: main.role })) {
+    if (!main && options?.allowMissingHost && isFullAccess) {
       const defaultName = buildQuickCollabDefaultName({
         serverName: access.server.name,
         serverId: access.server.id,
@@ -895,7 +900,7 @@ async function enrichQuickCollabAgents(
   const sessionByKey = new Map<string, SessionLookupRow>();
   for (const s of sessionRows) {
     if (isQuickCollabSubSessionKey(s.name)) continue;
-    if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+    if (!isNavigableMainSession({ name: s.name, role: s.role })) continue;
     sessionByKey.set(`${s.server_id}\0${s.name}`, s);
   }
 
@@ -1995,7 +2000,7 @@ async function buildCandidatesForWindow(
     const serverCandidates: QuickCollabCandidateSession[] = [];
 
     for (const s of sessions) {
-      if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+      if (!isNavigableMainSession({ name: s.name, role: s.role })) continue;
       sessionByName.set(s.name, s);
       const ok = isFull
         ? true
