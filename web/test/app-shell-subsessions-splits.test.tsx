@@ -703,11 +703,13 @@ describe('App shell keyboard shortcuts (touch nav, deep links, Pro & splash)', (
       await waitFor(() => expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true'));
       expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
 
-      // Right-edge leftward swipe (x = 375 >= 390 - 44) enters Task Mode with right-edge preview, and rightward swipe exits circularly
+      // Right-edge leftward swipe (x = 375 >= 390 - 44) enters Work Reports with right-edge preview, and rightward swipe exits circularly
       await dispatchSingleSwipe(chatView, [{ x: 375, y: 200 }, { x: 310, y: 202 }], false);
       expect(layoutEl.classList.contains('is-swiping-task-mode-enter')).toBe(true);
       expect(layoutEl.style.getPropertyValue('--swipe-task-sign')).toBe('-1');
-      expect(screen.getByTestId('task-mode-swipe-preview').classList.contains('is-from-right')).toBe(true);
+      const rightPreview = screen.getByTestId('task-mode-swipe-preview');
+      expect(rightPreview.classList.contains('is-from-right')).toBe(true);
+      expect(rightPreview.getAttribute('data-target-surface')).toBe('work_reports');
       await act(async () => {
         const moveIn = new Event('touchmove', { bubbles: true, cancelable: true });
         Object.defineProperty(moveIn, 'touches', { configurable: true, value: [{ identifier: 1, clientX: 200, clientY: 202, target: chatView }] });
@@ -716,14 +718,15 @@ describe('App shell keyboard shortcuts (touch nav, deep links, Pro & splash)', (
         Object.defineProperty(end, 'touches', { configurable: true, value: [] });
         chatView.dispatchEvent(end);
       });
-      const rightOverlay = await screen.findByTestId('global-task-mode-overlay');
+      const rightOverlay = await screen.findByTestId('work-reports-overlay');
       expect(rightOverlay.classList.contains('is-swipe-enter')).toBe(true);
+      expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
       expect(layoutEl.style.getPropertyValue('--task-mode-swipe-enter-sign')).toBe('-1');
 
       await dispatchSingleSwipe(rightOverlay, [{ x: 60, y: 200 }, { x: 240, y: 202 }], true);
       expect(rightOverlay.classList.contains('is-swipe-exiting')).toBe(true);
       expect(layoutEl.style.getPropertyValue('--task-mode-swipe-exit-sign')).toBe('1');
-      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+      await waitFor(() => expect(screen.queryByTestId('work-reports-overlay')).toBeNull());
     } finally {
       view.unmount();
       globalTaskModeStore.clearSessionState();
@@ -802,25 +805,28 @@ describe('App shell keyboard shortcuts (touch nav, deep links, Pro & splash)', (
       await sendTouch(overlay1, 'touchend', []);
       expect(overlay1.classList.contains('is-swipe-exiting')).toBe(true);
 
-      // 2) Immediately start a new right-edge swipe enter inside the 220ms swipeExitClosing window!
+      // 2) Immediately start a new right-edge swipe enter into Work Reports inside the 220ms swipeExitClosing window!
       await sendTouch(chatView, 'touchstart', [{ x: 375, y: 200 }]);
       const rendersBeforeClosingWindowMoves = getAppRenders();
       await sendTouch(chatView, 'touchmove', [{ x: 315, y: 200 }]);
       expect(getAppRenders()).toBe(rendersBeforeClosingWindowMoves);
       expect(overlay1.style.display).toBe('none');
-      expect(screen.getByTestId('task-mode-swipe-preview').classList.contains('is-from-right')).toBe(true);
+      const closingPreview = screen.getByTestId('task-mode-swipe-preview');
+      expect(closingPreview.classList.contains('is-from-right')).toBe(true);
+      expect(closingPreview.getAttribute('data-target-surface')).toBe('work_reports');
       await sendTouch(chatView, 'touchmove', [{ x: 245, y: 200 }]);
       expect(getAppRenders()).toBe(rendersBeforeClosingWindowMoves);
       await sendTouch(chatView, 'touchmove', [{ x: 195, y: 200 }]);
       expect(getAppRenders()).toBe(rendersBeforeClosingWindowMoves);
 
-      // Release -> Task Mode re-opens cleanly and overlay visibility is restored
+      // Release -> Work Reports opens cleanly, exiting Task Mode unmounts, and overlay visibility is clean
       await sendTouch(chatView, 'touchend', []);
-      const overlay2 = await screen.findByTestId('global-task-mode-overlay');
+      const overlay2 = await screen.findByTestId('work-reports-overlay');
+      expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull();
       expect(overlay2.classList.contains('is-transition-settled')).toBe(false);
       expect(overlay2.style.display).toBe('');
 
-      // 3) Immediately start two-finger pinch exit BEFORE entry animation settles -> ZERO App renders on pinch touchmove!
+      // 3) Immediately start two-finger pinch exit inside Work Reports BEFORE entry animation settles -> ZERO App renders on pinch touchmove!
       await sendTouch(overlay2, 'touchstart', [{ identifier: 1, x: 40, y: 220 }]);
       await sendTouch(overlay2, 'touchstart', [
         { identifier: 1, x: 40, y: 220 },
@@ -841,7 +847,7 @@ describe('App shell keyboard shortcuts (touch nav, deep links, Pro & splash)', (
       expect(getAppRenders()).toBe(rendersBeforePinchMoves);
       await sendTouch(overlay2, 'touchend', [{ identifier: 2, x: 195, y: 220 }]);
       await sendTouch(overlay2, 'touchend', []);
-      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+      await waitFor(() => expect(screen.queryByTestId('work-reports-overlay')).toBeNull());
     } finally {
       view.unmount();
       globalTaskModeStore.clearSessionState();

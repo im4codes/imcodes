@@ -10,6 +10,7 @@ import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '@shared/theme.js';
 import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
+import { WORK_REPORTS_API_PATH, emptyWorkReportCategoryCounts } from '@shared/work-reports.js';
 import { clearAllSupervisionTaskConsoleCaches } from '../../src/supervision-task-console-cache.js';
 import { SUPERVISION_TASK_CONSOLE_PREFERENCES_STORAGE_KEY } from '../../src/supervision-task-console-preferences.js';
 import {
@@ -2242,6 +2243,25 @@ export function setupKeyboardShortcutsBeforeEach(): void {
         };
       }
       if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      if (path === WORK_REPORTS_API_PATH || path.startsWith(`${WORK_REPORTS_API_PATH}?`)) {
+        return {
+          items: [],
+          total: 0,
+          page: 1,
+          pageSize: 20,
+          counts: {
+            total: 0,
+            unread: 0,
+            needsDecision: 0,
+            todayDone: 0,
+            failedOrAttention: 0,
+            starred: 0,
+            byCategory: emptyWorkReportCategoryCounts(),
+            byProject: [],
+          },
+          groups: [],
+        };
+      }
       return {};
     });
 }

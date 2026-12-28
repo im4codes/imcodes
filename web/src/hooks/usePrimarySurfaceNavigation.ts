@@ -452,6 +452,7 @@ export interface UseAllOnlineWorkPlanSessionsServerInput {
   online?: boolean;
   status?: string;
   lastHeartbeatAt?: number | null;
+  accountUserId?: string | null;
 }
 
 export interface UseAllOnlineWorkPlanSessionsOptions {
@@ -477,10 +478,27 @@ function normalizeWorkPlanServers(
   }));
 }
 
+function buildServerAccountOwnerMap(
+  servers: ReadonlyArray<UseAllOnlineWorkPlanSessionsServerInput>,
+): Map<string, string | undefined> {
+  const owners = new Map<string, string | undefined>();
+  for (const server of servers) {
+    if (!server?.id) continue;
+    const owner = server.accountUserId?.trim() || undefined;
+    owners.set(server.id, owner);
+  }
+  return owners;
+}
+
 /**
  * Subscribe to `globalTaskModeStore` brains ONLY while Work Reports is open,
  * lazily fetching `/api/server/:id/sessions` for any online non-selected server
  * missing from `brains`. Zero subscriptions or network calls when closed.
+ *
+ * Uses per-target AbortControllers decoupled from `fetchedByServer` state so
+ * completing one server never aborts sibling in-flight requests, routes each
+ * fetch using that target server's own `accountUserId` (never forcing the
+ * primary userId over companion servers), and never caches transient errors as `[]`.
  */
 export function useAllOnlineWorkPlanSessions({
   enabled,
@@ -496,20 +514,50 @@ export function useAllOnlineWorkPlanSessions({
   ));
   const brainsFpRef = useRef<string>(enabled ? fingerprintBrains(globalTaskModeStore.getState().brains) : '');
   const [fetchedByServer, setFetchedByServer] = useState<Record<string, ServerSessionRow[]>>({});
+  const fetchedByServerRef = useRef<Record<string, ServerSessionRow[]>>(fetchedByServer);
+  fetchedByServerRef.current = fetchedByServer;
+  const fetchedOwnerByServerRef = useRef<Map<string, string | undefined>>(new Map());
+  const prevOnlineIdsRef = useRef<Set<string>>(new Set());
   const fetchedScopeRef = useRef<string>(accountUserId ?? '');
-  const requestedKeysRef = useRef<Set<string>>(new Set());
+  const enabledRef = useRef<boolean>(enabled);
+  enabledRef.current = enabled;
+  const generationRef = useRef<number>(0);
+  const inFlightRef = useRef<Map<string, AbortController>>(new Map());
+  const failedKeysRef = useRef<Set<string>>(new Set());
+
+  const abortAllInFlight = useCallback(() => {
+    for (const controller of inFlightRef.current.values()) {
+      controller.abort();
+    }
+    inFlightRef.current.clear();
+  }, []);
+
+  useEffect(() => () => {
+    generationRef.current += 1;
+    abortAllInFlight();
+  }, [abortAllInFlight]);
 
   useEffect(() => {
     const nextScope = accountUserId ?? '';
     if (fetchedScopeRef.current !== nextScope) {
       fetchedScopeRef.current = nextScope;
-      requestedKeysRef.current.clear();
+      generationRef.current += 1;
+      abortAllInFlight();
+      failedKeysRef.current.clear();
+      fetchedOwnerByServerRef.current.clear();
+      prevOnlineIdsRef.current.clear();
+      fetchedByServerRef.current = {};
       setFetchedByServer({});
     }
-  }, [accountUserId]);
+  }, [accountUserId, abortAllInFlight]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      generationRef.current += 1;
+      abortAllInFlight();
+      failedKeysRef.current.clear();
+      return;
+    }
     const syncBrains = (nextBrains: GlobalTaskBrainSummary[]) => {
       const nextFp = fingerprintBrains(nextBrains);
       if (nextFp === brainsFpRef.current) return;
@@ -520,49 +568,115 @@ export function useAllOnlineWorkPlanSessions({
     return globalTaskModeStore.subscribe((state) => {
       syncBrains(state.brains);
     });
-  }, [enabled]);
+  }, [enabled, abortAllInFlight]);
 
   const normalizedServers = useMemo(
     () => (enabled ? normalizeWorkPlanServers(servers) : []),
     [enabled, servers],
   );
+  const serverAccountOwners = useMemo(
+    () => (enabled ? buildServerAccountOwnerMap(servers) : new Map<string, string | undefined>()),
+    [enabled, servers],
+  );
 
   useEffect(() => {
     if (!enabled) return;
+
+    const scope = accountUserId ?? '';
+    const onlineIds = new Set<string>();
+    for (const server of normalizedServers) {
+      if (server.online) onlineIds.add(server.id);
+    }
+
+    // Abort in-flight requests for servers that went offline and clear their
+    // failure latches so they retry cleanly when they come back online.
+    for (const [reqKey, controller] of inFlightRef.current.entries()) {
+      const [keyScope, keyServerId, keyOwner] = reqKey.split('\u0000');
+      const currentOwner = serverAccountOwners.get(keyServerId ?? '') ?? '';
+      if (
+        keyScope !== scope
+        || !onlineIds.has(keyServerId ?? '')
+        || keyOwner !== currentOwner
+      ) {
+        controller.abort();
+        inFlightRef.current.delete(reqKey);
+      }
+    }
+    for (const failedKey of Array.from(failedKeysRef.current)) {
+      const [keyScope, keyServerId, keyOwner] = failedKey.split('\u0000');
+      const wasOnline = prevOnlineIdsRef.current.has(keyServerId ?? '');
+      const isOnlineNow = onlineIds.has(keyServerId ?? '');
+      const currentOwner = serverAccountOwners.get(keyServerId ?? '') ?? '';
+      if (
+        keyScope !== scope
+        || !isOnlineNow
+        || (!wasOnline && isOnlineNow)
+        || keyOwner !== currentOwner
+      ) {
+        failedKeysRef.current.delete(failedKey);
+      }
+    }
+    prevOnlineIdsRef.current = onlineIds;
+
+    // If a cached server's account owner changed, drop its stale cache entry so
+    // it refetches under the new target account.
+    let nextCache: Record<string, ServerSessionRow[]> | null = null;
+    for (const cachedServerId of Object.keys(fetchedByServerRef.current)) {
+      const cachedOwner = fetchedOwnerByServerRef.current.get(cachedServerId);
+      const currentOwner = serverAccountOwners.get(cachedServerId);
+      if (cachedOwner !== currentOwner) {
+        if (!nextCache) nextCache = { ...fetchedByServerRef.current };
+        delete nextCache[cachedServerId];
+        fetchedOwnerByServerRef.current.delete(cachedServerId);
+      }
+    }
+    if (nextCache) {
+      fetchedByServerRef.current = nextCache;
+      setFetchedByServer(nextCache);
+    }
+
     const missing = findMissingOnlineWorkPlanServerIds({
       selectedServerId,
       servers: normalizedServers,
       serverOrder,
       brains: brainsSnapshot,
-      fetchedSessionsByServer: fetchedByServer,
+      fetchedSessionsByServer: fetchedByServerRef.current,
     });
-    const scope = accountUserId ?? '';
-    const toFetch = missing.filter((id) => !requestedKeysRef.current.has(`${scope}::${id}`));
-    if (toFetch.length === 0) return;
 
-    const controller = new AbortController();
-    for (const serverId of toFetch) {
-      const reqKey = `${scope}::${serverId}`;
-      requestedKeysRef.current.add(reqKey);
-      void fetchServerSessions(serverId, { signal: controller.signal, accountUserId })
+    for (const serverId of missing) {
+      const targetAccountUserId = serverAccountOwners.get(serverId);
+      const reqKey = `${scope}\u0000${serverId}\u0000${targetAccountUserId ?? ''}`;
+      if (inFlightRef.current.has(reqKey) || failedKeysRef.current.has(reqKey)) continue;
+
+      const controller = new AbortController();
+      const gen = generationRef.current;
+      inFlightRef.current.set(reqKey, controller);
+
+      void fetchServerSessions(serverId, {
+        signal: controller.signal,
+        accountUserId: targetAccountUserId,
+      })
         .then((rows) => {
-          if (controller.signal.aborted) return;
-          setFetchedByServer((prev) => ({ ...prev, [serverId]: rows }));
+          if (inFlightRef.current.get(reqKey) === controller) {
+            inFlightRef.current.delete(reqKey);
+          }
+          if (controller.signal.aborted || gen !== generationRef.current || !enabledRef.current) return;
+          failedKeysRef.current.delete(reqKey);
+          fetchedOwnerByServerRef.current.set(serverId, targetAccountUserId);
+          const merged = { ...fetchedByServerRef.current, [serverId]: rows };
+          fetchedByServerRef.current = merged;
+          setFetchedByServer(merged);
         })
         .catch(() => {
-          if (controller.signal.aborted) {
-            requestedKeysRef.current.delete(reqKey);
-            return;
+          if (inFlightRef.current.get(reqKey) === controller) {
+            inFlightRef.current.delete(reqKey);
           }
-          setFetchedByServer((prev) => (
-            Object.prototype.hasOwnProperty.call(prev, serverId) ? prev : { ...prev, [serverId]: [] }
-          ));
+          if (controller.signal.aborted || gen !== generationRef.current || !enabledRef.current) return;
+          // Do not cache transient/HTTP errors as [] so reopen or reconnect retries cleanly.
+          failedKeysRef.current.add(reqKey);
         });
     }
-    return () => {
-      controller.abort();
-    };
-  }, [enabled, selectedServerId, normalizedServers, serverOrder, brainsSnapshot, fetchedByServer, accountUserId]);
+  }, [enabled, selectedServerId, normalizedServers, serverAccountOwners, serverOrder, brainsSnapshot, accountUserId]);
 
   return useMemo(() => {
     if (!enabled) return EMPTY_WORK_PLAN_SESSIONS;

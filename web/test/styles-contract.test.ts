@@ -2932,7 +2932,10 @@ describe('styles.css regression contracts', () => {
     const returningMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinch-returning-task-mode\s*>\s*\.main\s*/) ?? '';
     expect(returningMainRule).toMatch(/animation:\s*pinch-task-mode-return\s+360ms/);
 
-    const pinchingOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay\s*/) ?? '';
+    const pinchingOverlayRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay,\s*\.layout\.is-pinching-task-mode\s+\.work-reports-overlay\s*/,
+    ) ?? '';
     expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.56\)\)/);
     expect(pinchingOverlayRule).not.toMatch(/border-radius:/);
 
@@ -2946,19 +2949,28 @@ describe('styles.css regression contracts', () => {
     const swipingExitMainElRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s*>\s*\.main\s*/) ?? '';
     expect(swipingExitMainElRule).toBe('');
 
-    const swipingExitOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s+\.global-task-mode-overlay\s*/) ?? '';
+    const swipingExitOverlayRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.layout\.is-swiping-task-mode-exit\s+\.global-task-mode-overlay,\s*\.layout\.is-swiping-task-mode-exit\s+\.work-reports-overlay,\s*\.layout\.is-swiping-task-mode-switch\s+\.global-task-mode-overlay,\s*\.layout\.is-swiping-task-mode-switch\s+\.work-reports-overlay\s*/,
+    ) ?? '';
     expect(swipingExitOverlayRule).toMatch(/animation:\s*none/);
     expect(swipingExitOverlayRule).toMatch(/translate3d\(calc\(var\(--swipe-task-progress,\s*0\)\s*\*\s*var\(--swipe-task-sign,\s*-1\)\s*\*\s*100%\)/);
     expect(swipingExitOverlayRule).not.toMatch(/border-radius:/);
 
-    const swipeExitingOverlayRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-swipe-exiting\s*/) ?? '';
+    const swipeExitingOverlayRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.global-task-mode-overlay\.is-swipe-exiting,\s*\.work-reports-overlay\.is-swipe-exiting\s*/,
+    ) ?? '';
     expect(swipeExitingOverlayRule).toMatch(/animation:\s*none/);
     expect(swipeExitingOverlayRule).toMatch(/pointer-events:\s*none/);
     expect(swipeExitingOverlayRule).toMatch(/translate3d\(calc\(var\(--task-mode-swipe-exit-sign,\s*-1\)\s*\*\s*100%\),\s*0,\s*0\)/);
     expect(swipeExitingOverlayRule).toMatch(/opacity:\s*0/);
     expect(swipeExitingOverlayRule).not.toMatch(/border-radius:/);
 
-    const swipeSettledRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-transition-settled\s*/) ?? '';
+    const swipeSettledRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.global-task-mode-overlay\.is-transition-settled,\s*\.work-reports-overlay\.is-transition-settled\s*/,
+    ) ?? '';
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
     expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
 
@@ -2974,7 +2986,7 @@ describe('styles.css regression contracts', () => {
     expect(swipeScrimRule).toMatch(/--swipe-task-progress/);
     expect(swipeScrimRule).not.toMatch(/backdrop-filter:/);
 
-    const swipeExitScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\.is-exit\s*\{[^}]*\}/m)?.[0] ?? '';
+    const swipeExitScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\.is-exit,\s*\.task-mode-swipe-scrim\.is-switch\s*\{[^}]*\}/m)?.[0] ?? '';
     expect(swipeExitScrimRule).toMatch(/z-index:\s*9988/);
     expect(swipeExitScrimRule).toMatch(/opacity:\s*calc\(\(1\s*-\s*var\(--swipe-task-progress,\s*0\)\)/);
     expect(swipeExitScrimRule).not.toMatch(/backdrop-filter:/);
@@ -2996,7 +3008,7 @@ describe('styles.css regression contracts', () => {
     expect(armedIndicatorRule).toMatch(/border-color:/);
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
-    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
+    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.work-reports-overlay[\s\S]*?\.work-reports-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-scrim\.is-switch[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
     expect(reducedBlocks).toMatch(/\.controls-wrapper-running\s+\.controls-wrapper-sweep::before\s*\{[^}]*animation:\s*none;[^}]*left:\s*0;[^}]*width:\s*100%/);
   });
 
