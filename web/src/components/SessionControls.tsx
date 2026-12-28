@@ -150,7 +150,10 @@ import {
   buildQuickCollabAllComposerReference,
   buildQuickCollabComposerReference,
   isQuickCollabAllMarker,
+  isQuickCollabSubSessionKey,
   parseLeadingQuickCollabMentions,
+  resolveQuickCollabMainSessionDisplayName,
+  sanitizeQuickCollabAlias,
   type QuickCollabAgentDto,
 } from '@shared/quick-collab-agents.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
@@ -11228,7 +11231,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   stopInlineVoiceRef.current = stopInlineVoice;
 
   const insertQuickCollabMarker = useCallback((
-    agent: QuickCollabAgentDto,
+    agent: Pick<QuickCollabAgentDto, 'targetServerId' | 'targetSessionKey' | 'effectiveAlias'>,
     options?: {
       savedButtonSelection?: SavedPickerSelection | null;
       activeTrigger?: ActiveButtonTrigger | null;
@@ -18688,6 +18691,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 state: s.state,
                 role: s.role,
                 label: s.label ?? null,
+                project: s.project ?? null,
                 parentSession: null,
                 isSelf: s.name === activeSession.name,
               })),
@@ -18752,6 +18756,47 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const savedButtonSelection = consumeButtonPickerSelection('at');
               const activeTrigger = consumeActiveButtonTrigger('at');
               const recordedRange = consumeInlineTriggerRange('at', ['at']);
+              if (quickCollabAvailable && serverId) {
+                setPendingDelegateTarget(null);
+                pendingAtTargetsRef.current = [];
+                pendingConfigOverrideRef.current = null;
+                const pinned = quickCollab.agents.find(
+                  (a) => !a.missing && a.targetServerId === serverId && a.targetSessionKey === session,
+                );
+                let target: Pick<QuickCollabAgentDto, 'targetServerId' | 'targetSessionKey' | 'effectiveAlias'>;
+                if (pinned) {
+                  target = pinned;
+                } else {
+                  const isSub = isQuickCollabSubSessionKey(session);
+                  const matchedSub = (subSessions ?? []).find((s) => s.sessionName === session);
+                  const matchedSession = (sessions ?? []).find((s) => s.name === session);
+                  const rawAlias = isSub
+                    ? (matchedSub?.label?.trim() || buildDelegateLabel(session))
+                    : resolveQuickCollabMainSessionDisplayName(session, matchedSession?.label, matchedSession?.project);
+                  target = {
+                    targetServerId: serverId,
+                    targetSessionKey: session,
+                    effectiveAlias: sanitizeQuickCollabAlias(rawAlias) ?? session,
+                  };
+                }
+                const nextText = insertQuickCollabMarker(target, {
+                  savedButtonSelection,
+                  activeTrigger,
+                  recordedRange,
+                });
+                if (nextText === null) {
+                  setAtPickerOpen(false);
+                  setAtPickerStage('choose');
+                  return;
+                }
+                atSelectionSnapshotRef.current = nextText;
+                atSelectionLockRef.current = true;
+                setAtPickerOpen(false);
+                setAtPickerStage('choose');
+                atJustClosedRef.current = true;
+                setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+                return;
+              }
               const range = resolveTriggerReplaceRange('at', activeTrigger, {
                 includeLeadingSpace: Boolean(activeTrigger),
                 recorded: recordedRange,

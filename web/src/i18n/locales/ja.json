@@ -4873,7 +4873,7 @@
     },
     "picker": {
       "agents": "サブウィンドウ",
-      "delegate_to_agent": "1つのエージェントにタスクを委任"
+      "delegate_to_agent": "このプロジェクトのウィンドウと直接連携"
     },
     "chip_label": "{{target}} に委任",
     "chip_title": "委任先: {{target}}",

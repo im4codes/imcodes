@@ -4873,7 +4873,7 @@
     },
     "picker": {
       "agents": "서브 창",
-      "delegate_to_agent": "한 에이전트에게 작업 위임"
+      "delegate_to_agent": "이 프로젝트의 창과 직접 협업"
     },
     "chip_label": "{{target}}에게 위임",
     "chip_title": "위임 대상: {{target}}",

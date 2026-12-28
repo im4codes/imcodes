@@ -4873,7 +4873,7 @@
     },
     "picker": {
       "agents": "Sub-window",
-      "delegate_to_agent": "Delegate a task to one agent"
+      "delegate_to_agent": "Quick-collab directly with a window in this project"
     },
     "chip_label": "Delegate to {{target}}",
     "chip_title": "Delegation target: {{target}}",

@@ -4873,7 +4873,7 @@
     },
     "picker": {
       "agents": "Subventana",
-      "delegate_to_agent": "Delegar una tarea a un agente"
+      "delegate_to_agent": "Colaborar directamente con una ventana de este proyecto"
     },
     "chip_label": "Delegar a {{target}}",
     "chip_title": "Destino de delegación: {{target}}",

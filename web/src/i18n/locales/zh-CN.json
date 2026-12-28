@@ -4873,7 +4873,7 @@
     },
     "picker": {
       "agents": "子窗口",
-      "delegate_to_agent": "将任务委派给一个智能体"
+      "delegate_to_agent": "与当前项目的主/子窗口直接协作"
     },
     "chip_label": "委派给 {{target}}",
     "chip_title": "委派目标：{{target}}",

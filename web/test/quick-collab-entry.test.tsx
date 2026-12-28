@@ -869,4 +869,229 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     expect(allChip.classList.contains('is-active')).toBe(false);
     expect(allChip.getAttribute('aria-selected')).toBe('false');
   });
+
+  it('routes @ -> Sub-window picks to Quick-Collab capsules for unpinned, pinned, mid-sentence, and sub-to-main sends, while keeping legacy fallback without serverId', async () => {
+    const pinnedPeer = makeAgent({
+      id: 'qca_peer',
+      hostServerId: 'srv-host',
+      hostSessionKey: 'deck_sub_sup_auto_1',
+      targetServerId: 'srv-host',
+      targetSessionKey: 'deck_sub_peer_1',
+      targetKind: 'sub',
+      customAlias: 'CustomPeer',
+      effectiveAlias: 'CustomPeer',
+      subLabel: 'Raw peer',
+      defaultName: 'Host:app:Raw peer',
+    });
+    const sendPayloads: Array<Record<string, unknown>> = [];
+    relayApiFetchMock.mockImplementation(async (_origin: unknown, path: string, init?: { body?: string }) => {
+      if (path.startsWith(`${QUICK_COLLAB_API_PATH}/agents?`)) {
+        const isSubHost = path.includes('deck_sub_sup_auto_1');
+        return { agents: isSubHost ? [pinnedPeer] : [] };
+      }
+      if (path.startsWith(`${QUICK_COLLAB_API_PATH}/send?`)) {
+        const parsed = init?.body ? JSON.parse(init.body) : {};
+        sendPayloads.push(parsed);
+        return {
+          correlationId: 'corr-sub',
+          results: [{
+            serverId: 'srv-host',
+            sessionKey: parsed.targets?.[0]?.sessionKey ?? 'deck_sub_sup_auto_1',
+            kind: 'sub',
+            alias: parsed.targets?.[0]?.alias ?? 'Auto-economy',
+            messageId: 'msg-sub-1',
+            status: QUICK_COLLAB_SEND_STATUS.DELIVERED,
+          }],
+        };
+      }
+      return {};
+    });
+
+    const openAgentsPicker = async (container: HTMLElement, input: HTMLDivElement) => {
+      const text = readComposerElementText(input);
+      input.textContent = text ? `${text}@` : '@';
+      fireEvent.input(input);
+      const category = await waitFor(() => {
+        const el = [...container.querySelectorAll('[role="option"]')].find(
+          (node) => node.textContent?.includes('delegation.picker.agents'),
+        );
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+      fireEvent.click(category);
+    };
+
+    const ws = makeWs();
+    const onSend = vi.fn();
+    const subSessions = [
+      {
+        id: 'sup_auto_1',
+        sessionName: 'deck_sub_sup_auto_1',
+        type: 'codex-sdk',
+        label: 'Auto economy',
+        state: 'idle',
+        parentSession: 'deck_app_brain',
+      },
+      {
+        id: 'peer_1',
+        sessionName: 'deck_sub_peer_1',
+        type: 'claude-code',
+        label: 'Raw peer',
+        state: 'idle',
+        parentSession: 'deck_app_brain',
+      },
+    ];
+
+    // 1. Main window -> unpinned sub-session with spaces ('Auto economy')
+    const mainView = render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession('deck_app_brain')}
+        sessions={[makeSession('deck_app_brain')]}
+        subSessions={subSessions as any}
+        connected
+        serverId="srv-host"
+        quickData={quickData as any}
+        onSend={onSend}
+      />,
+    );
+    const mainInput = mainView.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
+    await openAgentsPicker(mainView.container, mainInput);
+    const autoOption = await waitFor(() => {
+      const el = [...mainView.container.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent?.includes('Auto economy'),
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(autoOption);
+
+    await waitFor(() => {
+      expect(readComposerElementText(mainInput)).toContain('@(srv-host/deck_sub_sup_auto_1)-(Auto-economy)');
+    });
+    expect(mainView.container.textContent).not.toContain('delegation.chip_label');
+
+    mainInput.textContent = `${readComposerElementText(mainInput)}check status`;
+    fireEvent.input(mainInput);
+    await new Promise((r) => setTimeout(r, 180));
+    fireEvent.keyDown(mainInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(sendPayloads.length).toBe(1);
+    });
+    expect(sendPayloads[0]).toMatchObject({
+      hostServerId: 'srv-host',
+      hostSessionKey: 'deck_app_brain',
+      body: 'check status',
+      targets: [{ serverId: 'srv-host', sessionKey: 'deck_sub_sup_auto_1', alias: 'Auto-economy' }],
+    });
+    expect(onSend).not.toHaveBeenCalled();
+
+    // 2. Mid-sentence mention from @ -> Sub-window attaches resolvedQuickCollabAgents without legacy prompt
+    mainInput.textContent = 'please ask ';
+    fireEvent.input(mainInput);
+    await openAgentsPicker(mainView.container, mainInput);
+    const autoOptionMid = await waitFor(() => {
+      const el = [...mainView.container.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent?.includes('Auto economy'),
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(autoOptionMid);
+    await waitFor(() => {
+      expect(readComposerElementText(mainInput)).toContain('@(srv-host/deck_sub_sup_auto_1)-(Auto-economy)');
+    });
+    mainInput.textContent = `${readComposerElementText(mainInput)}about CI`;
+    fireEvent.input(mainInput);
+    await new Promise((r) => setTimeout(r, 180));
+    fireEvent.keyDown(mainInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(onSend).toHaveBeenCalledTimes(1);
+    });
+    const midCallSerialized = JSON.stringify(onSend.mock.calls[0]);
+    expect(midCallSerialized).toContain(QUICK_COLLAB_SEND_FIELD);
+    expect(midCallSerialized).toContain('deck_sub_sup_auto_1');
+    expect(midCallSerialized).toContain('Auto-economy');
+    expect(midCallSerialized).not.toContain('代理委派编排者');
+    mainView.unmount();
+
+    // 3. Sub-session window -> main session displays project 'app' (not 'brain') & pinned sibling reuses CustomPeer
+    const subView = render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={{
+          ...makeSession('deck_sub_sup_auto_1'),
+          label: 'Auto economy',
+          parentSession: 'deck_app_brain',
+        } as any}
+        sessions={[makeSession('deck_app_brain')]}
+        subSessions={subSessions as any}
+        connected
+        serverId="srv-host"
+        quickData={quickData as any}
+        onSend={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(subView.getByTestId('quick-collab-badge-count').textContent).toBe('1');
+    });
+    const subInput = subView.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
+    await openAgentsPicker(subView.container, subInput);
+    const appMainOption = await waitFor(() => {
+      const el = [...subView.container.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent?.includes('app') && !node.textContent?.includes('Auto economy'),
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    expect(appMainOption.textContent).not.toContain('deck_app_brain');
+    expect(appMainOption.textContent?.trim().startsWith('app')).toBe(true);
+    fireEvent.click(appMainOption);
+    await waitFor(() => {
+      expect(readComposerElementText(subInput)).toContain('@(srv-host/deck_app_brain)-(app)');
+    });
+
+    await openAgentsPicker(subView.container, subInput);
+    const peerOption = await waitFor(() => {
+      const el = [...subView.container.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent?.includes('Raw peer'),
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(peerOption);
+    await waitFor(() => {
+      expect(readComposerElementText(subInput)).toContain('@(srv-host/deck_sub_peer_1)-(CustomPeer)');
+    });
+    subView.unmount();
+
+    // 4. Legacy fallback preserved when serverId is absent (quickCollabAvailable === false)
+    const fallbackView = render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeSession('deck_app_brain')}
+        sessions={[makeSession('deck_app_brain')]}
+        subSessions={subSessions as any}
+        connected
+        quickData={quickData as any}
+        onSend={vi.fn()}
+      />,
+    );
+    const fbInput = fallbackView.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
+    await openAgentsPicker(fallbackView.container, fbInput);
+    const fbOption = await waitFor(() => {
+      const el = [...fallbackView.container.querySelectorAll('[role="option"]')].find(
+        (node) => node.textContent?.includes('Auto economy'),
+      );
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    fireEvent.click(fbOption);
+    await waitFor(() => {
+      expect(fallbackView.container.textContent).toContain('delegation.chip_label');
+    });
+    expect(readComposerElementText(fbInput)).not.toContain('@(srv-host/');
+  });
 });

@@ -141,7 +141,7 @@ describe('AtPicker', () => {
       fireEvent.keyDown(document, { key: 'ArrowDown' });
       fireEvent.keyDown(document, { key: 'Enter' });
 
-      expect(screen.getByText('brain')).toBeDefined();
+      expect(screen.getByText('proj')).toBeDefined();
       expect(addSpy.mock.calls.filter(([type]) => type === 'keydown')).toHaveLength(1);
 
       cleanup();
@@ -218,10 +218,10 @@ describe('AtPicker', () => {
 
     fireEvent.click(screen.getByText('agents'));
 
-    // The active session ("brain", isSelf) stays visible but disabled — a greyed
+    // The active session ("proj", isSelf) stays visible but disabled — a greyed
     // row is clearer than silently dropping it, and it must be non-selectable.
-    expect(screen.getByText('brain')).toBeDefined();
-    expect(screen.getByText('brain').closest('div')?.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByText('proj')).toBeDefined();
+    expect(screen.getByText('proj').closest('div')?.getAttribute('aria-disabled')).toBe('true');
     expect(screen.getByText('worker1')).toBeDefined();
     expect(screen.getByText('worker2')).toBeDefined();
     expect(screen.queryByText('other9')).toBeNull();
@@ -264,7 +264,7 @@ describe('AtPicker', () => {
     fireEvent.keyDown(document, { key: 'Home' });
     fireEvent.keyDown(document, { key: 'ArrowUp' });
     expect(screen.getByText('worker10').closest('div')?.getAttribute('data-hl')).toBe('true');
-    expect(screen.getByText('brain').closest('div')?.getAttribute('data-hl')).toBeNull();
+    expect(screen.getByText('proj').closest('div')?.getAttribute('data-hl')).toBeNull();
     fireEvent.keyDown(document, { key: 'ArrowDown' });
     expect(screen.getByText('worker1').closest('div')?.getAttribute('data-hl')).toBe('true');
   });
@@ -297,7 +297,7 @@ describe('AtPicker', () => {
     fireEvent.click(screen.getByText('agents'));
 
     expect(screen.getByText('worker1')).toBeDefined();
-    expect(screen.getByText('brain').closest('div')?.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.getByText('proj').closest('div')?.getAttribute('aria-disabled')).toBe('true');
     expect(screen.queryByText('shell')).toBeNull();
     fireEvent.keyDown(document, { key: 'Enter' });
     expect(onSelectDelegateAgent).toHaveBeenCalledWith('deck_sub_worker1');
@@ -359,7 +359,7 @@ describe('AtPicker', () => {
     renderPicker();
 
     fireEvent.click(screen.getByText('agents'));
-    expect(screen.getByText('brain')).toBeDefined();
+    expect(screen.getByText('proj')).toBeDefined();
 
     fireEvent.keyDown(document, { key: 'Escape' });
 
@@ -693,10 +693,10 @@ describe('AtPicker', () => {
     const { rerender } = renderPicker('');
 
     fireEvent.click(screen.getByText('agents'));
-    expect(screen.getByText('brain')).toBeDefined();
+    expect(screen.getByText('proj')).toBeDefined();
 
     // The user filters inside agents — the composer forwards the query.
-    rerender(pickerWithQuery('bra'));
+    rerender(pickerWithQuery('pro'));
     fireEvent.keyDown(document, { key: 'Escape' });
 
     // Chooser, not a file search for "bra".

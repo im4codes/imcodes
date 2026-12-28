@@ -2607,4 +2607,98 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(releasedRow.claim_token).toBeNull();
     expect(releasedRow.claim_expires_at).not.toBeNull();
   });
+
+  it('delivers ad-hoc unpinned same-project sub-session with target in roster, mirrors reply, and never pollutes quick_collab_agents or @all', async () => {
+    fake.subSessions.push({
+      id: 'auto_econ_1',
+      server_id: 'srv-1',
+      type: 'codex-sdk',
+      label: 'Auto economy',
+      parent_session: 'deck_cd_brain',
+      closed_at: null,
+      created_at: 300,
+    });
+    // Pin only deck_sub_sub1; leave deck_sub_auto_econ_1 UNPINNED
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        customAlias: 'rev',
+      }),
+    })).status).toBe(201);
+
+    framesByServer.clear();
+    const adHocSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'check economy task',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_auto_econ_1', alias: 'Auto-economy' }],
+      }),
+    });
+    expect(adHocSend.status).toBe(200);
+    const adHocDeliver = (framesByServer.get('srv-1') ?? []).find(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_sub_auto_econ_1',
+    ) as any;
+    expect(adHocDeliver).toBeTruthy();
+    expect(adHocDeliver.message.roster).toEqual(expect.arrayContaining([
+      expect.objectContaining({ serverId: 'srv-1', sessionKey: 'deck_cd_brain', isHost: true }),
+      expect.objectContaining({ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'rev' }),
+      expect.objectContaining({ serverId: 'srv-1', sessionKey: 'deck_sub_auto_econ_1', kind: 'sub', alias: 'Auto-economy' }),
+    ]));
+    // Must NOT auto-insert into quick_collab_agents
+    expect(fake.agents.some((a) => a.target_session_key === 'deck_sub_auto_econ_1')).toBe(false);
+
+    // Reply mirrors cleanly back to origin
+    framesByServer.clear();
+    const replyRes = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: adHocDeliver.message.messageId,
+        correlationId: adHocDeliver.message.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_auto_econ_1',
+        replyText: 'economy check done',
+        hopCount: 1,
+      }),
+    });
+    expect(replyRes.status).toBe(200);
+    const mirror = (framesByServer.get('srv-1') ?? []).find((f) => f.type === QUICK_COLLAB_WS_MSG.MIRROR_REPLY) as any;
+    expect(mirror).toBeTruthy();
+    expect(mirror.payload).toMatchObject({
+      originServerId: 'srv-1',
+      originSessionKey: 'deck_cd_brain',
+      fromSessionKey: 'deck_sub_auto_econ_1',
+      fromAlias: 'Auto-economy',
+      replyText: 'economy check done',
+    });
+
+    // @all broadcasts strictly to pinned quick_collab_agents only (NOT unpinned auto_econ_1)
+    framesByServer.clear();
+    const allRes = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'status ping',
+        all: true,
+        targets: [],
+      }),
+    });
+    expect(allRes.status).toBe(200);
+    const deliveredKeys = (framesByServer.get('srv-1') ?? [])
+      .filter((f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER)
+      .map((f) => (f as any).message.targetSessionKey);
+    expect(deliveredKeys).toEqual(['deck_sub_sub1']);
+  });
 });

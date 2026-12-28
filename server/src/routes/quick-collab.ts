@@ -1136,6 +1136,7 @@ async function loadThreadContext(
   db: Database,
   row: QuickCollabMessageRow,
   now: number,
+  options?: { targetServerName?: string | null },
 ): Promise<{
   thread: QuickCollabThreadRow | null;
   hostLabel: string;
@@ -1194,6 +1195,17 @@ async function loadThreadContext(
         online: a.online,
       })),
   ];
+  if (!roster.some((m) => m.serverId === row.target_server_id && m.sessionKey === row.target_session_key)) {
+    roster.push({
+      serverId: row.target_server_id,
+      serverName: options?.targetServerName
+        ?? (row.target_server_id === thread.host_server_id ? hostServerName : row.target_server_id),
+      sessionKey: row.target_session_key,
+      kind: row.target_kind,
+      alias: row.target_alias || row.target_session_key,
+      online: true,
+    });
+  }
 
   const recentRows = await db.query<QuickCollabMessageRow>(
     `SELECT *
@@ -1269,7 +1281,9 @@ async function deliverQuickCollabMessageOnPod(
     );
     return false;
   }
-  const threadCtx = await loadThreadContext(db, row, now);
+  const threadCtx = await loadThreadContext(db, row, now, {
+    targetServerName: targetAuth.info.access.server.name,
+  });
   if (threadCtx.thread && threadCtx.thread.status === QUICK_COLLAB_THREAD_STATUS.CLOSED) {
     await db.execute(
       `UPDATE quick_collab_messages

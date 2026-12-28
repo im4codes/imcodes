@@ -29,7 +29,12 @@ import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { listAgentSkills } from '../api/agent-skills.js';
-import { isQuickCollabAllToken, type QuickCollabAgentDto } from '@shared/quick-collab-agents.js';
+import {
+  isQuickCollabAllToken,
+  isQuickCollabSubSessionKey,
+  resolveQuickCollabMainSessionDisplayName,
+  type QuickCollabAgentDto,
+} from '@shared/quick-collab-agents.js';
 import { filterQuickCollabAgents } from '../hooks/useQuickCollabAgents.js';
 import {
   agentSkillDisplayTitle,
@@ -46,6 +51,7 @@ interface SessionEntry {
   state: string;
   role?: string | null;
   label?: string | null;
+  project?: string | null;
   parentSession?: string | null;
   isSelf?: boolean;
 }
@@ -344,9 +350,12 @@ export function AtPicker({
     return [...seen.values()]
       .map((s) => {
         const disabled = selfNames.has(s.name) || !!s.isSelf;
+        const shortName = isQuickCollabSubSessionKey(s.name)
+          ? (s.label || s.name.split('_').pop() || s.name)
+          : resolveQuickCollabMainSessionDisplayName(s.name, s.label, s.project);
         return {
           session: s.name,
-          shortName: s.label || s.name.split('_').pop() || s.name,
+          shortName,
           agentType: s.agentType,
           busy: s.state !== 'idle',
           isSelf: disabled,
