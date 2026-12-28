@@ -425,6 +425,82 @@ describe('collab-attachment-relay', () => {
     expect(resWithExplicit.message).toBe(`Check #1:(${resWithExplicit.relayed[0]!.remotePath})`);
   });
 
+  it('counterexample (P0 #1 round 3): space or punctuation after stray right-paren never uploads short prefix, and explicit files[] matches longest full path once', async () => {
+    const dir = makeTempDir('collab-relay-rparen-space-');
+    const shortPrefix = join(dir, 'shot');
+    const spacedStray = join(dir, 'shot) 1.png');
+    const punctStray = join(dir, 'shot), v2.png');
+    const nestedSpacedStray = join(dir, 'shot) a) b.png');
+    const normalFile = join(dir, 'ok.png');
+    writeFileSync(shortPrefix, 'prefix');
+    writeFileSync(spacedStray, 'expected');
+    writeFileSync(punctStray, 'expected-punct');
+    writeFileSync(nestedSpacedStray, 'expected-nested');
+    writeFileSync(normalFile, 'normal');
+
+    // 1. Without explicit files[], zero uploads and short prefix `shot` is NEVER sent.
+    const sendNoFiles = vi.fn();
+    const resNoFiles = await relayMessageAttachmentsToServer({
+      message: `A #1:(${spacedStray}) B #2:(${punctStray}) C #3:(${nestedSpacedStray}) D (see #4:(${spacedStray}))`,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: sendNoFiles,
+    });
+    expect(sendNoFiles).not.toHaveBeenCalled();
+    expect(resNoFiles.relayed).toEqual([]);
+    expect(resNoFiles.failed).toEqual([
+      { sourcePath: spacedStray, reason: 'ambiguous_attachment_reference' },
+      { sourcePath: punctStray, reason: 'ambiguous_attachment_reference' },
+      { sourcePath: nestedSpacedStray, reason: 'ambiguous_attachment_reference' },
+    ]);
+    expect(resNoFiles.message).toBe(
+      `A #1:(${spacedStray}) B #2:(${punctStray}) C #3:(${nestedSpacedStray}) D (see #4:(${spacedStray}))`,
+    );
+
+    // 2. With explicit files[], longest full path matches directly at tag start: transfers ONLY `expected` ONCE,
+    // rewrites `#1:(...)` in place, and adds no `#2`.
+    const transferredContents: string[] = [];
+    const sendExplicit = vi.fn(async (transferPath: string) => {
+      const name = transferPath.split('/').pop()!;
+      expect(name).not.toMatch(/[()]/);
+      transferredContents.push(readFileSync(transferPath, 'utf8'));
+      return {
+        remotePath: `/remote/.imcodes/uploads/att/${name}`,
+        attachmentId: name,
+        size: 8,
+        transport: 'direct',
+      };
+    });
+    const resExplicit = await relayMessageAttachmentsToServer({
+      message: `Check #1:(${spacedStray})`,
+      files: [spacedStray],
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: sendExplicit,
+    });
+    expect(sendExplicit).toHaveBeenCalledTimes(1);
+    expect(transferredContents).toEqual(['expected']);
+    expect(resExplicit.failed).toEqual([]);
+    expect(resExplicit.relayed).toHaveLength(1);
+    expect(resExplicit.relayed[0]?.sourcePath).toBe(spacedStray);
+    expect(resExplicit.message).toBe(`Check #1:(${resExplicit.relayed[0]!.remotePath})`);
+
+    // 3. Adjacent tag after ambiguous tag still parses normally without poisoning the next tag.
+    const seenNormal: string[] = [];
+    const resMixed = await relayMessageAttachmentsToServer({
+      message: `#1:(${spacedStray}) #2:(${normalFile})`,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: async (transferPath) => {
+        seenNormal.push(readFileSync(transferPath, 'utf8'));
+        return { remotePath: '/remote/.imcodes/uploads/att/ok.png', attachmentId: 'ok', size: 6, transport: 'direct' };
+      },
+    });
+    expect(seenNormal).toEqual(['normal']);
+    expect(resMixed.failed).toEqual([{ sourcePath: spacedStray, reason: 'ambiguous_attachment_reference' }]);
+    expect(resMixed.message).toBe(`#1:(${spacedStray}) #2:(/remote/.imcodes/uploads/att/ok.png)`);
+  });
+
   it('retries sendFileToMachine once when confirmed 403 authority invalidation refreshes the token', async () => {
     const dir = makeTempDir('collab-relay-auth-retry-');
     const f1 = join(dir, 'img.png');

@@ -197,7 +197,11 @@ export async function relayMessageAttachmentsToServer(
     };
   }
 
-  const scanned = scanTaggedAttachmentReferences(input.message);
+  const rawFiles = Array.isArray(input.files)
+    ? input.files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map((entry) => entry.trim())
+    : [];
+
+  const scanned = scanTaggedAttachmentReferences(input.message, { explicitPaths: rawFiles });
   const allRefs = scanned.refs;
   let maxSeq = 0;
   for (const ref of allRefs) {
@@ -206,10 +210,6 @@ export async function relayMessageAttachmentsToServer(
   for (const ref of scanned.unclosed) {
     if (ref.sequence > maxSeq) maxSeq = ref.sequence;
   }
-
-  const rawFiles = Array.isArray(input.files)
-    ? input.files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0).map((entry) => entry.trim())
-    : [];
 
   const localRefs = allRefs
     .map((ref, idx) => ({ ref, idx }))
@@ -233,21 +233,9 @@ export async function relayMessageAttachmentsToServer(
   const candidateIndexByKey = new Map<string, number>();
   const refToCandidateIndex = new Map<number, number>();
   const preFailedByKey = new Map<string, CollabFailedAttachment>();
-  const explicitFileSet = new Set(rawFiles);
-  // Track ambiguous spans whose exact full rawPath matches an explicit `files[]`
-  // entry so we can transfer that trusted full path via a paren-safe alias and
-  // rewrite the tag cleanly without ever touching a shorter prefix file.
-  const matchedAmbiguousSpans: Array<{ span: TaggedAttachmentReference; refIdx: number }> = [];
-  const allRewriteSpans: TaggedAttachmentReference[] = [...allRefs];
 
   for (const badRef of localUnclosed) {
     const trimmed = badRef.rawPath.trim();
-    if (badRef.reason === 'ambiguous' && explicitFileSet.has(trimmed)) {
-      const refIdx = allRewriteSpans.length;
-      allRewriteSpans.push(badRef);
-      matchedAmbiguousSpans.push({ span: badRef, refIdx });
-      continue;
-    }
     const key = `${badRef.reason ?? 'unclosed'}:${trimmed}`;
     if (!preFailedByKey.has(key)) {
       preFailedByKey.set(key, {
@@ -317,9 +305,6 @@ export async function relayMessageAttachmentsToServer(
 
   for (const { ref, idx } of localRefs) {
     await validateAndRegister(ref.rawPath, idx);
-  }
-  for (const { span, refIdx } of matchedAmbiguousSpans) {
-    await validateAndRegister(span.rawPath, refIdx);
   }
   for (const filePath of rawFiles) {
     await validateAndRegister(filePath, null);
@@ -449,15 +434,13 @@ export async function relayMessageAttachmentsToServer(
   }
 
   let rewrittenMessage = input.message;
-  if (remotePathByCandidateIndex.size > 0 && allRewriteSpans.length > 0) {
-    const orderedSpans = allRewriteSpans
-      .map((ref, spanIdx) => ({ ref, spanIdx }))
-      .sort((a, b) => a.ref.start - b.ref.start);
+  if (remotePathByCandidateIndex.size > 0 && allRefs.length > 0) {
     let rebuilt = '';
     let cursor = 0;
-    for (const { ref, spanIdx } of orderedSpans) {
+    for (let i = 0; i < allRefs.length; i += 1) {
+      const ref = allRefs[i]!;
       rebuilt += input.message.slice(cursor, ref.start);
-      const candidateIdx = refToCandidateIndex.get(spanIdx);
+      const candidateIdx = refToCandidateIndex.get(i);
       const remotePath = candidateIdx !== undefined ? remotePathByCandidateIndex.get(candidateIdx) : undefined;
       if (remotePath) {
         rebuilt += `#${ref.sequence}:(${remotePath})`;

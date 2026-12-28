@@ -114,13 +114,17 @@ export interface ScannedTaggedAttachmentReferences {
   unclosed: TaggedAttachmentReferenceSpan[];
 }
 
+export interface ScanTaggedAttachmentReferencesOptions {
+  /** Trusted explicit full paths (e.g. `files[]`) matched longest-first before automatic scanning. */
+  explicitPaths?: readonly string[];
+}
+
 const TAGGED_ATTACHMENT_OPEN_RE = /#(\d+):\(/g;
-const PROSE_DELIMITER_AFTER_TAG_RE = /[\s,;!?:"'\]}。，；！？、：]/;
 
 /**
  * Count unmatched `(` characters on the same line segment before `endOffset`.
  * Used to distinguish outer prose wrappers like `(see #1:(/tmp/a.png))` from
- * filenames containing stray `)` like `#1:(/tmp/shot)1.png)`.
+ * filenames containing stray `)` like `#1:(/tmp/shot) 1.png)`.
  */
 function countUnmatchedOpenParensBefore(text: string, lineStart: number, endOffset: number): number {
   let balance = 0;
@@ -133,17 +137,15 @@ function countUnmatchedOpenParensBefore(text: string, lineStart: number, endOffs
 }
 
 /**
- * Inspect the contiguous non-whitespace suffix immediately following the first
- * balanced `)` of a `#N:(...)` tag. If it contains filename-continuation chars
- * followed by more unmatched `)` than open prose parens before the tag, return
- * the end offset (exclusive) of that excess closing paren so callers never
- * truncate a path like `#1:(/dir/shot)1.png)` down to `/dir/shot`.
+ * Inspect the entire remainder of the current line segment up to the next
+ * `#N:(` tag (or EOL), NEVER stopping early at spaces or prose punctuation.
+ * Balanced inner `(...)` prose notes are ignored; if more unmatched `)` remain
+ * than unmatched `(` opened before this tag, return the outer-paren-adjusted
+ * closing offset so callers never truncate `#1:(/dir/shot) 1.png)` or
+ * `#1:(/dir/shot), v2.png)` down to `/dir/shot`.
  */
 function findAmbiguousClosingEnd(text: string, lineStart: number, tagStart: number, firstCloseEnd: number): number | null {
   if (firstCloseEnd >= text.length) return null;
-  const nextChar = text[firstCloseEnd]!;
-  // Stop immediately on whitespace or prose delimiters (except `.`, which can begin `.png)`).
-  if (PROSE_DELIMITER_AFTER_TAG_RE.test(nextChar)) return null;
 
   const openBefore = countUnmatchedOpenParensBefore(text, lineStart, tagStart);
   const tailOpenRe = new RegExp(TAGGED_ATTACHMENT_OPEN_RE.source, 'g');
@@ -155,7 +157,7 @@ function findAmbiguousClosingEnd(text: string, lineStart: number, tagStart: numb
   const unmatchedCloseEnds: number[] = [];
   for (let i = firstCloseEnd; i < nextTagStart; i += 1) {
     const ch = text[i]!;
-    if (ch === '\r' || ch === '\n' || /\s/.test(ch)) break;
+    if (ch === '\r' || ch === '\n') break;
     if (ch === '(') {
       parenDepth += 1;
     } else if (ch === ')') {
@@ -168,21 +170,30 @@ function findAmbiguousClosingEnd(text: string, lineStart: number, tagStart: numb
   }
 
   // Reserve the last `openBefore` closing parens for outer prose wrappers
-  // such as `(see #1:(/dir/shot)1.png))`.
+  // such as `(see #1:(/dir/shot) 1.png))`.
   if (unmatchedCloseEnds.length <= openBefore) return null;
   return unmatchedCloseEnds[unmatchedCloseEnds.length - 1 - openBefore]!;
 }
 
 /**
  * Balanced-parenthesis scanner for `#N:(path)` attachment tags on a single line.
- * Handles filenames with balanced parentheses (e.g. `#1:(/tmp/shot (1).png)`)
- * without truncating at the first `)`, and reports unclosed or ambiguous
- * stray-`)` tags in `unclosed` so callers never guess or upload a short prefix.
+ * When `explicitPaths` are provided, matches the longest exact full explicit path
+ * starting at the tag before falling back to automatic scanning. Handles balanced
+ * parentheses (e.g. `#1:(/tmp/shot (1).png)`) and reports unclosed or ambiguous
+ * stray-`)` tags (including spaces/punctuation after `)`) in `unclosed` so callers
+ * never guess or upload a short prefix.
  */
-export function scanTaggedAttachmentReferences(text: string): ScannedTaggedAttachmentReferences {
+export function scanTaggedAttachmentReferences(
+  text: string,
+  options: ScanTaggedAttachmentReferencesOptions = {},
+): ScannedTaggedAttachmentReferences {
   const refs: TaggedAttachmentReferenceSpan[] = [];
   const unclosed: TaggedAttachmentReferenceSpan[] = [];
   if (!text || !text.includes('#')) return { refs, unclosed };
+
+  const sortedExplicitPaths = options.explicitPaths
+    ? [...new Set(options.explicitPaths.map((p) => p.trim()).filter(Boolean))].sort((a, b) => b.length - a.length)
+    : [];
 
   const openRe = new RegExp(TAGGED_ATTACHMENT_OPEN_RE.source, 'g');
   let cursor = 0;
@@ -197,6 +208,28 @@ export function scanTaggedAttachmentReferences(text: string): ScannedTaggedAttac
     const pathStart = start + match[0].length;
     if (!Number.isFinite(sequence) || sequence < 1) {
       cursor = pathStart;
+      continue;
+    }
+
+    // Prefer the longest exact full explicit path anchored at this tag before
+    // automatic parenthesis scanning so trusted `files[]` never split on stray `)`.
+    let matchedExplicit: string | null = null;
+    for (const candidate of sortedExplicitPaths) {
+      if (text.startsWith(candidate, pathStart) && text[pathStart + candidate.length] === ')') {
+        matchedExplicit = candidate;
+        break;
+      }
+    }
+    if (matchedExplicit !== null) {
+      const end = pathStart + matchedExplicit.length + 1;
+      refs.push({
+        fullMatch: text.slice(start, end),
+        sequence,
+        rawPath: matchedExplicit,
+        start,
+        end,
+      });
+      cursor = end;
       continue;
     }
 
