@@ -73,6 +73,8 @@ pub const MACOS_RD_ENV_SESSION_TYPE: &str = "IMCODES_REMOTE_DESKTOP_SESSION_TYPE
 #[allow(dead_code)]
 pub const MACOS_RD_ENV_AUDIT_SESSION_ID: &str = "IMCODES_REMOTE_DESKTOP_AUDIT_SESSION_ID";
 #[allow(dead_code)]
+pub const MACOS_RD_ENV_RUNTIME_DIR: &str = "IMCODES_REMOTE_DESKTOP_RUNTIME_DIR";
+#[allow(dead_code)]
 pub const MACOS_RD_SESSION_TYPE_AQUA: &str = "Aqua";
 #[allow(dead_code)]
 pub const MACOS_RD_SESSION_TYPE_LOGIN_WINDOW: &str = "LoginWindow";
@@ -93,6 +95,13 @@ pub const MACOS_RD_BOOTSTRAP_SOCKET_PATH: &str =
 #[allow(dead_code)]
 pub const MACOS_RD_GRAPHICAL_RUNTIME_ROOT: &str =
     "/private/var/run/imcodes-node/graphical-sessions";
+#[allow(dead_code)]
+pub const MACOS_RD_USER_RUNTIME_ROOT: &str =
+    "/private/var/run/imcodes-node/user-sessions";
+#[allow(dead_code)]
+pub const MACOS_RD_USER_RUNTIME_LEAF: &str = "remote-desktop";
+#[allow(dead_code)]
+pub const MACOS_RD_CONTROL_SOCKET_NAME: &str = "remote-desktop-control.sock";
 #[allow(dead_code)]
 pub const MACOS_RD_SOCKET_NAME: &str = "remote-desktop-agent.sock";
 #[allow(dead_code)]
@@ -1859,6 +1868,143 @@ fn fd_is_open(fd: std::os::unix::io::RawFd) -> bool {
 
 #[cfg(unix)]
 #[allow(dead_code)]
+fn ensure_owned_dir_nofollow(
+    dir: &Path,
+    allowed_owner_uids: &[u32],
+    chmod_mode: u32,
+    chown_to: Option<u32>,
+) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    match std::fs::DirBuilder::new().mode(chmod_mode).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("macos_remote_desktop_user_runtime_mkdir:{e}")),
+    }
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| "macos_remote_desktop_invalid_user_runtime_root".to_string())?;
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "macos_remote_desktop_user_runtime_open:{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let dir_fd = UnixFdGuard(fd);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd.0, &mut st) } != 0 {
+        return Err(format!(
+            "macos_remote_desktop_user_runtime_fstat:{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err("macos_remote_desktop_user_runtime_not_dir".to_string());
+    }
+    let actual_uid = st.st_uid as u32;
+    if !allowed_owner_uids.contains(&actual_uid) {
+        return Err(format!(
+            "macos_remote_desktop_user_runtime_wrong_owner:actual={actual_uid}"
+        ));
+    }
+    if unsafe { libc::fchmod(dir_fd.0, chmod_mode as libc::mode_t) } != 0 {
+        return Err(format!(
+            "macos_remote_desktop_user_runtime_fchmod:{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if let Some(target_uid) = chown_to {
+        if actual_uid != target_uid {
+            if unsafe {
+                libc::fchown(
+                    dir_fd.0,
+                    target_uid as libc::uid_t,
+                    (-1i32) as libc::gid_t,
+                )
+            } != 0
+            {
+                return Err(format!(
+                    "macos_remote_desktop_user_runtime_fchown:{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Securely and idempotently ensures `<user_runtime_root>/<uid>/remote-desktop`
+/// exists with `0o755` parents and a `0o700` leaf owned by `leaf_owner_uid.unwrap_or(euid)`,
+/// refusing symlinks (`O_NOFOLLOW`), non-directories, foreign owners, `uid == 0`,
+/// and Unix socket paths exceeding `MACOS_UNIX_SOCKET_PATH_MAX_BYTES`.
+/// Never deletes or unlinks existing sockets or logs inside the leaf directory.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn ensure_macos_user_control_runtime_dir(
+    user_runtime_root: &Path,
+    uid: u32,
+    leaf_owner_uid: Option<u32>,
+) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    if uid == 0 {
+        return Err("macos_remote_desktop_invalid_user_uid".to_string());
+    }
+    if !user_runtime_root.is_absolute() {
+        return Err("macos_remote_desktop_invalid_user_runtime_root".to_string());
+    }
+    let mut has_normal = false;
+    for comp in user_runtime_root.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(seg) if !seg.is_empty() => has_normal = true,
+            Component::ParentDir | Component::CurDir | Component::Prefix(_) | Component::Normal(_) => {
+                return Err("macos_remote_desktop_invalid_user_runtime_root".to_string());
+            }
+        }
+    }
+    if !has_normal {
+        return Err("macos_remote_desktop_invalid_user_runtime_root".to_string());
+    }
+
+    let uid_dir = user_runtime_root.join(uid.to_string());
+    let leaf_dir = uid_dir.join(MACOS_RD_USER_RUNTIME_LEAF);
+    let control_sock = leaf_dir.join(MACOS_RD_CONTROL_SOCKET_NAME);
+    if control_sock.as_os_str().as_bytes().len() > MACOS_UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err("macos_remote_desktop_control_socket_path_too_long".to_string());
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    if let Some(parent) = user_runtime_root.parent() {
+        if parent.file_name() == Some(OsStr::new("imcodes-node")) {
+            ensure_owned_dir_nofollow(parent, &[euid], 0o755, None)?;
+        }
+    }
+    ensure_owned_dir_nofollow(user_runtime_root, &[euid], 0o755, None)?;
+    ensure_owned_dir_nofollow(&uid_dir, &[euid], 0o755, None)?;
+
+    let expected_leaf_owner = leaf_owner_uid.unwrap_or(euid);
+    let allowed_leaf_owners = [euid, expected_leaf_owner];
+    ensure_owned_dir_nofollow(
+        &leaf_dir,
+        &allowed_leaf_owners,
+        0o700,
+        Some(expected_leaf_owner),
+    )?;
+    Ok(leaf_dir)
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
 fn ensure_bootstrap_parent_dir(dir: &Path, expected_owner: Option<u32>, mode: u32) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
@@ -2212,6 +2358,7 @@ pub(crate) async fn retire_macos_global_launch_agent_with(
 pub(crate) async fn exchange_macos_bootstrap_stream_with(
     stream: tokio::net::UnixStream,
     graphical_runtime_root: &Path,
+    user_runtime_root: Option<&Path>,
     worker_generation: u64,
     challenge: &str,
     owner_uid_override: Option<u32>,
@@ -2243,6 +2390,9 @@ pub(crate) async fn exchange_macos_bootstrap_stream_with(
     })?;
     let (peer, _peer_id) = verifier.verify_bootstrap_peer(&inner_stream, &hello).await?;
     let target_owner = owner_uid_override.or(Some(peer.uid));
+    if let Some(user_root) = user_runtime_root {
+        ensure_macos_user_control_runtime_dir(user_root, peer.uid, target_owner)?;
+    }
     let (uds_guard, sock_path, worker_listener) = create_macos_graphical_session_listener(
         graphical_runtime_root,
         peer.uid,
@@ -2278,6 +2428,7 @@ pub(crate) async fn exchange_macos_bootstrap_stream_with(
 pub(crate) async fn exchange_macos_bootstrap_once_with(
     bootstrap_listener: tokio::net::UnixListener,
     graphical_runtime_root: &Path,
+    user_runtime_root: Option<&Path>,
     worker_generation: u64,
     challenge: &str,
     owner_uid_override: Option<u32>,
@@ -2300,6 +2451,7 @@ pub(crate) async fn exchange_macos_bootstrap_once_with(
     exchange_macos_bootstrap_stream_with(
         stream,
         graphical_runtime_root,
+        user_runtime_root,
         worker_generation,
         challenge,
         owner_uid_override,
@@ -2321,6 +2473,7 @@ pub(crate) async fn reconcile_macos_global_launch_agent_and_bootstrap_with(
     runner: &dyn MacosSystemCommandRunner,
     bootstrap_listener: tokio::net::UnixListener,
     graphical_runtime_root: &Path,
+    user_runtime_root: Option<&Path>,
     worker_generation: u64,
     challenge: &str,
     owner_uid_override: Option<u32>,
@@ -2356,6 +2509,7 @@ pub(crate) async fn reconcile_macos_global_launch_agent_and_bootstrap_with(
         let res = exchange_macos_bootstrap_once_with(
             bootstrap_listener,
             graphical_runtime_root,
+            user_runtime_root,
             worker_generation,
             challenge,
             owner_uid_override,
@@ -2384,6 +2538,7 @@ pub(crate) async fn reconcile_macos_global_launch_agent_and_bootstrap_with(
         let res = exchange_macos_bootstrap_once_with(
             bootstrap_listener,
             graphical_runtime_root,
+            user_runtime_root,
             worker_generation,
             challenge,
             owner_uid_override,
@@ -2407,6 +2562,7 @@ pub(crate) async fn reconcile_macos_global_launch_agent_and_bootstrap_with(
                 let res = exchange_macos_bootstrap_stream_with(
                     stream,
                     graphical_runtime_root,
+                    user_runtime_root,
                     worker_generation,
                     challenge,
                     owner_uid_override,
@@ -2454,6 +2610,7 @@ pub(crate) async fn reconcile_macos_global_launch_agent_and_bootstrap_with(
     let res = exchange_macos_bootstrap_once_with(
         bootstrap_listener,
         graphical_runtime_root,
+        user_runtime_root,
         worker_generation,
         challenge,
         owner_uid_override,
@@ -6724,15 +6881,27 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                         };
                         let mut launch_guard = MacosLaunchLifecycleGuard::new(uds_guard);
 
+                        let user_runtime_dir = if session.is_root_daemon() {
+                            Some(ensure_macos_user_control_runtime_dir(
+                                Path::new(MACOS_RD_USER_RUNTIME_ROOT),
+                                target_uid,
+                                Some(target_uid),
+                            )?)
+                        } else {
+                            None
+                        };
                         let gen_str = worker_generation.to_string();
                         let asid_str = session_asid.to_string();
-                        let env_pairs: [(&str, &OsStr); 5] = [
+                        let mut env_pairs: Vec<(&str, &OsStr)> = vec![
                             (MACOS_RD_ENV_SOCKET, sock_path.as_os_str()),
                             (MACOS_RD_ENV_LAUNCH_CHALLENGE, OsStr::new(&challenge)),
                             (MACOS_RD_ENV_WORKER_GENERATION, OsStr::new(&gen_str)),
                             (MACOS_RD_ENV_SESSION_TYPE, OsStr::new(session_type.as_str())),
                             (MACOS_RD_ENV_AUDIT_SESSION_ID, OsStr::new(&asid_str)),
                         ];
+                        if let Some(ref runtime_dir) = user_runtime_dir {
+                            env_pairs.push((MACOS_RD_ENV_RUNTIME_DIR, runtime_dir.as_os_str()));
+                        }
                         let launch_spec = {
                             #[cfg(test)]
                             if let Some(ref hook) = self.macos_launch_plan_hook {
@@ -6899,6 +7068,7 @@ impl WorkerLauncher for PlatformWorkerLauncher {
                                 &cmd_runner,
                                 bootstrap_listener,
                                 Path::new(MACOS_RD_GRAPHICAL_RUNTIME_ROOT),
+                                Some(Path::new(MACOS_RD_USER_RUNTIME_ROOT)),
                                 worker_generation,
                                 &challenge,
                                 None,
@@ -10806,6 +10976,7 @@ time.sleep(30)
                 exchange_macos_bootstrap_once_with(
                     bs_listener,
                     &rt_srv,
+                    None,
                     3,
                     &bs_chal_srv,
                     Some(my_uid),
@@ -11606,6 +11777,7 @@ time.sleep(30)
                 &runner,
                 bs_listener,
                 &runtime_root,
+                None,
                 1,
                 &generate_nonce_b64url(),
                 Some(my_uid),
@@ -11637,6 +11809,7 @@ time.sleep(30)
                 &runner,
                 bs_listener,
                 &runtime_root,
+                None,
                 2,
                 &generate_nonce_b64url(),
                 Some(my_uid),
@@ -11668,6 +11841,7 @@ time.sleep(30)
                     &runner,
                     bs_listener,
                     &runtime_root,
+                    None,
                     3,
                     &generate_nonce_b64url(),
                     Some(my_uid),
@@ -11700,6 +11874,7 @@ time.sleep(30)
                 &runner,
                 bs_listener,
                 &runtime_root,
+                None,
                 4,
                 &generate_nonce_b64url(),
                 Some(my_uid),
@@ -11732,6 +11907,7 @@ time.sleep(30)
                 &runner,
                 bs_listener,
                 &runtime_root,
+                None,
                 5,
                 &generate_nonce_b64url(),
                 Some(my_uid),
@@ -11760,6 +11936,7 @@ time.sleep(30)
                 &runner,
                 bs_listener,
                 &runtime_root,
+                None,
                 6,
                 &generate_nonce_b64url(),
                 Some(my_uid),
@@ -11808,6 +11985,7 @@ time.sleep(30)
                 &runner,
                 bs_listener,
                 &runtime_root,
+                None,
                 7,
                 &generate_nonce_b64url(),
                 Some(my_uid),
@@ -11837,6 +12015,7 @@ time.sleep(30)
                 &runner,
                 bs_listener,
                 &runtime_root,
+                None,
                 8,
                 &generate_nonce_b64url(),
                 Some(my_uid),
@@ -12191,6 +12370,316 @@ time.sleep(30)
         assert_eq!(observed, 42424);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_user_control_runtime_dir_creates_chain_and_tightens_idempotently() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let my_uid = unsafe { libc::geteuid() };
+        if my_uid == 0 {
+            return;
+        }
+        // Budget: "/imcodes-node/user-sessions/" (28) + max u32 (10) + "/remote-desktop/remote-desktop-control.sock" (43) = 81
+        let base_guard = ShortUdsTestDir::new(82);
+        let base = base_guard.path().to_path_buf();
+        let node_root = base.join("imcodes-node");
+        let user_root = node_root.join("user-sessions");
+        assert!(!node_root.exists());
+
+        let leaf = ensure_macos_user_control_runtime_dir(&user_root, my_uid, Some(my_uid))
+            .expect("create full missing post-reboot dir chain");
+        let expected_leaf = user_root
+            .join(my_uid.to_string())
+            .join(MACOS_RD_USER_RUNTIME_LEAF);
+        assert_eq!(leaf, expected_leaf);
+
+        assert_eq!(
+            fs::symlink_metadata(&node_root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(&user_root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(user_root.join(my_uid.to_string()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(&leaf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let sock_path = leaf.join(MACOS_RD_CONTROL_SOCKET_NAME);
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path)
+            .expect("bind remote-desktop-control.sock inside provisioned dir");
+        let log_path = leaf.join("worker-video.log");
+        fs::write(&log_path, b"live-log").unwrap();
+
+        // Widen leaf permissions; repeated call must tighten back to 0o700 and preserve live files.
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).unwrap();
+        let leaf_again =
+            ensure_macos_user_control_runtime_dir(&user_root, my_uid, Some(my_uid)).unwrap();
+        assert_eq!(leaf_again, leaf);
+        assert_eq!(
+            fs::symlink_metadata(&leaf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(sock_path.exists());
+        assert_eq!(fs::read(&log_path).unwrap(), b"live-log");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_user_control_runtime_dir_rejects_unsafe_inputs_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let my_uid = unsafe { libc::geteuid() };
+        let base_guard = ShortUdsTestDir::new(82);
+        let base = base_guard.path().to_path_buf();
+        let node_root = base.join("imcodes-node");
+        let user_root = node_root.join("user-sessions");
+
+        // uid == 0 rejected
+        assert_eq!(
+            ensure_macos_user_control_runtime_dir(&user_root, 0, Some(0)).unwrap_err(),
+            "macos_remote_desktop_invalid_user_uid"
+        );
+        // relative and traversal paths rejected
+        assert_eq!(
+            ensure_macos_user_control_runtime_dir(Path::new("relative/us"), 501, None).unwrap_err(),
+            "macos_remote_desktop_invalid_user_runtime_root"
+        );
+        assert_eq!(
+            ensure_macos_user_control_runtime_dir(Path::new("/tmp/../var/us"), 501, None)
+                .unwrap_err(),
+            "macos_remote_desktop_invalid_user_runtime_root"
+        );
+        // path length exceeding MACOS_UNIX_SOCKET_PATH_MAX_BYTES (103) rejected
+        let long_root = PathBuf::from(format!("/tmp/{}", "a".repeat(80)));
+        assert_eq!(
+            ensure_macos_user_control_runtime_dir(&long_root, 501, None).unwrap_err(),
+            "macos_remote_desktop_control_socket_path_too_long"
+        );
+
+        let target = base.join("sym-target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlink at `imcodes-node` parent
+        std::os::unix::fs::symlink(&target, &node_root).unwrap();
+        assert!(ensure_macos_user_control_runtime_dir(&user_root, my_uid.max(1), None).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::remove_file(&node_root).unwrap();
+
+        // Symlink at `user-sessions`
+        fs::create_dir(&node_root).unwrap();
+        std::os::unix::fs::symlink(&target, &user_root).unwrap();
+        assert!(ensure_macos_user_control_runtime_dir(&user_root, my_uid.max(1), None).is_err());
+        fs::remove_file(&user_root).unwrap();
+
+        // Symlink at `<uid>`
+        fs::create_dir(&user_root).unwrap();
+        let uid_for_test = my_uid.max(1);
+        let uid_dir = user_root.join(uid_for_test.to_string());
+        std::os::unix::fs::symlink(&target, &uid_dir).unwrap();
+        assert!(ensure_macos_user_control_runtime_dir(&user_root, uid_for_test, None).is_err());
+        fs::remove_file(&uid_dir).unwrap();
+
+        // Symlink at `remote-desktop` leaf
+        fs::create_dir(&uid_dir).unwrap();
+        let leaf = uid_dir.join(MACOS_RD_USER_RUNTIME_LEAF);
+        std::os::unix::fs::symlink(&target, &leaf).unwrap();
+        assert!(ensure_macos_user_control_runtime_dir(&user_root, uid_for_test, None).is_err());
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::remove_file(&leaf).unwrap();
+
+        // Regular file at leaf path
+        fs::write(&leaf, b"not-a-dir").unwrap();
+        assert!(ensure_macos_user_control_runtime_dir(&user_root, uid_for_test, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_aqua_launch_plan_forwards_runtime_dir_env() {
+        let sealed_usr_bin = Path::new("/usr/bin");
+        if !is_sealed_root_component_dir(sealed_usr_bin) {
+            return;
+        }
+        let app_path = Path::new(MACOS_AIDESK_RESPONSIBLE_APP_PATH);
+        let exe_path = sealed_usr_bin.join("imcodes-edge");
+        let root_aqua = MacosLaunchSessionContext::RootAquaUser(MacosAquaUserSession {
+            name: "alice".to_string(),
+            uid: 503,
+            gid: 20,
+            home: "/Users/alice".to_string(),
+            temp_dir: "/var/folders/xx/T/".to_string(),
+            audit_session_id: 100021,
+        });
+        let runtime_dir = format!("{MACOS_RD_USER_RUNTIME_ROOT}/503/{MACOS_RD_USER_RUNTIME_LEAF}");
+        let envs: [(&str, &OsStr); 6] = [
+            (MACOS_RD_ENV_SOCKET, OsStr::new("/private/tmp/imcodes-rd-abc/rd-1.sock")),
+            (MACOS_RD_ENV_LAUNCH_CHALLENGE, OsStr::new("chal_1")),
+            (MACOS_RD_ENV_WORKER_GENERATION, OsStr::new("1")),
+            (MACOS_RD_ENV_SESSION_TYPE, OsStr::new(MACOS_RD_SESSION_TYPE_AQUA)),
+            (MACOS_RD_ENV_AUDIT_SESSION_ID, OsStr::new("100021")),
+            (MACOS_RD_ENV_RUNTIME_DIR, OsStr::new(&runtime_dir)),
+        ];
+        let spec = plan_macos_worker_launch(
+            &exe_path,
+            &root_aqua,
+            Some(sealed_usr_bin),
+            Ok(app_path.to_path_buf()),
+            &envs,
+        )
+        .unwrap();
+        let expected_env = OsString::from(format!("{MACOS_RD_ENV_RUNTIME_DIR}={runtime_dir}"));
+        let idx = spec
+            .args
+            .iter()
+            .position(|a| a == &expected_env)
+            .expect("IMCODES_REMOTE_DESKTOP_RUNTIME_DIR must be forwarded via open --env");
+        assert_eq!(spec.args[idx - 1], OsString::from("--env"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn macos_bootstrap_exchange_provisions_user_runtime_dir_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncReadExt;
+
+        let my_uid = unsafe { libc::geteuid() };
+        if my_uid == 0 {
+            return;
+        }
+        struct StaticVerifier {
+            uid: u32,
+        }
+        impl MacosBootstrapPeerVerifier for StaticVerifier {
+            fn verify_bootstrap_peer<'a>(
+                &'a self,
+                _stream: &'a tokio::net::UnixStream,
+                _hello: &'a MacosBootstrapHello,
+            ) -> BoxFuture<'a, Result<(MacosBootstrapVerifiedPeer, VerifiedUnixProcessIdentity), String>>
+            {
+                let uid = self.uid;
+                Box::pin(async move {
+                    Ok((
+                        MacosBootstrapVerifiedPeer {
+                            uid,
+                            audit_session_id: 100055,
+                            pid_version: 1,
+                            session_type: MacosGraphicalSessionType::LoginWindow,
+                            bundle_identifier: MACOS_RD_LAUNCH_AGENT_BUNDLE_ID.to_string(),
+                            team_id: crate::remote_desktop::artifact::REMOTE_DESKTOP_MACOS_TEAM_ID
+                                .to_string(),
+                            designated_requirement:
+                                crate::remote_desktop::artifact::apple_designated_requirement(
+                                    MACOS_RD_LAUNCH_AGENT_BUNDLE_ID,
+                                    crate::remote_desktop::artifact::REMOTE_DESKTOP_MACOS_TEAM_ID,
+                                ),
+                        },
+                        VerifiedUnixProcessIdentity {
+                            pid: std::process::id(),
+                            uid,
+                            #[cfg(target_os = "macos")]
+                            start_tvsec: 1,
+                            #[cfg(target_os = "macos")]
+                            start_tvusec: 0,
+                            #[cfg(target_os = "macos")]
+                            audit_session_id: Some(100055),
+                            #[cfg(target_os = "macos")]
+                            pid_version: Some(1),
+                        },
+                    ))
+                })
+            }
+        }
+
+        let base_guard = ShortUdsTestDir::new(82);
+        let base = base_guard.path().to_path_buf();
+        let gs_root = base.join("gs");
+        let user_root = base.join("us");
+        let verifier = StaticVerifier { uid: my_uid };
+        let hello = json!({
+            "type": MACOS_BOOTSTRAP_MSG_HELLO,
+            "bootstrapVersion": MACOS_BOOTSTRAP_VERSION,
+            "uid": my_uid,
+            "auditSessionId": 100055,
+            "sessionType": MACOS_RD_SESSION_TYPE_LOGIN_WINDOW,
+            "instanceNonce": generate_nonce_b64url(),
+        });
+        let hello_bytes = frame_jsonl(&hello, 16 * 1024).unwrap();
+
+        // 1. Missing user-sessions/<uid>/remote-desktop is created before sending the grant frame.
+        let (server_stream, mut client_stream) = tokio::net::UnixStream::pair().unwrap();
+        let mut ledger = MacosBootstrapLedger::new(gs_root.clone());
+        client_stream.write_all(&hello_bytes).await.unwrap();
+        let (_peer, grant, _uds_guard, _wl) = exchange_macos_bootstrap_stream_with(
+            server_stream,
+            &gs_root,
+            Some(&user_root),
+            1,
+            &generate_nonce_b64url(),
+            Some(my_uid),
+            Duration::from_secs(2),
+            &verifier,
+            &mut ledger,
+        )
+        .await
+        .unwrap();
+        let leaf = user_root
+            .join(my_uid.to_string())
+            .join(MACOS_RD_USER_RUNTIME_LEAF);
+        assert!(leaf.is_dir());
+        assert_eq!(
+            fs::symlink_metadata(&leaf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let mut grant_buf = Vec::new();
+        client_stream.read_to_end(&mut grant_buf).await.unwrap();
+        let grant_text = String::from_utf8(grant_buf).unwrap();
+        assert!(grant_text.contains(&grant.challenge));
+
+        // 2. Symlink at leaf fails closed without sending any grant frame.
+        fs::remove_dir(&leaf).unwrap();
+        let target = base.join("evil-target");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &leaf).unwrap();
+
+        let (server_stream2, mut client_stream2) = tokio::net::UnixStream::pair().unwrap();
+        let mut ledger2 = MacosBootstrapLedger::new(gs_root.clone());
+        client_stream2.write_all(&hello_bytes).await.unwrap();
+        let err = exchange_macos_bootstrap_stream_with(
+            server_stream2,
+            &gs_root,
+            Some(&user_root),
+            2,
+            &generate_nonce_b64url(),
+            Some(my_uid),
+            Duration::from_secs(2),
+            &verifier,
+            &mut ledger2,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.starts_with("macos_remote_desktop_user_runtime_open:"));
+        let mut buf2 = Vec::new();
+        client_stream2.read_to_end(&mut buf2).await.unwrap();
+        assert!(buf2.is_empty(), "no grant frame may be sent on fail-closed");
     }
 }
 
