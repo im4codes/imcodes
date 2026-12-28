@@ -360,10 +360,12 @@ pub(super) async fn macos_screenshot_finalize_rejects_empty_and_preserves_abort_
     assert_eq!(ok_res.content[0]["data"], "QUJD");
 
     // Direct production wrapper check: oversize image fails closed instead of ok=true empty.
+    // Invalid oversize Base64 deterministically exercises Dropped { Failed } -> screenshot_too_large
+    // on all OSes without cold-spawning a 2 MB PowerShell subprocess on Windows CI.
     let ov_val = json!({
         "ok": true,
         "mimeType": "image/jpeg",
-        "data": "A".repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 16)
+        "data": "!".repeat(COMPUTER_USE_MAX_IMAGE_BASE64_BYTES + 16)
     });
     let ov_res = finalize_native_screenshot_response(
         &ov_val,
