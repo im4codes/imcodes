@@ -110,7 +110,7 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     expect(testSkip.ingested).toBe(false);
     expect(testSkip.reason).toBe('test_session');
 
-    // Transition working -> done (complete checklist) => success
+    // Transition working -> done (complete checklist) => success, NEVER populates risksOrDecisions even if prior REWORK summary exists
     const doneRes = await maybeAutoIngestTaskPairReport(db, {
       serverId: 'srv-1',
       prevRow: makeTaskRow({ status: 'working' }),
@@ -118,6 +118,7 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
         status: 'done',
         isTerminal: true,
         liveSummary: 'Merged after R1 PASS',
+        lastAudit: { verb: 'REWORK', round: 1, summary: 'Earlier internal rework note', at: 4000 },
         endedAt: 5000,
       }),
     });
@@ -135,6 +136,12 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
         }),
       }),
     );
+    const doneBody = createOrUpsertWorkReportMock.mock.calls.at(-1)![1].input.structuredBody;
+    expect(doneBody.risksOrDecisions).toBeUndefined();
+    expect(doneBody.highlights).toEqual(expect.arrayContaining([
+      'Merged after R1 PASS',
+      'Audit R1: Earlier internal rework note',
+    ]));
 
     // Repeated done replay -> no duplicate call
     createOrUpsertWorkReportMock.mockClear();
@@ -146,11 +153,17 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     expect(replayDone.ingested).toBe(false);
     expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
 
-    // Transition working -> blocked/needs_attention => decision_request / blocked
+    // Transition working -> blocked/needs_attention => decision_request / blocked, internal REWORK kept in highlights
     const attRes = await maybeAutoIngestTaskPairReport(db, {
       serverId: 'srv-1',
       prevRow: makeTaskRow({ status: 'working' }),
-      nextRow: makeTaskRow({ status: 'awaiting_brain_decision', needsAttention: true, round: 2, flags: ['needs_input'] }),
+      nextRow: makeTaskRow({
+        status: 'awaiting_brain_decision',
+        needsAttention: true,
+        round: 2,
+        flags: ['needs_input'],
+        lastAudit: { verb: 'REWORK', round: 2, summary: 'Internal audit rework only', at: 6000 },
+      }),
     });
     expect(attRes.ingested).toBe(true);
     expect(createOrUpsertWorkReportMock).toHaveBeenLastCalledWith(
@@ -163,6 +176,9 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
         }),
       }),
     );
+    const attBody = createOrUpsertWorkReportMock.mock.calls.at(-1)![1].input.structuredBody;
+    expect(attBody.highlights).toContain('Audit R2: Internal audit rework only');
+    expect(attBody.risksOrDecisions.join('\n')).not.toContain('Internal audit rework only');
 
     // DB error must never throw
     const boomDb = {
@@ -175,55 +191,117 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     })).resolves.toEqual({ ingested: false, reason: 'error' });
   });
 
-  it('strictly skips 0-token silent cron skips and ingests confirmed completions & failures', async () => {
+  it('hard-blocks silent skips, cron failures, internal/self-managed/heartbeat/sub-session crons, and infra errors', async () => {
     for (const silent of ['skipped_ok', 'skipped_busy', 'skipped', 'precheck_skipped', 'cancelled', 'accepted', 'pending_dispatch']) {
       expect(classifyCronExecutionForWorkReport({ status: silent })).toBeNull();
     }
+    for (const failure of ['error', 'failed', 'timeout']) {
+      expect(classifyCronExecutionForWorkReport({ status: failure })).toBeNull();
+      expect(classifyCronExecutionForWorkReport({ status: failure, receiptState: 'uncertain' })).toBeNull();
+    }
     expect(classifyCronExecutionForWorkReport({ status: 'dispatched', receiptState: 'awaiting_receipt' })).toBeNull();
+    expect(classifyCronExecutionForWorkReport({ status: 'dispatched', receiptState: 'uncertain' })).toBeNull();
     expect(classifyCronExecutionForWorkReport({ status: 'dispatched', receiptState: 'confirmed' })).toEqual({
       category: 'cron_report',
       outcome: 'success',
     });
-    expect(classifyCronExecutionForWorkReport({ status: 'error', receiptState: 'uncertain' })).toEqual({
-      category: 'incident_alert',
-      outcome: 'failed',
-    });
 
-    const db = makeFakeDb({
-      cronJob: { id: 'job-1', user_id: 'user-a', server_id: 'srv-1', name: 'Nightly Check', action: JSON.stringify({ sessionName: 'deck_ops_brain' }) },
-      server: { name: 'AlphaBox' },
-    });
-    const skipped = await maybeAutoIngestCronReport(db, {
+    const baseJob = {
+      id: 'job-1',
+      user_id: 'user-a',
+      server_id: 'srv-1',
+      name: 'Nightly Check',
+      action: JSON.stringify({ sessionName: 'deck_ops_brain' }),
+      project_name: 'ops',
+      completion_policy: 'recurring',
+    };
+    const db = makeFakeDb({ cronJob: baseJob, server: { name: 'AlphaBox' } });
+
+    expect((await maybeAutoIngestCronReport(db, {
       serverId: 'srv-1',
       jobId: 'job-1',
       executionId: 'exec-skip',
       status: 'skipped_ok',
       detail: 'healthy',
-    });
-    expect(skipped.ingested).toBe(false);
-    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+    })).ingested).toBe(false);
 
-    const failed = await maybeAutoIngestCronReport(db, {
+    expect((await maybeAutoIngestCronReport(db, {
       serverId: 'srv-1',
       jobId: 'job-1',
       executionId: 'exec-err',
       status: 'error',
       detail: 'Disk full',
       receiptState: 'uncertain',
+    })).ingested).toBe(false);
+
+    for (const infraDetail of [
+      'Cron target session not found',
+      'daemon_offline',
+      'daemon is offline',
+      'share_revoked',
+      'receipt_uncertain',
+      'manual_dispatch_expired',
+      'skipped_busy',
+      'error',
+      'failed',
+      'timeout',
+    ]) {
+      expect((await maybeAutoIngestCronReport(db, {
+        serverId: 'srv-1',
+        jobId: 'job-1',
+        executionId: 'exec-infra',
+        status: 'dispatched',
+        receiptState: 'confirmed',
+        detail: infraDetail,
+      })).reason).toBe('infra_error');
+    }
+
+    const blockedJobs = [
+      { ...baseJob, completion_policy: 'until_complete' },
+      { ...baseJob, name: 'Phase heartbeat check' },
+      { ...baseJob, name: 'Service keepalive' },
+      { ...baseJob, name: 'Runner watchdog' },
+      { ...baseJob, action: JSON.stringify({ sessionName: 'deck_ops_brain', selfManaged: true }) },
+      { ...baseJob, action: JSON.stringify({ sessionName: 'deck_ops_brain', message: '<imcodes-cron-control>tick</imcodes-cron-control>' }) },
+      { ...baseJob, action: JSON.stringify({ sessionName: 'deck_ops_brain', type: 'supervision_cron_control' }) },
+      { ...baseJob, action: JSON.stringify({ sessionName: 'deck_sub_pair_123' }) },
+    ];
+    for (const job of blockedJobs) {
+      const blockedDb = makeFakeDb({ cronJob: job, server: { name: 'AlphaBox' } });
+      const res = await maybeAutoIngestCronReport(blockedDb, {
+        serverId: 'srv-1',
+        jobId: 'job-1',
+        executionId: 'exec-ok',
+        status: 'dispatched',
+        receiptState: 'confirmed',
+        detail: 'ok',
+      });
+      expect(res.ingested).toBe(false);
+    }
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+
+    // Confirmed normal business cron still never populates risksOrDecisions
+    const okRes = await maybeAutoIngestCronReport(db, {
+      serverId: 'srv-1',
+      jobId: 'job-1',
+      executionId: 'exec-biz',
+      status: 'dispatched',
+      receiptState: 'confirmed',
+      detail: 'Daily backup complete',
     });
-    expect(failed.ingested).toBe(true);
+    expect(okRes.ingested).toBe(true);
     expect(createOrUpsertWorkReportMock).toHaveBeenCalledWith(
       db,
       expect.objectContaining({
-        userId: 'user-a',
         input: expect.objectContaining({
-          dedupKey: 'cron_exec:exec-err',
-          category: 'incident_alert',
-          outcome: 'failed',
-          sourceKind: 'cron_job',
+          dedupKey: 'cron_exec:exec-biz',
+          outcome: 'success',
+          category: 'cron_report',
+          projectName: 'ops',
         }),
       }),
     );
+    expect(createOrUpsertWorkReportMock.mock.calls[0]![1].input.structuredBody.risksOrDecisions).toBeUndefined();
   });
 
   it('aggregates daily digest accurately without recursively eating digests or leaking cross-owner deliverableIds', async () => {
@@ -269,7 +347,7 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     ]));
   });
 
-  it('re-exports CRON_RECEIPT_STATES consistently and skips false cron ingest when conditional update loses race', async () => {
+  it('re-exports CRON_RECEIPT_STATES consistently and cron execution updates do not auto-ingest work_reports', async () => {
     expect(REEXPORTED_CRON_RECEIPT_STATES).toBe(SHARED_CRON_RECEIPT_STATES);
     const baseNow = 1_700_100_000_000;
     const makeRaceDb = (updateChanges: number) => ({
@@ -290,18 +368,11 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
             completion_policy: 'default',
           };
         }
-        if (sql.includes('FROM cron_jobs')) {
-          return { id: 'job-1', user_id: 'user-a', server_id: 'srv-1', name: 'Job', action: '{}' };
-        }
-        if (sql.includes('FROM servers')) {
-          return { name: 'AlphaBox' };
-        }
         return null;
       }),
       execute: vi.fn(async () => ({ changes: updateChanges })),
     }) as unknown as Database;
 
-    // Lost race (changes === 0): MUST NOT emit a false failure report!
     const lost = await applyCronExecutionResult(makeRaceDb(0), {
       authenticatedServerId: 'srv-1',
       jobId: 'job-1',
@@ -314,7 +385,6 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     expect(lost.updated).toBe(false);
     expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
 
-    // Won race (changes === 1): emits exactly one failure report!
     const won = await applyCronExecutionResult(makeRaceDb(1), {
       authenticatedServerId: 'srv-1',
       jobId: 'job-1',
@@ -325,20 +395,14 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
       now: baseNow,
     });
     expect(won.updated).toBe(true);
-    expect(createOrUpsertWorkReportMock).toHaveBeenCalledTimes(1);
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
 
-    // Legacy no-executionId receipt uses RETURNING id and ingests report!
-    createOrUpsertWorkReportMock.mockClear();
     const legacyDb = {
       query: async () => [],
       exec: async () => {},
       close: async () => {},
       queryOne: vi.fn(async (sql: string) => {
         if (sql.includes('RETURNING id')) return { id: 'exec-legacy-7' };
-        if (sql.includes('FROM cron_jobs')) {
-          return { id: 'job-1', user_id: 'user-a', server_id: 'srv-1', name: 'Legacy Job', action: '{}' };
-        }
-        if (sql.includes('FROM servers')) return { name: 'AlphaBox' };
         return null;
       }),
       execute: vi.fn(async () => ({ changes: 1 })),
@@ -351,15 +415,10 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
       now: baseNow,
     });
     expect(legacyRes.updated).toBe(true);
-    expect(createOrUpsertWorkReportMock).toHaveBeenCalledWith(
-      legacyDb,
-      expect.objectContaining({
-        input: expect.objectContaining({ dedupKey: 'cron_exec:exec-legacy-7', outcome: 'failed' }),
-      }),
-    );
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
   });
 
-  it('dispatchJobNow ingests manual prepareCronAction error once when INSERT succeeds and 0 times when INSERT fails', async () => {
+  it('dispatchJobNow still logs manual prepareCronAction error to cron_executions without auto-ingesting work_reports', async () => {
     const baseJob = {
       id: 'job-manual-err',
       server_id: 'srv-1',
@@ -406,20 +465,8 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
       ),
     ).rejects.toThrow();
     expect(insertedIds).toHaveLength(1);
-    expect(createOrUpsertWorkReportMock).toHaveBeenCalledTimes(1);
-    expect(createOrUpsertWorkReportMock).toHaveBeenCalledWith(
-      okDb,
-      expect.objectContaining({
-        input: expect.objectContaining({
-          dedupKey: `cron_exec:${insertedIds[0]}`,
-          outcome: 'failed',
-          category: 'incident_alert',
-        }),
-      }),
-    );
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
 
-    // When INSERT throws, logExecution returns false and MUST emit 0 work reports!
-    createOrUpsertWorkReportMock.mockClear();
     const failDb = {
       ...okDb,
       execute: vi.fn(async (sql: string) => {

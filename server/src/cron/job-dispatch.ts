@@ -64,7 +64,6 @@ import {
   pauseEnterpriseJobAndCancelExecutions,
 } from './enterprise-cron-gate.js';
 import logger from '../util/logger.js';
-import { maybeAutoIngestCronReport } from '../work-reports/auto-ingest.js';
 
 const CRON_DISPATCH_LEASE_MS = 60_000;
 
@@ -449,7 +448,6 @@ async function claimExecutionForSend(
   const { executionId, job, persistentProv, triggerActorUserId, expectedAuth, expectedPersistentAuth, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob, supportsLedgerV2 } = params;
   const txFn = (db as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> }).transaction;
   const inTransaction = typeof txFn === 'function';
-  const deferredTerminalReports: Array<Parameters<typeof maybeAutoIngestCronReport>[1]> = [];
   const runClaim = async (tx: Database): Promise<{ claimed: true; occurrenceMeta?: string; preClaimOccurrenceMeta?: string } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> => {
     let freshJob = job;
     let freshProv = persistentProv;
@@ -538,13 +536,10 @@ async function claimExecutionForSend(
     });
     if (!auth.authorized) {
       await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, claimNow, freshJob.id]).catch(() => {});
-      const errUpd = await tx.execute(
+      await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
         ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
       ).catch(() => ({ changes: 0 }));
-      if ((errUpd.changes ?? 0) > 0) {
-        deferredTerminalReports.push({ serverId: freshJob.server_id, jobId: freshJob.id, executionId, status: 'error', detail: 'share_revoked', reportedAt: claimNow });
-      }
       return { claimed: false, shareRevoked: true };
     }
     let persistentAuth: SharedCronDispatchAuth | null = null;
@@ -554,13 +549,10 @@ async function claimExecutionForSend(
       });
       if (!persistentAuth.authorized) {
         await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, claimNow, freshJob.id]).catch(() => {});
-        const errUpd = await tx.execute(
+        await tx.execute(
           'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
           ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
         ).catch(() => ({ changes: 0 }));
-        if ((errUpd.changes ?? 0) > 0) {
-          deferredTerminalReports.push({ serverId: freshJob.server_id, jobId: freshJob.id, executionId, status: 'error', detail: 'share_revoked', reportedAt: claimNow });
-        }
         return { claimed: false, shareRevoked: true };
       }
     }
@@ -570,13 +562,10 @@ async function claimExecutionForSend(
       snap?.nextCoverageRecheckAt != null && snap.nextCoverageRecheckAt <= casNow;
     if (snapshotExpiredAtCas(auth.participantSnapshot) || snapshotExpiredAtCas(persistentAuth?.participantSnapshot)) {
       await tx.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, casNow, freshJob.id]).catch(() => {});
-      const errUpd = await tx.execute(
+      await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
         ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
       ).catch(() => ({ changes: 0 }));
-      if ((errUpd.changes ?? 0) > 0) {
-        deferredTerminalReports.push({ serverId: freshJob.server_id, jobId: freshJob.id, executionId, status: 'error', detail: 'share_revoked', reportedAt: casNow });
-      }
       return { claimed: false, shareRevoked: true };
     }
 
@@ -641,13 +630,10 @@ async function claimExecutionForSend(
           now: casNow,
         });
         if (!win.active) {
-          const expRes = await tx.execute(
+          await tx.execute(
             'UPDATE cron_executions SET status = $1, receipt_state = $2, detail = $3, claim_lease_expires_at = NULL WHERE id = $4 AND job_id = $5 AND status IN ($6, $7)',
             [win.terminalStatus, win.terminalReceiptState, win.terminalDetail, executionId, freshJob.id, 'pending_dispatch', 'dispatching'],
           );
-          if ((expRes.changes ?? 0) > 0) {
-            deferredTerminalReports.push({ serverId: freshJob.server_id, jobId: freshJob.id, executionId, status: win.terminalStatus, detail: win.terminalDetail, receiptState: win.terminalReceiptState, reportedAt: casNow });
-          }
           if (win.isFinalOccurrence) {
             await settleCronJobExpiryAfterExecution(tx, freshJob.server_id, freshJob.id, casNow);
           }
@@ -722,13 +708,9 @@ async function claimExecutionForSend(
       : { claimed: false };
   };
 
-  const claimRes = inTransaction
+  return inTransaction
     ? await txFn!.call(db, runClaim) as { claimed: true; occurrenceMeta?: string; preClaimOccurrenceMeta?: string } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }
     : await runClaim(db);
-  for (const evt of deferredTerminalReports) {
-    await maybeAutoIngestCronReport(db, evt);
-  }
-  return claimRes;
 }
 
 /**
@@ -1105,7 +1087,6 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
     transaction?: <T>(fn: (tx: typeof env.DB) => Promise<T>) => Promise<T>;
   }).transaction!;
   const now = Date.now();
-  const deferredReports: Array<Parameters<typeof maybeAutoIngestCronReport>[1]> = [];
   const claimed = await transaction.call<typeof env.DB, [(tx: typeof env.DB) => Promise<ClaimedCronJob[]>], Promise<ClaimedCronJob[]>>(env.DB, async (tx) => {
     const rows = await tx.query<ClaimedCronJob & {
       execution_status?: string | null;
@@ -1188,13 +1169,10 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
       const isManual = row.execution_trigger_kind === 'manual'
         || (row.execution_trigger_kind == null && (detail.triggerKind === 'manual' || detail.manual === true));
       if (isManual) {
-        const expUpd = await tx.execute(
+        await tx.execute(
           'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5, $6)',
           ['error', 'manual_dispatch_expired', row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
         );
-        if ((expUpd.changes ?? 0) > 0) {
-          deferredReports.push({ serverId: row.server_id, jobId: row.id, executionId: row.execution_id, status: 'error', detail: 'manual_dispatch_expired', reportedAt: now });
-        }
         continue;
       }
 
@@ -1226,7 +1204,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
         now,
       });
       if (!win.active) {
-        const expUpd = await tx.execute(
+        await tx.execute(
           'UPDATE cron_executions SET status = $1, receipt_state = $2, detail = $3, claim_lease_expires_at = NULL WHERE id = $4 AND status IN ($5, $6, $7, $8, $9)',
           [
             win.terminalStatus,
@@ -1242,9 +1220,6 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
         );
         if (win.isFinalOccurrence) {
           await settleCronJobExpiryAfterExecution(tx, row.server_id, row.id, now);
-        }
-        if ((expUpd.changes ?? 0) > 0) {
-          deferredReports.push({ serverId: row.server_id, jobId: row.id, executionId: row.execution_id, status: win.terminalStatus, detail: win.terminalDetail, receiptState: win.terminalReceiptState, reportedAt: now });
         }
         continue;
       }
@@ -1295,9 +1270,6 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
     }
     return claimed;
   });
-  for (const evt of deferredReports) {
-    await maybeAutoIngestCronReport(env.DB, evt);
-  }
   return claimed;
 }
 
@@ -1625,38 +1597,24 @@ export async function jobDispatchCron(env: Env): Promise<void> {
   }
 }
 
-async function recordCronErrorAndIngest(env: Env, job: ClaimedCronJob, detail: string, reportedAt: number): Promise<void> {
+async function recordCronErrorAndIngest(env: Env, job: ClaimedCronJob, detail: string, _reportedAt: number): Promise<void> {
   if (job.execution_id) {
-    const upd = await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
+    await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
       'error', detail, job.execution_id, 'dispatching',
     ]);
     await logExecution(env, randomHex(12), job.id, 'error', detail);
-    if ((upd.changes ?? 0) > 0) {
-      await maybeAutoIngestCronReport(env.DB, { serverId: job.server_id, jobId: job.id, executionId: job.execution_id, status: 'error', detail, reportedAt });
-    }
     return;
   }
-  await logTerminalCronErrorAndIngest(env, job, detail, reportedAt);
+  await logTerminalCronErrorAndIngest(env, job, detail, _reportedAt);
 }
 
 async function logTerminalCronErrorAndIngest(
   env: Env,
   job: Pick<ClaimedCronJob, 'id' | 'server_id'>,
   detail: string,
-  reportedAt: number,
+  _reportedAt: number,
 ): Promise<void> {
-  const executionId = randomHex(12);
-  const inserted = await logExecution(env, executionId, job.id, 'error', detail);
-  if (inserted) {
-    await maybeAutoIngestCronReport(env.DB, {
-      serverId: job.server_id,
-      jobId: job.id,
-      executionId,
-      status: 'error',
-      detail,
-      reportedAt,
-    });
-  }
+  await logExecution(env, randomHex(12), job.id, 'error', detail);
 }
 
 async function logExecution(env: Env, executionId: string, jobId: string, status: string, detail?: string): Promise<boolean> {

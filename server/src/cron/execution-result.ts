@@ -8,7 +8,6 @@ import {
   type CronCompletionPolicy,
   type CronReceiptState,
 } from '../../../shared/cron-types.js';
-import { maybeAutoIngestCronReport } from '../work-reports/auto-ingest.js';
 
 export { CRON_RECEIPT_STATES, type CronReceiptState };
 
@@ -429,9 +428,6 @@ export async function applyCronExecutionResult(
         const expired = updated && win.isFinalOccurrence
           ? await settleCronJobExpiryAfterExecution(db, input.authenticatedServerId, input.jobId, now)
           : false;
-        if (updated) {
-          await maybeAutoIngestCronReport(db, { serverId: input.authenticatedServerId, jobId: input.jobId, executionId: existing.id, status: win.terminalStatus, detail: win.terminalDetail, receiptState: win.terminalReceiptState, reportedAt: now });
-        }
         return { updated, stateChanged: updated || expired, retrying: false, expired };
       }
       const meta = parseCronOccurrenceMeta(existing.occurrence_meta, existing.detail);
@@ -464,9 +460,6 @@ export async function applyCronExecutionResult(
     const expired = updated
       ? await settleCronJobExpiryAfterExecution(db, input.authenticatedServerId, input.jobId, now)
       : false;
-    if (updated) {
-      await maybeAutoIngestCronReport(db, { serverId: input.authenticatedServerId, jobId: input.jobId, executionId: existing.id, status: 'dispatched', detail: input.detail, receiptState: CRON_RECEIPT_STATES.CONFIRMED, reportedAt: now });
-    }
     return { updated, stateChanged: updated || expired, retrying: false, expired };
   }
 
@@ -568,9 +561,6 @@ export async function applyCronExecutionResult(
           const expired = win.isFinalOccurrence
             ? await settleCronJobExpiryAfterExecution(db, input.authenticatedServerId, input.jobId, now)
             : false;
-          if (updated) {
-            await maybeAutoIngestCronReport(db, { serverId: input.authenticatedServerId, jobId: input.jobId, executionId: execution.id, status: 'error', detail: 'Cron late skipped_busy arrived after unconfirmed resend (receipt_uncertain)', receiptState: CRON_RECEIPT_STATES.UNCERTAIN, reportedAt: now });
-          }
           return { updated, stateChanged: updated || expired, retrying: false, expired };
         }
         const safeMeta = JSON.stringify({
@@ -682,12 +672,10 @@ export async function applyCronExecutionResult(
     return { updated: false, stateChanged: false, retrying: false, expired: false };
   }
   let updated = false;
-  let updatedExecutionId: string | null = input.executionId ?? null;
   if (!input.executionId && input.status && hasQueryOne) {
     const row = await db.queryOne<{ id: string }>(`${update.sql} RETURNING id`, update.params);
     if (row?.id) {
       updated = true;
-      updatedExecutionId = row.id;
     }
   } else {
     const execRes = await db.execute(update.sql, update.params);
@@ -725,9 +713,6 @@ export async function applyCronExecutionResult(
       }
     }
     expired = await settleCronJobExpiryAfterExecution(db, input.authenticatedServerId, input.jobId, now);
-    if (updated && updatedExecutionId && input.status) {
-      await maybeAutoIngestCronReport(db, { serverId: input.authenticatedServerId, jobId: input.jobId, executionId: updatedExecutionId, status: input.status, detail: input.detail, receiptState: CRON_RECEIPT_STATES.CONFIRMED, reportedAt: now });
-    }
   }
   return {
     updated,

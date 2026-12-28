@@ -42,6 +42,11 @@ import {
 } from '../../../shared/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import { notifyEnterpriseWorkReportSaved } from '../enterprise-host.js';
+import {
+  resolveSessionOrigin,
+  resolveSessionOriginsBatch,
+  type ResolvedSessionOrigin,
+} from '../work-reports/session-origin.js';
 import type { Database } from './client.js';
 
 interface WorkReportRow {
@@ -252,22 +257,6 @@ export async function withWorkReportReadSnapshot<T>(db: Database, fn: (tx: Datab
   });
 }
 
-async function lookupServerName(
-  tx: Database,
-  serverId: string | null | undefined,
-  cache: Map<string, string | null>,
-): Promise<string | null> {
-  if (!serverId) return null;
-  if (cache.has(serverId)) return cache.get(serverId) ?? null;
-  const row = await tx.queryOne<{ name: string | null }>(
-    'SELECT name FROM servers WHERE id = $1',
-    [serverId],
-  );
-  const name = row?.name ?? null;
-  cache.set(serverId, name);
-  return name;
-}
-
 function toDeliverableItem(row: DeliverableItemRowSlim): DeliverableItem {
   return {
     id: row.id,
@@ -365,6 +354,7 @@ function toWorkReportRecord(
   callerUserId: string,
   indexedExtra: IndexedExtraAccess,
   preferredGroupId?: string,
+  origin?: ResolvedSessionOrigin,
 ): WorkReportRecord {
   const isOwner = row.user_id === callerUserId;
   const extraMeta = isOwner ? undefined : pickExtraMeta(indexedExtra, row.user_id, preferredGroupId);
@@ -382,11 +372,11 @@ function toWorkReportRecord(
     accessRole: isOwner ? WORK_REPORT_ACCESS_ROLES.OWNER : WORK_REPORT_ACCESS_ROLES.VIEWER,
     ...(extraMeta ? { groupId: extraMeta.groupId, groupName: extraMeta.groupName } : {}),
     serverId: row.server_id,
-    serverName: row.server_name,
+    serverName: origin ? origin.serverName : row.server_name,
     sessionName: row.session_name,
-    sessionLabel: row.session_label,
-    projectName: row.project_name,
-    projectDir: row.project_dir,
+    sessionLabel: origin ? origin.sessionLabel : row.session_label,
+    projectName: origin ? origin.projectName : row.project_name,
+    projectDir: origin ? origin.projectDir : row.project_dir,
     sourceKind: (isWorkReportSourceKind(row.source_kind) ? row.source_kind : WORK_REPORT_SOURCE_KINDS.MCP) as WorkReportSourceKind,
     sourceRef: row.source_ref,
     subjectKind: row.subject_kind,
@@ -419,8 +409,18 @@ async function hydrateRows(
   preferredGroupId?: string,
 ): Promise<WorkReportRecord[]> {
   if (rows.length === 0) return [];
-  const deliverableMap = await fetchDeliverablesMapForRows(tx, rows);
-  return rows.map((row) => toWorkReportRecord(row, deliverableMap, callerUserId, indexedExtra, preferredGroupId));
+  const [deliverableMap, origins] = await Promise.all([
+    fetchDeliverablesMapForRows(tx, rows),
+    resolveSessionOriginsBatch(tx, rows.map((r) => ({
+      serverId: r.server_id,
+      serverName: r.server_name,
+      sessionName: r.session_name,
+      sessionLabel: r.session_label,
+      projectName: r.project_name,
+      projectDir: r.project_dir,
+    }))),
+  ]);
+  return rows.map((row, idx) => toWorkReportRecord(row, deliverableMap, callerUserId, indexedExtra, preferredGroupId, origins[idx]));
 }
 
 export async function verifyDeliverableIdsOwnedByUser(
@@ -557,7 +557,6 @@ export function buildWorkReportFilterWhere(
     clauses.push(`(
       wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
       OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
-      OR work_report_has_risks_or_decisions(wr.structured_body_json)
     )`);
   }
   if (filter.failedOrAttentionOnly) {
@@ -688,7 +687,6 @@ export async function listWorkReports(
          COUNT(*) FILTER (WHERE
            wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
            OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
-           OR work_report_has_risks_or_decisions(wr.structured_body_json)
          ) AS needs_decision,
          COUNT(*) FILTER (WHERE
            wr.outcome IN ('${WORK_REPORT_OUTCOMES.SUCCESS}', '${WORK_REPORT_OUTCOMES.PARTIAL}')
@@ -964,23 +962,15 @@ export async function createOrUpsertWorkReport(
         return { status: 'invalid', message: 'invalid structuredBody' };
       }
 
-      const serverCache = new Map<string, string | null>();
-      const nextServerName = input.serverName !== undefined
-        ? (input.serverName?.trim() || null)
-        : (
-          nextServerId
-            ? (await lookupServerName(tx, nextServerId, serverCache)) ?? existing?.server_name ?? null
-            : null
-        );
-      const nextSessionLabel = input.sessionLabel !== undefined
-        ? (input.sessionLabel?.trim() || null)
-        : (existing?.session_label ?? null);
-      const nextProjectName = input.projectName !== undefined
-        ? (input.projectName?.trim() || null)
-        : (existing?.project_name ?? null);
-      const nextProjectDir = input.projectDir !== undefined
-        ? (input.projectDir?.trim() || null)
-        : (existing?.project_dir ?? null);
+      const origin = await resolveSessionOrigin(tx, {
+        serverId: nextServerId,
+        serverName: input.serverName !== undefined ? (input.serverName?.trim() || null) : (existing?.server_name ?? null),
+        sessionName: nextSessionName,
+        sessionLabel: input.sessionLabel !== undefined ? (input.sessionLabel?.trim() || null) : (existing?.session_label ?? null),
+        projectName: input.projectName !== undefined ? (input.projectName?.trim() || null) : (existing?.project_name ?? null),
+        projectDir: input.projectDir !== undefined ? (input.projectDir?.trim() || null) : (existing?.project_dir ?? null),
+      });
+      const { serverName: nextServerName, sessionLabel: nextSessionLabel, projectName: nextProjectName, projectDir: nextProjectDir } = origin;
       const nextSourceKind = input.sourceKind ?? (
         existing && isWorkReportSourceKind(existing.source_kind)
           ? existing.source_kind

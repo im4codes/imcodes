@@ -1,4 +1,4 @@
-import { CRON_EXECUTION_STATUS_SKIPPED_OK, CRON_RECEIPT_STATES } from '../../../shared/cron-types.js';
+import { CRON_COMPLETION_POLICY, CRON_EXECUTION_STATUS_SKIPPED_OK, CRON_RECEIPT_STATES } from '../../../shared/cron-types.js';
 import {
   isGlobalTaskAttentionNeeded,
   type GlobalTaskSummaryRow,
@@ -129,11 +129,8 @@ function buildTaskPairStructuredBody(
   }
   if (row.lastAudit?.summary?.trim()) {
     const clean = truncate(`Audit R${row.lastAudit.round}: ${row.lastAudit.summary}`, WORK_REPORT_LIMITS.MAX_BULLET_CHARS);
-    if (row.lastAudit.verb === 'REWORK' || kind === 'attention') {
-      risksOrDecisions.push(clean);
-    } else {
-      highlights.push(clean);
-    }
+    // Keep completed task reports and internal REWORK audit notes out of `risksOrDecisions`.
+    highlights.push(clean);
   }
   if (row.flags.length > 0 && kind === 'attention') {
     risksOrDecisions.push(truncate(`Flags: ${row.flags.join(', ')}`, WORK_REPORT_LIMITS.MAX_BULLET_CHARS));
@@ -270,10 +267,7 @@ export function classifyCronExecutionForWorkReport(input: {
     return null;
   }
   if (CRON_FAILURE_STATUSES.has(status) || input.receiptState === CRON_RECEIPT_STATES.UNCERTAIN) {
-    return {
-      category: WORK_REPORT_CATEGORIES.INCIDENT_ALERT,
-      outcome: WORK_REPORT_OUTCOMES.FAILED,
-    };
+    return null;
   }
   if (CRON_PARTIAL_STATUSES.has(status)) {
     return {
@@ -295,26 +289,38 @@ export function classifyCronExecutionForWorkReport(input: {
   return null;
 }
 
-function parseCronActionSession(rawAction: string | null | undefined): string | null {
-  if (!rawAction) return null;
+const INTERNAL_CRON_NAME_RE = /heartbeat|keepalive|watchdog/i;
+const INTERNAL_CRON_CONTROL_RE = /imcodes-cron-control|supervision_cron_control/i;
+const CRON_INFRA_DETAIL_RE = /cron target session not found|daemon.*offline|share_revoked|receipt_uncertain|manual_dispatch_expired|skipped_busy|^(?:error|failed|timeout)$/i;
+
+interface ParsedCronActionMeta {
+  sessionName: string | null;
+  selfManaged: boolean;
+}
+
+function parseCronActionMeta(rawAction: string | null | undefined): ParsedCronActionMeta {
+  if (!rawAction) return { sessionName: null, selfManaged: false };
   try {
     const parsed = JSON.parse(rawAction) as {
       sessionName?: unknown;
-      action?: { sessionName?: unknown };
+      selfManaged?: unknown;
+      action?: { sessionName?: unknown; selfManaged?: unknown };
     };
     const direct = typeof parsed.sessionName === 'string' ? parsed.sessionName.trim() : '';
-    if (direct) return direct;
     const nested = typeof parsed.action?.sessionName === 'string' ? parsed.action.sessionName.trim() : '';
-    return nested || null;
+    return {
+      sessionName: direct || nested || null,
+      selfManaged: parsed.selfManaged === true || parsed.action?.selfManaged === true,
+    };
   } catch {
-    return null;
+    return { sessionName: null, selfManaged: false };
   }
 }
 
 /**
- * Best-effort auto-ingest for meaningful cron execution outcomes (real confirmed
- * executions, partial completions, and errors/timeouts). Strictly skips 0-token
- * silent preCheck skips (`skipped_ok`), `skipped_busy`, `cancelled`, and `accepted`.
+ * Legacy helper retained for direct callers, hardened to reject internal/self-managed/
+ * heartbeat/sub-session cron jobs and scheduling infrastructure failures. Cron dispatchers
+ * no longer auto-ingest execution results into `work_reports`.
  */
 export async function maybeAutoIngestCronReport(
   db: Database,
@@ -336,6 +342,10 @@ export async function maybeAutoIngestCronReport(
     if (!classification) {
       return { ingested: false, reason: 'silent_or_transient' };
     }
+    const detailText = params.detail?.trim() ?? '';
+    if (detailText && CRON_INFRA_DETAIL_RE.test(detailText)) {
+      return { ingested: false, reason: 'infra_error' };
+    }
     const executionId = params.executionId?.trim();
     if (!executionId || !params.serverId || !params.jobId) {
       return { ingested: false, reason: 'missing_ids' };
@@ -347,16 +357,42 @@ export async function maybeAutoIngestCronReport(
       server_id: string;
       name: string | null;
       action: string | null;
+      project_name?: string | null;
+      completion_policy?: string | null;
     }>(
-      'SELECT id, user_id, server_id, name, action FROM cron_jobs WHERE id = $1 AND server_id = $2',
+      'SELECT id, user_id, server_id, name, action, project_name, completion_policy FROM cron_jobs WHERE id = $1 AND server_id = $2',
       [params.jobId, params.serverId],
     );
     if (!job?.user_id) {
       return { ingested: false, reason: 'missing_job_owner' };
     }
 
-    const sessionName = parseCronActionSession(job.action);
-    if (sessionName && isKnownTestSessionName(sessionName)) {
+    if (job.completion_policy === CRON_COMPLETION_POLICY.UNTIL_COMPLETE) {
+      return { ingested: false, reason: 'internal_cron_policy' };
+    }
+    const jobName = job.name?.trim() || job.id;
+    if (INTERNAL_CRON_NAME_RE.test(jobName)) {
+      return { ingested: false, reason: 'heartbeat_cron' };
+    }
+    if (
+      INTERNAL_CRON_CONTROL_RE.test(jobName)
+      || (job.action && INTERNAL_CRON_CONTROL_RE.test(job.action))
+    ) {
+      return { ingested: false, reason: 'internal_cron_control' };
+    }
+
+    const actionMeta = parseCronActionMeta(job.action);
+    if (actionMeta.selfManaged) {
+      return { ingested: false, reason: 'self_managed_cron' };
+    }
+    const sessionName = actionMeta.sessionName;
+    if (sessionName && sessionName.startsWith('deck_sub_')) {
+      return { ingested: false, reason: 'sub_session_cron' };
+    }
+    if (
+      (sessionName && isKnownTestSessionName(sessionName))
+      || (job.project_name && isKnownTestProjectName(job.project_name))
+    ) {
       return { ingested: false, reason: 'test_session' };
     }
 
@@ -365,15 +401,9 @@ export async function maybeAutoIngestCronReport(
       [params.serverId],
     );
 
-    const jobName = job.name?.trim() || job.id;
-    const isFailure = classification.outcome === WORK_REPORT_OUTCOMES.FAILED;
-    const detailText = params.detail?.trim() ?? '';
-    const title = truncate(
-      isFailure ? `[Cron Alert] ${jobName}` : jobName,
-      WORK_REPORT_LIMITS.MAX_TITLE_CHARS,
-    );
+    const title = truncate(jobName, WORK_REPORT_LIMITS.MAX_TITLE_CHARS);
     const summary = truncate(
-      detailText || (isFailure ? `Scheduled job failed (status: ${params.status}).` : `Scheduled job completed (${params.status}).`),
+      detailText || `Scheduled job completed (${params.status}).`,
       WORK_REPORT_LIMITS.MAX_SUMMARY_CHARS,
     );
 
@@ -382,19 +412,14 @@ export async function maybeAutoIngestCronReport(
         {
           label: 'Status',
           value: truncate(params.status, WORK_REPORT_LIMITS.MAX_METRIC_VALUE_CHARS),
-          tone: isFailure
-            ? WORK_REPORT_METRIC_TONES.DANGER
-            : (classification.outcome === WORK_REPORT_OUTCOMES.PARTIAL
-              ? WORK_REPORT_METRIC_TONES.WARNING
-              : WORK_REPORT_METRIC_TONES.POSITIVE),
+          tone: classification.outcome === WORK_REPORT_OUTCOMES.PARTIAL
+            ? WORK_REPORT_METRIC_TONES.WARNING
+            : WORK_REPORT_METRIC_TONES.POSITIVE,
         },
       ],
-      ...(isFailure
-        ? { risksOrDecisions: [truncate(summary, WORK_REPORT_LIMITS.MAX_BULLET_CHARS)] }
-        : { highlights: [truncate(summary, WORK_REPORT_LIMITS.MAX_BULLET_CHARS)] }),
+      highlights: [truncate(summary, WORK_REPORT_LIMITS.MAX_BULLET_CHARS)],
     };
 
-    const tags = ['cron', isFailure ? 'alert' : 'report'];
     await createOrUpsertWorkReport(db, {
       userId: job.user_id,
       resetUnreadOnChange: false,
@@ -403,6 +428,7 @@ export async function maybeAutoIngestCronReport(
         serverId: params.serverId,
         serverName: server?.name ?? null,
         sessionName,
+        projectName: job.project_name?.trim() || null,
         sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
         sourceRef: `${job.id}:${executionId}`,
         category: classification.category,
@@ -410,7 +436,7 @@ export async function maybeAutoIngestCronReport(
         title,
         summary,
         structuredBody: body,
-        tags,
+        tags: ['cron', 'report'],
         reportedAt: params.reportedAt ?? Date.now(),
       },
     });

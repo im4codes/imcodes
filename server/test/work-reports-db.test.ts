@@ -18,6 +18,7 @@ import { generateWorkReportDigest } from '../src/work-reports/digest.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
 const MIGRATION_167_PATH = resolve(__dirname, '../src/db/migrations/167_work_reports.sql');
+const MIGRATION_169_PATH = resolve(__dirname, '../src/db/migrations/169_cleanup_cron_noise_work_reports.sql');
 
 const pgBinDir = [
   '/usr/lib/postgresql/18/bin',
@@ -72,15 +73,37 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         psqlExec('test_work_reports', ['-c', `
           CREATE TABLE users (id TEXT PRIMARY KEY);
           CREATE TABLE servers (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), name TEXT);
+          CREATE TABLE sessions (
+            server_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            project_name TEXT NOT NULL DEFAULT '',
+            project_dir TEXT NOT NULL DEFAULT '',
+            label TEXT,
+            PRIMARY KEY (server_id, name)
+          );
+          CREATE TABLE sub_sessions (
+            id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            type TEXT NOT NULL DEFAULT 'claude-code',
+            cwd TEXT,
+            label TEXT,
+            parent_session TEXT,
+            PRIMARY KEY (id, server_id)
+          );
           INSERT INTO users (id) VALUES ('user-a'), ('user-b'), ('user-c');
           INSERT INTO servers (id, user_id, name) VALUES
             ('srv-1', 'user-a', 'AlphaBox'),
             ('srv-2', 'user-b', 'BetaBox');
+          INSERT INTO sessions (server_id, name, project_name, project_dir, label) VALUES
+            ('srv-1', 'deck_u5bf9_u63a5_brain', '对接', '/home/k/codes/对接', '对接总控');
+          INSERT INTO sub_sessions (id, server_id, type, cwd, label, parent_session) VALUES
+            ('pair_xyz', 'srv-1', 'codex', '/home/k/codes/对接', NULL, 'deck_u5bf9_u63a5_brain');
         `]);
         psqlExec('test_work_reports', ['-f', MIGRATION_161_PATH]);
-        // Apply 167 twice to prove idempotency
+        // Apply 167 twice to prove idempotency, and run 169 safely on empty table
         psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
         psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_169_PATH]);
 
         // Verify subject index exists and is valid, and migration 167 recovers cleanly if invalidated
         const validBefore = psqlExec('test_work_reports', ['-c', `
@@ -212,9 +235,10 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         const subjSearch = await listWorkReports(db, { userId: 'user-a', subjectKind: 'ticket', subjectId: 'TK-9' });
         expect(subjSearch.total).toBe(1);
 
+        // Strict needsDecision purity: success/task_result with risksOrDecisions notes does NOT count as needsDecision!
         const decisionFilter = await listWorkReports(db, { userId: 'user-a', needsDecisionOnly: true });
-        expect(decisionFilter.total).toBe(1);
-        expect(decisionFilter.counts.needsDecision).toBe(1);
+        expect(decisionFilter.total).toBe(0);
+        expect(decisionFilter.counts.needsDecision).toBe(0);
         expect(decisionFilter.counts.total).toBe(2);
         expect(decisionFilter.counts.todayDone).toBe(1);
         expect(decisionFilter.groups).toEqual([]); // uncluttered when no plugin extra access
@@ -449,6 +473,78 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         expect(concurrent.every((r) => r.status === 'ok')).toBe(true);
         const dedupCount = psqlExec('test_work_reports', ['-c', `SELECT COUNT(*) FROM work_reports WHERE dedup_key = 'concurrent:k1';`]).trim();
         expect(dedupCount).toBe('1');
+
+        // Real-PG check: strict needsDecision purity (failed alert != decision; blocked/decision_request == decision)
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-purity');
+          INSERT INTO work_reports (
+            id, user_id, server_id, server_name, session_name, session_label, project_name,
+            source_kind, category, outcome, title, summary, structured_body_json, deliverable_ids_json,
+            tags_json, dedup_key, reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_p_success_note', 'user-purity', 'srv-1', 'AlphaBox', 'deck_u5bf9_u63a5_brain', NULL, 'u5bf9_u63a5', 'mcp', 'task_result', 'success', 'Done with note', '', '{"risksOrDecisions":["FYI note only"]}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_p_failed', 'user-purity', 'srv-1', 'AlphaBox', 'deck_sub_pair_xyz', NULL, NULL, 'mcp', 'incident_alert', 'failed', 'Alert failed', '', '{"risksOrDecisions":["Crash log"]}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_p_blocked', 'user-purity', 'srv-1', 'AlphaBox', 'deck_u5bf9_u63a5_w1', 'deck_u5bf9_u63a5_w1', NULL, 'task_pair', 'task_result', 'blocked', 'Blocked task', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_p_decision', 'user-purity', 'srv-1', 'AlphaBox', NULL, NULL, 'ops', 'mcp', 'decision_request', 'attention', 'Approve deploy', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now});
+        `]);
+        const purityList = await listWorkReports(db, { userId: 'user-purity' });
+        expect(purityList.counts.needsDecision).toBe(2);
+        const purityFiltered = await listWorkReports(db, { userId: 'user-purity', needsDecisionOnly: true });
+        expect(purityFiltered.items.map((r) => r.id).sort()).toEqual(['wr_p_blocked', 'wr_p_decision']);
+        // Legacy raw deck_* / encoded slug rows hydrate to readable labels without raw deck_ prefix
+        const byId = new Map(purityList.items.map((r) => [r.id, r]));
+        expect(byId.get('wr_p_success_note')?.sessionLabel).toBe('对接总控');
+        expect(byId.get('wr_p_success_note')?.projectName).toBe('对接');
+        expect(byId.get('wr_p_failed')?.sessionLabel).toBe('对接总控 · codex');
+        expect(byId.get('wr_p_blocked')?.sessionLabel).toBe('对接 · w1');
+        // Digest KPIs match pure needsDecision & omit ordinary failed alerts from risksOrDecisions
+        const purityDigest = await generateWorkReportDigest(db, {
+          userId: 'user-purity',
+          input: { period: 'custom', fromTs: now - 10_000, toTs: now + 10_000 },
+        });
+        expect(purityDigest.status).toBe('ok');
+        if (purityDigest.status === 'ok') {
+          expect(purityDigest.report.structuredBody.metrics).toEqual(expect.arrayContaining([
+            { label: 'Decisions', value: '2', tone: 'warning' },
+            { label: 'Failures', value: '2', tone: 'danger' },
+          ]));
+          expect(purityDigest.report.structuredBody.risksOrDecisions).toEqual(
+            expect.arrayContaining(['[blocked] Blocked task', '[attention] Approve deploy']),
+          );
+          expect(purityDigest.report.structuredBody.risksOrDecisions?.join('\n')).not.toContain('Alert failed');
+        }
+
+        // Migration 169 idempotency on mixed cron_exec noise vs legal rows
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-mig169');
+          INSERT INTO work_reports (
+            id, user_id, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, dedup_key,
+            reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_noise_1', 'user-mig169', 'cron_job', 'incident_alert', 'failed', 'Noise 1', '', '{}', '[]', '[]', 'cron_exec:e1', ${now}, ${now}, ${now}),
+            ('wr_noise_2', 'user-mig169', 'cron_job', 'cron_report', 'success', 'Noise 2', '', '{}', '[]', '[]', 'cron_exec:e2', ${now}, ${now}, ${now}),
+            ('wr_keep_ai_cron', 'user-mig169', 'cron_job', 'cron_report', 'success', 'AI Business Cron', '', '{}', '[]', '[]', 'custom:ai-cron-1', ${now}, ${now}, ${now}),
+            ('wr_keep_ai_cron_null', 'user-mig169', 'cron_job', 'cron_report', 'success', 'AI Cron No Dedup', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_keep_mcp', 'user-mig169', 'mcp', 'task_result', 'success', 'MCP Report', '', '{}', '[]', '[]', 'cron_exec:not-cron-source', ${now}, ${now}, ${now}),
+            ('wr_keep_pair', 'user-mig169', 'task_pair', 'task_result', 'success', 'Pair Report', '', '{}', '[]', '[]', 'task_pair:s:t:done', ${now}, ${now}, ${now}),
+            ('wr_keep_webhook', 'user-mig169', 'webhook', 'incident_alert', 'failed', 'Webhook Alert', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_keep_digest', 'user-mig169', 'digest', 'digest', 'success', 'Daily Digest', '', '{}', '[]', '[]', 'digest:daily:1', ${now}, ${now}, ${now});
+        `]);
+        // Execute migration 169 twice to verify idempotency
+        psqlExec('test_work_reports', ['-f', MIGRATION_169_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_169_PATH]);
+        const keptIds = psqlExec('test_work_reports', ['-c', `
+          SELECT id FROM work_reports WHERE user_id = 'user-mig169' ORDER BY id;
+        `]).trim().split('\n').filter(Boolean);
+        expect(keptIds).toEqual([
+          'wr_keep_ai_cron',
+          'wr_keep_ai_cron_null',
+          'wr_keep_digest',
+          'wr_keep_mcp',
+          'wr_keep_pair',
+          'wr_keep_webhook',
+        ]);
       } finally {
         await db?.close().catch(() => {});
         try {

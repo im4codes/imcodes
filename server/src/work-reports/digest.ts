@@ -28,6 +28,7 @@ import {
 } from '../db/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import { buildCloudDocStorageKey, type CloudDocStorage } from '../storage/cloud-doc-storage.js';
+import { resolveReadableProjectLabel } from './session-origin.js';
 
 export type GenerateDigestResult =
   | { status: 'ok'; report: WorkReportRecord; created: boolean; sourceCount: number }
@@ -106,7 +107,6 @@ export async function generateWorkReportDigest(
          COUNT(*) FILTER (WHERE
            wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
            OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
-           OR work_report_has_risks_or_decisions(wr.structured_body_json)
          ) AS pending_decisions,
          COUNT(*) FILTER (WHERE wr.outcome IN ('${WORK_REPORT_OUTCOMES.FAILED}', '${WORK_REPORT_OUTCOMES.ATTENTION}')) AS failures,
          COUNT(DISTINCT COALESCE(NULLIF(BTRIM(wr.project_name), ''), 'General')) AS project_count
@@ -128,7 +128,6 @@ export async function generateWorkReportDigest(
          COUNT(*) FILTER (WHERE
            wr.outcome IN ('${WORK_REPORT_OUTCOMES.BLOCKED}', '${WORK_REPORT_OUTCOMES.FAILED}', '${WORK_REPORT_OUTCOMES.ATTENTION}')
            OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
-           OR work_report_has_risks_or_decisions(wr.structured_body_json)
          ) AS issues
        FROM work_reports wr
        WHERE ${nonDigestWhere}
@@ -143,7 +142,7 @@ export async function generateWorkReportDigest(
          FROM work_reports wr
         WHERE ${nonDigestWhere}
           AND (
-            wr.outcome IN ('${WORK_REPORT_OUTCOMES.BLOCKED}', '${WORK_REPORT_OUTCOMES.FAILED}')
+            wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
             OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
           )
         ORDER BY wr.reported_at DESC, wr.id DESC
@@ -184,7 +183,8 @@ export async function generateWorkReportDigest(
         const t = Number(p.total ?? 0);
         const d = Number(p.done ?? 0);
         const iss = Number(p.issues ?? 0);
-        return `${p.proj}: ${t} reports (${d} done${iss > 0 ? `, ${iss} attention` : ''})`;
+        const label = resolveReadableProjectLabel(p.proj);
+        return `${label}: ${t} reports (${d} done${iss > 0 ? `, ${iss} attention` : ''})`;
       }),
       risksOrDecisions: riskRows.map((r) => `[${r.outcome}] ${r.title}`.slice(0, WORK_REPORT_LIMITS.MAX_BULLET_CHARS)),
       deliverableIds: delRows.map((r) => r.deliverable_id).filter(Boolean).slice(0, WORK_REPORT_LIMITS.MAX_DELIVERABLE_IDS),

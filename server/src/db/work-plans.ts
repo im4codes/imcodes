@@ -49,6 +49,11 @@ import {
   type WorkReportRecord,
 } from '../../../shared/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
+import {
+  resolveSessionOrigin,
+  resolveSessionOriginsBatch,
+  type ResolvedSessionOrigin,
+} from '../work-reports/session-origin.js';
 import type { Database } from './client.js';
 import {
   listWorkReports,
@@ -236,22 +241,6 @@ function pickExtraMeta(
   return list[0];
 }
 
-async function lookupServerName(
-  tx: Database,
-  serverId: string | null | undefined,
-  cache: Map<string, string | null>,
-): Promise<string | null> {
-  if (!serverId) return null;
-  if (cache.has(serverId)) return cache.get(serverId) ?? null;
-  const row = await tx.queryOne<{ name: string | null }>(
-    'SELECT name FROM servers WHERE id = $1',
-    [serverId],
-  );
-  const name = row?.name ?? null;
-  cache.set(serverId, name);
-  return name;
-}
-
 function toDeliverableItem(row: DeliverableItemRowSlim): DeliverableItem {
   return {
     id: row.id,
@@ -416,6 +405,7 @@ function toWorkPlanRecord(
   callerUserId: string,
   indexedExtra: IndexedExtraAccess,
   preferredGroupId?: string,
+  origin?: ResolvedSessionOrigin,
 ): WorkPlanRecord {
   const isOwner = row.user_id === callerUserId;
   const extraMeta = isOwner ? undefined : pickExtraMeta(indexedExtra, row.user_id, preferredGroupId);
@@ -434,11 +424,11 @@ function toWorkPlanRecord(
     accessRole: isOwner ? WORK_REPORT_ACCESS_ROLES.OWNER : WORK_REPORT_ACCESS_ROLES.VIEWER,
     ...(extraMeta ? { groupId: extraMeta.groupId, groupName: extraMeta.groupName } : {}),
     serverId: row.server_id,
-    serverName: row.server_name,
+    serverName: origin ? origin.serverName : row.server_name,
     sessionName: row.session_name,
-    sessionLabel: row.session_label,
-    projectName: row.project_name,
-    projectDir: row.project_dir,
+    sessionLabel: origin ? origin.sessionLabel : row.session_label,
+    projectName: origin ? origin.projectName : row.project_name,
+    projectDir: origin ? origin.projectDir : row.project_dir,
     title: row.title,
     goal: row.goal,
     cadence: (isWorkPlanCadence(row.cadence) ? row.cadence : WORK_PLAN_CADENCES.ONE_SHOT) as WorkPlanCadence,
@@ -471,12 +461,20 @@ async function hydrateRows(
   restrictions?: FeedbackRestrictions,
 ): Promise<WorkPlanRecord[]> {
   if (rows.length === 0) return [];
-  const [deliverableMap, feedbackMap] = await Promise.all([
+  const [deliverableMap, feedbackMap, origins] = await Promise.all([
     fetchDeliverablesMapForPlans(tx, rows),
     fetchFeedbackSummariesForPlans(tx, rows, restrictions),
+    resolveSessionOriginsBatch(tx, rows.map((r) => ({
+      serverId: r.server_id,
+      serverName: r.server_name,
+      sessionName: r.session_name,
+      sessionLabel: r.session_label,
+      projectName: r.project_name,
+      projectDir: r.project_dir,
+    }))),
   ]);
-  return rows.map((row) =>
-    toWorkPlanRecord(row, deliverableMap, feedbackMap, callerUserId, indexedExtra, preferredGroupId),
+  return rows.map((row, idx) =>
+    toWorkPlanRecord(row, deliverableMap, feedbackMap, callerUserId, indexedExtra, preferredGroupId, origins[idx]),
   );
 }
 
@@ -891,19 +889,15 @@ export async function createOrUpsertWorkPlan(
         return { status: 'invalid', message: 'goal too long' };
       }
 
-      const serverCache = new Map<string, string | null>();
-      const nextServerName = input.serverName !== undefined
-        ? (input.serverName?.trim() || null)
-        : (nextServerId ? (await lookupServerName(tx, nextServerId, serverCache)) ?? existing?.server_name ?? null : null);
-      const nextSessionLabel = input.sessionLabel !== undefined
-        ? (input.sessionLabel?.trim() || null)
-        : (existing?.session_label ?? null);
-      const nextProjectName = input.projectName !== undefined
-        ? (input.projectName?.trim() || null)
-        : (existing?.project_name ?? null);
-      const nextProjectDir = input.projectDir !== undefined
-        ? (input.projectDir?.trim() || null)
-        : (existing?.project_dir ?? null);
+      const origin = await resolveSessionOrigin(tx, {
+        serverId: nextServerId,
+        serverName: input.serverName !== undefined ? (input.serverName?.trim() || null) : (existing?.server_name ?? null),
+        sessionName: nextSessionName,
+        sessionLabel: input.sessionLabel !== undefined ? (input.sessionLabel?.trim() || null) : (existing?.session_label ?? null),
+        projectName: input.projectName !== undefined ? (input.projectName?.trim() || null) : (existing?.project_name ?? null),
+        projectDir: input.projectDir !== undefined ? (input.projectDir?.trim() || null) : (existing?.project_dir ?? null),
+      });
+      const { serverName: nextServerName, sessionLabel: nextSessionLabel, projectName: nextProjectName, projectDir: nextProjectDir } = origin;
       const nextSubjectKind = input.subjectKind !== undefined
         ? (input.subjectKind?.trim() || null)
         : (existing?.subject_kind ?? null);

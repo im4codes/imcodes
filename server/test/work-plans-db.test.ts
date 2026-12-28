@@ -75,6 +75,23 @@ describe('work_plans DB & migration 168 on real PostgreSQL', () => {
         psqlExec('test_work_plans', ['-c', `
           CREATE TABLE users (id TEXT PRIMARY KEY);
           CREATE TABLE servers (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), name TEXT);
+          CREATE TABLE sessions (
+            server_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            project_name TEXT NOT NULL DEFAULT '',
+            project_dir TEXT NOT NULL DEFAULT '',
+            label TEXT,
+            PRIMARY KEY (server_id, name)
+          );
+          CREATE TABLE sub_sessions (
+            id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            type TEXT NOT NULL DEFAULT 'claude-code',
+            cwd TEXT,
+            label TEXT,
+            parent_session TEXT,
+            PRIMARY KEY (id, server_id)
+          );
           INSERT INTO users (id) VALUES ('user-a'), ('user-b');
           INSERT INTO servers (id, user_id, name) VALUES
             ('srv-1', 'user-a', 'AlphaBox'),
