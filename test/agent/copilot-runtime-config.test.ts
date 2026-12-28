@@ -35,6 +35,7 @@ vi.mock('@microsoft/copilot-sdk', () => ({
 
 import {
   getCopilotRuntimeConfig,
+  getCachedCopilotRawModelCapabilities,
   normalizeCopilotSupportedEfforts,
   __copilotRuntimeConfigInternals,
   COPILOT_FALLBACK_MODEL_IDS,
@@ -462,5 +463,47 @@ describe('getCopilotRuntimeConfig', () => {
     } finally {
       dateNowSpy.mockRestore();
     }
+  });
+
+  it('preserves raw model capabilities (explicit false and raw effort labels) and wires them into CopilotSdkProvider.listModels', async () => {
+    let clientIdx = 0;
+    sdkMock.clientFactory.mockImplementation(() => {
+      clientIdx += 1;
+      if (clientIdx === 1) {
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          stop: vi.fn().mockResolvedValue(undefined),
+          getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+          getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: false }),
+          listModels: vi.fn().mockResolvedValue([{ id: 'auto', name: 'Auto' }]),
+        };
+      }
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        stop: vi.fn().mockResolvedValue(undefined),
+        getStatus: vi.fn().mockResolvedValue({ version: '1.0.129' }),
+        getAuthStatus: vi.fn().mockResolvedValue({ isAuthenticated: true }),
+        listModels: vi.fn().mockResolvedValue([
+          { id: 'claude-haiku-4.5', capabilities: { supports: { reasoningEffort: false } } },
+          { id: 'kimi-k3.1-pro', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'high', 'max'] },
+          { id: 'gemini-helium', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] },
+          { id: 'gpt-5.3-codex', capabilities: { supports: { reasoningEffort: true } }, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] },
+        ]),
+      };
+    });
+
+    await getCopilotRuntimeConfig(true);
+    expect(getCachedCopilotRawModelCapabilities().get('auto')).toEqual({});
+
+    await getCopilotRuntimeConfig(true);
+    const caps = getCachedCopilotRawModelCapabilities();
+    expect(caps.get('claude-haiku-4.5')).toEqual({ supportsReasoningEffort: false });
+    expect(caps.get('kimi-k3.1-pro')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'high', 'max'] });
+    expect(caps.get('gemini-helium')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] });
+    expect(caps.get('gpt-5.3-codex')).toEqual({ supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'] });
+
+    // End-to-end: clearCache resets raw capability cache
+    __copilotRuntimeConfigInternals.clearCache();
+    expect(getCachedCopilotRawModelCapabilities().size).toBe(0);
   });
 });

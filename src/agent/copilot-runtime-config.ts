@@ -167,6 +167,11 @@ export function buildCopilotClientOptions(
   };
 }
 
+export interface CopilotRawModelCapability {
+  supportsReasoningEffort?: boolean;
+  supportedReasoningEfforts?: readonly string[];
+}
+
 export interface CopilotModelInfo {
   id: string;
   name?: string;
@@ -197,6 +202,11 @@ export interface CopilotRuntimeConfig {
 }
 
 let cached: { expiresAt: number; value: CopilotRuntimeConfig } | null = null;
+let cachedRawCapabilities: ReadonlyMap<string, CopilotRawModelCapability> = new Map();
+
+export function getCachedCopilotRawModelCapabilities(): ReadonlyMap<string, CopilotRawModelCapability> {
+  return cachedRawCapabilities;
+}
 
 // ── Singleton CopilotClient ──────────────────────────────────────────────────
 //
@@ -315,14 +325,26 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
       logger.debug({ err }, 'Copilot getAuthStatus probe failed');
     }
     const models: CopilotModelInfo[] = [];
+    const nextRawCapabilities = new Map<string, CopilotRawModelCapability>();
     let listModelsFailed = false;
     try {
       const raw = await client.listModels() as Model[] | unknown;
       if (Array.isArray(raw)) {
         for (const entry of raw) {
           if (!entry || typeof entry.id !== 'string') continue;
+          const id = entry.id.trim();
+          const rawSupports = entry.capabilities?.supports?.reasoningEffort;
+          const rawSupportedEfforts = Array.isArray(entry.supportedReasoningEfforts)
+            ? entry.supportedReasoningEfforts.filter((lvl: unknown): lvl is string => typeof lvl === 'string' && lvl.trim().length > 0)
+            : undefined;
+          if (id) {
+            nextRawCapabilities.set(id, {
+              ...(typeof rawSupports === 'boolean' ? { supportsReasoningEffort: rawSupports } : {}),
+              ...(rawSupportedEfforts && rawSupportedEfforts.length > 0 ? { supportedReasoningEfforts: rawSupportedEfforts } : {}),
+            });
+          }
           const supportedEffortLevels = normalizeCopilotSupportedEfforts(entry.supportedReasoningEfforts);
-          const supportsReasoningEffort = entry.capabilities?.supports?.reasoningEffort === true
+          const supportsReasoningEffort = rawSupports === true
             || Boolean(supportedEffortLevels?.length);
           models.push({
             id: entry.id,
@@ -337,6 +359,7 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
       logger.warn({ err }, 'Copilot listModels probe failed — falling back to defaults');
     }
     lastProbeDegraded = !isAuthenticated || listModelsFailed || models.length === 0;
+    cachedRawCapabilities = models.length > 0 ? nextRawCapabilities : new Map();
     const availableModels = models.length > 0
       ? [...new Set(models.map((m) => m.id))]
       : [...COPILOT_FALLBACK_MODEL_IDS];
@@ -348,6 +371,7 @@ async function probeCopilotSdk(): Promise<CopilotRuntimeConfig> {
     };
   } catch (err) {
     lastProbeDegraded = true;
+    cachedRawCapabilities = new Map();
     const message = err instanceof Error ? err.message : String(err);
     logger.warn({ err }, 'Copilot SDK probe failed — returning fallback config');
     return {
@@ -420,6 +444,7 @@ export { COPILOT_FALLBACK_MODEL_IDS };
 export const __copilotRuntimeConfigInternals = {
   clearCache: () => {
     cached = null;
+    cachedRawCapabilities = new Map();
     inFlightProbe = null;
     clientPromise = null;
     lastProbeDegraded = false;

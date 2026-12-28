@@ -2462,15 +2462,37 @@ async function resolveSupportedEffortLevels(
   }
 }
 
+function isSameModelControlInstance(
+  current: SessionRecord | null | undefined,
+  captured: SessionRecord,
+): current is SessionRecord {
+  if (!current || current.agentType !== captured.agentType) return false;
+  return captured.sessionInstanceId
+    ? current.sessionInstanceId === captured.sessionInstanceId
+    : !current.sessionInstanceId && current.createdAt === captured.createdAt;
+}
+
 async function applyTransportEffortSwitch(
   record: SessionRecord,
   transportRuntime: TransportSessionRuntime | undefined,
   requested: string,
   serverLink?: ServerLink,
 ): Promise<SessionThinkingSwitchResult> {
+  const capturedRecord = record;
   const sessionName = record.name;
   const agentType = record.agentType ?? '';
   const allowed = await resolveSupportedEffortLevels(record, agentType);
+  const currentRecord = getSession(sessionName);
+  if (!isSameModelControlInstance(currentRecord, capturedRecord)) {
+    return {
+      ok: false,
+      sessionName,
+      code: SESSION_MODEL_CONTROL_ERROR.SESSION_CHANGED,
+      error: 'Session changed while switching thinking level; retry against the current session',
+    };
+  }
+  record = currentRecord;
+  transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
   if (!allowed.length) {
     return { ok: false, sessionName, code: SESSION_MODEL_CONTROL_ERROR.THINKING_UNSUPPORTED, error: `Thinking control is not available for ${agentType || 'this session'}` };
   }
@@ -5099,6 +5121,7 @@ async function applyTransportModelSwitch(
   let deferred = false;
   let applied: typeof SESSION_MODEL_APPLIED[keyof typeof SESSION_MODEL_APPLIED] = SESSION_MODEL_APPLIED.LIVE;
 
+  const capturedRecord = record;
   const validated = await resolveValidatedModelList(record);
   const requiresConfirmedOwner = agentType === AGY_SDK_PROVIDER_ID
     || (agentType === HERMES_AGENT_PROVIDER_ID && Boolean(record.ccPreset));
@@ -5107,6 +5130,14 @@ async function applyTransportModelSwitch(
     // Validation yielded. Preserve native-start/info/queue updates from the
     // current owner rather than writing back the pre-await record snapshot.
     record = getSession(sessionName)!;
+    transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
+  } else {
+    const currentRecord = getSession(sessionName);
+    if (!isSameModelControlInstance(currentRecord, capturedRecord)) {
+      return modelOwnerChanged(sessionName);
+    }
+    record = currentRecord;
+    transportRuntime = getTransportRuntime(sessionName) ?? transportRuntime;
   }
   if (agentType === 'qwen') {
     const runtimeConfig = validated?.qwenRuntime ?? null;

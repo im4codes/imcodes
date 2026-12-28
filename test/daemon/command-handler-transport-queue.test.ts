@@ -10061,6 +10061,174 @@ describe('handleWebCommand transport queue behavior', () => {
     clearAllResend();
   });
 
+  it('rebinds latest record and runtime when launch completes during async offline /model validation', async () => {
+    const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'error',
+      providerSessionId: 'old-qwen-sid',
+      runtimeEpoch: 'old-epoch',
+      requestedModel: 'coder-model',
+      qwenAvailableModels: ['coder-model', 'qwen3-coder-plus'],
+      sessionInstanceId: 'inst-qwen-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-qwen-sid',
+      runtimeEpoch: 'new-epoch',
+    };
+    const setAgentId = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+
+    let resolveValidation!: (val: any) => void;
+    getQwenRuntimeConfigMock.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveValidation = resolve;
+    }));
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/model qwen3-coder-plus',
+      commandId: 'cmd-offline-model-rebind',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(getQwenRuntimeConfigMock).toHaveBeenCalledTimes(1));
+
+    // Launch completes while async model validation is still in flight
+    currentRecord = launchedRecord;
+    currentRuntime = { providerSessionId: 'new-qwen-sid', setAgentId };
+    resolveValidation({ availableModels: ['coder-model', 'qwen3-coder-plus'] });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setAgentId).toHaveBeenCalledWith('qwen3-coder-plus');
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      requestedModel: 'qwen3-coder-plus',
+      activeModel: 'qwen3-coder-plus',
+      providerSessionId: 'new-qwen-sid',
+      runtimeEpoch: 'new-epoch',
+      state: 'idle',
+    }));
+    expect(getResendEntries('deck_transport_brain')).toEqual([]);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-model-rebind',
+      status: 'accepted',
+    }));
+    clearAllResend();
+  });
+
+  it('rebinds latest record and runtime when launch completes during async offline /effort validation and rejects replaced instances', async () => {
+    const { clearAllResend } = await import('../../src/daemon/transport-resend-queue.js');
+    clearAllResend();
+    const initialRecord = {
+      name: 'deck_transport_brain',
+      projectName: 'transport',
+      role: 'brain',
+      agentType: 'codex-sdk',
+      runtimeType: 'transport',
+      state: 'error',
+      providerSessionId: 'old-codex-sid',
+      runtimeEpoch: 'old-codex-epoch',
+      requestedModel: 'gpt-5.4',
+      effort: 'high',
+      sessionInstanceId: 'inst-codex-rebind',
+      createdAt: 1000,
+    };
+    const launchedRecord = {
+      ...initialRecord,
+      state: 'idle',
+      providerSessionId: 'new-codex-sid',
+      runtimeEpoch: 'new-codex-epoch',
+    };
+    const setEffort = vi.fn();
+    let currentRecord = initialRecord;
+    let currentRuntime: any = undefined;
+    getSessionMock.mockImplementation(() => currentRecord);
+    getTransportRuntimeMock.mockImplementation(() => currentRuntime);
+
+    let resolveListModels!: (val: any) => void;
+    getProviderMock.mockReturnValue({
+      id: 'codex-sdk',
+      listModels: vi.fn(() => new Promise((resolve) => { resolveListModels = resolve; })),
+    });
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/effort low',
+      commandId: 'cmd-offline-effort-rebind',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolveListModels).toBeDefined());
+
+    currentRecord = launchedRecord;
+    currentRuntime = { providerSessionId: 'new-codex-sid', setEffort };
+    resolveListModels({
+      models: [{ id: 'gpt-5.4', supportedEffortLevels: ['low', 'medium', 'high'] }],
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setEffort).toHaveBeenCalledWith('low');
+    expect(upsertSessionMock).toHaveBeenCalledWith(expect.objectContaining({
+      effort: 'low',
+      providerSessionId: 'new-codex-sid',
+      runtimeEpoch: 'new-codex-epoch',
+      state: 'idle',
+    }));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-effort-rebind',
+      status: 'accepted',
+    }));
+
+    // Instance replaced while async effort validation is in flight -> error ack, no mutation
+    serverLink.send.mockClear();
+    upsertSessionMock.mockClear();
+    setEffort.mockClear();
+    currentRecord = initialRecord;
+    currentRuntime = undefined;
+    let resolveReplaced!: (val: any) => void;
+    getProviderMock.mockReturnValue({
+      id: 'codex-sdk',
+      listModels: vi.fn(() => new Promise((resolve) => { resolveReplaced = resolve; })),
+    });
+
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_transport_brain',
+      text: '/effort low',
+      commandId: 'cmd-offline-effort-replaced-async',
+    }, serverLink as any);
+    await vi.waitFor(() => expect(resolveReplaced).toBeDefined());
+
+    currentRecord = { ...initialRecord, sessionInstanceId: 'inst-codex-other', createdAt: 2000 };
+    currentRuntime = { providerSessionId: 'other-codex-sid', setEffort };
+    resolveReplaced({
+      models: [{ id: 'gpt-5.4', supportedEffortLevels: ['low', 'medium', 'high'] }],
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(setEffort).not.toHaveBeenCalled();
+    expect(upsertSessionMock).not.toHaveBeenCalled();
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'command.ack',
+      commandId: 'cmd-offline-effort-replaced-async',
+      status: 'error',
+    }));
+    clearAllResend();
+  });
+
   it('switches model for kimi-sdk transport sessions via /model', async () => {
     const setAgentId = vi.fn();
     getSessionMock.mockReturnValue({

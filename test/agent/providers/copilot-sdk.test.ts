@@ -1036,27 +1036,40 @@ describe('CopilotSdkProvider', () => {
     provider.setSessionAgentId(kimiRoute, 'kimi-k3.1-pro');
     expect(kimiSession?.setModel).toHaveBeenLastCalledWith('kimi-k3.1-pro', { reasoningEffort: 'low' });
 
-    // listModels() while connected refreshes capabilities (mock getCopilotRuntimeConfig so unit test never spawns real CLI)
+    // listModels() while connected refreshes capabilities from the SAME probed catalog
+    // returned to the UI — never overwritten by a stale client.listModels() cache.
     const runtimeConfigMod = await import('../../../src/agent/copilot-runtime-config.js');
     const getRuntimeConfigSpy = vi.spyOn(runtimeConfigMod, 'getCopilotRuntimeConfig').mockResolvedValueOnce({
-      availableModels: ['claude-haiku-4.5'],
-      models: [{ id: 'claude-haiku-4.5', supportsReasoningEffort: true, supportedEffortLevels: ['high'] }],
+      availableModels: ['gemini-helium', 'kimi-k3.1-pro', 'claude-haiku-4.5'],
+      models: [
+        { id: 'gemini-helium', supportsReasoningEffort: true, supportedEffortLevels: ['low', 'medium', 'high'] },
+        { id: 'kimi-k3.1-pro', supportsReasoningEffort: true, supportedEffortLevels: ['low', 'high', 'max'] },
+        { id: 'claude-haiku-4.5' },
+      ],
       isAuthenticated: true,
     });
-    harness.setModels([
-      {
-        id: 'claude-haiku-4.5',
-        capabilities: { supports: { reasoningEffort: true } },
-        supportedReasoningEfforts: ['high'],
-      },
-    ]);
+    const getRawCapsSpy = vi.spyOn(runtimeConfigMod, 'getCachedCopilotRawModelCapabilities').mockReturnValueOnce(
+      new Map([
+        ['gemini-helium', { supportsReasoningEffort: true, supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'] }],
+        ['kimi-k3.1-pro', { supportsReasoningEffort: true, supportedReasoningEfforts: ['low', 'high', 'max'] }],
+        ['claude-haiku-4.5', { supportsReasoningEffort: false }],
+      ]),
+    );
+    // Keep session client returning a stale Free-plan `auto` catalog to prove stale cache cannot win
+    harness.setModels([{ id: 'auto' }]);
     try {
       await provider.listModels(true);
     } finally {
       getRuntimeConfigSpy.mockRestore();
+      getRawCapsSpy.mockRestore();
     }
+    provider.setSessionEffort(kimiRoute, 'max');
+    provider.setSessionAgentId(kimiRoute, 'gemini-helium');
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('gemini-helium', { reasoningEffort: 'high' });
+    provider.setSessionAgentId(kimiRoute, 'kimi-k3.1-pro');
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('kimi-k3.1-pro', { reasoningEffort: 'max' });
     provider.setSessionAgentId(kimiRoute, 'claude-haiku-4.5');
-    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('claude-haiku-4.5', { reasoningEffort: 'high' });
+    expect(kimiSession?.setModel).toHaveBeenLastCalledWith('claude-haiku-4.5', {});
 
     // disconnect() clears cached capabilities so reconnect picks up fresh state (including empty list)
     harness.setModels([]);

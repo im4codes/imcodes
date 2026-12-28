@@ -1223,17 +1223,23 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   }
 
   async listModels(force?: boolean): Promise<ProviderModelList> {
-    if (this.client) {
-      try {
-        const rawModels = await this.client.listModels();
-        this.cacheModelCapabilities(rawModels);
-      } catch (error) {
-        logger.debug({ provider: this.id, error }, 'Copilot capability refresh during listModels failed');
-      }
-    }
     try {
-      const { getCopilotRuntimeConfig } = await import('../copilot-runtime-config.js');
+      const { getCopilotRuntimeConfig, getCachedCopilotRawModelCapabilities } = await import('../copilot-runtime-config.js');
       const cfg = await getCopilotRuntimeConfig(force ?? false);
+      if (!cfg.isColdFallback && !cfg.probeError && cfg.models.length > 0) {
+        const rawCaps = getCachedCopilotRawModelCapabilities();
+        if (rawCaps.size > 0) {
+          const next = new Map<string, CopilotModelCapability>();
+          for (const model of cfg.models) {
+            const id = model.id.trim();
+            const cap = rawCaps.get(id);
+            if (cap) next.set(id, cap);
+          }
+          if (next.size > 0) {
+            this.modelCapabilities = next;
+          }
+        }
+      }
       return {
         models: cfg.models.map((m) => ({
           id: m.id,
