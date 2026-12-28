@@ -145,6 +145,94 @@ describe('opencode-catalog-warmup', () => {
     );
     expect(failingList).toHaveBeenCalledTimes(1);
   });
+
+  it('bounds slow/pending RPCs by maxWaitMs, aborts mid-RPC immediately, avoids extra polls at graceMs, and absorbs late rejections', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Slow/unresolved RPC stops strictly at maxWaitMs without hanging; late rejection absorbed cleanly.
+      let rejectLate!: (err: Error) => void;
+      const pendingSlow = new Promise<{ data: Array<{ id: string }> }>((_, reject) => {
+        rejectLate = reject;
+      });
+      const ac1 = new AbortController();
+      const slowCalls = vi.fn(() => pendingSlow);
+      const modelOk = vi.fn(async () => ({ data: [] }));
+      let settled1 = false;
+      const p1 = warmupOpenCodeEmbeddedCatalog(
+        { provider: { list: slowCalls }, model: { list: modelOk } },
+        {
+          directory: '/tmp/proj',
+          maxWaitMs: 30,
+          pollMs: 10,
+          graceMs: 100,
+          signal: ac1.signal,
+          env: {},
+        },
+      ).then(() => { settled1 = true; });
+      await vi.advanceTimersByTimeAsync(29);
+      expect(settled1).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await p1;
+      expect(settled1).toBe(true);
+      expect(slowCalls).toHaveBeenCalledTimes(1);
+      // Late rejection after deadline must not trigger unhandledRejection.
+      rejectLate(new Error('late failure after deadline'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // 2. AbortSignal cancels mid-RPC immediately at 10ms without waiting for 180ms RPC or maxWaitMs.
+      let resolveLate2!: (val: { data: Array<{ id: string }> }) => void;
+      const pendingAbort = new Promise<{ data: Array<{ id: string }> }>((resolve) => {
+        resolveLate2 = resolve;
+      });
+      const ac2 = new AbortController();
+      const abortCalls = vi.fn(() => pendingAbort);
+      let settled2 = false;
+      const p2 = warmupOpenCodeEmbeddedCatalog(
+        { provider: { list: abortCalls }, model: { list: modelOk } },
+        {
+          directory: '/tmp/proj',
+          maxWaitMs: 4_000,
+          pollMs: 10,
+          graceMs: 100,
+          signal: ac2.signal,
+          env: {},
+        },
+      ).then(() => { settled2 = true; });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(settled2).toBe(false);
+      ac2.abort();
+      await p2;
+      expect(settled2).toBe(true);
+      expect(abortCalls).toHaveBeenCalledTimes(1);
+      resolveLate2({ data: [{ id: OPENCODE_BUILTIN_PROVIDER_ID }] });
+      await Promise.resolve();
+
+      // 3. First poll returns Ollama-only non-empty; graceMs === pollMs === 30 -> exits at 30ms with ONLY 1 RPC call (no 2nd poll!).
+      const ac3 = new AbortController();
+      const providerGrace = vi.fn(async () => ({ data: [{ id: 'ollama' }] }));
+      const modelGrace = vi.fn(async () => ({ data: [{ providerID: 'ollama' }] }));
+      let settled3 = false;
+      const p3 = warmupOpenCodeEmbeddedCatalog(
+        { provider: { list: providerGrace }, model: { list: modelGrace } },
+        {
+          directory: '/tmp/proj',
+          maxWaitMs: 4_000,
+          pollMs: 30,
+          graceMs: 30,
+          signal: ac3.signal,
+          env: {},
+        },
+      ).then(() => { settled3 = true; });
+      await vi.advanceTimersByTimeAsync(30);
+      await p3;
+      expect(settled3).toBe(true);
+      expect(providerGrace).toHaveBeenCalledTimes(1);
+      expect(modelGrace).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('compareOpenCodeSessionSnapshots', () => {

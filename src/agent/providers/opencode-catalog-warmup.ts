@@ -47,6 +47,75 @@ function isFreeModelsDisabled(env: Readonly<Record<string, string | undefined>>)
   return raw === '1' || raw === 'true';
 }
 
+type WarmupPollOutcome =
+  | {
+    kind: 'ok';
+    providers: ReadonlyArray<{ id?: string | null }>;
+    models: ReadonlyArray<{ providerID?: string | null }>;
+  }
+  | { kind: 'error' }
+  | { kind: 'stop' };
+
+function raceCatalogPoll(
+  client: OpenCodeCatalogWarmupClient,
+  location: { directory: string },
+  remainingMs: number,
+  signal: AbortSignal,
+): Promise<WarmupPollOutcome> {
+  if (remainingMs <= 0 || signal.aborted) {
+    return Promise.resolve({ kind: 'stop' });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal.removeEventListener('abort', onAbort);
+    };
+
+    const finish = (outcome: WarmupPollOutcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    const onAbort = () => finish({ kind: 'stop' });
+    signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => finish({ kind: 'stop' }), remainingMs);
+
+    // Start both list calls and absorb any late settlement/rejection after timeout or abort.
+    let rpcPromise: Promise<[
+      { data?: ReadonlyArray<{ id?: string | null }> | null } | null | undefined,
+      { data?: ReadonlyArray<{ providerID?: string | null }> | null } | null | undefined,
+    ]>;
+    try {
+      rpcPromise = Promise.all([
+        client.provider.list({ location }),
+        client.model.list({ location }),
+      ]);
+    } catch {
+      finish({ kind: 'error' });
+      return;
+    }
+
+    rpcPromise.then(
+      ([providersRes, modelsRes]) => {
+        finish({
+          kind: 'ok',
+          providers: Array.isArray(providersRes?.data) ? providersRes.data : [],
+          models: Array.isArray(modelsRes?.data) ? modelsRes.data : [],
+        });
+      },
+      () => finish({ kind: 'error' }),
+    );
+  });
+}
+
 /**
  * Poll the embedded OpenCode host's provider & model catalogs until either:
  * - Both catalogs are non-empty AND (`OPENCODE_DISABLE_FREE_MODELS` is enabled OR the
@@ -55,8 +124,8 @@ function isFreeModelsDisabled(env: Readonly<Record<string, string | undefined>>)
  *   (so custom configs that explicitly disable `opencode` never block for `maxWaitMs`), OR
  * - `maxWaitMs` expires, `signal` aborts, or a list RPC throws (fail-open).
  *
- * This prevents fast local plugins (such as cached Ollama discovery) from ending warmup
- * before the built-in `opencode` provider finishes registering `opencode/big-pickle`.
+ * Every in-flight poll races `min(deadline, firstNonEmptyAt + graceMs)` and `signal`,
+ * cleaning up timers/listeners and safely absorbing late responses or rejections.
  */
 export async function warmupOpenCodeEmbeddedCatalog(
   client: OpenCodeCatalogWarmupClient,
@@ -73,33 +142,33 @@ export async function warmupOpenCodeEmbeddedCatalog(
   const deadline = now() + maxWaitMs;
   let firstNonEmptyAt: number | null = null;
 
-  while (now() < deadline && !options.signal.aborted) {
-    try {
-      const [providersRes, modelsRes] = await Promise.all([
-        client.provider.list({ location: warmupLocation }),
-        client.model.list({ location: warmupLocation }),
-      ]);
-      const providers = Array.isArray(providersRes?.data) ? providersRes.data : [];
-      const models = Array.isArray(modelsRes?.data) ? modelsRes.data : [];
-      if (providers.length > 0 && models.length > 0) {
-        if (freeModelsDisabled) break;
-        const hasBuiltinProvider = providers.some((p) => p?.id === OPENCODE_BUILTIN_PROVIDER_ID);
-        const hasBuiltinModel = models.some((m) => m?.providerID === OPENCODE_BUILTIN_PROVIDER_ID);
-        if (hasBuiltinProvider && hasBuiltinModel) break;
-        if (firstNonEmptyAt === null) {
-          firstNonEmptyAt = now();
-        }
-        if (now() - firstNonEmptyAt >= graceMs) break;
+  const remainingBudget = (): number => {
+    const effectiveDeadline = firstNonEmptyAt === null
+      ? deadline
+      : Math.min(deadline, firstNonEmptyAt + graceMs);
+    return effectiveDeadline - now();
+  };
+
+  while (!options.signal.aborted) {
+    const remainingBeforePoll = remainingBudget();
+    if (remainingBeforePoll <= 0) break;
+
+    const outcome = await raceCatalogPoll(client, warmupLocation, remainingBeforePoll, options.signal);
+    if (outcome.kind !== 'ok') break;
+
+    if (outcome.providers.length > 0 && outcome.models.length > 0) {
+      if (freeModelsDisabled) break;
+      const hasBuiltinProvider = outcome.providers.some((p) => p?.id === OPENCODE_BUILTIN_PROVIDER_ID);
+      const hasBuiltinModel = outcome.models.some((m) => m?.providerID === OPENCODE_BUILTIN_PROVIDER_ID);
+      if (hasBuiltinProvider && hasBuiltinModel) break;
+      if (firstNonEmptyAt === null) {
+        firstNonEmptyAt = now();
       }
-    } catch {
-      break;
     }
+
     if (options.signal.aborted) break;
-    let remaining = deadline - now();
-    if (firstNonEmptyAt !== null) {
-      remaining = Math.min(remaining, graceMs - (now() - firstNonEmptyAt));
-    }
-    if (remaining <= 0) break;
-    await sleepFn(Math.min(pollMs, remaining), options.signal);
+    const remainingAfterPoll = remainingBudget();
+    if (remainingAfterPoll <= 0) break;
+    await sleepFn(Math.min(pollMs, remainingAfterPoll), options.signal);
   }
 }
