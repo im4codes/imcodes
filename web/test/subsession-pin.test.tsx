@@ -50,11 +50,12 @@ describe('web/src/subsession-pin-sync (P0-5, P0-6, P0-7, P0-8)', () => {
       { id: 'c3', sessionName: 'deck_sub_c3', state: 'stopped', transportConfig: null },
       { id: 'i4', sessionName: 'deck_sub_i4', state: 'idle', incognito: true, transportConfig: null },
     ];
-    // Owner/admin unions authoritative transportConfig.pinned + legacy
+    // Owner/admin unions authoritative transportConfig.pinned + resolved legacy keys (canonical ids only)
     const ownerEffective = computeEffectivePinnedSubSessionIds(subs, ['b2', 'deck_sub_c3'], { useAuthoritativeTransportConfig: true });
     expect(ownerEffective.has('a1')).toBe(true);
-    expect(ownerEffective.has('deck_sub_a1')).toBe(true);
+    expect(ownerEffective.has('deck_sub_a1')).toBe(false);
     expect(ownerEffective.has('b2')).toBe(true);
+    expect(ownerEffective.has('c3')).toBe(true);
 
     // P0-8: regular member / share viewer uses ONLY local preference
     const memberEffective = computeEffectivePinnedSubSessionIds(subs, ['b2'], { useAuthoritativeTransportConfig: false });
@@ -402,8 +403,8 @@ describe('web/src/subsession-pin-sync (P0-5, P0-6, P0-7, P0-8)', () => {
       setLegacyPinnedArr,
       setSubSessionPinned,
     }));
-    expect(memberHook.result.current.pinnedSubSessionIds.has('a1')).toBe(false);
-    expect(memberHook.result.current.pinnedSubSessionIds.has('deck_sub_a1')).toBe(true);
+    expect(memberHook.result.current.pinnedSubSessionIds.has('a1')).toBe(true);
+    expect(memberHook.result.current.pinnedSubSessionIds.has('deck_sub_a1')).toBe(false);
     await act(async () => {
       memberHook.result.current.togglePinnedSubSession('a1');
     });
@@ -520,7 +521,7 @@ describe('web/src/subsession-pin-sync (P0-5, P0-6, P0-7, P0-8)', () => {
     expect(setOldPin).toHaveBeenCalledTimes(1);
   });
 
-  it('does not collide or delete another bare id when a sub-session id itself starts with deck_sub_', () => {
+  it('does not collide or delete another bare id when a sub-session id itself starts with deck_sub_', async () => {
     // Explicit (id, sessionName) must remove ONLY those exact two keys.
     expect(
       removeSubSessionPinFromLegacy(['abc'], 'deck_sub_abc', 'deck_sub_deck_sub_abc'),
@@ -594,5 +595,63 @@ describe('web/src/subsession-pin-sync (P0-5, P0-6, P0-7, P0-8)', () => {
       result.current.togglePinnedSubSession('deck_sub_abc');
     });
     expect(legacyArr).toEqual(['abc']);
+
+    // Unpinning bareSub when BOTH ['abc', 'deck_sub_abc'] exist must keep prefixedSub's key 'deck_sub_abc'.
+    legacyArr = ['abc', 'deck_sub_abc'];
+    rerender({ legacy: legacyArr });
+    act(() => {
+      result.current.togglePinnedSubSession(bareSub.id, bareSub.sessionName);
+    });
+    expect(legacyArr).toEqual(['deck_sub_abc']);
+
+    // Owner/admin authoritative regression (Round 2 P0):
+    // A (id='abc', sessionName='deck_sub_abc', pinned=true) must NOT make
+    // B (id='deck_sub_abc', sessionName='deck_sub_deck_sub_abc', pinned=false) look pinned,
+    // and toggling B must send pinned=true for B.
+    const authA: SubSessionPinCandidate = {
+      id: 'abc',
+      sessionName: 'deck_sub_abc',
+      state: 'idle',
+      transportConfig: { pinned: true },
+    };
+    const authB: SubSessionPinCandidate = {
+      id: 'deck_sub_abc',
+      sessionName: 'deck_sub_deck_sub_abc',
+      state: 'idle',
+      transportConfig: { pinned: false },
+    };
+    const authSubs = [authA, authB];
+    const authEffective = computeEffectivePinnedSubSessionIds(authSubs, [], {
+      useAuthoritativeTransportConfig: true,
+    });
+    expect([...authEffective]).toEqual(['abc']);
+    expect(authEffective.has(authA.id)).toBe(true);
+    expect(authEffective.has(authB.id)).toBe(false);
+
+    // Legacy ownership helpers also obey exact-id precedence: 'deck_sub_abc' belongs to B, not A.
+    expect(findAlreadyPinnedLegacySubSessions(authSubs, ['deck_sub_abc'])).toEqual([]);
+    expect(findLegacySubSessionsToMigrate(authSubs, ['deck_sub_abc']).map((s) => s.id)).toEqual(['deck_sub_abc']);
+
+    const ownerPatch = vi.fn(async () => ({ ok: true, confirmed: true }));
+    const ownerLegacy = vi.fn();
+    const ownerHook = renderHook(() => useSubSessionPinSync({
+      serverId: 'srv-1',
+      subSessions: authSubs,
+      rawSubSessions: authSubs,
+      rawSubSessionsRef: { current: authSubs },
+      subSessionsAuthoritativelyLoaded: true,
+      canPersistSubSessionPin: true,
+      legacyPinnedArr: [],
+      legacyPinnedHydrated: true,
+      setLegacyPinnedArr: ownerLegacy,
+      setSubSessionPinned: ownerPatch,
+    }));
+    expect(ownerHook.result.current.pinnedSubSessionIds.has(authA.id)).toBe(true);
+    expect(ownerHook.result.current.pinnedSubSessionIds.has(authB.id)).toBe(false);
+    await act(async () => {
+      ownerHook.result.current.togglePinnedSubSession(authB.id, authB.sessionName);
+    });
+    expect(ownerPatch).toHaveBeenCalledTimes(1);
+    expect(ownerPatch).toHaveBeenCalledWith('deck_sub_abc', true);
   });
 });

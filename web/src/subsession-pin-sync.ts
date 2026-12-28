@@ -30,27 +30,66 @@ export interface SubSessionPinCandidate {
   updatedAt?: number;
 }
 
-function addCandidateKeys(set: Set<string>, id: string, sessionName?: string): void {
-  if (id) set.add(id);
-  if (sessionName) set.add(sessionName);
+function indexSubSessionsByIdentity(subSessions: readonly SubSessionPinCandidate[]): {
+  byId: Map<string, SubSessionPinCandidate>;
+  bySessionName: Map<string, SubSessionPinCandidate>;
+} {
+  const byId = new Map<string, SubSessionPinCandidate>();
+  const bySessionName = new Map<string, SubSessionPinCandidate>();
+  for (const sub of subSessions) {
+    if (sub.id) byId.set(sub.id, sub);
+    if (sub.sessionName && !bySessionName.has(sub.sessionName)) bySessionName.set(sub.sessionName, sub);
+  }
+  return { byId, bySessionName };
+}
+
+function resolveLegacyPinOwnerKey(
+  rawKey: string,
+  byId: ReadonlyMap<string, SubSessionPinCandidate>,
+  bySessionName: ReadonlyMap<string, SubSessionPinCandidate>,
+): string {
+  // Exact canonical `id` match always beats `sessionName` match so a row with
+  // `id: 'deck_sub_abc'` never gets claimed by `{ id: 'abc', sessionName: 'deck_sub_abc' }`.
+  const match = byId.get(rawKey) ?? bySessionName.get(rawKey);
+  return match ? match.id : rawKey;
 }
 
 /**
- * Compute the effective set of pinned sub-session identifiers (both `id` and
- * `sessionName` for each pinned record).
+ * Resolve every legacy `subsession_pinned` key to its owning canonical sub-session `id`
+ * (exact `id` match wins over `sessionName`; unloaded keys are kept verbatim).
+ */
+export function resolveLegacyPinOwnerIds(
+  subSessions: readonly SubSessionPinCandidate[],
+  legacyPinnedIds: readonly string[],
+): Set<string> {
+  const result = new Set<string>();
+  if (legacyPinnedIds.length === 0) return result;
+  const { byId, bySessionName } = indexSubSessionsByIdentity(subSessions);
+  for (const rawKey of legacyPinnedIds) {
+    if (!rawKey) continue;
+    result.add(resolveLegacyPinOwnerKey(rawKey, byId, bySessionName));
+  }
+  return result;
+}
+
+/**
+ * Compute the effective set of canonical pinned sub-session `id`s.
+ * Authoritative `transportConfig.pinned === true` rows contribute ONLY their own
+ * `sub.id` (never `sub.sessionName`), and legacy preference keys are resolved to
+ * their single owning canonical `id` with exact-`id` precedence.
  */
 export function computeEffectivePinnedSubSessionIds(
   subSessions: readonly SubSessionPinCandidate[],
   legacyPinnedIds: readonly string[],
   options?: { useAuthoritativeTransportConfig?: boolean },
 ): Set<string> {
-  const result = new Set<string>(legacyPinnedIds);
+  const result = resolveLegacyPinOwnerIds(subSessions, legacyPinnedIds);
   if (options?.useAuthoritativeTransportConfig === false) {
     return result;
   }
   for (const sub of subSessions) {
-    if (isSubSessionPinned(sub)) {
-      addCandidateKeys(result, sub.id, sub.sessionName);
+    if (isSubSessionPinned(sub) && sub.id) {
+      result.add(sub.id);
     }
   }
   return result;
@@ -58,17 +97,24 @@ export function computeEffectivePinnedSubSessionIds(
 
 /**
  * Remove a sub-session's identifiers from the legacy `subsession_pinned` preference array.
- * When the authoritative `sessionName` is provided, removes ONLY the exact `(id, sessionName)`
- * pair so an `id` that itself starts with `deck_sub_` never strips a prefix and deletes
- * another sub-session's bare id. Falls back to deriving the single alias only when
- * `sessionName` is omitted (legacy single-string callers).
+ * - When `subSessions` is provided, removes ONLY entries whose resolved owner equals `id`
+ *   (exact `id` precedence), so unpinning `{ id: 'abc', sessionName: 'deck_sub_abc' }`
+ *   never removes an unrelated row `{ id: 'deck_sub_abc' }`.
+ * - Otherwise, when explicit `sessionName` is provided, removes ONLY exact `(id, sessionName)`.
+ * - Falls back to deriving the single alias only when `sessionName` is omitted.
  */
 export function removeSubSessionPinFromLegacy(
   prev: readonly string[],
   id: string,
   sessionName?: string,
+  subSessions?: readonly SubSessionPinCandidate[],
 ): string[] {
   if (prev.length === 0) return prev as string[];
+  if (subSessions && subSessions.length > 0 && id) {
+    const { byId, bySessionName } = indexSubSessionsByIdentity(subSessions);
+    const next = prev.filter((entry) => resolveLegacyPinOwnerKey(entry, byId, bySessionName) !== id);
+    return next.length === prev.length ? (prev as string[]) : next;
+  }
   const drop = new Set<string>();
   if (id) drop.add(id);
   if (sessionName) {
@@ -96,12 +142,12 @@ export function findAlreadyPinnedLegacySubSessions<T extends SubSessionPinCandid
   excludeIds?: ReadonlySet<string>,
 ): T[] {
   if (legacyPinnedIds.length === 0 || subSessions.length === 0) return [];
-  const legacySet = new Set(legacyPinnedIds);
+  const legacyOwners = resolveLegacyPinOwnerIds(subSessions, legacyPinnedIds);
   return subSessions.filter((sub) => (
     !sub.incognito
     && !excludeIds?.has(sub.id)
     && isSubSessionPinned(sub)
-    && (legacySet.has(sub.id) || legacySet.has(sub.sessionName))
+    && legacyOwners.has(sub.id)
   ));
 }
 
@@ -115,14 +161,14 @@ export function findLegacySubSessionsToMigrate<T extends SubSessionPinCandidate>
   alreadyAttempted?: ReadonlySet<string>,
 ): T[] {
   if (legacyPinnedIds.length === 0 || subSessions.length === 0) return [];
-  const legacySet = new Set(legacyPinnedIds);
+  const legacyOwners = resolveLegacyPinOwnerIds(subSessions, legacyPinnedIds);
   const out: T[] = [];
   for (const sub of subSessions) {
     if (sub.incognito) continue;
     if (sub.state === 'stopped' || sub.state === 'stopping') continue;
     if (alreadyAttempted?.has(sub.id)) continue;
     if (isSubSessionPinned(sub)) continue;
-    if (legacySet.has(sub.id) || legacySet.has(sub.sessionName)) {
+    if (legacyOwners.has(sub.id)) {
       out.push(sub);
     }
   }

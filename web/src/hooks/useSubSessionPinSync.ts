@@ -16,6 +16,7 @@ import {
   findAlreadyPinnedLegacySubSessions,
   findLegacySubSessionsToMigrate,
   removeSubSessionPinFromLegacy,
+  resolveLegacyPinOwnerIds,
   type PersistSubSessionPinResult,
   type SubSessionPinCandidate,
   type SubSessionPinWireUpdate,
@@ -97,7 +98,7 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
         let next = prev;
         for (const sub of alreadyPinned) {
           clearedPinKeysRef.current.add(sub.id);
-          next = removeSubSessionPinFromLegacy(next, sub.id, sub.sessionName);
+          next = removeSubSessionPinFromLegacy(next, sub.id, sub.sessionName, rawSubSessionsRef.current);
         }
         return next;
       });
@@ -117,7 +118,7 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
           if (res.ok && res.confirmed) {
             unconfirmedMigrationKeysRef.current.delete(sub.id);
             clearedPinKeysRef.current.add(sub.id);
-            setLegacyPinnedArr((prev) => removeSubSessionPinFromLegacy(prev, sub.id, sub.sessionName));
+            setLegacyPinnedArr((prev) => removeSubSessionPinFromLegacy(prev, sub.id, sub.sessionName, rawSubSessionsRef.current));
           } else {
             // Keep legacy key intact on both failures and old-server unconfirmed `{ ok: true }`.
             unconfirmedMigrationKeysRef.current.add(sub.id);
@@ -144,10 +145,12 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
     // Incognito events NEVER write synced preferences, even when unloaded locally.
     if (update.incognito) return;
     if (update.ok === false || update.pinned) return;
-    const sub = rawSubSessionsRef.current.find((s) => s.id === update.id || s.sessionName === update.sessionName);
+    const sub = rawSubSessionsRef.current.find((s) => s.id === update.id && s.sessionName === update.sessionName)
+      ?? rawSubSessionsRef.current.find((s) => s.id === update.id)
+      ?? rawSubSessionsRef.current.find((s) => s.sessionName === update.sessionName);
     if (sub?.incognito) return;
     clearedPinKeysRef.current.add(update.id);
-    setLegacyPinnedArr((prev) => removeSubSessionPinFromLegacy(prev, update.id, update.sessionName));
+    setLegacyPinnedArr((prev) => removeSubSessionPinFromLegacy(prev, update.id, update.sessionName, rawSubSessionsRef.current));
   }, [canPersistSubSessionPin, rawSubSessionsRef, setLegacyPinnedArr]);
 
   const togglePinnedSubSession = useCallback((id: string, sessionName?: string) => {
@@ -160,12 +163,12 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
     if (sub?.incognito) {
       // Incognito sessions NEVER write to synced preferences / PostgreSQL.
       if (!canPersistSubSessionPin) return;
-      const nextPinned = !pinnedSubSessionIds.has(sub.id) && !pinnedSubSessionIds.has(sub.sessionName);
+      const nextPinned = !pinnedSubSessionIds.has(sub.id);
       void setSubSessionPinned(sub.id, nextPinned);
       return;
     }
     if (canPersistSubSessionPin && sub) {
-      const nextPinned = !pinnedSubSessionIds.has(sub.id) && !pinnedSubSessionIds.has(sub.sessionName);
+      const nextPinned = !pinnedSubSessionIds.has(sub.id);
       failedMigrationKeysRef.current.delete(sub.id);
       unconfirmedMigrationKeysRef.current.delete(sub.id);
       inFlightPinOpsRef.current.add(sub.id);
@@ -175,7 +178,7 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
       void setSubSessionPinned(sub.id, nextPinned)
         .then((res) => {
           if (res.ok && res.confirmed) {
-            setLegacyPinnedArr((prev) => removeSubSessionPinFromLegacy(prev, sub.id, sub.sessionName));
+            setLegacyPinnedArr((prev) => removeSubSessionPinFromLegacy(prev, sub.id, sub.sessionName, rawSubSessionsRef.current));
           } else {
             unconfirmedMigrationKeysRef.current.add(sub.id);
           }
@@ -189,11 +192,9 @@ export function useSubSessionPinSync<T extends SubSessionPinCandidate>(
     setLegacyPinnedArr((prev) => {
       const effectiveId = sub?.id ?? id;
       const effectiveSessionName = sub?.sessionName ?? sessionName;
-      const currentlyPinned = effectiveSessionName
-        ? (prev.includes(effectiveId) || prev.includes(effectiveSessionName))
-        : prev.includes(id);
-      if (currentlyPinned) {
-        return removeSubSessionPinFromLegacy(prev, effectiveId, effectiveSessionName);
+      const owners = resolveLegacyPinOwnerIds(rawSubSessionsRef.current, prev);
+      if (owners.has(effectiveId)) {
+        return removeSubSessionPinFromLegacy(prev, effectiveId, effectiveSessionName, rawSubSessionsRef.current);
       }
       return [...new Set([...prev, effectiveId])];
     });

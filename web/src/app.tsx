@@ -27102,8 +27102,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     const remaining = visibleSubSessions.filter((sub) => !seen.has(sub.id));
     if (pinnedSubSessionIds.size > 0 && remaining.length > 1) {
-      const pinned = remaining.filter((sub) => pinnedSubSessionIds.has(sub.id) || pinnedSubSessionIds.has(sub.sessionName));
-      const unpinned = remaining.filter((sub) => !pinnedSubSessionIds.has(sub.id) && !pinnedSubSessionIds.has(sub.sessionName));
+      const pinned = remaining.filter((sub) => pinnedSubSessionIds.has(sub.id));
+      const unpinned = remaining.filter((sub) => !pinnedSubSessionIds.has(sub.id));
       return [...ordered, ...pinned, ...unpinned];
     }
     return [...ordered, ...remaining];
@@ -29177,6 +29177,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onErrorToast={showErrorToast}
                 onSuccessToast={showSuccessToast}
                 pinnedSubSessionIds={pinnedSubSessionIds}
+                pinnedSubSessionIdsCanonical
                 pinExcludesPairs={canPersistSubSessionPin}
                 onToggleSubSessionPin={togglePinnedSubSession}
                 onNew={canCreateSubSession ? () => setShowSubDialog(true) : undefined}
@@ -30600,7 +30601,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onRename={() => {
                 setRenameSubTarget({ id: sub.id, label: sub.label ?? null });
               }}
-              sessionPinned={pinnedSubSessionIds.has(sub.id) || pinnedSubSessionIds.has(sub.sessionName)}
+              sessionPinned={pinnedSubSessionIds.has(sub.id)}
               pinExcludesPairs={canPersistSubSessionPin}
               onToggleSessionPin={sub.incognito && !canPersistSubSessionPin ? undefined : () => togglePinnedSubSession(sub.id, sub.sessionName)}
               onSettings={(openIntent) => setSettingsTarget({ sessionName: sub.sessionName, sessionInstanceId: sub.sessionInstanceId ?? undefined, runtimeEpoch: sub.runtimeEpoch ?? undefined, activeModel: sub.activeModel, requestedModel: sub.requestedModel, modelDisplay: sub.modelDisplay, providerId: sub.providerId, subId: sub.id, label: sub.label || '', description: sub.description || '', cwd: sub.cwd || '', type: sub.type, parentSession: sub.parentSession, transportConfig: sub.transportConfig ?? null, supervisionMode: sub.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: false })}

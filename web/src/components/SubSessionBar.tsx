@@ -25,6 +25,7 @@ import type { JSX } from 'preact';
 import { createPortal, memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { SubSessionCard } from './SubSessionCard.js';
+import { computeEffectivePinnedSubSessionIds } from '../subsession-pin-sync.js';
 import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import type { SubSession } from '../hooks/useSubSessions.js';
 import type { WsClient } from '../ws-client.js';
@@ -184,6 +185,7 @@ interface Props {
   onRestart: (id: string) => void;
   onRenameSubSession?: (id: string, label: string | null) => void;
   pinnedSubSessionIds?: ReadonlySet<string>;
+  pinnedSubSessionIdsCanonical?: boolean;
   pinExcludesPairs?: boolean;
   onToggleSubSessionPin?: (id: string) => void;
   onNew?: () => void;
@@ -928,7 +930,7 @@ function DaemonStatsModal({
   );
 }
 
-export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, pinExcludesPairs = false, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, externalRelayOrigin: externalRelayOriginProp, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
+export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayoutCapable = true, desktopLayout: requestedDesktopLayout, onDesktopLayoutChange, desktopDockSide = SUBSESSION_DESKTOP_DOCK_SIDE.LEFT, onDesktopDockSideChange, verticalRailHost, teamDiscussionLayout = TEAM_DISCUSSION_LAYOUT.BOTTOM, onTeamDiscussionLayoutChange, teamDiscussionRailHost, idleFlashTokens, sharedSubSessionStates, onOpen, onFocus, onClose, onCloseAllOpen, onRestoreQuickClosed, onOpenMaximized, onMaximize, onRestore, onRestoreThenClose, onRestart, onRenameSubSession, pinnedSubSessionIds, pinnedSubSessionIdsCanonical = false, pinExcludesPairs = false, onToggleSubSessionPin, onNew, onViewDiscussions, onViewDiscussion, onViewRepo, onViewCron, cronJobCount = 0, discussions = [], nonDevActiveDiscussions, nonDevStoppingDiscussionIds, nonDevFailedStopDiscussionIds, totalRunningDiscussions = 0, onStopDiscussion, ws, connected, onDiff, onHistory, serverId, externalRelayOrigin: externalRelayOriginProp, quickClosePersistenceScope, subUsages, detectedModels, focusedSubId, collapsed: controlledCollapsed, onCollapsedChange, onVisualOrderChange, quickData, sessions, allSubSessions, p2pSessionLabels, onSubTransportConfigSaved, daemonBadgeState, onSuccessToast, onErrorToast }: Props) {
   const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const activeDiscussions = useMemo(
     () => (nonDevActiveDiscussions ?? discussions).filter(isBarActiveDiscussion),
@@ -1272,6 +1274,13 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   // Use drag order if active, otherwise DB order (subSessions is pre-sorted).
   // Pinning is a stable partition over that authority: it never creates or
   // drops entries and therefore cannot produce ghost sessions after refresh.
+  const canonicalPinnedIds = useMemo(() => {
+    if (!pinnedSubSessionIds || pinnedSubSessionIds.size === 0) return undefined;
+    if (pinnedSubSessionIdsCanonical) return pinnedSubSessionIds;
+    return computeEffectivePinnedSubSessionIds(subSessions, [...pinnedSubSessionIds], {
+      useAuthoritativeTransportConfig: false,
+    });
+  }, [pinnedSubSessionIds, pinnedSubSessionIdsCanonical, subSessions]);
   const orderedSessions = useMemo(() => {
     const base = dragOrder
       ? (() => {
@@ -1279,11 +1288,11 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         return dragOrder.map((id) => sessionMap.get(id)).filter(Boolean) as SubSession[];
       })()
       : subSessions;
-    if (!pinnedSubSessionIds || pinnedSubSessionIds.size === 0) return base;
-    const pinned = base.filter((sub) => pinnedSubSessionIds.has(sub.id) || pinnedSubSessionIds.has(sub.sessionName));
-    const unpinned = base.filter((sub) => !pinnedSubSessionIds.has(sub.id) && !pinnedSubSessionIds.has(sub.sessionName));
+    if (!canonicalPinnedIds || canonicalPinnedIds.size === 0) return base;
+    const pinned = base.filter((sub) => canonicalPinnedIds.has(sub.id));
+    const unpinned = base.filter((sub) => !canonicalPinnedIds.has(sub.id));
     return [...pinned, ...unpinned];
-  }, [subSessions, dragOrder, pinnedSubSessionIds]);
+  }, [subSessions, dragOrder, canonicalPinnedIds]);
   const orderedSessionIds = useMemo(() => orderedSessions.map((sub) => sub.id), [orderedSessions]);
   const orderedSessionIdsKey = orderedSessionIds.join(',');
   const sequenceById = useMemo(() => {
@@ -1912,7 +1921,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       onEntryDragOver={handleCollapsedEntryDragOver}
       onEntryDragEnd={handleCollapsedEntryDragEnd}
       onContextMenu={handleSubSessionContextMenu}
-      pinned={!!pinnedSubSessionIds?.has(sub.id) || !!pinnedSubSessionIds?.has(sub.sessionName)}
+      pinned={!!canonicalPinnedIds?.has(sub.id)}
       pinExcludesPairs={pinExcludesPairs}
       t={t}
     />
@@ -2603,7 +2612,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                     onTransportConfigSaved={onSubTransportConfigSaved}
                     sharedState={sharedSubSessionStates?.get(sub.id) ?? sharedSubSessionStates?.get(sub.sessionName)}
                     inP2p={!!p2pSessionLabels?.has(sub.sessionName)}
-                    pinned={!!pinnedSubSessionIds?.has(sub.id) || !!pinnedSubSessionIds?.has(sub.sessionName)}
+                    pinned={!!canonicalPinnedIds?.has(sub.id)}
                     pinExcludesPairs={pinExcludesPairs}
                     accentColor={accentColorsById.get(sub.id) ?? DEFAULT_SUBSESSION_ACCENT_COLOR}
                     previewHydrateDelayMs={Math.min(1200, 120 + index * 60)}
@@ -2617,7 +2626,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                     cardSize={cardSize}
                     sharedState={sharedSubSessionStates?.get(sub.id) ?? sharedSubSessionStates?.get(sub.sessionName)}
                     inP2p={!!p2pSessionLabels?.has(sub.sessionName)}
-                    pinned={!!pinnedSubSessionIds?.has(sub.id) || !!pinnedSubSessionIds?.has(sub.sessionName)}
+                    pinned={!!canonicalPinnedIds?.has(sub.id)}
                     pinExcludesPairs={pinExcludesPairs}
                     t={t}
                   />
@@ -2638,9 +2647,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       )}
       {!inlineMobileFooterInToolbar && renderMobileFooterStatus(false)}
       {subSessionContextMenu && contextSubSession && (() => {
-        const isContextPinned = Boolean(
-          pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName),
-        );
+        const isContextPinned = Boolean(canonicalPinnedIds?.has(contextSubSession.id));
         const contextSharedState = sharedSubSessionStates?.get(contextSubSession.id)
           ?? sharedSubSessionStates?.get(contextSubSession.sessionName);
         const canCopySendCommand = Boolean(contextSubSession.sessionName?.trim())
