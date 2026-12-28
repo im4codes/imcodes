@@ -153,10 +153,9 @@ import {
   SUPERVISION_CONTRACT_PREAMBLE_END,
   SUPERVISION_CONTRACT_PREAMBLE_START,
   SUPERVISION_CONTRACTS_IN_FORCE_REFERENCE,
+  SUPERVISION_TRANSPORT_CONFIG_KEY,
   TRANSPORT_CONFIG_UI_LOCALE_KEY,
-  extractSessionSupervisionSnapshot,
   isAutomaticSupervisionEnabled,
-  readTransportConfigUiLocale,
   type SessionSupervisionSnapshot,
 } from '../../shared/supervision-config.js';
 import { normalizeStrictUiLocaleTag } from '../../shared/ui-locale.js';
@@ -2150,12 +2149,16 @@ export class TransportSessionRuntime implements SessionRuntime {
         const record = getSession(currentKey);
         if (!record) break;
         const cfg = record.transportConfig;
-        const rawTopLevel = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
-          ? cfg[TRANSPORT_CONFIG_UI_LOCALE_KEY]
+        const cfgObj = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+          ? cfg
           : undefined;
-        const normalized = normalizeStrictUiLocaleTag(readTransportConfigUiLocale(cfg))
-          ?? normalizeStrictUiLocaleTag(rawTopLevel)
-          ?? normalizeStrictUiLocaleTag(extractSessionSupervisionSnapshot(cfg)?.uiLocale);
+        const rawTopLevel = cfgObj?.[TRANSPORT_CONFIG_UI_LOCALE_KEY];
+        const rawSupervision = cfgObj?.[SUPERVISION_TRANSPORT_CONFIG_KEY];
+        const rawSnapshotUiLocale = rawSupervision && typeof rawSupervision === 'object' && !Array.isArray(rawSupervision)
+          ? (rawSupervision as Record<string, unknown>).uiLocale
+          : undefined;
+        const normalized = normalizeStrictUiLocaleTag(rawTopLevel)
+          ?? normalizeStrictUiLocaleTag(rawSnapshotUiLocale);
         if (normalized) return normalized;
         currentKey = record.parentSession?.trim() || undefined;
       }

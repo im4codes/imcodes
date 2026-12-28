@@ -51,21 +51,27 @@ export function matchUiLocale(tag: unknown): UiLocale | null {
   }
 }
 
-// Strict RFC 5646 langtag syntax (language ["-" script] ["-" region] *("-" variant)).
-// Rejects malformed values that happen to start with a supported prefix such as
-// `en-@@@`, `zh-not a locale`, or `ja-\nINVALID`, while keeping valid tags like
-// `zh-Hans-CN`, `zh-Hant-HK`, `es-419`, and `zh_CN`.
-const STRICT_BCP47_TAG_RE = /^[A-Za-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?(?:-(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*$/;
-
-/** Strictly validate a raw BCP-47 locale tag before mapping to a supported UiLocale. */
+/**
+ * Strictly validate a raw BCP-47 locale tag via `Intl.getCanonicalLocales` /
+ * `Intl.Locale` and map its extension-free `baseName` to a supported UiLocale.
+ * Rejects control characters (including CR/LF), malformed syntax, and duplicate
+ * variants while accepting valid extension tags (e.g. `ja-JP-u-ca-japanese`,
+ * `zh-Hant-HK-u-nu-hanidec`) and underscore aliases (e.g. `zh_CN`).
+ */
 export function normalizeStrictUiLocaleTag(value: unknown): UiLocale | null {
   if (typeof value !== 'string') return null;
-  if (/[\r\n]/u.test(value)) return null;
+  if (/[\u0000-\u001f\u007f]/u.test(value)) return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 64) return null;
   const canonical = trimmed.replace(/_/gu, '-');
-  if (!STRICT_BCP47_TAG_RE.test(canonical)) return null;
-  return matchUiLocale(canonical);
+  try {
+    const [normalized] = Intl.getCanonicalLocales(canonical);
+    if (!normalized) return null;
+    const baseName = new Intl.Locale(normalized).baseName;
+    return matchUiLocale(baseName);
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -212,17 +212,28 @@ describe('TransportSessionRuntime uiLocale plumbing & cache-preserving refresh',
     }
   });
 
-  it('ignores malformed prefix-matching child uiLocale tags and inherits valid parent uiLocale', async () => {
+  it('ignores malformed prefix-matching, control-char, or duplicate-variant child uiLocale tags (before any trimming legacy read) and inherits valid parent or legacy snapshot uiLocale', async () => {
     const { provider, payloads } = makeProvider();
     sessionRecords.set('deck_proj_brain', makeSessionRecord('deck_proj_brain', {
-      transportConfig: { uiLocale: 'zh-TW' },
+      transportConfig: { uiLocale: 'es' },
     }));
-    for (const malformed of ['en-@@@', 'zh-not a locale', 'ja-\nINVALID', 'zh-not-a-locale']) {
+    const invalidConfigs: Array<Record<string, unknown>> = [
+      { uiLocale: 'en-@@@' },
+      { uiLocale: 'zh-not a locale' },
+      { uiLocale: 'ja-\nINVALID' },
+      { uiLocale: 'zh-not-a-locale' },
+      { uiLocale: 'en\n' },
+      { uiLocale: 'zh-TW\r' },
+      { uiLocale: 'en\t' },
+      { uiLocale: 'en-1901-1901' },
+      { supervision: { uiLocale: 'zh-TW\r' } },
+    ];
+    for (const cfg of invalidConfigs) {
       const childKey = `deck_sub_bad_${Math.random().toString(36).slice(2, 8)}`;
       sessionRecords.set(childKey, makeSessionRecord(childKey, {
         parentSession: 'deck_proj_brain',
         role: 'w1',
-        transportConfig: { uiLocale: malformed as never },
+        transportConfig: cfg as never,
       }));
       const runtime = new TransportSessionRuntime(provider, childKey);
       try {
@@ -233,7 +244,54 @@ describe('TransportSessionRuntime uiLocale plumbing & cache-preserving refresh',
         });
         await runtime.send('hello');
         await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
-        expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).toContain('- User UI language: zh-TW ');
+        expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).toContain('- User UI language: es ');
+      } finally {
+        await runtime.kill();
+      }
+    }
+
+    // Invalid raw top-level value falls back to valid legacy supervision snapshot before parent.
+    sessionRecords.set('deck_sub_legacy_fallback', makeSessionRecord('deck_sub_legacy_fallback', {
+      parentSession: 'deck_proj_brain',
+      role: 'w1',
+      transportConfig: { uiLocale: 'en\n', supervision: { uiLocale: 'ko' } } as never,
+    }));
+    const fallbackRuntime = new TransportSessionRuntime(provider, 'deck_sub_legacy_fallback');
+    try {
+      await fallbackRuntime.initialize({
+        sessionKey: 'deck_sub_legacy_fallback',
+        sessionName: 'deck_sub_legacy_fallback',
+        label: 'LegacyFallback',
+      });
+      await fallbackRuntime.send('hello');
+      await vi.waitFor(() => expect(fallbackRuntime.getStatus()).toBe('idle'));
+      expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).toContain('- User UI language: ko ');
+    } finally {
+      await fallbackRuntime.kill();
+    }
+
+    // Valid BCP-47 extension tags resolve from extension-free baseName.
+    for (const [rawTag, expected] of [
+      ['ja-JP-u-ca-japanese', 'ja'],
+      ['zh-Hant-HK-u-nu-hanidec', 'zh-TW'],
+      ['zh-CN-t-zh-hant', 'zh-CN'],
+    ] as const) {
+      const childKey = `deck_sub_ext_${Math.random().toString(36).slice(2, 8)}`;
+      sessionRecords.set(childKey, makeSessionRecord(childKey, {
+        parentSession: 'deck_proj_brain',
+        role: 'w1',
+        transportConfig: { uiLocale: rawTag } as never,
+      }));
+      const runtime = new TransportSessionRuntime(provider, childKey);
+      try {
+        await runtime.initialize({
+          sessionKey: childKey,
+          sessionName: childKey,
+          label: 'ChildExt',
+        });
+        await runtime.send('hello');
+        await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+        expect(String(payloads[payloads.length - 1]?.sessionSystemText ?? '')).toContain(`- User UI language: ${expected} `);
       } finally {
         await runtime.kill();
       }
