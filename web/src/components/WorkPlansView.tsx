@@ -21,6 +21,7 @@ import {
 } from '@shared/work-plans.js';
 import type { DeliverableItem, DeliverableRecord } from '@shared/deliverables.js';
 import {
+  WorkPlanScanDriftError,
   deleteWorkPlan,
   executeWorkPlanInSession,
   getWorkPlan,
@@ -296,7 +297,10 @@ export function WorkPlansView({
       })
       .catch((err) => {
         if (!active || !mountedRef.current || reqSeqRef.current !== seq) return;
-        setError(err instanceof Error && err.message ? err.message : tRef.current('workPlans.loadFailed'));
+        const message = err instanceof WorkPlanScanDriftError
+          ? tRef.current('workPlans.loadFailed')
+          : (err instanceof Error && err.message ? err.message : tRef.current('workPlans.loadFailed'));
+        setError(message);
       })
       .finally(() => {
         if (active && mountedRef.current && reqSeqRef.current === seq) {

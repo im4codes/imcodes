@@ -82,6 +82,13 @@ export async function listWorkPlans(filter: WorkPlanListFilter = {}): Promise<Wo
 
 const WORK_PLAN_SCAN_MAX_ATTEMPTS = 3;
 
+export class WorkPlanScanDriftError extends Error {
+  constructor() {
+    super('work_plan_scan_drift');
+    this.name = 'WorkPlanScanDriftError';
+  }
+}
+
 async function fetchPagesForQuery(
   baseFilter: Omit<WorkPlanListFilter, 'page' | 'pageSize'>,
   options: { needed?: number; fromTs?: number },
@@ -164,7 +171,7 @@ async function fetchPagesForQuery(
     }
   }
 
-  throw new Error('Work plans changed while loading; please retry.');
+  throw new WorkPlanScanDriftError();
 }
 
 function sortWorkPlansDesc(list: WorkPlanRecord[]): WorkPlanRecord[] {
@@ -215,9 +222,30 @@ export async function listDraftAndPausedWorkPlans(
   const needed = safePage * safePageSize;
   const hasFromTs = typeof fromTs === 'number' && Number.isFinite(fromTs);
 
+  // When filtering by date range, scan all statuses in ONE sequence of pages
+  // and apply the draft/paused predicate client-side so a plan transitioning
+  // between `paused` and `draft` mid-scan cannot disappear across two snapshots.
+  if (hasFromTs) {
+    const res = await fetchPagesForQuery(filter, { fromTs });
+    const filtered = sortWorkPlansDesc(
+      res.items.filter(
+        (item) => item.status === WORK_PLAN_STATUSES.DRAFT || item.status === WORK_PLAN_STATUSES.PAUSED,
+      ),
+    );
+    const start = (safePage - 1) * safePageSize;
+    return {
+      items: filtered.slice(start, start + safePageSize),
+      total: filtered.length,
+      page: safePage,
+      pageSize: safePageSize,
+      counts: res.counts,
+      groups: res.groups,
+    };
+  }
+
   const [draftRes, pausedRes] = await Promise.all([
-    fetchPagesForQuery({ ...filter, status: WORK_PLAN_STATUSES.DRAFT }, hasFromTs ? { fromTs } : { needed }),
-    fetchPagesForQuery({ ...filter, status: WORK_PLAN_STATUSES.PAUSED }, hasFromTs ? { fromTs } : { needed }),
+    fetchPagesForQuery({ ...filter, status: WORK_PLAN_STATUSES.DRAFT }, { needed }),
+    fetchPagesForQuery({ ...filter, status: WORK_PLAN_STATUSES.PAUSED }, { needed }),
   ]);
 
   const byId = new Map<string, WorkPlanRecord>();
@@ -228,7 +256,7 @@ export async function listDraftAndPausedWorkPlans(
   const start = (safePage - 1) * safePageSize;
   return {
     items: merged.slice(start, start + safePageSize),
-    total: hasFromTs ? merged.length : draftRes.total + pausedRes.total,
+    total: draftRes.total + pausedRes.total,
     page: safePage,
     pageSize: safePageSize,
     counts: draftRes.counts,

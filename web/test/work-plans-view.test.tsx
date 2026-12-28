@@ -57,7 +57,11 @@ vi.mock('react-i18next', () => ({
 import {
   WORK_PLAN_DETAIL_POLL_MS,
 } from '../src/components/WorkPlansView.js';
-import { listDraftAndPausedWorkPlans, listWorkPlansInDateRange } from '../src/api/work-plans.js';
+import {
+  WorkPlanScanDriftError,
+  listDraftAndPausedWorkPlans,
+  listWorkPlansInDateRange,
+} from '../src/api/work-plans.js';
 import { encodeWorkPlanTarget } from '../src/api/work-plans.js';
 import { WorkReportsView } from '../src/components/WorkReportsView.js';
 import { configureApiKey } from '../src/api.js';
@@ -1442,10 +1446,63 @@ describe('WorkPlans closed-loop UI', () => {
     await expect(listWorkPlansInDateRange({ scope: 'mine' }, fromTs, 1, 20)).rejects.toThrow();
     expect(driftTick).toBe(3);
 
-    // Draft + paused combined scan also rejects on persistent drift.
-    driftTick = 0;
-    await expect(listDraftAndPausedWorkPlans({ scope: 'mine' }, 1, 20, fromTs)).rejects.toThrow();
-    expect(driftTick).toBeGreaterThanOrEqual(3);
+    // Draft + paused combined scan with date range uses ONE mixed-status scan so a plan
+    // transitioning paused -> draft mid-request cannot vanish between two separate snapshots.
+    const statusFilteredCalls: Array<string | null> = [];
+    const singlePlan = makePlan({
+      id: 'wp_transition',
+      title: 'Transitioning Plan',
+      status: WORK_PLAN_STATUSES.PAUSED,
+      updatedAt: baseTs,
+    });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const parsed = new URL(String(input), 'http://localhost');
+      const status = parsed.searchParams.get('status');
+      statusFilteredCalls.push(status);
+      const items = status ? (singlePlan.status === status ? [singlePlan] : []) : [singlePlan];
+      return jsonResponse({
+        items,
+        total: items.length,
+        page: 1,
+        pageSize: 100,
+        counts: makePlanCounts({ total: items.length }),
+        groups: [],
+      } satisfies WorkPlanListResponse);
+    }));
+    const combinedRes = await listDraftAndPausedWorkPlans({ scope: 'mine' }, 1, 20, fromTs);
+    expect(statusFilteredCalls).toEqual([null]);
+    expect(combinedRes.total).toBe(1);
+    expect(combinedRes.items.map((p) => p.id)).toEqual(['wp_transition']);
+
+    // Persistent drift rejects with typed WorkPlanScanDriftError (never leaks raw English in UI).
+    await expect((async () => {
+      let tick = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const parsed = new URL(String(input), 'http://localhost');
+        const pg = Number(parsed.searchParams.get('page') ?? '1');
+        if (pg === 2) tick += 1;
+        return jsonResponse({
+          items: pg === 2 ? [plans[0]!] : plans.slice(0, 100),
+          total: plans.length,
+          page: pg,
+          pageSize: 100,
+          counts: makePlanCounts({ total: plans.length }),
+          groups: [],
+        } satisfies WorkPlanListResponse);
+      }));
+      await listDraftAndPausedWorkPlans({ scope: 'mine' }, 1, 20, fromTs);
+      expect(tick).toBe(3);
+    })()).rejects.toBeInstanceOf(WorkPlanScanDriftError);
+
+    // Through the real UI, exhausted drift scan renders the localized `workPlans.loadFailed` text.
+    render(<WorkReportsView onClose={vi.fn()} initialTab="plans" />);
+    await screen.findByTestId('work-plan-card-wp_0');
+    fireEvent.click(screen.getByTestId('work-plans-filter-toggle'));
+    fireEvent.click(screen.getByTestId('work-plans-date-7d'));
+    const errorEl = await screen.findByTestId('work-plans-error');
+    expect(errorEl.textContent).toContain(enLocale.workPlans.loadFailed);
+    expect(errorEl.textContent).not.toContain('work_plan_scan_drift');
+    expect(errorEl.textContent).not.toContain('Work plans changed while loading');
   });
 
   it('maintains 100% workPlans key parity across all 7 locale files', () => {
