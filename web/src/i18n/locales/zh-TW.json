@@ -7378,6 +7378,7 @@
     "pinned_section": "目前視窗已新增",
     "pinned_empty": "尚未新增快速協作智能體，請在下方新增。",
     "add_section": "新增智能體",
+    "show_sub_sessions": "顯示子會話",
     "tab_current_subs": "目前子會話",
     "tab_same_server": "本機其他專案",
     "tab_remote_servers": "跨裝置會話",

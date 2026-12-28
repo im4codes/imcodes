@@ -682,7 +682,8 @@ html[data-theme="light"] .quick-collab-identity-card {
   box-shadow: var(--light-shadow-lg, 0 20px 50px rgba(15, 23, 42, 0.18));
 }
 
-html[data-theme="light"] .quick-collab-identity-sub {
+html[data-theme="light"] .quick-collab-identity-sub,
+html[data-theme="light"] .quick-collab-sub-toggle {
   color: var(--light-text-secondary);
 }
 

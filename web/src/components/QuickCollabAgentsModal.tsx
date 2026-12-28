@@ -339,7 +339,8 @@ export function QuickCollabAgentsModal({
   tRef.current = t;
   const onRefreshAgentsRef = useRef(onRefreshAgents);
   onRefreshAgentsRef.current = onRefreshAgents;
-  const [tab, setTab] = useState<AddTab>('currentSubs');
+  const [tab, setTab] = useState<AddTab>('sameServer');
+  const [showSubSessions, setShowSubSessions] = useState(false);
   const [candidates, setCandidates] = useState<QuickCollabCandidatesResponse>({
     currentSubs: [],
     sameServer: [],
@@ -387,6 +388,8 @@ export function QuickCollabAgentsModal({
 
   useEffect(() => {
     if (!open) return;
+    setShowSubSessions(false);
+    setTab('sameServer');
     setSearch('');
     setEditingId(null);
     setIdentityAgent(null);
@@ -440,22 +443,28 @@ export function QuickCollabAgentsModal({
     [normalizedCandidates.currentSubs, needle],
   );
 
-  const groupSessions = useCallback((list: QuickCollabCandidateSession[], keepAllOnServerMatch = false) => {
+  const groupSessions = useCallback((
+    list: QuickCollabCandidateSession[],
+    keepAllOnServerMatch = false,
+    includeSubs = showSubSessions,
+  ) => {
     const allMains = list
       .filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN)
       .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b)));
     const allSubsByParent = new Map<string, QuickCollabCandidateSession[]>();
     const allOrphanSubs: QuickCollabCandidateSession[] = [];
     const allMainKeys = new Set(allMains.map((m) => `${m.serverId}\0${m.sessionKey}`));
-    for (const c of list) {
-      if (getEffectiveCandidateKind(c) !== QUICK_COLLAB_TARGET_KINDS.SUB) continue;
-      const pKey = c.parentSession ? `${c.serverId}\0${c.parentSession}` : '';
-      if (pKey && allMainKeys.has(pKey)) {
-        const arr = allSubsByParent.get(pKey) ?? [];
-        arr.push(c);
-        allSubsByParent.set(pKey, arr);
-      } else {
-        allOrphanSubs.push(c);
+    if (includeSubs) {
+      for (const c of list) {
+        if (getEffectiveCandidateKind(c) !== QUICK_COLLAB_TARGET_KINDS.SUB) continue;
+        const pKey = c.parentSession ? `${c.serverId}\0${c.parentSession}` : '';
+        if (pKey && allMainKeys.has(pKey)) {
+          const arr = allSubsByParent.get(pKey) ?? [];
+          arr.push(c);
+          allSubsByParent.set(pKey, arr);
+        } else {
+          allOrphanSubs.push(c);
+        }
       }
     }
     const autoExpandedParents = new Set<string>();
@@ -503,7 +512,7 @@ export function QuickCollabAgentsModal({
       autoExpandedParents,
       autoExpandOrphans: matchingOrphans.length > 0,
     };
-  }, [needle]);
+  }, [needle, showSubSessions]);
 
   const sameServerMainCount = useMemo(
     () => normalizedCandidates.sameServer.filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN).length,
@@ -515,7 +524,14 @@ export function QuickCollabAgentsModal({
     [normalizedCandidates.sameServer, groupSessions],
   );
 
-  const normalizedRemoteServerCount = normalizedCandidates.remoteServers.length;
+  const normalizedRemoteServerCount = useMemo(
+    () => (showSubSessions
+      ? normalizedCandidates.remoteServers.length
+      : normalizedCandidates.remoteServers.filter((srv) =>
+          srv.sessions.some((s) => getEffectiveCandidateKind(s) === QUICK_COLLAB_TARGET_KINDS.MAIN),
+        ).length),
+    [normalizedCandidates.remoteServers, showSubSessions],
+  );
 
   const filteredRemoteServers = useMemo(() => (
     normalizedCandidates.remoteServers
@@ -834,20 +850,39 @@ export function QuickCollabAgentsModal({
             )}
           </section>
 
-          {/* Add Agents (3 tabs) */}
+          {/* Add Agents */}
           <section class="quick-collab-section">
-            <h3 class="quick-collab-section-title">{t('quick_collab.add_section')}</h3>
+            <div class="quick-collab-section-head">
+              <h3 class="quick-collab-section-title">{t('quick_collab.add_section')}</h3>
+              <label class="quick-collab-sub-toggle">
+                <input
+                  type="checkbox"
+                  data-testid="quick-collab-show-subs-toggle"
+                  checked={showSubSessions}
+                  onChange={(e) => {
+                    const checked = (e.target as HTMLInputElement).checked;
+                    setShowSubSessions(checked);
+                    if (!checked && tab === 'currentSubs') {
+                      setTab('sameServer');
+                    }
+                  }}
+                />
+                <span>{t('quick_collab.show_sub_sessions')}</span>
+              </label>
+            </div>
             <div class="quick-collab-tabs" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'currentSubs'}
-                data-testid="quick-collab-tab-currentSubs"
-                class={`quick-collab-tab${tab === 'currentSubs' ? ' is-active' : ''}`}
-                onClick={() => setTab('currentSubs')}
-              >
-                {t('quick_collab.tab_current_subs')} ({normalizedCandidates.currentSubs.length})
-              </button>
+              {showSubSessions && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'currentSubs'}
+                  data-testid="quick-collab-tab-currentSubs"
+                  class={`quick-collab-tab${tab === 'currentSubs' ? ' is-active' : ''}`}
+                  onClick={() => setTab('currentSubs')}
+                >
+                  {t('quick_collab.tab_current_subs')} ({normalizedCandidates.currentSubs.length})
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
@@ -880,7 +915,7 @@ export function QuickCollabAgentsModal({
             <div class="quick-collab-candidate-list">
               {candLoading ? (
                 <div class="quick-collab-empty">{t('common.loading')}</div>
-              ) : tab === 'currentSubs' ? (
+              ) : showSubSessions && tab === 'currentSubs' ? (
                 filteredCurrentSubs.length === 0 ? (
                   <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
                 ) : (

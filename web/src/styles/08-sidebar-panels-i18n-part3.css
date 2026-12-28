@@ -152,6 +152,12 @@
   flex-direction: column;
   gap: 8px;
 }
+.quick-collab-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 .quick-collab-section-title {
   margin: 0;
   font-size: 12px;
@@ -159,6 +165,21 @@
   color: var(--light-text-muted, #94a3b8);
   text-transform: uppercase;
   letter-spacing: 0.04em;
+}
+.quick-collab-sub-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--light-text-muted, #94a3b8);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.quick-collab-sub-toggle input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--chrome-accent, #8b5cf6);
+  cursor: pointer;
 }
 .quick-collab-empty {
   padding: 12px;

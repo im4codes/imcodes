@@ -7378,6 +7378,7 @@
     "pinned_section": "Pinned in this window",
     "pinned_empty": "No quick-collab agents yet. Add one below.",
     "add_section": "Add agent",
+    "show_sub_sessions": "Show sub-sessions",
     "tab_current_subs": "Sub-sessions",
     "tab_same_server": "This server",
     "tab_remote_servers": "Other devices",
