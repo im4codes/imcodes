@@ -1,0 +1,333 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
+import type { Database } from '../src/db/client.js';
+import {
+  __setLoadedEnterpriseServerPluginForTests,
+  notifyEnterpriseWorkReportSaved,
+  resolveEnterpriseWorkReportExtraAccess,
+} from '../src/enterprise-host.js';
+import type { CloudDocStorage } from '../src/storage/cloud-doc-storage.js';
+import type { WorkReportRecord } from '../../shared/work-reports.js';
+
+const createOrUpsertWorkReportMock = vi.fn();
+const listWorkReportsForExportMock = vi.fn();
+const insertCloudDocMock = vi.fn();
+const getCloudDocFolderByIdMock = vi.fn();
+
+vi.mock('../src/db/work-reports.js', () => ({
+  createOrUpsertWorkReport: (...args: unknown[]) => createOrUpsertWorkReportMock(...args),
+  listWorkReportsForExport: (...args: unknown[]) => listWorkReportsForExportMock(...args),
+}));
+
+vi.mock('../src/db/cloud-docs.js', () => ({
+  insertCloudDoc: (...args: unknown[]) => insertCloudDocMock(...args),
+  getCloudDocFolderById: (...args: unknown[]) => getCloudDocFolderByIdMock(...args),
+  isDefinitelyUncommittedDbError: (err: unknown) => {
+    const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+    return code === '23505' || code === '42P01';
+  },
+}));
+
+import {
+  classifyCronExecutionForWorkReport,
+  maybeAutoIngestCronReport,
+  maybeAutoIngestTaskPairReport,
+} from '../src/work-reports/auto-ingest.js';
+import { exportWorkReportsToCloudDoc, generateWorkReportDigest } from '../src/work-reports/digest.js';
+
+function makeTaskRow(overrides: Partial<GlobalTaskSummaryRow> = {}): GlobalTaskSummaryRow {
+  return {
+    serverId: 'srv-1',
+    serverName: 'AlphaBox',
+    serverOnline: true,
+    projectName: 'imcodes',
+    brainSession: 'deck_imcodes_brain',
+    brainLabel: 'Brain',
+    taskId: 'tsk_abc123',
+    title: 'Fix login retry',
+    status: 'working',
+    flags: [],
+    round: 1,
+    checklist: { total: 4, implemented: 4, audited: 4 },
+    createdAt: 1000,
+    updatedAt: 2000,
+    isTerminal: false,
+    needsAttention: false,
+    ...overrides,
+  };
+}
+
+function makeFakeDb(rows: Record<string, unknown>): Database {
+  return {
+    queryOne: vi.fn(async (sql: string) => {
+      if (sql.includes('FROM servers')) return rows.server ?? null;
+      if (sql.includes('FROM cron_jobs')) return rows.cronJob ?? null;
+      return null;
+    }),
+  } as unknown as Database;
+}
+
+describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin hooks', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    __setLoadedEnterpriseServerPluginForTests(null);
+    createOrUpsertWorkReportMock.mockResolvedValue({
+      status: 'ok',
+      created: true,
+      updated: true,
+      report: { id: 'wr_new' } as WorkReportRecord,
+    });
+  });
+
+  it('auto-ingests meaningful task-pair done and attention transitions, skips unchanged heartbeats and test sessions', async () => {
+    const db = makeFakeDb({ server: { user_id: 'user-a', name: 'AlphaBox' } });
+
+    // Unchanged heartbeat -> no report
+    const noChange = await maybeAutoIngestTaskPairReport(db, {
+      serverId: 'srv-1',
+      prevRow: makeTaskRow({ status: 'working' }),
+      nextRow: makeTaskRow({ status: 'working', updatedAt: 3000 }),
+    });
+    expect(noChange.ingested).toBe(false);
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+
+    // Test session -> skipped cleanly
+    const testSkip = await maybeAutoIngestTaskPairReport(db, {
+      serverId: 'srv-1',
+      prevRow: makeTaskRow({ brainSession: 'deck_test_preview_123_brain', status: 'working' }),
+      nextRow: makeTaskRow({ brainSession: 'deck_test_preview_123_brain', status: 'done', isTerminal: true }),
+    });
+    expect(testSkip.ingested).toBe(false);
+    expect(testSkip.reason).toBe('test_session');
+
+    // Transition working -> done (complete checklist) => success
+    const doneRes = await maybeAutoIngestTaskPairReport(db, {
+      serverId: 'srv-1',
+      prevRow: makeTaskRow({ status: 'working' }),
+      nextRow: makeTaskRow({
+        status: 'done',
+        isTerminal: true,
+        liveSummary: 'Merged after R1 PASS',
+        endedAt: 5000,
+      }),
+    });
+    expect(doneRes.ingested).toBe(true);
+    expect(createOrUpsertWorkReportMock).toHaveBeenLastCalledWith(
+      db,
+      expect.objectContaining({
+        userId: 'user-a',
+        resetUnreadOnChange: false,
+        input: expect.objectContaining({
+          dedupKey: 'task_pair:srv-1:tsk_abc123:done',
+          category: 'task_result',
+          outcome: 'success',
+          sourceKind: 'task_pair',
+        }),
+      }),
+    );
+
+    // Repeated done replay -> no duplicate call
+    createOrUpsertWorkReportMock.mockClear();
+    const replayDone = await maybeAutoIngestTaskPairReport(db, {
+      serverId: 'srv-1',
+      prevRow: makeTaskRow({ status: 'done', isTerminal: true }),
+      nextRow: makeTaskRow({ status: 'done', isTerminal: true, updatedAt: 9000 }),
+    });
+    expect(replayDone.ingested).toBe(false);
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+
+    // Transition working -> blocked/needs_attention => decision_request / blocked
+    const attRes = await maybeAutoIngestTaskPairReport(db, {
+      serverId: 'srv-1',
+      prevRow: makeTaskRow({ status: 'working' }),
+      nextRow: makeTaskRow({ status: 'awaiting_brain_decision', needsAttention: true, round: 2, flags: ['needs_input'] }),
+    });
+    expect(attRes.ingested).toBe(true);
+    expect(createOrUpsertWorkReportMock).toHaveBeenLastCalledWith(
+      db,
+      expect.objectContaining({
+        input: expect.objectContaining({
+          dedupKey: 'task_pair:srv-1:tsk_abc123:attention:r2',
+          category: 'decision_request',
+          outcome: 'blocked',
+        }),
+      }),
+    );
+
+    // DB error must never throw
+    const boomDb = {
+      queryOne: vi.fn(async () => { throw new Error('db down'); }),
+    } as unknown as Database;
+    await expect(maybeAutoIngestTaskPairReport(boomDb, {
+      serverId: 'srv-1',
+      prevRow: null,
+      nextRow: makeTaskRow({ status: 'done', isTerminal: true }),
+    })).resolves.toEqual({ ingested: false, reason: 'error' });
+  });
+
+  it('strictly skips 0-token silent cron skips and ingests confirmed completions & failures', async () => {
+    for (const silent of ['skipped_ok', 'skipped_busy', 'skipped', 'precheck_skipped', 'cancelled', 'accepted', 'pending_dispatch']) {
+      expect(classifyCronExecutionForWorkReport({ status: silent })).toBeNull();
+    }
+    expect(classifyCronExecutionForWorkReport({ status: 'dispatched', receiptState: 'awaiting_receipt' })).toBeNull();
+    expect(classifyCronExecutionForWorkReport({ status: 'dispatched', receiptState: 'confirmed' })).toEqual({
+      category: 'cron_report',
+      outcome: 'success',
+    });
+    expect(classifyCronExecutionForWorkReport({ status: 'error', receiptState: 'uncertain' })).toEqual({
+      category: 'incident_alert',
+      outcome: 'failed',
+    });
+
+    const db = makeFakeDb({
+      cronJob: { id: 'job-1', user_id: 'user-a', server_id: 'srv-1', name: 'Nightly Check', action: JSON.stringify({ sessionName: 'deck_ops_brain' }) },
+      server: { name: 'AlphaBox' },
+    });
+    const skipped = await maybeAutoIngestCronReport(db, {
+      serverId: 'srv-1',
+      jobId: 'job-1',
+      executionId: 'exec-skip',
+      status: 'skipped_ok',
+      detail: 'healthy',
+    });
+    expect(skipped.ingested).toBe(false);
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+
+    const failed = await maybeAutoIngestCronReport(db, {
+      serverId: 'srv-1',
+      jobId: 'job-1',
+      executionId: 'exec-err',
+      status: 'error',
+      detail: 'Disk full',
+      receiptState: 'uncertain',
+    });
+    expect(failed.ingested).toBe(true);
+    expect(createOrUpsertWorkReportMock).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({
+        userId: 'user-a',
+        input: expect.objectContaining({
+          dedupKey: 'cron_exec:exec-err',
+          category: 'incident_alert',
+          outcome: 'failed',
+          sourceKind: 'cron_job',
+        }),
+      }),
+    );
+  });
+
+  it('aggregates daily digest accurately without recursively eating digests or leaking cross-owner deliverableIds', async () => {
+    const baseReport: WorkReportRecord = {
+      id: 'wr-1',
+      userId: 'user-a',
+      ownerUserId: 'user-a',
+      accessRole: 'owner',
+      serverId: 'srv-1',
+      serverName: 'Alpha',
+      sessionName: null,
+      sessionLabel: null,
+      projectName: 'alpha',
+      projectDir: null,
+      sourceKind: 'task_pair',
+      sourceRef: null,
+      subjectKind: null,
+      subjectId: null,
+      category: 'task_result',
+      outcome: 'success',
+      title: 'Done A',
+      summary: '',
+      structuredBody: {},
+      deliverableIds: ['del-own'],
+      linkedDeliverables: [],
+      tags: [],
+      dedupKey: null,
+      reviewStatus: 'read',
+      starred: false,
+      starredAt: null,
+      userNote: '',
+      reportedAt: 1_700_000_000_000,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+    listWorkReportsForExportMock.mockResolvedValue([
+      baseReport,
+      { ...baseReport, id: 'wr-2', userId: 'user-b', ownerUserId: 'user-b', accessRole: 'viewer', outcome: 'blocked', category: 'decision_request', title: 'Need decision', deliverableIds: ['del-other'] },
+      { ...baseReport, id: 'wr-3', outcome: 'failed', category: 'incident_alert', title: 'Cron failed', deliverableIds: [] },
+      { ...baseReport, id: 'wr-prev-digest', category: 'digest', sourceKind: 'digest', title: 'Old digest' },
+    ]);
+
+    const res = await generateWorkReportDigest({} as Database, {
+      userId: 'user-a',
+      nowMs: 1_700_086_400_000,
+      input: { period: 'daily', scope: 'all' },
+    });
+    expect(res.status).toBe('ok');
+    if (res.status === 'ok') {
+      expect(res.sourceCount).toBe(3); // excludes prior digest
+    }
+    const callInput = createOrUpsertWorkReportMock.mock.calls[0]![1].input;
+    expect(callInput.outcome).toBe('blocked');
+    expect(callInput.deliverableIds).toEqual(['del-own']); // never attaches user-b's deliverable!
+    expect(callInput.structuredBody.metrics).toEqual(expect.arrayContaining([
+      { label: 'Total', value: '3', tone: 'neutral' },
+      { label: 'Completed', value: '1', tone: 'positive' },
+      { label: 'Decisions', value: '1', tone: 'warning' },
+      { label: 'Failures', value: '1', tone: 'danger' },
+    ]));
+  });
+
+  it('deletes orphaned CloudDoc blob when DB insert fails and rejects unauthorized folderId', async () => {
+    const deleteMock = vi.fn().mockResolvedValue(undefined);
+    const storage = {
+      write: vi.fn().mockResolvedValue({ sizeBytes: 120, sha256: 'abc' }),
+      read: vi.fn(),
+      exists: vi.fn(),
+      delete: deleteMock,
+    } as unknown as CloudDocStorage;
+
+    getCloudDocFolderByIdMock.mockResolvedValueOnce(null);
+    const badFolder = await exportWorkReportsToCloudDoc({} as Database, storage, {
+      userId: 'user-a',
+      input: { folderId: 'folder-other-user' },
+    });
+    expect(badFolder).toEqual({ status: 'forbidden' });
+    expect(storage.write).not.toHaveBeenCalled();
+
+    listWorkReportsForExportMock.mockResolvedValueOnce([]);
+    insertCloudDocMock.mockRejectedValueOnce(Object.assign(new Error('insert failed'), { code: '42P01' }));
+    const failed = await exportWorkReportsToCloudDoc({} as Database, storage, {
+      userId: 'user-a',
+      input: { name: 'report.md' },
+    });
+    expect(failed).toEqual({ status: 'error', code: 'cloud_doc_db_error' });
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('degrades neutral optional plugin hooks cleanly when absent and forces viewer role when loaded', async () => {
+    expect(await resolveEnterpriseWorkReportExtraAccess({} as Database, 'user-a')).toEqual([]);
+    await expect(notifyEnterpriseWorkReportSaved({} as Database, { id: 'wr_1', ownerUserId: 'user-a' } as WorkReportRecord)).resolves.toBeUndefined();
+
+    const onSaved = vi.fn().mockRejectedValue(new Error('plugin error swallowed'));
+    __setLoadedEnterpriseServerPluginForTests({
+      id: 'test-plugin',
+      resolveWorkReportExtraAccess: async () => [{
+        ownerUserId: 'user-b',
+        ownerDisplayName: 'Bob',
+        groupId: 'grp-1',
+        groupName: 'Engineering',
+      }],
+      onWorkReportSaved: onSaved,
+    } as never);
+
+    const entries = await resolveEnterpriseWorkReportExtraAccess({} as Database, 'user-a');
+    expect(entries).toEqual([{
+      ownerUserId: 'user-b',
+      ownerDisplayName: 'Bob',
+      groupId: 'grp-1',
+      groupName: 'Engineering',
+      role: 'viewer',
+    }]);
+    await expect(notifyEnterpriseWorkReportSaved({} as Database, { id: 'wr_1', ownerUserId: 'user-a' } as WorkReportRecord)).resolves.toBeUndefined();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+});

@@ -1,0 +1,326 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createDatabase } from '../src/db/client.js';
+import {
+  batchMarkWorkReportsRead,
+  createOrUpsertWorkReport,
+  deleteWorkReport,
+  getWorkReport,
+  listWorkReports,
+  updateWorkReport,
+} from '../src/db/work-reports.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
+const MIGRATION_167_PATH = resolve(__dirname, '../src/db/migrations/167_work_reports.sql');
+
+const pgBinDir = [
+  '/usr/lib/postgresql/18/bin',
+  '/usr/lib/postgresql/17/bin',
+  '/usr/lib/postgresql/16/bin',
+  '/opt/homebrew/bin',
+  '/opt/homebrew/opt/postgresql@16/bin',
+  '/usr/local/bin',
+].find((d) => existsSync(join(d, 'initdb')) && existsSync(join(d, 'pg_ctl')) && existsSync(join(d, 'psql')));
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('work_reports DB & migration 167 on real PostgreSQL', () => {
+  it.skipIf(!pgBinDir || process.getuid?.() === 0)(
+    'applies 167_work_reports.sql idempotently, recovers invalid index, enforces search/JSON safety, dedup, cross-tenant deliverable isolation, and read-only viewer privacy',
+    async () => {
+      const binDir = pgBinDir!;
+      const pgRoot = mkdtempSync(join(tmpdir(), 'imcodes-work-reports-pg-'));
+      tempDirs.push(pgRoot);
+      const pgDataDir = join(pgRoot, 'pgdata');
+      const pgSockDir = join(pgRoot, 'pgsock');
+      const pgLog = join(pgRoot, 'pg.log');
+      mkdirSync(pgSockDir, { recursive: true });
+      const pgEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+
+      execFileSync(join(binDir, 'initdb'), ['-D', pgDataDir, '-U', 'postgres', '--auth=trust', '--encoding=UTF8', '--locale=C'], {
+        stdio: 'pipe',
+        env: pgEnv,
+      });
+      execFileSync(
+        join(binDir, 'pg_ctl'),
+        ['-D', pgDataDir, '-l', pgLog, '-w', '-o', `-k ${pgSockDir} -h ''`, 'start'],
+        { stdio: 'pipe', env: pgEnv },
+      );
+
+      const psqlExec = (dbName: string, args: string[]) =>
+        execFileSync(join(binDir, 'psql'), ['-h', pgSockDir, '-U', 'postgres', '-d', dbName, '-XqAt', '-v', 'ON_ERROR_STOP=1', ...args], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: pgEnv,
+        });
+
+      const dbUrl = `postgres://postgres@localhost/test_work_reports?host=${encodeURIComponent(pgSockDir)}`;
+      let db: ReturnType<typeof createDatabase> | null = null;
+      try {
+        psqlExec('postgres', ['-c', 'CREATE DATABASE test_work_reports;']);
+        psqlExec('test_work_reports', ['-c', `
+          CREATE TABLE users (id TEXT PRIMARY KEY);
+          CREATE TABLE servers (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), name TEXT);
+          INSERT INTO users (id) VALUES ('user-a'), ('user-b'), ('user-c');
+          INSERT INTO servers (id, user_id, name) VALUES
+            ('srv-1', 'user-a', 'AlphaBox'),
+            ('srv-2', 'user-b', 'BetaBox');
+        `]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_161_PATH]);
+        // Apply 167 twice to prove idempotency
+        psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
+
+        // Verify subject index exists and is valid, and migration 167 recovers cleanly if invalidated
+        const validBefore = psqlExec('test_work_reports', ['-c', `
+          SELECT indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          WHERE c.relname = 'idx_work_reports_user_subject';
+        `]).trim();
+        expect(validBefore).toBe('t');
+        psqlExec('test_work_reports', ['-c', `
+          UPDATE pg_index SET indisvalid = FALSE
+           WHERE indexrelid = 'idx_work_reports_user_subject'::regclass;
+        `]);
+        const sql167 = readFileSync(MIGRATION_167_PATH, 'utf8');
+        expect(sql167).toContain('-- imcodes:no-transaction');
+        psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
+        const validAfter = psqlExec('test_work_reports', ['-c', `
+          SELECT indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          WHERE c.relname = 'idx_work_reports_user_subject';
+        `]).trim();
+        expect(validAfter).toBe('t');
+
+        // Seed deliverables owned by user-a and user-b
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO deliverables (id, user_id, title, summary, created_at, updated_at) VALUES
+            ('del-a1', 'user-a', 'Q4_100% Launch Deck', 'Summary', 1000, 1000),
+            ('del-b1', 'user-b', 'Secret B Deck', 'Summary', 1000, 1000);
+          INSERT INTO deliverable_items (id, deliverable_id, sort_order, kind, name, created_at) VALUES
+            ('di-a1', 'del-a1', 0, 'local_file', 'final_cut\\v2.mp4', 1000);
+        `]);
+
+        db = createDatabase(dbUrl);
+        const now = Date.now();
+
+        // 1. Cross-tenant deliverable attachment blocked
+        const badDel = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: { title: 'Steal deliverable', deliverableIds: ['del-b1'] },
+        });
+        expect(badDel.status).toBe('deliverable_forbidden');
+
+        // 2. Create report for user-a linked to del-a1 + private userNote + subjectKind/subjectId
+        const createdA = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'task_pair:srv-1:t1:done',
+            serverId: 'srv-1',
+            projectName: 'alpha',
+            sourceKind: 'task_pair',
+            subjectKind: 'ticket',
+            subjectId: 'TK-9',
+            category: 'task_result',
+            outcome: 'success',
+            title: 'Alpha release done',
+            summary: '100%_clean\\ship',
+            structuredBody: {
+              metrics: [{ label: 'Coverage', value: '98%', tone: 'positive' }],
+              risksOrDecisions: ['Confirm rollout window'],
+            },
+            deliverableIds: ['del-a1'],
+            tags: ['release', '100%_ok'],
+            userNote: 'SUPER_PRIVATE_OWNER_NOTE',
+            reportedAt: now,
+          },
+        });
+        expect(createdA.status).toBe('ok');
+        if (createdA.status !== 'ok') return;
+        expect(createdA.created).toBe(true);
+        expect(createdA.report.linkedDeliverables).toHaveLength(1);
+        expect(createdA.report.subjectKind).toBe('ticket');
+        expect(createdA.report.subjectId).toBe('TK-9');
+
+        // Mark read & star, then replay identical dedupKey => preserves read/star/note & updated=false
+        await updateWorkReport(db, {
+          id: createdA.report.id,
+          userId: 'user-a',
+          patch: { reviewStatus: 'read', starred: true },
+        });
+        const replay = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          resetUnreadOnChange: true,
+          input: {
+            dedupKey: 'task_pair:srv-1:t1:done',
+            serverId: 'srv-1',
+            projectName: 'alpha',
+            sourceKind: 'task_pair',
+            subjectKind: 'ticket',
+            subjectId: 'TK-9',
+            category: 'task_result',
+            outcome: 'success',
+            title: 'Alpha release done',
+            summary: '100%_clean\\ship',
+            structuredBody: {
+              metrics: [{ label: 'Coverage', value: '98%', tone: 'positive' }],
+              risksOrDecisions: ['Confirm rollout window'],
+            },
+            deliverableIds: ['del-a1'],
+            tags: ['release', '100%_ok'],
+            reportedAt: now + 5000,
+          },
+        });
+        expect(replay.status).toBe('ok');
+        if (replay.status === 'ok') {
+          expect(replay.created).toBe(false);
+          expect(replay.updated).toBe(false);
+          expect(replay.report.reviewStatus).toBe('read');
+          expect(replay.report.starred).toBe(true);
+          expect(replay.report.userNote).toBe('SUPER_PRIVATE_OWNER_NOTE');
+        }
+
+        // Insert a legacy row with corrupted JSON fields — search must still succeed without throwing
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO work_reports (
+            id, user_id, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          ) VALUES (
+            'wr_corrupt', 'user-a', 'mcp', 'task_result', 'partial', 'Legacy row', 'Old summary',
+            '{not-json', 'not-array', 'broken-tags', ${now - 86_400_000 * 2}, ${now}, ${now}
+          );
+        `]);
+
+        // Search with SQL LIKE wildcards (% _ \) matches exact literal text & linked deliverable item name
+        const wildSearch = await listWorkReports(db, { userId: 'user-a', q: 'final_cut\\v2' });
+        expect(wildSearch.total).toBe(1);
+        expect(wildSearch.items[0]!.id).toBe(createdA.report.id);
+
+        const pctSearch = await listWorkReports(db, { userId: 'user-a', q: '100%_ok' });
+        expect(pctSearch.total).toBe(1);
+        expect(pctSearch.items[0]!.id).toBe(createdA.report.id);
+
+        const subjSearch = await listWorkReports(db, { userId: 'user-a', subjectKind: 'ticket', subjectId: 'TK-9' });
+        expect(subjSearch.total).toBe(1);
+
+        const decisionFilter = await listWorkReports(db, { userId: 'user-a', needsDecisionOnly: true });
+        expect(decisionFilter.total).toBe(1);
+        expect(decisionFilter.counts.needsDecision).toBe(1);
+        expect(decisionFilter.counts.total).toBe(2);
+        expect(decisionFilter.counts.todayDone).toBe(1);
+        expect(decisionFilter.groups).toEqual([]); // uncluttered when no plugin extra access
+
+        // Cross-tenant isolation WITHOUT plugin extra access
+        const deniedB = await getWorkReport(db, { id: createdA.report.id, userId: 'user-b' });
+        expect(deniedB).toBeNull();
+        const listBEmpty = await listWorkReports(db, { userId: 'user-b', scope: 'all' });
+        expect(listBEmpty.total).toBe(0);
+
+        // With read-only viewer extra access grant: user-b can read user-a's report,
+        // user_note is redacted, searching private user_note finds 0, linked deliverable still hydrates
+        // (scoped to owner user-a), and PATCH/DELETE return 'forbidden'!
+        const extraGrant = [{
+          ownerUserId: 'user-a',
+          ownerDisplayName: 'Alice',
+          groupId: 'grp-eng',
+          groupName: 'Engineering',
+          role: 'viewer' as const,
+        }];
+        const viewerList = await listWorkReports(db, {
+          userId: 'user-b',
+          scope: 'group',
+          groupId: 'grp-eng',
+          extraAccess: extraGrant,
+        });
+        expect(viewerList.total).toBe(2);
+        expect(viewerList.groups).toEqual([{ groupId: 'grp-eng', groupName: 'Engineering', count: 2 }]);
+        const viewedA = viewerList.items.find((r) => r.id === createdA.report.id)!;
+        expect(viewedA.accessRole).toBe('viewer');
+        expect(viewedA.ownerDisplayName).toBe('Alice');
+        expect(viewedA.groupId).toBe('grp-eng');
+        expect(viewedA.userNote).toBe('');
+        expect(viewedA.starred).toBe(false);
+        expect(viewedA.linkedDeliverables).toHaveLength(1);
+        expect(viewedA.linkedDeliverables[0]!.id).toBe('del-a1');
+
+        // Viewer CANNOT probe owner's private userNote via q search
+        const noteProbe = await listWorkReports(db, {
+          userId: 'user-b',
+          scope: 'all',
+          q: 'SUPER_PRIVATE_OWNER_NOTE',
+          extraAccess: extraGrant,
+        });
+        expect(noteProbe.total).toBe(0);
+
+        // Owner CAN search own userNote
+        const ownerNoteSearch = await listWorkReports(db, {
+          userId: 'user-a',
+          q: 'SUPER_PRIVATE_OWNER_NOTE',
+        });
+        expect(ownerNoteSearch.total).toBe(1);
+
+        // Viewer PATCH / DELETE / batchMarkRead isolation
+        expect((await updateWorkReport(db, {
+          id: createdA.report.id,
+          userId: 'user-b',
+          patch: { userNote: 'hacked' },
+          extraAccess: extraGrant,
+        })).status).toBe('forbidden');
+        expect(await deleteWorkReport(db, {
+          id: createdA.report.id,
+          userId: 'user-b',
+          extraAccess: extraGrant,
+        })).toBe('forbidden');
+        const batchByViewer = await batchMarkWorkReportsRead(db, {
+          userId: 'user-b',
+          input: { ids: ['wr_corrupt'], filter: { scope: 'all' } },
+        });
+        expect(batchByViewer.updatedCount).toBe(0);
+        const stillUnread = await getWorkReport(db, { id: 'wr_corrupt', userId: 'user-a' });
+        expect(stillUnread?.reviewStatus).toBe('unread');
+
+        // Unauthorized groupId fails closed
+        const badGroup = await listWorkReports(db, {
+          userId: 'user-b',
+          scope: 'group',
+          groupId: 'grp-unknown',
+          extraAccess: extraGrant,
+        });
+        expect(badGroup.total).toBe(0);
+
+        // Concurrent dedup upsert produces exactly 1 row
+        const concurrent = await Promise.all(
+          Array.from({ length: 4 }, () =>
+            createOrUpsertWorkReport(db!, {
+              userId: 'user-a',
+              input: {
+                dedupKey: 'concurrent:k1',
+                title: 'Concurrent report',
+                summary: 'Same key',
+              },
+            }),
+          ),
+        );
+        expect(concurrent.every((r) => r.status === 'ok')).toBe(true);
+        const dedupCount = psqlExec('test_work_reports', ['-c', `SELECT COUNT(*) FROM work_reports WHERE dedup_key = 'concurrent:k1';`]).trim();
+        expect(dedupCount).toBe('1');
+      } finally {
+        await db?.close().catch(() => {});
+        try {
+          execFileSync(join(binDir, 'pg_ctl'), ['-D', pgDataDir, '-m', 'immediate', 'stop'], { stdio: 'pipe', env: pgEnv });
+        } catch {
+          // ignore stop failure on cleanup
+        }
+      }
+    },
+    60_000,
+  );
+});

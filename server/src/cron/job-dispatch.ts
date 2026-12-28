@@ -64,6 +64,7 @@ import {
   pauseEnterpriseJobAndCancelExecutions,
 } from './enterprise-cron-gate.js';
 import logger from '../util/logger.js';
+import { maybeAutoIngestCronReport } from '../work-reports/auto-ingest.js';
 
 const CRON_DISPATCH_LEASE_MS = 60_000;
 
@@ -1088,7 +1089,8 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
     transaction?: <T>(fn: (tx: typeof env.DB) => Promise<T>) => Promise<T>;
   }).transaction!;
   const now = Date.now();
-  return transaction.call<typeof env.DB, [(tx: typeof env.DB) => Promise<ClaimedCronJob[]>], Promise<ClaimedCronJob[]>>(env.DB, async (tx) => {
+  const deferredReports: Array<Parameters<typeof maybeAutoIngestCronReport>[1]> = [];
+  const claimed = await transaction.call<typeof env.DB, [(tx: typeof env.DB) => Promise<ClaimedCronJob[]>], Promise<ClaimedCronJob[]>>(env.DB, async (tx) => {
     const rows = await tx.query<ClaimedCronJob & {
       execution_status?: string | null;
       execution_detail?: string | null;
@@ -1174,6 +1176,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
           'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5, $6)',
           ['error', 'manual_dispatch_expired', row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
         );
+        deferredReports.push({ serverId: row.server_id, jobId: row.id, executionId: row.execution_id, status: 'error', detail: 'manual_dispatch_expired', reportedAt: now });
         continue;
       }
 
@@ -1222,6 +1225,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
         if (win.isFinalOccurrence) {
           await settleCronJobExpiryAfterExecution(tx, row.server_id, row.id, now);
         }
+        deferredReports.push({ serverId: row.server_id, jobId: row.id, executionId: row.execution_id, status: win.terminalStatus, detail: win.terminalDetail, receiptState: win.terminalReceiptState, reportedAt: now });
         continue;
       }
 
@@ -1271,6 +1275,10 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
     }
     return claimed;
   });
+  for (const evt of deferredReports) {
+    await maybeAutoIngestCronReport(env.DB, evt);
+  }
+  return claimed;
 }
 
 export async function jobDispatchCron(env: Env): Promise<void> {
