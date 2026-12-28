@@ -61,10 +61,19 @@ function candidateMatches(c: QuickCollabCandidateSession, needle: string): boole
   );
 }
 
-function subSessionMatchesOwnText(c: QuickCollabCandidateSession, needle: string): boolean {
+function candidateMatchesWithoutServer(c: QuickCollabCandidateSession, needle: string): boolean {
   if (!needle) return false;
+  const serverLabel = (c.serverName || c.serverId).toLowerCase();
+  const displayLower = c.defaultName.toLowerCase();
+  const serverPrefix = `${serverLabel}:`;
+  const displayWithoutServer = displayLower.startsWith(serverPrefix)
+    ? displayLower.slice(serverPrefix.length)
+    : displayLower;
   return (
-    c.sessionKey.toLowerCase().includes(needle)
+    displayWithoutServer.includes(needle)
+    || c.sessionKey.toLowerCase().includes(needle)
+    || (c.sessionLabel?.toLowerCase().includes(needle) ?? false)
+    || (c.projectName?.toLowerCase().includes(needle) ?? false)
     || (c.subLabel?.toLowerCase().includes(needle) ?? false)
   );
 }
@@ -209,12 +218,13 @@ export function QuickCollabAgentsModal({
         autoExpandOrphans: false,
       };
     }
+    const matchSub = keepAllOnServerMatch ? candidateMatchesWithoutServer : candidateMatches;
     const mains: QuickCollabCandidateSession[] = [];
     const subsByParent = new Map<string, QuickCollabCandidateSession[]>();
     for (const m of allMains) {
       const pKey = `${m.serverId}\0${m.sessionKey}`;
       const allSubs = allSubsByParent.get(pKey) ?? [];
-      const matchingSubs = allSubs.filter((s) => subSessionMatchesOwnText(s, needle));
+      const matchingSubs = allSubs.filter((s) => matchSub(s, needle));
       if (matchingSubs.length > 0) {
         autoExpandedParents.add(pKey);
       }
@@ -232,8 +242,10 @@ export function QuickCollabAgentsModal({
         }
       }
     }
-    const matchingOrphans = allOrphanSubs.filter((s) => subSessionMatchesOwnText(s, needle));
-    const orphanSubs = keepAllOnServerMatch ? allOrphanSubs : matchingOrphans;
+    const matchingOrphans = allOrphanSubs.filter((s) => matchSub(s, needle));
+    const orphanSubs = matchingOrphans.length > 0
+      ? matchingOrphans
+      : (keepAllOnServerMatch ? allOrphanSubs : []);
     return {
       mains,
       subsByParent,
