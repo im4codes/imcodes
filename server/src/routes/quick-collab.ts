@@ -1965,7 +1965,7 @@ async function flushFanInBatch(
 
     const first = rows[0]!;
     const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
-    const formatted = formatQuickCollabFanInBody(rows, reason, first.body);
+    const formatted = formatQuickCollabFanInBody(rows, reason, first.origin_body ?? first.body);
     const coveredReplyIds = [...new Set(replied.map((r) => r.id).filter(Boolean))];
 
     const messageId = `qcm_${randomUUID()}`;
