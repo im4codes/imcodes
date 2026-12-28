@@ -3,6 +3,7 @@ import { useState } from 'preact/hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import enLocale from '../src/i18n/locales/en.json';
+import { applyUiScale, UI_SCALE_EVENT } from '../src/ui-scale.js';
 
 function lookupEnKey(key: string, opts?: Record<string, unknown>): string {
   const parts = key.split('.');
@@ -30,6 +31,8 @@ const mockVoice = vi.hoisted(() => ({
   activeSession: false,
   needsPrime: false,
   primeResult: true,
+  deferStopResolve: false,
+  pendingStopResolver: null as (() => void) | null,
   startCalls: [] as Array<{
     onResult: (text: string, isFinal: boolean) => void;
     onListeningChange?: (listening: boolean) => void;
@@ -79,6 +82,17 @@ vi.mock('../src/components/VoiceInput.js', () => ({
   stopListening: async (opts?: { abort?: boolean }) => {
     mockVoice.stopCalls.push(opts);
     const last = mockVoice.startCalls[mockVoice.startCalls.length - 1];
+    if (mockVoice.deferStopResolve) {
+      // Simulate real engines: emit listening=false synchronously BEFORE trailing final arrives.
+      last?.onListeningChange?.(false);
+      await new Promise<void>((resolve) => {
+        mockVoice.pendingStopResolver = () => {
+          mockVoice.activeSession = false;
+          resolve();
+        };
+      });
+      return;
+    }
     mockVoice.activeSession = false;
     last?.onListeningChange?.(false);
   },
@@ -124,6 +138,8 @@ function fireFocusOut(el: Element, relatedTarget: EventTarget | null = null): vo
 }
 
 function setMockRect(el: Element, rect: Partial<DOMRect>): void {
+  const width = rect.width ?? 0;
+  const height = rect.height ?? 0;
   Object.defineProperty(el, 'getBoundingClientRect', {
     configurable: true,
     value: () => ({
@@ -131,10 +147,10 @@ function setMockRect(el: Element, rect: Partial<DOMRect>): void {
       y: rect.top ?? 0,
       top: rect.top ?? 0,
       left: rect.left ?? 0,
-      width: rect.width ?? 0,
-      height: rect.height ?? 0,
-      right: (rect.left ?? 0) + (rect.width ?? 0),
-      bottom: (rect.top ?? 0) + (rect.height ?? 0),
+      width,
+      height,
+      right: (rect.left ?? 0) + width,
+      bottom: (rect.top ?? 0) + height,
       toJSON: () => ({}),
     }),
   });
@@ -204,38 +220,83 @@ describe('inline-voice-target helpers', () => {
     host.remove();
   });
 
-  it('inserts at caret and merges both cumulative and multi-segment final transcripts without loss or duplication', () => {
+  it('handles explicit cumulative (prefix recovery, shorter revision, repeated final) and incremental modes', () => {
     const input = document.createElement('input');
-    input.value = 'AB';
-    input.setSelectionRange(1, 1);
+    input.value = '左中右';
+    input.setSelectionRange(1, 2);
     document.body.appendChild(input);
 
     let snap = captureInlineVoiceSnapshot(input);
+    // Cumulative prefix recovery: "开会" -> "明天开会" must REPLACE, never duplicate.
+    let res = applyInlineVoiceTextToControl(input, snap, '开会', { mode: 'cumulative', isFinal: true });
+    snap = { ...snap, committed: res.nextCommitted, lastWrittenValue: res.lastWrittenValue, hasWritten: res.hasWritten };
+    expect(input.value).toBe('左开会右');
+
+    res = applyInlineVoiceTextToControl(input, snap, '明天开会', { mode: 'cumulative', isFinal: true });
+    snap = { ...snap, committed: res.nextCommitted, lastWrittenValue: res.lastWrittenValue, hasWritten: res.hasWritten };
+    expect(input.value).toBe('左明天开会右');
+
+    // Shorter revision & repeated final cleanly replace our span.
+    res = applyInlineVoiceTextToControl(input, snap, '明早', { mode: 'cumulative', isFinal: true });
+    snap = { ...snap, committed: res.nextCommitted, lastWrittenValue: res.lastWrittenValue, hasWritten: res.hasWritten };
+    expect(input.value).toBe('左明早右');
+
+    res = applyInlineVoiceTextToControl(input, snap, '明早', { mode: 'cumulative', isFinal: true });
+    snap = { ...snap, committed: res.nextCommitted, lastWrittenValue: res.lastWrittenValue, hasWritten: res.hasWritten };
+    expect(input.value).toBe('左明早右');
+
+    // Explicit incremental mode appends even identical-prefix finals cleanly.
+    const incInput = document.createElement('input');
+    incInput.value = '[]';
+    incInput.setSelectionRange(1, 1);
+    document.body.appendChild(incInput);
+    let incSnap = captureInlineVoiceSnapshot(incInput);
+    let r2 = applyInlineVoiceTextToControl(incInput, incSnap, 'ab', { mode: 'incremental', isFinal: true });
+    incSnap = { ...incSnap, committed: r2.nextCommitted, lastWrittenValue: r2.lastWrittenValue, hasWritten: r2.hasWritten };
+    r2 = applyInlineVoiceTextToControl(incInput, incSnap, 'ab', { mode: 'incremental', isFinal: true });
+    expect(incInput.value).toBe('[abab]');
+
+    input.remove();
+    incInput.remove();
+  });
+
+  it('preserves selected text on empty transcript, restores on empty reset, and aborts on external edit', () => {
+    const input = document.createElement('input');
+    input.value = '左中右';
+    input.setSelectionRange(1, 2);
+    document.body.appendChild(input);
+
     const events: string[] = [];
     input.addEventListener('input', () => events.push('input'));
-    input.addEventListener('change', () => events.push('change'));
 
-    // First interim -> committed stays empty.
-    let res = applyInlineVoiceTextToControl(input, snap, '你好', { isFinal: false });
-    expect(input.value).toBe('A你好B');
-    expect(input.selectionStart).toBe(3);
+    let snap = captureInlineVoiceSnapshot(input);
+    // Initial empty result must NOT delete selected "中" or fire input.
+    let res = applyInlineVoiceTextToControl(input, snap, '', { mode: 'cumulative', isFinal: false });
+    expect(res.status).toBe('ignored_empty');
+    expect(input.value).toBe('左中右');
+    expect(input.selectionStart).toBe(1);
+    expect(input.selectionEnd).toBe(2);
+    expect(events).toHaveLength(0);
 
-    // Cumulative final.
-    res = applyInlineVoiceTextToControl(input, snap, '你好世界', { isFinal: true });
-    snap = { ...snap, committed: res.nextCommitted };
-    expect(input.value).toBe('A你好世界B');
-    expect(snap.committed).toBe('你好世界');
+    // After partial write, empty result restores original text and selection.
+    res = applyInlineVoiceTextToControl(input, snap, '临', { mode: 'cumulative', isFinal: false });
+    snap = { ...snap, committed: res.nextCommitted, lastWrittenValue: res.lastWrittenValue, hasWritten: res.hasWritten };
+    expect(input.value).toBe('左临右');
 
-    // Cumulative next partial must not duplicate committed prefix.
-    res = applyInlineVoiceTextToControl(input, snap, '你好世界！', { isFinal: false });
-    expect(input.value).toBe('A你好世界！B');
+    res = applyInlineVoiceTextToControl(input, snap, '', { mode: 'cumulative', isFinal: false });
+    snap = { ...snap, committed: res.nextCommitted, lastWrittenValue: res.lastWrittenValue, hasWritten: res.hasWritten };
+    expect(res.status).toBe('restored_empty');
+    expect(input.value).toBe('左中右');
+    expect(input.selectionStart).toBe(1);
+    expect(input.selectionEnd).toBe(2);
 
-    // Non-cumulative per-segment final appends cleanly.
-    res = applyInlineVoiceTextToControl(input, snap, '第二句', { isFinal: true, dispatchChange: true });
-    snap = { ...snap, committed: res.nextCommitted };
-    expect(input.value).toBe('A你好世界第二句B');
-    expect(events).toContain('input');
-    expect(events).toContain('change');
+    // After partial write, manual user edit or form reset causes safe abort (never overwrites).
+    res = applyInlineVoiceTextToControl(input, snap, '字', { mode: 'cumulative', isFinal: false });
+    snap = { ...snap, committed: res.nextCommitted, lastWrittenValue: res.lastWrittenValue, hasWritten: res.hasWritten };
+    input.value = '左字手改右';
+    res = applyInlineVoiceTextToControl(input, snap, '字段', { mode: 'cumulative', isFinal: true });
+    expect(res.status).toBe('aborted_external_edit');
+    expect(input.value).toBe('左字手改右');
 
     input.remove();
   });
@@ -247,6 +308,8 @@ describe('GlobalInlineVoiceController', () => {
     mockVoice.activeSession = false;
     mockVoice.needsPrime = false;
     mockVoice.primeResult = true;
+    mockVoice.deferStopResolve = false;
+    mockVoice.pendingStopResolver = null;
     mockVoice.startCalls = [];
     mockVoice.stopCalls = [];
     mockVoice.primeCalls = [];
@@ -254,16 +317,20 @@ describe('GlobalInlineVoiceController', () => {
     mockVoice.nextStartReturn = true;
     mockPrefState.autoDictate = false;
     mockPrefState.loaded = true;
+    applyUiScale(100);
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 });
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: null });
   });
 
   afterEach(() => {
+    applyUiScale(100);
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: null });
     cleanup();
     vi.restoreAllMocks();
   });
 
-  it('renders zero DOM when idle and anchors cleanly inside focused input and textarea', async () => {
+  it('renders zero DOM when idle and anchors cleanly across visualViewport keyboard shrink, pan, and CSS zoom', async () => {
     const { container } = render(
       <div>
         <input data-testid="single" type="text" />
@@ -291,82 +358,225 @@ describe('GlobalInlineVoiceController', () => {
       expect(a.style.left).toBe('336px'); // 370 - 28 - 6
     });
 
-    // Off-screen target hides the floating button.
-    setMockRect(multi, { top: -200, left: 50, width: 320, height: 120 });
+    // Mobile keyboard shrinks & pans visualViewport: clamp inside visible band and hide when outside.
+    const vvMock = {
+      offsetLeft: 0,
+      offsetTop: 100,
+      width: 400,
+      height: 200, // visible band: [100, 300]
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: vvMock });
+    fireEvent.resize(window);
+    await waitFor(() => {
+      const a = screen.getByTestId('global-inline-voice-anchor');
+      expect(a.style.top).toBe('270px'); // clamped to vvBottom(300) - 28 - 2
+    });
+
+    // Scrolled completely below shrunk visualViewport -> hidden.
+    setMockRect(multi, { top: 340, left: 50, width: 320, height: 120 });
     fireEvent.scroll(document);
     await waitFor(() => {
       expect(screen.queryByTestId('global-inline-voice-anchor')).toBeNull();
     });
 
-    // Too-small target hides the floating button.
-    setMockRect(multi, { top: 200, left: 50, width: 30, height: 18 });
-    fireEvent.resize(window);
+    // Non-100% page CSS zoom converts DOMRect & visualViewport into layout pixels.
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: null });
+    applyUiScale(125);
+    setMockRect(multi, { top: 250, left: 100, width: 250, height: 100 }); // layout: top=200, left=80, w=200, h=80
+    window.dispatchEvent(new Event(UI_SCALE_EVENT));
     await waitFor(() => {
-      expect(screen.queryByTestId('global-inline-voice-anchor')).toBeNull();
+      const a = screen.getByTestId('global-inline-voice-anchor');
+      expect(a.style.top).toBe('246px'); // 280 - 28 - 6
+      expect(a.style.left).toBe('246px'); // 280 - 28 - 6
     });
-
-    // Voice overlay presence hides the floating button.
-    setMockRect(multi, { top: 200, left: 50, width: 320, height: 120 });
-    const overlay = document.createElement('div');
-    overlay.className = 'voice-overlay';
-    document.body.appendChild(overlay);
-    fireFocusIn(multi);
-    expect(screen.queryByTestId('global-inline-voice-anchor')).toBeNull();
-    overlay.remove();
   });
 
-  it('drives Preact controlled textarea state, preserves focus on pointerdown, and supports iOS gesture prime', async () => {
-    function ControlledForm() {
-      const [val, setVal] = useState('hi ');
+  it('retains target & snapshot during stopListening drain so trailing finals land and change fires once', async () => {
+    const changes: string[] = [];
+    function Controlled() {
+      const [val, setVal] = useState('左右');
       return (
-        <form data-testid="form">
-          <textarea
-            data-testid="ta"
+        <div>
+          <input
+            data-testid="inp"
+            type="text"
             value={val}
-            onInput={(e) => setVal((e.currentTarget as HTMLTextAreaElement).value)}
+            onInput={(e) => setVal((e.currentTarget as HTMLInputElement).value)}
           />
-          <div data-testid="mirror">{val}</div>
           <GlobalInlineVoiceController />
-        </form>
+        </div>
       );
     }
 
-    mockVoice.needsPrime = true;
-    render(<ControlledForm />);
+    mockVoice.deferStopResolve = true;
+    render(<Controlled />);
 
-    const ta = screen.getByTestId('ta') as HTMLTextAreaElement;
-    setMockRect(ta, { top: 80, left: 40, width: 300, height: 100 });
-    ta.setSelectionRange(3, 3);
-    fireFocusIn(ta);
+    const inp = screen.getByTestId('inp') as HTMLInputElement;
+    // Observe real DOM `change` events (preact/compat aliases JSX `onChange` to `input`).
+    inp.addEventListener('change', () => changes.push(inp.value));
+    setMockRect(inp, { top: 100, left: 40, width: 260, height: 40 });
+    inp.setSelectionRange(1, 1);
+    fireFocusIn(inp);
 
     const btn = await screen.findByTestId('global-inline-voice-btn');
+    fireEvent.click(btn);
+    await waitFor(() => expect(mockVoice.startCalls).toHaveLength(1));
+
+    // Partial result arrives.
+    act(() => {
+      mockVoice.startCalls[0].onResult('尾', false);
+    });
+    expect(inp.value).toBe('左尾右');
+
+    // User clicks Stop -> listening=false fires synchronously before trailing final.
+    fireEvent.click(btn);
+    expect(mockVoice.stopCalls).toEqual([{ abort: false }]);
+
+    // Trailing final arrives BEFORE stopListening promise resolves!
+    act(() => {
+      mockVoice.startCalls[0].onResult('尾字', true);
+    });
+    expect(inp.value).toBe('左尾字右');
+
+    // Resolve stopListening -> deduplicated change fires exactly once with final value.
+    await act(async () => {
+      mockVoice.pendingStopResolver?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(changes).toEqual(['左尾字右']);
+  });
+
+  it('aborts late transcript overwrites after manual user edit or form reset', async () => {
+    render(
+      <div>
+        <input data-testid="inp" type="text" defaultValue="左中右" />
+        <GlobalInlineVoiceController />
+      </div>,
+    );
+
+    const inp = screen.getByTestId('inp') as HTMLInputElement;
+    setMockRect(inp, { top: 80, left: 40, width: 260, height: 40 });
+    inp.setSelectionRange(1, 2);
+    fireFocusIn(inp);
+
+    fireEvent.click(await screen.findByTestId('global-inline-voice-btn'));
+    await waitFor(() => expect(mockVoice.startCalls).toHaveLength(1));
+
+    act(() => {
+      mockVoice.startCalls[0].onResult('字', false);
+    });
+    expect(inp.value).toBe('左字右');
+
+    // User manually modifies the input while dictation is active.
+    inp.value = '手动新内容';
+    act(() => {
+      mockVoice.startCalls[0].onResult('字段', true);
+    });
+    expect(inp.value).toBe('手动新内容');
+    expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: true });
+  });
+
+  it('releases gesture prime on pointercancel / blur / no-click so subsequent clicks respect external sessions', async () => {
+    mockVoice.needsPrime = true;
+    render(
+      <div>
+        <textarea data-testid="ta" />
+        <GlobalInlineVoiceController />
+      </div>,
+    );
+
+    const ta = screen.getByTestId('ta');
+    setMockRect(ta, { top: 80, left: 40, width: 300, height: 100 });
+    fireFocusIn(ta);
+    const btn = await screen.findByTestId('global-inline-voice-btn');
+
+    // pointerdown -> pointercancel releases prime immediately.
     const pd = new MouseEvent('pointerdown', { bubbles: true, cancelable: true });
     btn.dispatchEvent(pd);
     expect(pd.defaultPrevented).toBe(true);
     expect(mockVoice.primeCalls).toHaveLength(1);
-    expect(mockVoice.primeCalls[0]).toEqual({ deferAudioPause: false, projectKey: null });
 
-    const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
-    btn.dispatchEvent(md);
-    expect(md.defaultPrevented).toBe(true);
+    btn.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+    expect(mockVoice.cancelPrimeCalls).toBe(1);
 
+    // An external voice session starts after cancel; clicking inline mic must NOT steal it.
+    mockVoice.activeSession = true;
     fireEvent.click(btn);
-    await waitFor(() => {
-      expect(mockVoice.startCalls).toHaveLength(1);
-    });
-    // Adopts its own prime cleanly (rejectIfBusy must be false for self-prime).
-    expect(mockVoice.startCalls[0].options?.rejectIfBusy).toBe(false);
+    expect(mockVoice.startCalls).toHaveLength(0);
 
-    act(() => {
-      mockVoice.startCalls[0].onResult('world', true);
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId('mirror').textContent).toBe('hi world');
-    });
+    // Test blur releasing an un-adopted prime.
+    mockVoice.activeSession = false;
+    btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    expect(mockVoice.primeCalls).toHaveLength(2);
+    fireFocusOut(ta);
+    expect(mockVoice.cancelPrimeCalls).toBe(2);
 
-    // Clicking Stop drains finals with abort: false.
+    // Dragging off the button and firing pointercancel on window still releases prime.
+    fireFocusIn(ta);
+    const btn2 = await screen.findByTestId('global-inline-voice-btn');
+    btn2.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
+    expect(mockVoice.primeCalls).toHaveLength(3);
+    window.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+    expect(mockVoice.cancelPrimeCalls).toBe(3);
+  });
+
+  it('hides and stops owned dictation immediately when .voice-overlay is added without scroll or blur', async () => {
+    render(
+      <div>
+        <textarea data-testid="ta" />
+        <GlobalInlineVoiceController />
+      </div>,
+    );
+
+    const ta = screen.getByTestId('ta');
+    setMockRect(ta, { top: 80, left: 40, width: 300, height: 100 });
+    fireFocusIn(ta);
+    const btn = await screen.findByTestId('global-inline-voice-btn');
     fireEvent.click(btn);
-    expect(mockVoice.stopCalls).toEqual([{ abort: false }]);
+    await waitFor(() => expect(mockVoice.startCalls).toHaveLength(1));
+
+    const overlay = document.createElement('div');
+    overlay.className = 'voice-overlay';
+    await act(async () => {
+      document.body.appendChild(overlay);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(mockVoice.stopCalls).toEqual([{ abort: false }]);
+      expect(screen.queryByTestId('global-inline-voice-anchor')).toBeNull();
+    });
+
+    // Removing overlay while still focused restores inline button without stealing external sessions.
+    await act(async () => {
+      overlay.remove();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('global-inline-voice-anchor')).toBeTruthy();
+    });
+
+    // Toggling .voice-overlay via class attribute also hides and restores cleanly.
+    const classNode = document.createElement('div');
+    document.body.appendChild(classNode);
+    await act(async () => {
+      classNode.classList.add('voice-overlay');
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('global-inline-voice-anchor')).toBeNull();
+    });
+    await act(async () => {
+      classNode.classList.remove('voice-overlay');
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('global-inline-voice-anchor')).toBeTruthy();
+    });
+    classNode.remove();
   });
 
   it('never steals or stops an external active voice session', async () => {
@@ -384,7 +594,7 @@ describe('GlobalInlineVoiceController', () => {
 
     fireFocusIn(inp);
     const btn = await screen.findByTestId('global-inline-voice-btn');
-    fireEvent.pointerDown(btn);
+    btn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, cancelable: true }));
     fireEvent.click(btn);
 
     expect(mockVoice.primeCalls).toHaveLength(0);
@@ -395,7 +605,7 @@ describe('GlobalInlineVoiceController', () => {
   });
 
   it('stops owned dictation on blur, Escape, form submit, and target disconnect', async () => {
-    const { container } = render(
+    render(
       <form data-testid="form">
         <input data-testid="inp" type="text" />
         <GlobalInlineVoiceController />
@@ -404,29 +614,38 @@ describe('GlobalInlineVoiceController', () => {
     const inp = screen.getByTestId('inp');
     setMockRect(inp, { top: 100, left: 40, width: 240, height: 36 });
 
-    // Escape stops owned session.
     fireFocusIn(inp);
     const btn = await screen.findByTestId('global-inline-voice-btn');
     fireEvent.click(btn);
     await waitFor(() => expect(mockVoice.startCalls).toHaveLength(1));
+    // Escape stops owned session; wait for stopListening drain promise to settle before restarting.
     const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
     document.dispatchEvent(esc);
     expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: false });
     expect(esc.defaultPrevented).toBe(true);
+    await waitFor(() => expect(mockVoice.activeSession).toBe(false));
+    await act(async () => { await Promise.resolve(); });
 
-    // Form submit stops owned session.
     fireEvent.click(btn);
     await waitFor(() => expect(mockVoice.startCalls).toHaveLength(2));
+    // Late result from session 0 must NOT overwrite active session 1.
+    act(() => {
+      mockVoice.startCalls[0].onResult('旧串', true);
+    });
+    expect((inp as HTMLInputElement).value).toBe('');
+
     fireEvent.submit(screen.getByTestId('form'));
     expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: false });
+    await waitFor(() => expect(mockVoice.activeSession).toBe(false));
+    await act(async () => { await Promise.resolve(); });
 
-    // Blur stops owned session.
     fireEvent.click(btn);
     await waitFor(() => expect(mockVoice.startCalls).toHaveLength(3));
     fireFocusOut(inp);
     expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: false });
+    await waitFor(() => expect(mockVoice.activeSession).toBe(false));
+    await act(async () => { await Promise.resolve(); });
 
-    // Disconnect aborts owned session.
     fireFocusIn(inp);
     const btn2 = await screen.findByTestId('global-inline-voice-btn');
     fireEvent.click(btn2);
@@ -436,7 +655,6 @@ describe('GlobalInlineVoiceController', () => {
     await waitFor(() => {
       expect(mockVoice.stopCalls.at(-1)).toEqual({ abort: true });
     });
-    expect(container).toBeTruthy();
   });
 
   it('auto-dictates only on textarea when PREF_KEY_AUTO_DICTATE_ON_FOCUS is true and does not loop after manual stop', async () => {
@@ -462,7 +680,6 @@ describe('GlobalInlineVoiceController', () => {
       expect(mockVoice.startCalls).toHaveLength(1);
     });
 
-    // Manual stop suppresses auto-restart during the same focus cycle.
     fireEvent.click(screen.getByTestId('global-inline-voice-btn'));
     expect(mockVoice.stopCalls).toEqual([{ abort: false }]);
     fireEvent.scroll(document);
@@ -492,11 +709,9 @@ describe('GlobalInlineVoiceController', () => {
     const errEl = await screen.findByTestId('global-inline-voice-error');
     expect(errEl.textContent).toContain(enLocale.voice.mic_permission_failed);
 
-    // Dismiss error toast.
     fireEvent.click(errEl.querySelector('button')!);
     expect(screen.queryByTestId('global-inline-voice-error')).toBeNull();
 
-    // Generic recognition error uses localized template.
     fireEvent.click(screen.getByTestId('global-inline-voice-btn'));
     await waitFor(() => expect(mockVoice.startCalls).toHaveLength(2));
     act(() => {

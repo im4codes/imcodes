@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../constants/prefs.js';
 import { parseBooleanish, usePref } from '../hooks/usePref.js';
+import { getActiveCssZoom, getDomRectToLayoutScale, UI_SCALE_EVENT } from '../ui-scale.js';
 import {
   applyInlineVoiceTextToControl,
   captureInlineVoiceSnapshot,
@@ -20,11 +21,29 @@ const MIN_TARGET_WIDTH = 40;
 const MIN_TARGET_HEIGHT = 20;
 const VIEWPORT_MARGIN = 2;
 const ERROR_AUTO_DISMISS_MS = 5_000;
+const PRIME_ADOPT_TIMEOUT_MS = 350;
 
 interface AnchorRect {
   top: number;
   left: number;
   isTextArea: boolean;
+}
+
+interface ActiveInlineVoiceSession {
+  token: number;
+  target: EditableVoiceControl;
+  snapshot: InlineVoiceSnapshot;
+  draining: boolean;
+  insertedAny: boolean;
+  lastEmittedValue: string | null;
+  lastDispatchedChangeValue: string | null;
+  abortedByExternalEdit: boolean;
+}
+
+interface GesturePrimeState {
+  id: number;
+  target: EditableVoiceControl;
+  pointerId: number | null;
 }
 
 type VoiceStatus = 'idle' | 'starting' | 'listening';
@@ -33,25 +52,58 @@ function isVoiceOverlayPresent(): boolean {
   return typeof document !== 'undefined' && document.querySelector('.voice-overlay') !== null;
 }
 
+function nodeContainsVoiceOverlay(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return node.classList.contains('voice-overlay') || node.querySelector('.voice-overlay') !== null;
+}
+
+function classStringHasToken(value: string | null | undefined, token: string): boolean {
+  if (!value) return false;
+  return value.split(/\s+/).includes(token);
+}
+
 function computeAnchorRect(el: EditableVoiceControl): AnchorRect | null {
   if (!el.isConnected || isVoiceOverlayPresent() || !VoiceInput.isAvailable()) return null;
-  const rect = el.getBoundingClientRect();
-  if (rect.width < MIN_TARGET_WIDTH || rect.height < MIN_TARGET_HEIGHT) return null;
+  const cssZoom = getActiveCssZoom(el.ownerDocument);
+  const rectToLayout = getDomRectToLayoutScale(el);
+  const rawRect = el.getBoundingClientRect();
 
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 0;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 0;
-  if (vw <= 0 || vh <= 0) return null;
-  if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) return null;
+  const leftL = rawRect.left / rectToLayout;
+  const topL = rawRect.top / rectToLayout;
+  const rightL = rawRect.right / rectToLayout;
+  const bottomL = rawRect.bottom / rectToLayout;
+  const widthL = rawRect.width / rectToLayout;
+  const heightL = rawRect.height / rectToLayout;
+
+  if (widthL < MIN_TARGET_WIDTH || heightL < MIN_TARGET_HEIGHT) return null;
+
+  const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+  const vvLeft = (vv ? vv.offsetLeft : 0) / cssZoom;
+  const vvTop = (vv ? vv.offsetTop : 0) / cssZoom;
+  const vvWidth = (vv ? vv.width : (typeof window !== 'undefined' ? window.innerWidth : 0)) / cssZoom;
+  const vvHeight = (vv ? vv.height : (typeof window !== 'undefined' ? window.innerHeight : 0)) / cssZoom;
+  const vvRight = vvLeft + vvWidth;
+  const vvBottom = vvTop + vvHeight;
+
+  if (vvWidth <= 0 || vvHeight <= 0) return null;
+  if (bottomL <= vvTop || topL >= vvBottom || rightL <= vvLeft || leftL >= vvRight) return null;
 
   const isTextArea = el instanceof HTMLTextAreaElement;
   const rawTop = isTextArea
-    ? rect.bottom - INLINE_BTN_SIZE - TEXTAREA_EDGE_PAD
-    : rect.top + (rect.height - INLINE_BTN_SIZE) / 2;
-  const rawLeft = rect.right - INLINE_BTN_SIZE - (isTextArea ? TEXTAREA_EDGE_PAD : SINGLE_LINE_RIGHT_PAD);
+    ? bottomL - INLINE_BTN_SIZE - TEXTAREA_EDGE_PAD
+    : topL + (heightL - INLINE_BTN_SIZE) / 2;
+  const rawLeft = rightL - INLINE_BTN_SIZE - (isTextArea ? TEXTAREA_EDGE_PAD : SINGLE_LINE_RIGHT_PAD);
 
-  const top = Math.max(VIEWPORT_MARGIN, Math.min(vh - INLINE_BTN_SIZE - VIEWPORT_MARGIN, rawTop));
-  const left = Math.max(VIEWPORT_MARGIN, Math.min(vw - INLINE_BTN_SIZE - VIEWPORT_MARGIN, rawLeft));
-  return { top, left, isTextArea };
+  const minTop = vvTop + VIEWPORT_MARGIN;
+  const maxTop = Math.max(minTop, vvBottom - INLINE_BTN_SIZE - VIEWPORT_MARGIN);
+  const minLeft = vvLeft + VIEWPORT_MARGIN;
+  const maxLeft = Math.max(minLeft, vvRight - INLINE_BTN_SIZE - VIEWPORT_MARGIN);
+
+  return {
+    top: Math.max(minTop, Math.min(maxTop, rawTop)),
+    left: Math.max(minLeft, Math.min(maxLeft, rawLeft)),
+    isTextArea,
+  };
 }
 
 function formatVoiceError(
@@ -82,7 +134,7 @@ function AutoDictatePrefObserver({ onChange }: { onChange: (enabled: boolean) =>
 /**
  * Global site-wide inline voice input controller.
  * Mounts beside `<App />` and standalone `<CloudDocsPanel />` with zero DOM,
- * timers, or root re-renders when no eligible control is focused.
+ * timers, observers, or root re-renders when no eligible control is focused.
  */
 export function GlobalInlineVoiceController() {
   const { t } = useTranslation();
@@ -99,12 +151,10 @@ export function GlobalInlineVoiceController() {
   const mountedRef = useRef(true);
   const activeTargetRef = useRef<EditableVoiceControl | null>(null);
   const sessionTokenRef = useRef(0);
-  const owningSessionRef = useRef(false);
-  const primedBySelfRef = useRef(false);
-  const sessionTargetRef = useRef<EditableVoiceControl | null>(null);
-  const snapshotRef = useRef<InlineVoiceSnapshot | null>(null);
-  const insertedAnyRef = useRef(false);
-  const dispatchedChangeRef = useRef(false);
+  const activeSessionRef = useRef<ActiveInlineVoiceSession | null>(null);
+  const primeSeqRef = useRef(0);
+  const gesturePrimeRef = useRef<GesturePrimeState | null>(null);
+  const primeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressedAutoFocusTargetRef = useRef<EditableVoiceControl | null>(null);
   const rafRef = useRef<number | null>(null);
   const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -119,6 +169,20 @@ export function GlobalInlineVoiceController() {
     }
   }, []);
 
+  const clearPrimeTimer = useCallback(() => {
+    if (primeTimerRef.current !== null) {
+      clearTimeout(primeTimerRef.current);
+      primeTimerRef.current = null;
+    }
+  }, []);
+
+  const resetUiStatus = useCallback(() => {
+    if (!mountedRef.current) return;
+    setStatus('idle');
+    setLevel(0);
+    setModelLoading(false);
+  }, []);
+
   const showError = useCallback((msg: string) => {
     if (!mountedRef.current) return;
     clearErrorTimer();
@@ -130,48 +194,82 @@ export function GlobalInlineVoiceController() {
   }, [clearErrorTimer]);
 
   const cancelOwnPrime = useCallback(() => {
-    if (!primedBySelfRef.current) return;
-    primedBySelfRef.current = false;
+    clearPrimeTimer();
+    const prime = gesturePrimeRef.current;
+    if (!prime) return;
+    gesturePrimeRef.current = null;
     VoiceInput.cancelVoiceGesturePrime();
+  }, [clearPrimeTimer]);
+
+  const finalizeSessionOnce = useCallback((session: ActiveInlineVoiceSession) => {
+    if (activeSessionRef.current?.token === session.token) {
+      activeSessionRef.current = null;
+    }
+    if (
+      !session.abortedByExternalEdit
+      && session.insertedAny
+      && session.lastEmittedValue !== null
+      && session.lastDispatchedChangeValue !== session.lastEmittedValue
+      && session.target.isConnected
+      && (session.target.value ?? '') === session.lastEmittedValue
+    ) {
+      session.lastDispatchedChangeValue = session.lastEmittedValue;
+      dispatchInlineVoiceChange(session.target);
+    }
   }, []);
 
   const stopOwnedSession = useCallback((options: { abort: boolean; invalidateToken?: boolean }) => {
     cancelOwnPrime();
-    if (!owningSessionRef.current) return;
-    const prevTarget = sessionTargetRef.current;
-    const hadInsertion = insertedAnyRef.current;
-    const alreadyChanged = dispatchedChangeRef.current;
-    owningSessionRef.current = false;
-    if (options.invalidateToken) {
+    const session = activeSessionRef.current;
+    if (!session) return;
+
+    if (options.abort || options.invalidateToken) {
+      // Abort / teardown: invalidate token immediately so late callbacks are dropped.
       sessionTokenRef.current += 1;
+      activeSessionRef.current = null;
+      resetUiStatus();
+      void VoiceInput.stopListening({ abort: options.abort });
+      return;
     }
-    if (mountedRef.current) {
-      setStatus('idle');
-      setLevel(0);
-      setModelLoading(false);
-    }
-    void VoiceInput.stopListening({ abort: options.abort });
-    if (!options.abort && prevTarget && prevTarget.isConnected && hadInsertion && !alreadyChanged) {
-      dispatchedChangeRef.current = true;
-      dispatchInlineVoiceChange(prevTarget);
-    }
-    if (options.invalidateToken || options.abort) {
-      sessionTargetRef.current = null;
-      snapshotRef.current = null;
-      insertedAnyRef.current = false;
-      dispatchedChangeRef.current = false;
-    }
-  }, [cancelOwnPrime]);
+
+    if (session.draining) return;
+    // Mark draining BEFORE calling stopListening because engines emit
+    // onListeningChange(false) before delivering trailing final results.
+    session.draining = true;
+    resetUiStatus();
+    Promise.resolve(VoiceInput.stopListening({ abort: false }))
+      .catch(() => undefined)
+      .finally(() => {
+        if (activeSessionRef.current?.token === session.token) {
+          finalizeSessionOnce(session);
+        }
+      });
+  }, [cancelOwnPrime, finalizeSessionOnce, resetUiStatus]);
 
   const startDictationForTarget = useCallback((target: EditableVoiceControl) => {
-    if (!target.isConnected || !isEligibleGlobalInlineVoiceTarget(target)) return;
-    if (isVoiceOverlayPresent() || !VoiceInput.isAvailable()) return;
-    if (owningSessionRef.current) return;
+    if (!target.isConnected || !isEligibleGlobalInlineVoiceTarget(target)) {
+      cancelOwnPrime();
+      return;
+    }
+    if (isVoiceOverlayPresent() || !VoiceInput.isAvailable()) {
+      cancelOwnPrime();
+      return;
+    }
+    if (activeSessionRef.current !== null) {
+      cancelOwnPrime();
+      return;
+    }
 
-    const wasPrimedBySelf = primedBySelfRef.current;
-    primedBySelfRef.current = false;
+    clearPrimeTimer();
+    const ownPrime = gesturePrimeRef.current;
+    const adoptingOwnPrime = Boolean(ownPrime && ownPrime.target === target);
+    if (ownPrime && !adoptingOwnPrime) {
+      cancelOwnPrime();
+    } else {
+      gesturePrimeRef.current = null;
+    }
 
-    if (!wasPrimedBySelf && VoiceInput.hasActiveVoiceSession()) {
+    if (!adoptingOwnPrime && VoiceInput.hasActiveVoiceSession()) {
       return;
     }
 
@@ -179,138 +277,125 @@ export function GlobalInlineVoiceController() {
     setErrorText(null);
 
     const token = ++sessionTokenRef.current;
-    owningSessionRef.current = true;
-    sessionTargetRef.current = target;
-    snapshotRef.current = captureInlineVoiceSnapshot(target);
-    insertedAnyRef.current = false;
-    dispatchedChangeRef.current = false;
+    const session: ActiveInlineVoiceSession = {
+      token,
+      target,
+      snapshot: captureInlineVoiceSnapshot(target),
+      draining: false,
+      insertedAny: false,
+      lastEmittedValue: null,
+      lastDispatchedChangeValue: null,
+      abortedByExternalEdit: false,
+    };
+    activeSessionRef.current = session;
     setStatus('starting');
     setLevel(0);
 
     void VoiceInput.startListening(
       (text, isFinal) => {
-        if (sessionTokenRef.current !== token) return;
-        const currentTarget = sessionTargetRef.current;
-        const snap = snapshotRef.current;
-        if (!currentTarget || !snap || !currentTarget.isConnected) {
+        if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+        const result = applyInlineVoiceTextToControl(session.target, session.snapshot, text, {
+          mode: 'cumulative',
+          isFinal,
+          dispatchChange: false,
+        });
+
+        if (result.status === 'aborted_external_edit' || result.status === 'aborted_target') {
+          session.abortedByExternalEdit = true;
           stopOwnedSession({ abort: true, invalidateToken: true });
           return;
         }
-        const result = applyInlineVoiceTextToControl(currentTarget, snap, text, {
-          isFinal,
-          dispatchChange: isFinal && Boolean(text),
-        });
-        snapshotRef.current = {
-          prefix: snap.prefix,
-          suffix: snap.suffix,
+
+        session.snapshot = {
+          ...session.snapshot,
           committed: result.nextCommitted,
+          lastWrittenValue: result.lastWrittenValue,
+          hasWritten: result.hasWritten,
         };
-        if (result.insertedText) {
-          insertedAnyRef.current = true;
-        }
-        if (isFinal && text) {
-          dispatchedChangeRef.current = true;
+
+        if (result.status === 'applied') {
+          session.insertedAny = true;
+          session.lastEmittedValue = result.nextValue;
+          if (isFinal && result.nextValue !== session.lastDispatchedChangeValue) {
+            session.lastDispatchedChangeValue = result.nextValue;
+            dispatchInlineVoiceChange(session.target);
+          }
+        } else if (result.status === 'restored_empty') {
+          session.insertedAny = false;
+          session.lastEmittedValue = null;
         }
       },
       (listening) => {
-        if (sessionTokenRef.current !== token) return;
-        if (!mountedRef.current) return;
+        if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
         if (listening) {
-          setStatus('listening');
+          if (!session.draining && mountedRef.current) {
+            setStatus('listening');
+          }
           return;
         }
-        // Session ended naturally or after stopListening drained finals.
-        const prevTarget = sessionTargetRef.current;
-        const hadInsertion = insertedAnyRef.current;
-        const alreadyChanged = dispatchedChangeRef.current;
-        owningSessionRef.current = false;
-        sessionTargetRef.current = null;
-        snapshotRef.current = null;
-        insertedAnyRef.current = false;
-        dispatchedChangeRef.current = false;
-        setStatus('idle');
-        setLevel(0);
-        setModelLoading(false);
-        if (prevTarget && prevTarget.isConnected && hadInsertion && !alreadyChanged) {
-          dispatchInlineVoiceChange(prevTarget);
+        resetUiStatus();
+        // While draining an explicit stopListening({ abort: false }), keep the
+        // session target & snapshot alive until stopListening's promise settles
+        // so trailing finals delivered after `false` still land in the control.
+        if (!session.draining) {
+          finalizeSessionOnce(session);
         }
       },
       (rawError) => {
-        if (sessionTokenRef.current !== token) return;
-        owningSessionRef.current = false;
-        sessionTargetRef.current = null;
-        snapshotRef.current = null;
-        insertedAnyRef.current = false;
-        dispatchedChangeRef.current = false;
-        if (mountedRef.current) {
-          setStatus('idle');
-          setLevel(0);
-          setModelLoading(false);
-        }
+        if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+        activeSessionRef.current = null;
+        resetUiStatus();
         showError(formatVoiceError(rawError, tRef.current));
       },
       {
-        rejectIfBusy: !wasPrimedBySelf,
+        rejectIfBusy: !adoptingOwnPrime,
         onBusy: () => {
-          if (sessionTokenRef.current !== token) return;
-          owningSessionRef.current = false;
-          sessionTargetRef.current = null;
-          snapshotRef.current = null;
-          if (mountedRef.current) {
-            setStatus('idle');
-            setLevel(0);
-          }
+          if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+          activeSessionRef.current = null;
+          resetUiStatus();
         },
         onLevel: (nextLevel) => {
-          if (sessionTokenRef.current !== token || !mountedRef.current) return;
-          setLevel(Math.max(0, Math.min(1, nextLevel)));
+          if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining) return;
+          if (mountedRef.current) setLevel(Math.max(0, Math.min(1, nextLevel)));
         },
         onModelLoading: (loading) => {
-          if (sessionTokenRef.current !== token || !mountedRef.current) return;
-          setModelLoading(Boolean(loading));
+          if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining) return;
+          if (mountedRef.current) setModelLoading(Boolean(loading));
         },
       },
     ).then((started) => {
-      if (started || sessionTokenRef.current !== token) return;
-      owningSessionRef.current = false;
-      sessionTargetRef.current = null;
-      snapshotRef.current = null;
-      if (mountedRef.current) {
-        setStatus('idle');
-        setLevel(0);
-        setModelLoading(false);
-      }
+      if (started || sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+      activeSessionRef.current = null;
+      resetUiStatus();
     }).catch((err) => {
-      if (sessionTokenRef.current !== token) return;
-      owningSessionRef.current = false;
-      sessionTargetRef.current = null;
-      snapshotRef.current = null;
-      if (mountedRef.current) {
-        setStatus('idle');
-        setLevel(0);
-        setModelLoading(false);
-      }
+      if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+      activeSessionRef.current = null;
+      resetUiStatus();
       const msg = err instanceof Error && err.message ? err.message : String(err);
       showError(formatVoiceError(msg, tRef.current));
     });
-  }, [clearErrorTimer, showError, stopOwnedSession]);
+  }, [cancelOwnPrime, clearErrorTimer, clearPrimeTimer, finalizeSessionOnce, resetUiStatus, showError, stopOwnedSession]);
 
   const measureNow = useCallback(() => {
     const el = activeTargetRef.current;
     if (!el) return;
     if (!el.isConnected) {
-      if (owningSessionRef.current && sessionTargetRef.current === el) {
+      cancelOwnPrime();
+      if (activeSessionRef.current && activeSessionRef.current.target === el) {
         stopOwnedSession({ abort: true, invalidateToken: true });
       }
       setActiveTarget(null);
       setAnchor(null);
       return;
     }
-    if (isVoiceOverlayPresent() && owningSessionRef.current) {
-      stopOwnedSession({ abort: false });
+    if (isVoiceOverlayPresent()) {
+      cancelOwnPrime();
+      if (activeSessionRef.current && !activeSessionRef.current.draining) {
+        stopOwnedSession({ abort: false });
+      }
     }
     setAnchor(computeAnchorRect(el));
-  }, [stopOwnedSession]);
+  }, [cancelOwnPrime, stopOwnedSession]);
 
   const scheduleMeasure = useCallback(() => {
     if (rafRef.current !== null) return;
@@ -336,7 +421,8 @@ export function GlobalInlineVoiceController() {
         ) {
           return;
         }
-        if (owningSessionRef.current) {
+        cancelOwnPrime();
+        if (activeSessionRef.current && !activeSessionRef.current.draining) {
           stopOwnedSession({ abort: false });
         }
         suppressedAutoFocusTargetRef.current = null;
@@ -348,7 +434,14 @@ export function GlobalInlineVoiceController() {
       if (target !== suppressedAutoFocusTargetRef.current) {
         suppressedAutoFocusTargetRef.current = null;
       }
-      if (owningSessionRef.current && sessionTargetRef.current !== target) {
+      if (gesturePrimeRef.current && gesturePrimeRef.current.target !== target) {
+        cancelOwnPrime();
+      }
+      if (
+        activeSessionRef.current
+        && activeSessionRef.current.target !== target
+        && !activeSessionRef.current.draining
+      ) {
         stopOwnedSession({ abort: false });
       }
       setErrorText(null);
@@ -365,11 +458,12 @@ export function GlobalInlineVoiceController() {
         rafRef.current = null;
       }
       clearErrorTimer();
+      cancelOwnPrime();
       stopOwnedSession({ abort: true, invalidateToken: true });
     };
-  }, [clearErrorTimer, stopOwnedSession]);
+  }, [cancelOwnPrime, clearErrorTimer, stopOwnedSession]);
 
-  // Active-only listeners: focusout, Escape, form submit, scroll, resize, visualViewport, ResizeObserver.
+  // Active-only listeners: focusout, Escape, submit, visibilitychange, scroll, resize, visualViewport, UI_SCALE_EVENT, ResizeObserver, and scoped MutationObserver for .voice-overlay / target removal.
   useEffect(() => {
     if (!activeTarget) return;
 
@@ -378,7 +472,8 @@ export function GlobalInlineVoiceController() {
       if (related && (related === activeTarget || related.closest?.('[data-global-inline-voice="true"]'))) {
         return;
       }
-      if (owningSessionRef.current) {
+      cancelOwnPrime();
+      if (activeSessionRef.current && !activeSessionRef.current.draining) {
         stopOwnedSession({ abort: false });
       }
       suppressedAutoFocusTargetRef.current = null;
@@ -388,7 +483,11 @@ export function GlobalInlineVoiceController() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || !owningSessionRef.current) return;
+      if (e.key !== 'Escape') return;
+      if (gesturePrimeRef.current) {
+        cancelOwnPrime();
+      }
+      if (!activeSessionRef.current || activeSessionRef.current.draining) return;
       e.preventDefault();
       e.stopPropagation();
       suppressedAutoFocusTargetRef.current = activeTarget;
@@ -396,19 +495,30 @@ export function GlobalInlineVoiceController() {
     };
 
     const onSubmit = (e: Event) => {
-      if (!owningSessionRef.current) return;
+      cancelOwnPrime();
+      const session = activeSessionRef.current;
+      if (!session || session.draining) return;
       const form = e.target as HTMLFormElement | null;
-      if (!form || !sessionTargetRef.current) return;
-      if (typeof form.contains === 'function' && form.contains(sessionTargetRef.current)) {
+      if (form && typeof form.contains === 'function' && form.contains(session.target)) {
         stopOwnedSession({ abort: false });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        cancelOwnPrime();
+      } else {
+        scheduleMeasure();
       }
     };
 
     document.addEventListener('focusout', onFocusOut, true);
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('submit', onSubmit, true);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     document.addEventListener('scroll', scheduleMeasure, true);
     window.addEventListener('resize', scheduleMeasure);
+    window.addEventListener(UI_SCALE_EVENT, scheduleMeasure);
     const vv = window.visualViewport;
     vv?.addEventListener('resize', scheduleMeasure);
     vv?.addEventListener('scroll', scheduleMeasure);
@@ -419,17 +529,57 @@ export function GlobalInlineVoiceController() {
       ro.observe(activeTarget);
     }
 
+    let mo: MutationObserver | null = null;
+    if (typeof MutationObserver === 'function' && document.body) {
+      mo = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.type === 'attributes') {
+            const hadOverlay = classStringHasToken(m.oldValue, 'voice-overlay');
+            const hasOverlay = m.target instanceof Element && m.target.classList.contains('voice-overlay');
+            if (hadOverlay !== hasOverlay) {
+              measureNow();
+              return;
+            }
+            continue;
+          }
+          for (const node of m.addedNodes) {
+            if (nodeContainsVoiceOverlay(node)) {
+              // React immediately without waiting for scroll/blur so inline recording stops cleanly.
+              measureNow();
+              return;
+            }
+          }
+          for (const node of m.removedNodes) {
+            if (nodeContainsVoiceOverlay(node) || node === activeTarget || (node instanceof Element && node.contains(activeTarget))) {
+              measureNow();
+              return;
+            }
+          }
+        }
+      });
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class'],
+        attributeOldValue: true,
+      });
+    }
+
     return () => {
       document.removeEventListener('focusout', onFocusOut, true);
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('submit', onSubmit, true);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       document.removeEventListener('scroll', scheduleMeasure, true);
       window.removeEventListener('resize', scheduleMeasure);
+      window.removeEventListener(UI_SCALE_EVENT, scheduleMeasure);
       vv?.removeEventListener('resize', scheduleMeasure);
       vv?.removeEventListener('scroll', scheduleMeasure);
       ro?.disconnect();
+      mo?.disconnect();
     };
-  }, [activeTarget, scheduleMeasure, stopOwnedSession]);
+  }, [activeTarget, cancelOwnPrime, measureNow, scheduleMeasure, stopOwnedSession]);
 
   // Auto-dictate on focus applies strictly to <textarea>, never single-line <input>,
   // and never restarts after manual stop during the same focus cycle.
@@ -438,40 +588,73 @@ export function GlobalInlineVoiceController() {
     if (!(activeTarget instanceof HTMLTextAreaElement)) return;
     if (!anchor) return;
     if (suppressedAutoFocusTargetRef.current === activeTarget) return;
-    if (owningSessionRef.current || VoiceInput.hasActiveVoiceSession()) return;
+    if (activeSessionRef.current !== null || VoiceInput.hasActiveVoiceSession()) return;
     if (isVoiceOverlayPresent() || !VoiceInput.isAvailable()) return;
     startDictationForTarget(activeTarget);
   }, [activeTarget, anchor, autoDictateEnabled, startDictationForTarget]);
 
   const handlePointerDown = useCallback((e: Event) => {
     e.preventDefault();
+    const target = activeTargetRef.current;
+    if (!target || !target.isConnected || isVoiceOverlayPresent()) return;
     if (
-      !owningSessionRef.current
+      activeSessionRef.current === null
+      && !gesturePrimeRef.current
       && !VoiceInput.hasActiveVoiceSession()
       && VoiceInput.needsPointerDownGesturePrime()
     ) {
       if (VoiceInput.primeVoiceGesture({ deferAudioPause: false, projectKey: null })) {
-        primedBySelfRef.current = true;
+        clearPrimeTimer();
+        gesturePrimeRef.current = {
+          id: ++primeSeqRef.current,
+          target,
+          pointerId: 'pointerId' in e && typeof (e as PointerEvent).pointerId === 'number'
+            ? (e as PointerEvent).pointerId
+            : null,
+        };
       }
     }
-  }, []);
+  }, [clearPrimeTimer]);
+
+  const handlePointerCancel = useCallback(() => {
+    cancelOwnPrime();
+  }, [cancelOwnPrime]);
+
+  const handlePointerUp = useCallback(() => {
+    const prime = gesturePrimeRef.current;
+    if (!prime) return;
+    // Release the mic automatically if no click arrives to adopt this gesture prime.
+    clearPrimeTimer();
+    const primeId = prime.id;
+    primeTimerRef.current = setTimeout(() => {
+      primeTimerRef.current = null;
+      if (gesturePrimeRef.current?.id === primeId) {
+        cancelOwnPrime();
+      }
+    }, PRIME_ADOPT_TIMEOUT_MS);
+  }, [cancelOwnPrime, clearPrimeTimer]);
 
   const handleMouseDown = useCallback((e: Event) => {
     e.preventDefault();
   }, []);
 
-  // Attach native lowercase pointerdown/mousedown listeners so preventDefault()
-  // reliably blocks blur & soft-keyboard collapse across all WebViews and jsdom.
+  // Attach native lowercase pointer/mouse listeners so preventDefault() and
+  // gesture-prime cleanup work identically across real WebViews and jsdom.
   useEffect(() => {
     const btn = btnRef.current;
     if (!btn) return;
     btn.addEventListener('pointerdown', handlePointerDown);
     btn.addEventListener('mousedown', handleMouseDown);
+    // Listen on window for cancel/up so dragging off the button still releases our prime.
+    window.addEventListener('pointercancel', handlePointerCancel);
+    window.addEventListener('pointerup', handlePointerUp);
     return () => {
       btn.removeEventListener('pointerdown', handlePointerDown);
       btn.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      window.removeEventListener('pointerup', handlePointerUp);
     };
-  }, [anchor, handleMouseDown, handlePointerDown]);
+  }, [anchor, handleMouseDown, handlePointerCancel, handlePointerDown, handlePointerUp]);
 
   const handleClick = (e: MouseEvent) => {
     e.preventDefault();
@@ -481,9 +664,12 @@ export function GlobalInlineVoiceController() {
       cancelOwnPrime();
       return;
     }
-    if (owningSessionRef.current) {
-      suppressedAutoFocusTargetRef.current = target;
-      stopOwnedSession({ abort: false });
+    const current = activeSessionRef.current;
+    if (current) {
+      if (!current.draining) {
+        suppressedAutoFocusTargetRef.current = target;
+        stopOwnedSession({ abort: false });
+      }
       return;
     }
     suppressedAutoFocusTargetRef.current = null;

@@ -1,5 +1,7 @@
 export type EditableVoiceControl = HTMLInputElement | HTMLTextAreaElement;
 
+export type InlineVoiceTranscriptMode = 'cumulative' | 'incremental';
+
 const ALLOWED_INPUT_TYPES = new Set(['', 'text', 'search']);
 
 const EXCLUDED_ANCESTOR_SELECTOR = [
@@ -11,20 +13,44 @@ const EXCLUDED_ANCESTOR_SELECTOR = [
 ].join(', ');
 
 export interface InlineVoiceSnapshot {
+  initialValue: string;
+  selectionStart: number;
+  selectionEnd: number;
   prefix: string;
   suffix: string;
   committed: string;
+  lastWrittenValue: string;
+  hasWritten: boolean;
 }
 
 export interface ApplyInlineVoiceOptions {
+  /**
+   * Explicit transcript contract:
+   * - `'cumulative'` (default, matching `VoiceInput`): replaces the current
+   *   dictation span with the full session transcript (safe for prefix recovery,
+   *   shorter revisions, and repeated finals).
+   * - `'incremental'`: appends per-utterance segments after `snapshot.committed`.
+   */
+  mode?: InlineVoiceTranscriptMode;
   isFinal?: boolean;
   dispatchChange?: boolean;
 }
 
+export type ApplyInlineVoiceStatus =
+  | 'applied'
+  | 'ignored_empty'
+  | 'restored_empty'
+  | 'aborted_target'
+  | 'aborted_external_edit';
+
 export interface ApplyInlineVoiceResult {
+  status: ApplyInlineVoiceStatus;
   nextValue: string;
   nextCommitted: string;
   insertedText: string;
+  lastWrittenValue: string;
+  hasWritten: boolean;
+  dispatchedChange: boolean;
 }
 
 /**
@@ -60,8 +86,9 @@ export function isEligibleGlobalInlineVoiceTarget(
 }
 
 /**
- * Snapshot prefix/suffix text around the current selection so streaming voice
- * transcripts can be inserted in the middle of existing content without loss.
+ * Snapshot initial text, selection, and prefix/suffix around the active
+ * selection so streaming voice transcripts can replace only our dictation
+ * range without losing surrounding text or overwriting external edits.
  */
 export function captureInlineVoiceSnapshot(el: EditableVoiceControl): InlineVoiceSnapshot {
   const value = el.value ?? '';
@@ -77,9 +104,14 @@ export function captureInlineVoiceSnapshot(el: EditableVoiceControl): InlineVoic
   const safeStart = Math.max(0, Math.min(value.length, Math.min(start, end)));
   const safeEnd = Math.max(safeStart, Math.min(value.length, Math.max(start, end)));
   return {
+    initialValue: value,
+    selectionStart: safeStart,
+    selectionEnd: safeEnd,
     prefix: value.slice(0, safeStart),
     suffix: value.slice(safeEnd),
     committed: '',
+    lastWrittenValue: value,
+    hasWritten: false,
   };
 }
 
@@ -94,6 +126,27 @@ function resolveNativeValueSetter(el: EditableVoiceControl): ((value: string) =>
   return typeof descriptor?.set === 'function'
     ? (value: string) => descriptor.set!.call(el, value)
     : null;
+}
+
+function writeControlValue(
+  el: EditableVoiceControl,
+  nextValue: string,
+  selStart: number,
+  selEnd: number,
+): void {
+  const nativeSetter = resolveNativeValueSetter(el);
+  if (nativeSetter) {
+    nativeSetter(nextValue);
+  } else {
+    el.value = nextValue;
+  }
+  try {
+    if (typeof el.setSelectionRange === 'function') {
+      el.setSelectionRange(selStart, selEnd);
+    }
+  } catch {
+    // Ignore selection errors on restricted input types.
+  }
 }
 
 function dispatchInputEvent(el: EditableVoiceControl, data: string): void {
@@ -118,9 +171,11 @@ export function dispatchInlineVoiceChange(el: EditableVoiceControl): void {
 }
 
 /**
- * Merge a streaming transcript segment (supporting both cumulative and
- * per-utterance incremental engines) into the target control via native value
- * setter so Preact controlled inputs/textareas stay fully synchronized.
+ * Apply a voice transcript update into `el` strictly within the captured
+ * dictation span. Uses explicit `mode` (`'cumulative'` by default for
+ * `VoiceInput`, `'incremental'` for per-segment engines), preserves original
+ * selection on empty transcripts, and aborts safely if the control became
+ * ineligible or was modified externally since our last write.
  */
 export function applyInlineVoiceTextToControl(
   el: EditableVoiceControl,
@@ -128,43 +183,89 @@ export function applyInlineVoiceTextToControl(
   segmentText: string,
   options: ApplyInlineVoiceOptions = {},
 ): ApplyInlineVoiceResult {
+  const mode: InlineVoiceTranscriptMode = options.mode ?? 'cumulative';
+  const currentValue = el.value ?? '';
+
+  if (!isEligibleGlobalInlineVoiceTarget(el)) {
+    return {
+      status: 'aborted_target',
+      nextValue: currentValue,
+      nextCommitted: snapshot.committed,
+      insertedText: '',
+      lastWrittenValue: snapshot.lastWrittenValue,
+      hasWritten: snapshot.hasWritten,
+      dispatchedChange: false,
+    };
+  }
+
+  if (currentValue !== snapshot.lastWrittenValue) {
+    return {
+      status: 'aborted_external_edit',
+      nextValue: currentValue,
+      nextCommitted: snapshot.committed,
+      insertedText: '',
+      lastWrittenValue: snapshot.lastWrittenValue,
+      hasWritten: snapshot.hasWritten,
+      dispatchedChange: false,
+    };
+  }
+
   const rawSegment = segmentText ?? '';
-  let insertedText: string;
-  if (!snapshot.committed) {
-    insertedText = rawSegment;
-  } else if (!rawSegment) {
-    insertedText = snapshot.committed;
-  } else if (rawSegment.startsWith(snapshot.committed)) {
-    insertedText = rawSegment;
-  } else {
-    insertedText = snapshot.committed + rawSegment;
+  const insertedText = mode === 'incremental'
+    ? snapshot.committed + rawSegment
+    : rawSegment;
+
+  // Empty transcript handling: never delete the user's selected text when nothing was recognized.
+  if (!insertedText) {
+    if (!snapshot.hasWritten) {
+      return {
+        status: 'ignored_empty',
+        nextValue: snapshot.initialValue,
+        nextCommitted: snapshot.committed,
+        insertedText: '',
+        lastWrittenValue: snapshot.lastWrittenValue,
+        hasWritten: false,
+        dispatchedChange: false,
+      };
+    }
+    writeControlValue(el, snapshot.initialValue, snapshot.selectionStart, snapshot.selectionEnd);
+    dispatchInputEvent(el, '');
+    const dispatchedChange = Boolean(options.dispatchChange);
+    if (dispatchedChange) {
+      dispatchInlineVoiceChange(el);
+    }
+    return {
+      status: 'restored_empty',
+      nextValue: snapshot.initialValue,
+      nextCommitted: '',
+      insertedText: '',
+      lastWrittenValue: snapshot.initialValue,
+      hasWritten: false,
+      dispatchedChange,
+    };
   }
 
   const nextValue = snapshot.prefix + insertedText + snapshot.suffix;
-  const nativeSetter = resolveNativeValueSetter(el);
-  if (nativeSetter) {
-    nativeSetter(nextValue);
-  } else {
-    el.value = nextValue;
-  }
-
   const caret = snapshot.prefix.length + insertedText.length;
-  try {
-    if (typeof el.setSelectionRange === 'function') {
-      el.setSelectionRange(caret, caret);
-    }
-  } catch {
-    // Ignore selection errors on restricted input types.
-  }
-
+  writeControlValue(el, nextValue, caret, caret);
   dispatchInputEvent(el, rawSegment);
-  if (options.dispatchChange) {
+
+  const dispatchedChange = Boolean(options.dispatchChange);
+  if (dispatchedChange) {
     dispatchInlineVoiceChange(el);
   }
 
-  const nextCommitted = options.isFinal && rawSegment
-    ? insertedText
-    : snapshot.committed;
+  const nextCommitted = mode === 'incremental'
+    ? (options.isFinal && rawSegment ? insertedText : snapshot.committed)
+    : (options.isFinal ? insertedText : snapshot.committed);
 
-  return { nextValue, nextCommitted, insertedText };
+  return {
+    status: 'applied',
+    nextValue,
+    nextCommitted,
+    insertedText,
+    lastWrittenValue: nextValue,
+    hasWritten: true,
+    dispatchedChange,
+  };
 }
