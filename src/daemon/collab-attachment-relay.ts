@@ -233,14 +233,28 @@ export async function relayMessageAttachmentsToServer(
   const candidateIndexByKey = new Map<string, number>();
   const refToCandidateIndex = new Map<number, number>();
   const preFailedByKey = new Map<string, CollabFailedAttachment>();
+  const explicitFileSet = new Set(rawFiles);
+  // Track ambiguous spans whose exact full rawPath matches an explicit `files[]`
+  // entry so we can transfer that trusted full path via a paren-safe alias and
+  // rewrite the tag cleanly without ever touching a shorter prefix file.
+  const matchedAmbiguousSpans: Array<{ span: TaggedAttachmentReference; refIdx: number }> = [];
+  const allRewriteSpans: TaggedAttachmentReference[] = [...allRefs];
 
   for (const badRef of localUnclosed) {
     const trimmed = badRef.rawPath.trim();
-    const key = `unclosed:${trimmed}`;
+    if (badRef.reason === 'ambiguous' && explicitFileSet.has(trimmed)) {
+      const refIdx = allRewriteSpans.length;
+      allRewriteSpans.push(badRef);
+      matchedAmbiguousSpans.push({ span: badRef, refIdx });
+      continue;
+    }
+    const key = `${badRef.reason ?? 'unclosed'}:${trimmed}`;
     if (!preFailedByKey.has(key)) {
       preFailedByKey.set(key, {
         sourcePath: trimmed,
-        reason: 'unbalanced_attachment_reference',
+        reason: badRef.reason === 'ambiguous'
+          ? 'ambiguous_attachment_reference'
+          : 'unbalanced_attachment_reference',
       });
     }
   }
@@ -303,6 +317,9 @@ export async function relayMessageAttachmentsToServer(
 
   for (const { ref, idx } of localRefs) {
     await validateAndRegister(ref.rawPath, idx);
+  }
+  for (const { span, refIdx } of matchedAmbiguousSpans) {
+    await validateAndRegister(span.rawPath, refIdx);
   }
   for (const filePath of rawFiles) {
     await validateAndRegister(filePath, null);
@@ -432,13 +449,15 @@ export async function relayMessageAttachmentsToServer(
   }
 
   let rewrittenMessage = input.message;
-  if (remotePathByCandidateIndex.size > 0 && allRefs.length > 0) {
+  if (remotePathByCandidateIndex.size > 0 && allRewriteSpans.length > 0) {
+    const orderedSpans = allRewriteSpans
+      .map((ref, spanIdx) => ({ ref, spanIdx }))
+      .sort((a, b) => a.ref.start - b.ref.start);
     let rebuilt = '';
     let cursor = 0;
-    for (let i = 0; i < allRefs.length; i += 1) {
-      const ref = allRefs[i]!;
+    for (const { ref, spanIdx } of orderedSpans) {
       rebuilt += input.message.slice(cursor, ref.start);
-      const candidateIdx = refToCandidateIndex.get(i);
+      const candidateIdx = refToCandidateIndex.get(spanIdx);
       const remotePath = candidateIdx !== undefined ? remotePathByCandidateIndex.get(candidateIdx) : undefined;
       if (remotePath) {
         rebuilt += `#${ref.sequence}:(${remotePath})`;

@@ -347,6 +347,84 @@ describe('collab-attachment-relay', () => {
     expect(badRemoteRes.message).toBe(`Look #1:(${parenFile})`);
   });
 
+  it('counterexample (P0 #1 round 2): rejects stray right-paren filenames instead of uploading an existing short prefix, and accepts exact explicit files[]', async () => {
+    const dir = makeTempDir('collab-relay-stray-rparen-');
+    const shortPrefixFile = join(dir, 'shot');
+    const strayFile = join(dir, 'shot)1.png');
+    const dotFile = join(dir, 'shot).png');
+    const normalFile = join(dir, 'normal.png');
+    writeFileSync(shortPrefixFile, 'WRONG-SHORT-PREFIX');
+    writeFileSync(strayFile, 'REAL-STRAY-RPAREN');
+    writeFileSync(dotFile, 'REAL-DOT-RPAREN');
+    writeFileSync(normalFile, 'NORMAL');
+
+    // Scanner keeps normal adjacent tags, prose punctuation, and outer prose parens intact.
+    const normalScan = scanTaggedAttachmentReferences(
+      `(see #1:(${normalFile})) #2:(${normalFile}), #3:(${normalFile})! #4:(${normalFile}). (note)`,
+    );
+    expect(normalScan.unclosed).toEqual([]);
+    expect(normalScan.refs).toHaveLength(4);
+    expect(normalScan.refs.every((r) => r.rawPath === normalFile)).toBe(true);
+
+    // Stray `)` followed by continuation chars is flagged ambiguous (both standalone and wrapped in prose parens).
+    const ambigScan = scanTaggedAttachmentReferences(
+      `A #1:(${strayFile}) B #2:(${dotFile}) C (see #3:(${strayFile}))`,
+    );
+    expect(ambigScan.refs).toEqual([]);
+    expect(ambigScan.unclosed.map((u) => ({ seq: u.sequence, rawPath: u.rawPath, reason: u.reason }))).toEqual([
+      { seq: 1, rawPath: strayFile, reason: 'ambiguous' },
+      { seq: 2, rawPath: dotFile, reason: 'ambiguous' },
+      { seq: 3, rawPath: strayFile, reason: 'ambiguous' },
+    ]);
+
+    // Without explicit files[], MUST NOT upload existing `shot` prefix; preserves text verbatim and reports failure.
+    const sendNoFiles = vi.fn();
+    const resNoFiles = await relayMessageAttachmentsToServer({
+      message: `Check #1:(${strayFile}) and #2:(${dotFile})`,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: sendNoFiles,
+    });
+    expect(sendNoFiles).not.toHaveBeenCalled();
+    expect(resNoFiles.relayed).toEqual([]);
+    expect(resNoFiles.failed).toEqual([
+      { sourcePath: strayFile, reason: 'ambiguous_attachment_reference' },
+      { sourcePath: dotFile, reason: 'ambiguous_attachment_reference' },
+    ]);
+    expect(resNoFiles.message).toBe(`Check #1:(${strayFile}) and #2:(${dotFile})`);
+
+    // With explicit files[] giving the exact full path `shot)1.png`, transfers the REAL file via paren-safe alias
+    // (never `shot`), cleans up temp alias, and rewrites `#1:(...)` to the paren-free remotePath.
+    const transferredContents: string[] = [];
+    const transferredPaths: string[] = [];
+    const sendWithExplicit = vi.fn(async (transferPath: string) => {
+      const name = transferPath.split('/').pop()!;
+      expect(name).not.toMatch(/[()]/);
+      transferredPaths.push(transferPath);
+      transferredContents.push(readFileSync(transferPath, 'utf8'));
+      return {
+        remotePath: `/remote/.imcodes/uploads/att/${name}`,
+        attachmentId: name,
+        size: 17,
+        transport: 'direct',
+      };
+    });
+    const resWithExplicit = await relayMessageAttachmentsToServer({
+      message: `Check #1:(${strayFile})`,
+      files: [strayFile],
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: sendWithExplicit,
+    });
+    expect(sendWithExplicit).toHaveBeenCalledTimes(1);
+    expect(transferredContents).toEqual(['REAL-STRAY-RPAREN']);
+    expect(existsSync(transferredPaths[0]!)).toBe(false);
+    expect(resWithExplicit.failed).toEqual([]);
+    expect(resWithExplicit.relayed).toHaveLength(1);
+    expect(resWithExplicit.relayed[0]?.sourcePath).toBe(strayFile);
+    expect(resWithExplicit.message).toBe(`Check #1:(${resWithExplicit.relayed[0]!.remotePath})`);
+  });
+
   it('retries sendFileToMachine once when confirmed 403 authority invalidation refreshes the token', async () => {
     const dir = makeTempDir('collab-relay-auth-retry-');
     const f1 = join(dir, 'img.png');
