@@ -1884,15 +1884,16 @@ export function isGraduatableEmbeddedSession(
 }
 
 /** Compare completeness of two copies of the same session ID.
- *  Message count strictly outranks metadata timestamps so a metadata touch
- *  never overrides a store holding additional conversation turns. */
+ *  Ordering: (1) `messageCount` strictly outranks timestamps, (2) `latestMessageTime`
+ *  (actual conversation activity) outranks metadata touches, (3) `timeUpdated` breaks
+ *  ties when sessions are empty or have equal latest message timestamps. */
 export function compareOpenCodeSessionSnapshots(
   a: Pick<OpenCodeSqliteSessionSnapshot, 'messageCount' | 'timeUpdated' | 'latestMessageTime'>,
   b: Pick<OpenCodeSqliteSessionSnapshot, 'messageCount' | 'timeUpdated' | 'latestMessageTime'>,
 ): number {
   if (a.messageCount !== b.messageCount) return a.messageCount - b.messageCount;
-  if (a.timeUpdated !== b.timeUpdated) return a.timeUpdated - b.timeUpdated;
-  return a.latestMessageTime - b.latestMessageTime;
+  if (a.latestMessageTime !== b.latestMessageTime) return a.latestMessageTime - b.latestMessageTime;
+  return a.timeUpdated - b.timeUpdated;
 }
 
 export async function inspectOpenCodeSqliteSessionsDetailed(
@@ -1919,7 +1920,7 @@ export async function inspectOpenCodeSqliteSessionsDetailed(
     }
     let db: import('node:sqlite').DatabaseSync | null = null;
     try {
-      db = new DatabaseSyncCtor(dbFile, { readOnly: true });
+      db = new DatabaseSyncCtor(dbFile, { readOnly: true, timeout: 2000 });
       const tables = new Set(
         (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('session', 'session_v2', 'message', 'session_message')").all() as Array<{ name: string }>)
           .map((t) => t.name),
