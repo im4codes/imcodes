@@ -43,6 +43,8 @@
     "start": "node dist/index.ts",
     "test": "node --max-old-space-size=8192 ./node_modules/vitest/vitest.mjs run",
     "lint:no-sync-context-store": "node scripts/lint-no-sync-context-store.mjs",
+    "lint:max-lines-ratchet": "node scripts/check-max-lines-ratchet.mjs",
+    "lint:max-lines-ratchet:prune": "node scripts/check-max-lines-ratchet.mjs --prune",
     "test:unit": "node --max-old-space-size=8192 ./node_modules/vitest/vitest.mjs run --minWorkers=1 --maxWorkers=3 --project daemon",
     "test:unit:macos": "node scripts/run-vitest-macos.mjs --minWorkers=1 --maxWorkers=2 --project daemon",
     "test:unit:macos:core": "node scripts/run-vitest-macos.mjs --config vitest.macos.config.ts --minWorkers=1 --maxWorkers=2 --project daemon-macos-core",

@@ -37,6 +37,7 @@ jobs:
           cache: 'npm'
       - run: ./scripts/ci-npm-ci.sh .
       - run: npm run lint
+      - run: npm run lint:max-lines-ratchet
 
   # ── Typecheck (daemon + server) ───────────────────────────────────────────
 
