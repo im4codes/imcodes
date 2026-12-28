@@ -23,8 +23,11 @@ vi.mock('../../src/agent/provider-registry.js', () => ({
   getProvider: vi.fn(() => retryProvider),
 }));
 
-vi.mock('../../src/agent/transport-session-runtime.js', () => ({
-  TransportSessionRuntime: class FakeTransportSessionRuntime {
+vi.mock('../../src/agent/transport-session-runtime.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/agent/transport-session-runtime.js')>();
+  return {
+    ...actual,
+    TransportSessionRuntime: class FakeTransportSessionRuntime {
     providerSessionId: string | null = null;
     readonly recipientIdentity: { sessionInstanceId: string; runtimeEpoch: string } | null;
     pendingCount = 0;
@@ -76,7 +79,8 @@ vi.mock('../../src/agent/transport-session-runtime.js', () => ({
       return 'sent';
     }
   },
-}));
+  };
+});
 
 vi.mock('../../src/agent/runtime-context-bootstrap.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/agent/runtime-context-bootstrap.js')>();
