@@ -40,20 +40,25 @@ export function normalizePosixPath(filePath) {
   return String(filePath).replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
 }
 
+/** Normalize a Git repo-relative path without rewriting literal backslashes on POSIX. */
+function normalizeRepoPath(filePath) {
+  return String(filePath).replace(/^(?:\.\/|\/)+/, '');
+}
+
 export function isExcludedPath(filePath) {
-  const rel = normalizePosixPath(filePath);
+  const rel = normalizeRepoPath(filePath);
   if (EXCLUDED_PREFIXES.some((prefix) => rel.startsWith(prefix))) return true;
   return EXCLUDED_SEGMENTS.some((seg) => rel.includes(seg));
 }
 
 export function isSourceFile(filePath) {
-  const rel = normalizePosixPath(filePath);
+  const rel = normalizeRepoPath(filePath);
   if (!rel || isExcludedPath(rel)) return false;
   return SOURCE_EXTENSIONS.has(path.posix.extname(rel).toLowerCase());
 }
 
 export function isTestFile(filePath) {
-  const rel = normalizePosixPath(filePath);
+  const rel = normalizeRepoPath(filePath);
   return /\.(?:test|spec)\.[^/]+$/i.test(rel)
     || /(?:^|\/)(?:test|tests|__tests__)\//.test(rel)
     || /(?:^|\/)tests\.rs$/i.test(rel);
@@ -101,7 +106,7 @@ export function listTrackedFiles(rootDir = DEFAULT_REPO_ROOT) {
   return raw
     .split('\0')
     .filter(Boolean)
-    .map(normalizePosixPath);
+    .map(normalizeRepoPath);
 }
 
 export function readBaseline(baselinePath = DEFAULT_BASELINE_PATH) {
@@ -113,7 +118,7 @@ export function readBaseline(baselinePath = DEFAULT_BASELINE_PATH) {
     if (!Number.isInteger(value) || value <= 0) {
       throw new Error(`Invalid baseline line limit for "${key}": ${String(value)}`);
     }
-    files[normalizePosixPath(key)] = value;
+    files[normalizeRepoPath(key)] = value;
   }
   return { defaultLimits: limits, files: sortObjectKeys(files) };
 }
@@ -135,10 +140,10 @@ export function evaluateMaxLinesRatchet({
   const limits = normalizeLimits(baseline?.defaultLimits);
   const baselineFiles = {};
   for (const [key, val] of Object.entries(baseline?.files ?? {})) {
-    baselineFiles[normalizePosixPath(key)] = val;
+    baselineFiles[normalizeRepoPath(key)] = val;
   }
 
-  const uniqueFiles = [...new Set(files.map(normalizePosixPath))].sort(comparePosixPaths);
+  const uniqueFiles = [...new Set(files.map(normalizeRepoPath))].sort(comparePosixPaths);
   const violations = [];
   const prunable = [];
   const seenOnDisk = new Set();
@@ -229,7 +234,7 @@ export function buildBaseline({
   limits = DEFAULT_LIMITS,
 } = {}) {
   const normalizedLimits = normalizeLimits(limits);
-  const uniqueFiles = [...new Set(files.map(normalizePosixPath))].sort(comparePosixPaths);
+  const uniqueFiles = [...new Set(files.map(normalizeRepoPath))].sort(comparePosixPaths);
   const entries = {};
 
   for (const rel of uniqueFiles) {
@@ -266,7 +271,7 @@ export function pruneBaseline({
   let changed = false;
 
   for (const [rawKey, cap] of Object.entries(currentFiles)) {
-    const rel = normalizePosixPath(rawKey);
+    const rel = normalizeRepoPath(rawKey);
     if (!evaluation.observedCounts.has(rel)) {
       changed = true;
       continue;

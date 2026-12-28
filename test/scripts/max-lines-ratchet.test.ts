@@ -82,6 +82,13 @@ describe('check-max-lines-ratchet', () => {
     expect(isTestFile('src/__tests__/helper.ts')).toBe(true);
     expect(isTestFile('crates/imcodes-edge/src/computer_use/tests.rs')).toBe(true);
     expect(isTestFile('src/daemon/command-handler.ts')).toBe(false);
+
+    // Literal backslashes in Git/POSIX repo paths must NOT be rewritten into separators
+    expect(isExcludedPath('docs\\not-docs.ts')).toBe(false);
+    expect(isExcludedPath('src/a/dist\\not-dist.ts')).toBe(false);
+    expect(isSourceFile('docs\\not-docs.ts')).toBe(true);
+    expect(isTestFile('src/test\\prod.ts')).toBe(false);
+    expect(isTestFile('src/foo\\tests.rs')).toBe(false);
   });
 
   it('enforces default caps of 1500 for production files and 2000 for test files', () => {
@@ -277,6 +284,84 @@ describe('check-max-lines-ratchet', () => {
     expect(newRun.stderr).toContain('NEW_OVER_LIMIT src/new-huge.ts');
     expect(newRun.stderr).toContain('WARN GREW_PAST_BASELINE src/legacy.ts');
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves literal backslashes in POSIX Git paths across CLI check, classification, baseline, and prune',
+    () => {
+      const root = makeTempRepo();
+      const scriptsDir = path.join(root, 'scripts');
+      mkdirSync(scriptsDir, { recursive: true });
+      copyFileSync(
+        path.join(path.dirname(DEFAULT_BASELINE_PATH), 'check-max-lines-ratchet.mjs'),
+        path.join(scriptsDir, 'check-max-lines-ratchet.mjs'),
+      );
+      execFileSync('git', ['init'], { cwd: root });
+
+      const newBackslash = 'src/new\\backslash.ts';
+      const docsPrefixLookalike = 'docs\\not-docs.ts';
+      const testDirLookalike = 'src/test\\prod.ts';
+      const testsRsLookalike = 'src/foo\\tests.rs';
+      const legacyGrown = 'src/legacy\\grown.ts';
+      const legacyShrank = 'src/legacy\\shrank.ts';
+
+      writeLines(root, newBackslash, 1501);
+      writeLines(root, docsPrefixLookalike, 1501);
+      writeLines(root, testDirLookalike, 1501);
+      writeLines(root, testsRsLookalike, 1501);
+      writeLines(root, legacyGrown, 1601);
+      writeLines(root, legacyShrank, 1550);
+
+      const baselinePath = path.join(scriptsDir, 'max-lines-ratchet-baseline.json');
+      writeFileSync(
+        baselinePath,
+        serializeBaseline({
+          defaultLimits: DEFAULT_LIMITS,
+          files: {
+            [legacyGrown]: 1600,
+            [legacyShrank]: 1600,
+          },
+        }),
+        'utf8',
+      );
+      execFileSync('git', ['add', '.'], { cwd: root });
+
+      // CLI default mode must catch all unbaselined literal-backslash files as NEW_OVER_LIMIT (production)
+      // and warn on legacy backslash growth without misclassifying or skipping them.
+      const checkRun = spawnSync(
+        process.execPath,
+        [path.join(scriptsDir, 'check-max-lines-ratchet.mjs')],
+        { cwd: root, encoding: 'utf8' },
+      );
+      expect(checkRun.status).toBe(1);
+      expect(checkRun.stderr).toContain(`NEW_OVER_LIMIT ${newBackslash} (production): 1501 lines > 1500 limit (+1)`);
+      expect(checkRun.stderr).toContain(`NEW_OVER_LIMIT ${docsPrefixLookalike} (production): 1501 lines > 1500 limit (+1)`);
+      expect(checkRun.stderr).toContain(`NEW_OVER_LIMIT ${testDirLookalike} (production): 1501 lines > 1500 limit (+1)`);
+      expect(checkRun.stderr).toContain(`NEW_OVER_LIMIT ${testsRsLookalike} (production): 1501 lines > 1500 limit (+1)`);
+      expect(checkRun.stderr).toContain(`WARN GREW_PAST_BASELINE ${legacyGrown} (production): 1601 lines > 1600 baseline (+1)`);
+      expect(checkRun.stderr).toContain('4 error(s), 1 warning(s) across 7 checked files');
+
+      // buildBaseline preserves literal backslash keys verbatim
+      const generated = buildBaseline({ rootDir: root });
+      expect(generated.files).toEqual({
+        [docsPrefixLookalike]: 1501,
+        [testsRsLookalike]: 1501,
+        [legacyGrown]: 1601,
+        [legacyShrank]: 1550,
+        [newBackslash]: 1501,
+        [testDirLookalike]: 1501,
+      });
+
+      // readBaseline + pruneBaseline preserve literal backslash keys, tighten shrank, never raise grown, never add new
+      const loaded = readBaseline(baselinePath);
+      expect(Object.keys(loaded.files)).toEqual([legacyGrown, legacyShrank]);
+      const pruned = pruneBaseline({ rootDir: root, baseline: loaded });
+      expect(pruned.ok).toBe(false);
+      expect(pruned.nextBaseline.files).toEqual({
+        [legacyGrown]: 1600,
+        [legacyShrank]: 1550,
+      });
+    },
+  );
 
   it('builds a sorted baseline via git ls-files -z including paths with spaces', () => {
     const root = makeTempRepo();
