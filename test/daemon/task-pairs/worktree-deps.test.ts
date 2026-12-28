@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync,
-  realpathSync, rmSync, symlinkSync, writeFileSync,
+  realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -463,5 +463,171 @@ describe('linkSharedWorktreeDependencies', () => {
       linkSharedDeps: async () => { throw new Error('simulated link crash'); },
     });
     expect(second.ok).toBe(true);
+  });
+
+  it('skips symlink creation and rolls back info/exclude when a higher-priority negation rule overrides it', async () => {
+    const base = makeTempDir();
+    const project = join(base, 'project');
+    const wt = join(base, 'wt');
+    mkdirSync(project);
+
+    initRepo(project, {
+      '.gitignore': '!/node_modules\nnode_modules/\n',
+      'package.json': '{"name":"root"}',
+      'package-lock.json': '{"lockfileVersion":3}',
+      'server/package.json': '{"name":"server"}',
+      'server/package-lock.json': '{"lockfileVersion":3}',
+    });
+    writeFakeNodeModules(project, 'root');
+    writeFakeNodeModules(join(project, 'server'), 'server');
+    const excludePath = join(project, '.git', 'info', 'exclude');
+    writeFileSync(excludePath, '# user-line\n', 'utf8');
+
+    const wtReal = addWorktree(project, wt);
+    const res = await linkSharedWorktreeDependencies(project, wtReal);
+
+    expect(res.linked).toEqual(['server']);
+    expect(res.skipped).toEqual([
+      { rel: '.', reason: 'not_ignored', detail: 'negated_by_ignore_rule' },
+    ]);
+    expect(existsSync(join(wtReal, 'node_modules'))).toBe(false);
+    expect(lstatSync(join(wtReal, 'server', 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(git(wtReal, ['status', '--porcelain'])).toBe('');
+
+    const excludeAfter = readFileSync(excludePath, 'utf8');
+    expect(excludeAfter.startsWith('# user-line\n')).toBe(true);
+    expect(excludeAfter).toContain('/server/node_modules');
+    expect(excludeAfter).not.toMatch(/^\/node_modules$/m);
+  });
+
+  it('matches only standalone paired exclude markers, preserves comments containing marker text, and rejects newline paths', async () => {
+    const base = makeTempDir();
+    const project = join(base, 'project');
+    const wt1 = join(base, 'wt1');
+    const wt2 = join(base, 'wt2');
+    mkdirSync(project);
+
+    initRepo(project, {
+      '.gitignore': 'node_modules/\n',
+      'package.json': '{"name":"root"}',
+      'package-lock.json': '{"lockfileVersion":3}',
+      'bad\ndir/package.json': '{"name":"bad"}',
+      'bad\ndir/package-lock.json': '{"lockfileVersion":3}',
+    });
+    writeFakeNodeModules(project, 'root');
+    writeFakeNodeModules(join(project, 'bad\ndir'), 'bad');
+
+    // (a) Comment lines containing marker substrings must survive untouched; newline dir must be rejected.
+    const excludePath = join(project, '.git', 'info', 'exclude');
+    const commentContent = [
+      `# doc note mentioning ${SHARED_WORKTREE_EXCLUDE_BLOCK_START}`,
+      '*.keep-between-comments',
+      `# doc note mentioning ${SHARED_WORKTREE_EXCLUDE_BLOCK_END}`,
+      '',
+    ].join('\n');
+    writeFileSync(excludePath, commentContent, 'utf8');
+
+    const wt1Real = addWorktree(project, wt1);
+    const res1 = await linkSharedWorktreeDependencies(project, wt1Real);
+    expect(res1.linked).toEqual(['.']);
+    expect(res1.skipped).toEqual([{ rel: 'bad\ndir', reason: 'invalid_path' }]);
+    const after1 = readFileSync(excludePath, 'utf8');
+    expect(after1.startsWith(commentContent)).toBe(true);
+    expect(after1).not.toContain('bad\ndir');
+    expect(git(wt1Real, ['status', '--porcelain'])).toBe('');
+
+    // (b) Malformed (unclosed) standalone marker block must fail closed without touching info/exclude.
+    const malformed = `${SHARED_WORKTREE_EXCLUDE_BLOCK_START}\n/stale\n# user line\n`;
+    writeFileSync(excludePath, malformed, 'utf8');
+    const wt2Real = addWorktree(project, wt2);
+    const res2 = await linkSharedWorktreeDependencies(project, wt2Real);
+    expect(res2.linked).toEqual([]);
+    expect(res2.skipped).toEqual(expect.arrayContaining([
+      { rel: '.', reason: 'exclude_failed', detail: 'malformed_exclude_block' },
+    ]));
+    expect(readFileSync(excludePath, 'utf8')).toBe(malformed);
+    expect(existsSync(join(wt2Real, 'node_modules'))).toBe(false);
+  });
+
+  it('never steals an existing exclude lock by age and fails open without modifying info/exclude', async () => {
+    const base = makeTempDir();
+    const project = join(base, 'project');
+    const wt = join(base, 'wt');
+    mkdirSync(project);
+
+    initRepo(project, {
+      '.gitignore': 'node_modules/\n',
+      'package.json': '{"name":"root"}',
+      'package-lock.json': '{"lockfileVersion":3}',
+    });
+    writeFakeNodeModules(project, 'root');
+    const excludePath = join(project, '.git', 'info', 'exclude');
+    const initialExclude = '# held-by-other-writer\n';
+    writeFileSync(excludePath, initialExclude, 'utf8');
+
+    const lockPath = join(project, '.git', 'info', 'exclude.imcodes.lock');
+    const foreignLockBody = JSON.stringify({ pid: 999999, token: 'other-holder-token', at: Date.now() - 3_600_000 });
+    writeFileSync(lockPath, foreignLockBody, 'utf8');
+    const oneHourAgo = new Date(Date.now() - 3_600_000);
+    utimesSync(lockPath, oneHourAgo, oneHourAgo);
+
+    const wtReal = addWorktree(project, wt);
+    const res = await linkSharedWorktreeDependencies(project, wtReal);
+
+    expect(res.linked).toEqual([]);
+    expect(res.skipped).toEqual([{ rel: '.', reason: 'exclude_failed' }]);
+    expect(existsSync(join(wtReal, 'node_modules'))).toBe(false);
+    expect(readFileSync(excludePath, 'utf8')).toBe(initialExclude);
+    // The existing lock file must remain intact and owned by the original holder.
+    expect(existsSync(lockPath)).toBe(true);
+    expect(readFileSync(lockPath, 'utf8')).toBe(foreignLockBody);
+  });
+
+  it('re-verifies source and target parent identity right before symlink to block TOCTOU swaps', async () => {
+    const base = makeTempDir();
+    const project = join(base, 'project');
+    const outside = join(base, 'outside');
+    const wt = join(base, 'wt');
+    mkdirSync(project);
+    mkdirSync(outside);
+
+    initRepo(project, {
+      '.gitignore': 'node_modules\n',
+      'web/package.json': '{"name":"web"}',
+      'web/package-lock.json': '{"lockfileVersion":3}',
+      'server/package.json': '{"name":"server"}',
+      'server/package-lock.json': '{"lockfileVersion":3}',
+    });
+    writeFakeNodeModules(join(project, 'web'), 'web');
+    writeFakeNodeModules(join(project, 'server'), 'server');
+    const wtReal = addWorktree(project, wt);
+
+    let swappedWeb = false;
+    let swappedServer = false;
+    const res = await linkSharedWorktreeDependencies(project, wtReal, {
+      checkIgnored: async (_wt, relPath) => {
+        if (!swappedWeb && relPath === 'web/node_modules') {
+          swappedWeb = true;
+          rmSync(join(wtReal, 'web'), { recursive: true, force: true });
+          symlinkSync(outside, join(wtReal, 'web'), 'dir');
+        }
+        if (!swappedServer && relPath === 'server/node_modules') {
+          swappedServer = true;
+          const serverNm = join(project, 'server', 'node_modules');
+          const moved = join(base, 'moved-server-nm');
+          rmSync(serverNm, { recursive: true, force: true });
+          mkdirSync(moved, { recursive: true });
+          symlinkSync(moved, serverNm, 'dir');
+        }
+        return true;
+      },
+    });
+
+    expect(res.linked).toEqual([]);
+    expect(res.skipped).toEqual(expect.arrayContaining([
+      { rel: 'web', reason: 'worktree_symlink_escape' },
+      { rel: 'server', reason: 'source_not_dir' },
+    ]));
+    expect(existsSync(join(outside, 'node_modules'))).toBe(false);
   });
 });

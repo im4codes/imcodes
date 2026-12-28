@@ -25,7 +25,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  lstat, mkdir, open, readFile, readdir, realpath, rename, stat, symlink, unlink, writeFile,
+  lstat, mkdir, open, readFile, readdir, realpath, rename, symlink, unlink, writeFile,
   type FileHandle,
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -47,7 +47,6 @@ export const SHARED_WORKTREE_EXCLUDE_BLOCK_END = '# END IMCODES WORKTREE SHARED 
 
 const DEFAULT_MAX_DEPTH = 2;
 const GIT_TIMEOUT_MS = 10_000;
-const LOCK_STALE_MS = 10_000;
 const LOCK_MAX_ATTEMPTS = 50;
 const LOCK_RETRY_DELAY_MS = 20;
 
@@ -57,6 +56,7 @@ export type WorktreeDepsSkipReason =
   | 'source_not_dir'
   | 'worktree_dir_missing'
   | 'worktree_symlink_escape'
+  | 'invalid_path'
   | 'not_ignored'
   | 'tracked_files'
   | 'lockfile_mismatch'
@@ -203,124 +203,223 @@ async function discoverPackageDirs(projectReal: string, maxDepth: number): Promi
   return dirs.sort();
 }
 
+function canEncodeGitignorePath(relPath: string): boolean {
+  // Reject control characters (including \n, \r, \0) and trailing whitespace
+  // so a single directory name can never split into multiple gitignore rules
+  // or have trailing spaces silently stripped by git.
+  return !/[\u0000-\u001f\u007f]/.test(relPath) && !/[ \t]$/.test(relPath);
+}
+
 /** Validate each path segment inside `worktreeReal` with `lstat` (never traversing symlinks). */
 async function resolveRealWorktreePkgDir(
   worktreeReal: string,
   rel: string,
-): Promise<{ ok: true; path: string } | { ok: false; reason: 'worktree_dir_missing' | 'worktree_symlink_escape' }> {
-  if (rel === '.') return { ok: true, path: worktreeReal };
+): Promise<{ ok: true; path: string; dev: number | bigint; ino: number | bigint } | { ok: false; reason: 'worktree_dir_missing' | 'worktree_symlink_escape' }> {
+  if (rel === '.') {
+    const info = await lstat(worktreeReal).catch(() => undefined);
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) {
+      return { ok: false, reason: 'worktree_symlink_escape' };
+    }
+    return { ok: true, path: worktreeReal, dev: info.dev, ino: info.ino };
+  }
   let current = worktreeReal;
+  let lastInfo: Awaited<ReturnType<typeof lstat>> | undefined;
   for (const seg of rel.split('/')) {
     if (!seg || seg === '.' || seg === '..') return { ok: false, reason: 'worktree_symlink_escape' };
     current = join(current, seg);
     const info = await lstat(current).catch(() => undefined);
     if (!info) return { ok: false, reason: 'worktree_dir_missing' };
     if (info.isSymbolicLink() || !info.isDirectory()) return { ok: false, reason: 'worktree_symlink_escape' };
+    lastInfo = info;
   }
   const resolved = await realpath(current).catch(() => undefined);
-  if (!resolved || !isWithin(worktreeReal, resolved)) {
+  if (!resolved || !lastInfo || !isWithin(worktreeReal, resolved)) {
     return { ok: false, reason: 'worktree_symlink_escape' };
   }
-  return { ok: true, path: resolved };
+  return { ok: true, path: resolved, dev: lastInfo.dev, ino: lastInfo.ino };
 }
 
-function mergeExcludeBlock(existing: string, anchoredEntry: string): { changed: boolean; next: string } {
+type MergeExcludeResult =
+  | { ok: true; changed: boolean; next: string }
+  | { ok: false };
+
+function mergeExcludeBlock(existing: string, anchoredEntry: string): MergeExcludeResult {
   const lineEnd = existing.includes('\r\n') ? '\r\n' : '\n';
-  const startIdx = existing.indexOf(SHARED_WORKTREE_EXCLUDE_BLOCK_START);
-  const endIdx = startIdx >= 0 ? existing.indexOf(SHARED_WORKTREE_EXCLUDE_BLOCK_END, startIdx) : -1;
-  if (startIdx >= 0 && endIdx >= 0) {
-    const bodyStart = startIdx + SHARED_WORKTREE_EXCLUDE_BLOCK_START.length;
-    const rawBody = existing.slice(bodyStart, endIdx);
-    const entries = new Set<string>(
-      rawBody
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0 && !line.startsWith('#')),
-    );
-    if (entries.has(anchoredEntry)) return { changed: false, next: existing };
-    entries.add(anchoredEntry);
-    const block = [
-      SHARED_WORKTREE_EXCLUDE_BLOCK_START,
-      ...[...entries].sort(),
-      SHARED_WORKTREE_EXCLUDE_BLOCK_END,
-    ].join(lineEnd);
+  if (existing.length === 0) {
     return {
+      ok: true,
       changed: true,
-      next: `${existing.slice(0, startIdx)}${block}${existing.slice(endIdx + SHARED_WORKTREE_EXCLUDE_BLOCK_END.length)}`,
+      next: [
+        SHARED_WORKTREE_EXCLUDE_BLOCK_START,
+        anchoredEntry,
+        SHARED_WORKTREE_EXCLUDE_BLOCK_END,
+      ].join(lineEnd) + lineEnd,
     };
   }
-  const block = [
+  const hasTrailingNewline = existing.endsWith('\n');
+  const rawLines = existing.split('\n');
+  if (hasTrailingNewline) rawLines.pop();
+
+  const startLines: number[] = [];
+  const endLines: number[] = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const clean = rawLines[i]!.endsWith('\r') ? rawLines[i]!.slice(0, -1) : rawLines[i]!;
+    if (clean === SHARED_WORKTREE_EXCLUDE_BLOCK_START) startLines.push(i);
+    else if (clean === SHARED_WORKTREE_EXCLUDE_BLOCK_END) endLines.push(i);
+  }
+
+  // Only edit when there is either no managed block at all, or exactly one
+  // standalone, properly paired block. Never match substrings inside comments
+  // or rewrite malformed/duplicate blocks.
+  if (startLines.length === 0 && endLines.length === 0) {
+    const blockLines = [
+      SHARED_WORKTREE_EXCLUDE_BLOCK_START,
+      anchoredEntry,
+      SHARED_WORKTREE_EXCLUDE_BLOCK_END,
+    ];
+    const sepPrefix = hasTrailingNewline ? '' : lineEnd;
+    return {
+      ok: true,
+      changed: true,
+      next: `${existing}${sepPrefix}${blockLines.join(lineEnd)}${lineEnd}`,
+    };
+  }
+  if (startLines.length !== 1 || endLines.length !== 1 || startLines[0]! >= endLines[0]!) {
+    return { ok: false };
+  }
+  const startIdx = startLines[0]!;
+  const endIdx = endLines[0]!;
+  const entries = new Set<string>();
+  for (let i = startIdx + 1; i < endIdx; i += 1) {
+    const clean = (rawLines[i]!.endsWith('\r') ? rawLines[i]!.slice(0, -1) : rawLines[i]!);
+    if (clean.length > 0 && !clean.startsWith('#')) {
+      entries.add(clean);
+    }
+  }
+  if (entries.has(anchoredEntry)) return { ok: true, changed: false, next: existing };
+  entries.add(anchoredEntry);
+  const blockLines = [
     SHARED_WORKTREE_EXCLUDE_BLOCK_START,
-    anchoredEntry,
+    ...[...entries].sort(),
     SHARED_WORKTREE_EXCLUDE_BLOCK_END,
-  ].join(lineEnd);
-  if (existing.length === 0) return { changed: true, next: `${block}${lineEnd}` };
-  const sepPrefix = existing.endsWith('\n') ? '' : lineEnd;
-  return { changed: true, next: `${existing}${sepPrefix}${block}${lineEnd}` };
+  ];
+  const updatedLines = [
+    ...rawLines.slice(0, startIdx),
+    ...blockLines,
+    ...rawLines.slice(endIdx + 1),
+  ];
+  return {
+    ok: true,
+    changed: true,
+    next: updatedLines.join('\n') + (hasTrailingNewline ? '\n' : ''),
+  };
 }
 
-async function acquireExcludeLock(lockPath: string): Promise<FileHandle | undefined> {
+async function acquireExcludeLock(lockPath: string): Promise<{ handle: FileHandle; token: string } | undefined> {
+  const token = randomUUID();
   for (let attempt = 0; attempt < LOCK_MAX_ATTEMPTS; attempt += 1) {
     try {
       const handle = await open(lockPath, 'wx');
-      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() })).catch(() => undefined);
-      return handle;
+      await handle.writeFile(JSON.stringify({ pid: process.pid, token, at: Date.now() })).catch(() => undefined);
+      return { handle, token };
     } catch (error) {
       if (errorCode(error) !== 'EEXIST') return undefined;
-      const info = await stat(lockPath).catch(() => undefined);
-      if (info && Date.now() - info.mtimeMs > LOCK_STALE_MS) {
-        await unlink(lockPath).catch(() => undefined);
-        continue;
-      }
+      // Never steal/unlink another writer's lock by age; wait boundedly and fail open.
       await sleep(LOCK_RETRY_DELAY_MS);
     }
   }
   return undefined;
 }
 
+async function releaseExcludeLock(lockPath: string, lock: { handle: FileHandle; token: string }): Promise<void> {
+  await lock.handle.close().catch(() => undefined);
+  const raw = await readFile(lockPath, 'utf8').catch(() => undefined);
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    if (parsed.token === lock.token) {
+      await unlink(lockPath).catch(() => undefined);
+    }
+  } catch {
+    // Unknown or corrupted lock content: leave untouched rather than deleting another holder's lock.
+  }
+}
+
+async function writeFileAtomically(dir: string, targetPath: string, content: string): Promise<void> {
+  const tmpPath = join(dir, `exclude.imcodes.tmp.${process.pid}.${randomUUID()}`);
+  try {
+    await writeFile(tmpPath, content, 'utf8');
+    await rename(tmpPath, targetPath);
+  } catch (error) {
+    await unlink(tmpPath).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function ensureInfoExcludeEntry(
   worktreePath: string,
   relNodeModules: string,
   resolveCommonGitDir: (wtPath: string) => Promise<string | undefined>,
-): Promise<boolean> {
+  checkIgnored: (worktreePath: string, relPath: string) => Promise<boolean | undefined>,
+): Promise<{ ok: true } | { ok: false; reason: 'exclude_failed' | 'not_ignored'; detail?: string }> {
   const commonDir = await resolveCommonGitDir(worktreePath);
-  if (!commonDir) return false;
+  if (!commonDir) return { ok: false, reason: 'exclude_failed' };
   const infoDir = join(commonDir, 'info');
   try {
     await mkdir(infoDir, { recursive: true });
   } catch {
-    return false;
+    return { ok: false, reason: 'exclude_failed' };
   }
   const infoDirStat = await lstat(infoDir).catch(() => undefined);
-  if (!infoDirStat || infoDirStat.isSymbolicLink() || !infoDirStat.isDirectory()) return false;
+  if (!infoDirStat || infoDirStat.isSymbolicLink() || !infoDirStat.isDirectory()) {
+    return { ok: false, reason: 'exclude_failed' };
+  }
 
   const excludePath = join(infoDir, 'exclude');
   const lockPath = join(infoDir, 'exclude.imcodes.lock');
-  const handle = await acquireExcludeLock(lockPath);
-  if (!handle) return false;
-  let tmpPath: string | undefined;
+  const lock = await acquireExcludeLock(lockPath);
+  if (!lock) return { ok: false, reason: 'exclude_failed' };
   try {
     const existingStat = await lstat(excludePath).catch((error: unknown) => {
       if (errorCode(error) === 'ENOENT') return null;
       return undefined;
     });
-    if (existingStat === undefined) return false;
-    if (existingStat !== null && (existingStat.isSymbolicLink() || !existingStat.isFile())) return false;
+    if (existingStat === undefined) return { ok: false, reason: 'exclude_failed' };
+    if (existingStat !== null && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+      return { ok: false, reason: 'exclude_failed' };
+    }
     const existing = existingStat ? await readFile(excludePath, 'utf8') : '';
     const anchoredEntry = `/${escapeGitignorePattern(relNodeModules)}`;
     const merged = mergeExcludeBlock(existing, anchoredEntry);
-    if (!merged.changed) return true;
-    tmpPath = join(infoDir, `exclude.imcodes.tmp.${process.pid}.${randomUUID()}`);
-    await writeFile(tmpPath, merged.next, 'utf8');
-    await rename(tmpPath, excludePath);
-    tmpPath = undefined;
-    return true;
+    if (!merged.ok) {
+      return { ok: false, reason: 'exclude_failed', detail: 'malformed_exclude_block' };
+    }
+    if (merged.changed) {
+      await writeFileAtomically(infoDir, excludePath, merged.next);
+    }
+    // Re-verify that git actually ignores the slash-less symlink path now;
+    // higher-priority negation rules (e.g. `!/node_modules` in `.gitignore`)
+    // override `info/exclude`, in which case roll back our edit and skip linking.
+    const effective = await checkIgnored(worktreePath, relNodeModules);
+    if (effective !== true) {
+      if (merged.changed) {
+        if (existingStat) {
+          await writeFileAtomically(infoDir, excludePath, existing).catch(() => undefined);
+        } else {
+          await unlink(excludePath).catch(() => undefined);
+        }
+      }
+      return {
+        ok: false,
+        reason: 'not_ignored',
+        detail: effective === false ? 'negated_by_ignore_rule' : 'check_ignore_failed',
+      };
+    }
+    return { ok: true };
   } catch {
-    return false;
+    return { ok: false, reason: 'exclude_failed' };
   } finally {
-    if (tmpPath) await unlink(tmpPath).catch(() => undefined);
-    await handle.close().catch(() => undefined);
-    await unlink(lockPath).catch(() => undefined);
+    await releaseExcludeLock(lockPath, lock);
   }
 }
 
@@ -354,6 +453,11 @@ export async function linkSharedWorktreeDependencies(
 
   const packageDirs = await discoverPackageDirs(projectReal, maxDepth);
   for (const rel of packageDirs) {
+    const relNodeModules = rel === '.' ? 'node_modules' : `${rel}/node_modules`;
+    if (rel !== '.' && !canEncodeGitignorePath(relNodeModules)) {
+      result.skipped.push({ rel, reason: 'invalid_path' });
+      continue;
+    }
     const srcPkgDir = rel === '.' ? projectReal : join(projectReal, ...rel.split('/'));
     const srcNodeModules = join(srcPkgDir, 'node_modules');
     const srcNmStat = await lstat(srcNodeModules).catch(() => undefined);
@@ -394,7 +498,6 @@ export async function linkSharedWorktreeDependencies(
       continue;
     }
 
-    const relNodeModules = rel === '.' ? 'node_modules' : `${rel}/node_modules`;
     const holders = await checkTracked(worktreeReal, [relNodeModules]);
     if (!holders || holders.has(relNodeModules)) {
       result.skipped.push({ rel, reason: 'tracked_files' });
@@ -412,15 +515,69 @@ export async function linkSharedWorktreeDependencies(
       continue;
     }
     if (!linkIgnored) {
-      const excluded = await ensureInfoExcludeEntry(worktreeReal, relNodeModules, resolveCommonGitDir);
-      if (!excluded) {
-        result.skipped.push({ rel, reason: 'exclude_failed' });
+      const excluded = await ensureInfoExcludeEntry(
+        worktreeReal,
+        relNodeModules,
+        resolveCommonGitDir,
+        checkIgnored,
+      );
+      if (!excluded.ok) {
+        result.skipped.push({
+          rel,
+          reason: excluded.reason,
+          ...(excluded.detail ? { detail: excluded.detail } : {}),
+        });
         continue;
       }
     }
 
+    // Re-verify both source and target parent realpaths & directory identities
+    // immediately before creating the symlink to close TOCTOU swaps during async checks.
+    const [srcNmStatNow, srcNmRealNow, wtPkgNow] = await Promise.all([
+      lstat(srcNodeModules).catch(() => undefined),
+      realpath(srcNodeModules).catch(() => undefined),
+      resolveRealWorktreePkgDir(worktreeReal, rel),
+    ]);
+    if (
+      !srcNmStatNow
+      || srcNmStatNow.isSymbolicLink()
+      || !srcNmStatNow.isDirectory()
+      || !srcNmRealNow
+      || srcNmRealNow !== srcNmReal
+      || !isWithin(projectReal, srcNmRealNow)
+      || srcNmStatNow.dev !== srcNmStat.dev
+      || srcNmStatNow.ino !== srcNmStat.ino
+    ) {
+      result.skipped.push({ rel, reason: 'source_not_dir' });
+      continue;
+    }
+    if (
+      !wtPkgNow.ok
+      || wtPkgNow.path !== wtPkg.path
+      || wtPkgNow.dev !== wtPkg.dev
+      || wtPkgNow.ino !== wtPkg.ino
+    ) {
+      result.skipped.push({
+        rel,
+        reason: wtPkgNow.ok ? 'worktree_symlink_escape' : wtPkgNow.reason,
+      });
+      continue;
+    }
+    const wtNodeModulesNow = join(wtPkgNow.path, 'node_modules');
+    const existingWtNmNow = await lstat(wtNodeModulesNow).catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') return null;
+      return error;
+    });
+    if (existingWtNmNow !== null) {
+      const reason = existingWtNmNow instanceof Error || (typeof existingWtNmNow === 'object' && 'code' in existingWtNmNow)
+        ? 'link_error'
+        : 'already_exists';
+      result.skipped.push({ rel, reason });
+      continue;
+    }
+
     try {
-      await linkFn(srcNmReal, wtNodeModules, linkType);
+      await linkFn(srcNmRealNow, wtNodeModulesNow, linkType);
       result.linked.push(rel);
     } catch (error) {
       result.skipped.push({ rel, reason: 'link_error', detail: errorCode(error) ?? String(error) });
