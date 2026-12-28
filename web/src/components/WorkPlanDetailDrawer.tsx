@@ -33,10 +33,25 @@ import { DeliverableItemGlyph } from './DeliverableInlineCapsules.js';
 
 export interface WorkPlanPendingRetry {
   planId: string;
+  /** Actual dispatch target session (may be ad-hoc when the plan itself is unbound). */
   serverId: string;
   sessionName: string;
+  /** Persistent plan binding snapshot captured when dispatch began. */
+  boundServerId: string;
+  boundSessionName: string;
   executionPrompt: string;
   error: string;
+}
+
+export function doesRetryMatchPlanBinding(
+  retry: Pick<WorkPlanPendingRetry, 'planId' | 'boundServerId' | 'boundSessionName'>,
+  plan: Pick<WorkPlanRecord, 'id' | 'serverId' | 'sessionName'>,
+): boolean {
+  return (
+    retry.planId === plan.id
+    && (plan.serverId ?? '').trim() === retry.boundServerId
+    && (plan.sessionName ?? '').trim() === retry.boundSessionName
+  );
 }
 
 export interface WorkPlanDispatchFeedback {
@@ -177,10 +192,7 @@ function WorkPlanDetailDrawerBody({
   const activeFeedback = dispatchFeedback && dispatchFeedback.planId === plan.id
     ? dispatchFeedback
     : null;
-  const activeRetry = pendingRetry
-    && pendingRetry.planId === plan.id
-    && (plan.serverId ?? '').trim() === pendingRetry.serverId
-    && (plan.sessionName ?? '').trim() === pendingRetry.sessionName
+  const activeRetry = pendingRetry && doesRetryMatchPlanBinding(pendingRetry, plan)
     ? pendingRetry
     : null;
 
@@ -437,6 +449,10 @@ function WorkPlanDetailDrawerBody({
                       data-testid="work-plan-drawer-target-select"
                       aria-label={t('workPlans.fieldTargetSession')}
                       value={selectedTarget}
+                      onInput={(e) => {
+                        setSelectedTarget((e.currentTarget as HTMLSelectElement).value);
+                        setLocalTargetNotice(null);
+                      }}
                       onChange={(e) => {
                         setSelectedTarget((e.currentTarget as HTMLSelectElement).value);
                         setLocalTargetNotice(null);
@@ -508,6 +524,9 @@ function WorkPlanDetailDrawerBody({
                   >
                     {t('workPlans.retrySend')}
                   </button>
+                  <span class="work-report-muted" data-testid="work-plan-drawer-retry-target">
+                    {t('workPlans.targetLabel')}: {activeRetry.sessionName}
+                  </span>
                 </div>
               )}
             </div>

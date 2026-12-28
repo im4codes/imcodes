@@ -33,6 +33,7 @@ import {
 import { getWorkReportsStoreEpoch } from '../work-reports-store.js';
 import {
   WorkPlanDetailDrawer,
+  doesRetryMatchPlanBinding,
   type WorkPlanDispatchFeedback,
   type WorkPlanPendingRetry,
 } from './WorkPlanDetailDrawer.js';
@@ -499,6 +500,8 @@ export function WorkPlansView({
           planId: plan.id,
           serverId: res.targetServerId,
           sessionName: res.targetSessionName,
+          boundServerId: (plan.serverId ?? '').trim(),
+          boundSessionName: (plan.sessionName ?? '').trim(),
           executionPrompt: res.executionPrompt,
           error: res.error,
         };
@@ -525,13 +528,7 @@ export function WorkPlansView({
     const retry = pendingRetryRef.current;
     if (!retry || dispatching || deletedPlanIdsRef.current.has(retry.planId)) return;
     const currentPlan = findKnownPlan(retry.planId);
-    if (
-      currentPlan
-      && (
-        (currentPlan.serverId ?? '').trim() !== retry.serverId
-        || (currentPlan.sessionName ?? '').trim() !== retry.sessionName
-      )
-    ) {
+    if (currentPlan && !doesRetryMatchPlanBinding(retry, currentPlan)) {
       clearRetryForPlan(retry.planId);
       return;
     }
@@ -1011,10 +1008,8 @@ export function WorkPlansView({
             const nextServerId = (savedPlan.serverId ?? '').trim();
             const nextSessionName = (savedPlan.sessionName ?? '').trim();
             const bindingChanged = prevServerId !== nextServerId || prevSessionName !== nextSessionName;
-            const retryMismatch = pendingRetryRef.current?.planId === savedPlan.id && (
-              pendingRetryRef.current.serverId !== nextServerId
-              || pendingRetryRef.current.sessionName !== nextSessionName
-            );
+            const retryMismatch = pendingRetryRef.current?.planId === savedPlan.id
+              && !doesRetryMatchPlanBinding(pendingRetryRef.current, savedPlan);
             if (bindingChanged || retryMismatch) {
               bumpPlanBindingEpoch(savedPlan.id);
               clearRetryForPlan(savedPlan.id);

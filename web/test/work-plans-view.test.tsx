@@ -1123,6 +1123,137 @@ describe('WorkPlans closed-loop UI', () => {
     expect(screen.queryByTestId('work-plans-retry-send')).toBeNull();
   });
 
+  it('retries ad-hoc dispatch on unbound plans in both drawer and list, and still invalidates on persistent binding change', async () => {
+    let plan = makePlan({
+      id: 'wp_adhoc',
+      title: 'Adhoc plan',
+      serverId: null,
+      serverName: null,
+      sessionName: null,
+      sessionLabel: null,
+    });
+    let markCalls = 0;
+    const sentTargets: string[] = [];
+    let failCount = 0;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null;
+
+      if (url.includes('/mark-executed')) {
+        markCalls += 1;
+        return jsonResponse({
+          plan: { ...plan, status: WORK_PLAN_STATUSES.ACTIVE },
+          executionPrompt: 'Run adhoc',
+        });
+      }
+      if (url.includes('/session/send')) {
+        sentTargets.push(`${url}|${String(body?.sessionName ?? '')}`);
+        if (failCount > 0) {
+          failCount -= 1;
+          return jsonResponse({ error: 'adhoc_offline' }, 503);
+        }
+        return jsonResponse({ ok: true });
+      }
+      if (url.includes(WORK_PLANS_API_PATH) && method === 'POST') {
+        plan = {
+          ...plan,
+          serverId: (body?.serverId as string | null) ?? null,
+          serverName: (body?.serverName as string | null) ?? null,
+          sessionName: (body?.sessionName as string | null) ?? null,
+          sessionLabel: (body?.sessionLabel as string | null) ?? null,
+        };
+        return jsonResponse({ plan, created: false, updated: true });
+      }
+      if (url.includes(`${WORK_PLANS_API_PATH}/wp_adhoc`)) {
+        return jsonResponse({ plan, feedbackReports: [] });
+      }
+      if (url.includes(WORK_PLANS_API_PATH)) {
+        return jsonResponse(makePlanListResponse([plan]));
+      }
+      return jsonResponse(makeReportListResponse([]));
+    }));
+
+    render(
+      <WorkReportsView
+        onClose={vi.fn()}
+        initialTab="plans"
+        availableSessions={[
+          { serverId: 'srv-adhoc', serverName: 'Adhoc', sessionName: 'deck_adhoc', sessionLabel: 'Adhoc Brain' },
+          { serverId: 'srv-bound', serverName: 'Bound', sessionName: 'deck_bound', sessionLabel: 'Bound Brain' },
+        ]}
+      />,
+    );
+
+    // 1. Ad-hoc dispatch fails -> drawer retry button MUST stay visible with target label & resend to srv-adhoc.
+    fireEvent.click(await screen.findByTestId('work-plan-card-wp_adhoc'));
+    fireEvent.change(await screen.findByTestId('work-plan-drawer-target-select'), {
+      target: { value: encodeWorkPlanTarget('srv-adhoc', 'deck_adhoc') },
+    });
+    failCount = 1;
+    fireEvent.click(screen.getByTestId('work-plan-drawer-execute'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-drawer-retry-send')).toBeTruthy();
+      expect(screen.getByTestId('work-plan-drawer-retry-target').textContent).toContain('deck_adhoc');
+    });
+    fireEvent.click(screen.getByTestId('work-plan-drawer-retry-send'));
+    await waitFor(() => {
+      expect(sentTargets).toHaveLength(2);
+    });
+    expect(markCalls).toBe(1);
+    expect(sentTargets[0]).toContain('/api/server/srv-adhoc/session/send|deck_adhoc');
+    expect(sentTargets[1]).toContain('/api/server/srv-adhoc/session/send|deck_adhoc');
+
+    // Wait for step 1 retry completion to clear the old retry button and re-enable execute.
+    await waitFor(() => {
+      expect(screen.queryByTestId('work-plans-retry-send')).toBeNull();
+      expect((screen.getByTestId('work-plan-drawer-execute') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // 2. Ad-hoc dispatch fails again -> close drawer -> list retry MUST still resend to srv-adhoc without re-marking.
+    markCalls = 0;
+    sentTargets.length = 0;
+    failCount = 1;
+    fireEvent.click(screen.getByTestId('work-plan-drawer-execute'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plans-retry-send')).toBeTruthy();
+      expect((screen.getByTestId('work-plans-retry-send') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByTestId('work-plan-drawer-close'));
+    fireEvent.click(screen.getByTestId('work-plans-retry-send'));
+    await waitFor(() => {
+      expect(sentTargets).toHaveLength(2);
+    });
+    expect(markCalls).toBe(1);
+    expect(sentTargets[1]).toContain('/api/server/srv-adhoc/session/send|deck_adhoc');
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('work-plans-retry-send')).toBeNull();
+    });
+
+    // 3. Ad-hoc failure followed by binding the plan persistently (null -> srv-bound) MUST invalidate the retry.
+    failCount = 1;
+    fireEvent.click(await screen.findByTestId('work-plan-card-wp_adhoc'));
+    fireEvent.change(await screen.findByTestId('work-plan-drawer-target-select'), {
+      target: { value: encodeWorkPlanTarget('srv-adhoc', 'deck_adhoc') },
+    });
+    fireEvent.click(screen.getByTestId('work-plan-drawer-execute'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-drawer-retry-send')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('work-plan-drawer-edit'));
+    fireEvent.change(screen.getByTestId('work-plan-editor-target'), {
+      target: { value: encodeWorkPlanTarget('srv-bound', 'deck_bound') },
+    });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-editor-modal').getAttribute('aria-hidden')).toBe('true');
+      expect(screen.queryByTestId('work-plan-drawer-retry-send')).toBeNull();
+      expect(screen.queryByTestId('work-plans-retry-send')).toBeNull();
+    });
+  });
+
   it('maintains 100% workPlans key parity across all 7 locale files', () => {
     const locales = {
       en: enLocale.workPlans,
