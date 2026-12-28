@@ -15,7 +15,10 @@ import { TIMELINE_EVENT_FILE_CHANGE } from '../../../shared/file-change.js';
 import { EXECUTION_CLONE_TIMELINE } from '../../../shared/execution-clone.js';
 import { AGENT_DELEGATION_REPLY_TIMELINE_EVENT } from '../../../shared/agent-delegation.js';
 import { QUICK_COLLAB_TIMELINE_EVENTS } from '../../../shared/quick-collab-agents.js';
-import { QUICK_COLLAB_VOTE_TIMELINE_EVENT } from '../../../shared/quick-collab-votes.js';
+import {
+  QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  hasRenderableQuickCollabVotePayload,
+} from '../../../shared/quick-collab-votes.js';
 import { NATIVE_COLLABORATION_POLICY_TIMELINE_EVENT } from '../../../shared/native-collaboration-policy.js';
 import { SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT } from '../../../shared/supervision-assignment-start.js';
 import { TASK_PAIR_TIMELINE_EVENT, stripTaskPairMarkersForDisplay } from '../../../shared/task-pair.js';
@@ -235,6 +238,9 @@ export function isGuaranteedVisibleTimelineEvent(
       && event.payload?.streaming !== true
       && event.payload?.pending !== true
     );
+  }
+  if (event.type === QUICK_COLLAB_VOTE_TIMELINE_EVENT) {
+    return hasRenderableQuickCollabVotePayload(event.payload);
   }
   return true;
 }

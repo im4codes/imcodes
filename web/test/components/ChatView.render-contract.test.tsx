@@ -13,6 +13,12 @@ import {
 } from '../../../src/shared/timeline/types.js';
 import { EXECUTION_CLONE_TIMELINE } from '../../../shared/execution-clone.js';
 import {
+  QUICK_COLLAB_VOTE_STATUS,
+  QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  computeQuickCollabVoteTally,
+  hasRenderableQuickCollabVotePayload,
+} from '../../../shared/quick-collab-votes.js';
+import {
   SUPERVISION_EXECUTION_STATES,
   SUPERVISION_EXECUTION_STATUS_MARKERS,
   parseSupervisionExecutionStateDetailsFromText,
@@ -79,6 +85,21 @@ function ev(type: string, hidden = false): TimelineEvent {
           beforeText: 'x',
           afterText: 'y',
         }],
+      },
+      vote: {
+        id: 'vote-contract-1',
+        threadId: 'thread-contract-1',
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_proj_brain',
+        question: 'Ship fix?',
+        options: ['Yes', 'No'],
+        eligibleVoters: [],
+        ballots: [],
+        status: QUICK_COLLAB_VOTE_STATUS.OPEN,
+        winnerIndex: null,
+        createdAt: 1,
+        closedAt: null,
+        tally: computeQuickCollabVoteTally(['Yes', 'No'], [], [], QUICK_COLLAB_VOTE_STATUS.OPEN),
       },
     },
   } as unknown as TimelineEvent;
@@ -590,6 +611,35 @@ describe('ChatView render capability contract', () => {
       ).toBe(false);
     },
   );
+
+  it('excludes malformed quick_collab.vote payloads from visibility, view items, and rendering', () => {
+    const malformedPayloads = [
+      {},
+      { vote: null },
+      { vote: {} },
+      { vote: { id: '' } },
+      { vote: { id: '   ' } },
+    ];
+    for (const [idx, payload] of malformedPayloads.entries()) {
+      expect(hasRenderableQuickCollabVotePayload(payload)).toBe(false);
+      const event = {
+        ...ev(QUICK_COLLAB_VOTE_TIMELINE_EVENT),
+        eventId: `e-malformed-vote-${idx}`,
+        payload,
+      } as unknown as TimelineEvent;
+      expect(isGuaranteedVisibleTimelineEvent(event)).toBe(false);
+      expect(__buildViewItemsForTests([event], true)).toEqual([]);
+      expect(__buildViewItemsForTests([event], false)).toEqual([]);
+      const rendered = render(h(__ChatEventForTests as never, { event } as never));
+      expect((rendered.container.innerHTML ?? '').trim()).toBe('');
+      cleanup();
+    }
+
+    const validEvent = ev(QUICK_COLLAB_VOTE_TIMELINE_EVENT);
+    expect(hasRenderableQuickCollabVotePayload(validEvent.payload)).toBe(true);
+    expect(isGuaranteedVisibleTimelineEvent(validEvent)).toBe(true);
+    expect(isGuaranteedVisibleTimelineEvent(ev(QUICK_COLLAB_VOTE_TIMELINE_EVENT, true))).toBe(false);
+  });
 
   it.each(ALL_CONTENT_TYPES.map((type) => [type]))(
     'a hidden %s is never counted as visible content',

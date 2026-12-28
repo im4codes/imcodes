@@ -219,7 +219,7 @@ import {
 import {
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
   QUICK_COLLAB_VOTE_WS_MSG,
-  type QuickCollabVoteRecord,
+  hasRenderableQuickCollabVotePayload,
   type QuickCollabVoteUpdatedFrame,
 } from '@shared/quick-collab-votes.js';
 import { QuickCollabVoteCard } from './QuickCollabVoteCard.js';
@@ -1272,6 +1272,7 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
     event.type !== 'command.ack' &&
     event.type !== 'terminal.snapshot' &&
     (event.type !== 'session.state' || isVisibleSessionStatePayload(event.payload)) &&
+    (event.type !== QUICK_COLLAB_VOTE_TIMELINE_EVENT || hasRenderableQuickCollabVotePayload(event.payload)) &&
     (showToolCalls || !TOOL_LIKE_EVENT_TYPES.has(event.type) || isAskQuestionToolCallEvent(event))
   );
 }
@@ -12160,13 +12161,13 @@ const ChatEvent = memo(function ChatEvent({
     }
 
     case QUICK_COLLAB_VOTE_TIMELINE_EVENT: {
-      const payload = event.payload as unknown as { vote?: QuickCollabVoteRecord } | null;
-      if (!payload?.vote || typeof payload.vote.id !== 'string') return null;
+      if (!hasRenderableQuickCollabVotePayload(event.payload)) return null;
+      const { vote } = event.payload;
       return (
         <QuickCollabVoteCard
           eventId={event.eventId}
-          initialVote={payload.vote}
-          serverId={serverId ?? payload.vote.hostServerId}
+          initialVote={vote}
+          serverId={serverId ?? vote.hostServerId}
           relayOrigin={externalRelayOrigin ?? null}
           currentUserId={getCurrentAuthUserId()}
           ts={event.ts}

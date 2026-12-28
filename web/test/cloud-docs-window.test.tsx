@@ -145,6 +145,7 @@ describe('cloud-docs-window helpers & blocked notice', () => {
     vi.doMock('../src/app.js', () => ({ App: () => null }));
     vi.doMock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null }));
     vi.doMock('../src/components/DownloadTransferCenter.js', () => ({ DownloadTransferCenter: () => null }));
+    vi.doMock('../src/components/GlobalInlineVoiceController.js', () => ({ GlobalInlineVoiceController: () => null }));
     vi.doMock('../src/pwa-install.js', () => ({
       ensureRemoteDesktopAppManifestLink: () => {},
       installPwaInstallCapture: () => {},
@@ -157,34 +158,39 @@ describe('cloud-docs-window helpers & blocked notice', () => {
     document.body.appendChild(appRoot);
     window.history.replaceState({}, '', '/?cloudDocs=1&cloudDocsTab=shared&cloudDocsFolder=fld-9&cloudDocsDoc=doc-7');
 
-    await import('../src/main.js');
-    await vi.dynamicImportSettled();
+    try {
+      await import('../src/main.js');
+      await vi.dynamicImportSettled();
 
-    expect(document.documentElement.classList.contains('cloud-docs-standalone-root')).toBe(true);
-    expect(renderSpy).toHaveBeenCalledTimes(1);
-    const vnode = renderSpy.mock.calls[0]![0] as { props?: { children?: unknown } };
-    const children = Array.isArray(vnode.props?.children) ? vnode.props.children as Array<{ type?: unknown; props?: Record<string, unknown> }> : [];
-    expect(children).toHaveLength(2);
-    expect(children[0]?.props).toMatchObject({
-      standalone: true,
-      initialTab: 'shared',
-      initialFolderId: 'fld-9',
-      initialDocId: 'doc-7',
-    });
-    const { DownloadTransferCenter } = await import('../src/components/DownloadTransferCenter.js');
-    expect(children[1]?.type).toBe(DownloadTransferCenter);
-
-    appRoot.remove();
-    document.documentElement.className = '';
-    window.history.replaceState({}, '', '/');
-    vi.doUnmock('preact');
-    vi.doUnmock('../src/i18n/index.js');
-    vi.doUnmock('../src/styles.css');
-    vi.doUnmock('../src/app.js');
-    vi.doUnmock('../src/components/CloudDocsPanel.js');
-    vi.doUnmock('../src/components/DownloadTransferCenter.js');
-    vi.doUnmock('../src/pwa-install.js');
-    vi.resetModules();
+      expect(document.documentElement.classList.contains('cloud-docs-standalone-root')).toBe(true);
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+      const vnode = renderSpy.mock.calls[0]![0] as { props?: { children?: unknown } };
+      const children = Array.isArray(vnode.props?.children) ? vnode.props.children as Array<{ type?: unknown; props?: Record<string, unknown> }> : [];
+      expect(children).toHaveLength(3);
+      expect(children[0]?.props).toMatchObject({
+        standalone: true,
+        initialTab: 'shared',
+        initialFolderId: 'fld-9',
+        initialDocId: 'doc-7',
+      });
+      const { DownloadTransferCenter } = await import('../src/components/DownloadTransferCenter.js');
+      expect(children[1]?.type).toBe(DownloadTransferCenter);
+      const { GlobalInlineVoiceController } = await import('../src/components/GlobalInlineVoiceController.js');
+      expect(children[2]?.type).toBe(GlobalInlineVoiceController);
+    } finally {
+      appRoot.remove();
+      document.documentElement.className = '';
+      window.history.replaceState({}, '', '/');
+      vi.doUnmock('preact');
+      vi.doUnmock('../src/i18n/index.js');
+      vi.doUnmock('../src/styles.css');
+      vi.doUnmock('../src/app.js');
+      vi.doUnmock('../src/components/CloudDocsPanel.js');
+      vi.doUnmock('../src/components/DownloadTransferCenter.js');
+      vi.doUnmock('../src/components/GlobalInlineVoiceController.js');
+      vi.doUnmock('../src/pwa-install.js');
+      vi.resetModules();
+    }
   });
 
   it('publishes and subscribes Cloud Docs quotes across same-origin BroadcastChannel safely', () => {

@@ -105,6 +105,16 @@ export interface QuickCollabVoteUpdatedFrame {
   vote: QuickCollabVoteRecord;
 }
 
+export function hasRenderableQuickCollabVotePayload(
+  payload: unknown,
+): payload is { vote: QuickCollabVoteRecord } {
+  if (!payload || typeof payload !== 'object') return false;
+  const vote = (payload as { vote?: unknown }).vote;
+  if (!vote || typeof vote !== 'object') return false;
+  const id = (vote as { id?: unknown }).id;
+  return typeof id === 'string' && id.trim().length > 0;
+}
+
 export function quickCollabVoteTimelineEventId(voteId: string): string {
   return `quick-collab-vote:${voteId}`;
 }
