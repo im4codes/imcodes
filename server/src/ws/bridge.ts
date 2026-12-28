@@ -2794,6 +2794,7 @@ type BotInboundRouteClusterEnvelope = {
   originPodId: string;
   serverId: string;
   payload: string;
+  requestId?: string;
 };
 
 interface RemoteDesktopIceUpdateParams {
@@ -5735,6 +5736,59 @@ export class WsBridge {
       return true;
     } catch (err) {
       logger.warn({ err, serverId }, 'routeInbound cross-pod publish failed');
+      return false;
+    }
+  }
+
+  /**
+   * Like {@link dispatchInboundRouteCluster}, but requires an ack from the pod
+   * that actually holds the connected daemon WebSocket before returning `true`.
+   * Returns `false` when no pod in the cluster holds the target daemon connection
+   * or when the cluster ack subscriber is unavailable.
+   */
+  static async dispatchInboundRouteClusterWithAck(
+    serverId: string,
+    payload: string,
+    timeoutMs = REMOTE_DESKTOP_CONTROL_CLUSTER_ACK_TIMEOUT_MS,
+  ): Promise<boolean> {
+    const localBridge = WsBridge.find(serverId);
+    if (localBridge?.isDaemonConnected()) {
+      localBridge.sendToDaemon(payload);
+      return true;
+    }
+    const bus = WsBridge.remoteDesktopControlBus ?? getClusterPubSubBus();
+    if (!bus || WsBridge.remoteDesktopControlAckUnsub === null) {
+      logger.info({ serverId }, 'No connected daemon on pod and no ack-capable cluster bus for inbound route');
+      return false;
+    }
+    const originPodId = WsBridge.remoteDesktopControlPodId ?? getPodIdentity();
+    const requestId = randomUUID();
+    const envelope: BotInboundRouteClusterEnvelope = { originPodId, serverId, payload, requestId };
+    let resolved = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ackPromise = new Promise<boolean>((resolve) => {
+      const done = (ok: boolean) => {
+        if (resolved) return;
+        resolved = true;
+        if (timer) clearTimeout(timer);
+        WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+        resolve(ok);
+      };
+      timer = setTimeout(() => done(false), timeoutMs);
+      timer.unref?.();
+      WsBridge.pendingRemoteDesktopControlAcks.set(requestId, {
+        onAck: (ack) => {
+          if (ack.ok) done(true);
+        },
+      });
+    });
+    try {
+      await bus.publish(BOT_INBOUND_ROUTE_CLUSTER_CHANNEL, JSON.stringify(envelope));
+      return await ackPromise;
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      WsBridge.pendingRemoteDesktopControlAcks.delete(requestId);
+      logger.warn({ err, serverId }, 'routeInboundWithAck cross-pod publish failed');
       return false;
     }
   }
@@ -25547,6 +25601,9 @@ export class WsBridge {
         const bridge = WsBridge.find(env.serverId);
         if (bridge?.isDaemonConnected()) {
           bridge.sendToDaemon(env.payload);
+          if (env.requestId && env.originPodId) {
+            sendAck(env.originPodId, { originPodId: podId, requestId: env.requestId, ok: true });
+          }
         }
       });
     } catch (err) {

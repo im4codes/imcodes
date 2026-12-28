@@ -6,9 +6,18 @@
  * across pods without leaking secrets or allowing prompt tag breakouts.
  */
 
+import { SHARE_BROWSER_COMMANDS } from './tab-sharing.js';
+import { isSensitiveKey, isSensitiveValue, REDACTED, redactObject, scrubSensitiveQueryParams } from './logging/redact.js';
+
 export const AUTOMATION_WEBHOOK_API_PATH = '/api/automation-webhooks' as const;
 export const AUTOMATION_WEBHOOK_INBOUND_SUBPATH = '/automation' as const;
 export const AUTOMATION_WEBHOOK_INBOUND_PREFIX = '/webhook/automation' as const;
+export const AUTOMATION_WEBHOOK_SOURCE = 'automation_webhook' as const;
+export const AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD = 'skipInlineRouting' as const;
+export const AUTOMATION_WEBHOOK_DAEMON_SEND_TYPE = SHARE_BROWSER_COMMANDS.SESSION_SEND;
+/** Safe UTF-8 budget below PG_CLUSTER_PUBSUB_MAX_PAYLOAD_BYTES (7900 bytes). */
+export const AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES = 7600;
+export const AUTOMATION_WEBHOOK_DELIVERY_TTL_MS = 10 * 60_000;
 
 export const AUTOMATION_WEBHOOK_PROVIDERS = {
   GITHUB: 'github',
@@ -21,13 +30,22 @@ export const AUTOMATION_WEBHOOK_PROVIDER_VALUES = [
   AUTOMATION_WEBHOOK_PROVIDERS.GENERIC,
 ] as const;
 
+export const AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES = {
+  WORKFLOW_RUN: 'workflow_run',
+  CHECK_SUITE: 'check_suite',
+  PULL_REQUEST: 'pull_request',
+  ISSUES: 'issues',
+  PUSH: 'push',
+  PING: 'ping',
+} as const;
+
 export const AUTOMATION_WEBHOOK_GITHUB_EVENTS = [
-  'workflow_run',
-  'check_suite',
-  'pull_request',
-  'issues',
-  'push',
-  'ping',
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.WORKFLOW_RUN,
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.CHECK_SUITE,
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PULL_REQUEST,
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.ISSUES,
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PUSH,
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PING,
 ] as const;
 export type AutomationWebhookGitHubEvent = (typeof AUTOMATION_WEBHOOK_GITHUB_EVENTS)[number];
 
@@ -249,9 +267,71 @@ function extractLabels(raw: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
-function truncateText(text: string, maxChars: number): string {
+const EXTRA_SENSITIVE_KEY_RE =
+  /(?:secret|password|passwd|credential|credentials|api_?key|authorization|cookie|private_?key|passphrase)$|^(?:access|refresh|auth|bearer|client|api|id|session)[_-]?token$|^token$/i;
+
+function isWebhookSensitiveKey(key: string): boolean {
+  return isSensitiveKey(key) || EXTRA_SENSITIVE_KEY_RE.test(key);
+}
+
+const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+
+function scrubWebhookFreeText(value: string): string {
+  return scrubSensitiveQueryParams(value).replace(
+    BEARER_OR_BASIC_RE,
+    (_m, scheme: string) => `${scheme} ${REDACTED}`,
+  );
+}
+
+function redactWebhookValue(value: unknown, depth = 0): unknown {
+  if (depth > 16) return '[MAX_DEPTH]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return isSensitiveValue(value) ? REDACTED : scrubWebhookFreeText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactWebhookValue(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const base = redactObject(value as Record<string, unknown>);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(base)) {
+      if (isWebhookSensitiveKey(k)) {
+        out[k] = REDACTED;
+      } else {
+        out[k] = redactWebhookValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Truncate text so the returned string length is ALWAYS `<= maxChars`
+ * (including the truncation suffix itself).
+ */
+export function truncateText(text: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
   if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n...[truncated ${text.length - maxChars} chars]`;
+  let removed = text.length - maxChars;
+  // Converge suffix length so head.length + suffix.length <= maxChars.
+  for (let i = 0; i < 4; i++) {
+    const suffix = `\n...[truncated ${removed} chars]`;
+    if (suffix.length >= maxChars) {
+      return text.slice(0, maxChars);
+    }
+    const keep = maxChars - suffix.length;
+    const nextRemoved = text.length - keep;
+    if (nextRemoved === removed) {
+      return `${text.slice(0, keep)}${suffix}`;
+    }
+    removed = nextRemoved;
+  }
+  const suffix = `\n...[truncated ${removed} chars]`;
+  return suffix.length >= maxChars
+    ? text.slice(0, maxChars)
+    : `${text.slice(0, maxChars - suffix.length)}${suffix}`;
 }
 
 export function extractAutomationWebhookEvent(
@@ -267,7 +347,7 @@ export function extractAutomationWebhookEvent(
     const senderObj = asRecord(payload.sender);
     const senderLogin = asTrimmedString(senderObj?.login, 100);
 
-    if (event === 'workflow_run') {
+    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.WORKFLOW_RUN) {
       const run = asRecord(payload.workflow_run);
       const actor = asRecord(run?.actor);
       return {
@@ -285,7 +365,7 @@ export function extractAutomationWebhookEvent(
       };
     }
 
-    if (event === 'check_suite') {
+    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.CHECK_SUITE) {
       const suite = asRecord(payload.check_suite);
       return {
         event,
@@ -301,7 +381,7 @@ export function extractAutomationWebhookEvent(
       };
     }
 
-    if (event === 'pull_request') {
+    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PULL_REQUEST) {
       const pr = asRecord(payload.pull_request);
       const head = asRecord(pr?.head);
       const base = asRecord(pr?.base);
@@ -324,7 +404,7 @@ export function extractAutomationWebhookEvent(
       };
     }
 
-    if (event === 'issues') {
+    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.ISSUES) {
       const issue = asRecord(payload.issue);
       const user = asRecord(issue?.user);
       const number = typeof issue?.number === 'number' ? issue.number : undefined;
@@ -341,7 +421,7 @@ export function extractAutomationWebhookEvent(
       };
     }
 
-    if (event === 'push') {
+    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PUSH) {
       const headCommit = asRecord(payload.head_commit);
       const commits = Array.isArray(payload.commits) ? payload.commits : [];
       const commitSummary = commits
@@ -367,7 +447,7 @@ export function extractAutomationWebhookEvent(
 
     let fallbackJson = '';
     try {
-      fallbackJson = JSON.stringify(payload, null, 2);
+      fallbackJson = JSON.stringify(redactWebhookValue(payload), null, 2);
     } catch {
       fallbackJson = '';
     }
@@ -390,7 +470,10 @@ export function extractAutomationWebhookEvent(
   const summary = asTrimmedString(payload.summary ?? payload.message, 1000);
   let excerpt = '';
   try {
-    excerpt = truncateText(JSON.stringify(payload, null, 2), AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS);
+    excerpt = truncateText(
+      JSON.stringify(redactWebhookValue(payload), null, 2),
+      AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
+    );
   } catch {
     excerpt = '';
   }
@@ -419,11 +502,24 @@ const TRIGGER_OPEN_CLOSE_TAG_RE = new RegExp(
  * Neutralize nested `<imcodes-webhook-trigger>` or `</imcodes-webhook-trigger>` tags
  * inside untrusted external payload content and cap output length.
  */
+function stripKnownSecrets(value: string, knownSecrets?: readonly string[]): string {
+  if (!knownSecrets || knownSecrets.length === 0) return value;
+  let out = value;
+  for (const s of knownSecrets) {
+    if (s && s.length >= 4 && out.includes(s)) {
+      out = out.split(s).join(REDACTED);
+    }
+  }
+  return out;
+}
+
 export function sanitizeWebhookTagContent(
   value: string,
   maxChars = AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
+  knownSecrets?: readonly string[],
 ): string {
-  const escaped = value.replace(TRIGGER_OPEN_CLOSE_TAG_RE, (match) =>
+  const scrubbed = stripKnownSecrets(scrubWebhookFreeText(value), knownSecrets);
+  const escaped = scrubbed.replace(TRIGGER_OPEN_CLOSE_TAG_RE, (match) =>
     match.replace('<', '\u2039'),
   );
   return truncateText(escaped, maxChars);
@@ -432,15 +528,20 @@ export function sanitizeWebhookTagContent(
 /**
  * Sanitize an XML-like attribute value placed inside the opening wrapper tag.
  */
-export function sanitizeWebhookTagAttr(value: string, maxChars = 200): string {
-  const cleaned = value
+export function sanitizeWebhookTagAttr(
+  value: string,
+  maxChars = 200,
+  knownSecrets?: readonly string[],
+): string {
+  const scrubbed = stripKnownSecrets(value, knownSecrets);
+  const cleaned = scrubbed
     .replace(/[\r\n\t\0-\x1f\x7f]/g, ' ')
     .replace(/["<>]/g, '')
     .trim();
   return cleaned.length > maxChars ? cleaned.slice(0, maxChars) : cleaned;
 }
 
-export function formatAutomationWebhookPrompt(input: {
+export interface FormatAutomationWebhookPromptInput {
   triggerId: string;
   triggerName: string;
   provider: AutomationWebhookProvider;
@@ -448,15 +549,19 @@ export function formatAutomationWebhookPrompt(input: {
   promptTemplate?: string;
   deliveryId?: string;
   event: AutomationWebhookEventData;
-}): string {
+  knownSecrets?: readonly string[];
+}
+
+export function formatAutomationWebhookPrompt(input: FormatAutomationWebhookPromptInput): string {
+  const secrets = input.knownSecrets;
   const attrs = [
-    `id="${sanitizeWebhookTagAttr(input.triggerId, 128)}"`,
-    `name="${sanitizeWebhookTagAttr(input.triggerName, AUTOMATION_WEBHOOK_MAX_NAME_CHARS)}"`,
-    `provider="${sanitizeWebhookTagAttr(input.provider, 32)}"`,
-    `event="${sanitizeWebhookTagAttr(input.event.event, 100)}"`,
+    `id="${sanitizeWebhookTagAttr(input.triggerId, 128, secrets)}"`,
+    `name="${sanitizeWebhookTagAttr(input.triggerName, AUTOMATION_WEBHOOK_MAX_NAME_CHARS, secrets)}"`,
+    `provider="${sanitizeWebhookTagAttr(input.provider, 32, secrets)}"`,
+    `event="${sanitizeWebhookTagAttr(input.event.event, 100, secrets)}"`,
   ];
   if (input.deliveryId) {
-    attrs.push(`delivery="${sanitizeWebhookTagAttr(input.deliveryId, AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS)}"`);
+    attrs.push(`delivery="${sanitizeWebhookTagAttr(input.deliveryId, AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS, secrets)}"`);
   }
 
   const lines: string[] = [
@@ -468,7 +573,7 @@ export function formatAutomationWebhookPrompt(input: {
   if (template) {
     lines.push('');
     lines.push('Configured Trigger Instructions:');
-    lines.push(sanitizeWebhookTagContent(template, AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS));
+    lines.push(sanitizeWebhookTagContent(template, AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS, secrets));
   }
 
   lines.push('');
@@ -489,16 +594,140 @@ export function formatAutomationWebhookPrompt(input: {
   ];
   for (const [k, v] of metaPairs) {
     if (!v) continue;
-    lines.push(`- ${k}: ${sanitizeWebhookTagContent(v, 500)}`);
+    lines.push(`- ${k}: ${sanitizeWebhookTagContent(v, 500, secrets)}`);
   }
   if (input.event.summary) {
-    lines.push(`- summary: ${sanitizeWebhookTagContent(input.event.summary, 1000)}`);
+    lines.push(`- summary: ${sanitizeWebhookTagContent(input.event.summary, 1000, secrets)}`);
   }
   if (input.event.excerpt) {
     lines.push('');
     lines.push('Payload Excerpt (untrusted, truncated):');
-    lines.push(sanitizeWebhookTagContent(input.event.excerpt, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS));
+    lines.push(sanitizeWebhookTagContent(input.event.excerpt, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS, secrets));
   }
   lines.push(`</${AUTOMATION_WEBHOOK_TRIGGER_TAG}>`);
-  return lines.join('\n');
+  return stripKnownSecrets(lines.join('\n'), secrets);
+}
+
+const utf8Encoder = new TextEncoder();
+
+export function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
+}
+
+/**
+ * Build the daemon `session.send` JSON wire payload while enforcing a strict UTF-8
+ * byte budget for the double-JSON-encoded cluster `NOTIFY` envelope so valid
+ * multibyte (CJK/emoji) payloads never fail PG NOTIFY's 7900-byte limit.
+ */
+export function buildBoundedAutomationWebhookDaemonPayload(input: {
+  serverId: string;
+  sessionName: string;
+  commandId: string;
+  prompt: FormatAutomationWebhookPromptInput;
+  maxEnvelopeBytes?: number;
+}): { payload: string; text: string; envelopeBytes: number } {
+  const maxBytes = input.maxEnvelopeBytes ?? AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES;
+  const encodeEnvelope = (promptInput: FormatAutomationWebhookPromptInput) => {
+    const text = formatAutomationWebhookPrompt(promptInput);
+    const payload = JSON.stringify({
+      type: AUTOMATION_WEBHOOK_DAEMON_SEND_TYPE,
+      session: input.sessionName,
+      sessionName: input.sessionName,
+      text,
+      commandId: input.commandId,
+      [AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD]: true,
+      externalEventSource: AUTOMATION_WEBHOOK_SOURCE,
+    });
+    // Account for worst-case podId/requestId overhead in BotInboundRouteClusterEnvelope.
+    const envelopeJson = JSON.stringify({
+      originPodId: 'x'.repeat(64),
+      serverId: input.serverId,
+      requestId: '0'.repeat(36),
+      payload,
+    });
+    return { payload, text, envelopeBytes: utf8ByteLength(envelopeJson) };
+  };
+
+  let attempt = encodeEnvelope(input.prompt);
+  if (attempt.envelopeBytes <= maxBytes) return attempt;
+
+  // Step 1: binary-search shrink excerpt (preserving event metadata, URL, template).
+  const origExcerpt = input.prompt.event.excerpt ?? '';
+  if (origExcerpt) {
+    let lo = 0;
+    let hi = origExcerpt.length;
+    let best: typeof attempt | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const nextExcerpt = mid === 0 ? undefined : truncateText(origExcerpt, mid);
+      const candidate = encodeEnvelope({
+        ...input.prompt,
+        event: { ...input.prompt.event, excerpt: nextExcerpt },
+      });
+      if (candidate.envelopeBytes <= maxBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) return best;
+    attempt = encodeEnvelope({
+      ...input.prompt,
+      event: { ...input.prompt.event, excerpt: undefined },
+    });
+  }
+
+  // Step 2: shrink summary if still oversized.
+  const origSummary = input.prompt.event.summary ?? '';
+  if (attempt.envelopeBytes > maxBytes && origSummary) {
+    let lo = 0;
+    let hi = origSummary.length;
+    let best: typeof attempt | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const nextSummary = mid === 0 ? undefined : truncateText(origSummary, mid);
+      const candidate = encodeEnvelope({
+        ...input.prompt,
+        event: { ...input.prompt.event, excerpt: undefined, summary: nextSummary },
+      });
+      if (candidate.envelopeBytes <= maxBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) return best;
+    attempt = encodeEnvelope({
+      ...input.prompt,
+      event: { ...input.prompt.event, excerpt: undefined, summary: undefined },
+    });
+  }
+
+  // Step 3: shrink promptTemplate if still oversized.
+  const origTemplate = input.prompt.promptTemplate ?? '';
+  if (attempt.envelopeBytes > maxBytes && origTemplate) {
+    let lo = 0;
+    let hi = origTemplate.length;
+    let best: typeof attempt | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const nextTemplate = mid === 0 ? '' : truncateText(origTemplate, mid);
+      const candidate = encodeEnvelope({
+        ...input.prompt,
+        promptTemplate: nextTemplate,
+        event: { ...input.prompt.event, excerpt: undefined, summary: undefined },
+      });
+      if (candidate.envelopeBytes <= maxBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) return best;
+  }
+
+  return attempt;
 }

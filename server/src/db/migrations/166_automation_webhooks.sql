@@ -22,6 +22,14 @@ CREATE TABLE IF NOT EXISTS automation_webhooks (
   updated_at       BIGINT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS automation_webhook_deliveries (
+  trigger_id  TEXT NOT NULL REFERENCES automation_webhooks(id) ON DELETE CASCADE,
+  delivery_id TEXT NOT NULL,
+  expires_at  BIGINT NOT NULL,
+  created_at  BIGINT NOT NULL,
+  PRIMARY KEY (trigger_id, delivery_id)
+);
+
 -- Drop ONLY an INVALID interrupted concurrent build so retries recover cleanly.
 DO $$
 DECLARE
@@ -35,7 +43,8 @@ BEGIN
      WHERE n.nspname = current_schema()
        AND c.relname IN (
          'idx_automation_webhooks_user_created',
-         'idx_automation_webhooks_server'
+         'idx_automation_webhooks_server',
+         'idx_automation_webhook_deliveries_expires'
        )
        AND NOT i.indisvalid
   LOOP
@@ -48,3 +57,6 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_automation_webhooks_user_created
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_automation_webhooks_server
   ON automation_webhooks (server_id);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_automation_webhook_deliveries_expires
+  ON automation_webhook_deliveries (expires_at);

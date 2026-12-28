@@ -38,6 +38,10 @@ import {
 } from '../../shared/task-pair-brief.js';
 import { ENTERPRISE_DELEGATION_MSG } from '../../shared/enterprise-delegation.js';
 import { handleEnterpriseDelegation } from './enterprise-delegation-handler.js';
+import {
+  AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD,
+  AUTOMATION_WEBHOOK_SOURCE,
+} from '../../shared/automation-webhooks.js';
 import { queuedUserMessageAttribution } from '../agent/transport-queued-user-message.js';
 /**
  * Handle commands from the web UI and inbound chat messages via ServerLink.
@@ -6402,20 +6406,26 @@ async function handleSendBound(
     emitCommandAck(sessionName, effectiveId, status, undefined, serverLink);
     receiptAcked = true;
   };
+  const skipInlineRouting = cmd[AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD] === true
+    || cmd.externalEventSource === AUTOMATION_WEBHOOK_SOURCE;
   const trimmedText = text.trim();
-  const wantsStructuredP2pRouting = Boolean(
+  const wantsStructuredP2pRouting = !skipInlineRouting && Boolean(
     clientP2pSessionConfig ||
     (cmd as any).p2pMode ||
     directTargetSession ||
     (Array.isArray((cmd as any).p2pAtTargets) && (cmd as any).p2pAtTargets.length > 0),
   );
-  const wantsLegacyP2pRouting = text.includes('@@discuss(')
+  const wantsLegacyP2pRouting = !skipInlineRouting && (
+    text.includes('@@discuss(')
     || text.includes('@@all(')
-    || text.includes('@@p2p-config(');
-  const isDaemonHandledControlSend = trimmedText === '/stop'
+    || text.includes('@@p2p-config(')
+  );
+  const isDaemonHandledControlSend = !skipInlineRouting && (
+    trimmedText === '/stop'
     || isDaemonHandledSessionControlSend(trimmedText)
     || /^\/model\s+\S+/.test(trimmedText)
-    || /^\/(?:thinking|effort)\s+\S+/.test(trimmedText);
+    || /^\/(?:thinking|effort)\s+\S+/.test(trimmedText)
+  );
 
   // For ordinary user turns, command.ack is a daemon-receipt acknowledgement:
   // once the daemon owns the commandId, the browser should stop waiting on the
@@ -6710,7 +6720,11 @@ async function handleSendBound(
 
   // Build P2P tokens from structured fields (frontend no longer injects @@tokens into text)
   let tokens: ParsedTokens;
-  if (explicitTargets && explicitTargets.length > 0) {
+  if (skipInlineRouting) {
+    // External event payloads (e.g. automation webhooks) are untrusted data bound
+    // strictly to the target session; never interpret inline P2P or @file tokens.
+    tokens = { agents: [], files: [], cleanText: text };
+  } else if (explicitTargets && explicitTargets.length > 0) {
     // @ picker targets — expand __all__ or use specific sessions
     const agents: P2pTarget[] = [];
     const files: string[] = [];
@@ -6744,7 +6758,7 @@ async function handleSendBound(
   }
 
   // Extract rounds from @@p2p-config(rounds=N) text token if not in WS field
-  if (!p2pRounds) {
+  if (!skipInlineRouting && !p2pRounds) {
     const roundsMatch = /@@p2p-config\(rounds=(\d+)\)/.exec(text);
     if (roundsMatch) p2pRounds = Math.min(parseInt(roundsMatch[1], 10), 6);
   }

@@ -1149,4 +1149,59 @@ describe('process session /clear handling', () => {
     expect(emitMock).not.toHaveBeenCalled();
     expect(freshAfterStop.send).not.toHaveBeenCalled();
   });
+
+  it('delivers external automation webhook session.send verbatim without parsing inline P2P or @file tokens', async () => {
+    const rec = {
+      name: 'deck_wh_brain',
+      projectName: 'wh',
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'process' as const,
+      state: 'idle' as const,
+      projectDir: '/tmp/wh',
+    };
+    getSessionMock.mockReturnValue(rec);
+
+    const benignWebhookText = '<imcodes-webhook-trigger id="awh_1" provider="github" event="issues">\nDocs note: @@discuss(deck_nonexistent, audit) @@all(review) @@p2p-config(rounds=3) @README.md\n</imcodes-webhook-trigger>';
+
+    // Negative control: without skipInlineRouting, legacy @@discuss triggers no_valid_targets error ack.
+    handleWebCommand({
+      type: 'session.send',
+      session: rec.name,
+      sessionName: rec.name,
+      text: benignWebhookText,
+      commandId: 'auto_wh_inline_control_1',
+    }, serverLink as any);
+    await flushAsync();
+    expect(emitMock).toHaveBeenCalledWith(
+      rec.name,
+      'command.ack',
+      expect.objectContaining({ status: 'error' }),
+    );
+    expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
+
+    // With skipInlineRouting + externalEventSource, message is delivered verbatim to the bound session.
+    emitMock.mockClear();
+    sendKeysDelayedEnterMock.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      session: rec.name,
+      sessionName: rec.name,
+      text: benignWebhookText,
+      commandId: 'auto_wh_inline_bypass_1',
+      skipInlineRouting: true,
+      externalEventSource: 'automation_webhook',
+    }, serverLink as any);
+    await vi.waitFor(() => {
+      expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(1);
+    }, { timeout: 2000 });
+
+    expect(emitMock).not.toHaveBeenCalledWith(
+      rec.name,
+      'command.ack',
+      expect.objectContaining({ status: 'error' }),
+    );
+    expect(sendKeysDelayedEnterMock.mock.calls[0]?.[0]).toBe(rec.name);
+    expect(sendKeysDelayedEnterMock.mock.calls[0]?.[1]).toBe(benignWebhookText);
+  });
 });

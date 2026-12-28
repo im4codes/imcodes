@@ -18,6 +18,8 @@ import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { AUTHORIZATION_HEADER } from '../../../shared/http-header-names.js';
 import {
   AUTOMATION_WEBHOOK_AUDIT_ACTIONS,
+  AUTOMATION_WEBHOOK_DELIVERY_TTL_MS,
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES,
   AUTOMATION_WEBHOOK_HEADERS,
   AUTOMATION_WEBHOOK_MAX_BODY_BYTES,
   AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS,
@@ -33,8 +35,8 @@ import {
   AUTOMATION_WEBHOOK_SIGNATURE_PREFIX,
   AUTOMATION_WEBHOOK_STATUS,
   buildAutomationWebhookPath,
+  buildBoundedAutomationWebhookDaemonPayload,
   extractAutomationWebhookEvent,
-  formatAutomationWebhookPrompt,
   matchesAutomationWebhookFilter,
   normalizeAutomationWebhookFilters,
   type AutomationWebhookDto,
@@ -130,39 +132,32 @@ function toDto(row: AutomationWebhookRow): AutomationWebhookDto {
   };
 }
 
-// ── Bounded in-memory recent-delivery dedup cache (for concurrent duplicates) ──
-const RECENT_DELIVERY_TTL_MS = 10 * 60_000;
-const RECENT_DELIVERY_MAX_ENTRIES = 10_000;
-const recentDeliveries = new Map<string, number>();
-
-function pruneRecentDeliveries(now: number): void {
-  if (recentDeliveries.size < RECENT_DELIVERY_MAX_ENTRIES) return;
-  for (const [key, expiresAt] of recentDeliveries) {
-    if (expiresAt <= now) {
-      recentDeliveries.delete(key);
-    }
+// ── Atomic shared-DB delivery deduplication claim ─────────────────────────────
+async function claimDeliveryAtomically(
+  db: Env['DB'],
+  triggerId: string,
+  deliveryId: string,
+  now: number,
+): Promise<boolean> {
+  const expiresAt = now + AUTOMATION_WEBHOOK_DELIVERY_TTL_MS;
+  const claimed = await db.queryOne<{ delivery_id: string }>(
+    `INSERT INTO automation_webhook_deliveries (trigger_id, delivery_id, expires_at, created_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (trigger_id, delivery_id) DO UPDATE
+       SET expires_at = EXCLUDED.expires_at,
+           created_at = EXCLUDED.created_at
+     WHERE automation_webhook_deliveries.expires_at <= $4
+     RETURNING delivery_id`,
+    [triggerId, deliveryId, expiresAt, now],
+  );
+  if (claimed) {
+    // Best-effort cleanup of expired claims for this trigger (non-blocking).
+    void db.execute(
+      'DELETE FROM automation_webhook_deliveries WHERE trigger_id = $1 AND expires_at <= $2',
+      [triggerId, now],
+    ).catch(() => {});
   }
-  while (recentDeliveries.size >= RECENT_DELIVERY_MAX_ENTRIES) {
-    const oldestKey = recentDeliveries.keys().next().value;
-    if (oldestKey === undefined) break;
-    recentDeliveries.delete(oldestKey);
-  }
-}
-
-function claimRecentDelivery(triggerId: string, deliveryId: string, now: number): boolean {
-  const key = `${triggerId}:${deliveryId}`;
-  const existing = recentDeliveries.get(key);
-  if (existing !== undefined && existing > now) {
-    return false;
-  }
-  pruneRecentDeliveries(now);
-  recentDeliveries.set(key, now + RECENT_DELIVERY_TTL_MS);
-  return true;
-}
-
-/** Test-only helper to clear the in-memory recent delivery cache. */
-export function _resetAutomationWebhookDeliveryCacheForTests(): void {
-  recentDeliveries.clear();
+  return claimed !== null;
 }
 
 // ── Raw body reader with strict byte ceiling ──────────────────────────────────
@@ -376,59 +371,65 @@ automationWebhookApiRoutes.patch('/:id', async (c) => {
     return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
   }
 
-  const existing = await c.env.DB.queryOne<AutomationWebhookRow>(
-    `SELECT id, user_id, server_id, session_name, name, provider,
-            '' AS secret_encrypted, filters_json, prompt_template, enabled,
-            trigger_count, last_triggered_at, last_status, last_delivery_id,
-            created_at, updated_at
-       FROM automation_webhooks
-      WHERE id = $1 AND user_id = $2`,
-    [triggerId, userId],
+  // Atomic owner-scoped partial UPDATE: only provided fields are written,
+  // avoiding lost-update races across concurrent PATCH requests.
+  const setClauses: string[] = [];
+  const params: unknown[] = [];
+  const pushParam = (value: unknown): string => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+
+  if (parsed.data.sessionName !== undefined) {
+    setClauses.push(`session_name = ${pushParam(parsed.data.sessionName)}`);
+  }
+  if (parsed.data.name !== undefined) {
+    setClauses.push(`name = ${pushParam(parsed.data.name)}`);
+  }
+  if (parsed.data.filters !== undefined) {
+    setClauses.push(`filters_json = ${pushParam(JSON.stringify(normalizeAutomationWebhookFilters(parsed.data.filters)))}`);
+  }
+  if (parsed.data.promptTemplate !== undefined) {
+    setClauses.push(`prompt_template = ${pushParam(parsed.data.promptTemplate)}`);
+  }
+  if (parsed.data.enabled !== undefined) {
+    setClauses.push(`enabled = ${pushParam(parsed.data.enabled)}`);
+  }
+  const now = Date.now();
+  setClauses.push(`updated_at = ${pushParam(now)}`);
+
+  const idPlaceholder = pushParam(triggerId);
+  const userPlaceholder = pushParam(userId);
+
+  const updated = await c.env.DB.queryOne<AutomationWebhookRow>(
+    `UPDATE automation_webhooks
+        SET ${setClauses.join(', ')}
+      WHERE id = ${idPlaceholder} AND user_id = ${userPlaceholder}
+      RETURNING id, user_id, server_id, session_name, name, provider,
+                '' AS secret_encrypted, filters_json, prompt_template, enabled,
+                trigger_count, last_triggered_at, last_status, last_delivery_id,
+                created_at, updated_at`,
+    params,
   );
-  if (!existing) {
+  if (!updated) {
     return c.json({ error: 'webhook_not_found' }, 404);
   }
-
-  const nextSessionName = parsed.data.sessionName ?? existing.session_name;
-  const nextName = parsed.data.name ?? existing.name;
-  const nextFiltersJson = parsed.data.filters !== undefined
-    ? JSON.stringify(normalizeAutomationWebhookFilters(parsed.data.filters))
-    : existing.filters_json;
-  const nextPromptTemplate = parsed.data.promptTemplate ?? existing.prompt_template;
-  const nextEnabled = parsed.data.enabled ?? Boolean(existing.enabled);
-  const now = Date.now();
-
-  await c.env.DB.execute(
-    `UPDATE automation_webhooks
-        SET session_name = $1,
-            name = $2,
-            filters_json = $3,
-            prompt_template = $4,
-            enabled = $5,
-            updated_at = $6
-      WHERE id = $7 AND user_id = $8`,
-    [nextSessionName, nextName, nextFiltersJson, nextPromptTemplate, nextEnabled, now, triggerId, userId],
-  );
 
   await logAudit(
     {
       userId,
-      serverId: existing.server_id,
+      serverId: updated.server_id,
       action: AUTOMATION_WEBHOOK_AUDIT_ACTIONS.UPDATE,
-      details: { triggerId, sessionName: nextSessionName, enabled: nextEnabled },
+      details: {
+        triggerId,
+        updatedFields: Object.keys(parsed.data),
+        sessionName: updated.session_name,
+        enabled: Boolean(updated.enabled),
+      },
     },
     c.env.DB,
   );
 
-  const updated: AutomationWebhookRow = {
-    ...existing,
-    session_name: nextSessionName,
-    name: nextName,
-    filters_json: nextFiltersJson,
-    prompt_template: nextPromptTemplate,
-    enabled: nextEnabled,
-    updated_at: now,
-  };
   return c.json({ trigger: toDto(updated) });
 });
 
@@ -566,7 +567,7 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
     ? (c.req.header(AUTOMATION_WEBHOOK_HEADERS.GITHUB_EVENT) ?? undefined)
     : (c.req.header(AUTOMATION_WEBHOOK_HEADERS.IMCODES_EVENT) ?? undefined);
 
-  if (row.provider === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB && eventHeader === 'ping') {
+  if (row.provider === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB && eventHeader === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PING) {
     return c.json({ ok: true, pong: true });
   }
 
@@ -591,7 +592,8 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
 
   const now = Date.now();
   if (deliveryId) {
-    if (row.last_delivery_id === deliveryId || !claimRecentDelivery(row.id, deliveryId, now)) {
+    const claimed = await claimDeliveryAtomically(c.env.DB, row.id, deliveryId, now);
+    if (!claimed) {
       return c.json({ ok: true, duplicate: true });
     }
   }
@@ -611,28 +613,26 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
     return c.json({ ok: true, ignored: true, reason: AUTOMATION_WEBHOOK_STATUS.FILTERED });
   }
 
-  const text = formatAutomationWebhookPrompt({
-    triggerId: row.id,
-    triggerName: row.name,
-    provider: row.provider,
-    sessionName: row.session_name,
-    promptTemplate: row.prompt_template,
-    deliveryId,
-    event: extracted,
-  });
-
   const commandId = `auto_wh_${row.id}_${deliveryId ? sha256Hex(deliveryId).slice(0, 16) : randomHex(8)}`;
-  const daemonPayload = JSON.stringify({
-    type: 'session.send',
-    session: row.session_name,
+  const { payload: daemonPayload } = buildBoundedAutomationWebhookDaemonPayload({
+    serverId: row.server_id,
     sessionName: row.session_name,
-    text,
     commandId,
+    prompt: {
+      triggerId: row.id,
+      triggerName: row.name,
+      provider: row.provider,
+      sessionName: row.session_name,
+      promptTemplate: row.prompt_template,
+      deliveryId,
+      event: extracted,
+      knownSecrets: [secret],
+    },
   });
 
   let dispatched = false;
   try {
-    dispatched = await WsBridge.dispatchInboundRouteCluster(row.server_id, daemonPayload);
+    dispatched = await WsBridge.dispatchInboundRouteClusterWithAck(row.server_id, daemonPayload);
   } catch (err) {
     logger.error({ triggerId: row.id, serverId: row.server_id, err }, 'Failed to dispatch automation webhook');
     dispatched = false;
