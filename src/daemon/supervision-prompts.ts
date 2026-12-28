@@ -36,6 +36,7 @@ import {
 } from '../../shared/supervision-config.js';
 import { SUPERVISION_IMCODES_BACKGROUND_DOCS } from './imcodes-workflow-docs.js';
 import {
+  TASK_PAIR_ANTI_ROT_TOKEN,
   TASK_PAIR_BRAIN_CONTRACT_ID,
   TASK_PAIR_EAGER_DEPENDS_ON_TOKEN,
   TASK_PAIR_INERT_AUTHORIZATION_RULE,
@@ -311,6 +312,7 @@ export const BRAIN_PAIRS_SUPERVISED_WORK = {
   sessionIsolation: 'never_assign_or_reassign_same_subsession_across_concurrent_open_pairs_each_open_pair_owns_dedicated_sessions',
   sameWork: 'append_to_the_same_executor_same_taskId',
   taskSplitting: TASK_PAIR_SPLIT_UNRELATED_TOKEN,
+  antiRotModularity: TASK_PAIR_ANTI_ROT_TOKEN,
   multiPhaseCron: TASK_PAIR_MULTI_PHASE_CRON_TOKEN,
   localPreviewFastPath: TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_TOKEN,
   eagerDependsOn: TASK_PAIR_EAGER_DEPENDS_ON_TOKEN,
@@ -577,6 +579,7 @@ export const BRAIN_MANUAL_AUDITED_WORK = {
     route: 'task_pair',
     open: ['pair_create with brief/executor/auditor', 'pair_dispatch only when pair_create returns queued'],
     taskSplitting: TASK_PAIR_SPLIT_UNRELATED_TOKEN,
+    antiRotModularity: TASK_PAIR_ANTI_ROT_TOKEN,
     multiPhaseCron: TASK_PAIR_MULTI_PHASE_CRON_TOKEN,
     localPreviewFastPath: TASK_PAIR_LOCAL_PREVIEW_FAST_PATH_TOKEN,
     eagerDependsOn: TASK_PAIR_EAGER_DEPENDS_ON_TOKEN,
