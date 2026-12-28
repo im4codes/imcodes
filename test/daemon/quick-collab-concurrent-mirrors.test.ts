@@ -1,14 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { QUICK_COLLAB_LIMITS } from '../../shared/quick-collab-agents.js';
+import type { TransportProvider } from '../../src/agent/transport-provider.js';
+import { TransportSessionRuntime } from '../../src/agent/transport-session-runtime.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 import {
   __resetQuickCollabDaemonStateForTests,
   activateQuickCollabMirrorTurn,
+  bindQuickCollabMirrorBatch,
   deliverQuickCollabPayload,
   getPendingQuickCollabMirrorCount,
   handleQuickCollabTimelineEvent,
   quickCollabDispatchMessageId,
   registerWaitingQuickCollabMirror,
+  setQuickCollabMirrorHookDepsForTests,
+  settleQuickCollabMirrorBatch,
 } from '../../src/daemon/quick-collab.js';
 
 function makeSession(name: string): SessionRecord {
@@ -135,5 +140,219 @@ describe('Quick-Collab concurrent mirrors & loop-free self-host wakeups', () => 
     }
     expect(getPendingQuickCollabMirrorCount('deck_cd_brain')).toBe(cap);
     expect(getPendingQuickCollabMirrorCount()).toBe(cap);
+  });
+
+  it('settles back-to-back SDK turns A->B without idle bleed and keeps mixed [QC1, QC2, Normal] batch intact', async () => {
+    const mirrorCalls: Array<{ messageId: string; replyText: string }> = [];
+    const target = makeSession('deck_sdk_qc');
+    const deps = {
+      getSession: (name: string) => (name === target.name ? target : null),
+      dispatchMessage: vi.fn().mockResolvedValue('sent'),
+      loadCredential: async () => ({ serverId: 'srv-1', serverUrl: 'https://im.example', token: 'tok' }),
+      fetchImpl: vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith('/mirror-reply') && init?.body) {
+          const parsed = JSON.parse(String(init.body)) as { messageId: string; replyText: string };
+          mirrorCalls.push({ messageId: parsed.messageId, replyText: parsed.replyText });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 20_000,
+    };
+
+    const makeMsg = (messageId: string) => ({
+      messageId,
+      correlationId: `qcc_${messageId}`,
+      originServerId: 'srv-host',
+      originServerName: 'host',
+      originSessionKey: 'deck_host_brain',
+      originAlias: 'host',
+      targetServerId: 'srv-1',
+      targetSessionKey: 'deck_sdk_qc',
+      targetKind: 'main' as const,
+      targetAlias: 'sdk',
+      body: messageId,
+      hopCount: 1 as const,
+      expiresAt: 200_000,
+      createdAt: 20_000,
+    });
+
+    // 1. Back-to-back turns A -> reply A -> B -> reply B -> idle (zero idle between A and B)
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_a'), deps)).toBe('delivered');
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_b'), deps)).toBe('delivered');
+    const idA = quickCollabDispatchMessageId('qcm_a');
+    const idB = quickCollabDispatchMessageId('qcm_b');
+
+    bindQuickCollabMirrorBatch('deck_sdk_qc', [idA], { replaceActive: true }, 20_000);
+    // Simulate user.message emitted by onDrain (must NOT clear active)
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sdk_qc', type: 'user.message', payload: { clientMessageId: idA } } as any, deps);
+    settleQuickCollabMirrorBatch('deck_sdk_qc', [idA], 'reply A', deps);
+    // Turn B starts immediately via _drainPending with NO idle in between
+    bindQuickCollabMirrorBatch('deck_sdk_qc', [idB], { replaceActive: true }, 20_001);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sdk_qc', type: 'user.message', payload: { clientMessageId: idB } } as any, deps);
+    settleQuickCollabMirrorBatch('deck_sdk_qc', [idB], 'reply B', deps);
+    // Trailing idle after B must NOT double-send or overwrite A
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sdk_qc', type: 'session.state', payload: { state: 'idle' } } as any, deps);
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(mirrorCalls).toEqual([
+      { messageId: 'qcm_a', replyText: 'reply A' },
+      { messageId: 'qcm_b', replyText: 'reply B' },
+    ]);
+
+    // 2. Mixed onDrain batch [QC1, QC2, Normal] -> trailing Normal user.message MUST NOT clear QC1/QC2!
+    mirrorCalls.length = 0;
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_m1'), deps)).toBe('delivered');
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_m2'), deps)).toBe('delivered');
+    const idM1 = quickCollabDispatchMessageId('qcm_m1');
+    const idM2 = quickCollabDispatchMessageId('qcm_m2');
+
+    bindQuickCollabMirrorBatch('deck_sdk_qc', [idM1, idM2, 'human-msg-1'], { replaceActive: true }, 20_100);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sdk_qc', type: 'user.message', payload: { clientMessageId: idM1 } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sdk_qc', type: 'user.message', payload: { clientMessageId: idM2 } } as any, deps);
+    handleQuickCollabTimelineEvent({ sessionId: 'deck_sdk_qc', type: 'user.message', payload: { clientMessageId: 'human-msg-1' } } as any, deps);
+    expect(getPendingQuickCollabMirrorCount('deck_sdk_qc')).toBe(2);
+
+    settleQuickCollabMirrorBatch('deck_sdk_qc', [idM1, idM2, 'human-msg-1'], 'mixed batch reply', deps);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(mirrorCalls).toEqual([
+      { messageId: 'qcm_m1', replyText: 'mixed batch reply' },
+      { messageId: 'qcm_m2', replyText: 'mixed batch reply' },
+    ]);
+    expect(getPendingQuickCollabMirrorCount('deck_sdk_qc')).toBe(0);
+
+    // 3. Normal-only turn clears stale active mirror while preserving queued waiting mirror
+    mirrorCalls.length = 0;
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_stale'), deps)).toBe('delivered');
+    expect(await deliverQuickCollabPayload(makeMsg('qcm_queued'), deps)).toBe('delivered');
+    bindQuickCollabMirrorBatch('deck_sdk_qc', [quickCollabDispatchMessageId('qcm_stale')], { replaceActive: true }, 20_200);
+    bindQuickCollabMirrorBatch('deck_sdk_qc', ['unrelated-human'], { replaceActive: true }, 20_201);
+    expect(getPendingQuickCollabMirrorCount('deck_sdk_qc')).toBe(1);
+    settleQuickCollabMirrorBatch('deck_sdk_qc', ['unrelated-human'], 'unrelated reply', deps);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(mirrorCalls).toHaveLength(0);
+    expect(getPendingQuickCollabMirrorCount('deck_sdk_qc')).toBe(1);
+  });
+
+  it('drives real TransportSessionRuntime._drainPending and provider.onComplete for back-to-back A->B and mixed batches', async () => {
+    const sessionKey = 'deck_sub_real_sdk_qc';
+    const mirrorCalls: Array<{ messageId: string; replyText: string }> = [];
+    let onCompleteCb: ((sid: string, msg: any) => void) | null = null;
+    const providerSessionId = 'prov-qc-drain-1';
+
+    const provider = {
+      id: 'test-qc-drain-provider',
+      connectionMode: 'persistent',
+      sessionOwnership: 'provider',
+      capabilities: {
+        streaming: true,
+        toolCalling: false,
+        approval: false,
+        sessionRestore: false,
+        multiTurn: true,
+        attachments: false,
+        contextSupport: 'full-normalized-context-injection',
+      },
+      connect: vi.fn().mockResolvedValue(undefined),
+      disconnect: vi.fn().mockResolvedValue(undefined),
+      createSession: vi.fn().mockResolvedValue(providerSessionId),
+      endSession: vi.fn().mockResolvedValue(undefined),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn().mockResolvedValue(undefined),
+      onDelta: () => () => undefined,
+      onComplete: (cb: (sid: string, msg: any) => void) => {
+        onCompleteCb = cb;
+        return () => { onCompleteCb = null; };
+      },
+      onError: () => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: () => () => undefined,
+      onUsage: () => () => undefined,
+      onToolCall: () => () => undefined,
+    } as unknown as TransportProvider;
+
+    const hookDeps = {
+      loadCredential: async () => ({ serverId: 'srv-1', serverUrl: 'https://im.example', token: 'tok' }),
+      fetchImpl: vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith('/mirror-reply') && init?.body) {
+          const parsed = JSON.parse(String(init.body)) as { messageId: string; replyText: string };
+          mirrorCalls.push({ messageId: parsed.messageId, replyText: parsed.replyText });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      now: () => 30_000,
+    };
+    setQuickCollabMirrorHookDepsForTests(hookDeps);
+
+    const rt = new TransportSessionRuntime(provider, sessionKey);
+    try {
+      await rt.initialize({ sessionName: sessionKey, agentType: 'claude-code-sdk' } as any);
+      // Forward runtime.onDrain user.message events into handleQuickCollabTimelineEvent (matches lifecycle.ts!)
+      rt.onDrain = (messages) => {
+        for (const entry of messages) {
+          handleQuickCollabTimelineEvent({
+            sessionId: sessionKey,
+            type: 'user.message',
+            payload: { text: entry.text, clientMessageId: entry.clientMessageId },
+          } as any, hookDeps);
+        }
+      };
+
+      const makeMirror = (messageId: string) => ({
+        correlationId: `qcc_${messageId}`,
+        messageId,
+        originServerId: 'srv-host',
+        originSessionKey: 'deck_host_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: sessionKey,
+        targetAlias: 'sdk',
+        hopCount: 1 as const,
+        expiresAt: 300_000,
+      });
+
+      // 1) Back-to-back A -> reply A -> B (queued while A runs) -> reply B (NO idle emitted between A and B)
+      const idA = quickCollabDispatchMessageId('qcm_rt_a');
+      const idB = quickCollabDispatchMessageId('qcm_rt_b');
+      registerWaitingQuickCollabMirror(sessionKey, idA, makeMirror('qcm_rt_a'), 30_000);
+      registerWaitingQuickCollabMirror(sessionKey, idB, makeMirror('qcm_rt_b'), 30_001);
+
+      expect(rt.send('msg A', idA)).toBe('sent');
+      // Queue B directly into _pendingMessages so onComplete(A) triggers _drainPending() -> B without idle!
+      (rt as any)._pendingMessages.push({ clientMessageId: idB, text: 'msg B' });
+      expect(onCompleteCb).not.toBeNull();
+      onCompleteCb!(providerSessionId, { id: 'asst-a', role: 'assistant', content: 'answer for A', timestamp: 30_010 });
+      await Promise.resolve();
+      onCompleteCb!(providerSessionId, { id: 'asst-b', role: 'assistant', content: 'answer for B', timestamp: 30_020 });
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(mirrorCalls).toEqual([
+        { messageId: 'qcm_rt_a', replyText: 'answer for A' },
+        { messageId: 'qcm_rt_b', replyText: 'answer for B' },
+      ]);
+
+      // 2) Mixed _drainPending batch [QC1, QC2, Normal] -> trailing Normal user.message MUST NOT clear QC1/QC2
+      mirrorCalls.length = 0;
+      const idM1 = quickCollabDispatchMessageId('qcm_rt_m1');
+      const idM2 = quickCollabDispatchMessageId('qcm_rt_m2');
+      registerWaitingQuickCollabMirror(sessionKey, idM1, makeMirror('qcm_rt_m1'), 30_030);
+      registerWaitingQuickCollabMirror(sessionKey, idM2, makeMirror('qcm_rt_m2'), 30_031);
+      (rt as any)._pendingMessages.push(
+        { clientMessageId: idM1, text: 'qc1' },
+        { clientMessageId: idM2, text: 'qc2' },
+        { clientMessageId: 'human-tail-1', text: 'normal tail' },
+      );
+      expect((rt as any)._drainPending()).toBe(true);
+      expect(getPendingQuickCollabMirrorCount(sessionKey)).toBe(2);
+      onCompleteCb!(providerSessionId, { id: 'asst-mix', role: 'assistant', content: 'answer for mixed', timestamp: 30_040 });
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(mirrorCalls).toEqual([
+        { messageId: 'qcm_rt_m1', replyText: 'answer for mixed' },
+        { messageId: 'qcm_rt_m2', replyText: 'answer for mixed' },
+      ]);
+      expect(getPendingQuickCollabMirrorCount(sessionKey)).toBe(0);
+    } finally {
+      await rt.kill().catch(() => {});
+    }
   });
 });

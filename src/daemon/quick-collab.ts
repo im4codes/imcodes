@@ -35,7 +35,10 @@ import {
   type SessionDispatchMessageResult,
 } from './session-dispatch.js';
 import { setQuickCollabResendRestoreHook } from './transport-resend-queue.js';
-import { setQuickCollabRosterInvalidator } from '../agent/transport-session-runtime.js';
+import {
+  setQuickCollabMirrorRuntimeHooks,
+  setQuickCollabRosterInvalidator,
+} from '../agent/transport-session-runtime.js';
 import {
   readProcessSharedMachineActivityEpoch,
   readTimelineEventActivityEpoch,
@@ -83,6 +86,8 @@ interface DrainCursor {
 const waitingMirrorsByDispatchId = new Map<string, PendingMirrorEntry>();
 // Currently executing quick-collab mirror entries per session (supports back-to-back/coalesced deliveries in one turn).
 const activeMirrorsBySession = new Map<string, PendingMirrorEntry[]>();
+// Sessions driven directly by TransportSessionRuntime turn-boundary hooks (immune to mixed-batch user.message clearing and idle-less back-to-back turns).
+const transportManagedSessions = new Set<string>();
 // Accepted deliveries (ACK allowed on replay).
 const seenDeliveries = new Map<string, number>();
 // Deliveries currently awaiting dispatchMessage() settlement (replay must NOT ACK yet).
@@ -162,9 +167,28 @@ export function invalidateQuickCollabRosterFingerprints(sessionKey?: string): vo
 }
 
 // Register immediately so in-place compaction / reset / restart inside
-// TransportSessionRuntime invalidates both host and target roster fingerprints.
+// TransportSessionRuntime invalidates both host and target roster fingerprints,
+// and SDK turns bind/settle quick-collab mirrors on exact turn boundaries.
 setQuickCollabRosterInvalidator((sessionKey) => {
   invalidateQuickCollabRosterFingerprints(sessionKey);
+});
+let mirrorHookDepsOverride: QuickCollabDaemonDeps | undefined;
+
+export function setQuickCollabMirrorHookDepsForTests(deps?: QuickCollabDaemonDeps): void {
+  mirrorHookDepsOverride = deps;
+}
+
+setQuickCollabMirrorRuntimeHooks({
+  onTurnBound: (sessionKey, ids, opts) => {
+    bindQuickCollabMirrorBatch(sessionKey, ids, opts, (mirrorHookDepsOverride?.now ?? Date.now)());
+  },
+  onTurnComplete: (sessionKey, ids, finalReplyText) => {
+    settleQuickCollabMirrorBatch(sessionKey, ids, finalReplyText, mirrorHookDepsOverride);
+  },
+  onTurnFailed: (sessionKey) => {
+    activeMirrorsBySession.delete(sessionKey);
+    transportManagedSessions.delete(sessionKey);
+  },
 });
 
 function pruneSeen(now: number): void {
@@ -236,6 +260,8 @@ function prunePendingMirrors(now: number): void {
 export function __resetQuickCollabDaemonStateForTests(): void {
   waitingMirrorsByDispatchId.clear();
   activeMirrorsBySession.clear();
+  transportManagedSessions.clear();
+  mirrorHookDepsOverride = undefined;
   seenDeliveries.clear();
   inFlightDeliveries.clear();
   closedThreadIds.clear();
@@ -601,12 +627,105 @@ function readUserMessageDispatchId(payload: Record<string, unknown> | undefined)
  * that turn's final non-streaming assistant reply, and clear only that turn on
  * completion/cancel/unrelated user turn.
  */
+export function bindQuickCollabMirrorBatch(
+  sessionKey: string,
+  dispatchMessageIds: readonly string[],
+  opts: { replaceActive: boolean },
+  now = Date.now(),
+): void {
+  if (!sessionKey) return;
+  transportManagedSessions.add(sessionKey);
+  prunePendingMirrors(now);
+
+  const uniqueIds = new Set(dispatchMessageIds.filter((id) => Boolean(id)));
+  if (opts.replaceActive) {
+    const existing = activeMirrorsBySession.get(sessionKey);
+    // Idempotent when _drainPending and _dispatchTurn both report the same turn batch.
+    if (
+      existing
+      && existing.length > 0
+      && existing.every((e) => uniqueIds.has(e.dispatchMessageId))
+    ) {
+      for (const id of uniqueIds) {
+        activateQuickCollabMirrorTurn(sessionKey, id, now);
+      }
+      return;
+    }
+    activeMirrorsBySession.delete(sessionKey);
+  }
+  for (const id of uniqueIds) {
+    activateQuickCollabMirrorTurn(sessionKey, id, now);
+  }
+}
+
+export function settleQuickCollabMirrorBatch(
+  sessionKey: string,
+  dispatchMessageIds: readonly string[],
+  finalReplyText: string,
+  deps?: QuickCollabDaemonDeps,
+): number {
+  if (!sessionKey) return 0;
+  const now = (deps?.now ?? Date.now)();
+  prunePendingMirrors(now);
+
+  const toSend: PendingMirrorEntry[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (entry: PendingMirrorEntry) => {
+    if (seen.has(entry.dispatchMessageId)) return;
+    seen.add(entry.dispatchMessageId);
+    toSend.push(entry);
+  };
+
+  // All active mirrors on the completed SDK turn belong to this turn (including active-appends).
+  const activeList = activeMirrorsBySession.get(sessionKey);
+  if (activeList) {
+    activeMirrorsBySession.delete(sessionKey);
+    for (const entry of activeList) {
+      pushUnique(entry);
+    }
+  }
+  // Handle synchronous provider completion before user.message/onDrain activated the waiting mirror.
+  for (const id of dispatchMessageIds) {
+    const waiting = waitingMirrorsByDispatchId.get(id);
+    if (waiting && waiting.targetSessionKey === sessionKey) {
+      waitingMirrorsByDispatchId.delete(id);
+      pushUnique(waiting);
+    }
+  }
+
+  const trimmed = finalReplyText.trim();
+  if (trimmed) {
+    for (const entry of toSend) {
+      void sendMirrorReplyAsync(entry, trimmed, deps);
+    }
+  }
+  return toSend.length;
+}
+
 export function handleQuickCollabTimelineEvent(
   event: TimelineEvent,
   deps?: QuickCollabDaemonDeps,
 ): void {
   const now = (deps?.now ?? Date.now)();
   prunePendingMirrors(now);
+
+  if (event.type === 'session.state') {
+    const payloadObj = event.payload as Record<string, unknown> | undefined;
+    const state = payloadObj?.state;
+    if (state === 'error' || state === 'stopped') {
+      activeMirrorsBySession.delete(event.sessionId);
+      return;
+    }
+    if (transportManagedSessions.has(event.sessionId)) {
+      return;
+    }
+  }
+
+  // TransportSessionRuntime binds and settles mirrors atomically on exact turn boundaries
+  // (immune to mixed batches and idle-less back-to-back turns).
+  if (transportManagedSessions.has(event.sessionId)) {
+    return;
+  }
 
   if (event.type === 'user.message') {
     const payload = event.payload as Record<string, unknown> | undefined;

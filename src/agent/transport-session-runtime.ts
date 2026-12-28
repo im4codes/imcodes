@@ -1009,6 +1009,19 @@ export function setQuickCollabRosterInvalidator(fn: ((sessionKey: string) => voi
   quickCollabRosterInvalidator = fn;
 }
 
+export interface QuickCollabMirrorRuntimeHooks {
+  onTurnBound?: (sessionKey: string, dispatchMessageIds: string[], opts: { replaceActive: boolean }) => void;
+  onTurnComplete?: (sessionKey: string, dispatchMessageIds: string[], finalReplyText: string) => void;
+  onTurnFailed?: (sessionKey: string) => void;
+}
+
+let quickCollabMirrorHooks: QuickCollabMirrorRuntimeHooks | null = null;
+
+/** Register daemon Quick-Collab SDK turn-boundary mirror hooks (avoids import cycles). */
+export function setQuickCollabMirrorRuntimeHooks(hooks: QuickCollabMirrorRuntimeHooks | null): void {
+  quickCollabMirrorHooks = hooks;
+}
+
 export class TransportSessionRuntime implements SessionRuntime {
   private incognito = false;
   readonly type = RUNTIME_TYPES.TRANSPORT;
@@ -1494,6 +1507,15 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._activeDispatchProviderStarted = false;
         this.clearActiveDispatchOwner();
         this._activeDispatchStaleRecoveryStarted = false;
+        try {
+          quickCollabMirrorHooks?.onTurnComplete?.(
+            this.sessionKey,
+            completedEntries.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+            typeof message.content === 'string' ? message.content : '',
+          );
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onTurnComplete hook threw');
+        }
         // Provider completion is authoritative terminal evidence for the
         // foreground turn. Some SDKs can deliver the final assistant message
         // without a matching final tool event for every previously-running
@@ -7350,6 +7372,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       text: message,
       ...(attachments?.length ? { attachments } : {}),
     }]).map((entry) => ({ ...entry }));
+    try {
+      quickCollabMirrorHooks?.onTurnBound?.(
+        this.sessionKey,
+        this._activeDispatchEntries.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+        { replaceActive: true },
+      );
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onTurnBound hook threw');
+    }
     const isPrivateControlDispatch = this._activeDispatchEntries.length > 0
       && this._activeDispatchEntries.every((entry) => !!entry.peerAudit || !!entry.delegationReply);
     // A command-mode turn is byte-clean exactly like a provider slash control:
@@ -8311,6 +8342,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     for (const candidate of timelineEntries) candidate.timelineCommitted = true;
     if (timelineEntries.length > 0) {
       try {
+        quickCollabMirrorHooks?.onTurnBound?.(
+          this.sessionKey,
+          timelineEntries.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+          { replaceActive: false },
+        );
+      } catch (err) {
+        logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onActiveAppend hook threw');
+      }
+      try {
         this._onActiveAppend?.(timelineEntries, result.queueSnapshot);
       } catch (error) {
         logger.warn({ error, sessionKey: this.sessionKey }, 'transport active append projection callback failed');
@@ -8634,6 +8674,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     // an onDrain listener queues into `_pendingMessages` instead of
     // initiating a parallel dispatch.
     this._sending = true;
+    try {
+      quickCollabMirrorHooks?.onTurnBound?.(
+        this.sessionKey,
+        messages.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+        { replaceActive: true },
+      );
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onDrain hook threw');
+    }
     // N-R1 fix (audit 0419d1ac-1f4) — isolate `_onDrain` so an observer
     // exception does NOT skip `_dispatchTurn`. Before this fix, the
     // sequence `_sending=true` → `_onDrain throws` → propagation aborted
@@ -8677,6 +8726,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._sending = false;
       this._activeTurn = null;
       this._activeDispatchEntries = [];
+      try {
+        quickCollabMirrorHooks?.onTurnFailed?.(this.sessionKey);
+      } catch { /* ignore */ }
       this.closeOpenTools('errored', 'provider_error');
       this.clearStalePendingCancelFallbackTimer();
       this._activeDispatchProviderStarted = false;

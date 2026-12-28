@@ -3016,4 +3016,165 @@ describe('Quick-Collab @Agent server routes', () => {
     );
     expect(closedDelivers).toHaveLength(0);
   });
+
+  it('delivers late replies after 90s fan-in timeout exactly once via host-relay: and preserves full 8,000-char single reply', async () => {
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        customAlias: 'alpha',
+      }),
+    })).status).toBe(201);
+    expect((await app.request(`${QUICK_COLLAB_API_PATH}/agents`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        targetServerId: 'srv-2',
+        targetSessionKey: 'deck_web_brain',
+        customAlias: 'beta',
+      }),
+    })).status).toBe(201);
+
+    // 1. Single-target 8,000-char reply keeps full tail marker + originAlias attribution
+    const tail = '_TAIL_8000';
+    const full8000 = `${'M'.repeat(QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS - tail.length)}${tail}`;
+    const fullSend = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'send 8000 chars',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' }],
+      }),
+    });
+    const fullSendJson = (await fullSend.json()) as any;
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: fullSendJson.results[0].messageId,
+        correlationId: fullSendJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: full8000,
+        hopCount: 1,
+      }),
+    });
+    const fullFanIn = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.batchId === `fanin:${fullSendJson.batchId}`,
+    ) as any[];
+    expect(fullFanIn).toHaveLength(1);
+    expect(fullFanIn[0].message.originAlias).toBe('alpha');
+    expect(fullFanIn[0].message.body).toBe(full8000);
+    expect(fullFanIn[0].message.body.endsWith(tail)).toBe(true);
+
+    // 2. Single-target zero-reply timeout (90s) -> late reply at 91s still delivers ONCE via host-relay:
+    const singleTimeout = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'slow single target',
+        targets: [{ serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' }],
+      }),
+    });
+    const singleTimeoutJson = (await singleTimeout.json()) as any;
+    for (const m of fake.messages) {
+      if (m.batch_id === singleTimeoutJson.batchId) {
+        m.fan_in_flushed_at = 5_000;
+      }
+    }
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: singleTimeoutJson.results[0].messageId,
+        correlationId: singleTimeoutJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: 'late reply after 90s timeout',
+        hopCount: 1,
+      }),
+    });
+    const lateSingle = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_cd_brain',
+    ) as any[];
+    expect(lateSingle).toHaveLength(1);
+    expect(lateSingle[0].message.batchId).toBe(`host-relay:${singleTimeoutJson.results[0].messageId}`);
+    expect(lateSingle[0].message.isWakeup).toBe(true);
+    expect(lateSingle[0].message.body).toBe('late reply after 90s timeout');
+
+    // 3. Multi-target partial timeout: alpha replied in fan-in, beta arrives late -> only beta delivered via host-relay:
+    const multiTimeout = await app.request(`${QUICK_COLLAB_API_PATH}/send?serverId=srv-1`, {
+      method: 'POST',
+      headers: userHeaders(user1Jwt),
+      body: JSON.stringify({
+        hostServerId: 'srv-1',
+        hostSessionKey: 'deck_cd_brain',
+        body: 'two target partial timeout',
+        targets: [
+          { serverId: 'srv-1', sessionKey: 'deck_sub_sub1', alias: 'alpha' },
+          { serverId: 'srv-2', sessionKey: 'deck_web_brain', alias: 'beta' },
+        ],
+      }),
+    });
+    const multiTimeoutJson = (await multiTimeout.json()) as any;
+    const alphaMsg = multiTimeoutJson.results.find((r: any) => r.alias === 'alpha');
+    const betaMsg = multiTimeoutJson.results.find((r: any) => r.alias === 'beta');
+    // Alpha replied before timeout, then timeout flush stamped fan_in_flushed_at on both rows
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({
+        messageId: alphaMsg.messageId,
+        correlationId: multiTimeoutJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-1',
+        fromSessionKey: 'deck_sub_sub1',
+        replyText: 'alpha on time',
+        hopCount: 1,
+      }),
+    });
+    for (const m of fake.messages) {
+      if (m.batch_id === multiTimeoutJson.batchId) {
+        m.fan_in_flushed_at = 5_000;
+      }
+    }
+    framesByServer.clear();
+    await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({
+        messageId: betaMsg.messageId,
+        correlationId: multiTimeoutJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_web_brain',
+        replyText: 'beta late after partial timeout',
+        hopCount: 1,
+      }),
+    });
+    const lateBeta = (framesByServer.get('srv-1') ?? []).filter(
+      (f) => f.type === QUICK_COLLAB_WS_MSG.DELIVER && (f as any).message.targetSessionKey === 'deck_cd_brain',
+    ) as any[];
+    expect(lateBeta).toHaveLength(1);
+    expect(lateBeta[0].message.batchId).toBe(`host-relay:${betaMsg.messageId}`);
+    expect(lateBeta[0].message.body).toBe('beta late after partial timeout');
+  });
 });

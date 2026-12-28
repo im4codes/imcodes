@@ -1581,6 +1581,70 @@ async function dispatchWakeupRow(
   return txResult;
 }
 
+export function formatQuickCollabFanInBody(
+  rows: ReadonlyArray<Pick<QuickCollabMessageRow, 'target_alias' | 'reply_text'>>,
+  reason: 'complete' | 'timeout',
+): { body: string; singleOriginAlias?: string } {
+  const maxTotal = QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS;
+  const clampExact = (text: string, maxChars: number): string => {
+    if (maxChars <= 0) return '';
+    const cps = [...text];
+    if (cps.length <= maxChars) return text;
+    return maxChars === 1 ? '…' : `${cps.slice(0, maxChars - 1).join('')}…`;
+  };
+  const replied = rows.filter((r) => r.reply_text && r.reply_text.trim().length > 0);
+  const pending = rows.filter((r) => !r.reply_text || r.reply_text.trim().length === 0);
+
+  // Single-target batch: preserve full MAX_REPLY_CHARS body and carry speaker attribution in originAlias.
+  if (rows.length === 1 && replied.length === 1) {
+    const only = replied[0]!;
+    return {
+      body: clampExact(only.reply_text!.trim(), maxTotal),
+      singleOriginAlias: only.target_alias,
+    };
+  }
+
+  const header = reason === 'timeout'
+    ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
+    : `Fan-in summary (all ${replied.length} replied):`;
+  const rawFooter = pending.length > 0
+    ? `\n- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`
+    : '';
+  const prefixes = replied.map((r) => `\n- @${r.target_alias}: `);
+  const headerLen = [...header].length;
+  const prefixTotalLen = prefixes.reduce((sum, p) => sum + [...p].length, 0);
+  const rawFooterLen = [...rawFooter].length;
+  // Reserve full header and all replied member prefixes first so no replied member is dropped.
+  const maxFooterLen = Math.max(0, maxTotal - headerLen - prefixTotalLen - replied.length);
+  const footer = rawFooterLen > maxFooterLen ? clampExact(rawFooter, maxFooterLen) : rawFooter;
+  const fixedLen = headerLen + prefixTotalLen + [...footer].length;
+
+  const trimmedReplies = replied.map((r) => r.reply_text!.trim());
+  const replyLens = trimmedReplies.map((t) => [...t].length);
+  const allocations = new Array<number>(replied.length).fill(0);
+  let remaining = Math.max(0, maxTotal - fixedLen);
+
+  // Water-fill remaining budget across replied members (short replies keep full text; long ones share equally).
+  const order = replyLens.map((len, idx) => ({ len, idx })).sort((a, b) => a.len - b.len);
+  for (let i = 0; i < order.length; i += 1) {
+    const slotsLeft = order.length - i;
+    const share = Math.floor(remaining / slotsLeft);
+    const { len, idx } = order[i]!;
+    const take = Math.min(len, share);
+    allocations[idx] = take;
+    remaining -= take;
+  }
+
+  const lines = [header];
+  for (let i = 0; i < replied.length; i += 1) {
+    lines.push(`${prefixes[i]!}${clampExact(trimmedReplies[i]!, allocations[i]!)}`);
+  }
+  const combined = `${lines.join('')}${footer}`;
+  return {
+    body: [...combined].length > maxTotal ? clampExact(combined, maxTotal) : combined,
+  };
+}
+
 async function flushFanInBatch(
   db: Database,
   batchId: string,
@@ -1659,21 +1723,7 @@ async function flushFanInBatch(
 
     const first = rows[0]!;
     const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
-    const perMemberLimit = replied.length === 1 && rows.length === 1
-      ? QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS
-      : Math.min(
-          QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS,
-          Math.max(1_200, Math.floor((QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS - 256) / replied.length)),
-        );
-    const summaryLines = [
-      reason === 'timeout'
-        ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
-        : `Fan-in summary (all ${replied.length} replied):`,
-      ...replied.map((r) => `- @${r.target_alias}: ${clampUtf8Chars(r.reply_text!.trim(), perMemberLimit)}`),
-    ];
-    if (pending.length > 0) {
-      summaryLines.push(`- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`);
-    }
+    const formatted = formatQuickCollabFanInBody(rows, reason);
 
     const messageId = `qcm_${randomUUID()}`;
     const expiresAt = now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
@@ -1696,14 +1746,14 @@ async function flushFanInBatch(
         thread.host_server_id,
         first.origin_server_name || thread.host_server_id,
         thread.host_session_key,
-        'group-fan-in',
+        formatted.singleOriginAlias ?? 'group-fan-in',
         thread.host_server_id,
         thread.host_session_key,
         isQuickCollabSubSessionKey(thread.host_session_key)
           ? QUICK_COLLAB_TARGET_KINDS.SUB
           : QUICK_COLLAB_TARGET_KINDS.MAIN,
         first.origin_alias || thread.host_session_key,
-        clampUtf8Chars(summaryLines.join('\n'), QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+        formatted.body,
         QUICK_COLLAB_MESSAGE_STATUS.PENDING,
         expiresAt,
         now,
@@ -3280,30 +3330,45 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
   if (toNum(existing.expires_at) <= now) {
     return c.json({ error: QUICK_COLLAB_ERRORS.MIRROR_EXPIRED }, 410);
   }
-  const updated = await c.env.DB.queryOne<QuickCollabMessageRow>(
-    `UPDATE quick_collab_messages
-        SET status = $1,
-            reply_text = $2,
-            mirrored_at = $3,
-            claim_token = NULL,
-            claim_expires_at = NULL,
-            updated_at = $3
-      WHERE id = $4
-        AND target_server_id = $5
-        AND status IN ($6, $7)
-        AND mirrored_at IS NULL
-        AND hop_count = 1
-      RETURNING *`,
-    [
-      QUICK_COLLAB_MESSAGE_STATUS.MIRRORED,
-      replyText,
-      now,
-      existing.id,
-      authResult.auth.serverId,
-      QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-      QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
-    ],
-  );
+  // Lock the thread row (matching flushFanInBatch lock order) when committing the reply so
+  // fan_in_flushed_at is authoritative: either this reply is included in the fanin: batch
+  // (wasAlreadyFlushed=false) or the timeout flush already ran without it (wasAlreadyFlushed=true)
+  // and this late reply must be delivered once via host-relay:.
+  const updated = await c.env.DB.transaction(async (tx) => {
+    if (existing.thread_id) {
+      await tx.queryOne<{ status: string }>(
+        `SELECT status
+           FROM quick_collab_threads
+          WHERE thread_id = $1
+          FOR UPDATE`,
+        [existing.thread_id],
+      );
+    }
+    return tx.queryOne<QuickCollabMessageRow>(
+      `UPDATE quick_collab_messages
+          SET status = $1,
+              reply_text = $2,
+              mirrored_at = $3,
+              claim_token = NULL,
+              claim_expires_at = NULL,
+              updated_at = $3
+        WHERE id = $4
+          AND target_server_id = $5
+          AND status IN ($6, $7)
+          AND mirrored_at IS NULL
+          AND hop_count = 1
+        RETURNING *`,
+      [
+        QUICK_COLLAB_MESSAGE_STATUS.MIRRORED,
+        replyText,
+        now,
+        existing.id,
+        authResult.auth.serverId,
+        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+        QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
+      ],
+    );
+  });
   if (!updated) {
     return c.json({ error: QUICK_COLLAB_ERRORS.MIRROR_ALREADY_USED }, 409);
   }
@@ -3313,8 +3378,14 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
   const wokeTargets: string[] = [];
 
   if (!threadClosed && threadCtx.thread) {
+    const isLateAfterFanInFlush = Boolean(
+      updated.wake_host_on_reply && updated.batch_id && updated.fan_in_flushed_at != null,
+    );
+    const hasPendingFanIn = Boolean(
+      updated.wake_host_on_reply && updated.batch_id && !isLateAfterFanInFlush,
+    );
     let fanInTriggered = false;
-    if (updated.wake_host_on_reply && updated.batch_id) {
+    if (hasPendingFanIn && updated.batch_id) {
       const pendingBatch = await c.env.DB.queryOne<{ cnt: number | string }>(
         `SELECT COUNT(*) AS cnt
            FROM quick_collab_messages
@@ -3342,20 +3413,19 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
     }
 
     // Explicit @-mention wakeup (host or group peer; zero arbitrary hop cap; self & @all ignored).
-    const hasFanInBatch = Boolean(updated.wake_host_on_reply && updated.batch_id);
     const isFromHost = updated.target_server_id === threadCtx.thread.host_server_id
       && updated.target_session_key === threadCtx.thread.host_session_key;
     const isPeerRelayRow = Boolean(updated.batch_id && updated.batch_id.startsWith('wakeup:'));
     const hostKey = `${threadCtx.thread.host_server_id}\0${threadCtx.thread.host_session_key}`;
 
     const excludeKeys = new Set<string>([`${updated.target_server_id}\0${updated.target_session_key}`]);
-    if (hasFanInBatch) {
-      // Avoid double-waking the host when this message is part of an active fan-in batch.
+    if (hasPendingFanIn) {
+      // Avoid double-waking the host when this message is included in an active fan-in batch.
       excludeKeys.add(hostKey);
     }
     const mentioned = parseQuickCollabWakeupMentions(replyText, threadCtx.roster, excludeKeys);
     const hostMentioned = mentioned.some((m) => `${m.serverId}\0${m.sessionKey}` === hostKey);
-    const shouldHostRelay = !isFromHost && isPeerRelayRow && !hasFanInBatch && !hostMentioned;
+    const shouldHostRelay = !isFromHost && !hasPendingFanIn && !hostMentioned && (isPeerRelayRow || isLateAfterFanInFlush);
 
     if (mentioned.length > 0 || shouldHostRelay) {
       const fromServer = await c.env.DB.queryOne<{ name: string }>(
