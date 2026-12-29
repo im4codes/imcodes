@@ -7647,7 +7647,6 @@
   },
   "chat_starter": {
     "title": "Start with one click",
-    "subtitle": "Small tasks run directly, long jobs split automatically, and complex work gets reviewed — freely combine your identity rules, local computer actions, schedules, and Deliverables in one sentence.",
     "disconnected_hint": "Connect to the server to run starter actions.",
     "skip": "Skip",
     "submit": "Save & start",

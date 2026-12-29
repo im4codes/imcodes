@@ -855,24 +855,45 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       return out.sort();
     };
     const forbidden = /工作汇报|工作報告|work reports?|informe de trabajo|отч[её]т о работе|業務報告|업무 보고/i;
-    let enKeys: string[] | null = null;
+    const expectedLeafKeys = new Set<string>([
+      'title',
+      'disconnected_hint',
+      'skip',
+      'submit',
+      'identity_guided_button',
+      'cards.identity.prompt',
+      'series.prompt_intro',
+      'series.prompt_identity_rule',
+      'series.prompt_demo_heading',
+    ]);
+    for (const nonDev of [false, true]) {
+      for (const qDef of getChatStarterSeriesQuestions(nonDev)) {
+        expectedLeafKeys.add(qDef.headerKey.replace(/^chat_starter\./, ''));
+        expectedLeafKeys.add(qDef.questionKey.replace(/^chat_starter\./, ''));
+        for (const opt of qDef.options) {
+          expectedLeafKeys.add(opt.labelKey.replace(/^chat_starter\./, ''));
+          expectedLeafKeys.add(opt.descKey.replace(/^chat_starter\./, ''));
+          if (opt.actionPromptKey) {
+            expectedLeafKeys.add(opt.actionPromptKey.replace(/^chat_starter\./, ''));
+          }
+        }
+      }
+    }
+    const expectedSortedKeys = [...expectedLeafKeys].sort();
+
     for (const locale of locales) {
       const json = JSON.parse(
         readFileSync(resolve(import.meta.dirname, `../../src/i18n/locales/${locale}.json`), 'utf8'),
       ) as { chat_starter?: Record<string, any> };
       expect(json.chat_starter, `${locale} missing chat_starter`).toBeTruthy();
       const keys = flattenKeys(json.chat_starter!);
-      if (enKeys === null) enKeys = keys;
-      expect(keys, `${locale} key mismatch`).toEqual(enKeys);
+      expect(keys, `${locale} key set must match exact live chat_starter keys (zero dead keys)`).toEqual(expectedSortedKeys);
+      expect(json.chat_starter!.subtitle, `${locale} still has dead key subtitle`).toBeUndefined();
 
       expect(json.chat_starter!.skip, `${locale} missing skip`).toBeTruthy();
       expect(json.chat_starter!.submit, `${locale} missing submit`).toBeTruthy();
       expect(json.chat_starter!.identity_guided_button, `${locale} missing identity_guided_button`).toBeTruthy();
       expect(json.chat_starter!.cards?.identity?.prompt, `${locale} missing cards.identity.prompt`).toContain('session_identity_set');
-      expect(json.chat_starter!.cards?.computer, `${locale} still has legacy cards.computer`).toBeUndefined();
-      expect(json.chat_starter!.cards?.task_pair_dev, `${locale} still has legacy cards.task_pair_dev`).toBeUndefined();
-      expect(json.chat_starter!.cards?.task_pair_non_dev, `${locale} still has legacy cards.task_pair_non_dev`).toBeUndefined();
-      expect(json.chat_starter!.cards?.automation, `${locale} still has legacy cards.automation`).toBeUndefined();
 
       const serialized = JSON.stringify(json.chat_starter);
       expect(forbidden.test(serialized), `${locale} contains forbidden work-report term`).toBe(false);
@@ -882,8 +903,6 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       expect(demoOpts.desktop_file.action_prompt).toContain('IM.codes 欢迎体验.md');
       expect(demoOpts.automation.action_prompt).toContain('Deliverables');
       expect(json.chat_starter!.series.prompt_identity_rule).toContain('session_identity_set');
-      expect(getChatStarterSeriesQuestions(false)).toHaveLength(3);
-      expect(getChatStarterSeriesQuestions(true)).toHaveLength(3);
     }
   });
 });

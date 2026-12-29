@@ -11,7 +11,7 @@ import {
   invokeStarterPromptSender,
   registerStarterPromptSender,
 } from '../../src/stores/starter-sender-store.js';
-import { __resetChatStarterSkippedForTests } from '../../src/components/chat-starter-prompts.js';
+import { __resetChatStarterSkippedForTests, CHAT_STARTER_SKIP_STORAGE_KEY } from '../../src/components/chat-starter-prompts.js';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
@@ -445,5 +445,19 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
       />,
     );
     expect(queryByTestId('chat-empty-starter')).toBeNull();
+  });
+
+  it('does not read CHAT_STARTER_SKIP_STORAGE_KEY from sessionStorage when rendering non-empty timelines', () => {
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+    render(
+      <ChatView
+        events={[makeEvent('e1')]}
+        loading={false}
+        serverId="srv_a"
+        sessionId="deck_demo_brain"
+        onStarterPrompt={vi.fn()}
+      />,
+    );
+    expect(getItemSpy.mock.calls.filter(([k]) => k === CHAT_STARTER_SKIP_STORAGE_KEY)).toHaveLength(0);
   });
 });

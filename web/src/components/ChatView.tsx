@@ -4230,7 +4230,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     ? buildPaneSessionKey(serverId, sessionId, resolvedExternalRelayOrigin)
     : '';
   const [, setStarterSkipTick] = useState(0);
-  const starterSkipped = starterSkipScopeKey ? isChatStarterSkipped(starterSkipScopeKey) : false;
   const handleSkipStarter = useCallback(() => {
     if (!starterSkipScopeKey) return;
     markChatStarterSkipped(starterSkipScopeKey);
@@ -9438,7 +9437,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             // overlay. Defer the placeholder until the overlay has cleared.
             isBootstrapInFlight
               ? null
-              : !preview && Boolean(sessionId) && !isSubSessionName(sessionId!) && Boolean(onStarterPrompt) && !starterSkipped
+              : !preview && Boolean(sessionId) && !isSubSessionName(sessionId!) && Boolean(onStarterPrompt) && !isChatStarterSkipped(starterSkipScopeKey)
                 ? (
                   <ChatEmptyStarter
                     sessionId={starterSkipScopeKey}

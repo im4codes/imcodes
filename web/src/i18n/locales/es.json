@@ -7647,7 +7647,6 @@
   },
   "chat_starter": {
     "title": "Empieza con un clic",
-    "subtitle": "Las tareas pequeñas se hacen al instante, los trabajos largos se dividen solos y lo complejo se revisa — combina tus reglas de identidad, control local, programación y Entregables en una frase.",
     "disconnected_hint": "Conéctate al servidor para probar estas acciones.",
     "skip": "Omitir",
     "submit": "Guardar y empezar",
