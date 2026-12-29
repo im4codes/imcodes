@@ -55,7 +55,12 @@ export interface CaptureOverlayControllerLike {
   openScreenshotOverlay: () => Promise<void>;
   openRecordingOverlay: () => Promise<void>;
   stopActiveRecording: () => boolean;
+  pauseActiveRecording?: () => boolean;
+  resumeActiveRecording?: () => boolean;
+  togglePauseActiveRecording?: () => boolean;
+  abortActiveRecording?: () => boolean;
   isRecordingActive: () => boolean;
+  isRecordingPaused?: () => boolean;
   isOverlayOpen: () => boolean;
   close: () => void;
 }
@@ -81,6 +86,7 @@ export interface ScreenCaptureControllerDeps {
   copyVideoFileToClipboard?: (filePath: string) => Promise<ScreenCaptureCopyResult> | ScreenCaptureCopyResult;
   showNotification?: (title: string, body: string) => void;
   focusMainWindow?: () => Promise<void> | void;
+  onRecordingStateChanged?: () => void;
   ocrEngine?: ScreenOcrTranslateEngine;
   overlayFactory?: (host: CaptureOverlayHostApi) => CaptureOverlayControllerLike;
   log?: (level: 'info' | 'warn' | 'error', message: string) => void;
@@ -117,6 +123,10 @@ export interface ScreenCaptureController {
   startScreenshot: () => Promise<PcScreenCaptureCommandResult>;
   startRecording: () => Promise<PcScreenCaptureCommandResult>;
   stopRecording: () => Promise<PcScreenCaptureCommandResult>;
+  togglePauseRecording: () => Promise<PcScreenCaptureCommandResult>;
+  abortRecording: () => Promise<PcScreenCaptureCommandResult>;
+  isRecordingActive: () => boolean;
+  isRecordingPaused: () => boolean;
   checkPermission: () => PcCapturePermissionStatus;
   openPermissionSettings: () => Promise<void>;
   syncTargetSessions: (sessions: unknown) => PcCaptureTargetSession[];
@@ -198,6 +208,8 @@ export function createPcAppScreenCaptureController(
   let lastError: string | null = null;
   let registeredIpc: PcAppIpcMainLike | null = null;
   let overlay: CaptureOverlayControllerLike | null = null;
+  let lastRecordingActive = false;
+  let lastRecordingPaused = false;
   let clipboardRetainedPath: string | null = null;
   let scopeGeneration = 0;
 
@@ -346,7 +358,14 @@ export function createPcAppScreenCaptureController(
   }
 
   function emitChanged(): void {
-    deps.sendToRenderer?.(PC_APP_SCREEN_CAPTURE_CHANNELS.changed, buildSnapshot());
+    const snap = buildSnapshot();
+    const recPaused = overlay?.isRecordingPaused?.() ?? false;
+    if (snap.recordingActive !== lastRecordingActive || recPaused !== lastRecordingPaused) {
+      lastRecordingActive = snap.recordingActive;
+      lastRecordingPaused = recPaused;
+      deps.onRecordingStateChanged?.();
+    }
+    deps.sendToRenderer?.(PC_APP_SCREEN_CAPTURE_CHANNELS.changed, snap);
   }
 
   function unregisterShortcuts(): void {
@@ -792,6 +811,22 @@ export function createPcAppScreenCaptureController(
     return { ok: true, state: buildSnapshot() };
   }
 
+  async function togglePauseRecording(): Promise<PcScreenCaptureCommandResult> {
+    const ok = overlay?.togglePauseActiveRecording?.() ?? false;
+    emitChanged();
+    return ok
+      ? { ok: true, state: buildSnapshot() }
+      : { ok: false, error: 'no_active_recording', state: buildSnapshot() };
+  }
+
+  async function abortRecording(): Promise<PcScreenCaptureCommandResult> {
+    const ok = overlay?.abortActiveRecording?.() ?? false;
+    emitChanged();
+    return ok
+      ? { ok: true, state: buildSnapshot() }
+      : { ok: false, error: 'no_active_recording', state: buildSnapshot() };
+  }
+
   async function updateConfig(rawConfig: unknown): Promise<PcScreenCaptureCommandResult> {
     const normalized = normalizePcScreenCaptureConfig(rawConfig, currentConfig);
     if (!normalized.ok) {
@@ -939,6 +974,10 @@ export function createPcAppScreenCaptureController(
     startScreenshot,
     startRecording,
     stopRecording,
+    togglePauseRecording,
+    abortRecording,
+    isRecordingActive: () => overlay?.isRecordingActive() ?? false,
+    isRecordingPaused: () => overlay?.isRecordingPaused?.() ?? false,
     checkPermission,
     openPermissionSettings,
     syncTargetSessions,

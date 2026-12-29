@@ -46,9 +46,11 @@
   let recStreamId = null;
   let recRecorder = null;
   let recMedia = null;
+  let recVideoEl = null;
   let recTimerHandle = null;
   let recStartMs = 0;
   let recPaused = false;
+  let recWantsMic = false;
   let recRaf = null;
   let recBytes = 0;
   let recDurationSec = 0;
@@ -717,12 +719,62 @@
       clearInterval(recTimerHandle);
       recTimerHandle = null;
     }
+    if (recVideoEl) {
+      try {
+        recVideoEl.srcObject = null;
+      } catch {
+        // ignore
+      }
+      recVideoEl = null;
+    }
     if (recMedia) {
       for (const s of recMedia) {
-        s.getTracks().forEach((t) => t.stop());
+        if (s && typeof s.getTracks === 'function') {
+          s.getTracks().forEach((t) => t.stop());
+        }
       }
       recMedia = null;
     }
+  }
+
+  function registerMediaStream(stream) {
+    if (!stream) return;
+    if (!recMedia) recMedia = [];
+    if (!recMedia.includes(stream)) recMedia.push(stream);
+  }
+
+  async function togglePauseRecording() {
+    if (!recRecorder) return;
+    if (recRecorder.state === 'recording') {
+      recRecorder.pause();
+      recPaused = true;
+      document.getElementById('rec-pause-btn').textContent = 'Resume';
+    } else if (recRecorder.state === 'paused') {
+      recRecorder.resume();
+      recPaused = false;
+      document.getElementById('rec-pause-btn').textContent = 'Pause';
+    } else {
+      return;
+    }
+    await api.setRecordingState(true, {
+      paused: recPaused,
+      allowMic: recWantsMic,
+      allowDisplay: true,
+      insideCrop: recInsideCrop,
+    });
+  }
+
+  async function abortActiveRecording() {
+    recAborted = true;
+    if (recRecorder && recRecorder.state !== 'inactive') {
+      recRecorder.stop();
+      return;
+    }
+    const sid = recStreamId;
+    recStreamId = null;
+    if (sid) await api.recordingAbort(sid);
+    await api.setRecordingState(false, { paused: false, allowMic: false, allowDisplay: false, insideCrop: false });
+    api.close();
   }
 
   async function startAreaRecording() {
@@ -732,9 +784,11 @@
     recAborted = false;
     recChunkError = null;
     recChunkChain = Promise.resolve();
+    recWantsMic = wantsMic;
+    recMedia = [];
     try {
       // Authorize Electron 45 'display-capture' permission on the isolated overlay session before getUserMedia.
-      await api.setRecordingState(false, { allowMic: false, allowDisplay: true, insideCrop: false });
+      await api.setRecordingState(false, { paused: false, allowMic: false, allowDisplay: true, insideCrop: false });
       const videoStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
@@ -745,7 +799,10 @@
           },
         },
       });
+      // Register screen stream IMMEDIATELY before awaiting vid.play() so any startup failure stops its tracks.
+      registerMediaStream(videoStream);
       const vid = document.createElement('video');
+      recVideoEl = vid;
       vid.srcObject = videoStream;
       vid.muted = true;
       await vid.play();
@@ -759,20 +816,19 @@
       const cropCtx = cropCanvas.getContext('2d');
 
       const outStream = cropCanvas.captureStream(30);
+      registerMediaStream(outStream);
       if (wantsMic) {
         // Authorize microphone permission on the isolated overlay session BEFORE calling getUserMedia.
-        await api.setRecordingState(false, { allowMic: true, allowDisplay: true, insideCrop: false });
+        await api.setRecordingState(false, { paused: false, allowMic: true, allowDisplay: true, insideCrop: false });
         try {
           const mic = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          registerMediaStream(mic);
           for (const t of mic.getAudioTracks()) outStream.addTrack(t);
-          recMedia = [videoStream, mic];
         } catch (micErr) {
-          recMedia = [videoStream];
-          await api.setRecordingState(false, { allowMic: false, allowDisplay: true, insideCrop: false });
+          recWantsMic = false;
+          await api.setRecordingState(false, { paused: false, allowMic: false, allowDisplay: true, insideCrop: false });
           showStatus('Microphone unavailable; recording video only', false);
         }
-      } else {
-        recMedia = [videoStream];
       }
 
       const mime = MediaRecorder.isTypeSupported('video/mp4;codecs=avc1')
@@ -894,7 +950,7 @@
         }
         recBar.style.display = 'flex';
       }
-      await api.setRecordingState(true, { allowMic: wantsMic, allowDisplay: true, insideCrop: recInsideCrop });
+      await api.setRecordingState(true, { paused: false, allowMic: recWantsMic, allowDisplay: true, insideCrop: recInsideCrop });
       api.setClickThrough(true);
       recRecorder.start(1000);
       drawFrame();
@@ -935,33 +991,11 @@
   });
   document.getElementById('rec-start-btn').onclick = () => void startAreaRecording();
   document.getElementById('rec-cancel-btn').onclick = () => api.close();
-  document.getElementById('rec-pause-btn').onclick = () => {
-    if (!recRecorder) return;
-    if (recRecorder.state === 'recording') {
-      recRecorder.pause();
-      recPaused = true;
-      document.getElementById('rec-pause-btn').textContent = 'Resume';
-    } else if (recRecorder.state === 'paused') {
-      recRecorder.resume();
-      recPaused = false;
-      document.getElementById('rec-pause-btn').textContent = 'Pause';
-    }
-  };
+  document.getElementById('rec-pause-btn').onclick = () => void togglePauseRecording();
   document.getElementById('rec-stop-btn').onclick = () => {
     if (recRecorder && recRecorder.state !== 'inactive') recRecorder.stop();
   };
-  document.getElementById('rec-abort-btn').onclick = async () => {
-    recAborted = true;
-    if (recRecorder && recRecorder.state !== 'inactive') {
-      recRecorder.stop();
-      return;
-    }
-    const sid = recStreamId;
-    recStreamId = null;
-    if (sid) await api.recordingAbort(sid);
-    await api.setRecordingState(false, { allowMic: false, allowDisplay: false, insideCrop: false });
-    api.close();
-  };
+  document.getElementById('rec-abort-btn').onclick = () => void abortActiveRecording();
   document.getElementById('rec-preview-close').onclick = () => api.close();
   document.getElementById('rec-copy-btn').onclick = async () => {
     if (!pendingVideoPath) return;
@@ -1033,6 +1067,21 @@
   api.onStopCommand(() => {
     if (recRecorder && recRecorder.state !== 'inactive') recRecorder.stop();
   });
+  if (typeof api.onControlCommand === 'function') {
+    api.onControlCommand((action) => {
+      if (action === 'toggle_pause') {
+        void togglePauseRecording();
+      } else if (action === 'pause' && recRecorder && recRecorder.state === 'recording') {
+        void togglePauseRecording();
+      } else if (action === 'resume' && recRecorder && recRecorder.state === 'paused') {
+        void togglePauseRecording();
+      } else if (action === 'stop' && recRecorder && recRecorder.state !== 'inactive') {
+        recRecorder.stop();
+      } else if (action === 'abort') {
+        void abortActiveRecording();
+      }
+    });
+  }
   api.onInit((data) => {
     initData = data;
     resizeCanvases();

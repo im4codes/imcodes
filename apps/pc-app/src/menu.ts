@@ -61,6 +61,11 @@ export interface AppMenuOptions {
   onOpenLocalAutomation?: () => void;
   onStartScreenshot?: () => void;
   onStartRecording?: () => void;
+  onStopRecording?: () => void;
+  onTogglePauseRecording?: () => void;
+  onAbortRecording?: () => void;
+  recordingActive?: boolean;
+  recordingPaused?: boolean;
   onCheckForUpdates?: () => void;
   settingsEnabled?: boolean;
 }
@@ -106,6 +111,11 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
     onOpenLocalAutomation,
     onStartScreenshot,
     onStartRecording,
+    onStopRecording,
+    onTogglePauseRecording,
+    onAbortRecording,
+    recordingActive,
+    recordingPaused,
     onCheckForUpdates,
     settingsEnabled,
   } = options;
@@ -198,9 +208,23 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
             } satisfies MenuItemOptionsLike,
             {
               id: 'server:record-screen',
-              label: t('menu.app.recordScreen'),
-              click: () => onStartRecording?.(),
+              label: recordingActive ? t('menu.app.recordStop') : t('menu.app.recordScreen'),
+              click: () => (recordingActive ? onStopRecording?.() : onStartRecording?.()),
             } satisfies MenuItemOptionsLike,
+            ...(recordingActive
+              ? [
+                  {
+                    id: 'server:record-pause-resume',
+                    label: recordingPaused ? t('menu.app.recordResume') : t('menu.app.recordPause'),
+                    click: () => onTogglePauseRecording?.(),
+                  } satisfies MenuItemOptionsLike,
+                  {
+                    id: 'server:record-cancel',
+                    label: t('menu.app.recordCancel'),
+                    click: () => onAbortRecording?.(),
+                  } satisfies MenuItemOptionsLike,
+                ]
+              : []),
             {
               id: 'server:local-automation',
               label: t('menu.app.localAutomation'),
@@ -251,9 +275,23 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
         },
         {
           id: 'app:record-screen',
-          label: t('menu.app.recordScreen'),
-          click: () => onStartRecording?.(),
+          label: recordingActive ? t('menu.app.recordStop') : t('menu.app.recordScreen'),
+          click: () => (recordingActive ? onStopRecording?.() : onStartRecording?.()),
         },
+        ...(recordingActive
+          ? [
+              {
+                id: 'app:record-pause-resume',
+                label: recordingPaused ? t('menu.app.recordResume') : t('menu.app.recordPause'),
+                click: () => onTogglePauseRecording?.(),
+              },
+              {
+                id: 'app:record-cancel',
+                label: t('menu.app.recordCancel'),
+                click: () => onAbortRecording?.(),
+              },
+            ]
+          : []),
         { type: 'separator' },
         { role: 'services', label: t('menu.app.services') },
         { type: 'separator' },

@@ -32,6 +32,7 @@ export const CAPTURE_OVERLAY_PARTITION = 'imcodes-capture-overlay';
 const OVERLAY_CHANNELS = {
   init: 'imcodes:capture-overlay:init',
   stopCommand: 'imcodes:capture-overlay:stop-command',
+  controlCommand: 'imcodes:capture-overlay:control-command',
   close: 'imcodes:capture-overlay:close',
   copyPng: 'imcodes:capture-overlay:copy-png',
   copyText: 'imcodes:capture-overlay:copy-text',
@@ -287,6 +288,7 @@ export function createElectronCaptureOverlayController(
   const rendererScriptPath = resolveOverlayRendererScriptPath(deps.rendererScriptPath);
   let win: ElectronBrowserWindow | null = null;
   let recordingActive = false;
+  let recordingPaused = false;
   let allowMicPermission = false;
   let allowDisplayCapturePermission = false;
   let ipcWired = false;
@@ -498,9 +500,10 @@ export function createElectronCaptureOverlayController(
       if (activeStreamId === id) activeStreamId = null;
       host.abortRecordingStream(id);
     });
-    ipcMain.handle(OVERLAY_CHANNELS.recordingState, (ev, payload: { active?: boolean; allowMic?: boolean; allowDisplay?: boolean; insideCrop?: boolean }) => {
+    ipcMain.handle(OVERLAY_CHANNELS.recordingState, (ev, payload: { active?: boolean; paused?: boolean; allowMic?: boolean; allowDisplay?: boolean; insideCrop?: boolean }) => {
       if (!isOverlaySender(ev.sender)) return;
       recordingActive = Boolean(payload?.active);
+      recordingPaused = recordingActive && Boolean(payload?.paused);
       allowMicPermission = Boolean(payload?.allowMic);
       allowDisplayCapturePermission = Boolean(payload?.allowDisplay || payload?.active);
       if (win && !win.isDestroyed()) {
@@ -516,6 +519,7 @@ export function createElectronCaptureOverlayController(
 
   const cleanupWindowState = (): void => {
     recordingActive = false;
+    recordingPaused = false;
     allowMicPermission = false;
     allowDisplayCapturePermission = false;
     activePreviewToken = null;
@@ -631,6 +635,12 @@ export function createElectronCaptureOverlayController(
     host.onOverlayStateChanged();
   };
 
+  const sendControlCommand = (action: 'pause' | 'resume' | 'toggle_pause' | 'stop' | 'abort'): boolean => {
+    if (!recordingActive || !win || win.isDestroyed()) return false;
+    win.webContents.send(OVERLAY_CHANNELS.controlCommand, action);
+    return true;
+  };
+
   return {
     openScreenshotOverlay: () => open('screenshot'),
     openRecordingOverlay: () => open('record'),
@@ -639,7 +649,12 @@ export function createElectronCaptureOverlayController(
       win.webContents.send(OVERLAY_CHANNELS.stopCommand);
       return true;
     },
+    pauseActiveRecording: () => sendControlCommand('pause'),
+    resumeActiveRecording: () => sendControlCommand('resume'),
+    togglePauseActiveRecording: () => sendControlCommand('toggle_pause'),
+    abortActiveRecording: () => sendControlCommand('abort'),
     isRecordingActive: () => recordingActive,
+    isRecordingPaused: () => recordingPaused,
     isOverlayOpen: () => Boolean(win && !win.isDestroyed()),
     close,
   };

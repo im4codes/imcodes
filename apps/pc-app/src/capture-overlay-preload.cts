@@ -5,6 +5,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 const OVERLAY_CHANNELS = {
   init: 'imcodes:capture-overlay:init',
   stopCommand: 'imcodes:capture-overlay:stop-command',
+  controlCommand: 'imcodes:capture-overlay:control-command',
   close: 'imcodes:capture-overlay:close',
   copyPng: 'imcodes:capture-overlay:copy-png',
   copyText: 'imcodes:capture-overlay:copy-text',
@@ -38,6 +39,13 @@ contextBridge.exposeInMainWorld('__IMCODES_CAPTURE_OVERLAY__', Object.freeze({
       ipcRenderer.removeListener(OVERLAY_CHANNELS.stopCommand, wrapped);
     };
   },
+  onControlCommand: (listener: (action: string) => void) => {
+    const wrapped = (_event: unknown, action: string) => listener(String(action ?? ''));
+    ipcRenderer.on(OVERLAY_CHANNELS.controlCommand, wrapped);
+    return () => {
+      ipcRenderer.removeListener(OVERLAY_CHANNELS.controlCommand, wrapped);
+    };
+  },
   close: () => ipcRenderer.invoke(OVERLAY_CHANNELS.close),
   copyPng: (pngBase64: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.copyPng, pngBase64),
   copyText: (text: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.copyText, text),
@@ -57,9 +65,10 @@ contextBridge.exposeInMainWorld('__IMCODES_CAPTURE_OVERLAY__', Object.freeze({
     ipcRenderer.invoke(OVERLAY_CHANNELS.recordingChunk, { streamId, bytes }),
   recordingFinish: (streamId: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingFinish, { streamId }),
   recordingAbort: (streamId: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingAbort, { streamId }),
-  setRecordingState: (active: boolean, opts?: { allowMic?: boolean; allowDisplay?: boolean; insideCrop?: boolean }) =>
+  setRecordingState: (active: boolean, opts?: { paused?: boolean; allowMic?: boolean; allowDisplay?: boolean; insideCrop?: boolean }) =>
     ipcRenderer.invoke(OVERLAY_CHANNELS.recordingState, {
       active,
+      paused: Boolean(opts?.paused),
       allowMic: Boolean(opts?.allowMic),
       allowDisplay: Boolean(opts?.allowDisplay),
       insideCrop: Boolean(opts?.insideCrop),

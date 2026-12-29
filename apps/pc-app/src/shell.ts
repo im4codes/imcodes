@@ -1099,7 +1099,18 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onOpenSettings: deps.onOpenSettings ?? handleOpenSettings,
       onOpenLocalAutomation: handleOpenLocalAutomation,
       onStartScreenshot: () => void screenCaptureControllerRef?.startScreenshot(),
-      onStartRecording: () => void screenCaptureControllerRef?.startRecording(),
+      onStartRecording: () => {
+        if (screenCaptureControllerRef?.isRecordingActive()) {
+          void screenCaptureControllerRef.stopRecording();
+        } else {
+          void screenCaptureControllerRef?.startRecording();
+        }
+      },
+      onStopRecording: () => void screenCaptureControllerRef?.stopRecording(),
+      onTogglePauseRecording: () => void screenCaptureControllerRef?.togglePauseRecording(),
+      onAbortRecording: () => void screenCaptureControllerRef?.abortRecording(),
+      recordingActive: screenCaptureControllerRef?.isRecordingActive() ?? false,
+      recordingPaused: screenCaptureControllerRef?.isRecordingPaused() ?? false,
       onCheckForUpdates: deps.onCheckForUpdates,
       settingsEnabled: Boolean(controller.currentTrustedOrigin()),
     });
@@ -1360,6 +1371,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
     openExternalUrl: (url) => openExternalSafely(url),
     focusMainWindow: async () => { await focusWindow(); },
+    onRecordingStateChanged: () => rebuildMenu(),
     ...(deps.screenCaptureDeps ?? {}),
   });
   screenCaptureControllerRef = screenCaptureController;

@@ -159,6 +159,7 @@ function createMockOverlayDom() {
   };
   let initCb: ((payload: any) => void) | null = null;
   let stopCb: (() => void) | null = null;
+  let controlCb: ((action: string) => void) | null = null;
   const closeSpy = vi.fn();
   const copyPngSpy = vi.fn(async () => ({ ok: false, error: 'clipboard_denied' }));
   const savePngSpy = vi.fn(async () => ({ ok: false, error: 'cancelled' }));
@@ -178,6 +179,7 @@ function createMockOverlayDom() {
       __IMCODES_CAPTURE_OVERLAY__: {
         onInit: (cb: (payload: any) => void) => { initCb = cb; },
         onStopCommand: (cb: () => void) => { stopCb = cb; },
+        onControlCommand: (cb: (action: string) => void) => { controlCb = cb; },
         close: closeSpy,
         copyPng: copyPngSpy,
         copyText: vi.fn(async () => ({ ok: true })),
@@ -235,6 +237,7 @@ function createMockOverlayDom() {
     getEl,
     triggerInit: (payload: any) => initCb?.(payload),
     triggerStop: () => stopCb?.(),
+    triggerControl: (action: string) => controlCb?.(action),
     closeSpy,
     copyPngSpy,
     savePngSpy,
@@ -892,5 +895,136 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
     expect(opened).toEqual(['sid-1', 'sid-2']);
     expect(dom.getEl('rec-bar').style.display).toBe('none');
     expect(dom.getEl('rec-border').style.display).toBe('none');
+  });
+
+  it('stops acquired screen tracks if vid.play() rejects on startup and supports pause/resume/stop/abort control commands in fullscreen', async () => {
+    const stoppedTracks: string[] = [];
+    let playAttempt = 0;
+    const pausedCalls: number[] = [];
+    const resumedCalls: number[] = [];
+    const aborted: string[] = [];
+
+    class ControlMediaRecorder {
+      state = 'inactive';
+      ondataavailable: ((ev: any) => void) | null = null;
+      onstop: (() => void) | null = null;
+      static isTypeSupported(mime: string) { return mime === 'video/webm'; }
+      start() { this.state = 'recording'; }
+      pause() { this.state = 'paused'; pausedCalls.push(1); }
+      resume() { this.state = 'recording'; resumedCalls.push(1); }
+      stop() { this.state = 'inactive'; this.onstop?.(); }
+    }
+
+    const scriptPath = resolveOverlayRendererScriptPath();
+    const compiled = new vm.Script(readFileSync(scriptPath, 'utf8'), { filename: 'capture-overlay-renderer.js' });
+    const dom = createMockOverlayDom();
+    dom.sandbox.MediaRecorder = ControlMediaRecorder;
+    let streamSeq = 0;
+    dom.sandbox.navigator = {
+      mediaDevices: {
+        getUserMedia: async () => {
+          const id = `screen-track-${++streamSeq}`;
+          return {
+            getAudioTracks: () => [],
+            getTracks: () => [{ stop: () => stoppedTracks.push(id) }],
+          };
+        },
+      },
+    };
+    const origCreateEl = dom.sandbox.document.createElement;
+    dom.sandbox.document.createElement = (tag: string) => {
+      const el = origCreateEl(tag);
+      if (tag === 'video') {
+        el.play = async () => {
+          playAttempt += 1;
+          if (playAttempt === 1) throw new Error('play_rejected');
+        };
+        el.videoWidth = 1440;
+        el.videoHeight = 900;
+      }
+      if (tag === 'canvas') {
+        el.captureStream = () => ({ addTrack: vi.fn(), getTracks: () => [] });
+      }
+      return el;
+    };
+    dom.sandbox.window.__IMCODES_CAPTURE_OVERLAY__.recordingAbort = vi.fn(async (sid: string) => {
+      aborted.push(sid);
+    });
+
+    compiled.runInNewContext(dom.sandbox);
+    dom.triggerInit({
+      mode: 'record',
+      sourceId: 'screen:1:0',
+      frozenFrameDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      sessions: [],
+      capabilities: { translateAvailable: false },
+      translateTargetLang: 'zh-Hans',
+    });
+
+    const ui = dom.getEl('ui');
+    ui.dispatchEvent('mousedown', { button: 0, clientX: 0, clientY: 0 });
+    ui.dispatchEvent('mousemove', { clientX: 1440, clientY: 900 });
+    ui.dispatchEvent('mouseup', {});
+
+    // Attempt 1: vid.play() rejects -> acquired screen track #1 MUST be stopped immediately.
+    dom.getEl('rec-start-btn').click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stoppedTracks).toEqual(['screen-track-1']);
+
+    // Attempt 2: fullscreen recording starts with floating bar hidden, controlled via control commands.
+    dom.getEl('rec-start-btn').click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(dom.getEl('rec-bar').style.display).toBe('none');
+    dom.triggerControl('toggle_pause');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pausedCalls).toHaveLength(1);
+    dom.triggerControl('toggle_pause');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(resumedCalls).toHaveLength(1);
+    dom.triggerControl('abort');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(aborted).toEqual(['s1']);
+    expect(stoppedTracks).toEqual(['screen-track-1', 'screen-track-2']);
+
+    // Active recording menu switches from Start to Stop/Pause/Cancel and never calls onStartRecording.
+    const onStartRec = vi.fn();
+    const onStopRec = vi.fn();
+    const onTogglePause = vi.fn();
+    const onAbort = vi.fn();
+    const activeMenu = buildAppMenuTemplate({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      servers: [],
+      activeOrigin: 'https://im.codes',
+      onSelectServer: () => {},
+      onAddServer: () => {},
+      onRemoveServer: () => {},
+      onReload: () => {},
+      onForceReload: () => {},
+      onToggleDevTools: () => {},
+      onClearSession: () => {},
+      onBindFallback: () => {},
+      onOpenDocs: () => {},
+      recordingActive: true,
+      recordingPaused: true,
+      onStartRecording: onStartRec,
+      onStopRecording: onStopRec,
+      onTogglePauseRecording: onTogglePause,
+      onAbortRecording: onAbort,
+    });
+    const appSub = activeMenu[0]?.submenu ?? [];
+    const recItem = appSub.find((i) => i.id === 'app:record-screen');
+    const pauseItem = appSub.find((i) => i.id === 'app:record-pause-resume');
+    const cancelItem = appSub.find((i) => i.id === 'app:record-cancel');
+    expect(recItem).toBeTruthy();
+    expect(pauseItem?.label).toBe('Resume Recording');
+    expect(cancelItem).toBeTruthy();
+    recItem?.click?.();
+    pauseItem?.click?.();
+    cancelItem?.click?.();
+    expect(onStartRec).not.toHaveBeenCalled();
+    expect(onStopRec).toHaveBeenCalledTimes(1);
+    expect(onTogglePause).toHaveBeenCalledTimes(1);
+    expect(onAbort).toHaveBeenCalledTimes(1);
   });
 });
