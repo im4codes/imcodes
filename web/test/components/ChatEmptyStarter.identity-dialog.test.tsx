@@ -11,7 +11,12 @@ import {
   invokeStarterPromptSender,
   registerStarterPromptSender,
 } from '../../src/stores/starter-sender-store.js';
-import { __resetChatStarterSkippedForTests, CHAT_STARTER_SKIP_STORAGE_KEY } from '../../src/components/chat-starter-prompts.js';
+import { DAEMON_USER_NOTICE_CODE, attachDaemonUserNotice, formatDaemonUserNoticeEnglish } from '@shared/daemon-user-notices.js';
+import {
+  __resetChatStarterSkippedForTests,
+  CHAT_STARTER_SKIP_STORAGE_KEY,
+  isViewItemsEligibleForChatStarter,
+} from '../../src/components/chat-starter-prompts.js';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
@@ -54,7 +59,7 @@ vi.mock('../../src/session-identity-direct.js', () => ({
 
 import { SessionIdentityTabs } from '../../src/components/SessionIdentityTabs.js';
 import { SessionSettingsDialog } from '../../src/components/SessionSettingsDialog.js';
-import { ChatView } from '../../src/components/ChatView.js';
+import { __buildViewItemsForTests, ChatView } from '../../src/components/ChatView.js';
 
 function makeEvent(id: string): TimelineEvent {
   return {
@@ -459,5 +464,350 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
       />,
     );
     expect(getItemSpy.mock.calls.filter(([k]) => k === CHAT_STARTER_SKIP_STORAGE_KEY)).toHaveLength(0);
+  });
+
+  function makeWelcomeFreeModelNotice(
+    eventId = 'welcome-notice-1',
+    overrides?: Partial<TimelineEvent> & { payload?: Record<string, unknown> },
+  ): TimelineEvent {
+    const noticeText = formatDaemonUserNoticeEnglish(DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL, {
+      model: 'minimax-m2.5-free',
+    });
+    const base: TimelineEvent = {
+      eventId,
+      sessionId: 'deck_welcome_brain',
+      ts: 1000,
+      seq: 1,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'assistant.text',
+      payload: {
+        ...attachDaemonUserNotice(
+          DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL,
+          noticeText,
+          { model: 'minimax-m2.5-free' },
+        ),
+        streaming: false,
+        memoryExcluded: true,
+      },
+    };
+    return {
+      ...base,
+      ...overrides,
+      payload: overrides?.payload ? { ...base.payload, ...overrides.payload } : base.payload,
+    };
+  }
+
+  function makeAssistantReply(eventId: string, text: string, ts = 1001, seq = 2): TimelineEvent {
+    return {
+      eventId,
+      sessionId: 'deck_welcome_brain',
+      ts,
+      seq,
+      epoch: 1,
+      source: 'agent',
+      confidence: 'high',
+      type: 'assistant.text',
+      payload: { text, streaming: false },
+    };
+  }
+
+  function makeDaemonOtherNotice(
+    eventId: string,
+    code:
+      | typeof DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR
+      | typeof DAEMON_USER_NOTICE_CODE.MESSAGE_SEND_FAILED
+      | typeof DAEMON_USER_NOTICE_CODE.MODEL_SWITCHED,
+    ts = 1002,
+    seq = 2,
+  ): TimelineEvent {
+    const params = code === DAEMON_USER_NOTICE_CODE.MODEL_SWITCHED
+      ? { model: 'sonnet' }
+      : { detail: 'boom' };
+    return {
+      eventId,
+      sessionId: 'deck_welcome_brain',
+      ts,
+      seq,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'assistant.text',
+      payload: {
+        ...attachDaemonUserNotice(code, formatDaemonUserNoticeEnglish(code, params), params),
+        streaming: false,
+      },
+    };
+  }
+
+  it('preserves authenticated WELCOME_OPENCODE_FREE_MODEL daemonNoticeCode across buildViewItems and rejects mixed/untrusted blocks', () => {
+    const welcome1 = makeWelcomeFreeModelNotice('wn-1', { ts: 1000, seq: 1 });
+    const welcome2 = makeWelcomeFreeModelNotice('wn-2', { ts: 1001, seq: 2 });
+    const realReply = makeAssistantReply('ar-1', 'Real assistant reply');
+
+    // Single welcome notice -> assistant-block carries WELCOME_OPENCODE_FREE_MODEL.
+    const singleItems = __buildViewItemsForTests([welcome1], false);
+    expect(singleItems).toHaveLength(1);
+    expect(singleItems[0]?.type).toBe('assistant-block');
+    expect(singleItems[0]?.daemonNoticeCode).toBe(DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL);
+    expect(isViewItemsEligibleForChatStarter(singleItems)).toBe(true);
+
+    // Multiple welcome notices only -> still eligible.
+    const multiItems = __buildViewItemsForTests([welcome1, welcome2], false);
+    expect(multiItems).toHaveLength(1);
+    expect(multiItems[0]?.daemonNoticeCode).toBe(DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL);
+    expect(isViewItemsEligibleForChatStarter(multiItems)).toBe(true);
+
+    // Normal assistant reply AFTER welcome notice -> merged block drops daemonNoticeCode.
+    const noticeThenReply = __buildViewItemsForTests([welcome1, realReply], false);
+    expect(noticeThenReply).toHaveLength(1);
+    expect(noticeThenReply[0]?.daemonNoticeCode).toBeUndefined();
+    expect(isViewItemsEligibleForChatStarter(noticeThenReply)).toBe(false);
+
+    // Normal assistant reply BEFORE welcome notice -> merged block drops daemonNoticeCode.
+    const replyThenNotice = __buildViewItemsForTests([realReply, welcome1], false);
+    expect(replyThenNotice).toHaveLength(1);
+    expect(replyThenNotice[0]?.daemonNoticeCode).toBeUndefined();
+    expect(isViewItemsEligibleForChatStarter(replyThenNotice)).toBe(false);
+
+    // Mixed with other daemon notice codes -> ineligible.
+    for (const code of [
+      DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR,
+      DAEMON_USER_NOTICE_CODE.MESSAGE_SEND_FAILED,
+      DAEMON_USER_NOTICE_CODE.MODEL_SWITCHED,
+    ]) {
+      const otherOnly = __buildViewItemsForTests([makeDaemonOtherNotice(`other-${code}`, code)], false);
+      expect(isViewItemsEligibleForChatStarter(otherOnly), code).toBe(false);
+
+      const mixed = __buildViewItemsForTests([welcome1, makeDaemonOtherNotice(`mix-${code}`, code)], false);
+      expect(mixed[0]?.daemonNoticeCode, code).toBeUndefined();
+      expect(isViewItemsEligibleForChatStarter(mixed), code).toBe(false);
+    }
+
+    // Untrusted source / low confidence / streaming notice -> ineligible.
+    expect(
+      isViewItemsEligibleForChatStarter(__buildViewItemsForTests([
+        makeWelcomeFreeModelNotice('spoof-src', { source: 'agent' }),
+      ], false)),
+    ).toBe(false);
+    expect(
+      isViewItemsEligibleForChatStarter(__buildViewItemsForTests([
+        makeWelcomeFreeModelNotice('low-conf', { confidence: 'low' }),
+      ], false)),
+    ).toBe(false);
+    expect(
+      isViewItemsEligibleForChatStarter(__buildViewItemsForTests([
+        makeWelcomeFreeModelNotice('streaming-wn', { payload: { streaming: true } }),
+      ], false)),
+    ).toBe(false);
+
+    // Direct event-shape checks for helper contract.
+    expect(isViewItemsEligibleForChatStarter([])).toBe(true);
+    expect(isViewItemsEligibleForChatStarter([{ type: 'event', event: welcome1 }])).toBe(true);
+    expect(isViewItemsEligibleForChatStarter([{ type: 'event', event: makeWelcomeFreeModelNotice('ev-low', { confidence: 'low' }) }])).toBe(false);
+    expect(isViewItemsEligibleForChatStarter([{ type: 'event', event: makeWelcomeFreeModelNotice('ev-stream', { payload: { streaming: true } }) }])).toBe(false);
+    expect(isViewItemsEligibleForChatStarter([{ type: 'event', event: realReply }])).toBe(false);
+  });
+
+  it('renders ChatEmptyStarter below WELCOME_OPENCODE_FREE_MODEL notice and hides it on real activity, skip, or guards', () => {
+    const notice = makeWelcomeFreeModelNotice('wn-live');
+    const notice2 = makeWelcomeFreeModelNotice('wn-live-2', { ts: 1001, seq: 2 });
+    const onStarter = vi.fn();
+
+    const { getByTestId, queryByTestId, container, rerender } = render(
+      <ChatView
+        events={[notice]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+
+    // Both the free-model notice bubble AND the starter card are rendered, with starter below the notice.
+    const starter = getByTestId('chat-empty-starter');
+    const noticeEl = container.querySelector('[data-event-id="wn-live"]');
+    expect(noticeEl).toBeTruthy();
+    expect(noticeEl!.textContent).toContain('chat.daemon_notice.welcome_opencode_free_model');
+    expect(
+      Boolean(noticeEl!.compareDocumentPosition(starter) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    // Multiple welcome notices still show starter.
+    rerender(
+      <ChatView
+        events={[notice, notice2]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(getByTestId('chat-empty-starter')).toBeTruthy();
+
+    // Real user.message hides starter while keeping notice.
+    rerender(
+      <ChatView
+        events={[notice, makeEvent('u1')]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+    expect(container.querySelector('[data-event-id="wn-live"]')).toBeTruthy();
+
+    // Real assistant.text (after OR before notice) hides starter.
+    rerender(
+      <ChatView
+        events={[notice, makeAssistantReply('ar-after', 'Hello!')]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+    rerender(
+      <ChatView
+        events={[makeAssistantReply('ar-before', 'Earlier reply', 999, 1), notice]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    // Tool call hides starter.
+    rerender(
+      <ChatView
+        events={[
+          notice,
+          {
+            eventId: 'tc-1',
+            sessionId: 'deck_welcome_brain',
+            ts: 1002,
+            seq: 2,
+            epoch: 1,
+            source: 'agent',
+            confidence: 'high',
+            type: 'tool.call',
+            payload: { tool: 'Bash', input: 'ls' },
+          } as TimelineEvent,
+        ]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    // Other daemon notice (SESSION_INLINE_ERROR) hides starter.
+    rerender(
+      <ChatView
+        events={[notice, makeDaemonOtherNotice('err-1', DAEMON_USER_NOTICE_CODE.SESSION_INLINE_ERROR)]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    // Sub-session, preview, loading, bootstrap-in-flight, and dockedPendingAskEntries suppress starter.
+    rerender(
+      <ChatView
+        events={[notice]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_sub_worker1"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    rerender(
+      <ChatView
+        events={[notice]}
+        loading={false}
+        preview={true}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    rerender(
+      <ChatView
+        events={[notice]}
+        loading={true}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    rerender(
+      <ChatView
+        events={[notice]}
+        loading={false}
+        historyStatus={{
+          phase: 'bootstrap',
+          steps: { cache: 'pending', daemon: 'pending', http: 'pending' },
+        } as never}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    rerender(
+      <ChatView
+        events={[
+          notice,
+          {
+            eventId: 'ask-pending-wn',
+            sessionId: 'deck_welcome_brain',
+            ts: 1005,
+            seq: 5,
+            epoch: 1,
+            source: 'daemon',
+            confidence: 'high',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'tu-wn',
+              questions: [{ header: 'Q', question: 'Real question?', options: [{ label: 'Yes' }] }],
+            },
+          } as unknown as TimelineEvent,
+        ]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    // Clicking Skip hides starter while keeping the WELCOME_OPENCODE_FREE_MODEL notice visible.
+    rerender(
+      <ChatView
+        events={[notice]}
+        loading={false}
+        serverId="srv_cn"
+        sessionId="deck_welcome_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(getByTestId('chat-empty-starter')).toBeTruthy();
+    fireEvent.click(getByTestId('chat-starter-skip'));
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+    expect(container.querySelector('[data-event-id="wn-live"]')).toBeTruthy();
   });
 });

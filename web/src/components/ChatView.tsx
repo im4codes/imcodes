@@ -32,7 +32,8 @@ import {
   readCronRunTimelineProjection,
   type CronRunTimelineProjection,
 } from '@shared/cron-types.js';
-import { localizeDaemonUserNoticeEvent } from '../daemon-user-notice-i18n.js';
+import type { DaemonUserNoticeCode } from '@shared/daemon-user-notices.js';
+import { localizeDaemonUserNoticeEvent, readAuthenticatedDaemonNoticeCode } from '../daemon-user-notice-i18n.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import { localizeChatDownloadError } from '../chat-download-error.js';
 import { copyToClipboard } from '../util/clipboard.js';
@@ -281,7 +282,7 @@ import { usePref, parseBooleanish } from '../hooks/usePref.js';
 import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { isSubSessionName } from '@shared/session-scope.js';
 import { ChatEmptyStarter } from './ChatEmptyStarter.js';
-import { isChatStarterSkipped, markChatStarterSkipped } from './chat-starter-prompts.js';
+import { isChatStarterSkipped, isViewItemsEligibleForChatStarter, markChatStarterSkipped } from './chat-starter-prompts.js';
 import { buildPaneSessionKey } from '../aggregate-ws-pool.js';
 import { PREF_KEY_MESSAGE_PIN_PREVIEW_MODE, PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import type { TimelineHistoryStatus, TimelineHistoryStepKey } from '../hooks/useTimeline.js';
@@ -497,6 +498,8 @@ interface ViewItem {
   taskPairMergedEvents?: TaskPairMergedEventEntry[];
   providerErrorCode?: string;
   providerErrorAgentId?: string;
+  /** Set only when every source event in an assistant-block is the same authenticated daemon notice. */
+  daemonNoticeCode?: DaemonUserNoticeCode;
   /** All events in a collapsed tool group (first, middle..., last) */
   toolEvents?: TimelineEvent[];
   /** memory.context events linked to this event via relatedToEventId */
@@ -2006,6 +2009,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
   let pendingTaskPairNotification: Record<string, unknown> | undefined;
   let pendingProviderErrorCode: string | undefined;
   let pendingProviderErrorAgentId: string | undefined;
+  let pendingDaemonNoticeCode: DaemonUserNoticeCode | null | undefined;
   let pendingTools: TimelineEvent[] = [];
   let deferredEvents: TimelineEvent[] = [];
 
@@ -2018,6 +2022,15 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       const notification = pendingTaskPairNotification
         ? { payload: pendingTaskPairNotification, taskId: pendingTaskPairNotification.taskId as string }
         : parseTaskPairNotification(pendingTextValue);
+      const blockDaemonNoticeCode = pendingDaemonNoticeCode
+        && !pendingAssistantAutomation
+        && !pendingAssistantStreaming
+        && !pendingExecutionState
+        && !pendingDelegationMetadata
+        && !notification
+        && !pendingProviderErrorCode
+        ? pendingDaemonNoticeCode
+        : undefined;
       items.push({
         key: claimRunKey('assistant-block', pendingKey, pendingEventIds, usedRunKeys),
         type: 'assistant-block',
@@ -2030,6 +2043,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
         ...(notification ? { taskPairNotification: notification.payload } : {}),
         ...(pendingProviderErrorCode ? { providerErrorCode: pendingProviderErrorCode } : {}),
         ...(pendingProviderErrorAgentId ? { providerErrorAgentId: pendingProviderErrorAgentId } : {}),
+        ...(blockDaemonNoticeCode ? { daemonNoticeCode: blockDaemonNoticeCode } : {}),
         ts: pendingFirstTs,
         lastTs: pendingLastTs,
       });
@@ -2042,6 +2056,7 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       pendingTaskPairNotification = undefined;
       pendingProviderErrorCode = undefined;
       pendingProviderErrorAgentId = undefined;
+      pendingDaemonNoticeCode = undefined;
     }
   };
 
@@ -2101,10 +2116,16 @@ function buildViewItems(events: TimelineEvent[], showToolCalls: boolean, nonDeve
       if (pendingEventIds.length > 0 && pendingAssistantAutomation !== assistantAutomation) {
         flushPending();
       }
+      const eventNoticeCode = event.payload.streaming === true || event.payload.pending === true
+        ? null
+        : readAuthenticatedDaemonNoticeCode(event);
       if (pendingEventIds.length === 0) {
         pendingKey = event.eventId;
         pendingFirstTs = event.ts;
         pendingAssistantAutomation = assistantAutomation;
+        pendingDaemonNoticeCode = eventNoticeCode;
+      } else if (pendingDaemonNoticeCode !== eventNoticeCode) {
+        pendingDaemonNoticeCode = null;
       }
       // The newest event is authoritative: a terminal assistant.text must
       // clear streaming even when earlier deltas in this merged block were
@@ -6340,6 +6361,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       || historyStatus.steps.daemon === 'running' || historyStatus.steps.daemon === 'pending'
       || historyStatus.steps.http === 'running' || historyStatus.steps.http === 'pending'),
   );
+  const shouldShowEmptyStarter =
+    !isBootstrapInFlight
+    && !loading
+    && dockedPendingAskEntries.length === 0
+    && !preview
+    && Boolean(sessionId)
+    && !isSubSessionName(sessionId!)
+    && Boolean(onStarterPrompt)
+    && hiddenRenderedItemCount === 0
+    && isViewItemsEligibleForChatStarter(viewItems)
+    && !isChatStarterSkipped(starterSkipScopeKey);
   useEffect(() => {
     if (!visible || preview) return;
     if (viewItems.length > 0 || dockedPendingAskEntries.length > 0 || (!loading && !isBootstrapInFlight)) {
@@ -9440,7 +9472,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             // overlay. Defer the placeholder until the overlay has cleared.
             isBootstrapInFlight
               ? null
-              : !preview && Boolean(sessionId) && !isSubSessionName(sessionId!) && Boolean(onStarterPrompt) && !isChatStarterSkipped(starterSkipScopeKey)
+              : shouldShowEmptyStarter
                 ? (
                   <ChatEmptyStarter
                     sessionId={starterSkipScopeKey}
@@ -9777,6 +9809,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             }
             }}
           />
+          {viewItems.length > 0 && shouldShowEmptyStarter && (
+            <ChatEmptyStarter
+              sessionId={starterSkipScopeKey}
+              nonDeveloperMode={nonDeveloperMode}
+              disabled={starterDisabled}
+              onSelectPrompt={onStarterPrompt!}
+              onSkip={handleSkipStarter}
+            />
+          )}
           {dockedPendingAskEntries.length > 0 && (
             <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
               {dockedPendingAskEntries.map((entry) => (

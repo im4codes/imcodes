@@ -1,3 +1,10 @@
+import {
+  DAEMON_USER_NOTICE_CODE,
+  type DaemonUserNoticeCode,
+} from '@shared/daemon-user-notices.js';
+import type { TimelineEvent } from '../../../src/shared/timeline/types.js';
+import { readAuthenticatedDaemonNoticeCode } from '../daemon-user-notice-i18n.js';
+
 /**
  * Canonical definitions for the empty main-session 3-question onboarding series
  * and shared prompt/skip helpers.
@@ -234,6 +241,34 @@ export function markChatStarterSkipped(scopeKey: string): void {
   } catch {
     // Graceful memory-only fallback when sessionStorage is unavailable or throws.
   }
+}
+
+export interface ChatStarterEligibilityViewItem {
+  type: string;
+  event?: TimelineEvent;
+  daemonNoticeCode?: DaemonUserNoticeCode;
+}
+
+/**
+ * Return true when a timeline has no real conversation yet: either zero view
+ * items, or solely authenticated, non-streaming `WELCOME_OPENCODE_FREE_MODEL`
+ * daemon notice(s).
+ */
+export function isViewItemsEligibleForChatStarter(
+  viewItems: readonly ChatStarterEligibilityViewItem[],
+): boolean {
+  if (viewItems.length === 0) return true;
+  return viewItems.every((item) => {
+    if (item.type === 'assistant-block') {
+      return item.daemonNoticeCode === DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL;
+    }
+    if (item.type === 'event') {
+      return item.event?.payload?.streaming !== true
+        && item.event?.payload?.pending !== true
+        && readAuthenticatedDaemonNoticeCode(item.event) === DAEMON_USER_NOTICE_CODE.WELCOME_OPENCODE_FREE_MODEL;
+    }
+    return false;
+  });
 }
 
 export function __resetChatStarterSkippedForTests(): void {
