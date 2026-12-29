@@ -3158,6 +3158,91 @@ describe('mobile composer focus dual-row quick triggers', () => {
       fireEvent.click(container.querySelector('[data-quick-phrase="提交并推送"]')!);
       expect(input.textContent).toBe('提交并推送');
     } finally {
+      cleanup();
+      mockTranslateOverride = null;
+      mockLanguage = 'en';
+    }
+  });
+
+  it('keeps /m Enter targeting /model picker in English and supports multi-word Spanish command labels', async () => {
+    cleanup();
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const loadDict = (locale: string) => JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, `../../src/i18n/locales/${locale}.json`), 'utf8'),
+    ) as Record<string, unknown>;
+    const makeT = (dict: Record<string, unknown>) => (key: string) => {
+      const val = key.split('.').reduce<unknown>(
+        (node, part) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined),
+        dict,
+      );
+      return typeof val === 'string' ? val : key;
+    };
+    const ws = {
+      connected: true,
+      send: vi.fn(),
+      sendSessionCommand: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    try {
+      // Real English locale: /m -> Enter must pick /model (NOT /stop via description match) and enter model picker.
+      mockLanguage = 'en';
+      mockTranslateOverride = makeT(loadDict('en'));
+      const enView = render(
+        <SessionControls
+          ws={ws}
+          connected
+          activeSession={makeSession({ agentType: 'codex-sdk', projectDir: '/repo' })}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-en-prefix"
+        />,
+      );
+      const enInput = enView.container.querySelector('[role="textbox"]') as HTMLElement;
+      enInput.textContent = '/m';
+      fireEvent.input(enInput);
+      const enOptions = Array.from(enView.container.querySelectorAll('[data-slash-command]'))
+        .map((el) => el.getAttribute('data-slash-command'));
+      expect(enOptions[0]).toBe('/model');
+      expect(enOptions).toContain('/stop');
+      fireEvent.keyDown(enInput, { key: 'Enter' });
+      expect(enInput.textContent).toBe('/model ');
+      enView.unmount();
+
+      // Real Spanish locale: multi-word label /Rápido sí stays open across the space and inserts canonical /fast on.
+      mockLanguage = 'es';
+      mockTranslateOverride = makeT(loadDict('es'));
+      const esView = render(
+        <SessionControls
+          ws={ws}
+          connected
+          activeSession={makeSession({ agentType: 'codex-sdk', projectDir: '/repo' })}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-es-label"
+        />,
+      );
+      const esInput = esView.container.querySelector('[role="textbox"]') as HTMLElement;
+      esInput.textContent = '/Rápido ';
+      fireEvent.input(esInput);
+      expect(esView.container.querySelector('[data-slash-command="/fast on"]')).toBeTruthy();
+
+      esInput.textContent = '/Rápido sí';
+      fireEvent.input(esInput);
+      expect(Array.from(esView.container.querySelectorAll('[data-slash-command]')).map((el) => el.getAttribute('data-slash-command')))
+        .toEqual(['/fast on']);
+      fireEvent.keyDown(esInput, { key: 'Enter' });
+      expect(esInput.textContent).toBe('/fast on');
+
+      // Arbitrary command arguments still close the picker.
+      esInput.textContent = '/stop arg';
+      fireEvent.input(esInput);
+      expect(esView.container.querySelector('.controls-slash-picker')).toBeNull();
+      esView.unmount();
+    } finally {
+      cleanup();
       mockTranslateOverride = null;
       mockLanguage = 'en';
     }

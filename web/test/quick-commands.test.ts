@@ -250,6 +250,50 @@ describe('quick phrase suggestions', () => {
     expect(getSlashCommandSuggestions('codex-sdk', [], '释放', tZh)).toEqual(['/compact']);
   });
 
+  it('keeps canonical prefix matches ahead of localized label or description matches', () => {
+    const tEn = makeLocaleTranslator('en');
+    const mSuggestions = getSlashCommandSuggestions('codex-sdk', [], 'm', tEn);
+    expect(mSuggestions[0]).toBe('/model');
+    expect(mSuggestions).toContain('/stop');
+    expect(mSuggestions).toContain('/compact');
+
+    const tSuggestions = getSlashCommandSuggestions('codex-sdk', [], 't', tEn);
+    expect(tSuggestions[0]).toBe('/thinking');
+    expect(tSuggestions).toContain('/stop');
+  });
+
+  it('keeps multi-word localized command labels open across spaces without matching arbitrary arguments', () => {
+    const tEn = makeLocaleTranslator('en');
+    const tEs = makeLocaleTranslator('es');
+    const tKo = makeLocaleTranslator('ko');
+    const tRu = makeLocaleTranslator('ru');
+
+    expect(matchSlashCommandTrigger('/Rápido ', tEs, 'codex-sdk')).toBe('Rápido ');
+    expect(matchSlashCommandTrigger('/Rápido s', tEs, 'codex-sdk')).toBe('Rápido s');
+    expect(matchSlashCommandTrigger('/Rápido sí', tEs, 'codex-sdk')).toBe('Rápido sí');
+    expect(matchSlashCommandTrigger('／Rápido sí', tEs, 'codex-sdk')).toBe('Rápido sí');
+    expect(getSlashCommandSuggestions('codex-sdk', [], 'Rápido sí', tEs)).toEqual(['/fast on']);
+    expect(matchSlashCommandTrigger('/Estado rápido', tEs, 'codex-sdk')).toBe('Estado rápido');
+    expect(getSlashCommandSuggestions('codex-sdk', [], 'Estado rápido', tEs)).toEqual(['/fast status']);
+
+    expect(matchSlashCommandTrigger('/빠름 ', tKo, 'codex-sdk')).toBe('빠름 ');
+    expect(matchSlashCommandTrigger('/빠름 켜기', tKo, 'codex-sdk')).toBe('빠름 켜기');
+    expect(getSlashCommandSuggestions('codex-sdk', [], '빠름 켜기', tKo)).toEqual(['/fast on']);
+
+    expect(matchSlashCommandTrigger('/Быстр. вкл', tRu, 'codex-sdk')).toBe('Быстр. вкл');
+    expect(getSlashCommandSuggestions('codex-sdk', [], 'Быстр. вкл', tRu)).toEqual(['/fast on']);
+
+    // Arbitrary arguments, trailing space after complete label, non-supporting providers, and English /fast  remain closed.
+    expect(matchSlashCommandTrigger('/fast ', tEn, 'codex-sdk')).toBeNull();
+    expect(matchSlashCommandTrigger('/fast on', tEn, 'codex-sdk')).toBeNull();
+    expect(matchSlashCommandTrigger('/stop now', tEs, 'codex-sdk')).toBeNull();
+    expect(matchSlashCommandTrigger('/Rápido sí ', tEs, 'codex-sdk')).toBeNull();
+    expect(matchSlashCommandTrigger('/Rápido sí extra', tEs, 'codex-sdk')).toBeNull();
+    expect(matchSlashCommandTrigger('/ ', tEs, 'codex-sdk')).toBeNull();
+    expect(matchSlashCommandTrigger('//Rápido sí', tEs, 'codex-sdk')).toBeNull();
+    expect(matchSlashCommandTrigger('/Rápido sí', tEs, 'claude-code')).toBeNull();
+  });
+
   it('supports bilingual localized phrase filtering and case-insensitive deduplication', () => {
     const tZh = makeLocaleTranslator('zh-CN');
     expect(getLocalizedBuiltinQuickPhrases(tZh)).toEqual([

@@ -196,10 +196,30 @@ export function getDefaultQuickCommands(agentType: string): string[] {
  * Match a slash command (`/` or fullwidth `／` `\uFF0F`) being typed as the entire
  * composer value. Arguments close the picker; commands that include arguments
  * (for example `/fast on`) are selected from the candidate list as one complete value.
+ * When `t` is provided, multi-word localized command labels (for example Spanish
+ * `/Rápido sí` or Korean `/빠름 켜기`) stay open through their label spaces without
+ * opening on arbitrary command arguments.
  */
-export function matchSlashCommandTrigger(text: string): string | null {
+export function matchSlashCommandTrigger(
+  text: string,
+  t?: QuickTranslateFn,
+  agentType?: string,
+): string | null {
   const match = /^[/\uFF0F]([^\s/\uFF0F]*)$/u.exec(text);
-  return match ? match[1] : null;
+  if (match) return match[1];
+  if (!t) return null;
+  const multiWordMatch = /^[/\uFF0F]([^\r\n]+)$/u.exec(text);
+  if (!multiWordMatch) return null;
+  const rawQuery = multiWordMatch[1];
+  if (!rawQuery.trim() || /^[/\uFF0F]/u.test(rawQuery)) return null;
+  const normalizedRaw = rawQuery.toLocaleLowerCase();
+  const candidates = agentType ? getDefaultQuickCommands(agentType) : getAllBuiltinQuickCommands();
+  const matchesMultiWordLabel = candidates.some((command) => {
+    const label = getQuickCommandShortLabel(command, t);
+    if (!label || !/\s/u.test(label)) return false;
+    return label.toLocaleLowerCase().startsWith(normalizedRaw);
+  });
+  return matchesMultiWordLabel ? rawQuery : null;
 }
 
 /** Match a quick phrase query only when `#` or fullwidth `＃` (`\uFF03`) is the first composer character. */
@@ -227,20 +247,30 @@ export function getSlashCommandSuggestions(
 ): string[] {
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const prefix = `/${query}`.toLocaleLowerCase();
-  return uniqueCommands([...getDefaultQuickCommands(agentType), ...customCommands])
-    .filter((command) => command.startsWith('/') && !/[\r\n]/u.test(command))
-    .filter((command) => {
-      if (command.toLocaleLowerCase().startsWith(prefix)) return true;
-      if (!t || !normalizedQuery) return false;
-      const label = getQuickCommandShortLabel(command, t);
-      if (label && label.toLocaleLowerCase().includes(normalizedQuery)) return true;
-      const descKey = getQuickCommandDescriptionKey(command);
-      if (descKey) {
-        const desc = resolveQuickTranslation(t, descKey, '');
-        if (desc && desc.toLocaleLowerCase().includes(normalizedQuery)) return true;
+  const candidates = uniqueCommands([...getDefaultQuickCommands(agentType), ...customCommands])
+    .filter((command) => command.startsWith('/') && !/[\r\n]/u.test(command));
+  const prefixMatches: string[] = [];
+  const secondaryMatches: string[] = [];
+  for (const command of candidates) {
+    if (command.toLocaleLowerCase().startsWith(prefix)) {
+      prefixMatches.push(command);
+      continue;
+    }
+    if (!t || !normalizedQuery) continue;
+    const label = getQuickCommandShortLabel(command, t);
+    if (label && label.toLocaleLowerCase().includes(normalizedQuery)) {
+      secondaryMatches.push(command);
+      continue;
+    }
+    const descKey = getQuickCommandDescriptionKey(command);
+    if (descKey) {
+      const desc = resolveQuickTranslation(t, descKey, '');
+      if (desc && desc.toLocaleLowerCase().includes(normalizedQuery)) {
+        secondaryMatches.push(command);
       }
-      return false;
-    });
+    }
+  }
+  return [...prefixMatches, ...secondaryMatches];
 }
 
 export function getQuickPhraseSuggestions(

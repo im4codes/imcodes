@@ -8386,11 +8386,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     } else if (kind === 'command') {
       const mq = matchModelCommandTrigger(textBeforeCaret);
       if (mq !== null) return { start: 0, end: caret, text };
-      const sq = matchSlashCommandTrigger(textBeforeCaret);
+      const sq = matchSlashCommandTrigger(textBeforeCaret, t, activeSession?.agentType);
       if (sq !== null) return { start: 0, end: caret, text };
     }
     return null;
-  }, []);
+  }, [activeSession?.agentType, t]);
 
   const removeBareActiveButtonTrigger = useCallback((onlyKind?: QuickTriggerButtonKind, currentQuery = ''): boolean => {
     const active = activeButtonTriggerRef.current;
@@ -20241,7 +20241,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
                 const skillTrigger = inputIsComposing ? null : matchInlineSkillTrigger(text);
                 const modelTrigger = inputIsComposing ? null : matchModelCommandTrigger(text);
-                const slashTrigger = inputIsComposing ? null : matchSlashCommandTrigger(text);
+                const slashTrigger = inputIsComposing ? null : matchSlashCommandTrigger(text, t, activeSession?.agentType);
                 const hasSkillSuggestions = skillTrigger !== null
                   && filterAgentSkills(agentSkills, skillTrigger).length > 0;
                 const prevQuickRange = inlineTriggerRangeRef.current?.owner === 'quick'
