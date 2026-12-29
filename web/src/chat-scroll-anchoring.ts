@@ -100,3 +100,74 @@ export function reconcileTopOffset(x: number, atTop: boolean, scrollTop: number)
   }
   return null;
 }
+
+/** Maximum extra items retained while scrolled up reading so tail streaming cannot evict the reader's head window unboundedly. */
+export const READER_WINDOW_EXTRA_LIMIT_CAP = 250;
+
+/**
+ * Compute the height lost from the top of the virtual list when a head trim or
+ * sliding-window eviction removes a leading prefix `[0..k-1]` of `prevKeys`.
+ * Returns `0` for unchanged, empty, prepend, append, reorder, or full-replacement
+ * transitions (including when `prevKeys[0]` is still present in `nextKeys`).
+ */
+export function computeHeadTrimHeightDelta(
+  prevKeys: readonly string[],
+  nextKeys: readonly string[],
+  getHeight: (key: string) => number,
+): number {
+  if (prevKeys.length === 0 || nextKeys.length === 0) return 0;
+  const prevFirst = prevKeys[0]!;
+  const nextFirst = nextKeys[0]!;
+  if (nextFirst === prevFirst) return 0;
+  const evictedCount = prevKeys.indexOf(nextFirst);
+  if (evictedCount <= 0) return 0;
+  if (nextKeys.includes(prevFirst)) return 0;
+  let total = 0;
+  for (let i = 0; i < evictedCount; i += 1) {
+    total += Math.max(1, getHeight(prevKeys[i]!));
+  }
+  return total;
+}
+
+/**
+ * Compute the reader's scrollTop across visualViewport / keyboard resizes using
+ * the saved visible bottom edge (`scrollTop + clientHeight`) instead of distance
+ * from `scrollHeight`. Identical to `scrollHeight - clientHeight - savedBottomOffset`
+ * when `scrollHeight` is unchanged, while completely immune to tail streaming growth.
+ */
+export function computeVisualViewportReaderTargetTop({
+  savedVisibleBottom,
+  clientHeight,
+  scrollHeight,
+}: {
+  savedVisibleBottom: number;
+  clientHeight: number;
+  scrollHeight: number;
+}): number {
+  const maxTop = Math.max(0, scrollHeight - clientHeight);
+  return Math.min(maxTop, Math.max(0, savedVisibleBottom - clientHeight));
+}
+
+/**
+ * Keep the currently read head window pinned when tail items arrive in reading
+ * mode, up to a strict upper bound above the baseline render limit captured when
+ * entering reading mode so memory stays bounded during long idle sessions.
+ */
+export function computeBoundedReaderRenderLimit({
+  currentLimit,
+  viewItemsLength,
+  appendedCount,
+  baseLimit,
+  maxExtra = READER_WINDOW_EXTRA_LIMIT_CAP,
+}: {
+  currentLimit: number;
+  viewItemsLength: number;
+  appendedCount: number;
+  baseLimit: number;
+  maxExtra?: number;
+}): number {
+  if (appendedCount <= 0 || viewItemsLength <= currentLimit) return currentLimit;
+  const cap = Math.max(currentLimit, baseLimit + Math.max(0, maxExtra));
+  const needed = Math.max(currentLimit, Math.min(viewItemsLength, currentLimit + appendedCount));
+  return Math.min(cap, needed);
+}

@@ -3192,8 +3192,11 @@ describe('ChatView', () => {
     visualViewportMock.height = 620;
     emitVisualViewport('resize');
 
+    // Restore from savedVisibleBottom (600 + 200 = 800) so tail streaming growth
+    // (+400px scrollHeight) does not jump the reader downward while still recovering
+    // from an iOS scrollTop=0 reset.
     await waitFor(() => {
-      expect(scrollTopValue).toBe(1000);
+      expect(scrollTopValue).toBe(600);
     });
   });
 
