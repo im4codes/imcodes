@@ -29,6 +29,14 @@ describe('file preview classifier', () => {
       sizeLimitBytes: FS_READ_INLINE_SIZE_LIMIT,
       mimeType: 'text/markdown',
     });
+    expect(classifyPreviewByPath('/repo/NOTES.markdown', 42)).toMatchObject({
+      previewType: 'text',
+      previewKind: 'text',
+      extension: 'markdown',
+      size: 42,
+      sizeLimitBytes: FS_READ_INLINE_SIZE_LIMIT,
+      mimeType: 'text/markdown',
+    });
   });
 
   it('classifies image previews', () => {

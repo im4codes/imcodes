@@ -1034,7 +1034,8 @@ export function isMarkdownFilePath(
   filePathOrTitle?: string | null,
   mimeType?: string | null,
 ): boolean {
-  if (getCloudDocExt(String(filePathOrTitle ?? '')) === '.md') return true;
+  const ext = getCloudDocExt(String(filePathOrTitle ?? ''));
+  if (ext === '.md' || ext === '.markdown') return true;
   const normalizedMime = String(mimeType ?? '').toLowerCase().split(';')[0]?.trim() ?? '';
   return normalizedMime === 'text/markdown';
 }

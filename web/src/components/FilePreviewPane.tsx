@@ -83,7 +83,7 @@ function escapeHtml(s: string): string {
 
 export function highlightCode(content: string, filename: string): { html: string; isMarkdown: boolean } {
   const ext = filename.split('.').pop()?.toLowerCase() ?? '';
-  if (ext === 'md' || ext === 'mdx') {
+  if (ext === 'md' || ext === 'markdown' || ext === 'mdx') {
     return { html: marked(content) as string, isMarkdown: true };
   }
   const lang = EXT_LANG[ext];

@@ -509,6 +509,7 @@ export function mergePreviewState(
 /** File extensions that can be previewed with office document libraries or ONLYOFFICE. */
 const OFFICE_EXTENSIONS: Record<string, string> = {
   '.md': 'text/markdown',
+  '.markdown': 'text/markdown',
   '.pdf': 'application/pdf',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -527,10 +528,10 @@ function getOfficeType(path: string): string | null {
   return ext ? (OFFICE_EXTENSIONS[ext] ?? null) : null;
 }
 
-/** Keep `.csv` as plain text on automatic `fs.read_response` entry paths; ONLYOFFICE stays explicit opt-in. */
+/** Keep `.csv`, `.md`, and `.markdown` on the built-in preview on automatic `fs.read_response` entry paths; ONLYOFFICE stays explicit opt-in. */
 function getAutoOfficePreviewType(path: string): string | null {
   const mimeType = getOfficeType(path);
-  return mimeType && mimeType !== 'text/csv' ? mimeType : null;
+  return mimeType && mimeType !== 'text/csv' && mimeType !== 'text/markdown' ? mimeType : null;
 }
 
 const NATIVE_TEXT_SWITCHABLE_MIMES = new Set(['text/markdown', 'text/plain', 'text/csv']);
@@ -3951,38 +3952,48 @@ export function FileBrowser({
                   : lower.endsWith('.rtf')
                     ? 'application/rtf'
                     : 'text/plain';
+              const inlineSrcUrl = typeof preview.content === 'string' && preview.content.length <= 2_000_000
+                ? `data:${mime};charset=utf-8,${encodeURIComponent(preview.content)}`
+                : '';
               setPreview({
                 status: 'office',
                 path: preview.path,
-                srcUrl: '',
+                srcUrl: inlineSrcUrl,
                 mimeType: mime,
                 downloadId: preview.downloadId,
                 verified: true,
               });
             }}
           >
-            {t('office_preview.open_in_onlyoffice', 'ONLYOFFICE')}
+            {preview.path.toLowerCase().endsWith('.csv')
+              ? t('office_preview.open_in_onlyoffice', 'ONLYOFFICE')
+              : t('office_preview.open_in_cloud_doc', 'Cloud Doc Preview')}
           </button>
         )}
         {preview.status === 'office'
           && serverId
           && !(activeSharedDocServerId && activeSharedDocServerId !== serverId)
-          && isNativeTextSwitchableFile(preview.path, preview.mimeType) && (
-          <button
-            class="fb-diff-toggle"
-            data-testid="fb-switch-native-editor-btn"
-            onClick={() => {
-              fetchPreview(preview.path, false, 'source', true, {
-                forceNativeText: true,
-                openEditor: !effectivePreviewReadOnly,
-              });
-            }}
-          >
-            {effectivePreviewReadOnly
-              ? t('file_browser.native_text_preview', 'Plain Text')
-              : t('file_browser.native_text_editor', 'Plain Text Editor')}
-          </button>
-        )}
+          && isNativeTextSwitchableFile(preview.path, preview.mimeType) && (() => {
+            const isMarkdown = isMarkdownFilePath(preview.path, preview.mimeType);
+            return (
+              <button
+                class="fb-diff-toggle"
+                data-testid="fb-switch-native-editor-btn"
+                onClick={() => {
+                  fetchPreview(preview.path, false, 'source', true, {
+                    forceNativeText: true,
+                    openEditor: isMarkdown ? false : !effectivePreviewReadOnly,
+                  });
+                }}
+              >
+                {isMarkdown
+                  ? t('file_browser.builtin_preview', 'Built-in Preview')
+                  : (effectivePreviewReadOnly
+                    ? t('file_browser.native_text_preview', 'Plain Text')
+                    : t('file_browser.native_text_editor', 'Plain Text Editor'))}
+              </button>
+            );
+          })()}
         {serverId && !effectivePreviewReadOnly && canShare && 'path' in preview && (
           <button
             class="fb-diff-toggle"

@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FilePreviewPane } from '../../src/components/FilePreviewPane.js';
+import { FilePreviewPane, highlightCode } from '../../src/components/FilePreviewPane.js';
 import { resolveMarkdownLocalPath } from '../../src/util/path-utils.js';
 import { isLocalChatPath } from '../../src/chat-path-actions.js';
 
@@ -131,5 +131,20 @@ describe('FilePreviewPane Markdown references', () => {
 
     expect(container.querySelector('img')).toBeNull();
     expect(container.textContent).toContain('<img src=x onerror="alert(1)">');
+  });
+
+  it('recognizes .markdown and mixed-case .Markdown as Markdown in highlightCode and FilePreviewPane', () => {
+    const lower = highlightCode('# Title', 'GUIDE.markdown');
+    expect(lower.isMarkdown).toBe(true);
+    expect(lower.html).toContain('<h1');
+
+    const mixed = highlightCode('**bold**', 'notes.Markdown');
+    expect(mixed.isMarkdown).toBe(true);
+    expect(mixed.html).toContain('<strong>bold</strong>');
+
+    const { container } = render(
+      <FilePreviewPane content="# Heading" path="/repo/NOTES.markdown" />,
+    );
+    expect(container.querySelector('h1')?.textContent).toBe('Heading');
   });
 });
