@@ -53,7 +53,7 @@ import { execFileOffMain as execFileAsync } from '../../util/exec-helper.js';
 import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
-import { normalizeTransportCwd, resolveAgyPathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
+import { normalizeTransportCwd, prepareSpawnCommand, resolveAgyPathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
 import {
   ensureAgyMcpConfigHasImcodesEntry,
   agyMcpEnsureOptionsFromConfig,
@@ -275,9 +275,16 @@ export class AgySdkProvider implements TransportProvider {
         return null;
       });
     }
-    const { executable, prependArgs } = this.resolveBinary();
+    const resolved = this.resolveBinary();
+    const env = this.spawnEnv();
+    const prepared = prepareSpawnCommand(resolved, ['--help'], env);
     try {
-      await execFileAsync(executable, [...prependArgs, '--help'], { timeout: 15_000, env: this.spawnEnv() });
+      await execFileAsync(prepared.command, prepared.args, {
+        timeout: 15_000,
+        env,
+        shell: false,
+        ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       // `--help` may exit non-zero on some builds; only a missing/non-executable binary is fatal.
@@ -592,12 +599,16 @@ export class AgySdkProvider implements TransportProvider {
   async listModels(force = false): Promise<ProviderModelList> {
     const now = Date.now();
     if (!force && this.modelCache && now - this.modelCache.at < MODEL_CACHE_TTL_MS) return this.modelCache.list;
-    const { executable, prependArgs } = this.resolveBinary();
+    const resolved = this.resolveBinary();
+    const env = this.spawnEnv();
+    const prepared = prepareSpawnCommand(resolved, ['models'], env);
     try {
-      const { stdout } = await execFileAsync(executable, [...prependArgs, 'models'], {
+      const { stdout } = await execFileAsync(prepared.command, prepared.args, {
         timeout: MODEL_PROBE_TIMEOUT_MS,
-        env: this.spawnEnv(),
+        env,
         maxBuffer: 1024 * 1024,
+        shell: false,
+        ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
       const models = parseAgyModelList(stdout);
       const list: ProviderModelList = models.length > 0
@@ -683,12 +694,16 @@ export class AgySdkProvider implements TransportProvider {
 
   private ensureChild(sessionId: string, state: AgySessionState): ChildProcess {
     if (state.child && !state.child.killed && state.child.exitCode === null) return state.child;
-    const { executable, prependArgs } = this.resolveBinary();
-    const args = [...prependArgs, ...buildAgyArgs({ conversationId: state.conversationId, model: state.model })];
-    const child = spawnWithLinuxOomProtection(executable, args, {
+    const resolved = this.resolveBinary();
+    const env = this.spawnEnv(state.env, state.mcpEnv);
+    const rawArgs = buildAgyArgs({ conversationId: state.conversationId, model: state.model });
+    const prepared = prepareSpawnCommand(resolved, rawArgs, env);
+    const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
       cwd: state.cwd,
-      env: this.spawnEnv(state.env, state.mcpEnv),
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
+      shell: false,
+      ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       // Own process group so killProcessTree can reap agy's tool subprocesses.
       detached: process.platform !== 'win32',
     });

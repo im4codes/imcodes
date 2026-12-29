@@ -50,7 +50,7 @@ import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type Resolve
 import { MEMORY_MCP_STATUS, type MemoryMcpProviderStatusView } from '../../../shared/memory-ws.js';
 import logger from '../../util/logger.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, type TransportEffortLevel } from '../../../shared/effort-levels.js';
-import { normalizeTransportCwd, resolveClaudeCodePathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
+import { normalizeTransportCwd, prepareSpawnCommand, resolveClaudeCodePathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
@@ -583,8 +583,18 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     const resolved = resolveExecutableForSpawn(binaryPath);
     await access(resolved.executable, fsConstants.X_OK).catch(async () => {
       const { execFile } = await import('node:child_process');
+      const prepared = prepareSpawnCommand(resolved, ['--version'], process.env);
       await new Promise<void>((resolve, reject) => {
-        execFile(resolved.executable, [...resolved.prependArgs, '--version'], { windowsHide: true }, (err) => (err ? reject(err) : resolve()));
+        execFile(
+          prepared.command,
+          prepared.args,
+          {
+            windowsHide: true,
+            shell: false,
+            ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          },
+          (err) => (err ? reject(err) : resolve()),
+        );
       });
     });
     this.config = config;
@@ -1245,7 +1255,9 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       } : {}),
     };
     options.spawnClaudeCodeProcess = (req: { command: string; args: string[]; cwd?: string; env?: Record<string, string>; signal?: AbortSignal }) => {
-      const child = spawnWithLinuxOomProtection(req.command, req.args, {
+      const resolved = resolveExecutableForSpawn(req.command, req.env);
+      const prepared = prepareSpawnCommand(resolved, req.args, req.env);
+      const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
         // Own process group and session on POSIX. A reparented descendant keeps
         // its PGID but loses its PPID, so after the agent parent dies this is the
         // only ownership token teardown still has. Without it the eight vitest
@@ -1255,6 +1267,8 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
         env: req.env,
         signal: req.signal,
         stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         windowsHide: true,
       });
       state.currentChild = child;
