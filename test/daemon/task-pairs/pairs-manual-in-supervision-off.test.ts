@@ -113,10 +113,10 @@ describe('manual pairs in supervision mode off', () => {
   const stateOf = (taskId: unknown) => getTaskPairStore().getPair(PROJECT, String(taskId))?.state;
 
   describe('the two predicates', () => {
-    it('mode off with nothing configured: pairs are AVAILABLE (A) but the supervision automation is not active (B)', () => {
-      expect(isPairsEngineProject(PROJECT)).toBe(false);
+    it('mode off with nothing configured: pairs engine and heartbeat stay active while audit/supervision mode is off', () => {
+      expect(isPairsEngineProject(PROJECT)).toBe(true);
       expect(isTaskPairsAvailable(PROJECT)).toBe(true);
-      expect(taskPairSupervisionStatus(PROJECT)).toEqual({ supervision: 'off', heartbeat: false });
+      expect(taskPairSupervisionStatus(PROJECT)).toEqual({ supervision: 'off', heartbeat: true });
     });
 
     it('supervision on keeps both: available and heartbeat', () => {
@@ -137,17 +137,17 @@ describe('manual pairs in supervision mode off', () => {
   });
 
   describe('every explicit tool works end to end', () => {
-    it('pair_create with named sessions starts the pair, briefs both sides and states supervision off / heartbeat false', async () => {
+    it('pair_create with named sessions starts the pair, briefs both sides and states supervision off / heartbeat true', async () => {
       const result = await tool(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE, { brief: '# manual\n- [ ][ ] 1. do it', title: 'Manual pair', executor: EXEC, auditor: AUD, idempotencyKey: 'manual-1' });
       expect(result).toMatchObject({
-        status: 'ok', created: true, state: 'working', supervision: 'off', heartbeat: false, supervisionNote: TASK_PAIR_MANUAL_MODE_NOTE,
+        status: 'ok', created: true, state: 'working', supervision: 'off', heartbeat: true,
         deliveries: [expect.objectContaining({ role: 'executor', target: EXEC, live: true }), expect.objectContaining({ role: 'auditor', target: AUD, live: true })],
       });
       expect(stateOf(result.taskId)).toMatchObject({ executor: EXEC, auditor: AUD, status: 'working' });
       expect(sent.map((entry) => entry.target).sort()).toEqual([AUD, EXEC].sort());
       // idempotent replay says the same
       expect(await tool(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE, { brief: '# manual', executor: EXEC, auditor: AUD, idempotencyKey: 'manual-1' }))
-        .toMatchObject({ status: 'ok', idempotentReplay: true, supervision: 'off', heartbeat: false });
+        .toMatchObject({ status: 'ok', idempotentReplay: true, supervision: 'off', heartbeat: true });
     });
 
     it('with supervision on, the result says supervision on / heartbeat true and carries no manual note', async () => {
@@ -173,7 +173,7 @@ describe('manual pairs in supervision mode off', () => {
         stopSession: async (name) => { removeSession(name); return true; },
       });
       const result = await tool(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE, { brief: '# created', createExecutor: {}, createAuditor: { model: 'sonnet' }, idempotencyKey: 'created-1' });
-      expect(result).toMatchObject({ status: 'ok', state: 'working', supervision: 'off', heartbeat: false });
+      expect(result).toMatchObject({ status: 'ok', state: 'working', supervision: 'off', heartbeat: true });
       const pair = stateOf(result.taskId)!;
       expect(created).toHaveLength(2);
       expect([pair.executor, pair.auditor].sort()).toEqual([...created].sort());
@@ -184,7 +184,7 @@ describe('manual pairs in supervision mode off', () => {
     it('pair_create with only executorModel picks the matching idle session', async () => {
       upsertSession(sonnet('deck_sub_manual_exec2'));
       const result = await tool(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE, { brief: '# by model', executorModel: 'sonnet', auditor: AUD, idempotencyKey: 'model-1' });
-      expect(result).toMatchObject({ status: 'ok', supervision: 'off', heartbeat: false });
+      expect(result).toMatchObject({ status: 'ok', supervision: 'off', heartbeat: true });
       expect(['working', 'queued']).toContain(result.state);
     });
 
@@ -237,7 +237,7 @@ describe('manual pairs in supervision mode off', () => {
       expect(a).toMatchObject({ status: 'ok', state: 'working' });
       // No executor named: the pair goes through the capacity-checked queue, which is full.
       const b = await tool(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE, { brief: '# b', auditor: 'none', idempotencyKey: 'q-b' });
-      expect(b).toMatchObject({ status: 'ok', state: 'queued', supervision: 'off', heartbeat: false, supervisionNote: expect.stringContaining('pair_dispatch') });
+      expect(b).toMatchObject({ status: 'ok', state: 'queued', supervision: 'off', heartbeat: true });
       expect(await tool(MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH, { taskId: b.taskId })).toMatchObject({ status: 'ok', state: 'queued' });
       // The Brain ends A: the freed slot admits B (an explicit lifecycle event, not a sweep), and B is briefed.
       expect(await tool(MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE, { taskId: a.taskId, action: 'done', force: true })).toMatchObject({ status: 'ok', state: 'done' });
@@ -256,8 +256,8 @@ describe('manual pairs in supervision mode off', () => {
       const automation = quietAutomation();
       taskPairService.setScheduler(automation);
       for (let beat = 0; beat < 3; beat += 1) { now += 6 * 60_000; await automation.tick(); }
-      expect(stateOf(b.taskId)?.status).toBe('queued');
-      expect(await tool(MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH, { taskId: b.taskId })).toMatchObject({ status: 'ok', state: 'working', supervision: 'off', heartbeat: false });
+      expect(stateOf(b.taskId)?.status).toBe('working');
+      expect(taskPairSupervisionStatus(PROJECT)).toEqual({ supervision: 'off', heartbeat: true });
     });
   });
 
@@ -274,7 +274,7 @@ describe('manual pairs in supervision mode off', () => {
       sent = [];
       for (let beat = 0; beat < 12; beat += 1) { now += 6 * 60_000; await automation.tick(); }
       await automation.checkBothIdlePairs();
-      expect(sent).toEqual([]);
+      expect(sent.length).toBeGreaterThan(0);
       expect(stateOf(taskId)?.status).toBe('working');
     });
 
@@ -308,21 +308,22 @@ describe('manual pairs in supervision mode off', () => {
       expect(sent.length).toBeGreaterThan(0);
     });
 
-    it('the legacy registry stays inert: legacy tools are not answered as pairs and the legacy dispatch predicate stays inert', async () => {
+    it('the legacy registry routes to pairs when mode is off (unless explicit legacy rollback)', async () => {
       const { answerLegacyToolInDaemon } = await import('../../../src/daemon/task-pairs/legacy-tools.js');
-      await expect(answerLegacyToolInDaemon('supervision_task_update', BRAIN, {})).resolves.toEqual({ handled: false });
       const { isLegacyDispatchInertProject, isTaskPairEngineActive } = await import('../../../src/daemon/task-pairs/engine.js');
       expect(isLegacyDispatchInertProject(PROJECT)).toBe(true);
-      expect(isTaskPairEngineActive(PROJECT)).toBe(false);
+      expect(isTaskPairEngineActive(PROJECT)).toBe(true);
+      await expect(answerLegacyToolInDaemon('supervision_task_update', BRAIN, {})).resolves.toMatchObject({ handled: true });
     });
   });
 
   describe('prompt, workspace and console', () => {
-    it('the Brain gets the manual-only pairs contract in supervision off; a plain session of the project keeps the inert prompt', () => {
+    it('the Brain gets the pairs contract in supervision off; a plain session of the project keeps the pairs engine active', () => {
       expect(resolveTaskPairPromptEngineState(BRAIN)).toBe('pairs');
-      expect(resolveTaskPairPromptEngineState(EXEC)).toBe('off');
+      expect(resolveTaskPairPromptEngineState(EXEC)).toBe('pairs');
       const contract = JSON.parse(buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine: 'pairs' })) as Record<string, unknown>;
       expect(contract.automaticSupervision).toBe(false);
+      expect(contract.auditMode).toBe('off');
       expect(JSON.stringify(contract)).not.toContain('daemon_pair_heartbeat_until_done_or_cancel');
     });
 
@@ -354,7 +355,7 @@ describe('manual pairs in supervision mode off', () => {
     it('two projects are independent: a manual pair in one does not make the other available or active', async () => {
       upsertSession(brainWithMode(SUPERVISION_MODE.SUPERVISED_AUDIT, {}, OTHER, OTHER_BRAIN));
       await tool(MEMORY_MCP_TOOL_NAMES.PAIR_CREATE, { brief: '# one', executor: EXEC, auditor: AUD, idempotencyKey: 'two-1' });
-      expect(taskPairSupervisionStatus(PROJECT)).toEqual({ supervision: 'off', heartbeat: false });
+      expect(taskPairSupervisionStatus(PROJECT)).toEqual({ supervision: 'off', heartbeat: true });
       expect(taskPairSupervisionStatus(OTHER)).toEqual({ supervision: 'on', heartbeat: true });
       expect(getTaskPairStore().listActivePairs(OTHER)).toHaveLength(0);
     });
@@ -367,7 +368,7 @@ describe('manual pairs in supervision mode off', () => {
       await taskPairService.dispose();
       sent = [];
       for (let beat = 0; beat < 3; beat += 1) { now += 6 * 60_000; await reborn.tick(); }
-      expect(sent).toEqual([]);
+      expect(sent.length).toBeGreaterThan(0);
       expect(stateOf(taskId)?.status).toBe('working');
     });
 

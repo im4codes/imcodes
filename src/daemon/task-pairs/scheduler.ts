@@ -2404,10 +2404,8 @@ export class TaskPairAutomation implements TaskPairScheduler {
     if (requestedModel || need <= 0) return false;
     if (this.#deps.pickCandidate || this.#deps.provision) return false;
     if (brainHasConfiguredPools(brain)) return false;
-    if (getCachedNonDeveloperMode()) {
-      const parent = getSession(brain);
-      if (parent && resolveBrainIdenticalProvisionConfig(parent)) return false;
-    }
+    const parent = getSession(brain);
+    if (parent && resolveBrainIdenticalProvisionConfig(parent)) return false;
     return listDefaultPoolSessions(brain, new Set([brain, ...exclude])).length < need;
   }
 

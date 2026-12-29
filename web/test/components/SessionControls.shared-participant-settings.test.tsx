@@ -166,7 +166,7 @@ describe('SessionControls shared participant settings entry points', () => {
     expect(screen.queryByRole('button', { name: 'Auto' })).toBeNull();
   });
 
-  it('opens supervision settings when enabling without any owner defaults configured', async () => {
+  it('enables supervised_audit directly even when no owner defaults or execution pools are configured', async () => {
     const onSettings = vi.fn();
     render(
       <SessionControls
@@ -183,13 +183,15 @@ describe('SessionControls shared participant settings entry points', () => {
     fireEvent.click(within(document.querySelector('.menu-dropdown-auto') as HTMLElement)
       .getByRole('button', { name: /supervised_audit/i }));
 
-    // A participant may now author a fresh configuration, but only once the
-    // owner's account-level runtime defaults are known. With none configured
-    // yet (mocked null), the toggle sends the caller to Settings instead of
-    // persisting a mode-only patch the server would reject as incomplete.
+    // All modes now have Brain-identical model fallback, so enabling without
+    // configured owner defaults or pools persists directly without blocking.
     await waitFor(() => expect(fetchSupervisorDefaultsMock).toHaveBeenCalledWith('server-shared', 'deck_shared_brain'));
-    await waitFor(() => expect(onSettings).toHaveBeenCalledWith({ surface: 'supervision', supervisionMode: 'supervised_audit' }));
-    expect(patchSessionSupervisionMock).not.toHaveBeenCalled();
+    await waitFor(() => expect(patchSessionSupervisionMock).toHaveBeenCalledWith(
+      'server-shared',
+      'deck_shared_brain',
+      expect.objectContaining({ mode: 'supervised_audit' }),
+    ));
+    expect(onSettings).not.toHaveBeenCalled();
   });
 
   it('enables audit for a share participant by authoring the owner account defaults', async () => {

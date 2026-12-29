@@ -99,11 +99,17 @@ export interface TransportRuntimeAssemblyInput {
   brainContractRegistered?: boolean;
   /**
    * This turn's answer of `isAutomaticSupervisionEnabled` for the session.
-   * Absent is treated exactly like false: a runtime that cannot establish the
-   * mode must never hand a Brain the automatic supervision duties.
+   * Absent is treated exactly like false for the legacy engine: a runtime that
+   * cannot establish the mode must never hand a legacy Brain automatic duties.
    * `brainContractRegistered` must refer to THIS variant's registration.
    */
   automaticSupervisionEnabled?: boolean;
+  /**
+   * This turn's answer of `isAuditModeEnabled` for a `pairs`-engine Brain.
+   * When provided, drives the trailing `auditMode` contract (`on` | `off`);
+   * when omitted, falls back to `automaticSupervisionEnabled === true`.
+   */
+  auditModeEnabled?: boolean;
   /**
    * The task-pair engine state governing the session's project: `pairs` (the
    * default; absent means `pairs`), `legacy`, or `off` (mode `off`, no engine
@@ -897,20 +903,23 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     : CRON_JOB_NAME_LANGUAGE_RULE;
   const automaticSupervision = input.automaticSupervisionEnabled === true;
   const taskPairEngine = input.taskPairEngine ?? 'pairs';
+  const effectiveAuditMode = taskPairEngine === 'pairs'
+    ? (input.auditModeEnabled ?? automaticSupervision)
+    : automaticSupervision;
   // Task-pair markers are the sole active supervision protocol. A stale legacy
   // engine value is inert just like `off`: it must not receive pair nudges or
   // the retired supervision contract.
   const taskPairContract = input.suppressMcpMemorySearchGuidance || taskPairEngine !== 'pairs'
     ? undefined
     : (input.nonDeveloperMode === true ? TASK_PAIR_NON_DEVELOPER_SYSTEM_CONTRACT : TASK_PAIR_SYSTEM_CONTRACT);
-  // Legacy supervision is retired.  Only an explicitly enabled pairs
-  // project receives the marker-driven Brain contract; inert projects must
-  // not inherit the old supervision contract merely because a stale snapshot
-  // still says supervised.
+  // Audit toggle (`effectiveAuditMode`) controls ONLY whether auditing is
+  // enabled, never task dispatch on the `pairs` engine. It is appended at the
+  // very end of `composedSessionSystemText` so toggling ON<->OFF preserves the
+  // entire ~40KB static prefix cache.
   const brainDelegationContract = input.sessionIdentity?.role === 'brain' && taskPairEngine === 'pairs'
     ? (input.brainContractRegistered
-      ? buildBrainWorkDelegationContractRef(automaticSupervision, taskPairEngine)
-      : automaticSupervision
+      ? buildBrainWorkDelegationContractRef(effectiveAuditMode, taskPairEngine)
+      : effectiveAuditMode
         ? buildBrainSupervisedWorkDelegationContract(undefined, { taskPairEngine })
         : buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine }))
     : undefined;
@@ -954,8 +963,6 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     cronControlTrustedSystemClause,
     cronScriptFirstGuidance,
     cronJobNameLanguageRule,
-    brainDelegationContract,
-    userUiModeGuidance,
     input.registeredSystemContractText,
     input.description?.trim(),
     input.systemPrompt?.trim(),
@@ -970,6 +977,8 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     byokOcuWebSearchGuidance,
     agentProgressGuidance,
     agyWorkStyleGuidance,
+    userUiModeGuidance,
+    brainDelegationContract,
   ], '\n\n');
   const sessionSystemText = composedSessionSystemText?.text;
   const sessionSystemTextIdentity = composedSessionSystemText?.identity;

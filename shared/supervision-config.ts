@@ -35,6 +35,7 @@ import {
   type SupervisionEconomyTaskPolicy,
   type SupervisionExecutionConfig,
   type SupervisionExecutionPoolKind,
+  SUPERVISION_AUTOMATION_POOL_GATE_REASONS,
   buildSupervisionPoolGateGuidance,
   evaluateSupervisionAutomationPoolGate,
   normalizeSupervisionExecutionPools,
@@ -1129,6 +1130,21 @@ export function supervisionTaskAuditPolicyFromSnapshot(
 }
 
 /**
+ * Whether audit mode is enabled for a Brain session.
+ * Default-ON: absent/null snapshot or missing mode resolves to `true`.
+ * Explicit `mode === 'off'` or `mode === 'supervised'` resolves to `false`;
+ * `mode === 'supervised_audit'` resolves to `true`.
+ */
+export function isAuditModeEnabled(
+  input: SupervisionMode | Pick<SessionSupervisionSnapshot, 'mode'> | null | undefined,
+): boolean {
+  if (input == null) return true;
+  const mode = typeof input === 'string' ? input : input.mode;
+  if (mode == null) return true;
+  return mode === SUPERVISION_MODE.SUPERVISED_AUDIT;
+}
+
+/**
  * Single mode authority for every daemon-owned automatic supervision action.
  * Unknown, absent, and explicit OFF inputs all fail closed. Manual, explicitly
  * requested delegation does not call this predicate and never changes mode.
@@ -1166,6 +1182,15 @@ export function evaluateAutomaticSupervisionEnablement(
   if (!isAutomaticSupervisionEnabled(snapshot?.mode ?? null)) return { ok: true };
   const gate = evaluateSupervisionAutomationPoolGate(snapshot?.executionPools ?? null);
   if (gate.ok) return { ok: true };
+  // All modes now fall back through configured pool -> same-family secondary ->
+  // Brain-identical model, so unconfigured or empty pools must not block
+  // enabling audit mode.
+  if (
+    gate.reason === SUPERVISION_AUTOMATION_POOL_GATE_REASONS.LEGACY_UNCONFIGURED
+    || gate.reason === SUPERVISION_AUTOMATION_POOL_GATE_REASONS.NO_POOL_SELECTED
+  ) {
+    return { ok: true };
+  }
   return {
     ok: false,
     reason: gate.reason,
@@ -1952,30 +1977,16 @@ export function buildTransportConfigWithSupervision(
   transportConfig: Record<string, unknown> | null | undefined,
   snapshot: Partial<SessionSupervisionSnapshot> | null | undefined,
 ): Record<string, unknown> | null {
-  const normalized = normalizeSessionSupervisionSnapshot(snapshot);
-  // Execution pools gate manual `task{objective,acceptance}` dispatch
-  // eligibility independently of automatic-supervision `mode`; a Brain that
-  // dispatches by hand and never turns Auto on still needs this persisted.
-  // Deleting the whole `supervision` key whenever mode is off silently threw
-  // away a just-saved pool selection -- the save reported success while the
-  // daemon's routing check kept reading legacy_unconfigured from disk.
-  const hasConfiguredExecutionPools = normalized.executionPools.state === 'configured'
-    && (normalized.executionPools.primaryDevelopmentPool.configs.length > 0
-      || normalized.executionPools.economyTaskPool.configs.length > 0);
-  const hasPairSettings = normalized.pairEngine !== undefined
-    || normalized.nonDeveloperAutoCollaboration !== undefined
-    || normalized.pairMaxConcurrency !== undefined;
-  const hasAuditSettings = normalized.auditBlockingSeverities !== undefined;
-  if (normalized.mode === SUPERVISION_MODE.OFF
-    && !normalized.auditTargetSessionName
-    && !hasConfiguredExecutionPools
-    && !hasPairSettings
-    && !hasAuditSettings) {
+  // Clearing supervision entirely (`snapshot == null`) removes the key.
+  // An explicit snapshot carrying `mode: 'off'` MUST stay persisted so that
+  // default-ON audit mode does not bounce back to ON after refresh/restart.
+  if (snapshot == null) {
     if (!transportConfig) return null;
     const next = { ...transportConfig };
     delete next[SUPERVISION_TRANSPORT_CONFIG_KEY];
     return Object.keys(next).length > 0 ? next : null;
   }
+  const normalized = normalizeSessionSupervisionSnapshot(snapshot);
   return embedSessionSupervisionSnapshot(transportConfig, normalized);
 }
 

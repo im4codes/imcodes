@@ -40,6 +40,7 @@ import {
   hasInvalidSessionSupervisionSnapshot,
   getSupportedSupervisionAuditModes,
   isSupportedSupervisionAuditMode,
+  isAuditModeEnabled,
   isAutomaticSupervisionEnabled,
   mergeSupervisionCustomInstructions,
   mergeTransportConfigPreservingSupervision,
@@ -643,17 +644,23 @@ describe('supervision config helpers', () => {
       expect(snapshot?.executionPools.primaryDevelopmentPool.configs).toHaveLength(1);
     });
 
-    it('still drops the supervision key when mode is off, there is no audit target, and pools are unconfigured', () => {
+    it('preserves the supervision key with explicit mode=off so default-ON does not bounce back', () => {
       const next = buildTransportConfigWithSupervision({ other: 'field' }, {
         mode: SUPERVISION_MODE.OFF,
       });
-      expect(next).toEqual({ other: 'field' });
-      expect(next && SUPERVISION_TRANSPORT_CONFIG_KEY in next).toBe(false);
+      expect(next).not.toBeNull();
+      expect(next?.other).toBe('field');
+      expect(extractSessionSupervisionSnapshot(next)?.mode).toBe(SUPERVISION_MODE.OFF);
+      expect(isAuditModeEnabled(extractSessionSupervisionSnapshot(next))).toBe(false);
     });
 
-    it('returns null when there is nothing left to persist', () => {
-      expect(buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF })).toBeNull();
-      expect(buildTransportConfigWithSupervision(undefined, { mode: SUPERVISION_MODE.OFF })).toBeNull();
+    it('drops the supervision key only when explicitly cleared with null or undefined', () => {
+      expect(buildTransportConfigWithSupervision(null, null)).toBeNull();
+      expect(buildTransportConfigWithSupervision(undefined, undefined)).toBeNull();
+      expect(buildTransportConfigWithSupervision({ other: 'field' }, null)).toEqual({ other: 'field' });
+      const explicitOff = buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF });
+      expect(extractSessionSupervisionSnapshot(explicitOff)?.mode).toBe(SUPERVISION_MODE.OFF);
+      expect(isAuditModeEnabled(extractSessionSupervisionSnapshot(explicitOff))).toBe(false);
     });
 
     it('keeps the supervision key when mode is off but a remembered audit target is set', () => {
@@ -1087,13 +1094,9 @@ describe('automatic supervision enablement gate', () => {
     expect(evaluateAutomaticSupervisionEnablement(snapshot('off', {})).ok).toBe(true);
   });
 
-  it('refuses to enable automatic supervision on unconfigured pools', () => {
+  it('admits automatic supervision on unconfigured pools via Brain-identical model fallback', () => {
     for (const mode of ['supervised', 'supervised_audit']) {
-      const gate = evaluateAutomaticSupervisionEnablement(snapshot(mode, {}));
-      expect(gate.ok).toBe(false);
-      expect(gate.ok === false && gate.reason).toBeTruthy();
-      // The refusal must carry actionable operator guidance, localized.
-      expect(gate.ok === false && gate.guidance.length).toBeGreaterThan(0);
+      expect(evaluateAutomaticSupervisionEnablement(snapshot(mode, {})).ok).toBe(true);
     }
   });
 
@@ -1103,14 +1106,13 @@ describe('automatic supervision enablement gate', () => {
     }
   });
 
-  it('localizes the refusal to the snapshot ui locale', () => {
+  it('admits audit mode regardless of snapshot ui locale when pools are unconfigured', () => {
     const zh = evaluateAutomaticSupervisionEnablement(snapshot('supervised', {}));
     const en = evaluateAutomaticSupervisionEnablement(
       { mode: 'supervised', executionPools: {}, uiLocale: 'en' } as never,
     );
-    expect(zh.ok).toBe(false);
-    expect(en.ok).toBe(false);
-    expect(zh.ok === false && en.ok === false && zh.guidance === en.guidance).toBe(false);
+    expect(zh.ok).toBe(true);
+    expect(en.ok).toBe(true);
   });
 });
 

@@ -19,6 +19,7 @@ vi.mock('../../src/store/session-store.js', async (importOriginal) => {
   return {
     ...actual,
     getSession: (name: string) => sessionRecords.get(name),
+    listSessions: () => [...sessionRecords.values()],
   };
 });
 
@@ -327,6 +328,54 @@ describe('TransportSessionRuntime uiLocale plumbing & cache-preserving refresh',
       expect(compactPayload.sessionSystemText).toBe(ordinaryPayload.sessionSystemText);
       expect(String(compactPayload.sessionSystemText ?? '')).toContain(CRON_JOB_NAME_LANGUAGE_RULE);
       expect(String(compactPayload.sessionSystemText ?? '')).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+    } finally {
+      await runtime.kill();
+    }
+  });
+
+  it('refreshes sessionSystemText and updates only the trailing auditMode contract on ON <-> OFF transitions', async () => {
+    const { provider, payloads, refreshSessionSystemText } = makeProvider();
+    let mode: 'supervised_audit' | 'off' | null = null;
+    sessionRecords.set('deck_proj_brain', makeSessionRecord('deck_proj_brain'));
+    const runtime = new TransportSessionRuntime(provider, 'deck_proj_brain');
+    runtime.setSupervisionSnapshotResolver(() => (mode ? { mode } as never : null));
+    try {
+      await runtime.initialize({
+        sessionKey: 'deck_proj_brain',
+        sessionName: 'deck_proj_brain',
+        label: 'Brain',
+      });
+      runtime.setSessionIdentity('deck_proj_brain', 'Brain', 'brain');
+      refreshSessionSystemText.mockClear();
+
+      const sendTurn = async (text: string) => {
+        await runtime.send(text);
+        await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
+        return String(payloads[payloads.length - 1]?.sessionSystemText ?? '');
+      };
+
+      // Turn 1: unset snapshot defaults auditMode ON
+      const t1 = await sendTurn('t1');
+      expect(t1).toContain('"auditMode":"on"');
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(0);
+
+      // Turn 2: explicit supervised_audit is still ON -> no refresh
+      mode = 'supervised_audit';
+      const t2 = await sendTurn('t2');
+      expect(t2).toContain('"auditMode":"on"');
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(0);
+
+      // Turn 3: toggle OFF -> triggers refresh and emits auditMode: "off" at the tail
+      mode = 'off';
+      const t3 = await sendTurn('t3');
+      expect(t3).toContain('"auditMode":"off"');
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(1);
+
+      // Turn 4: toggle back ON -> triggers refresh and emits auditMode: "on" at the tail
+      mode = 'supervised_audit';
+      const t4 = await sendTurn('t4');
+      expect(t4).toContain('"auditMode":"on"');
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(2);
     } finally {
       await runtime.kill();
     }

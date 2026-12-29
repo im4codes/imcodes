@@ -155,6 +155,7 @@ import {
   SUPERVISION_CONTRACTS_IN_FORCE_REFERENCE,
   SUPERVISION_TRANSPORT_CONFIG_KEY,
   TRANSPORT_CONFIG_UI_LOCALE_KEY,
+  isAuditModeEnabled,
   isAutomaticSupervisionEnabled,
   type SessionSupervisionSnapshot,
 } from '../../shared/supervision-config.js';
@@ -1102,6 +1103,7 @@ export class TransportSessionRuntime implements SessionRuntime {
    */
   private _brainContractRegisteredVariant: string | null = null;
   private _lastDispatchedNonDeveloperMode: boolean | undefined = undefined;
+  private _lastDispatchedAuditModeEnabled: boolean | undefined = undefined;
   private _lastDispatchedUiLocale: string | null | undefined = undefined;
   /**
    * Reads the session's CURRENT supervision snapshot. Consulted on every turn,
@@ -2149,6 +2151,21 @@ export class TransportSessionRuntime implements SessionRuntime {
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey }, 'supervision mode unavailable; treating automatic supervision as off');
       return false;
+    }
+  }
+  /**
+   * Default-ON audit mode authority for `pairs`-engine Brain sessions.
+   * Absent snapshot or resolver error keeps audit mode enabled unless the
+   * user explicitly saved mode='off' or mode='supervised'.
+   */
+  private resolveAuditModeEnabled(): boolean {
+    const resolver = this._supervisionSnapshotResolver;
+    if (!resolver) return true;
+    try {
+      return isAuditModeEnabled(resolver() ?? null);
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'audit mode unavailable; defaulting audit mode to on');
+      return true;
     }
   }
   /**
@@ -4402,6 +4419,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (this.provider.id === AGY_SDK_PROVIDER_ID) this.provider.refreshSessionSystemText?.(this._providerSessionId);
       this._brainContractRegisteredVariant = null;
       this._lastDispatchedNonDeveloperMode = undefined;
+      this._lastDispatchedAuditModeEnabled = undefined;
       this._lastDispatchedUiLocale = undefined;
       this._registeredSystemContractSignatures.clear();
       quickCollabRosterInvalidator?.(this.sessionKey);
@@ -7816,21 +7834,27 @@ export class TransportSessionRuntime implements SessionRuntime {
       // Decided once per turn and used for both the assembly and the
       // registration below, so the variant sent is the variant recorded.
       const automaticSupervisionEnabled = this.resolveAutomaticSupervisionEnabled();
+      const auditModeEnabled = this.resolveAuditModeEnabled();
       const taskPairEngine = this.resolveTaskPairEngine();
+      const effectiveBrainAuditFlag = taskPairEngine === 'pairs' ? auditModeEnabled : automaticSupervisionEnabled;
       const nonDeveloperMode = getCachedNonDeveloperMode();
       const nonDeveloperModeTransition = !suppressTurnContext
         && this._sessionIdentity?.role === 'brain'
         && this._lastDispatchedNonDeveloperMode !== undefined
         && this._lastDispatchedNonDeveloperMode !== nonDeveloperMode;
+      const auditModeTransition = !suppressTurnContext
+        && this._sessionIdentity?.role === 'brain'
+        && this._lastDispatchedAuditModeEnabled !== undefined
+        && this._lastDispatchedAuditModeEnabled !== effectiveBrainAuditFlag;
       const uiLocale = this.resolveSessionUiLocale();
       const nextUiLocaleState = uiLocale ?? null;
       const uiLocaleTransition = !suppressTurnContext
         && this._lastDispatchedUiLocale !== undefined
         && this._lastDispatchedUiLocale !== nextUiLocaleState;
-      if ((nonDeveloperModeTransition || uiLocaleTransition) && this._providerSessionId) {
+      if ((nonDeveloperModeTransition || uiLocaleTransition || auditModeTransition) && this._providerSessionId) {
         this.provider.refreshSessionSystemText?.(this._providerSessionId);
       }
-      const brainContractVariant = brainContractVariantKey(automaticSupervisionEnabled, taskPairEngine, nonDeveloperMode);
+      const brainContractVariant = brainContractVariantKey(effectiveBrainAuditFlag, taskPairEngine, nonDeveloperMode);
       // Provider-native slash controls stay byte-clean, like the identity above.
       const pairTurnCwd = suppressTurnContext ? undefined : this.resolvePairTurnCwd();
       const providerTakesTurnCwd = this.provider.capabilities?.turnCwd === true;
@@ -7873,6 +7897,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(this._sessionIdentity ? { sessionIdentity: this._sessionIdentity } : {}),
         ...(uiLocale ? { uiLocale } : {}),
         automaticSupervisionEnabled,
+        auditModeEnabled,
         taskPairEngine,
         nonDeveloperMode,
         ...(nonDeveloperModeTransition ? { nonDeveloperModeTransition: true } : {}),
@@ -8003,6 +8028,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._lastDispatchedUiLocale = nextUiLocaleState;
         if (this._sessionIdentity?.role === 'brain') {
           this._lastDispatchedNonDeveloperMode = nonDeveloperMode;
+          this._lastDispatchedAuditModeEnabled = effectiveBrainAuditFlag;
         }
       }
       for (const entry of this._activeDispatchEntries) {
@@ -8563,6 +8589,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._providerSessionId) this.provider.refreshSessionSystemText?.(this._providerSessionId);
     this._brainContractRegisteredVariant = null;
     this._lastDispatchedNonDeveloperMode = undefined;
+    this._lastDispatchedAuditModeEnabled = undefined;
     this._lastDispatchedUiLocale = undefined;
     this._registeredSystemContractSignatures.clear();
     quickCollabRosterInvalidator?.(this.sessionKey);

@@ -441,9 +441,9 @@ describe('Global Non-Developer UI Mode', () => {
       expect(container.querySelector('.shortcut-btn-stop')).toBeTruthy();
       // Clean 1-click Background Supervision pill is rendered and auto-enabled without opening Settings
       expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
+      expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-1', 'deck_app_brain');
     });
 
-    expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-1', 'deck_app_brain');
     expect(onSettings).not.toHaveBeenCalled();
 
     const modelTrigger = screen.getByTestId('session-model-trigger');
@@ -1076,7 +1076,7 @@ describe('Global Non-Developer UI Mode', () => {
     );
 
     await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(1));
-    expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+    expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
 
     viewReconnect.rerender(
       <SessionControls
@@ -1134,7 +1134,11 @@ describe('Global Non-Developer UI Mode', () => {
         ws={ws as never}
         connected
         serverId="srv-5"
-        activeSession={makeBrainSession({ name: 'deck_beta_brain', project: 'beta' })}
+        activeSession={makeBrainSession({
+          name: 'deck_beta_brain',
+          project: 'beta',
+          transportConfig: buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF }),
+        })}
         quickData={quickData}
         onTransportConfigSaved={savedSpy}
       />,
@@ -1750,7 +1754,9 @@ describe('Global Non-Developer UI Mode', () => {
         ws={ws as never}
         connected
         serverId="srv-1"
-        activeSession={makeBrainSession({ transportConfig: null })}
+        activeSession={makeBrainSession({
+          transportConfig: buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF }),
+        })}
         quickData={quickData}
       />,
     );

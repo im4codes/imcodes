@@ -646,7 +646,8 @@ describe('terminology is locked into the contract', () => {
     expect(TASK_PAIR_SUBSESSION_TERMINOLOGY).toMatch(/NEVER a provider built-in agent/);
     expect(TASK_PAIR_NATIVE_COLLABORATION_RULE).toContain('read-only research and analysis');
     expect(MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE].description).toContain('IM.codes sub-sessions');
-    expect(contract).toContain('With an empty or unconfigured pool');
+    expect(contract).toContain('3-tier fallback chain');
+    expect(contract).toContain('Brain-identical model fallback');
     expect(contract).not.toContain('never invent a default');
   });
 });

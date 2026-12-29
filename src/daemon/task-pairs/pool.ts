@@ -111,7 +111,8 @@ export function isDefaultSecondarySession(parent: SessionRecord, session: Sessio
 
 /**
  * Exact-model fallback provision config derived from the Brain's own runtime/model.
- * Used only in Non-Developer Mode when no pool entry or secondary tier model can serve a role.
+ * Used across both Developer and Non-Developer modes when no pool entry or
+ * secondary tier model can serve a role (or higher-tier launches fail).
  */
 export function resolveBrainIdenticalProvisionConfig(parent: SessionRecord): SupervisionExecutionConfig | undefined {
   const agentType = parent.agentType?.trim();
@@ -121,7 +122,7 @@ export function resolveBrainIdenticalProvisionConfig(parent: SessionRecord): Sup
     ?? parent.activeModel
     ?? parent.modelDisplay
     ?? parent.qwenModel;
-  if (!rawModel || !rawModel.trim() || isExcludedDevelopmentModel(rawModel)) return undefined;
+  if (!rawModel || !rawModel.trim()) return undefined;
   const model = normalizeSupervisionExecutionModel(agentType, rawModel);
   if (!model) return undefined;
   const providerFamily = sessionProviderFamily(parent);
@@ -148,17 +149,15 @@ export function isBrainIdenticalSession(parent: SessionRecord, session: SessionR
   if (!brainConfig) return false;
   const targetModel = resolveEffectiveSessionModel(session);
   return session.agentType === brainConfig.agentType
-    && !isExcludedDevelopmentModel(targetModel ?? '')
     && sameModelId(targetModel, brainConfig.model);
 }
 
 function isDefaultPoolCandidateSession(
   parent: SessionRecord,
   session: SessionRecord,
-  nonDeveloperMode: boolean,
 ): boolean {
   return isDefaultSecondarySession(parent, session)
-    || (nonDeveloperMode && isBrainIdenticalSession(parent, session));
+    || isBrainIdenticalSession(parent, session);
 }
 
 /** The Brain's default-eligible sub-sessions (busy ones included: availability is the pick's concern, not the default's), minus `exclude`. */
@@ -166,8 +165,7 @@ export function listDefaultPoolSessions(brain: string, exclude: ReadonlySet<stri
   const sessions = (deps.listSessions ?? (() => listSessions()))();
   const parent = sessions.find((session) => session.name === brain) ?? (deps.getSession ?? getSession)(brain);
   if (!parent) return [];
-  const nonDeveloperMode = deps.nonDeveloperMode ?? getCachedNonDeveloperMode();
-  return sessions.filter((session) => !exclude.has(session.name) && isDefaultPoolCandidateSession(parent, session, nonDeveloperMode));
+  return sessions.filter((session) => !exclude.has(session.name) && isDefaultPoolCandidateSession(parent, session));
 }
 
 /**
@@ -178,11 +176,10 @@ export function describeDefaultPoolGap(brain: string, needed: number, found: num
   const parent = (deps.getSession ?? getSession)(brain);
   const family = parent ? sessionProviderFamily(parent) : undefined;
   const model = family ? supervisionSecondaryModelOfFamily(family) : undefined;
-  const nonDeveloperMode = deps.nonDeveloperMode ?? getCachedNonDeveloperMode();
-  const brainFallback = nonDeveloperMode && parent ? resolveBrainIdenticalProvisionConfig(parent) : undefined;
+  const brainFallback = parent ? resolveBrainIdenticalProvisionConfig(parent) : undefined;
   const fix = 'Fix: create the missing sub-session(s), name executor/auditor (or executormodel=/auditormodel=) on the task, or configure the pool with execution_pool_set (Settings → execution pool).';
   if (brainFallback && !model) {
-    return `no execution pool is configured and the Brain's provider family (${family ?? 'unknown'}) has no default secondary model; Non-Developer auto fallback uses ${brainFallback.model} and needs ${needed} distinct sub-session(s) (${found} exist).`;
+    return `no execution pool is configured and the Brain's provider family (${family ?? 'unknown'}) has no default secondary model; automatic fallback uses ${brainFallback.model} and needs ${needed} distinct sub-session(s) (${found} exist).`;
   }
   if (!family || !model) {
     return `no execution pool is configured and the Brain's provider family${family ? ` (${family})` : ''} has no default secondary model. ${fix}`;
@@ -365,10 +362,9 @@ export function listTaskPairCandidates(input: {
   // just its role. Only an AUTOMATIC pick (no requestedModel) is filtered by
   // pool membership and role; with no pool configured it falls back to the
   // same-vendor secondary-tier default (isDefaultSecondarySession).
-  const nonDeveloperMode = deps.nonDeveloperMode ?? getCachedNonDeveloperMode();
   const eligibleForRole = (session: SessionRecord): boolean => {
     if (input.requestedModel) return sameModelId(resolveEffectiveSessionModel(session), input.requestedModel);
-    if (!pools) return isDefaultPoolCandidateSession(parent, session, nonDeveloperMode);
+    if (!pools) return isDefaultPoolCandidateSession(parent, session);
     const config = poolConfigOf(session);
     return !!config && supervisionExecutionConfigAllowsRole(config, input.role);
   };
@@ -382,7 +378,7 @@ export function listTaskPairCandidates(input: {
       && !isSubSessionPinned(session)
       && !input.exclude.has(session.name)
       && !SUPERVISION_DEFAULT_EXCLUDED_DEVELOPMENT_SESSIONS.includes(session.name)
-      && !isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '')
+      && (!isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '') || (!pools && isBrainIdenticalSession(parent, session)))
       && (!!input.requestedModel || !pools || !!poolConfigOf(session))
       && eligibleForRole(session)
       && session.state === 'idle'
@@ -575,7 +571,7 @@ export function describeLimitedProviderFamilies(input: {
   );
   const eligibleForRole = (session: SessionRecord): boolean => {
     if (input.requestedModel) return sameModelId(resolveEffectiveSessionModel(session), input.requestedModel);
-    if (!pools) return isDefaultSecondarySession(parent, session);
+    if (!pools) return isDefaultPoolCandidateSession(parent, session);
     const config = definition?.configs.find((candidate: SupervisionExecutionConfig) => configMatchesSession(candidate, session));
     return !!config && supervisionExecutionConfigAllowsRole(config, input.role);
   };
@@ -586,7 +582,7 @@ export function describeLimitedProviderFamilies(input: {
     && !isSubSessionPinned(session)
     && !input.exclude.has(session.name)
     && !SUPERVISION_DEFAULT_EXCLUDED_DEVELOPMENT_SESSIONS.includes(session.name)
-    && !isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '')
+    && (!isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '') || (!pools && isBrainIdenticalSession(parent, session)))
     // Owner rule: see listTaskPairCandidates -- a named model is never pool-scoped.
     && (!!input.requestedModel || !pools || !!definition?.configs.some((config: SupervisionExecutionConfig) => configMatchesSession(config, session)))
     && eligibleForRole(session)

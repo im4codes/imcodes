@@ -119,7 +119,6 @@ function buildCreationCandidateConfigs(
     deps?: TaskPairPoolDeps;
   },
 ): { ok: true; candidates: ResolvedCandidateEntry[] } | { ok: false; error: string } {
-  const nonDeveloperMode = options?.nonDeveloperMode ?? options?.deps?.nonDeveloperMode ?? getCachedNonDeveloperMode();
   const targetPool: SupervisionExecutionPoolKind = options?.role === 'auditor' ? 'primary' : (options?.pool ?? 'primary');
   if (spec?.model) {
     const primaryDef = poolDefinition(parent, 'primary');
@@ -152,10 +151,6 @@ function buildCreationCandidateConfigs(
         spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL,
       );
     }
-    if (!nonDeveloperMode && candidates.length > 0) {
-      // Preserve existing Developer Mode behavior: explicit pool match stays pool-scoped.
-      return { ok: true, candidates: [candidates[0]!] };
-    }
   }
 
   const family = spec?.providerFamily ?? sessionProviderFamily(parent);
@@ -168,12 +163,9 @@ function buildCreationCandidateConfigs(
       validSecondary,
       spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
     );
-    if (!nonDeveloperMode) {
-      return { ok: true, candidates: [candidates[0]!] };
-    }
   }
 
-  if (nonDeveloperMode && (!spec?.providerFamily || spec.providerFamily === sessionProviderFamily(parent))) {
+  if (!spec?.providerFamily || spec.providerFamily === sessionProviderFamily(parent)) {
     const brainIdentical = resolveBrainIdenticalProvisionConfig(parent);
     pushUniqueCandidate(
       candidates,
@@ -341,26 +333,19 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         reserved.add(picked.name);
         resolvedExecutorFamily = sessionProviderFamily(picked);
       } else if (remainingCap > 0) {
-        const execConfig = roleEligibleProvisionConfig({
-          brain: input.brain,
-          role: 'executor',
-          pool: executorPool,
-        }, poolLookupDeps);
-        if (execConfig || nonDeveloperMode) {
-          const execPlan = buildCreationCandidateConfigs(parent, undefined, { role: 'executor', pool: executorPool, nonDeveloperMode, deps });
-          if (execPlan.ok) {
-            const primary = execPlan.candidates[0]!;
-            wanted.push({
-              role: 'executor',
-              spec: undefined,
-              pool: executorPool,
-              reason: primary.reason,
-              config: primary.config,
-              candidates: execPlan.candidates,
-            });
-            remainingCap -= 1;
-            resolvedExecutorFamily = primary.config.providerFamily;
-          }
+        const execPlan = buildCreationCandidateConfigs(parent, undefined, { role: 'executor', pool: executorPool, nonDeveloperMode, deps });
+        if (execPlan.ok) {
+          const primary = execPlan.candidates[0]!;
+          wanted.push({
+            role: 'executor',
+            spec: undefined,
+            pool: executorPool,
+            reason: primary.reason,
+            config: primary.config,
+            candidates: execPlan.candidates,
+          });
+          remainingCap -= 1;
+          resolvedExecutorFamily = primary.config.providerFamily;
         }
       }
     }
@@ -380,32 +365,24 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         pickedAuditorName = picked.name;
         reserved.add(picked.name);
       } else if (remainingCap > 0) {
-        const audConfig = roleEligibleProvisionConfig({
-          brain: input.brain,
+        const audPlan = buildCreationCandidateConfigs(parent, undefined, {
           role: 'auditor',
           pool: 'primary',
-          avoidProviderFamily: resolvedExecutorFamily,
-        }, poolLookupDeps);
-        if (audConfig || nonDeveloperMode) {
-          const audPlan = buildCreationCandidateConfigs(parent, undefined, {
+          ...(resolvedExecutorFamily ? { avoidProviderFamily: resolvedExecutorFamily } : {}),
+          nonDeveloperMode,
+          deps,
+        });
+        if (audPlan.ok) {
+          const primary = audPlan.candidates[0]!;
+          wanted.push({
             role: 'auditor',
+            spec: undefined,
             pool: 'primary',
-            ...(resolvedExecutorFamily ? { avoidProviderFamily: resolvedExecutorFamily } : {}),
-            nonDeveloperMode,
-            deps,
+            reason: primary.reason,
+            config: primary.config,
+            candidates: audPlan.candidates,
           });
-          if (audPlan.ok) {
-            const primary = audPlan.candidates[0]!;
-            wanted.push({
-              role: 'auditor',
-              spec: undefined,
-              pool: 'primary',
-              reason: primary.reason,
-              config: primary.config,
-              candidates: audPlan.candidates,
-            });
-            remainingCap -= 1;
-          }
+          remainingCap -= 1;
         }
       }
     }
@@ -459,9 +436,6 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
           return { entry, result: attempt, reason: candidate.reason };
         }
         if (attempt.reason === 'cap_reached' || attempt.reason === 'parent_unavailable') {
-          break;
-        }
-        if (!nonDeveloperMode) {
           break;
         }
       }

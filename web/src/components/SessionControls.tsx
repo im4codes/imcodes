@@ -335,6 +335,7 @@ import {
   extractSessionSupervisionSnapshot,
   hasInvalidSessionSupervisionSnapshot,
   isSupportedSupervisionTargetSessionType,
+  normalizeSessionSupervisionSnapshot,
   SUPERVISION_MODE,
   type SessionSupervisionSnapshot,
   type SupervisionMode,
@@ -6614,14 +6615,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const currentTransportConfig = localTransportConfig ?? activeSession?.transportConfig ?? null;
   const hasInvalidSupervisionConfig = hasInvalidSessionSupervisionSnapshot(currentTransportConfig);
   const supervisionSnapshot = extractSessionSupervisionSnapshot(currentTransportConfig);
+  const {
+    loaded: nonDevDisabledPrefLoaded,
+    isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
+    setSessionDisabled: setNonDevSupervisionDisabled,
+  } = useNonDevSupervisionDisabledSessions();
+  const isNonDevUnconfiguredManualOff = !isShareScopedSession
+    && !supervisionSnapshot
+    && nonDeveloperMode
+    && !!serverId
+    && !!activeSession?.name
+    && isNonDevSupervisionManuallyDisabled(serverId, activeSession.name);
   const quickSupervisionMode = isShareScopedSession
     ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
-    : supervisionSnapshot?.mode ?? SUPERVISION_MODE.OFF;
+    : supervisionSnapshot?.mode ?? (isNonDevUnconfiguredManualOff ? SUPERVISION_MODE.OFF : SUPERVISION_MODE.SUPERVISED_AUDIT);
   const isPairEngineDisabledByDeployment = activeSession?.taskPairEngineEnvDisabled === true
     || ws?.isTaskPairEngineEnvDisabled?.() === true;
   const activeDaemonSupervisionMode = isShareScopedSession
     ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
-    : extractSessionSupervisionSnapshot(activeSession?.transportConfig)?.mode ?? SUPERVISION_MODE.OFF;
+    : extractSessionSupervisionSnapshot(activeSession?.transportConfig)?.mode ?? (isNonDevUnconfiguredManualOff ? SUPERVISION_MODE.OFF : SUPERVISION_MODE.SUPERVISED_AUDIT);
   const daemonTaskPairOffWhileSupposedlyOn = quickSupervisionMode !== SUPERVISION_MODE.OFF
     && activeSession?.taskPairEngineState === 'off'
     && activeDaemonSupervisionMode === quickSupervisionMode;
@@ -6639,11 +6651,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && isTransport
     && isSupportedSupervisionTargetSessionType(activeSession.agentType)
   );
-  const {
-    loaded: nonDevDisabledPrefLoaded,
-    isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
-    setSessionDisabled: setNonDevSupervisionDisabled,
-  } = useNonDevSupervisionDisabledSessions();
   type SupervisionCoordEntry = {
     tail: Promise<void>;
     intentEpoch: number;
@@ -7878,24 +7885,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       };
     } else {
       const defaults = supervisorDefaultsPref.value ?? (supervisorDefaultsPref.loaded ? null : await supervisorDefaultsPref.reload());
-      if (!defaults) {
-        openSettingsForMode();
-        return;
-      }
-      nextSnapshot = {
-        mode: nextMode,
-        ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
-        backend: defaults.backend,
-        model: defaults.model,
-        timeoutMs: defaults.timeoutMs,
-        promptVersion: defaults.promptVersion,
-        maxAutoContinueStreak: defaults.maxAutoContinueStreak,
-        maxAutoContinueTotal: defaults.maxAutoContinueTotal,
-        // Carry the configured pools through. Dropping them here would both
-        // lose the operator's choice and make the pool gate below unsatisfiable
-        // for any session enabled straight from defaults.
-        executionPools: defaults.executionPools,
-      };
+      nextSnapshot = defaults
+        ? {
+            mode: nextMode,
+            ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
+            backend: defaults.backend,
+            model: defaults.model,
+            timeoutMs: defaults.timeoutMs,
+            promptVersion: defaults.promptVersion,
+            maxAutoContinueStreak: defaults.maxAutoContinueStreak,
+            maxAutoContinueTotal: defaults.maxAutoContinueTotal,
+            // Carry the configured pools through. Dropping them here would both
+            // lose the operator's choice and make the pool gate below unsatisfiable
+            // for any session enabled straight from defaults.
+            executionPools: defaults.executionPools,
+          }
+        : normalizeSessionSupervisionSnapshot({
+            mode: nextMode,
+            ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
+          });
     }
 
     // Fail closed on execution pools, asking the SAME shared question the
@@ -7971,7 +7979,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!nonDeveloperMode || !canQuickViewSupervision || !canQuickControlSupervision) return;
     if (!serverId || !activeSession?.name || !connected) return;
-    if (isNonDevSupervisionActive || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
+    if ((supervisionSnapshot ? isNonDevSupervisionActive : false) || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
     if (!nonDevDisabledPrefLoaded) return;
     if (isNonDevSupervisionManuallyDisabled(serverId, activeSession.name)) return;
     if (typeof autoResolveSessionSupervision !== 'function') return;
