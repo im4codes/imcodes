@@ -7,6 +7,7 @@ import { initGlobalFontScale } from './global-font.js';
 import { initAppTheme } from './theme.js';
 import { applyUiScale, initUiScale, readUiScale } from './ui-scale.js';
 import { installGlobalZoomedInputCaretFix } from './zoom-caret.js';
+import { installGlobalKeyboardAvoidance } from './global-keyboard-avoidance.js';
 import { installBrowserMemoryWatchdog } from './desktop-memory-budget.js';
 import {
   isRemoteDesktopWallWindow,
@@ -54,6 +55,7 @@ initAppTheme();
 initGlobalFontScale();
 initUiScale();
 installGlobalZoomedInputCaretFix();
+installGlobalKeyboardAvoidance();
 installBrowserMemoryWatchdog();
 window.addEventListener(NATIVE_HOST_EVENT, () => {
   applyNativePlatformClasses();

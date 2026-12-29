@@ -8,7 +8,7 @@
   position: relative;
   isolation: isolate;
   width: min(560px, calc(100vw - 24px));
-  max-height: 88vh;
+  max-height: min(100%, calc(var(--vvh, var(--imcodes-ui-dvh)) - 24px));
   display: flex;
   flex-direction: column;
   color-scheme: dark;

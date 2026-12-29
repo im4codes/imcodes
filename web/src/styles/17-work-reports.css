@@ -808,6 +808,9 @@
 .work-report-drawer-backdrop {
   position: fixed;
   inset: 0;
+  height: var(--vvh, var(--imcodes-ui-dvh));
+  max-height: var(--vvh, var(--imcodes-ui-dvh));
+  box-sizing: border-box;
   z-index: 10010;
   display: flex;
   justify-content: flex-end;
@@ -1128,4 +1131,22 @@
     flex-direction: column;
     align-items: stretch;
   }
+
+  html.kb-open .work-report-drawer-panel {
+    padding-bottom: 0;
+    overflow-y: auto;
+  }
+
+  html.kb-open .work-report-drawer-body {
+    flex: 1 0 auto;
+    overflow-y: visible;
+  }
+
+  html.kb-open .work-report-drawer-footer {
+    padding-bottom: 10px;
+  }
+}
+
+html.kb-open .work-report-drawer-panel {
+  padding-bottom: 0;
 }

@@ -856,6 +856,9 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   z-index: 9999;
   padding: calc(var(--sat, 0px) + 16px) 16px calc(env(safe-area-inset-bottom, 0px) + 16px);
 }
+html.kb-open .dialog-overlay {
+  padding-bottom: 12px;
+}
 /* Settings can be opened from controls whose portaled menus/backdrops use the
    maximum application stack. Keep this modal in the same top stack; the
    component itself is portaled after the invoking controls so it receives

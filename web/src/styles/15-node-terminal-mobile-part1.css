@@ -653,7 +653,7 @@
 .qr-auth-confirm-dialog,
 .provider-auth-dialog {
   width: min(420px, calc(100vw - 24px));
-  max-height: calc(100vh - 32px);
+  max-height: calc(var(--vvh, var(--imcodes-ui-dvh)) - 32px);
 }
 .qr-scanner-body,
 .qr-auth-confirm-body,

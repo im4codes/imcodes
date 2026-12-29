@@ -271,7 +271,7 @@
 .openspec-submenu { z-index: 2147483647; }
 .openspec-submenu-inline { position: static; width: 100%; min-width: 0; max-width: none; max-height: none; margin-top: 6px; overflow: visible; }
 .openspec-folder-overlay { z-index: 2147483645; }
-.openspec-folder-modal { width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.94), 980px); height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.84), 760px); max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.84), 760px); }
+.openspec-folder-modal { width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.94), 980px); height: min(calc(var(--vvh, var(--imcodes-ui-dvh)) * 0.84), 760px); max-height: min(calc(var(--vvh, var(--imcodes-ui-dvh)) * 0.84), 760px); }
 .openspec-folder-header { min-width: 0; gap: 10px; }
 .menu-dropdown-p2p {
   z-index: 10001;

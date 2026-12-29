@@ -305,7 +305,7 @@
   box-sizing: border-box;
   width: 272px;
   max-width: calc(100vw - 16px);
-  max-height: calc(100vh - 24px);
+  max-height: calc(var(--vvh, var(--imcodes-ui-dvh)) - 60px);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
