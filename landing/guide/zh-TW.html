@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>IM.codes 完整使用手冊（繁體中文）</title>
-<meta name="description" content="IM.codes 完整 12 章繁體中文使用手冊（v1.1）：安裝自架設、掃碼與引導、受控節點與 Remote Computer Use、快速協作與群聊投票、7 類統一內聯引用膠囊、工作彙報與工作計畫、零 Token CLI/SDK、Webhook、截圖 OCR 翻譯、全站內嵌語音、4K AI Desk、IPMI/AIKVM 與行動端全功能。">
+<meta name="description" content="IM.codes 完整 13 章繁體中文使用手冊（v1.1）：含公共倉實戰落地案例（企業微信 API 自動辦公、零 Token 巡檢、一人公司與多文件/Webhook 自動化）；安裝自架設、掃碼與引導、受控節點與 Remote Computer Use、快速協作與群聊投票、7 類統一內聯引用膠囊、工作彙報與工作計畫、零 Token CLI/SDK、Webhook、截圖 OCR 翻譯、全站內嵌語音、4K AI Desk、IPMI/AIKVM 與行動端全功能。">
 <link rel="stylesheet" href="./guide.css">
 </head>
 <body>
@@ -45,7 +45,7 @@
 
 <div class="layout">
   <aside class="sidebar" id="guide-sidebar" aria-label="Table of contents">
-    <div class="toc-header">目錄（12 章）</div>
+    <div class="toc-header">目錄（13 章）</div>
     <div class="toc-group open"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch1" data-target="ch1">第 1 章 · 產品全景與核心概念</a></div><div class="toc-sub"><a class="toc-h3" href="#s1-1" data-target="s1-1">1.1 工作台全貌</a>
 <a class="toc-h3" href="#s1-2" data-target="s1-2">1.2 核心術語速查：工作節點 vs 受控節點</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch2" data-target="ch2">第 2 章 · 安裝與自架設部署</a></div><div class="toc-sub"><a class="toc-h3" href="#s2-1" data-target="s2-1">2.1 用戶端下載入口</a>
@@ -94,6 +94,10 @@
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">第 12 章 · 排障速查、安全架構與授權條款</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 高頻問題排障速查表</a>
 <a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 安全與資料歸屬</a>
 <a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 開源與授權條款說明</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch13" data-target="ch13">第 13 章 · 實戰落地案例（公共倉場景指南）</a></div><div class="toc-sub"><a class="toc-h3" href="#s13-1" data-target="s13-1">13.1 企業微信 / 飛書 / 釘釘官方 API 接入與多群隔離自動辦公</a>
+<a class="toc-h3" href="#s13-2" data-target="s13-2">13.2 跨地域多機 7×24 零 Token 巡檢、批次維運與硬體兜底</a>
+<a class="toc-h3" href="#s13-3" data-target="s13-3">13.3 一人公司與個人工作台：一支手機 + 一台電腦掌控全局</a>
+<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 多文件彙總核查與 GitHub / Webhook 研發自動化</a></div></div>
   </aside>
 
   <main class="main">
@@ -235,7 +239,7 @@ imcodes repair-watchdog</code></pre></div>
 <p>無須切換視窗或新建任務對，即可將其他專案、會話或跨伺服器智能體拉入同一個協作群聊：</p>
 <ul><li><strong>新增智能體</strong>：點擊快速協作按鈕（<code>+</code>）開啟 <strong>「快速協作智能體（跨專案、跨伺服器）」</strong>，於<strong>「當前子會話」「本機其他專案」「跨裝置會話」</strong>搜尋加入（可設暱稱並切換<strong>「顯示外部子會話」</strong>）。</li><li><strong>快捷會話身分</strong>：每位成員旁皆提供<strong>「身分」</strong>按鈕，可一鍵設定該協作角色的專屬會話身分。</li><li><strong><code>@Agent</code>、多 <code>@</code> 與 <code>@所有人</code> 廣播</strong>：支援單 <code>@</code>、多 <code>@</code> 或使用 <strong><code>@all</code></strong> / 點擊 <strong><code>@所有人</code></strong> 群發；可開啟<strong>「彙總喚醒」</strong>或隨時<strong>「結束討論」</strong>，跨機回覆以<strong>「回流」</strong>徽標即時鏡像回當前視窗。</li><li><strong>結構化群聊投票</strong>：支援發起群聊投票（<code>quick_collab_vote</code>），即時顯示投票進度、人類與 AI 票數、勝出/平票結果及<strong>「結束投票」</strong>按鈕。</li><li><strong>附件轉發與回流</strong>：MCP 工具 <strong><code>quick_collab_send</code></strong> 支援 <code>files[]</code>（自動回流回覆支援 <code>#N:(/absolute/full/path)</code>），經 P2P 直連或物件儲存安全轉發本機檔案與截圖。配套工具：<code>quick_collab_list</code>、<code>quick_collab_add</code>、<code>quick_collab_remove</code>、<code>quick_collab_send</code>、<code>quick_collab_vote</code>。</li></ul>
 <h3 id="s6-9">6.9 工作彙報中心與閉環工作計畫<a class="heading-anchor" href="#s6-9" aria-label="Link">#</a></h3>
-<p>內建 <strong>「工作彙報」</strong> 與 <strong>「工作計畫」</strong> 雙頁籤管理中心，完整串聯 <strong>「計畫 → 執行 → 結果回饋」</strong> 閉環（當任務對完成或進入需關注/阻塞狀態時會自動產生彙報並可在「工作彙報」檢視，亦可主動呼叫 <code>submit_work_report</code> 提交；排程任務執行結果不會自動入庫）：</p>
+<p>內建 <strong>「工作彙報」</strong> 與 <strong>「工作計畫」</strong> 雙頁籤管理中心，完整串聯 <strong>「計畫 → 執行 → 結果回饋」</strong> 閉環（內部任務對的過程與稽核留在「全域任務模式」，即時人工拍板走互動式 <code>ask_question</code>——支援手機鎖屏/手錶一鍵確認；「工作彙報」專注承接明確呼叫 <code>submit_work_report</code> 的彙報如里程碑交付、排程業務摘要、生產異常告警與離線待拍板，以及工作計畫的閉環結果回饋）：</p>
 <div class="table-wrap"><table><thead><tr><th>模組</th><th>核心能力</th><th>配套 MCP 工具</th></tr></thead><tbody><tr><td><strong>工作彙報（Work Reports）</strong></td><td>時間流 / 依專案分組 / 精簡列表與 KPI 卡片（待拍板 / 未讀 / 今日完成 / 異常）；6 種分類；標星、全部標為已讀、一鍵<strong>生成日報 / 週報</strong>、匯出 Markdown 或<strong>雲文件</strong>、個人批註、<strong>跳回原會話與直發後續指令</strong></td><td><code>submit_work_report</code>、<code>list_work_reports</code>、<code>delete_work_report</code></td></tr><tr><td><strong>工作計畫（Work Plans）</strong></td><td>管理目標、週期（一次性 / 週期持續）、狀態與可重排步驟；一鍵<strong>「放進執行」</strong>或<strong>「執行此步」</strong>派發（失敗支援<strong>「重試發送」</strong>），並自動彙總關聯結果彙報</td><td><code>submit_work_plan</code>、<code>update_work_plan</code>、<code>list_work_plans</code>、<code>delete_work_plan</code></td></tr></tbody></table></div>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 5 章 · 切換模型、BYOK 與執行池設定</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 7 章 · 聚合工作台、側邊欄固定與多窗高效工作台</span></a></nav></section>
@@ -363,7 +367,19 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <h3 id="s12-3">12.3 開源與授權條款說明<a class="heading-anchor" href="#s12-3" aria-label="Link">#</a></h3>
 <ul><li>IM.codes 原始碼公開，個人使用（含個人生產、開發、學習與自架設）永久免費（本專案 100% 由 IM.codes 自舉開發完成）。</li><li>授權條款：Business Source License 1.1（BSL 1.1），詳見倉庫 <code>LICENSE</code>、<code>COMMERCIAL-LICENSE.md</code> 與 <code>THIRD_PARTY_NOTICES.md</code>；小型團隊內部生產使用（活躍席位 <code>&lt;= 5</code> 且組織總人數 <code>&lt;= 50</code>）免費，超出範圍或商業託管服務需取得商業授權（<code>support@im.codes</code>）。每個版本在公開發布 4 年後自動轉為 Apache License 2.0。</li></ul>
 <p>© 2026 <a href="https://im.codes" target="_blank" rel="noopener">IM.codes</a></p>
-<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 11 章 · 手機端、iPad 與 Apple Watch 指揮中心</span></a><div></div></nav></section>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 11 章 · 手機端、iPad 與 Apple Watch 指揮中心</span></a><a class="pager-card next" href="#ch13"><span class="pager-label">下一章 &rarr;</span><span class="pager-title">第 13 章 · 實戰落地案例（公共倉場景指南）</span></a></nav></section>
+<section class="chapter" id="ch13-sec"><h2 id="ch13">第 13 章 · 實戰落地案例（公共倉場景指南）<a class="heading-anchor" href="#ch13" aria-label="Link">#</a></h2>
+<p>本章整理全部僅依靠 IM.codes <strong>公共開源倉原生能力</strong>即可落地的典型實戰場景，涵蓋日常辦公自動化、跨機維運巡檢、一人公司工作台與研發協作閉環。</p>
+<h3 id="s13-1">13.1 企業微信 / 飛書 / 釘釘官方 API 接入與多群隔離自動辦公<a class="heading-anchor" href="#s13-1" aria-label="Link">#</a></h3>
+<p>接入聊天群機器人時，優先選擇提供<strong>官方開放 API 與回呼介面</strong>的平台——如<strong>企業微信（WeCom）、飛書、釘釘、Slack</strong>，只需幾句話即可讓 AI 透過 <code>imcodes send --callback / --callback-meta</code> 接通收發閉環；個人微信往往涉及本機資料庫解密，脆弱且維護成本高，不建議折騰。</p>
+<ul><li><strong>財務報銷與憑證入帳</strong>：在企業微信財務群傳送報銷單、發票或轉帳截圖並 <code>@AI</code>，AI 自動擷取金額、商戶與日期，去重後寫入共享雲文件 Excel 總表，並立即回傳核對清單。</li><li><strong>月底對帳與漏項標記</strong>：月底直接傳入多筆流水表或 PDF 對帳單，AI 批次核驗並標示重複、缺票與異常金額，產出可匯出摘要。</li><li><strong>多群崗位隔離防串群越權</strong>：財務群、維運群、業務群分別路由至獨立會話視窗並綁定各自<strong>會話身分（Session Identity）</strong>，規則與權限徹底隔離。</li><li><strong>高風險變更人工審批</strong>：修改已登記帳目或覆寫歷史報表前，AI 自動發起互動式 <strong><code>ask_question</code></strong>，支援手機鎖屏一鍵確認或拒絕。</li></ul>
+<h3 id="s13-2">13.2 跨地域多機 7×24 零 Token 巡檢、批次維運與硬體兜底<a class="heading-anchor" href="#s13-2" aria-label="Link">#</a></h3>
+<ul><li><strong><code>preCheck</code> 靜默巡檢（95%+ 零 Token）</strong>：結合受控節點（<code>imcodes-edge</code> / <code>imcodes exec</code> / <code>imcodes rcu</code>）與排程 <code>preCheck</code>（內建 Python <code>from imcodes import Imcodes</code> / TS <code>imcodes/sdk</code>）每半小時檢查磁碟、行程與連接埠；正常時跳過模型（<strong>0 Token</strong>），異常時才喚醒 AI 快速恢復並呼叫 <code>submit_work_report</code> 提交精簡彙報。</li><li><strong>一句指令跨 OS 批次下發與核驗</strong>：並發操作 Windows / macOS / Linux 受控節點，收集日誌並驗證雜湊。</li><li><strong>硬體級救機兜底</strong>：自帶 <strong>IPMI / iDRAC / iLO</strong> 的標準伺服器可直接交由 AI 管理電源與帶外主控台；無 IPMI 的辦公機、舊伺服器與工控機可選配約 <strong><code>~$15</code> <code>AIKVMbox</code></strong>，斷網藍屏也能直進 BIOS 救機。</li><li><strong>維運手冊沉澱複用</strong>：將故障復盤整理為共享雲文件並固定至 AI 技能索引，後續同類告警秒級處理。</li></ul>
+<h3 id="s13-3">13.3 一人公司與個人工作台：一支手機 + 一台電腦掌控全局<a class="heading-anchor" href="#s13-3" aria-label="Link">#</a></h3>
+<ul><li><strong>24×7 中立自架設底座</strong>：在閒置小電腦、樹莓派或廉價 VPS 自架設 IM.codes（原始碼公開、個人完全免費），四級身分、記憶、技能與任務資產完全自主。</li><li><strong>零鎖定秒切模型</strong>：支援 18 種原生 SDK / ACP 執行期、BYOK 與執行池，遇限流或新模型隨時秒切無縫接續。</li><li><strong>任務對推進 + 行動端拍板</strong>：長任務交給任務對（執行 + 跨廠商獨立稽核），外出於手機、iPad 或 Apple Watch 鎖屏輕點 <strong><code>ask_question</code></strong> 即可拍板；需要直接操作畫面時一鍵開啟免費 4K 原生遠端桌面（AIDesk），搭配本機自動化與近場解鎖。</li></ul>
+<h3 id="s13-4">13.4 多文件彙總核查與 GitHub / Webhook 研發自動化<a class="heading-anchor" href="#s13-4" aria-label="Link">#</a></h3>
+<ul><li><strong>多文件交叉核對與雙審複核</strong>：彙整格式不一的 Word / Excel / PDF 並輸出共享雲文件；長合約或重要方案由兩個獨立模型交叉複核並標出風險頁碼。</li><li><strong>GitHub / Webhook 事件驅動</strong>：GitHub PR / Issue、CI 告警與工單透過入站 Webhook（<code>/webhook/automation</code>）或 <code>imcodes send</code> 直入專屬身分視窗。</li><li><strong>多模型會診與交付閉環</strong>：透過 <strong>Quick-Collab</strong> 群聊會診與結構化投票（<code>quick_collab_vote</code>）拍板難題，成品自動彙整至頂部<strong>交付物欄（Deliverables）</strong>一鍵跳轉、預覽與下載。</li></ul>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch12"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 12 章 · 排障速查、安全架構與授權條款</span></a><div></div></nav></section>
       <footer class="guide-footer">
         <span>原始碼公開 · 個人完全免費 · 100% 自舉開發</span>
         <span>

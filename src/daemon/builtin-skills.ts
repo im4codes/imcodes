@@ -171,22 +171,22 @@ First-party IM.codes bridge for driving a real, logged-in desktop browser via \`
 
 const IMCODES_GUIDE_MARKDOWN = `---
 name: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}
-description: Look up exact chapters from the bundled offline 7-language IM.codes user manual on demand when explaining features, setup, configuration, or troubleshooting.
+description: Look up exact chapters from the bundled offline 7-language IM.codes user manual on demand when explaining features, setup, configuration, real-world use cases, or troubleshooting.
 category: general
 ${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}
-${BUILTIN_SKILL_VERSION_KEY}: "1"
+${BUILTIN_SKILL_VERSION_KEY}: "2"
 ---
 # IM.codes Offline User Guide
 
-Use this skill when introducing IM.codes core capabilities (including post-onboarding overviews) or answering how to use, install, configure, or troubleshoot IM.codes. Run \`imcodes guide list --lang <locale>\` first as the authoritative 12-chapter master TOC to locate topics—never invent features from memory—then read only the 1–2 relevant chapters in the user's language and never dump the entire manual verbatim.
+Use this skill when introducing IM.codes core capabilities (including post-onboarding overviews) or answering how to use, install, configure, apply real-world workflows, or troubleshoot IM.codes. Run \`imcodes guide list --lang <locale>\` first as the authoritative 13-chapter master TOC to locate topics—never invent features from memory—then read only the 1–2 relevant chapters in the user's language and never dump the entire manual verbatim.
 
 ## Commands (Offline, Zero Network)
 
-- \`imcodes guide list --lang <locale>\` — authoritative 12-chapter master TOC with all subsections (\`zh-CN\`, \`en\`, \`zh-TW\`, \`ja\`, \`ko\`, \`es\`, \`ru\`)
-- \`imcodes guide <1..12> --lang <locale>\` — read one chapter (accepts \`6\`, \`ch06\`, \`ch6-sec\`, or title keyword)
+- \`imcodes guide list --lang <locale>\` — authoritative 13-chapter master TOC with all subsections (\`zh-CN\`, \`en\`, \`zh-TW\`, \`ja\`, \`ko\`, \`es\`, \`ru\`)
+- \`imcodes guide <1..13> --lang <locale>\` — read one chapter (accepts \`6\`, \`ch06\`, \`ch6-sec\`, \`13\`, or title keyword)
 - \`imcodes guide search "<keyword>" --lang <locale>\` — keyword search with snippets and follow-up commands
 
-## 12-Chapter Topic Map
+## 13-Chapter Topic Map
 
 1. Product overview & core concepts
 2. Installation & self-hosted deployment
@@ -200,6 +200,7 @@ Use this skill when introducing IM.codes core capabilities (including post-onboa
 10. Cloud Docs & team sharing
 11. Mobile, iPad & Apple Watch command center
 12. Troubleshooting, security & license
+13. Real-world use cases (public repo guide: WeCom/Feishu/DingTalk/Slack API bots, 0-token ops, solo workbench & webhooks)
 `;
 
 export const DEFAULT_BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
@@ -216,7 +217,7 @@ export const DEFAULT_BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [
   },
   {
     name: BUILTIN_SKILL_NAMES.IMCODES_GUIDE,
-    version: 1,
+    version: 2,
     markdown: IMCODES_GUIDE_MARKDOWN,
   },
 ] as const;

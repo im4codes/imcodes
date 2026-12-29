@@ -36,16 +36,19 @@ describe('imcodes guide CLI', () => {
     expect(resolveGuideLocale(undefined, { LANG: 'fr_FR.UTF-8' })).toBe('en');
   });
 
-  it('lists complete 12-chapter master TOC with all subsections (no truncation) for bare invocation, list, and --json', async () => {
+  it('lists complete 13-chapter master TOC with all subsections (no truncation) for bare invocation, list, and --json', async () => {
     const bare = await runGuideCli([], { guideDir, env: { LANG: 'zh_CN.UTF-8' } });
     expect(bare.exitCode).toBe(0);
     expect(bare.stdout).toContain('第 1 章');
     expect(bare.stdout).toContain('第 12 章');
+    expect(bare.stdout).toContain('第 13 章');
     expect(bare.stdout).toContain('6.8');
     expect(bare.stdout).toContain('6.9');
     expect(bare.stdout).toContain('9.5');
+    expect(bare.stdout).toContain('13.1');
+    expect(bare.stdout).toContain('13.4');
     expect(bare.stdout).not.toMatch(/\(\+\d+\)/);
-    expect(bare.stdout).toContain('imcodes guide <1-12> --lang zh-CN');
+    expect(bare.stdout).toContain('imcodes guide <1-13> --lang zh-CN');
 
     const jsonRes = await runGuideCli(['list', '--lang', 'en', '--json'], { guideDir });
     expect(jsonRes.exitCode).toBe(0);
@@ -54,8 +57,9 @@ describe('imcodes guide CLI', () => {
       chapters: Array<{ number: number; slug: string; headings: string[] }>;
     };
     expect(payload.locale).toBe('en');
-    expect(payload.chapters).toHaveLength(12);
+    expect(payload.chapters).toHaveLength(13);
     expect(payload.chapters[5]?.slug).toBe('ch06');
+    expect(payload.chapters[12]?.slug).toBe('ch13');
 
     // Every subsection heading from index.json must appear in plain-text list output.
     const enList = await runGuideCli(['list', '--lang', 'en'], { guideDir });
@@ -86,6 +90,11 @@ describe('imcodes guide CLI', () => {
     expect(parsed.locale).toBe('en');
     expect(parsed.chapter.number).toBe(6);
     expect(parsed.markdown).toContain('## Chapter 6');
+
+    const ch13Zh = await runGuideCli(['13', '--lang', 'zh-CN'], { guideDir });
+    expect(ch13Zh.exitCode).toBe(0);
+    expect(ch13Zh.stdout).toContain('## 第 13 章');
+    expect(ch13Zh.stdout).toContain('企业微信');
 
     const outOfRange = await runGuideCli(['99', '--lang', 'en'], { guideDir });
     expect(outOfRange.exitCode).toBe(1);
@@ -136,7 +145,7 @@ describe('imcodes guide CLI', () => {
     expect(ch6Match!.snippets.some((s) => s.toLowerCase().includes('counterexamples'))).toBe(true);
 
     // 2. "BYOK" in EN Chapter 11 (beyond char 180 on a long line)
-    const enByokJson = await runGuideCli(['search', 'BYOK', '--lang', 'en', '--limit', '12', '--json'], { guideDir });
+    const enByokJson = await runGuideCli(['search', 'BYOK', '--lang', 'en', '--limit', '13', '--json'], { guideDir });
     const byokParsed = JSON.parse(enByokJson.stdout) as { matches: Array<{ number: number; snippets: string[] }> };
     const ch11Match = byokParsed.matches.find((m) => m.number === 11);
     expect(ch11Match).toBeDefined();

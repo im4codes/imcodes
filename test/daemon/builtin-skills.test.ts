@@ -87,7 +87,7 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(state.version).toBe(1);
     expect(state.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(3);
     expect(state.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]?.version).toBe(1);
-    expect(state.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(1);
+    expect(state.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(2);
   });
 
   it('seeds remote-host-tools and imcodes-guide on linux (not ego-browser)', () => {
@@ -349,14 +349,15 @@ describe('ensureDefaultBuiltinSkills', () => {
     const guideParsed = parseExternalAgentSkillMarkdown(guideRaw, { name: 'fallback', category: 'general' });
     expect(guideParsed.metadata.name).toBe(BUILTIN_SKILL_NAMES.IMCODES_GUIDE);
     expect(guideParsed.metadata.description?.length).toBeGreaterThan(20);
-    expect(guideRaw.trim().split('\n').length).toBeLessThanOrEqual(40);
+    expect(guideRaw.trim().split('\n').length).toBeLessThanOrEqual(42);
     expect(guideRaw).toContain('imcodes guide list --lang <locale>');
     expect(guideRaw).toContain('master TOC');
     expect(guideRaw).toContain('post-onboarding');
     expect(guideRaw).toContain('never invent features from memory');
     expect(guideRaw).toContain('1–2 relevant chapters');
-    expect(guideRaw).toContain('imcodes guide <1..12>');
+    expect(guideRaw).toContain('imcodes guide <1..13>');
     expect(guideRaw).toContain('imcodes guide search');
+    expect(guideRaw).toContain('13. Real-world use cases');
 
     // Confirm dist/builtin-skills/manifest.json contract stays untouched.
     expect(validateBuiltinSkillManifest(EMPTY_BUILTIN_SKILL_MANIFEST)).toEqual({ version: 1, skills: [] });
@@ -435,7 +436,7 @@ describe('ensureDefaultBuiltinSkills', () => {
       skills: Record<string, { version: number }>;
     };
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS]?.version).toBe(3);
-    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(1);
+    expect(backfilledState.skills[BUILTIN_SKILL_NAMES.IMCODES_GUIDE]?.version).toBe(2);
     expect(backfilledState.skills[BUILTIN_SKILL_NAMES.EGO_BROWSER]).toBeUndefined();
     expect(readFileSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), 'utf8')).toBe(customEgo);
 
@@ -451,6 +452,34 @@ describe('ensureDefaultBuiltinSkills', () => {
     });
     expect(afterBackfillDelete.seeded).toEqual([]);
     expect(existsSync(skillPath(backfillBox.homeDir, BUILTIN_SKILL_NAMES.REMOTE_HOST_TOOLS))).toBe(false);
+  });
+
+  it('upgrades an older v1 IM.codes-marked imcodes-guide SKILL.md to v2 while preserving unmarked user customizations', () => {
+    const { homeDir, stateDir } = createTempSandbox();
+    const guideDir = join(homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.IMCODES_GUIDE);
+    mkdirSync(guideDir, { recursive: true });
+    writeFileSync(
+      join(guideDir, AGENT_SKILL_FILE_NAME),
+      `---\nname: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\ndescription: Old builtin\n${BUILTIN_SKILL_MARKER_KEY}: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\n${BUILTIN_SKILL_VERSION_KEY}: "1"\n---\nold 12-chapter guide\n`,
+      'utf8',
+    );
+    const res = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'linux' });
+    expect(res.errors).toEqual([]);
+    expect(res.updated).toEqual([BUILTIN_SKILL_NAMES.IMCODES_GUIDE]);
+    const upgraded = readFileSync(join(guideDir, AGENT_SKILL_FILE_NAME), 'utf8');
+    expect(upgraded).toContain(`${BUILTIN_SKILL_VERSION_KEY}: "2"`);
+    expect(upgraded).toContain('imcodes guide <1..13>');
+
+    const customBox = createTempSandbox();
+    const customGuideDir = join(customBox.homeDir, ...AGENT_SKILLS_DIRECTORY_SEGMENTS, BUILTIN_SKILL_NAMES.IMCODES_GUIDE);
+    mkdirSync(customGuideDir, { recursive: true });
+    const customContent = `---\nname: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\ndescription: User custom\n---\ncustom guide\n`;
+    writeFileSync(join(customGuideDir, AGENT_SKILL_FILE_NAME), customContent, 'utf8');
+    const customRes = ensureDefaultBuiltinSkills({ homeDir: customBox.homeDir, stateDir: customBox.stateDir, platform: 'linux' });
+    expect(customRes.errors).toEqual([]);
+    expect(customRes.updated).toEqual([]);
+    expect(customRes.skipped).toEqual([BUILTIN_SKILL_NAMES.IMCODES_GUIDE]);
+    expect(readFileSync(join(customGuideDir, AGENT_SKILL_FILE_NAME), 'utf8')).toBe(customContent);
   });
 
   it('wires ensureDefaultBuiltinSkills non-fatally in daemon lifecycle startup', () => {

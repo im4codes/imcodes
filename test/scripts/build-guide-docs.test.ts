@@ -41,13 +41,13 @@ describe('build-guide-docs.mjs', () => {
     expect(decodeHtmlEntities('&amp;lt;script&amp;gt;')).toBe('&lt;script&gt;');
   });
 
-  it('extracts all 7 landing/guide/*.html locales into 12 clean Markdown chapters + valid index.json', () => {
+  it('extracts all 7 landing/guide/*.html locales into 13 clean Markdown chapters + valid index.json', () => {
     const outDir = makeTempDir('imcodes-guide-out-');
     const result = buildGuideDocs({ sourceDir: DEFAULT_GUIDE_SOURCE_DIR, outDir });
 
     expect(result.skipped).toBe(false);
     expect(result.locales).toEqual([...UI_LOCALES]);
-    expect(result.chapterCount).toBe(12);
+    expect(result.chapterCount).toBe(13);
 
     const indexPath = join(outDir, 'index.json');
     expect(existsSync(indexPath)).toBe(true);
@@ -76,9 +76,9 @@ describe('build-guide-docs.mjs', () => {
       const entry = index.locales[locale];
       expect(entry, locale).toBeDefined();
       expect(entry!.title.length).toBeGreaterThan(5);
-      expect(entry!.chapters.length).toBe(12);
+      expect(entry!.chapters.length).toBe(13);
 
-      for (let i = 0; i < 12; i += 1) {
+      for (let i = 0; i < 13; i += 1) {
         const ch = entry!.chapters[i]!;
         expect(ch.number).toBe(i + 1);
         expect(ch.id).toBe(`ch${i + 1}-sec`);
@@ -97,12 +97,24 @@ describe('build-guide-docs.mjs', () => {
         expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/<\/?(?:section|div|nav|button|table|thead|tbody|tr|th|td|pre|figure|figcaption|img|a)\b/i);
         expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/&(?:amp|lt|gt|quot|nbsp|rarr|larr|middot|mdash|ndash|hellip);/i);
         expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/&#x?[0-9a-fA-F]+;/);
+        expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/(?<![A-Za-z0-9])OCU(?![A-Za-z0-9])/);
 
         for (const forbidden of privateRepoNames) {
           expect(markdown.toLowerCase(), `${locale}/${ch.slug}`).not.toContain(forbidden);
         }
       }
+
+      const ch13Md = readFileSync(join(outDir, locale, 'ch13.md'), 'utf8');
+      expect(ch13Md, `${locale}/ch13`).toMatch(/WeCom|企业微信|企業微信/);
+      expect(ch13Md, `${locale}/ch13`).toContain('submit_work_report');
+      expect(ch13Md, `${locale}/ch13`).toContain('ask_question');
     }
+
+    // Verify §6.9 no longer claims task pairs auto-ingest into Work Reports.
+    const zhCh6 = readFileSync(join(outDir, 'zh-CN', 'ch06.md'), 'utf8');
+    expect(zhCh6).not.toContain('当任务对完成或进入需关注/阻塞状态时会自动生成汇报');
+    const enCh6 = readFileSync(join(outDir, 'en', 'ch06.md'), 'utf8');
+    expect(enCh6).not.toContain('task pairs automatically generate a report');
 
     // Verify Markdown tables and fenced code blocks are preserved cleanly.
     const zhCh1 = readFileSync(join(outDir, 'zh-CN', 'ch01.md'), 'utf8');
@@ -111,13 +123,15 @@ describe('build-guide-docs.mjs', () => {
     expect(zhCh2).toContain('```bash');
     expect(zhCh2).toContain('curl -fsSL https://im.codes/install.sh | bash');
 
-    // Verify upstream Stage 1 features are present in extracted chapters.
-    const zhAll = Array.from({ length: 12 }, (_, idx) =>
+    // Verify upstream Stage 1 + Chapter 13 features are present in extracted chapters.
+    const zhAll = Array.from({ length: 13 }, (_, idx) =>
       readFileSync(join(outDir, 'zh-CN', `ch${String(idx + 1).padStart(2, '0')}.md`), 'utf8'),
     ).join('\n');
-    for (const keyword of ['添加智能体', '@all', 'BYOK', 'preCheck', 'imcodes rcu', '工作汇报', '工作计划']) {
+    for (const keyword of ['添加智能体', '@all', 'BYOK', 'preCheck', 'imcodes rcu', '工作汇报', '工作计划', '企业微信', '实战落地案例']) {
       expect(zhAll, `missing keyword: ${keyword}`).toContain(keyword);
     }
+    const zhCh4 = readFileSync(join(outDir, 'zh-CN', 'ch04.md'), 'utf8');
+    expect(zhCh4).toContain('WeChat');
 
     // Verify build-daemon-runtime copies the entire dist/ tree (including dist/guide/).
     const runtimeScript = readFileSync(join(process.cwd(), 'scripts', 'build-daemon-runtime.mjs'), 'utf8');

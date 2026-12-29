@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>IM.codes 完全ユーザーガイド（日本語）</title>
-<meta name="description" content="IM.codes 全 12 章完全ガイド（v1.1）：セルフホスト、QR スキャンとオンボーディング、制御ノードと Remote Computer Use、クイック連携と投票、7 種の統一インラインカプセル、業務報告と作業計画、ゼロトークン CLI/SDK、Webhook、スクショ OCR/翻訳、全画面音声入力、4K AI Desk、IPMI/AIKVM、モバイル完全対応。">
+<meta name="description" content="IM.codes 全 13 章完全ガイド（v1.1）：パブリックリポジトリ実践事例（WeCom API 自動化・ゼロトークン監視・ソロ運用・Webhook 連携）収録：セルフホスト、QR スキャンとオンボーディング、制御ノードと Remote Computer Use、クイック連携と投票、7 種の統一インラインカプセル、業務報告と作業計画、ゼロトークン CLI/SDK、Webhook、スクショ OCR/翻訳、全画面音声入力、4K AI Desk、IPMI/AIKVM、モバイル完全対応。">
 <link rel="stylesheet" href="./guide.css">
 </head>
 <body>
@@ -45,7 +45,7 @@
 
 <div class="layout">
   <aside class="sidebar" id="guide-sidebar" aria-label="Table of contents">
-    <div class="toc-header">目次（全 12 章）</div>
+    <div class="toc-header">目次（全 13 章）</div>
     <div class="toc-group open"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch1" data-target="ch1">第 1 章 · 全体像とコアコンセプト</a></div><div class="toc-sub"><a class="toc-h3" href="#s1-1" data-target="s1-1">1.1 統合ワークベンチ</a>
 <a class="toc-h3" href="#s1-2" data-target="s1-2">1.2 主要用語：ワーカーノード vs 制御ノード</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch2" data-target="ch2">第 2 章 · インストールとセルフホスト構築</a></div><div class="toc-sub"><a class="toc-h3" href="#s2-1" data-target="s2-1">2.1 クライアントダウンロード</a>
@@ -94,6 +94,10 @@
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">第 12 章 · トラブルシューティング・セキュリティ・ライセンス</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 よくある問題の解決早見表</a>
 <a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 セキュリティとデータ主権</a>
 <a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 オープンソースとライセンス</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch13" data-target="ch13">第 13 章 · 実践ユースケース（パブリック機能ガイド）</a></div><div class="toc-sub"><a class="toc-h3" href="#s13-1" data-target="s13-1">13.1 WeCom / Feishu / DingTalk / Slack 公式 API 連携とグループ分離</a>
+<a class="toc-h3" href="#s13-2" data-target="s13-2">13.2 24/7 ゼロトークン監視・一括運用・ハードウェア復旧</a>
+<a class="toc-h3" href="#s13-3" data-target="s13-3">13.3 個人・スモールチーム向け：スマホ 1 台＋PC 1 台の統合環境</a>
+<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 複数文書チェックと GitHub / Webhook 開発自動化</a></div></div>
   </aside>
 
   <main class="main">
@@ -229,7 +233,7 @@ imcodes repair-watchdog</code></pre></div>
 <p>別プロジェクトや別サーバーのエージェントをそのまま同じチャットに呼び込んで連携できます：</p>
 <ul><li><strong>エージェント追加</strong>：<code>+</code> から「現在のサブセッション」「ローカル他プロジェクト」「クロスデバイス」を検索追加（ニックネームや<strong>外部サブセッション表示</strong>に対応）。</li><li><strong>セッション ID 設定</strong>：各メンバーの<strong>「ID」</strong>ボタンから専用のセッション級アイデンティティを設定できます。</li><li><strong><code>@Agent</code>・複数 <code>@</code>・<code>@all</code> / <code>@全員</code></strong>：一括配信、返信後の<strong>「集約ウェイク」</strong>、<strong>「議論を終了」</strong>に対応し、クロスサーバー返信は<strong>「ミラー」</strong>バッジでリアルタイム表示されます。</li><li><strong>グループ投票</strong>：<code>quick_collab_vote</code> で投票を作成し、進捗・人間/AI の投票・勝敗/引き分け・<strong>「投票終了」</strong>をリアルタイム管理。</li><li><strong>添付ファイル転送</strong>：MCP <strong><code>quick_collab_send</code></strong> の <code>files[]</code>（自動ミラー返信では <code>#N:(/absolute/full/path)</code>）で P2P またはオブジェクトストレージ経由で安全に転送します。ツール：<code>quick_collab_list</code>、<code>quick_collab_add</code>、<code>quick_collab_remove</code>、<code>quick_collab_send</code>、<code>quick_collab_vote</code>。</li></ul>
 <h3 id="s6-9">6.9 業務報告センターとクローズドループ作業計画<a class="heading-anchor" href="#s6-9" aria-label="Link">#</a></h3>
-<p><strong>「業務報告」</strong> と <strong>「作業計画」</strong> の 2 タブで <strong>「計画 → 実行 → 結果フィードバック」</strong> を一貫管理します（タスクペアが完了または要対応状態になると自動で報告が生成され「業務報告」で確認でき、<code>submit_work_report</code> で明示的に送信することもできます。Cron 実行結果は自動取り込みされません）：</p>
+<p><strong>「業務報告」</strong> と <strong>「作業計画」</strong> の 2 タブで <strong>「計画 → 実行 → 結果フィードバック」</strong> を一貫管理します（内部のタスクペア進行・監査は「グローバルタスクモード」に集約し、リアルタイムの承認は対話型 <code>ask_question</code> でスマホロック画面/Watch からワンタップ確認します。「業務報告」は明示的な <code>submit_work_report</code>（マイルストーン、定期サマリー、障害通知、オフライン判断待ち）と作業計画のフィードバックに専念します）：</p>
 <div class="table-wrap"><table><thead><tr><th>モジュール</th><th>主な機能</th><th>MCP ツール</th></tr></thead><tbody><tr><td><strong>業務報告（Work Reports）</strong></td><td>タイムライン / プロジェクト別 / コンパクト表示、KPI カード（判断待ち・未読・本日完了・異常）、6 分類、スター、一括既読、<strong>日報・週報生成</strong>、Markdown / <strong>クラウド文書出力</strong>、個人メモ、<strong>元セッションへの遷移と追加指示</strong></td><td><code>submit_work_report</code>, <code>list_work_reports</code>, <code>delete_work_report</code></td></tr><tr><td><strong>作業計画（Work Plans）</strong></td><td>目標・周期（単発/継続）・ステータス・並べ替え可能なステップを管理。ワンクリックで<strong>「実行へ投入」</strong>または<strong>「このステップを実行」</strong>（失敗時は<strong>「再送」</strong>）し、紐づく報告を自動集約</td><td><code>submit_work_plan</code>, <code>update_work_plan</code>, <code>list_work_plans</code>, <code>delete_work_plan</code></td></tr></tbody></table></div>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 5 章 · モデル切替・BYOK・実行プール設定</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 7 章 · ワークスペース・サイドバー固定・マルチウィンドウ効率化</span></a></nav></section>
@@ -354,7 +358,19 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <h3 id="s12-3">12.3 オープンソースとライセンス<a class="heading-anchor" href="#s12-3" aria-label="Link">#</a></h3>
 <ul><li>IM.codes は <strong>ソース公開・個人利用（個人の本番運用・開発・学習・研究・セルフホストを含む）永久無料</strong> です（IM.codes 自身で 100% セルフブートストラップ開発）。</li><li>ライセンス：Business Source License 1.1（BSL 1.1）。詳細はリポジトリ内の <code>LICENSE</code>、<code>COMMERCIAL-LICENSE.md</code>、<code>THIRD_PARTY_NOTICES.md</code> を参照してください。小規模チーム（アクティブユーザー <code>&lt;= 5</code> かつ組織総人数 <code>&lt;= 50</code>）は社内本番利用も無料です。それを超える利用や商用ホスティングには商用ライセンス（<code>support@im.codes</code>）が必要です。各リリースは公開から 4 年後に Apache License 2.0 へ移行します。</li></ul>
 <p>© 2026 <a href="https://im.codes" target="_blank" rel="noopener">IM.codes</a></p>
-<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター</span></a><div></div></nav></section>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 11 章 · スマホ・iPad・Apple Watch コマンドセンター</span></a><a class="pager-card next" href="#ch13"><span class="pager-label">次の章 &rarr;</span><span class="pager-title">第 13 章 · 実践ユースケース（パブリック機能ガイド）</span></a></nav></section>
+<section class="chapter" id="ch13-sec"><h2 id="ch13">第 13 章 · 実践ユースケース（パブリック機能ガイド）<a class="heading-anchor" href="#ch13" aria-label="Link">#</a></h2>
+<p>本章では、IM.codes <strong>パブリックリポジトリの標準機能のみ</strong>で今すぐ実践できる代表的なユースケースを紹介します。</p>
+<h3 id="s13-1">13.1 WeCom / Feishu / DingTalk / Slack 公式 API 連携とグループ分離<a class="heading-anchor" href="#s13-1" aria-label="Link">#</a></h3>
+<p>チャット連携は <strong>公式 Bot / コールバック API</strong> を提供する <strong>WeCom（企業微信）、Feishu、DingTalk、Slack</strong> を優先してください。<code>imcodes send --callback / --callback-meta</code> で手軽に双方向連携できます。個人向け WeChat はローカル DB 復号が必要で壊れやすく保守負担が大きいため非推奨です。</p>
+<ul><li><strong>経費・領収書の自動記帳</strong>：WeCom 経理グループに請求書や振込スクショを送って <code>@AI</code> するだけで、金額・店舗・日付を抽出・重複チェックし、共有クラウド文書の Excel 台帳へ追記して確認リストを返信します。</li><li><strong>月末突合と漏れ検知</strong>：複数行の明細や PDF 明細を突き合わせ、重複・領収書不足・異常金額を自動で抽出します。</li><li><strong>グループ別アイデンティティ分離</strong>：経理・運用・営業グループを別ウィンドウへルーティングし、個別の<strong>セッションアイデンティティ</strong>でルールと権限を厳密に分離します。</li><li><strong>高リスク変更の承認フロー</strong>：記帳済みデータの変更や履歴上書きの前に対話型 <strong><code>ask_question</code></strong> を送り、スマホロック画面からワンタップ承認・却下できます。</li></ul>
+<h3 id="s13-2">13.2 24/7 ゼロトークン監視・一括運用・ハードウェア復旧<a class="heading-anchor" href="#s13-2" aria-label="Link">#</a></h3>
+<ul><li><strong><code>preCheck</code> サイレント巡回（95%+ ゼロトークン）</strong>：制御ノード（<code>imcodes-edge</code> / <code>imcodes exec</code> / <code>imcodes rcu</code>）と Cron <code>preCheck</code>（Python <code>from imcodes import Imcodes</code> / TS <code>imcodes/sdk</code>）で 30 分ごとに死活・容量・ポートを点検。正常時は LLM を起動せず（<strong>0 トークン</strong>）、異常時のみ AI を起動し 1–3 分で復旧して <code>submit_work_report</code> に要約を送ります。</li><li><strong>OS 横断の一括実行・検証</strong>：1 回の指示で Windows / macOS / Linux ノードへ並列コマンド実行、ログ回収、ハッシュ検証を行います。</li><li><strong>ハードウェア復旧の二重化</strong>：<strong>IPMI / iDRAC / iLO</strong> 搭載サーバーはそのまま AI から電源・コンソール制御可能。非搭載の PC・旧型サーバー・産業用 PC には約 <strong><code>~$15</code> の <code>AIKVMbox</code></strong> を接続し、オフラインやクラッシュ時も BIOS から操作できます。</li><li><strong>障害手順のナレッジ化</strong>：復旧手順をクラウド文書として AI スキル索引に固定し、次回以降は即座に対応できます。</li></ul>
+<h3 id="s13-3">13.3 個人・スモールチーム向け：スマホ 1 台＋PC 1 台の統合環境<a class="heading-anchor" href="#s13-3" aria-label="Link">#</a></h3>
+<ul><li><strong>24/7 中立セルフホスト基盤</strong>：余っているミニ PC や安価な VPS で運用（ソース公開・個人無料）。4 層アイデンティティ・記憶・スキル・履歴をすべて自分の手元に保持できます。</li><li><strong>ベンダーロックイン回避</strong>：18 種のネイティブ SDK / ACP、BYOK、実行プールを制限や新モデル登場に合わせて即座に切替可能。</li><li><strong>自律タスクペア＋モバイル承認</strong>：長タスクは実行＋異ベンダー監査のペアに任せ、外出先からスマホ・iPad・Apple Watch の <strong><code>ask_question</code></strong> で承認。必要なときは無料の 4K リモートデスクトップ（AIDesk）と近接ロック解除で直接操作できます。</li></ul>
+<h3 id="s13-4">13.4 複数文書チェックと GitHub / Webhook 開発自動化<a class="heading-anchor" href="#s13-4" aria-label="Link">#</a></h3>
+<ul><li><strong>複数文書の突合とダブルチェック</strong>：形式の異なる Word / Excel / PDF を横断比較してクラウド文書に統合。契約書や重要提案書は独立した 2 モデルで精査しリスク箇所・ページ番号を特定します。</li><li><strong>GitHub / Webhook イベント駆動</strong>：PR / Issue、CI アラート、チケットを <code>/webhook/automation</code> や <code>imcodes send</code> で専用アイデンティティ窓口へ直送。</li><li><strong>合議・投票と成果物管理</strong>：<strong>Quick-Collab</strong> で複数モデルの検討と投票（<code>quick_collab_vote</code>）を行い、成果物は上部の <strong>Deliverables</strong> バーでワンクリック確認・ダウンロードできます。</li></ul>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch12"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 12 章 · トラブルシューティング・セキュリティ・ライセンス</span></a><div></div></nav></section>
       <footer class="guide-footer">
         <span>ソース公開 · 個人利用無料 · 100% セルフブートストラップ</span>
         <span>

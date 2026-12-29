@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>IM.codes 완전 사용 가이드 (한국어)</title>
-<meta name="description" content="IM.codes 12장 완전 가이드 (v1.1): 셀프호스팅, QR 스캔 및 온보딩, 제어 노드와 Remote Computer Use, 빠른 협업 및 투표, 7종 통합 인라인 캡슐, 업무 보고 및 작업 계획, 제로 토큰 CLI/SDK, 웹훅, 스크린샷 OCR/번역, 인라인 음성 입력, 4K AI Desk, IPMI/AIKVM, 모바일 완전 지원.">
+<meta name="description" content="IM.codes 13장 완전 가이드 (v1.1) — 공개 저장소 실전 활용 사례(WeCom API 자동화, 제로 토큰 점검, 1인 워크벤치 및 Webhook): 셀프호스팅, QR 스캔 및 온보딩, 제어 노드와 Remote Computer Use, 빠른 협업 및 투표, 7종 통합 인라인 캡슐, 업무 보고 및 작업 계획, 제로 토큰 CLI/SDK, 웹훅, 스크린샷 OCR/번역, 인라인 음성 입력, 4K AI Desk, IPMI/AIKVM, 모바일 완전 지원.">
 <link rel="stylesheet" href="./guide.css">
 </head>
 <body>
@@ -45,7 +45,7 @@
 
 <div class="layout">
   <aside class="sidebar" id="guide-sidebar" aria-label="Table of contents">
-    <div class="toc-header">목차 (12장)</div>
+    <div class="toc-header">목차 (13장)</div>
     <div class="toc-group open"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch1" data-target="ch1">1장 · 개요 및 핵심 개념</a></div><div class="toc-sub"><a class="toc-h3" href="#s1-1" data-target="s1-1">1.1 통합 워크벤치 (워크스페이스)</a>
 <a class="toc-h3" href="#s1-2" data-target="s1-2">1.2 핵심 개념: 워커 데몬 vs 제어 노드</a></div></div>
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch2" data-target="ch2">2장 · 설치 및 셀프호스팅 배포</a></div><div class="toc-sub"><a class="toc-h3" href="#s2-1" data-target="s2-1">2.1 클라이언트 다운로드</a>
@@ -94,6 +94,10 @@
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch12" data-target="ch12">12장 · 문제 해결, 보안 및 라이선스</a></div><div class="toc-sub"><a class="toc-h3" href="#s12-1" data-target="s12-1">12.1 빠른 문제 해결 표</a>
 <a class="toc-h3" href="#s12-2" data-target="s12-2">12.2 보안 및 데이터 소유권</a>
 <a class="toc-h3" href="#s12-3" data-target="s12-3">12.3 오픈소스 및 라이선스</a></div></div>
+<div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch13" data-target="ch13">13장 · 실전 활용 사례 (공개 저장소 가이드)</a></div><div class="toc-sub"><a class="toc-h3" href="#s13-1" data-target="s13-1">13.1 WeCom / Feishu / DingTalk / Slack 공식 API 연동 및 그룹 격리</a>
+<a class="toc-h3" href="#s13-2" data-target="s13-2">13.2 24/7 제로 토큰 다중 서버 점검, 일괄 운영 및 하드웨어 복구</a>
+<a class="toc-h3" href="#s13-3" data-target="s13-3">13.3 1인 워크벤치: 스마트폰 1대 + PC 1대로 전체 제어</a>
+<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 다중 문서 대조 및 GitHub / Webhook 개발 자동화</a></div></div>
   </aside>
 
   <main class="main">
@@ -231,7 +235,7 @@ imcodes repair-watchdog</code></pre></div>
 <p>창을 바꾸거나 작업 쌍을 새로 만들지 않고 다른 프로젝트·서버의 에이전트를 같은 대화방에 초대해 협업할 수 있습니다:</p>
 <ul><li><strong>에이전트 추가:</strong> <code>+</code> 버튼으로 <strong>현재 하위 세션 / 로컬 타 프로젝트 / 크로스 기기 세션</strong>을 검색해 추가(별칭 지정 및 <strong>외부 하위 세션 표시</strong> 지원).</li><li><strong>빠른 세션 ID 설정:</strong> 각 멤버 옆 <strong>ID</strong> 버튼으로 해당 협업 역할 전용 세션 ID를 즉시 설정합니다.</li><li><strong><code>@Agent</code>, 다중 <code>@</code> 및 <code>@all</code> / <code>@전체</code> 방송:</strong> 여러 에이전트를 동시에 호출하고 <strong>응답 후 호스트 깨우기</strong> 및 <strong>토론 종료</strong>를 사용할 수 있으며 원격 응답은 <strong>미러</strong> 배지로 실시간 표시됩니다.</li><li><strong>구조화 그룹 투표:</strong> <code>quick_collab_vote</code>로 투표를 진행해 진행률, 사람/AI 투표 현황, 승자/무승부 및 <strong>투표 종료</strong>를 실시간 표시합니다.</li><li><strong>첨부 파일 전달:</strong> MCP <strong><code>quick_collab_send</code></strong>의 <code>files[]</code>(자동 미러 응답에서는 <code>#N:(/absolute/full/path)</code>)로 P2P 또는 오브젝트 스토리지를 통해 파일과 스크린샷을 전달합니다. 도구: <code>quick_collab_list</code>, <code>quick_collab_add</code>, <code>quick_collab_remove</code>, <code>quick_collab_send</code>, <code>quick_collab_vote</code>.</li></ul>
 <h3 id="s6-9">6.9 업무 보고 센터 및 폐루프 작업 계획<a class="heading-anchor" href="#s6-9" aria-label="Link">#</a></h3>
-<p><strong>업무 보고</strong>와 <strong>작업 계획</strong> 두 탭으로 <strong>계획 &rarr; 실행 &rarr; 결과 피드백</strong> 폐루프를 제공합니다 (작업 쌍이 완료되거나 주의가 필요한 상태로 전환되면 자동으로 보고서가 생성되어 업무 보고에서 확인할 수 있으며, <code>submit_work_report</code>로 직접 제출할 수도 있습니다. Cron 실행 결과는 자동 수집되지 않습니다):</p>
+<p><strong>업무 보고</strong>와 <strong>작업 계획</strong> 두 탭으로 <strong>계획 &rarr; 실행 &rarr; 결과 피드백</strong> 폐루프를 제공합니다 (내부 작업 쌍 진행과 감사는 전역 작업 모드에 유지되고, 실시간 결정은 대화형 <code>ask_question</code>으로 모바일 잠금 화면/워치에서 즉시 승인합니다. 업무 보고는 명시적인 <code>submit_work_report</code>(마일스톤, 정기 요약, 장애 알림, 오프라인 대기 결정) 및 작업 계획 피드백에 집중합니다):</p>
 <div class="table-wrap"><table><thead><tr><th>모듈</th><th>핵심 기능</th><th>MCP 도구</th></tr></thead><tbody><tr><td><strong>업무 보고 (Work Reports)</strong></td><td>타임라인 / 프로젝트별 / 컴팩트 보기, KPI 카드(결정 대기/미읽음/오늘 완료/이상), 6개 분류, 별표, 모두 읽음, <strong>일일/주간 요약 생성</strong>, Markdown·<strong>클라우드 문서 내보내기</strong>, 개인 메모, <strong>원본 세션 이동 및 후속 지시</strong></td><td><code>submit_work_report</code>, <code>list_work_reports</code>, <code>delete_work_report</code></td></tr><tr><td><strong>작업 계획 (Work Plans)</strong></td><td>목표, 주기(단발/반복), 상태 및 순서 변경 가능한 단계 관리. 원클릭 <strong>실행에 넣기</strong>·<strong>이 단계 실행</strong>(실패 시 <strong>다시 보내기</strong>) 및 연결된 보고서 자동 집계</td><td><code>submit_work_plan</code>, <code>update_work_plan</code>, <code>list_work_plans</code>, <code>delete_work_plan</code></td></tr></tbody></table></div>
 <hr>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch5"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">5장 · 모델 전환, BYOK 및 실행 풀</span></a><a class="pager-card next" href="#ch7"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">7장 · 워크스페이스(집계형 탭), 사이드바 고정 및 파워 워크벤치</span></a></nav></section>
@@ -358,7 +362,19 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <h3 id="s12-3">12.3 오픈소스 및 라이선스<a class="heading-anchor" href="#s12-3" aria-label="Link">#</a></h3>
 <ul><li>IM.codes는 <strong>소스 공개 및 개인 사용(개인 프로덕션·개발·학습·연구·셀프호스팅 포함) 영구 무료</strong>입니다(IM.codes 자체로 100% 셀프 부트스트랩 개발).</li><li>라이선스: Business Source License 1.1 (BSL 1.1). 저장소의 <code>LICENSE</code>, <code>COMMERCIAL-LICENSE.md</code>, <code>THIRD_PARTY_NOTICES.md</code>를 참고하세요. 활성 사용자 <code>&lt;= 5</code> <strong>및</strong> 조직 전체 인원 <code>&lt;= 50</code>을 <strong>모두</strong> 충족하는 소규모 팀은 내부 무료 사용이 가능하며, 그 이상의 상용 운영 또는 상용 SaaS 호스팅에는 상업용 라이선스(<code>support@im.codes</code>)가 필요합니다. 각 릴리스는 배포 4년 후 Apache License 2.0으로 전환됩니다.</li></ul>
 <p>© 2026 <a href="https://im.codes" target="_blank" rel="noopener">IM.codes</a></p>
-<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터</span></a><div></div></nav></section>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch11"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">11장 · 모바일, iPad 및 Apple Watch 커맨드 센터</span></a><a class="pager-card next" href="#ch13"><span class="pager-label">다음 장 &rarr;</span><span class="pager-title">13장 · 실전 활용 사례 (공개 저장소 가이드)</span></a></nav></section>
+<section class="chapter" id="ch13-sec"><h2 id="ch13">13장 · 실전 활용 사례 (공개 저장소 가이드)<a class="heading-anchor" href="#ch13" aria-label="Link">#</a></h2>
+<p>이 장에서는 IM.codes <strong>공개 오픈소스 저장소의 기본 기능만으로</strong> 바로 적용할 수 있는 대표적인 실전 시나리오를 정리합니다.</p>
+<h3 id="s13-1">13.1 WeCom / Feishu / DingTalk / Slack 공식 API 연동 및 그룹 격리<a class="heading-anchor" href="#s13-1" aria-label="Link">#</a></h3>
+<p>채팅방 연동은 <strong>공식 봇·콜백 API</strong>를 제공하는 <strong>WeCom(기업 위챗), Feishu, DingTalk, Slack</strong>을 우선 권장합니다. <code>imcodes send --callback / --callback-meta</code>로 손쉽게 양방향 자동화를 구성할 수 있습니다. 개인용 WeChat은 로컬 DB 복호화가 필요해 취약하고 유지보수가 번거로우므로 권장하지 않습니다.</p>
+<ul><li><strong>경비·영수증 자동 기입:</strong> WeCom 재무 그룹에 영수증·송금 스크린샷을 올리고 <code>@AI</code>를 호출하면 금액·상호·날짜를 추출하고 중복을 제거해 공유 클라우드 문서 Excel 장부에 기록한 뒤 확인 목록을 회신합니다.</li><li><strong>월말 정산 및 누락 점검:</strong> 다중 행 명세서나 PDF 거래내역을 대조해 중복, 누락 증빙, 이상 금액을 자동 표시합니다.</li><li><strong>그룹별 역할 격리:</strong> 재무·운영·영업 그룹을 각각 독립된 창과 <strong>세션 정체성(Session Identity)</strong>으로 분리해 규칙과 권한이 섞이지 않게 합니다.</li><li><strong>고위험 작업 승인:</strong> 기입 완료된 장부 수정이나 과거 리포트 덮어쓰기 전에는 <strong><code>ask_question</code></strong>을 보내 모바일 잠금 화면에서 원탭 승인/거절을 받습니다.</li></ul>
+<h3 id="s13-2">13.2 24/7 제로 토큰 다중 서버 점검, 일괄 운영 및 하드웨어 복구<a class="heading-anchor" href="#s13-2" aria-label="Link">#</a></h3>
+<ul><li><strong><code>preCheck</code> 무음 순찰(95%+ 제로 토큰):</strong> 제어 노드(<code>imcodes-edge</code> / <code>imcodes exec</code> / <code>imcodes rcu</code>)와 Cron <code>preCheck</code>(Python <code>from imcodes import Imcodes</code> / TS <code>imcodes/sdk</code>)로 30분마다 디스크·프로세스·포트를 점검합니다. 정상이면 LLM을 호출하지 않고(<strong>0토큰</strong>), 이상 시에만 AI를 깨워 1~3분 내 복구하고 <code>submit_work_report</code>로 요약합니다.</li><li><strong>크로스 OS 일괄 실행:</strong> 한 번의 지시로 Windows·macOS·Linux 노드에 병렬 실행, 로그 수집, 해시 검증을 수행합니다.</li><li><strong>하드웨어 수준 복구:</strong> <strong>IPMI / iDRAC / iLO</strong> 지원 서버는 AI가 직접 전원·콘솔을 제어하며, 미지원 PC·구형 서버·산업용 PC에는 약 <strong><code>~$15</code> <code>AIKVMbox</code></strong>를 연결해 오프라인·블루스크린에서도 BIOS에 진입합니다.</li><li><strong>장애 대응 매뉴얼 축적:</strong> 복구 경험을 공유 클라우드 문서에 정리해 AI 스킬 색인에 고정하면 반복 장애를 즉시 해결할 수 있습니다.</li></ul>
+<h3 id="s13-3">13.3 1인 워크벤치: 스마트폰 1대 + PC 1대로 전체 제어<a class="heading-anchor" href="#s13-3" aria-label="Link">#</a></h3>
+<ul><li><strong>24/7 중립 셀프호스팅 기반:</strong> 남는 미니 PC, 라즈베리 파이 또는 저렴한 VPS에 직접 호스팅(소스 공개, 개인 무료)해 4계층 정체성·기억·스킬 자산을 직접 소유합니다.</li><li><strong>단일 벤더 종속 탈피:</strong> 18종 네이티브 SDK/ACP, BYOK, 실행 풀을 통해 한도 도달이나 신규 모델 출시 시 즉시 전환합니다.</li><li><strong>자율 작업 쌍 + 모바일 승인:</strong> 긴 작업은 실행+교차 벤더 감사 쌍에게 맡기고, 외출 중에는 스마트폰·iPad·Apple Watch의 <strong><code>ask_question</code></strong>으로 승인합니다. 필요 시 무료 4K 원격 데스크톱(AIDesk)과 근접 잠금 해제로 직접 조작할 수 있습니다.</li></ul>
+<h3 id="s13-4">13.4 다중 문서 대조 및 GitHub / Webhook 개발 자동화<a class="heading-anchor" href="#s13-4" aria-label="Link">#</a></h3>
+<ul><li><strong>다중 문서 교차 검증:</strong> 형식이 다른 Word·Excel·PDF를 비교·통합해 공유 클라우드 문서로 정리하고, 계약서·중요 제안서는 독립된 두 모델이 교차 검토해 위험 페이지와 조항을 짚어줍니다.</li><li><strong>GitHub / Webhook 이벤트 자동화:</strong> PR·Issue·CI 알림·티켓을 <code>/webhook/automation</code> 또는 <code>imcodes send</code>로 전용 정체성 창에 직접 라우팅합니다.</li><li><strong>다중 모델 회의 및 결과물 관리:</strong> <strong>Quick-Collab</strong> 그룹 토론과 투표(<code>quick_collab_vote</code>)로 결론을 내리고, 결과물은 상단 <strong>Deliverables</strong> 바에서 원클릭 확인·다운로드합니다.</li></ul>
+<nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch12"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">12장 · 문제 해결, 보안 및 라이선스</span></a><div></div></nav></section>
       <footer class="guide-footer">
         <span>소스 공개 · 개인 무료 · 100% 셀프 부트스트랩</span>
         <span>
