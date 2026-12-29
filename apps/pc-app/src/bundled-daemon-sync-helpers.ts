@@ -11,6 +11,8 @@ export interface BundledDaemonExecResult {
 export interface BundledDaemonProcessInfo {
   commandLine: string;
   executablePath?: string;
+  startToken?: string;
+  creationTicks?: string;
   creationDate?: string;
 }
 
@@ -559,34 +561,180 @@ export function decideBundledDaemonAction(params: {
   };
 }
 
+export type StartTokenMatchResult = 'ok' | 'no_token' | 'missing_live' | 'mismatch';
+
+/**
+ * Extract canonical decimal ticks string from a `windows:<ticks>` token.
+ */
+export function extractWindowsStartTicks(token: string | null | undefined): string {
+  if (typeof token !== 'string') return '';
+  const match = /^windows:(\d+)$/u.exec(token.trim());
+  return match ? match[1]! : '';
+}
+
+/**
+ * Verify a recorded `daemon.lock.json` `startToken` against the live OS process
+ * identity (matching `src/daemon/daemon-lock-identity.mjs` canonical formats:
+ * `windows:<utc-ticks>` on win32, `ps:<normalized-lstart>` on darwin).
+ * Fails closed on missing live token or any scheme/value mismatch.
+ */
+export function verifyStartTokenMatch(
+  recordedStartToken: string | null,
+  proc: BundledDaemonProcessInfo,
+  platform: NodeJS.Platform,
+): StartTokenMatchResult {
+  const recorded = recordedStartToken?.trim() || '';
+  if (!recorded) return 'no_token';
+
+  let observed = proc.startToken?.trim() || '';
+  if (!observed && platform === 'win32') {
+    const ticks = proc.creationTicks?.trim() || '';
+    if (/^\d+$/u.test(ticks)) {
+      observed = `windows:${ticks}`;
+    }
+  }
+  if (!observed) return 'missing_live';
+  return observed === recorded ? 'ok' : 'mismatch';
+}
+
+/**
+ * Build the PowerShell script used to inspect a live Windows process with exact
+ * `StartTime.ToUniversalTime().Ticks` string (matching daemon-lock-identity.mjs).
+ */
+export function buildWindowsInspectProcessScript(pid: number): string {
+  return [
+    `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue;`,
+    'if ($p) {',
+    `  $ticks = try { (Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString() } catch { '' };`,
+    "  $cd = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') } else { '' };",
+    '  [PSCustomObject]@{ ExecutablePath = $p.ExecutablePath; CommandLine = $p.CommandLine; CreationTicks = $ticks; CreationDate = $cd } | ConvertTo-Json -Compress',
+    '}',
+  ].join(' ');
+}
+
+/**
+ * Build the PowerShell script used to stop a verified Windows bundled daemon
+ * instance (strictly bound to `CreationTicks` or `CreationDate` with zero
+ * missing-timestamp bypass) plus exact `cmd.exe /c` watchdog processes.
+ * Uses single-quoted regex literals so PowerShell parses cleanly with zero `\"`.
+ */
+export function buildWindowsStopDaemonScript(): string {
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue';",
+    '$targetPid = 0; [void][int]::TryParse($env:IMCODES_SYNC_TARGET_PID, [ref]$targetPid);',
+    "$targetTicks = if ($env:IMCODES_SYNC_TARGET_TICKS) { $env:IMCODES_SYNC_TARGET_TICKS.Trim() } else { '' };",
+    "$targetCreated = if ($env:IMCODES_SYNC_TARGET_CREATED) { $env:IMCODES_SYNC_TARGET_CREATED.Trim() } else { '' };",
+    '$wd = $env:IMCODES_SYNC_WATCHDOG_PATH;',
+    "$wdFull = if ($wd) { try { [IO.Path]::GetFullPath($wd) } catch { '' } } else { '' };",
+    '$waitMs = 3000; [void][int]::TryParse($env:IMCODES_SYNC_WAIT_MS, [ref]$waitMs);',
+    'function Test-ExactWatchdogCmd($cl) {',
+    '  if (-not $wdFull -or -not $cl) { return $false }',
+    '  $m = [regex]::Match($cl, \'(?i)(?:^|\\s)/[ck]\\s+(?:"{1,2}([^"]+)"|([^\\s"]+))\');',
+    '  if (-not $m.Success) { return $false }',
+    '  $scriptArg = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value };',
+    '  try { return [IO.Path]::GetFullPath($scriptArg).Equals($wdFull, [StringComparison]::OrdinalIgnoreCase) } catch { return $false }',
+    '}',
+    'function Get-ProcIdentity($procId, $cimProc) {',
+    "  $ticks = try { (Get-Process -Id $procId -ErrorAction Stop).StartTime.ToUniversalTime().Ticks.ToString() } catch { '' };",
+    "  $cd = if ($cimProc -and $cimProc.CreationDate) { $cimProc.CreationDate.ToUniversalTime().ToString('o') } else { '' };",
+    '  return [PSCustomObject]@{ Id = [int]$procId; Ticks = $ticks; Created = $cd }',
+    '}',
+    'function Test-SameIdentity($expected, $actual) {',
+    "  if ($expected.Ticks -ne '') { return ($actual.Ticks -ne '' -and $actual.Ticks -eq $expected.Ticks) }",
+    "  if ($expected.Created -ne '') { return ($actual.Created -ne '' -and $actual.Created -eq $expected.Created) }",
+    '  return $false',
+    '}',
+    'function Get-MatchedDaemonProcs {',
+    '  $list = @();',
+    '  if ($wdFull) {',
+    "    Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" -ErrorAction SilentlyContinue | ForEach-Object {",
+    '      if (Test-ExactWatchdogCmd $_.CommandLine) {',
+    '        $idObj = Get-ProcIdentity $_.ProcessId $_;',
+    "        if ($idObj.Ticks -ne '' -or $idObj.Created -ne '') { $list += $idObj }",
+    '      }',
+    '    }',
+    '  }',
+    "  if ($targetPid -gt 0 -and ($targetTicks -ne '' -or $targetCreated -ne '')) {",
+    '    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$targetPid" -ErrorAction SilentlyContinue;',
+    '    if ($proc) {',
+    '      $idObj = Get-ProcIdentity $proc.ProcessId $proc;',
+    '      $expected = [PSCustomObject]@{ Id = $targetPid; Ticks = $targetTicks; Created = $targetCreated };',
+    '      if (Test-SameIdentity $expected $idObj) { $list += $idObj }',
+    '    }',
+    '  }',
+    '  return $list',
+    '}',
+    '$initial = @(Get-MatchedDaemonProcs);',
+    'foreach ($item in $initial) {',
+    '  $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($item.Id)" -ErrorAction SilentlyContinue;',
+    '  if (-not $cur) { continue }',
+    '  $curId = Get-ProcIdentity $cur.ProcessId $cur;',
+    '  if (Test-SameIdentity $item $curId) {',
+    '    Stop-Process -Id $item.Id -Force -ErrorAction SilentlyContinue',
+    '  }',
+    '}',
+    '$deadline = (Get-Date).AddMilliseconds($waitMs);',
+    '$remaining = @(Get-MatchedDaemonProcs);',
+    'while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 150; $remaining = @(Get-MatchedDaemonProcs) }',
+    "if ($remaining.Count -gt 0) { Write-Output 'STILL_RUNNING=1'; exit 2 }",
+    "Write-Output 'STOPPED_CLEAN=1'",
+  ].join(' ');
+}
+
 export function tryAcquireLockDir(params: {
   lockDirPath: string;
   token: string;
   mkdir: (d: string, opts?: { recursive?: boolean }) => void;
   rmdir: (d: string) => void;
   write: (f: string, data: string | Buffer, enc?: 'utf8', mode?: number) => void;
+  rename: (oldPath: string, newPath: string) => void;
+  rm: (target: string, opts?: { recursive?: boolean; force?: boolean }) => void;
   joinFn: (...parts: string[]) => string;
 }): AcquireLockResult {
+  // Stage the complete owner record outside the lock directory FIRST so a
+  // zero-byte or partial write failure never leaves a non-empty blocking lock dir.
+  const tmpOwnerPath = `${params.lockDirPath}.owner-${params.token}.tmp`;
+  const payload = JSON.stringify({ token: params.token, pid: process.pid, owner: 'pc-app-bundled-daemon-sync' });
   try {
-    params.mkdir(params.lockDirPath, { recursive: false });
+    params.write(tmpOwnerPath, payload, 'utf8');
   } catch {
-    return 'busy';
-  }
-  try {
-    params.write(
-      params.joinFn(params.lockDirPath, LOCK_OWNER_FILE_NAME),
-      JSON.stringify({ token: params.token, pid: process.pid, owner: 'pc-app-bundled-daemon-sync' }),
-      'utf8',
-    );
-  } catch {
-    // Roll back ONLY the empty directory we just created (non-recursive rmdir fails safely if non-empty).
     try {
-      params.rmdir(params.lockDirPath);
+      params.rm(tmpOwnerPath, { force: true });
     } catch {
-      // Never force-remove a directory that may have been populated by another holder.
+      // Best-effort cleanup of our own unique temp file only.
     }
     return 'owner_write_failed';
   }
+
+  try {
+    params.mkdir(params.lockDirPath, { recursive: false });
+  } catch {
+    try {
+      params.rm(tmpOwnerPath, { force: true });
+    } catch {
+      // Best-effort cleanup of our own unique temp file only.
+    }
+    return 'busy';
+  }
+
+  try {
+    params.rename(tmpOwnerPath, params.joinFn(params.lockDirPath, LOCK_OWNER_FILE_NAME));
+  } catch {
+    try {
+      params.rm(tmpOwnerPath, { force: true });
+    } catch {
+      // Best-effort cleanup of our own unique temp file only.
+    }
+    // owner.json was never moved inside lockDirPath; non-recursive rmdir removes
+    // it ONLY if still empty (preserves any concurrent replacement lock dir).
+    try {
+      params.rmdir(params.lockDirPath);
+    } catch {
+      // Never force-remove a non-empty directory.
+    }
+    return 'owner_write_failed';
+  }
+
   return 'acquired';
 }
 

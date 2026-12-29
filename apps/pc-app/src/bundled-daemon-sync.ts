@@ -11,11 +11,14 @@ import {
 import { compareImcodesVersions } from './shared-imcodes-version.js';
 import { replacePlistProgramArguments } from './shared-macos-daemon-launch.js';
 import {
+  buildWindowsInspectProcessScript,
+  buildWindowsStopDaemonScript,
   classifyDaemonLaunchTarget,
   classifyLiveProcess,
   decideBundledDaemonAction,
   encodeBundledVbsUtf16,
   ensurePlistPathEnv,
+  extractWindowsStartTicks,
   extractWindowsWatchdogLaunchTargets,
   isLaunchctlNotLoaded,
   isTargetInsideCurrentBundle,
@@ -31,6 +34,7 @@ import {
   restoreBinaryFile,
   sameNormalizedDir,
   tryAcquireLockDir,
+  verifyStartTokenMatch,
   type BundledDaemonExecResult,
   type BundledDaemonProcessInfo,
   type DaemonRuntimeMeta,
@@ -230,7 +234,11 @@ async function defaultConfirmDaemonStarted(params: {
 
     if (!nextMeta.pidConflict && nextMeta.pid !== null && versionOk && instanceAdvanced && params.isPidAlive(nextMeta.pid)) {
       const proc = await params.inspectProcess(nextMeta.pid);
-      if (proc && classifyLiveProcess(proc, params.imcodesHome, params.resourcesPath) === 'owned') {
+      if (
+        proc
+        && classifyLiveProcess(proc, params.imcodesHome, params.resourcesPath) === 'owned'
+        && ['ok', 'no_token'].includes(verifyStartTokenMatch(nextMeta.startToken, proc, params.platform))
+      ) {
         return true;
       }
     }
@@ -241,7 +249,12 @@ async function defaultConfirmDaemonStarted(params: {
         const loaded = parseLaunchctlPrint(printRes.stdout);
         if (loaded.pid && params.isPidAlive(loaded.pid) && (!nextMeta.version || versionOk)) {
           const proc = await params.inspectProcess(loaded.pid);
-          if (proc && classifyLiveProcess(proc, params.imcodesHome, params.resourcesPath) === 'owned' && (instanceAdvanced || loaded.pid !== params.previousMeta.pid)) {
+          if (
+            proc
+            && classifyLiveProcess(proc, params.imcodesHome, params.resourcesPath) === 'owned'
+            && ['ok', 'no_token'].includes(verifyStartTokenMatch(nextMeta.startToken, proc, params.platform))
+            && (instanceAdvanced || loaded.pid !== params.previousMeta.pid)
+          ) {
             return true;
           }
         }
@@ -264,7 +277,18 @@ async function defaultInspectProcess(
     const res = await exec('ps', ['-p', String(pid), '-o', 'command='], { timeoutMs });
     if (res.status !== 0) return null;
     const commandLine = res.stdout.trim();
-    return commandLine ? { commandLine } : null;
+    if (!commandLine) return null;
+    let startToken: string | undefined;
+    const stateRes = await exec('ps', ['-p', String(pid), '-o', 'state=', '-o', 'lstart='], { timeoutMs });
+    if (stateRes.status === 0) {
+      const trimmed = stateRes.stdout.trim();
+      const boundary = trimmed.search(/\s/u);
+      if (boundary > 0) {
+        const started = trimmed.slice(boundary + 1).trim().replace(/\s+/gu, ' ');
+        if (started) startToken = `ps:${started}`;
+      }
+    }
+    return { commandLine, startToken };
   }
   if (platform === 'win32') {
     const res = await exec(
@@ -275,7 +299,7 @@ async function defaultInspectProcess(
         '-ExecutionPolicy',
         'Bypass',
         '-Command',
-        `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p) { [PSCustomObject]@{ ExecutablePath = $p.ExecutablePath; CommandLine = $p.CommandLine; CreationDate = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') } else { '' } } | ConvertTo-Json -Compress }`,
+        buildWindowsInspectProcessScript(pid),
       ],
       { timeoutMs },
     );
@@ -284,15 +308,20 @@ async function defaultInspectProcess(
       const parsed = JSON.parse(res.stdout.trim()) as {
         ExecutablePath?: unknown;
         CommandLine?: unknown;
+        CreationTicks?: unknown;
         CreationDate?: unknown;
       };
       const commandLine = typeof parsed.CommandLine === 'string' ? parsed.CommandLine.trim() : '';
       const executablePath = typeof parsed.ExecutablePath === 'string' ? parsed.ExecutablePath.trim() : undefined;
+      const creationTicks = typeof parsed.CreationTicks === 'string' && /^\d+$/u.test(parsed.CreationTicks.trim())
+        ? parsed.CreationTicks.trim()
+        : undefined;
       const creationDate = typeof parsed.CreationDate === 'string' && parsed.CreationDate.trim()
         ? parsed.CreationDate.trim()
         : undefined;
+      const startToken = creationTicks ? `windows:${creationTicks}` : undefined;
       if (!commandLine && !executablePath) return null;
-      return { commandLine, executablePath, creationDate };
+      return { commandLine, executablePath, startToken, creationTicks, creationDate };
     } catch {
       return null;
     }
@@ -521,6 +550,10 @@ async function runReconcileBundledDaemon(
         return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'live_process_foreign' };
       }
       if (cls === 'owned') {
+        const tokenCheck = verifyStartTokenMatch(meta.startToken, proc, 'darwin');
+        if (tokenCheck === 'missing_live' || tokenCheck === 'mismatch') {
+          return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'live_process_identity_mismatch' };
+        }
         isAlive = true;
         liveProcessVerified = true;
       }
@@ -564,6 +597,8 @@ async function runReconcileBundledDaemon(
       mkdir: ensureDir,
       rmdir: removeEmptyDir,
       write,
+      rename,
+      rm: remove,
       joinFn: p.join,
     });
     if (acquireRes === 'busy') {
@@ -788,6 +823,7 @@ async function runReconcileBundledDaemon(
   let isAlive = false;
   let liveProcessVerified = false;
   let verifiedDaemonPid: number | null = null;
+  let verifiedDaemonTicks = '';
   let verifiedDaemonCreated = '';
   if (rawPidAlive && meta.pid !== null) {
     const proc = await inspectProcess(meta.pid);
@@ -799,10 +835,17 @@ async function runReconcileBundledDaemon(
       return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'live_process_foreign' };
     }
     if (cls === 'owned') {
+      const tokenCheck = verifyStartTokenMatch(meta.startToken, proc, 'win32');
+      if (tokenCheck === 'missing_live' || tokenCheck === 'mismatch') {
+        return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'live_process_identity_mismatch' };
+      }
       isAlive = true;
       liveProcessVerified = true;
       verifiedDaemonPid = meta.pid;
-      verifiedDaemonCreated = proc.creationDate ?? '';
+      verifiedDaemonTicks = proc.creationTicks?.trim()
+        || extractWindowsStartTicks(proc.startToken)
+        || extractWindowsStartTicks(meta.startToken);
+      verifiedDaemonCreated = proc.creationDate?.trim() ?? '';
     }
   }
 
@@ -846,6 +889,8 @@ async function runReconcileBundledDaemon(
     mkdir: ensureDir,
     rmdir: removeEmptyDir,
     write,
+    rename,
+    rm: remove,
     joinFn: p.join,
   });
   if (winAcquireRes === 'busy') {
@@ -875,12 +920,21 @@ async function runReconcileBundledDaemon(
       }
     }
 
-    // Stop ONLY the verified instance PID (bound to its CreationDate so PID reuse cannot hit another process),
+    // Stop ONLY the verified instance PID (bound to exact CreationTicks / CreationDate so PID reuse cannot hit another process),
     // plus cmd.exe processes whose parsed /c or /k target path equals exact watchdogPath (never `.bak` or substring).
+    if (verifiedDaemonPid !== null && !verifiedDaemonTicks && !verifiedDaemonCreated) {
+      return {
+        action: 'skipped_non_bundled',
+        bundledVersion: bundled.version,
+        runningVersion: decision.effectiveVersion,
+        detail: 'live_process_identity_unavailable',
+      };
+    }
     if (verifiedDaemonPid !== null || decision.shouldRewriteLauncher) {
       const stopEnv: NodeJS.ProcessEnv = {
         ...env,
         IMCODES_SYNC_TARGET_PID: verifiedDaemonPid !== null ? String(verifiedDaemonPid) : '0',
+        IMCODES_SYNC_TARGET_TICKS: verifiedDaemonTicks,
         IMCODES_SYNC_TARGET_CREATED: verifiedDaemonCreated,
         IMCODES_SYNC_WATCHDOG_PATH: decision.shouldRewriteLauncher ? watchdogPath : '',
         IMCODES_SYNC_WAIT_MS: String(stopWaitMs),
@@ -893,56 +947,7 @@ async function runReconcileBundledDaemon(
           '-ExecutionPolicy',
           'Bypass',
           '-Command',
-          [
-            '$ErrorActionPreference = "SilentlyContinue";',
-            '$targetPid = 0; [void][int]::TryParse($env:IMCODES_SYNC_TARGET_PID, [ref]$targetPid);',
-            '$targetCreated = $env:IMCODES_SYNC_TARGET_CREATED;',
-            '$wd = $env:IMCODES_SYNC_WATCHDOG_PATH;',
-            '$wdFull = if ($wd) { try { [IO.Path]::GetFullPath($wd) } catch { "" } } else { "" };',
-            '$waitMs = 3000; [void][int]::TryParse($env:IMCODES_SYNC_WAIT_MS, [ref]$waitMs);',
-            'function Test-ExactWatchdogCmd($cl) {',
-            '  if (-not $wdFull -or -not $cl) { return $false }',
-            '  $m = [regex]::Match($cl, "(?i)(?:^|\\s)/[ck]\\s+(?:\\"([^\\"]+)\\"|([^\\s\\"]+))");',
-            '  if (-not $m.Success) { return $false }',
-            '  $scriptArg = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value };',
-            '  try { return [IO.Path]::GetFullPath($scriptArg).Equals($wdFull, [StringComparison]::OrdinalIgnoreCase) } catch { return $false }',
-            '}',
-            'function Get-MatchedDaemonProcs {',
-            '  $list = @();',
-            '  if ($wdFull) {',
-            '    Get-CimInstance Win32_Process -Filter "Name=\'cmd.exe\'" -ErrorAction SilentlyContinue | ForEach-Object {',
-            '      if (Test-ExactWatchdogCmd $_.CommandLine) {',
-            '        $cd = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString("o") } else { "" };',
-            '        $list += [PSCustomObject]@{ Id = [int]$_.ProcessId; Created = $cd }',
-            '      }',
-            '    }',
-            '  }',
-            '  if ($targetPid -gt 0) {',
-            '    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$targetPid" -ErrorAction SilentlyContinue;',
-            '    if ($proc) {',
-            '      $cd = if ($proc.CreationDate) { $proc.CreationDate.ToUniversalTime().ToString("o") } else { "" };',
-            '      if (-not $targetCreated -or $cd -eq $targetCreated) {',
-            '        $list += [PSCustomObject]@{ Id = [int]$proc.ProcessId; Created = $cd }',
-            '      }',
-            '    }',
-            '  }',
-            '  return $list',
-            '}',
-            '$initial = @(Get-MatchedDaemonProcs);',
-            'foreach ($item in $initial) {',
-            '  $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($item.Id)" -ErrorAction SilentlyContinue;',
-            '  if (-not $cur) { continue }',
-            '  $curCd = if ($cur.CreationDate) { $cur.CreationDate.ToUniversalTime().ToString("o") } else { "" };',
-            '  if (-not $item.Created -or $curCd -eq $item.Created) {',
-            '    Stop-Process -Id $item.Id -Force -ErrorAction SilentlyContinue',
-            '  }',
-            '}',
-            '$deadline = (Get-Date).AddMilliseconds($waitMs);',
-            '$remaining = @(Get-MatchedDaemonProcs);',
-            'while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 150; $remaining = @(Get-MatchedDaemonProcs) }',
-            'if ($remaining.Count -gt 0) { Write-Output "STILL_RUNNING=1"; exit 2 }',
-            'Write-Output "STOPPED_CLEAN=1"',
-          ].join(' '),
+          buildWindowsStopDaemonScript(),
         ],
         { timeoutMs, env: stopEnv },
       );

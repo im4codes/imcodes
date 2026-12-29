@@ -7,6 +7,64 @@ import {
   reconcileBundledDaemonOnStartup,
   type BundledDaemonExecResult,
 } from '../src/bundled-daemon-sync.js';
+import {
+  buildWindowsInspectProcessScript,
+  buildWindowsStopDaemonScript,
+} from '../src/bundled-daemon-sync-helpers.js';
+
+/**
+ * Strict PowerShell lexical/quote/delimiter validator (catches backslash-escaped
+ * quotes like `\"` inside double-quoted strings, which PowerShell treats as a
+ * literal closing quote instead of an escape!).
+ */
+function assertValidPowerShellSyntax(script: string): void {
+  const stack: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < script.length; i += 1) {
+    const ch = script[i]!;
+    if (inSingle) {
+      if (ch === "'") {
+        if (script[i + 1] === "'") {
+          i += 1; // PowerShell escaped single quote ''
+        } else {
+          inSingle = false;
+        }
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '`') {
+        i += 1; // PowerShell backtick escape
+        continue;
+      }
+      if (ch === '\\' && script[i + 1] === '"') {
+        throw new Error(`Invalid backslash-escaped quote inside PowerShell double-quoted string at index ${i}: ${script.slice(Math.max(0, i - 25), i + 25)}`);
+      }
+      if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === '(' || ch === '{' || ch === '[') {
+      stack.push(ch);
+    } else if (ch === ')' || ch === '}' || ch === ']') {
+      const expected = ch === ')' ? '(' : ch === '}' ? '{' : '[';
+      const top = stack.pop();
+      if (top !== expected) {
+        throw new Error(`Mismatched PowerShell delimiter '${ch}' at index ${i} (expected match for '${top ?? 'none'}')`);
+      }
+    }
+  }
+  if (inSingle) throw new Error('Unclosed PowerShell single-quoted string');
+  if (inDouble) throw new Error('Unclosed PowerShell double-quoted string');
+  if (stack.length > 0) throw new Error(`Unclosed PowerShell delimiter(s): ${stack.join(', ')}`);
+}
 
 function createMemoryFs(initialFiles: Record<string, string | Buffer>) {
   const files = new Map<string, string | Buffer>(
@@ -216,7 +274,8 @@ describe('bundled-daemon-sync', () => {
       { file: 'launchctl', args: ['print', 'gui/501/imcodes.daemon'] },
       { file: 'launchctl', args: ['kickstart', '-k', 'gui/501/imcodes.daemon'] },
     ]);
-    expect(fs.written.every((w) => w.path.endsWith('/owner.json'))).toBe(true);
+    expect(fs.written.every((w) => w.path.includes('.owner-') && w.path.endsWith('.tmp'))).toBe(true);
+    expect([...fs.files.keys()].some((k) => k.includes('.owner-'))).toBe(false);
     expect(fs.files.has(`${MAC_IMCODES_HOME}/daemon-runtime-upgrade.lock.d`)).toBe(false);
     expect(onStateChanged).toHaveBeenCalledTimes(1);
   });
@@ -592,7 +651,11 @@ describe('bundled-daemon-sync', () => {
       imcodesHome: WIN_IMCODES_HOME,
       ...fs1,
       isPidAlive: () => true,
-      inspectProcess: () => ({ executablePath: oldNode, commandLine: `"${oldNode}" "${oldEntry}" start --foreground` }),
+      inspectProcess: () => ({
+        executablePath: oldNode,
+        commandLine: `"${oldNode}" "${oldEntry}" start --foreground`,
+        creationTicks: '638712864000000001',
+      }),
       exec: stuckMock.exec,
     });
     expect(stuckRes).toEqual({
@@ -967,7 +1030,11 @@ describe('bundled-daemon-sync', () => {
       imcodesHome: WIN_IMCODES_HOME,
       ...fs2,
       isPidAlive: () => true,
-      inspectProcess: () => ({ executablePath: WIN_NODE, commandLine: `"${WIN_NODE}" "${WIN_ENTRY}" start --foreground` }),
+      inspectProcess: () => ({
+        executablePath: WIN_NODE,
+        commandLine: `"${WIN_NODE}" "${WIN_ENTRY}" start --foreground`,
+        creationTicks: '638712864000000001',
+      }),
       confirmStarted: async () => false,
       exec: okMock.exec,
     });
@@ -1044,14 +1111,19 @@ describe('bundled-daemon-sync', () => {
           );
           fsDelayed.files.set(
             `${WIN_IMCODES_HOME}\\daemon.lock.json`,
-            JSON.stringify({ pid: 9002, startToken: 'tok-2' }),
+            JSON.stringify({ pid: 9002, startToken: 'windows:638712864000000002' }),
           );
         }
       },
       ...fsDelayed,
       isPidAlive: (pid) => pid === 9002,
       inspectProcess: (pid) => pid === 9002
-        ? { executablePath: WIN_NODE, commandLine: `"${WIN_NODE}" "${WIN_ENTRY}" start --foreground` }
+        ? {
+          executablePath: WIN_NODE,
+          commandLine: `"${WIN_NODE}" "${WIN_ENTRY}" start --foreground`,
+          creationTicks: '638712864000000002',
+          startToken: 'windows:638712864000000002',
+        }
         : null,
       exec: delayedMock.exec,
     });
@@ -1110,7 +1182,7 @@ describe('bundled-daemon-sync', () => {
     let failOwnerWrite = true;
     const enospcMock = createWindowsMockExec({ taskStatus: 'owned', schtasksStatus: 0 });
     const enospcWrite = (filePath: string, data: string | Buffer) => {
-      if (failOwnerWrite && filePath.endsWith('owner.json')) {
+      if (failOwnerWrite && (filePath.endsWith('owner.json') || filePath.includes('.owner-'))) {
         throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
       }
       enospcFs.writeFileSync(filePath, data);
@@ -1150,5 +1222,303 @@ describe('bundled-daemon-sync', () => {
     });
     expect(retryRes.action).toBe('restarted');
     expect(enospcFs.files.has(lockDir)).toBe(false);
+  });
+
+  it('generates syntactically valid PowerShell scripts and matches exact cmd /c watchdog paths (spaces, nested quotes, .bak rejected)', async () => {
+    const stopScript = buildWindowsStopDaemonScript();
+    const inspectScript = buildWindowsInspectProcessScript(9001);
+    assertValidPowerShellSyntax(stopScript);
+    assertValidPowerShellSyntax(inspectScript);
+
+    // Capture the real Scheduled Task ownership PowerShell command too.
+    const capturedCommands: string[] = [];
+    const fs = createMemoryFs({
+      [`${WIN_IMCODES_HOME}\\server.json`]: '{}',
+      [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9001, version: '2026.12.12000' }),
+      [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [WIN_NODE]: 'exe',
+      [WIN_ENTRY]: 'js',
+      [WIN_WATCHDOG]: `@echo off\r\ncall "${WIN_NODE}" "${WIN_ENTRY}" start --foreground\r\n`,
+      [WIN_VBS]: 'vbs',
+    });
+    await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...fs,
+      isPidAlive: () => false,
+      confirmStarted: async () => true,
+      exec: async (file, args) => {
+        if (file === 'powershell.exe') {
+          const cmdIdx = args.indexOf('-Command');
+          if (cmdIdx >= 0 && args[cmdIdx + 1]) capturedCommands.push(args[cmdIdx + 1]!);
+          return { status: 0, stdout: '{"status":"owned"}\n', stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(capturedCommands.length).toBeGreaterThan(0);
+    for (const cmd of capturedCommands) assertValidPowerShellSyntax(cmd);
+
+    // Extract the EXACT regex literal from Test-ExactWatchdogCmd and verify path parsing cases.
+    const regexMatch = /\[regex\]::Match\(\$cl, '([^']+)'\)/u.exec(stopScript);
+    expect(regexMatch).not.toBeNull();
+    const pattern = regexMatch![1]!.replace(/^\(\?i\)/u, '');
+    const exactMatcher = new RegExp(pattern, 'i');
+    const targetWd = 'C:\\Users\\Alice Bob\\.imcodes\\watchdog.cmd';
+    const matchWatchdog = (cl: string): boolean => {
+      const m = exactMatcher.exec(cl);
+      if (!m) return false;
+      const arg = m[1] || m[2] || '';
+      return path.win32.resolve(arg).toLowerCase() === path.win32.resolve(targetWd).toLowerCase();
+    };
+    expect(matchWatchdog(`cmd.exe /c "${targetWd}"`)).toBe(true);
+    expect(matchWatchdog(`cmd.exe /k ""${targetWd}" --flag"`)).toBe(true);
+    expect(matchWatchdog('cmd.exe /c C:\\Users\\Alice\\.imcodes\\watchdog.cmd')).toBe(false);
+    expect(matchWatchdog('C:\\Windows\\System32\\cmd.exe /c C:\\Users\\Alice\\.imcodes\\watchdog.cmd')).toBe(false);
+    const simpleTargetWd = 'C:\\Users\\Alice\\.imcodes\\watchdog.cmd';
+    const matchSimple = (cl: string): boolean => {
+      const m = exactMatcher.exec(cl);
+      if (!m) return false;
+      const arg = m[1] || m[2] || '';
+      return path.win32.resolve(arg).toLowerCase() === path.win32.resolve(simpleTargetWd).toLowerCase();
+    };
+    expect(matchSimple(`cmd.exe /c ${simpleTargetWd}`)).toBe(true);
+    expect(matchWatchdog(`cmd.exe /c "${targetWd}.bak"`)).toBe(false);
+    expect(matchWatchdog(`cmd.exe /c "C:\\Users\\Alice Bob\\.imcodes\\other.cmd" "${targetWd}"`)).toBe(false);
+    expect(stopScript).not.toContain('-not $targetCreated');
+    expect(stopScript).not.toContain('-not $item.Created');
+    expect(stopScript).toContain('Test-SameIdentity');
+  });
+
+  it('verifies daemon.lock.json startToken against live process ticks on Windows and lstart on macOS before stopping', async () => {
+    const oldNode = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\node.exe`;
+    const oldEntry = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\package\\dist\\src\\index.js`;
+    const oldPkg = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\package\\package.json`;
+    const makeWinFs = () => createMemoryFs({
+      [`${WIN_IMCODES_HOME}\\server.json`]: '{}',
+      [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9999, version: '2026.12.11000' }),
+      [`${WIN_IMCODES_HOME}\\daemon.lock.json`]: JSON.stringify({ pid: 9999, startToken: 'windows:638712864000000000' }),
+      [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [WIN_NODE]: 'exe',
+      [WIN_ENTRY]: 'js',
+      [oldNode]: 'old',
+      [oldEntry]: 'old',
+      [oldPkg]: JSON.stringify({ version: '2026.12.11000' }),
+      [WIN_WATCHDOG]: `@echo off\r\ncall "${oldNode}" "${oldEntry}" start --foreground\r\n`,
+      [WIN_VBS]: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('ok', 'utf16le')]),
+    });
+
+    // 1. Same PID 9999, different startToken ticks -> MUST abort with zero stop!
+    const mismatchFs = makeWinFs();
+    const mismatchMock = createWindowsMockExec({ taskStatus: 'owned' });
+    const mismatchRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...mismatchFs,
+      isPidAlive: () => true,
+      inspectProcess: () => ({
+        executablePath: oldNode,
+        commandLine: `"${oldNode}" "${oldEntry}" start --foreground`,
+        creationTicks: '638712864009999999',
+        creationDate: '2026-12-29T18:00:00.0000000Z',
+      }),
+      exec: mismatchMock.exec,
+    });
+    expect(mismatchRes).toEqual({
+      action: 'skipped_non_bundled',
+      bundledVersion: '2026.12.12000',
+      detail: 'live_process_identity_mismatch',
+    });
+    expect(mismatchMock.calls.some((c) => c.args.join(' ').includes('Get-MatchedDaemonProcs'))).toBe(false);
+
+    // 2. Same PID 9999, missing live CreationTicks (only ISO CreationDate) -> MUST fail closed with zero stop!
+    const missingTicksFs = makeWinFs();
+    const missingTicksMock = createWindowsMockExec({ taskStatus: 'owned' });
+    const missingTicksRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...missingTicksFs,
+      isPidAlive: () => true,
+      inspectProcess: () => ({
+        executablePath: oldNode,
+        commandLine: `"${oldNode}" "${oldEntry}" start --foreground`,
+        creationDate: '2026-12-29T18:00:00.0000000Z',
+      }),
+      exec: missingTicksMock.exec,
+    });
+    expect(missingTicksRes).toEqual({
+      action: 'skipped_non_bundled',
+      bundledVersion: '2026.12.12000',
+      detail: 'live_process_identity_mismatch',
+    });
+    expect(missingTicksMock.calls.some((c) => c.args.join(' ').includes('Get-MatchedDaemonProcs'))).toBe(false);
+
+    // 3. Same PID 9999, matching startToken ticks -> proceeds and passes exact IMCODES_SYNC_TARGET_TICKS!
+    const matchFs = makeWinFs();
+    const matchMock = createWindowsMockExec({ taskStatus: 'owned' });
+    const matchRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...matchFs,
+      isPidAlive: () => true,
+      inspectProcess: () => ({
+        executablePath: oldNode,
+        commandLine: `"${oldNode}" "${oldEntry}" start --foreground`,
+        creationTicks: '638712864000000000',
+        startToken: 'windows:638712864000000000',
+      }),
+      confirmStarted: async () => true,
+      exec: matchMock.exec,
+    });
+    expect(matchRes.action).toBe('refreshed_and_restarted');
+    const stopCall = matchMock.calls.find((c) => c.args.join(' ').includes('Get-MatchedDaemonProcs'));
+    expect(stopCall?.env?.IMCODES_SYNC_TARGET_TICKS).toBe('638712864000000000');
+
+    // 4. macOS same PID, different ps lstart token -> MUST fail closed with zero bootout!
+    const macFs = createMemoryFs({
+      [`${MAC_IMCODES_HOME}/server.json`]: '{}',
+      [`${MAC_IMCODES_HOME}/daemon-runtime.json`]: JSON.stringify({ pid: 4321, version: '2026.12.11000' }),
+      [`${MAC_IMCODES_HOME}/daemon.lock.json`]: JSON.stringify({ pid: 4321, startToken: 'ps:Tue Dec 29 18:00:00 2026' }),
+      [MAC_PLIST]: makeMacPlist([MAC_NODE, MAC_BOOTSTRAP, 'start', '--foreground']),
+      [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [MAC_NODE]: 'bin',
+      [MAC_ENTRY]: 'js',
+      [MAC_BOOTSTRAP]: 'mjs',
+    });
+    const macCalls: string[] = [];
+    const macRes = await reconcileBundledDaemonOnStartup({
+      platform: 'darwin',
+      resourcesPath: MAC_RESOURCES,
+      homeDir: MAC_HOME,
+      imcodesHome: MAC_IMCODES_HOME,
+      plistPath: MAC_PLIST,
+      uid: 501,
+      ...macFs,
+      isPidAlive: () => true,
+      inspectProcess: () => ({
+        commandLine: `${MAC_NODE} ${MAC_BOOTSTRAP} start --foreground`,
+        startToken: 'ps:Tue Dec 29 19:00:00 2026',
+      }),
+      exec: async (file, args) => {
+        macCalls.push(`${file} ${args.join(' ')}`);
+        if (file === 'launchctl' && args[0] === 'print') {
+          return { status: 0, stdout: `path = ${MAC_PLIST}\nprogram = ${MAC_NODE}\n`, stderr: '' };
+        }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    expect(macRes).toEqual({
+      action: 'skipped_non_bundled',
+      bundledVersion: '2026.12.12000',
+      detail: 'live_process_identity_mismatch',
+    });
+    expect(macCalls.some((c) => c.includes('bootout') || c.includes('kickstart'))).toBe(false);
+  });
+
+  it('stages owner.json outside lock dir so zero-byte/partial write or rename failure never leaves a blocking lock dir', async () => {
+    const lockDir = `${WIN_IMCODES_HOME}\\daemon-runtime-upgrade.lock.d`;
+    const makeBaseFs = () => createMemoryFs({
+      [`${WIN_IMCODES_HOME}\\server.json`]: '{}',
+      [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9001, version: '2026.12.11000' }),
+      [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [WIN_NODE]: 'exe',
+      [WIN_ENTRY]: 'js',
+      [WIN_WATCHDOG]: `@echo off\r\ncall "${WIN_NODE}" "${WIN_ENTRY}" start --foreground\r\n`,
+      [WIN_VBS]: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('ok', 'utf16le')]),
+    });
+
+    // 1. Real-world zero-byte creation followed by ENOSPC -> no lockDir created, no .tmp leftover, next retry succeeds!
+    const zeroByteFs = makeBaseFs();
+    const zeroMock = createWindowsMockExec({ taskStatus: 'owned', schtasksStatus: 0 });
+    let failMode: 'zero' | 'partial' | 'none' = 'zero';
+    const faultWrite = (filePath: string, data: string | Buffer) => {
+      if (filePath.includes('.owner-') && failMode === 'zero') {
+        zeroByteFs.files.set(filePath, Buffer.alloc(0));
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      }
+      if (filePath.includes('.owner-') && failMode === 'partial') {
+        zeroByteFs.files.set(filePath, String(data).slice(0, 12));
+        throw Object.assign(new Error('EIO'), { code: 'EIO' });
+      }
+      zeroByteFs.writeFileSync(filePath, data);
+    };
+    const zeroRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...zeroByteFs,
+      writeFileSync: faultWrite,
+      isPidAlive: () => false,
+      exec: zeroMock.exec,
+    });
+    expect(zeroRes.detail).toBe('upgrade_lock_owner_write_failed');
+    expect(zeroByteFs.files.has(lockDir)).toBe(false);
+    expect([...zeroByteFs.files.keys()].some((k) => k.includes('.owner-'))).toBe(false);
+
+    // 2. Partial write -> cleaned up, no lockDir created!
+    failMode = 'partial';
+    const partialRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...zeroByteFs,
+      writeFileSync: faultWrite,
+      isPidAlive: () => false,
+      exec: zeroMock.exec,
+    });
+    expect(partialRes.detail).toBe('upgrade_lock_owner_write_failed');
+    expect(zeroByteFs.files.has(lockDir)).toBe(false);
+    expect([...zeroByteFs.files.keys()].some((k) => k.includes('.owner-'))).toBe(false);
+
+    // 3. Recovery retry succeeds!
+    failMode = 'none';
+    const okRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...zeroByteFs,
+      writeFileSync: faultWrite,
+      isPidAlive: () => false,
+      confirmStarted: async () => true,
+      exec: zeroMock.exec,
+    });
+    expect(okRes.action).toBe('restarted');
+    expect(zeroByteFs.files.has(lockDir)).toBe(false);
+
+    // 4. renameSync fails after another holder populated a replacement lock dir -> MUST NOT recursively delete their lock!
+    const raceFs = makeBaseFs();
+    const raceMock = createWindowsMockExec({ taskStatus: 'owned', schtasksStatus: 0 });
+    const otherOwnerKey = `${lockDir}\\owner.json`;
+    const raceRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...raceFs,
+      renameSync: (oldPath, newPath) => {
+        if (oldPath.includes('.owner-')) {
+          raceFs.files.set(otherOwnerKey, JSON.stringify({ token: 'other-holder' }));
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        }
+        raceFs.renameSync(oldPath, newPath);
+      },
+      isPidAlive: () => false,
+      exec: raceMock.exec,
+    });
+    expect(raceRes.detail).toBe('upgrade_lock_owner_write_failed');
+    expect(raceFs.files.has(lockDir)).toBe(true);
+    expect(raceFs.files.get(otherOwnerKey)).toBe(JSON.stringify({ token: 'other-holder' }));
+    expect([...raceFs.files.keys()].some((k) => k.includes('.owner-'))).toBe(false);
   });
 });
