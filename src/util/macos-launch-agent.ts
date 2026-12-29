@@ -119,13 +119,26 @@ function isManagedMacosLaunchAgentXml(
   if (!args || args.length < 2) return false;
   const configuredProgram = extractPlistStringValue(uncommented, 'Program');
   if (configuredProgram && configuredProgram !== args[0]) return false;
-  // Standalone/SEA daemon binary form: [/<abs>/imcodes, 'start', ..., '--foreground']
-  const isStandaloneExec = isAbsolute(args[0]!)
-    && /^imcodes$/u.test(basename(args[0]!))
-    && (expectedExecutable
-      ? realOrSelf(args[0]!) === realOrSelf(expectedExecutable)
-      : readHead(args[0]!) !== '#!');
-  if (isStandaloneExec && args[1] === 'start' && args.includes('--foreground')) return true;
+
+  if (expectedExecutable) {
+    // Migration mode: strictly match the currently running executable (standalone binary or Node).
+    // Never accept another installation's plist when migrating a specific executable.
+    const expectedReal = realOrSelf(expectedExecutable);
+    const arg0Real = realOrSelf(args[0]!);
+    if (arg0Real !== expectedReal) return false;
+    if (isAbsolute(args[0]!) && /^imcodes$/u.test(basename(args[0]!))) {
+      return args[1] === 'start' && args.includes('--foreground');
+    }
+    if (args.length < 3) return false;
+    const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
+    const target = realOrSelf(args[1]!);
+    if (!node || !/\/(?:imcodes|daemon-runtime\/(?:current|releases\/[^/]+)\/package)\/(?:dist\/src\/index\.js|bin\/imcodes-launch\.(?:mjs|sh))$/.test(target)) {
+      return false;
+    }
+    return args[2] === 'start' && args.includes('--foreground');
+  }
+
+  // Non-migration callers keep exact original recognition scope (no standalone binary branch).
   if (args.length < 3) return false;
   const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
   const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';

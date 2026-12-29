@@ -76,6 +76,7 @@ import {
   acquireRuntimeUpgradeLock,
   cancelHandoffRuntimeUpgradeLock,
   claimHandoffRuntimeUpgradeLock,
+  extractSystemdExecStart,
   extractWindowsTaskExec,
   isManagedSystemdUnitContent,
   markRuntimeUpgradeHandoffUncertain,
@@ -1280,6 +1281,13 @@ function buildServiceLaunchConfig(input: {
           const text = readFileSync(systemdUnitPath, 'utf8');
           if (!isManagedSystemdUnitContent(text)) {
             alignmentBlockedReason = `Existing systemd unit ${systemdUnitPath} could not be verified as an IM.codes daemon unit`;
+          } else if (input.expectedLegacyExecutable) {
+            const parsedExec = extractSystemdExecStart(text);
+            const expectedReal = safeRealpath(input.expectedLegacyExecutable);
+            const unitProgReal = parsedExec ? safeRealpath(parsedExec.program) : '';
+            if (!parsedExec || unitProgReal !== expectedReal) {
+              alignmentBlockedReason = `Existing systemd unit ${systemdUnitPath} targets ${parsedExec?.program ?? 'unknown'}, not the running executable ${input.expectedLegacyExecutable}`;
+            }
           }
         }
       } catch (err) {
@@ -1346,7 +1354,9 @@ function buildServiceLaunchConfig(input: {
     logPath,
   });
 
-  if (input.legacyMigration && !existsSync(watchdogPath)) {
+  if (input.legacyMigration) {
+    // Always inspect the actual registered scheduled task first — never let a
+    // stale residual daemon-watchdog.cmd mask a task directly running the old binary.
     const inspectTask = input.windowsTaskInspector ?? ((name: string) => defaultWindowsTaskInspector(name, input.env));
     const taskInfo = inspectTask(windowsTask);
     if (taskInfo.exists) {
@@ -1366,6 +1376,28 @@ function buildServiceLaunchConfig(input: {
         : '';
       const taskCmdNorm = parsedExec ? normalizeExecutableCompare(parsedExec.command, 'win32') : '';
       const argsStr = parsedExec?.arguments ?? '';
+      const argsNorm = argsStr.replace(/\\/gu, '/').toLowerCase();
+      const vbsNorm = normalizeExecutableCompare(vbsPath, 'win32');
+      const watchdogNorm = normalizeExecutableCompare(watchdogPath, 'win32');
+      const matchesWatchdogWrapper = Boolean(
+        parsedExec
+        && existsSync(watchdogPath)
+        && ((taskCmdNorm.endsWith('/wscript.exe') && argsNorm.includes(vbsNorm))
+          || taskCmdNorm === watchdogNorm),
+      );
+      if (matchesWatchdogWrapper) {
+        return {
+          targetNodePath,
+          targetEntryPath,
+          windowsTask,
+          vbsPath,
+          launchTargetSpec: {
+            kind: 'windows_watchdog',
+            filePath: watchdogPath,
+            watchdogContent,
+          },
+        };
+      }
       const matchesStandalone = Boolean(
         parsedExec
         && expectedNorm
@@ -1803,6 +1835,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   launchAgentRegistered?: (label: string, path: string) => boolean;
   windowsTaskInspector?: (taskName: string) => { exists: boolean; xml?: string; error?: string };
   windowsTaskSchtasksExe?: string;
+  prevalidatedLaunchCfg?: ReturnType<typeof buildServiceLaunchConfig>;
   wasRunning?: boolean;
   targetVersion: string;
   stateDir: string;
@@ -1847,7 +1880,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   const env = input.env ?? process.env;
   const nodeExe = input.nodeExe?.trim() || process.execPath;
   const targetCurrent = join(resolve(input.runtimeRoot), 'current');
-  const launchCfg = buildServiceLaunchConfig({
+  const launchCfg = input.prevalidatedLaunchCfg ?? buildServiceLaunchConfig({
     platform: input.platform,
     runtimeRoot: input.runtimeRoot,
     targetCurrent,
@@ -1860,6 +1893,9 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
     windowsTaskInspector: input.windowsTaskInspector,
     windowsTaskSchtasksExe: input.windowsTaskSchtasksExe,
   });
+  if (input.legacyMigration && launchCfg.alignmentBlockedReason) {
+    throw new DaemonRuntimeHandoffDeferredError(launchCfg.alignmentBlockedReason);
+  }
 
   const previousNodePath =
     input.previousNodePath
@@ -2574,7 +2610,11 @@ export async function upgradeBundledDaemonRuntime(
         message: `Refusing to downgrade daemon-runtime from ${options.currentVersion} to ${targetVer}`,
       };
     }
-    if ((targetVer === options.currentVersion || verCmp === 0) && existsSync(join(writableResolution.targetRoot, 'current'))) {
+    if (
+      !isLegacyMigration
+      && (targetVer === options.currentVersion || verCmp === 0)
+      && existsSync(join(writableResolution.targetRoot, 'current'))
+    ) {
       return { status: 'up_to_date', currentVersion: options.currentVersion, targetVersion: targetVer };
     }
 
@@ -2637,13 +2677,21 @@ export async function upgradeBundledDaemonRuntime(
       );
     }
 
-    const releaseDir = join(releasesDir, targetVer);
     const liveCurrent = readCurrentPointerTarget(writableResolution.targetRoot);
+    let releaseDir = join(releasesDir, targetVer);
     if (existsSync(releaseDir)) {
-      if (liveCurrent.targetPath && resolve(liveCurrent.targetPath) === resolve(releaseDir)) {
-        throw new Error(`daemon_runtime_release_in_use:${releaseDir}`);
+      const pointsHere = Boolean(liveCurrent.targetPath && resolve(liveCurrent.targetPath) === resolve(releaseDir));
+      if (pointsHere) {
+        if (!isLegacyMigration) {
+          throw new Error(`daemon_runtime_release_in_use:${releaseDir}`);
+        }
+        // Inactive pre-existing `current` already references `releases/<targetVer>`.
+        // Keep it intact so rollback can restore the exact prior pointer, and place
+        // this verified migration archive in a unique reclaimable sibling dir.
+        releaseDir = join(releasesDir, `${targetVer}-mig-${process.pid}-${randomBytes(3).toString('hex')}`);
+      } else {
+        rmSync(releaseDir, { recursive: true, force: true });
       }
-      rmSync(releaseDir, { recursive: true, force: true });
     }
     renameSync(stagingDir, releaseDir);
     stagingDir = undefined;
@@ -2797,6 +2845,7 @@ export async function upgradeBundledDaemonRuntime(
           launchAgentRegistered: options.launchAgentRegistered,
           windowsTaskInspector: options.windowsTaskInspector,
           windowsTaskSchtasksExe: options.windowsTaskSchtasksExe,
+          prevalidatedLaunchCfg: launchCheckCfg,
           wasRunning: options.wasRunning ?? Boolean(readVerifiedDaemonIdentity(stateDir, platform)),
           targetVersion: targetVer,
           stateDir,

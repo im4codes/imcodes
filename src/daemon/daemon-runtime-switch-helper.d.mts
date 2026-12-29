@@ -247,6 +247,7 @@ export declare function pruneOldDaemonRuntimeReleases(
   keepTargets?: readonly (string | undefined)[],
 ): string[];
 
+export declare function extractSystemdExecStart(content: string): { program: string; script: string | null } | null;
 export declare function isManagedSystemdUnitContent(content: string): boolean;
 export declare function updateSystemdExecStartContent(existingContent: string, newExecStart: string): string;
 export declare function updateLaunchdProgramArgsPlist(existingXml: string, programArgs: readonly string[]): string;

@@ -24,7 +24,9 @@ import { IMCODES_MCP_PARENT_PID_ENV } from '../../src/daemon/mcp-stdio-lifecycle
 import {
   DAEMON_RUNTIME_CRITICAL_ENTRY_PATHS,
   DAEMON_RUNTIME_FILES_FILENAME,
+  DaemonRuntimeHandoffDeferredError,
   canMigrateLegacyCliToUserRuntime,
+  launchDetachedDaemonRuntimeSwitchRunner,
   resolveLegacyNpmCliFallback,
   resolveUserDaemonRuntimeRoot,
   upgradeBundledDaemonRuntime,
@@ -336,7 +338,7 @@ describe('legacy_npm_cli_missing migration to user daemon-runtime', () => {
     });
   });
 
-  it('[P0-1] detachedHandoff migrates a non-Node SEA binary with no old sidecars and spaces in paths using releaseDir Node & helpers', async () => {
+  it.runIf(process.platform === 'linux')('[P0-1] detachedHandoff migrates a non-Node SEA binary with no old sidecars and spaces in paths using releaseDir Node & helpers', async () => {
     const base = makeTempDir('imcodes mig space ');
     const homeDir = join(base, 'home dir');
     const stateDir = join(homeDir, '.imcodes');
@@ -385,6 +387,7 @@ describe('legacy_npm_cli_missing migration to user daemon-runtime', () => {
       allowLegacyCliFallback: true,
       allowLegacyMigrationToUserRuntime: true,
       detachedHandoff: true,
+      requireIsolatedHost: true,
       wasRunning: true,
       switchRunnerHostExecutor: makeLocalSwitchRunnerExecutor(launchedCmds),
       healthCheckTimeoutMs: 10_000,
@@ -394,6 +397,7 @@ describe('legacy_npm_cli_missing migration to user daemon-runtime', () => {
     expect(res.status, JSON.stringify(res)).toBe('upgraded');
     if (res.status !== 'upgraded') return;
     expect(launchedCmds).toHaveLength(1);
+    expect(launchedCmds[0]!.cmd).toBe('systemd-run');
     expect(launchedCmds[0]!.args).toContain(join(res.releaseDir, 'bin', 'node'));
     expect(launchedCmds[0]!.args).not.toContain(legacyBin);
     expect(res.writableRootKind).toBe('user_fallback');
@@ -463,6 +467,52 @@ describe('legacy_npm_cli_missing migration to user daemon-runtime', () => {
       home: homeDir,
       stateDir,
       expectedExecutable: '/other/imcodes',
+      registered: () => true,
+    })).toBeUndefined();
+
+    // Non-migration callers (expectedExecutable omitted) must NOT match non-existent standalone /.../imcodes.
+    const missingPlistDir = makeTempDir('imcodes-mig-mac-missing-');
+    const missingLaDir = join(missingPlistDir, 'Library', 'LaunchAgents');
+    mkdirSync(missingLaDir, { recursive: true });
+    writeFileSync(
+      join(missingLaDir, 'imcodes.daemon.plist'),
+      originalPlist.replaceAll(seaBin, '/nonexistent/path/imcodes'),
+      'utf8',
+    );
+    expect(selectManagedMacosLaunchAgent({
+      home: missingPlistDir,
+      stateDir: join(missingPlistDir, '.imcodes'),
+      registered: () => true,
+    })).toBeUndefined();
+
+    // Another legitimate Node + imcodes install plist must NOT be selected when migrating standalone seaBin.
+    const otherInstallDir = makeTempDir('imcodes-mig-mac-other-');
+    const otherLaDir = join(otherInstallDir, 'Library', 'LaunchAgents');
+    mkdirSync(otherLaDir, { recursive: true });
+    const otherEntry = join(otherInstallDir, 'lib', 'node_modules', 'imcodes', 'dist', 'src', 'index.js');
+    mkdirSync(join(otherInstallDir, 'lib', 'node_modules', 'imcodes', 'dist', 'src'), { recursive: true });
+    writeFileSync(otherEntry, '// other\n');
+    const otherNode = join(otherInstallDir, 'node');
+    writeFileSync(otherNode, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0]));
+    chmodSync(otherNode, 0o755);
+    writeFileSync(
+      join(otherLaDir, 'imcodes.daemon.plist'),
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>imcodes.daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>${otherNode}</string>
+    <string>${otherEntry}</string>
+    <string>start</string>
+    <string>--foreground</string>
+  </array>
+</dict></plist>`,
+      'utf8',
+    );
+    expect(selectManagedMacosLaunchAgent({
+      home: otherInstallDir,
+      stateDir: join(otherInstallDir, '.imcodes'),
+      expectedExecutable: seaBin,
       registered: () => true,
     })).toBeUndefined();
 
@@ -558,6 +608,132 @@ exit 0
     expect(calls).toHaveLength(2);
     expect(calls[0]).toContain('/Create /TN IMCodesDaemon /XML');
     expect(calls[1]).toContain('/Create /TN IMCodesDaemon /XML');
+
+    // Direct test of launchDetachedDaemonRuntimeSwitchRunner rejecting unaligned legacyMigration before writing config.
+    const unalignedScriptDir = makeTempDir('imcodes-unaligned-runner-');
+    await expect(launchDetachedDaemonRuntimeSwitchRunner({
+      scriptDir: unalignedScriptDir,
+      platform: 'darwin',
+      runtimeRoot: join(stateDir, 'daemon-runtime'),
+      stagedReleaseDir: join(stateDir, 'daemon-runtime', 'releases', '2.5.0'),
+      targetVersion: '2.5.0',
+      stateDir,
+      homeDir,
+      env,
+      keepTargets: [],
+      legacyMigration: true,
+      expectedLegacyExecutable: seaBin,
+      launchAgentRegistered: () => false,
+    })).rejects.toThrow(DaemonRuntimeHandoffDeferredError);
+    expect(existsSync(join(unalignedScriptDir, 'runtime-upgrade.json'))).toBe(false);
+  });
+
+  it('[P0-2] residual Windows daemon-watchdog.cmd does not bypass task XML inspection (blocks mismatched direct task)', async () => {
+    const winHome = makeTempDir('imcodes-win-res2-home-');
+    const winState = join(winHome, '.imcodes');
+    mkdirSync(winState, { recursive: true });
+    writeFileSync(join(winState, 'daemon-watchdog.cmd'), '@echo stale\r\n', 'utf8');
+    const mismatchXml = `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2"><Actions><Exec>
+  <Command>C:\\Other\\other-imcodes.exe</Command>
+  <Arguments>start --foreground</Arguments>
+</Exec></Actions></Task>`;
+    let queried = false;
+    await expect(launchDetachedDaemonRuntimeSwitchRunner({
+      scriptDir: makeTempDir('imcodes-win-res2-script-'),
+      platform: 'win32',
+      runtimeRoot: join(winState, 'daemon-runtime'),
+      stagedReleaseDir: join(winState, 'daemon-runtime', 'releases', '2.5.0'),
+      targetVersion: '2.5.0',
+      stateDir: winState,
+      homeDir: winHome,
+      env: { ...makeScopedEnv(winHome, winState), USERPROFILE: winHome },
+      keepTargets: [],
+      legacyMigration: true,
+      expectedLegacyExecutable: 'C:\\Legacy\\imcodes.exe',
+      windowsTaskInspector: () => {
+        queried = true;
+        return { exists: true, xml: mismatchXml };
+      },
+    })).rejects.toThrow(DaemonRuntimeHandoffDeferredError);
+    expect(queried).toBe(true);
+  });
+
+  it('[P0-1/P0-2] migrates Linux systemd unit matching running executable and restores verbatim on rollback; blocks other installation', async () => {
+    const homeDir = makeTempDir('imcodes-mig-sysd-');
+    const stateDir = join(homeDir, '.imcodes');
+    const env = makeScopedEnv(homeDir, stateDir);
+    const seaDir = makeTempDir('imcodes-mig-sysd-sea-');
+    const legacyBin = join(seaDir, 'imcodes');
+    writeFileSync(legacyBin, '#!/bin/sh\necho legacy\n', { mode: 0o755 });
+    const { unitPath, originalContent } = writeLegacySystemdUnit(homeDir, env, `${legacyBin} start --foreground`);
+    const { feedDir } = await buildLocalRuntimeFeed('2.5.0', 'linux');
+
+    // Success path updates ExecStart to ~/.imcodes/daemon-runtime/current/...
+    const okRes = await upgradeBundledDaemonRuntime({
+      platform: 'linux',
+      currentVersion: '2.4.0',
+      targetVersion: '2.5.0',
+      execPath: legacyBin,
+      entryScriptPath: legacyBin,
+      env,
+      userHome: homeDir,
+      source: { kind: 'local', dir: feedDir },
+      allowLegacyCliFallback: true,
+      allowLegacyMigrationToUserRuntime: true,
+      restartService: async () => {},
+      healthCheck: async () => {},
+    });
+    expect(okRes).toMatchObject({ status: 'upgraded', writableRootKind: 'user_fallback', rolledBack: false });
+    const currentLink = join(stateDir, 'daemon-runtime', 'current');
+    expect(readFileSync(unitPath, 'utf8')).toContain(join(currentLink, 'bin', 'node'));
+    expect(readFileSync(unitPath, 'utf8')).toContain(join(currentLink, 'package', 'dist', 'src', 'index.js'));
+
+    // Rollback path restores original unit bytes verbatim and removes newly created current symlink.
+    const rbHome = makeTempDir('imcodes-mig-sysd-rb-');
+    const rbState = join(rbHome, '.imcodes');
+    const rbEnv = makeScopedEnv(rbHome, rbState);
+    const rbUnit = writeLegacySystemdUnit(rbHome, rbEnv, `${legacyBin} start --foreground`);
+    const rbRes = await upgradeBundledDaemonRuntime({
+      platform: 'linux',
+      currentVersion: '2.4.0',
+      targetVersion: '2.5.0',
+      execPath: legacyBin,
+      entryScriptPath: legacyBin,
+      env: rbEnv,
+      userHome: rbHome,
+      source: { kind: 'local', dir: feedDir },
+      allowLegacyCliFallback: true,
+      allowLegacyMigrationToUserRuntime: true,
+      restartService: async () => {},
+      healthCheck: async (ctx) => {
+        if (ctx.phase === 'post_restart') throw new Error('systemd_health_fail');
+      },
+    });
+    expect(rbRes).toMatchObject({ status: 'rolled_back', rolledBack: true, rollbackVerified: true });
+    expect(readFileSync(rbUnit.unitPath, 'utf8')).toBe(rbUnit.originalContent);
+    expect(existsSync(join(rbState, 'daemon-runtime', 'current'))).toBe(false);
+
+    // Another legitimate install's systemd unit (/other/imcodes) must be blocked.
+    const otherHome = makeTempDir('imcodes-mig-sysd-other-');
+    const otherState = join(otherHome, '.imcodes');
+    const otherEnv = makeScopedEnv(otherHome, otherState);
+    writeLegacySystemdUnit(otherHome, otherEnv, '/other/path/imcodes start --foreground');
+    const blockedOther = await upgradeBundledDaemonRuntime({
+      platform: 'linux',
+      currentVersion: '2.4.0',
+      targetVersion: '2.5.0',
+      execPath: legacyBin,
+      entryScriptPath: legacyBin,
+      env: otherEnv,
+      userHome: otherHome,
+      source: { kind: 'local', dir: feedDir },
+      allowLegacyCliFallback: true,
+      allowLegacyMigrationToUserRuntime: true,
+    });
+    expect(blockedOther).toMatchObject({ status: 'blocked', reason: 'launcher_alignment_unavailable' });
+    expect(existsSync(join(otherState, 'daemon-runtime', 'current'))).toBe(false);
+    expect(originalContent.length).toBeGreaterThan(0);
   });
 
   it('[P0-2] blocks migration before switching when Linux systemd unit is unmanaged', async () => {
@@ -585,10 +761,11 @@ exit 0
     expect(existsSync(join(stateDir, 'daemon-runtime', 'current'))).toBe(false);
   });
 
-  it.each([
-    { label: 'no prior current', hasStaleCurrent: false },
-    { label: 'unrelated inactive current (9.9.9)', hasStaleCurrent: true },
-  ])('[P0-3] real detached rollback restores legacy SEA argv ["start","--foreground"], old version 2.4.0, and pointer ($label)', async ({ hasStaleCurrent }) => {
+  it.runIf(process.platform === 'linux').each([
+    { label: 'no prior current', hasStaleCurrent: false, staleVersion: undefined },
+    { label: 'unrelated inactive current (9.9.9)', hasStaleCurrent: true, staleVersion: '9.9.9' },
+    { label: 'same-target inactive current (2.6.0)', hasStaleCurrent: true, staleVersion: '2.6.0' },
+  ])('[P0-3] real detached rollback restores legacy SEA argv ["start","--foreground"], old version 2.4.0, and pointer ($label)', async ({ hasStaleCurrent, staleVersion }) => {
     const base = makeTempDir('imcodes-mig-rb-real-');
     const homeDir = join(base, 'home');
     const stateDir = join(homeDir, '.imcodes');
@@ -597,10 +774,12 @@ exit 0
     const env = makeScopedEnv(homeDir, stateDir);
 
     let staleReleaseDir: string | undefined;
-    if (hasStaleCurrent) {
-      staleReleaseDir = join(runtimeRoot, 'releases', '9.9.9');
+    const staleSentinel = 'stale-untouched-sentinel';
+    if (hasStaleCurrent && staleVersion) {
+      staleReleaseDir = join(runtimeRoot, 'releases', staleVersion);
       mkdirSync(join(staleReleaseDir, 'package'), { recursive: true });
-      writeFileSync(join(staleReleaseDir, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '9.9.9' }));
+      writeFileSync(join(staleReleaseDir, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: staleVersion }));
+      writeFileSync(join(staleReleaseDir, 'sentinel.txt'), staleSentinel);
       symlinkSync(staleReleaseDir, join(runtimeRoot, 'current'));
     }
 
@@ -628,6 +807,7 @@ exit 0
       allowLegacyCliFallback: true,
       allowLegacyMigrationToUserRuntime: true,
       detachedHandoff: true,
+      requireIsolatedHost: true,
       wasRunning: true,
       switchRunnerHostExecutor: makeLocalSwitchRunnerExecutor(launchedCmds),
       healthCheckTimeoutMs: 4_000,
@@ -637,6 +817,7 @@ exit 0
     expect(res.status, JSON.stringify(res)).toBe('upgraded');
     if (res.status !== 'upgraded') return;
     expect(launchedCmds).toHaveLength(1);
+    expect(launchedCmds[0]!.cmd).toBe('systemd-run');
     expect(launchedCmds[0]!.args).toContain(join(res.releaseDir, 'bin', 'node'));
     expect(launchedCmds[0]!.args).not.toContain(legacyBin);
     const outcome = waitForJsonFile(res.detachedResultFile!, 15_000);
@@ -657,9 +838,75 @@ exit 0
 
     if (hasStaleCurrent && staleReleaseDir) {
       expect(resolve(runtimeRoot, readlinkSync(join(runtimeRoot, 'current')))).toBe(staleReleaseDir);
+      expect(readFileSync(join(staleReleaseDir, 'sentinel.txt'), 'utf8')).toBe(staleSentinel);
     } else {
       expect(existsSync(join(runtimeRoot, 'current'))).toBe(false);
     }
+  });
+
+  it('[P0-3] migrates legacy 2.4.0 -> 2.6.0 even when inactive current already references releases/2.6.0 (success path + same-version launcher alignment)', async () => {
+    const homeDir = makeTempDir('imcodes-mig-same-');
+    const stateDir = join(homeDir, '.imcodes');
+    const runtimeRoot = join(stateDir, 'daemon-runtime');
+    const existingDir = join(runtimeRoot, 'releases', '2.6.0');
+    mkdirSync(join(existingDir, 'package'), { recursive: true });
+    writeFileSync(join(existingDir, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '2.6.0' }));
+    writeFileSync(join(existingDir, 'sentinel.txt'), 'keep-me');
+    symlinkSync(existingDir, join(runtimeRoot, 'current'));
+
+    const env = makeScopedEnv(homeDir, stateDir);
+    const legacyBin = join(makeTempDir('imcodes-mig-same-sea-'), 'imcodes');
+    writeFileSync(legacyBin, '#!/bin/sh\necho legacy\n', { mode: 0o755 });
+    const { unitPath } = writeLegacySystemdUnit(homeDir, env, `${legacyBin} start --foreground`);
+    const { feedDir } = await buildLocalRuntimeFeed('2.6.0', 'linux');
+
+    const res = await upgradeBundledDaemonRuntime({
+      platform: 'linux',
+      currentVersion: '2.4.0',
+      targetVersion: '2.6.0',
+      execPath: legacyBin,
+      entryScriptPath: legacyBin,
+      env,
+      userHome: homeDir,
+      source: { kind: 'local', dir: feedDir },
+      allowLegacyCliFallback: true,
+      allowLegacyMigrationToUserRuntime: true,
+      restartService: async () => {},
+      healthCheck: async () => {},
+    });
+    expect(res).toMatchObject({ status: 'upgraded', targetVersion: '2.6.0', writableRootKind: 'user_fallback', rolledBack: false });
+    if (res.status !== 'upgraded') return;
+    expect(resolve(res.releaseDir)).not.toBe(resolve(existingDir));
+    expect(readFileSync(join(existingDir, 'sentinel.txt'), 'utf8')).toBe('keep-me');
+    expect(resolve(runtimeRoot, readlinkSync(join(runtimeRoot, 'current')))).toBe(resolve(res.releaseDir));
+    expect(readFileSync(unitPath, 'utf8')).toContain(join(runtimeRoot, 'current', 'bin', 'node'));
+
+    // Same version (2.6.0 -> 2.6.0) with existing current MUST NOT short-circuit to up_to_date in legacy migration mode.
+    const sameVerUnitHome = makeTempDir('imcodes-mig-samever-');
+    const sameVerState = join(sameVerUnitHome, '.imcodes');
+    const sameVerRoot = join(sameVerState, 'daemon-runtime');
+    const sameVerExisting = join(sameVerRoot, 'releases', '2.6.0');
+    mkdirSync(join(sameVerExisting, 'package'), { recursive: true });
+    writeFileSync(join(sameVerExisting, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '2.6.0' }));
+    symlinkSync(sameVerExisting, join(sameVerRoot, 'current'));
+    const sameVerEnv = makeScopedEnv(sameVerUnitHome, sameVerState);
+    const sameVerUnit = writeLegacySystemdUnit(sameVerUnitHome, sameVerEnv, `${legacyBin} start --foreground`);
+    const sameRes = await upgradeBundledDaemonRuntime({
+      platform: 'linux',
+      currentVersion: '2.6.0',
+      targetVersion: '2.6.0',
+      execPath: legacyBin,
+      entryScriptPath: legacyBin,
+      env: sameVerEnv,
+      userHome: sameVerUnitHome,
+      source: { kind: 'local', dir: feedDir },
+      allowLegacyCliFallback: true,
+      allowLegacyMigrationToUserRuntime: true,
+      restartService: async () => {},
+      healthCheck: async () => {},
+    });
+    expect(sameRes.status).toBe('upgraded');
+    expect(readFileSync(sameVerUnit.unitPath, 'utf8')).toContain(join(sameVerRoot, 'current', 'bin', 'node'));
   });
 
   it('[P0-4] prioritizes the actual running npm install over minimal PATH, multiple prefixes, read-only, and git checkouts', () => {

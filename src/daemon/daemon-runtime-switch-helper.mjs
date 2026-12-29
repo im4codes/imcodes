@@ -924,6 +924,34 @@ function isManagedImcodesExecStartValue(value, trustedDescription) {
   return trustedDescription && /(?:^|[/\\])dist[/\\]src[/\\]index\.js$/iu.test(script);
 }
 
+export function extractSystemdExecStart(content) {
+  let section = '';
+  let lastExecStart = null;
+  for (const rawLine of String(content ?? '').split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+    const secMatch = trimmed.match(/^\[([^\]]+)\]$/u);
+    if (secMatch) {
+      section = secMatch[1];
+      continue;
+    }
+    const kv = parseSystemdKeyValue(trimmed);
+    if (kv && section === 'Service' && kv.key === 'ExecStart') {
+      lastExecStart = kv.value;
+    }
+  }
+  if (!lastExecStart) return null;
+  const twoToken = lastExecStart.match(LAUNCHER_OR_CLI_EXEC_RE);
+  if (twoToken) {
+    return { program: twoToken[2] ?? twoToken[3], script: null };
+  }
+  const threeToken = lastExecStart.match(NODE_EXEC_RE);
+  if (threeToken) {
+    return { program: threeToken[2] ?? threeToken[3], script: threeToken[5] ?? threeToken[6] };
+  }
+  return null;
+}
+
 export function isManagedSystemdUnitContent(content) {
   let section = '';
   let hasServiceSection = false;
