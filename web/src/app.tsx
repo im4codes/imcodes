@@ -528,6 +528,7 @@ import {
 } from './hooks/usePrimarySurfaceNavigation.js';
 import { PRIMARY_SURFACES } from './primary-surface-navigation.js';
 import { mergeUsageUpdate } from './usage-data.js';
+import { ingestSessionUsageEvent } from './stores/session-usage-store.js';
 import { FoldedServerToggle } from './components/FoldedServerToggle.js';
 import { ServerIconBar } from './components/ServerIconBar.js';
 import type { DashboardTab } from './pages/DashboardPage.js';
@@ -16253,6 +16254,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               }
             }
             // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
+            // and push both main & sub-sessions into the fine-grained live usage store.
+            const liveUsageScope = {
+              sessionName: event.sessionId,
+              serverId: targetServerId,
+              externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            };
             if (event.sessionId.startsWith('deck_sub_')) {
               const sub = subSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId);
               const detectedModel = detectedModelsRef.current.get(event.sessionId);
@@ -16267,9 +16274,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const displayPayload = effectiveModel && payload.model !== effectiveModel
                 ? { ...payload, model: effectiveModel }
                 : payload;
+              ingestSessionUsageEvent(
+                liveUsageScope,
+                displayPayload === payload ? event : { ...event, payload: displayPayload },
+                currentRawTarget,
+              );
               // Token usage arrives at up to 25 Hz per session; commit it in one
               // batch per interval instead of re-rendering the app per frame.
               subUsageBatcherRef.current?.push(event.sessionId, (current) => mergeUsageUpdate(current, displayPayload as Record<string, unknown>));
+            } else {
+              ingestSessionUsageEvent(liveUsageScope, event, currentRawTarget);
             }
           }
         }

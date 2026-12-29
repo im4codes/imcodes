@@ -326,6 +326,8 @@ export function SessionPane({
     disableHistory: !hasChatTimeline,
     authoritativeSessionState: session.state,
     ...(session.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: session.authoritativeIdleAt } : {}),
+    ...(session.sessionInstanceId !== undefined ? { sessionInstanceId: session.sessionInstanceId } : {}),
+    ...(session.runtimeEpoch !== undefined ? { runtimeEpoch: session.runtimeEpoch } : {}),
   });
   const historyStatus = timelineHistoryStatus ?? IDLE_HISTORY_STATUS;
 
@@ -795,6 +797,8 @@ export function SessionPane({
           transportActivityDetail={transportActivityDetail}
           sessionError={session.error}
           visible={isActive}
+          {...(effectiveSession.sessionInstanceId !== undefined ? { sessionInstanceId: effectiveSession.sessionInstanceId } : {})}
+          {...(effectiveSession.runtimeEpoch !== undefined ? { runtimeEpoch: effectiveSession.runtimeEpoch } : {})}
           onRunExecutionClones={handleRunExecutionClones}
           runExecutionClonesBusy={executionCloneLaunchState.phase === 'pending'}
           runExecutionClonesDisabled={

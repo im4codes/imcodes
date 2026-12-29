@@ -429,6 +429,8 @@ export function SubSessionWindow({
     incognito: sub.incognito,
     authoritativeSessionState: sub.state,
     ...(sub.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: sub.authoritativeIdleAt } : {}),
+    ...(sub.sessionInstanceId !== undefined ? { sessionInstanceId: sub.sessionInstanceId } : {}),
+    ...(sub.runtimeEpoch !== undefined ? { runtimeEpoch: sub.runtimeEpoch } : {}),
   });
 
   // Re-surface a still-pending question in the dedicated dialog from history
@@ -1496,6 +1498,8 @@ export function SubSessionWindow({
           transportActivityDetail={transportActivityDetail}
           sessionError={sessionInfo?.error}
           visible={Boolean(visible && active)}
+          {...(effectiveSub.sessionInstanceId !== undefined ? { sessionInstanceId: effectiveSub.sessionInstanceId } : {})}
+          {...(effectiveSub.runtimeEpoch !== undefined ? { runtimeEpoch: effectiveSub.runtimeEpoch } : {})}
           onRunExecutionClones={handleRunExecutionClones}
           runExecutionClonesBusy={executionCloneLaunchState.phase === 'pending'}
           runExecutionClonesDisabled={

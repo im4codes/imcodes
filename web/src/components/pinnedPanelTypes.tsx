@@ -89,6 +89,8 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
     incognito: liveSub?.incognito,
     ...(liveSub?.state !== undefined ? { authoritativeSessionState: liveSub.state } : {}),
     ...(liveSub?.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: liveSub.authoritativeIdleAt } : {}),
+    ...(liveSub?.sessionInstanceId !== undefined ? { sessionInstanceId: liveSub.sessionInstanceId } : {}),
+    ...(liveSub?.runtimeEpoch !== undefined ? { runtimeEpoch: liveSub.runtimeEpoch } : {}),
   });
 
   // A pinned shell/script panel exists precisely to observe live output, but it
@@ -206,6 +208,8 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
           activeToolCall={activeToolCall}
           activeTimelineTurn={activeTimelineTurn}
           visible={true}
+          {...(liveSub.sessionInstanceId !== undefined ? { sessionInstanceId: liveSub.sessionInstanceId } : {})}
+          {...(liveSub.runtimeEpoch !== undefined ? { runtimeEpoch: liveSub.runtimeEpoch } : {})}
         />
       )}
       {(compactQuotaText || liveSub.planLabel) && (
