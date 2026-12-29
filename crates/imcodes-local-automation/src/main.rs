@@ -1,0 +1,501 @@
+//! CLI and JSON-RPC stdio server entrypoint for `imcodes-local-automation`.
+
+use imcodes_local_automation::actions::{
+    execute_actions, ActionContext, DefaultActionHost, NotifySessionEvent,
+};
+use imcodes_local_automation::bluetooth::{
+    list_paired_bluetooth_devices, PairedBluetoothDevice, ProximityEvent, ProximityStateMachine,
+};
+use imcodes_local_automation::config::{
+    load_config, save_config_atomic, LocalAutomationConfig, PhoneKeywordRule, PhonePlatform,
+};
+use imcodes_local_automation::edge_unlock::DEFAULT_EDGE_PANEL_BASE_URL;
+use imcodes_local_automation::keyword_watcher::{KeywordWatcherState, RuleEvaluation};
+use imcodes_local_automation::ocr::default_ocr_engine;
+use imcodes_local_automation::phone::android::AndroidBackend;
+use imcodes_local_automation::phone::ios::IosBackend;
+use imcodes_local_automation::phone::{PhoneBackend, PhoneDeviceInfo};
+use imcodes_local_automation::protocol::{RpcCommand, RpcEvent};
+use imcodes_local_automation::screen_lock;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+fn print_usage() {
+    eprintln!(
+        "Usage:\n  \
+         imcodes-local-automation devices bluetooth --json\n  \
+         imcodes-local-automation devices phones --json\n  \
+         imcodes-local-automation config get --config <path>\n  \
+         imcodes-local-automation config set --config <path> --stdin\n  \
+         imcodes-local-automation rule upsert --config <path> --stdin\n  \
+         imcodes-local-automation rule delete --config <path> --id <ruleId>\n  \
+         imcodes-local-automation lock-pc\n  \
+         imcodes-local-automation serve --config <path> [--ocr-bin <path>] [--unlock-token-env <ENV>] [--edge-url <url>]"
+    );
+}
+
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == name {
+            return args.get(i + 1).cloned();
+        }
+        i += 1;
+    }
+    None
+}
+
+fn read_stdin_all() -> Result<String, String> {
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("failed to read stdin: {e}"))?;
+    Ok(buf)
+}
+
+async fn list_all_phones(
+    android: &Arc<dyn PhoneBackend>,
+    ios: &Arc<dyn PhoneBackend>,
+) -> Vec<PhoneDeviceInfo> {
+    let mut out = Vec::new();
+    if let Ok(list) = ios.list_devices().await {
+        out.extend(list);
+    }
+    if let Ok(list) = android.list_devices().await {
+        out.extend(list);
+    }
+    out
+}
+
+fn emit_event(tx: &mpsc::UnboundedSender<RpcEvent>, event: RpcEvent) {
+    let _ = tx.send(event);
+}
+
+#[tokio::main]
+async fn main() {
+    // Pure-Rust ring provider keeps TLS free of OpenSSL / C-toolchain dependencies.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print_usage();
+        std::process::exit(if args.is_empty() { 2 } else { 0 });
+    }
+
+    let result = match args[0].as_str() {
+        "devices" => handle_devices(&args[1..]).await,
+        "config" => handle_config(&args[1..]),
+        "rule" => handle_rule(&args[1..]),
+        "lock-pc" => screen_lock::lock_pc(),
+        "serve" => handle_serve(&args[1..]).await,
+        other => {
+            print_usage();
+            Err(format!("unknown subcommand '{other}'"))
+        }
+    };
+
+    if let Err(err) = result {
+        eprintln!("{{\"ok\":false,\"error\":{}}}", serde_json::to_string(&err).unwrap_or_else(|_| "\"error\"".into()));
+        std::process::exit(1);
+    }
+}
+
+async fn handle_devices(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    match sub {
+        "bluetooth" => {
+            let devices = list_paired_bluetooth_devices().await?;
+            println!("{}", serde_json::to_string_pretty(&devices).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        "phones" => {
+            let android: Arc<dyn PhoneBackend> = Arc::new(AndroidBackend::default());
+            let ios: Arc<dyn PhoneBackend> = Arc::new(IosBackend::new());
+            let devices = list_all_phones(&android, &ios).await;
+            println!("{}", serde_json::to_string_pretty(&devices).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        other => Err(format!("unknown devices target '{other}'")),
+    }
+}
+
+fn handle_config(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let cfg_path = PathBuf::from(
+        flag_value(args, "--config").ok_or_else(|| "missing --config <path>".to_string())?,
+    );
+    match sub {
+        "get" => {
+            let cfg = load_config(&cfg_path).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        "set" => {
+            let raw = read_stdin_all()?;
+            let mut cfg: LocalAutomationConfig =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid config JSON: {e}"))?;
+            cfg.validate_and_normalize().map_err(|e| e.to_string())?;
+            save_config_atomic(&cfg_path, &cfg).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        other => Err(format!("unknown config subcommand '{other}'")),
+    }
+}
+
+fn handle_rule(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let cfg_path = PathBuf::from(
+        flag_value(args, "--config").ok_or_else(|| "missing --config <path>".to_string())?,
+    );
+    match sub {
+        "upsert" => {
+            let raw = read_stdin_all()?;
+            let mut rule: PhoneKeywordRule =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid rule JSON: {e}"))?;
+            rule.validate_and_normalize().map_err(|e| e.to_string())?;
+            let mut cfg = load_config(&cfg_path).map_err(|e| e.to_string())?;
+            if let Some(existing) = cfg.phone_keyword_rules.iter_mut().find(|r| r.id == rule.id) {
+                *existing = rule.clone();
+            } else {
+                cfg.phone_keyword_rules.push(rule.clone());
+            }
+            save_config_atomic(&cfg_path, &cfg).map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&rule).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        "delete" => {
+            let rule_id =
+                flag_value(args, "--id").ok_or_else(|| "missing --id <ruleId>".to_string())?;
+            let mut cfg = load_config(&cfg_path).map_err(|e| e.to_string())?;
+            let before = cfg.phone_keyword_rules.len();
+            cfg.phone_keyword_rules.retain(|r| r.id != rule_id);
+            if cfg.phone_keyword_rules.len() == before {
+                return Err(format!("rule '{rule_id}' not found"));
+            }
+            save_config_atomic(&cfg_path, &cfg).map_err(|e| e.to_string())?;
+            println!("{{\"ok\":true,\"deletedRuleId\":{}}}", serde_json::to_string(&rule_id).unwrap_or_default());
+            Ok(())
+        }
+        other => Err(format!("unknown rule subcommand '{other}'")),
+    }
+}
+
+async fn handle_serve(args: &[String]) -> Result<(), String> {
+    let cfg_path = PathBuf::from(
+        flag_value(args, "--config").ok_or_else(|| "missing --config <path>".to_string())?,
+    );
+    let ocr_bin = flag_value(args, "--ocr-bin").map(PathBuf::from);
+    let edge_panel_url =
+        flag_value(args, "--edge-url").unwrap_or_else(|| DEFAULT_EDGE_PANEL_BASE_URL.to_string());
+    let unlock_token = flag_value(args, "--unlock-token-env")
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .filter(|v| !v.trim().is_empty());
+
+    let mut cfg = load_config(&cfg_path).map_err(|e| e.to_string())?;
+    let ocr = default_ocr_engine(ocr_bin.as_deref());
+    let android: Arc<dyn PhoneBackend> = Arc::new(AndroidBackend::default());
+    let ios: Arc<dyn PhoneBackend> = Arc::new(IosBackend::new());
+    let mut phones: HashMap<PhonePlatform, Arc<dyn PhoneBackend>> = HashMap::new();
+    phones.insert(PhonePlatform::Android, android.clone());
+    phones.insert(PhonePlatform::Ios, ios.clone());
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<RpcEvent>();
+    let writer_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(ev) = ev_rx.recv().await {
+            if let Ok(mut line) = serde_json::to_vec(&ev) {
+                line.push(b'\n');
+                if stdout.write_all(&line).await.is_err() {
+                    break;
+                }
+                let _ = stdout.flush().await;
+            }
+        }
+    });
+
+    let notify_tx = ev_tx.clone();
+    let host = DefaultActionHost {
+        edge_panel_url,
+        unlock_token,
+        phones,
+        on_notify: Arc::new(move |payload: NotifySessionEvent| {
+            emit_event(&notify_tx, RpcEvent::NotifySession { payload });
+        }),
+    };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if cmd_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut pc_locked = screen_lock::is_pc_locked().unwrap_or(false);
+    let mut bt_devices: Vec<PairedBluetoothDevice> =
+        list_paired_bluetooth_devices().await.unwrap_or_default();
+    let mut phone_devices: Vec<PhoneDeviceInfo> = list_all_phones(&android, &ios).await;
+    let mut proximity = ProximityStateMachine::new();
+    let mut watcher = KeywordWatcherState::new();
+    let mut last_bt_poll = Instant::now() - Duration::from_secs(60);
+    let mut last_rule_poll: HashMap<String, Instant> = HashMap::new();
+
+    emit_event(
+        &ev_tx,
+        RpcEvent::StateSnapshot {
+            id: None,
+            config: cfg.clone(),
+            pc_locked,
+            bluetooth_devices: bt_devices.clone(),
+            phone_devices: phone_devices.clone(),
+        },
+    );
+
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            maybe_line = cmd_rx.recv() => {
+                let Some(line) = maybe_line else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let cmd: RpcCommand = match serde_json::from_str(trimmed) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        emit_event(&ev_tx, RpcEvent::Ack { id: None, ok: false, error: Some(format!("invalid command: {e}")) });
+                        continue;
+                    }
+                };
+                match cmd {
+                    RpcCommand::GetState { id } => {
+                        emit_event(&ev_tx, RpcEvent::StateSnapshot {
+                            id,
+                            config: cfg.clone(),
+                            pc_locked,
+                            bluetooth_devices: bt_devices.clone(),
+                            phone_devices: phone_devices.clone(),
+                        });
+                    }
+                    RpcCommand::UpdateConfig { id, mut config } => {
+                        match config.validate_and_normalize().and_then(|_| save_config_atomic(&cfg_path, &config)) {
+                            Ok(()) => {
+                                cfg = config;
+                                emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
+                            }
+                            Err(e) => {
+                                emit_event(&ev_tx, RpcEvent::Ack { id, ok: false, error: Some(e.to_string()) });
+                            }
+                        }
+                    }
+                    RpcCommand::UpsertRule { id, mut rule } => {
+                        if let Err(e) = rule.validate_and_normalize() {
+                            emit_event(&ev_tx, RpcEvent::Ack { id, ok: false, error: Some(e.to_string()) });
+                            continue;
+                        }
+                        let mut next = cfg.clone();
+                        if let Some(slot) = next.phone_keyword_rules.iter_mut().find(|r| r.id == rule.id) {
+                            *slot = rule;
+                        } else {
+                            next.phone_keyword_rules.push(rule);
+                        }
+                        match save_config_atomic(&cfg_path, &next) {
+                            Ok(()) => {
+                                cfg = next;
+                                emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
+                            }
+                            Err(e) => {
+                                emit_event(&ev_tx, RpcEvent::Ack { id, ok: false, error: Some(e.to_string()) });
+                            }
+                        }
+                    }
+                    RpcCommand::DeleteRule { id, rule_id } => {
+                        let mut next = cfg.clone();
+                        next.phone_keyword_rules.retain(|r| r.id != rule_id);
+                        match save_config_atomic(&cfg_path, &next) {
+                            Ok(()) => {
+                                cfg = next;
+                                last_rule_poll.remove(&rule_id);
+                                emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
+                            }
+                            Err(e) => {
+                                emit_event(&ev_tx, RpcEvent::Ack { id, ok: false, error: Some(e.to_string()) });
+                            }
+                        }
+                    }
+                    RpcCommand::RefreshDevices { id } => {
+                        bt_devices = list_paired_bluetooth_devices().await.unwrap_or_default();
+                        phone_devices = list_all_phones(&android, &ios).await;
+                        emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: id.clone(), devices: bt_devices.clone() });
+                        emit_event(&ev_tx, RpcEvent::PhoneDevices { id, devices: phone_devices.clone() });
+                    }
+                    RpcCommand::NotifyPcLockState { id, locked } => {
+                        let changed = locked != pc_locked;
+                        pc_locked = locked;
+                        if changed {
+                            let ctx = ActionContext {
+                                trigger: if locked { "pc_locked" } else { "pc_unlocked" }.to_string(),
+                                ..Default::default()
+                            };
+                            if locked {
+                                proximity.notify_screen_locked();
+                                let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
+                                if !results.is_empty() {
+                                    emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                                }
+                            } else {
+                                proximity.notify_screen_unlocked();
+                                let results = execute_actions(&cfg.pc_unlock_actions, &ctx, &host).await;
+                                if !results.is_empty() {
+                                    emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                                }
+                            }
+                        }
+                        emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
+                    }
+                    RpcCommand::TriggerActionTest { id, actions } => {
+                        let ctx = ActionContext {
+                            trigger: "manual_test".into(),
+                            device_name: "test".into(),
+                            keyword: "test".into(),
+                            matched_text: "test".into(),
+                            matched_bbox: Some([0.4, 0.4, 0.2, 0.1]),
+                        };
+                        let results = execute_actions(&actions, &ctx, &host).await;
+                        emit_event(&ev_tx, RpcEvent::ActionResult { id, trigger: "manual_test".into(), results });
+                    }
+                    RpcCommand::Shutdown { id } => {
+                        emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
+                        break;
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let now = Instant::now();
+                if let Ok(live_locked) = screen_lock::is_pc_locked() {
+                    if live_locked != pc_locked {
+                        pc_locked = live_locked;
+                        let ctx = ActionContext {
+                            trigger: if pc_locked { "pc_locked" } else { "pc_unlocked" }.to_string(),
+                            ..Default::default()
+                        };
+                        if pc_locked {
+                            proximity.notify_screen_locked();
+                            let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
+                            if !results.is_empty() {
+                                emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                            }
+                        } else {
+                            proximity.notify_screen_unlocked();
+                            let results = execute_actions(&cfg.pc_unlock_actions, &ctx, &host).await;
+                            if !results.is_empty() {
+                                emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                            }
+                        }
+                    }
+                }
+
+                // Bluetooth proximity poll.
+                if cfg.bluetooth.enabled && now.saturating_duration_since(last_bt_poll) >= Duration::from_millis(cfg.bluetooth.poll_interval_ms) {
+                    last_bt_poll = now;
+                    match list_paired_bluetooth_devices().await {
+                        Ok(list) => {
+                            bt_devices = list;
+                            if let Some(ev) = proximity.evaluate(&cfg.bluetooth, &bt_devices, pc_locked, now) {
+                                let (trigger, actions) = match ev {
+                                    ProximityEvent::Lock => ("bluetooth_away", &cfg.bluetooth.lock_actions),
+                                    ProximityEvent::Unlock => ("bluetooth_near", &cfg.bluetooth.unlock_actions),
+                                };
+                                let ctx = ActionContext {
+                                    trigger: trigger.to_string(),
+                                    ..Default::default()
+                                };
+                                let results = execute_actions(actions, &ctx, &host).await;
+                                emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: trigger.to_string(), results });
+                            }
+                        }
+                        Err(err) => {
+                            emit_event(&ev_tx, RpcEvent::Log { level: "warn".into(), message: err });
+                        }
+                    }
+                }
+
+                // Phone keyword rule polling.
+                for rule in &cfg.phone_keyword_rules {
+                    if !rule.enabled {
+                        continue;
+                    }
+                    let interval = Duration::from_secs_f64(rule.check_interval_sec);
+                    let due = last_rule_poll
+                        .get(&rule.id)
+                        .map(|t| now.saturating_duration_since(*t) >= interval)
+                        .unwrap_or(true);
+                    if !due {
+                        continue;
+                    }
+                    last_rule_poll.insert(rule.id.clone(), now);
+                    let target = phone_devices.iter().find(|d| {
+                        d.connected
+                            && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
+                            && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
+                    });
+                    let Some(dev) = target else {
+                        continue;
+                    };
+                    let backend = match dev.platform {
+                        PhonePlatform::Android => android.as_ref(),
+                        PhonePlatform::Ios => ios.as_ref(),
+                    };
+                    match watcher.evaluate_rule_once(rule, &dev.id, backend, ocr.as_ref(), pc_locked, now).await {
+                        Ok(RuleEvaluation::Matched(matched)) => {
+                            emit_event(&ev_tx, RpcEvent::RuleTriggered {
+                                rule_id: rule.id.clone(),
+                                device_id: dev.id.clone(),
+                                matched: matched.clone(),
+                            });
+                            let ctx = ActionContext {
+                                trigger: format!("phone_keyword:{}", rule.id),
+                                device_name: dev.name.clone(),
+                                keyword: matched.keyword,
+                                matched_text: matched.matched_text,
+                                matched_bbox: Some(matched.bbox),
+                            };
+                            let results = execute_actions(&rule.actions, &ctx, &host).await;
+                            emit_event(&ev_tx, RpcEvent::ActionResult {
+                                id: None,
+                                trigger: ctx.trigger,
+                                results,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            emit_event(&ev_tx, RpcEvent::Log {
+                                level: "warn".into(),
+                                message: format!("rule '{}' failed: {err}", rule.id),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    drop(host);
+    drop(ev_tx);
+    let _ = writer_task.await;
+    // Exit immediately after flushing stdout because tokio::io::stdin() reads on a
+    // blocking pool thread that would otherwise keep process shutdown waiting.
+    std::process::exit(0);
+}

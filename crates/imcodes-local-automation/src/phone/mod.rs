@@ -1,0 +1,96 @@
+//! Unified phone backend abstraction shared by Android (`adb`) and iOS (`idevice`).
+
+pub mod android;
+pub mod ios;
+pub mod xml_tree;
+
+use crate::config::{PhoneGestureKind, PhonePlatform, ScanRegion};
+use crate::ocr::{BoxFuture, TextHit};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneDeviceInfo {
+    pub platform: PhonePlatform,
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub os_version: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Filter normalized `TextHit` entries to those whose center falls inside `region`.
+pub fn filter_hits_by_region(hits: Vec<TextHit>, region: &ScanRegion) -> Vec<TextHit> {
+    if matches!(region, ScanRegion::Full) {
+        return hits;
+    }
+    let [rx, ry, rw, rh] = region.to_normalized_rect();
+    let max_x = rx + rw;
+    let max_y = ry + rh;
+    hits.into_iter()
+        .filter(|h| {
+            let (cx, cy) = h.center();
+            cx >= rx && cx <= max_x && cy >= ry && cy <= max_y
+        })
+        .collect()
+}
+
+/// Compute normalized `(start_x, start_y, end_x, end_y)` coordinates for directional swipes.
+pub fn directional_swipe_norm(gesture: PhoneGestureKind) -> Option<(f32, f32, f32, f32)> {
+    match gesture {
+        PhoneGestureKind::SwipeUp => Some((0.5, 0.78, 0.5, 0.24)),
+        PhoneGestureKind::SwipeDown => Some((0.5, 0.26, 0.5, 0.78)),
+        PhoneGestureKind::SwipeLeft => Some((0.82, 0.5, 0.18, 0.5)),
+        PhoneGestureKind::SwipeRight => Some((0.18, 0.5, 0.82, 0.5)),
+        PhoneGestureKind::TapMatched
+        | PhoneGestureKind::TapXy
+        | PhoneGestureKind::KeyHome
+        | PhoneGestureKind::KeyBack => None,
+    }
+}
+
+/// Read PNG image dimensions `(width, height)` directly from the PNG IHDR header.
+pub fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 24 || &png[..8] != PNG_SIG || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+pub trait PhoneBackend: Send + Sync {
+    fn platform(&self) -> PhonePlatform;
+
+    fn list_devices<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PhoneDeviceInfo>, String>>;
+
+    fn is_screen_on<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, Result<bool, String>>;
+
+    fn read_ui_text<'a>(
+        &'a self,
+        device_id: &'a str,
+        region: &'a ScanRegion,
+    ) -> BoxFuture<'a, Result<Vec<TextHit>, String>>;
+
+    fn capture_screenshot<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, String>>;
+
+    fn perform_gesture<'a>(
+        &'a self,
+        device_id: &'a str,
+        gesture: PhoneGestureKind,
+        coords: Option<(f32, f32)>,
+    ) -> BoxFuture<'a, Result<(), String>>;
+
+    fn lock_device<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+}
