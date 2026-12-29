@@ -263,4 +263,41 @@ describe('pruneStagedNodeModulesForTarget non-runtime file stripping', () => {
       expect(existsSync(src), src).toBe(true);
     }
   });
+
+  it('preserves declaration-suffixed directories, symlinks, and LICENSE.map inside onnxruntime-web/dist while stripping regular .map files', () => {
+    const work = tempDir('imcodes-dr-ort-dist-');
+    const outside = join(work, 'outside');
+    const nm = join(work, 'node_modules');
+    const dist = join(nm, 'onnxruntime-web', 'dist');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(join(dist, 'assets.d.ts'), { recursive: true });
+
+    const keepJs = join(dist, 'assets.d.ts', 'keep.js');
+    writeFileSync(keepJs, 'export const ortAsset = 1;\n');
+    const keepRuntime = join(dist, 'ort.min.js');
+    writeFileSync(keepRuntime, 'console.log("ort");\n');
+    const keepLicenseMap = join(dist, 'LICENSE.map');
+    writeFileSync(keepLicenseMap, 'MIT ort license');
+    const dropMap = join(dist, 'ort.min.js.map');
+    const dropMapContent = '{"version":3,"file":"ort.min.js"}';
+    writeFileSync(dropMap, dropMapContent);
+
+    const extTarget = join(outside, 'external.d.cts');
+    writeFileSync(extTarget, 'export declare const ext: true;\n');
+    const symLink = join(dist, 'link.d.cts');
+    symlinkSync(extTarget, symLink);
+
+    const res = pruneStagedNodeModulesForTarget(nm, parseDaemonRuntimeTarget('win32-x64'), {
+      hostOs: 'linux',
+      hostArch: 'x64',
+    });
+
+    expect(res.bytesRemoved).toBe(Buffer.byteLength(dropMapContent));
+    expect(existsSync(dropMap)).toBe(false);
+    expect(existsSync(keepJs)).toBe(true);
+    expect(existsSync(keepRuntime)).toBe(true);
+    expect(existsSync(keepLicenseMap)).toBe(true);
+    expect(existsSync(symLink)).toBe(true);
+    expect(readFileSync(extTarget, 'utf8')).toBe('export declare const ext: true;\n');
+  });
 });

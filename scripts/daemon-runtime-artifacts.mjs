@@ -607,12 +607,14 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
   }
 
   // 4. Trim onnxruntime-web browser payloads (daemon uses onnxruntime-node only).
+  //    Declaration/map/tsbuildinfo files (including `.map` under dist/) are handled
+  //    by the unified regular-file pass below so directories, symlinks, and
+  //    LICENSE*/NOTICE* files are never removed by suffix alone.
   const ortWebDist = join(nodeModulesDir, 'onnxruntime-web', 'dist');
   if (isContainedRealDir(ortWebDist)) {
     for (const fileName of readdirSync(ortWebDist)) {
       if (
         fileName.endsWith('.wasm')
-        || shouldPruneNonRuntimeNodeModulesFile(fileName)
         || fileName.startsWith('ort.all.')
         || fileName.startsWith('ort.webgl.')
       ) {
