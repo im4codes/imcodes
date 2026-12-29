@@ -1598,7 +1598,7 @@ pub mod win32 {
                 wide.as_ptr(),
                 GENERIC_WRITE,
                 0,
-                &sa,
+                (&sa as *const SECURITY_ATTRIBUTES) as *const c_void,
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                 ptr::null_mut(),

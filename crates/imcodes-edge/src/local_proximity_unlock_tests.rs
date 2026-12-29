@@ -13,7 +13,8 @@ use crate::local_panel::{
 };
 use crate::local_proximity_unlock::{
     config_path, evaluate_windows_state_acl, grant_path, mint_enable_grant_with_elevation,
-    LocalProximityUnlockService, RemoteControlActiveProbe,
+    write_test_bytes_atomic, LocalProximityUnlockService, RemoteControlActiveProbe,
+    LOCAL_PROXIMITY_UNLOCK_FILE,
 };
 use crate::windows_file_transfer::{
     WindowsAclAce, ACE_FLAG_CONTAINER_INHERIT, ACE_FLAG_INHERITED, ACE_FLAG_OBJECT_INHERIT,
@@ -107,6 +108,10 @@ impl TestUnlockBackend for MockUnlockBackend {
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
         let configured = self.0.configured.load(Ordering::SeqCst);
         Box::pin(async move { Ok(configured) })
+    }
+
+    fn is_locked_sync(&self) -> Option<bool> {
+        Some(self.0.screen_locked.load(Ordering::SeqCst))
     }
 
     fn perform_unlock<'a>(
@@ -211,9 +216,22 @@ impl EdgeExtension for RecordingEdgeExtension {
     }
 }
 
-fn make_temp_state_dir() -> std::path::PathBuf {
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn make_strict_temp_state_dir() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("imcodes-prox-unlock-{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn make_temp_state_dir() -> std::path::PathBuf {
+    let dir = make_strict_temp_state_dir();
+    // On non-elevated Windows accounts, platform-neutral logic tests cannot create
+    // SYSTEM/Administrators-only DACLs; relax ONLY the ACL check on that test dir while
+    // keeping dedicated Windows ACL/lifecycle tests strictly enforced.
+    #[cfg(target_os = "windows")]
+    if !crate::install_report::is_process_elevated() {
+        crate::local_proximity_unlock::enable_test_relaxed_acl_for_dir(&dir);
+    }
     dir
 }
 
@@ -705,7 +723,7 @@ async fn local_proximity_unlock_fail_closed_config_and_grant_tampering() {
         let cu = make_cu(&dir, mock);
         let svc = LocalProximityUnlockService::new(dir.clone(), cu).with_support_override(true);
         let cfg_path = config_path(&dir);
-        std::fs::write(&cfg_path, body).unwrap();
+        write_test_bytes_atomic(&dir, LOCAL_PROXIMITY_UNLOCK_FILE, body.as_bytes()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -912,15 +930,12 @@ async fn queued_and_in_flight_unlock_rechecks_revocation_rotation_and_remote_con
             "tokenHashSha256": rotated_hash,
             "updatedAtMs": 9_999_999_999u64
         });
-        let cfg_path = config_path(&dir);
-        let tmp_path = dir.join(".rotated.tmp");
-        std::fs::write(&tmp_path, serde_json::to_vec(&rotated_cfg).unwrap()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::rename(&tmp_path, &cfg_path).unwrap();
+        write_test_bytes_atomic(
+            &dir,
+            LOCAL_PROXIMITY_UNLOCK_FILE,
+            &serde_json::to_vec(&rotated_cfg).unwrap(),
+        )
+        .unwrap();
         drop(guard);
 
         assert_eq!(handle.await.unwrap().unwrap_err(), "invalid_proximity_token");

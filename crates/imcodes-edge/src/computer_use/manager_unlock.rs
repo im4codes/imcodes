@@ -189,6 +189,30 @@ impl ComputerUseManager {
         }
     }
 
+    /// Synchronous, non-blocking in-process desktop lock-state check suitable for
+    /// executing inside `RemoteDesktopBridge::try_run_when_idle_sync` without releasing
+    /// the remote-control idle fence. Returns `Ok(Some(locked))` when synchronously
+    /// observable, `Ok(None)` only when running in a non-interactive macOS root session
+    /// where `CGSessionCopyCurrentDictionary()` is unavailable, or `Err` on failure.
+    pub(crate) fn probe_screen_locked_sync(&self) -> Result<Option<bool>, String> {
+        #[cfg(test)]
+        if let Some(ref mock) = self.test_unlock_backend {
+            return Ok(mock.is_locked_sync());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return crate::remote_desktop::windows_session::query_console_session_locked();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return query_macos_screen_locked_sync();
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Err("unsupported_platform".to_string())
+        }
+    }
+
     async fn probe_platform_unlock_state(
         &self,
         state_dir: &Path,
@@ -286,4 +310,64 @@ impl ComputerUseManager {
             Err("unsupported_platform".to_string())
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_screen_locked_sync() -> Result<Option<bool>, String> {
+    use std::ffi::{c_void, CStr};
+    use std::os::raw::c_char;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFBooleanGetValue(boolean: *const c_void) -> u8;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+    }
+
+    struct CfGuard(*const c_void);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    let dict = unsafe { CGSessionCopyCurrentDictionary() };
+    if dict.is_null() {
+        // Root LaunchDaemon session 0 cannot read Aqua's CGSession dictionary synchronously.
+        return Ok(None);
+    }
+    let _dict_guard = CfGuard(dict);
+    let key_c = CStr::from_bytes_with_nul(b"CGSSessionScreenIsLocked\0")
+        .map_err(|_| "unlock_failed".to_string())?;
+    let key = unsafe {
+        CFStringCreateWithCString(std::ptr::null(), key_c.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+    };
+    if key.is_null() {
+        return Err("unlock_failed".to_string());
+    }
+    let _key_guard = CfGuard(key);
+    let val = unsafe { CFDictionaryGetValue(dict, key) };
+    if val.is_null() {
+        return Ok(Some(false));
+    }
+    if unsafe { CFGetTypeID(val) == CFBooleanGetTypeID() } {
+        return Ok(Some(unsafe { CFBooleanGetValue(val) } != 0));
+    }
+    Ok(Some(false))
 }

@@ -790,6 +790,9 @@ pub(crate) trait TestUnlockBackend: Send + Sync {
         deadline: Instant,
         cancel_rx: &'a mut watch::Receiver<u64>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + Send + 'a>>;
+    fn is_locked_sync(&self) -> Option<bool> {
+        None
+    }
     fn is_configured_tracked<'a>(
         &'a self,
         deadline: Instant,

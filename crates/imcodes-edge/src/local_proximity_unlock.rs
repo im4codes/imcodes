@@ -470,14 +470,16 @@ impl LocalProximityUnlockService {
             Err(err) => return Err(sanitize_proximity_unlock_error(&err).to_string()),
         }
 
-        // Final commit: execute generation check, config integrity check, single-use grant
-        // consumption, token generation, atomic persist, and revocation notification
-        // synchronously inside RemoteDesktopBridge's idle admission fence so no remote-control
-        // session can start between the final probe and config commit.
+        // Final commit: execute generation check, synchronous desktop lock-state check,
+        // config integrity check, single-use grant consumption, token generation, atomic
+        // persist, and revocation notification synchronously inside RemoteDesktopBridge's
+        // idle admission fence so BOTH invariants (unlocked AND zero active remote control)
+        // hold simultaneously with zero await gap at commit time.
         let state_dir = self.state_dir.clone();
         let grant_owned = authorization_grant.map(str::to_string);
         let gen_arc = Arc::clone(&self.generation);
         let rev_tx = self.revocation_tx.clone();
+        let computer_use_for_commit = Arc::clone(&self.computer_use);
         let minted_token = Arc::new(std::sync::Mutex::new(None::<String>));
         let minted_token_out = Arc::clone(&minted_token);
 
@@ -485,6 +487,18 @@ impl LocalProximityUnlockService {
             let map_err = crate::extension::TryRunIdleError::ActionFailed;
             if gen_arc.load(Ordering::Acquire) != expected_gen {
                 return Err(map_err("authority_revoked".to_string()));
+            }
+            match computer_use_for_commit.probe_screen_locked_sync() {
+                Ok(Some(false)) => {}
+                Ok(Some(true)) => return Err(map_err("screen_locked".to_string())),
+                Ok(None) => {
+                    // Only non-interactive macOS root LaunchDaemon session 0 cannot inspect
+                    // Aqua's CGSession dictionary synchronously (already probed above).
+                    if !(cfg!(target_os = "macos") && crate::config::is_effective_root()) {
+                        return Err(map_err("auto_unlock_session_inactive".to_string()));
+                    }
+                }
+                Err(err) => return Err(map_err(sanitize_proximity_unlock_error(&err).to_string())),
             }
             read_config(&state_dir).map_err(map_err)?;
             verify_and_consume_enable_grant(&state_dir, grant_owned.as_deref()).map_err(map_err)?;
@@ -758,6 +772,93 @@ fn decode_expected_hash(hex_str: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+#[cfg(all(test, target_os = "windows"))]
+fn test_relaxed_acl_dirs() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static DIRS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    DIRS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(all(test, target_os = "windows"))]
+pub(crate) fn enable_test_relaxed_acl_for_dir(state_dir: &Path) {
+    if let Ok(mut guard) = test_relaxed_acl_dirs().lock() {
+        guard.insert(state_dir.to_path_buf());
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+fn is_test_relaxed_acl_state_dir(state_dir: &Path) -> bool {
+    test_relaxed_acl_dirs()
+        .lock()
+        .map(|g| g.contains(state_dir))
+        .unwrap_or(false)
+}
+
+#[cfg(all(test, target_os = "windows"))]
+fn is_test_relaxed_acl_file(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(state_dir) = parent.parent() else {
+        return false;
+    };
+    parent.file_name().and_then(|n| n.to_str()) == Some("proximity-unlock")
+        && is_test_relaxed_acl_state_dir(state_dir)
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_bytes_atomic(
+    state_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    use std::io::Write;
+    let dir = ensure_protected_storage_dir(state_dir)?;
+    let path = dir.join(filename);
+    let _ = check_file_not_symlink(&path)?;
+    let tmp_path = dir.join(format!(".{}.tmp.{}", filename, Uuid::new_v4().simple()));
+    #[cfg(target_os = "windows")]
+    let mut file = if is_test_relaxed_acl_state_dir(state_dir) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|_| "unlock_failed".to_string())?
+    } else {
+        crate::windows_file_transfer::win32::create_protected_temp_file_win(&tmp_path).map_err(
+            |code| {
+                if code == "create_failed" {
+                    "unlock_failed".to_string()
+                } else {
+                    "proximity_config_untrusted".to_string()
+                }
+            },
+        )?
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&tmp_path)
+            .map_err(|_| "unlock_failed".to_string())?
+    };
+    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("unlock_failed".to_string());
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, &path).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+        "unlock_failed".to_string()
+    })
+}
+
 fn check_state_dir_trusted(state_dir: &Path) -> Result<(), String> {
     let target = protected_storage_dir(state_dir);
     #[cfg(target_os = "windows")]
@@ -765,6 +866,10 @@ fn check_state_dir_trusted(state_dir: &Path) -> Result<(), String> {
         crate::windows_file_transfer::win32::assert_no_reparse_points_from_root_win(&target, false)
             .map_err(|_| "proximity_config_untrusted".to_string())?;
         if !target.exists() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if is_test_relaxed_acl_state_dir(state_dir) {
             return Ok(());
         }
         crate::windows_file_transfer::win32::verify_protected_dir_acl_win(&target)
@@ -812,6 +917,11 @@ fn ensure_protected_storage_dir(state_dir: &Path) -> Result<PathBuf, String> {
             state_dir, true,
         )
         .map_err(|_| "proximity_config_untrusted".to_string())?;
+        #[cfg(test)]
+        if is_test_relaxed_acl_state_dir(state_dir) {
+            std::fs::create_dir_all(&target).map_err(|_| "unlock_failed".to_string())?;
+            return Ok(target);
+        }
         let sddl = crate::windows_file_transfer::build_windows_privileged_only_dir_sddl();
         crate::windows_file_transfer::win32::ensure_secured_directory_win(&target, sddl, None)
             .map_err(|code| {
@@ -860,6 +970,27 @@ fn check_file_not_symlink(path: &Path) -> Result<Option<std::fs::Metadata>, Stri
 fn read_protected_json_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     #[cfg(target_os = "windows")]
     {
+        #[cfg(test)]
+        if is_test_relaxed_acl_file(path) {
+            let Some(meta) = check_file_not_symlink(path)? else {
+                return Ok(None);
+            };
+            if meta.len() > MAX_CONFIG_BYTES {
+                return Err("proximity_config_corrupt".to_string());
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .open(path)
+                .map_err(|_| "proximity_config_untrusted".to_string())?;
+            let mut buf = Vec::new();
+            file.take(MAX_CONFIG_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|_| "proximity_config_corrupt".to_string())?;
+            if buf.len() as u64 > MAX_CONFIG_BYTES {
+                return Err("proximity_config_corrupt".to_string());
+            }
+            return Ok(Some(buf));
+        }
         let file = match crate::windows_file_transfer::win32::open_and_verify_protected_file_win(
             path,
         ) {
@@ -997,14 +1128,29 @@ fn write_protected_json_atomic<T: Serialize>(
     let tmp_path = dir.join(format!(".{}.tmp.{}", filename, Uuid::new_v4().simple()));
 
     #[cfg(target_os = "windows")]
-    let mut file = crate::windows_file_transfer::win32::create_protected_temp_file_win(&tmp_path)
-        .map_err(|code| {
-            if code == "create_failed" {
-                "unlock_failed".to_string()
-            } else {
-                "proximity_config_untrusted".to_string()
-            }
-        })?;
+    let mut file = {
+        #[cfg(test)]
+        let relaxed = is_test_relaxed_acl_state_dir(state_dir);
+        #[cfg(not(test))]
+        let relaxed = false;
+        if relaxed {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|_| "unlock_failed".to_string())?
+        } else {
+            crate::windows_file_transfer::win32::create_protected_temp_file_win(&tmp_path).map_err(
+                |code| {
+                    if code == "create_failed" {
+                        "unlock_failed".to_string()
+                    } else {
+                        "proximity_config_untrusted".to_string()
+                    }
+                },
+            )?
+        }
+    };
     #[cfg(not(target_os = "windows"))]
     let mut file = {
         let mut opts = std::fs::OpenOptions::new();

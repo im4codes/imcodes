@@ -176,7 +176,7 @@ fn windows_state_acl_policy_rejects_untrusted_principals_and_inheritance() {
 #[cfg(target_os = "windows")]
 #[tokio::test]
 async fn windows_protected_storage_rejects_default_dir_and_supports_full_elevated_lifecycle() {
-    let dir = make_temp_state_dir();
+    let dir = make_strict_temp_state_dir();
     assert!(
         crate::windows_file_transfer::win32::verify_protected_dir_acl_win(&dir).is_err(),
         "default user-writable temp dir must not satisfy protected privileged-only ACL"
@@ -348,5 +348,124 @@ async fn set_enabled_cancels_commit_probe_on_concurrent_disable() {
     assert_eq!(cfg_json["enabled"], false);
     assert_eq!(cfg_json["tokenHashSha256"], "");
     assert!(grant_path(&dir).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct GatedIdleBridge {
+    active: AtomicBool,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    gate_next: AtomicBool,
+}
+
+impl RemoteDesktopBridge for GatedIdleBridge {
+    fn local_status_snapshot(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = LocalRemoteDesktopStatusSnapshot> + Send + '_>> {
+        let active = self.active.load(Ordering::SeqCst);
+        Box::pin(async move {
+            LocalRemoteDesktopStatusSnapshot {
+                connections: if active {
+                    vec![LocalPanelConnection {
+                        id: "rd-conn-1".to_string(),
+                        label: "Remote".to_string(),
+                        connected_at: 1,
+                        mode: "control".to_string(),
+                        traffic: None,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }
+        })
+    }
+
+    fn try_run_when_idle_sync(
+        &self,
+        action: Box<dyn FnOnce() -> Result<(), crate::extension::TryRunIdleError> + Send>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), crate::extension::TryRunIdleError>> + Send + '_>> {
+        let active = self.active.load(Ordering::SeqCst);
+        let gate = self.gate_next.swap(false, Ordering::SeqCst);
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            if gate {
+                entered.notify_waiters();
+                release.notified().await;
+            }
+            if active {
+                return Err(crate::extension::TryRunIdleError::ActiveSession);
+            }
+            action()
+        })
+    }
+
+    fn set_local_access_paused(
+        &self,
+        _paused: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn stop_all_local_sessions(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn disconnect_local_session(
+        &self,
+        _id: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+#[tokio::test]
+async fn set_enabled_rejects_when_screen_locks_while_waiting_for_bridge_idle_fence() {
+    let dir = make_temp_state_dir();
+    let mock = MockUnlockState::new(false, true);
+    let cu = make_cu(&dir, Arc::clone(&mock));
+    let bridge = Arc::new(GatedIdleBridge {
+        active: AtomicBool::new(false),
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        gate_next: AtomicBool::new(false),
+    });
+    let bridge_probe = Arc::clone(&bridge);
+    let probe: RemoteControlActiveProbe = Arc::new(move || {
+        let b = Arc::clone(&bridge_probe);
+        Box::pin(async move { b.active.load(Ordering::SeqCst) })
+    });
+    let svc = Arc::new(
+        LocalProximityUnlockService::new(dir.clone(), Arc::clone(&cu))
+            .with_remote_control_probe(probe)
+            .with_remote_desktop_bridge(bridge.clone())
+            .with_support_override(true)
+            .with_cooldown(Duration::from_millis(0)),
+    );
+
+    let g1 = svc.mint_test_enable_grant(60_000).unwrap().grant;
+    let tok_v1 = svc.set_enabled(true, Some(&g1)).await.unwrap().token.unwrap();
+
+    // Let BOTH async screen probes complete while unlocked, then block inside
+    // try_run_when_idle_sync BEFORE commit_action runs and lock the screen!
+    let g2 = svc.mint_test_enable_grant(60_000).unwrap().grant;
+    bridge.gate_next.store(true, Ordering::SeqCst);
+    let svc_task = Arc::clone(&svc);
+    let g_task = g2.clone();
+    let handle = tokio::spawn(async move { svc_task.set_enabled(true, Some(&g_task)).await });
+    bridge.entered.notified().await;
+    mock.screen_locked.store(true, Ordering::SeqCst);
+    bridge.release.notify_waiters();
+
+    assert_eq!(handle.await.unwrap().unwrap_err(), "screen_locked");
+    // Grant must NOT be consumed and token_v1 must NOT be rotated.
+    assert!(grant_path(&dir).exists());
+    assert_eq!(
+        svc.trigger_unlock(Some(&tok_v1)).await.unwrap().status,
+        "unlocked"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
