@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import { createScreenOcrTranslateEngine } from '../src/screen-ocr-translate.js';
-import { createDefaultPcScreenCaptureConfig } from '../src/shared-pc-screen-capture.js';
+import { createScreenOcrTranslateEngine, type VisionWorkerProcessLike } from '../src/screen-ocr-translate.js';
+import { createDefaultPcScreenCaptureConfig, isLoopbackIpAddress } from '../src/shared-pc-screen-capture.js';
+import { buildMacosVisionOcrHelper } from '../../../scripts/build-pc-app.mjs';
 
 function makeJsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -14,7 +17,129 @@ function makeJsonResponse(data: unknown, status = 200): Response {
 }
 
 describe('screen OCR and multi-tier on-device/loopback translation engine', () => {
-  it('enforces loopback-only SSRF protection and blocks redirects/oversized LLM bodies', async () => {
+  it('pins localhost DNS lookups strictly to loopback IPs before connecting', async () => {
+    expect(isLoopbackIpAddress('127.0.0.1')).toBe(true);
+    expect(isLoopbackIpAddress('127.10.20.30')).toBe(true);
+    expect(isLoopbackIpAddress('::1')).toBe(true);
+    expect(isLoopbackIpAddress('::ffff:127.0.0.1')).toBe(true);
+    expect(isLoopbackIpAddress('0.0.0.0')).toBe(false);
+    expect(isLoopbackIpAddress('10.0.0.1')).toBe(false);
+    expect(isLoopbackIpAddress('93.184.216.34')).toBe(false);
+    expect(isLoopbackIpAddress('::ffff:192.168.1.5')).toBe(false);
+
+    const httpReq = vi.fn(async () => ({ statusCode: 200, body: JSON.stringify({ models: [{ name: 'qwen3:4b' }] }) }));
+
+    // Non-loopback DNS resolution rejected before opening any connection.
+    const evilEngine = createScreenOcrTranslateEngine({
+      platform: 'linux',
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      httpRequest: httpReq,
+    });
+    const evilCap = await evilEngine.probeCapabilities({
+      ...createDefaultPcScreenCaptureConfig(),
+      localLlmEndpoint: 'http://localhost:11434',
+    });
+    expect(evilCap.translateAvailable).toBe(false);
+    expect(httpReq).not.toHaveBeenCalled();
+
+    // Mixed [127.0.0.1, 10.0.0.1] DNS resolution rejected fail-closed.
+    const mixedEngine = createScreenOcrTranslateEngine({
+      platform: 'linux',
+      dnsLookup: async () => [
+        { address: '127.0.0.1', family: 4 },
+        { address: '10.0.0.1', family: 4 },
+      ],
+      httpRequest: httpReq,
+    });
+    const mixedTr = await mixedEngine.translateText('hello', {
+      ...createDefaultPcScreenCaptureConfig(),
+      localLlmEndpoint: 'http://localhost:11434',
+    });
+    expect(mixedTr.ok).toBe(false);
+    expect(httpReq).not.toHaveBeenCalled();
+
+    // Pure loopback DNS pins exact IP.
+    const okEngine = createScreenOcrTranslateEngine({
+      platform: 'linux',
+      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      httpRequest: httpReq,
+    });
+    const okCap = await okEngine.probeCapabilities({
+      ...createDefaultPcScreenCaptureConfig(),
+      localLlmEndpoint: 'http://localhost:11434',
+    });
+    expect(okCap.translateAvailable).toBe(true);
+    expect(httpReq).toHaveBeenCalledWith(expect.objectContaining({ ip: '127.0.0.1', hostHeader: 'localhost:11434' }));
+
+    evilEngine.dispose();
+    mixedEngine.dispose();
+    okEngine.dispose();
+  });
+
+  it('kills and rotates OCR worker on timeout so late responses never leak into successor requests, and blocks respawn after dispose', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-ocr-worker-gen-'));
+    const fakeBin = path.join(tmpDir, 'imcodes-vision-ocr');
+    writeFileSync(fakeBin, '#!/bin/sh\n');
+    const spawned: Array<{ emitter: EventEmitter; stdout: PassThrough; killed: boolean; writes: string[] }> = [];
+
+    const engine = createScreenOcrTranslateEngine({
+      platform: 'darwin',
+      visionOcrBinPath: fakeBin,
+      ocrTimeoutMs: 40,
+      fetchImpl: vi.fn(async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch,
+      spawnWorker: () => {
+        const emitter = new EventEmitter();
+        const stdout = new PassThrough();
+        const entry = { emitter, stdout, killed: false, writes: [] as string[] };
+        spawned.push(entry);
+        const proc: VisionWorkerProcessLike = {
+          stdin: {
+            write: (data: string) => {
+              entry.writes.push(data);
+              if (spawned.length === 2) {
+                setTimeout(() => {
+                  stdout.write(`${JSON.stringify({ ok: true, hits: [{ text: 'SECOND', confidence: 1, bbox: [0, 0, 1, 1] }] })}\n`);
+                }, 5);
+              }
+              return true;
+            },
+          },
+          stdout,
+          kill: () => {
+            entry.killed = true;
+            return true;
+          },
+          on: (ev, cb) => emitter.on(ev, cb),
+        };
+        return proc;
+      },
+    });
+
+    try {
+      const r1 = await engine.recognizePng(Buffer.from('img1').toString('base64'));
+      expect(r1.ok).toBe(false);
+      expect(r1.error).toBe('vision_worker_timeout');
+      expect(spawned[0]!.killed).toBe(true);
+
+      // Late stale response from dead worker #1 MUST be ignored completely.
+      spawned[0]!.stdout.write(`${JSON.stringify({ ok: true, hits: [{ text: 'STALE_FROM_REQ_1', confidence: 1, bbox: [0, 0, 1, 1] }] })}\n`);
+
+      const r2 = await engine.recognizePng(Buffer.from('img2').toString('base64'));
+      expect(spawned).toHaveLength(2);
+      expect(r2.ok).toBe(true);
+      expect(r2.text).toBe('SECOND');
+
+      // After dispose(), no new worker may be spawned.
+      engine.dispose();
+      const r3 = await engine.recognizePng(Buffer.from('img3').toString('base64'));
+      expect(r3.ok).toBe(false);
+      expect(spawned).toHaveLength(2);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces loopback-only SSRF protection and blocks oversized LLM bodies', async () => {
     const fetchMock = vi.fn(async () => makeJsonResponse({ models: [{ name: 'qwen2.5:3b' }] }));
     const engine = createScreenOcrTranslateEngine({
       platform: 'linux',
@@ -33,7 +158,6 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
     expect(tr).toEqual({ ok: false, targetLang: 'zh-Hans', error: 'non_loopback_llm_endpoint' });
     expect(fetchMock).not.toHaveBeenCalled();
 
-    // Oversized body rejected cleanly
     const hugeFetch = vi.fn(async () => new Response('x'.repeat(300 * 1024), { status: 200 }));
     const hugeEngine = createScreenOcrTranslateEngine({
       platform: 'linux',
@@ -51,12 +175,8 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
 
   it('falls back cleanly from macOS worker to loopback Ollama and OpenAI-compatible LM Studio', async () => {
     const ollamaFetch = vi.fn(async (url: string) => {
-      if (url.endsWith('/api/tags')) {
-        return makeJsonResponse({ models: [{ name: 'qwen3:4b' }] });
-      }
-      if (url.endsWith('/api/generate')) {
-        return makeJsonResponse({ response: '你好，世界' });
-      }
+      if (url.endsWith('/api/tags')) return makeJsonResponse({ models: [{ name: 'qwen3:4b' }] });
+      if (url.endsWith('/api/generate')) return makeJsonResponse({ response: '你好，世界' });
       return new Response('not found', { status: 404 });
     });
 
@@ -73,22 +193,12 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
     expect(cap.localLlmModel).toBe('qwen3:4b');
 
     const res = await ollamaEngine.translateText('Hello world', cfg);
-    expect(res).toEqual({
-      ok: true,
-      translatedText: '你好，世界',
-      targetLang: 'zh-Hans',
-      engine: 'local_llm',
-    });
+    expect(res).toEqual({ ok: true, translatedText: '你好，世界', targetLang: 'zh-Hans', engine: 'local_llm' });
     ollamaEngine.dispose();
 
-    // LM Studio / OpenAI-compatible path
     const lmFetch = vi.fn(async (url: string) => {
-      if (url.endsWith('/v1/models')) {
-        return makeJsonResponse({ data: [{ id: 'local-translator' }] });
-      }
-      if (url.endsWith('/v1/chat/completions')) {
-        return makeJsonResponse({ choices: [{ message: { content: 'こんにちは' } }] });
-      }
+      if (url.endsWith('/v1/models')) return makeJsonResponse({ data: [{ id: 'local-translator' }] });
+      if (url.endsWith('/v1/chat/completions')) return makeJsonResponse({ choices: [{ message: { content: 'こんにちは' } }] });
       return new Response('not found', { status: 404 });
     });
     const lmEngine = createScreenOcrTranslateEngine({
@@ -100,21 +210,14 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
       translateTargetLang: 'ja',
       localLlmEndpoint: 'http://127.0.0.1:1234',
     });
-    expect(lmRes).toEqual({
-      ok: true,
-      translatedText: 'こんにちは',
-      targetLang: 'ja',
-      engine: 'local_llm',
-    });
+    expect(lmRes).toEqual({ ok: true, translatedText: 'こんにちは', targetLang: 'ja', engine: 'local_llm' });
     lmEngine.dispose();
   });
 
   it('degrades smoothly when no translation engine is available while keeping Windows OCR functional', async () => {
     const engine = createScreenOcrTranslateEngine({
       platform: 'win32',
-      fetchImpl: vi.fn(async () => {
-        throw new Error('ECONNREFUSED');
-      }) as unknown as typeof fetch,
+      fetchImpl: vi.fn(async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch,
       runWindowsOcr: async () => ({
         ok: true,
         text: 'WinRT text',
@@ -138,33 +241,12 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
   });
 
   it.skipIf(process.platform !== 'darwin')(
-    'compiles imcodes-vision-ocr.swift with weak-linked frameworks and preserves default OCR protocol',
+    'builds imcodes-vision-ocr via buildMacosVisionOcrHelper with weak-linked frameworks, passes positive PNG OCR, and preserves backward-compatible protocol',
     async () => {
-      const swiftSrc = path.resolve(
-        __dirname,
-        '../../../crates/imcodes-local-automation/native/imcodes-vision-ocr.swift',
-      );
       const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-vision-ocr-test-'));
       try {
         const binPath = path.join(tmpDir, 'imcodes-vision-ocr');
-        execFileSync(
-          'swiftc',
-          [
-            '-O',
-            swiftSrc,
-            '-o',
-            binPath,
-            '-Xlinker',
-            '-weak_framework',
-            '-Xlinker',
-            'Translation',
-            '-Xlinker',
-            '-weak_framework',
-            '-Xlinker',
-            'FoundationModels',
-          ],
-          { timeout: 60_000 },
-        );
+        buildMacosVisionOcrHelper({ outPath: binPath, arch: process.arch === 'x64' ? 'x64' : 'arm64' });
 
         const otoolOut = execFileSync('otool', ['-L', binPath], { encoding: 'utf8' });
         expect(otoolOut).toMatch(/Translation\.framework.*weak/);
@@ -173,28 +255,48 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
         const engine = createScreenOcrTranslateEngine({
           platform: 'darwin',
           visionOcrBinPath: binPath,
-          fetchImpl: vi.fn(async () => {
-            throw new Error('ECONNREFUSED');
-          }) as unknown as typeof fetch,
+          fetchImpl: vi.fn(async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch,
         });
 
         const cap = await engine.probeCapabilities(createDefaultPcScreenCaptureConfig());
         expect(cap.ocrAvailable).toBe(true);
         expect(cap.ocrEngine).toBe('apple_vision');
 
-        // Default OCR action omitted: returns original structured error on invalid bytes (backward compatibility)
+        // Generate a real high-contrast PNG with known text using AppKit/CoreGraphics and run positive OCR.
+        const pngPath = path.join(tmpDir, 'known-text.png');
+        const genSwift = [
+          'import AppKit',
+          'let w = 640, h = 160',
+          'let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!',
+          'NSGraphicsContext.saveGraphicsState()',
+          'NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)',
+          'NSColor.white.setFill()',
+          'NSBezierPath.fill(NSRect(x: 0, y: 0, width: w, height: h))',
+          'let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 48), .foregroundColor: NSColor.black]',
+          '("IMCODES OCR 2026" as NSString).draw(at: NSPoint(x: 40, y: 50), withAttributes: attrs)',
+          'NSGraphicsContext.restoreGraphicsState()',
+          'let data = rep.representation(using: .png, properties: [:])!',
+          `try data.write(to: URL(fileURLWithPath: "${pngPath.replaceAll('"', '\\"')}"))`,
+        ].join('\n');
+        execFileSync('swift', ['-e', genSwift], { timeout: 60_000 });
+        const pngBase64 = readFileSync(pngPath).toString('base64');
+        const ocrPos = await engine.recognizePng(pngBase64);
+        expect(ocrPos).toMatchObject({ ok: true });
+        expect(ocrPos.text).toContain('IMCODES');
+        expect(ocrPos.text).toContain('2026');
+
+        // Default OCR action omitted: returns original structured error on invalid bytes (backward compatibility).
         const ocrOut = execFileSync(binPath, [], {
           input: `${JSON.stringify({ imageBase64: Buffer.from('not-a-png').toString('base64') })}\n`,
           encoding: 'utf8',
         });
-        const parsed = JSON.parse(ocrOut.trim());
-        expect(parsed).toEqual({ ok: false, error: 'failed_to_load_image' });
+        expect(JSON.parse(ocrOut.trim())).toEqual({ ok: false, error: 'failed_to_load_image' });
 
         engine.dispose();
       } finally {
         rmSync(tmpDir, { recursive: true, force: true });
       }
     },
-    90_000,
+    120_000,
   );
 });

@@ -1585,6 +1585,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
         buildMacosSpeechHelperFn: () => macSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: () => builtFull,
         stagePcAppResourcesFn: (args: Record<string, unknown>) => {
           passedStageArgs.push(args);
@@ -1839,6 +1840,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
         buildMacosSpeechHelperFn: () => macSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: () => null,
         electronBuilderBuildFn: async ({ config }: { config: { mac: { extraResources: Array<{ from: string }> } } }) => {
           const fromDir = config.mac.extraResources[0]!.from;
@@ -2141,6 +2143,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => resDir,
         buildMacosSpeechHelperFn: () => bundledSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: (args: { arch: string; requireMlx: boolean }) => {
           buildMlxCalls.push(args);
           return builtGood;
@@ -2210,6 +2213,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => resDir,
         buildMacosSpeechHelperFn: () => bundledSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: (args: { arch: string; requireMlx: boolean }) => {
           expect(args).toEqual({ arch: 'x64', requireMlx: false });
           return null;
@@ -3980,6 +3984,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => darTmux,
         buildMacosSpeechHelperFn: () => darSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: () => null,
         electronBuilderBuildFn: async () => [join(darOut, 'IM.codes-0.1.50-universal.zip')],
         verifyPackagedMacosAppFn: () => ({ ok: true }),
@@ -5611,6 +5616,7 @@ exit 0
           ensureBuiltDaemonRuntimeFn: () => null,
           ensureBuiltBundledTmuxFn: async () => darTmux,
           buildMacosSpeechHelperFn: () => darSpeech,
+          buildMacosVisionOcrHelperFn: () => undefined,
           buildMacosSpeechMlxHelperFn: () => null,
           electronBuilderBuildFn: async () => {
             const firstPathEntry = (process.env.PATH ?? '').split(':')[0] ?? '';

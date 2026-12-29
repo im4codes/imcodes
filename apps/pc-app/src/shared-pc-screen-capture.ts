@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   PC_APP_SCREEN_CAPTURE_CHANNELS as SharedScreenCaptureChannelsMap,
   PC_SCREEN_CAPTURE_LIMITS as SharedScreenCaptureLimitsMap,
+  PcCaptureCapabilitiesQuery,
   PcCaptureDeliveryAck,
   PcCaptureDeliveryKind,
   PcCaptureDeliveryMode,
@@ -14,6 +15,7 @@ import type {
   PcCaptureOcrHit,
   PcCaptureOcrResult,
   PcCapturePermissionStatus,
+  PcCaptureTargetScope,
   PcCaptureTargetSession,
   PcCaptureTranslateCapabilities,
   PcCaptureTranslateEngine,
@@ -35,6 +37,7 @@ export const DEFAULT_SHARED_SCREEN_CAPTURE_DTS_PATH = path.resolve(
 );
 
 export type {
+  PcCaptureCapabilitiesQuery,
   PcCaptureDeliveryAck,
   PcCaptureDeliveryKind,
   PcCaptureDeliveryMode,
@@ -43,6 +46,7 @@ export type {
   PcCaptureOcrHit,
   PcCaptureOcrResult,
   PcCapturePermissionStatus,
+  PcCaptureTargetScope,
   PcCaptureTargetSession,
   PcCaptureTranslateCapabilities,
   PcCaptureTranslateEngine,
@@ -81,6 +85,8 @@ interface RawSharedScreenCaptureModule {
     fallback?: PcScreenCaptureConfig,
   ) => { ok: true; config: PcScreenCaptureConfig } | { ok: false; error: string };
   sanitizeTargetSessions?: (raw: unknown) => PcCaptureTargetSession[];
+  getCaptureTargetKey?: (target: PcCaptureTargetSession) => string;
+  isLoopbackIpAddress?: (rawIp: string) => boolean;
 }
 
 interface CompiledSharedScreenCaptureResult {
@@ -95,6 +101,8 @@ interface CompiledSharedScreenCaptureResult {
     fallback?: PcScreenCaptureConfig,
   ) => { ok: true; config: PcScreenCaptureConfig } | { ok: false; error: string };
   sanitizeTargetSessions: (raw: unknown) => PcCaptureTargetSession[];
+  getCaptureTargetKey: (target: PcCaptureTargetSession) => string;
+  isLoopbackIpAddress: (rawIp: string) => boolean;
 }
 
 let cachedResult: Omit<CompiledSharedScreenCaptureResult, 'cjsContent' | 'dtsContent'> | null = null;
@@ -212,6 +220,8 @@ function compileSharedScreenCaptureFromSharedTs(sharedSourcePath?: string): Comp
       || typeof loaded.validateShortcutAccelerator !== 'function'
       || typeof loaded.normalizePcScreenCaptureConfig !== 'function'
       || typeof loaded.sanitizeTargetSessions !== 'function'
+      || typeof loaded.getCaptureTargetKey !== 'function'
+      || typeof loaded.isLoopbackIpAddress !== 'function'
     ) {
       throw new Error(`Missing helper functions in ${sourcePath}`);
     }
@@ -224,6 +234,8 @@ function compileSharedScreenCaptureFromSharedTs(sharedSourcePath?: string): Comp
       validateShortcutAccelerator: loaded.validateShortcutAccelerator,
       normalizePcScreenCaptureConfig: loaded.normalizePcScreenCaptureConfig,
       sanitizeTargetSessions: loaded.sanitizeTargetSessions,
+      getCaptureTargetKey: loaded.getCaptureTargetKey,
+      isLoopbackIpAddress: loaded.isLoopbackIpAddress,
     };
     compiledSourceCache.set(absSourcePath, {
       mtimeMs: stat.mtimeMs,
@@ -281,6 +293,8 @@ function resolveLoaded(): Omit<CompiledSharedScreenCaptureResult, 'cjsContent' |
       && typeof loadedCjs.validateShortcutAccelerator === 'function'
       && typeof loadedCjs.normalizePcScreenCaptureConfig === 'function'
       && typeof loadedCjs.sanitizeTargetSessions === 'function'
+      && typeof loadedCjs.getCaptureTargetKey === 'function'
+      && typeof loadedCjs.isLoopbackIpAddress === 'function'
     ) {
       cachedResult = {
         values,
@@ -289,6 +303,8 @@ function resolveLoaded(): Omit<CompiledSharedScreenCaptureResult, 'cjsContent' |
         validateShortcutAccelerator: loadedCjs.validateShortcutAccelerator,
         normalizePcScreenCaptureConfig: loadedCjs.normalizePcScreenCaptureConfig,
         sanitizeTargetSessions: loadedCjs.sanitizeTargetSessions,
+        getCaptureTargetKey: loadedCjs.getCaptureTargetKey,
+        isLoopbackIpAddress: loadedCjs.isLoopbackIpAddress,
       };
       return cachedResult;
     }
@@ -301,6 +317,8 @@ function resolveLoaded(): Omit<CompiledSharedScreenCaptureResult, 'cjsContent' |
     validateShortcutAccelerator: compiled.validateShortcutAccelerator,
     normalizePcScreenCaptureConfig: compiled.normalizePcScreenCaptureConfig,
     sanitizeTargetSessions: compiled.sanitizeTargetSessions,
+    getCaptureTargetKey: compiled.getCaptureTargetKey,
+    isLoopbackIpAddress: compiled.isLoopbackIpAddress,
   };
   return cachedResult;
 }
@@ -318,3 +336,5 @@ export const validateLoopbackHttpUrl = LOADED.validateLoopbackHttpUrl;
 export const validateShortcutAccelerator = LOADED.validateShortcutAccelerator;
 export const normalizePcScreenCaptureConfig = LOADED.normalizePcScreenCaptureConfig;
 export const sanitizeTargetSessions = LOADED.sanitizeTargetSessions;
+export const getCaptureTargetKey = LOADED.getCaptureTargetKey;
+export const isLoopbackIpAddress = LOADED.isLoopbackIpAddress;

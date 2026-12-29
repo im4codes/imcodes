@@ -472,6 +472,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   let deepLinkControllerRef: PcAppDeepLinkController | null = null;
   let relayBridgeRef: PcAppRelayBridge | null = null;
   let activePrimaryAccountUserId: string | null = null;
+  let captureRendererEpoch = 0;
   let bypassLocalBundleOnce = false;
   let activeTheme: PcAppResolvedTheme = 'dark';
   let voiceRef: ReturnType<typeof createPcAppVoiceController> | null = null;
@@ -696,7 +697,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
+    captureRendererEpoch += 1;
     relayBridgeRef?.onActiveScopeChanged();
+    screenCaptureControllerRef?.onActiveScopeChanged('server_selected');
     try {
       return await controller.selectServer(origin);
     } finally {
@@ -716,7 +719,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
+    captureRendererEpoch += 1;
     relayBridgeRef?.onActiveScopeChanged();
+    screenCaptureControllerRef?.onActiveScopeChanged('welcome');
     controller.clearActiveOrigin();
     await win.loadURL(
       buildWelcomeDataUrl({
@@ -1222,7 +1227,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getActivePrimaryAccountUserId: () => activePrimaryAccountUserId,
     onActivePrimaryAccountChanged: (nextUserId) => {
       activePrimaryAccountUserId = nextUserId;
+      captureRendererEpoch += 1;
       clearGlobalVoiceTargetAndPending('account_changed');
+      screenCaptureControllerRef?.onActiveScopeChanged('account_changed');
     },
     safeStorage: deps.safeStorage,
     netFetch: deps.relayFetch,
@@ -1337,6 +1344,15 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     userDataDir: deps.userDataDir,
     isTrustedSender: isTrustedMainWindowTopFrameSender,
     resourcesPath: deps.voiceDeps?.resourcesPath ?? deps.bindDeps?.resourcesPath ?? null,
+    getActiveScope: () => {
+      const origin = controller.currentTrustedOrigin();
+      if (!origin) return null;
+      return {
+        origin,
+        accountUserId: activePrimaryAccountUserId,
+        rendererEpoch: captureRendererEpoch,
+      };
+    },
     sendToRenderer: (channel, payload) => {
       if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
         mainWindow.webContents.send?.(channel, payload);
@@ -2183,7 +2199,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       clearGlobalVoiceTargetAndPending('navigation');
       activePrimaryAccountUserId = null;
+      captureRendererEpoch += 1;
       relayBridgeRef?.onActiveScopeChanged();
+      screenCaptureControllerRef?.onActiveScopeChanged('navigation');
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
       void authController.dispose('navigation');
       void tcpTunnelController.closeAll();
@@ -2201,7 +2219,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deepLinkController.clearRendererReady();
         clearGlobalVoiceTargetAndPending('renderer_gone');
         activePrimaryAccountUserId = null;
+        captureRendererEpoch += 1;
         relayBridgeRef?.onActiveScopeChanged();
+        screenCaptureControllerRef?.onActiveScopeChanged('renderer_gone');
         void voice.stopRemoteSession({ sessionId: '*', abort: true });
         void voice.revokeRendererCaptures?.();
         void authController.dispose('renderer_gone');
@@ -2349,7 +2369,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       deepLinkController.clearRendererReady();
       clearGlobalVoiceTargetAndPending('window_closed');
       activePrimaryAccountUserId = null;
+      captureRendererEpoch += 1;
       relayBridgeRef?.onActiveScopeChanged();
+      screenCaptureControllerRef?.onActiveScopeChanged('window_closed');
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void voice.revokeRendererCaptures?.();
@@ -2387,10 +2409,13 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const dispose = async (): Promise<void> => {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
+      // Synchronously release global shortcuts, overlay window, and unretained temp recordings first.
+      screenCaptureControllerRef?.disposeSync();
       windowRecovery.dispose();
       deepLinkController.clearPending();
       clearGlobalVoiceTargetAndPending('disposed');
       activePrimaryAccountUserId = null;
+      captureRendererEpoch += 1;
       relayBridgeRef?.onActiveScopeChanged();
       allowedDownloadWebContents.clear();
       mainWindow = null;

@@ -106,6 +106,13 @@ export const DEFAULT_DARWIN_SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 export const DEFAULT_NODE_EXE_DIR = join(REPO_ROOT, 'dist-node-exe');
 export const DEFAULT_TMUX_DIR = join(DEFAULT_NODE_EXE_DIR, 'bundled-tmux-macos');
 export const DEFAULT_SPEECH_SWIFT_SRC = join(PC_APP_DIR, 'native', 'imcodes-speech.swift');
+export const DEFAULT_VISION_OCR_SWIFT_SRC = join(
+  dirname(dirname(PC_APP_DIR)),
+  'crates',
+  'imcodes-local-automation',
+  'native',
+  'imcodes-vision-ocr.swift',
+);
 export const DEFAULT_SPEECH_MLX_PKG_DIR = join(PC_APP_DIR, 'native', 'qwen3-asr');
 export const DEFAULT_SPEECH_BIN_DIR = join(DEFAULT_NODE_EXE_DIR, 'speech-helper-macos');
 export const DEFAULT_WIN_SPEECH_SRC_DIR = join(PC_APP_DIR, 'native', 'win');
@@ -350,6 +357,70 @@ export function buildMacosSpeechHelper({
       execFn('swiftc', ['-O', '-target', `${targetArch}-apple-macosx12.0`, ...frameworkArgs, srcPath, '-o', binPath], {
         stdio: 'inherit',
       });
+      return binPath;
+    });
+    execFn('lipo', ['-create', ...thinBins, '-output', absOut], { stdio: 'inherit' });
+    chmodSync(absOut, 0o755);
+    adHocSignMacosSpeechHelper(execFn, absOut);
+    return absOut;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Compile `crates/imcodes-local-automation/native/imcodes-vision-ocr.swift` into a macOS binary
+ * (`universal`, `arm64`, or `x64`) with SDK-aware weak linking for macOS 26+ Translation and
+ * FoundationModels frameworks so older macOS versions still launch cleanly.
+ */
+export function buildMacosVisionOcrHelper({
+  srcPath = DEFAULT_VISION_OCR_SWIFT_SRC,
+  outPath = join(DEFAULT_SPEECH_BIN_DIR, 'imcodes-vision-ocr'),
+  arch = 'universal',
+  execFn = execFileSync,
+} = {}) {
+  if (!existsSync(srcPath)) {
+    throw new Error(`Swift vision OCR helper source missing at ${srcPath}`);
+  }
+  const absOut = resolve(outPath);
+  mkdirSync(dirname(absOut), { recursive: true });
+  const targetArchs = arch === 'universal'
+    ? ['arm64', 'x86_64']
+    : [arch === 'x64' ? 'x86_64' : 'arm64'];
+  let sdkPath = '';
+  try {
+    sdkPath = String(execFn('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }) ?? '').trim();
+  } catch {
+    sdkPath = '';
+  }
+  const weakFrameworks = [];
+  for (const fw of ['Translation', 'FoundationModels']) {
+    if (
+      sdkPath
+      && (existsSync(join(sdkPath, 'System', 'Library', 'Frameworks', `${fw}.framework`))
+        || existsSync(join(sdkPath, 'System', 'Library', 'Frameworks', `${fw}.tbd`)))
+    ) {
+      weakFrameworks.push('-Xlinker', '-weak_framework', '-Xlinker', fw);
+    }
+  }
+  const buildOne = (targetArch, dest) => {
+    execFn(
+      'swiftc',
+      ['-O', '-target', `${targetArch}-apple-macosx12.0`, srcPath, '-o', dest, ...weakFrameworks],
+      { stdio: 'inherit' },
+    );
+  };
+  if (targetArchs.length === 1) {
+    buildOne(targetArchs[0], absOut);
+    chmodSync(absOut, 0o755);
+    adHocSignMacosSpeechHelper(execFn, absOut);
+    return absOut;
+  }
+  const workDir = mkdtempSync(join(tmpdir(), 'imcodes-vision-ocr-build-'));
+  try {
+    const thinBins = targetArchs.map((targetArch) => {
+      const binPath = join(workDir, `imcodes-vision-ocr-${targetArch}`);
+      buildOne(targetArch, binPath);
       return binPath;
     });
     execFn('lipo', ['-create', ...thinBins, '-output', absOut], { stdio: 'inherit' });
@@ -3481,6 +3552,7 @@ export async function runBuildPcApp(opts, deps = {}) {
   const ensureDaemonRuntimeFn = deps.ensureBuiltDaemonRuntimeFn ?? ((buildOpts) => ensureBuiltDaemonRuntime(buildOpts, deps));
   const ensureTmuxFn = deps.ensureBuiltBundledTmuxFn ?? ensureBuiltBundledTmux;
   const buildSpeechFn = deps.buildMacosSpeechHelperFn ?? buildMacosSpeechHelper;
+  const buildVisionOcrFn = deps.buildMacosVisionOcrHelperFn ?? buildMacosVisionOcrHelper;
   const buildSpeechMlxFn = deps.buildMacosSpeechMlxHelperFn ?? buildMacosSpeechMlxHelper;
   const buildWinSpeechFn = deps.buildWindowsSpeechHelperFn ?? buildWindowsSpeechHelper;
   const buildLinuxSpeechFn = deps.buildLinuxSpeechHelperFn ?? buildLinuxSpeechHelper;
@@ -3564,6 +3636,9 @@ export async function runBuildPcApp(opts, deps = {}) {
   const speechBinPath = opts.platform === 'darwin'
     ? buildSpeechFn({ arch: opts.arch })
     : undefined;
+  const visionOcrBinPath = opts.platform === 'darwin'
+    ? (opts.visionOcrBin || (buildVisionOcrFn ? buildVisionOcrFn({ arch: opts.arch }) : undefined))
+    : undefined;
   const mlxSpeech = opts.platform === 'darwin'
     ? buildSpeechMlxFn({ arch: opts.arch, requireMlx: requireMlxForBuild })
     : null;
@@ -3591,7 +3666,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     linuxSpeechBinPath: linuxSpeech?.binPath,
     linuxSpeechRuntimeLibs: linuxSpeech?.runtimeLibs,
     ...(opts.localAutomationBin ? { localAutomationBinPath: opts.localAutomationBin } : {}),
-    ...(opts.visionOcrBin ? { visionOcrBinPath: opts.visionOcrBin } : {}),
+    ...(visionOcrBinPath ? { visionOcrBinPath } : {}),
     requireLinuxAsr: opts.platform === 'linux' ? Boolean(opts.requireLinuxAsr) : false,
     stageDir: opts.stageDir,
     hostPlatform: deps.hostPlatform ?? hostPlatform,

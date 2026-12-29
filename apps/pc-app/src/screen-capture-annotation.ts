@@ -172,3 +172,124 @@ export function placeToolbarNearRect(
   }
   return { left, top: Math.max(8, viewportH - toolbarH - 8) };
 }
+
+export type SelectionHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'move';
+
+export function clampRectToViewport(
+  rect: CaptureRect,
+  viewportW: number,
+  viewportH: number,
+  minSize = 4,
+): CaptureRect {
+  const maxW = Math.max(1, viewportW);
+  const maxH = Math.max(1, viewportH);
+  const x = Math.min(Math.max(0, rect.x), maxW - Math.min(minSize, maxW));
+  const y = Math.min(Math.max(0, rect.y), maxH - Math.min(minSize, maxH));
+  const w = Math.min(Math.max(Math.min(minSize, maxW), rect.w), maxW - x);
+  const h = Math.min(Math.max(Math.min(minSize, maxH), rect.h), maxH - y);
+  return { x, y, w, h };
+}
+
+export function getSelectionHandles(rect: CaptureRect): Array<{ handle: Exclude<SelectionHandle, 'move'>; x: number; y: number }> {
+  const mx = rect.x + rect.w / 2;
+  const my = rect.y + rect.h / 2;
+  return [
+    { handle: 'nw', x: rect.x, y: rect.y },
+    { handle: 'n', x: mx, y: rect.y },
+    { handle: 'ne', x: rect.x + rect.w, y: rect.y },
+    { handle: 'e', x: rect.x + rect.w, y: my },
+    { handle: 'se', x: rect.x + rect.w, y: rect.y + rect.h },
+    { handle: 's', x: mx, y: rect.y + rect.h },
+    { handle: 'sw', x: rect.x, y: rect.y + rect.h },
+    { handle: 'w', x: rect.x, y: my },
+  ];
+}
+
+export function hitTestSelectionHandle(
+  rect: CaptureRect,
+  px: number,
+  py: number,
+  tolerance = 8,
+  allowMove = false,
+): SelectionHandle | null {
+  for (const h of getSelectionHandles(rect)) {
+    if (Math.abs(px - h.x) <= tolerance && Math.abs(py - h.y) <= tolerance) {
+      return h.handle;
+    }
+  }
+  if (
+    allowMove
+    && px >= rect.x
+    && px <= rect.x + rect.w
+    && py >= rect.y
+    && py <= rect.y + rect.h
+  ) {
+    return 'move';
+  }
+  return null;
+}
+
+export function applySelectionHandleDrag(
+  orig: CaptureRect,
+  handle: SelectionHandle,
+  dx: number,
+  dy: number,
+  viewportW: number,
+  viewportH: number,
+  minSize = 8,
+): CaptureRect {
+  let left = orig.x;
+  let top = orig.y;
+  let right = orig.x + orig.w;
+  let bottom = orig.y + orig.h;
+  if (handle === 'move') {
+    const w = orig.w;
+    const h = orig.h;
+    const nx = Math.min(Math.max(0, orig.x + dx), Math.max(0, viewportW - w));
+    const ny = Math.min(Math.max(0, orig.y + dy), Math.max(0, viewportH - h));
+    return { x: nx, y: ny, w, h };
+  }
+  if (handle.includes('w')) left = Math.min(right - minSize, Math.max(0, left + dx));
+  if (handle.includes('e')) right = Math.max(left + minSize, Math.min(viewportW, right + dx));
+  if (handle.includes('n')) top = Math.min(bottom - minSize, Math.max(0, top + dy));
+  if (handle.includes('s')) bottom = Math.max(top + minSize, Math.min(viewportH, bottom + dy));
+  return clampRectToViewport({ x: left, y: top, w: right - left, h: bottom - top }, viewportW, viewportH, minSize);
+}
+
+/**
+ * Place the compact recording floating bar strictly outside the capture rectangle whenever space allows.
+ * When fullscreen or tightly bounded, `insideCrop` is true so the host enables content protection
+ * to exclude the floating bar from OS screen capture.
+ */
+export function placeFloatingBarOutsideRect(
+  rect: CaptureRect,
+  barW: number,
+  barH: number,
+  viewportW: number,
+  viewportH: number,
+  gap = 10,
+): { left: number; top: number; insideCrop: boolean } {
+  const maxLeft = Math.max(8, viewportW - barW - 8);
+  const centeredLeft = Math.min(Math.max(8, rect.x + (rect.w - barW) / 2), maxLeft);
+  if (rect.y + rect.h + gap + barH <= viewportH - 8) {
+    return { left: centeredLeft, top: rect.y + rect.h + gap, insideCrop: false };
+  }
+  if (rect.y - gap - barH >= 8) {
+    return { left: centeredLeft, top: rect.y - gap - barH, insideCrop: false };
+  }
+  if (rect.x + rect.w + gap + barW <= viewportW - 8) {
+    return {
+      left: rect.x + rect.w + gap,
+      top: Math.min(Math.max(8, rect.y + 8), Math.max(8, viewportH - barH - 8)),
+      insideCrop: false,
+    };
+  }
+  if (rect.x - gap - barW >= 8) {
+    return {
+      left: rect.x - gap - barW,
+      top: Math.min(Math.max(8, rect.y + 8), Math.max(8, viewportH - barH - 8)),
+      insideCrop: false,
+    };
+  }
+  return { left: Math.max(8, Math.round((viewportW - barW) / 2)), top: 14, insideCrop: true };
+}

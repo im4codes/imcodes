@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,8 +18,10 @@ import {
   net,
   Notification,
   powerMonitor,
+  protocol,
   safeStorage,
   screen,
+  session,
   shell,
   systemPreferences,
   Tray,
@@ -39,7 +42,10 @@ import {
 import { createPcAppGlobalVoice, type PcAppGlobalVoiceController } from './global-voice.js';
 import { tPcApp } from './i18n.js';
 import { createPcAppMacosMenuBarTicker, type PcAppMacosMenuBarTickerController } from './macos-menu-bar-ticker.js';
-import { createElectronCaptureOverlayController } from './screen-capture-overlay.js';
+import {
+  createElectronCaptureOverlayController,
+  registerCaptureOverlayScheme,
+} from './screen-capture-overlay.js';
 import {
   createPcAppMemoryPressureMonitor,
   type MemoryPressureWindowLike,
@@ -133,6 +139,9 @@ export async function startPcApp(): Promise<void> {
     }
   });
 
+  // Register privileged capture overlay scheme before app.whenReady() so the isolated
+  // overlay window has a secure context for getUserMedia and Range-streamed playback.
+  registerCaptureOverlayScheme(protocol);
   await app.whenReady();
   registerPcAppProtocolClient(app, Boolean(process.defaultApp), process.argv, process.execPath);
 
@@ -161,6 +170,7 @@ export async function startPcApp(): Promise<void> {
     },
   });
   const disposeAuxiliaryControllers = (): void => {
+    shellInstance?.screenCapture.disposeSync();
     detachDisplayGeometryListeners?.();
     memoryPressureMonitor?.dispose();
     statusTicker?.dispose();
@@ -170,6 +180,7 @@ export async function startPcApp(): Promise<void> {
   const teardownAuxiliaryWindowsForQuit = (): void => {
     prepareAuxiliaryWindowsForUpdateQuit({
       disposeControllers: [
+        () => shellInstance?.screenCapture.disposeSync(),
         () => detachDisplayGeometryListeners?.(),
         () => memoryPressureMonitor?.dispose(),
         () => statusTicker?.dispose(),
@@ -373,13 +384,45 @@ export async function startPcApp(): Promise<void> {
         }
       },
       openExternalUrl: (url) => shell.openExternal(url),
-      copyTextToClipboard: (text) => { void clipboard.writeText(text); },
-      copyPngBufferToClipboard: (buf) => {
+      copyTextToClipboard: async (text) => {
+        await clipboard.writeText(text);
+      },
+      copyPngBufferToClipboard: async (buf) => {
         const img = nativeImage.createFromBuffer(buf);
-        if (!img.isEmpty()) {
-          void clipboard.write([
-            new ClipboardItem({ 'image/png': new Blob([new Uint8Array(buf)], { type: 'image/png' }) }),
-          ]);
+        if (img.isEmpty()) {
+          throw new Error('invalid_image');
+        }
+        await clipboard.write([
+          new ClipboardItem({ 'image/png': new Blob([new Uint8Array(buf)], { type: 'image/png' }) }),
+        ]);
+      },
+      copyVideoFileToClipboard: async (filePath) => {
+        try {
+          if (process.platform === 'darwin') {
+            await new Promise<void>((resolve, reject) => {
+              execFile(
+                'osascript',
+                ['-e', 'on run argv', '-e', 'set the clipboard to (POSIX file (item 1 of argv))', '-e', 'end run', '--', filePath],
+                { timeout: 5_000 },
+                (err) => (err ? reject(err) : resolve()),
+              );
+            });
+            return { ok: true };
+          }
+          if (process.platform === 'win32') {
+            await new Promise<void>((resolve, reject) => {
+              execFile(
+                'powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-Command', 'Set-Clipboard -LiteralPath $env:IMCODES_CLIPBOARD_PATH'],
+                { timeout: 5_000, windowsHide: true, env: { ...process.env, IMCODES_CLIPBOARD_PATH: filePath } },
+                (err) => (err ? reject(err) : resolve()),
+              );
+            });
+            return { ok: true };
+          }
+          return { ok: false, error: 'copy_video_unsupported' };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : 'copy_video_failed' };
         }
       },
       showNotification: (title, body) => {
@@ -394,7 +437,9 @@ export async function startPcApp(): Promise<void> {
           screen,
           ipcMain,
           dialog,
+          sessionFromPartition: (partition) => session.fromPartition(partition),
           preloadPath: join(dirname(fileURLToPath(import.meta.url)), 'capture-overlay-preload.cjs'),
+          rendererScriptPath: join(dirname(fileURLToPath(import.meta.url)), 'capture-overlay-renderer.js'),
         }),
     },
   });

@@ -8,6 +8,7 @@ const OVERLAY_CHANNELS = {
   close: 'imcodes:capture-overlay:close',
   copyPng: 'imcodes:capture-overlay:copy-png',
   copyText: 'imcodes:capture-overlay:copy-text',
+  copyVideo: 'imcodes:capture-overlay:copy-video',
   savePng: 'imcodes:capture-overlay:save-png',
   saveVideo: 'imcodes:capture-overlay:save-video',
   ocr: 'imcodes:capture-overlay:ocr',
@@ -40,6 +41,7 @@ contextBridge.exposeInMainWorld('__IMCODES_CAPTURE_OVERLAY__', Object.freeze({
   close: () => ipcRenderer.invoke(OVERLAY_CHANNELS.close),
   copyPng: (pngBase64: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.copyPng, pngBase64),
   copyText: (text: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.copyText, text),
+  copyVideo: (filePath: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.copyVideo, { filePath }),
   savePng: (pngBase64: string, defaultName: string) =>
     ipcRenderer.invoke(OVERLAY_CHANNELS.savePng, { pngBase64, defaultName }),
   saveVideo: (filePath: string, defaultName: string) =>
@@ -47,13 +49,15 @@ contextBridge.exposeInMainWorld('__IMCODES_CAPTURE_OVERLAY__', Object.freeze({
   ocr: (pngBase64: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.ocr, { pngBase64 }),
   translate: (text: string, targetLang?: string) =>
     ipcRenderer.invoke(OVERLAY_CHANNELS.translate, { text, targetLang }),
-  getCapabilities: () => ipcRenderer.invoke(OVERLAY_CHANNELS.getCapabilities),
+  getCapabilities: (query?: { targetLang?: string; sourceLang?: string; sourceText?: string }) =>
+    ipcRenderer.invoke(OVERLAY_CHANNELS.getCapabilities, query),
   deliver: (req: unknown) => ipcRenderer.invoke(OVERLAY_CHANNELS.deliver, req),
   recordingOpen: (ext: 'mp4' | 'webm') => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingOpen, { ext }),
   recordingChunk: (streamId: string, bytes: Uint8Array) =>
     ipcRenderer.invoke(OVERLAY_CHANNELS.recordingChunk, { streamId, bytes }),
   recordingFinish: (streamId: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingFinish, { streamId }),
   recordingAbort: (streamId: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingAbort, { streamId }),
-  setRecordingState: (active: boolean) => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingState, { active }),
+  setRecordingState: (active: boolean, opts?: { allowMic?: boolean; insideCrop?: boolean }) =>
+    ipcRenderer.invoke(OVERLAY_CHANNELS.recordingState, { active, allowMic: Boolean(opts?.allowMic), insideCrop: Boolean(opts?.insideCrop) }),
   setClickThrough: (ignore: boolean) => ipcRenderer.invoke(OVERLAY_CHANNELS.setClickThrough, { ignore }),
 }));

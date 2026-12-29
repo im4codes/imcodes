@@ -40,6 +40,7 @@ struct WorkerRequest: Decodable {
     let fast: Bool?
     let languages: [String]?
     let text: String?
+    let sourceText: String?
     let sourceLang: String?
     let targetLang: String?
     let preferredEngine: String?
@@ -80,7 +81,7 @@ struct TranslateResponse: Encodable {
 func loadCGImage(from request: WorkerRequest) -> CGImage? {
     let data: Data?
     if let b64 = request.imageBase64, !b64.isEmpty {
-        data = Data(base64Encoded: b64)
+        data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
     } else if let path = request.imagePath, !path.isEmpty {
         data = try? Data(contentsOf: URL(fileURLWithPath: path))
     } else {
@@ -182,23 +183,57 @@ func detectSourceLanguageIdentifier(_ text: String, explicit: String?) -> String
 
 final class AsyncResultBox<T>: @unchecked Sendable {
     var value: T?
+    var done: Bool = false
 }
 
-func runAsyncSync<T>(_ work: @escaping @Sendable () async -> T) -> T {
+/// Execute an async closure synchronously while pumping `RunLoop.main` so macOS frameworks
+/// such as `Translation.LanguageAvailability` that dispatch XPC callbacks via the main run loop
+/// never deadlock in a synchronous CLI worker. Always bounded by `timeoutSeconds`.
+func runAsyncSync<T>(timeoutSeconds: TimeInterval = 5.0, _ work: @escaping @Sendable () async -> T) -> T? {
     let box = AsyncResultBox<T>()
-    let sem = DispatchSemaphore(value: 0)
-    Task {
-        box.value = await work()
-        sem.signal()
+    let task = Task {
+        let res = await work()
+        box.value = res
+        box.done = true
     }
-    sem.wait()
-    return box.value!
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while !box.done && Date() < deadline {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    if !box.done {
+        task.cancel()
+        return nil
+    }
+    return box.value
 }
 
-func isAppleTranslationRuntimeAvailable() -> Bool {
+func isAppleTranslationInstalled(sourceLang: String?, sourceText: String?, targetLang: String) -> Bool {
     #if canImport(Translation)
     if #available(macOS 26.0, *) {
-        return true
+        let target = Locale.Language(identifier: targetLang)
+        let candidateSources: [String]
+        if let exp = sourceLang?.trimmingCharacters(in: .whitespacesAndNewlines), !exp.isEmpty, exp.lowercased() != "auto" {
+            candidateSources = [exp]
+        } else if let txt = sourceText?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty {
+            guard let detected = detectSourceLanguageIdentifier(txt, explicit: nil) else {
+                return false
+            }
+            candidateSources = [detected]
+        } else {
+            candidateSources = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es", "ru"]
+        }
+        return runAsyncSync(timeoutSeconds: 4.0) {
+            let availability = LanguageAvailability()
+            for srcId in candidateSources {
+                if srcId.caseInsensitiveCompare(targetLang) == .orderedSame { continue }
+                let source = Locale.Language(identifier: srcId)
+                let status = await availability.status(from: source, to: target)
+                if status == .installed {
+                    return true
+                }
+            }
+            return false
+        } ?? false
     }
     #endif
     return false
@@ -213,9 +248,11 @@ func isFoundationModelsAvailable() -> Bool {
     return false
 }
 
-func probeCapabilities() -> CapabilitiesResponse {
+func probeCapabilities(request: WorkerRequest) -> CapabilitiesResponse {
     var engines: [String] = []
-    if isAppleTranslationRuntimeAvailable() {
+    let targetLang = (request.targetLang ?? "zh-Hans").trimmingCharacters(in: .whitespacesAndNewlines)
+    let safeTarget = targetLang.isEmpty ? "zh-Hans" : targetLang
+    if isAppleTranslationInstalled(sourceLang: request.sourceLang, sourceText: request.sourceText, targetLang: safeTarget) {
         engines.append("apple_translation")
     }
     if isFoundationModelsAvailable() {
@@ -240,7 +277,7 @@ func tryAppleTranslation(text: String, sourceLang: String?, targetLang: String) 
         }
         let source = Locale.Language(identifier: srcId)
         let target = Locale.Language(identifier: targetLang)
-        let resp: TranslateResponse = runAsyncSync {
+        let resp: TranslateResponse? = runAsyncSync(timeoutSeconds: 20.0) {
             let availability = LanguageAvailability()
             let status = await availability.status(from: source, to: target)
             guard status == .installed else {
@@ -254,7 +291,7 @@ func tryAppleTranslation(text: String, sourceLang: String?, targetLang: String) 
                 return TranslateResponse(ok: false, translatedText: nil, sourceLang: srcId, targetLang: targetLang, engine: "apple_translation", error: "apple_translation_failed: \(error.localizedDescription)")
             }
         }
-        return resp
+        return resp ?? TranslateResponse(ok: false, translatedText: nil, sourceLang: srcId, targetLang: targetLang, engine: "apple_translation", error: "apple_translation_timeout")
     }
     #endif
     return nil
@@ -268,7 +305,7 @@ func tryFoundationModelsTranslate(text: String, sourceLang: String?, targetLang:
         }
         let src = sourceLang ?? detectSourceLanguageIdentifier(text, explicit: nil)
         let prompt = "Translate the following text into \(targetLang). Output ONLY the translated text without explanations, quotes, or extra commentary:\n\n\(text)"
-        let resp: TranslateResponse = runAsyncSync {
+        let resp: TranslateResponse? = runAsyncSync(timeoutSeconds: 20.0) {
             do {
                 let session = LanguageModelSession()
                 let output = try await session.respond(to: prompt)
@@ -281,7 +318,7 @@ func tryFoundationModelsTranslate(text: String, sourceLang: String?, targetLang:
                 return TranslateResponse(ok: false, translatedText: nil, sourceLang: src, targetLang: targetLang, engine: "apple_foundation_models", error: "foundation_models_failed: \(error.localizedDescription)")
             }
         }
-        return resp
+        return resp ?? TranslateResponse(ok: false, translatedText: nil, sourceLang: src, targetLang: targetLang, engine: "apple_foundation_models", error: "foundation_models_timeout")
     }
     #endif
     return nil
@@ -345,7 +382,7 @@ while let line = readLine(strippingNewline: true) {
     let action = (req.action ?? "ocr").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     switch action {
     case "capabilities":
-        writeJsonLine(probeCapabilities(), encoder: encoder)
+        writeJsonLine(probeCapabilities(request: req), encoder: encoder)
     case "translate":
         writeJsonLine(translate(request: req), encoder: encoder)
     default:

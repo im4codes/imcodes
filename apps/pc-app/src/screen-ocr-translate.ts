@@ -1,5 +1,8 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import dns from 'node:dns';
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
@@ -8,7 +11,9 @@ import {
   DEFAULT_LM_STUDIO_LOOPBACK_ENDPOINT,
   DEFAULT_OLLAMA_LOOPBACK_ENDPOINT,
   PC_SCREEN_CAPTURE_LIMITS,
+  isLoopbackIpAddress,
   validateLoopbackHttpUrl,
+  type PcCaptureCapabilitiesQuery,
   type PcCaptureOcrHit,
   type PcCaptureOcrResult,
   type PcCaptureTranslateCapabilities,
@@ -25,12 +30,43 @@ export interface VisionWorkerProcessLike {
   on: (event: string, listener: (...args: any[]) => void) => unknown;
 }
 
+export interface LoopbackDnsAddress {
+  address: string;
+  family: number;
+}
+
+export type LoopbackDnsLookupFn = (hostname: string) => Promise<LoopbackDnsAddress[]>;
+
+export interface LoopbackHttpRequestInput {
+  protocol: 'http:' | 'https:';
+  ip: string;
+  family: number;
+  port: number;
+  hostHeader: string;
+  servername?: string;
+  path: string;
+  method: 'GET' | 'POST';
+  headers: Record<string, string>;
+  body?: string;
+  timeoutMs: number;
+  maxResponseBytes: number;
+}
+
+export interface LoopbackHttpResponse {
+  statusCode: number;
+  body: string;
+}
+
+export type LoopbackHttpRequestFn = (input: LoopbackHttpRequestInput) => Promise<LoopbackHttpResponse>;
+
 export interface ScreenOcrTranslateDeps {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   resourcesPath?: string | null;
   visionOcrBinPath?: string | null;
   fetchImpl?: typeof fetch;
+  dnsLookup?: LoopbackDnsLookupFn;
+  httpRequest?: LoopbackHttpRequestFn;
   spawnWorker?: (binPath: string) => VisionWorkerProcessLike;
   runWindowsOcr?: (pngBuffer: Buffer, timeoutMs: number) => Promise<PcCaptureOcrResult>;
   ocrTimeoutMs?: number;
@@ -38,7 +74,10 @@ export interface ScreenOcrTranslateDeps {
 }
 
 export interface ScreenOcrTranslateEngine {
-  probeCapabilities: (config: PcScreenCaptureConfig) => Promise<PcCaptureTranslateCapabilities>;
+  probeCapabilities: (
+    config: PcScreenCaptureConfig,
+    query?: PcCaptureCapabilitiesQuery,
+  ) => Promise<PcCaptureTranslateCapabilities>;
   recognizePng: (
     pngBase64: string,
     opts?: { roi?: [number, number, number, number]; languages?: string[]; fast?: boolean },
@@ -72,6 +111,133 @@ export function resolveScreenCaptureVisionOcrPath({
   return candidates.find((c) => existsSync(c)) ?? null;
 }
 
+function defaultDnsLookup(hostname: string): Promise<LoopbackDnsAddress[]> {
+  return dns.promises.lookup(hostname, { all: true, verbatim: true });
+}
+
+function defaultPinnedHttpRequest(input: LoopbackHttpRequestInput): Promise<LoopbackHttpResponse> {
+  return new Promise<LoopbackHttpResponse>((resolve, reject) => {
+    const client = input.protocol === 'https:' ? https : http;
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+    const req = client.request({
+      host: input.ip,
+      port: input.port,
+      family: input.family,
+      path: input.path,
+      method: input.method,
+      headers: {
+        ...input.headers,
+        host: input.hostHeader,
+      },
+      ...(input.protocol === 'https:'
+        ? { servername: input.servername, rejectUnauthorized: true }
+        : {}),
+      // Pin socket lookup strictly to the already-validated loopback IP.
+      lookup: (_host, _opts, cb) => {
+        cb(null, input.ip, input.family);
+      },
+    }, (res) => {
+      const statusCode = res.statusCode ?? 0;
+      if (statusCode >= 300 && statusCode < 400) {
+        res.resume();
+        finish(() => reject(new Error('redirect_blocked')));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on('data', (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
+        if (total > input.maxResponseBytes) {
+          req.destroy();
+          finish(() => reject(new Error('response_too_large')));
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on('end', () => {
+        finish(() => resolve({ statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      res.on('error', (err) => finish(() => reject(err)));
+    });
+    const timer = setTimeout(() => {
+      req.destroy(new Error('timeout'));
+      finish(() => reject(new Error('timeout')));
+    }, input.timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    req.on('error', (err) => finish(() => reject(err)));
+    if (input.body) {
+      req.write(input.body);
+    }
+    req.end();
+  });
+}
+
+async function resolvePinnedLoopbackTarget(
+  rawUrl: string,
+  dnsLookup: LoopbackDnsLookupFn,
+): Promise<
+  | { ok: true; protocol: 'http:' | 'https:'; ip: string; family: number; port: number; hostHeader: string; servername?: string; path: string }
+  | { ok: false; error: string }
+> {
+  const validated = validateLoopbackHttpUrl(rawUrl);
+  if (!validated) {
+    return { ok: false, error: 'non_loopback_llm_endpoint' };
+  }
+  const parsed = new URL(validated);
+  const protocol = parsed.protocol === 'https:' ? 'https:' : 'http:';
+  const port = parsed.port ? Number(parsed.port) : (protocol === 'https:' ? 443 : 80);
+  const hostHeader = parsed.host;
+  const rawHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, '');
+  const reqPath = `${parsed.pathname || '/'}${parsed.search}`;
+
+  if (isLoopbackIpAddress(rawHost)) {
+    return {
+      ok: true,
+      protocol,
+      ip: rawHost,
+      family: rawHost.includes(':') ? 6 : 4,
+      port,
+      hostHeader,
+      servername: rawHost,
+      path: reqPath,
+    };
+  }
+
+  let resolved: LoopbackDnsAddress[];
+  try {
+    resolved = await dnsLookup(rawHost);
+  } catch {
+    return { ok: false, error: 'loopback_dns_failed' };
+  }
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    return { ok: false, error: 'loopback_dns_empty' };
+  }
+  // Every single returned address MUST be strictly loopback to prevent split/dual-stack SSRF.
+  for (const addr of resolved) {
+    if (!addr || typeof addr.address !== 'string' || !isLoopbackIpAddress(addr.address)) {
+      return { ok: false, error: 'non_loopback_resolved_address' };
+    }
+  }
+  const chosen = resolved[0]!;
+  return {
+    ok: true,
+    protocol,
+    ip: chosen.address,
+    family: chosen.family === 6 || chosen.address.includes(':') ? 6 : 4,
+    port,
+    hostHeader,
+    servername: rawHost,
+    path: reqPath,
+  };
+}
+
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
   const reader = response.body?.getReader?.();
   if (!reader) {
@@ -102,44 +268,78 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 }
 
 async function fetchLoopbackJson(
-  fetchFn: typeof fetch,
   url: string,
-  init: RequestInit,
+  init: { method: 'GET' | 'POST'; headers?: Record<string, string>; body?: string },
   timeoutMs: number,
+  transport: {
+    fetchImpl?: typeof fetch;
+    dnsLookup: LoopbackDnsLookupFn;
+    httpRequest: LoopbackHttpRequestFn;
+  },
 ): Promise<{ ok: true; json: any } | { ok: false; error: string }> {
-  const validated = validateLoopbackHttpUrl(url);
-  if (!validated) {
-    return { ok: false, error: 'non_loopback_llm_endpoint' };
+  const target = await resolvePinnedLoopbackTarget(url, transport.dnsLookup);
+  if (!target.ok) {
+    return target;
   }
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-  if (typeof timer.unref === 'function') timer.unref();
+
+  // When a caller explicitly injects fetchImpl (legacy unit mocks) without custom httpRequest,
+  // still enforce the DNS loopback pin BEFORE calling fetchImpl.
+  if (transport.fetchImpl) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    try {
+      const res = await transport.fetchImpl(url, {
+        method: init.method,
+        headers: init.headers,
+        body: init.body,
+        redirect: 'error',
+        signal: ctrl.signal,
+      });
+      if (res.redirected) return { ok: false, error: 'redirect_blocked' };
+      if (!res.ok) return { ok: false, error: `http_${res.status}` };
+      const text = await readBoundedText(res, PC_SCREEN_CAPTURE_LIMITS.maxLlmResponseBytes);
+      try {
+        return { ok: true, json: JSON.parse(text) };
+      } catch {
+        return { ok: false, error: 'invalid_json_response' };
+      }
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return { ok: false, error: 'timeout' };
+      return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   try {
-    const res = await fetchFn(validated, {
-      ...init,
-      redirect: 'error',
-      signal: ctrl.signal,
+    const res = await transport.httpRequest({
+      protocol: target.protocol,
+      ip: target.ip,
+      family: target.family,
+      port: target.port,
+      hostHeader: target.hostHeader,
+      servername: target.servername,
+      path: target.path,
+      method: init.method,
+      headers: init.headers ?? {},
+      body: init.body,
+      timeoutMs,
+      maxResponseBytes: PC_SCREEN_CAPTURE_LIMITS.maxLlmResponseBytes,
     });
-    if (res.redirected) {
+    if (res.statusCode >= 300 && res.statusCode < 400) {
       return { ok: false, error: 'redirect_blocked' };
     }
-    if (!res.ok) {
-      return { ok: false, error: `http_${res.status}` };
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      return { ok: false, error: `http_${res.statusCode}` };
     }
-    const text = await readBoundedText(res, PC_SCREEN_CAPTURE_LIMITS.maxLlmResponseBytes);
     try {
-      return { ok: true, json: JSON.parse(text) };
+      return { ok: true, json: JSON.parse(res.body) };
     } catch {
       return { ok: false, error: 'invalid_json_response' };
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (err instanceof Error && err.name === 'AbortError') {
-      return { ok: false, error: 'timeout' };
-    }
-    return { ok: false, error: msg || 'request_failed' };
-  } finally {
-    clearTimeout(timer);
+    return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
   }
 }
 
@@ -150,15 +350,14 @@ interface ProbeLlmResult {
 }
 
 async function probeOneLlmEndpoint(
-  fetchFn: typeof fetch,
   endpoint: string,
   timeoutMs: number,
+  transport: { fetchImpl?: typeof fetch; dnsLookup: LoopbackDnsLookupFn; httpRequest: LoopbackHttpRequestFn },
 ): Promise<ProbeLlmResult | null> {
   const safeBase = validateLoopbackHttpUrl(endpoint);
   if (!safeBase) return null;
 
-  // Try Ollama native `/api/tags`.
-  const ollamaRes = await fetchLoopbackJson(fetchFn, `${safeBase}/api/tags`, { method: 'GET' }, timeoutMs);
+  const ollamaRes = await fetchLoopbackJson(`${safeBase}/api/tags`, { method: 'GET' }, timeoutMs, transport);
   if (ollamaRes.ok && Array.isArray(ollamaRes.json?.models)) {
     const models = ollamaRes.json.models
       .map((m: any) => (typeof m?.name === 'string' ? m.name.trim() : ''))
@@ -168,8 +367,7 @@ async function probeOneLlmEndpoint(
     }
   }
 
-  // Try OpenAI-compatible LM Studio `/v1/models`.
-  const openAiRes = await fetchLoopbackJson(fetchFn, `${safeBase}/v1/models`, { method: 'GET' }, timeoutMs);
+  const openAiRes = await fetchLoopbackJson(`${safeBase}/v1/models`, { method: 'GET' }, timeoutMs, transport);
   if (openAiRes.ok && Array.isArray(openAiRes.json?.data)) {
     const models = openAiRes.json.data
       .map((m: any) => (typeof m?.id === 'string' ? m.id.trim() : ''))
@@ -267,33 +465,46 @@ async function defaultWindowsWinRtOcr(pngBuffer: Buffer, timeoutMs: number): Pro
 export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}): ScreenOcrTranslateEngine {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
-  const fetchFn = deps.fetchImpl ?? fetch;
-  const ocrTimeoutMs = deps.ocrTimeoutMs ?? 15_000;
+  const transport = {
+    fetchImpl: deps.fetchImpl,
+    dnsLookup: deps.dnsLookup ?? defaultDnsLookup,
+    httpRequest: deps.httpRequest ?? defaultPinnedHttpRequest,
+  };
+  const ocrTimeoutMs = deps.ocrTimeoutMs ?? 30_000;
   const translateTimeoutMs = deps.translateTimeoutMs ?? PC_SCREEN_CAPTURE_LIMITS.llmTranslateTimeoutMs;
   const spawnWorkerFn = deps.spawnWorker ?? ((bin: string) => (
     spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] }) as unknown as ChildProcess & VisionWorkerProcessLike
   ));
   const winOcrFn = deps.runWindowsOcr ?? defaultWindowsWinRtOcr;
 
+  let disposed = false;
+  let workerGeneration = 0;
   let worker: VisionWorkerProcessLike | null = null;
   let workerRl: ReadlineInterface | null = null;
   let workerChain: Promise<unknown> = Promise.resolve();
   let pendingQueue: Array<{
+    generation: number;
     timer: ReturnType<typeof setTimeout>;
     resolve: (value: any) => void;
     reject: (err: Error) => void;
   }> = [];
 
-  const rejectAllWorkerPending = (reason: string): void => {
-    const queue = pendingQueue;
-    pendingQueue = [];
-    for (const item of queue) {
-      clearTimeout(item.timer);
-      item.reject(new Error(reason));
+  const rejectGenerationPending = (gen: number, reason: string): void => {
+    const keep: typeof pendingQueue = [];
+    for (const item of pendingQueue) {
+      if (item.generation === gen) {
+        clearTimeout(item.timer);
+        item.reject(new Error(reason));
+      } else {
+        keep.push(item);
+      }
     }
+    pendingQueue = keep;
   };
 
-  const stopWorker = (): void => {
+  const resetWorker = (reason: string, forceKill = false): void => {
+    const deadGen = workerGeneration;
+    workerGeneration += 1;
     workerRl?.close();
     workerRl = null;
     const active = worker;
@@ -305,16 +516,17 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
         // ignore
       }
       try {
-        active.kill('SIGTERM');
+        active.kill(forceKill ? 'SIGKILL' : 'SIGTERM');
       } catch {
         // ignore
       }
     }
-    rejectAllWorkerPending('vision_worker_stopped');
+    rejectGenerationPending(deadGen, reason);
   };
 
-  const ensureWorker = (): VisionWorkerProcessLike | null => {
-    if (worker) return worker;
+  const ensureWorker = (): { proc: VisionWorkerProcessLike; generation: number } | null => {
+    if (disposed) return null;
+    if (worker) return { proc: worker, generation: workerGeneration };
     const binPath = resolveScreenCaptureVisionOcrPath({
       explicitPath: deps.visionOcrBinPath,
       env,
@@ -323,38 +535,39 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     });
     if (!binPath) return null;
     try {
+      const gen = ++workerGeneration;
       const proc = spawnWorkerFn(binPath);
       worker = proc;
       if (proc.stdout) {
-        workerRl = createInterface({ input: proc.stdout });
-        workerRl.on('line', (line) => {
+        const rl = createInterface({ input: proc.stdout });
+        workerRl = rl;
+        rl.on('line', (line) => {
+          // Ignore any stale output from a timed-out, poisoned, or replaced worker generation.
+          if (gen !== workerGeneration || worker !== proc) return;
           const trimmed = line.trim();
           if (!trimmed) return;
-          const next = pendingQueue.shift();
-          if (!next) return;
+          const idx = pendingQueue.findIndex((p) => p.generation === gen);
+          if (idx < 0) return;
+          const next = pendingQueue.splice(idx, 1)[0]!;
           clearTimeout(next.timer);
           try {
             next.resolve(JSON.parse(trimmed));
           } catch {
             next.reject(new Error('invalid_worker_json'));
+            // Protocol desync: poison and recycle the worker so subsequent lines cannot misalign.
+            resetWorker('vision_worker_protocol_error', true);
           }
         });
       }
       proc.on('exit', () => {
-        if (worker !== proc) return;
-        workerRl?.close();
-        workerRl = null;
-        worker = null;
-        rejectAllWorkerPending('vision_worker_exited');
+        if (gen !== workerGeneration || worker !== proc) return;
+        resetWorker('vision_worker_exited');
       });
       proc.on('error', () => {
-        if (worker !== proc) return;
-        workerRl?.close();
-        workerRl = null;
-        worker = null;
-        rejectAllWorkerPending('vision_worker_error');
+        if (gen !== workerGeneration || worker !== proc) return;
+        resetWorker('vision_worker_error', true);
       });
-      return worker;
+      return { proc, generation: gen };
     } catch {
       worker = null;
       return null;
@@ -363,25 +576,31 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
 
   const sendWorkerRequest = <T>(payload: Record<string, unknown>, timeoutMs: number): Promise<T> => {
     const run = () => new Promise<T>((resolve, reject) => {
-      const proc = ensureWorker();
-      if (!proc?.stdin) {
+      if (disposed) {
+        reject(new Error('vision_worker_stopped'));
+        return;
+      }
+      const handle = ensureWorker();
+      const stdin = handle?.proc?.stdin;
+      if (!handle || !stdin) {
         reject(new Error('vision_ocr_unavailable'));
         return;
       }
+      const { proc, generation } = handle;
       const timer = setTimeout(() => {
-        const idx = pendingQueue.findIndex((p) => p.timer === timer);
-        if (idx >= 0) pendingQueue.splice(idx, 1);
-        reject(new Error('vision_worker_timeout'));
+        if (generation !== workerGeneration || worker !== proc) {
+          reject(new Error('vision_worker_timeout'));
+          return;
+        }
+        // Kill and invalidate the generation on timeout so a late reply can NEVER resolve a successor request.
+        resetWorker('vision_worker_timeout', true);
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
-      pendingQueue.push({ timer, resolve, reject });
+      pendingQueue.push({ generation, timer, resolve, reject });
       try {
-        proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        stdin.write(`${JSON.stringify(payload)}\n`);
       } catch {
-        clearTimeout(timer);
-        const idx = pendingQueue.findIndex((p) => p.timer === timer);
-        if (idx >= 0) pendingQueue.splice(idx, 1);
-        reject(new Error('vision_worker_write_failed'));
+        resetWorker('vision_worker_write_failed', true);
       }
     });
     const next = workerChain.then(run, run);
@@ -399,7 +618,7 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
       candidates.push(DEFAULT_OLLAMA_LOOPBACK_ENDPOINT, DEFAULT_LM_STUDIO_LOOPBACK_ENDPOINT);
     }
     for (const endpoint of candidates) {
-      const hit = await probeOneLlmEndpoint(fetchFn, endpoint, PC_SCREEN_CAPTURE_LIMITS.llmProbeTimeoutMs);
+      const hit = await probeOneLlmEndpoint(endpoint, PC_SCREEN_CAPTURE_LIMITS.llmProbeTimeoutMs, transport);
       if (hit) return hit;
     }
     return null;
@@ -417,7 +636,6 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     const prompt = `Translate the following text into ${targetLang}. Output ONLY the translated text without quotes, notes, or explanations:\n\n${text}`;
     if (probe.kind === 'ollama') {
       const res = await fetchLoopbackJson(
-        fetchFn,
         `${probe.endpoint}/api/generate`,
         {
           method: 'POST',
@@ -425,6 +643,7 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
           body: JSON.stringify({ model, prompt, stream: false }),
         },
         translateTimeoutMs,
+        transport,
       );
       if (!res.ok) {
         return { ok: false, targetLang, engine: 'local_llm', error: res.error };
@@ -436,7 +655,6 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
       return { ok: true, translatedText, targetLang, engine: 'local_llm' };
     }
     const res = await fetchLoopbackJson(
-      fetchFn,
       `${probe.endpoint}/v1/chat/completions`,
       {
         method: 'POST',
@@ -451,6 +669,7 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
         }),
       },
       translateTimeoutMs,
+      transport,
     );
     if (!res.ok) {
       return { ok: false, targetLang, engine: 'local_llm', error: res.error };
@@ -463,10 +682,14 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     return { ok: true, translatedText, targetLang, engine: 'local_llm' };
   };
 
-  const probeCapabilities = async (config: PcScreenCaptureConfig): Promise<PcCaptureTranslateCapabilities> => {
+  const probeCapabilities = async (
+    config: PcScreenCaptureConfig,
+    query?: PcCaptureCapabilitiesQuery,
+  ): Promise<PcCaptureTranslateCapabilities> => {
     let ocrAvailable = false;
     let ocrEngine: PcCaptureTranslateCapabilities['ocrEngine'] = 'none';
     const availableEngines: PcCaptureTranslateEngine[] = [];
+    const targetLang = (query?.targetLang || config.translateTargetLang || 'zh-Hans').trim();
 
     if (platform === 'darwin') {
       const binPath = resolveScreenCaptureVisionOcrPath({
@@ -483,7 +706,12 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
             ok?: boolean;
             ocrAvailable?: boolean;
             availableEngines?: string[];
-          }>({ action: 'capabilities' }, 5_000);
+          }>({
+            action: 'capabilities',
+            targetLang,
+            ...(query?.sourceLang ? { sourceLang: query.sourceLang } : {}),
+            ...(query?.sourceText ? { sourceText: query.sourceText } : {}),
+          }, 5_000);
           if (Array.isArray(cap?.availableEngines)) {
             for (const eng of cap.availableEngines) {
               if (
@@ -593,7 +821,6 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
       return { ok: false, targetLang, error: 'text_too_large' };
     }
 
-    // Validate explicit user endpoint fail-closed before calling any network engine.
     if (config.localLlmEndpoint.trim() && !validateLoopbackHttpUrl(config.localLlmEndpoint)) {
       return { ok: false, targetLang, error: 'non_loopback_llm_endpoint' };
     }
@@ -640,6 +867,9 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     probeCapabilities,
     recognizePng,
     translateText,
-    dispose: stopWorker,
+    dispose: () => {
+      disposed = true;
+      resetWorker('vision_worker_stopped', true);
+    },
   };
 }

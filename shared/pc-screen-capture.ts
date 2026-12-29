@@ -27,7 +27,8 @@ export const DEFAULT_LM_STUDIO_LOOPBACK_ENDPOINT = 'http://127.0.0.1:1234' as co
 
 export const PC_SCREEN_CAPTURE_LIMITS = Object.freeze({
   maxImageBytes: 32 * 1024 * 1024, // 32 MiB PNG
-  maxVideoBytes: 256 * 1024 * 1024, // 256 MiB MP4/WebM (capped below FILE_TRANSFER_LIMITS.MAX_FILE_SIZE)
+  maxVideoBytes: 256 * 1024 * 1024, // 256 MiB AI delivery limit (capped below FILE_TRANSFER_LIMITS.MAX_FILE_SIZE)
+  maxLocalRecordBytes: 2 * 1024 * 1024 * 1024, // 2 GiB local disk recording safety cap
   maxTextBytes: 512 * 1024, // 512 KiB OCR/translated text
   maxShortcutLen: 64,
   maxCaptionLen: 2000,
@@ -267,6 +268,45 @@ export function normalizePcScreenCaptureConfig(
   };
 }
 
+export interface PcCaptureTargetScope {
+  origin: string;
+  accountUserId?: string | null;
+  rendererEpoch: number;
+}
+
+export function getCaptureTargetKey(target: PcCaptureTargetSession): string {
+  return [
+    target.serverId,
+    target.sessionName,
+    target.isSub ? '1' : '0',
+    target.relayOrigin ?? '',
+    target.accountUserId ?? '',
+  ].join('\0');
+}
+
+export interface PcCaptureCapabilitiesQuery {
+  targetLang?: string;
+  sourceLang?: string;
+  sourceText?: string;
+}
+
+/**
+ * Strictly verify that a resolved IP address string is a loopback address.
+ * Accepts IPv4 127.0.0.0/8, IPv6 ::1, and IPv4-mapped ::ffff:127.0.0.0/8.
+ * Rejects wildcard (0.0.0.0 / ::), LAN, link-local, and public addresses.
+ */
+export function isLoopbackIpAddress(rawIp: string): boolean {
+  const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/gu, '');
+  if (!cleaned) return false;
+  if (cleaned === '::1' || cleaned === '0:0:0:0:0:0:0:1') return true;
+  const v4 = cleaned.startsWith('::ffff:') ? cleaned.slice(7) : cleaned;
+  const parts = v4.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d{1,3}$/u.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  return nums[0] === 127;
+}
+
 export function sanitizeTargetSessions(raw: unknown): PcCaptureTargetSession[] {
   if (!Array.isArray(raw)) return [];
   const out: PcCaptureTargetSession[] = [];
@@ -280,10 +320,7 @@ export function sanitizeTargetSessions(raw: unknown): PcCaptureTargetSession[] {
     if (!serverId || !sessionName) continue;
     const relayOrigin = typeof obj.relayOrigin === 'string' ? obj.relayOrigin.trim().slice(0, 256) || null : null;
     const accountUserId = typeof obj.accountUserId === 'string' ? obj.accountUserId.trim().slice(0, 128) || null : null;
-    const key = `${serverId}\0${sessionName}\0${relayOrigin ?? ''}\0${accountUserId ?? ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({
+    const entry: PcCaptureTargetSession = {
       serverId,
       serverName: typeof obj.serverName === 'string' ? obj.serverName.trim().slice(0, 128) || serverId : serverId,
       sessionName,
@@ -294,7 +331,11 @@ export function sanitizeTargetSessions(raw: unknown): PcCaptureTargetSession[] {
       parentSessionName: typeof obj.parentSessionName === 'string' ? obj.parentSessionName.trim().slice(0, 256) || null : null,
       relayOrigin,
       accountUserId,
-    });
+    };
+    const key = getCaptureTargetKey(entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
   }
   return out;
 }

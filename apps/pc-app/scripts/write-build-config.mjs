@@ -475,6 +475,10 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     injectPreloadGlobalVoiceChannels();
     injectPreloadLocalAutomationChannels();
     injectPreloadScreenCaptureChannels();
+    const rendererSrc = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), '..', 'src', 'capture-overlay-renderer.js');
+    const rendererDest = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'capture-overlay-renderer.js');
+    mkdirSync(dirname(rendererDest), { recursive: true });
+    writeFileSync(rendererDest, readFileSync(rendererSrc, 'utf8'), 'utf8');
   } else {
     writePcAppBuildConfig();
   }

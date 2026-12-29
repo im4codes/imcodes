@@ -506,7 +506,7 @@ if (isHttpContext) {
     openPermissionSettings: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.openPermissionSettings),
     syncTargetSessions: (sessions: unknown[]) =>
       ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.syncTargetSessions, sessions),
-    getCapabilities: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.getCapabilities),
+    getCapabilities: (query?: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.getCapabilities, query),
     ackDelivery: (ack: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.ackDelivery, ack),
     onDeliverCapture: (listener: (request: unknown) => void) => {
       const wrapped = (_event: unknown, request: unknown) => {
@@ -541,6 +541,11 @@ if (isHttpContext) {
     : '';
 
   contextBridge.exposeInMainWorld('imcodesPcDeepLink', deepLinkBridge);
+  // Expose the exact same frozen screenCapture bridge under both the acceptance-specified
+  // `window.imcodesPcApp.screenCapture` entrypoint and the repo-wide `__IMCODES_PC_APP__` global.
+  contextBridge.exposeInMainWorld('imcodesPcApp', Object.freeze({
+    screenCapture: screenCaptureBridge,
+  }));
   contextBridge.exposeInMainWorld('__IMCODES_PC_APP__', Object.freeze({
     platform: process.platform,
     statusTickerSupported: process.platform === 'darwin' || process.platform === 'win32',

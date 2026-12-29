@@ -18,11 +18,14 @@ import {
   PC_APP_SCREEN_CAPTURE_CHANNELS,
   PC_SCREEN_CAPTURE_LIMITS,
   createDefaultPcScreenCaptureConfig,
+  getCaptureTargetKey,
   normalizePcScreenCaptureConfig,
   sanitizeTargetSessions,
+  type PcCaptureCapabilitiesQuery,
   type PcCaptureDeliveryAck,
   type PcCaptureDeliveryRequest,
   type PcCapturePermissionStatus,
+  type PcCaptureTargetScope,
   type PcCaptureTargetSession,
   type PcCaptureTranslateCapabilities,
   type PcScreenCaptureCommandResult,
@@ -57,18 +60,25 @@ export interface CaptureOverlayControllerLike {
   close: () => void;
 }
 
+export interface ScreenCaptureCopyResult {
+  ok: boolean;
+  error?: string;
+}
+
 export interface ScreenCaptureControllerDeps {
   isTrustedSender: (event: PcAppIpcInvokeEventLike) => boolean;
   userDataDir: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   resourcesPath?: string | null;
+  getActiveScope?: () => PcCaptureTargetScope | null;
   sendToRenderer?: (channel: string, payload: unknown) => void;
   globalShortcut?: GlobalShortcutLike | null;
   getScreenPermissionStatus?: () => PcCapturePermissionStatus;
   openExternalUrl?: (url: string) => Promise<void> | void;
-  copyTextToClipboard?: (text: string) => void;
-  copyPngBufferToClipboard?: (buf: Buffer) => void;
+  copyTextToClipboard?: (text: string) => Promise<void> | void;
+  copyPngBufferToClipboard?: (buf: Buffer) => Promise<void> | void;
+  copyVideoFileToClipboard?: (filePath: string) => Promise<ScreenCaptureCopyResult> | ScreenCaptureCopyResult;
   showNotification?: (title: string, body: string) => void;
   focusMainWindow?: () => Promise<void> | void;
   ocrEngine?: ScreenOcrTranslateEngine;
@@ -79,25 +89,29 @@ export interface ScreenCaptureControllerDeps {
 export interface CaptureOverlayHostApi {
   getConfig: () => PcScreenCaptureConfig;
   getTargetSessions: () => PcCaptureTargetSession[];
-  getCapabilities: () => Promise<PcCaptureTranslateCapabilities>;
+  getCapabilities: (query?: PcCaptureCapabilitiesQuery) => Promise<PcCaptureTranslateCapabilities>;
   recognizePng: ScreenOcrTranslateEngine['recognizePng'];
   translateText: (text: string, targetLang?: string) => ReturnType<ScreenOcrTranslateEngine['translateText']>;
   deliverCapture: (req: Omit<PcCaptureDeliveryRequest, 'requestId'>) => Promise<PcCaptureDeliveryAck>;
-  copyPng: (pngBase64: string) => { ok: boolean; error?: string };
-  copyText: (text: string) => { ok: boolean; error?: string };
+  copyPng: (pngBase64: string) => Promise<ScreenCaptureCopyResult>;
+  copyText: (text: string) => Promise<ScreenCaptureCopyResult>;
+  copyVideo: (filePath: string) => Promise<ScreenCaptureCopyResult>;
   saveCaptureFileTo: (srcFilePath: string, destFilePath: string) => { ok: boolean; error?: string };
   saveBufferWithDialog: (opts: { data?: Buffer; filePath?: string; defaultName: string; mimeType: string }) => Promise<{ ok: boolean; savedPath?: string; error?: string }>;
   openRecordingStream: (ext: 'mp4' | 'webm') => { ok: true; streamId: string; filePath: string } | { ok: false; error: string };
   appendRecordingChunk: (streamId: string, chunk: Uint8Array) => { ok: boolean; bytesWritten: number; error?: string };
   finishRecordingStream: (streamId: string) => { ok: boolean; filePath?: string; bytesWritten?: number; error?: string };
   abortRecordingStream: (streamId: string) => void;
+  releaseTempCapture: (filePath: string) => void;
   onOverlayStateChanged: () => void;
 }
 
 export interface ScreenCaptureController {
   start: () => void;
   stop: () => void;
+  disposeSync: () => void;
   dispose: () => void;
+  onActiveScopeChanged: (reason?: string) => void;
   getState: () => Promise<PcScreenCaptureState>;
   updateConfig: (rawConfig: unknown) => Promise<PcScreenCaptureCommandResult>;
   startScreenshot: () => Promise<PcScreenCaptureCommandResult>;
@@ -106,7 +120,7 @@ export interface ScreenCaptureController {
   checkPermission: () => PcCapturePermissionStatus;
   openPermissionSettings: () => Promise<void>;
   syncTargetSessions: (sessions: unknown) => PcCaptureTargetSession[];
-  getCapabilities: () => Promise<PcCaptureTranslateCapabilities>;
+  getCapabilities: (query?: PcCaptureCapabilitiesQuery) => Promise<PcCaptureTranslateCapabilities>;
   deliverCapture: (req: Omit<PcCaptureDeliveryRequest, 'requestId'>) => Promise<PcCaptureDeliveryAck>;
   handleDeliveryAck: (ack: PcCaptureDeliveryAck) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -118,6 +132,15 @@ interface ActiveRecordingStream {
   filePath: string;
   fd: number;
   bytesWritten: number;
+  failed: boolean;
+}
+
+interface TempCaptureEntry {
+  filePath: string;
+  active: boolean;
+  preview: boolean;
+  clipboardRetained: boolean;
+  deliveryRefs: number;
 }
 
 function emptyCapabilities(): PcCaptureTranslateCapabilities {
@@ -129,6 +152,27 @@ function emptyCapabilities(): PcCaptureTranslateCapabilities {
     availableEngines: [],
     error: null,
   };
+}
+
+function writeAllSync(fd: number, buf: Buffer): number {
+  let offset = 0;
+  while (offset < buf.byteLength) {
+    const written = writeSync(fd, buf, offset, buf.byteLength - offset);
+    if (written <= 0) {
+      throw new Error('short_write');
+    }
+    offset += written;
+  }
+  return offset;
+}
+
+function scopesEqual(a: PcCaptureTargetScope | null, b: PcCaptureTargetScope | null): boolean {
+  if (!a || !b) return false;
+  return (
+    a.origin === b.origin
+    && (a.accountUserId ?? null) === (b.accountUserId ?? null)
+    && a.rendererEpoch === b.rendererEpoch
+  );
 }
 
 export function createPcAppScreenCaptureController(
@@ -146,6 +190,7 @@ export function createPcAppScreenCaptureController(
 
   let currentConfig: PcScreenCaptureConfig = loadConfigFromDisk();
   let targetSessions: PcCaptureTargetSession[] = [];
+  let targetSessionsScope: PcCaptureTargetScope | null = null;
   let cachedCapabilities: PcCaptureTranslateCapabilities = emptyCapabilities();
   let registeredScreenshotAccel: string | null = null;
   let registeredRecordAccel: string | null = null;
@@ -153,11 +198,22 @@ export function createPcAppScreenCaptureController(
   let lastError: string | null = null;
   let registeredIpc: PcAppIpcMainLike | null = null;
   let overlay: CaptureOverlayControllerLike | null = null;
+  let clipboardRetainedPath: string | null = null;
+  let scopeGeneration = 0;
+
   const activeStreams = new Map<string, ActiveRecordingStream>();
+  const tempCaptures = new Map<string, TempCaptureEntry>();
   const pendingDeliveries = new Map<string, {
     timer: ReturnType<typeof setTimeout>;
+    scopeGen: number;
+    scope: PcCaptureTargetScope | null;
+    videoPath?: string;
     resolve: (ack: PcCaptureDeliveryAck) => void;
   }>();
+
+  function getCurrentScope(): PcCaptureTargetScope | null {
+    return deps.getActiveScope ? deps.getActiveScope() : null;
+  }
 
   function loadConfigFromDisk(): PcScreenCaptureConfig {
     try {
@@ -181,10 +237,15 @@ export function createPcAppScreenCaptureController(
     mkdirSync(capturesDir, { recursive: true, mode: 0o700 });
   }
 
-  function safeDeleteFile(filePath: string): void {
+  function isPathInsideCapturesDir(filePath: string): boolean {
     const resolved = path.resolve(filePath);
     const dirResolved = path.resolve(capturesDir);
-    if (!resolved.startsWith(`${dirResolved}${path.sep}`)) return;
+    return resolved.startsWith(`${dirResolved}${path.sep}`);
+  }
+
+  function safeDeleteFile(filePath: string): void {
+    if (!isPathInsideCapturesDir(filePath)) return;
+    const resolved = path.resolve(filePath);
     try {
       if (existsSync(resolved)) unlinkSync(resolved);
     } catch {
@@ -192,7 +253,33 @@ export function createPcAppScreenCaptureController(
     }
   }
 
-  function cleanupAllTempCaptures(): void {
+  function ensureTempEntry(filePath: string): TempCaptureEntry {
+    const resolved = path.resolve(filePath);
+    let entry = tempCaptures.get(resolved);
+    if (!entry) {
+      entry = {
+        filePath: resolved,
+        active: false,
+        preview: false,
+        clipboardRetained: false,
+        deliveryRefs: 0,
+      };
+      tempCaptures.set(resolved, entry);
+    }
+    return entry;
+  }
+
+  function maybeUnlinkTempEntry(filePath: string): void {
+    const resolved = path.resolve(filePath);
+    const entry = tempCaptures.get(resolved);
+    if (!entry) return;
+    if (!entry.active && !entry.preview && !entry.clipboardRetained && entry.deliveryRefs <= 0) {
+      tempCaptures.delete(resolved);
+      safeDeleteFile(resolved);
+    }
+  }
+
+  function cleanupAllTempCapturesSync(): void {
     for (const [id, stream] of activeStreams) {
       try {
         closeSync(stream.fd);
@@ -202,6 +289,11 @@ export function createPcAppScreenCaptureController(
       safeDeleteFile(stream.filePath);
       activeStreams.delete(id);
     }
+    for (const entry of tempCaptures.values()) {
+      safeDeleteFile(entry.filePath);
+    }
+    tempCaptures.clear();
+    clipboardRetainedPath = null;
     try {
       if (!existsSync(capturesDir)) return;
       for (const entry of readdirSync(capturesDir)) {
@@ -228,6 +320,15 @@ export function createPcAppScreenCaptureController(
     }
   }
 
+  function getScopedTargetSessions(): PcCaptureTargetSession[] {
+    if (!deps.getActiveScope) return targetSessions.map((s) => ({ ...s }));
+    const cur = getCurrentScope();
+    if (!cur || !scopesEqual(cur, targetSessionsScope)) {
+      return [];
+    }
+    return targetSessions.map((s) => ({ ...s }));
+  }
+
   function buildSnapshot(): PcScreenCaptureState {
     return {
       config: { ...currentConfig },
@@ -237,7 +338,7 @@ export function createPcAppScreenCaptureController(
       recordShortcutRegistered: Boolean(registeredRecordAccel),
       shortcutErrors: { ...shortcutErrors },
       capabilities: { ...cachedCapabilities },
-      sessionCount: targetSessions.length,
+      sessionCount: getScopedTargetSessions().length,
       recordingActive: overlay?.isRecordingActive() ?? false,
       overlayOpen: overlay?.isOverlayOpen() ?? false,
       lastError,
@@ -314,43 +415,102 @@ export function createPcAppScreenCaptureController(
     }
   }
 
+  function rejectPendingDeliveries(error: string): void {
+    for (const [id, pending] of pendingDeliveries) {
+      clearTimeout(pending.timer);
+      pendingDeliveries.delete(id);
+      if (pending.videoPath) {
+        const entry = tempCaptures.get(path.resolve(pending.videoPath));
+        if (entry) {
+          entry.deliveryRefs = Math.max(0, entry.deliveryRefs - 1);
+          maybeUnlinkTempEntry(entry.filePath);
+        }
+      }
+      pending.resolve({ requestId: id, ok: false, error });
+    }
+  }
+
+  function onActiveScopeChanged(reason = 'scope_changed'): void {
+    scopeGeneration += 1;
+    targetSessions = [];
+    targetSessionsScope = null;
+    rejectPendingDeliveries(reason === 'disposed' ? 'controller_stopped' : 'scope_changed');
+    overlay?.close();
+    emitChanged();
+  }
+
   const hostApi: CaptureOverlayHostApi = {
     getConfig: () => ({ ...currentConfig }),
-    getTargetSessions: () => targetSessions.map((s) => ({ ...s })),
-    getCapabilities: async () => {
-      cachedCapabilities = await ocrEngine.probeCapabilities(currentConfig);
+    getTargetSessions: () => getScopedTargetSessions(),
+    getCapabilities: async (query) => {
+      cachedCapabilities = await ocrEngine.probeCapabilities(currentConfig, query);
       return cachedCapabilities;
     },
     recognizePng: (pngBase64, opts) => ocrEngine.recognizePng(pngBase64, opts),
     translateText: (text, targetLang) => ocrEngine.translateText(text, currentConfig, { targetLang }),
     deliverCapture,
-    copyPng: (pngBase64) => {
+    copyPng: async (pngBase64) => {
       try {
         const clean = pngBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/u, '').trim();
         const buf = Buffer.from(clean, 'base64');
         if (!buf.byteLength || buf.byteLength > PC_SCREEN_CAPTURE_LIMITS.maxImageBytes) {
           return { ok: false, error: 'invalid_image_size' };
         }
-        deps.copyPngBufferToClipboard?.(buf);
+        if (!deps.copyPngBufferToClipboard) {
+          return { ok: false, error: 'clipboard_unavailable' };
+        }
+        await deps.copyPngBufferToClipboard(buf);
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'copy_failed' };
       }
     },
-    copyText: (text) => {
+    copyText: async (text) => {
       try {
-        deps.copyTextToClipboard?.(text);
+        if (!deps.copyTextToClipboard) {
+          return { ok: false, error: 'clipboard_unavailable' };
+        }
+        await deps.copyTextToClipboard(text);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : 'copy_failed' };
+      }
+    },
+    copyVideo: async (filePath) => {
+      if (!isPathInsideCapturesDir(filePath)) {
+        return { ok: false, error: 'invalid_capture_path' };
+      }
+      const resolved = path.resolve(filePath);
+      if (!existsSync(resolved)) {
+        return { ok: false, error: 'capture_file_missing' };
+      }
+      if (!deps.copyVideoFileToClipboard) {
+        return { ok: false, error: 'copy_video_unsupported' };
+      }
+      try {
+        const res = await deps.copyVideoFileToClipboard(resolved);
+        if (!res.ok) return res;
+        // Retain the copied recording file until replaced by a newer copy or app exit.
+        if (clipboardRetainedPath && clipboardRetainedPath !== resolved) {
+          const prev = tempCaptures.get(clipboardRetainedPath);
+          if (prev) {
+            prev.clipboardRetained = false;
+            maybeUnlinkTempEntry(prev.filePath);
+          }
+        }
+        const entry = ensureTempEntry(resolved);
+        entry.clipboardRetained = true;
+        clipboardRetainedPath = resolved;
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'copy_failed' };
       }
     },
     saveCaptureFileTo: (srcFilePath, destFilePath) => {
-      const resolvedSrc = path.resolve(srcFilePath);
-      const dirResolved = path.resolve(capturesDir);
-      if (!resolvedSrc.startsWith(`${dirResolved}${path.sep}`)) {
+      if (!isPathInsideCapturesDir(srcFilePath)) {
         return { ok: false, error: 'invalid_capture_path' };
       }
+      const resolvedSrc = path.resolve(srcFilePath);
       if (!existsSync(resolvedSrc)) {
         return { ok: false, error: 'capture_file_missing' };
       }
@@ -367,9 +527,11 @@ export function createPcAppScreenCaptureController(
         ensureCapturesDir();
         const safeExt = ext === 'mp4' ? 'mp4' : 'webm';
         const streamId = randomUUID();
-        const filePath = path.join(capturesDir, `capture-${streamId}.${safeExt}`);
+        const filePath = path.resolve(capturesDir, `capture-${streamId}.${safeExt}`);
         const fd = openSync(filePath, 'w', 0o600);
-        activeStreams.set(streamId, { streamId, filePath, fd, bytesWritten: 0 });
+        activeStreams.set(streamId, { streamId, filePath, fd, bytesWritten: 0, failed: false });
+        const entry = ensureTempEntry(filePath);
+        entry.active = true;
         return { ok: true, streamId, filePath };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : 'stream_open_failed' };
@@ -378,15 +540,19 @@ export function createPcAppScreenCaptureController(
     appendRecordingChunk: (streamId, chunk) => {
       const stream = activeStreams.get(streamId);
       if (!stream) return { ok: false, bytesWritten: 0, error: 'stream_not_found' };
+      if (stream.failed) return { ok: false, bytesWritten: stream.bytesWritten, error: 'stream_failed' };
       const buf = Buffer.from(chunk);
-      if (stream.bytesWritten + buf.byteLength > PC_SCREEN_CAPTURE_LIMITS.maxVideoBytes) {
-        return { ok: false, bytesWritten: stream.bytesWritten, error: 'video_too_large' };
+      // Enforce only the generous local disk safety limit while recording so files larger than
+      // the AI delivery limit remain complete and playable/savable locally.
+      if (stream.bytesWritten + buf.byteLength > PC_SCREEN_CAPTURE_LIMITS.maxLocalRecordBytes) {
+        stream.failed = true;
+        return { ok: false, bytesWritten: stream.bytesWritten, error: 'record_size_limit' };
       }
       try {
-        writeSync(stream.fd, buf);
-        stream.bytesWritten += buf.byteLength;
+        stream.bytesWritten += writeAllSync(stream.fd, buf);
         return { ok: true, bytesWritten: stream.bytesWritten };
       } catch (err) {
+        stream.failed = true;
         return { ok: false, bytesWritten: stream.bytesWritten, error: err instanceof Error ? err.message : 'chunk_write_failed' };
       }
     },
@@ -399,6 +565,13 @@ export function createPcAppScreenCaptureController(
       } catch {
         // ignore
       }
+      const entry = ensureTempEntry(stream.filePath);
+      entry.active = false;
+      if (stream.failed) {
+        maybeUnlinkTempEntry(stream.filePath);
+        return { ok: false, error: 'chunk_write_failed' };
+      }
+      entry.preview = true;
       return { ok: true, filePath: stream.filePath, bytesWritten: stream.bytesWritten };
     },
     abortRecordingStream: (streamId) => {
@@ -410,7 +583,21 @@ export function createPcAppScreenCaptureController(
       } catch {
         // ignore
       }
-      safeDeleteFile(stream.filePath);
+      const entry = tempCaptures.get(path.resolve(stream.filePath));
+      if (entry) {
+        entry.active = false;
+        entry.preview = false;
+        maybeUnlinkTempEntry(entry.filePath);
+      } else {
+        safeDeleteFile(stream.filePath);
+      }
+    },
+    releaseTempCapture: (filePath) => {
+      if (!isPathInsideCapturesDir(filePath)) return;
+      const entry = tempCaptures.get(path.resolve(filePath));
+      if (!entry) return;
+      entry.preview = false;
+      maybeUnlinkTempEntry(entry.filePath);
     },
     onOverlayStateChanged: () => {
       emitChanged();
@@ -427,12 +614,26 @@ export function createPcAppScreenCaptureController(
   async function deliverCapture(
     req: Omit<PcCaptureDeliveryRequest, 'requestId'>,
   ): Promise<PcCaptureDeliveryAck> {
+    const scopeAtStart = getCurrentScope();
+    const genAtStart = scopeGeneration;
+
+    if (deps.getActiveScope) {
+      if (!scopeAtStart || !scopesEqual(scopeAtStart, targetSessionsScope)) {
+        return { requestId: '', ok: false, error: 'scope_changed' };
+      }
+      const reqKey = getCaptureTargetKey(req.target);
+      const match = targetSessions.find((s) => getCaptureTargetKey(s) === reqKey);
+      if (!match) {
+        return { requestId: '', ok: false, error: 'target_scope_mismatch' };
+      }
+    }
+
+    let retainedVideoPath: string | undefined;
     if (req.kind === 'video' && req.filePath) {
-      const resolved = path.resolve(req.filePath);
-      const dirResolved = path.resolve(capturesDir);
-      if (!resolved.startsWith(`${dirResolved}${path.sep}`)) {
+      if (!isPathInsideCapturesDir(req.filePath)) {
         return { requestId: '', ok: false, error: 'invalid_capture_path' };
       }
+      const resolved = path.resolve(req.filePath);
       if (!existsSync(resolved)) {
         return { requestId: '', ok: false, error: 'capture_file_missing' };
       }
@@ -440,6 +641,9 @@ export function createPcAppScreenCaptureController(
       if (size > PC_SCREEN_CAPTURE_LIMITS.maxVideoBytes) {
         return { requestId: '', ok: false, error: 'video_too_large' };
       }
+      retainedVideoPath = resolved;
+      const entry = ensureTempEntry(resolved);
+      entry.deliveryRefs += 1;
     }
     if (req.kind === 'image' && req.bytesBase64) {
       const approxBytes = Math.ceil((req.bytesBase64.length * 3) / 4);
@@ -466,7 +670,13 @@ export function createPcAppScreenCaptureController(
         resolve({ requestId, ok: false, error: 'delivery_ack_timeout' });
       }, PC_SCREEN_CAPTURE_LIMITS.deliveryAckTimeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
-      pendingDeliveries.set(requestId, { timer, resolve });
+      pendingDeliveries.set(requestId, {
+        timer,
+        scopeGen: genAtStart,
+        scope: scopeAtStart,
+        videoPath: retainedVideoPath,
+        resolve,
+      });
       if (deps.sendToRenderer) {
         deps.sendToRenderer(PC_APP_SCREEN_CAPTURE_CHANNELS.deliverCapture, payload);
       } else {
@@ -476,15 +686,26 @@ export function createPcAppScreenCaptureController(
       }
     });
 
+    if (retainedVideoPath) {
+      const entry = tempCaptures.get(retainedVideoPath);
+      if (entry) {
+        entry.deliveryRefs = Math.max(0, entry.deliveryRefs - 1);
+        maybeUnlinkTempEntry(entry.filePath);
+      }
+    }
+
+    if (genAtStart !== scopeGeneration) {
+      return { requestId, ok: false, error: 'scope_changed' };
+    }
+
     if (ack.ok && req.focusMainWindow !== false) {
       void deps.focusMainWindow?.();
-    } else if (!ack.ok) {
-      // Fallback to clipboard so user never loses captured content.
+    } else if (!ack.ok && ack.error !== 'scope_changed') {
       if (req.kind === 'text' && req.text) {
-        deps.copyTextToClipboard?.(req.text);
+        void Promise.resolve(deps.copyTextToClipboard?.(req.text)).catch(() => {});
       } else if (req.kind === 'image' && req.bytesBase64) {
         try {
-          deps.copyPngBufferToClipboard?.(Buffer.from(req.bytesBase64, 'base64'));
+          void Promise.resolve(deps.copyPngBufferToClipboard?.(Buffer.from(req.bytesBase64, 'base64'))).catch(() => {});
         } catch {
           // ignore
         }
@@ -498,6 +719,18 @@ export function createPcAppScreenCaptureController(
     const id = typeof ack?.requestId === 'string' ? ack.requestId : '';
     const pending = pendingDeliveries.get(id);
     if (!pending) return;
+    if (pending.scopeGen !== scopeGeneration) {
+      pendingDeliveries.delete(id);
+      clearTimeout(pending.timer);
+      pending.resolve({ requestId: id, ok: false, error: 'scope_changed' });
+      return;
+    }
+    if (deps.getActiveScope && !scopesEqual(pending.scope, getCurrentScope())) {
+      pendingDeliveries.delete(id);
+      clearTimeout(pending.timer);
+      pending.resolve({ requestId: id, ok: false, error: 'scope_changed' });
+      return;
+    }
     pendingDeliveries.delete(id);
     clearTimeout(pending.timer);
     pending.resolve(ack);
@@ -583,13 +816,21 @@ export function createPcAppScreenCaptureController(
   };
 
   const syncTargetSessions = (sessions: unknown): PcCaptureTargetSession[] => {
+    const curScope = getCurrentScope();
+    if (deps.getActiveScope && !curScope) {
+      targetSessions = [];
+      targetSessionsScope = null;
+      emitChanged();
+      return [];
+    }
     targetSessions = sanitizeTargetSessions(sessions);
+    targetSessionsScope = curScope ? { ...curScope } : null;
     emitChanged();
     return targetSessions;
   };
 
-  const getCapabilities = async (): Promise<PcCaptureTranslateCapabilities> => {
-    cachedCapabilities = await ocrEngine.probeCapabilities(currentConfig);
+  const getCapabilities = async (query?: PcCaptureCapabilitiesQuery): Promise<PcCaptureTranslateCapabilities> => {
+    cachedCapabilities = await ocrEngine.probeCapabilities(currentConfig, query);
     return cachedCapabilities;
   };
 
@@ -652,9 +893,9 @@ export function createPcAppScreenCaptureController(
       assertTrusted(event);
       return { ok: true, count: syncTargetSessions(sessions).length };
     });
-    ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.getCapabilities, async (event) => {
+    ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.getCapabilities, async (event, query) => {
       assertTrusted(event);
-      return getCapabilities();
+      return getCapabilities(query as PcCaptureCapabilitiesQuery | undefined);
     });
     ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.ackDelivery, async (event, ack) => {
       assertTrusted(event);
@@ -678,23 +919,21 @@ export function createPcAppScreenCaptureController(
   const stop = (): void => {
     unregisterShortcuts();
     overlay?.close();
-    for (const [, p] of pendingDeliveries) {
-      clearTimeout(p.timer);
-      p.resolve({ requestId: '', ok: false, error: 'controller_stopped' });
-    }
-    pendingDeliveries.clear();
+    rejectPendingDeliveries('controller_stopped');
   };
 
-  const dispose = (): void => {
+  const disposeSync = (): void => {
     stop();
     ocrEngine.dispose();
-    cleanupAllTempCaptures();
+    cleanupAllTempCapturesSync();
   };
 
   return {
     start,
     stop,
-    dispose,
+    disposeSync,
+    dispose: disposeSync,
+    onActiveScopeChanged,
     getState,
     updateConfig,
     startScreenshot,
