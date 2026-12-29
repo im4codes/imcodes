@@ -254,11 +254,11 @@ import {
   type LoadedTimelineRange,
 } from '../deliverable-capsule-matching.js';
 import {
-  canJumpToDeliverableSource,
   clearPendingDeliverableSourceJump,
   peekPendingDeliverableSourceJump,
   requestDeliverableOpenRemote,
   requestDeliverableSourceJump,
+  resolveDeliverableSessionTarget,
   subscribeDeliverableActionNotice,
   subscribeDeliverableSourceJump,
 } from '../deliverable-navigation.js';
@@ -6252,32 +6252,28 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     openFilePreview(targetPath, false);
   }, [canManageFileShares, cloudDocClickHandler, deliverableServers, downloadHandler, onRevealDirectory, openFilePreview, readOnlyFiles, scopeFilesToSession, serverId, sessionId, showDeliverableNotice, t, workdir]);
   const handleJumpToDeliverableSource = useCallback((rec: DeliverableRecord) => {
-    if (!rec.sessionName) return;
     // Never substitute the current serverId for a deleted/missing server.
-    const targetServerId = rec.serverId ?? null;
-    if (!targetServerId) {
+    if (!rec.serverId) {
       showDeliverableNotice(t('deliverables.serverMissing'), 'error');
       return;
     }
-    if (!canJumpToDeliverableSource({ ...rec, serverId: targetServerId })) return;
-    const normalizedEventId = typeof rec.sourceEventId === 'string' && rec.sourceEventId.trim().length > 0
-      ? rec.sourceEventId.trim()
-      : null;
-    if (targetServerId !== serverId) {
-      const serverInfo = deliverableServers.find((s) => s.id === targetServerId);
+    const target = resolveDeliverableSessionTarget(rec);
+    if (!target) return;
+    if (target.serverId !== serverId) {
+      const serverInfo = deliverableServers.find((s) => s.id === target.serverId);
       // Only short-circuit when the local presence snapshot explicitly knows this server is offline;
       // unknown IDs may be authorized shared/companion servers resolved by app.tsx.
       if (serverInfo && serverInfo.online === false) {
         showDeliverableNotice(t('deliverables.serverOffline', {
-          server: serverInfo.name || rec.serverName || targetServerId,
+          server: serverInfo.name || rec.serverName || target.serverId,
         }), 'error');
         return;
       }
       requestDeliverableSourceJump({
-        serverId: targetServerId,
-        sessionName: rec.sessionName,
-        eventId: normalizedEventId,
-        eventTs: rec.sourceEventTs,
+        serverId: target.serverId,
+        sessionName: target.sessionName,
+        eventId: target.eventId,
+        eventTs: target.eventTs,
         sourceSessionName: sessionId,
         deliverableId: rec.id,
         source: rec.source,
@@ -6285,15 +6281,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       });
       return;
     }
-    if (rec.sessionName === sessionId) {
+    if (target.sessionName === sessionId) {
+      if (!target.eventId && target.eventTs === null) return;
       invalidateKeyboardTransition();
       pendingVisibleScrollToBottomRef.current = false;
       pendingEngageFollowRef.current = false;
       pendingGrowthRepinRef.current = false;
       setPendingDeliverableLocate({
         requestId: `dloc_${nextLocalDeliverableLocateIdRef.current++}`,
-        eventId: normalizedEventId,
-        eventTs: rec.sourceEventTs,
+        eventId: target.eventId,
+        eventTs: target.eventTs,
         record: rec,
         deliverableId: rec.id,
         source: rec.source,
@@ -6302,10 +6299,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return;
     }
     requestDeliverableSourceJump({
-      serverId: targetServerId,
-      sessionName: rec.sessionName,
-      eventId: normalizedEventId,
-      eventTs: rec.sourceEventTs,
+      serverId: target.serverId,
+      sessionName: target.sessionName,
+      eventId: target.eventId,
+      eventTs: target.eventTs,
       sourceSessionName: sessionId,
       deliverableId: rec.id,
       source: rec.source,
@@ -6475,6 +6472,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       recordCreatedAt?: number;
     }) => {
       if (req.serverId === serverId && req.sessionName === sessionId) {
+        const hasEventId = typeof req.eventId === 'string' && req.eventId.trim().length > 0;
+        const hasEventTs = typeof req.eventTs === 'number' && Number.isFinite(req.eventTs) && req.eventTs > 0;
+        if (!hasEventId && !hasEventTs) {
+          clearPendingDeliverableSourceJump(req.requestId);
+          return;
+        }
         invalidateKeyboardTransition();
         pendingVisibleScrollToBottomRef.current = false;
         pendingEngageFollowRef.current = false;

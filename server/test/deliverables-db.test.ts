@@ -76,6 +76,30 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
         psqlExec('test_deliverables', ['-c', `
           CREATE TABLE users (id TEXT PRIMARY KEY);
           CREATE TABLE servers (id TEXT PRIMARY KEY, name TEXT);
+          CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            server_id TEXT NOT NULL REFERENCES servers(id),
+            name TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            project_dir TEXT NOT NULL DEFAULT '',
+            label TEXT,
+            role TEXT NOT NULL,
+            agent_type TEXT NOT NULL DEFAULT 'claude-code',
+            state TEXT NOT NULL DEFAULT 'stopped',
+            created_at BIGINT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL DEFAULT 0
+          );
+          CREATE TABLE sub_sessions (
+            id TEXT PRIMARY KEY,
+            server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            type TEXT NOT NULL DEFAULT 'claude-code',
+            parent_session TEXT,
+            cwd TEXT,
+            label TEXT,
+            closed_at BIGINT,
+            created_at BIGINT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL DEFAULT 0
+          );
           INSERT INTO users (id) VALUES ('user-a'), ('user-b');
           INSERT INTO servers (id, name) VALUES ('srv-1', 'AlphaBox'), ('srv-2', 'BetaBox');
         `]);

@@ -245,6 +245,10 @@ html[data-theme="light"] .deliverables-server-badge {
   background: rgba(15, 23, 42, 0.08);
   color: #334155;
 }
+html[data-theme="light"] .deliverables-owner-badge {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0369a1;
+}
 html[data-theme="light"] .deliverables-offline-badge {
   background: #fee2e2;
   color: #b91c1c;

@@ -7394,7 +7394,10 @@
     "focusNotFound": "成果物が見つかりませんでした",
     "backToList": "選択を解除",
     "saveStatFailed": "ファイルまたはフォルダーの情報を取得できませんでした",
-    "downloadFailed": "ダウンロードに失敗しました"
+    "downloadFailed": "ダウンロードに失敗しました",
+    "openSession": "セッションを開く",
+    "openSessionTitle": "納品セッションを開く：{{session}}",
+    "ownerMainSession": "メイン：{{session}}"
   },
   "quick_collab": {
     "trigger_title": "クイック連携エージェント（プロジェクト横断・サーバー横断）",
