@@ -65,6 +65,7 @@ import { resolveDependencyBase } from './dependency-base.js';
 import { queuedWorktreeNeedsBaseReverify, taskPairProjectRoot } from './workspace.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
+import { taskPairSessionLabel } from '../../../shared/task-pair-display.js';
 import { buildCreationCandidateConfigs } from './session-creation.js';
 import { runIntegrationDriftPass } from './integration-drift.js';
 import { sendTaskPairMessage, taskPairMessageIdPrefix } from './delivery.js';
@@ -285,6 +286,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
   #bothIdleTimer?: NodeJS.Timeout;
   #deps: TaskPairSchedulerDeps;
   #queueRuns = new Map<string, Promise<void>>();
+  #inFlightProvisions = new Map<string, Promise<string | undefined>>();
 
   constructor(deps: TaskPairSchedulerDeps = {}) {
     this.#deps = deps;
@@ -754,7 +756,19 @@ export class TaskPairAutomation implements TaskPairScheduler {
   }
 
   async #queueProvision(input: { brain: string; role: TaskPairPickRole; pool: 'primary' | 'economy'; exclude?: ReadonlySet<string>; project: string; taskId: string; requestedModel?: string; avoidProviderFamily?: string; dependsOn?: readonly string[] }): Promise<string | undefined> {
-    return this.#withQueueTimeout(this.#provision(input), 'provision', input.taskId);
+    const key = `${input.project}\0${input.taskId}\0${input.role}`;
+    const existing = this.#inFlightProvisions.get(key);
+    if (existing) return existing;
+    const promise = (async () => {
+      if (this.#deps.provision) {
+        return this.#withQueueTimeout(this.#deps.provision(input), 'provision', input.taskId);
+      }
+      return this.#provision(input, { perCandidateTimeout: true });
+    })().finally(() => {
+      if (this.#inFlightProvisions.get(key) === promise) this.#inFlightProvisions.delete(key);
+    });
+    this.#inFlightProvisions.set(key, promise);
+    return promise;
   }
 
   #clearRecoveredErrorNotices(stored: StoredTaskPair): void {
@@ -1132,7 +1146,10 @@ export class TaskPairAutomation implements TaskPairScheduler {
     return listTaskPairCandidates(input)[0]?.name;
   }
 
-  async #provision(input: { brain: string; role: TaskPairPickRole; pool: 'primary' | 'economy'; exclude?: ReadonlySet<string>; project: string; taskId: string; requestedModel?: string; avoidProviderFamily?: string; dependsOn?: readonly string[] }): Promise<string | undefined> {
+  async #provision(
+    input: { brain: string; role: TaskPairPickRole; pool: 'primary' | 'economy'; exclude?: ReadonlySet<string>; project: string; taskId: string; requestedModel?: string; avoidProviderFamily?: string; dependsOn?: readonly string[] },
+    opts?: { perCandidateTimeout?: boolean },
+  ): Promise<string | undefined> {
     if (this.#deps.provision) return this.#deps.provision(input);
     const parent = getSession(input.brain);
     if (!parent) return undefined;
@@ -1147,29 +1164,48 @@ export class TaskPairAutomation implements TaskPairScheduler {
       },
     );
     if (!resolved.ok) return undefined;
-    const { provisionSupervisionTarget } = await import('../supervision-auto-provision.js');
+    const { createPairSubSession, provisionSupervisionTarget } = await import('../supervision-auto-provision.js');
     for (let i = 0; i < resolved.candidates.length; i += 1) {
       const candidate = resolved.candidates[i]!;
-      const result = await provisionSupervisionTarget({
-        parentSessionName: input.brain,
-        pool: targetPool,
-        pairTaskId: input.taskId,
-        pairDependsOn: input.dependsOn,
-        ...(input.exclude?.size ? { excludeSessionNames: [...input.exclude] } : {}),
-        // Pool entries stay pool-scoped; secondary/Brain-identical fallbacks
-        // and explicitly requested models use manual_explicit with full config
-        // so they bypass the pool-membership gate when higher tiers fail.
-        ...(input.requestedModel || candidate.reason !== TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL
-          ? { provenance: 'manual_explicit' as const, requestedExecutionConfig: candidate.config }
-          : { requestedCapabilityId: candidate.config.capabilityId }),
-        idempotencyKey: i === 0
-          ? `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`
-          : `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}:fallback-${i}`,
-        taskPairOnDemand: true,
-      });
+      const idempotencyKey = i === 0
+        ? `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`
+        : `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}:fallback-${i}`;
+      const attemptPromise: Promise<{ ok: true; target: { name: string } } | { ok: false; reason: string }> = candidate.config.runtimeType === 'process'
+        ? createPairSubSession({
+            parentSessionName: input.brain,
+            config: candidate.config,
+            label: taskPairSessionLabel(input.role),
+            idempotencyKey,
+            metadata: {
+              createdBy: input.brain,
+              pairTaskId: input.taskId,
+              role: input.role,
+              reason: candidate.reason,
+            },
+          })
+        : provisionSupervisionTarget({
+            parentSessionName: input.brain,
+            pool: targetPool,
+            pairTaskId: input.taskId,
+            pairDependsOn: input.dependsOn,
+            ...(input.exclude?.size ? { excludeSessionNames: [...input.exclude] } : {}),
+            // Pool entries stay pool-scoped; secondary/Brain-identical fallbacks
+            // and explicitly requested models use manual_explicit with full config
+            // so they bypass the pool-membership gate when higher tiers fail.
+            ...(input.requestedModel || candidate.reason !== TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL
+              ? { provenance: 'manual_explicit' as const, requestedExecutionConfig: candidate.config }
+              : { requestedCapabilityId: candidate.config.capabilityId }),
+            idempotencyKey,
+            taskPairOnDemand: true,
+          });
+      const result = opts?.perCandidateTimeout
+        ? await this.#withQueueTimeout(attemptPromise, `provision:${candidate.config.model}`, input.taskId)
+        : await attemptPromise;
+      if (!result) continue;
       if (result.ok) return result.target.name;
       if (
         result.reason === 'parent_unavailable'
+        || result.reason === 'cap_reached'
         || result.reason === 'auto_created_cap_reached'
         || result.reason === 'max_spawned'
         || result.reason === 'max_concurrency'

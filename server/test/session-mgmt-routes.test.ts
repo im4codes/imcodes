@@ -1243,7 +1243,7 @@ describe('session-mgmt persistence routes', () => {
     expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
   });
 
-  it('PATCH /sessions/:name/supervision rejects when the merged stored snapshot has no usable audit pool', async () => {
+  it('PATCH /sessions/:name/supervision enables supervised_audit without inventing a pool when the merged stored snapshot has legacy_unconfigured pools', async () => {
     mockGetDbSessionByName.mockResolvedValue({
       name: 'deck_proj_brain',
       role: 'brain',
@@ -1291,13 +1291,21 @@ describe('session-mgmt persistence routes', () => {
       }),
     });
 
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(200);
     await expect(res.json()).resolves.toMatchObject({
-      error: 'supervision_execution_pool_required',
-      reason: 'supervision_pools_legacy_unconfigured',
+      ok: true,
+      transportConfig: {
+        supervision: {
+          mode: 'supervised_audit',
+          executionPools: {
+            state: 'legacy_unconfigured',
+            primaryDevelopmentPool: { configs: [] },
+            economyTaskPool: { configs: [] },
+          },
+        },
+      },
     });
-    expect(mockUpdateSession).not.toHaveBeenCalled();
-    expect(sendToDaemonMock).not.toHaveBeenCalled();
+    expect(mockUpdateSession).toHaveBeenCalledTimes(1);
   });
 
   it('PATCH /sessions/:name/supervision refuses enablement for a non-Brain session', async () => {

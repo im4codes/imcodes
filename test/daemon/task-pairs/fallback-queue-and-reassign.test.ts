@@ -3,7 +3,7 @@ import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
-import { TaskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
+import { TaskPairAutomation, TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV } from '../../../src/daemon/task-pairs/scheduler.js';
 import {
   isBrainIdenticalSession,
   isSameExecutionConfig,
@@ -34,6 +34,10 @@ const provisionCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const provisionHandler = vi.hoisted(() => ({
   fn: async (_req: Record<string, unknown>): Promise<unknown> => ({ ok: false, reason: 'launch_failed' }),
 }));
+const createPairCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+const createPairHandler = vi.hoisted(() => ({
+  fn: async (_req: Record<string, unknown>): Promise<unknown> => ({ ok: false, reason: 'launch_failed' }),
+}));
 
 vi.mock('../../../src/daemon/supervision-auto-provision.js', async () => {
   const actual = await vi.importActual<typeof import('../../../src/daemon/supervision-auto-provision.js')>(
@@ -44,6 +48,10 @@ vi.mock('../../../src/daemon/supervision-auto-provision.js', async () => {
     provisionSupervisionTarget: async (req: Record<string, unknown>) => {
       provisionCalls.push(req);
       return provisionHandler.fn(req);
+    },
+    createPairSubSession: async (req: Record<string, unknown>) => {
+      createPairCalls.push(req);
+      return createPairHandler.fn(req);
     },
   };
 });
@@ -90,6 +98,8 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
     });
     provisionCalls.length = 0;
     provisionHandler.fn = async () => ({ ok: false, reason: 'launch_failed' });
+    createPairCalls.length = 0;
+    createPairHandler.fn = async () => ({ ok: false, reason: 'launch_failed' });
     now = 2_000_000;
     createdSessions.length = 0;
   });
@@ -446,5 +456,211 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
     expect(ensured.ok).toBe(true);
     expect(attempts.some((a) => a.ccPresetId === 'preset-b')).toBe(true);
     expect(attempts.filter((a) => a.ccPresetId === 'preset-a')).toHaveLength(2);
+  });
+
+  it('never bypasses configured pool role or pool restrictions via secondary or Brain-identical fallback in buildCreationCandidateConfigs', () => {
+    const brainPoolEntry = makePoolConfig({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      role: 'executor',
+    });
+    const brain = makeSession({
+      name: BRAIN,
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      providerId: 'anthropic',
+      activeModel: 'claude-sonnet-4-6',
+      transportConfig: buildTransportConfigWithSupervision(null, normalizeSessionSupervisionSnapshot({
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        executionPools: {
+          state: 'configured',
+          primaryDevelopmentPool: { configs: [brainPoolEntry], controls: {} },
+          economyTaskPool: { configs: [], controls: {} },
+        },
+      })),
+    });
+
+    // For auditor role, the Brain's own model (also matches secondary 'sonnet') is registered as executor-only -> MUST be excluded!
+    const audBuilt = buildCreationCandidateConfigs(brain, undefined, { role: 'auditor', pool: 'primary' });
+    expect(audBuilt.ok).toBe(false);
+
+    // Same model registered only in economy pool must NOT leak into primary executor fallback.
+    const economyBrain = makeSession({
+      name: BRAIN,
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      providerId: 'anthropic',
+      activeModel: 'claude-sonnet-4-6',
+      transportConfig: buildTransportConfigWithSupervision(null, normalizeSessionSupervisionSnapshot({
+        mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+        executionPools: {
+          state: 'configured',
+          primaryDevelopmentPool: { configs: [], controls: {} },
+          economyTaskPool: { configs: [{ ...brainPoolEntry, role: 'both' }], controls: {} },
+        },
+      })),
+    });
+    const primaryExecBuilt = buildCreationCandidateConfigs(economyBrain, undefined, { role: 'executor', pool: 'primary' });
+    expect(primaryExecBuilt.ok).toBe(false);
+
+    // Explicit named model still overrides pool restrictions.
+    const explicitBuilt = buildCreationCandidateConfigs(brain, { model: 'claude-sonnet-4-6' }, { role: 'auditor', pool: 'primary' });
+    expect(explicitBuilt.ok).toBe(true);
+  });
+
+  it('advances past a hung candidate readiness timeout to the Brain-identical fallback on the same queue dispatch without overlapping calls', async () => {
+    const prevTimeout = process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV];
+    process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV] = '40';
+    try {
+      const brain = makeSession({
+        name: BRAIN,
+        role: 'brain',
+        agentType: 'agy-sdk',
+        activeModel: 'gemini-4-hydrogen-high',
+      });
+      createdSessions.push(BRAIN);
+      upsertSession(brain);
+
+      let seq = 0;
+      provisionHandler.fn = async (req) => {
+        const explicit = req.requestedExecutionConfig as SupervisionExecutionConfig | undefined;
+        if (explicit?.model === 'gemini-helium-high') {
+          // Hang past per-candidate timeout to simulate readiness_timeout.
+          return new Promise(() => undefined);
+        }
+        if (explicit?.model === 'gemini-4-hydrogen-high') {
+          seq += 1;
+          const name = `deck_sub_qto_${seq}`;
+          const rec = makeSession({
+            name,
+            role: 'worker',
+            parentSession: BRAIN,
+            agentType: 'agy-sdk',
+            activeModel: 'gemini-4-hydrogen-high',
+            providerResumeId: `res_qto_${seq}`,
+          });
+          createdSessions.push(name);
+          upsertSession(rec);
+          return { ok: true, target: rec, created: true };
+        }
+        return { ok: false, reason: 'launch_failed' };
+      };
+
+      putTaskPairFixture(getTaskPairStore(), PROJECT, {
+        taskId: 'tsk_queue_timeout_fb',
+        brain: BRAIN,
+        status: 'queued',
+        flags: [],
+        flagSides: {},
+        round: 0,
+        blocking: ['P0'],
+        previousAuditors: [],
+        capCounts: {},
+        capRound: 0,
+        brief: '- [ ][ ] 1. Test per-candidate timeout fallback',
+        workspaceKind: 'none',
+        createdAt: now,
+        updatedAt: now,
+      } satisfies TaskPairState);
+
+      const automation = new TaskPairAutomation({
+        now: () => now,
+        isBusy: () => false,
+        isRateLimited: () => false,
+        isCapacityLimited: () => false,
+        send: async () => undefined,
+        pick: () => undefined,
+      });
+
+      // Trigger two overlapping runQueue calls; single-flight keeps attempts deduplicated.
+      await Promise.all([
+        automation.runQueue(PROJECT, BRAIN),
+        automation.runQueue(PROJECT, BRAIN),
+      ]);
+
+      const after = getTaskPairStore().getPair(PROJECT, 'tsk_queue_timeout_fb')!.state;
+      expect(after.executor).toBeTruthy();
+      expect(after.auditor).toBeTruthy();
+      expect(after.executor).not.toBe(after.auditor);
+      expect(provisionCalls.filter((c) => (c.requestedExecutionConfig as SupervisionExecutionConfig | undefined)?.model === 'gemini-helium-high')).toHaveLength(2);
+      expect(provisionCalls.filter((c) => (c.requestedExecutionConfig as SupervisionExecutionConfig | undefined)?.model === 'gemini-4-hydrogen-high')).toHaveLength(2);
+    } finally {
+      if (prevTimeout === undefined) delete process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV];
+      else process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV] = prevTimeout;
+    }
+  });
+
+  it('creates a runtimeType=process Brain-identical fallback through createPairSubSession during queue dispatch when transport secondary fails', async () => {
+    const brain = makeSession({
+      name: BRAIN,
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'process',
+      activeModel: 'claude-opus-4-6',
+    });
+    createdSessions.push(BRAIN);
+    upsertSession(brain);
+
+    let seq = 0;
+    provisionHandler.fn = async () => ({ ok: false, reason: 'launch_failed', detail: 'no transport secondary' });
+    createPairHandler.fn = async (req) => {
+      const cfg = req.config as SupervisionExecutionConfig;
+      if (cfg.runtimeType !== 'process' || cfg.agentType !== 'claude-code') {
+        return { ok: false, reason: 'launch_failed' };
+      }
+      seq += 1;
+      const name = `deck_sub_proc_fb_${seq}`;
+      const rec = makeSession({
+        name,
+        role: 'worker',
+        parentSession: BRAIN,
+        agentType: cfg.agentType,
+        runtimeType: 'process',
+        activeModel: cfg.model,
+      });
+      createdSessions.push(name);
+      upsertSession(rec);
+      return { ok: true, target: rec, created: true, live: true, announced: true };
+    };
+
+    putTaskPairFixture(getTaskPairStore(), PROJECT, {
+      taskId: 'tsk_queue_proc_fb',
+      brain: BRAIN,
+      status: 'queued',
+      flags: [],
+      flagSides: {},
+      round: 0,
+      blocking: ['P0'],
+      previousAuditors: [],
+      capCounts: {},
+      capRound: 0,
+      brief: '- [ ][ ] 1. Test process fallback',
+      workspaceKind: 'none',
+      createdAt: now,
+      updatedAt: now,
+    } satisfies TaskPairState);
+
+    const automation = new TaskPairAutomation({
+      now: () => now,
+      isBusy: () => false,
+      isRateLimited: () => false,
+      isCapacityLimited: () => false,
+      send: async () => undefined,
+      pick: () => undefined,
+    });
+
+    await automation.runQueue(PROJECT, BRAIN);
+
+    const after = getTaskPairStore().getPair(PROJECT, 'tsk_queue_proc_fb')!.state;
+    expect(after.executor).toBeTruthy();
+    expect(after.auditor).toBeTruthy();
+    expect(after.executor).not.toBe(after.auditor);
+    expect(createPairCalls).toHaveLength(2);
+    expect((createPairCalls[0]!.config as SupervisionExecutionConfig)).toMatchObject({
+      runtimeType: 'process',
+      agentType: 'claude-code',
+      model: 'claude-opus-4-6',
+    });
   });
 });

@@ -43,6 +43,7 @@ import {
   isDefaultSecondaryTierTarget,
   supervisionSecondaryModelOfFamily,
   normalizeSupervisionExecutionModel,
+  supervisionExecutionModelMatches,
   supervisionTierPriority,
   supervisionExecutionConfigAllowsRole,
   type SupervisionExecutionConfig,
@@ -124,6 +125,45 @@ export function isSameExecutionConfig(
   return a.agentType === b.agentType
     && sameModelId(a.model, b.model)
     && (a.ccPresetId ?? undefined) === (b.ccPresetId ?? undefined);
+}
+
+/** True when a configured pool entry governs the candidate config (agentType + model + ccPresetId). */
+function poolEntryMatchesExecutionConfig(
+  poolEntry: SupervisionExecutionConfig,
+  candidate: Pick<SupervisionExecutionConfig, 'agentType' | 'model' | 'ccPresetId'>,
+): boolean {
+  return poolEntry.agentType === candidate.agentType
+    && (
+      supervisionExecutionModelMatches(poolEntry.agentType, poolEntry.model, candidate.model)
+      || supervisionExecutionModelMatches(poolEntry.agentType, candidate.model, poolEntry.model)
+    )
+    && (poolEntry.ccPresetId ?? undefined) === (candidate.ccPresetId ?? undefined);
+}
+
+/**
+ * Shared guard for automatic Tier 1/2 fallback (secondary and Brain-identical):
+ * when execution pools are configured, a config explicitly registered in ANY
+ * pool (`primary` or `economy`) MUST obey its pool and role assignment and may
+ * never bypass those restrictions via fallback creation or reuse.
+ */
+export function isFallbackConfigAllowedByPools(
+  parent: SessionRecord,
+  candidate: Pick<SupervisionExecutionConfig, 'agentType' | 'model' | 'ccPresetId'>,
+  role: TaskPairPickRole,
+  pool: SupervisionExecutionPoolKind,
+): boolean {
+  if (!configuredPools(parent)) return true;
+  const primaryDef = poolDefinition(parent, 'primary');
+  const economyDef = poolDefinition(parent, 'economy');
+  const targetDef = role === 'auditor' ? primaryDef : poolDefinition(parent, pool);
+  if (targetDef?.configs.some((entry) => poolEntryMatchesExecutionConfig(entry, candidate) && supervisionExecutionConfigAllowsRole(entry, role))) {
+    return true;
+  }
+  const registeredAnywhere = Boolean(
+    primaryDef?.configs.some((entry) => poolEntryMatchesExecutionConfig(entry, candidate))
+    || economyDef?.configs.some((entry) => poolEntryMatchesExecutionConfig(entry, candidate)),
+  );
+  return !registeredAnywhere;
 }
 
 /**

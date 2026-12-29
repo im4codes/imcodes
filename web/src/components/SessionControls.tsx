@@ -7799,6 +7799,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       const initialSnapJson = JSON.stringify(supervisionSnapshot);
+      let fallbackToDirectPatch = false;
       const runAutoOn = coord.tail.catch(() => undefined).then(async () => {
         for (let attempt = 0; attempt < 2; attempt += 1) {
           if (coord.intentEpoch !== myEpoch) return;
@@ -7838,6 +7839,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             coord.status = 'permanent_error';
             return;
           }
+          if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET) {
+            // Audit mode can be enabled without a preset/pool via Brain-identical fallback;
+            // fall through to the direct pool-less patchSessionSupervision write path below.
+            fallbackToDirectPatch = true;
+            return;
+          }
           if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
             coord.status = 'permanent_error';
             if (currentSupervisionKeyRef.current === targetKey) {
@@ -7853,7 +7860,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
       coord.tail = runAutoOn;
       await runAutoOn;
-      return;
+      if (!fallbackToDirectPatch || coord.intentEpoch !== myEpoch) return;
     }
 
     // Share-scoped rows never see the owner's actual stored snapshot (see

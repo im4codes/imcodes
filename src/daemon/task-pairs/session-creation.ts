@@ -36,6 +36,7 @@ import { resolveTaskPairMaxConcurrency } from './engine.js';
 import { getInitializedTaskPairStore } from './store.js';
 import {
   describeNoPoolDefaultShortfall,
+  isFallbackConfigAllowedByPools,
   isSameExecutionConfig,
   isSessionBusy,
   listTaskPairCandidates,
@@ -153,11 +154,12 @@ export function buildCreationCandidateConfigs(
     }
   }
 
+  const effectiveRole = options?.role ?? 'executor';
   const family = spec?.providerFamily ?? sessionProviderFamily(parent);
   const secondaryModel = supervisionSecondaryLaunchModelOfFamily(family);
   const secondaryConfig = secondaryModel ? resolveRequestedModelProvisionConfig(secondaryModel) : undefined;
   const validSecondary = secondaryConfig && secondaryConfig.providerFamily === family ? secondaryConfig : undefined;
-  if (validSecondary) {
+  if (validSecondary && (spec || isFallbackConfigAllowedByPools(parent, validSecondary, effectiveRole, targetPool))) {
     pushUniqueCandidate(
       candidates,
       validSecondary,
@@ -167,11 +169,13 @@ export function buildCreationCandidateConfigs(
 
   if (!spec?.providerFamily || spec.providerFamily === sessionProviderFamily(parent)) {
     const brainIdentical = resolveBrainIdenticalProvisionConfig(parent);
-    pushUniqueCandidate(
-      candidates,
-      brainIdentical,
-      spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
-    );
+    if (brainIdentical && (spec || isFallbackConfigAllowedByPools(parent, brainIdentical, effectiveRole, targetPool))) {
+      pushUniqueCandidate(
+        candidates,
+        brainIdentical,
+        spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+      );
+    }
   }
 
   if (candidates.length > 0) {

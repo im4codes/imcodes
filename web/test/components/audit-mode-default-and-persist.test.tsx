@@ -279,4 +279,73 @@ describe('Audit mode default-ON and persisted explicit OFF preservation', () => 
       ).toBeGreaterThan(0);
     });
   });
+
+  it('falls back to pool-less patchSessionSupervision when explicit Non-Dev ON receives NO_USABLE_PRESET (422)', async () => {
+    prefStore.set(PREF_KEY_NON_DEVELOPER_MODE, NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER);
+    prefStore.set(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, ['srv-1::deck_app_brain']);
+    fetchSupervisorDefaultsMock.mockResolvedValue(null);
+    autoResolveSessionSupervisionMock.mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      error: 'no_usable_preset',
+      message: 'No usable model preset was found.',
+    });
+    const persistedOff = buildTransportConfigWithSupervision(null, {
+      mode: SUPERVISION_MODE.OFF,
+    });
+    const persistedOn = buildTransportConfigWithSupervision(null, {
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      nonDeveloperAutoCollaboration: 'on',
+    });
+    patchSessionSupervisionMock.mockResolvedValueOnce(persistedOn);
+    const onSaved = vi.fn();
+    const ws = {
+      sendSessionCommand: vi.fn(),
+      sendSessionMessage: vi.fn(),
+      subSessionSetModel: vi.fn(),
+      sessionSend: vi.fn(),
+      onMessage: () => () => undefined,
+    };
+
+    render(
+      <SessionControls
+        ws={ws as never}
+        connected
+        serverId="srv-1"
+        activeSession={{
+          name: 'deck_app_brain',
+          project: 'app',
+          role: 'brain',
+          agentType: 'claude-code-sdk',
+          runtimeType: 'transport',
+          state: 'idle',
+          transportConfig: persistedOff,
+        } as never}
+        quickData={{
+          data: { history: [], sessionHistory: {}, commands: ['/review'], phrases: [] },
+          loaded: true,
+          recordHistory: vi.fn(),
+          addCommand: vi.fn(),
+          addPhrase: vi.fn(),
+        } as never}
+        onTransportConfigSaved={onSaved}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('supervision_off'));
+    fireEvent.click(screen.getByTestId('nondev-supervision-toggle'));
+
+    await waitFor(() => {
+      expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-1', 'deck_app_brain');
+      expect(patchSessionSupervisionMock).toHaveBeenCalledWith(
+        'srv-1',
+        'deck_app_brain',
+        expect.objectContaining({
+          mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+          nonDeveloperAutoCollaboration: 'on',
+        }),
+      );
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('supervision_on');
+    });
+  });
 });
