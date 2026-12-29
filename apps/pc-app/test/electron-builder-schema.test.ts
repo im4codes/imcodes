@@ -150,6 +150,25 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('!macro customInstall');
     expect(nsh).toContain('!ifdef BUILD_UNINSTALLER');
     expect(nsh).toContain('!macro customUnInstall');
+    // Expandable "Show details" button override inside the single non-uninstaller customHeader.
+    expect(nsh.match(/!macro customHeader\b/g)).toHaveLength(1);
+    const headerStart = nsh.indexOf('!macro customHeader');
+    const headerElse = nsh.indexOf('!else', headerStart);
+    const headerEnd = nsh.indexOf('!macroend', headerStart);
+    const headerInstallBranch = nsh.slice(headerStart, headerElse);
+    const headerUninstBranch = nsh.slice(headerElse, headerEnd);
+    expect(headerInstallBranch).toContain('ShowInstDetails hide');
+    expect(headerUninstBranch).not.toContain('ShowInstDetails');
+    const customInstallStart = nsh.indexOf('!macro customInstall');
+    const customInstallEnd = nsh.indexOf('!macroend', customInstallStart);
+    const customInstallBody = nsh.slice(customInstallStart, customInstallEnd);
+    expect(customInstallBody).toContain('${IfNot} ${Silent}');
+    expect(customInstallBody).toContain('SetDetailsPrint listonly');
+    expect(customInstallBody).toContain('DetailPrint "Configuring Desktop and Start Menu shortcuts..."');
+    expect(customInstallBody).toContain('DetailPrint "Shortcuts configured (Start Menu=$R4, Desktop=$R5)."');
+    expect(customInstallBody).toContain('DetailPrint "Checking controlled-node installation..."');
+    expect(customInstallBody).toContain('DetailPrint "Installing or verifying controlled-node service..."');
+    expect(customInstallBody).toContain('DetailPrint "Installation steps completed."');
     expect(nsh).toContain('${IfNot} ${isKeepShortcuts}');
     expect(nsh).toContain('GetUserDefaultUILanguage');
     expect(nsh).toContain('IntOp $2 $1 & 0x3FF');
@@ -277,7 +296,7 @@ RequestExecutionLevel user
   StrCpy \${OUT} ""
 !macroend
 !define StdUtils.ExecShellAsUser '!insertmacro _pcAppStubExecShell'
-${mode !== 'uninstall' ? '!include "MUI2.nsh"' : ''}
+${mode !== 'uninstall' ? '!include "MUI2.nsh"\nShowInstDetails nevershow' : ''}
 ${mode === 'install-menu' ? '!define MENU_FILENAME "IM.codes"' : ''}
 ${mode === 'uninstall' ? '!define BUILD_UNINSTALLER' : ''}
 ; Include installer.nsh in exact electron-builder sharedHeader order (before LogicLib.nsh and link/install Vars).

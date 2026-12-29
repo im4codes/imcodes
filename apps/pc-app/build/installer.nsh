@@ -162,6 +162,9 @@ FunctionEnd
     Var /GLOBAL pcAppBundledDaemonLockToken
     Var /GLOBAL pcAppBundledDaemonRestartEligible
     Var /GLOBAL pcAppBundledDaemonStopped
+    ; Override electron-builder common.nsh (`ShowInstDetails nevershow`) so users
+    ; keep the clean progress view by default while gaining the expandable Details button.
+    ShowInstDetails hide
     !insertmacro _pcAppDefReadShortcutTarget ""
     !insertmacro _pcAppDefCheckOwnedShortcut ""
     !insertmacro _pcAppDefTryMigrateShortcut
@@ -437,6 +440,13 @@ FunctionEnd
   Push $R5
   Push $R9
 
+  ; Re-enable Details list output (disabled by installSection.nsh `SetDetailsPrint none`)
+  ; for interactive installs so users who expand Details see live milestones.
+  ${IfNot} ${Silent}
+    SetDetailsPrint listonly
+    DetailPrint "Configuring Desktop and Start Menu shortcuts..."
+  ${EndIf}
+
   ; Detect Chinese Windows UI language (primary language ID LANG_CHINESE = 0x04)
   ; or Chinese NSIS installer language ($LANGUAGE & 0x3FF == 4).
   StrCpy $0 "0"
@@ -642,6 +652,9 @@ FunctionEnd
   ${EndIf}
 
   System::Call 'Shell32::SHChangeNotify(i 0x8000000, i 0, i 0, i 0)'
+  ${IfNot} ${Silent}
+    DetailPrint "Shortcuts configured (Start Menu=$R4, Desktop=$R5)."
+  ${EndIf}
 
   ; Auto-deploy bundled controlled node anonymously & non-interactively with a bounded timeout,
   ; skipping completely when any pre-existing system/legacy credential.json is found without a
@@ -650,6 +663,9 @@ FunctionEnd
   ; this installer; if persisting the marker fails, edge setup is skipped fail-closed. Failures and
   ; timeouts are logged and ignored so PC App installation never fails or rolls back.
   ${If} ${FileExists} "$INSTDIR\resources\controlled-node\imcodes-edge.exe"
+    ${IfNot} ${Silent}
+      DetailPrint "Checking controlled-node installation..."
+    ${EndIf}
     Push $4
     SetRegView 64
     ReadEnvStr $2 "ProgramData"
@@ -740,6 +756,9 @@ FunctionEnd
           StrCpy $R9 "powershell.exe"
         ${EndIf}
         ${If} ${FileExists} "$INSTDIR\resources\controlled-node\install-edge.ps1"
+          ${IfNot} ${Silent}
+            DetailPrint "Installing or verifying controlled-node service..."
+          ${EndIf}
           nsExec::ExecToLog /TIMEOUT=45000 '"$R9" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\resources\controlled-node\install-edge.ps1" -EdgeExe "$INSTDIR\resources\controlled-node\imcodes-edge.exe" -ServerUrl "$1" -TimeoutMs 30000'
           Pop $2
           ${If} $2 == "0"
@@ -764,6 +783,10 @@ FunctionEnd
 
   ; Release our uniquely-tokenized upgrade.lock and restart only if verified watchdog+task owned the stopped daemon.
   Call pcAppReleaseOwnedUpgradeLock
+
+  ${IfNot} ${Silent}
+    DetailPrint "Installation steps completed."
+  ${EndIf}
 
   Pop $R9
   Pop $R5

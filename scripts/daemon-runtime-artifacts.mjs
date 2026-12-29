@@ -51,6 +51,7 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const NODE_VERSION_RE = /^v\d+\.\d+\.\d+$/;
 const ARCHIVE_FORMATS = new Set(['tar.gz', 'zip']);
 const PERMISSION_RETRY_ERRORS = new Set(['EACCES', 'EPERM', 'ENOTEMPTY']);
+const PRUNED_NON_RUNTIME_FILE_RE = /\.(?:d\.(?:[mc]?ts)|map|tsbuildinfo)$/i;
 export const ARCHIVE_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
 
 /**
@@ -658,6 +659,34 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     }
   };
 
+  const pruneNonRuntimeFilesInPackage = (pkgDir) => {
+    if (!isContainedRealDir(pkgDir)) return;
+    const stack = [pkgDir];
+    while (stack.length > 0) {
+      const curDir = stack.pop();
+      for (const name of readdirSync(curDir)) {
+        // Nested node_modules are walked via walkStagedNodeModules so excluded
+        // platform SDK packages and containment checks run consistently.
+        if (curDir === pkgDir && name === 'node_modules') continue;
+        const childPath = join(curDir, name);
+        let lst;
+        try {
+          lst = lstatSync(childPath);
+        } catch {
+          continue;
+        }
+        if (lst.isSymbolicLink()) continue;
+        if (lst.isDirectory()) {
+          if (isContainedRealDir(childPath)) stack.push(childPath);
+          continue;
+        }
+        if (lst.isFile() && PRUNED_NON_RUNTIME_FILE_RE.test(name) && isContainedRealFile(childPath)) {
+          measureAndRemove(childPath);
+        }
+      }
+    }
+  };
+
   const walkStagedNodeModules = (nmDir) => {
     if (!isContainedRealDir(nmDir)) return;
 
@@ -673,6 +702,7 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
         }
       }
       stripExcludedOptionalDepsFromPackageJson(pkgDir);
+      pruneNonRuntimeFilesInPackage(pkgDir);
       walkStagedNodeModules(join(pkgDir, 'node_modules'));
     };
 
