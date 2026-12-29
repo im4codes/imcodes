@@ -102,7 +102,7 @@ function installResizeObserver(): void {
   });
 }
 
-describe('FloatingPanel minimize iframe offload & fast resume', () => {
+describe('FloatingPanel minimize preservation & explicit iframe offload', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.cloudDocSubHandlers.clear();
@@ -160,13 +160,236 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
   return connectedOnBlank;
 }
 
-  it('offloads HtmlSafePreview iframe on minimize and remounts cached srcDoc without re-sanitizing', async () => {
+  it('preserves live mounted iframes and editor state on FloatingPanel minimize/restore with zero reload', async () => {
+    const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
+    const { HtmlSafePreview } = await import('../../src/components/HtmlSafePreview.js');
+    const { LocalWebPreviewPanel } = await import('../../src/components/LocalWebPreviewPanel.js');
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+
+    // 1. HtmlSafePreview: exact same iframe DOM node preserved across minimize -> restore
+    const htmlView = render(
+      <FloatingPanel id="keep-html" title="demo.html" onClose={() => {}} minimized={false}>
+        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" />
+      </FloatingPanel>,
+    );
+    const htmlFrame = htmlView.container.querySelector('iframe.html-safe-preview-frame') as HTMLIFrameElement;
+    expect(htmlFrame).not.toBeNull();
+    htmlView.rerender(
+      <FloatingPanel id="keep-html" title="demo.html" onClose={() => {}} minimized={true}>
+        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" />
+      </FloatingPanel>,
+    );
+    expect(htmlView.container.querySelector('iframe.html-safe-preview-frame')).toBe(htmlFrame);
+    expect(htmlView.queryByTestId('html-safe-preview-offloaded')).toBeNull();
+    htmlView.rerender(
+      <FloatingPanel id="keep-html" title="demo.html" onClose={() => {}} minimized={false}>
+        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" />
+      </FloatingPanel>,
+    );
+    expect(htmlView.container.querySelector('iframe.html-safe-preview-frame')).toBe(htmlFrame);
+    expect(mocks.createSafeHtmlPreviewDocument).toHaveBeenCalledTimes(1);
+    htmlView.unmount();
+
+    // 2. LocalWebPreviewPanel: exact same iframe DOM node & tunnel preserved across minimize -> restore
+    const localView = render(
+      <FloatingPanel id="keep-local" title="Local Preview" onClose={() => {}} minimized={false}>
+        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
+      </FloatingPanel>,
+    );
+    const localFrame = await waitFor(() => {
+      const el = localView.container.querySelector('iframe');
+      expect(el).not.toBeNull();
+      return el as HTMLIFrameElement;
+    });
+    localView.rerender(
+      <FloatingPanel id="keep-local" title="Local Preview" onClose={() => {}} minimized={true}>
+        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
+      </FloatingPanel>,
+    );
+    expect(localView.container.querySelector('iframe')).toBe(localFrame);
+    expect(localView.queryByTestId('local-web-preview-offloaded')).toBeNull();
+    localView.rerender(
+      <FloatingPanel id="keep-local" title="Local Preview" onClose={() => {}} minimized={false}>
+        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
+      </FloatingPanel>,
+    );
+    expect(localView.container.querySelector('iframe')).toBe(localFrame);
+    expect(mocks.openLocalTcpTunnel).toHaveBeenCalledTimes(1);
+    expect(mocks.closeLocalTcpTunnel).not.toHaveBeenCalled();
+    localView.unmount();
+
+    // 3. OfficePreview (ONLYOFFICE): DocEditor stays mounted, zero destroy, zero config refetch
+    const destroySpy = vi.fn();
+    let ooInstances = 0;
+    let ooConfigFetches = 0;
+    class FakeDocEditor {
+      constructor() { ooInstances += 1; }
+      destroyEditor = destroySpy;
+    }
+    (window as unknown as { DocsAPI: { DocEditor: typeof FakeDocEditor } }).DocsAPI = { DocEditor: FakeDocEditor };
+    const ooPayload = {
+      enabled: true,
+      engine: 'onlyoffice' as const,
+      mode: 'edit' as const,
+      allowDownload: true,
+      publicUrl: 'https://docs.example.com/onlyoffice',
+      scriptUrl: 'https://docs.example.com/onlyoffice/web-apps/apps/api/documents/api.js',
+      fileUrl: 'https://docs.example.com/file.docx',
+      docToken: makeTestDocToken(1),
+      editorSessionKey: 'keep-oo-1',
+      config: { document: { fileType: 'docx', title: 'Spec.docx', key: 'keep-oo-1' } },
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/onlyoffice/config')) {
+        ooConfigFetches += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify(ooPayload), json: async () => ooPayload };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+    const ooView = render(
+      <FloatingPanel id="keep-oo" title="Spec.docx" onClose={() => {}} minimized={false}>
+        <OfficePreview
+          cloudDocId="cdoc_keep_oo"
+          path="Spec.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    await waitFor(() => expect(ooInstances).toBe(1));
+    ooView.rerender(
+      <FloatingPanel id="keep-oo" title="Spec.docx" onClose={() => {}} minimized={true}>
+        <OfficePreview
+          cloudDocId="cdoc_keep_oo"
+          path="Spec.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    expect(destroySpy).not.toHaveBeenCalled();
+    expect(ooView.queryByTestId('onlyoffice-editor-holder')).not.toBeNull();
+    expect(ooView.queryByTestId('office-preview-offloaded')).toBeNull();
+    ooView.rerender(
+      <FloatingPanel id="keep-oo" title="Spec.docx" onClose={() => {}} minimized={false}>
+        <OfficePreview
+          cloudDocId="cdoc_keep_oo"
+          path="Spec.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    expect(ooInstances).toBe(1);
+    expect(ooConfigFetches).toBe(1);
+    expect(destroySpy).not.toHaveBeenCalled();
+    ooView.unmount();
+
+    // 4. OfficePreview (Collabora): exact same iframe node stays mounted, zero resubmit/refetch
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    let collabFetches = 0;
+    const collabPayload = {
+      enabled: true,
+      engine: 'collabora' as const,
+      role: 'editor',
+      allowDownload: true,
+      canManageShare: true,
+      isOwner: true,
+      mode: 'edit' as const,
+      publicUrl: 'https://im.example.com/collabora',
+      fileUrl: '/api/cloud-docs/onlyoffice/file/tok',
+      fileType: 'docx',
+      documentType: 'word',
+      editorSessionToken: 'sess-keep-collab',
+      wopiSrc: 'https://im.example.com/api/wopi/files/cd_keep_c1',
+      wopiAccessToken: 'tok-keep-c1',
+      wopiAccessTokenTtl: Date.now() + 3600_000,
+      collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=https%3A%2F%2Fim.example.com%2Fapi%2Fwopi%2Ffiles%2Fcd_keep_c1',
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/onlyoffice/config')) {
+        collabFetches += 1;
+        return { ok: true, status: 200, text: async () => JSON.stringify(collabPayload), json: async () => collabPayload };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }));
+    const collabView = render(
+      <FloatingPanel id="keep-collab" title="Collab.docx" onClose={() => {}} minimized={false}>
+        <OfficePreview
+          cloudDocId="cdoc_keep_c1"
+          path="Collab.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    const collabFrame = await waitFor(() => collabView.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+    collabView.rerender(
+      <FloatingPanel id="keep-collab" title="Collab.docx" onClose={() => {}} minimized={true}>
+        <OfficePreview
+          cloudDocId="cdoc_keep_c1"
+          path="Collab.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    expect(collabView.queryByTestId('collabora-wopi-iframe')).toBe(collabFrame);
+    expect(collabView.queryByTestId('office-preview-offloaded')).toBeNull();
+    collabView.rerender(
+      <FloatingPanel id="keep-collab" title="Collab.docx" onClose={() => {}} minimized={false}>
+        <OfficePreview
+          cloudDocId="cdoc_keep_c1"
+          path="Collab.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    expect(collabView.queryByTestId('collabora-wopi-iframe')).toBe(collabFrame);
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(collabFetches).toBe(1);
+    collabView.unmount();
+
+    // 5. DocxPreview fallback: exact same iframe DOM node preserved, zero re-parse
+    const docxBytes = new TextEncoder().encode('fake-docx-bytes').buffer;
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, arrayBuffer: async () => docxBytes })));
+    const docxView = render(
+      <FloatingPanel id="keep-docx" title="Local.docx" onClose={() => {}} minimized={false}>
+        <OfficePreview
+          srcUrl="https://im.example.com/local.docx"
+          path="Local.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    const docxFrame = await waitFor(() => docxView.getByTestId('docx-preview-frame') as HTMLIFrameElement);
+    docxView.rerender(
+      <FloatingPanel id="keep-docx" title="Local.docx" onClose={() => {}} minimized={true}>
+        <OfficePreview
+          srcUrl="https://im.example.com/local.docx"
+          path="Local.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    expect(docxView.queryByTestId('docx-preview-frame')).toBe(docxFrame);
+    expect(docxView.queryByTestId('docx-preview-offloaded')).toBeNull();
+    docxView.rerender(
+      <FloatingPanel id="keep-docx" title="Local.docx" onClose={() => {}} minimized={false}>
+        <OfficePreview
+          srcUrl="https://im.example.com/local.docx"
+          path="Local.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        />
+      </FloatingPanel>,
+    );
+    expect(docxView.queryByTestId('docx-preview-frame')).toBe(docxFrame);
+    expect(mocks.docxRenderAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it('offloads HtmlSafePreview iframe when offloaded prop is set and remounts cached srcDoc without re-sanitizing', async () => {
     const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
     const { HtmlSafePreview } = await import('../../src/components/HtmlSafePreview.js');
 
     const view = render(
       <FloatingPanel id="html-win" title="demo.html" onClose={() => {}} minimized={false}>
-        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" />
+        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" offloaded={false} />
       </FloatingPanel>,
     );
 
@@ -176,10 +399,10 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     const htmlConnected = spyIframeBlankConnected(iframe!);
     expect(mocks.createSafeHtmlPreviewDocument).toHaveBeenCalledTimes(1);
 
-    // Minimize -> iframe blanked while still connected, then unmounted, zero re-sanitization
+    // Explicit offload -> iframe blanked while still connected, then unmounted, zero re-sanitization
     view.rerender(
       <FloatingPanel id="html-win" title="demo.html" onClose={() => {}} minimized={true}>
-        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" />
+        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" offloaded={true} />
       </FloatingPanel>,
     );
     expect(htmlConnected).toEqual([true]);
@@ -190,7 +413,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     // Restore -> immediately remounts identical cached srcDoc
     view.rerender(
       <FloatingPanel id="html-win" title="demo.html" onClose={() => {}} minimized={false}>
-        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" />
+        <HtmlSafePreview path="/demo.html" content="<h1>Hello</h1>" offloaded={false} />
       </FloatingPanel>,
     );
     const restored = view.container.querySelector('iframe.html-safe-preview-frame') as HTMLIFrameElement | null;
@@ -199,13 +422,13 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     expect(mocks.createSafeHtmlPreviewDocument).toHaveBeenCalledTimes(1);
   });
 
-  it('offloads LocalWebPreviewPanel iframe on minimize while keeping tunnel and previewUrl alive', async () => {
+  it('offloads LocalWebPreviewPanel iframe when offloaded prop is set while keeping tunnel and previewUrl alive', async () => {
     const { FloatingPanel } = await import('../../src/components/FloatingPanel.js');
     const { LocalWebPreviewPanel } = await import('../../src/components/LocalWebPreviewPanel.js');
 
     const view = render(
       <FloatingPanel id="local-web" title="Local Preview" onClose={() => {}} minimized={false}>
-        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
+        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} offloaded={false} />
       </FloatingPanel>,
     );
 
@@ -218,11 +441,11 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     const localConnected = spyIframeBlankConnected(frame);
     expect(mocks.openLocalTcpTunnel).toHaveBeenCalledTimes(1);
 
-    // Minimize -> offloaded placeholder shown immediately while cross-origin iframe
+    // Explicit offload -> offloaded placeholder shown immediately while cross-origin iframe
     // stays connected & hidden until about:blank commits (or fallback timeout), tunnel stays open.
     view.rerender(
       <FloatingPanel id="local-web" title="Local Preview" onClose={() => {}} minimized={true}>
-        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
+        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} offloaded={true} />
       </FloatingPanel>,
     );
     expect(localConnected).toEqual([true]);
@@ -243,7 +466,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     // Restore -> remounts same previewUrl without opening a new tunnel
     view.rerender(
       <FloatingPanel id="local-web" title="Local Preview" onClose={() => {}} minimized={false}>
-        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} />
+        <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/dashboard" launchToken={1} offloaded={false} />
       </FloatingPanel>,
     );
     const restored = view.container.querySelector('iframe:not([data-imcodes-iframe-teardown-sink])') as HTMLIFrameElement | null;
@@ -307,6 +530,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_oo"
           path="Spec.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={false}
         />
       </FloatingPanel>,
     );
@@ -339,13 +563,14 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     });
     await new Promise((r) => setTimeout(r, 10));
 
-    // Minimize -> blanks ONLYOFFICE iframe while connected BEFORE destroyEditor(), keeps config cached
+    // Explicit offload -> blanks ONLYOFFICE iframe while connected BEFORE destroyEditor(), keeps config cached
     view.rerender(
       <FloatingPanel id="cloud-docs" title="Spec.docx" onClose={() => {}} minimized={true}>
         <OfficePreview
           cloudDocId="cdoc_oo"
           path="Spec.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={true}
         />
       </FloatingPanel>,
     );
@@ -363,7 +588,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     expect(destroySpy).toHaveBeenCalledTimes(1);
     expect(ooFrame.isConnected).toBe(false);
 
-    // Restore -> immediately remounts DocEditor with zero config refetch; then rapidly minimize before async load resolves
+    // Restore -> immediately remounts DocEditor with zero config refetch; then rapidly offload before async load resolves
     let resolveStaleScript!: () => void;
     mocks.loadOnlyOfficeScript.mockImplementationOnce(() => new Promise<void>((r) => {
       resolveStaleScript = r;
@@ -374,17 +599,19 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_oo"
           path="Spec.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={false}
         />
       </FloatingPanel>,
     );
     await waitFor(() => expect(view.getByTestId('onlyoffice-editor-holder')).not.toBeNull());
-    // Minimize again before loadOnlyOfficeScript resolves
+    // Offload again before loadOnlyOfficeScript resolves
     view.rerender(
       <FloatingPanel id="cloud-docs" title="Spec.docx" onClose={() => {}} minimized={true}>
         <OfficePreview
           cloudDocId="cdoc_oo"
           path="Spec.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={true}
         />
       </FloatingPanel>,
     );
@@ -402,6 +629,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_oo"
           path="Spec.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={false}
         />
       </FloatingPanel>,
     );
@@ -479,6 +707,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_c1"
           path="Collab.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -656,6 +885,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           serverId="srv-1"
           path="/docs/Remote.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -760,6 +990,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_oo_dirty"
           path="Sheet.xlsx"
           mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -922,6 +1153,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_ttl"
           path="TTL.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -1038,6 +1270,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_oo_race"
           path="Race.xlsx"
           mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -1146,6 +1379,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_race_c1"
           path="Race.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -1275,6 +1509,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_oo_ver"
           path="Ver.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -1376,6 +1611,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           cloudDocId="cdoc_oo_late"
           path="Late.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -1440,6 +1676,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           serverId="srv-rf"
           path="/docs/Remote.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={minimized}
         />
       </FloatingPanel>
     );
@@ -1464,7 +1701,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     expect(remoteFetches).toBe(2);
   });
 
-  it('offloads local DOCX fallback iframe on minimize and remounts cached srcDoc without re-parsing', async () => {
+  it('offloads local DOCX fallback iframe when offloaded prop is set and remounts cached srcDoc without re-parsing', async () => {
     const docxBytes = new TextEncoder().encode('fake-docx-bytes').buffer;
     vi.stubGlobal('fetch', vi.fn(async () => ({
       ok: true,
@@ -1481,6 +1718,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           srcUrl="https://im.example.com/local.docx"
           path="Local.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={false}
         />
       </FloatingPanel>,
     );
@@ -1490,13 +1728,14 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
     const docxConnected = spyIframeBlankConnected(frame);
     expect(mocks.docxRenderAsync).toHaveBeenCalledTimes(1);
 
-    // Minimize -> iframe blanked while connected, then removed, cached srcDoc preserved
+    // Explicit offload -> iframe blanked while connected, then removed, cached srcDoc preserved
     view.rerender(
       <FloatingPanel id="file-docx" title="Local.docx" onClose={() => {}} minimized={true}>
         <OfficePreview
           srcUrl="https://im.example.com/local.docx"
           path="Local.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={true}
         />
       </FloatingPanel>,
     );
@@ -1512,6 +1751,7 @@ function spyIframeBlankConnected(frame: HTMLIFrameElement): boolean[] {
           srcUrl="https://im.example.com/local.docx"
           path="Local.docx"
           mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          offloaded={false}
         />
       </FloatingPanel>,
     );

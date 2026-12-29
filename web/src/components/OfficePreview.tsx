@@ -30,7 +30,6 @@ import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
 import { normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
 import { OFFSCREEN_HIDE_STYLE, teardownHostIframesWithSettled, teardownIframeElement, useHostIframesTeardownRef, useIframeTeardownRef, useImperativeIframeHost } from '../util/iframe-teardown.js';
-import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
@@ -2625,8 +2624,7 @@ function OfficePreviewDocument({
   offloaded,
 }: OfficePreviewProps) {
   const { t } = useTranslation();
-  const panelMinimized = useFloatingPanelMinimized();
-  const isOffloaded = Boolean(offloaded || panelMinimized);
+  const isOffloaded = Boolean(offloaded);
   const hasRemoteTarget = Boolean(cloudDocId || serverId);
   const [data, setData] = useState<ArrayBuffer | null>(null);
   const [error, setError] = useState<string | null>(null);

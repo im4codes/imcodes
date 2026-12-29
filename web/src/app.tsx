@@ -356,6 +356,7 @@ import { useSharedGitChangesCount, requestSharedChangesCount, clearSharedChanges
 import { clearFileBrowserCache } from './file-browser-cache.js';
 import { clearRepoPageCache } from './repo-page-cache.js';
 import { MinimizedDocDock, type MinimizedDocDockItem } from './components/MinimizedDocDock.js';
+import { triggerMinimizedDocPanelFlight } from './minimized-doc-flight.js';
 import {
   applyFilePreviewEntryUpdate,
   buildFilePreviewCacheKey,
@@ -14353,6 +14354,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const minimizeCloudDocs = useStableCallback(() => {
     if (!showCloudDocsRef.current) return;
+    triggerMinimizedDocPanelFlight('minimize', 'cloud-docs', 'cloud_doc', DESKTOP_WINDOW_IDS.cloudDocs, cloudDocsPreviewTitle?.trim() || trans('cloud_docs.title', 'Cloud Docs'));
     setCloudDocsMinimized(true);
     removeDesktopWindow(DESKTOP_WINDOW_IDS.cloudDocs);
   });
@@ -14366,6 +14368,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   minimizeActiveRemoteSurfacesForCloudDocsRef.current = minimizeActiveRemoteSurfacesForCloudDocs;
 
   const restoreCloudDocs = useStableCallback(() => {
+    if (cloudDocsMinimizedRef.current) triggerMinimizedDocPanelFlight('restore', 'cloud-docs', 'cloud_doc', DESKTOP_WINDOW_IDS.cloudDocs, cloudDocsPreviewTitle?.trim() || trans('cloud_docs.title', 'Cloud Docs'));
     minimizeActiveRemoteSurfacesForCloudDocs();
     setShowCloudDocs(true);
     setCloudDocsMinimized(false);
@@ -14444,7 +14447,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const { entries, evicted } = minimizeFilePreviewEntry(prev, key, Date.now());
     if (entries === prev) return;
     const target = prev.find((e) => e.key === key);
-    if (target) removeDesktopWindow(target.windowId);
+    if (target) {
+      triggerMinimizedDocPanelFlight('minimize', `file:${target.key}`, 'file', target.windowId, resolveFilePreviewTitle(target.request.path, trans('fileBrowser.preview')));
+      removeDesktopWindow(target.windowId);
+    }
     for (const ev of evicted) {
       removeDesktopWindow(ev.windowId);
       retainedPreviewChangeHandlersRef.current.delete(ev.key);
@@ -14455,6 +14461,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   const restoreFilePreview = useStableCallback((key: string) => {
+    const prevTarget = filePreviewsRef.current.find((e) => e.key === key);
+    if (prevTarget?.minimized) triggerMinimizedDocPanelFlight('restore', `file:${prevTarget.key}`, 'file', prevTarget.windowId, resolveFilePreviewTitle(prevTarget.request.path, trans('fileBrowser.preview')));
     const { entries, target } = restoreFilePreviewEntry(filePreviewsRef.current, key, Date.now());
     if (!target) return;
     setPreviewFromReveal((cur) => (cur && cur.key === key ? null : cur));
