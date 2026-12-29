@@ -148,6 +148,16 @@ describe('build-guide-docs.mjs', () => {
       expect(ch6Md, `${locale}/ch06 missing Agent Skills comparison`).toMatch(/Agent (?:Skills|技能)/i);
       expect(ch6Md, `${locale}/ch06 missing sourceFile accuracy`).toContain('sourceFile');
       expect(ch6Md, `${locale}/ch06 leaked enterprise-only identity terms`).not.toMatch(/企业级.*审批|部门级.*审批|企業級.*審批|部門級.*審批|department-level identity|enterprise-level identity/i);
+
+      // Verify Ch.5 highlights native third-party official subscription reuse vs BYOK-only APIs.
+      const ch5Md = readFileSync(join(outDir, locale, 'ch05.md'), 'utf8');
+      expect(ch5Md, `${locale}/ch05 missing Base URL`).toContain('Base URL');
+      expect(ch5Md, `${locale}/ch05 missing API Key`).toContain('API Key');
+      expect(ch5Md, `${locale}/ch05 missing 5x-20x comparison`).toContain('5×–20×');
+      expect(ch5Md, `${locale}/ch05 missing 18+`).toContain('18+');
+      expect(ch5Md, `${locale}/ch05 missing Claude Code`).toContain('Claude Code');
+      expect(ch5Md, `${locale}/ch05 missing Codex`).toContain('Codex');
+      expect(ch5Md, `${locale}/ch05 missing GitHub Copilot`).toContain('GitHub Copilot');
     }
 
     // Verify §6.9 no longer claims task pairs auto-ingest into Work Reports.
