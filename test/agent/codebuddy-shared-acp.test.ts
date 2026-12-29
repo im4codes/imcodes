@@ -311,6 +311,37 @@ describe('CodeBuddy shared single-ACP multi-session mode', () => {
     expect(harness.tornDownIds).toEqual([1, 2]);
   });
 
+  it('R2-P0-3: shared stdio immediately recycles on idle setSessionAgentId async 401 before next send', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    let armed = false;
+    let rejectAsyncModel!: (err: unknown) => void;
+    const harness = installFakeSharedSpawner(provider, {
+      onSetModel: async (spawn) => {
+        if (armed && spawn.id === 1) {
+          return new Promise((_resolve, reject) => { rejectAsyncModel = reject; });
+        }
+        return {};
+      },
+    });
+    await provider.connect({ binaryPath: '/opt/codebuddy' });
+    await provider.createSession({ sessionKey: 's1', cwd: '/tmp/1', fresh: true });
+    await provider.send('s1', 'warm turn');
+    await vi.waitFor(() => expect(harness.internals.sessions.get('s1')?.hasSuccessfulTurn).toBe(true));
+
+    // Idle session receives async 401 from setSessionAgentId -> MUST immediately recycle shared stdio server!
+    armed = true;
+    provider.setSessionAgentId('s1', 'hy4flash-free');
+    await vi.waitFor(() => expect(rejectAsyncModel).toBeTypeOf('function'));
+    rejectAsyncModel!(Object.assign(new Error('401 Unauthorized'), { status: 401 }));
+
+    await vi.waitFor(() => expect(harness.spawns).toHaveLength(2));
+    expect(harness.tornDownIds).toEqual([1]);
+
+    // Next send succeeds immediately on spawn #2 without failing once first!
+    await expect(provider.send('s1', 'after idle recycle')).resolves.toBeUndefined();
+    await vi.waitFor(() => expect(harness.spawns[1]!.connection.prompt).toHaveBeenCalledTimes(1));
+  });
+
   it('preserves pendingSharedAuthReset when auth_refreshed recycle defers after awaiting sharedConnectInFlight', async () => {
     const provider = new CodeBuddyChinaProvider();
     const harness = installFakeSharedSpawner(provider);

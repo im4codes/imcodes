@@ -1769,7 +1769,8 @@ export class KimiSdkProvider implements TransportProvider {
     const shouldDisposePrior = Boolean(
       prior && (
         (prior.incognito && (config.fresh || !incognito || prior.disposed))
-        || ((this.profile.perSessionTransport || this.isMultiplexedActive()) && config.fresh && prior.isolatedTransport)
+        || (this.profile.perSessionTransport && config.fresh && prior.isolatedTransport)
+        || (this.isMultiplexedActive() && Boolean(prior.isolatedTransport))
       ),
     );
     if (prior) {
@@ -1863,7 +1864,7 @@ export class KimiSdkProvider implements TransportProvider {
           stderrTruncated: false,
           sourceHome: baseSourceHome,
         },
-      } : (this.profile.perSessionTransport || this.isMultiplexedActive()) && !config.fresh && existing?.isolatedTransport ? {
+      } : this.profile.perSessionTransport && !config.fresh && existing?.isolatedTransport ? {
         isolatedTransport: existing.isolatedTransport,
       } : {}),
     };
@@ -1883,7 +1884,16 @@ export class KimiSdkProvider implements TransportProvider {
       this.emitSessionInfo(routeId, { resumeId: state.acpSessionId });
     }
     if (shouldDisposePrior && prior) {
-      await this.disposeIsolatedSession(prior, prior.incognito ? undefined : { bestEffortCloseSession: true });
+      const preserveResumeId = Boolean(
+        !prior.incognito
+        && !config.fresh
+        && prior.acpSessionId
+        && prior.acpSessionId === state.acpSessionId,
+      );
+      await this.disposeIsolatedSession(
+        prior,
+        prior.incognito ? undefined : { bestEffortCloseSession: !preserveResumeId, preserveResumeId },
+      );
     }
     return routeId;
   }
@@ -2018,13 +2028,16 @@ export class KimiSdkProvider implements TransportProvider {
     state: KimiSdkSessionState,
     connection: AcpClientConnection | null,
     normalized: ProviderError,
-    opts?: { allowImmediateRecycle?: boolean },
+    opts?: { allowImmediateRecycle?: boolean; expectedGeneration?: number; wasCancelled?: boolean },
   ): void {
+    const cancelled = opts?.wasCancelled ?? state.cancelled;
     if (
       this.isDisconnecting
       || state.incognito
+      || cancelled
       || normalized.code !== PROVIDER_ERROR_CODES.AUTH_FAILED
       || this.sessions.get(sessionId) !== state
+      || (opts?.expectedGeneration !== undefined && (state.turnGeneration !== opts.expectedGeneration || state.settledGeneration >= opts.expectedGeneration))
       || (connection && this.connectionForState(state) !== connection)
     ) {
       return;
@@ -2066,8 +2079,16 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedAuthFailedError = normalized;
       this.sharedAuthFailedConnection = connection;
     }
-    this.pendingSharedRecycle = true;
-    this.pendingSharedAuthReset = true;
+    if (opts?.allowImmediateRecycle && !this.hasActiveSharedSessionWork()) {
+      this.pendingSharedRecycle = false;
+      this.pendingSharedAuthReset = false;
+      void this.recycleSharedAcpServer('auth_refreshed').catch((recycleErr) => {
+        logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} shared model auth recycle failed`);
+      });
+    } else {
+      this.pendingSharedRecycle = true;
+      this.pendingSharedAuthReset = true;
+    }
   }
 
   private wrapAcpWireStream(
@@ -4978,6 +4999,8 @@ export class KimiSdkProvider implements TransportProvider {
       state.steeringFailure = undefined;
       state.steeringTerminal = undefined;
     } else if (state.settledGeneration >= generation) return;
+    const wasCancelled = state.cancelled;
+    const preFailConnection = this.connectionForState(state);
     if (this.id === AGY_SDK_PROVIDER_ID) this.interruptAndCloseAgyBridges(sessionId, state);
     this.clearCancelGraceTimer(state);
     state.settledGeneration = state.turnGeneration;
@@ -5006,12 +5029,14 @@ export class KimiSdkProvider implements TransportProvider {
     const normalizedError = this.normalizeError(error, state);
     if (
       !this.isDisconnecting
+      && !wasCancelled
       && !state.incognito
       && normalizedError.code === PROVIDER_ERROR_CODES.AUTH_FAILED
     ) {
       if (this.isMultiplexedActive()) {
-        this.recordAuthFailureForOwner(sessionId, state, this.connectionForState(state), normalizedError, {
+        this.recordAuthFailureForOwner(sessionId, state, preFailConnection, normalizedError, {
           allowImmediateRecycle: false,
+          wasCancelled,
         });
       } else if (
         this.profile.perSessionTransport === true
@@ -5549,15 +5574,17 @@ export class KimiSdkProvider implements TransportProvider {
         } else if (
           this.isMultiplexedActive()
           && !state.incognito
-          && this.sessions.get(sessionId) === state
           && this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.AUTH_FAILED
         ) {
+          if (!isReadyOwnerActive() || this.isDisconnecting || this.connectionForState(state) !== connection) {
+            throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
+          }
           this.recordAuthFailureForOwner(
             sessionId,
             state,
             connection,
             this.normalizeError(err, state),
-            { allowImmediateRecycle: false },
+            { allowImmediateRecycle: false, expectedGeneration, wasCancelled: state.cancelled },
           );
         } else if (
           this.profile.perSessionTransport

@@ -819,4 +819,233 @@ s.listen(0, '127.0.0.1', () => {
       await provider.disconnect();
     }
   });
+
+  it('R2-P0-1: non-fresh rebind on same route disposes old mux handle while preserving resumeId so new state receives deltas and approvals cleanly', async () => {
+    const sharedResumeId = 'rebind-resume-id-456';
+    const approvals: Array<{ sid: string; title?: string }> = [];
+    const deltas: Array<{ sid: string; text: string }> = [];
+    const completes: Array<{ sid: string; text: string }> = [];
+    const deleted: string[] = [];
+    let connectCount = 0;
+
+    const fetchImpl = makeMemoryMuxFetch({
+      onConnect: () => {
+        connectCount += 1;
+        return new Response(JSON.stringify({ connectionId: `c-${connectCount}`, sessionToken: `tok-${connectCount}` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+      onDelete: (connId) => {
+        deleted.push(connId);
+        return new Response(null, { status: 204 });
+      },
+      onPost: async (connId, msg) => {
+        if (typeof msg.method !== 'string' || msg.id === undefined) {
+          return new Response(null, { status: 202 });
+        }
+        if (msg.method === 'initialize') {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: 1, agentCapabilities: {} },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (msg.method === 'session/load') {
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { sessionId: sharedResumeId },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (msg.method === 'session/prompt') {
+          const text = String((msg.params as { prompt?: Array<{ text?: string }> })?.prompt?.[0]?.text ?? '');
+          const enc = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const emit = (payload: unknown) => {
+                controller.enqueue(enc.encode(`event: message\ndata: ${JSON.stringify(payload)}\n\n`));
+              };
+              emit({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sharedResumeId,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+                },
+              });
+              if (text === 'A-after-rebind') {
+                emit({
+                  jsonrpc: '2.0',
+                  id: 'perm-after-rebind',
+                  method: 'session/request_permission',
+                  params: {
+                    sessionId: sharedResumeId,
+                    toolCall: { toolCallId: 'tc-rebind', title: 'tool-rebind' },
+                    options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+                  },
+                });
+              }
+              setTimeout(() => {
+                emit({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+                controller.close();
+              }, 20);
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' } });
+      },
+    });
+
+    const srv = createTestMuxServer({ endpoint: 'http://127.0.0.1:45561', password: 'pw-1234567890-1234567890', fetchImpl });
+    const provider = new CodeBuddyChinaProvider();
+    attachMuxServer(provider, () => srv);
+    provider.onDelta((sid, d) => { if (d.type === 'text') deltas.push({ sid, text: d.delta }); });
+    provider.onComplete((sid, m) => completes.push({ sid, text: m.content }));
+    provider.onApprovalRequest!((sid, req) => {
+      approvals.push({ sid, title: req.tool });
+      provider.respondToApproval!(req.id, { approved: true });
+    });
+
+    try {
+      await provider.connect({ binaryPath: '/fake/cb', dangerouslySkipPermissions: false } as never);
+      await provider.createSession({ sessionKey: 'A', cwd: tmpdir(), resumeId: sharedResumeId });
+      await provider.createSession({ sessionKey: 'B', cwd: tmpdir(), resumeId: sharedResumeId });
+      await Promise.all([provider.send('A', 'fromA'), provider.send('B', 'fromB')]);
+      await vi.waitFor(() => expect(completes).toHaveLength(2));
+
+      // Non-fresh rebind on A must close A's old handle (c-1) and open a fresh handle (c-3) bound to the new state!
+      await provider.createSession({ sessionKey: 'A', cwd: tmpdir(), resumeId: sharedResumeId, fresh: false });
+      expect(deleted).toEqual(['c-1']);
+
+      completes.length = 0;
+      deltas.length = 0;
+      await Promise.all([provider.send('A', 'A-after-rebind'), provider.send('B', 'B-stable')]);
+      await vi.waitFor(() => expect(completes).toHaveLength(2));
+
+      expect(connectCount).toBe(3);
+      expect(completes.find((c) => c.sid === 'A')!.text).toBe('A-after-rebind');
+      expect(completes.find((c) => c.sid === 'B')!.text).toBe('B-stable');
+      expect(deltas.filter((d) => d.sid === 'A').map((d) => d.text).join('')).toBe('A-after-rebind');
+      expect(approvals.some((a) => a.sid === 'A' && a.title === 'tool-rebind')).toBe(true);
+    } finally {
+      await provider.disconnect();
+    }
+  });
+
+  it('R2-P0-2: late 401 from cancelled new/load/prompt never poisons healthy sibling or blocks new session C', async () => {
+    const runCase = async (phase: 'session/new' | 'session/load' | 'session/prompt') => {
+      let releaseB: (() => void) | undefined;
+      let rejectCancelledA: (() => void) | undefined;
+      const completes: string[] = [];
+      const errors: Array<{ sid: string; code: string }> = [];
+
+      const fetchImpl = makeMemoryMuxFetch({
+        onPost: async (connId, msg) => {
+          if (typeof msg.method !== 'string' || msg.id === undefined) {
+            return new Response(null, { status: 202 });
+          }
+          if (msg.method === 'initialize') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { protocolVersion: 1, agentCapabilities: {} },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (msg.method === phase && connId === 'c-2') {
+            await new Promise<void>((resolve) => { rejectCancelledA = resolve; });
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32000, message: '401 Unauthorized late after cancel' },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (msg.method === 'session/prompt') {
+            const text = String((msg.params as { prompt?: Array<{ text?: string }> })?.prompt?.[0]?.text ?? '');
+            if (text === 'busy-B') {
+              const enc = new TextEncoder();
+              const stream = new ReadableStream<Uint8Array>({
+                start(controller) {
+                  releaseB = () => {
+                    controller.enqueue(enc.encode(`event: message\ndata: ${JSON.stringify({
+                      jsonrpc: '2.0',
+                      id: msg.id,
+                      result: { stopReason: 'end_turn' },
+                    })}\n\n`));
+                    controller.close();
+                  };
+                },
+              });
+              return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+            }
+          }
+          if (msg.method === 'session/new' || msg.method === 'session/load') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: String((msg.params as { sessionId?: string })?.sessionId ?? `s-${connId}`) },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { stopReason: 'end_turn' },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+      });
+
+      const srv = createTestMuxServer({ endpoint: 'http://127.0.0.1:45562', password: 'pw-1234567890-1234567890', fetchImpl });
+      const provider = new CodeBuddyChinaProvider();
+      attachMuxServer(provider, () => srv);
+      provider.onComplete((sid) => completes.push(sid));
+      provider.onError((sid, e) => errors.push({ sid, code: e.code }));
+
+      try {
+        await provider.connect({ binaryPath: '/fake/cb' });
+        await provider.createSession({ sessionKey: 'B', cwd: tmpdir(), fresh: true });
+        await provider.createSession({
+          sessionKey: 'A',
+          cwd: tmpdir(),
+          ...(phase === 'session/load' ? { resumeId: 'prev-a' } : { fresh: true }),
+        });
+        await provider.createSession({ sessionKey: 'C', cwd: tmpdir(), fresh: true });
+
+        await provider.send('B', 'busy-B');
+        await vi.waitFor(() => expect(releaseB).toBeTypeOf('function'));
+
+        const aSend = provider.send('A', 'trigger-A').then(() => undefined, () => undefined);
+        await vi.waitFor(() => expect(rejectCancelledA).toBeTypeOf('function'));
+
+        await provider.cancel('A');
+        rejectCancelledA!();
+        await aSend;
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Cancelled A's late 401 MUST NOT poison the shared server token or block C!
+        const internals = provider as unknown as {
+          sharedAuthFailedServerToken: object | null;
+          pendingSharedRecycle: boolean;
+        };
+        expect(internals.sharedAuthFailedServerToken).toBeNull();
+        expect(internals.pendingSharedRecycle).toBe(false);
+
+        await expect(provider.send('C', 'after-cancel-A')).resolves.toBeUndefined();
+        await vi.waitFor(() => expect(completes).toContain('C'));
+        expect(errors.filter((e) => e.sid === 'C')).toEqual([]);
+
+        releaseB!();
+        await vi.waitFor(() => expect(completes).toContain('B'));
+      } finally {
+        await provider.disconnect();
+      }
+    };
+
+    await runCase('session/new');
+    await runCase('session/load');
+    await runCase('session/prompt');
+  });
 });
