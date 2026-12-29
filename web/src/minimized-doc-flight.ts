@@ -66,6 +66,40 @@ export function captureMinimizedDocDockItemRect(key: string): MinimizedDocFlight
   return toFlightRect(el.getBoundingClientRect());
 }
 
+/**
+ * Instantly scroll a clipped dock pill into view inside `.minimized-doc-dock`
+ * (without scrolling outer ancestors or triggering smooth scroll), then measure
+ * and return its visible rect.
+ */
+export function revealAndCaptureMinimizedDocDockItemRect(key: string): MinimizedDocFlightRect | null {
+  const item = findElementByTestId(`minimized-doc-dock-item-${key}`) as HTMLElement | null;
+  if (!item || typeof item.getBoundingClientRect !== 'function') return null;
+  const dock = typeof item.closest === 'function'
+    ? (item.closest('.minimized-doc-dock') as HTMLElement | null)
+    : null;
+  if (dock && typeof dock.getBoundingClientRect === 'function') {
+    const dockRect = dock.getBoundingClientRect();
+    const itemRect = item.getBoundingClientRect();
+    if (dockRect.height > 0 && itemRect.height > 0) {
+      const style = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+        ? window.getComputedStyle(dock)
+        : null;
+      const padTop = style ? (Number.parseFloat(style.paddingTop) || 0) : 0;
+      const padBottom = style ? (Number.parseFloat(style.paddingBottom) || 0) : 0;
+      const visibleTop = dockRect.top + padTop;
+      const visibleBottom = dockRect.bottom - padBottom;
+      if (itemRect.bottom > visibleBottom) {
+        const neededDown = Math.ceil(itemRect.bottom - visibleBottom);
+        const maxDeltaDown = Math.max(0, Math.ceil(itemRect.top - visibleTop));
+        dock.scrollTop += Math.min(neededDown, maxDeltaDown);
+      } else if (itemRect.top < visibleTop) {
+        dock.scrollTop = Math.max(0, dock.scrollTop - Math.ceil(visibleTop - itemRect.top));
+      }
+    }
+  }
+  return toFlightRect(item.getBoundingClientRect());
+}
+
 export function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
   try {
@@ -76,9 +110,41 @@ export function prefersReducedMotion(): boolean {
 }
 
 let nextFlightId = 1;
+let activeDockConsumers = 0;
 const activeFlightsByKey = new Map<string, ActiveMinimizedDocFlight>();
 let cachedSnapshot: readonly ActiveMinimizedDocFlight[] = [];
 const listeners = new Set<() => void>();
+
+export function registerMinimizedDocDockConsumer(): (ownedFlightIds: Iterable<number>) => void {
+  activeDockConsumers += 1;
+  let released = false;
+  return (ownedFlightIds) => {
+    if (released) return;
+    released = true;
+    activeDockConsumers = Math.max(0, activeDockConsumers - 1);
+    if (activeDockConsumers === 0) {
+      resetMinimizedDocFlights();
+      return;
+    }
+    clearMinimizedDocFlightsByIds(ownedFlightIds);
+  };
+}
+
+export function clearMinimizedDocFlightsByIds(ids: Iterable<number>): void {
+  if (activeFlightsByKey.size === 0) return;
+  const idSet = ids instanceof Set ? ids : new Set(ids);
+  if (idSet.size === 0) return;
+  let removed = false;
+  for (const [key, flight] of activeFlightsByKey.entries()) {
+    if (idSet.has(flight.id)) {
+      activeFlightsByKey.delete(key);
+      removed = true;
+    }
+  }
+  if (removed) {
+    emitChange();
+  }
+}
 
 function emitChange(): void {
   cachedSnapshot = Array.from(activeFlightsByKey.values());

@@ -8,10 +8,12 @@ import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
-  captureMinimizedDocDockItemRect,
   clearMinimizedDocFlight,
+  getMinimizedDocFlights,
   prefersReducedMotion,
-  useMinimizedDocFlights,
+  registerMinimizedDocDockConsumer,
+  revealAndCaptureMinimizedDocDockItemRect,
+  subscribeMinimizedDocFlights,
   type ActiveMinimizedDocFlight,
   type MinimizedDocFlightRect,
 } from '../minimized-doc-flight.js';
@@ -137,7 +139,7 @@ function MinimizedDocFlightGhost({ flight, zIndex, onArrive }: FlightGhostProps)
     if (!el) return;
 
     const targetRect = flight.direction === 'minimize'
-      ? (captureMinimizedDocDockItemRect(flight.key) ?? getViewportFallbackRect('minimize'))
+      ? (revealAndCaptureMinimizedDocDockItemRect(flight.key) ?? getViewportFallbackRect('minimize'))
       : (flight.toRect ?? getViewportFallbackRect('restore'));
 
     const raf = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
@@ -199,10 +201,33 @@ function MinimizedDocFlightGhost({ flight, zIndex, onArrive }: FlightGhostProps)
 
 export function MinimizedDocDock({ items, zIndex }: MinimizedDocDockProps) {
   const { t } = useTranslation();
-  const flights = useMinimizedDocFlights();
+  const [flights, setFlights] = useState<readonly ActiveMinimizedDocFlight[]>(getMinimizedDocFlights);
+  const ownedFlightIdsRef = useRef<Set<number>>(new Set());
+  for (const flight of flights) {
+    ownedFlightIdsRef.current.add(flight.id);
+  }
   const [arrivingKeys, setArrivingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const arriveTimersRef = useRef<Map<string, number>>(new Map());
   const prevItemKeysRef = useRef<Set<string> | null>(null);
+
+  useLayoutEffect(() => {
+    const unregister = registerMinimizedDocDockConsumer();
+    const sync = () => {
+      const next = getMinimizedDocFlights();
+      for (const flight of next) {
+        ownedFlightIdsRef.current.add(flight.id);
+      }
+      setFlights(next);
+    };
+    sync();
+    const unsubscribe = subscribeMinimizedDocFlights(sync);
+    return () => {
+      unsubscribe();
+      const ownedIds = ownedFlightIdsRef.current;
+      ownedFlightIdsRef.current = new Set();
+      unregister(ownedIds);
+    };
+  }, []);
 
   const clearArrive = useCallback((key: string) => {
     const timer = arriveTimersRef.current.get(key);
@@ -239,8 +264,9 @@ export function MinimizedDocDock({ items, zIndex }: MinimizedDocDockProps) {
     arriveTimersRef.current.set(key, timer);
   }, [clearArrive]);
 
-  // Trigger a one-shot arrival cue when a new item joins the dock without a pending minimize flight.
-  useEffect(() => {
+  // Trigger a one-shot arrival cue when a new item joins the dock without a pending minimize flight,
+  // and ensure the new pill is scrolled into view inside the dock container.
+  useLayoutEffect(() => {
     const currentKeys = new Set(items.map((item) => item.key));
     const prevKeys = prevItemKeysRef.current;
     prevItemKeysRef.current = currentKeys;
@@ -249,6 +275,7 @@ export function MinimizedDocDock({ items, zIndex }: MinimizedDocDockProps) {
       if (!prevKeys.has(key)) {
         const hasMinimizeFlight = flights.some((f) => f.key === key && f.direction === 'minimize');
         if (!hasMinimizeFlight) {
+          revealAndCaptureMinimizedDocDockItemRect(key);
           triggerArrive(key);
         }
       }

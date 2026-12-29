@@ -5,6 +5,7 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { MinimizedDocDock } from '../../src/components/MinimizedDocDock.js';
 import {
+  getMinimizedDocFlights,
   resetMinimizedDocFlights,
   triggerMinimizedDocFlight,
 } from '../../src/minimized-doc-flight.js';
@@ -333,5 +334,178 @@ describe('MinimizedDocDock', () => {
 
     expect(document.querySelectorAll('.minimized-doc-flight-ghost')).toHaveLength(0);
     expect(screen.getByTestId('minimized-doc-dock-item-cloud-docs').classList.contains('is-arriving')).toBe(false);
+  });
+
+  it('purges active and unrendered flights on dock unmount / key remount so old titles never reappear after account switch', () => {
+    const view = render(
+      <MinimizedDocDock
+        key="account-1"
+        items={[
+          {
+            key: 'cloud-docs',
+            kind: 'cloud_doc',
+            title: 'Account1-Secret.docx',
+            onRestore: () => {},
+            onClose: () => {},
+          },
+        ]}
+      />,
+    );
+
+    act(() => {
+      triggerMinimizedDocFlight({
+        key: 'cloud-docs',
+        kind: 'cloud_doc',
+        title: 'Account1-Secret.docx',
+        direction: 'minimize',
+        fromRect: { left: 100, top: 80, width: 800, height: 500 },
+      });
+    });
+    expect(document.querySelector('.minimized-doc-flight-ghost')?.textContent).toContain('Account1-Secret.docx');
+    expect(getMinimizedDocFlights()).toHaveLength(1);
+
+    // 1. Key remount (like InternalMainApp account switch) clears the old flight synchronously
+    view.rerender(<MinimizedDocDock key="account-2" items={[]} />);
+    expect(getMinimizedDocFlights()).toEqual([]);
+    expect(document.querySelectorAll('.minimized-doc-flight-ghost')).toHaveLength(0);
+    expect(document.body.textContent).not.toContain('Account1-Secret.docx');
+
+    // 2. Unmount mid-flight clears store snapshot so a brand-new mount cannot resurrect it
+    act(() => {
+      triggerMinimizedDocFlight({
+        key: 'file:acct2-doc',
+        kind: 'file',
+        title: 'Account2-Private.pdf',
+        direction: 'minimize',
+        fromRect: { left: 50, top: 50, width: 600, height: 400 },
+      });
+    });
+    expect(getMinimizedDocFlights()).toHaveLength(1);
+    view.unmount();
+    expect(getMinimizedDocFlights()).toEqual([]);
+    expect(document.querySelectorAll('.minimized-doc-flight-ghost')).toHaveLength(0);
+
+    const remounted = render(<MinimizedDocDock key="account-3" items={[]} />);
+    expect(document.querySelectorAll('.minimized-doc-flight-ghost')).toHaveLength(0);
+    expect(document.body.textContent).not.toContain('Account2-Private.pdf');
+
+    // 3. Restoring the last pill (items -> []) while dock stays mounted still plays the restore ghost
+    remounted.rerender(
+      <MinimizedDocDock
+        key="account-3"
+        items={[
+          {
+            key: 'cloud-docs',
+            kind: 'cloud_doc',
+            title: 'LastDoc.docx',
+            onRestore: () => {},
+            onClose: () => {},
+          },
+        ]}
+      />,
+    );
+    act(() => {
+      triggerMinimizedDocFlight({
+        key: 'cloud-docs',
+        kind: 'cloud_doc',
+        title: 'LastDoc.docx',
+        direction: 'restore',
+        fromRect: { left: 1080, top: 340, width: 180, height: 36 },
+        toRect: { left: 100, top: 80, width: 800, height: 500 },
+      });
+    });
+    remounted.rerender(<MinimizedDocDock key="account-3" items={[]} />);
+    expect(getMinimizedDocFlights()).toHaveLength(1);
+    expect(document.querySelector('.minimized-doc-flight-ghost.is-restore')?.textContent).toContain('LastDoc.docx');
+    act(() => {
+      vi.advanceTimersByTime(450);
+    });
+    expect(getMinimizedDocFlights()).toEqual([]);
+    expect(document.querySelectorAll('.minimized-doc-flight-ghost')).toHaveLength(0);
+  });
+
+  it('instantly scrolls clipped dock items into view on short mobile viewports before measuring flight target and cleans up on rapid switch', () => {
+    const items = Array.from({ length: 8 }, (_, idx) => ({
+      key: `file:f${idx}`,
+      kind: 'file' as const,
+      title: `doc-${idx}.pdf`,
+      onRestore: () => {},
+      onClose: () => {},
+    }));
+    const view = render(<MinimizedDocDock items={items} />);
+    const dock = screen.getByTestId('minimized-doc-dock') as HTMLElement;
+    dock.style.paddingTop = '6px';
+    dock.style.paddingBottom = '6px';
+    let scrollTop = 0;
+    Object.defineProperty(dock, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = Math.max(0, v);
+      },
+    });
+    // Simulate 844x390 landscape mobile dock clipped at bottom 342px
+    mockRect(dock, { left: 660, top: 48, width: 178, height: 294 });
+
+    const newItem = {
+      key: 'file:f8',
+      kind: 'file' as const,
+      title: 'doc-8.pdf',
+      onRestore: () => {},
+      onClose: () => {},
+    };
+    view.rerender(<MinimizedDocDock items={[...items, newItem]} />);
+
+    // Bind dynamic rect for the 9th pill: starts clipped at 422..460px, shifts by -scrollTop
+    const pill8 = screen.getByTestId('minimized-doc-dock-item-file:f8');
+    Object.defineProperty(pill8, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => {
+        const top = 422 - scrollTop;
+        return { left: 664, top, width: 170, height: 38, right: 834, bottom: top + 38, x: 664, y: top, toJSON: () => ({}) };
+      },
+    });
+
+    act(() => {
+      triggerMinimizedDocFlight({
+        key: 'file:f8',
+        kind: 'file',
+        title: 'doc-8.pdf',
+        direction: 'minimize',
+        fromRect: { left: 0, top: 0, width: 844, height: 390 },
+      });
+    });
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+
+    // Dock scrolled internally so item bottom (460 - 124 = 336) sits inside visible bottom (342 - 6 = 336)
+    expect(scrollTop).toBe(124);
+    const ghost = document.querySelector('[data-testid="minimized-doc-flight-ghost-file:f8"]') as HTMLElement | null;
+    expect(ghost).not.toBeNull();
+    const match = ghost?.style.transform.match(/translate3d\(([^,]+)px,\s*([^,]+)px,\s*0\)/);
+    expect(match).not.toBeNull();
+    const targetY = Number(match![2]);
+    expect(targetY).toBeGreaterThanOrEqual(48 + 6);
+    expect(targetY + 38).toBeLessThanOrEqual(342 - 6);
+
+    // Rapid switch to restore cancels minimize flight and cleans up cleanly
+    act(() => {
+      triggerMinimizedDocFlight({
+        key: 'file:f8',
+        kind: 'file',
+        title: 'doc-8.pdf',
+        direction: 'restore',
+        fromRect: { left: 664, top: targetY, width: 170, height: 38 },
+        toRect: { left: 0, top: 0, width: 844, height: 390 },
+      });
+    });
+    expect(document.querySelectorAll('.minimized-doc-flight-ghost')).toHaveLength(1);
+    expect(document.querySelector('.minimized-doc-flight-ghost')?.getAttribute('data-direction')).toBe('restore');
+    act(() => {
+      vi.advanceTimersByTime(450);
+    });
+    expect(getMinimizedDocFlights()).toEqual([]);
+    expect(document.querySelectorAll('.minimized-doc-flight-ghost')).toHaveLength(0);
   });
 });

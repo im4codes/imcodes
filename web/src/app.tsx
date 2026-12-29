@@ -356,7 +356,7 @@ import { useSharedGitChangesCount, requestSharedChangesCount, clearSharedChanges
 import { clearFileBrowserCache } from './file-browser-cache.js';
 import { clearRepoPageCache } from './repo-page-cache.js';
 import { MinimizedDocDock, type MinimizedDocDockItem } from './components/MinimizedDocDock.js';
-import { triggerMinimizedDocPanelFlight } from './minimized-doc-flight.js';
+import { resetMinimizedDocFlights, triggerMinimizedDocPanelFlight } from './minimized-doc-flight.js';
 import {
   applyFilePreviewEntryUpdate,
   buildFilePreviewCacheKey,
@@ -17837,6 +17837,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     lastExplicitAggIntentRef.current = null;
     clearPendingWebDeepLink();
     updatePendingExternalDeepLinks([]);
+    resetMinimizedDocFlights();
   });
 
   useEffect(() => {
