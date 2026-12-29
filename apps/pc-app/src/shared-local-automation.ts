@@ -87,6 +87,10 @@ interface CompiledSharedLocalAutomationResult {
 let cachedValues: SharedLocalAutomationValues | null = null;
 let cachedCreateDefaultConfig: (() => LocalAutomationConfig) | null = null;
 let cachedCreateDefaultBluetoothConfig: (() => LocalAutomationBluetoothConfig) | null = null;
+const compiledSourceCache = new Map<
+  string,
+  { mtimeMs: number; size: number; result: CompiledSharedLocalAutomationResult }
+>();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) {
@@ -155,6 +159,12 @@ function compileSharedLocalAutomationFromSharedTs(sharedSourcePath?: string): Co
   if (!sourcePath) {
     throw new Error('Unable to locate shared/local-automation.ts');
   }
+  const absSourcePath = path.resolve(sourcePath);
+  const stat = statSync(absSourcePath);
+  const cached = compiledSourceCache.get(absSourcePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.result;
+  }
   const req = createRequire(import.meta.url);
   const ts = req('typescript') as typeof import('typescript');
   const sharedDir = path.dirname(sourcePath);
@@ -187,13 +197,19 @@ function compileSharedLocalAutomationFromSharedTs(sharedSourcePath?: string): Co
     ) {
       throw new Error(`Missing default factory functions in ${sourcePath}`);
     }
-    return {
+    const result: CompiledSharedLocalAutomationResult = {
       values: parseSharedPayload(loaded, sourcePath),
       cjsContent,
       dtsContent: readFileSync(compiledDts, 'utf8'),
       createDefaultLocalAutomationConfig: loaded.createDefaultLocalAutomationConfig,
       createDefaultBluetoothConfig: loaded.createDefaultBluetoothConfig,
     };
+    compiledSourceCache.set(absSourcePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      result,
+    });
+    return result;
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

@@ -920,7 +920,7 @@ export function createPcAppLocalAutomationController(
   const writeConfigAtomic = (cfg: LocalAutomationConfig): void => {
     mkdirSync(deps.userDataDir, { recursive: true });
     const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}`;
-    writeFileSync(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+    writeFileSync(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
     renameSync(tmpPath, configPath);
   };
 

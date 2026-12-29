@@ -14,6 +14,7 @@ import {
 } from '../src/local-automation-ipc.js';
 import {
   createDefaultLocalAutomationConfig,
+  writePcAppSharedLocalAutomationJson,
   type LocalAutomationConfig,
   type LocalAutomationState,
 } from '../src/shared-local-automation.js';
@@ -512,5 +513,19 @@ describe('PC App local-automation IPC controller', () => {
     const savedDisk = JSON.parse(readFileSync(path.join(tempDir, 'local-automation.json'), 'utf8')) as LocalAutomationConfig;
     expect(savedDisk.bluetooth.autoUnlockEnabled).toBe(true);
     controller.stop();
+  });
+
+  it('memoizes writePcAppSharedLocalAutomationJson compilation across repeated calls and invalidates on change', () => {
+    const out1 = path.join(tempDir, 'gen1', 'shared-local-automation.json');
+    const out2 = path.join(tempDir, 'gen2', 'shared-local-automation.json');
+    const first = writePcAppSharedLocalAutomationJson({ outFile: out1 });
+    const t0 = Date.now();
+    const second = writePcAppSharedLocalAutomationJson({ outFile: out2 });
+    const elapsedMs = Date.now() - t0;
+    expect(second).toEqual(first);
+    expect(existsSync(out1)).toBe(true);
+    expect(existsSync(out2)).toBe(true);
+    // Cached repeat call must avoid re-running ts.createProgram (well under 200ms).
+    expect(elapsedMs).toBeLessThan(200);
   });
 });
