@@ -358,6 +358,7 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(guideRaw).toContain('imcodes guide <1..13>');
     expect(guideRaw).toContain('imcodes guide search');
     expect(guideRaw).toContain('13. Real-world use cases');
+    expect(guideRaw.toLowerCase()).not.toContain('public repo guide');
 
     // Confirm dist/builtin-skills/manifest.json contract stays untouched.
     expect(validateBuiltinSkillManifest(EMPTY_BUILTIN_SKILL_MANIFEST)).toEqual({ version: 1, skills: [] });

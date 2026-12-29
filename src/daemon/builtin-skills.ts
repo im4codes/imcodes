@@ -200,7 +200,7 @@ Use this skill when introducing IM.codes core capabilities (including post-onboa
 10. Cloud Docs & team sharing
 11. Mobile, iPad & Apple Watch command center
 12. Troubleshooting, security & license
-13. Real-world use cases (public repo guide: WeCom/Feishu/DingTalk/Slack API bots, 0-token ops, solo workbench & webhooks)
+13. Real-world use cases (official API chat bots, 0-token ops, solo workbench & webhooks)
 `;
 
 export const DEFAULT_BUILTIN_SKILLS: readonly BuiltinSkillDefinition[] = [

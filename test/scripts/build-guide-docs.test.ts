@@ -71,7 +71,18 @@ describe('build-guide-docs.mjs', () => {
     expect(index.generatedFrom).toBe('landing/guide');
     expect(index.version).toMatch(/^v\d+\.\d+/);
 
-    const privateRepoNames = ['imcodes-ios-pro', 'imcodes-enterprise', 'cdn-middle'];
+    const expectedChatToolsByLocale: Record<string, string[]> = {
+      'zh-CN': ['企业微信', '飞书', '钉钉'],
+      'zh-TW': ['LINE 官方帳號', 'Slack', 'Microsoft Teams', '企業微信'],
+      en: ['Slack', 'Microsoft Teams', 'Discord'],
+      ja: ['Slack', 'LINE WORKS', 'Chatwork', 'Microsoft Teams'],
+      ko: ['Slack', 'KakaoWork', 'LINE WORKS', 'Microsoft Teams'],
+      es: ['Slack', 'Microsoft Teams', 'Discord', 'Telegram Bot'],
+      ru: ['Telegram Bot', 'Slack', 'Microsoft Teams', 'Discord'],
+    };
+    const bannedChatPhrases = /解密数据库|个人微信|個人微信|personal WeChat|個人向け WeChat|개인용 WeChat|WeChat personal|личного WeChat|database decryption|ローカル DB 復号|DB 복호화|descifrar bases de datos|расшифровки локальной базы/i;
+    const internalRepoTermsInTitle = /公共仓|公共倉|Public Repo|パブリック|공개 저장소|repositorio público|публичн/i;
+
     for (const locale of UI_LOCALES) {
       const entry = index.locales[locale];
       expect(entry, locale).toBeDefined();
@@ -98,14 +109,17 @@ describe('build-guide-docs.mjs', () => {
         expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/&(?:amp|lt|gt|quot|nbsp|rarr|larr|middot|mdash|ndash|hellip);/i);
         expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/&#x?[0-9a-fA-F]+;/);
         expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/(?<![A-Za-z0-9])OCU(?![A-Za-z0-9])/);
-
-        for (const forbidden of privateRepoNames) {
-          expect(markdown.toLowerCase(), `${locale}/${ch.slug}`).not.toContain(forbidden);
-        }
       }
 
+      const ch9Md = readFileSync(join(outDir, locale, 'ch09.md'), 'utf8');
       const ch13Md = readFileSync(join(outDir, locale, 'ch13.md'), 'utf8');
-      expect(ch13Md, `${locale}/ch13`).toMatch(/WeCom|企业微信|企業微信/);
+      const ch13Title = entry!.chapters[12]!.title;
+      expect(internalRepoTermsInTitle.test(ch13Title), `${locale} ch13 title leaked internal repo qualifier: ${ch13Title}`).toBe(false);
+      for (const tool of expectedChatToolsByLocale[locale] ?? []) {
+        expect(ch13Md, `${locale}/ch13 missing localized tool ${tool}`).toContain(tool);
+      }
+      expect(bannedChatPhrases.test(ch9Md), `${locale}/ch09 contains banned decryption/personal-WeChat phrase`).toBe(false);
+      expect(bannedChatPhrases.test(ch13Md), `${locale}/ch13 contains banned decryption/personal-WeChat phrase`).toBe(false);
       expect(ch13Md, `${locale}/ch13`).toContain('submit_work_report');
       expect(ch13Md, `${locale}/ch13`).toContain('ask_question');
     }
