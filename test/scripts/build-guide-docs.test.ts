@@ -122,6 +122,7 @@ describe('build-guide-docs.mjs', () => {
       expect(bannedChatPhrases.test(ch13Md), `${locale}/ch13 contains banned decryption/personal-WeChat phrase`).toBe(false);
       expect(ch13Md, `${locale}/ch13`).toContain('submit_work_report');
       expect(ch13Md, `${locale}/ch13`).toContain('ask_question');
+      expect(ch13Md, `${locale}/ch13`).toMatch(/Mac.*(?:SMS|短信|簡訊)/i);
     }
 
     // Verify §6.9 no longer claims task pairs auto-ingest into Work Reports.
