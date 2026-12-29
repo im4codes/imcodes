@@ -3,7 +3,17 @@ import type { DeliverableRecord } from '../../shared/deliverables.js';
 import type { Database } from '../src/db/client.js';
 import { enrichDeliverablesMainSession } from '../src/db/deliverable-main-session.js';
 
-const mockEnterprisePlugin = vi.hoisted(() => ({ current: null as null | { authorizeServerShareInTx?: (...args: any[]) => Promise<{ allowed: boolean }> } }));
+import type { EnterprisePolicyDecision, EnterpriseServerShareAuthContext } from '../src/enterprise-contract.js';
+
+const mockEnterprisePlugin = vi.hoisted(() => ({
+  current: null as null | {
+    authorizeServerShareInTx?: (...args: any[]) => Promise<EnterprisePolicyDecision>;
+    authorizeServerSharesInTx?: (
+      tx: Database,
+      contexts: readonly EnterpriseServerShareAuthContext[],
+    ) => Promise<ReadonlyMap<string, EnterprisePolicyDecision>>;
+  },
+}));
 
 vi.mock('../src/enterprise-host.js', () => ({
   getLoadedEnterpriseServerPlugin: () => mockEnterprisePlugin.current,
@@ -220,8 +230,9 @@ describe('enrichDeliverablesMainSession', () => {
     expect(missingTargetRes?.mainSessionName).toBeUndefined();
 
     // Enterprise share policy hook rejecting redeem MUST also deny direct session_shares
+    const singlePolicySpy = vi.fn(async () => ({ allowed: false } as const));
     mockEnterprisePlugin.current = {
-      authorizeServerShareInTx: vi.fn(async () => ({ allowed: false })),
+      authorizeServerShareInTx: singlePolicySpy,
     };
     const [policyDenied] = await enrichDeliverablesMainSession(
       db,
@@ -229,6 +240,28 @@ describe('enrichDeliverablesMainSession', () => {
       { userId: 'guest-1' },
     );
     expect(policyDenied?.mainSessionName).toBeUndefined();
+    expect(singlePolicySpy).toHaveBeenCalledTimes(1);
+
+    // Server with NO matching share grant MUST NOT invoke policy hook at all
+    singlePolicySpy.mockClear();
+    const [unsharedDenied] = await enrichDeliverablesMainSession(
+      db,
+      [makeRecord({ id: 'g1p', serverId: 'srv-1', sessionName: 'deck_sub_sharedsub', projectName: 'secret', projectDir: '/secret' })],
+      { userId: 'guest-1' },
+    );
+    expect(unsharedDenied?.mainSessionName).toBeUndefined();
+    expect(singlePolicySpy).not.toHaveBeenCalled();
+
+    // Batched policy hook omitting a serverId MUST fail-closed (treat omitted server as denied)
+    mockEnterprisePlugin.current = {
+      authorizeServerSharesInTx: vi.fn(async (_tx, _ctxs) => new Map()),
+    };
+    const [batchOmittedDenied] = await enrichDeliverablesMainSession(
+      db,
+      [makeRecord({ id: 'g2b', serverId: 'srv-1', sessionName: 'deck_sub_bothsub1', projectName: 'allowed', projectDir: '/allowed' })],
+      { userId: 'guest-1' },
+    );
+    expect(batchOmittedDenied?.mainSessionName).toBeUndefined();
     mockEnterprisePlugin.current = null;
 
     // Session-scoped participant_daemon MUST NOT see parent main session
@@ -240,7 +273,7 @@ describe('enrichDeliverablesMainSession', () => {
     expect(daemonRes?.mainSessionName).toBeUndefined();
   });
 
-  it('keeps SQL query count constant whether deliverables come from 1 server or 12 servers', async () => {
+  it('keeps SQL query count constant whether deliverables come from 1 server or 12 servers (with DB-reading share policy)', async () => {
     const owners: Record<string, { userId: string; status: string }> = {};
     const sessions: SessRow[] = [];
     const sessionShares: Array<{ server_id: string; session_name: string; target_user_id: string; role: 'viewer' }> = [];
@@ -257,6 +290,7 @@ describe('enrichDeliverablesMainSession', () => {
       singleServerRecords.push(makeRecord({ id: `s-${i}`, serverId: 'srv-0', sessionName: 'deck_p0_brain', projectName: 'p0', projectDir: '/p0' }));
     }
 
+    // 1) Without policy hook: 1 exact sessions + 1 servers + 1 machine_groups + 1 server_shares + 1 session_shares = 5
     const single = makeFakeDb([], sessions, { owners, sessionShares });
     const twelve = makeFakeDb([], sessions, { owners, sessionShares });
 
@@ -265,9 +299,61 @@ describe('enrichDeliverablesMainSession', () => {
 
     expect(singleRes.every((r) => r.mainSessionName === 'deck_p0_brain')).toBe(true);
     expect(twelveRes.every((r, idx) => r.mainSessionName === `deck_p${idx}_brain`)).toBe(true);
-    // Exact constant query count: 1 exact sessions + 1 servers + 1 machine_groups + 1 server_shares + 1 session_shares = 5
     expect(single.query).toHaveBeenCalledTimes(5);
     expect(twelve.query).toHaveBeenCalledTimes(5);
+
+    // 2) With DB-reading batched share policy hook: constant 6 queries for both 1 server and 12 servers
+    //    and policy denials hide owning main-session attribution while allowing permitted servers.
+    const batchPolicySpy = vi.fn(async (tx: Database, contexts: readonly EnterpriseServerShareAuthContext[]) => {
+      const serverIds = contexts.map((c) => c.serverId).filter((id): id is string => Boolean(id));
+      await tx.query('SELECT id, status FROM users WHERE id = ANY($1::text[])', [serverIds]);
+      const decisions = new Map<string, EnterprisePolicyDecision>();
+      for (const ctx of contexts) {
+        if (!ctx.serverId) continue;
+        decisions.set(
+          ctx.serverId,
+          ctx.serverId === 'srv-3'
+            ? { allowed: false, status: 403, error: 'policy_denied' }
+            : { allowed: true },
+        );
+      }
+      return decisions;
+    });
+    const fallbackSingleSpy = vi.fn(async () => ({ allowed: false, status: 403, error: 'should_not_be_called' } as const));
+    mockEnterprisePlugin.current = {
+      authorizeServerSharesInTx: batchPolicySpy,
+      authorizeServerShareInTx: fallbackSingleSpy,
+    };
+
+    const singlePol = makeFakeDb([], sessions, { owners, sessionShares });
+    const twelvePol = makeFakeDb([], sessions, { owners, sessionShares });
+
+    const singlePolRes = await enrichDeliverablesMainSession(singlePol.db, singleServerRecords, { userId: 'guest-1' });
+    expect(batchPolicySpy).toHaveBeenCalledTimes(1);
+    expect(batchPolicySpy.mock.calls[0]?.[1]).toHaveLength(1);
+    batchPolicySpy.mockClear();
+
+    const twelvePolRes = await enrichDeliverablesMainSession(twelvePol.db, twelveServerRecords, { userId: 'guest-1' });
+    expect(batchPolicySpy).toHaveBeenCalledTimes(1);
+    expect(batchPolicySpy.mock.calls[0]?.[1]).toHaveLength(12);
+    expect(fallbackSingleSpy).not.toHaveBeenCalled();
+
+    expect(singlePolRes.every((r) => r.mainSessionName === 'deck_p0_brain')).toBe(true);
+    expect(twelvePolRes[3]?.mainSessionName).toBeUndefined();
+    expect(twelvePolRes[3]?.mainSessionLabel).toBeUndefined();
+    expect(twelvePolRes.filter((_, idx) => idx !== 3).every((r) => Boolean(r.mainSessionName))).toBe(true);
+    // Exact constant query count with DB-reading policy: 5 + 1 = 6 for both 1 server and 12 servers
+    expect(singlePol.query).toHaveBeenCalledTimes(6);
+    expect(twelvePol.query).toHaveBeenCalledTimes(6);
+
+    // 3) With 12 non-member servers that have NO matching shares, policy hook is NOT called at all (0 extra queries).
+    batchPolicySpy.mockClear();
+    const unsharedPol = makeFakeDb([], sessions, { owners, sessionShares: [] });
+    const unsharedRes = await enrichDeliverablesMainSession(unsharedPol.db, twelveServerRecords, { userId: 'guest-1' });
+    expect(unsharedRes.every((r) => r.mainSessionName === undefined)).toBe(true);
+    expect(batchPolicySpy).not.toHaveBeenCalled();
+    expect(unsharedPol.query).toHaveBeenCalledTimes(5);
+    mockEnterprisePlugin.current = null;
   });
 
   it('strictly isolates servers with zero cross-server session leakage', async () => {

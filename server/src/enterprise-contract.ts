@@ -650,6 +650,15 @@ export interface EnterpriseServerPlugin {
     tx: Database,
     ctx: EnterpriseServerShareAuthContext,
   ) => Promise<EnterprisePolicyDecision>;
+  /**
+   * Optional batched counterpart to `authorizeServerShareInTx` for callers checking
+   * multiple distinct servers in one snapshot. Returned map keys are `serverId` values;
+   * any omitted `serverId` is treated as denied (fail-closed).
+   */
+  authorizeServerSharesInTx?: (
+    tx: Database,
+    contexts: readonly EnterpriseServerShareAuthContext[],
+  ) => Promise<ReadonlyMap<string, EnterprisePolicyDecision>>;
   checkAccountBindingLimitInTx?: (
     tx: Database,
     ctx: EnterpriseAccountBindingLimitContext,
