@@ -1378,4 +1378,75 @@ describe('PC App local controlled-node IPC', () => {
       localBoundServerId: 'srv-local-host',
     });
   });
+
+  it('triggers macOS permission onboarding once on zero-elevation auto-claim transition to claimed, and skips on already_claimed, IMCODES_HOME, non-darwin, or errors', async () => {
+    const runScenario = async (opts: {
+      platform: NodeJS.Platform;
+      imcodesHome?: string;
+      onboardingThrows?: boolean;
+      initialClaimState?: 'unclaimed' | 'claimed';
+      confirmStatus?: number;
+      confirmBody?: Record<string, unknown>;
+      callTwice?: boolean;
+    }) => {
+      const dir = makeTempDir('pc-app-localnode-autoclaim-onboard-');
+      const idPath = join(dir, 'public-identity.json');
+      writeFileSync(idPath, JSON.stringify({ version: 1, nodeId: '1234567890', serverUrl: 'https://im.example' }));
+      let onboardingCalls = 0;
+      const harness = makeLocalPanelFetchHarness({
+        origin: 'https://im.example',
+        nodeId: '1234567890',
+        initialClaimState: opts.initialClaimState ?? 'unclaimed',
+        confirmStatus: opts.confirmStatus,
+        confirmBody: opts.confirmBody,
+      });
+      const ctrl = createPcAppLocalNodeController(makeDeps({
+        platform: opts.platform,
+        arch: 'arm64',
+        tempRoot: dir,
+        identityPaths: [idPath],
+        env: opts.imcodesHome ? { IMCODES_HOME: opts.imcodesHome } : {},
+        localPanelOrigin: 'http://127.0.0.1:43751',
+        fetchImpl: harness.fetchMock as unknown as typeof fetch,
+        runCommand: async () => {},
+        openMacosPermissionOnboarding: async () => {
+          onboardingCalls += 1;
+          if (opts.onboardingThrows) throw new Error('onboarding failed');
+        },
+      }));
+      const first = await ctrl.tryAutoClaimLocalNode();
+      const second = opts.callTwice ? await ctrl.tryAutoClaimLocalNode() : null;
+      return { first, second, onboardingCalls };
+    };
+
+    // 1. Fresh claim on darwin fires onboarding once; repeated call returns already_claimed and does NOT fire again.
+    const freshDarwin = await runScenario({ platform: 'darwin', callTwice: true });
+    expect(freshDarwin.first).toEqual({ outcome: 'claimed', nodeId: '1234567890' });
+    expect(freshDarwin.second).toEqual({ outcome: 'already_claimed', nodeId: '1234567890' });
+    expect(freshDarwin.onboardingCalls).toBe(1);
+
+    // 2. Onboarding error never fails claim result.
+    const throwingOnboarding = await runScenario({ platform: 'darwin', onboardingThrows: true });
+    expect(throwingOnboarding.first).toEqual({ outcome: 'claimed', nodeId: '1234567890' });
+    expect(throwingOnboarding.onboardingCalls).toBe(1);
+
+    // 3. IMCODES_HOME-scoped run skips onboarding.
+    const scoped = await runScenario({ platform: 'darwin', imcodesHome: '/tmp/scoped-imcodes-home' });
+    expect(scoped.first).toEqual({ outcome: 'claimed', nodeId: '1234567890' });
+    expect(scoped.onboardingCalls).toBe(0);
+
+    // 4. Non-darwin platform skips onboarding.
+    const winClaim = await runScenario({ platform: 'win32' });
+    expect(winClaim.first).toEqual({ outcome: 'claimed', nodeId: '1234567890' });
+    expect(winClaim.onboardingCalls).toBe(0);
+
+    // 5. already_claimed (409) and failed claim (500) never trigger onboarding.
+    const alreadyClaimed = await runScenario({ platform: 'darwin', initialClaimState: 'claimed' });
+    expect(alreadyClaimed.first).toEqual({ outcome: 'already_claimed', nodeId: '1234567890' });
+    expect(alreadyClaimed.onboardingCalls).toBe(0);
+
+    const failedClaim = await runScenario({ platform: 'darwin', confirmStatus: 500 });
+    expect(failedClaim.first).toEqual({ outcome: 'failed', nodeId: '1234567890' });
+    expect(failedClaim.onboardingCalls).toBe(0);
+  });
 });
