@@ -17,6 +17,7 @@ import {
   IMCODES_DAEMON_USER_ID_ENV,
   IMCODES_MCP_TOOL_CATALOG_MODE_ENV,
   MEMORY_MCP_IDENTITY_ENV_KEYS,
+  WINDOWS_MCP_RUNTIME_BASELINE_ENV_KEYS,
 } from '../../../shared/memory-mcp-env.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../../shared/session-resource-lifecycle.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
@@ -231,6 +232,10 @@ export interface DefaultMcpServerOptions {
    * proven tools/list_changed -> complete paginated tools/list refresh loop.
    */
   toolCatalogMode?: McpToolCatalogMode;
+  /** Override target platform (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Override host process env source for Windows OS baseline extraction (defaults to `process.env`). */
+  processEnv?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface AcpMcpServerConfig {
@@ -242,6 +247,45 @@ export interface AcpMcpServerConfig {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function findNonEmptyWindowsEnvValue(
+  env: Readonly<Record<string, string | undefined>>,
+  key: string,
+): string | undefined {
+  const exact = stringValue(env[key]);
+  if (exact) return exact;
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() !== target) continue;
+    const trimmed = stringValue(v);
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+/**
+ * Build minimal non-secret Windows OS runtime baseline env vars so `env_clear()`
+ * MCP hosts (e.g. Doubao's `doubao_mcp_helper.exe`) let bundled Node 24 load
+ * CryptoAPI (`bcryptprimitives.dll`) instead of crashing in `ncrypto::CSPRNG`.
+ * Returns `{}` on non-Windows platforms.
+ */
+export function buildWindowsMcpRuntimeBaselineEnv(
+  platform: NodeJS.Platform = process.platform,
+  processEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  if (platform !== 'win32') return {};
+  const baseline: Record<string, string> = {};
+  for (const key of WINDOWS_MCP_RUNTIME_BASELINE_ENV_KEYS) {
+    const value = findNonEmptyWindowsEnvValue(processEnv, key);
+    if (value) baseline[key] = value;
+  }
+  if (!baseline.SystemRoot && baseline.WINDIR) {
+    baseline.SystemRoot = baseline.WINDIR;
+  } else if (!baseline.WINDIR && baseline.SystemRoot) {
+    baseline.WINDIR = baseline.SystemRoot;
+  }
+  return baseline;
 }
 
 function projectNameFromSessionName(sessionName: string | undefined): string | undefined {
@@ -308,6 +352,8 @@ export function getDefaultMcpServers(
   options: DefaultMcpServerOptions = {},
 ): Record<string, DefaultMcpServerConfig> {
   const toolCatalogMode = options.toolCatalogMode ?? MCP_TOOL_CATALOG_MODES.STATIC_FULL;
+  const platform = options.platform ?? process.platform;
+  const processEnv = options.processEnv ?? process.env;
   const launch = resolveImcodesMemoryMcpLaunch();
   return {
     [IMCODES_MEMORY_MCP_SERVER_NAME]: {
@@ -315,6 +361,7 @@ export function getDefaultMcpServers(
       command: launch.command,
       args: [...launch.args],
       env: {
+        ...buildWindowsMcpRuntimeBaselineEnv(platform, processEnv),
         ...buildIdentityEnv(config),
         // The raw passthrough may be relative to the daemon's cwd; the MCP child gets the resolved directory.
         ...imcodesStateDirEnv(),

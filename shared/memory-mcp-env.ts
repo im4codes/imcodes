@@ -47,6 +47,20 @@ export type MemoryMcpEnvSource = Record<string, string | undefined>;
 
 // IMCODES_HOME rides along so the MCP server (a separate process) reads the same state directory as the daemon that launched it.
 const SAFE_PASSTHROUGH_ENV_KEYS = ['PATH', 'HOME', 'NODE_OPTIONS', IMCODES_HOME_ENV] as const;
+/**
+ * Minimal non-secret Windows OS runtime baseline env keys required for bundled
+ * Node 24 CryptoAPI/CSPRNG startup under `env_clear()` MCP hosts (e.g. Doubao).
+ * Kept separate from SAFE_PASSTHROUGH_ENV_KEYS so POSIX builders and
+ * `withMemoryMcpSessionEnv()` remain unchanged.
+ */
+export const WINDOWS_MCP_RUNTIME_BASELINE_ENV_KEYS = [
+  'SystemRoot',
+  'WINDIR',
+  'SystemDrive',
+  'ComSpec',
+  'TEMP',
+  'TMP',
+] as const;
 const MEMORY_MCP_CONFIG_ENV_KEYS = [IMCODES_MCP_TOOL_CATALOG_MODE_ENV] as const;
 
 export type MemoryMcpEnvInput = Partial<Record<MemoryMcpIdentityEnvKey, string | null | undefined>>;
@@ -72,6 +86,7 @@ export function buildMemoryMcpServerEnv(
 
 export function isMemoryMcpAllowedEnvKey(key: string): boolean {
   return (SAFE_PASSTHROUGH_ENV_KEYS as readonly string[]).includes(key)
+    || (WINDOWS_MCP_RUNTIME_BASELINE_ENV_KEYS as readonly string[]).includes(key)
     || (MEMORY_MCP_CONFIG_ENV_KEYS as readonly string[]).includes(key)
     || (MEMORY_MCP_IDENTITY_ENV_KEYS as readonly string[]).includes(key);
 }
