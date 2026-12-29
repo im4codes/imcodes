@@ -270,10 +270,38 @@ function findChapter(
   };
 }
 
-function truncateSnippet(line: string): string {
+function truncateSnippet(line: string, lowerQuery: string, terms: readonly string[]): string {
   const cleaned = line.trim().replace(/\s+/g, ' ');
   if (cleaned.length <= MAX_SNIPPET_CHARS) return cleaned;
-  return `${cleaned.slice(0, MAX_SNIPPET_CHARS - 1)}…`;
+
+  const lower = cleaned.toLowerCase();
+  let matchIndex = lowerQuery ? lower.indexOf(lowerQuery) : -1;
+  let matchLength = matchIndex >= 0 ? lowerQuery.length : 0;
+  if (matchIndex < 0) {
+    for (const term of terms) {
+      if (!term) continue;
+      const idx = lower.indexOf(term);
+      if (idx >= 0) {
+        matchIndex = idx;
+        matchLength = term.length;
+        break;
+      }
+    }
+  }
+  if (matchIndex < 0) {
+    return `${cleaned.slice(0, MAX_SNIPPET_CHARS - 1)}…`;
+  }
+
+  const budget = Math.max(matchLength, MAX_SNIPPET_CHARS - 2);
+  let start = Math.max(0, matchIndex - Math.floor((budget - matchLength) / 2));
+  let end = start + budget;
+  if (end > cleaned.length) {
+    end = cleaned.length;
+    start = Math.max(0, end - budget);
+  }
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < cleaned.length ? '…' : '';
+  return `${prefix}${cleaned.slice(start, end).trim()}${suffix}`;
 }
 
 function searchGuideChapters(
@@ -317,7 +345,7 @@ function searchGuideChapters(
       if (!lineHit) continue;
       if (lineLower.includes(lowerQuery)) score += 3;
       else score += 1;
-      const formatted = truncateSnippet(candidate);
+      const formatted = truncateSnippet(candidate, lowerQuery, terms);
       if (snippets.length < MAX_SNIPPETS_PER_CHAPTER && !snippets.includes(formatted)) {
         snippets.push(formatted);
       }

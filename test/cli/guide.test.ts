@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_GUIDE_SOURCE_DIR, buildGuideDocs } from '../../scripts/build-guide-docs.mjs';
@@ -105,6 +105,62 @@ describe('imcodes guide CLI', () => {
 
     const emptyQuery = await runGuideCli(['search', '--lang', 'en'], { guideDir });
     expect(emptyQuery.exitCode).toBe(2);
+  });
+
+  it('centers long-line search snippets around the matched phrase/term so hits are never truncated away', async () => {
+    // Real EN guide regressions from audit:
+    // 1. "counterexamples" in EN Chapter 6
+    const enCounter = await runGuideCli(['search', 'counterexamples', '--lang', 'en'], { guideDir });
+    expect(enCounter.exitCode).toBe(0);
+    expect(enCounter.stdout).toContain('[6]');
+    expect(enCounter.stdout.toLowerCase()).toContain('counterexamples');
+
+    const enCounterJson = await runGuideCli(['search', 'counterexamples', '--lang', 'en', '--json'], { guideDir });
+    const counterParsed = JSON.parse(enCounterJson.stdout) as { matches: Array<{ number: number; snippets: string[] }> };
+    const ch6Match = counterParsed.matches.find((m) => m.number === 6);
+    expect(ch6Match).toBeDefined();
+    expect(ch6Match!.snippets.some((s) => s.toLowerCase().includes('counterexamples'))).toBe(true);
+
+    // 2. "BYOK" in EN Chapter 11 (beyond char 180 on a long line)
+    const enByokJson = await runGuideCli(['search', 'BYOK', '--lang', 'en', '--limit', '12', '--json'], { guideDir });
+    const byokParsed = JSON.parse(enByokJson.stdout) as { matches: Array<{ number: number; snippets: string[] }> };
+    const ch11Match = byokParsed.matches.find((m) => m.number === 11);
+    expect(ch11Match).toBeDefined();
+    expect(ch11Match!.snippets.some((s) => s.includes('BYOK'))).toBe(true);
+
+    // 3. Synthetic tail match past char 400 with both leading and trailing context ellipses.
+    const synthDir = mkdtempSync(join(tmpdir(), 'imcodes-guide-snippet-'));
+    try {
+      mkdirSync(join(synthDir, 'en'), { recursive: true });
+      const longLine = `${'prefix '.repeat(60)}needle_tail_token${' suffix'.repeat(40)}`;
+      const md = `## Chapter 1 · Long Line\n\n${longLine}\n`;
+      writeFileSync(join(synthDir, 'en', 'ch01.md'), md, 'utf8');
+      writeFileSync(
+        join(synthDir, 'index.json'),
+        JSON.stringify({
+          version: 'v1.0',
+          generatedFrom: 'test',
+          locales: {
+            en: {
+              title: 'Test Guide',
+              version: 'v1.0',
+              chapters: [{ number: 1, id: 'ch1-sec', slug: 'ch01', title: 'Chapter 1 · Long Line', file: 'en/ch01.md', headings: [], byteSize: Buffer.byteLength(md, 'utf8') }],
+            },
+          },
+        }),
+        'utf8',
+      );
+      const res = await runGuideCli(['search', 'needle_tail_token', '--lang', 'en', '--json'], { guideDir: synthDir });
+      expect(res.exitCode).toBe(0);
+      const parsed = JSON.parse(res.stdout) as { matches: Array<{ snippets: string[] }> };
+      const snippet = parsed.matches[0]!.snippets[0]!;
+      expect(snippet).toContain('needle_tail_token');
+      expect(snippet.startsWith('…')).toBe(true);
+      expect(snippet.endsWith('…')).toBe(true);
+      expect(snippet.length).toBeLessThanOrEqual(180);
+    } finally {
+      rmSync(synthDir, { recursive: true, force: true });
+    }
   });
 
   it('fails cleanly with actionable message when dist/guide/index.json is missing', async () => {

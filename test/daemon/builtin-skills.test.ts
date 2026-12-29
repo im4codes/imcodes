@@ -133,7 +133,7 @@ describe('ensureDefaultBuiltinSkills', () => {
     const upstreamContent = '---\nname: ego-browser\ndescription: Upstream skill\n---\n# Upstream\n';
     writeFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.EGO_BROWSER), upstreamContent, 'utf8');
     // User customizes imcodes-guide without builtin marker.
-    const customGuide = '---\nname: imcodes-guide\ndescription: Custom guide\n---\n# Custom\n';
+    const customGuide = `---\nname: ${BUILTIN_SKILL_NAMES.IMCODES_GUIDE}\ndescription: Custom guide\n---\n# Custom\n`;
     writeFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.IMCODES_GUIDE), customGuide, 'utf8');
 
     const third = ensureDefaultBuiltinSkills({ homeDir, stateDir, platform: 'darwin' });
@@ -347,7 +347,7 @@ describe('ensureDefaultBuiltinSkills', () => {
 
     const guideRaw = readFileSync(skillPath(homeDir, BUILTIN_SKILL_NAMES.IMCODES_GUIDE), 'utf8');
     const guideParsed = parseExternalAgentSkillMarkdown(guideRaw, { name: 'fallback', category: 'general' });
-    expect(guideParsed.metadata.name).toBe('imcodes-guide');
+    expect(guideParsed.metadata.name).toBe(BUILTIN_SKILL_NAMES.IMCODES_GUIDE);
     expect(guideParsed.metadata.description?.length).toBeGreaterThan(20);
     expect(guideRaw.trim().split('\n').length).toBeLessThanOrEqual(40);
     expect(guideRaw).toContain('imcodes guide list');
