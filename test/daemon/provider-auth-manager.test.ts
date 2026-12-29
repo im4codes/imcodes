@@ -1,7 +1,13 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import { CODEBUDDY_ENVIRONMENT_VARIABLE, CODEBUDDY_PROVIDER_IDS, CODEBUDDY_REGIONS } from '../../shared/codebuddy.js';
+import {
+  CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE,
+  CODEBUDDY_ENVIRONMENT_VARIABLE,
+  CODEBUDDY_NOOP_BROWSER_VALUE,
+  CODEBUDDY_PROVIDER_IDS,
+  CODEBUDDY_REGIONS,
+} from '../../shared/codebuddy.js';
 import { DOUBAO_CLI_PROVIDER_ID } from '../../shared/doubao-cli.js';
 import {
   PROVIDER_AUTH_MSG,
@@ -61,7 +67,7 @@ describe('ProviderAuthManager', () => {
 
     const manager = new ProviderAuthManager({
       platform: 'darwin',
-      env: { HOME: '/tmp/fake-home', PATH: '/usr/bin' },
+      env: { HOME: '/tmp/fake-home', PATH: '/usr/bin', [CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]: '/usr/bin/open' },
       resolveBinary: () => '/usr/local/bin/codebuddy',
       prepareCommand: (bin, args) => ({ command: bin, args: [...args] }),
       spawnProcess: (command, args, opts) => {
@@ -82,6 +88,7 @@ describe('ProviderAuthManager', () => {
     const cnInitial = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: CODEBUDDY_PROVIDER_IDS.CHINA });
     expect(cnInitial.status).toBe(PROVIDER_AUTH_STATUS.STARTING);
     expect(spawnRecords[0].env?.[CODEBUDDY_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_REGIONS.CHINA);
+    expect(spawnRecords[0].env?.[CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_NOOP_BROWSER_VALUE);
 
     const cnChild = children[0];
     await vi.waitFor(() => expect(cnChild.stdinChunks.length).toBeGreaterThanOrEqual(1));
@@ -120,6 +127,7 @@ describe('ProviderAuthManager', () => {
     // International -> methodId: 'external'
     const intlInitial = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: CODEBUDDY_PROVIDER_IDS.INTERNATIONAL });
     expect(spawnRecords[1].env?.[CODEBUDDY_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_REGIONS.INTERNATIONAL);
+    expect(spawnRecords[1].env?.[CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_NOOP_BROWSER_VALUE);
     const intlChild = children[1];
     await vi.waitFor(() => expect(intlChild.stdinChunks.length).toBeGreaterThanOrEqual(1));
     intlChild.stdout.write(`${JSON.stringify({
@@ -135,6 +143,71 @@ describe('ProviderAuthManager', () => {
     intlChild.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} })}\n`);
     const finalIntl = await manager.waitForFlow(intlInitial.flowId);
     expect(finalIntl?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
+  });
+
+  it('strips case-variant BROWSER and region env duplicates on Windows and overrides inherited browser on Linux', async () => {
+    const winEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const winChildren: FakeChildProcess[] = [];
+    const winManager = new ProviderAuthManager({
+      platform: 'win32',
+      env: {
+        USERPROFILE: 'C:\\Users\\alice',
+        ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+        browser: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        Browser: 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+        codebuddy_internet_environment: CODEBUDDY_REGIONS.CHINA,
+      },
+      resolveBinary: () => 'C:\\npm\\codebuddy.cmd',
+      prepareCommand: (bin, args) => ({ command: bin, args: [...args] }),
+      spawnProcess: (_cmd, _args, opts) => {
+        const child = new FakeChildProcess();
+        winChildren.push(child);
+        winEnvs.push(opts.env);
+        return child;
+      },
+      killTree: async (child) => {
+        (child as FakeChildProcess).finish(0);
+      },
+      sendState: () => {},
+    });
+
+    const winFlow = winManager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: CODEBUDDY_PROVIDER_IDS.INTERNATIONAL });
+    const winEnv = winEnvs[0] ?? {};
+    expect(winEnv[CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_NOOP_BROWSER_VALUE);
+    expect(winEnv[CODEBUDDY_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_REGIONS.INTERNATIONAL);
+    expect(Object.keys(winEnv).filter((k) => k.toLowerCase() === CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE.toLowerCase())).toEqual([
+      CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE,
+    ]);
+    expect(Object.keys(winEnv).filter((k) => k.toLowerCase() === CODEBUDDY_ENVIRONMENT_VARIABLE.toLowerCase())).toEqual([
+      CODEBUDDY_ENVIRONMENT_VARIABLE,
+    ]);
+    await winManager.cancelAuth({ type: PROVIDER_AUTH_MSG.CANCEL, flowId: winFlow.flowId });
+
+    // Linux overrides inherited BROWSER=xdg-open for CodeBuddy CN without affecting case-sensitive POSIX keys.
+    const linuxEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    const linuxManager = new ProviderAuthManager({
+      platform: 'linux',
+      env: {
+        HOME: '/home/alice',
+        PATH: '/usr/bin',
+        [CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]: '/usr/bin/xdg-open',
+      },
+      resolveBinary: () => '/usr/local/bin/codebuddy',
+      prepareCommand: (bin, args) => ({ command: bin, args: [...args] }),
+      spawnProcess: (_cmd, _args, opts) => {
+        const child = new FakeChildProcess();
+        linuxEnvs.push(opts.env);
+        return child;
+      },
+      killTree: async (child) => {
+        (child as FakeChildProcess).finish(0);
+      },
+      sendState: () => {},
+    });
+    const linuxFlow = linuxManager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: CODEBUDDY_PROVIDER_IDS.CHINA });
+    expect(linuxEnvs[0]?.[CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_NOOP_BROWSER_VALUE);
+    expect(linuxEnvs[0]?.[CODEBUDDY_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_REGIONS.CHINA);
+    await linuxManager.cancelAuth({ type: PROVIDER_AUTH_MSG.CANCEL, flowId: linuxFlow.flowId });
   });
 
   it('extracts Doubao QR PNG safely for both Windows temp paths and POSIX paths while rejecting unsafe paths', async () => {

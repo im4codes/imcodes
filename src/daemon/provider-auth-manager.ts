@@ -7,7 +7,9 @@ import {
   AGENT_AVAILABILITY_MSG,
 } from '../../shared/agent-availability.js';
 import {
+  CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE,
   CODEBUDDY_ENVIRONMENT_VARIABLE,
+  CODEBUDDY_NOOP_BROWSER_VALUE,
   CODEBUDDY_PROVIDER_IDS,
   CODEBUDDY_REGIONS,
 } from '../../shared/codebuddy.js';
@@ -574,7 +576,16 @@ export class ProviderAuthManager {
     args: readonly string[],
     extraEnv: Record<string, string> = {},
   ): ProviderAuthSpawnChild {
-    const childEnv: NodeJS.ProcessEnv = { ...this.env, ...extraEnv };
+    const childEnv: NodeJS.ProcessEnv = { ...this.env };
+    if (this.platform === 'win32') {
+      const overrideKeysLower = new Set(Object.keys(extraEnv).map((k) => k.toLowerCase()));
+      for (const existingKey of Object.keys(childEnv)) {
+        if (overrideKeysLower.has(existingKey.toLowerCase())) {
+          delete childEnv[existingKey];
+        }
+      }
+    }
+    Object.assign(childEnv, extraEnv);
     const prepared = this.prepareCommand(binaryPath, args, childEnv, this.platform);
     const spawnOpts: SpawnOptionsWithoutStdio = {
       shell: false,
@@ -628,6 +639,7 @@ export class ProviderAuthManager {
     const binaryPath = this.resolveBinary(agentId);
     const child = this.spawnPrepared(binaryPath, ['--acp'], {
       [CODEBUDDY_ENVIRONMENT_VARIABLE]: region,
+      [CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]: CODEBUDDY_NOOP_BROWSER_VALUE,
     });
     flow.child = child;
 

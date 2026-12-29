@@ -15,6 +15,9 @@ export type CodeBuddyRegion = typeof CODEBUDDY_REGIONS[keyof typeof CODEBUDDY_RE
 
 export const CODEBUDDY_ENVIRONMENT_VARIABLE = 'CODEBUDDY_INTERNET_ENVIRONMENT';
 export const CODEBUDDY_CLI_PATH_ENVIRONMENT_VARIABLE = 'CODEBUDDY_CLI_PATH';
+export const CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE = 'BROWSER';
+/** Non-existent command sentinel passed as BROWSER during IM.codes ACP auth so CodeBuddy emits `_codebuddy.ai/authUrl` without opening an OS browser window. */
+export const CODEBUDDY_NOOP_BROWSER_VALUE = 'imcodes-noop-browser';
 export const CODEBUDDY_CHINA_DEFAULT_MODEL = 'hy4flash-free';
 
 /** Legacy CodeBuddy China model IDs retired from upstream service catalogs. */
