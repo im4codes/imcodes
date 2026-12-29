@@ -97,6 +97,11 @@ describe('agent-cli-installer', () => {
     // Qoder & Copilot depend on their SDK packages resolving; Copilot also checks platform/arch.
     expect(isAgentInstallable('qoder-sdk', { platform: 'linux', resolvePackageRoot: () => '/fake/qoder-sdk' })).toBe(true);
     expect(isAgentInstallable('qoder-sdk', { platform: 'win32', resolvePackageRoot: () => null })).toBe(false);
+    expect(resolveAgentInstallPlan('qoder-sdk', { platform: 'linux', resolvePackageRoot: () => '/fake/qoder-sdk' })).toEqual({
+      kind: 'script',
+      unixUrl: 'https://qoder.com/install',
+      winUrl: 'https://qoder.com/install.ps1',
+    });
     expect(isAgentInstallable('copilot-sdk', { platform: 'win32', arch: 'x64', resolvePackageRoot: () => '/fake/copilot-sdk' })).toBe(true);
     expect(isAgentInstallable('copilot-sdk', { platform: 'linux', arch: 'arm', resolvePackageRoot: () => '/fake/copilot-sdk' })).toBe(false);
     expect(isAgentInstallable('copilot-sdk', { platform: 'linux', arch: 'x64', resolvePackageRoot: () => null })).toBe(false);
@@ -668,7 +673,7 @@ describe('agent-cli-installer', () => {
         },
         {
           agentId: 'qoder-sdk',
-          expectedUrlHost: 'qoder-ide.oss-accelerate.aliyuncs.com',
+          expectedUrlHost: 'qoder.com',
           binRel: path.join('.qoder', 'bin', 'qodercli', 'qodercli.exe'),
           content: 'MZfake',
         },
@@ -718,6 +723,63 @@ describe('agent-cli-installer', () => {
       }
     } finally {
       Object.defineProperty(process, 'platform', { value: origPlatform });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('follows uppercase HTTPS:// redirects for qoder.com and rejects downgrade redirects to http://', async () => {
+    const tempHome = await mkdtemp(path.join(tmpdir(), 'imcodes-qoder-redirect-'));
+    try {
+      const seenUrls: string[] = [];
+      const okBin = path.join(tempHome, '.local', 'bin', 'qodercli');
+      const okRes = await installAgentCli('qoder-sdk', {
+        deps: {
+          platform: 'linux',
+          homeDir: tempHome,
+          env: { HOME: tempHome, PATH: path.join(tempHome, '.local', 'bin') },
+          resolvePackageRoot: (pkg) => (pkg === '@qoder-ai/qoder-agent-sdk' ? '/fake/qoder-sdk' : null),
+          fetchImpl: async (input) => {
+            const url = String(input);
+            seenUrls.push(url);
+            if (url === 'https://qoder.com/install') {
+              return new Response('', {
+                status: 302,
+                headers: { location: 'HTTPS://download.qoder.com:443/qodercli/install.sh' },
+              });
+            }
+            return new Response('#!/bin/sh\nexit 0\n', { status: 200 });
+          },
+          runCommand: async () => {
+            await mkdir(path.dirname(okBin), { recursive: true });
+            await writeFile(okBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(okRes.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(seenUrls).toEqual([
+        'https://qoder.com/install',
+        'https://download.qoder.com/qodercli/install.sh',
+      ]);
+
+      const downgradeRes = await installAgentCli('qoder-sdk', {
+        deps: {
+          platform: 'linux',
+          homeDir: tempHome,
+          env: { HOME: tempHome, PATH: '/usr/bin' },
+          resolvePackageRoot: (pkg) => (pkg === '@qoder-ai/qoder-agent-sdk' ? '/fake/qoder-sdk' : null),
+          fetchImpl: async () => new Response('', {
+            status: 302,
+            headers: { location: 'http://download.qoder.com/qodercli/install.sh' },
+          }),
+          runCommand: async () => ({ code: 0, stdout: '', stderr: '' }),
+          verifyInstalled: async () => ({ installed: false }),
+        },
+      });
+      expect(downgradeRes.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+      expect(downgradeRes.error).toMatch(/unsafe_tarball_protocol:http:/i);
+    } finally {
       await rm(tempHome, { recursive: true, force: true });
     }
   });

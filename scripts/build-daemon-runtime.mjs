@@ -53,7 +53,12 @@ import {
   verifyDaemonRuntimeArchive,
   writeDaemonRuntimeJson,
 } from './daemon-runtime-artifacts.mjs';
-import { filterDaemonRuntimeOptionalDependencies, isExcludedDaemonRuntimePlatformSdkPackage } from '../shared/daemon-runtime-packages.ts';
+import {
+  DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS,
+  filterDaemonRuntimeOptionalDependencies,
+  isExcludedDaemonRuntimePlatformSdkPackage,
+  isIncludedDaemonRuntimeOptionalPeerPackage,
+} from '../shared/daemon-runtime-packages.ts';
 import {
   normalizeNodeExeBuildVersion,
   sha256File,
@@ -405,33 +410,40 @@ export function buildRuntimePackageJson(sourcePackageJson, buildVersion) {
   return `${JSON.stringify(pkg, null, 2)}\n`;
 }
 
-export function stageProductionNodeModules(sourceNodeModules, destNodeModules, packageLock, targetInfo) {
+export function stageProductionNodeModules(sourceNodeModules, destNodeModules, packageLock, targetInfo, options = {}) {
   if (!existsSync(sourceNodeModules)) {
     throw new Error(`source node_modules does not exist: ${sourceNodeModules}`);
   }
+  const fallbackNodeModulesDir = options.fallbackNodeModulesDir;
   const lockPackages = packageLock.packages ?? {};
   mkdirSync(destNodeModules, { recursive: true });
 
-  const copyFilter = (src) => {
+  const makeCopyFilter = (rootNmDir, isQoderSdk = false) => (src) => {
     const lst = lstatSync(src);
     if (lst.isSymbolicLink()) return false;
     const base = src.split(/[\\/]/).pop() ?? '';
     if (base === '.bin' || base === '.cache') return false;
 
-    const relFromSourceNm = relative(sourceNodeModules, src).replaceAll('\\', '/');
-    if (!relFromSourceNm) return true;
-    const lockKey = `node_modules/${relFromSourceNm}`;
+    const relFromRootNm = relative(rootNmDir, src).replaceAll('\\', '/');
+    if (!relFromRootNm) return true;
+    if (isQoderSdk && relFromRootNm.startsWith('@qoder-ai/qoder-agent-sdk/')) {
+      const relInQoder = relFromRootNm.slice('@qoder-ai/qoder-agent-sdk/'.length);
+      if (DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS.some((sub) => relInQoder === sub || relInQoder.startsWith(`${sub}/`))) {
+        return false;
+      }
+    }
+    const lockKey = `node_modules/${relFromRootNm}`;
     // Check package boundaries at any depth (both lockfile-tracked and lockless nested trees).
-    const packageTail = relFromSourceNm.includes('/node_modules/')
-      ? relFromSourceNm.slice(relFromSourceNm.lastIndexOf('/node_modules/') + '/node_modules/'.length)
-      : relFromSourceNm;
+    const packageTail = relFromRootNm.includes('/node_modules/')
+      ? relFromRootNm.slice(relFromRootNm.lastIndexOf('/node_modules/') + '/node_modules/'.length)
+      : relFromRootNm;
     const segments = packageTail.split('/');
     const isPkgRoot = segments.length === 1 || (segments[0].startsWith('@') && segments.length === 2);
     if (isPkgRoot) {
       if (isExcludedDaemonRuntimePlatformSdkPackage(packageTail)) {
         return false;
       }
-      if (relFromSourceNm.includes('/node_modules/') && lockPackages[lockKey]) {
+      if (relFromRootNm.includes('/node_modules/') && lockPackages[lockKey]) {
         return shouldKeepPackageLockEntry(lockKey, lockPackages[lockKey], targetInfo);
       }
     }
@@ -444,11 +456,23 @@ export function stageProductionNodeModules(sourceNodeModules, destNodeModules, p
     if (rel.includes('node_modules/')) continue;
     if (!shouldKeepPackageLockEntry(lockKey, pkgMeta, targetInfo)) continue;
 
-    const srcPkgDir = join(sourceNodeModules, ...rel.split('/'));
+    let copyRootNm = sourceNodeModules;
+    let srcPkgDir = join(sourceNodeModules, ...rel.split('/'));
+    if (!existsSync(srcPkgDir) && isIncludedDaemonRuntimeOptionalPeerPackage(rel) && fallbackNodeModulesDir) {
+      const fallbackDir = join(fallbackNodeModulesDir, ...rel.split('/'));
+      if (existsSync(fallbackDir)) {
+        copyRootNm = fallbackNodeModulesDir;
+        srcPkgDir = fallbackDir;
+      }
+    }
     if (!existsSync(srcPkgDir)) continue;
     const destPkgDir = join(destNodeModules, ...rel.split('/'));
     mkdirSync(dirname(destPkgDir), { recursive: true });
-    cpSync(srcPkgDir, destPkgDir, { recursive: true, dereference: false, filter: copyFilter });
+    cpSync(srcPkgDir, destPkgDir, {
+      recursive: true,
+      dereference: false,
+      filter: makeCopyFilter(copyRootNm, rel === '@qoder-ai/qoder-agent-sdk'),
+    });
   }
 
   return pruneStagedNodeModulesForTarget(destNodeModules, targetInfo);
@@ -1057,6 +1081,7 @@ async function main() {
       join(packageDir, 'node_modules'),
       packageLock,
       targetInfo,
+      { fallbackNodeModulesDir: join(repoRoot, 'node_modules') },
     );
 
     if (targetInfo.os === 'darwin') {

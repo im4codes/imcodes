@@ -18,8 +18,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID, normalizeNodeExeBuildVersion, sha256File } from './node-exe-artifacts.mjs';
 import {
   DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES,
+  DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS,
   filterDaemonRuntimeOptionalDependencies,
   isExcludedDaemonRuntimePlatformSdkPackage,
+  isIncludedDaemonRuntimeOptionalPeerPackage,
 } from '../shared/daemon-runtime-packages.ts';
 import { getOpenCodeBundleRelativePath } from '../shared/opencode-cli.ts';
 
@@ -431,11 +433,12 @@ function extractLockPackageName(lockKey) {
 export function shouldKeepPackageLockEntry(lockKey, pkgMeta, target) {
   if (typeof lockKey !== 'string' || !lockKey.startsWith('node_modules/')) return false;
   if (!pkgMeta || typeof pkgMeta !== 'object') return false;
-  if (pkgMeta.dev === true || pkgMeta.devOptional === true) return false;
   if (pkgMeta.link === true) return false;
 
   const pkgName = extractLockPackageName(lockKey);
   if (!pkgName) return false;
+  const isIncludedOptionalPeer = isIncludedDaemonRuntimeOptionalPeerPackage(pkgName);
+  if (!isIncludedOptionalPeer && (pkgMeta.dev === true || pkgMeta.devOptional === true)) return false;
   if (isMuslPackageName(pkgName)) return false;
   if (isExcludedDaemonRuntimePlatformSdkPackage(pkgName)) return false;
 
@@ -663,6 +666,11 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
       if (isExcludedDaemonRuntimePlatformSdkPackage(pkgName)) {
         measureAndRemove(pkgDir);
         return;
+      }
+      if (pkgName === '@qoder-ai/qoder-agent-sdk') {
+        for (const relSubdir of DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS) {
+          measureAndRemove(join(pkgDir, ...relSubdir.split('/')));
+        }
       }
       stripExcludedOptionalDepsFromPackageJson(pkgDir);
       walkStagedNodeModules(join(pkgDir, 'node_modules'));

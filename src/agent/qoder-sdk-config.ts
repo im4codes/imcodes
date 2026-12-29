@@ -391,12 +391,27 @@ export function getQoderStandaloneCandidates(opts: {
     || (platform === 'win32' ? (env.USERPROFILE?.trim() || env.HOME?.trim()) : env.HOME?.trim())
     || homedir();
   const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
-  const cliName = platform === 'win32' ? 'qodercli.exe' : 'qodercli';
+  const cliNames = platform === 'win32' ? ['qodercli.exe', 'qodercli.cmd'] : ['qodercli'];
+  const primaryCliName = cliNames[0]!;
   const configured = env.QODERCLI_PATH?.trim();
+  const rawPath = platform === 'win32' ? (env.PATH ?? env.Path ?? '') : (env.PATH ?? '');
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const pathCandidates: string[] = [];
+  for (const dir of rawPath.split(pathSep)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.replaceAll('\\', '/').toLowerCase();
+    // Never treat the SDK's internal `_bundled` directory as a standalone PATH install.
+    if (normalized.includes('/node_modules/@qoder-ai/qoder-agent-sdk/dist/_bundled')) continue;
+    for (const cliName of cliNames) {
+      pathCandidates.push(joinFn(trimmed, cliName));
+    }
+  }
   const list = [
     configured || undefined,
-    home ? joinFn(home, '.qoder', 'bin', 'qodercli', cliName) : undefined,
-    home ? joinFn(home, '.local', 'bin', cliName) : undefined,
+    home ? joinFn(home, '.qoder', 'bin', 'qodercli', primaryCliName) : undefined,
+    home ? joinFn(home, '.local', 'bin', primaryCliName) : undefined,
+    ...pathCandidates,
   ].filter((entry): entry is string => Boolean(entry && entry.trim()));
   return [...new Set(list)];
 }

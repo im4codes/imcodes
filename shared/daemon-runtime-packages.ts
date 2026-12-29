@@ -13,6 +13,39 @@ export const DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES = [
 ] as const;
 
 /**
+ * Optional peer packages kept in root `devDependencies` (to suppress automatic
+ * postinstall binary downloads during standard `npm install` / CI) whose pure
+ * ESM JS runtime IS included in standalone `daemon-runtime` bundles after
+ * pruning unused worker/bundled binary subdirectories.
+ */
+export const DAEMON_RUNTIME_INCLUDED_OPTIONAL_PEER_PACKAGES = [
+  '@qoder-ai/qoder-agent-sdk',
+] as const;
+
+const DAEMON_RUNTIME_INCLUDED_OPTIONAL_PEER_PACKAGE_SET = new Set<string>(
+  DAEMON_RUNTIME_INCLUDED_OPTIONAL_PEER_PACKAGES,
+);
+
+/**
+ * Subdirectories stripped from staged `@qoder-ai/qoder-agent-sdk` inside
+ * `daemon-runtime` so the ~78 MB unused worker runtime, unsigned bundled CLI
+ * binaries, and install scripts are never shipped.
+ */
+export const DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS = [
+  'dist/_worker',
+  'dist/_bundled',
+  'scripts',
+] as const;
+
+/**
+ * Returns `true` iff `packageName` is explicitly allowed into standalone
+ * `daemon-runtime` despite being marked `dev` / `devOptional` in `package-lock.json`.
+ */
+export function isIncludedDaemonRuntimeOptionalPeerPackage(packageName: string): boolean {
+  return DAEMON_RUNTIME_INCLUDED_OPTIONAL_PEER_PACKAGE_SET.has(packageName);
+}
+
+/**
  * Matches only platform-native binary subpackage suffixes such as:
  * - `darwin-arm64`, `darwin-x64`
  * - `linux-arm64`, `linux-arm64-musl`, `linux-x64`, `linux-x64-musl`
