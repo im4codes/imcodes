@@ -20,7 +20,7 @@ export interface StarterSeriesOptionDef {
 }
 
 export interface StarterSeriesQuestionDef {
-  id: 'role' | 'style' | 'demo';
+  id: 'role' | 'tone' | 'demo';
   headerKey: string;
   questionKey: string;
   options: readonly StarterSeriesOptionDef[];
@@ -64,28 +64,29 @@ export function getChatStarterSeriesQuestions(
       ],
     },
     {
-      id: 'style',
-      headerKey: 'chat_starter.series.style.header',
-      questionKey: 'chat_starter.series.style.question',
+      id: 'tone',
+      headerKey: 'chat_starter.series.tone.header',
+      questionKey: 'chat_starter.series.tone.question',
       options: [
         {
-          id: 'balanced',
-          icon: '⚖️',
-          recommended: true,
-          labelKey: 'chat_starter.series.style.options.balanced.label',
-          descKey: 'chat_starter.series.style.options.balanced.desc',
+          id: 'plain',
+          icon: '💬',
+          recommended: nonDeveloperMode,
+          labelKey: 'chat_starter.series.tone.options.plain.label',
+          descKey: 'chat_starter.series.tone.options.plain.desc',
         },
         {
-          id: 'fast',
-          icon: '🚀',
-          labelKey: 'chat_starter.series.style.options.fast.label',
-          descKey: 'chat_starter.series.style.options.fast.desc',
+          id: 'technical',
+          icon: '🛠️',
+          recommended: !nonDeveloperMode,
+          labelKey: 'chat_starter.series.tone.options.technical.label',
+          descKey: 'chat_starter.series.tone.options.technical.desc',
         },
         {
-          id: 'careful',
-          icon: '🛡️',
-          labelKey: 'chat_starter.series.style.options.careful.label',
-          descKey: 'chat_starter.series.style.options.careful.desc',
+          id: 'english',
+          icon: '🌐',
+          labelKey: 'chat_starter.series.tone.options.english.label',
+          descKey: 'chat_starter.series.tone.options.english.desc',
         },
       ],
     },

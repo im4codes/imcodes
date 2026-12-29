@@ -9,6 +9,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/preact';
 import { ChatEmptyStarter } from '../../src/components/ChatEmptyStarter.js';
 import {
   __resetChatStarterSkippedForTests,
+  buildStarterSeriesPrompt,
   CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY,
   CHAT_STARTER_SKIP_STORAGE_KEY,
   getChatStarterSeriesQuestions,
@@ -206,10 +207,17 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(q2Radios).toHaveLength(3);
     expect(q3Radios).toHaveLength(5);
 
-    // Dev defaults: Q1=dev (0), Q2=balanced (0), Q3=browser_bing (0).
+    // Dev defaults: Q1=dev (0), Q2=technical (1), Q3=browser_bing (0).
     expect(q1Radios[0]!.checked).toBe(true);
-    expect(q2Radios[0]!.checked).toBe(true);
+    expect(q2Radios[0]!.checked).toBe(false);
+    expect(q2Radios[1]!.checked).toBe(true);
     expect(q3Radios[0]!.checked).toBe(true);
+    expect(items[1]!.textContent).toContain('tone.options.plain.label');
+    expect(items[1]!.textContent).toContain('tone.options.technical.label');
+    expect(items[1]!.textContent).toContain('tone.options.english.label');
+    expect(items[1]!.textContent).not.toContain('balanced');
+    expect(items[1]!.textContent).not.toContain('fast');
+    expect(items[1]!.textContent).not.toContain('careful');
     expect(items[2]!.textContent).toContain('task_pair_dev.label');
 
     // Distinct radio group names across all 3 questions.
@@ -217,13 +225,15 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(q2Radios[0]!.name).not.toBe(q3Radios[0]!.name);
     expect(q1Radios[0]!.name).not.toBe(q3Radios[0]!.name);
 
-    // Customize selections + custom inputs and submit once.
+    // Customize selections + custom inputs (including Q2 name/red-line note) and submit once.
     fireEvent.click(q1Radios[1]!); // ops
-    fireEvent.click(q2Radios[2]!); // careful
+    fireEvent.click(q2Radios[2]!); // english
     fireEvent.click(q3Radios[1]!); // desktop_file
     const q1Input = getByTestId('chat-starter-input-role') as HTMLInputElement;
+    const q2Input = getByTestId('chat-starter-input-tone') as HTMLInputElement;
     const q3Input = getByTestId('chat-starter-input-demo') as HTMLInputElement;
     fireEvent.input(q1Input, { target: { value: 'Kubernetes clusters' } });
+    fireEvent.input(q2Input, { target: { value: 'Call me Boss; no emojis' } });
     fireEvent.input(q3Input, { target: { value: 'add timestamp' } });
 
     const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
@@ -234,7 +244,8 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(firstPrompt).toContain('chat_starter.series.prompt_intro');
     expect(firstPrompt).toContain('chat_starter.series.role.options.ops.label');
     expect(firstPrompt).toContain('Kubernetes clusters');
-    expect(firstPrompt).toContain('chat_starter.series.style.options.careful.label');
+    expect(firstPrompt).toContain('chat_starter.series.tone.options.english.label');
+    expect(firstPrompt).toContain('Call me Boss; no emojis');
     expect(firstPrompt).toContain('chat_starter.series.demo.options.desktop_file.action_prompt');
     expect(firstPrompt).toContain('add timestamp');
     expect(firstPrompt).toContain('chat_starter.series.prompt_identity_rule');
@@ -243,7 +254,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       vi.advanceTimersByTime(650);
     });
 
-    // Switch to non-developer mode: Q1 defaults to office (2), Q3 task_pair uses non-dev variant.
+    // Switch to non-developer mode: Q1 defaults to office (2), Q2 defaults to plain (0), Q3 task_pair uses non-dev variant.
     rerender(
       <ChatEmptyStarter
         sessionId="srv-1:deck_demo_brain"
@@ -254,8 +265,11 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     );
     const nonDevItems = Array.from(container.querySelectorAll('.ask-question-timeline-item'));
     const ndQ1Radios = Array.from(nonDevItems[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    const ndQ2Radios = Array.from(nonDevItems[1]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
     const ndQ3Radios = Array.from(nonDevItems[2]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
     expect(ndQ1Radios[2]!.checked).toBe(true);
+    expect(ndQ2Radios[0]!.checked).toBe(true);
+    expect(ndQ2Radios[1]!.checked).toBe(false);
     expect(nonDevItems[2]!.textContent).toContain('task_pair_non_dev.label');
 
     // Selecting identity_only sends identity-only instruction with no demo action.
@@ -263,6 +277,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     fireEvent.click(submitBtn);
     const identityOnlyPrompt = onSelect.mock.calls[1]![0] as string;
     expect(identityOnlyPrompt).toContain('chat_starter.series.role.options.office.label');
+    expect(identityOnlyPrompt).toContain('chat_starter.series.tone.options.plain.label');
     expect(identityOnlyPrompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
     expect(identityOnlyPrompt).not.toContain('browser_bing.action_prompt');
     expect(identityOnlyPrompt).not.toContain('desktop_file.action_prompt');
@@ -413,6 +428,19 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(() => markChatStarterSkipped(keyB)).not.toThrow();
     expect(isChatStarterSkipped(keyB)).toBe(true);
     expect(isChatStarterSkipped(keyRelay)).toBe(false);
+  });
+
+  it('includes Q2-only custom text in buildStarterSeriesPrompt even when all radio selections are empty', () => {
+    const questions = getChatStarterSeriesQuestions(false);
+    const prompt = buildStarterSeriesPrompt({
+      questions,
+      selections: [new Set(), new Set(), new Set()],
+      texts: ['', 'Call me Alice; avoid emojis', ''],
+      t: mockT,
+    });
+    expect(prompt).toContain('chat_starter.series.tone.header: Call me Alice; avoid emojis');
+    expect(prompt).toContain('chat_starter.series.prompt_identity_rule');
+    expect(prompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
   });
 
   it('gates SessionPane starter sending across disconnected, HTTP error, immediate unlock on sync throw, relay origin, read-only, and shell sessions', () => {
@@ -889,11 +917,17 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       const keys = flattenKeys(json.chat_starter!);
       expect(keys, `${locale} key set must match exact live chat_starter keys (zero dead keys)`).toEqual(expectedSortedKeys);
       expect(json.chat_starter!.subtitle, `${locale} still has dead key subtitle`).toBeUndefined();
+      expect(json.chat_starter!.series?.style, `${locale} still has obsolete series.style`).toBeUndefined();
 
       expect(json.chat_starter!.skip, `${locale} missing skip`).toBeTruthy();
       expect(json.chat_starter!.submit, `${locale} missing submit`).toBeTruthy();
       expect(json.chat_starter!.identity_guided_button, `${locale} missing identity_guided_button`).toBeTruthy();
-      expect(json.chat_starter!.cards?.identity?.prompt, `${locale} missing cards.identity.prompt`).toContain('session_identity_set');
+      const identityPrompt = String(json.chat_starter!.cards?.identity?.prompt ?? '');
+      expect(identityPrompt, `${locale} missing cards.identity.prompt`).toContain('session_identity_set');
+      expect(
+        /汇报与审计把关|稽核把關偏好|update\/review style|preferencia de estilo y revisión|предпочтения по стилю и проверке|説明とレビューの好み|설명·검토 선호도/iu.test(identityPrompt),
+        `${locale} identity prompt must not ask user to pick review/audit style`,
+      ).toBe(false);
 
       const serialized = JSON.stringify(json.chat_starter);
       expect(forbidden.test(serialized), `${locale} contains forbidden work-report term`).toBe(false);

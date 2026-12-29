@@ -7653,12 +7653,12 @@
     "identity_guided_button": "✨ Set with AI in chat",
     "cards": {
       "identity": {
-        "prompt": "Use ask_question right away to ask me 3 quick multiple-choice questions (1. my main use cases, 2. my update/review style preference, 3. my frequent workflows or habits). As soon as I answer, automatically call session_identity_set (append: true) to save the concise rules to my user or project identity and confirm briefly."
+        "prompt": "Use ask_question right away to ask me 3 quick multiple-choice questions (1. my role and main use cases, 2. my preferred communication tone and how to address me, 3. my common tools/projects or personal red lines). Keep IM.codes built-in defaults for conclusion-first updates, automatic task splitting, independent review, and confirming only irreversible/high-risk actions — do not ask me to toggle them. As soon as I answer, automatically call session_identity_set (append: true) to save the concise rules to my user or project identity and confirm briefly."
       }
     },
     "series": {
       "prompt_intro": "Here are my onboarding preferences for this session:",
-      "prompt_identity_rule": "Do not re-ask these questions. Immediately call session_identity_set (append: true) to save the concise rules from Q1 and Q2 into my user or project identity (keep only general project rules in project identity — never put main-session-only roles in project identity), then confirm in 1 short sentence.",
+      "prompt_identity_rule": "Do not re-ask these questions. Keep IM.codes built-in defaults (conclusion first, auto-splitting, independent review, confirm only irreversible/high-risk actions) intact — do not override them. Immediately call session_identity_set (append: true) to save the concise rules from Q1 and Q2 into my user or project identity (keep only general project rules in project identity — never put main-session-only roles in project identity), then confirm in 1 short sentence.",
       "prompt_demo_heading": "Optional first demo:",
       "role": {
         "header": "1 · Main scenario",
@@ -7679,24 +7679,6 @@
           "all": {
             "label": "General mix",
             "desc": "A bit of everything across work and devices."
-          }
-        }
-      },
-      "style": {
-        "header": "2 · Collaboration & review",
-        "question": "How should AI report back and handle complex work?",
-        "options": {
-          "balanced": {
-            "label": "Conclusion first, split & review complex work",
-            "desc": "Small tasks run directly; multi-step or risky changes get independent review."
-          },
-          "fast": {
-            "label": "Fast direct execution",
-            "desc": "Act immediately with minimal chatter; ask only before high-risk changes."
-          },
-          "careful": {
-            "label": "Check key steps first",
-            "desc": "Summarize the plan and confirm at major milestones before proceeding."
           }
         }
       },
@@ -7733,6 +7715,24 @@
             "label": "Skip demo, just save identity",
             "desc": "Save Q1 and Q2 only and stay ready for my first message.",
             "action_prompt": "Do not run any demo action or create extra files/tasks. Just confirm my saved identity briefly and wait for my next request."
+          }
+        }
+      },
+      "tone": {
+        "header": "2 · Tone & background",
+        "question": "How should AI communicate with you? (Optional: add your name, stack, or red lines below.)",
+        "options": {
+          "plain": {
+            "label": "Plain & simple",
+            "desc": "Clear everyday wording with minimal jargon."
+          },
+          "technical": {
+            "label": "Technical & precise",
+            "desc": "Keep exact terms, commands, and implementation details."
+          },
+          "english": {
+            "label": "Reply in English",
+            "desc": "Respond in English regardless of input language."
           }
         }
       }

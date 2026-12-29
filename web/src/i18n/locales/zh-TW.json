@@ -7653,12 +7653,12 @@
     "identity_guided_button": "✨ 讓 AI 在對話裡設定",
     "cards": {
       "identity": {
-        "prompt": "請立刻呼叫 ask_question 互動提問卡，用 3 個簡單選擇題問我：1. 主要使用情境；2. 說明與稽核把關偏好；3. 常用流程或習慣。我選完後請自動呼叫 session_identity_set（append: true）將精簡規則寫入我的 user 或 project 身份，並簡短確認。"
+        "prompt": "請立刻呼叫 ask_question 互動提問卡，用 3 個簡單選擇題問我：1. 角色與主要使用情境；2. 偏好的表達方式與稱呼；3. 常用專案/工具或專屬禁忌紅線。保持 IM.codes 內建的先給結論、自動分工、獨立覆核、僅不可逆/高風險確認等預設習慣，不要讓我選擇關閉或改寫它們。我選完後請自動呼叫 session_identity_set（append: true）將精簡規則寫入我的 user 或 project 身分，並簡短確認。"
       }
     },
     "series": {
       "prompt_intro": "以下是我這次新工作階段的初始化偏好：",
-      "prompt_identity_rule": "不要再重複追問同樣的問題。請立刻呼叫 session_identity_set（append: true）把第 1、2 題的精煉規則寫入我的 user 或 project 身分（僅把通用專案規則寫入 project，嚴禁把主工作階段專屬角色寫入 project），完成後用 1 句話簡短確認。",
+      "prompt_identity_rule": "不要再重複追問同樣的問題。保持 IM.codes 內建的先給結論、自動分工、獨立覆核與僅不可逆/高風險確認的預設習慣，不要改寫它們。請立刻呼叫 session_identity_set（append: true）把第 1、2 題的精煉規則寫入我的 user 或 project 身分（僅把通用專案規則寫入 project，嚴禁把主工作階段專屬角色寫入 project），完成後用 1 句話簡短確認。",
       "prompt_demo_heading": "順手體驗（可選）：",
       "role": {
         "header": "1 · 主要使用情境",
@@ -7679,24 +7679,6 @@
           "all": {
             "label": "綜合全能",
             "desc": "程式、維運與文件事務都會用到。"
-          }
-        }
-      },
-      "style": {
-        "header": "2 · 協作與把關規矩",
-        "question": "你希望 AI 怎麼回報、怎麼處理複雜任務？",
-        "options": {
-          "balanced": {
-            "label": "先給結論，複雜工作自動分工 + 獨立覆核",
-            "desc": "小事直接辦，多步驟或高風險改動自動拆解並覆核。"
-          },
-          "fast": {
-            "label": "極速直出，僅高風險確認",
-            "desc": "少解釋直接完成，只在不可逆或高風險操作前確認。"
-          },
-          "careful": {
-            "label": "穩妥為主，關鍵節點先確認",
-            "desc": "動手前先簡述計畫，重要里程碑先與我對齊。"
           }
         }
       },
@@ -7733,6 +7715,24 @@
             "label": "先不用，只幫我儲存身分就好",
             "desc": "只儲存第 1、2 題規則，不執行任何示範動作。",
             "action_prompt": "不要執行任何示範動作，也不要建立額外檔案或任務；簡短確認已儲存身分並等待我的下一條指令即可。"
+          }
+        }
+      },
+      "tone": {
+        "header": "2 · 表達方式與個人背景",
+        "question": "你希望 AI 用什麼方式和你溝通？（可在下方補充稱呼、常用技術棧或個人禁忌）",
+        "options": {
+          "plain": {
+            "label": "通俗直白",
+            "desc": "少用晦澀術語，表達清楚直接。"
+          },
+          "technical": {
+            "label": "專業精準",
+            "desc": "保留準確術語、命令與技術細節。"
+          },
+          "english": {
+            "label": "英文回覆（English）",
+            "desc": "無論輸入何種語言，統一使用英文回覆。"
           }
         }
       }

@@ -7653,12 +7653,12 @@
     "identity_guided_button": "✨ Configurar con IA en el chat",
     "cards": {
       "identity": {
-        "prompt": "Llama inmediatamente a ask_question para hacerme 3 preguntas rápidas de opción múltiple (1. mis escenarios principales, 2. mi preferencia de estilo y revisión, 3. mis flujos o hábitos frecuentes). Al responder, llama automáticamente a session_identity_set (append: true) para guardar reglas concisas en mi identidad de usuario o proyecto y confirma brevemente."
+        "prompt": "Llama inmediatamente a ask_question para hacerme 3 preguntas rápidas de opción múltiple (1. mi rol y escenarios principales, 2. mi tono de comunicación y cómo dirigirse a mí, 3. mis herramientas/proyectos frecuentes o límites personales). Mantén los valores integrados de IM.codes (conclusión primero, división automática, revisión independiente y confirmar solo acciones irreversibles o de alto riesgo); no me pidas cambiarlos. Al responder, llama automáticamente a session_identity_set (append: true) para guardar reglas concisas en mi identidad user o project y confirma brevemente."
       }
     },
     "series": {
       "prompt_intro": "Estas son mis preferencias iniciales para esta sesión:",
-      "prompt_identity_rule": "No vuelvas a hacer estas preguntas. Llama de inmediato a session_identity_set (append: true) para guardar las reglas concisas de las preguntas 1 y 2 en mi identidad user o project (guarda en project solo reglas generales del proyecto, nunca roles exclusivos de la sesión principal) y confirma en 1 frase breve.",
+      "prompt_identity_rule": "No vuelvas a hacer estas preguntas. Mantén los valores integrados de IM.codes (conclusión primero, división automática, revisión independiente y confirmar solo acciones irreversibles o de alto riesgo); no los sobrescribas. Llama de inmediato a session_identity_set (append: true) para guardar las reglas concisas de las preguntas 1 y 2 en mi identidad user o project (guarda en project solo reglas generales del proyecto, nunca roles exclusivos de la sesión principal) y confirma en 1 frase breve.",
       "prompt_demo_heading": "Primera demostración opcional:",
       "role": {
         "header": "1 · Escenario principal",
@@ -7679,24 +7679,6 @@
           "all": {
             "label": "Uso mixto general",
             "desc": "Un poco de todo entre código, equipos y documentos."
-          }
-        }
-      },
-      "style": {
-        "header": "2 · Colaboración y revisión",
-        "question": "¿Cómo prefieres que informe la IA y maneje tareas complejas?",
-        "options": {
-          "balanced": {
-            "label": "Conclusión primero; dividir y revisar lo complejo",
-            "desc": "Lo pequeño va directo; cambios complejos o de riesgo reciben revisión independiente."
-          },
-          "fast": {
-            "label": "Ejecución rápida directa",
-            "desc": "Actuar enseguida con poca charla y confirmar solo acciones de alto riesgo."
-          },
-          "careful": {
-            "label": "Confirmar hitos clave",
-            "desc": "Resumir el plan primero y validar en los puntos importantes."
           }
         }
       },
@@ -7733,6 +7715,24 @@
             "label": "Omitir demo, solo guardar identidad",
             "desc": "Guarda solo las preguntas 1 y 2 sin ejecutar demostraciones.",
             "action_prompt": "No ejecutes ninguna demostración ni crees archivos o tareas extra. Confirma brevemente mi identidad guardada y espera mi siguiente mensaje."
+          }
+        }
+      },
+      "tone": {
+        "header": "2 · Tono y contexto personal",
+        "question": "¿Cómo prefieres que se exprese la IA? (Opcional: añade tu nombre, stack o límites abajo.)",
+        "options": {
+          "plain": {
+            "label": "Claro y sencillo",
+            "desc": "Lenguaje cotidiano y directo, con mínima jerga."
+          },
+          "technical": {
+            "label": "Técnico y preciso",
+            "desc": "Mantener términos exactos, comandos y detalles técnicos."
+          },
+          "english": {
+            "label": "Responder en inglés",
+            "desc": "Responder siempre en inglés sin importar el idioma de entrada."
           }
         }
       }
