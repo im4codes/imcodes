@@ -32,6 +32,8 @@ import {
 
 export const IMCODES_MEMORY_MCP_COMMAND = 'imcodes';
 export const IMCODES_MEMORY_MCP_ARGS = ['memory', 'mcp'] as const;
+export const IMCODES_MEMORY_MCP_POSIX_SHELL = '/bin/sh';
+export const IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL = 'sh';
 
 /**
  * The shape every real MCP launch actually uses.
@@ -44,7 +46,7 @@ export const IMCODES_MEMORY_MCP_ARGS = ['memory', 'mcp'] as const;
  * is -- so on POSIX the launch is an exec-preserving shell that captures its
  * own parent (the MCP client) and then BECOMES the server:
  *
- *   sh -c 'IMCODES_MCP_PARENT_PID=$PPID exec "$0" "$@"' imcodes memory mcp
+ *   /bin/sh -c 'IMCODES_MCP_PARENT_PID=$PPID exec "$0" "$@"' imcodes memory mcp
  *
  * `exec` matters: no shell survives, so stdio, exit status and signal delivery
  * stay exactly as they were without a wrapper.
@@ -128,8 +130,9 @@ function defaultCompiledCliEntryPath(moduleUrl: string): string {
  *   exists on disk and `process.execPath` is a usable Node binary, invoke `node.exe`
  *   directly with `[cliEntryPath, 'memory', 'mcp']` so bundled `daemon-runtime`
  *   installs work with zero PATH dependency and zero `.cmd` shell-escaping issues.
- * - On POSIX (`darwin`/`linux`), always preserve the `exec`-based `sh -c` parent-PID
- *   orphan-protection wrapper. Whenever the compiled daemon CLI entry (`dist/src/index.js`)
+ * - On POSIX (`darwin`/`linux`), always preserve the `exec`-based `/bin/sh -c` parent-PID
+ *   orphan-protection wrapper (absolute path so ACP clients like Doubao that reject bare
+ *   executable names accept `session/new`). Whenever the compiled daemon CLI entry (`dist/src/index.js`)
  *   exists on disk and `process.execPath` is a usable Node binary (bundled `daemon-runtime`
  *   AND global `npm i -g imcodes` installs alike), pass `[execPath, cliEntryPath, 'memory', 'mcp']`
  *   as `"$0" "$@"` so minimal `launchd`/`systemd` PATHs work and spaces in install paths stay intact.
@@ -168,7 +171,7 @@ export function resolveImcodesMemoryMcpLaunch(
     ? [execPath, candidateEntry, ...IMCODES_MEMORY_MCP_ARGS]
     : [IMCODES_MEMORY_MCP_COMMAND, ...IMCODES_MEMORY_MCP_ARGS];
   return {
-    command: 'sh',
+    command: IMCODES_MEMORY_MCP_POSIX_SHELL,
     args: ['-c', POSIX_PARENT_PID_WRAPPER_SCRIPT, ...inner],
   };
 }
@@ -200,7 +203,7 @@ export function isImcodesMemoryMcpLaunch(command: unknown, args: unknown): boole
     return true;
   }
   if (
-    command === 'sh'
+    (command === IMCODES_MEMORY_MCP_POSIX_SHELL || command === IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL)
     && args.length >= 4
     && args[0] === '-c'
     && args[1] === POSIX_PARENT_PID_WRAPPER_SCRIPT

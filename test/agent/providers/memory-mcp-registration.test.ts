@@ -44,6 +44,8 @@ import {
   IMCODES_MEMORY_MCP_COMMAND,
   IMCODES_MEMORY_MCP_LAUNCH_ARGS,
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
+  IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL,
+  IMCODES_MEMORY_MCP_POSIX_SHELL,
 } from '../../../src/agent/providers/getDefaultMcpServers.js';
 import { IMCODES_MCP_PARENT_PID_ENV } from '../../../src/daemon/mcp-stdio-lifecycle.js';
 import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
@@ -364,7 +366,8 @@ describe('production parent-identity injection', () => {
       expect([...IMCODES_MEMORY_MCP_LAUNCH_ARGS]).toEqual([...IMCODES_MEMORY_MCP_ARGS]);
       return;
     }
-    expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND).toBe('sh');
+    expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND).toBe(IMCODES_MEMORY_MCP_POSIX_SHELL);
+    expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND.startsWith('/')).toBe(true);
     const script = IMCODES_MEMORY_MCP_LAUNCH_ARGS[1] ?? '';
     expect(script, 'the wrapper must declare its own parent').toContain(`${IMCODES_MCP_PARENT_PID_ENV}=$PPID`);
     expect(script, 'exec: no shell survives, so stdio/exit/signals are unchanged').toContain('exec "$0" "$@"');
@@ -463,7 +466,7 @@ x-imcodes-session = "deck_cd_brain"
       existsSync: (p) => p === posixEntry,
     });
     expect(resolved).toEqual({
-      command: 'sh',
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
       args: ['-c', wrapper, posixNode, posixEntry, 'memory', 'mcp'],
     });
     expect(isImcodesMemoryMcpLaunch(resolved.command, resolved.args)).toBe(true);
@@ -483,7 +486,7 @@ x-imcodes-session = "deck_cd_brain"
         isBundledRuntime: false,
       });
       expect(globalResolved).toEqual({
-        command: 'sh',
+        command: IMCODES_MEMORY_MCP_POSIX_SHELL,
         args: ['-c', wrapper, nodePath, entryPath, 'memory', 'mcp'],
       });
       expect(isImcodesMemoryMcpLaunch(globalResolved.command, globalResolved.args)).toBe(true);
@@ -496,7 +499,7 @@ x-imcodes-session = "deck_cd_brain"
       cliEntryPath: '/opt/custom/dist/src/index.js',
       existsSync: () => false,
     })).toEqual({
-      command: 'sh',
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
       args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
     });
 
@@ -506,7 +509,7 @@ x-imcodes-session = "deck_cd_brain"
       cliEntryPath: '/Users/admin/repo/src/index.js',
       existsSync: () => true,
     })).toEqual({
-      command: 'sh',
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
       args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
     });
 
@@ -516,7 +519,7 @@ x-imcodes-session = "deck_cd_brain"
       cliEntryPath: '/usr/local/lib/imcodes/dist/src/index.js',
       existsSync: () => true,
     })).toEqual({
-      command: 'sh',
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
       args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
     });
   });
@@ -526,13 +529,17 @@ x-imcodes-session = "deck_cd_brain"
     expect(isImcodesMemoryMcpLaunch('imcodes', ['memory', 'mcp'])).toBe(true);
     expect(isImcodesMemoryMcpLaunch('C:\\Program Files\\IM.codes\\bin\\imcodes.cmd', ['memory', 'mcp'])).toBe(true);
     expect(isImcodesMemoryMcpLaunch('/opt/daemon-runtime/releases/v1/node', ['/opt/daemon-runtime/releases/v1/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
-    expect(isImcodesMemoryMcpLaunch('sh', ['-c', wrapper, '/opt/daemon-runtime/releases/v2/node', '/opt/daemon-runtime/releases/v2/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_POSIX_SHELL, ['-c', wrapper, '/opt/daemon-runtime/releases/v2/node', '/opt/daemon-runtime/releases/v2/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL, ['-c', wrapper, '/opt/daemon-runtime/releases/v2/node', '/opt/daemon-runtime/releases/v2/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_POSIX_SHELL, ['-c', wrapper, 'imcodes', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL, ['-c', wrapper, 'imcodes', 'memory', 'mcp'])).toBe(true);
 
     // Negative cases: unrelated scripts/subcommands/wrappers must never match.
     expect(isImcodesMemoryMcpLaunch('node', ['/some/other/server.js'])).toBe(false);
     expect(isImcodesMemoryMcpLaunch('node', ['/opt/app/dist/src/index.js', 'serve'])).toBe(false);
     expect(isImcodesMemoryMcpLaunch('node', ['index.js', 'memory', 'mcp'])).toBe(false);
-    expect(isImcodesMemoryMcpLaunch('sh', ['-c', 'echo hi', 'imcodes', 'memory', 'mcp'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_POSIX_SHELL, ['-c', 'echo hi', 'imcodes', 'memory', 'mcp'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL, ['-c', 'echo hi', 'imcodes', 'memory', 'mcp'])).toBe(false);
     expect(isImcodesMemoryMcpLaunch('/usr/bin/python3', ['/opt/app/dist/src/index.js', 'memory', 'mcp'])).toBe(false);
   });
 });

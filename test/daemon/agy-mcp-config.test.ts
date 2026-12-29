@@ -6,6 +6,7 @@ import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-n
 import {
   IMCODES_MEMORY_MCP_LAUNCH_ARGS,
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
+  IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL,
 } from '../../src/agent/providers/getDefaultMcpServers.js';
 import { ensureAgyMcpConfigHasImcodesEntry } from '../../src/daemon/agy-mcp-config.js';
 
@@ -159,5 +160,31 @@ describe('ensureAgyMcpConfigHasImcodesEntry', () => {
     } finally {
       process.umask(prevUmask);
     }
+  });
+
+  it('upgrades a legacy bare sh wrapped entry in place without creating duplicates', async () => {
+    const configPath = join(dir, 'mcp_config.json');
+    const noticeMarkerPath = join(dir, 'notice');
+    await writeFile(configPath, JSON.stringify({
+      mcpServers: {
+        [IMCODES_MEMORY_MCP_SERVER_NAME]: {
+          command: IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL,
+          args: ['-c', 'IMCODES_MCP_PARENT_PID=$PPID exec "$0" "$@"', 'imcodes', 'memory', 'mcp'],
+        },
+      },
+    }), 'utf8');
+
+    const first = await ensureAgyMcpConfigHasImcodesEntry({ configPath, noticeMarkerPath });
+    const second = await ensureAgyMcpConfigHasImcodesEntry({ configPath, noticeMarkerPath });
+    const parsed = JSON.parse(await readFile(configPath, 'utf8'));
+
+    expect(first.serverName).toBe(IMCODES_MEMORY_MCP_SERVER_NAME);
+    expect(first.changed).toBe(process.platform !== 'win32' || IMCODES_MEMORY_MCP_LAUNCH_COMMAND !== IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL);
+    expect(second.changed).toBe(false);
+    expect(Object.keys(parsed.mcpServers)).toEqual([IMCODES_MEMORY_MCP_SERVER_NAME]);
+    expect(parsed.mcpServers[IMCODES_MEMORY_MCP_SERVER_NAME]).toEqual({
+      command: IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
+      args: [...IMCODES_MEMORY_MCP_LAUNCH_ARGS],
+    });
   });
 });

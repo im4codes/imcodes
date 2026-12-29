@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import logger from '../util/logger.js';
 import {
+  IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL,
+  IMCODES_MEMORY_MCP_POSIX_SHELL,
   isImcodesMemoryMcpLaunch,
   resolveImcodesMemoryMcpLaunch,
   type ImcodesMemoryMcpLaunchSpec,
@@ -24,7 +26,10 @@ import { execFileOffMain as execFileAsync } from '../util/exec-helper.js';
 
 function noticeMarker(): string { return join(resolveImcodesHome(), 'qwen-mcp-notice-shown'); }
 const DAEMON_CONFLICT_SERVER_NAME = `${IMCODES_MEMORY_MCP_SERVER_NAME}-daemon`;
-const QWEN_POSIX_WRAPPER_PREFIX = `sh -c ${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@" `;
+const QWEN_POSIX_WRAPPER_PREFIXES = [
+  `${IMCODES_MEMORY_MCP_POSIX_SHELL} -c ${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@" `,
+  `${IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL} -c ${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@" `,
+] as const;
 
 export interface QwenMcpEnsureOptions {
   execFileImpl?: (file: string, args: string[], options: ExecFileOptions) => Promise<{ stdout: string; stderr: string }>;
@@ -72,8 +77,9 @@ function formatQwenTextLaunch(launch: ImcodesMemoryMcpLaunchSpec): string {
 function isUnquotedImcodesMemoryMcpText(rawCommandText: string): boolean {
   const trimmed = rawCommandText.trim();
   if (!trimmed) return false;
-  const unwrapped = trimmed.startsWith(QWEN_POSIX_WRAPPER_PREFIX)
-    ? trimmed.slice(QWEN_POSIX_WRAPPER_PREFIX.length).trim()
+  const matchedPrefix = QWEN_POSIX_WRAPPER_PREFIXES.find((prefix) => trimmed.startsWith(prefix));
+  const unwrapped = matchedPrefix
+    ? trimmed.slice(matchedPrefix.length).trim()
     : trimmed;
   if (/^(?:.+[\\/])?imcodes(?:\.(?:cmd|exe|bat))? memory mcp$/i.test(unwrapped)) {
     return true;

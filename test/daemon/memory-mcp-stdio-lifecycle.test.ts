@@ -23,6 +23,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import {
   IMCODES_MEMORY_MCP_LAUNCH_ARGS,
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
+  IMCODES_MEMORY_MCP_POSIX_SHELL,
 } from '../../src/agent/providers/getDefaultMcpServers.js';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -56,7 +57,7 @@ const INITIALIZE = `${JSON.stringify({
  */
 function productionLaunchScript(): string {
   const script = IMCODES_MEMORY_MCP_LAUNCH_ARGS[1] ?? '';
-  expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND, 'this repro assumes the POSIX wrapper').toBe('sh');
+  expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND, 'this repro assumes the POSIX wrapper').toBe(IMCODES_MEMORY_MCP_POSIX_SHELL);
   expect(script, 'single-quoting it below would break otherwise').not.toContain("'");
   return script;
 }
@@ -217,7 +218,7 @@ describeOrSkip('memory MCP stdio lifecycle (subprocess)', () => {
       // The PRODUCTION launch script, verbatim -- not a hand-written stand-in.
       // R2's mechanism was only ever fed by a test writing the variable
       // itself, which is exactly why it protected nothing real.
-      + `sh -c '${productionLaunchScript()}' ${JSON.stringify(process.execPath)} `
+      + `${IMCODES_MEMORY_MCP_LAUNCH_COMMAND} -c '${productionLaunchScript()}' ${JSON.stringify(process.execPath)} `
       + `${mcpArgs().map((a) => JSON.stringify(a)).join(' ')} `
       + `< ${JSON.stringify(fifo)} > ${JSON.stringify(outFile)} 2>&1 & `
       + `echo $! > ${JSON.stringify(pidFile)}; wait`;

@@ -9,6 +9,7 @@ import {
   IMCODES_MEMORY_MCP_COMMAND,
   IMCODES_MEMORY_MCP_LAUNCH_ARGS,
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
+  IMCODES_MEMORY_MCP_POSIX_SHELL,
 } from '../../src/agent/providers/getDefaultMcpServers.js';
 import { ensureQwenMcpHasImcodesEntry } from '../../src/daemon/qwen-mcp-config.js';
 import { parseJsonc } from '../../src/daemon/jsonc-patch.js';
@@ -303,10 +304,10 @@ describe('ensureQwenMcpHasImcodesEntry', () => {
     expect(calls.filter((a) => a[0] === 'mcp' && a[1] === 'add')).toHaveLength(1);
     expect(calls[1]?.[2]).toBe(IMCODES_MEMORY_MCP_SERVER_NAME);
 
-    // POSIX unquoted wrapper text
+    // POSIX unquoted wrapper text (legacy `sh -c` upgrades in place to `/bin/sh -c` with zero conflicts)
     const posixV1 = 'sh -c IMCODES_MCP_PARENT_PID=$PPID exec "$0" "$@" /Applications/IM.codes.app/Contents/Resources/daemon-runtime/releases/v1/node /Applications/IM.codes.app/Contents/Resources/daemon-runtime/releases/v1/package/dist/src/index.js memory mcp';
     const posixV2Launch = {
-      command: 'sh',
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
       args: [
         '-c',
         'IMCODES_MCP_PARENT_PID=$PPID exec "$0" "$@"',
@@ -316,8 +317,10 @@ describe('ensureQwenMcpHasImcodesEntry', () => {
         'mcp',
       ],
     };
+    const posixCalls: string[][] = [];
     let posixLine = `imcodes-memory: ${posixV1} (stdio) - Connected`;
     const posixExec = vi.fn(async (_file: string, args: string[]) => {
+      posixCalls.push(args);
       if (args.join(' ') === 'mcp list') return { stdout: posixLine, stderr: '' };
       if (args[0] === 'mcp' && args[1] === 'add') {
         posixLine = `${args[2]}: ${args.slice(3).join(' ')} (stdio) - Connected`;
@@ -337,6 +340,40 @@ describe('ensureQwenMcpHasImcodesEntry', () => {
     });
     expect(p1).toMatchObject({ serverName: IMCODES_MEMORY_MCP_SERVER_NAME, changed: true, degraded: false, safeToAllow: true });
     expect(p2).toMatchObject({ serverName: IMCODES_MEMORY_MCP_SERVER_NAME, changed: false, degraded: false, safeToAllow: true });
+    expect(posixCalls.filter((a) => a[0] === 'mcp' && a[1] === 'add')).toHaveLength(1);
+    expect(posixLine).toContain(`${IMCODES_MEMORY_MCP_POSIX_SHELL} -c `);
+
+    // Bare `imcodes memory mcp` fallback inside `/bin/sh -c` text output must also be recognized without conflicts
+    const barePosixV1 = 'sh -c IMCODES_MCP_PARENT_PID=$PPID exec "$0" "$@" imcodes memory mcp';
+    const barePosixV2Launch = {
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
+      args: ['-c', 'IMCODES_MCP_PARENT_PID=$PPID exec "$0" "$@"', 'imcodes', 'memory', 'mcp'],
+    };
+    const bareCalls: string[][] = [];
+    let bareLine = `imcodes-memory: ${barePosixV1} (stdio) - Connected`;
+    const bareExec = vi.fn(async (_file: string, args: string[]) => {
+      bareCalls.push(args);
+      if (args.join(' ') === 'mcp list') return { stdout: bareLine, stderr: '' };
+      if (args[0] === 'mcp' && args[1] === 'add') {
+        bareLine = `${args[2]}: ${args.slice(3).join(' ')} (stdio) - Connected`;
+        return { stdout: '', stderr: '' };
+      }
+      throw new Error(`unexpected args: ${args.join(' ')}`);
+    });
+    const b1 = await ensureQwenMcpHasImcodesEntry({
+      execFileImpl: bareExec,
+      noticeMarkerPath: join(dir, 'notice-txt-bare'),
+      resolveLaunch: () => barePosixV2Launch,
+    });
+    const b2 = await ensureQwenMcpHasImcodesEntry({
+      execFileImpl: bareExec,
+      noticeMarkerPath: join(dir, 'notice-txt-bare'),
+      resolveLaunch: () => barePosixV2Launch,
+    });
+    expect(b1).toMatchObject({ serverName: IMCODES_MEMORY_MCP_SERVER_NAME, changed: true, degraded: false, safeToAllow: true });
+    expect(b2).toMatchObject({ serverName: IMCODES_MEMORY_MCP_SERVER_NAME, changed: false, degraded: false, safeToAllow: true });
+    expect(bareCalls.filter((a) => a[0] === 'mcp' && a[1] === 'add')).toHaveLength(1);
+    expect(bareLine).toContain(`${IMCODES_MEMORY_MCP_POSIX_SHELL} -c `);
   });
 
   it('merges launch fields in structured Qwen settings.json without losing user fields, and degrades CLI overwrite when extra fields exist without a settings file', async () => {

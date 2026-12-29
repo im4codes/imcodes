@@ -17,6 +17,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDaemonRuntimeManifest } from '../../scripts/daemon-runtime-artifacts.mjs';
 import {
+  IMCODES_MEMORY_MCP_POSIX_SHELL,
   isImcodesMemoryMcpLaunch,
   resolveImcodesMemoryMcpLaunch,
 } from '../../src/agent/providers/getDefaultMcpServers.js';
@@ -320,7 +321,7 @@ describe('legacy_npm_cli_missing migration to user daemon-runtime', () => {
       isBundledRuntime: false,
     });
     expect(spec).toEqual({
-      command: 'sh',
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
       args: ['-c', wrapper, nodePath, entryPath, 'memory', 'mcp'],
     });
     expect(isImcodesMemoryMcpLaunch(spec.command, spec.args)).toBe(true);
@@ -334,7 +335,7 @@ describe('legacy_npm_cli_missing migration to user daemon-runtime', () => {
       existsSync: (p) => p === spacedEntry,
       isBundledRuntime: false,
     })).toEqual({
-      command: 'sh',
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
       args: ['-c', wrapper, spacedNode, spacedEntry, 'memory', 'mcp'],
     });
   });
