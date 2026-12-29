@@ -203,6 +203,7 @@ describe('App shell PC screen capture cross-server sub-session routing & ack', (
   });
 
   afterEach(() => {
+    useSubSessionsState.enableReactiveHydrateShared = false;
     delete (window as Window & { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
     cleanup();
     setupAppShellAfterEach();
@@ -466,6 +467,147 @@ describe('App shell PC screen capture cross-server sub-session routing & ack', (
         { kind: 'subsession', subSessionId: 'sub-comp-1' },
         expect.objectContaining({ accountUserId: 'user-companion-2' }),
       );
+    });
+  });
+
+  it('switches between two independent shared sub-sessions on the same server and same account without stalling on wait_sub', async () => {
+    useSubSessionsState.enableReactiveHydrateShared = true;
+    const shareA = {
+      id: 'share-same-a',
+      serverId: 'srv-shared-same',
+      serverName: 'Same Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      target: { kind: 'subsession' as const, subSessionId: 'sub-same-a' },
+      targetLabel: 'Shared Sub A',
+      parentSessionName: 'deck_same_main',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      statusObservedAt: Date.now(),
+    };
+    const shareB = {
+      id: 'share-same-b',
+      serverId: 'srv-shared-same',
+      serverName: 'Same Shared Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      target: { kind: 'subsession' as const, subSessionId: 'sub-same-b' },
+      targetLabel: 'Shared Sub B',
+      parentSessionName: 'deck_same_main',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      statusObservedAt: Date.now(),
+    };
+
+    discoverSharedEntriesMock.mockResolvedValue([shareA, shareB]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; subSessionId?: string }) => {
+      const subId = target.subSessionId === 'sub-same-b' ? 'sub-same-b' : 'sub-same-a';
+      const shareId = subId === 'sub-same-b' ? 'share-same-b' : 'share-same-a';
+      const title = subId === 'sub-same-b' ? 'Shared Sub B' : 'Shared Sub A';
+      return {
+        server: { id: 'srv-shared-same', name: 'Same Shared Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: { kind: 'subsession', serverId: 'srv-shared-same', subSessionId: subId },
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [shareId],
+          primaryShareId: shareId,
+          authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_same_main', title: 'Same Main', state: 'idle', agentType: 'claude-code-sdk' }],
+        subSessions: [{
+          subSessionId: subId,
+          sessionName: `deck_sub_${subId}`,
+          type: 'claude-code-sdk',
+          title,
+          parentSessionName: 'deck_same_main',
+          state: 'idle',
+        }],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await screen.findByTestId('session-pane-deck_alpha_brain');
+    await waitFor(() => {
+      const latest = syncTargetSessions.mock.calls.at(-1)?.[0] as PcCaptureTargetSession[] | undefined;
+      expect(latest?.some((t) => t.serverId === 'srv-shared-same' && t.sessionName === 'deck_sub_sub-same-a')).toBe(true);
+      expect(latest?.some((t) => t.serverId === 'srv-shared-same' && t.sessionName === 'deck_sub_sub-same-b')).toBe(true);
+    });
+    const synced = syncTargetSessions.mock.calls.at(-1)![0] as PcCaptureTargetSession[];
+    const targetA = synced.find((t) => t.serverId === 'srv-shared-same' && t.sessionName === 'deck_sub_sub-same-a')!;
+    const targetB = synced.find((t) => t.serverId === 'srv-shared-same' && t.sessionName === 'deck_sub_sub-same-b')!;
+
+    // 1. Open and consume independent shared sub-session A first.
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-same-a',
+        kind: 'text',
+        mode: 'send_now',
+        target: targetA,
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Hello A',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('sub-window-pending-capture-sub-same-a')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('sub-window-consume-capture-sub-same-a'));
+    await waitFor(() => {
+      expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'req-same-a', ok: true }));
+    });
+
+    // 2. While still inside shared sub-session A's scope (same server & same account),
+    // deliver to independent shared sub-session B -> must switch via openSharedEntry(B), NOT stall in wait_sub.
+    openSharedEntryMock.mockClear();
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-same-b-1',
+        kind: 'text',
+        mode: 'send_now',
+        target: targetB,
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Hello B',
+      });
+    });
+    await waitFor(() => {
+      expect(openSharedEntryMock).toHaveBeenCalledWith({
+        kind: 'subsession',
+        subSessionId: 'sub-same-b',
+      });
+      expect(screen.getByTestId('sub-window-pending-capture-sub-same-b')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('sub-window-consume-capture-sub-same-b'));
+    await waitFor(() => {
+      expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'req-same-b-1', ok: true }));
+    });
+    const acksForB = ackDelivery.mock.calls.filter(([a]) => a.requestId === 'req-same-b-1');
+    expect(acksForB).toHaveLength(1);
+
+    // 3. Delivering again while B is already open must NOT re-open B's share entry.
+    openSharedEntryMock.mockClear();
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-same-b-2',
+        kind: 'text',
+        mode: 'send_now',
+        target: targetB,
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Hello B again',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('sub-window-pending-capture-sub-same-b')).toBeTruthy();
+    });
+    expect(openSharedEntryMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('sub-window-consume-capture-sub-same-b'));
+    await waitFor(() => {
+      expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'req-same-b-2', ok: true }));
     });
   });
 });

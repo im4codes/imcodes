@@ -565,6 +565,29 @@ export interface CaptureRouteDecision {
   subId?: string;
 }
 
+export function isCaptureSharedTargetCovered(params: {
+  upload: PendingSharedSessionUpload;
+  selectedShareTarget: { kind: string; sessionName?: string; subSessionId?: string } | null | undefined;
+  subSessions: readonly CaptureSubSessionLike[];
+}): boolean {
+  const { upload, selectedShareTarget, subSessions } = params;
+  if (!selectedShareTarget) return true;
+  if (upload.isSub) {
+    if (selectedShareTarget.kind === 'subsession' && (
+      `deck_sub_${selectedShareTarget.subSessionId}` === upload.sessionName
+      || Boolean(upload.subSessionId && selectedShareTarget.subSessionId === upload.subSessionId)
+    )) {
+      return true;
+    }
+    return subSessions.some((item) => (
+      item.sessionName === upload.sessionName
+      || Boolean(upload.subSessionId && item.id === upload.subSessionId)
+    ));
+  }
+  return selectedShareTarget.kind === 'main'
+    && selectedShareTarget.sessionName === upload.sessionName;
+}
+
 export function resolvePendingSharedUploadRoute(params: {
   upload: PendingSharedSessionUpload;
   selectedServerId: string | null;
@@ -580,6 +603,8 @@ export function resolvePendingSharedUploadRoute(params: {
   servers: readonly CaptureServerLike[];
   hasMatchingAggregateTab: boolean;
   hasMatchingSharedEntry?: boolean;
+  /** False when the active shared scope (same server/account) does not cover this target share. */
+  currentSharedTargetCovered?: boolean;
 }): CaptureRouteDecision {
   const { upload } = params;
   if (upload.isTerminal?.()) return { action: 'abort_scope' };
@@ -635,6 +660,15 @@ export function resolvePendingSharedUploadRoute(params: {
     };
   }
 
+  // Same server & account, but active shared scope only covers a different independent share.
+  if (!uploadRelay && params.hasMatchingSharedEntry && params.currentSharedTargetCovered === false) {
+    return {
+      action: 'switch_shared_entry',
+      serverId: upload.serverId,
+      sessionName: upload.sessionName,
+    };
+  }
+
   if (upload.isSub) {
     const sub = params.subSessions.find((item) => (
       item.sessionName === upload.sessionName
@@ -675,6 +709,7 @@ export function executePendingCaptureRoute<TAggTab, TSharedEntry>(params: {
   servers: readonly CaptureServerLike[];
   matchingAggTab: TAggTab | undefined;
   matchingSharedEntry: TSharedEntry | undefined;
+  currentSharedTargetCovered?: boolean;
   hideTaskMode: () => void;
   onSelectAggregateTab: (tab: TAggTab) => void;
   onOpenSharedEntry: (entry: TSharedEntry) => void;
@@ -698,6 +733,7 @@ export function executePendingCaptureRoute<TAggTab, TSharedEntry>(params: {
     servers: params.servers,
     hasMatchingAggregateTab: Boolean(params.matchingAggTab),
     hasMatchingSharedEntry: Boolean(params.matchingSharedEntry),
+    currentSharedTargetCovered: params.currentSharedTargetCovered,
   });
   if (decision.action === 'abort_scope') {
     params.onAbortUpload(params.upload);

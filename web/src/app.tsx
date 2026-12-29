@@ -434,6 +434,7 @@ import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotif
 import { usePcScreenCaptureBridge } from './hooks/usePcScreenCaptureBridge.js';
 import {
   executePendingCaptureRoute,
+  isCaptureSharedTargetCovered,
   matchesPendingCaptureTarget,
   normalizeCaptureRelayOrigin,
   resolveMatchingAuthorizedSharedEntry,
@@ -24085,6 +24086,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const matchingSharedEntry = !targetRelay
         ? resolveMatchingAuthorizedSharedEntry(sharedEntries, pendingSharedUpload, auth?.userId ?? null)
         : undefined;
+      const currentSharedTargetCovered = matchingSharedEntry
+        ? isCaptureSharedTargetCovered({
+            upload: pendingSharedUpload,
+            selectedShareTarget,
+            subSessions,
+          })
+        : true;
       executePendingCaptureRoute({
         upload: pendingSharedUpload,
         launchKey,
@@ -24104,6 +24112,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         servers,
         matchingAggTab,
         matchingSharedEntry,
+        currentSharedTargetCovered,
         hideTaskMode: () => setShowTaskMode(false),
         onSelectAggregateTab: (tab) => selectAggregateTab(tab, { preserveAutoFocusState: true }),
         onOpenSharedEntry: (entry) => { void handleOpenSharedEntry(entry, { source: 'ui' }); },
@@ -24177,6 +24186,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectAggregateTab,
     selectMainSessionTab,
     selectedServerAccountUserId,
+    selectedShareTarget,
     servers,
     sharedEntries,
     showTaskMode,
