@@ -134,7 +134,12 @@ export function materializeWindowsExecutableForConpty(
     }
     return {
       kind: 'cmd',
-      commandLine: [target.executablePath, ...cmd.args].map((arg) => quoteShellArg(arg, platform === 'win32' ? 'win32' : undefined)).join(' '),
+      // cmd.exe treats literal CR/LF as physical command terminators, so flatten multiline
+      // arguments only on the unparsed .cmd/.bat compatibility path (direct exe/npm-shim
+      // argv paths keep exact raw newlines).
+      commandLine: [target.executablePath, ...cmd.args]
+        .map((arg) => quoteShellArg(arg.replace(/[\r\n]+/g, ' '), platform === 'win32' ? 'win32' : undefined))
+        .join(' '),
     };
   }
   return {

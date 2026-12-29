@@ -19,12 +19,62 @@ import {
 import { ShellDriver } from '../../../src/agent/drivers/shell.js';
 import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../../shared/cron-types.js';
 import {
+  FILE_OUTPUT_CONTRACT,
   FILE_OUTPUT_CONTRACT_ID,
   FILE_OUTPUT_MANDATORY_RULE,
   buildFileOutputContract,
 } from '../../../shared/file-output-contract.js';
+import { QUICK_COLLAB_FILE_PATH_RULE } from '../../../shared/quick-collab-agents.js';
 import { buildProcessSessionSystemPrompt } from '../../../shared/transport-runtime-prompts.js';
+import { materializeWindowsExecutableForConpty } from '../../../src/agent/win-launch.js';
 import { quoteShellArg } from '../../../src/util/shell-quote.js';
+
+/** Reverse `quoteShellArg(..., 'win32')` for deterministic cross-platform argv assertions. */
+function parseWin32QuotedCommandLine(commandLine: string): string[] {
+  const args: string[] = [];
+  let i = 0;
+  while (i < commandLine.length) {
+    while (i < commandLine.length && commandLine[i] === ' ') i += 1;
+    if (i >= commandLine.length) break;
+    expect(commandLine[i]).toBe('"');
+    i += 1;
+    let current = '';
+    while (i < commandLine.length) {
+      if (commandLine[i] === '\\') {
+        let backslashes = 0;
+        while (commandLine[i] === '\\') {
+          backslashes += 1;
+          i += 1;
+        }
+        if (commandLine[i] === '"') {
+          current += '\\'.repeat(Math.floor(backslashes / 2));
+          if (backslashes % 2 === 1) {
+            current += '"';
+            i += 1;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        current += '\\'.repeat(backslashes);
+        continue;
+      }
+      if (commandLine[i] === '"') {
+        i += 1;
+        break;
+      }
+      if (commandLine[i] === '%' && commandLine[i + 1] === '%') {
+        current += '%';
+        i += 2;
+        continue;
+      }
+      current += commandLine[i]!;
+      i += 1;
+    }
+    args.push(current);
+  }
+  return args;
+}
 
 // ── Claude Code ───────────────────────────────────────────────────────────────
 
@@ -59,25 +109,53 @@ describe('ClaudeCodeDriver', () => {
     expect(launchCmd).toContain(expectedFlag);
     expect(resumeCmd).toContain(expectedFlag);
 
-    // Real POSIX sh parsing must recover the exact prompt byte-for-byte with zero expansion/splitting.
-    const flagIndex = launchCmd.indexOf('--append-system-prompt ');
-    const quotedArg = launchCmd.slice(flagIndex + '--append-system-prompt '.length);
-    const parsed = spawnSync('/bin/sh', ['-c', `printf '%s' ${quotedArg}`], { encoding: 'utf8' });
-    expect(parsed.status).toBe(0);
-    expect(parsed.stdout).toBe(prompt);
-    expect(parsed.stdout).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
-    expect(parsed.stdout).toContain(FILE_OUTPUT_CONTRACT_ID);
-    expect(parsed.stdout).toContain(buildFileOutputContract());
-    expect(parsed.stdout).toContain(FILE_OUTPUT_MANDATORY_RULE);
+    // Real POSIX sh parsing runs only on POSIX hosts (Windows ConPTY CI has no /bin/sh).
+    if (process.platform !== 'win32') {
+      const flagIndex = launchCmd.indexOf('--append-system-prompt ');
+      const quotedArg = launchCmd.slice(flagIndex + '--append-system-prompt '.length);
+      const parsed = spawnSync('/bin/sh', ['-c', `printf '%s' ${quotedArg}`], { encoding: 'utf8' });
+      expect(parsed.status).toBe(0);
+      expect(parsed.stdout).toBe(prompt);
+      expect(parsed.stdout).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+      expect(parsed.stdout).toContain(FILE_OUTPUT_CONTRACT_ID);
+      expect(parsed.stdout).toContain(buildFileOutputContract());
+      expect(parsed.stdout).toContain(FILE_OUTPUT_MANDATORY_RULE);
+      expect(parsed.stdout).toContain(QUICK_COLLAB_FILE_PATH_RULE);
+    }
 
-    // Windows WinLaunchSpec passes raw arg array entries; win32 PTY command stays single-line.
-    for (const spec of [
-      driver.buildWinLaunchSpec('deck_proj_brain', { fresh: true }),
-      driver.buildWinResumeSpec('deck_proj_brain', { ccSessionId: 'cc-1' }),
+    // Windows WinLaunchSpec keeps exact raw multiline args for direct exe / npm shim paths,
+    // while unparsed .cmd/.bat wrapper materialization produces a single physical cmd.exe line
+    // across primary, fallback, and resume specs.
+    const defaultLaunchSpec = driver.buildWinLaunchSpec('deck_proj_brain');
+    const resumeSpec = driver.buildWinResumeSpec('deck_proj_brain', { ccSessionId: 'cc-1' });
+    const singleLinePrompt = prompt.replace(/[\r\n]+/g, ' ');
+    for (const cmdSpec of [
+      defaultLaunchSpec.primary,
+      defaultLaunchSpec.fallback!,
+      resumeSpec.primary,
     ]) {
-      const idx = spec.primary.args.indexOf('--append-system-prompt');
+      expect(cmdSpec).toBeTruthy();
+      const idx = cmdSpec.args.indexOf('--append-system-prompt');
       expect(idx).toBeGreaterThanOrEqual(0);
-      expect(spec.primary.args[idx + 1]).toBe(prompt);
+      expect(cmdSpec.args[idx + 1]).toBe(prompt);
+
+      const cmdWrapped = materializeWindowsExecutableForConpty(
+        cmdSpec,
+        { kind: 'cmd', executablePath: 'C:\\tools\\claude-wrapper.cmd' },
+        'win32',
+      );
+      expect(cmdWrapped.kind).toBe('cmd');
+      if (cmdWrapped.kind === 'cmd') {
+        expect(cmdWrapped.commandLine).not.toMatch(/[\r\n]/);
+        const echoed = parseWin32QuotedCommandLine(cmdWrapped.commandLine);
+        const echoedIdx = echoed.indexOf('--append-system-prompt');
+        expect(echoedIdx).toBeGreaterThanOrEqual(0);
+        expect(echoed[echoedIdx + 1]).toBe(singleLinePrompt);
+        expect(echoed[echoedIdx + 1]).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+        expect(echoed[echoedIdx + 1]).toContain(FILE_OUTPUT_MANDATORY_RULE);
+        expect(echoed[echoedIdx + 1]).toContain(QUICK_COLLAB_FILE_PATH_RULE);
+        expect(JSON.parse(echoed[echoedIdx + 1]!.match(/\{"contractId":"file_output_v1".*\}/)?.[0] ?? '')).toEqual(FILE_OUTPUT_CONTRACT);
+      }
     }
     const winLaunchCmd = driver.buildLaunchCommand('deck_proj_brain', { fresh: true, platform: 'win32' });
     expect(winLaunchCmd).not.toMatch(/[\r\n]/);
@@ -232,6 +310,9 @@ describe('ClaudeCodeDriver', () => {
           const idx = argv.indexOf('--model');
           expect(idx).toBeGreaterThanOrEqual(0);
           expect(argv[idx + 1]).toBe(trickyModel);
+          const spIdx = argv.indexOf('--append-system-prompt');
+          expect(spIdx).toBeGreaterThanOrEqual(0);
+          expect(argv[spIdx + 1]).toBe(buildProcessSessionSystemPrompt());
         }
       }
     } finally {
@@ -362,29 +443,49 @@ describe('CodexDriver', () => {
     expect(launchCmd).toContain(`-c ${expected}`);
     expect(resumeCmd).toContain(`-c ${expected}`);
 
-    // Real POSIX sh parsing must recover exact TOML assignment; decoding the TOML basic string recovers exact prompt.
-    const prefix = '-c ';
-    const endMarker = ' -s danger-full-access';
-    const startIdx = launchCmd.indexOf(prefix);
-    const endIdx = launchCmd.indexOf(endMarker, startIdx);
-    const quotedArg = launchCmd.slice(startIdx + prefix.length, endIdx);
-    const parsed = spawnSync('/bin/sh', ['-c', `printf '%s' ${quotedArg}`], { encoding: 'utf8' });
-    expect(parsed.status).toBe(0);
-    expect(parsed.stdout).toBe(override);
-    expect(parsed.stdout.startsWith('developer_instructions="')).toBe(true);
-    const tomlDecoded = JSON.parse(parsed.stdout.slice('developer_instructions='.length)) as string;
-    expect(tomlDecoded).toBe(prompt);
-    expect(tomlDecoded).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
-    expect(tomlDecoded).toContain(FILE_OUTPUT_CONTRACT_ID);
-    expect(tomlDecoded).toContain(buildFileOutputContract());
-    expect(tomlDecoded).toContain(FILE_OUTPUT_MANDATORY_RULE);
+    // Real POSIX sh parsing runs only on POSIX hosts (Windows ConPTY CI has no /bin/sh).
+    if (process.platform !== 'win32') {
+      const prefix = '-c ';
+      const endMarker = ' -s danger-full-access';
+      const startIdx = launchCmd.indexOf(prefix);
+      const endIdx = launchCmd.indexOf(endMarker, startIdx);
+      const quotedArg = launchCmd.slice(startIdx + prefix.length, endIdx);
+      const parsed = spawnSync('/bin/sh', ['-c', `printf '%s' ${quotedArg}`], { encoding: 'utf8' });
+      expect(parsed.status).toBe(0);
+      expect(parsed.stdout).toBe(override);
+      expect(parsed.stdout.startsWith('developer_instructions="')).toBe(true);
+      const tomlDecoded = JSON.parse(parsed.stdout.slice('developer_instructions='.length)) as string;
+      expect(tomlDecoded).toBe(prompt);
+      expect(tomlDecoded).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+      expect(tomlDecoded).toContain(FILE_OUTPUT_CONTRACT_ID);
+      expect(tomlDecoded).toContain(buildFileOutputContract());
+      expect(tomlDecoded).toContain(FILE_OUTPUT_MANDATORY_RULE);
+      expect(tomlDecoded).toContain(QUICK_COLLAB_FILE_PATH_RULE);
+    }
 
-    // Windows WinLaunchSpec passes raw arg array entries; win32 PTY command stays single-line.
-    for (const spec of [
-      driver.buildWinLaunchSpec('deck_proj_w1', { fresh: true }),
-      driver.buildWinResumeSpec('deck_proj_w1', { codexSessionId: 'codex-1' }),
+    // Windows WinLaunchSpec passes raw arg array entries; unparsed .cmd/.bat wrapper stays single-line
+    // and preserves the exact TOML-encoded multiline prompt across primary, fallback, and resume.
+    const defaultLaunchSpec = driver.buildWinLaunchSpec('deck_proj_w1');
+    const resumeSpec = driver.buildWinResumeSpec('deck_proj_w1', { codexSessionId: 'codex-1' });
+    for (const cmdSpec of [
+      defaultLaunchSpec.primary,
+      defaultLaunchSpec.fallback!,
+      resumeSpec.primary,
     ]) {
-      expect(spec.primary.args).toContain(override);
+      expect(cmdSpec.args).toContain(override);
+      const cmdWrapped = materializeWindowsExecutableForConpty(
+        cmdSpec,
+        { kind: 'cmd', executablePath: 'C:\\tools\\codex-wrapper.cmd' },
+        'win32',
+      );
+      expect(cmdWrapped.kind).toBe('cmd');
+      if (cmdWrapped.kind === 'cmd') {
+        expect(cmdWrapped.commandLine).not.toMatch(/[\r\n]/);
+        const echoed = parseWin32QuotedCommandLine(cmdWrapped.commandLine);
+        const echoedOverride = echoed.find((entry) => entry.startsWith('developer_instructions='));
+        expect(echoedOverride).toBe(override);
+        expect(JSON.parse(echoedOverride!.slice('developer_instructions='.length))).toBe(prompt);
+      }
     }
     const winLaunchCmd = driver.buildLaunchCommand('deck_proj_w1', { fresh: true, platform: 'win32' });
     expect(winLaunchCmd).not.toMatch(/[\r\n]/);

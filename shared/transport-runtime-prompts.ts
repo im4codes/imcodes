@@ -43,6 +43,7 @@ import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { VERIFICATION_MACHINE_MCP_TOOLS } from './verification-machine.js';
 import { normalizeStrictUiLocaleTag } from './ui-locale.js';
 import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from './cron-types.js';
+import { QUICK_COLLAB_FILE_PATH_RULE } from './quick-collab-agents.js';
 import {
   FILE_OUTPUT_CONTRACT_ID,
   FILE_OUTPUT_MANDATORY_RULE,
@@ -145,5 +146,6 @@ export function buildProcessSessionSystemPrompt(): string {
     CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
     buildFileOutputContract(),
     FILE_OUTPUT_MANDATORY_RULE,
+    QUICK_COLLAB_FILE_PATH_RULE,
   ].join('\n');
 }

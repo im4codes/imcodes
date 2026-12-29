@@ -9,6 +9,7 @@ import { clearAllResend, drainResend, enqueueResend } from '../../src/daemon/tra
 import { deliverTransportResendEntry } from '../../src/agent/transport-resend-delivery.js';
 import {
   QUICK_COLLAB_ERRORS,
+  QUICK_COLLAB_FILE_PATH_RULE,
   QUICK_COLLAB_GROUP_CONTRACT_ID,
   QUICK_COLLAB_INBOUND_CLOSE_TAG,
   QUICK_COLLAB_INBOUND_OPEN_TAG,
@@ -39,7 +40,8 @@ import {
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '../../shared/chat-message-origin.js';
 import { compileAgentContextArtifact } from '../../src/agent/transport-runtime-assembly.js';
 import { MEMORY_MCP_TOOL_CONTRACTS } from '../../shared/memory-mcp-contracts.js';
-import { isEligibleCollabTargetSession } from '../../shared/cross-server-collab.js';
+import { isEligibleCollabTargetSession, scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
+import { buildProcessSessionSystemPrompt } from '../../shared/transport-runtime-prompts.js';
 import { MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import {
   QuickCollabClientError,
@@ -1083,9 +1085,19 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(sysContract).toContain(`[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`);
     expect(sysContract).toContain('closeThread=true');
     expect(sysContract).toContain(QUICK_COLLAB_INBOUND_OPEN_TAG);
+    expect(sysContract).toContain(QUICK_COLLAB_FILE_PATH_RULE);
     expect(sysContract).toContain('#N:(/absolute/full/path)');
+    expect(sysContract).toContain('files[]');
     expect(sysContract).toContain('[display name](/absolute/full/path)');
-    expect(sysContract).toContain('NEVER send bare filenames or relative paths');
+    expect(sysContract).toContain('NEVER use bare filenames or relative paths');
+    // Process-based CLI sessions receive the exact same quick-collab file-path rule.
+    expect(buildProcessSessionSystemPrompt()).toContain(QUICK_COLLAB_FILE_PATH_RULE);
+    // Causal mirror-scanner verification: Markdown link alone produces 0 attachments, while
+    // the auto-mirrored #N:(/absolute/full/path) tag instructed by QUICK_COLLAB_FILE_PATH_RULE produces 1.
+    expect(scanTaggedAttachmentReferences('[report.png](/tmp/report.png)').refs).toHaveLength(0);
+    const taggedScan = scanTaggedAttachmentReferences('#1:(/tmp/report.png) [report.png](/tmp/report.png)');
+    expect(taggedScan.refs).toHaveLength(1);
+    expect(taggedScan.refs[0]?.rawPath).toBe('/tmp/report.png');
 
     // Wakeup mention parser: matches host & peer, ignores self & @@, NEVER expands @all inside peer replies
     const roster = [
