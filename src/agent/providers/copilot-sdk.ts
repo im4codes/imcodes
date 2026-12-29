@@ -224,6 +224,8 @@ interface CopilotSessionState {
   sessionSystemTextPending?: string;
   /** Set when client swap committed during auth refresh and session must rebind on next send. */
   needsRebindAfterAuthRefresh?: boolean;
+  /** Bumped synchronously on cancel/end/detach so sends awaiting refresh/rebind abort instead of sending late. */
+  cancelGeneration?: number;
   pendingApprovals: Map<string, PendingApproval>;
   unsubscribes: Array<() => void>;
 }
@@ -897,7 +899,28 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     this.detachSessionState(state);
   }
 
+  private static readonly AUTH_REFRESH_WAIT_MS = 15_000;
+  private awaitWithTimeout<T>(promise: Promise<T>, label: string, timeoutMs = CopilotSdkProvider.AUTH_REFRESH_WAIT_MS): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      promise.finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(this.makeError(
+            PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            `Copilot ${label} timed out after ${timeoutMs}ms`,
+            true,
+          ));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  }
+
   private detachSessionState(state: CopilotSessionState): void {
+    state.cancelGeneration = (state.cancelGeneration ?? 0) + 1;
     state.resolveDetached();
     this.settleActiveTurnReady(state, false);
     this.questions.release(state.routeId);
@@ -1018,6 +1041,16 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     if (!state) {
       throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, `Unknown Copilot session: ${sessionId}`, false);
     }
+    const startRouteEpoch = this.getRouteEpoch(state.routeId);
+    const startCancelGen = state.cancelGeneration ?? 0;
+    const assertSendStillValid = (): void => {
+      if (this.sessions.get(state.routeId) !== state || this.getRouteEpoch(state.routeId) !== startRouteEpoch) {
+        throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, `Copilot session detached: ${sessionId}`, false);
+      }
+      if ((state.cancelGeneration ?? 0) !== startCancelGen || state.cancelRequested) {
+        throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'Copilot send cancelled during auth refresh', true);
+      }
+    };
     if (state.cancelSettlement) {
       await state.cancelSettlement;
     }
@@ -1025,23 +1058,31 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Copilot session is already busy', true);
     }
     if (this.authRefreshInFlight) {
-      await this.authRefreshInFlight.catch(() => {});
+      await this.awaitWithTimeout(this.authRefreshInFlight, 'auth refresh wait');
+      assertSendStillValid();
     }
     if (this.pendingAuthRefresh && !this.hasAnyBusySession()) {
-      await this.refreshAuthAfterLogin().catch((err) => {
+      try {
+        await this.awaitWithTimeout(this.refreshAuthAfterLogin(), 'deferred auth refresh');
+      } catch (err) {
         logger.debug({ provider: this.id, err }, 'Copilot deferred auth refresh failed before send');
-      });
+      }
+      assertSendStillValid();
     }
     if (state.busy) {
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Copilot session is already busy', true);
     }
     if (state.needsRebindAfterAuthRefresh) {
-      await this.replaceSession(
-        state,
-        state.sessionId,
-        state.sessionSettings,
-        this.getRouteEpoch(state.routeId),
+      await this.awaitWithTimeout(
+        this.replaceSession(
+          state,
+          state.sessionId,
+          state.sessionSettings,
+          this.getRouteEpoch(state.routeId),
+        ),
+        'session rebind',
       );
+      assertSendStillValid();
       state.needsRebindAfterAuthRefresh = false;
     }
     const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
@@ -1295,6 +1336,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   async cancel(sessionId: string): Promise<void> {
     const state = this.getSessionState(sessionId);
     if (!state) return;
+    state.cancelGeneration = (state.cancelGeneration ?? 0) + 1;
+    state.cancelRequested = true;
     if (state.cancelSettlement) return state.cancelSettlement;
     const wasCompact = state.operation === 'compact';
     const settlement = (async () => {

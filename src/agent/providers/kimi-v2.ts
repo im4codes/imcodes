@@ -940,7 +940,7 @@ export class KimiV2Provider implements TransportProvider {
       return;
     }
     void this.recycleEntryForAuth(entry).catch((err) => {
-      logger.warn({ provider: this.id, routeKey: entry.routeKey, err }, 'KimiV2 deferred auth recycle failed');
+      logger.warn({ provider: this.id, generation: entry.generation, err }, 'KimiV2 deferred auth recycle failed');
     });
   }
 

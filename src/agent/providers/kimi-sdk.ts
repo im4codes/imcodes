@@ -2059,6 +2059,7 @@ export class KimiSdkProvider implements TransportProvider {
     } else if ((prevSize > 0 || (restarted && wasReactive)) && nextSize === 0) {
       if (this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
+        this.maybeDrainPendingAuthRecycle(state.routeId, state);
       }
     }
   }
@@ -2654,6 +2655,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (!row.content?.trim()) {
       if (!state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
+        this.maybeDrainPendingAuthRecycle(state.routeId, state);
       }
       return;
     }
@@ -3076,6 +3078,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (state.incognito && state.disposed) {
       throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, 'Incognito session has been terminated; start a fresh session.', false);
     }
+    this.maybeDrainPendingAuthRecycle(sessionId, state);
     if (!this.usesIsolatedTransport(state)) {
       if (this.sharedRecycleInFlight) {
         await this.sharedRecycleInFlight.catch(() => {});
@@ -4455,8 +4458,8 @@ export class KimiSdkProvider implements TransportProvider {
     if (options?.emitError !== false && !this.supportsSystemPromptMetaForState(state)) {
       state.sessionSystemTextInjected = undefined;
     }
-    this.maybeDrainPendingAuthRecycle(state.routeId, state);
     this.cancelPendingApprovals(sessionId);
+    this.maybeDrainPendingAuthRecycle(state.routeId, state);
     state.lastStatusSignature = null;
     this.clearStatus(sessionId, state);
     run?.complete();
@@ -4879,7 +4882,18 @@ export class KimiSdkProvider implements TransportProvider {
           }
         }
         if (state.incognito && (!state.loaded || rpcTimedOut) && this.sessions.get(sessionId) === state) {
-          await this.disposeIsolatedSession(state);
+          const isInitialAuthFailure = !state.hasSuccessfulTurn
+            && !rpcTimedOut
+            && this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.AUTH_FAILED;
+          if (isInitialAuthFailure) {
+            // Preserve the route and sourceHome on pre-login AUTH_FAILED so the
+            // user can log in and retry on the same session without hitting
+            // SESSION_NOT_FOUND. Crashes, timeouts, and explicit stops still
+            // permanently dispose the incognito session.
+            await this.recycleUnsucceededIncognitoTransport(state);
+          } else {
+            await this.disposeIsolatedSession(state);
+          }
         }
         throw err;
       } finally {

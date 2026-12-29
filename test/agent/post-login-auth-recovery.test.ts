@@ -16,6 +16,7 @@ import { PiProvider } from '../../src/agent/providers/pi.js';
 import { DeepseekHarnessProvider } from '../../src/agent/providers/deepseek-harness.js';
 import { OpenClawProvider } from '../../src/agent/providers/openclaw.js';
 import { defaultOnAuthSucceeded } from '../../src/daemon/provider-auth-manager.js';
+import logger from '../../src/util/logger.js';
 import * as providerRegistry from '../../src/agent/provider-registry.js';
 import * as sessionManager from '../../src/agent/session-manager.js';
 import {
@@ -796,5 +797,329 @@ describe('post-login auth recovery', () => {
     museInternals.sessions.set('m1', { inFlight: true });
     await muse.refreshAuthAfterLogin();
     expect(museInternals.pendingAuthRefresh).toBe(true);
+  });
+
+  it('AGY initial AUTH_FAILED preserves incognito route for retry and drains pendingAuthRecycle on background task completion & failTurn order', async () => {
+    const agy = new KimiSdkProvider({ ...CODEBUDDY_CN_PROFILE, id: AGY_SDK_PROVIDER_ID, perSessionTransport: true });
+    const internals = agy as unknown as {
+      config: Record<string, unknown> | null;
+      sessions: Map<string, Record<string, unknown>>;
+      ensureSessionReady: (sid: string, state: Record<string, unknown>) => Promise<void>;
+      createFreshAcpSession: (sid: string, state: Record<string, unknown>, conn: Record<string, unknown>) => Promise<void>;
+      connectionForState: (state: Record<string, unknown>) => Record<string, unknown> | null;
+      teardownIsolatedTransportSlot: (transport: Record<string, unknown>) => Promise<void>;
+      syncAgyStatusAfterTurn: (sid: string, state: Record<string, unknown>) => boolean;
+      maybeDrainPendingAuthRecycle: (rid: string, state: Record<string, unknown>) => void;
+      cancelPendingApprovals: (sid: string) => void;
+      failTurn: (sid: string, state: Record<string, unknown>, err: unknown, opts?: Record<string, unknown>) => void;
+      disposeIsolatedSession: (state: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<void>;
+    };
+    internals.config = {};
+    const teardownSpy = vi.spyOn(internals, 'teardownIsolatedTransportSlot').mockResolvedValue(undefined);
+    const disposeSpy = vi.spyOn(internals, 'disposeIsolatedSession').mockResolvedValue(undefined);
+    vi.spyOn(internals, 'connectionForState').mockReturnValue({});
+    vi.spyOn(internals, 'createFreshAcpSession').mockRejectedValueOnce({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      message: '401 Unauthorized',
+      recoverable: false,
+    });
+    const incogState: Record<string, unknown> = {
+      routeId: 'agy-incog-init',
+      cwd: '/tmp',
+      incognito: true,
+      disposed: false,
+      hasSuccessfulTurn: false,
+      loaded: false,
+      promptInFlight: false,
+      replaying: false,
+      acpSessionId: undefined,
+      pendingAuthRecycle: false,
+      agyBackgroundTasks: new Map(),
+      isolatedTransport: {
+        child: { killed: false, exitCode: null },
+        connection: {},
+        initPromise: null,
+        sessionListSupported: false,
+        systemPromptMetaAppendSupported: false,
+        stderrTail: '',
+        stderrTruncated: false,
+        sourceHome: '/scoped/agy-home',
+      },
+    };
+    internals.sessions.set('agy-incog-init', incogState);
+
+    await expect(internals.ensureSessionReady('agy-incog-init', incogState)).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+    });
+    expect(incogState.disposed).toBe(false);
+    expect(incogState.acpSessionId).toBeUndefined();
+    expect((incogState.isolatedTransport as { sourceHome: string }).sourceHome).toBe('/scoped/agy-home');
+    expect(disposeSpy).not.toHaveBeenCalled();
+    expect(teardownSpy).toHaveBeenCalledTimes(1);
+
+    // failTurn must cancel pending approvals BEFORE calling maybeDrainPendingAuthRecycle.
+    const order: string[] = [];
+    vi.spyOn(internals, 'cancelPendingApprovals').mockImplementation(() => { order.push('cancelApprovals'); });
+    vi.spyOn(internals, 'maybeDrainPendingAuthRecycle').mockImplementation(() => { order.push('drainRecycle'); });
+    incogState.openTools = new Map();
+    incogState.toolCalls = new Map();
+    incogState.emittedToolSignatures = new Map();
+    incogState.pendingApprovals = new Map();
+    incogState.promptInFlight = true;
+    incogState.promptGeneration = 1;
+    (internals.failTurn as unknown as (sid: string, st: Record<string, unknown>, gen: number, err: unknown, opts?: Record<string, unknown>) => void)(
+      'agy-incog-init',
+      incogState,
+      1,
+      new Error('boom'),
+      { emitError: false },
+    );
+    expect(order).toEqual(['cancelApprovals', 'drainRecycle']);
+  });
+
+  it('CopilotSdkProvider bounds authRefreshInFlight waits and aborts sends cancelled during refresh or rebind', async () => {
+    const provider = new CopilotSdkProvider();
+    const internals = provider as unknown as {
+      sessions: Map<string, Record<string, unknown>>;
+      authRefreshInFlight: Promise<void> | null;
+      pendingAuthRefresh: boolean;
+      replaceSession: (...args: unknown[]) => Promise<void>;
+    };
+    const oldSend = vi.fn(async () => {});
+    const oldAbort = vi.fn(async () => {});
+    const state: Record<string, unknown> = {
+      routeId: 'cp-cxl',
+      sessionId: 'cp-sid',
+      busy: false,
+      operation: 'idle',
+      cancelRequested: false,
+      cancelErrorEmitted: false,
+      cancelSettlement: null,
+      cancelGeneration: 0,
+      needsRebindAfterAuthRefresh: false,
+      pendingApprovals: new Map(),
+      rotationInProgress: false,
+      unsubscribes: [],
+      activeNotificationAdmissions: new Map(),
+      session: { send: oldSend, abort: oldAbort },
+    };
+    internals.sessions.set('cp-cxl', state);
+
+    // 1) Cancel during authRefreshInFlight -> send rejects CANCELLED, zero calls to session.send.
+    let resolveRefresh!: () => void;
+    internals.authRefreshInFlight = new Promise<void>((res) => { resolveRefresh = res; });
+    const sendP = provider.send('cp-cxl', 'hello');
+    await provider.cancel('cp-cxl');
+    resolveRefresh();
+    await expect(sendP).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CANCELLED });
+    expect(oldSend).not.toHaveBeenCalled();
+
+    // 2) Cancel during rebind (replaceSession) -> send rejects CANCELLED, zero calls to session.send.
+    internals.authRefreshInFlight = null;
+    state.cancelRequested = false;
+    state.cancelErrorEmitted = false;
+    state.needsRebindAfterAuthRefresh = true;
+    let resolveRebind!: () => void;
+    vi.spyOn(internals, 'replaceSession').mockImplementationOnce(() => new Promise<void>((res) => { resolveRebind = res; }));
+    const sendRebindP = provider.send('cp-cxl', 'hello again');
+    await provider.cancel('cp-cxl');
+    resolveRebind();
+    await expect(sendRebindP).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.CANCELLED });
+    expect(oldSend).not.toHaveBeenCalled();
+    expect(state.needsRebindAfterAuthRefresh).toBe(true);
+
+    // 3) Hanging authRefreshInFlight times out boundedly instead of hanging forever.
+    vi.useFakeTimers();
+    try {
+      state.cancelRequested = false;
+      state.cancelErrorEmitted = false;
+      state.needsRebindAfterAuthRefresh = false;
+      internals.authRefreshInFlight = new Promise<void>(() => {});
+      const timeoutP = provider.send('cp-cxl', 'bounded');
+      const assertion = expect(timeoutP).rejects.toThrow(/timed out after 15000ms/i);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await assertion;
+      expect(oldSend).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      internals.authRefreshInFlight = null;
+    }
+  });
+
+  it('MuseCodeSdkProvider invalidates old handles before close(), preserves MCP/onApproval on rebind, clears stale session on reconnect failure, and excludes "not exist" from AUTH_FAILED', async () => {
+    const muse = new MuseCodeSdkProvider();
+    const internals = muse as unknown as {
+      config: Record<string, unknown> | null;
+      client: Record<string, unknown> | null;
+      sessionMcpScope: { run: (cfg: unknown, name: string, op: () => Promise<unknown>) => Promise<unknown> } | null;
+      pendingAuthRefresh: boolean;
+      sessions: Map<string, Record<string, unknown>>;
+      connect: (cfg: Record<string, unknown>) => Promise<void>;
+    };
+    const oldSendUserTurn = vi.fn(async () => ({ turnId: 't1' }));
+    let resolveClose!: () => void;
+    const oldClose = vi.fn(() => new Promise<void>((res) => { resolveClose = res; }));
+    const onApproval = vi.fn();
+    const scopeRun = vi.fn(async (_cfg: unknown, _name: string, op: () => Promise<unknown>) => op());
+    const resumeSession = vi.fn(async () => ({
+      sessionId: 'muse-sid-1',
+      onApproval,
+      sendUserTurn: vi.fn(async () => ({ turnId: 't2' })),
+    }));
+    internals.config = {};
+    internals.client = { close: oldClose, resumeSession };
+    internals.sessionMcpScope = { run: scopeRun };
+    const state: Record<string, unknown> = {
+      routeId: 'm-route',
+      cwd: '/tmp',
+      museSessionId: 'muse-sid-1',
+      session: { sessionId: 'muse-sid-1', sendUserTurn: oldSendUserTurn, onApproval: vi.fn() },
+      inFlight: false,
+      cancelled: false,
+      currentMessageId: null,
+      currentText: '',
+      pendingApprovals: new Map(),
+      toolCalls: new Map(),
+      autoApprovePermissions: false,
+    };
+    internals.sessions.set('m-route', state);
+
+    // Connect fails -> old handle MUST be invalidated before close() and stay undefined after failure.
+    const connectSpy = vi.spyOn(internals, 'connect').mockRejectedValueOnce(new Error('connect failed'));
+    const failRefreshP = muse.refreshAuthAfterLogin();
+    // Concurrent send while prevClient.close() is pending MUST NOT call oldSendUserTurn!
+    const concurrentSendP = muse.send('m-route', 'hi');
+    expect(oldSendUserTurn).not.toHaveBeenCalled();
+    resolveClose();
+    await expect(failRefreshP).rejects.toThrow('connect failed');
+    await expect(concurrentSendP).rejects.toThrow('connect failed');
+    expect(oldSendUserTurn).not.toHaveBeenCalled();
+    expect(state.session).toBeUndefined();
+    expect(state.museSessionId).toBe('muse-sid-1');
+    expect(internals.pendingAuthRefresh).toBe(true);
+
+    // Reconnect succeeds -> resumeSession runs through withSessionMcp AND wires onApproval.
+    connectSpy.mockImplementationOnce(async () => {
+      internals.client = { close: vi.fn(async () => {}), resumeSession };
+      internals.sessionMcpScope = { run: scopeRun };
+    });
+    await muse.refreshAuthAfterLogin();
+    expect(scopeRun).toHaveBeenCalledTimes(1);
+    expect(onApproval).toHaveBeenCalledTimes(1);
+    expect(state.needsRebindAfterAuthRefresh).toBe(false);
+
+    // send() catch: "file does not exist" -> PROVIDER_ERROR, "not logged in" -> AUTH_FAILED.
+    const resumedSession = state.session as { sendUserTurn: ReturnType<typeof vi.fn> };
+    resumedSession.sendUserTurn.mockRejectedValueOnce(new Error('file does not exist'));
+    await expect(muse.send('m-route', 'x')).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.PROVIDER_ERROR });
+    resumedSession.sendUserTurn.mockRejectedValueOnce(new Error('not logged in'));
+    await expect(muse.send('m-route', 'y')).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.AUTH_FAILED });
+  });
+
+  it('DeepseekHarnessProvider and PiProvider defer refresh during ensureChild and DeepSeek detachChild rejects readyPromise', async () => {
+    // DeepSeek: admissionInFlight blocks refresh during ensureChild, and detachChild rejects readyPromise.
+    const dsh = new DeepseekHarnessProvider();
+    const dshInternals = dsh as unknown as {
+      sessions: Map<string, Record<string, unknown>>;
+      ensureChild: (state: Record<string, unknown>) => Promise<void>;
+      stopChild: (state: Record<string, unknown>) => Promise<void>;
+      detachChild: (state: Record<string, unknown>) => void;
+    };
+    const dshStop = vi.spyOn(dshInternals, 'stopChild').mockResolvedValue(undefined);
+    let resolveDshStart!: () => void;
+    vi.spyOn(dshInternals, 'ensureChild').mockImplementationOnce(() => new Promise<void>((res) => { resolveDshStart = res; }));
+    const dshState: Record<string, unknown> = {
+      routeId: 'dsh-adm',
+      turnActive: false,
+      turnGeneration: 0,
+      compacting: false,
+      child: { stdin: { destroyed: false, write: () => true } },
+      disposed: false,
+      toolNames: new Map(),
+      committedSegments: [],
+    };
+    dshInternals.sessions.set('dsh-adm', dshState);
+    const dshSendP = dsh.send('dsh-adm', 'hello');
+    await dsh.refreshAuthAfterLogin();
+    expect(dshStop).not.toHaveBeenCalled();
+    expect(dshState.pendingAuthRecycle).toBe(true);
+    resolveDshStart();
+    await dshSendP;
+
+    // DeepSeek detachChild must reject a pending readyPromise waiter.
+    let rejectWaiter!: (err: Error) => void;
+    const readyP = new Promise<void>((_res, rej) => { rejectWaiter = rej; });
+    const detachState: Record<string, unknown> = {
+      child: {},
+      readyPromise: readyP,
+      readySettled: false,
+      rejectReady: rejectWaiter,
+      resolveReady: vi.fn(),
+      reader: { close: vi.fn() },
+    };
+    dshInternals.detachChild(detachState);
+    await expect(readyP).rejects.toThrow(/detached/i);
+
+    // Pi: admissionInFlight blocks refresh during ensureChild (GET_STATE).
+    const pi = new PiProvider();
+    const piInternals = pi as unknown as {
+      sessions: Map<string, Record<string, unknown>>;
+      ensureChild: (state: Record<string, unknown>) => Promise<void>;
+      stopChild: (state: Record<string, unknown>) => Promise<void>;
+      request: (state: Record<string, unknown>, cmd: unknown) => Promise<{ success: boolean; data?: unknown }>;
+    };
+    const piStop = vi.spyOn(piInternals, 'stopChild').mockResolvedValue(undefined);
+    let resolvePiStart!: () => void;
+    let piFirstStart = true;
+    vi.spyOn(piInternals, 'ensureChild').mockImplementation(() => {
+      if (piFirstStart) {
+        piFirstStart = false;
+        return new Promise<void>((res) => { resolvePiStart = res; });
+      }
+      return Promise.resolve();
+    });
+    vi.spyOn(piInternals, 'request').mockResolvedValue({ success: true, data: { disposition: 'handled' } });
+    const piState: Record<string, unknown> = {
+      routeId: 'pi-adm',
+      piSessionId: 'pi-sid-1',
+      incognito: false,
+      turnActive: false,
+      turnGeneration: 0,
+      compacting: false,
+      child: {},
+      disposed: false,
+      pending: new Map(),
+      toolNames: new Map(),
+      lastStatusSignature: null,
+    };
+    piInternals.sessions.set('pi-adm', piState);
+    const piSendP = pi.send('pi-adm', 'hello');
+    await pi.refreshAuthAfterLogin();
+    expect(piStop).not.toHaveBeenCalled();
+    expect(piState.pendingAuthRecycle).toBe(true);
+    resolvePiStart();
+    await piSendP;
+  });
+
+  it('KimiV2Provider does not leak raw routeKey/API key into logger.warn on deferred recycle failure', async () => {
+    const provider = new KimiV2Provider();
+    const internals = provider as unknown as {
+      recycleEntryForAuth: (entry: Record<string, unknown>) => Promise<void>;
+      maybeDrainPendingAuthRecycleOnEntry: (entry: Record<string, unknown>) => void;
+    };
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
+    const secret = 'sk-test-secret-kimi-999';
+    vi.spyOn(internals, 'recycleEntryForAuth').mockRejectedValueOnce(new Error('recycle boom'));
+    internals.maybeDrainPendingAuthRecycleOnEntry({
+      routeKey: `default|KIMI_API_KEY=${secret}`,
+      generation: 3,
+      pendingAuthRecycle: true,
+      inFlightOps: 0,
+      connectingWaiters: 0,
+      connectingPromise: null,
+    });
+    await vi.waitFor(() => expect(warnSpy).toHaveBeenCalledTimes(1));
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(secret);
+    warnSpy.mockRestore();
   });
 });

@@ -185,6 +185,8 @@ interface PiSessionState {
   incognito?: boolean;
   /** Deferred child recycle after login when this session was busy. */
   pendingAuthRecycle?: boolean;
+  /** Active send/compact admissions (covers ensureChild and model switches before turnActive). */
+  admissionInFlight?: number;
   hasStartedChild?: boolean;
   memoryMcp?: { command: string; args: readonly string[]; env: Record<string, string> };
 }
@@ -343,12 +345,22 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     logger.info({ provider: this.id, binary: resolvePiBinary() }, 'Pi provider connected');
   }
 
+  private isSessionBusy(state: PiSessionState): boolean {
+    return state.turnActive || Boolean(state.compacting) || (state.admissionInFlight ?? 0) > 0;
+  }
+
+  private maybeDrainPendingAuthRecycle(state: PiSessionState): void {
+    if (!state.pendingAuthRecycle || state.incognito || this.isSessionBusy(state) || !state.child) return;
+    state.pendingAuthRecycle = false;
+    void this.stopChild(state).catch(() => {});
+  }
+
   async refreshAuthAfterLogin(): Promise<void> {
     this.modelCache = null;
     const resets: Array<Promise<void>> = [];
     for (const state of this.sessions.values()) {
       if (state.incognito) continue;
-      if (state.turnActive) {
+      if (this.isSessionBusy(state)) {
         state.pendingAuthRecycle = true;
         continue;
       }
@@ -526,162 +538,178 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     const message = isSlashControl
       ? (payload.assembledMessage || payload.userMessage)
       : composeMessageSideProviderPrompt(payload, { includeSessionSystemText });
-    const images = isSlashControl ? [] : await readPiImageAttachments(payload.attachments);
-    if (!message.trim() && images.length === 0) return;
-    if (state.incognito && state.hasStartedChild && !state.child) {
-      throw new Error('Incognito conversation ended; start a new session instead of resuming history.');
-    }
+    state.admissionInFlight = (state.admissionInFlight ?? 0) + 1;
+    try {
+      const images = isSlashControl ? [] : await readPiImageAttachments(payload.attachments);
+      if (!message.trim() && images.length === 0) return;
+      if (state.incognito && state.hasStartedChild && !state.child) {
+        throw new Error('Incognito conversation ended; start a new session instead of resuming history.');
+      }
 
-    return withSessionPrivacy(state.sessionName ?? state.routeId, state.incognito === true, async () => {
-      this.emitStatus(sessionId, state, { status: 'working', label: null });
-      const generation = ++state.turnGeneration;
-      await this.ensureChild(state);
-      await this.flushPendingModelSelection(state);
-      await this.ensureChild(state);
-      let outboundPayload: ProviderContextPayload;
-      try {
-        outboundPayload = rematerializeOutboundPayload(payload);
-      } catch (err) {
-        this.clearStatus(sessionId, state);
-        throw err;
-      }
-      const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
-      const outboundIncludeSessionSystemText = !isSlashControl
-        && !!outboundSessionSystemText
-        && state.sessionSystemTextInjected !== outboundSessionSystemText;
-      const outboundMessage = isSlashControl
-        ? (outboundPayload.assembledMessage || outboundPayload.userMessage)
-        : composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
-      const capturedChild = state.child;
-      this.resetTurn(state);
-      state.currentMessageId = `${state.routeId}:${randomUUID()}`;
-      state.turnActive = true;
-      state.cancelled = false;
-      state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
-      try {
-        const response = await this.request(state, {
-          type: PI_RPC_COMMAND.PROMPT,
-          message: outboundMessage,
-          ...(images.length > 0 ? { images } : {}),
-        });
-        const data = asRecord(response.data);
-        if (data?.disposition === 'handled' && state.child === capturedChild && state.turnGeneration === generation) {
-          this.finishTurn(state);
-        }
-      } catch (error) {
-        if (state.child === capturedChild && state.turnGeneration === generation) {
-          state.turnActive = false;
+      return await withSessionPrivacy(state.sessionName ?? state.routeId, state.incognito === true, async () => {
+        this.emitStatus(sessionId, state, { status: 'working', label: null });
+        const generation = ++state.turnGeneration;
+        await this.ensureChild(state);
+        await this.flushPendingModelSelection(state);
+        await this.ensureChild(state);
+        let outboundPayload: ProviderContextPayload;
+        try {
+          outboundPayload = rematerializeOutboundPayload(payload);
+        } catch (err) {
           this.clearStatus(sessionId, state);
-          this.resetTurn(state);
+          throw err;
         }
-        throw this.makeError(
-          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-          error instanceof Error ? error.message : String(error),
-          true,
-        );
-      }
-    });
+        const outboundSessionSystemText = getProviderSystemTextParts(outboundPayload).sessionSystemText;
+        const outboundIncludeSessionSystemText = !isSlashControl
+          && !!outboundSessionSystemText
+          && state.sessionSystemTextInjected !== outboundSessionSystemText;
+        const outboundMessage = isSlashControl
+          ? (outboundPayload.assembledMessage || outboundPayload.userMessage)
+          : composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
+        const capturedChild = state.child;
+        this.resetTurn(state);
+        state.currentMessageId = `${state.routeId}:${randomUUID()}`;
+        state.turnActive = true;
+        state.cancelled = false;
+        state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
+        try {
+          const response = await this.request(state, {
+            type: PI_RPC_COMMAND.PROMPT,
+            message: outboundMessage,
+            ...(images.length > 0 ? { images } : {}),
+          });
+          const data = asRecord(response.data);
+          if (data?.disposition === 'handled' && state.child === capturedChild && state.turnGeneration === generation) {
+            this.finishTurn(state);
+          }
+        } catch (error) {
+          if (state.child === capturedChild && state.turnGeneration === generation) {
+            state.turnActive = false;
+            this.clearStatus(sessionId, state);
+            this.resetTurn(state);
+          }
+          throw this.makeError(
+            PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            error instanceof Error ? error.message : String(error),
+            true,
+          );
+        }
+      });
+    } finally {
+      state.admissionInFlight = Math.max(0, (state.admissionInFlight ?? 1) - 1);
+      this.maybeDrainPendingAuthRecycle(state);
+    }
   }
 
   private async compactSession(state: PiSessionState): Promise<void> {
     const sessionId = state.routeId;
-    if (state.turnActive) {
+    if (this.isSessionBusy(state)) {
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Pi compact failed: session has an active turn', true);
     }
     return withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, async () => {
-      this.emitStatus(sessionId, state, { status: 'working', label: 'Compacting...' });
-      const generation = ++state.turnGeneration;
+      state.admissionInFlight = (state.admissionInFlight ?? 0) + 1;
       try {
-        await this.ensureChild(state);
-        await this.flushPendingModelSelection(state);
-        await this.ensureChild(state);
-      } catch (error) {
-        if (state.turnGeneration === generation) this.clearStatus(sessionId, state);
-        throw error;
+        this.emitStatus(sessionId, state, { status: 'working', label: 'Compacting...' });
+        const generation = ++state.turnGeneration;
+        try {
+          await this.ensureChild(state);
+          await this.flushPendingModelSelection(state);
+          await this.ensureChild(state);
+        } catch (error) {
+          if (state.turnGeneration === generation) this.clearStatus(sessionId, state);
+          throw error;
+        }
+        const stdin = state.child?.stdin;
+        if (!stdin || stdin.destroyed) {
+          if (state.turnGeneration === generation) this.clearStatus(sessionId, state);
+          throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'Pi RPC process is unavailable', true);
+        }
+        const capturedChild = state.child;
+        this.resetTurn(state);
+        state.turnActive = true;
+        state.compacting = true;
+        state.cancelled = false;
+        const ownsCompactTurn = (): boolean =>
+          !state.disposed
+          && this.sessions.get(sessionId) === state
+          && Boolean(capturedChild)
+          && state.child === capturedChild
+          && state.turnGeneration === generation
+          && state.turnActive
+          && Boolean(state.compacting);
+        void this.request(state, { type: PI_RPC_COMMAND.COMPACT }, COMPACT_RPC_TIMEOUT_MS).then(
+          (response) => withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, () => {
+            if (!ownsCompactTurn()) return;
+            const wasCancelled = state.cancelled;
+            if (wasCancelled) this.stopConfirmations.complete(capturedChild!);
+            state.turnActive = false;
+            state.compacting = false;
+            this.clearStatus(sessionId, state);
+            this.resetTurn(state);
+            if (wasCancelled) {
+              state.cancelled = false;
+              this.emitError(sessionId, {
+                code: PROVIDER_ERROR_CODES.CANCELLED,
+                message: 'Turn cancelled',
+                recoverable: true,
+              });
+              this.maybeDrainPendingAuthRecycle(state);
+              return;
+            }
+            this.refreshSessionSystemText(sessionId);
+            const data = asRecord(response.data);
+            const completion: AgentMessage = {
+              id: `${state.routeId}:context-compaction:${Date.now()}`,
+              sessionId,
+              kind: 'system',
+              role: 'system',
+              content: 'Pi context compacted.',
+              timestamp: Date.now(),
+              status: 'complete',
+              metadata: {
+                provider: this.id,
+                event: PI_RPC_FRAME.COMPACTION_END,
+                [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
+                ...(!state.incognito && state.piSessionId ? { resumeId: state.piSessionId } : {}),
+                ...(typeof data?.summary === 'string' ? { summary: data.summary } : {}),
+                ...(typeof data?.firstKeptEntryId === 'string' ? { firstKeptEntryId: data.firstKeptEntryId } : {}),
+              },
+            };
+            for (const cb of this.completeCallbacks) cb(sessionId, completion);
+            this.maybeDrainPendingAuthRecycle(state);
+          }),
+          (error) => withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, () => {
+            if (!ownsCompactTurn()) return;
+            const wasCancelled = state.cancelled;
+            const isChildRpcTerminal = error instanceof PiRpcResponseError;
+            state.turnActive = false;
+            state.compacting = false;
+            this.clearStatus(sessionId, state);
+            this.resetTurn(state);
+            if (wasCancelled && isChildRpcTerminal) {
+              this.stopConfirmations.complete(capturedChild!);
+              state.cancelled = false;
+              this.emitError(sessionId, {
+                code: PROVIDER_ERROR_CODES.CANCELLED,
+                message: 'Turn cancelled',
+                recoverable: true,
+              });
+              this.maybeDrainPendingAuthRecycle(state);
+              return;
+            }
+            const providerError = this.makeError(
+              PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+              `Pi compact failed: ${error instanceof Error ? error.message : String(error)}`,
+              true,
+            );
+            this.emitError(sessionId, providerError);
+            this.maybeDrainPendingAuthRecycle(state);
+          }),
+        );
+      } finally {
+        state.admissionInFlight = Math.max(0, (state.admissionInFlight ?? 1) - 1);
+        this.maybeDrainPendingAuthRecycle(state);
       }
-      const stdin = state.child?.stdin;
-      if (!stdin || stdin.destroyed) {
-        if (state.turnGeneration === generation) this.clearStatus(sessionId, state);
-        throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'Pi RPC process is unavailable', true);
-      }
-      const capturedChild = state.child;
-      this.resetTurn(state);
-      state.turnActive = true;
-      state.compacting = true;
-      state.cancelled = false;
-      const ownsCompactTurn = (): boolean =>
-        !state.disposed
-        && this.sessions.get(sessionId) === state
-        && Boolean(capturedChild)
-        && state.child === capturedChild
-        && state.turnGeneration === generation
-        && state.turnActive
-        && Boolean(state.compacting);
-      void this.request(state, { type: PI_RPC_COMMAND.COMPACT }, COMPACT_RPC_TIMEOUT_MS).then(
-        (response) => withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, () => {
-          if (!ownsCompactTurn()) return;
-          const wasCancelled = state.cancelled;
-          if (wasCancelled) this.stopConfirmations.complete(capturedChild!);
-          state.turnActive = false;
-          state.compacting = false;
-          this.clearStatus(sessionId, state);
-          this.resetTurn(state);
-          if (wasCancelled) {
-            state.cancelled = false;
-            this.emitError(sessionId, {
-              code: PROVIDER_ERROR_CODES.CANCELLED,
-              message: 'Turn cancelled',
-              recoverable: true,
-            });
-            return;
-          }
-          this.refreshSessionSystemText(sessionId);
-          const data = asRecord(response.data);
-          const completion: AgentMessage = {
-            id: `${state.routeId}:context-compaction:${Date.now()}`,
-            sessionId,
-            kind: 'system',
-            role: 'system',
-            content: 'Pi context compacted.',
-            timestamp: Date.now(),
-            status: 'complete',
-            metadata: {
-              provider: this.id,
-              event: PI_RPC_FRAME.COMPACTION_END,
-              [SESSION_CONTROL_METADATA_COMMAND_FIELD]: 'compact',
-              ...(!state.incognito && state.piSessionId ? { resumeId: state.piSessionId } : {}),
-              ...(typeof data?.summary === 'string' ? { summary: data.summary } : {}),
-              ...(typeof data?.firstKeptEntryId === 'string' ? { firstKeptEntryId: data.firstKeptEntryId } : {}),
-            },
-          };
-          for (const cb of this.completeCallbacks) cb(sessionId, completion);
-        }),
-        (error) => withSessionPrivacy(state.sessionName ?? sessionId, state.incognito === true, () => {
-          if (!ownsCompactTurn()) return;
-          const wasCancelled = state.cancelled;
-          const isChildRpcTerminal = error instanceof PiRpcResponseError;
-          state.turnActive = false;
-          state.compacting = false;
-          this.clearStatus(sessionId, state);
-          this.resetTurn(state);
-          if (wasCancelled && isChildRpcTerminal) {
-            this.stopConfirmations.complete(capturedChild!);
-            state.cancelled = false;
-            this.emitError(sessionId, {
-              code: PROVIDER_ERROR_CODES.CANCELLED,
-              message: 'Turn cancelled',
-              recoverable: true,
-            });
-            return;
-          }
-          const providerError = this.makeError(
-            PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-            `Pi compact failed: ${error instanceof Error ? error.message : String(error)}`,
-            true,
-          );
-          this.emitError(sessionId, providerError);
-        }),
-      );
     });
   }
 
