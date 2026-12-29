@@ -1592,4 +1592,126 @@ describe('supervision defaults & execution pool server audit logging', () => {
     const rpcPayload = sendMachineConfigRequestMock.mock.calls[0]?.[0] as { matchedEntries: Array<{ before: { capabilityId: string } }> };
     expect(rpcPayload.matchedEntries.map((m) => m.before.capabilityId)).toEqual([presetA.capabilityId]);
   });
+
+  it('allows shared/team-host owner to preview, switch sessionsOnly, and apply scope=account via execution-pool/switch-models without downgrade', async () => {
+    const { sessionMgmtRoutes } = await import('../src/routes/session-mgmt.js');
+    const sharedMod = await import('../src/security/daemon-scope.js');
+    const db = makeMockDb();
+    const app = new Hono<{ Bindings: { DB: typeof db }; Variables: { userId: string; role: string } }>()
+      .use('*', async (c, next) => {
+        c.set('userId', 'owner-1');
+        c.set('role', 'user');
+        await next();
+      })
+      .route('/api/server', sessionMgmtRoutes as never);
+
+    vi.mocked(sharedMod.isSharedOrContributedServer).mockResolvedValue(true);
+    try {
+      const baseCfg = makePoolConfig({ backend: 'claude-code-sdk', model: 'claude-sonnet-4-5', concurrency: 4 });
+      prefsStore.set(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`, JSON.stringify(baseCfg));
+      const targetEntry = baseCfg.executionPools.primaryDevelopmentPool.configs[0]!;
+
+      // 1. sessionsOnly branch returns canEditAccountDefaults=true for shared-host owner.
+      sendMachineConfigRequestMock.mockResolvedValueOnce({
+        type: EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE,
+        requestId: 'req-shared-so',
+        ok: true,
+        sessionResults: [],
+      });
+      const sessionsOnlyRes = await app.request(
+        '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionsOnly: true,
+            switchSessions: true,
+            sessionNames: ['deck_sub_1'],
+            dryRun: true,
+            scope: 'device',
+            switches: [{
+              pool: 'primary',
+              provider: targetEntry.agentType,
+              fromModel: targetEntry.model,
+              toModel: 'opus[1M]',
+            }],
+          }),
+        },
+        { DB: db },
+      );
+      expect(sessionsOnlyRes.status).toBe(200);
+      await expect(sessionsOnlyRes.json()).resolves.toMatchObject({
+        ok: true,
+        canEditAccountDefaults: true,
+      });
+
+      // 2. dryRun branch with scope='account' returns canEditAccountDefaults=true with no downgrade.
+      const dryRunRes = await app.request(
+        '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dryRun: true,
+            scope: 'account',
+            switches: [{
+              pool: 'primary',
+              capabilityId: targetEntry.capabilityId,
+              provider: targetEntry.agentType,
+              fromModel: targetEntry.model,
+              toModel: 'opus[1M]',
+            }],
+          }),
+        },
+        { DB: db },
+      );
+      expect(dryRunRes.status).toBe(200);
+      const dryRunBody = await dryRunRes.json() as Record<string, unknown>;
+      expect(dryRunBody).toMatchObject({
+        ok: true,
+        dryRun: true,
+        changed: true,
+        canEditAccountDefaults: true,
+      });
+      expect(dryRunBody.accountUpdateFailed).toBeUndefined();
+      expect(dryRunBody.downgradedFromScope).toBeUndefined();
+
+      // 3. apply branch with scope='account' persists directly to owner user_default with no downgrade.
+      const applyRes = await app.request(
+        '/api/server/srv-1/sessions/deck_proj_brain/supervision/execution-pool/switch-models',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            dryRun: false,
+            scope: 'account',
+            switchSessions: false,
+            switches: [{
+              pool: 'primary',
+              capabilityId: targetEntry.capabilityId,
+              provider: targetEntry.agentType,
+              fromModel: targetEntry.model,
+              toModel: 'opus[1M]',
+            }],
+          }),
+        },
+        { DB: db },
+      );
+      expect(applyRes.status).toBe(200);
+      const applyBody = await applyRes.json() as Record<string, unknown>;
+      expect(applyBody).toMatchObject({
+        ok: true,
+        configUpdated: true,
+        changed: true,
+        canEditAccountDefaults: true,
+      });
+      expect(applyBody.accountUpdateFailed).toBeUndefined();
+      expect(applyBody.downgradedFromScope).toBeUndefined();
+      const saved = JSON.parse(prefsStore.get(`owner-1:${SUPERVISION_USER_DEFAULT_PREF_KEY}`)!) as typeof baseCfg;
+      expect(saved.executionPools.primaryDevelopmentPool.configs[0]?.model).toBe('opus[1M]');
+      expect(prefsStore.has('owner-1:supervision.server_override:srv-1')).toBe(false);
+    } finally {
+      vi.mocked(sharedMod.isSharedOrContributedServer).mockResolvedValue(false);
+    }
+  });
 });
