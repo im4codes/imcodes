@@ -711,46 +711,43 @@ export function rewriteMarkdownLocalFileDestinations(
   const crState: MonotonicCharState = { pos: -1, dead: false };
 
   scanOutsideMarkdownCode(source, (start) => {
-    const labelStart = source[start] === '!' ? start + 1 : start;
-    if (source[labelStart] !== '[') return -1;
-    const labelEnd = delimiters.closeBracketByOpen.get(labelStart) ?? -1;
-    if (labelEnd < 0 || source[labelEnd + 1] !== '(') return -1;
-    const destinationStart = labelEnd + 2;
+    // Reuse the reader's unwrapped spaced-path rule FIRST so a full destination like
+    // `/tmp/report.png draft.png` is always resolved as one span before lookup and can
+    // never be partially rewritten via a shorter prefix `/tmp/report.png`.
+    const unwrappedMatch = matchUnwrappedLocalMarkdownLink(source, start, delimiters);
     let end = -1;
-    if (source[destinationStart] === '<') {
-      const lineEnd = findNextLineEndMonotonic(source, destinationStart, lfState, crState);
-      const angleEnd = findNextCharMonotonic(source, '>', destinationStart + 1, angleState);
-      if (angleEnd >= 0 && angleEnd < lineEnd) {
-        const parenEnd = findNextCharMonotonic(source, ')', angleEnd + 1, angleParenState);
-        if (parenEnd >= 0 && parenEnd < lineEnd) end = parenEnd;
-      }
+    let span: { start: number; end: number; raw: string } | null = null;
+    if (unwrappedMatch) {
+      end = unwrappedMatch.end - 1;
+      span = {
+        start: unwrappedMatch.destinationStart,
+        end,
+        raw: source.slice(unwrappedMatch.destinationStart, end),
+      };
     } else {
-      end = delimiters.closeParenByOpen.get(labelEnd + 1) ?? -1;
+      const labelStart = source[start] === '!' ? start + 1 : start;
+      if (source[labelStart] !== '[') return -1;
+      const labelEnd = delimiters.closeBracketByOpen.get(labelStart) ?? -1;
+      if (labelEnd < 0 || source[labelEnd + 1] !== '(') return -1;
+      const destinationStart = labelEnd + 2;
+      if (source[destinationStart] === '<') {
+        const lineEnd = findNextLineEndMonotonic(source, destinationStart, lfState, crState);
+        const angleEnd = findNextCharMonotonic(source, '>', destinationStart + 1, angleState);
+        if (angleEnd >= 0 && angleEnd < lineEnd) {
+          const parenEnd = findNextCharMonotonic(source, ')', angleEnd + 1, angleParenState);
+          if (parenEnd >= 0 && parenEnd < lineEnd) end = parenEnd;
+        }
+      } else {
+        end = delimiters.closeParenByOpen.get(labelEnd + 1) ?? -1;
+      }
+      if (end < 0) return -1;
+      span = findMarkdownLinkDestinationSpan(source, destinationStart, end);
     }
-    if (end < 0) return -1;
-
-    const span = findMarkdownLinkDestinationSpan(source, destinationStart, end);
     if (!span) return end + 1;
     const canonical = normalizeChatFileReference(span.raw);
-    let nextValue = canonical ? rewrite(canonical, span.raw) : null;
-    let replaceStart = span.start;
-    let replaceEnd = span.end;
-
-    // Also match unwrapped destinations containing spaces (e.g. `[a](/my dir/shot (1).png)`).
-    if (!nextValue && source[span.start] !== '<' && end > span.end) {
-      const fullInner = source.slice(span.start, end);
-      if (/[ \t]/.test(fullInner)) {
-        const fullCanonical = normalizeChatFileReference(fullInner);
-        const fullNext = fullCanonical ? rewrite(fullCanonical, fullInner) : null;
-        if (fullNext) {
-          nextValue = fullNext;
-          replaceEnd = end;
-        }
-      }
-    }
-
+    const nextValue = canonical ? rewrite(canonical, span.raw) : null;
     if (nextValue) {
-      replacements.push({ start: replaceStart, end: replaceEnd, value: nextValue });
+      replacements.push({ start: span.start, end: span.end, value: nextValue });
     }
     return end + 1;
   });

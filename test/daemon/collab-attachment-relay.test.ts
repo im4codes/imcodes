@@ -600,4 +600,50 @@ describe('collab-attachment-relay', () => {
     expect(extracted).not.toContain(parenFile);
     expect(extracted).not.toContain(unbalanced);
   });
+
+  it('counterexample (prefix collision): resolves full spaced Markdown destination before lookup when both prefix and spaced path exist or only prefix is relayed', async () => {
+    const dir = makeTempDir('collab-relay-prefix-space-');
+    const prefixFile = join(dir, 'report.png');
+    const spacedFile = join(dir, 'report.png draft.png');
+    writeFileSync(prefixFile, 'PREFIX-DATA');
+    writeFileSync(spacedFile, 'SPACED-DATA');
+
+    const sendMapped = vi.fn(async (transferPath: string) => {
+      const content = readFileSync(transferPath, 'utf8');
+      if (content === 'PREFIX-DATA') {
+        return { remotePath: '/receiver/report.png', attachmentId: 'att-p', size: 11, transport: 'direct' as const };
+      }
+      if (content === 'SPACED-DATA') {
+        return { remotePath: '/receiver/draft.png', attachmentId: 'att-s', size: 11, transport: 'direct' as const };
+      }
+      throw new Error(`unexpected ${transferPath}`);
+    });
+
+    // Case 1: Both prefix and spaced file are relayed -> link MUST rewrite to `/receiver/draft.png`, never `/receiver/report.png draft.png`.
+    const bothRes = await relayMessageAttachmentsToServer({
+      message: `#1:(${prefixFile}) [attachment](${spacedFile})`,
+      files: [spacedFile],
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: sendMapped,
+    });
+    expect(bothRes.failed).toEqual([]);
+    expect(bothRes.relayed).toHaveLength(2);
+    expect(bothRes.message).toContain('[attachment](</receiver/draft.png>)');
+    expect(bothRes.message).not.toContain('/receiver/report.png draft.png');
+    expect(extractMarkdownLocalFileDestinations(bothRes.message)).toEqual(['/receiver/draft.png']);
+
+    // Case 2: Only prefix is relayed -> spaced Markdown link MUST stay untouched at original `spacedFile` (never rewritten via prefix).
+    const prefixOnlyRes = await relayMessageAttachmentsToServer({
+      message: `#1:(${prefixFile}) [attachment](${spacedFile})`,
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile: sendMapped,
+    });
+    expect(prefixOnlyRes.failed).toEqual([]);
+    expect(prefixOnlyRes.relayed).toHaveLength(1);
+    expect(prefixOnlyRes.message).toBe(`#1:(/receiver/report.png) [attachment](${spacedFile})`);
+    expect(prefixOnlyRes.message).not.toContain('/receiver/report.png draft.png');
+    expect(extractMarkdownLocalFileDestinations(prefixOnlyRes.message)).toEqual([spacedFile]);
+  });
 });
