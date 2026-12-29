@@ -295,6 +295,8 @@ interface QwenSessionState {
   imcodesSessionName?: string;
   /** The native-agent fence the running turn process was spawned with. */
   turnNativeAgentFence?: NativeAgentFence;
+  /** Resolved MCP registration for this session's `cwd`. */
+  mcpRegistration?: QwenMcpEnsureResult;
 }
 
 function toQwenReasoning(effort: TransportEffortLevel): false | { effort: 'low' | 'medium' | 'high' } {
@@ -705,7 +707,10 @@ export class QwenProvider implements TransportProvider {
   };
 
   private config: ProviderConfig | null = null;
+  private qwenResolvedExecutable: ReturnType<typeof resolveExecutableForSpawn> | null = null;
   private mcpRegistration: QwenMcpEnsureResult | null = null;
+  private readonly mcpRegistrationByCwd = new Map<string, QwenMcpEnsureResult>();
+  private readonly mcpRegistrationInflight = new Map<string, Promise<QwenMcpEnsureResult>>();
   private sessions = new Map<string, QwenSessionState>();
   private readonly nativeAgentFence = new NativeAgentFenceSlot('qwen');
   private deltaCallbacks: Array<(sessionId: string, delta: MessageDelta) => void> = [];
@@ -715,6 +720,45 @@ export class QwenProvider implements TransportProvider {
   private statusCallbacks: Array<(sessionId: string, status: ProviderStatusUpdate) => void> = [];
   private sessionInfoCallbacks: Array<(sessionId: string, info: SessionInfoUpdate) => void> = [];
 
+  private async ensureMcpForCwd(cwd: string): Promise<QwenMcpEnsureResult> {
+    const resolved = this.qwenResolvedExecutable;
+    if (!resolved) {
+      return {
+        serverName: IMCODES_MEMORY_MCP_SERVER_NAME,
+        changed: false,
+        degraded: true,
+        safeToAllow: false,
+        reason: MEMORY_MCP_PROVIDER_STATUS_REASON.MCP_REGISTRATION_FAILED,
+      };
+    }
+    const key = path.resolve(cwd);
+    const cached = this.mcpRegistrationByCwd.get(key);
+    if (cached) return cached;
+    const inflight = this.mcpRegistrationInflight.get(key);
+    if (inflight) return inflight;
+    const promise = ensureQwenMcpHasImcodesEntry({
+      qwenBinary: resolved.executable,
+      cwd: key,
+      execFileImpl: (_file, mcpArgs, options) => {
+        const prepared = prepareSpawnCommand(resolved, mcpArgs);
+        return execFileAsync(prepared.command, prepared.args, {
+          ...options,
+          cwd: options.cwd ?? key,
+          ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+        }) as Promise<{ stdout: string; stderr: string }>;
+      },
+    }).then((result) => {
+      if (!result.degraded) {
+        this.mcpRegistrationByCwd.set(key, result);
+      }
+      return result;
+    }).finally(() => {
+      this.mcpRegistrationInflight.delete(key);
+    });
+    this.mcpRegistrationInflight.set(key, promise);
+    return promise;
+  }
+
   async connect(config: ProviderConfig): Promise<void> {
     const resolved = resolveExecutableForSpawn(resolveQwenBinary());
     const versionCmd = prepareSpawnCommand(resolved, ['--version']);
@@ -722,28 +766,25 @@ export class QwenProvider implements TransportProvider {
       windowsHide: true,
       ...(versionCmd.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
-    this.mcpRegistration = await ensureQwenMcpHasImcodesEntry({
-      qwenBinary: resolved.executable,
-      execFileImpl: (_file, mcpArgs, options) => {
-        const prepared = prepareSpawnCommand(resolved, mcpArgs);
-        return execFileAsync(prepared.command, prepared.args, {
-          ...options,
-          ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-        }) as Promise<{ stdout: string; stderr: string }>;
-      },
-    });
+    this.qwenResolvedExecutable = resolved;
+    this.mcpRegistrationByCwd.clear();
+    this.mcpRegistrationInflight.clear();
+    this.mcpRegistration = await this.ensureMcpForCwd(process.cwd());
     this.config = config;
     logger.info({ provider: this.id, resolved: resolved.executable }, 'Qwen provider connected');
   }
 
   getMemoryMcpStatus(): MemoryMcpProviderStatusView {
-    if (this.mcpRegistration?.degraded) {
+    const degradedRegistration = this.mcpRegistration?.degraded
+      ? this.mcpRegistration
+      : Array.from(this.sessions.values()).find((state) => state.mcpRegistration?.degraded)?.mcpRegistration;
+    if (degradedRegistration?.degraded) {
       return {
         providerId: this.id,
         status: MEMORY_MCP_STATUS.DEGRADED,
         connected: true,
         degradedReasons: [
-          this.mcpRegistration.reason ?? MEMORY_MCP_PROVIDER_STATUS_REASON.MCP_REGISTRATION_FAILED,
+          degradedRegistration.reason ?? MEMORY_MCP_PROVIDER_STATUS_REASON.MCP_REGISTRATION_FAILED,
         ],
       };
     }
@@ -815,6 +856,10 @@ export class QwenProvider implements TransportProvider {
       await this.cleanupSessionSettings(state);
       this.sessions.delete(sessionId);
     }
+    this.qwenResolvedExecutable = null;
+    this.mcpRegistration = null;
+    this.mcpRegistrationByCwd.clear();
+    this.mcpRegistrationInflight.clear();
     this.config = null;
     logger.info({ provider: this.id }, 'Qwen provider disconnected');
   }
@@ -827,8 +872,14 @@ export class QwenProvider implements TransportProvider {
       ?? (isUuid(config.bindExistingKey) ? config.bindExistingKey : undefined)
       ?? (isUuid(config.sessionKey) ? config.sessionKey : undefined)
       ?? randomUUID();
+    const nextCwd = normalizeTransportCwd(config.cwd) ?? existing?.cwd ?? normalizeTransportCwd(process.cwd())!;
+    const mcpRegistration = this.qwenResolvedExecutable
+      ? (existing && existing.cwd === nextCwd && existing.mcpRegistration
+          ? existing.mcpRegistration
+          : await this.ensureMcpForCwd(nextCwd))
+      : existing?.mcpRegistration;
     this.sessions.set(sessionId, {
-      cwd: normalizeTransportCwd(config.cwd) ?? existing?.cwd ?? normalizeTransportCwd(process.cwd())!,
+      cwd: nextCwd,
       started: !!(config.resumeId || config.bindExistingKey || config.skipCreate || existing?.started),
       description: config.description ?? existing?.description,
       model: typeof config.agentId === 'string' ? config.agentId : existing?.model,
@@ -854,6 +905,7 @@ export class QwenProvider implements TransportProvider {
       sessionSystemTextInjected: existing?.sessionSystemTextInjected,
       imcodesSessionName: config.sessionName ?? existing?.imcodesSessionName,
       turnNativeAgentFence: existing?.turnNativeAgentFence,
+      mcpRegistration,
     });
     return sessionId;
   }
@@ -1049,8 +1101,9 @@ export class QwenProvider implements TransportProvider {
     if (cliAuthType) {
       args.push('--auth-type', cliAuthType);
     }
-    if (this.mcpRegistration?.safeToAllow) {
-      args.push('--allowed-mcp-server-names', this.mcpRegistration.serverName);
+    const effectiveMcp = state.mcpRegistration ?? this.mcpRegistration;
+    if (effectiveMcp?.safeToAllow) {
+      args.push('--allowed-mcp-server-names', effectiveMcp.serverName);
     }
     if (state.started) {
       args.push('--resume', state.qwenConversationId);

@@ -149,7 +149,7 @@ vi.mock('../../src/store/context-store-worker-client.js', () => ({
   getContextStoreClient: () => contextStoreClientMock,
 }));
 
-import { getCodexRuntimeConfig, getCodexBaseInstructions } from '../../src/agent/codex-runtime-config.js';
+import { detectCodexAuthenticated, getCodexRuntimeConfig, getCodexBaseInstructions } from '../../src/agent/codex-runtime-config.js';
 
 describe('getCodexRuntimeConfig', () => {
   beforeEach(() => {
@@ -519,5 +519,224 @@ describe('getCodexRuntimeConfig', () => {
         fiveHourLeftPercent: undefined,
       })],
     );
+  });
+
+  it('returns isAuthenticated: false when model/list returns a live catalog but Codex is logged out', async () => {
+    vi.resetModules();
+    const fresh = await import('../../src/agent/codex-runtime-config.js');
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevCodexKey = process.env.CODEX_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.CODEX_API_KEY;
+    providerRegistryMock.getProvider.mockReturnValue({
+      readModelList: vi.fn().mockResolvedValue([
+        { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', isDefault: true },
+      ]),
+      readRateLimits: vi.fn().mockResolvedValue({}),
+      readAccount: vi.fn().mockResolvedValue({
+        account: null,
+        requiresOpenaiAuth: true,
+      }),
+    });
+    try {
+      const cfg = await fresh.getCodexRuntimeConfig(true);
+      expect(cfg.modelCatalogSource).toBe('live');
+      expect(cfg.availableModels).toEqual(['gpt-6.3-astra']);
+      expect(cfg.isAuthenticated).toBe(false);
+    } finally {
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevCodexKey === undefined) delete process.env.CODEX_API_KEY;
+      else process.env.CODEX_API_KEY = prevCodexKey;
+    }
+  });
+
+  it('probes account/read via app-server when live catalog exists without local auth evidence', async () => {
+    vi.resetModules();
+    const fresh = await import('../../src/agent/codex-runtime-config.js');
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevCodexKey = process.env.CODEX_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.CODEX_API_KEY;
+    // Override spawn so rateLimits returns empty and account/read reports logged-out.
+    const originalImpl = childProcessMock.spawn.getMockImplementation();
+    childProcessMock.spawn.mockImplementation(() => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const child = new EventEmitter() as any;
+      child.stdout = stdout;
+      child.stderr = stderr;
+      child.killed = false;
+      child.kill = () => { child.killed = true; child.emit('exit', 0); return true; };
+      child.stdin = new Writable({
+        write(chunk, _enc, cb) {
+          for (const line of chunk.toString().split('\n').filter(Boolean)) {
+            const msg = JSON.parse(line);
+            if (msg.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ id: msg.id, result: { userAgent: 'test' } })}\n`);
+            } else if (msg.method === 'model/list') {
+              stdout.write(`${JSON.stringify({
+                id: msg.id,
+                result: { data: [{ id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', isDefault: true }], nextCursor: null },
+              })}\n`);
+            } else if (msg.method === 'account/rateLimits/read') {
+              stdout.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+            } else if (msg.method === 'account/read') {
+              stdout.write(`${JSON.stringify({ id: msg.id, result: { account: null, requiresOpenaiAuth: true } })}\n`);
+            }
+          }
+          cb();
+        },
+      });
+      return child;
+    });
+    try {
+      const cfg = await fresh.getCodexRuntimeConfig(true);
+      expect(cfg.modelCatalogSource).toBe('live');
+      expect(cfg.isAuthenticated).toBe(false);
+    } finally {
+      if (originalImpl) childProcessMock.spawn.mockImplementation(originalImpl);
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevCodexKey === undefined) delete process.env.CODEX_API_KEY;
+      else process.env.CODEX_API_KEY = prevCodexKey;
+    }
+  });
+
+  it('recognizes all genuine Codex auth methods offline and rejects empty auth states', () => {
+    expect(detectCodexAuthenticated({ authFile: { hasAuthCredentials: false }, env: {} })).toBe(false);
+    expect(detectCodexAuthenticated({ authFile: { hasAuthCredentials: true }, env: {} })).toBe(true);
+    expect(detectCodexAuthenticated({ authFile: { hasAuthCredentials: false }, env: { OPENAI_API_KEY: 'sk-test' } })).toBe(true);
+    expect(detectCodexAuthenticated({ authFile: { hasAuthCredentials: false }, env: { CODEX_API_KEY: 'cx-test' } })).toBe(true);
+    expect(detectCodexAuthenticated({
+      authFile: { hasAuthCredentials: false },
+      env: {},
+      accountProbe: { account: { type: 'chatgpt' }, requiresOpenaiAuth: true },
+    })).toBe(true);
+    expect(detectCodexAuthenticated({
+      authFile: { hasAuthCredentials: false },
+      env: {},
+      accountProbe: { account: null, requiresOpenaiAuth: false },
+    })).toBe(true);
+    expect(detectCodexAuthenticated({
+      authFile: { hasAuthCredentials: false },
+      env: {},
+      rateLimits: { planType: 'plus' },
+    })).toBe(true);
+    expect(detectCodexAuthenticated({
+      authFile: { hasAuthCredentials: true },
+      env: {},
+      accountProbe: { account: null, requiresOpenaiAuth: true },
+    })).toBe(true);
+    expect(detectCodexAuthenticated({
+      authFile: { hasAuthCredentials: false },
+      env: {},
+      rateLimits: { planType: 'pro' },
+      accountProbe: { account: null, requiresOpenaiAuth: true },
+    })).toBe(true);
+    expect(detectCodexAuthenticated({
+      authFile: { hasAuthCredentials: false },
+      env: {},
+      accountProbe: { account: null, requiresOpenaiAuth: true },
+    })).toBe(false);
+  });
+
+  it('reads auth credentials from custom CODEX_HOME auth.json offline', async () => {
+    vi.resetModules();
+    const fresh = await import('../../src/agent/codex-runtime-config.js');
+    const prevCodexHome = process.env.CODEX_HOME;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevCodexKey = process.env.CODEX_API_KEY;
+    const customHome = '/tmp/codex-auth-home';
+    process.env.CODEX_HOME = customHome;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.CODEX_API_KEY;
+    fsMock.readFile.mockImplementation(async (filePath: string) => {
+      if (filePath.startsWith(customHome) && filePath.endsWith('auth.json')) {
+        return JSON.stringify({ OPENAI_API_KEY: 'sk-from-auth-json' });
+      }
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    });
+    providerRegistryMock.getProvider.mockReturnValue({
+      readModelList: vi.fn().mockResolvedValue([{ id: 'gpt-6.3-astra', isDefault: true }]),
+      readRateLimits: vi.fn().mockResolvedValue(undefined),
+      readAccount: vi.fn().mockResolvedValue({ account: null, requiresOpenaiAuth: true }),
+    });
+    try {
+      const cfg = await fresh.getCodexRuntimeConfig(true);
+      expect(cfg.isAuthenticated).toBe(true);
+      expect(providerRegistryMock.getProvider()!.readAccount).not.toHaveBeenCalled();
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevCodexKey === undefined) delete process.env.CODEX_API_KEY;
+      else process.env.CODEX_API_KEY = prevCodexKey;
+    }
+  });
+
+  it('still probes account/read when model/list is empty/failed and rateLimits are empty (authenticated vs logged-out)', async () => {
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevCodexKey = process.env.CODEX_API_KEY;
+    const originalImpl = childProcessMock.spawn.getMockImplementation();
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.CODEX_API_KEY;
+
+    const makeSpawn = (accountResult: Record<string, unknown>) => () => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const child = new EventEmitter() as any;
+      child.stdout = stdout;
+      child.stderr = stderr;
+      child.killed = false;
+      child.kill = () => { child.killed = true; child.emit('exit', 0); return true; };
+      child.stdin = new Writable({
+        write(chunk, _enc, cb) {
+          for (const line of chunk.toString().split('\n').filter(Boolean)) {
+            const msg = JSON.parse(line);
+            if (msg.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ id: msg.id, result: { userAgent: 'test' } })}\n`);
+            } else if (msg.method === 'model/list') {
+              stdout.write(`${JSON.stringify({ id: msg.id, result: { data: [], nextCursor: null } })}\n`);
+            } else if (msg.method === 'account/rateLimits/read') {
+              stdout.write(`${JSON.stringify({ id: msg.id, result: {} })}\n`);
+            } else if (msg.method === 'account/read') {
+              stdout.write(`${JSON.stringify({ id: msg.id, result: accountResult })}\n`);
+            }
+          }
+          cb();
+        },
+      });
+      return child;
+    };
+
+    try {
+      // Case A: model/list empty, rateLimits empty, account/read authenticated -> true
+      vi.resetModules();
+      childProcessMock.spawn.mockImplementation(makeSpawn({ account: { type: 'chatgpt' }, requiresOpenaiAuth: true }));
+      const modAuthed = await import('../../src/agent/codex-runtime-config.js');
+      const passive = await modAuthed.getCodexRuntimeConfig({ probe: false });
+      expect(passive.modelCatalogSource).toBe('static-fallback');
+      expect(childProcessMock.spawn).not.toHaveBeenCalled();
+
+      const authedCfg = await modAuthed.getCodexRuntimeConfig(true);
+      expect(authedCfg.modelCatalogSource).toBe('static-fallback');
+      expect(authedCfg.isAuthenticated).toBe(true);
+
+      // Case B: model/list empty, rateLimits empty, account/read logged out -> false
+      vi.resetModules();
+      childProcessMock.spawn.mockImplementation(makeSpawn({ account: null, requiresOpenaiAuth: true }));
+      const modLoggedOut = await import('../../src/agent/codex-runtime-config.js');
+      const loggedOutCfg = await modLoggedOut.getCodexRuntimeConfig(true);
+      expect(loggedOutCfg.modelCatalogSource).toBe('static-fallback');
+      expect(loggedOutCfg.isAuthenticated).toBe(false);
+    } finally {
+      if (originalImpl) childProcessMock.spawn.mockImplementation(originalImpl);
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevCodexKey === undefined) delete process.env.CODEX_API_KEY;
+      else process.env.CODEX_API_KEY = prevCodexKey;
+    }
   });
 });

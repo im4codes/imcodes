@@ -7961,6 +7961,19 @@ export class CodexSdkProvider implements TransportProvider {
     }
   }
 
+  async readAccount(): Promise<{ account?: Record<string, unknown> | null; requiresOpenaiAuth?: boolean } | undefined> {
+    if (!this.child || !this.child.stdin.writable) return undefined;
+    try {
+      await this.refreshAppServerForLatestAuth('account-read').catch(() => {});
+      const result = await this.request('account/read', { refreshToken: false });
+      return result && typeof result === 'object'
+        ? result as { account?: Record<string, unknown> | null; requiresOpenaiAuth?: boolean }
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async listModels(force?: boolean): Promise<ProviderModelList> {
     try {
       const { getCodexRuntimeConfig } = await import('../codex-runtime-config.js');

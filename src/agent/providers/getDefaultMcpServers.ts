@@ -1,3 +1,6 @@
+import { existsSync as nodeExistsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { SessionConfig } from '../transport-provider.js';
 import { IMCODES_MCP_PARENT_PID_ENV } from '../../daemon/mcp-stdio-lifecycle.js';
 import { IMCODES_SESSION_ENV } from '../../../shared/imcodes-send.js';
@@ -58,35 +61,154 @@ export const IMCODES_MEMORY_MCP_ARGS = ['memory', 'mcp'] as const;
  * break signal/exit-code fidelity. It therefore keeps the module-evaluation
  * snapshot only, and is not narrowed.
  */
-export const IMCODES_MEMORY_MCP_LAUNCH_COMMAND = process.platform === 'win32'
-  ? IMCODES_MEMORY_MCP_COMMAND
-  : 'sh';
+const POSIX_PARENT_PID_WRAPPER_SCRIPT = `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`;
+const BUNDLED_RUNTIME_PATH_RE = /[\\/]daemon-runtime[\\/]/i;
+const NODE_EXECUTABLE_BASENAME_RE = /^node(?:\.exe)?$/i;
+const IMCODES_EXECUTABLE_BASENAME_RE = /^imcodes(?:\.(?:cmd|exe|bat))?$/i;
+const COMPILED_CLI_ENTRY_PATH_RE = /(?:^|[\\/])dist[\\/](?:src[\\/])?index\.js$/i;
 
-export const IMCODES_MEMORY_MCP_LAUNCH_ARGS: readonly string[] = process.platform === 'win32'
-  ? [...IMCODES_MEMORY_MCP_ARGS]
-  : [
-    '-c',
-    `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`,
-    IMCODES_MEMORY_MCP_COMMAND,
-    ...IMCODES_MEMORY_MCP_ARGS,
-  ];
+export interface ImcodesMemoryMcpLaunchSpec {
+  command: string;
+  args: string[];
+}
+
+export interface ResolveImcodesMemoryMcpLaunchOptions {
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  moduleUrl?: string;
+  cliEntryPath?: string;
+  existsSync?: (filePath: string) => boolean;
+  isBundledRuntime?: boolean;
+}
+
+function basenameAnyPlatform(filePath: string): string {
+  const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+  return idx >= 0 ? filePath.slice(idx + 1) : filePath;
+}
+
+function isUsableNodeExecutable(execPath: string): boolean {
+  const trimmed = execPath.trim();
+  if (!trimmed) return false;
+  return NODE_EXECUTABLE_BASENAME_RE.test(basenameAnyPlatform(trimmed));
+}
+
+function isCompiledCliEntryPath(filePath: string): boolean {
+  return COMPILED_CLI_ENTRY_PATH_RE.test(filePath.trim());
+}
+
+function isImcodesCommandPath(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  return IMCODES_EXECUTABLE_BASENAME_RE.test(basenameAnyPlatform(trimmed));
+}
+
+function isInnerImcodesMemoryMcpInvocation(command: unknown, args: readonly unknown[]): boolean {
+  if (typeof command !== 'string') return false;
+  const expectedTail = IMCODES_MEMORY_MCP_ARGS;
+  if (args.length === expectedTail.length
+    && args.every((arg, index) => arg === expectedTail[index])) {
+    return isImcodesCommandPath(command);
+  }
+  if (args.length === expectedTail.length + 1
+    && typeof args[0] === 'string'
+    && expectedTail.every((token, index) => args[index + 1] === token)) {
+    return isUsableNodeExecutable(command) && isCompiledCliEntryPath(args[0]);
+  }
+  return false;
+}
+
+function defaultCompiledCliEntryPath(moduleUrl: string): string {
+  return resolve(dirname(fileURLToPath(moduleUrl)), '..', '..', 'index.js');
+}
 
 /**
- * True for an entry this daemon owns, in either the direct or wrapped shape.
+ * Resolve the concrete launch command/argv for `imcodes memory mcp`.
  *
- * Configs written before the wrapper existed still name the bare command, and
- * must keep being recognised -- otherwise the writer would stop seeing its own
- * entry and append a duplicate beside it.
+ * - On Windows (`win32`), whenever the compiled daemon CLI entry (`dist/src/index.js`)
+ *   exists on disk and `process.execPath` is a usable Node binary, invoke `node.exe`
+ *   directly with `[cliEntryPath, 'memory', 'mcp']` so bundled `daemon-runtime`
+ *   installs work with zero PATH dependency and zero `.cmd` shell-escaping issues.
+ * - On POSIX (`darwin`/`linux`), always preserve the `exec`-based `sh -c` parent-PID
+ *   orphan-protection wrapper. Inside a bundled `daemon-runtime` (where `imcodes` may
+ *   not be installed on global PATH), pass `[execPath, cliEntryPath, 'memory', 'mcp']`
+ *   as `"$0" "$@"` so spaces in install paths (e.g. `/Applications/IM.codes.app/...`)
+ *   stay intact.
+ */
+export function resolveImcodesMemoryMcpLaunch(
+  options: ResolveImcodesMemoryMcpLaunchOptions = {},
+): ImcodesMemoryMcpLaunchSpec {
+  const platform = options.platform ?? process.platform;
+  const execPath = options.execPath ?? process.execPath;
+  const exists = options.existsSync ?? nodeExistsSync;
+  const candidateEntry = options.cliEntryPath !== undefined
+    ? options.cliEntryPath.trim()
+    : defaultCompiledCliEntryPath(options.moduleUrl ?? import.meta.url);
+  const hasCompiledEntry = Boolean(
+    candidateEntry
+    && isCompiledCliEntryPath(candidateEntry)
+    && exists(candidateEntry),
+  );
+  const hasNodeExec = isUsableNodeExecutable(execPath);
+  const isBundled = options.isBundledRuntime
+    ?? (BUNDLED_RUNTIME_PATH_RE.test(candidateEntry) || BUNDLED_RUNTIME_PATH_RE.test(execPath));
+
+  if (platform === 'win32') {
+    if (hasCompiledEntry && hasNodeExec) {
+      return {
+        command: execPath,
+        args: [candidateEntry, ...IMCODES_MEMORY_MCP_ARGS],
+      };
+    }
+    return {
+      command: IMCODES_MEMORY_MCP_COMMAND,
+      args: [...IMCODES_MEMORY_MCP_ARGS],
+    };
+  }
+
+  const inner: string[] = (isBundled && hasCompiledEntry && hasNodeExec)
+    ? [execPath, candidateEntry, ...IMCODES_MEMORY_MCP_ARGS]
+    : [IMCODES_MEMORY_MCP_COMMAND, ...IMCODES_MEMORY_MCP_ARGS];
+  return {
+    command: 'sh',
+    args: ['-c', POSIX_PARENT_PID_WRAPPER_SCRIPT, ...inner],
+  };
+}
+
+const DEFAULT_IMCODES_MEMORY_MCP_LAUNCH = resolveImcodesMemoryMcpLaunch();
+
+export const IMCODES_MEMORY_MCP_LAUNCH_COMMAND = DEFAULT_IMCODES_MEMORY_MCP_LAUNCH.command;
+
+export const IMCODES_MEMORY_MCP_LAUNCH_ARGS: readonly string[] = DEFAULT_IMCODES_MEMORY_MCP_LAUNCH.args;
+
+/**
+ * True for an entry this daemon owns, in direct, node-script, or POSIX-wrapped shape.
+ *
+ * Configs written before the wrapper or bundled-runtime resolution existed still name
+ * the bare `imcodes` command (or a prior `daemon-runtime/releases/<ver>` path) and must
+ * keep being recognised -- otherwise writers would append duplicates instead of
+ * upgrading in place.
  */
 export function isImcodesMemoryMcpLaunch(command: unknown, args: unknown): boolean {
   if (typeof command !== 'string' || !Array.isArray(args)) return false;
-  const matches = (expectedCommand: string, expectedArgs: readonly string[]): boolean => (
-    command === expectedCommand
-    && args.length === expectedArgs.length
-    && args.every((arg, index) => arg === expectedArgs[index])
-  );
-  return matches(IMCODES_MEMORY_MCP_LAUNCH_COMMAND, IMCODES_MEMORY_MCP_LAUNCH_ARGS)
-    || matches(IMCODES_MEMORY_MCP_COMMAND, IMCODES_MEMORY_MCP_ARGS);
+  if (
+    command === IMCODES_MEMORY_MCP_LAUNCH_COMMAND
+    && args.length === IMCODES_MEMORY_MCP_LAUNCH_ARGS.length
+    && args.every((arg, index) => arg === IMCODES_MEMORY_MCP_LAUNCH_ARGS[index])
+  ) {
+    return true;
+  }
+  if (isInnerImcodesMemoryMcpInvocation(command, args)) {
+    return true;
+  }
+  if (
+    command === 'sh'
+    && args.length >= 4
+    && args[0] === '-c'
+    && args[1] === POSIX_PARENT_PID_WRAPPER_SCRIPT
+  ) {
+    return isInnerImcodesMemoryMcpInvocation(args[2], args.slice(3));
+  }
+  return false;
 }
 // Was a local copy of the sentinel that shared/memory-namespace.ts already
 // exports. Four such copies existed, which is how the two halves of the
@@ -184,11 +306,12 @@ export function getDefaultMcpServers(
   options: DefaultMcpServerOptions = {},
 ): Record<string, DefaultMcpServerConfig> {
   const toolCatalogMode = options.toolCatalogMode ?? MCP_TOOL_CATALOG_MODES.STATIC_FULL;
+  const launch = resolveImcodesMemoryMcpLaunch();
   return {
     [IMCODES_MEMORY_MCP_SERVER_NAME]: {
       type: 'stdio',
-      command: IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
-      args: [...IMCODES_MEMORY_MCP_LAUNCH_ARGS],
+      command: launch.command,
+      args: [...launch.args],
       env: {
         ...buildIdentityEnv(config),
         // The raw passthrough may be relative to the daemon's cwd; the MCP child gets the resolved directory.

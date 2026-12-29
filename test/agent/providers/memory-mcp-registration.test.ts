@@ -37,6 +37,8 @@ import { buildCodexMcpThreadConfig } from '../../../src/agent/providers/codex-sd
 import {
   getDefaultAcpMcpServers,
   getDefaultMcpServers,
+  isImcodesMemoryMcpLaunch,
+  resolveImcodesMemoryMcpLaunch,
   withMemoryMcpSessionEnv,
   IMCODES_MEMORY_MCP_ARGS,
   IMCODES_MEMORY_MCP_COMMAND,
@@ -417,5 +419,92 @@ x-imcodes-session = "deck_cd_brain"
       'custom-http': { url: 'http://127.0.0.1:51915/mcp' },
       'disabled-http': { url: 'http://127.0.0.1:51915/mcp', enabled: false },
     })).toEqual(['custom-http']);
+  });
+
+  it('resolves bundled Windows daemon-runtime launch to node.exe + dist/src/index.js with spaces intact', () => {
+    const winNode = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\node.exe';
+    const winEntry = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\package\\dist\\src\\index.js';
+    const resolved = resolveImcodesMemoryMcpLaunch({
+      platform: 'win32',
+      execPath: winNode,
+      cliEntryPath: winEntry,
+      existsSync: (p) => p === winEntry,
+    });
+    expect(resolved).toEqual({
+      command: winNode,
+      args: [winEntry, 'memory', 'mcp'],
+    });
+    expect(isImcodesMemoryMcpLaunch(resolved.command, resolved.args)).toBe(true);
+
+    // Falls back to bare command when compiled entry is absent or execPath is not Node.
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'win32',
+      execPath: winNode,
+      cliEntryPath: winEntry,
+      existsSync: () => false,
+    })).toEqual({ command: 'imcodes', args: ['memory', 'mcp'] });
+
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'win32',
+      execPath: 'C:\\Program Files\\IM.codes\\IM.codes.exe',
+      cliEntryPath: winEntry,
+      existsSync: () => true,
+    })).toEqual({ command: 'imcodes', args: ['memory', 'mcp'] });
+  });
+
+  it('preserves POSIX sh -c orphan-protection wrapper with spaces for bundled daemon-runtime installs', () => {
+    const posixNode = '/Applications/IM.codes.app/Contents/Resources/daemon-runtime/node';
+    const posixEntry = '/Applications/IM.codes.app/Contents/Resources/daemon-runtime/package/dist/src/index.js';
+    const resolved = resolveImcodesMemoryMcpLaunch({
+      platform: 'darwin',
+      execPath: posixNode,
+      cliEntryPath: posixEntry,
+      existsSync: (p) => p === posixEntry,
+    });
+    expect(resolved).toEqual({
+      command: 'sh',
+      args: [
+        '-c',
+        `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`,
+        posixNode,
+        posixEntry,
+        'memory',
+        'mcp',
+      ],
+    });
+    expect(isImcodesMemoryMcpLaunch(resolved.command, resolved.args)).toBe(true);
+
+    // Non-bundled POSIX keeps bare imcodes inside the wrapper.
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      cliEntryPath: '/opt/custom/dist/src/index.js',
+      existsSync: () => true,
+      isBundledRuntime: false,
+    })).toEqual({
+      command: 'sh',
+      args: [
+        '-c',
+        `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`,
+        'imcodes',
+        'memory',
+        'mcp',
+      ],
+    });
+  });
+
+  it('recognizes legacy/upgraded imcodes-memory launches without matching unrelated node scripts', () => {
+    const wrapper = `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`;
+    expect(isImcodesMemoryMcpLaunch('imcodes', ['memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch('C:\\Program Files\\IM.codes\\bin\\imcodes.cmd', ['memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch('/opt/daemon-runtime/releases/v1/node', ['/opt/daemon-runtime/releases/v1/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch('sh', ['-c', wrapper, '/opt/daemon-runtime/releases/v2/node', '/opt/daemon-runtime/releases/v2/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+
+    // Negative cases: unrelated scripts/subcommands/wrappers must never match.
+    expect(isImcodesMemoryMcpLaunch('node', ['/some/other/server.js'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch('node', ['/opt/app/dist/src/index.js', 'serve'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch('node', ['index.js', 'memory', 'mcp'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch('sh', ['-c', 'echo hi', 'imcodes', 'memory', 'mcp'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch('/usr/bin/python3', ['/opt/app/dist/src/index.js', 'memory', 'mcp'])).toBe(false);
   });
 });

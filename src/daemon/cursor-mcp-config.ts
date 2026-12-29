@@ -1,13 +1,17 @@
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import logger from '../util/logger.js';
 import {
-  IMCODES_MEMORY_MCP_LAUNCH_ARGS,
-  IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
-  isImcodesMemoryMcpLaunch,
+  resolveImcodesMemoryMcpLaunch,
 } from '../agent/providers/getDefaultMcpServers.js';
+import {
+  isExactDaemonMcpEntry,
+  isOwnedDaemonMcpEntry,
+  mergeDaemonMcpEntry,
+  writePrivateBackupAndReplace,
+} from './mcp-config-entry.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../shared/memory-mcp-server-name.js';
 
 const DAEMON_CONFLICT_SERVER_NAME = `${IMCODES_MEMORY_MCP_SERVER_NAME}-daemon`;
@@ -30,19 +34,6 @@ export interface CursorMcpEnsureResult {
 
 function defaultConfigPath(): string {
   return join(homedir(), '.cursor', 'mcp.json');
-}
-
-function daemonEntry(): Record<string, unknown> {
-  return {
-    command: IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
-    args: [...IMCODES_MEMORY_MCP_LAUNCH_ARGS],
-  };
-}
-
-function isSameDaemonEntry(value: unknown): boolean {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return isImcodesMemoryMcpLaunch(record.command, record.args);
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -103,34 +94,33 @@ export async function ensureCursorMcpJsonHasImcodesEntry(options: CursorMcpEnsur
     const mcpServers = parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)
       ? { ...(parsed.mcpServers as Record<string, unknown>) }
       : {};
-    if (isSameDaemonEntry(mcpServers[IMCODES_MEMORY_MCP_SERVER_NAME]) || isSameDaemonEntry(mcpServers[DAEMON_CONFLICT_SERVER_NAME])) {
+    const launch = resolveImcodesMemoryMcpLaunch();
+    const primaryIsDaemon = isOwnedDaemonMcpEntry(mcpServers[IMCODES_MEMORY_MCP_SERVER_NAME]);
+    const conflictIsDaemon = isOwnedDaemonMcpEntry(mcpServers[DAEMON_CONFLICT_SERVER_NAME]);
+    const ownedServerName = primaryIsDaemon
+      ? IMCODES_MEMORY_MCP_SERVER_NAME
+      : (conflictIsDaemon ? DAEMON_CONFLICT_SERVER_NAME : undefined);
+    if (ownedServerName && isExactDaemonMcpEntry(mcpServers[ownedServerName], launch)) {
       return {
-        serverName: isSameDaemonEntry(mcpServers[IMCODES_MEMORY_MCP_SERVER_NAME]) ? IMCODES_MEMORY_MCP_SERVER_NAME : DAEMON_CONFLICT_SERVER_NAME,
+        serverName: ownedServerName,
         configPath,
         changed: false,
         degraded: false,
       };
     }
 
-    const serverName = mcpServers[IMCODES_MEMORY_MCP_SERVER_NAME] === undefined
-      ? IMCODES_MEMORY_MCP_SERVER_NAME
-      : DAEMON_CONFLICT_SERVER_NAME;
-    const backupPath = raw
-      ? `${configPath}.imcodes-backup-${Date.now()}`
-      : undefined;
-    if (backupPath) {
-      await writeFile(backupPath, raw, 'utf8');
-    }
+    const serverName = ownedServerName
+      ?? (mcpServers[IMCODES_MEMORY_MCP_SERVER_NAME] === undefined
+        ? IMCODES_MEMORY_MCP_SERVER_NAME
+        : DAEMON_CONFLICT_SERVER_NAME);
     const next = {
       ...parsed,
       mcpServers: {
         ...mcpServers,
-        [serverName]: daemonEntry(),
+        [serverName]: mergeDaemonMcpEntry(ownedServerName ? mcpServers[ownedServerName] : undefined, launch),
       },
     };
-    const tmpPath = `${configPath}.tmp-${process.pid}-${Date.now()}`;
-    await writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-    await rename(tmpPath, configPath);
+    const backupPath = await writePrivateBackupAndReplace(configPath, raw, `${JSON.stringify(next, null, 2)}\n`);
     const message = [
       `Added Cursor MCP entry "${serverName}" to ${configPath}.`,
       `Remove it by deleting mcpServers.${serverName} from that file.`,

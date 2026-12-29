@@ -1,7 +1,6 @@
 import {
-  IMCODES_MEMORY_MCP_LAUNCH_ARGS,
-  IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
   isImcodesMemoryMcpLaunch,
+  resolveImcodesMemoryMcpLaunch,
 } from './getDefaultMcpServers.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
 import { IMCODES_MCP_TOOL_CATALOG_MODE_ENV } from '../../../shared/memory-mcp-env.js';
@@ -290,11 +289,12 @@ export function getDefaultCodexMcpArgs(options: { httpPort?: number | null } & R
     return [];
   }
   const prefix = `mcp_servers.${IMCODES_MEMORY_MCP_SERVER_NAME}`;
+  const launch = resolveImcodesMemoryMcpLaunch();
   return [
     '-c',
-    `${prefix}.command=${tomlString(IMCODES_MEMORY_MCP_LAUNCH_COMMAND)}`,
+    `${prefix}.command=${tomlString(launch.command)}`,
     '-c',
-    `${prefix}.args=${tomlStringArray(IMCODES_MEMORY_MCP_LAUNCH_ARGS)}`,
+    `${prefix}.args=${tomlStringArray(launch.args)}`,
     '-c',
     `${prefix}.env.${IMCODES_MCP_TOOL_CATALOG_MODE_ENV}=${tomlString(MCP_TOOL_CATALOG_MODES.STATIC_FULL)}`,
   ];

@@ -19,7 +19,7 @@ import {
 } from './cron-executor.js';
 import { CRON_PRECHECK_CALLBACK_PATH, CRON_PRECHECK_DEFAULTS } from '../../shared/cron-types.js';
 import { isLocalHookRequest } from './hook-request-guard.js';
-import { hookClaimAllowed, hookCredentialMatches, sameHookCredential } from './hook-session-credential.js';
+import { getEffectiveHookCredential, hookClaimAllowed, hookCredentialMatches, sameHookCredential } from './hook-session-credential.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import {
@@ -459,7 +459,7 @@ function resolveVerifiedHookSender(
   // A session with a stored hookCredential requires an exact matching header.
   // A legacy/adopted session lacking a stored hookCredential stays compatible (no 403)
   // but CANNOT prove identity, so it must take the untrusted external policy branch.
-  if (resolved.hookCredential?.trim()) {
+  if (getEffectiveHookCredential(resolved.name)?.trim()) {
     return hookCredentialMatches(resolved.name, headers)
       ? { kind: 'verified', session: resolved }
       : { kind: 'credential_rejected' };

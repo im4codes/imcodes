@@ -24,7 +24,7 @@ import {
   scopeMemoryCallerForParticipantTurn,
   validCapabilityNamespace,
 } from './memory-mcp-caller-context.js';
-import { sameHookCredential } from './hook-session-credential.js';
+import { sameHookCredential, getEffectiveHookCredential } from './hook-session-credential.js';
 import { readSenderParticipantTurn } from './sender-participant-turn.js';
 import { IMCODES_EXTERNAL_CLI_SENDER } from '../../shared/imcodes-send.js';
 import { type CliControlVerifyResult } from './cli-control-state.js';
@@ -191,7 +191,7 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
       return null;
     }
 
-    const expectedCredential = session.hookCredential?.trim();
+    const expectedCredential = getEffectiveHookCredential(session.name)?.trim();
     const presentedCredential = headerValue(req.headers, HOOK_SESSION_CREDENTIAL_HEADER);
     if (!expectedCredential || !presentedCredential || !sameHookCredential(expectedCredential, presentedCredential)) {
       writeJson(res, 403, { ok: false, error: HOOK_SESSION_CREDENTIAL_ERROR });
@@ -358,13 +358,14 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
       const verifyBoundConnection = (): SessionRecord | null => {
         if (entry.closed || closingAll) return null;
         const current = getSession(boundSessionName);
+        const expectedCredential = current ? getEffectiveHookCredential(current.name)?.trim() : undefined;
         if (
           !current
           || current.state === 'stopped'
           || current.incognito === true
           || current.sessionInstanceId?.trim() !== boundInstanceId
-          || !current.hookCredential?.trim()
-          || !sameHookCredential(current.hookCredential.trim(), boundHookCredential)
+          || !expectedCredential
+          || !sameHookCredential(expectedCredential, boundHookCredential)
         ) {
           void closeEntry(entry);
           return null;
