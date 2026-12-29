@@ -42,6 +42,7 @@ import {
   type WorkPlanPendingRetry,
 } from './WorkPlanDetailDrawer.js';
 import { WorkPlanEditorModal } from './WorkPlanEditorModal.js';
+import { hasOpenAgentSessionPicker } from './AgentSessionPicker.js';
 import {
   formatWorkReportOriginLabel,
   formatWorkReportSourceFilterOption,
@@ -228,11 +229,11 @@ export function WorkPlansView({
     setFeedbackError(null);
   }, []);
 
-  // Nested Escape layering: EditorModal > WorkReportDetailDrawer > WorkPlanDetailDrawer > Overlay.
+  // Nested Escape layering: AgentSessionPicker > EditorModal > WorkReportDetailDrawer > WorkPlanDetailDrawer > Overlay.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (editorState.open || reportDrawerOpen) return;
+      if (editorState.open || reportDrawerOpen || hasOpenAgentSessionPicker()) return;
       if (selectedPlan) {
         e.preventDefault();
         e.stopPropagation();

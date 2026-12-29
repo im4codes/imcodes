@@ -244,6 +244,7 @@ describe('Work Plan shared AgentSessionPicker & project auto-follow', () => {
     fireEvent.click(screen.getByTestId('work-plan-editor-save'));
     await waitFor(() => {
       expect(submittedBodies).toHaveLength(1);
+      expect((screen.getByTestId('work-plan-editor-save') as HTMLButtonElement).disabled).toBe(false);
     });
     expect(submittedBodies[0]).toMatchObject({
       serverId: 'srv-1',
@@ -276,6 +277,32 @@ describe('Work Plan shared AgentSessionPicker & project auto-follow', () => {
 
     fireEvent.click(screen.getByTestId('work-plan-editor-project-reset'));
     expect(projectInput.value).toBe('cd');
+  });
+
+  it('allows creating an unbound plan with a custom project name', async () => {
+    render(
+      <WorkPlanEditorModal
+        open
+        mode="create"
+        availableSessions={SAMPLE_SESSIONS}
+        defaultTarget={null}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    fireEvent.input(screen.getByTestId('work-plan-editor-title'), { target: { value: 'Unbound Custom Plan' } });
+    fireEvent.input(screen.getByTestId('work-plan-editor-project'), { target: { value: 'Standalone Project' } });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(submittedBodies).toHaveLength(1);
+    });
+    expect(submittedBodies[0]).toMatchObject({
+      title: 'Unbound Custom Plan',
+      projectName: 'Standalone Project',
+    });
+    expect(submittedBodies[0]!.serverId).toBeUndefined();
+    expect(submittedBodies[0]!.sessionName).toBeUndefined();
   });
 
   it('preserves existing custom project when editing and keeps offline bound target chip visible', () => {
@@ -336,6 +363,14 @@ describe('Work Plan shared AgentSessionPicker & project auto-follow', () => {
     fireEvent.click(trigger);
     await screen.findByTestId('work-plan-drawer-picker-modal');
     expect(screen.queryByTestId('work-plan-drawer-picker-option-srv-1-deck_cd_w1')).toBeNull();
+    // Pressing Escape inside the drawer picker closes ONLY the picker
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('work-plan-drawer-picker-modal')).toBeNull();
+    });
+    // Re-open and pick CodeDeck
+    fireEvent.click(trigger);
+    await screen.findByTestId('work-plan-drawer-picker-modal');
     fireEvent.click(screen.getByTestId('work-plan-drawer-picker-option-srv-1-deck_cd_brain'));
     await waitFor(() => {
       expect(trigger.textContent).toContain('CodeDeck · Alpha');

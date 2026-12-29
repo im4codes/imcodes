@@ -309,6 +309,13 @@ function pickInitialTab(data: QuickCollabCandidatesResponse, showCurrentSubs: bo
   return data.sameServer.length > 0 ? 'sameServer' : 'remoteServers';
 }
 
+export const AGENT_SESSION_PICKER_MODAL_ATTR = 'data-agent-session-picker-modal';
+
+export function hasOpenAgentSessionPicker(): boolean {
+  return typeof document !== 'undefined'
+    && Boolean(document.querySelector(`[${AGENT_SESSION_PICKER_MODAL_ATTR}="true"]`));
+}
+
 export function AgentSessionPickerModal({
   open,
   title,
@@ -401,6 +408,7 @@ export function AgentSessionPickerModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       e.preventDefault();
+      e.stopImmediatePropagation();
       e.stopPropagation();
       onClose();
     };
@@ -472,6 +480,7 @@ export function AgentSessionPickerModal({
       role="dialog"
       aria-modal="true"
       aria-label={title ?? t('workPlans.pickAgentTitle')}
+      data-agent-session-picker-modal="true"
       data-testid={`${testIdPrefix}-modal`}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();

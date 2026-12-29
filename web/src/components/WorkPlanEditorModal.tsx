@@ -21,7 +21,11 @@ import {
   updateWorkPlan,
   type WorkPlanSessionOption,
 } from '../api/work-plans.js';
-import { AgentSessionPickerModal, AgentSessionPickerTrigger } from './AgentSessionPicker.js';
+import {
+  AgentSessionPickerModal,
+  AgentSessionPickerTrigger,
+  hasOpenAgentSessionPicker,
+} from './AgentSessionPicker.js';
 
 export interface WorkPlanEditorModalProps {
   open: boolean;
@@ -227,18 +231,6 @@ function WorkPlanEditorModalBody({
     : derivedProjectName;
   const pickerHostServerId = (isEdit ? editingPlan?.serverId : null) ?? defaultTarget?.serverId ?? null;
   const pickerHostSessionKey = (isEdit ? editingPlan?.sessionName : null) ?? defaultTarget?.sessionName ?? null;
-
-  useEffect(() => {
-    if (!pickerOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      e.stopPropagation();
-      setPickerOpen(false);
-    };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
-  }, [pickerOpen]);
 
   const handleSelectTarget = (session: WorkPlanSessionOption | null) => {
     if (!session) {
@@ -695,6 +687,7 @@ export function WorkPlanEditorModal({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (hasOpenAgentSessionPicker()) return;
       e.preventDefault();
       e.stopPropagation();
       onClose();
