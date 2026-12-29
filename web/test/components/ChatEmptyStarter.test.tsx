@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render as preactRender } from 'preact';
 import { act, cleanup, fireEvent, render } from '@testing-library/preact';
 import { ChatEmptyStarter } from '../../src/components/ChatEmptyStarter.js';
-import { IdentityQuickTemplates } from '../../src/components/IdentityQuickTemplates.js';
 import {
   CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY,
   getChatStarterCards,
@@ -104,7 +103,6 @@ vi.mock('../../src/components/UsageFooter.js', () => ({
 vi.mock('../../src/components/ChatView.js', () => ({
   ChatView: (props: {
     onStarterPrompt?: (prompt: string) => boolean | void;
-    onOpenIdentitySettings?: () => void;
     starterDisabled?: boolean;
     sessionId?: string | null;
   }) => (
@@ -112,7 +110,6 @@ vi.mock('../../src/components/ChatView.js', () => ({
       data-testid="mock-chat-view"
       data-session-id={props.sessionId ?? ''}
       data-has-starter={props.onStarterPrompt ? 'true' : 'false'}
-      data-has-identity-link={props.onOpenIdentitySettings ? 'true' : 'false'}
       data-starter-disabled={props.starterDisabled ? 'true' : 'false'}
     >
       {props.onStarterPrompt && (
@@ -120,7 +117,6 @@ vi.mock('../../src/components/ChatView.js', () => ({
           nonDeveloperMode={nonDevModeState.enabled}
           disabled={props.starterDisabled}
           onSelectPrompt={props.onStarterPrompt}
-          onOpenIdentitySettings={props.onOpenIdentitySettings}
         />
       )}
     </div>
@@ -149,7 +145,7 @@ function makeSession(overrides?: Partial<SessionInfo>): SessionInfo {
   } as SessionInfo;
 }
 
-describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
+describe('ChatEmptyStarter (AskQuestion reuse)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     dispatchSessionSendMock.mockReset();
@@ -166,96 +162,170 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     vi.useRealTimers();
   });
 
-  it('renders 4 starter cards with featured card 1, dev/non-dev card 3 variants, and conditional identity link', () => {
-    const onSelect = vi.fn();
-    const onOpenIdentity = vi.fn();
+  it('reuses AskQuestion timeline card markup, pre-selects recommended card 0, sends selected prompt, and switches card 3 for dev vs non-dev', () => {
+    const onSelect = vi.fn(() => true);
 
-    const { getByTestId, queryByTestId, rerender } = render(
+    const { getByTestId, container, rerender } = render(
       <ChatEmptyStarter
         nonDeveloperMode={false}
         onSelectPrompt={onSelect}
-        onOpenIdentitySettings={onOpenIdentity}
       />,
     );
 
-    const card1 = getByTestId('chat-starter-card-identity');
-    expect(card1.className).toContain('is-featured');
-    expect(getByTestId('chat-starter-card-computer')).toBeTruthy();
-    expect(getByTestId('chat-starter-card-task_pair').textContent).toContain('task_pair_dev.title');
-    expect(getByTestId('chat-starter-card-automation')).toBeTruthy();
+    const card = getByTestId('chat-empty-starter');
+    expect(card.tagName).toBe('FORM');
+    expect(card.className).toContain('chat-event');
+    expect(card.className).toContain('ask-question-timeline-card');
+    expect(card.className).toContain('ask-question-timeline-card-interactive');
+    expect(card.getAttribute('data-chat-empty')).toBe('true');
 
-    fireEvent.click(getByTestId('chat-starter-open-identity'));
-    expect(onOpenIdentity).toHaveBeenCalledTimes(1);
+    const options = Array.from(container.querySelectorAll('.ask-question-timeline-option'));
+    expect(options).toHaveLength(4);
+    const radios = Array.from(container.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(radios).toHaveLength(4);
+    expect(radios[0]!.checked).toBe(true);
+    expect(radios[1]!.checked).toBe(false);
+    expect(options[0]!.className).toContain('ask-option-selected');
+    expect(options[2]!.textContent).toContain('task_pair_dev.title');
 
+    // Default submit sends card 0 (recommended identity setup).
+    const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
+    expect(submitBtn.className).toContain('ask-btn-submit');
+    fireEvent.click(submitBtn);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY);
+
+    act(() => {
+      vi.advanceTimersByTime(650);
+    });
+
+    // Switch to option 1 (instant local computer action) and submit.
+    fireEvent.click(radios[1]!);
+    expect(radios[1]!.checked).toBe(true);
+    expect(radios[0]!.checked).toBe(false);
+    fireEvent.click(submitBtn);
+    expect(onSelect).toHaveBeenLastCalledWith('chat_starter.cards.computer.prompt');
+
+    act(() => {
+      vi.advanceTimersByTime(650);
+    });
+
+    // Switch to non-developer mode -> card 3 updates and preserves selected option.
     rerender(
       <ChatEmptyStarter
         nonDeveloperMode={true}
         onSelectPrompt={onSelect}
-        onOpenIdentitySettings={onOpenIdentity}
       />,
     );
-    expect(getByTestId('chat-starter-card-task_pair').textContent).toContain('task_pair_non_dev.title');
-    expect(queryByTestId('chat-starter-open-identity')).toBeNull();
+    const nonDevOptions = Array.from(container.querySelectorAll('.ask-question-timeline-option'));
+    expect(nonDevOptions[2]!.textContent).toContain('task_pair_non_dev.title');
+    fireEvent.click(container.querySelectorAll('input[type="radio"]')[2]!);
+    fireEvent.keyDown(card, { key: 'Enter' });
+    expect(onSelect).toHaveBeenLastCalledWith('chat_starter.cards.task_pair_non_dev.prompt');
   });
 
-  it('prevents double-click duplicate sends and respects disconnected disabled state', () => {
+  it('isolates radio group names across multiple resident empty ChatEmptyStarter instances in the same document', () => {
+    const onSelectA = vi.fn(() => true);
+    const onSelectB = vi.fn(() => true);
+
+    const { getAllByTestId } = render(
+      <>
+        <ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={onSelectA} />
+        <ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={onSelectB} />
+      </>,
+    );
+
+    const cards = getAllByTestId('chat-empty-starter');
+    const radiosA = Array.from(cards[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    const radiosB = Array.from(cards[1]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+
+    expect(radiosA[0]!.name).toBeTruthy();
+    expect(radiosB[0]!.name).toBeTruthy();
+    expect(radiosA[0]!.name).not.toBe(radiosB[0]!.name);
+
+    fireEvent.click(radiosA[1]!);
+    fireEvent.click(radiosB[3]!);
+    expect(radiosA[1]!.checked).toBe(true);
+    expect(radiosB[3]!.checked).toBe(true);
+
+    fireEvent.click(cards[0]!.querySelector('[data-testid="chat-starter-submit"]')!);
+    fireEvent.click(cards[1]!.querySelector('[data-testid="chat-starter-submit"]')!);
+    expect(onSelectA).toHaveBeenCalledWith('chat_starter.cards.computer.prompt');
+    expect(onSelectB).toHaveBeenCalledWith('chat_starter.cards.automation.prompt');
+  });
+
+  it('prevents double-click duplicate sends, unlocks immediately on false/throw/rejected-promise/false-promise, and respects disconnected state', async () => {
     const onSelect = vi.fn(() => true);
     const { getByTestId, rerender } = render(
       <ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={onSelect} />,
     );
 
-    const card1 = getByTestId('chat-starter-card-identity') as HTMLButtonElement;
-    fireEvent.click(card1);
-    fireEvent.click(card1);
+    const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
+    fireEvent.click(submitBtn);
+    fireEvent.click(submitBtn);
     expect(onSelect).toHaveBeenCalledTimes(1);
-    expect(onSelect).toHaveBeenCalledWith(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY);
-    expect(card1.disabled).toBe(true);
+    expect(submitBtn.disabled).toBe(true);
 
     act(() => {
       vi.advanceTimersByTime(650);
     });
-    expect(card1.disabled).toBe(false);
+    expect(submitBtn.disabled).toBe(false);
 
-    // Synchronous false unlocks immediately without leaving the button stuck.
-    const failingSelect = vi.fn(() => false);
-    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={failingSelect} />);
-    const card2 = getByTestId('chat-starter-card-computer') as HTMLButtonElement;
-    fireEvent.click(card2);
-    expect(failingSelect).toHaveBeenCalledTimes(1);
-    expect(card2.disabled).toBe(false);
+    // Synchronous false unlocks immediately.
+    const returningFalse = vi.fn(() => false);
+    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={returningFalse} />);
+    fireEvent.click(submitBtn);
+    expect(returningFalse).toHaveBeenCalledTimes(1);
+    expect(submitBtn.disabled).toBe(false);
 
-    // Disconnected state disables every card and shows hint.
+    // Synchronous throw unlocks immediately.
+    const throwingSelect = vi.fn(() => {
+      throw new Error('sync boom');
+    });
+    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={throwingSelect} />);
+    fireEvent.click(submitBtn);
+    expect(throwingSelect).toHaveBeenCalledTimes(1);
+    expect(submitBtn.disabled).toBe(false);
+
+    // Promise resolving to false unlocks immediately without waiting 600ms.
+    let resolveFalse!: (val: boolean) => void;
+    const asyncFalse = vi.fn(() => new Promise<boolean>((resolve) => {
+      resolveFalse = resolve;
+    }));
+    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={asyncFalse} />);
+    fireEvent.click(submitBtn);
+    expect(submitBtn.disabled).toBe(true);
+    await act(async () => {
+      resolveFalse(false);
+    });
+    expect(submitBtn.disabled).toBe(false);
+
+    // Rejected Promise unlocks immediately without waiting 600ms.
+    let rejectPromise!: (err: unknown) => void;
+    const asyncReject = vi.fn(() => new Promise<boolean>((_resolve, reject) => {
+      rejectPromise = reject;
+    }));
+    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={asyncReject} />);
+    fireEvent.click(submitBtn);
+    expect(submitBtn.disabled).toBe(true);
+    await act(async () => {
+      rejectPromise(new Error('async boom'));
+    });
+    expect(submitBtn.disabled).toBe(false);
+
+    // Disconnected state disables submit and shows existing .ask-status hint.
     const disconnectedSelect = vi.fn();
     rerender(
       <ChatEmptyStarter nonDeveloperMode={false} disabled={true} onSelectPrompt={disconnectedSelect} />,
     );
-    for (const def of getChatStarterCards(false)) {
-      const btn = getByTestId(`chat-starter-card-${def.id}`) as HTMLButtonElement;
-      expect(btn.disabled).toBe(true);
-      fireEvent.click(btn);
-    }
+    expect(submitBtn.disabled).toBe(true);
+    fireEvent.submit(getByTestId('chat-empty-starter'));
     expect(disconnectedSelect).not.toHaveBeenCalled();
-    expect(getByTestId('chat-starter-disconnected')).toBeTruthy();
+    const hint = getByTestId('chat-starter-disconnected');
+    expect(hint.className).toContain('ask-status');
   });
 
-  it('renders IdentityQuickTemplates with 3 chips and optional guided setup button', () => {
-    const onInsert = vi.fn();
-    const onGuided = vi.fn();
-    const { getByTestId, queryByTestId, rerender } = render(
-      <IdentityQuickTemplates onInsertTemplate={onInsert} />,
-    );
-    expect(queryByTestId('identity-guided-setup-btn')).toBeNull();
-    fireEvent.click(getByTestId('identity-template-concise'));
-    fireEvent.click(getByTestId('identity-template-split_audit'));
-    fireEvent.click(getByTestId('identity-template-deliverables'));
-    expect(onInsert).toHaveBeenCalledTimes(3);
-
-    rerender(<IdentityQuickTemplates onInsertTemplate={onInsert} onGuidedSetup={onGuided} />);
-    fireEvent.click(getByTestId('identity-guided-setup-btn'));
-    expect(onGuided).toHaveBeenCalledTimes(1);
-  });
-
-  it('gates SessionPane starter sending across disconnected, HTTP error, throw, relay origin, read-only, and shell sessions', () => {
+  it('gates SessionPane starter sending across disconnected, HTTP error, immediate unlock on sync throw, relay origin, read-only, and shell sessions', () => {
     const ws = { connected: true } as unknown as WsClient;
     const keyA = buildPaneSessionKey('srv_a', 'deck_demo_brain', 'https://relay-a.example');
 
@@ -279,7 +349,7 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     );
     expect(getByTestId('mock-chat-view').getAttribute('data-starter-disabled')).toBe('true');
     expect(hasStarterPromptSender(keyA)).toBe(false);
-    fireEvent.click(getByTestId('chat-starter-card-identity'));
+    fireEvent.click(getByTestId('chat-starter-submit'));
     expect(invokeStarterPromptSender(keyA, 'should not send')).toBe(false);
     expect(dispatchSessionSendMock).not.toHaveBeenCalled();
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
@@ -320,7 +390,7 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     capturedOnError?.(new Error('HTTP 503'));
     expect(markOptimisticFailedMock).toHaveBeenCalledWith(expect.any(String), 'HTTP 503');
 
-    // 3. Synchronous throw adds zero dangling optimistic bubble.
+    // 3. Synchronous throw adds zero dangling optimistic bubble AND unlocks immediately (no 600ms lock).
     act(() => {
       vi.advanceTimersByTime(650);
     });
@@ -331,6 +401,11 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     });
     expect(invokeStarterPromptSender(keyA, 'Retry prompt')).toBe(false);
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
+
+    // Immediate retry without advancing timers succeeds right away!
+    expect(invokeStarterPromptSender(keyA, 'Immediate retry after throw')).toBe(true);
+    expect(dispatchSessionSendMock).toHaveBeenCalledTimes(2);
+    expect(addOptimisticUserMessageMock).toHaveBeenCalledTimes(1);
 
     // 4. Read-only share viewer hides starter and clears sender registration.
     rerender(
@@ -420,7 +495,6 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
         />,
       );
       expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('false');
-      expect(getByTestId('mock-chat-view').getAttribute('data-has-identity-link')).toBe('false');
       expect(hasStarterPromptSender(key)).toBe(false);
       expect(invokeStarterPromptSender(key, 'blocked')).toBe(false);
       expect(dispatchSessionSendMock).not.toHaveBeenCalled();
@@ -445,7 +519,6 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       />,
     );
     expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('true');
-    expect(getByTestId('mock-chat-view').getAttribute('data-has-identity-link')).toBe('true');
     expect(hasStarterPromptSender(key)).toBe(true);
 
     rerender(
@@ -487,7 +560,6 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       />,
     );
     expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('true');
-    expect(getByTestId('mock-chat-view').getAttribute('data-has-identity-link')).toBe('true');
     expect(hasStarterPromptSender(key)).toBe(true);
     expect(invokeStarterPromptSender(key, 'owner send')).toBe(true);
     expect(dispatchSessionSendMock).toHaveBeenCalledTimes(1);
@@ -564,7 +636,6 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       invokeStarterPromptSender(key, mockT(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY));
     };
 
-    // Minimal dialog stand-in subscribed directly to the real store hook (no act wrapping).
     function DialogProbe() {
       const available = useHasStarterPromptSender(key);
       if (!available) return null;
@@ -576,7 +647,6 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     }
 
     try {
-      // 1. Mount connected active participant pane + open dialog.
       preactRender(
         <SessionPane
           serverId="srv_race"
@@ -598,7 +668,6 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       const btnBeforeDisconnect = dialogRoot.querySelector('[data-testid="race-guided-btn"]') as HTMLButtonElement;
       expect(btnBeforeDisconnect).toBeTruthy();
 
-      // 2. Commit disconnect via native preact.render (NO act flushing passive effects).
       preactRender(
         <SessionPane
           serverId="srv_race"
@@ -615,14 +684,12 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
         />,
         paneRoot,
       );
-      // Store must already be unregistered synchronously before any passive effect runs.
       expect(hasStarterPromptSender(key)).toBe(false);
       btnBeforeDisconnect.click();
       expect(onClose).not.toHaveBeenCalled();
       expect(dispatchSessionSendMock).not.toHaveBeenCalled();
       expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
 
-      // 3. Reconnect, then commit active -> revoked via native preact.render.
       preactRender(
         <SessionPane
           serverId="srv_race"
@@ -663,7 +730,6 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       expect(dispatchSessionSendMock).not.toHaveBeenCalled();
       expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
 
-      // 4. Restore active + connected -> button works, closes first then sends ONCE.
       preactRender(
         <SessionPane
           serverId="srv_race"
@@ -694,7 +760,7 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     }
   });
 
-  it('maintains exact chat_starter key parity across all 7 locales with instant computer action and zero work-report wording', () => {
+  it('maintains exact chat_starter key parity across all 7 locales with pruned obsolete keys and intact prompts', () => {
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
     const flattenKeys = (obj: Record<string, unknown>, prefix = ''): string[] => {
       const out: string[] = [];
@@ -719,6 +785,11 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       if (enKeys === null) enKeys = keys;
       expect(keys, `${locale} key mismatch`).toEqual(enKeys);
 
+      expect(json.chat_starter!.identity_guided_button, `${locale} missing identity_guided_button`).toBeTruthy();
+      expect(json.chat_starter!.identity_templates, `${locale} still has obsolete identity_templates`).toBeUndefined();
+      expect(json.chat_starter!.open_identity_settings, `${locale} still has obsolete open_identity_settings`).toBeUndefined();
+      expect(json.chat_starter!.recommended_badge, `${locale} still has obsolete recommended_badge`).toBeUndefined();
+
       const serialized = JSON.stringify(json.chat_starter);
       expect(forbidden.test(serialized), `${locale} contains forbidden work-report term`).toBe(false);
 
@@ -730,6 +801,7 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       expect(cards.identity.prompt).toContain('session_identity_set');
       expect(cards.automation.prompt).toContain('ask_question');
       expect(cards.automation.prompt).toContain('Deliverables');
+      expect(getChatStarterCards(false)).toHaveLength(4);
     }
   });
 });

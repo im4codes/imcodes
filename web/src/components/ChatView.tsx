@@ -418,8 +418,6 @@ interface Props {
   onResendFailed?: (commandId: string, text: string) => void;
   /** Send a one-click starter prompt from the empty main-session welcome screen. */
   onStarterPrompt?: (prompt: string) => void | boolean | Promise<void | boolean>;
-  /** Open session settings to configure identity profiles directly (hidden in non-developer mode). */
-  onOpenIdentitySettings?: () => void;
   /** Disable starter action cards (e.g. while disconnected). */
   starterDisabled?: boolean;
   /** Load the bounded timeline window around an old PostgreSQL-backed pin. */
@@ -4185,7 +4183,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenQuickCollabManager, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onStarterPrompt, onOpenIdentitySettings, starterDisabled = false, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenQuickCollabManager, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onStarterPrompt, starterDisabled = false, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
@@ -9434,7 +9432,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     nonDeveloperMode={nonDeveloperMode}
                     disabled={starterDisabled}
                     onSelectPrompt={onStarterPrompt!}
-                    onOpenIdentitySettings={!nonDeveloperMode ? onOpenIdentitySettings : undefined}
                   />
                 )
                 : (

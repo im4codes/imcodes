@@ -7648,8 +7648,6 @@
   "chat_starter": {
     "title": "ワンクリックですぐ体験",
     "subtitle": "小さなことは即実行、長い作業は自動で分担、複雑な変更は自動でレビュー。アイデンティティ・PC操作・スケジュール・成果物をひとことで自由に組み合わせられます。",
-    "recommended_badge": "おすすめ",
-    "open_identity_settings": "アイデンティティ設定を直接開く",
     "disconnected_hint": "サーバーに接続すると体験アクションを実行できます。",
     "cards": {
       "identity": {
@@ -7678,15 +7676,6 @@
         "prompt": "まず ask_question で、一番自動化したい日常作業を1つ選択式で質問してください。回答後に「スケジュール実行 + 自動処理 + 成果物（Deliverables）への保存」を自由に組み合わせる方法を実演してください。"
       }
     },
-    "identity_templates": {
-      "heading": "クイックテンプレート",
-      "guided_button": "✨ AIに3つ質問させて自動生成",
-      "concise_label": "結論を先に簡潔に",
-      "concise_text": "常に1〜2文で結論を先に述べ、その後に重要な根拠と次の手順だけを箇条書きで示してください。",
-      "split_audit_label": "長い作業は分割・複雑変更はレビュー",
-      "split_audit_text": "小さな依頼はその場で実行し、複数ステップの作業は自動分割、複雑・高リスクな変更は必ず独立レビューを通してください。",
-      "deliverables_label": "大事な完成品は成果物へ保存",
-      "deliverables_text": "保存しておきたい最終ドキュメント・表・要約・メディアは、すべてクリック可能なリンク付きで成果物（Deliverables）に記録してください。"
-    }
+    "identity_guided_button": "✨ チャットでAIに設定してもらう"
   }
 }

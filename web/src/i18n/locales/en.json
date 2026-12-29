@@ -7648,8 +7648,6 @@
   "chat_starter": {
     "title": "Start with one click",
     "subtitle": "Small tasks run directly, long jobs split automatically, and complex work gets reviewed — freely combine your identity rules, local computer actions, schedules, and Deliverables in one sentence.",
-    "recommended_badge": "Recommended",
-    "open_identity_settings": "Open identity settings directly",
     "disconnected_hint": "Connect to the server to run starter actions.",
     "cards": {
       "identity": {
@@ -7678,15 +7676,6 @@
         "prompt": "Call ask_question with 1 short multiple-choice question asking which routine task I most want to automate. After I choose, demonstrate how to combine a scheduled task + automatic execution + saving finished outputs straight into Deliverables."
       }
     },
-    "identity_templates": {
-      "heading": "Quick start templates",
-      "guided_button": "✨ Let AI ask me 3 questions to generate",
-      "concise_label": "Concise, conclusion first",
-      "concise_text": "Always lead with the conclusion in 1-2 short sentences, then list only the key facts and next actions.",
-      "split_audit_label": "Auto-split & review complex work",
-      "split_audit_text": "Handle small requests directly. Automatically split multi-step work into focused tasks and require review for complex or high-risk changes.",
-      "deliverables_label": "Save outputs to Deliverables",
-      "deliverables_text": "Whenever you produce final documents, summaries, tables, or media for me to keep, record them in Deliverables with clickable links."
-    }
+    "identity_guided_button": "✨ Set with AI in chat"
   }
 }

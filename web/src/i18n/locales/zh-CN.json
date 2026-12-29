@@ -7648,8 +7648,6 @@
   "chat_starter": {
     "title": "选一个场景，立刻上手",
     "subtitle": "小事直接办，长任务自动分工、复杂活自动复核；一句话自由组合身份规矩、控本机、定时任务与交付物。",
-    "recommended_badge": "推荐",
-    "open_identity_settings": "直接打开身份配置",
     "disconnected_hint": "当前未连接服务器，连接后即可点击体验。",
     "cards": {
       "identity": {
@@ -7678,15 +7676,6 @@
         "prompt": "请先调用 ask_question 用 1 个选择题问我最想自动化的日常事项；我选完后，演示如何把「定时任务 + 自动处理 + 输出到交付物（Deliverables）」自由组合起来（不要提及或写入任何其他报告页面）。"
       }
     },
-    "identity_templates": {
-      "heading": "空白态快速模板",
-      "guided_button": "✨ 让 AI 问我 3 个问题自动生成",
-      "concise_label": "简洁先给结论",
-      "concise_text": "回复始终先用 1-2 句话直接给结论，再列出关键依据与下一步。",
-      "split_audit_label": "长任务自动拆分且复杂改动需复核",
-      "split_audit_text": "小事直接完成；多步骤长任务自动拆分分工，复杂或高风险改动必须经过独立复核。",
-      "deliverables_label": "重要成品整理进交付物",
-      "deliverables_text": "凡是需要我保留查看的最终文档、表格、摘要或媒体成品，统一整理进交付物（Deliverables）并附上可点击链接。"
-    }
+    "identity_guided_button": "✨ 让 AI 在对话里设置"
   }
 }

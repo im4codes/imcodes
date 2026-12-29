@@ -27,7 +27,6 @@ import {
   SessionIdentityRefreshError,
 } from '../session-identity-refresh.js';
 import { FileBrowser, type FileBrowserPreviewState } from './file-browser-lazy.js';
-import { IdentityQuickTemplates } from './IdentityQuickTemplates.js';
 
 type Draft = { content: string; initial: string; revision: number; sourceFile: string; loaded: boolean };
 type IdentitySlot = SessionSettingIdentityScope | 'project_local';
@@ -830,15 +829,6 @@ export function SessionIdentityTabs({
           </button>
         </div>
       )}
-      {draft.loaded && !draft.content.trim() && !disabled && !saving && activeScope !== SESSION_IDENTITY_SCOPES.PAIR && (
-        <IdentityQuickTemplates
-          onInsertTemplate={(templateText) => {
-            if (draft.content.trim()) return;
-            updateDraft({ content: templateText, sourceFile: '' });
-          }}
-          onGuidedSetup={onGuidedSetup}
-        />
-      )}
       <textarea
         class="input"
         aria-label="session-identity-content"
@@ -860,6 +850,17 @@ export function SessionIdentityTabs({
           onClick={() => { void save(); }}>
           {canPersist ? t('session.identityApply') : t('session.identitySaveAfterCreate')}
         </button>
+        {onGuidedSetup && activeScope !== SESSION_IDENTITY_SCOPES.PAIR && (
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="identity-guided-setup-btn"
+            disabled={disabled || saving}
+            onClick={onGuidedSetup}
+          >
+            {t('chat_starter.identity_guided_button')}
+          </button>
+        )}
         <span class="session-settings-muted">{t('session.identityCharacterCount', {
           count: sessionIdentityContentLength(draft.content), limit: sessionIdentityMaxChars(activeScope),
         })}</span>

@@ -7648,8 +7648,6 @@
   "chat_starter": {
     "title": "Empieza con un clic",
     "subtitle": "Las tareas pequeñas se hacen al instante, los trabajos largos se dividen solos y lo complejo se revisa — combina tus reglas de identidad, control local, programación y Entregables en una frase.",
-    "recommended_badge": "Recomendado",
-    "open_identity_settings": "Abrir configuración de identidad directamente",
     "disconnected_hint": "Conéctate al servidor para probar estas acciones.",
     "cards": {
       "identity": {
@@ -7678,15 +7676,6 @@
         "prompt": "Llama a ask_question con 1 pregunta breve de opción múltiple sobre qué rutina quiero automatizar primero. Después, demuestra cómo combinar una tarea programada + ejecución automática + guardar el resultado directamente en Entregables (Deliverables)."
       }
     },
-    "identity_templates": {
-      "heading": "Plantillas rápidas",
-      "guided_button": "✨ Dejar que la IA me haga 3 preguntas",
-      "concise_label": "Conciso, conclusión primero",
-      "concise_text": "Empieza siempre con la conclusión en 1-2 frases cortas y luego enumera solo los datos clave y próximos pasos.",
-      "split_audit_label": "Dividir y revisar lo complejo",
-      "split_audit_text": "Resuelve lo pequeño directamente. Divide tareas largas en subtareas enfocadas y exige revisión en cambios complejos o de riesgo.",
-      "deliverables_label": "Guardar resultados en Entregables",
-      "deliverables_text": "Cuando generes documentos, resúmenes, tablas o medios finales para conservar, regístralos en Entregables (Deliverables) con enlaces clicables."
-    }
+    "identity_guided_button": "✨ Configurar con IA en el chat"
   }
 }

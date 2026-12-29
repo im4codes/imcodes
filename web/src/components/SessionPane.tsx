@@ -13,7 +13,6 @@ import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
 import { isSubSessionName } from '@shared/session-scope.js';
-import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { ChatView } from './ChatView.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
@@ -279,7 +278,6 @@ export function SessionPane({
   recordPerfRender(isActive ? 'SessionPane:active' : 'SessionPane:hidden');
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(session.sharedState);
   const { t } = useTranslation();
-  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const sessionName = session.name;
   const hasChatTimeline = session.agentType !== 'shell' && session.agentType !== 'script';
   const [composerText, setComposerText] = useState('');
@@ -647,15 +645,19 @@ export function SessionPane({
       addOptimisticUserMessage(trimmed, commandId);
       requestActiveTimelineRefreshAfterUserAction();
       scrollToBottom();
-      return true;
-    } catch {
-      return false;
-    } finally {
       if (starterTimerRef.current !== null) window.clearTimeout(starterTimerRef.current);
       starterTimerRef.current = window.setTimeout(() => {
         starterTimerRef.current = null;
         starterSendInFlightRef.current = false;
       }, 600);
+      return true;
+    } catch {
+      if (starterTimerRef.current !== null) {
+        window.clearTimeout(starterTimerRef.current);
+        starterTimerRef.current = null;
+      }
+      starterSendInFlightRef.current = false;
+      return false;
     }
   }, [addOptimisticUserMessage, connected, externalRelayOrigin, isStarterAllowed, markOptimisticFailed, scrollToBottom, serverId, sessionName, ws]);
   const starterSenderImplRef = useRef(handleStarterPrompt);
@@ -669,10 +671,6 @@ export function SessionPane({
       isStarterAllowed && connected && hasWs ? stableStarterSender : null,
     );
   }, [connected, hasWs, isStarterAllowed, stableStarterSender, starterSenderKey]);
-  const handleOpenIdentitySettings = useMemo(
-    () => (!nonDeveloperMode && canControlStarter && onSettings ? () => onSettings({ surface: 'session' }) : undefined),
-    [canControlStarter, nonDeveloperMode, onSettings],
-  );
   const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSession, detectedModel, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? legacyCodexModel ?? undefined;
 
@@ -760,7 +758,6 @@ export function SessionPane({
           agentType={session.agentType}
           onResendFailed={handleResendFailed}
           onStarterPrompt={isStarterAllowed ? handleStarterPrompt : undefined}
-          onOpenIdentitySettings={handleOpenIdentitySettings}
           starterDisabled={!connected || !ws}
           onAskAnswer={onAskAnswer}
           messagePinsEnabled

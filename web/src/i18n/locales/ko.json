@@ -7648,8 +7648,6 @@
   "chat_starter": {
     "title": "한 번의 클릭으로 바로 시작",
     "subtitle": "작은 일은 바로 처리하고, 긴 작업은 자동으로 분업하며, 복잡한 변경은 자동으로 검토합니다. 정체성 규칙·로컬 제어·예약·산출물을 한 문장으로 자유롭게 조합해 보세요.",
-    "recommended_badge": "추천",
-    "open_identity_settings": "정체성 설정 바로 열기",
     "disconnected_hint": "서버에 연결하면 시작 작업을 실행할 수 있습니다.",
     "cards": {
       "identity": {
@@ -7678,15 +7676,6 @@
         "prompt": "먼저 ask_question으로 가장 자동화하고 싶은 일상 작업을 객관식 질문 1개로 물어봐 주세요. 선택 후 예약 작업 + 자동 처리 + 산출물(Deliverables) 저장을 자유롭게 조합하는 방법을 시연해 주세요."
       }
     },
-    "identity_templates": {
-      "heading": "빠른 시작 템플릿",
-      "guided_button": "✨ AI가 3가지 질문으로 자동 생성",
-      "concise_label": "결론부터 간결하게",
-      "concise_text": "항상 1~2문장으로 결론을 먼저 말하고, 핵심 근거와 다음 단계만 간결하게 정리하세요.",
-      "split_audit_label": "긴 작업은 분할, 복잡한 변경은 검토",
-      "split_audit_text": "작은 요청은 바로 처리하고, 여러 단계의 작업은 자동으로 분할하며, 복잡하거나 위험한 변경은 반드시 독립 검토를 거치세요.",
-      "deliverables_label": "중요 결과물은 산출물로 정리",
-      "deliverables_text": "보관해야 하는 최종 문서·표·요약·미디어 결과물은 모두 클릭 가능한 링크와 함께 산출물(Deliverables)에 기록하세요."
-    }
+    "identity_guided_button": "✨ 채팅에서 AI로 설정"
   }
 }

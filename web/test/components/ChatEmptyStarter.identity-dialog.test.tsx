@@ -81,9 +81,9 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     cleanup();
   });
 
-  it('shows IdentityQuickTemplates only when loaded, empty, enabled, non-pair, and inserts into draft without overwriting non-empty text', async () => {
+  it('renders only a single plain secondary guided-setup button in SessionIdentityTabs footer without template chips or draft mutations', async () => {
     const onGuided = vi.fn();
-    const { getByTestId, queryByTestId, getByLabelText, rerender } = render(
+    const { getByTestId, queryByTestId, getByLabelText, container, rerender } = render(
       <SessionIdentityTabs
         serverId="srv_1"
         sessionName="deck_demo_brain"
@@ -92,19 +92,20 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
       />,
     );
 
-    await waitFor(() => expect(getByTestId('identity-quick-templates')).toBeTruthy());
-    fireEvent.click(getByTestId('identity-guided-setup-btn'));
-    expect(onGuided).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(getByTestId('identity-template-concise'));
-    const textarea = getByLabelText('session-identity-content') as HTMLTextAreaElement;
-    expect(textarea.value).toBe('chat_starter.identity_templates.concise_text');
-    // Now non-empty: quick templates must hide so existing content can never be overwritten.
+    const guidedBtn = await waitFor(() => getByTestId('identity-guided-setup-btn') as HTMLButtonElement);
+    expect(guidedBtn.className).toBe('btn btn-secondary');
+    expect(guidedBtn.textContent).toBe('chat_starter.identity_guided_button');
     expect(queryByTestId('identity-quick-templates')).toBeNull();
+    expect(container.querySelector('[data-testid^="identity-template-"]')).toBeNull();
 
-    // Clearing restores templates; disabled hides them.
-    fireEvent.input(textarea, { target: { value: '' } });
-    await waitFor(() => expect(getByTestId('identity-quick-templates')).toBeTruthy());
+    // Unsaved draft text stays completely untouched before and after clicking the guided button.
+    const textarea = getByLabelText('session-identity-content') as HTMLTextAreaElement;
+    fireEvent.input(textarea, { target: { value: 'unsaved user draft' } });
+    fireEvent.click(guidedBtn);
+    expect(onGuided).toHaveBeenCalledTimes(1);
+    expect(textarea.value).toBe('unsaved user draft');
+
+    // Disabled state disables the button.
     rerender(
       <SessionIdentityTabs
         serverId="srv_1"
@@ -114,9 +115,9 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         onGuidedSetup={onGuided}
       />,
     );
-    expect(queryByTestId('identity-quick-templates')).toBeNull();
+    expect((getByTestId('identity-guided-setup-btn') as HTMLButtonElement).disabled).toBe(true);
 
-    // Pair scope never renders quick templates.
+    // Pair scope never shows the guided-setup button.
     rerender(
       <SessionIdentityTabs
         serverId="srv_1"
@@ -126,7 +127,7 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         onGuidedSetup={onGuided}
       />,
     );
-    await waitFor(() => expect(queryByTestId('identity-quick-templates')).toBeNull());
+    await waitFor(() => expect(queryByTestId('identity-guided-setup-btn')).toBeNull());
   });
 
   it('closes SessionSettingsDialog before invoking guided setup for main sessions and hides it for sub-sessions', async () => {
@@ -172,7 +173,6 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     );
     await waitFor(() => expect(queryByTestId('identity-guided-setup-btn')).toBeNull());
 
-    // Without callback, button stays hidden even on a main session.
     rerender(
       <SessionSettingsDialog
         surface="session"
@@ -222,19 +222,14 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
       />,
     );
 
-    // Initially available while connected.
     await waitFor(() => expect(getByTestId('identity-guided-setup-btn')).toBeTruthy());
 
-    // Disconnect / revoke / unmount on keyB hides button live even while keyA remains online.
     act(() => { cleanupB(); });
     await waitFor(() => expect(queryByTestId('identity-guided-setup-btn')).toBeNull());
 
-    // Reconnect on keyB restores button live.
     act(() => { cleanupB = registerStarterPromptSender(keyB, sentB); });
     await waitFor(() => expect(getByTestId('identity-guided-setup-btn')).toBeTruthy());
 
-    // Race guard: if keyB unregisters before click handler runs (before re-render),
-    // clicking must NOT close the dialog and must NOT send anything.
     const staleBtn = getByTestId('identity-guided-setup-btn');
     registerStarterPromptSender(keyB, null);
     fireEvent.click(staleBtn);
@@ -243,7 +238,6 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     expect(sentB).not.toHaveBeenCalled();
     expect(sentA).not.toHaveBeenCalled();
 
-    // Restore keyB, then click succeeds: closes first, then sends ONCE to keyB only.
     act(() => { cleanupB = registerStarterPromptSender(keyB, sentB); });
     await waitFor(() => expect(getByTestId('identity-guided-setup-btn')).toBeTruthy());
     fireEvent.click(getByTestId('identity-guided-setup-btn'));
@@ -256,9 +250,8 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     cleanupB();
   });
 
-  it('gates ChatView empty starter strictly to empty non-preview main sessions and hides identity link in non-developer mode', () => {
+  it('gates ChatView empty starter strictly to empty non-preview main sessions and reuses AskQuestion card', () => {
     const onStarter = vi.fn();
-    const onIdentity = vi.fn();
 
     const { getByTestId, queryByTestId, rerender } = render(
       <ChatView
@@ -266,13 +259,13 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         loading={false}
         sessionId="deck_demo_brain"
         onStarterPrompt={onStarter}
-        onOpenIdentitySettings={onIdentity}
       />,
     );
-    expect(getByTestId('chat-empty-starter')).toBeTruthy();
-    expect(getByTestId('chat-starter-open-identity')).toBeTruthy();
+    const starter = getByTestId('chat-empty-starter');
+    expect(starter.className).toContain('ask-question-timeline-card');
+    expect(queryByTestId('chat-starter-open-identity')).toBeNull();
 
-    // Non-developer mode hides direct identity settings link even when prop is supplied.
+    // Non-developer mode still renders AskQuestion starter card.
     nonDevMode.enabled = true;
     rerender(
       <ChatView
@@ -280,11 +273,9 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         loading={false}
         sessionId="deck_demo_brain"
         onStarterPrompt={onStarter}
-        onOpenIdentitySettings={onIdentity}
       />,
     );
     expect(getByTestId('chat-empty-starter')).toBeTruthy();
-    expect(queryByTestId('chat-starter-open-identity')).toBeNull();
     nonDevMode.enabled = false;
 
     // Sub-session keeps original empty placeholder with zero starter DOM.
@@ -294,7 +285,6 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         loading={false}
         sessionId="deck_sub_worker1"
         onStarterPrompt={onStarter}
-        onOpenIdentitySettings={onIdentity}
       />,
     );
     expect(queryByTestId('chat-empty-starter')).toBeNull();
@@ -307,7 +297,6 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         preview={true}
         sessionId="deck_demo_brain"
         onStarterPrompt={onStarter}
-        onOpenIdentitySettings={onIdentity}
       />,
     );
     expect(queryByTestId('chat-empty-starter')).toBeNull();
@@ -319,7 +308,6 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         loading={true}
         sessionId="deck_demo_brain"
         onStarterPrompt={onStarter}
-        onOpenIdentitySettings={onIdentity}
       />,
     );
     expect(queryByTestId('chat-empty-starter')).toBeNull();
@@ -331,7 +319,6 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         loading={false}
         sessionId="deck_demo_brain"
         onStarterPrompt={onStarter}
-        onOpenIdentitySettings={onIdentity}
       />,
     );
     expect(queryByTestId('chat-empty-starter')).toBeNull();

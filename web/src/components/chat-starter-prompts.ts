@@ -1,6 +1,6 @@
 /**
- * Canonical definitions for empty main-session starter cards and identity quick templates.
- * Shared across ChatEmptyStarter, IdentityQuickTemplates, and app.tsx so prompt keys never drift.
+ * Canonical definitions for empty main-session starter cards.
+ * Shared across ChatEmptyStarter and app.tsx so prompt keys never drift.
  */
 
 export const CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY = 'chat_starter.cards.identity.prompt' as const;
@@ -53,9 +53,3 @@ export function getChatStarterCards(nonDeveloperMode: boolean): readonly ChatSta
     },
   ];
 }
-
-export const IDENTITY_QUICK_TEMPLATE_KEYS = [
-  { id: 'concise', labelKey: 'chat_starter.identity_templates.concise_label', textKey: 'chat_starter.identity_templates.concise_text' },
-  { id: 'split_audit', labelKey: 'chat_starter.identity_templates.split_audit_label', textKey: 'chat_starter.identity_templates.split_audit_text' },
-  { id: 'deliverables', labelKey: 'chat_starter.identity_templates.deliverables_label', textKey: 'chat_starter.identity_templates.deliverables_text' },
-] as const;

@@ -7648,8 +7648,6 @@
   "chat_starter": {
     "title": "選一個情境，立即上手",
     "subtitle": "小事直接辦，長任務自動分工、複雜工作自動複核；一句話自由組合身份規矩、控本機、排程任務與交付物。",
-    "recommended_badge": "推薦",
-    "open_identity_settings": "直接開啟身份設定",
     "disconnected_hint": "目前未連線伺服器，連線後即可點擊體驗。",
     "cards": {
       "identity": {
@@ -7678,15 +7676,6 @@
         "prompt": "請先呼叫 ask_question 用 1 個選擇題問我最想自動化的日常事項；我選完後，示範如何把「排程任務 + 自動處理 + 輸出到交付物（Deliverables）」自由組合起來。"
       }
     },
-    "identity_templates": {
-      "heading": "空白狀態快速範本",
-      "guided_button": "✨ 讓 AI 問我 3 個問題自動產生",
-      "concise_label": "簡潔先給結論",
-      "concise_text": "回覆一律先用 1-2 句話直接給出結論，再列出關鍵依據與下一步。",
-      "split_audit_label": "長任務自動拆分且複雜改動需複核",
-      "split_audit_text": "小事直接完成；多步驟長任務自動拆分分工，複雜或高風險改動必須經過獨立複核。",
-      "deliverables_label": "重要成品整理進交付物",
-      "deliverables_text": "凡是需要我保留查看的最終文件、表格、摘要或媒體成品，統一整理進交付物（Deliverables）並附上可點擊連結。"
-    }
+    "identity_guided_button": "✨ 讓 AI 在對話裡設定"
   }
 }
