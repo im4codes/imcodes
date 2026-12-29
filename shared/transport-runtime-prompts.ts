@@ -42,8 +42,10 @@ import { SSH_TARGET_ROUTING_GUIDANCE } from './ssh-target-guidance.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { VERIFICATION_MACHINE_MCP_TOOLS } from './verification-machine.js';
 import { normalizeStrictUiLocaleTag } from './ui-locale.js';
+import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from './cron-types.js';
 import {
   FILE_OUTPUT_CONTRACT_ID,
+  FILE_OUTPUT_MANDATORY_RULE,
   buildCloudDocOutputContract,
   buildFileOutputContract,
   buildRemoteDesktopOutputContract,
@@ -129,5 +131,19 @@ export function buildGeneratedImageReportingPrompt(): string {
  * outside user-authored prompt caps.
  */
 export function buildFilePathReportingPrompt(): string {
-  return `${buildFileOutputContract()}\n${buildCloudDocOutputContract()}\n${buildRemoteDesktopOutputContract()}\nMANDATORY: Call record_deliverable BEFORE your final reply in the same turn when creating, updating, re-rendering, reworking, or replacing final user-facing deliverables (video/doc/image/bundle/cloud doc; skip temp/intermediate code; never only paste paths). Updates: pass deliverableId/groupKey + latest items/summary to re-anchor the capsule & order. Task pairs: Brain MUST call it in the main session before delivering sub-session outputs.`;
+  return `${buildFileOutputContract()}\n${FILE_OUTPUT_MANDATORY_RULE}\n${buildCloudDocOutputContract()}\n${buildRemoteDesktopOutputContract()}\nMANDATORY: Call record_deliverable BEFORE your final reply in the same turn when creating, updating, re-rendering, reworking, or replacing final user-facing deliverables (video/doc/image/bundle/cloud doc; skip temp/intermediate code; never only paste paths). Updates: pass deliverableId/groupKey + latest items/summary to re-anchor the capsule & order. Task pairs: Brain MUST call it in the main session before delivering sub-session outputs.`;
+}
+
+/**
+ * Shared system prompt for process-based CLI agent drivers (Claude Code, Codex).
+ * Combines the permanent cron-control authorization clause with the canonical
+ * local file absolute-path contract so CLI sessions follow the same click-to-open
+ * link rules as Transport/SDK sessions.
+ */
+export function buildProcessSessionSystemPrompt(): string {
+  return [
+    CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+    buildFileOutputContract(),
+    FILE_OUTPUT_MANDATORY_RULE,
+  ].join('\n');
 }

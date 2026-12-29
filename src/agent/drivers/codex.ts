@@ -4,10 +4,13 @@ import { codexNativeAgentFenceFlags } from '../native-agent-fence.js';
 import type { WinLaunchSpec } from '../win-launch.js';
 import type { AgentStatus } from '../detect.js';
 import { detectStatus } from '../detect.js';
-import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../../shared/cron-types.js';
+import { buildProcessSessionSystemPrompt } from '../../../shared/transport-runtime-prompts.js';
 import { quoteShellBinary } from '../opencode-cli-path.js';
 import { resolveCodexPathForPty } from '../transport-paths.js';
 import { quoteShellArg } from '../../util/shell-quote.js';
+
+const PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt();
+const DEVELOPER_INSTRUCTIONS_OVERRIDE = `developer_instructions=${JSON.stringify(PROCESS_SESSION_SYSTEM_PROMPT)}`;
 
 // Startup prompts to auto-dismiss after launch
 const STARTUP_PROMPTS: Array<{
@@ -35,7 +38,7 @@ function buildCommonCodexArgs(opts?: LaunchOptions): string[] {
   }
   args.push(
     '-c',
-    `developer_instructions=${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`,
+    DEVELOPER_INSTRUCTIONS_OVERRIDE,
     '-s',
     'danger-full-access',
   );
@@ -84,7 +87,7 @@ export class CodexDriver implements AgentDriver {
     const bin = quoteShellBinary(resolveCodexPathForPty('codex'));
     const modelFlag = opts?.codexModel ? ` -m ${quoteShellArg(opts.codexModel, opts?.platform)}` : '';
     const presetFlags = buildShellCodexPresetFlags(opts);
-    const cronTrust = ` -c ${JSON.stringify(`developer_instructions=${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`)}`;
+    const cronTrust = ` -c ${quoteShellArg(DEVELOPER_INSTRUCTIONS_OVERRIDE, opts?.platform)}`;
     // Global flags, so they precede `resume`. They fence only threads this
     // process CREATES; a resumed thread keeps its own creation-time state.
     const fence = opts?.nativeAgentsFenced ? codexNativeAgentFenceFlags() : '';

@@ -1083,6 +1083,9 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(sysContract).toContain(`[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`);
     expect(sysContract).toContain('closeThread=true');
     expect(sysContract).toContain(QUICK_COLLAB_INBOUND_OPEN_TAG);
+    expect(sysContract).toContain('#N:(/absolute/full/path)');
+    expect(sysContract).toContain('[display name](/absolute/full/path)');
+    expect(sysContract).toContain('NEVER send bare filenames or relative paths');
 
     // Wakeup mention parser: matches host & peer, ignores self & @@, NEVER expands @all inside peer replies
     const roster = [

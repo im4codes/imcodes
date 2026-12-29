@@ -18,6 +18,13 @@ import {
 } from '../../../src/agent/opencode-cli-path.js';
 import { ShellDriver } from '../../../src/agent/drivers/shell.js';
 import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../../shared/cron-types.js';
+import {
+  FILE_OUTPUT_CONTRACT_ID,
+  FILE_OUTPUT_MANDATORY_RULE,
+  buildFileOutputContract,
+} from '../../../shared/file-output-contract.js';
+import { buildProcessSessionSystemPrompt } from '../../../shared/transport-runtime-prompts.js';
+import { quoteShellArg } from '../../../src/util/shell-quote.js';
 
 // ── Claude Code ───────────────────────────────────────────────────────────────
 
@@ -44,11 +51,38 @@ describe('ClaudeCodeDriver', () => {
     expect(cmd).toContain('/home/user/proj');
   });
 
-  it('puts permanent cron authorization in the process system prompt on launch and resume', () => {
-    expect(driver.buildLaunchCommand('deck_proj_brain', { fresh: true }))
-      .toContain(`--append-system-prompt ${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`);
-    expect(driver.buildResumeCommand('deck_proj_brain', { ccSessionId: 'cc-1' }))
-      .toContain(`--append-system-prompt ${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`);
+  it('puts cron authorization and file_output_v1 full-path rules in the process system prompt on launch and resume (POSIX + win32)', () => {
+    const prompt = buildProcessSessionSystemPrompt();
+    const expectedFlag = `--append-system-prompt ${quoteShellArg(prompt, 'linux')}`;
+    const launchCmd = driver.buildLaunchCommand('deck_proj_brain', { fresh: true, platform: 'linux' });
+    const resumeCmd = driver.buildResumeCommand('deck_proj_brain', { ccSessionId: 'cc-1', platform: 'linux' });
+    expect(launchCmd).toContain(expectedFlag);
+    expect(resumeCmd).toContain(expectedFlag);
+
+    // Real POSIX sh parsing must recover the exact prompt byte-for-byte with zero expansion/splitting.
+    const flagIndex = launchCmd.indexOf('--append-system-prompt ');
+    const quotedArg = launchCmd.slice(flagIndex + '--append-system-prompt '.length);
+    const parsed = spawnSync('/bin/sh', ['-c', `printf '%s' ${quotedArg}`], { encoding: 'utf8' });
+    expect(parsed.status).toBe(0);
+    expect(parsed.stdout).toBe(prompt);
+    expect(parsed.stdout).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+    expect(parsed.stdout).toContain(FILE_OUTPUT_CONTRACT_ID);
+    expect(parsed.stdout).toContain(buildFileOutputContract());
+    expect(parsed.stdout).toContain(FILE_OUTPUT_MANDATORY_RULE);
+
+    // Windows WinLaunchSpec passes raw arg array entries; win32 PTY command stays single-line.
+    for (const spec of [
+      driver.buildWinLaunchSpec('deck_proj_brain', { fresh: true }),
+      driver.buildWinResumeSpec('deck_proj_brain', { ccSessionId: 'cc-1' }),
+    ]) {
+      const idx = spec.primary.args.indexOf('--append-system-prompt');
+      expect(idx).toBeGreaterThanOrEqual(0);
+      expect(spec.primary.args[idx + 1]).toBe(prompt);
+    }
+    const winLaunchCmd = driver.buildLaunchCommand('deck_proj_brain', { fresh: true, platform: 'win32' });
+    expect(winLaunchCmd).not.toMatch(/[\r\n]/);
+    expect(winLaunchCmd).toContain('--append-system-prompt ');
+    expect(winLaunchCmd).toContain(FILE_OUTPUT_CONTRACT_ID);
   });
 
   it('buildResumeCommand includes -c flag', () => {
@@ -319,10 +353,42 @@ describe('CodexDriver', () => {
     expect(cmd).toBeTruthy();
   });
 
-  it('puts permanent cron authorization in process developer instructions on launch and resume', () => {
-    const expected = JSON.stringify(`developer_instructions=${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`);
-    expect(driver.buildLaunchCommand('deck_proj_w1', { fresh: true })).toContain(`-c ${expected}`);
-    expect(driver.buildResumeCommand('deck_proj_w1', { codexSessionId: 'codex-1' })).toContain(`-c ${expected}`);
+  it('puts cron authorization and file_output_v1 full-path rules in developer_instructions on launch and resume (POSIX + TOML + win32)', () => {
+    const prompt = buildProcessSessionSystemPrompt();
+    const override = `developer_instructions=${JSON.stringify(prompt)}`;
+    const expected = quoteShellArg(override, 'linux');
+    const launchCmd = driver.buildLaunchCommand('deck_proj_w1', { fresh: true, platform: 'linux' });
+    const resumeCmd = driver.buildResumeCommand('deck_proj_w1', { codexSessionId: 'codex-1', platform: 'linux' });
+    expect(launchCmd).toContain(`-c ${expected}`);
+    expect(resumeCmd).toContain(`-c ${expected}`);
+
+    // Real POSIX sh parsing must recover exact TOML assignment; decoding the TOML basic string recovers exact prompt.
+    const prefix = '-c ';
+    const endMarker = ' -s danger-full-access';
+    const startIdx = launchCmd.indexOf(prefix);
+    const endIdx = launchCmd.indexOf(endMarker, startIdx);
+    const quotedArg = launchCmd.slice(startIdx + prefix.length, endIdx);
+    const parsed = spawnSync('/bin/sh', ['-c', `printf '%s' ${quotedArg}`], { encoding: 'utf8' });
+    expect(parsed.status).toBe(0);
+    expect(parsed.stdout).toBe(override);
+    expect(parsed.stdout.startsWith('developer_instructions="')).toBe(true);
+    const tomlDecoded = JSON.parse(parsed.stdout.slice('developer_instructions='.length)) as string;
+    expect(tomlDecoded).toBe(prompt);
+    expect(tomlDecoded).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+    expect(tomlDecoded).toContain(FILE_OUTPUT_CONTRACT_ID);
+    expect(tomlDecoded).toContain(buildFileOutputContract());
+    expect(tomlDecoded).toContain(FILE_OUTPUT_MANDATORY_RULE);
+
+    // Windows WinLaunchSpec passes raw arg array entries; win32 PTY command stays single-line.
+    for (const spec of [
+      driver.buildWinLaunchSpec('deck_proj_w1', { fresh: true }),
+      driver.buildWinResumeSpec('deck_proj_w1', { codexSessionId: 'codex-1' }),
+    ]) {
+      expect(spec.primary.args).toContain(override);
+    }
+    const winLaunchCmd = driver.buildLaunchCommand('deck_proj_w1', { fresh: true, platform: 'win32' });
+    expect(winLaunchCmd).not.toMatch(/[\r\n]/);
+    expect(winLaunchCmd).toContain(FILE_OUTPUT_CONTRACT_ID);
   });
 
   it('never unwraps Windows .cmd shims to .js in PTY launch/resume commands', () => {

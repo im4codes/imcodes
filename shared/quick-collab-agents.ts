@@ -1091,6 +1091,7 @@ export function buildQuickCollabSystemContract(): string {
     `- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.`,
     `- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).`,
     `- Reuse session_history (same server) or collab_session_history (remote server, including deck_sub_*) for deeper discussion context, and use quick_collab_add/quick_collab_remove to adjust helpers.`,
+    `- When sending or referencing local files, screenshots, images, videos, or reports in cross-machine or group chats, ALWAYS use the full absolute path (pass files[] or #N:(/absolute/full/path) when calling send tools, and format links in replies as [display name](/absolute/full/path)); NEVER send bare filenames or relative paths, or auto-relay and click-to-preview will fail.`,
     `- As Host Brain, autonomously close finished or unproductive discussions by summarizing without @-mentions, or call ${QUICK_COLLAB_MCP_TOOLS.SEND}(closeThread=true, threadId=...) to cancel pending fan-in/peer relays.`,
   ].join('\n');
 }
