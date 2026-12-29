@@ -372,7 +372,15 @@ FunctionEnd
           StrCpy $1 $3 11 $2
           ${If} $1 == "LOCK_BUSY=1"
             StrCpy $pcAppBundledDaemonLockToken ""
-            ${Break}
+            Pop $R9
+            Pop $4
+            Pop $3
+            Pop $2
+            Pop $1
+            Pop $0
+            DetailPrint "Another IM.codes daemon upgrade is in progress; deferring installation."
+            SetErrorLevel 2
+            Quit
           ${EndIf}
           ${If} $1 == ""
             ${Break}
@@ -771,6 +779,47 @@ FunctionEnd
 !endif
 
 !ifdef BUILD_UNINSTALLER
+; Also replace the uninstaller's broad unbounded $INSTDIR prefix killer with exact-path matching.
+!macro customCheckAppRunning
+  Push $0
+  Push $1
+  Push $2
+  Push $R9
+
+  InitPluginsDir
+  StrCpy $R9 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  ${IfNot} ${FileExists} "$R9"
+    StrCpy $R9 "powershell.exe"
+  ${EndIf}
+
+  StrCpy $0 "$PLUGINSDIR\pc-app-uninst-close-exact.ps1"
+  ClearErrors
+  FileOpen $1 "$0" w
+  ${IfNot} ${Errors}
+    FileWrite $1 '$$ErrorActionPreference = "SilentlyContinue"$\r$\n'
+    FileWrite $1 '$$appExe = [IO.Path]::GetFullPath($$env:IMCODES_NSIS_APP_EXE)$\r$\n'
+    FileWrite $1 '$$inst = [IO.Path]::GetFullPath($$env:IMCODES_NSIS_INSTDIR).TrimEnd("\")$\r$\n'
+    FileWrite $1 '$$rtPrefix = "$$inst\resources\daemon-runtime\"$\r$\n'
+    FileWrite $1 '$$seaExe = "$$inst\resources\imcodes.exe"$\r$\n'
+    FileWrite $1 '$$procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.Equals($$appExe, [StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.StartsWith($$rtPrefix, [StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.Equals($$seaExe, [StringComparison]::OrdinalIgnoreCase)) })$\r$\n'
+    FileWrite $1 'foreach ($$p in $$procs) { Stop-Process -Id $$p.ProcessId -Force -ErrorAction SilentlyContinue }$\r$\n'
+    FileClose $1
+
+    System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_APP_EXE", t "$INSTDIR\${APP_EXECUTABLE_FILENAME}")'
+    System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_INSTDIR", t "$INSTDIR")'
+    nsExec::ExecToLog /TIMEOUT=10000 '"$R9" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$0"'
+    Pop $2
+    System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_APP_EXE", i 0)'
+    System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_INSTDIR", i 0)'
+    Delete "$0"
+  ${EndIf}
+
+  Pop $R9
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
+
 !macro customUnInstall
   ${IfNot} ${isKeepShortcuts}
     Push $R9

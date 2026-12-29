@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -63,12 +64,15 @@ export interface BundledDaemonSyncOptions {
   stopWaitMs?: number;
   existsSync?: (filePath: string) => boolean;
   readFileSync?: (filePath: string, encoding: 'utf8') => string;
+  readFileBuffer?: (filePath: string) => Buffer;
   writeFileSync?: (filePath: string, data: string | Buffer, encoding?: 'utf8', mode?: number) => void;
   mkdirSync?: (dirPath: string, options?: { recursive?: boolean }) => void;
+  rmSync?: (targetPath: string, options?: { recursive?: boolean; force?: boolean }) => void;
   renameSync?: (oldPath: string, newPath: string) => void;
   statSync?: (filePath: string) => { mode: number };
   isPidAlive?: (pid: number) => boolean;
   inspectProcess?: (pid: number) => Promise<BundledDaemonProcessInfo | null> | BundledDaemonProcessInfo | null;
+  confirmStarted?: (ctx: { platform: 'darwin' | 'win32'; expectedVersion: string }) => Promise<boolean> | boolean;
   exec?: BundledDaemonExecFn;
   spawnDetached?: BundledDaemonSpawnDetachedFn;
   onStateChanged?: () => void;
@@ -89,6 +93,7 @@ interface DaemonRuntimeMeta {
 }
 
 type OwnershipKind = 'bundled' | 'legacy_sea' | 'non_bundled' | 'unknown';
+type LiveProcessClassification = 'owned' | 'foreign' | 'unrelated';
 
 interface MacosLoadedServiceInfo {
   loaded: boolean;
@@ -108,6 +113,7 @@ const DEFAULT_LAUNCH_AGENT_LABEL = 'imcodes.daemon';
 const WINDOWS_TASK_NAME = 'imcodes-daemon';
 const UPGRADE_LOCK_DIR_NAME = 'daemon-runtime-upgrade.lock.d';
 const WINDOWS_UPGRADE_LOCK_NAME = 'upgrade.lock';
+const LOCK_OWNER_FILE_NAME = 'owner.json';
 
 const inFlightByHome = new Map<string, Promise<BundledDaemonSyncResult>>();
 
@@ -196,6 +202,42 @@ function normalizeForMatch(rawPath: string): string {
   return rawPath.trim().replace(/^["']|["']$/g, '').replaceAll('\\', '/').toLowerCase();
 }
 
+function isAbsoluteLaunchPath(raw: string): boolean {
+  const trimmed = raw.trim().replace(/^["']|["']$/g, '');
+  return trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/u.test(trimmed);
+}
+
+function tokenizeCommandLine(commandLine: string): string[] {
+  const tokens: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/u.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  return tokens;
+}
+
 function pathOpsFor(platform: NodeJS.Platform): typeof path.win32 | typeof path.posix {
   return platform === 'win32' ? path.win32 : path.posix;
 }
@@ -275,7 +317,21 @@ function readDaemonRuntimeMeta(
         version = parsed.version.trim();
       }
     } catch {
-      // Malformed runtime metadata falls through to daemon.pid and launcher inspection.
+      // Malformed runtime metadata falls through to daemon.lock.json / daemon.pid.
+    }
+  }
+
+  if (pid === null) {
+    const lockMetaPath = p.join(imcodesHome, 'daemon.lock.json');
+    if (checkExists(lockMetaPath)) {
+      try {
+        const parsed = JSON.parse(readText(lockMetaPath, 'utf8')) as { pid?: unknown };
+        if (typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          pid = parsed.pid;
+        }
+      } catch {
+        // Ignore unreadable daemon.lock.json.
+      }
     }
   }
 
@@ -353,6 +409,11 @@ export function classifyDaemonLaunchTarget(
   return 'non_bundled';
 }
 
+/**
+ * Resolve the target version from the launcher's actual entry package FIRST
+ * (e.g., `current/package/package.json` adjacent to `dist/src/index.js` or
+ * `bin/imcodes-launch.mjs`), before falling back to outer runtime root metadata.
+ */
 function readLauncherTargetVersion(
   targets: readonly string[],
   platform: NodeJS.Platform,
@@ -360,24 +421,32 @@ function readLauncherTargetVersion(
   readText: (filePath: string, encoding: 'utf8') => string,
 ): string | null {
   const p = pathOpsFor(platform);
-  const pkgCandidates = new Set<string>();
+  const primaryEntryPkgs: string[] = [];
+  const fallbackRootPkgs: string[] = [];
+
   for (const target of targets) {
     const trimmed = target.trim();
-    if (!trimmed) continue;
+    if (!trimmed || !isAbsoluteLaunchPath(trimmed)) continue;
     const norm = normalizeForMatch(trimmed);
     if (norm.endsWith('/dist/src/index.js')) {
-      pkgCandidates.add(p.join(p.dirname(trimmed), '..', '..', 'package.json'));
+      primaryEntryPkgs.push(p.join(p.dirname(trimmed), '..', '..', 'package.json'));
     } else if (norm.endsWith('/bin/imcodes-launch.mjs')) {
-      pkgCandidates.add(p.join(p.dirname(trimmed), '..', 'package.json'));
+      primaryEntryPkgs.push(p.join(p.dirname(trimmed), '..', 'package.json'));
     }
-    const rtMatch = /(.+?\/daemon-runtime(?:\/releases\/[^/]+)?)(?:\/|$)/iu.exec(norm);
-    if (rtMatch) {
-      const idx = rtMatch[1]!.length;
-      const prefix = trimmed.slice(0, idx);
-      pkgCandidates.add(p.join(prefix, 'package', 'package.json'));
+    const currentMatch = /(.+?\/daemon-runtime\/(?:current|releases\/[^/]+))(?:\/|$)/iu.exec(norm);
+    if (currentMatch) {
+      const prefix = trimmed.slice(0, currentMatch[1]!.length);
+      fallbackRootPkgs.push(p.join(prefix, 'package', 'package.json'));
+    } else {
+      const rtMatch = /(.+?\/daemon-runtime)(?:\/|$)/iu.exec(norm);
+      if (rtMatch) {
+        const prefix = trimmed.slice(0, rtMatch[1]!.length);
+        fallbackRootPkgs.push(p.join(prefix, 'package', 'package.json'));
+      }
     }
   }
-  for (const candidate of pkgCandidates) {
+
+  for (const candidate of [...new Set([...primaryEntryPkgs, ...fallbackRootPkgs])]) {
     if (!checkExists(candidate)) continue;
     try {
       const parsed = JSON.parse(readText(candidate, 'utf8')) as { version?: unknown };
@@ -428,6 +497,16 @@ function parseLaunchctlPrint(stdout: string): MacosLoadedServiceInfo {
   return info;
 }
 
+function isLaunchctlNotLoaded(res: BundledDaemonExecResult): boolean {
+  if (res.status === 0) return false;
+  const combined = `${res.stderr}\n${res.stdout}`;
+  return (
+    /could not find service/iu.test(combined)
+    || /no such process/iu.test(combined)
+    || res.status === 113
+  );
+}
+
 function isTargetInsideCurrentBundle(target: string, runtimeRoot: string): boolean {
   const normTarget = normalizeForMatch(target);
   const normRoot = normalizeForMatch(runtimeRoot).replace(/\/+$/u, '');
@@ -463,16 +542,11 @@ function extractWindowsWatchdogLaunchTargets(content: string): string[] {
       targets.push(rest);
       continue;
     }
-    const quotedTokens = [...rest.matchAll(/"([^"]+)"/gu)].map((m) => m[1]!);
-    if (quotedTokens.length > 0) {
-      for (const token of quotedTokens) {
-        if (token.toLowerCase() === 'start' || token.startsWith('--')) continue;
-        targets.push(token);
-      }
-      continue;
+    const tokens = tokenizeCommandLine(rest);
+    for (const token of tokens) {
+      if (token.toLowerCase() === 'start' || token.startsWith('--')) continue;
+      targets.push(token);
     }
-    const firstToken = rest.split(/\s+/u)[0];
-    if (firstToken) targets.push(firstToken);
   }
   return targets;
 }
@@ -509,36 +583,40 @@ function encodeBundledVbsUtf16(watchdogPath: string): Buffer {
   return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(vbs, 'utf16le')]);
 }
 
-function matchesVerifiedDaemonProcess(
+/**
+ * Strictly classify a live process using ONLY absolute resolved program/entry tokens
+ * (never verbs like `start`, flags like `--foreground`, or substring hits).
+ * Distinguishes:
+ *   - 'owned': verified bundled or legacy SEA daemon for this machine
+ *   - 'foreign': active global npm / dev checkout imcodes daemon -> MUST ABORT
+ *   - 'unrelated': recycled PID belonging to some unrelated app -> treat as stopped
+ */
+function classifyLiveProcess(
   proc: BundledDaemonProcessInfo,
   imcodesHome: string,
   resourcesPath: string,
-  verifiedLauncherTargets: readonly string[],
-): boolean {
-  const cmdNorm = normalizeForMatch(proc.commandLine);
-  const exeNorm = proc.executablePath ? normalizeForMatch(proc.executablePath) : '';
-  const hasStartArg = /(?:^|\s)start(?:\s|$)/iu.test(cmdNorm);
-  const hasDaemonEntry = cmdNorm.includes('/dist/src/index.js') || cmdNorm.includes('/bin/imcodes-launch.mjs');
+): LiveProcessClassification {
+  const tokens = tokenizeCommandLine(proc.commandLine);
+  const program = (proc.executablePath?.trim() || tokens[0] || '').trim();
+  const entryToken = tokens[1]?.trim() || '';
+  const hasStartVerb = tokens.slice(1).some((tok) => tok.toLowerCase() === 'start');
+  const looksLikeImcodesDaemon = hasStartVerb && (
+    /\/imcodes(?:\.exe)?$/iu.test(normalizeForMatch(program))
+    || /\/dist\/src\/index\.js$/iu.test(normalizeForMatch(entryToken))
+    || /\/bin\/imcodes-launch\.mjs$/iu.test(normalizeForMatch(entryToken))
+    || normalizeForMatch(entryToken).includes('/node_modules/imcodes/')
+  );
 
-  const isOwnedCandidate = (raw: string): boolean => {
-    const kind = classifyDaemonLaunchTarget(raw, imcodesHome, resourcesPath);
-    if (kind === 'bundled' || kind === 'legacy_sea') return true;
-    const normRaw = normalizeForMatch(raw);
-    return verifiedLauncherTargets.some((t) => normalizeForMatch(t) === normRaw);
-  };
+  if (!looksLikeImcodesDaemon) return 'unrelated';
+  if (!isAbsoluteLaunchPath(program)) return 'foreign';
 
-  if (exeNorm && /\/imcodes\.exe$/iu.test(exeNorm)) {
-    return isOwnedCandidate(exeNorm) && hasStartArg;
-  }
-  if (/\/contents\/resources\/imcodes(?:\s|$)/iu.test(cmdNorm)) {
-    return isOwnedCandidate(exeNorm || cmdNorm) && hasStartArg;
-  }
-  if (hasDaemonEntry && hasStartArg) {
-    if (exeNorm && isOwnedCandidate(exeNorm)) return true;
-    const matchedTarget = verifiedLauncherTargets.find((t) => cmdNorm.includes(normalizeForMatch(t)));
-    if (matchedTarget && isOwnedCandidate(matchedTarget)) return true;
-  }
-  return false;
+  const progKind = classifyDaemonLaunchTarget(program, imcodesHome, resourcesPath);
+  if (progKind === 'legacy_sea') return 'owned';
+  if (progKind !== 'bundled') return 'foreign';
+
+  if (!entryToken || !isAbsoluteLaunchPath(entryToken)) return 'foreign';
+  const entryKind = classifyDaemonLaunchTarget(entryToken, imcodesHome, resourcesPath);
+  return entryKind === 'bundled' ? 'owned' : 'foreign';
 }
 
 interface SyncVersionDecision {
@@ -550,9 +628,9 @@ interface SyncVersionDecision {
 
 /**
  * Shared strict version-first decision across macOS & Windows:
- * 1. NEVER downgrade when live verified version OR stopped launcher target version is strictly newer than bundled.
- * 2. When stopped (or alive) with version < bundled, ALWAYS rewrite launcher pointing outside current bundle.
- * 3. When alive with version === bundled and valid non-legacy launcher, skip as up_to_date.
+ * 1. INDEPENDENTLY protect any newer launcher target on disk (> bundled), even when an older live process is running.
+ * 2. Strictly protect any newer verified live process (> bundled), even when launcher target is missing/legacy SEA.
+ * 3. When stopped or older (< bundled), ALWAYS rewrite launcher pointing outside current bundle.
  */
 function decideBundledDaemonAction(params: {
   isAlive: boolean;
@@ -565,7 +643,20 @@ function decideBundledDaemonAction(params: {
   missingTarget: boolean;
   pointsOutsideCurrentBundle: boolean;
 }): SyncVersionDecision {
-  // Rule 1: Strictly protect any newer version FIRST (even if legacy/missing target).
+  // Rule 1a: Newer disk launcher target ALWAYS wins (never downgrade even if old PID is still alive!).
+  const targetCmp = params.launcherTargetVersion
+    ? compareImcodesVersions(params.launcherTargetVersion, params.bundledVersion)
+    : null;
+  if (targetCmp !== null && targetCmp > 0) {
+    return {
+      shouldSkipAsUpToDate: true,
+      shouldRewriteLauncher: false,
+      effectiveVersion: params.launcherTargetVersion,
+      detail: 'launcher_newer_than_bundled',
+    };
+  }
+
+  // Rule 1b: Newer live verified process ALWAYS wins (even if launcher target is missing/legacy SEA!).
   const liveCmp = params.isAlive && params.liveProcessVerified && params.liveVersion
     ? compareImcodesVersions(params.liveVersion, params.bundledVersion)
     : null;
@@ -577,19 +668,7 @@ function decideBundledDaemonAction(params: {
       detail: 'running_newer_than_bundled',
     };
   }
-  const targetCmp = params.launcherTargetVersion
-    ? compareImcodesVersions(params.launcherTargetVersion, params.bundledVersion)
-    : null;
-  if (targetCmp !== null && targetCmp > 0 && (!params.isAlive || !params.liveProcessVerified || !params.liveVersion)) {
-    return {
-      shouldSkipAsUpToDate: true,
-      shouldRewriteLauncher: false,
-      effectiveVersion: params.launcherTargetVersion,
-      detail: 'launcher_newer_than_bundled',
-    };
-  }
 
-  // Rule 2: Compute effective version (live verified > launcher package.json > stale runtime meta).
   const effectiveVersion = (params.isAlive && params.liveProcessVerified && params.liveVersion)
     ? params.liveVersion
     : (params.launcherTargetVersion ?? params.metaFallbackVersion);
@@ -597,7 +676,6 @@ function decideBundledDaemonAction(params: {
   const isOlder = cmp !== null && cmp < 0;
   const isEqual = cmp !== null && cmp === 0;
 
-  // Rule 3: Alive and already up to date (equal or unreported version) on valid non-legacy launcher.
   if (params.isAlive && (isEqual || cmp === null) && !params.isLegacySea && !params.missingTarget) {
     return {
       shouldSkipAsUpToDate: true,
@@ -606,7 +684,6 @@ function decideBundledDaemonAction(params: {
     };
   }
 
-  // Rule 4: Stopped or older or legacy SEA or missing target -> restart, rewriting when pointing outside current bundle.
   const shouldRewriteLauncher = params.isLegacySea
     || params.missingTarget
     || (params.pointsOutsideCurrentBundle && (isOlder || (!params.isAlive && !isEqual)));
@@ -616,6 +693,74 @@ function decideBundledDaemonAction(params: {
     shouldRewriteLauncher,
     effectiveVersion,
   };
+}
+
+function tryAcquireLockDir(params: {
+  lockDirPath: string;
+  token: string;
+  mkdir: (d: string, opts?: { recursive?: boolean }) => void;
+  write: (f: string, data: string | Buffer, enc?: 'utf8', mode?: number) => void;
+  joinFn: (...parts: string[]) => string;
+}): boolean {
+  try {
+    params.mkdir(params.lockDirPath, { recursive: false });
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EEXIST') return false;
+    return false;
+  }
+  try {
+    params.write(
+      params.joinFn(params.lockDirPath, LOCK_OWNER_FILE_NAME),
+      JSON.stringify({ token: params.token, pid: process.pid, owner: 'pc-app-bundled-daemon-sync' }),
+      'utf8',
+    );
+  } catch {
+    // Non-fatal; directory itself still holds mutual exclusion.
+  }
+  return true;
+}
+
+function releaseOwnedLockDir(params: {
+  lockDirPath: string;
+  token: string;
+  exists: (f: string) => boolean;
+  readText: (f: string, enc: 'utf8') => string;
+  rm: (target: string, opts?: { recursive?: boolean; force?: boolean }) => void;
+  joinFn: (...parts: string[]) => string;
+}): void {
+  try {
+    const ownerFile = params.joinFn(params.lockDirPath, LOCK_OWNER_FILE_NAME);
+    if (!params.exists(ownerFile)) return;
+    const parsed = JSON.parse(params.readText(ownerFile, 'utf8')) as { token?: unknown };
+    if (parsed.token !== params.token) return;
+    params.rm(params.lockDirPath, { recursive: true, force: true });
+  } catch {
+    // Never delete a lock whose ownership cannot be confirmed.
+  }
+}
+
+function restoreBinaryFile(params: {
+  targetPath: string;
+  previousBytes: Buffer | null;
+  existedBefore: boolean;
+  mode?: number;
+  write: (f: string, data: string | Buffer, enc?: 'utf8', mode?: number) => void;
+  rename: (oldPath: string, newPath: string) => void;
+  rm: (target: string, opts?: { recursive?: boolean; force?: boolean }) => void;
+}): void {
+  try {
+    if (!params.existedBefore) {
+      params.rm(params.targetPath, { force: true });
+      return;
+    }
+    if (params.previousBytes === null) return;
+    const rbTmp = `${params.targetPath}.rb-${process.pid}-${Date.now()}`;
+    params.write(rbTmp, params.previousBytes, undefined, params.mode);
+    params.rename(rbTmp, params.targetPath);
+  } catch {
+    // Best-effort rollback.
+  }
 }
 
 async function defaultInspectProcess(
@@ -734,19 +879,30 @@ async function runReconcileBundledDaemon(
   const timeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   const stopWaitMs = options.stopWaitMs ?? DEFAULT_STOP_WAIT_MS;
   const checkExists = options.existsSync ?? existsSync;
-  const readText = options.readFileSync ?? ((p: string, enc: 'utf8') => readFileSync(p, enc));
-  const write = options.writeFileSync ?? ((p: string, data: string | Buffer, enc?: 'utf8', mode?: number) => {
+  const readText = options.readFileSync ?? ((f: string, enc: 'utf8') => readFileSync(f, enc));
+  const readBytes = options.readFileBuffer ?? ((f: string) => {
+    try {
+      return readFileSync(f);
+    } catch {
+      const text = readText(f, 'utf8');
+      return Buffer.from(text, 'utf8');
+    }
+  });
+  const write = options.writeFileSync ?? ((f: string, data: string | Buffer, enc?: 'utf8', mode?: number) => {
     if (typeof data === 'string') {
-      writeFileSync(p, data, { encoding: enc ?? 'utf8', ...(mode !== undefined ? { mode } : {}) });
+      writeFileSync(f, data, { encoding: enc ?? 'utf8', ...(mode !== undefined ? { mode } : {}) });
     } else {
-      writeFileSync(p, data, mode !== undefined ? { mode } : undefined);
+      writeFileSync(f, data, mode !== undefined ? { mode } : undefined);
     }
   });
   const ensureDir = options.mkdirSync ?? ((d: string, opts?: { recursive?: boolean }) => {
     mkdirSync(d, opts);
   });
+  const remove = options.rmSync ?? ((target: string, opts?: { recursive?: boolean; force?: boolean }) => {
+    rmSync(target, opts);
+  });
   const rename = options.renameSync ?? renameSync;
-  const getStat = options.statSync ?? ((p: string) => ({ mode: statSync(p).mode }));
+  const getStat = options.statSync ?? ((f: string) => ({ mode: statSync(f).mode }));
   const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
   const exec = options.exec ?? defaultExec;
   const inspectProcess = options.inspectProcess
@@ -754,6 +910,8 @@ async function runReconcileBundledDaemon(
   const spawnDetached = options.spawnDetached ?? defaultSpawnDetached;
   const p = pathOpsFor(platform);
   const defaultImcodesHome = p.join(homeDir, '.imcodes');
+  const lockDirPath = p.join(imcodesHome, UPGRADE_LOCK_DIR_NAME);
+  const fileLockPath = p.join(imcodesHome, WINDOWS_UPGRADE_LOCK_NAME);
 
   if (!checkExists(p.join(imcodesHome, 'server.json'))) {
     return { action: 'skipped_unbound' };
@@ -764,10 +922,7 @@ async function runReconcileBundledDaemon(
     return { action: 'skipped_no_bundled_runtime' };
   }
 
-  if (
-    checkExists(p.join(imcodesHome, UPGRADE_LOCK_DIR_NAME))
-    || checkExists(p.join(imcodesHome, WINDOWS_UPGRADE_LOCK_NAME))
-  ) {
+  if (checkExists(lockDirPath) || checkExists(fileLockPath)) {
     return { action: 'skipped_upgrade_in_progress', bundledVersion: bundled.version };
   }
 
@@ -786,6 +941,7 @@ async function runReconcileBundledDaemon(
     } catch {
       return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'plist_unreadable' };
     }
+    const previousPlistBytes = Buffer.from(xml, 'utf8');
     const { programArguments } = parseLaunchAgentPlistPaths(xml);
     if (!programArguments || programArguments.length === 0) {
       return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'plist_no_program_args' };
@@ -815,34 +971,45 @@ async function runReconcileBundledDaemon(
     const uid = options.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0);
     const serviceTarget = `gui/${uid}/${label}`;
 
-    // Verify loaded launchd service matches our disk plist and bundled ownership BEFORE touching it.
+    // Verify loaded launchd service; timeout/indeterminate MUST fail closed (never bootout/kickstart).
     const printRes = await exec('launchctl', ['print', serviceTarget], { timeoutMs });
-    if (printRes.status === 0 && printRes.stdout.trim()) {
-      const loaded = parseLaunchctlPrint(printRes.stdout);
-      if (loaded.path && !sameNormalizedDir(loaded.path, plistPath, 'darwin')) {
-        return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'loaded_service_path_mismatch' };
-      }
-      if (loaded.program) {
-        const loadedProgKind = classifyDaemonLaunchTarget(loaded.program, imcodesHome, resourcesPath);
-        if (loadedProgKind === 'non_bundled') {
-          return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'loaded_service_non_bundled' };
+    if (printRes.status === 0) {
+      if (printRes.stdout.trim()) {
+        const loaded = parseLaunchctlPrint(printRes.stdout);
+        if (loaded.path && !sameNormalizedDir(loaded.path, plistPath, 'darwin')) {
+          return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'loaded_service_path_mismatch' };
+        }
+        if (loaded.program) {
+          const loadedProgKind = classifyDaemonLaunchTarget(loaded.program, imcodesHome, resourcesPath);
+          if (loadedProgKind === 'non_bundled') {
+            return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'loaded_service_non_bundled' };
+          }
+        }
+        const loadedEntry = loaded.arguments[1];
+        if (loadedEntry && /[\\/]/u.test(loadedEntry)) {
+          const loadedEntryKind = classifyDaemonLaunchTarget(loadedEntry, imcodesHome, resourcesPath);
+          if (loadedEntryKind === 'non_bundled') {
+            return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'loaded_service_entry_non_bundled' };
+          }
         }
       }
-      const loadedEntry = loaded.arguments[1];
-      if (loadedEntry && /[\\/]/u.test(loadedEntry)) {
-        const loadedEntryKind = classifyDaemonLaunchTarget(loadedEntry, imcodesHome, resourcesPath);
-        if (loadedEntryKind === 'non_bundled') {
-          return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'loaded_service_entry_non_bundled' };
-        }
-      }
+    } else if (!isLaunchctlNotLoaded(printRes)) {
+      return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'launchctl_print_indeterminate' };
     }
 
-    // Verify live PID identity (reject PID reuse).
+    // Verify live PID identity (reject global foreign daemon & distinguish recycled unrelated PID).
     let isAlive = false;
     let liveProcessVerified = false;
     if (rawPidAlive && meta.pid !== null) {
       const proc = await inspectProcess(meta.pid);
-      if (proc && matchesVerifiedDaemonProcess(proc, imcodesHome, resourcesPath, programArguments)) {
+      if (!proc) {
+        return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'process_inspect_indeterminate' };
+      }
+      const cls = classifyLiveProcess(proc, imcodesHome, resourcesPath);
+      if (cls === 'foreign') {
+        return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'live_process_foreign' };
+      }
+      if (cls === 'owned') {
         isAlive = true;
         liveProcessVerified = true;
       }
@@ -875,101 +1042,131 @@ async function runReconcileBundledDaemon(
       };
     }
 
-    if (decision.shouldRewriteLauncher) {
-      const plannedArgs = [bundled.nodePath, bundled.bootstrapPath ?? bundled.entryPath, 'start', '--foreground'];
-      const replaced = replacePlistProgramArguments(xml, plannedArgs);
-      if (!replaced) {
+    // Re-check both locks AND atomically acquire daemon-runtime-upgrade.lock.d right before mutating!
+    if (checkExists(lockDirPath) || checkExists(fileLockPath)) {
+      return { action: 'skipped_upgrade_in_progress', bundledVersion: bundled.version };
+    }
+    const lockToken = randomUUID();
+    if (!tryAcquireLockDir({ lockDirPath, token: lockToken, mkdir: ensureDir, write, joinFn: p.join })) {
+      return { action: 'skipped_upgrade_in_progress', bundledVersion: bundled.version };
+    }
+
+    try {
+      // Close TOCTOU window between fileLockPath check and lockDirPath creation.
+      if (checkExists(fileLockPath)) {
+        return { action: 'skipped_upgrade_in_progress', bundledVersion: bundled.version };
+      }
+
+      if (decision.shouldRewriteLauncher) {
+        const plannedArgs = [bundled.nodePath, bundled.bootstrapPath ?? bundled.entryPath, 'start', '--foreground'];
+        const replaced = replacePlistProgramArguments(xml, plannedArgs);
+        if (!replaced) {
+          return {
+            action: 'error',
+            bundledVersion: bundled.version,
+            runningVersion: decision.effectiveVersion,
+            detail: 'plist_replace_failed',
+          };
+        }
+        const pathDirs = [path.posix.dirname(bundled.nodePath), ...(bundled.binDir ? [bundled.binDir] : [])];
+        const nextXml = ensurePlistPathEnv(replaced, pathDirs);
+        let existingMode: number | undefined;
+        try {
+          existingMode = getStat(plistPath).mode & 0o777;
+        } catch {
+          existingMode = undefined;
+        }
+        const tmpPath = `${plistPath}.tmp-${process.pid}-${Date.now()}`;
+        try {
+          write(tmpPath, nextXml, 'utf8', existingMode);
+          rename(tmpPath, plistPath);
+        } catch (err) {
+          return {
+            action: 'error',
+            bundledVersion: bundled.version,
+            runningVersion: decision.effectiveVersion,
+            detail: err instanceof Error ? err.message : 'plist_write_failed',
+          };
+        }
+
+        await exec('launchctl', ['bootout', serviceTarget], { timeoutMs });
+        let loadedOk = false;
+        const bootRes = await exec('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { timeoutMs });
+        if (bootRes.status === 0) {
+          loadedOk = true;
+        } else {
+          await exec('launchctl', ['unload', plistPath], { timeoutMs });
+          const loadRes = await exec('launchctl', ['load', plistPath], { timeoutMs });
+          loadedOk = loadRes.status === 0;
+        }
+        const confirmed = loadedOk && (
+          options.confirmStarted
+            ? await options.confirmStarted({ platform: 'darwin', expectedVersion: bundled.version })
+            : true
+        );
+        if (!confirmed) {
+          restoreBinaryFile({
+            targetPath: plistPath,
+            previousBytes: previousPlistBytes,
+            existedBefore: true,
+            mode: existingMode,
+            write,
+            rename,
+            rm: remove,
+          });
+          return {
+            action: 'error',
+            bundledVersion: bundled.version,
+            runningVersion: decision.effectiveVersion,
+            detail: loadedOk ? 'launchctl_start_not_confirmed' : 'launchctl_reload_failed',
+          };
+        }
+        options.onStateChanged?.();
         return {
-          action: 'error',
+          action: 'refreshed_and_restarted',
           bundledVersion: bundled.version,
           runningVersion: decision.effectiveVersion,
-          detail: 'plist_replace_failed',
-        };
-      }
-      const pathDirs = [path.posix.dirname(bundled.nodePath), ...(bundled.binDir ? [bundled.binDir] : [])];
-      const nextXml = ensurePlistPathEnv(replaced, pathDirs);
-      let existingMode: number | undefined;
-      try {
-        existingMode = getStat(plistPath).mode & 0o777;
-      } catch {
-        existingMode = undefined;
-      }
-      const tmpPath = `${plistPath}.tmp-${process.pid}-${Date.now()}`;
-      try {
-        write(tmpPath, nextXml, 'utf8', existingMode);
-        rename(tmpPath, plistPath);
-      } catch (err) {
-        return {
-          action: 'error',
-          bundledVersion: bundled.version,
-          runningVersion: decision.effectiveVersion,
-          detail: err instanceof Error ? err.message : 'plist_write_failed',
         };
       }
 
-      await exec('launchctl', ['bootout', serviceTarget], { timeoutMs });
-      let loadedOk = false;
-      const bootRes = await exec('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { timeoutMs });
-      if (bootRes.status === 0) {
-        loadedOk = true;
-      } else {
-        await exec('launchctl', ['unload', plistPath], { timeoutMs });
-        const loadRes = await exec('launchctl', ['load', plistPath], { timeoutMs });
-        loadedOk = loadRes.status === 0;
+      const kickRes = await exec('launchctl', ['kickstart', '-k', serviceTarget], { timeoutMs });
+      let restartedOk = kickRes.status === 0;
+      if (!restartedOk) {
+        await exec('launchctl', ['bootout', serviceTarget], { timeoutMs });
+        const bootRes = await exec('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { timeoutMs });
+        if (bootRes.status === 0) {
+          restartedOk = true;
+        } else {
+          await exec('launchctl', ['unload', plistPath], { timeoutMs });
+          const loadRes = await exec('launchctl', ['load', plistPath], { timeoutMs });
+          restartedOk = loadRes.status === 0;
+        }
       }
-      if (!loadedOk) {
-        // Roll back disk plist to previous XML so we never leave a broken half-updated launcher.
-        try {
-          const rbTmp = `${plistPath}.rb-${process.pid}-${Date.now()}`;
-          write(rbTmp, xml, 'utf8', existingMode);
-          rename(rbTmp, plistPath);
-        } catch { /* best-effort rollback */ }
+      const confirmed = restartedOk && (
+        options.confirmStarted
+          ? await options.confirmStarted({ platform: 'darwin', expectedVersion: bundled.version })
+          : true
+      );
+      if (!confirmed) {
         return {
           action: 'error',
           bundledVersion: bundled.version,
           runningVersion: decision.effectiveVersion,
-          detail: 'launchctl_reload_failed',
+          detail: restartedOk ? 'launchctl_start_not_confirmed' : 'launchctl_restart_failed',
         };
       }
       options.onStateChanged?.();
       return {
-        action: 'refreshed_and_restarted',
+        action: 'restarted',
         bundledVersion: bundled.version,
         runningVersion: decision.effectiveVersion,
       };
+    } finally {
+      releaseOwnedLockDir({ lockDirPath, token: lockToken, exists: checkExists, readText, rm: remove, joinFn: p.join });
     }
-
-    const kickRes = await exec('launchctl', ['kickstart', '-k', serviceTarget], { timeoutMs });
-    let restartedOk = kickRes.status === 0;
-    if (!restartedOk) {
-      await exec('launchctl', ['bootout', serviceTarget], { timeoutMs });
-      const bootRes = await exec('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { timeoutMs });
-      if (bootRes.status === 0) {
-        restartedOk = true;
-      } else {
-        await exec('launchctl', ['unload', plistPath], { timeoutMs });
-        const loadRes = await exec('launchctl', ['load', plistPath], { timeoutMs });
-        restartedOk = loadRes.status === 0;
-      }
-    }
-    if (!restartedOk) {
-      return {
-        action: 'error',
-        bundledVersion: bundled.version,
-        runningVersion: decision.effectiveVersion,
-        detail: 'launchctl_restart_failed',
-      };
-    }
-    options.onStateChanged?.();
-    return {
-      action: 'restarted',
-      bundledVersion: bundled.version,
-      runningVersion: decision.effectiveVersion,
-    };
   }
 
   // Windows (win32)
-  // Custom IMCODES_HOME uses a scoped Scheduled Task & isolated home; skip rather than touching default task/home.
   if (!sameNormalizedDir(imcodesHome, defaultImcodesHome, 'win32')) {
     return {
       action: 'skipped_non_bundled',
@@ -984,9 +1181,11 @@ async function runReconcileBundledDaemon(
     return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'no_watchdog' };
   }
 
+  let previousWatchdogBuf: Buffer;
   let previousWatchdog: string;
   try {
-    previousWatchdog = readText(watchdogPath, 'utf8');
+    previousWatchdogBuf = readBytes(watchdogPath);
+    previousWatchdog = previousWatchdogBuf.toString('utf8');
   } catch {
     return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'watchdog_unreadable' };
   }
@@ -1016,7 +1215,7 @@ async function runReconcileBundledDaemon(
     timeoutMs,
     env,
   );
-  if (taskOwnership.status === 'foreign' || taskOwnership.status === 'disabled') {
+  if (taskOwnership.status === 'foreign' || taskOwnership.status === 'disabled' || taskOwnership.status === 'unavailable') {
     return {
       action: 'skipped_non_bundled',
       bundledVersion: bundled.version,
@@ -1024,18 +1223,28 @@ async function runReconcileBundledDaemon(
     };
   }
 
-  // Verify live PID identity (reject PID reuse).
+  // Verify live PID identity (reject global foreign daemon & distinguish recycled unrelated PID).
   let isAlive = false;
   let liveProcessVerified = false;
+  let verifiedDaemonPid: number | null = null;
   if (rawPidAlive && meta.pid !== null) {
     const proc = await inspectProcess(meta.pid);
-    if (proc && matchesVerifiedDaemonProcess(proc, imcodesHome, resourcesPath, watchdogTargets)) {
+    if (!proc) {
+      return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'process_inspect_indeterminate' };
+    }
+    const cls = classifyLiveProcess(proc, imcodesHome, resourcesPath);
+    if (cls === 'foreign') {
+      return { action: 'skipped_non_bundled', bundledVersion: bundled.version, detail: 'live_process_foreign' };
+    }
+    if (cls === 'owned') {
       isAlive = true;
       liveProcessVerified = true;
+      verifiedDaemonPid = meta.pid;
     }
   }
 
   const isLegacySea = watchdogHasLegacySea;
+  const vbsExistedBefore = checkExists(vbsPath);
   const missingTarget = watchdogTargets.some((t) => /^[A-Za-z]:\\/u.test(t) && !checkExists(t));
   const pointsOutsideCurrentBundle = watchdogTargets.some((t) => !isTargetInsideCurrentBundle(t, bundled.runtimeRoot));
   const launcherTargetVersion = readLauncherTargetVersion(watchdogTargets, 'win32', checkExists, readText);
@@ -1052,7 +1261,9 @@ async function runReconcileBundledDaemon(
     pointsOutsideCurrentBundle,
   });
 
-  if (decision.shouldSkipAsUpToDate) {
+  const isProtectedNewer = decision.detail === 'running_newer_than_bundled'
+    || decision.detail === 'launcher_newer_than_bundled';
+  if (decision.shouldSkipAsUpToDate && (isProtectedNewer || vbsExistedBefore || taskOwnership.status !== 'owned')) {
     return {
       action: 'up_to_date',
       bundledVersion: bundled.version,
@@ -1061,109 +1272,128 @@ async function runReconcileBundledDaemon(
     };
   }
 
-  // Stop ONLY exact verified daemon executables + entries (plus verified watchdog cmd.exe when rewriting).
-  // Never bulk-kill sibling processes (e.g., OpenCode / MCP helpers) under daemon-runtime/bin.
-  const verifiedExeSet = [...new Set([
-    bundled.nodePath,
-    p.join(resourcesPath, 'imcodes.exe'),
-    ...watchdogTargets.filter((t) => /(?:node|imcodes)\.exe$/iu.test(t)),
-  ])];
-  const verifiedEntrySet = [...new Set([
-    bundled.entryPath,
-    ...watchdogTargets.filter((t) => /dist[\\/]src[\\/]index\.js$/iu.test(t) || /bin[\\/]imcodes-launch\.mjs$/iu.test(t)),
-  ])];
-
-  const stopEnv: NodeJS.ProcessEnv = {
-    ...env,
-    IMCODES_SYNC_EXES_JSON: JSON.stringify(verifiedExeSet),
-    IMCODES_SYNC_ENTRIES_JSON: JSON.stringify(verifiedEntrySet),
-    IMCODES_SYNC_WATCHDOG_PATH: decision.shouldRewriteLauncher ? watchdogPath : '',
-    IMCODES_SYNC_WAIT_MS: String(stopWaitMs),
-  };
-  const stopRes = await exec(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-Command',
-      [
-        '$ErrorActionPreference = "SilentlyContinue";',
-        '$exes = @(ConvertFrom-Json $env:IMCODES_SYNC_EXES_JSON);',
-        '$entries = @(ConvertFrom-Json $env:IMCODES_SYNC_ENTRIES_JSON);',
-        '$wd = $env:IMCODES_SYNC_WATCHDOG_PATH;',
-        '$waitMs = 3000; [void][int]::TryParse($env:IMCODES_SYNC_WAIT_MS, [ref]$waitMs);',
-        'function Get-MatchedDaemonPids {',
-        '  $ids = @();',
-        '  Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {',
-        '    $ep = if ($_.ExecutablePath) { $_.ExecutablePath } else { "" };',
-        '    $cl = if ($_.CommandLine) { $_.CommandLine } else { "" };',
-        '    $hit = $false;',
-        '    if ($wd -and $_.Name -ieq "cmd.exe" -and $cl.IndexOf($wd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $hit = $true }',
-        '    if (-not $hit -and $ep) {',
-        '      $exeOk = $exes | Where-Object { $ep.Equals($_, [StringComparison]::OrdinalIgnoreCase) };',
-        '      if ($exeOk) {',
-        '        if ($ep.EndsWith("\\imcodes.exe", [StringComparison]::OrdinalIgnoreCase)) {',
-        '          if ($cl -match "(?i)(^|\\s)start(\\s|$)") { $hit = $true }',
-        '        } else {',
-        '          $entryOk = $entries | Where-Object { $cl.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 };',
-        '          if ($entryOk -and $cl -match "(?i)(^|\\s)start(\\s|$)") { $hit = $true }',
-        '        }',
-        '      }',
-        '    }',
-        '    if ($hit) { $ids += [int]$_.ProcessId }',
-        '  };',
-        '  return $ids',
-        '}',
-        '$initial = @(Get-MatchedDaemonPids);',
-        'foreach ($id in $initial) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }',
-        '$deadline = (Get-Date).AddMilliseconds($waitMs);',
-        '$remaining = @(Get-MatchedDaemonPids);',
-        'while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 150; $remaining = @(Get-MatchedDaemonPids) }',
-        'if ($remaining.Count -gt 0) { Write-Output "STILL_RUNNING=1"; exit 2 }',
-        'Write-Output "STOPPED_CLEAN=1"',
-      ].join(' '),
-    ],
-    { timeoutMs, env: stopEnv },
-  );
-  if (stopRes.status !== 0 || stopRes.stdout.includes('STILL_RUNNING=1')) {
-    return {
-      action: 'error',
-      bundledVersion: bundled.version,
-      runningVersion: decision.effectiveVersion,
-      detail: 'stale_daemon_still_running',
-    };
+  // Re-check both locks AND atomically acquire daemon-runtime-upgrade.lock.d right before mutating!
+  if (checkExists(lockDirPath) || checkExists(fileLockPath)) {
+    return { action: 'skipped_upgrade_in_progress', bundledVersion: bundled.version };
+  }
+  const lockToken = randomUUID();
+  if (!tryAcquireLockDir({ lockDirPath, token: lockToken, mkdir: ensureDir, write, joinFn: p.join })) {
+    return { action: 'skipped_upgrade_in_progress', bundledVersion: bundled.version };
   }
 
-  let previousVbs: string | null = null;
-  const needVbsRewrite = decision.shouldRewriteLauncher && (!checkExists(vbsPath) || isLegacySea || missingTarget);
-  if (decision.shouldRewriteLauncher) {
+  try {
+    if (checkExists(fileLockPath)) {
+      return { action: 'skipped_upgrade_in_progress', bundledVersion: bundled.version };
+    }
+
+    const needVbsRewrite = !vbsExistedBefore || (decision.shouldRewriteLauncher && (isLegacySea || missingTarget));
+    let previousVbsBytes: Buffer | null = null;
+    if (needVbsRewrite && vbsExistedBefore) {
+      try {
+        previousVbsBytes = readBytes(vbsPath);
+      } catch {
+        return { action: 'error', bundledVersion: bundled.version, runningVersion: decision.effectiveVersion, detail: 'vbs_read_failed' };
+      }
+    }
+
+    // Stop ONLY the verified instance PID (never other instances sharing the same binary under another IMCODES_HOME),
+    // plus the exact watchdog cmd.exe for this IMCODES_HOME when rewriting watchdog.cmd.
+    if (verifiedDaemonPid !== null || decision.shouldRewriteLauncher) {
+      const stopEnv: NodeJS.ProcessEnv = {
+        ...env,
+        IMCODES_SYNC_TARGET_PID: verifiedDaemonPid !== null ? String(verifiedDaemonPid) : '0',
+        IMCODES_SYNC_WATCHDOG_PATH: decision.shouldRewriteLauncher ? watchdogPath : '',
+        IMCODES_SYNC_WAIT_MS: String(stopWaitMs),
+      };
+      const stopRes = await exec(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          [
+            '$ErrorActionPreference = "SilentlyContinue";',
+            '$targetPid = 0; [void][int]::TryParse($env:IMCODES_SYNC_TARGET_PID, [ref]$targetPid);',
+            '$wd = $env:IMCODES_SYNC_WATCHDOG_PATH;',
+            '$waitMs = 3000; [void][int]::TryParse($env:IMCODES_SYNC_WAIT_MS, [ref]$waitMs);',
+            'function Get-MatchedDaemonPids {',
+            '  $ids = @();',
+            '  if ($wd) {',
+            '    Get-CimInstance Win32_Process -Filter "Name=\'cmd.exe\'" -ErrorAction SilentlyContinue | ForEach-Object {',
+            '      $cl = if ($_.CommandLine) { $_.CommandLine } else { "" };',
+            '      if ($cl.IndexOf($wd, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $ids += [int]$_.ProcessId }',
+            '    }',
+            '  }',
+            '  if ($targetPid -gt 0) {',
+            '    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$targetPid" -ErrorAction SilentlyContinue;',
+            '    if ($proc) { $ids += [int]$proc.ProcessId }',
+            '  }',
+            '  return $ids',
+            '}',
+            '$initial = @(Get-MatchedDaemonPids);',
+            'foreach ($id in $initial) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }',
+            '$deadline = (Get-Date).AddMilliseconds($waitMs);',
+            '$remaining = @(Get-MatchedDaemonPids);',
+            'while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 150; $remaining = @(Get-MatchedDaemonPids) }',
+            'if ($remaining.Count -gt 0) { Write-Output "STILL_RUNNING=1"; exit 2 }',
+            'Write-Output "STOPPED_CLEAN=1"',
+          ].join(' '),
+        ],
+        { timeoutMs, env: stopEnv },
+      );
+      if (stopRes.status !== 0 || stopRes.stdout.includes('STILL_RUNNING=1')) {
+        return {
+          action: 'error',
+          bundledVersion: bundled.version,
+          runningVersion: decision.effectiveVersion,
+          detail: 'stale_daemon_still_running',
+        };
+      }
+    }
+
+    let wroteWatchdog = false;
+    let wroteVbs = false;
+    const rollbackWindowsFiles = (): void => {
+      if (wroteWatchdog) {
+        restoreBinaryFile({
+          targetPath: watchdogPath,
+          previousBytes: previousWatchdogBuf,
+          existedBefore: true,
+          write,
+          rename,
+          rm: remove,
+        });
+      }
+      if (wroteVbs) {
+        restoreBinaryFile({
+          targetPath: vbsPath,
+          previousBytes: previousVbsBytes,
+          existedBefore: vbsExistedBefore,
+          write,
+          rename,
+          rm: remove,
+        });
+      }
+    };
+
     try {
       ensureDir(imcodesHome, { recursive: true });
-      const wdTmp = `${watchdogPath}.tmp-${process.pid}-${Date.now()}`;
-      write(wdTmp, renderBundledWatchdogCmd(bundled), 'utf8');
-      rename(wdTmp, watchdogPath);
+      if (decision.shouldRewriteLauncher) {
+        const wdTmp = `${watchdogPath}.tmp-${process.pid}-${Date.now()}`;
+        write(wdTmp, renderBundledWatchdogCmd(bundled), 'utf8');
+        rename(wdTmp, watchdogPath);
+        wroteWatchdog = true;
+      }
       if (needVbsRewrite) {
-        if (checkExists(vbsPath)) {
-          try { previousVbs = readText(vbsPath, 'utf8'); } catch { previousVbs = null; }
-        }
         const vbsTmp = `${vbsPath}.tmp-${process.pid}-${Date.now()}`;
         write(vbsTmp, encodeBundledVbsUtf16(watchdogPath));
         rename(vbsTmp, vbsPath);
+        wroteVbs = true;
       }
     } catch (err) {
-      // Best-effort restore of previous launcher files so we never leave a broken launch chain.
-      try {
-        const rbTmp = `${watchdogPath}.rb-${process.pid}-${Date.now()}`;
-        write(rbTmp, previousWatchdog, 'utf8');
-        rename(rbTmp, watchdogPath);
-        if (previousVbs !== null) {
-          const rbVbs = `${vbsPath}.rb-${process.pid}-${Date.now()}`;
-          write(rbVbs, previousVbs, 'utf8');
-          rename(rbVbs, vbsPath);
-        }
-      } catch { /* ignore rollback error */ }
+      rollbackWindowsFiles();
       return {
         action: 'error',
         bundledVersion: bundled.version,
@@ -1171,46 +1401,42 @@ async function runReconcileBundledDaemon(
         detail: err instanceof Error ? err.message : 'launcher_write_failed',
       };
     }
-  }
 
-  let started = false;
-  if (taskOwnership.status === 'owned') {
-    const runTaskRes = await exec('schtasks', ['/Run', '/TN', WINDOWS_TASK_NAME], { timeoutMs, env });
-    started = runTaskRes.status === 0;
-  }
-  if (!started) {
-    const fallbackRes = checkExists(vbsPath)
-      ? await spawnDetached('wscript.exe', [vbsPath], { env })
-      : await spawnDetached(bundled.nodePath, [bundled.entryPath, 'start', '--foreground'], { env });
-    started = fallbackRes !== false;
-  }
-  if (!started) {
-    if (decision.shouldRewriteLauncher) {
-      try {
-        const rbTmp = `${watchdogPath}.rb-${process.pid}-${Date.now()}`;
-        write(rbTmp, previousWatchdog, 'utf8');
-        rename(rbTmp, watchdogPath);
-        if (previousVbs !== null) {
-          const rbVbs = `${vbsPath}.rb-${process.pid}-${Date.now()}`;
-          write(rbVbs, previousVbs, 'utf8');
-          rename(rbVbs, vbsPath);
-        }
-      } catch { /* ignore rollback error */ }
+    let started = false;
+    if (taskOwnership.status === 'owned') {
+      const runTaskRes = await exec('schtasks', ['/Run', '/TN', WINDOWS_TASK_NAME], { timeoutMs, env });
+      started = runTaskRes.status === 0;
     }
+    if (!started) {
+      const fallbackRes = checkExists(vbsPath)
+        ? await spawnDetached('wscript.exe', [vbsPath], { env })
+        : await spawnDetached(bundled.nodePath, [bundled.entryPath, 'start', '--foreground'], { env });
+      started = fallbackRes !== false;
+    }
+    const confirmed = started && (
+      options.confirmStarted
+        ? await options.confirmStarted({ platform: 'win32', expectedVersion: bundled.version })
+        : true
+    );
+    if (!confirmed) {
+      rollbackWindowsFiles();
+      return {
+        action: 'error',
+        bundledVersion: bundled.version,
+        runningVersion: decision.effectiveVersion,
+        detail: started ? 'windows_start_not_confirmed' : 'windows_start_failed',
+      };
+    }
+
+    options.onStateChanged?.();
     return {
-      action: 'error',
+      action: (decision.shouldRewriteLauncher || needVbsRewrite) ? 'refreshed_and_restarted' : 'restarted',
       bundledVersion: bundled.version,
       runningVersion: decision.effectiveVersion,
-      detail: 'windows_start_failed',
     };
+  } finally {
+    releaseOwnedLockDir({ lockDirPath, token: lockToken, exists: checkExists, readText, rm: remove, joinFn: p.join });
   }
-
-  options.onStateChanged?.();
-  return {
-    action: decision.shouldRewriteLauncher ? 'refreshed_and_restarted' : 'restarted',
-    bundledVersion: bundled.version,
-    runningVersion: decision.effectiveVersion,
-  };
 }
 
 /**

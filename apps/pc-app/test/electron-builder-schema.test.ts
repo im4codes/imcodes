@@ -203,6 +203,8 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('Function .onInstFailed');
     expect(nsh).toContain('Function .onGUIEnd');
     expect(nsh).toContain('Call pcAppReleaseOwnedUpgradeLock');
+    expect(nsh).toContain('SetErrorLevel 2');
+    expect(nsh).toContain('pc-app-uninst-close-exact.ps1');
     expect(nsh).toContain('StartsWith($$rtPrefix');
     expect(nsh).toContain('Equals($$seaExe');
     expect(nsh).toContain('nsExec::ExecToStack /TIMEOUT=10000');
@@ -319,6 +321,7 @@ ${
   StrCpy $oldDesktopLink "$DESKTOP\\\\IM.codes.lnk"
   StrCpy $oldStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
   StrCpy $oldMenuDirectory "IM.codes"
+  !insertmacro customCheckAppRunning
   !insertmacro customUnInstall
 SectionEnd`
     : ''
