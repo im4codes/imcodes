@@ -229,6 +229,12 @@ export function parseProximityProofBytes(bytes: Uint8Array): ParsedProximityProo
   };
 }
 
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const buf = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(buf).set(bytes);
+  return buf;
+}
+
 export async function computeProximityHmacSha256(
   secret: Uint8Array,
   payload: Uint8Array,
@@ -242,12 +248,12 @@ export async function computeProximityHmacSha256(
   }
   const key = await subtle.importKey(
     'raw',
-    secret as BufferSource,
+    toArrayBuffer(secret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
   );
-  const sig = await subtle.sign('HMAC', key, payload as BufferSource);
+  const sig = await subtle.sign('HMAC', key, toArrayBuffer(payload));
   return new Uint8Array(sig);
 }
 
