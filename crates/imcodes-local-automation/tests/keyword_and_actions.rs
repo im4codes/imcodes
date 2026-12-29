@@ -326,6 +326,48 @@ impl ActionHost for TestHost {
     }
 }
 
+#[cfg(unix)]
+fn literal_echo_action(arg: &str) -> (Option<tempfile::TempDir>, AutomationAction) {
+    (
+        None,
+        AutomationAction::RunCommand {
+            command: "/bin/echo".into(),
+            args: vec![arg.into()],
+            timeout_sec: 5,
+        },
+    )
+}
+
+#[cfg(windows)]
+fn literal_echo_action(arg: &str) -> (Option<tempfile::TempDir>, AutomationAction) {
+    let dir = tempfile::tempdir().expect("create temp dir for literal echo script");
+    let script_path = dir.path().join("echo_literal.ps1");
+    std::fs::write(&script_path, "param([string]$v)\r\n[Console]::Write($v)\r\n")
+        .expect("write powershell literal echo script");
+    let ps_abs = std::path::Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    let command = if ps_abs.is_file() {
+        ps_abs.to_string_lossy().into_owned()
+    } else {
+        "powershell.exe".into()
+    };
+    (
+        Some(dir),
+        AutomationAction::RunCommand {
+            command,
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                script_path.to_string_lossy().into_owned(),
+                arg.into(),
+            ],
+            timeout_sec: 15,
+        },
+    )
+}
+
 #[tokio::test]
 async fn action_executor_handles_tap_matched_argv_command_webhook_and_notify_session() {
     // Spawn local loopback mock HTTP server for webhook
@@ -358,6 +400,9 @@ async fn action_executor_handles_tap_matched_argv_command_webhook_and_notify_ses
         matched_bbox: Some([0.2, 0.8, 0.4, 0.1]),
     };
 
+    let (_echo_script_guard, echo_action) =
+        literal_echo_action("{{keyword}}; $(not_executed)");
+
     let actions = vec![
         AutomationAction::PhoneGesture {
             device_platform: PhonePlatform::Android,
@@ -366,11 +411,7 @@ async fn action_executor_handles_tap_matched_argv_command_webhook_and_notify_ses
             x: None,
             y: None,
         },
-        AutomationAction::RunCommand {
-            command: "/bin/echo".into(),
-            args: vec!["{{keyword}}; $(not_executed)".into()],
-            timeout_sec: 5,
-        },
+        echo_action,
         AutomationAction::Webhook {
             url: format!("http://127.0.0.1:{}/hook", addr.port()),
             headers: BTreeMap::new(),

@@ -445,3 +445,58 @@ async fn macos_bootstrap_exchange_provisions_user_runtime_dir_and_rejects_symlin
     client_stream2.read_to_end(&mut buf2).await.unwrap();
     assert!(buf2.is_empty(), "no grant frame may be sent on fail-closed");
 }
+
+#[cfg(unix)]
+#[test]
+fn short_uds_test_dir_budget_fits_macos_private_tmp_for_extreme_pids_and_seqs() {
+    use super::short_uds_dir::{format_short_uds_leaf, short_uds_leaf_budget};
+    use std::collections::HashSet;
+
+    let private_tmp = Path::new("/private/tmp");
+    let budget = short_uds_leaf_budget(private_tmp, 82);
+    assert_eq!(budget, 8, "103 - 82 - len('/private/tmp/') == 8");
+    assert_eq!(short_uds_leaf_budget(Path::new("/private/tmp/"), 82), 8);
+    assert_eq!(
+        short_uds_leaf_budget(Path::new("/var/folders/ab/cdefghij/T/"), 82),
+        0
+    );
+
+    // Reproduce the exact failing macOS CI values and extremes (`pid = 0x18608`, `u32::MAX`, `seq = 0x11`, `500`, `1000`).
+    for pid in [0u32, 0x18608, 0xffff_ffff] {
+        let mut seen = HashSet::new();
+        for seq in 0u64..=1000 {
+            let leaf = format_short_uds_leaf(pid, seq, 0, budget)
+                .expect("8-byte budget must produce compact leaf");
+            assert!(leaf.len() <= budget, "leaf too long: {leaf}");
+            assert!(
+                leaf.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "leaf must be ASCII alphanumeric: {leaf}"
+            );
+            let total = private_tmp.join(&leaf).to_string_lossy().len() + 82;
+            assert!(
+                total <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES,
+                "pid={pid:#x} seq={seq} exceeded 103 bytes: {total}"
+            );
+            assert!(seen.insert(leaf), "collision for pid={pid:#x} seq={seq}");
+        }
+        for seq in [0x11u64, 500, 1_000_000] {
+            let leaf0 = format_short_uds_leaf(pid, seq, 0, budget).unwrap();
+            let leaf1 = format_short_uds_leaf(pid, seq, 1, budget).unwrap();
+            assert_ne!(leaf0, leaf1, "retry attempt must perturb leaf bucket");
+            assert!(private_tmp.join(&leaf1).to_string_lossy().len() + 82 <= 103);
+        }
+    }
+
+    // Tight budgets down to 2 bytes remain valid; <2 returns None so caller skips root.
+    assert!(format_short_uds_leaf(u32::MAX, 500, 0, 1).is_none());
+    let two = format_short_uds_leaf(u32::MAX, 500, 0, 2).unwrap();
+    assert_eq!(two.len(), 2);
+
+    // Real allocation check for max_tail_bytes=82 under short tmp.
+    let guard = ShortUdsTestDir::new_in_short_tmp(82);
+    let allocated = guard.path().to_path_buf();
+    assert!(allocated.exists());
+    assert!(allocated.to_string_lossy().len() + 82 <= MACOS_UNIX_SOCKET_PATH_MAX_BYTES);
+    drop(guard);
+    assert!(!allocated.exists(), "Drop must clean up ShortUdsTestDir");
+}

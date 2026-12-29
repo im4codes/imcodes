@@ -54,6 +54,9 @@ fn sample_prepare(sid: &str, mode: &str, epoch: u64) -> Value {
     })
 }
 
+#[cfg(unix)]
+pub(crate) mod short_uds_dir;
+
 mod part1;
 mod part2;
 mod part3;
