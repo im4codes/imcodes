@@ -298,6 +298,7 @@ class FileTransferKeepAlivePlugin: CAPBridgePlugin {}
 class LocalTcpTunnelPlugin: CAPBridgePlugin {}
 class NativePasteControlPlugin: CAPBridgePlugin {}
 class NativeQrScannerPlugin: CAPBridgePlugin {}
+class ProximityPresencePlugin: CAPBridgePlugin {}
 class StreamingSpeechPlugin: CAPBridgePlugin {}
 class IosSpeechModelDownloader {
     static func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping () -> Void) -> Bool { false }
