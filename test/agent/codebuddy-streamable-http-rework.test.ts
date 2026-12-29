@@ -9,7 +9,9 @@ import {
   CODEBUDDY_ACP_CONNECT_PATH,
   CODEBUDDY_CONNECTION_ID_HEADER,
   CODEBUDDY_GATEWAY_PASSWORD_ENV,
+  CODEBUDDY_REQUEST_HEADER,
   CODEBUDDY_SESSION_TOKEN_HEADER,
+  CODEBUDDY_WEB_UI_HEADER,
   CodeBuddyStreamableHttpServer,
 } from '../../src/agent/providers/codebuddy-streamable-http.js';
 import { CodeBuddyChinaProvider } from '../../src/agent/providers/codebuddy.js';
@@ -1060,5 +1062,201 @@ s.listen(0, '127.0.0.1', () => {
     await runCase('session/new');
     await runCase('session/load');
     await runCase('session/prompt');
+  });
+
+  it('sends x-codebuddy-request and x-codebuddy-web-ui headers across connect, GET, POST, and DELETE and keeps 3 concurrent sessions alive', async () => {
+    const encoder = new TextEncoder();
+    const seenHeaders: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
+    const webUiCapable = new Map<string, boolean>();
+    const sseControllers = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+    const tornDown = new Set<string>();
+    const connToSession = new Map<string, string>();
+    const pendingPrompts = new Map<string, { id: unknown; connId: string; sessionId: string; text: string }>();
+    let currentConnId: string | null = null;
+    let seq = 0;
+
+    const sendSse = (connId: string, payload: Record<string, unknown>) => {
+      if (tornDown.has(connId)) return;
+      const ctrl = sseControllers.get(connId);
+      if (!ctrl) return;
+      try {
+        ctrl.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      } catch {
+        // stream closed
+      }
+    };
+
+    const fetchImpl: typeof fetch = (async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const urlPath = new URL(url).pathname;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
+      const normalizedHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        normalizedHeaders[k.toLowerCase()] = v;
+      }
+      seenHeaders.push({ method, path: urlPath, headers: normalizedHeaders });
+
+      const connId = normalizedHeaders[CODEBUDDY_CONNECTION_ID_HEADER] ?? '';
+
+      if (method === 'POST' && urlPath === CODEBUDDY_ACP_CONNECT_PATH) {
+        seq += 1;
+        const id = `c-wu-${seq}`;
+        const hasBoth = normalizedHeaders[CODEBUDDY_REQUEST_HEADER] === '1'
+          && normalizedHeaders[CODEBUDDY_WEB_UI_HEADER] === '1';
+        webUiCapable.set(id, hasBoth);
+        return new Response(JSON.stringify({ connectionId: id, sessionToken: `tok-wu-${seq}` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+
+      if (method === 'GET' && urlPath === CODEBUDDY_ACP_API_PATH) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            sseControllers.set(connId, controller);
+            controller.enqueue(encoder.encode(':ok\n\n'));
+          },
+          cancel() {
+            sseControllers.delete(connId);
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+
+      if (method === 'DELETE' && urlPath === CODEBUDDY_ACP_API_PATH) {
+        sseControllers.delete(connId);
+        return new Response(null, { status: 204 });
+      }
+
+      if (method === 'POST' && urlPath === CODEBUDDY_ACP_API_PATH) {
+        const msg = JSON.parse(String(init?.body ?? '{}')) as {
+          id?: unknown;
+          method?: string;
+          params?: Record<string, unknown>;
+        };
+        if (msg.method === 'initialize') {
+          sendSse(connId, { jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        } else if (msg.method === 'session/new') {
+          const sid = `sid-${connId}`;
+          connToSession.set(connId, sid);
+          // Mirror CodeBuddy SessionManager.setCurrent(): tear down any previous
+          // session's result subscription unless it was granted webUiAcp: true.
+          if (currentConnId && currentConnId !== connId && !webUiCapable.get(currentConnId)) {
+            tornDown.add(currentConnId);
+          }
+          currentConnId = connId;
+          sendSse(connId, { jsonrpc: '2.0', id: msg.id, result: { sessionId: sid } });
+        } else if (msg.method === 'session/prompt') {
+          const prompt = msg.params?.prompt as Array<{ text?: string }> | undefined;
+          const text = prompt?.map((p) => p.text ?? '').join('') ?? '';
+          const sessionId = connToSession.get(connId) ?? String(msg.params?.sessionId ?? '');
+          const key = `${connId}:${String(msg.id)}`;
+          pendingPrompts.set(key, { id: msg.id, connId, sessionId, text });
+          if (pendingPrompts.size >= 3 || text.startsWith('ALT_')) {
+            const batch = [...pendingPrompts.entries()];
+            pendingPrompts.clear();
+            queueMicrotask(() => {
+              for (const [, p] of batch) {
+                sendSse(p.connId, {
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: p.sessionId,
+                    update: {
+                      sessionUpdate: 'agent_message_chunk',
+                      content: { type: 'text', text: `ECHO:${p.text}` },
+                    },
+                  },
+                });
+                sendSse(p.connId, { jsonrpc: '2.0', id: p.id, result: { stopReason: 'end_turn' } });
+              }
+            });
+          }
+        } else if (msg.id !== undefined) {
+          sendSse(connId, { jsonrpc: '2.0', id: msg.id, result: {} });
+        }
+        return new Response(null, { status: 202 });
+      }
+
+      return new Response('not found', { status: 404 });
+    }) as typeof fetch;
+
+    const srv = createTestMuxServer({
+      endpoint: 'http://127.0.0.1:45570',
+      password: 'pw-webui-1234567890',
+      fetchImpl,
+    });
+    const provider = new CodeBuddyChinaProvider();
+    attachMuxServer(provider, () => srv);
+    const texts = new Map<string, string>();
+    const completes: string[] = [];
+    provider.onDelta((sid, delta) => {
+      if (delta.type === 'text') texts.set(sid, (texts.get(sid) ?? '') + delta.delta);
+    });
+    provider.onComplete((sid) => completes.push(sid));
+
+    try {
+      await provider.connect({ binaryPath: '/fake/cb' });
+      await Promise.all([
+        provider.createSession({ sessionKey: 's1', cwd: tmpdir(), fresh: true }),
+        provider.createSession({ sessionKey: 's2', cwd: tmpdir(), fresh: true }),
+        provider.createSession({ sessionKey: 's3', cwd: tmpdir(), fresh: true }),
+      ]);
+
+      // 3 concurrent prompts across all 3 sessions over one shared server.
+      await Promise.all([
+        provider.send('s1', 'CONC_A'),
+        provider.send('s2', 'CONC_B'),
+        provider.send('s3', 'CONC_C'),
+      ]);
+      await vi.waitFor(() => {
+        expect(texts.get('s1')).toContain('ECHO:CONC_A');
+        expect(texts.get('s2')).toContain('ECHO:CONC_B');
+        expect(texts.get('s3')).toContain('ECHO:CONC_C');
+      });
+
+      // Follow-up alternating turns keep all 3 sessions responsive.
+      for (const [sid, tag] of [['s2', 'ALT_2'], ['s1', 'ALT_1'], ['s3', 'ALT_3']] as const) {
+        await provider.send(sid, tag);
+        await vi.waitFor(() => expect(texts.get(sid)).toContain(`ECHO:${tag}`));
+      }
+      expect(tornDown.size).toBe(0);
+
+      // Verify extra headers cannot override Authorization, x-codebuddy-request, or x-codebuddy-web-ui.
+      const protectedHeaders = (srv as unknown as {
+        authHeaders: (extra?: Record<string, string>) => Record<string, string>;
+      }).authHeaders({
+        Authorization: 'Bearer spoofed',
+        [CODEBUDDY_REQUEST_HEADER]: '0',
+        [CODEBUDDY_WEB_UI_HEADER]: '0',
+        'X-Custom': 'kept',
+      });
+      expect(protectedHeaders.Authorization).toBe('Bearer pw-webui-1234567890');
+      expect(protectedHeaders[CODEBUDDY_REQUEST_HEADER]).toBe('1');
+      expect(protectedHeaders[CODEBUDDY_WEB_UI_HEADER]).toBe('1');
+      expect(protectedHeaders['X-Custom']).toBe('kept');
+    } finally {
+      await provider.disconnect();
+    }
+
+    // Verify both required headers were sent on connect, GET, POST, and DELETE.
+    for (const [method, urlPath] of [
+      ['POST', CODEBUDDY_ACP_CONNECT_PATH],
+      ['GET', CODEBUDDY_ACP_API_PATH],
+      ['POST', CODEBUDDY_ACP_API_PATH],
+      ['DELETE', CODEBUDDY_ACP_API_PATH],
+    ] as const) {
+      const matching = seenHeaders.filter((h) => h.method === method && h.path === urlPath);
+      expect(matching.length, `expected ${method} ${urlPath} calls`).toBeGreaterThan(0);
+      for (const call of matching) {
+        expect(call.headers[CODEBUDDY_REQUEST_HEADER]).toBe('1');
+        expect(call.headers[CODEBUDDY_WEB_UI_HEADER]).toBe('1');
+        expect(call.headers.authorization).toBe('Bearer pw-webui-1234567890');
+      }
+    }
   });
 });

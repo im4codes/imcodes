@@ -16,6 +16,7 @@ export const CODEBUDDY_ACP_TOKEN_TTL_MS_ENV = 'CODEBUDDY_ACP_TOKEN_TTL_MS';
 export const CODEBUDDY_ACP_API_PATH = '/api/v1/acp';
 export const CODEBUDDY_ACP_CONNECT_PATH = '/api/v1/acp/connect';
 export const CODEBUDDY_REQUEST_HEADER = 'x-codebuddy-request';
+export const CODEBUDDY_WEB_UI_HEADER = 'x-codebuddy-web-ui';
 export const CODEBUDDY_CONNECTION_ID_HEADER = 'acp-connection-id';
 export const CODEBUDDY_SESSION_TOKEN_HEADER = 'acp-session-token';
 
@@ -669,9 +670,14 @@ export class CodeBuddyStreamableHttpServer {
       });
     }
     return {
+      ...extra,
       Authorization: `Bearer ${this.password}`,
       [CODEBUDDY_REQUEST_HEADER]: '1',
-      ...extra,
+      // Both x-codebuddy-request: 1 and x-codebuddy-web-ui: 1 are required by
+      // CodeBuddy CLI 2.192.0+ so /api/v1/acp/connect grants webUiAcp: true;
+      // otherwise SessionManager.setCurrent() tears down sibling sessions'
+      // resultSubscriptions when 2+ sessions run concurrently.
+      [CODEBUDDY_WEB_UI_HEADER]: '1',
     };
   }
 
