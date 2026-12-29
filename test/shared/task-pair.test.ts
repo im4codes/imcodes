@@ -1188,8 +1188,10 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).toContain('per-step progress log');
     expect(contract).toContain('prompt prefix cache');
     expect(contract).toContain('pair_reassign');
-    expect(contract).toMatch(/Prefer `project` or `user` scope/);
-    expect(contract).toMatch(/reserve `session`/);
+    expect(contract).not.toMatch(/Prefer `project` or `user` scope/);
+    expect(contract).toMatch(/BOTH the main Brain AND EVERY child executor\/auditor sub-session/);
+    expect(contract).toMatch(/THIS single window ONLY — NOT inherited by child sub-sessions/);
+    expect(contract).toMatch(/smart-scope identity saving \(`user`\/`project`\/`session`\/`pair` via `append: true`/);
     expect(contract).toMatch(/brief one-line post-save notice/);
     expect(contract).toMatch(/authorizes ONLY that machine by default/);
     expect(contract).toMatch(/request user confirmation once first/);

@@ -527,7 +527,7 @@ function buildBrainSupervisedWorkDelegationContractObject() {
       curator: 'Brain',
       scope: 'project',
       scopes: ['user', 'project', 'session', 'pair'],
-      scopeSelectionRule: 'prefer_project_repo_synced_across_servers_or_user_for_rules_and_workflows_session_is_local_single_machine_per_window_role_only',
+      scopeSelectionRule: 'project_inherited_by_brain_and_all_child_sub_sessions_and_peers_repo_wide_rules_only_never_brain_only_lead_owner_roles_session_is_this_single_window_only_not_inherited_by_sub_sessions_use_for_brain_lead_owner_approver_and_per_window_roles_never_pass_all_true_for_brain_only_roles',
       contentQuality: 'concise_high_signal_shared_knowledge_and_rules',
       forbid: ['verbose_debug_logs', 'transient_execution_history'],
       tool: 'session_identity_set',
