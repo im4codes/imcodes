@@ -336,5 +336,122 @@ describe('AGY foreground attribution regressions (control chars & deferred ask_q
       capOwner.observe(row(5, 'USER_INPUT', '<USER_REQUEST>\ndeferred-cap-0\n</USER_REQUEST>', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 130 });
       expect(capOwner.hasActiveLane()).toBe(false);
     });
+
+    it('rejects foreign plain/wrapped inputs that only contain a short deferred prompt substring across Case A, Case B, and watermark paths', async () => {
+      const setupDeferredOk = (withWatermark = true) => {
+        const owner = new AgyForegroundOwnership(20);
+        owner.beginTurn();
+        owner.register(1, 'T1', false, withWatermark ? { incarnation: 'i1', byteOffset: 10 } : undefined);
+        owner.observe(row(1, 'USER_INPUT', '<USER_REQUEST>\nT1\n</USER_REQUEST>', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 20 });
+        owner.register(2, 'ok', true, withWatermark ? { incarnation: 'i1', byteOffset: 25 } : undefined);
+        owner.observe(askQuestionCall(2, 'Q'), { incarnation: 'i1', byteOffset: 30 });
+        owner.settle(1);
+        owner.releaseTurn();
+        owner.beginTurn();
+        owner.register(3, 'Ans', false, withWatermark ? { incarnation: 'i1', byteOffset: 40 } : undefined);
+        return owner;
+      };
+
+      // Case A (post-GENERIC): substring matches MUST clear lane; exact "ok" and "ok\u0011" stay valid one-shot
+      for (const foreignInput of [
+        'book hotel',
+        'ok foreign',
+        'foreign ok',
+        '<USER_REQUEST>\nbook hotel\n</USER_REQUEST>',
+        '<USER_REQUEST>\nok foreign\n</USER_REQUEST>',
+      ]) {
+        const o = setupDeferredOk();
+        o.observe(askAnswerRow(3, 'Ans'), { incarnation: 'i1', byteOffset: 50 });
+        expect(o.hasActiveLane()).toBe(true);
+        o.observe(row(4, 'USER_INPUT', foreignInput, 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 60 });
+        expect(o.hasActiveLane()).toBe(false);
+      }
+
+      // Case A exact plain "ok" (and control-char variant) consumes once, then replay fails closed
+      for (const validInput of ['ok', 'ok\u0011']) {
+        const o = setupDeferredOk();
+        o.observe(askAnswerRow(3, 'Ans'), { incarnation: 'i1', byteOffset: 50 });
+        o.observe(row(4, 'USER_INPUT', validInput, 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 60 });
+        expect(o.hasActiveLane()).toBe(true);
+        o.observe(row(5, 'USER_INPUT', 'ok', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 70 });
+        expect(o.hasActiveLane()).toBe(false);
+      }
+
+      // Case A: concatenated full deferred plain text matches when both were deferred
+      const concatOwner = new AgyForegroundOwnership(20);
+      concatOwner.beginTurn();
+      concatOwner.register(1, 'T1', false, { incarnation: 'i1', byteOffset: 10 });
+      concatOwner.observe(row(1, 'USER_INPUT', '<USER_REQUEST>\nT1\n</USER_REQUEST>', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 20 });
+      concatOwner.register(2, 'alpha', true, { incarnation: 'i1', byteOffset: 22 });
+      concatOwner.register(3, 'beta', true, { incarnation: 'i1', byteOffset: 24 });
+      concatOwner.observe(askQuestionCall(2, 'Q'), { incarnation: 'i1', byteOffset: 30 });
+      concatOwner.settle(1);
+      concatOwner.releaseTurn();
+      concatOwner.beginTurn();
+      concatOwner.register(4, 'Ans', false, { incarnation: 'i1', byteOffset: 40 });
+      concatOwner.observe(askAnswerRow(3, 'Ans'), { incarnation: 'i1', byteOffset: 50 });
+      concatOwner.observe(row(4, 'USER_INPUT', 'alpha beta', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 60 });
+      expect(concatOwner.hasActiveLane()).toBe(true);
+      concatOwner.observe(row(5, 'PLANNER_RESPONSE', 'done-concat'), { incarnation: 'i1', byteOffset: 70 });
+      expect((await concatOwner.output(4))?.content).toBe('done-concat');
+
+      // Case A: foreign text prepended to a long truncated deferred prompt must fail closed (anchored prefix only)
+      const longDeferred = `deferred-prefix ${'z'.repeat(100)} deferred-tail`;
+      const truncOwner = new AgyForegroundOwnership(20);
+      truncOwner.beginTurn();
+      truncOwner.register(1, 'T1', false, { incarnation: 'i1', byteOffset: 10 });
+      truncOwner.observe(row(1, 'USER_INPUT', '<USER_REQUEST>\nT1\n</USER_REQUEST>', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 20 });
+      truncOwner.register(2, longDeferred, true, { incarnation: 'i1', byteOffset: 25 });
+      truncOwner.observe(askQuestionCall(2, 'Q'), { incarnation: 'i1', byteOffset: 30 });
+      truncOwner.settle(1);
+      truncOwner.releaseTurn();
+      truncOwner.beginTurn();
+      truncOwner.register(3, 'Ans', false, { incarnation: 'i1', byteOffset: 40 });
+      truncOwner.observe(askAnswerRow(3, 'Ans'), { incarnation: 'i1', byteOffset: 50 });
+      truncOwner.observe(
+        row(4, 'USER_INPUT', `foreign ${longDeferred.slice(0, 95)}...`, 'USER_EXPLICIT'),
+        { incarnation: 'i1', byteOffset: 60 },
+      );
+      expect(truncOwner.hasActiveLane()).toBe(false);
+
+      // Case B (pre-GENERIC, interactiveResume active): foreign substring invalidates resume; exact "ok" keeps it
+      for (const foreignInput of ['book hotel', 'ok foreign']) {
+        const o = setupDeferredOk();
+        o.observe(row(4, 'USER_INPUT', foreignInput, 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 50 });
+        o.observe(row(5, 'PLANNER_RESPONSE', 'must not bind'), { incarnation: 'i1', byteOffset: 60 });
+        expect(o.hasBoundInput(3)).toBe(false);
+        expect(await o.output(3)).toBeUndefined();
+      }
+      {
+        const o = setupDeferredOk();
+        o.observe(row(4, 'USER_INPUT', 'ok', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 50 });
+        o.observe(row(5, 'PLANNER_RESPONSE', 'bound-after-ok'), { incarnation: 'i1', byteOffset: 60 });
+        expect((await o.output(3))?.content).toBe('bound-after-ok');
+      }
+
+      // Behind continuationWatermark (byteOffset <= 40): foreign substring invalidates resume; exact "ok" consumes once
+      for (const foreignInput of ['book hotel', 'ok foreign']) {
+        const o = setupDeferredOk();
+        o.observe(row(4, 'USER_INPUT', foreignInput, 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 38 });
+        o.observe(row(5, 'PLANNER_RESPONSE', 'must not bind'), { incarnation: 'i1', byteOffset: 60 });
+        expect(o.hasBoundInput(3)).toBe(false);
+        expect(await o.output(3)).toBeUndefined();
+      }
+      {
+        const o = setupDeferredOk();
+        o.observe(row(4, 'USER_INPUT', 'ok', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 38 });
+        o.observe(row(5, 'PLANNER_RESPONSE', 'bound-after-wm-ok'), { incarnation: 'i1', byteOffset: 60 });
+        expect((await o.output(3))?.content).toBe('bound-after-wm-ok');
+      }
+      {
+        const o = setupDeferredOk();
+        o.observe(row(4, 'USER_INPUT', 'ok', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 38 });
+        // Second replay fails closed
+        o.observe(row(5, 'USER_INPUT', 'ok', 'USER_EXPLICIT'), { incarnation: 'i1', byteOffset: 39 });
+        o.observe(row(6, 'PLANNER_RESPONSE', 'must not bind'), { incarnation: 'i1', byteOffset: 60 });
+        expect(o.hasBoundInput(3)).toBe(false);
+        expect(await o.output(3)).toBeUndefined();
+      }
+    });
   });
 });

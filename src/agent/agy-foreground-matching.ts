@@ -503,42 +503,59 @@ export function matchConcatenatedPrompts<T extends MatchablePrompt>(
 export function matchSingleWrappedBody<T extends MatchablePrompt>(
   body: string,
   unbound: T[],
+  requireZeroTagCount = false,
 ): Array<{ prompt: T; boundBody: string }> {
   const normRow = collapseWhitespace(body);
   if (!normRow) return [];
 
+  const targetOk = (t: PromptAlias) => (!requireZeroTagCount || t.tagCount === 0) && t.normText.length > 0;
+
   const exactWrapped = unbound.find(p =>
-    promptMatchTargets(p).some(t => t.normText.length > 0 && (body === t.text || body.trim() === t.text.trim())),
+    promptMatchTargets(p).some(t => targetOk(t) && (body === t.text || body.trim() === t.text.trim())),
   );
   if (exactWrapped) return [{ prompt: exactWrapped, boundBody: body }];
 
   const normFull = unbound.find(p =>
-    promptMatchTargets(p).some(t => t.normText.length > 0 && normRow === t.normText),
+    promptMatchTargets(p).some(t => targetOk(t) && normRow === t.normText),
   );
   if (normFull) return [{ prompt: normFull, boundBody: body }];
 
   const companion = unbound.find(p =>
-    promptMatchTargets(p).some(t => t.normText.length > 0 && hasContextCompanionRelation(t.text, body)),
+    promptMatchTargets(p).some(t => targetOk(t) && hasContextCompanionRelation(t.text, body)),
   );
   if (companion) return [{ prompt: companion, boundBody: body }];
 
   const slashEchoMatches = unbound.filter(p =>
-    matchesTargetOrCompanionWithSlashEcho(body, normRow, promptMatchTargets(p), promptAllowedSlashTokens(p)),
+    matchesTargetOrCompanionWithSlashEcho(body, normRow, promptMatchTargets(p), promptAllowedSlashTokens(p), requireZeroTagCount),
   );
   const slashEchoWinner = selectUnambiguousPrefixMatch(slashEchoMatches);
   if (slashEchoWinner) return [{ prompt: slashEchoWinner, boundBody: body }];
 
-  const concatenated = matchConcatenatedPrompts(body, unbound);
+  const concatenated = matchConcatenatedPrompts(body, unbound, requireZeroTagCount);
   if (concatenated) return concatenated;
 
   const trimmedBody = stripNonWhitespaceControlChars(body).trim();
   if (!TRUNCATION_SUFFIX_RE.test(trimmedBody)) return [];
   const strippedRow = collapseWhitespace(trimmedBody.replace(TRUNCATION_SUFFIX_RE, ''));
   const prefixMatches = unbound.filter(p =>
-    promptMatchTargets(p).some(t => matchesTruncatedEnvelopePrefix(strippedRow, t.normText)),
+    promptMatchTargets(p).some(t => targetOk(t) && matchesTruncatedEnvelopePrefix(strippedRow, t.normText)),
   );
   const winner = selectUnambiguousPrefixMatch(prefixMatches);
   return winner ? [{ prompt: winner, boundBody: body }] : [];
+}
+
+/** Strict full-body matching for deferred interactive prompts (no substring `includes`,
+ * no unanchored plain truncation `indexOf`). */
+export function matchDeferredBody<T extends MatchablePrompt>(
+  body: string,
+  candidates: T[],
+  isPlain: boolean,
+): Array<{ prompt: T; boundBody: string }> {
+  const pool = isPlain
+    ? candidates.filter(p => p.tagCount === 0 && (p.normText?.length ?? 0) > 0)
+    : candidates;
+  if (pool.length === 0) return [];
+  return matchSingleWrappedBody(body, pool, isPlain);
 }
 
 export function matchPlainBody<T extends MatchablePrompt>(

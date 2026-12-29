@@ -14,6 +14,7 @@ import {
   isOwnActiveTurnBackgroundTask,
   isTerminalForegroundRow,
   matchAskQuestionAnswerPayload,
+  matchDeferredBody,
   matchPlainBody,
   matchSingleWrappedBody,
   parseNativeInputEnvelopes,
@@ -279,9 +280,7 @@ export class AgyForegroundOwnership {
 
   private matchAndConsumeDeferredPrompts(candidateBody: string, normBody: string, isPlain: boolean): boolean {
     if (this.deferredInteractivePrompts.length === 0 || !normBody) return false;
-    const matched = isPlain
-      ? matchPlainBody(candidateBody, normBody, this.deferredInteractivePrompts)
-      : matchSingleWrappedBody(candidateBody, this.deferredInteractivePrompts);
+    const matched = matchDeferredBody(candidateBody, this.deferredInteractivePrompts, isPlain);
     if (matched.length === 0) return false;
     const consumed = new Set(matched.map(entry => entry.prompt));
     this.deferredInteractivePrompts = this.deferredInteractivePrompts.filter(entry => !consumed.has(entry));
@@ -297,10 +296,7 @@ export class AgyForegroundOwnership {
     for (const body of envelopes.bodies) {
       const pool = remaining();
       if (pool.length === 0) return false;
-      const bodyNorm = collapseWhitespace(body);
-      const hits = envelopes.kind === 'wrapped'
-        ? matchSingleWrappedBody(body, pool)
-        : matchPlainBody(body, bodyNorm, pool);
+      const hits = matchDeferredBody(body, pool, envelopes.kind === 'plain');
       if (hits.length === 0) return false;
       for (const hit of hits) matched.add(hit.prompt);
     }
