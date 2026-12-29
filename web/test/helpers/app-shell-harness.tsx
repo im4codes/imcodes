@@ -1084,6 +1084,8 @@ export const mockFactory_34 = () => ({
     pendingCollapseOverlay,
     pendingVoiceOpenNonce,
     onPendingVoiceOpenConsumed,
+    pendingSharedUpload,
+    onPendingSharedUploadConsumed,
   }: any) => {
     const composerRef = useRef<HTMLDivElement>(null);
     const onInputRefLatest = useRef(onInputRef);
@@ -1157,7 +1159,20 @@ export const mockFactory_34 = () => ({
       data-model-display={session.modelDisplay ?? ''}
       data-pending-collapse={String(Boolean(pendingCollapseOverlay))}
       data-pending-prefill={pendingPrefillText ?? ''}
+      data-pending-capture-request={pendingSharedUpload?.requestId ?? ''}
     >
+      {pendingSharedUpload && (
+        <button
+          type="button"
+          data-testid={`session-pane-consume-capture-${session.name}`}
+          onClick={() => {
+            onPendingSharedUploadConsumed?.(pendingSharedUpload.id);
+            pendingSharedUpload.onDeliveryResult?.({ ok: true });
+          }}
+        >
+          consume-main-capture-{session.name}
+        </button>
+      )}
       session-pane:{session.name}
       <div
         ref={composerRef}
@@ -1384,7 +1399,7 @@ export const mockFactory_35 = () => ({
   ),
 });
 export const mockFactory_36 = () => ({
-  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, onRename, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onReconcilePendingQuestions, onViewModeChange, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed }: any) => {
+  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, onRename, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onReconcilePendingQuestions, onViewModeChange, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, pendingSharedUpload, onPendingSharedUploadConsumed }: any) => {
     const incomingViewer = !!sharedState
       && sharedState.outgoing !== true
       && sharedState.effectiveRole !== 'participant';
@@ -1566,6 +1581,25 @@ export const mockFactory_36 = () => ({
           state: sub.state,
         }, sub.id)}
       >sub-window-share-{sub?.id}</button>
+      {pendingSharedUpload && (
+        <div
+          data-testid={`sub-window-pending-capture-${sub?.id}`}
+          data-request-id={pendingSharedUpload.requestId ?? ''}
+          data-server-id={pendingSharedUpload.serverId ?? ''}
+          data-session-name={pendingSharedUpload.sessionName ?? ''}
+        >
+          <button
+            type="button"
+            data-testid={`sub-window-consume-capture-${sub?.id}`}
+            onClick={() => {
+              onPendingSharedUploadConsumed?.(pendingSharedUpload.id);
+              pendingSharedUpload.onDeliveryResult?.({ ok: true });
+            }}
+          >
+            consume-sub-capture-{sub?.id}
+          </button>
+        </div>
+      )}
     </div>
     );
   },

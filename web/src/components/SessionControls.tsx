@@ -14525,9 +14525,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       preferRelay?: boolean;
     }>,
     replaceIds: readonly string[] = [],
-    options?: { requireAll?: boolean; signal?: AbortSignal },
+    options?: {
+      requireAll?: boolean;
+      signal?: AbortSignal;
+      accountUserId?: string | null;
+      onProgress?: (loaded: number, total: number) => void;
+    },
   ): Promise<boolean> => {
     if (entries.length === 0 || !serverId) return false;
+    const isStrictCaptureUpload = Boolean(options?.signal);
     setBackgroundTransferKeepAliveLabels({
       title: t('upload.bg_notification_title'),
       text: t('upload.bg_notification_text'),
@@ -14612,7 +14618,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         // Stream 4 MiB chunks into IndexedDB (up to 128 MiB total budget) on both
         // web and native before starting transport so the upload survives
         // app-switching, WebView reload, and OS temporary-URI eviction.
-        if (!fromPersistedStore && !activeSessionIncognito && initialFile.size <= PENDING_UPLOAD_MAX_FILE_BYTES) {
+        if (!isStrictCaptureUpload && !fromPersistedStore && !activeSessionIncognito && initialFile.size <= PENDING_UPLOAD_MAX_FILE_BYTES) {
           const persisted = await persistPendingUploadFile({
             clientUploadId,
             serverId,
@@ -14646,6 +14652,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           || isUploadEnvironmentSuspended()
           || getFileRelayUser() !== uploadScope.userId
         ) {
+          if (isStrictCaptureUpload) {
+            persistAbortController.abort();
+            composerUploadClientIds.delete(uploadItem.id);
+            composerUploadRetryFiles.delete(uploadItem.id);
+            removeComposerUploadItems(uploadKey, [uploadItem.id]);
+            settledUploadIds.push(uploadItem.id);
+            return null;
+          }
           updateComposerUploadItem(uploadKey, uploadItem.id, {
             status: 'uploading',
             waitingForConnection: true,
@@ -14656,12 +14670,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const result = await uploadFileWithDirectFallback({
           ws,
           serverId,
+          ...(options?.accountUserId ? { accountUserId: options.accountUserId } : {}),
           ...(uploadSessionName ? { sessionName: uploadSessionName } : {}),
           file: effectiveFile,
           clientUploadId,
           ...(preferRelay ? { preferRelay: true } : {}),
           onProgress: (pct) => {
             updateComposerUploadProgress(uploadKey, uploadItem.id, pct);
+            options?.onProgress?.(pct, 100);
           },
           onMode: (transport) => {
             updateComposerUploadTransport(uploadKey, uploadItem.id, transport);
@@ -14774,6 +14790,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         } else {
           errorMessage = t('upload.upload_failed');
         }
+        if (isStrictCaptureUpload) {
+          retryable = false;
+          persistAbortController.abort();
+          void deletePendingUpload(clientUploadId);
+          settledUploadIds.push(uploadItem.id);
+        }
         updateComposerUploadItem(uploadKey, uploadItem.id, { status: 'error', retryable, waitingForConnection: false });
         if (!retryable) {
           void releaseSharedFilesForFiles([effectiveFile]);
@@ -14816,13 +14838,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],
-    options?: { preferRelay?: boolean; requireAll?: boolean; signal?: AbortSignal },
+    options?: {
+      preferRelay?: boolean;
+      requireAll?: boolean;
+      signal?: AbortSignal;
+      accountUserId?: string | null;
+      onProgress?: (loaded: number, total: number) => void;
+    },
   ): Promise<boolean> => (
     startComposerUploads(
       files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })),
       [],
-      (options?.requireAll || options?.signal)
-        ? { ...(options.requireAll ? { requireAll: true } : {}), ...(options.signal ? { signal: options.signal } : {}) }
+      (options?.requireAll || options?.signal || options?.accountUserId || options?.onProgress)
+        ? {
+            ...(options.requireAll ? { requireAll: true } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.accountUserId ? { accountUserId: options.accountUserId } : {}),
+            ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+          }
         : undefined,
     )
   ), [startComposerUploads]);
@@ -15267,14 +15300,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     activeSessionName: activeSession?.name ?? null,
     serverId,
     externalRelayOrigin: matchedExternalRelayOrigin,
-    accountUserId: matchedExternalRelayOrigin ? null : (ws?.getExplicitAccountUserId?.() ?? null),
+    accountUserId: matchedExternalRelayOrigin ? null : (matchedWs?.getExplicitAccountUserId?.() ?? null),
     uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
     composerUploadKey,
     attachmentDraftKey: attachmentDraftKey ?? null,
     hydratedAttachmentDraftKey: hydratedAttachmentDraftKey ?? null,
     inputDisabled,
     isShellLike,
-    ws,
+    ws: matchedWs,
     divRef,
     uploadAttachmentFiles,
     appendTextToComposer: appendSharedTextToComposer,

@@ -25,6 +25,7 @@ import type {
 import type {
   PcCaptureCapabilitiesQuery,
   PcCaptureDeliveryAck,
+  PcCaptureDeliveryProgress,
   PcCaptureDeliveryRequest,
   PcCapturePermissionStatus,
   PcCaptureReadDeliveryFileRequest,
@@ -291,6 +292,7 @@ export interface PcAppScreenCaptureBridge {
   syncTargetSessions?: (sessions: PcCaptureTargetSession[]) => Promise<boolean | void> | void;
   getCapabilities?: (query?: PcCaptureCapabilitiesQuery) => Promise<PcCaptureTranslateCapabilities>;
   readDeliveryFile?: (request: PcCaptureReadDeliveryFileRequest) => Promise<PcCaptureReadDeliveryFileResult>;
+  reportDeliveryProgress?: (progress: PcCaptureDeliveryProgress) => Promise<boolean | void> | void;
   ackDelivery?: (ack: PcCaptureDeliveryAck) => Promise<boolean | void> | void;
   onDeliverCapture?: (listener: (request: PcCaptureDeliveryRequest) => void) => () => void;
   onChanged?: (listener: (state: PcScreenCaptureState) => void) => () => void;

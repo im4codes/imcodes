@@ -612,7 +612,7 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
 
     const { ipcMain, handlers } = createFakeIpcMain();
     controller.registerIpc(ipcMain);
-    expect(handlers.size).toBe(11);
+    expect(handlers.size).toBe(12);
     for (const [, handler] of handlers) {
       await expect(handler({ senderFrame: null } as PcAppIpcInvokeEventLike)).rejects.toThrow(
         'untrusted_screen_capture_ipc_sender',
@@ -1149,6 +1149,69 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
       await deliverPromise;
       ctrl.unregisterIpc(ipcMain);
     } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('extends pending video delivery timeout via handleDeliveryProgress up to max cap', async () => {
+    vi.useFakeTimers();
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-sc-prog-'));
+    try {
+      let dispatchedReq: any = null;
+      let hostApi!: CaptureOverlayHostApi;
+      const ctrl = createPcAppScreenCaptureController({
+        isTrustedSender: () => true,
+        userDataDir: tmpDir,
+        sendToRenderer: (_ch, payload) => {
+          dispatchedReq = payload;
+        },
+        overlayFactory: (host) => {
+          hostApi = host;
+          return {
+            openScreenshotOverlay: async () => {},
+            openRecordingOverlay: async () => {},
+            stopActiveRecording: () => false,
+            isRecordingActive: () => false,
+            isOverlayOpen: () => false,
+            close: () => {},
+          };
+        },
+      });
+      await ctrl.startScreenshot();
+      const started = hostApi.openRecordingStream('mp4');
+      if (!started.ok) throw new Error('expected stream');
+      hostApi.appendRecordingChunk(started.streamId, Buffer.from('0123456789'));
+      hostApi.finishRecordingStream(started.streamId);
+
+      const target = {
+        serverId: 'srv-1',
+        serverName: 'Mini',
+        sessionName: 'deck_app_brain',
+        label: 'Brain',
+        isSub: false,
+        isActive: true,
+        state: 'idle',
+      };
+      const deliverPromise = ctrl.deliverCapture({
+        kind: 'video',
+        mode: 'send_now',
+        target,
+        fileName: 'big.mp4',
+        mimeType: 'video/mp4',
+        filePath: started.filePath,
+      });
+
+      // Advance 45s with progress heartbeats every 15s (exceeds old 15s fixed timeout).
+      vi.advanceTimersByTime(15_000);
+      ctrl.handleDeliveryProgress({ requestId: dispatchedReq.requestId, phase: 'uploading', loaded: 30, total: 100 });
+      vi.advanceTimersByTime(15_000);
+      ctrl.handleDeliveryProgress({ requestId: dispatchedReq.requestId, phase: 'uploading', loaded: 60, total: 100 });
+      vi.advanceTimersByTime(15_000);
+
+      ctrl.handleDeliveryAck({ requestId: dispatchedReq.requestId, ok: true });
+      expect(await deliverPromise).toEqual({ requestId: dispatchedReq.requestId, ok: true });
+    } finally {
+      vi.useRealTimers();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

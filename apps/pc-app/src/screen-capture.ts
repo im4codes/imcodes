@@ -27,6 +27,7 @@ import {
   sanitizeTargetSessions,
   type PcCaptureCapabilitiesQuery,
   type PcCaptureDeliveryAck,
+  type PcCaptureDeliveryProgress,
   type PcCaptureDeliveryRequest,
   type PcCapturePermissionStatus,
   type PcCaptureReadDeliveryFileRequest,
@@ -139,6 +140,7 @@ export interface ScreenCaptureController {
   getCapabilities: (query?: PcCaptureCapabilitiesQuery) => Promise<PcCaptureTranslateCapabilities>;
   deliverCapture: (req: Omit<PcCaptureDeliveryRequest, 'requestId'>) => Promise<PcCaptureDeliveryAck>;
   readDeliveryFile: (req: PcCaptureReadDeliveryFileRequest) => PcCaptureReadDeliveryFileResult;
+  handleDeliveryProgress: (progress: PcCaptureDeliveryProgress) => void;
   handleDeliveryAck: (ack: PcCaptureDeliveryAck) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -227,6 +229,7 @@ export function createPcAppScreenCaptureController(
   const tempCaptures = new Map<string, TempCaptureEntry>();
   const pendingDeliveries = new Map<string, {
     timer: ReturnType<typeof setTimeout>;
+    startedAt: number;
     scopeGen: number;
     scope: PcCaptureTargetScope | null;
     videoPath?: string;
@@ -765,15 +768,20 @@ export function createPcAppScreenCaptureController(
     };
 
     const ack = await new Promise<PcCaptureDeliveryAck>((resolve) => {
+      const startedAt = Date.now();
+      const initialWaitMs = req.kind === 'video'
+        ? PC_SCREEN_CAPTURE_LIMITS.deliveryProgressTimeoutMs
+        : PC_SCREEN_CAPTURE_LIMITS.deliveryAckTimeoutMs;
       const timer = setTimeout(() => {
         const current = pendingDeliveries.get(requestId);
         pendingDeliveries.delete(requestId);
         if (current) closePendingVideoFd(current);
         resolve({ requestId, ok: false, error: 'delivery_ack_timeout' });
-      }, PC_SCREEN_CAPTURE_LIMITS.deliveryAckTimeoutMs);
+      }, initialWaitMs);
       if (typeof timer.unref === 'function') timer.unref();
       const pendingRecord = {
         timer,
+        startedAt,
         scopeGen: genAtStart,
         scope: scopeAtStart,
         videoPath: retainedVideoPath,
@@ -863,6 +871,27 @@ export function createPcAppScreenCaptureController(
     } catch {
       return { ok: false, error: 'read_failed' };
     }
+  }
+
+  function handleDeliveryProgress(progress: PcCaptureDeliveryProgress): void {
+    const id = typeof progress?.requestId === 'string' ? progress.requestId : '';
+    const pending = pendingDeliveries.get(id);
+    if (!pending) return;
+    if (pending.scopeGen !== scopeGeneration) return;
+    if (deps.getActiveScope && !scopesEqual(pending.scope, getCurrentScope())) return;
+    const elapsed = Date.now() - pending.startedAt;
+    const remainingHardCap = PC_SCREEN_CAPTURE_LIMITS.deliveryMaxUploadMs - elapsed;
+    if (remainingHardCap <= 0) return;
+    clearTimeout(pending.timer);
+    const nextWait = Math.min(PC_SCREEN_CAPTURE_LIMITS.deliveryProgressTimeoutMs, remainingHardCap);
+    pending.timer = setTimeout(() => {
+      const current = pendingDeliveries.get(id);
+      if (!current) return;
+      pendingDeliveries.delete(id);
+      closePendingVideoFd(current);
+      current.resolve({ requestId: id, ok: false, error: 'delivery_ack_timeout' });
+    }, nextWait);
+    if (typeof pending.timer.unref === 'function') pending.timer.unref();
   }
 
   function handleDeliveryAck(ack: PcCaptureDeliveryAck): void {
@@ -1020,6 +1049,7 @@ export function createPcAppScreenCaptureController(
     PC_APP_SCREEN_CAPTURE_CHANNELS.syncTargetSessions,
     PC_APP_SCREEN_CAPTURE_CHANNELS.getCapabilities,
     PC_APP_SCREEN_CAPTURE_CHANNELS.readDeliveryFile,
+    PC_APP_SCREEN_CAPTURE_CHANNELS.deliveryProgress,
     PC_APP_SCREEN_CAPTURE_CHANNELS.ackDelivery,
   ] as const;
 
@@ -1070,6 +1100,11 @@ export function createPcAppScreenCaptureController(
     ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.readDeliveryFile, async (event, req) => {
       assertTrusted(event);
       return readDeliveryFile(req as PcCaptureReadDeliveryFileRequest);
+    });
+    ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.deliveryProgress, async (event, progress) => {
+      assertTrusted(event);
+      handleDeliveryProgress(progress as PcCaptureDeliveryProgress);
+      return { ok: true };
     });
     ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.ackDelivery, async (event, ack) => {
       assertTrusted(event);
@@ -1123,6 +1158,7 @@ export function createPcAppScreenCaptureController(
     getCapabilities,
     deliverCapture,
     readDeliveryFile,
+    handleDeliveryProgress,
     handleDeliveryAck,
     registerIpc,
     unregisterIpc,

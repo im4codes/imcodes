@@ -98,6 +98,7 @@ const SCREEN_CAPTURE_CHANNELS = {
   getCapabilities: '__IMCODES_SHARED_SCREEN_CAPTURE_GET_CAPABILITIES__',
   deliverCapture: '__IMCODES_SHARED_SCREEN_CAPTURE_DELIVER_CAPTURE__',
   readDeliveryFile: '__IMCODES_SHARED_SCREEN_CAPTURE_READ_DELIVERY_FILE__',
+  deliveryProgress: '__IMCODES_SHARED_SCREEN_CAPTURE_DELIVERY_PROGRESS__',
   ackDelivery: '__IMCODES_SHARED_SCREEN_CAPTURE_ACK_DELIVERY__',
   changed: '__IMCODES_SHARED_SCREEN_CAPTURE_CHANGED__',
 } as const;
@@ -509,6 +510,7 @@ if (isHttpContext) {
       ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.syncTargetSessions, sessions),
     getCapabilities: (query?: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.getCapabilities, query),
     readDeliveryFile: (request: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.readDeliveryFile, request),
+    reportDeliveryProgress: (progress: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.deliveryProgress, progress),
     ackDelivery: (ack: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.ackDelivery, ack),
     onDeliverCapture: (listener: (request: unknown) => void) => {
       const wrapped = (_event: unknown, request: unknown) => {

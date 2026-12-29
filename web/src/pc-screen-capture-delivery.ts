@@ -318,6 +318,7 @@ export async function readCaptureDeliveryVideoFile(
   bridge: PcAppScreenCaptureBridge,
   req: PcCaptureDeliveryRequest,
   signal: AbortSignal,
+  onProgress?: (loaded: number, total: number) => void,
 ): Promise<{ ok: true; file: File } | { ok: false; error: string }> {
   if (typeof bridge.readDeliveryFile !== 'function') {
     return { ok: false, error: 'video_reader_unavailable' };
@@ -363,6 +364,7 @@ export async function readCaptureDeliveryVideoFile(
       chunks.push(copy);
     }
     offset += res.data.byteLength;
+    onProgress?.(offset, expectedTotal ?? offset);
     if (res.eof || (res.data.byteLength === 0)) break;
     if (expectedTotal !== null && offset >= expectedTotal) break;
   }
@@ -641,12 +643,18 @@ export interface PcCaptureDeliveryCoordinatorDeps {
   onRemoveUpload: (uploadId: string) => void;
   onFocusSubSession?: (subId: string) => void;
   ackTimeoutMs?: number;
+  progressTimeoutMs?: number;
+  maxUploadMs?: number;
 }
 
 interface ActiveDeliveryEntry {
   controller: AbortController;
   timer: ReturnType<typeof setTimeout>;
+  startedAt: number;
   uploadId: string;
+  progressTimeoutMs: number;
+  maxUploadMs: number;
+  lastProgressIpcAt: number;
 }
 
 // Module-scoped bounded dedupe survives bridge effect remounts so replayed requestIds
@@ -673,6 +681,41 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
       void deps.bridge.ackDelivery?.({ requestId, ...ack });
     } catch {
       // Ignore transient IPC errors.
+    }
+  };
+
+  const armSlidingTimeout = (requestId: string, entry: ActiveDeliveryEntry, durationMs: number) => {
+    clearTimeout(entry.timer);
+    const remainingHardCap = entry.maxUploadMs - (Date.now() - entry.startedAt);
+    if (remainingHardCap <= 0) {
+      settle(requestId, { ok: false, error: 'delivery_timeout' });
+      return;
+    }
+    const waitMs = Math.min(durationMs, remainingHardCap);
+    entry.timer = setTimeout(() => {
+      settle(requestId, { ok: false, error: 'delivery_timeout' });
+    }, waitMs);
+  };
+
+  const reportProgress = (
+    requestId: string,
+    phase: 'reading' | 'uploading' | 'sending' = 'uploading',
+    loaded?: number,
+    total?: number,
+  ) => {
+    const entry = active.get(requestId);
+    if (!entry || entry.controller.signal.aborted || GLOBAL_SEEN_REQUEST_IDS.get(requestId) === 'terminal') {
+      return;
+    }
+    armSlidingTimeout(requestId, entry, entry.progressTimeoutMs);
+    const now = Date.now();
+    if (now - entry.lastProgressIpcAt >= 500 || (loaded !== undefined && total !== undefined && loaded >= total)) {
+      entry.lastProgressIpcAt = now;
+      try {
+        void deps.bridge.reportDeliveryProgress?.({ requestId, phase, loaded, total });
+      } catch {
+        // Ignore transient IPC errors.
+      }
     }
   };
 
@@ -708,19 +751,37 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
 
     const uploadId = `pc-capture:${requestId}`;
     const controller = new AbortController();
-    const timeoutMs = deps.ackTimeoutMs ?? PC_SCREEN_CAPTURE_ACK_WAIT_TIMEOUT_MS;
+    const isFileTransfer = req.kind === 'video' || req.kind === 'image';
+    const progressTimeoutMs = deps.progressTimeoutMs ?? PC_SCREEN_CAPTURE_LIMITS.deliveryProgressTimeoutMs;
+    const maxUploadMs = deps.maxUploadMs ?? PC_SCREEN_CAPTURE_LIMITS.deliveryMaxUploadMs;
+    const initialTimeoutMs = req.kind === 'video'
+      ? progressTimeoutMs
+      : (deps.ackTimeoutMs ?? PC_SCREEN_CAPTURE_ACK_WAIT_TIMEOUT_MS);
     const timer = setTimeout(() => {
       settle(requestId, { ok: false, error: 'delivery_timeout' });
-    }, timeoutMs);
+    }, isFileTransfer ? Math.min(initialTimeoutMs, maxUploadMs) : initialTimeoutMs);
 
     rememberRequest(requestId, 'pending');
-    active.set(requestId, { controller, timer, uploadId });
+    active.set(requestId, {
+      controller,
+      timer,
+      startedAt: Date.now(),
+      uploadId,
+      progressTimeoutMs,
+      maxUploadMs,
+      lastProgressIpcAt: 0,
+    });
 
     const files: File[] = [];
     let text: string | undefined;
     if (req.kind === 'image' || req.kind === 'video') {
       const built = (req.kind === 'video' && !req.bytesBase64 && req.filePath)
-        ? await readCaptureDeliveryVideoFile(deps.bridge, req, controller.signal)
+        ? await readCaptureDeliveryVideoFile(
+            deps.bridge,
+            req,
+            controller.signal,
+            (loaded, total) => reportProgress(requestId, 'reading', loaded, total),
+          )
         : buildCaptureDeliveryFile(req);
       if (controller.signal.aborted || GLOBAL_SEEN_REQUEST_IDS.get(requestId) === 'terminal') {
         return;
@@ -765,6 +826,7 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
       accountUserId: targetAccount,
       signal: controller.signal,
       isTerminal: () => controller.signal.aborted || GLOBAL_SEEN_REQUEST_IDS.get(requestId) === 'terminal',
+      onProgress: (phase, loaded, total) => reportProgress(requestId, phase, loaded, total),
       autoSend: req.mode === 'send_now',
       onDeliveryResult: (result) => {
         settle(requestId, result.ok ? { ok: true } : { ok: false, error: result.error ?? 'delivery_failed' });
@@ -786,6 +848,7 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
 
   return {
     handleDeliver,
+    reportProgress,
     settle,
     dispose,
     hasSeen: (id: string) => GLOBAL_SEEN_REQUEST_IDS.has(id),

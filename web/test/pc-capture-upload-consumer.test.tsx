@@ -89,7 +89,10 @@ describe('usePcCaptureUploadConsumer', () => {
     };
 
     render(<ConsumerHarness opts={makeOpts({ pendingSharedUpload: upload, uploadAttachmentFiles })} />);
-    expect(uploadAttachmentFiles).toHaveBeenCalledWith(upload.files, { requireAll: true });
+    expect(uploadAttachmentFiles).toHaveBeenCalledWith(
+      upload.files,
+      expect.objectContaining({ requireAll: true, onProgress: expect.any(Function) }),
+    );
     expect(onDeliveryResult).not.toHaveBeenCalled();
 
     await act(async () => {

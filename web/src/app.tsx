@@ -26945,6 +26945,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     subSessions,
     servers,
     resolvedAggregateTabs,
+    sharedEntries,
     onFocusSubSession: openSubSessionWindow,
     onEnqueueUpload: (upload) => {
       setPendingSharedUploads((prev) => (

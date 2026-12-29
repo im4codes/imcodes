@@ -4,6 +4,7 @@ import type { ServerMessage } from '../ws-client.js';
 import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { uploadFileWithDirectFallback } from '../direct-file-transfer.js';
 import { dispatchSessionSend, type SessionSendClient } from '../session-send-transport.js';
+import { doesWsMatchRemoteDesktopHost, doesWsMatchTarget } from '../ws-target-guard.js';
 
 export interface PcCaptureAttachmentRecord {
   path: string;
@@ -34,7 +35,13 @@ export interface UsePcCaptureUploadConsumerOptions {
   divRef: { current: HTMLDivElement | null };
   uploadAttachmentFiles: (
     files: readonly File[],
-    options?: { preferRelay?: boolean; requireAll?: boolean; signal?: AbortSignal },
+    options?: {
+      preferRelay?: boolean;
+      requireAll?: boolean;
+      signal?: AbortSignal;
+      accountUserId?: string | null;
+      onProgress?: (loaded: number, total: number) => void;
+    },
   ) => Promise<boolean>;
   appendTextToComposer: (text: string) => void;
   appendAttachmentsToComposer: (records: readonly PcCaptureAttachmentRecord[]) => void;
@@ -165,8 +172,20 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
       return;
     }
 
+    // Shared fail-closed scope guard for BOTH attach and send_now before any file upload starts.
+    if ((upload.requestId || upload.autoSend) && files.length > 0) {
+      if (startedRelayOrigin && (!startedWs || !doesWsMatchTarget(startedWs, startedServerId, startedRelayOrigin))) {
+        reportOnce({ ok: false, error: 'relay_ws_unavailable' });
+        return;
+      }
+      if (companionAccountUserId && (!startedWs || !doesWsMatchRemoteDesktopHost(startedWs, startedServerId, companionAccountUserId, null))) {
+        reportOnce({ ok: false, error: 'account_scope_relay_unavailable' });
+        return;
+      }
+    }
+
     // PC Capture attach mode: wait for all file uploads to commit before acking ok,
-    // propagating request AbortSignal so timeouts cancel in-flight uploads cleanly.
+    // propagating request AbortSignal, companion account scope, and progress heartbeats.
     if (!upload.autoSend) {
       if (sharedText) {
         opts.closeQuickSuggestions();
@@ -178,7 +197,12 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
         return;
       }
       opts.closeQuickSuggestions();
-      void opts.uploadAttachmentFiles(files, { requireAll: true, signal: upload.signal }).then((allOk) => {
+      void opts.uploadAttachmentFiles(files, {
+        requireAll: true,
+        signal: upload.signal,
+        ...(companionAccountUserId ? { accountUserId: companionAccountUserId } : {}),
+        onProgress: (loaded, total) => upload.onProgress?.('uploading', loaded, total),
+      }).then((allOk) => {
         if (isAborted()) {
           reportOnce({ ok: false, error: 'delivery_aborted' });
           return;
@@ -293,6 +317,7 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
                     sessionName: startedSessionName,
                     file,
                     clientUploadId: `pc-cap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                    onProgress: (pct) => upload.onProgress?.('uploading', pct, 100),
                     signal: abortController.signal,
                   });
                   const daemonPath = typeof res.attachment?.daemonPath === 'string'

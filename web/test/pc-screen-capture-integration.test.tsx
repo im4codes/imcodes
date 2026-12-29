@@ -581,4 +581,236 @@ describe('PC screen capture Round 3 end-to-end integration', () => {
 
     internalStore.state = { ...internalStore.state, brains: prevBrains };
   });
+
+  it('refreshes remote sub-sessions periodically, includes writable sharedEntries only, and drops stale auth fetches', async () => {
+    const mock = makeBridgeMock();
+    let round = 0;
+    let resolveStaleSub!: (rows: Array<{ id: string; sessionName: string; label: string; parentSession: string; state: string }>) => void;
+    const fetchRemoteSubSessions = vi.fn(async () => {
+      round += 1;
+      if (round === 1) {
+        return [{ id: 'sub-initial', sessionName: 'deck_sub_sub-initial', label: 'Initial Sub', parentSession: 'deck_r_main', state: 'idle' }];
+      }
+      if (round === 2) {
+        return [{ id: 'sub-new', sessionName: 'deck_sub_sub-new', label: 'New Sub', parentSession: 'deck_r_main', state: 'idle' }];
+      }
+      return new Promise<Array<{ id: string; sessionName: string; label: string; parentSession: string; state: string }>>((resolve) => {
+        resolveStaleSub = resolve;
+      });
+    });
+
+    const baseProps: UsePcScreenCaptureBridgeOptions = {
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      selectedServerName: 'Local',
+      selectedAccountUserId: 'user-1',
+      authUserId: 'user-1',
+      relayOrigin: null,
+      manualDashboard: false,
+      activeSession: 'deck_local_brain',
+      focusedSubId: null,
+      openSubIds: new Set(),
+      sessions: [{ name: 'deck_local_brain', label: 'Local Brain', state: 'idle' }],
+      subSessions: [],
+      servers: [
+        { id: 'srv-1', name: 'Local', accountUserId: 'user-1' },
+        { id: 'srv-2', name: 'Remote', accountUserId: 'user-1' },
+      ],
+      sharedEntries: [
+        {
+          id: 'sh-ok',
+          serverId: 'srv-sh',
+          serverName: 'Shared Host',
+          role: 'participant',
+          status: 'active',
+          target: { kind: 'main', serverId: 'srv-sh', sessionName: 'deck_shared_ok' },
+          targetLabel: 'Shared Writable',
+          accountUserId: 'user-1',
+        },
+        {
+          id: 'sh-viewer',
+          serverId: 'srv-sh',
+          serverName: 'Shared Host',
+          role: 'viewer',
+          status: 'active',
+          target: { kind: 'main', serverId: 'srv-sh', sessionName: 'deck_shared_ro' },
+          targetLabel: 'Shared Readonly',
+          accountUserId: 'user-1',
+        },
+        {
+          id: 'sh-revoked',
+          serverId: 'srv-sh',
+          serverName: 'Shared Host',
+          role: 'participant',
+          status: 'revoked',
+          target: { kind: 'main', serverId: 'srv-sh', sessionName: 'deck_shared_revoked' },
+          targetLabel: 'Shared Revoked',
+          accountUserId: 'user-1',
+        },
+      ],
+      onEnqueueUpload: vi.fn(),
+      onRemoveUpload: vi.fn(),
+      readCachedSessions: () => [],
+      fetchRemoteSessions: async () => [{ name: 'deck_r_main', label: 'R Main', state: 'idle' }],
+      fetchRemoteSubSessions,
+      directoryRefreshIntervalMs: 1_000,
+      bridgeOverride: mock.bridge,
+    };
+
+    const { rerender } = render(<BridgeHarness opts={baseProps} />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => { vi.advanceTimersByTime(PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS); });
+
+    let synced = mock.syncTargetSessions.mock.calls.at(-1)![0];
+    expect(synced.some((t) => t.sessionName === 'deck_sub_sub-initial')).toBe(true);
+    expect(synced.some((t) => t.sessionName === 'deck_shared_ok')).toBe(true);
+    expect(synced.some((t) => t.sessionName === 'deck_shared_ro')).toBe(false);
+    expect(synced.some((t) => t.sessionName === 'deck_shared_revoked')).toBe(false);
+
+    // Periodic refresh with identical server list picks up newly created remote sub and drops closed one.
+    act(() => { vi.advanceTimersByTime(1_000); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    act(() => { vi.advanceTimersByTime(PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS); });
+    synced = mock.syncTargetSessions.mock.calls.at(-1)![0];
+    expect(synced.some((t) => t.sessionName === 'deck_sub_sub-new')).toBe(true);
+    expect(synced.some((t) => t.sessionName === 'deck_sub_sub-initial')).toBe(false);
+
+    // Start round 3 fetch under user-1, switch account to user-2, then resolve stale round 3 -> MUST be ignored.
+    act(() => { vi.advanceTimersByTime(1_000); });
+    await act(async () => { await Promise.resolve(); });
+    const resolveUser1Stale = resolveStaleSub;
+    rerender(<BridgeHarness opts={{ ...baseProps, authUserId: 'user-2', selectedAccountUserId: 'user-2' }} />);
+    await act(async () => {
+      resolveUser1Stale?.([{ id: 'sub-stale-u1', sessionName: 'deck_sub_sub-stale-u1', label: 'Stale', parentSession: 'deck_r_main', state: 'idle' }]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => { vi.advanceTimersByTime(PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS); });
+    synced = mock.syncTargetSessions.mock.calls.at(-1)![0];
+    expect(synced.some((t) => t.sessionName === 'deck_sub_sub-stale-u1')).toBe(false);
+  });
+
+  it('guards attach mode against missing external-relay WS and extends video timeout on active progress', async () => {
+    const uploadAttachmentFiles = vi.fn(async () => true);
+    const relayAttachAck = vi.fn();
+    const div = document.createElement('div');
+    render(<ConsumerHarness
+      pendingSharedUpload={{
+        id: 'pc-capture:ext-attach',
+        requestId: 'ext-attach',
+        serverId: 'srv-ext',
+        sessionName: 'deck_ext_brain',
+        files: [new File(['png'], 'shot.png', { type: 'image/png' })],
+        relayOrigin: 'https://relay.example.com',
+        accountUserId: null,
+        autoSend: false,
+        onDeliveryResult: relayAttachAck,
+      }}
+      onPendingSharedUploadConsumed={vi.fn()}
+      activeSessionName="deck_ext_brain"
+      serverId="srv-ext"
+      externalRelayOrigin="https://relay.example.com"
+      accountUserId={null}
+      composerUploadKey="relay:https://relay.example.com:srv-ext:session:deck_ext_brain"
+      attachmentDraftKey={null}
+      hydratedAttachmentDraftKey={null}
+      inputDisabled={false}
+      isShellLike={false}
+      ws={null}
+      divRef={{ current: div }}
+      uploadAttachmentFiles={uploadAttachmentFiles}
+      appendTextToComposer={vi.fn()}
+      appendAttachmentsToComposer={vi.fn()}
+      focusComposer={vi.fn()}
+      closeQuickSuggestions={vi.fn()}
+      makeCommandId={() => 'cmd-ext-attach'}
+    />);
+    await act(async () => { await Promise.resolve(); });
+    expect(uploadAttachmentFiles).not.toHaveBeenCalled();
+    expect(relayAttachAck).toHaveBeenCalledWith({ ok: false, error: 'relay_ws_unavailable' });
+
+    // Sliding progress timeout keeps a 26s video upload alive beyond old 12s limit, and times out when stalled.
+    const mock = makeBridgeMock();
+    const uploads: PendingSharedSessionUpload[] = [];
+    render(<BridgeHarness opts={{
+      authenticated: true,
+      selectedServerId: 'srv-1',
+      selectedServerName: 'Local',
+      selectedAccountUserId: 'user-1',
+      authUserId: 'user-1',
+      relayOrigin: null,
+      manualDashboard: false,
+      activeSession: 'deck_local_brain',
+      focusedSubId: null,
+      openSubIds: new Set(),
+      sessions: [{ name: 'deck_local_brain', label: 'Local Brain', state: 'idle' }],
+      subSessions: [],
+      servers: [{ id: 'srv-1', name: 'Local', accountUserId: 'user-1' }],
+      onEnqueueUpload: (u) => uploads.push(u),
+      onRemoveUpload: vi.fn(),
+      readCachedSessions: () => [],
+      progressTimeoutMs: 10_000,
+      maxUploadMs: 60_000,
+      bridgeOverride: mock.bridge,
+    }} />);
+
+    mock.emitDeliver({
+      requestId: 'vid-progress-ok',
+      kind: 'video',
+      mode: 'attach',
+      target: {
+        serverId: 'srv-1',
+        serverName: 'Local',
+        sessionName: 'deck_local_brain',
+        label: 'Local Brain',
+        isSub: false,
+        isActive: true,
+        state: 'idle',
+        accountUserId: 'user-1',
+      },
+      fileName: 'big.mp4',
+      mimeType: 'video/mp4',
+      bytesBase64: btoa('video-bytes'),
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(uploads).toHaveLength(1);
+
+    // Advance 26 seconds with progress heartbeats every 6 seconds (never stalls past 10s).
+    for (let i = 1; i <= 4; i += 1) {
+      act(() => {
+        vi.advanceTimersByTime(6_000);
+        uploads[0]!.onProgress?.('uploading', i * 20, 100);
+      });
+    }
+    act(() => { vi.advanceTimersByTime(2_000); });
+    expect(uploads[0]!.signal!.aborted).toBe(false);
+    expect(mock.ackDelivery).not.toHaveBeenCalled();
+
+    uploads[0]!.onDeliveryResult?.({ ok: true });
+    expect(mock.ackDelivery).toHaveBeenCalledWith({ requestId: 'vid-progress-ok', ok: true });
+
+    // Stalled upload with no progress aborts after progressTimeoutMs.
+    mock.emitDeliver({
+      requestId: 'vid-stalled',
+      kind: 'video',
+      mode: 'attach',
+      target: {
+        serverId: 'srv-1',
+        serverName: 'Local',
+        sessionName: 'deck_local_brain',
+        label: 'Local Brain',
+        isSub: false,
+        isActive: true,
+        state: 'idle',
+        accountUserId: 'user-1',
+      },
+      fileName: 'stalled.mp4',
+      mimeType: 'video/mp4',
+      bytesBase64: btoa('video-bytes'),
+    });
+    await act(async () => { await Promise.resolve(); });
+    act(() => { vi.advanceTimersByTime(10_000); });
+    expect(uploads[1]!.signal!.aborted).toBe(true);
+    expect(mock.ackDelivery).toHaveBeenCalledWith({ requestId: 'vid-stalled', ok: false, error: 'delivery_timeout' });
+  });
 });

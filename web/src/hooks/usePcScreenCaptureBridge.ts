@@ -3,7 +3,7 @@ import { getPcAppScreenCaptureBridge, type PcAppScreenCaptureBridge } from '../n
 import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { globalTaskModeStore } from '../global-task-mode-store.js';
 import { readCachedServerSessions } from '../session-list-cache.js';
-import { fetchServerSessions, listSubSessions } from '../api.js';
+import { fetchServerSessions, listSubSessions, type SharedEntrySummary } from '../api.js';
 import {
   PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS,
   buildPcCaptureTargetSessions,
@@ -45,11 +45,17 @@ export interface UsePcScreenCaptureBridgeOptions {
   subSessions: readonly CaptureSubSessionLike[];
   servers: readonly CaptureServerLike[];
   resolvedAggregateTabs?: readonly ResolvedWorkspaceAggregateTab[];
+  /** Active shared entries so unvisited writable shared targets enter the picker. */
+  sharedEntries?: readonly SharedEntrySummary[];
   onEnqueueUpload: (upload: PendingSharedSessionUpload) => void;
   onRemoveUpload: (uploadId: string) => void;
   onFocusSubSession?: (subId: string) => void;
   bridgeOverride?: PcAppScreenCaptureBridge | null;
   ackTimeoutMs?: number;
+  progressTimeoutMs?: number;
+  maxUploadMs?: number;
+  /** Optional override for background directory refresh interval (tests). */
+  directoryRefreshIntervalMs?: number;
   /** Optional overrides for testing non-selected server discovery. */
   readCachedSessions?: (serverId: string, scope: { accountUserId: string | null }) => readonly CaptureSessionLike[];
   fetchRemoteSessions?: (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => Promise<readonly CaptureSessionLike[]>;
@@ -114,6 +120,8 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
   const fetchedDirByServerRef = useRef<Map<string, { fetchedAt: number; scopeKey: string; entries: CaptureDirectoryEntryLike[] }>>(new Map());
   const inFlightDirRef = useRef<Map<string, AbortController>>(new Map());
   const cacheScopeRef = useRef<string>('');
+  const authScopeTokenRef = useRef<string>('');
+  const refreshRemoteDirRef = useRef<() => void>(() => {});
 
   const refreshCachedDirSnapshot = () => {
     const latest = optionsRef.current;
@@ -155,6 +163,35 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
       latest.authUserId,
     );
     const directoryEntries: CaptureDirectoryEntryLike[] = [...cachedDirEntriesRef.current];
+    if (Array.isArray(latest.sharedEntries)) {
+      for (const entry of latest.sharedEntries) {
+        if (!entry || entry.status !== 'active' || entry.role !== 'participant') continue;
+        if (entry.target.kind === 'main') {
+          directoryEntries.push({
+            serverId: entry.serverId,
+            serverName: entry.serverName || entry.serverId,
+            sessionName: entry.target.sessionName,
+            label: entry.targetLabel || entry.target.sessionName,
+            state: entry.sessionState ?? 'unknown',
+            isSub: false,
+            relayOrigin: null,
+            accountUserId: entry.accountUserId ?? latest.authUserId ?? null,
+          });
+        } else if (entry.target.kind === 'subsession') {
+          directoryEntries.push({
+            serverId: entry.serverId,
+            serverName: entry.serverName || entry.serverId,
+            sessionName: `deck_sub_${entry.target.subSessionId}`,
+            label: entry.targetLabel || entry.target.subSessionId,
+            state: entry.sessionState ?? 'unknown',
+            isSub: true,
+            parentSessionName: entry.parentSessionName ?? null,
+            relayOrigin: null,
+            accountUserId: entry.accountUserId ?? latest.authUserId ?? null,
+          });
+        }
+      }
+    }
     for (const server of latest.servers) {
       if (!server?.id || server.id === latest.selectedServerId) continue;
       const fetched = fetchedDirByServerRef.current.get(server.id);
@@ -253,6 +290,7 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
   const openSubsLen = active ? options.openSubIds.size : 0;
   const serversLen = active ? options.servers.length : 0;
   const aggLen = active ? (options.resolvedAggregateTabs?.length ?? 0) : 0;
+  const sharedLen = active ? (options.sharedEntries?.length ?? 0) : 0;
 
   // Refresh localStorage cache snapshot only when servers / auth / selected server changes.
   useEffect(() => {
@@ -279,122 +317,163 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
     options.openSubIds,
     options.servers,
     options.resolvedAggregateTabs,
+    options.sharedEntries,
     sessionsLen,
     subSessionsLen,
     openSubsLen,
     serversLen,
     aggLen,
+    sharedLen,
   ]);
 
-  // Bounded background fetch for non-selected primary servers' main + ordinary sub-sessions.
+  // Bounded background fetch + periodic refresh for non-selected primary servers' main & sub-sessions.
   useEffect(() => {
-    if (!bridge?.syncTargetSessions || !options.authenticated) return undefined;
-    const validServerIds = new Set(options.servers.map((s) => s.id));
-    for (const [srvId, ctrl] of [...inFlightDirRef.current.entries()]) {
-      if (!validServerIds.has(srvId) || srvId === options.selectedServerId) {
-        ctrl.abort();
-        inFlightDirRef.current.delete(srvId);
-      }
-    }
-    for (const srvId of [...fetchedDirByServerRef.current.keys()]) {
-      if (!validServerIds.has(srvId)) {
-        fetchedDirByServerRef.current.delete(srvId);
-      }
+    if (!bridge?.syncTargetSessions || !options.authenticated) {
+      for (const ctrl of inFlightDirRef.current.values()) ctrl.abort();
+      inFlightDirRef.current.clear();
+      fetchedDirByServerRef.current.clear();
+      authScopeTokenRef.current = '';
+      return undefined;
     }
 
-    const fetchSessionsFn = optionsRef.current.fetchRemoteSessions
-      ?? (async (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => {
-        const rows = await fetchServerSessions(serverId, {
-          signal: opts.signal,
-          ...(opts.accountUserId ? { accountUserId: opts.accountUserId } : {}),
-        });
-        return rows.map((r) => ({
-          name: r.name,
-          label: r.label ?? r.name,
-          state: r.state ?? 'unknown',
-        }));
-      });
-    const fetchSubsFn = optionsRef.current.fetchRemoteSubSessions
-      ?? (async (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => {
-        const rows = await listSubSessions(
-          serverId,
-          opts.accountUserId ? { accountUserId: opts.accountUserId } : undefined,
-        );
-        return rows.map((s) => ({
-          id: s.id,
-          sessionName: `deck_sub_${s.id}`,
-          label: s.label ?? s.id,
-          parentSession: s.parentSession ?? null,
-          state: 'unknown',
-          closedAt: s.closedAt ?? null,
-        }));
-      });
+    const nextAuthToken = `${options.authUserId ?? ''}\u0000${options.selectedAccountUserId ?? ''}`;
+    if (nextAuthToken !== authScopeTokenRef.current) {
+      authScopeTokenRef.current = nextAuthToken;
+      for (const ctrl of inFlightDirRef.current.values()) ctrl.abort();
+      inFlightDirRef.current.clear();
+      fetchedDirByServerRef.current.clear();
+    }
 
-    const now = Date.now();
-    for (const server of options.servers) {
-      if (!server?.id || server.id === options.selectedServerId) continue;
-      const serverAccount = resolvePrimaryServerAccountUserId(server, options.authUserId, null);
-      const scopeKey = `${server.id}\0${serverAccount ?? ''}`;
-      const existing = fetchedDirByServerRef.current.get(server.id);
-      if (existing && existing.scopeKey === scopeKey && now - existing.fetchedAt < DIRECTORY_REFRESH_TTL_MS) {
-        continue;
+    const refreshAll = (force = false) => {
+      const latest = optionsRef.current;
+      if (!latest.authenticated) return;
+      const scopeAtStart = authScopeTokenRef.current;
+      const validServerIds = new Set(latest.servers.map((s) => s.id));
+      for (const [srvId, ctrl] of [...inFlightDirRef.current.entries()]) {
+        if (!validServerIds.has(srvId) || srvId === latest.selectedServerId) {
+          ctrl.abort();
+          inFlightDirRef.current.delete(srvId);
+        }
       }
-      if (inFlightDirRef.current.has(server.id)) continue;
+      for (const srvId of [...fetchedDirByServerRef.current.keys()]) {
+        if (!validServerIds.has(srvId)) {
+          fetchedDirByServerRef.current.delete(srvId);
+        }
+      }
 
-      const ctrl = new AbortController();
-      inFlightDirRef.current.set(server.id, ctrl);
-      const serverName = server.name ?? server.id;
-      void Promise.allSettled([
-        fetchSessionsFn(server.id, { accountUserId: serverAccount, signal: ctrl.signal }),
-        fetchSubsFn(server.id, { accountUserId: serverAccount, signal: ctrl.signal }),
-      ]).then(([mainsRes, subsRes]) => {
-        if (ctrl.signal.aborted) return;
-        inFlightDirRef.current.delete(server.id);
-        const entries: CaptureDirectoryEntryLike[] = [];
-        if (mainsRes.status === 'fulfilled') {
-          for (const s of mainsRes.value) {
-            if (!s?.name || isSubSessionName(s.name)) continue;
-            entries.push({
-              serverId: server.id,
-              serverName,
-              sessionName: s.name,
-              label: s.label ?? s.name,
-              state: s.state ?? 'unknown',
-              isSub: false,
-              relayOrigin: null,
-              accountUserId: serverAccount,
-            });
-          }
-        }
-        if (subsRes.status === 'fulfilled') {
-          for (const sub of subsRes.value) {
-            if (!sub?.sessionName || sub.closedAt) continue;
-            entries.push({
-              serverId: server.id,
-              serverName,
-              sessionName: sub.sessionName,
-              label: sub.label ?? sub.sessionName,
-              state: sub.state ?? 'unknown',
-              isSub: true,
-              parentSessionName: sub.parentSession ?? null,
-              relayOrigin: null,
-              accountUserId: serverAccount,
-            });
-          }
-        }
-        if (mainsRes.status === 'fulfilled' || subsRes.status === 'fulfilled') {
-          fetchedDirByServerRef.current.set(server.id, {
-            fetchedAt: Date.now(),
-            scopeKey,
-            entries,
+      const fetchSessionsFn = latest.fetchRemoteSessions
+        ?? (async (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => {
+          const rows = await fetchServerSessions(serverId, {
+            signal: opts.signal,
+            ...(opts.accountUserId ? { accountUserId: opts.accountUserId } : {}),
           });
-          scheduleSyncRef.current(false);
-        }
-      });
-    }
+          return rows.map((r) => ({
+            name: r.name,
+            label: r.label ?? r.name,
+            state: r.state ?? 'unknown',
+          }));
+        });
+      const fetchSubsFn = latest.fetchRemoteSubSessions
+        ?? (async (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => {
+          const rows = await listSubSessions(
+            serverId,
+            opts.accountUserId ? { accountUserId: opts.accountUserId } : undefined,
+          );
+          return rows.map((s) => ({
+            id: s.id,
+            sessionName: `deck_sub_${s.id}`,
+            label: s.label ?? s.id,
+            parentSession: s.parentSession ?? null,
+            state: 'unknown',
+            closedAt: s.closedAt ?? null,
+          }));
+        });
 
-    return undefined;
-  }, [bridge, options.authenticated, options.authUserId, options.selectedServerId, options.servers, serversLen]);
+      const now = Date.now();
+      for (const server of latest.servers) {
+        if (!server?.id || server.id === latest.selectedServerId) continue;
+        const serverAccount = resolvePrimaryServerAccountUserId(server, latest.authUserId, null);
+        const scopeKey = `${server.id}\u0000${serverAccount ?? ''}`;
+        const existing = fetchedDirByServerRef.current.get(server.id);
+        if (!force && existing && existing.scopeKey === scopeKey && now - existing.fetchedAt < DIRECTORY_REFRESH_TTL_MS) {
+          continue;
+        }
+        if (inFlightDirRef.current.has(server.id)) continue;
+
+        const ctrl = new AbortController();
+        inFlightDirRef.current.set(server.id, ctrl);
+        const serverName = server.name ?? server.id;
+        void Promise.allSettled([
+          fetchSessionsFn(server.id, { accountUserId: serverAccount, signal: ctrl.signal }),
+          fetchSubsFn(server.id, { accountUserId: serverAccount, signal: ctrl.signal }),
+        ]).then(([mainsRes, subsRes]) => {
+          if (ctrl.signal.aborted || scopeAtStart !== authScopeTokenRef.current) return;
+          inFlightDirRef.current.delete(server.id);
+          const entries: CaptureDirectoryEntryLike[] = [];
+          if (mainsRes.status === 'fulfilled') {
+            for (const s of mainsRes.value) {
+              if (!s?.name || isSubSessionName(s.name)) continue;
+              entries.push({
+                serverId: server.id,
+                serverName,
+                sessionName: s.name,
+                label: s.label ?? s.name,
+                state: s.state ?? 'unknown',
+                isSub: false,
+                relayOrigin: null,
+                accountUserId: serverAccount,
+              });
+            }
+          }
+          if (subsRes.status === 'fulfilled') {
+            for (const sub of subsRes.value) {
+              if (!sub?.sessionName || sub.closedAt) continue;
+              entries.push({
+                serverId: server.id,
+                serverName,
+                sessionName: sub.sessionName,
+                label: sub.label ?? sub.sessionName,
+                state: sub.state ?? 'unknown',
+                isSub: true,
+                parentSessionName: sub.parentSession ?? null,
+                relayOrigin: null,
+                accountUserId: serverAccount,
+              });
+            }
+          }
+          if (mainsRes.status === 'fulfilled' || subsRes.status === 'fulfilled') {
+            fetchedDirByServerRef.current.set(server.id, {
+              fetchedAt: Date.now(),
+              scopeKey,
+              entries,
+            });
+            scheduleSyncRef.current(false);
+          }
+        });
+      }
+    };
+
+    refreshRemoteDirRef.current = () => refreshAll(false);
+    refreshAll(false);
+
+    const intervalMs = options.directoryRefreshIntervalMs ?? DIRECTORY_REFRESH_TTL_MS;
+    const refreshTimer = setInterval(() => {
+      refreshAll(true);
+    }, intervalMs);
+
+    return () => {
+      clearInterval(refreshTimer);
+    };
+  }, [
+    bridge,
+    options.authenticated,
+    options.authUserId,
+    options.selectedAccountUserId,
+    options.selectedServerId,
+    options.servers,
+    options.directoryRefreshIntervalMs,
+    serversLen,
+  ]);
 
   // Unified throttled sync for globalTaskModeStore updates (no direct cache re-parse or unthrottled IPC).
   useEffect(() => {
@@ -439,6 +518,8 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
       onRemoveUpload: (uploadId) => optionsRef.current.onRemoveUpload(uploadId),
       onFocusSubSession: (subId) => optionsRef.current.onFocusSubSession?.(subId),
       ackTimeoutMs: optionsRef.current.ackTimeoutMs,
+      progressTimeoutMs: optionsRef.current.progressTimeoutMs,
+      maxUploadMs: optionsRef.current.maxUploadMs,
     });
 
     const unsub = bridge.onDeliverCapture((req) => {

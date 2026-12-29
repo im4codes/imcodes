@@ -49,6 +49,8 @@ export interface PendingSharedSessionUpload {
   signal?: AbortSignal;
   /** Returns true once the delivery request has already reached a terminal state. */
   isTerminal?: () => boolean;
+  /** Progress heartbeat callback to extend sliding upload timeouts up to the hard cap. */
+  onProgress?: (phase?: 'reading' | 'uploading' | 'sending', loaded?: number, total?: number) => void;
   /** Automatically send the message once all files in this upload finish uploading. */
   autoSend?: boolean;
   /** Optional completion callback for callers expecting a delivery receipt (e.g. PC App capture ack). */

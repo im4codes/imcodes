@@ -15,6 +15,7 @@ export const PC_APP_SCREEN_CAPTURE_CHANNELS = Object.freeze({
   getCapabilities: 'imcodes:pc-screen-capture:get-capabilities',
   deliverCapture: 'imcodes:pc-screen-capture:deliver-capture',
   readDeliveryFile: 'imcodes:pc-screen-capture:read-delivery-file',
+  deliveryProgress: 'imcodes:pc-screen-capture:delivery-progress',
   ackDelivery: 'imcodes:pc-screen-capture:ack-delivery',
   changed: 'imcodes:pc-screen-capture:changed',
 } as const);
@@ -42,6 +43,8 @@ export const PC_SCREEN_CAPTURE_LIMITS = Object.freeze({
   llmProbeTimeoutMs: 1_500,
   llmTranslateTimeoutMs: 30_000,
   deliveryAckTimeoutMs: 15_000,
+  deliveryProgressTimeoutMs: 30_000,
+  deliveryMaxUploadMs: 5 * 60_000,
 } as const);
 
 export type PcCaptureDeliveryKind = 'image' | 'video' | 'text';
@@ -129,6 +132,13 @@ export interface PcCaptureDeliveryAck {
   ok: boolean;
   error?: string;
   message?: string;
+}
+
+export interface PcCaptureDeliveryProgress {
+  requestId: string;
+  phase?: 'reading' | 'uploading' | 'sending';
+  loaded?: number;
+  total?: number;
 }
 
 export interface PcCaptureReadDeliveryFileRequest {
