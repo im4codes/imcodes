@@ -1,3 +1,8 @@
+import {
+  extractSafeUpstreamRejectionMessage,
+  stripParenthesizedPublicUrls,
+  UNSAFE_PRIVACY_TEXT_RE,
+} from './acp-safe-error-text.js';
 import { AgyForegroundOwnership, isAgyNativeMessageWakeup } from '../agy-foreground-ownership.js';
 import {
   AgyTranscriptBridge,
@@ -6620,7 +6625,19 @@ export class KimiSdkProvider implements TransportProvider {
       );
     }
     if (this.profile.privacySafeErrors) {
-      if (/auth|login|credential|unauthorized|forbidden/i.test(message)) {
+      // Surface allowlisted public account/model/entitlement rejections before
+      // auth/rate heuristics so query params like `utm_content=login_blocked`
+      // never misclassify a membership upgrade rejection as AUTH_FAILED.
+      const safeUpstream = extractSafeUpstreamRejectionMessage(err);
+      if (safeUpstream) {
+        return this.makeError(
+          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          `${this.profile.displayName}: ${safeUpstream}`,
+          false,
+        );
+      }
+      const classificationMessage = stripParenthesizedPublicUrls(message);
+      if (/auth|login|credential|unauthorized|forbidden/i.test(classificationMessage)) {
         if (
           this.id === AGY_SDK_PROVIDER_ID
           && hasLocalAgyCredentials(this.resolveEffectiveEnv(state), { cwd: this.resolveEffectiveCwd(state) })
@@ -6637,19 +6654,11 @@ export class KimiSdkProvider implements TransportProvider {
           false,
         );
       }
-      if (/rate|429|quota/i.test(message)) {
+      if (/rate|429|quota/i.test(classificationMessage)) {
         return this.makeError(
           PROVIDER_ERROR_CODES.RATE_LIMITED,
           `${this.profile.displayName} temporarily rate limited the request.`,
           true,
-        );
-      }
-      const safeUpstream = extractSafeUpstreamRejectionMessage(err);
-      if (safeUpstream) {
-        return this.makeError(
-          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-          `${this.profile.displayName}: ${safeUpstream}`,
-          false,
         );
       }
       return this.makeError(
@@ -7922,53 +7931,6 @@ function matchAgyGenericRowToNativeTool(
 
 const WORKER_SPAWN_MISSING_EXEC_RE = /(?:starting worker:.*(?:no such file or directory|enoent|executable file not found)|fork\/exec .*: (?:no such file or directory|executable file not found))/i;
 const FREE_MODEL_DESCRIPTION_RE = /\bx0\.0+(?:\s*credits?)?\b|\bfree\b/i;
-const UNSAFE_PRIVACY_TEXT_RE = new RegExp(
-  [
-    'bearer\\s+[a-z0-9._~+/=-]+',
-    '\\bsk-[a-z0-9_-]{8,}',
-    '\\b(?:cookie|authorization|x-api-key|api[_-]?key|token|secret|password|passwd|credential)\\s*[:=]',
-    'https?:\\/\\/[^\\s]*\\?',
-    'file:\\/\\/',
-    '(?:^|[\\s=:\'"(,])\\/(?:Users|home|var|tmp|etc|opt|Applications|private|root|usr|bin|sbin|Library|System|Volumes)\\/',
-    '(?:^|[\\s=:\'"(,])\\/[^\\s/]+\\/[^\\s]*',
-    '(?:^|[\\s=:\'"(,])[A-Za-z]:[\\\\/]',
-    '\\\\\\\\[^\\s\\\\]+\\\\[^\\s]+',
-  ].join('|'),
-  'i',
-);
-const PRIVACY_SAFE_TRACE_BLOB_RE = /\s*\((?:[^)]*(?:requestId|traceId|request_id|trace_id|userMessageId|spanId|correlationId|\btrace\b|\breq\b)[^)]*|[0-9a-f]{8,}(?:[/-][0-9a-f]{4,})*|[A-Z0-9_-]{4,}\d+[A-Z0-9_-]*)\)\.?/gi;
-const PUBLIC_ACCOUNT_MODEL_REFUSAL_RE = /^(?:Your account(?:\s+type)? does not support this model\.?|当前(?:账号|账户)类型(?:暂)?不支持该模型[。.]?|Unsupported model\.?|Unknown model\.?|(?:This )?model is not supported(?:\s+for your account)?\.?|暂不支持该模型[。.]?|不支持当前模型[。.]?)$/i;
-const PUBLIC_MODEL_TIER_NOT_ALLOWED_RE = /^(?:(\d{3})\s+)?model\s+\[([a-z0-9._:-]+(?:\/[a-z0-9._:-]+)?)\]\s+is not allowed(?:\s+for user type\s+\[([a-z0-9._-]+)\])?\.?$/i;
-
-function extractAllowlistedPublicRejectionText(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.replace(/\s+/g, ' ').trim();
-  if (!trimmed) return null;
-  if (UNSAFE_PRIVACY_TEXT_RE.test(trimmed)) return null;
-
-  const stripped = trimmed
-    .replace(PRIVACY_SAFE_TRACE_BLOB_RE, '')
-    .replace(/\.{2,}$/, '.')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!stripped) return null;
-  if (/\b(?:requestId|traceId|request_id|trace_id|userMessageId|spanId|correlationId)\b/i.test(stripped)) return null;
-
-  if (PUBLIC_ACCOUNT_MODEL_REFUSAL_RE.test(stripped)) {
-    return stripped;
-  }
-  const tierMatch = PUBLIC_MODEL_TIER_NOT_ALLOWED_RE.exec(stripped);
-  if (tierMatch) {
-    const [, statusCode, modelId, userType] = tierMatch;
-    if (!modelId) return null;
-    const prefix = statusCode ? `${statusCode} ` : '';
-    return userType
-      ? `${prefix}model [${modelId}] is not allowed for user type [${userType}]`
-      : `${prefix}model [${modelId}] is not allowed`;
-  }
-  return null;
-}
-
 const AGY_USAGE_LIMIT_TEXT_RE = /5-hour.*usage limit|third-party usage limit|usage limit reached|quota|rate.?limit|too many requests|resource.?exhausted|\b429\b/i;
 
 function isAgyUsageLimitNoticeText(text: string): boolean {
@@ -7976,29 +7938,6 @@ function isAgyUsageLimitNoticeText(text: string): boolean {
   if (!trimmed || !AGY_USAGE_LIMIT_TEXT_RE.test(trimmed)) return false;
   return trimmed.startsWith('⚠️')
     || /(?:5-hour.*usage limit|third-party usage limit|usage limit reached)/i.test(trimmed);
-}
-
-function extractSafeUpstreamRejectionMessage(err: unknown): string | null {
-  if (!err || typeof err !== 'object') return null;
-  const record = err as { message?: unknown; data?: unknown };
-  const data = record.data && typeof record.data === 'object'
-    ? record.data as { displayMsg?: unknown; details?: unknown }
-    : null;
-  if (data?.displayMsg !== undefined) {
-    const dm = data.displayMsg;
-    if (typeof dm === 'string') {
-      const safe = extractAllowlistedPublicRejectionText(dm);
-      if (safe) return safe;
-    } else if (dm && typeof dm === 'object') {
-      const dmRecord = dm as { en?: unknown; zh?: unknown };
-      const preferred = extractAllowlistedPublicRejectionText(dmRecord.en)
-        ?? extractAllowlistedPublicRejectionText(dmRecord.zh);
-      if (preferred) return preferred;
-    }
-  }
-  const fromDetails = extractAllowlistedPublicRejectionText(data?.details);
-  if (fromDetails) return fromDetails;
-  return extractAllowlistedPublicRejectionText(record.message);
 }
 
 function extractErrorMessage(err: unknown): string {
