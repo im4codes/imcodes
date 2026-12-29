@@ -65,7 +65,8 @@ const ANSI_CSI_OSC_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|
 const URL_IN_TEXT_RE = /https:\/\/[^\s<>"'`)\]]+/gi;
 const QUOTED_PNG_PATH_RE = /["']((?:[A-Za-z]:\\|\/)[^"'\r\n]+\.png)["']/gi;
 const BARE_PNG_PATH_RE = /((?:[A-Za-z]:\\|\/)[^\s"'<>|?*\r\n]+\.png)\b/gi;
-const CODE_PROMPT_RE = /paste\s+authorization\s+code|callback\s+url|verification\s+code|enter\s+(?:the\s+)?code|copy\s+the\s+code|paste\s+it\s+below/i;
+const CODE_PROMPT_RE = /paste\s+authorization\s+code|callback\s+url|verification\s+code|enter\s+(?:the\s+)?code/i;
+const TRAE_CODE_PROMPT_RE = /copy\s+the\s+code|paste\s+it\s+below/i;
 const UNKNOWN_FLAG_RE = /unknown\s+(?:flag|option)|unrecognized\s+(?:argument|option)|unexpected\s+argument/i;
 
 export interface ProviderAuthSpawnChild {
@@ -418,7 +419,7 @@ export class ProviderAuthManager {
           needsAccountType: undefined,
           needsCodeInput: undefined,
         });
-        void this.runTraeFlow(existing);
+        void this.runFlow(existing);
         return nextState;
       }
       if (msg.trigger !== 'auto') {
@@ -908,7 +909,7 @@ export class ProviderAuthManager {
         const urls = extractSafeHttpsUrls(cleaned);
         const authUrl = urls[urls.length - 1];
         if (authUrl) sawAuthUrl = true;
-        const promptSeen = CODE_PROMPT_RE.test(cleaned);
+        const promptSeen = CODE_PROMPT_RE.test(cleaned) || TRAE_CODE_PROMPT_RE.test(cleaned);
         if ((authUrl && authUrl !== flow.state.authUrl) || (promptSeen && !flow.state.needsCodeInput)) {
           this.updateFlowState(flow, PROVIDER_AUTH_STATUS.AWAITING_USER, {
             ...(authUrl ? { authUrl } : {}),

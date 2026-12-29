@@ -618,6 +618,98 @@ describe('ProviderAuthManager', () => {
     expect(spawnArgs).toHaveLength(3);
   });
 
+  it('settles FAILED on sync spawn throws after account-type selection and during legacy fallback without unhandledRejection, and keeps TRAE code prompt isolated from Qoder', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // 1. Wait -> select personal -> first spawn throws EINVAL -> settles FAILED cleanly & picker can reopen.
+      let spawnCount = 0;
+      const children: FakeChildProcess[] = [];
+      const emitted: ProviderAuthStateMessage[] = [];
+      const manager = new ProviderAuthManager({
+        platform: 'linux',
+        resolveBinary: (agentId) => (agentId === QODER_CLI_AUTH_PROVIDER_ID ? '/usr/bin/qodercli' : '/usr/bin/traecli'),
+        prepareCommand: (bin, args) => ({ command: bin, args: [...args] }),
+        spawnProcess: (_bin, args) => {
+          spawnCount += 1;
+          if (spawnCount === 1) {
+            throw new Error('spawn EINVAL');
+          }
+          if (spawnCount === 3 && args.length === 1 && args[0] === 'login') {
+            throw new Error('spawn EACCES');
+          }
+          const child = new FakeChildProcess();
+          children.push(child);
+          return child;
+        },
+        sendState: (msg) => emitted.push(msg),
+        onAuthSucceeded: () => {},
+      });
+
+      const wait1 = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: TRAE_CLI_PROVIDER_ID });
+      await vi.waitFor(() => expect(emitted.some((m) => m.flowId === wait1?.flowId && m.needsAccountType === true)).toBe(true));
+      manager.startAuth({
+        type: PROVIDER_AUTH_MSG.START,
+        agentId: TRAE_CLI_PROVIDER_ID,
+        accountType: TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+      });
+      const failed1 = await manager.waitForFlow(wait1!.flowId);
+      expect(failed1?.status).toBe(PROVIDER_AUTH_STATUS.FAILED);
+      expect(failed1?.error).toContain('spawn EINVAL');
+      expect(manager.getActiveFlow(TRAE_CLI_PROVIDER_ID)).toBeNull();
+
+      // Reopening picker works immediately, and legacy fallback spawn throw settles FAILED cleanly.
+      const wait2 = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: TRAE_CLI_PROVIDER_ID });
+      expect(wait2?.flowId).not.toBe(wait1?.flowId);
+      await vi.waitFor(() => expect(emitted.some((m) => m.flowId === wait2?.flowId && m.needsAccountType === true)).toBe(true));
+      manager.startAuth({
+        type: PROVIDER_AUTH_MSG.START,
+        agentId: TRAE_CLI_PROVIDER_ID,
+        accountType: TRAE_AUTH_ACCOUNT_TYPES.ENTERPRISE,
+      });
+      await vi.waitFor(() => expect(children).toHaveLength(1));
+      children[0]!.stderr.write('unknown flag: --enterprise\n');
+      children[0]!.finish(2);
+      const failed2 = await manager.waitForFlow(wait2!.flowId);
+      expect(failed2?.status).toBe(PROVIDER_AUTH_STATUS.FAILED);
+      expect(failed2?.error).toContain('spawn EACCES');
+      expect(manager.getActiveFlow(TRAE_CLI_PROVIDER_ID)).toBeNull();
+
+      // 2. TRAE alone enables needsCodeInput on the new prompt even before any URL arrives.
+      const wait3 = manager.startAuth({
+        type: PROVIDER_AUTH_MSG.START,
+        agentId: TRAE_CLI_PROVIDER_ID,
+        accountType: TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+      });
+      await vi.waitFor(() => expect(children).toHaveLength(2));
+      children[1]!.stderr.write('After authenticating, copy the code displayed in the browser and paste it below.\n');
+      await vi.waitFor(() => {
+        expect(emitted.some((m) => m.flowId === wait3?.flowId && m.needsCodeInput === true)).toBe(true);
+      });
+      expect(manager.submitCode({ type: PROVIDER_AUTH_MSG.SUBMIT_CODE, flowId: wait3!.flowId, input: 'trae-only-code' })).toBe(true);
+      children[1]!.finish(0);
+      expect((await manager.waitForFlow(wait3!.flowId))?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
+
+      // 3. Qoder MUST NOT turn browser-copy instructions into needsCodeInput or register sendCode.
+      const qoderStart = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: QODER_CLI_AUTH_PROVIDER_ID });
+      await vi.waitFor(() => expect(children).toHaveLength(3));
+      children[2]!.stderr.write('https://qoder.com/device\nCopy the code below into the browser to sign in\n');
+      await vi.waitFor(() => {
+        expect(emitted.some((m) => m.flowId === qoderStart?.flowId && m.authUrl === 'https://qoder.com/device')).toBe(true);
+      });
+      expect(emitted.some((m) => m.flowId === qoderStart?.flowId && m.needsCodeInput === true)).toBe(false);
+      expect(manager.submitCode({ type: PROVIDER_AUTH_MSG.SUBMIT_CODE, flowId: qoderStart!.flowId, input: 'should-fail' })).toBe(false);
+      children[2]!.finish(0);
+      expect((await manager.waitForFlow(qoderStart!.flowId))?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
+
+      await new Promise((r) => setImmediate(r));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('extracts Qoder device userCode, strips userCode on terminal state, awaits onAuthSucceeded before SUCCEEDED, and re-emits snapshot on manual reopen', async () => {
     const events: string[] = [];
     const emitted: ProviderAuthStateMessage[] = [];
