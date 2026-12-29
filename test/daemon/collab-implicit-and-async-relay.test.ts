@@ -670,6 +670,33 @@ describe('collab implicit path scanning and async tiered relay', () => {
     ]);
   });
 
+  it('counterexample (Round 3 P0): dedented bare fence re-opens top-level block, and deep/mixed nested list+quote fences match CommonMark', () => {
+    const msg = [
+      '- ```bash',
+      '  /tmp/inside-list.png',
+      '```',
+      '/tmp/also-inside.png',
+      '```',
+      '/tmp/outside.png',
+      '- - - ```bash',
+      '      /tmp/deep-3.png',
+      '      ```',
+      '- > ```md',
+      '  > [ignored](/tmp/list-quote-deep.png)',
+      '  > ```',
+      '> 1. ```sh',
+      '>    /tmp/quote-ordered.png',
+      '>    ```',
+      '/tmp/real-end.png',
+    ].join('\n');
+
+    const refs = scanImplicitLocalAttachmentReferences(msg);
+    expect(refs.map((r) => [r.kind, r.normalizedPath])).toEqual([
+      ['bare', '/tmp/outside.png'],
+      ['bare', '/tmp/real-end.png'],
+    ]);
+  });
+
   it('counterexample (Round 2 P0 #2): evicting oldest pending mirror retry settles barrier false and frees async relay job slot', async () => {
     const bigFile = '/tmp/evict-big.bin';
     const bigSize = COLLAB_ATTACHMENT_RELAY_LIMITS.SYNC_INLINE_MAX_BYTES + 1024;
