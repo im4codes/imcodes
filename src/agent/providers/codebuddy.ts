@@ -737,14 +737,22 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
       loggerDisplayName: displayName,
     });
     this.multiplexedHooks = {
-      ensureServer: async (config) => {
+      ensureServer: async (config, options) => {
         this.streamableHttpConfig = config;
         const resolved = this.resolveAcpExecutableForHost(config, { refresh: true });
-        if (
-          this.fallbackStdioActive
-          && (!this.fallbackExecutableFingerprint || !this.hasExecutableFingerprintChangedForHost(this.fallbackExecutableFingerprint))
-        ) {
-          return false;
+        if (this.fallbackStdioActive) {
+          const upgraded = Boolean(
+            options?.refreshExecutable
+            && this.fallbackExecutableFingerprint
+            && this.hasExecutableFingerprintChangedForHost(this.fallbackExecutableFingerprint),
+          );
+          if (!upgraded) {
+            return false;
+          }
+          // Caller (recycleSharedAcpServer) has already torn down the old stdio
+          // process; only now re-probe streamable-http on the upgraded binary.
+          this.fallbackStdioActive = false;
+          this.fallbackExecutableFingerprint = null;
         }
         try {
           await this.streamableHttpServer.start();
@@ -779,12 +787,12 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
       getServerToken: () => this.streamableHttpServer.getServerToken(),
       getServerChild: () => this.streamableHttpServer.getChild(),
       getServerStderrTail: () => this.streamableHttpServer.getStderrTail(),
-      hasServerExecutableChanged: () => this.hasExecutableFingerprintChangedForHost(this.streamableHttpFingerprint),
-      getFallbackActive: () => {
-        if (!this.fallbackStdioActive) return false;
-        if (!this.fallbackExecutableFingerprint || !this.streamableHttpConfig) return true;
-        return !this.hasExecutableFingerprintChangedForHost(this.fallbackExecutableFingerprint);
-      },
+      hasServerExecutableChanged: () => (
+        this.fallbackStdioActive
+          ? Boolean(this.fallbackExecutableFingerprint && this.hasExecutableFingerprintChangedForHost(this.fallbackExecutableFingerprint))
+          : this.hasExecutableFingerprintChangedForHost(this.streamableHttpFingerprint)
+      ),
+      getFallbackActive: () => this.fallbackStdioActive,
     };
   }
 

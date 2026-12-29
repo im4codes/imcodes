@@ -547,8 +547,10 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
     const password = 'test-password-32-chars-minimum-xxxx';
     let prompt1Sse: { send: (p: unknown) => void; end: () => void } | null = null;
     let prompt2Sse: { send: (p: unknown) => void; end: () => void } | null = null;
+    let prompt2Id: string | number | undefined;
     let permResponses: Array<{ connectionId: string; id: unknown; result: unknown }> = [];
     let cancels: string[] = [];
+    const completes: Array<{ sid: string; text: string }> = [];
 
     const mock = await createMockAcpHttpServer(password, {
       onPost: async ({ conn, msg, server, startSse }) => {
@@ -579,6 +581,7 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
             });
           } else {
             prompt2Sse = sse;
+            prompt2Id = (typeof msg.id === 'string' || typeof msg.id === 'number') ? msg.id : undefined;
             // Send server-initiated requestPermission inline on the open prompt POST SSE stream!
             sse.send({
               jsonrpc: '2.0',
@@ -619,8 +622,9 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
     (provider as unknown as { streamableHttpServer: CodeBuddyStreamableHttpServer }).streamableHttpServer = server;
     const mux = (provider as unknown as { getMultiplexedTransport: () => { ensureServer: () => Promise<boolean> } }).getMultiplexedTransport();
     vi.spyOn(mux, 'ensureServer').mockResolvedValue(true);
-    const errors: ProviderError[] = [];
-    provider.onError((_sid, e) => errors.push(e));
+    const errors: Array<{ sid: string; err: ProviderError }> = [];
+    provider.onError((sid, e) => errors.push({ sid, err: e }));
+    provider.onComplete((sid, m) => completes.push({ sid, text: m.content }));
 
     try {
       await provider.connect({ binaryPath: '/fake/codebuddy' });
@@ -642,12 +646,15 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
       await provider.cancel('s1');
       await vi.waitFor(() => expect(cancels).toHaveLength(1));
 
-      // Closing s1 sends DELETE ONLY for s1; s2 completes cleanly!
+      // Closing s1 sends DELETE ONLY for s1; s2 completes cleanly with its real prompt id and zero errors!
       await provider.endSession('s1');
       expect(mock.deletedConnectionIds).toHaveLength(1);
-      prompt2Sse!.send({ jsonrpc: '2.0', id: 4, result: { stopReason: 'end_turn' } });
+      expect(prompt1Sse).not.toBeNull();
+      expect(prompt2Id).toBeDefined();
+      prompt2Sse!.send({ jsonrpc: '2.0', id: prompt2Id, result: { stopReason: 'end_turn' } });
       prompt2Sse!.end();
-      await vi.waitFor(() => expect(prompt1Sse).not.toBeNull());
+      await vi.waitFor(() => expect(completes.some((c) => c.sid === 's2')).toBe(true));
+      expect(errors.filter((e) => e.sid === 's2')).toEqual([]);
     } finally {
       await provider.disconnect();
       await mock.close();

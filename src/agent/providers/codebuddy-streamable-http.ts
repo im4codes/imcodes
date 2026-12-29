@@ -160,13 +160,56 @@ export interface SseEventParser {
  * chunks, both `\r\n` and `\n` delimiters (including `\r` / `\n` split across
  * chunk boundaries), multi-line `data:` payloads, and comment lines (`:ok`).
  */
+function createLineSplitter(onLine: (line: string) => void): {
+  pushText(text: string): void;
+  flush(): void;
+} {
+  let lineBuffer = '';
+  let sawTrailingCr = false;
+
+  return {
+    pushText(text: string) {
+      if (!text) return;
+      let normalized = text;
+      if (sawTrailingCr) {
+        sawTrailingCr = false;
+        if (normalized.startsWith('\n')) {
+          normalized = normalized.slice(1);
+        }
+      }
+      if (normalized.endsWith('\r')) {
+        sawTrailingCr = true;
+        normalized = normalized.slice(0, -1);
+        lineBuffer += normalized;
+        const lines = lineBuffer.split(/\r\n|\n|\r/);
+        lineBuffer = '';
+        for (const line of lines) {
+          onLine(line);
+        }
+        return;
+      }
+      lineBuffer += normalized;
+      const parts = lineBuffer.split(/\r\n|\n|\r/);
+      lineBuffer = parts.pop() ?? '';
+      for (const line of parts) {
+        onLine(line);
+      }
+    },
+    flush() {
+      if (lineBuffer.length > 0) {
+        onLine(lineBuffer);
+        lineBuffer = '';
+      }
+      sawTrailingCr = false;
+    },
+  };
+}
+
 export function createSseEventParser(
   onMessage: (data: string) => void,
 ): SseEventParser {
   const decoder = new StringDecoder('utf8');
-  let lineBuffer = '';
   let dataLines: string[] = [];
-  let sawTrailingCr = false;
 
   const processLine = (line: string): void => {
     if (line.length === 0) {
@@ -187,48 +230,19 @@ export function createSseEventParser(
     }
   };
 
-  const feedText = (text: string): void => {
-    if (!text) return;
-    let normalized = text;
-    if (sawTrailingCr) {
-      sawTrailingCr = false;
-      if (normalized.startsWith('\n')) {
-        normalized = normalized.slice(1);
-      }
-    }
-    if (normalized.endsWith('\r')) {
-      sawTrailingCr = true;
-      normalized = normalized.slice(0, -1);
-      lineBuffer += normalized;
-      const lines = lineBuffer.split(/\r\n|\n|\r/);
-      lineBuffer = '';
-      for (const line of lines) {
-        processLine(line);
-      }
-      return;
-    }
-    lineBuffer += normalized;
-    const parts = lineBuffer.split(/\r\n|\n|\r/);
-    lineBuffer = parts.pop() ?? '';
-    for (const line of parts) {
-      processLine(line);
-    }
-  };
+  const splitter = createLineSplitter(processLine);
 
   return {
     push(chunk) {
       const text = typeof chunk === 'string'
         ? chunk
         : decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-      feedText(text);
+      splitter.pushText(text);
     },
     end() {
       const flushed = decoder.end();
-      if (flushed) feedText(flushed);
-      if (lineBuffer.length > 0) {
-        processLine(lineBuffer);
-        lineBuffer = '';
-      }
+      if (flushed) splitter.pushText(flushed);
+      splitter.flush();
       processLine('');
     },
   };
@@ -241,6 +255,21 @@ function isJsonRpcRequest(message: unknown): message is { id: string | number; m
     (typeof candidate.id === 'string' || typeof candidate.id === 'number')
     && typeof candidate.method === 'string'
   );
+}
+
+function isJsonRpcReply(message: unknown): boolean {
+  if (!message || typeof message !== 'object') return false;
+  const candidate = message as { id?: unknown; method?: unknown };
+  return (
+    (typeof candidate.id === 'string' || typeof candidate.id === 'number')
+    && typeof candidate.method !== 'string'
+  );
+}
+
+function isJsonRpcCancelNotification(message: unknown): boolean {
+  if (!message || typeof message !== 'object') return false;
+  const candidate = message as { id?: unknown; method?: unknown };
+  return candidate.method === 'session/cancel' && candidate.id === undefined;
 }
 
 function isJsonRpcResponseForId(message: unknown, targetId: string | number): boolean {
@@ -296,8 +325,10 @@ async function consumeSseBody(
   body: ReadableStream<Uint8Array>,
   onJson: (message: AnyMessage) => void,
   onParseError: (err: unknown) => void,
+  onReader?: (reader: ReadableStreamDefaultReader<Uint8Array> | null) => void,
 ): Promise<void> {
   const reader = body.getReader();
+  onReader?.(reader);
   const parser = createSseEventParser((data) => {
     try {
       const parsed = JSON.parse(data) as AnyMessage;
@@ -318,6 +349,7 @@ async function consumeSseBody(
     }
     parser.end();
   } finally {
+    onReader?.(null);
     try { reader.releaseLock(); } catch { /* noop */ }
   }
 }
@@ -493,19 +525,28 @@ export class CodeBuddyStreamableHttpServer {
       }
     };
 
+    const tryResolveEndpointLine = (line: string): void => {
+      if (settled) return;
+      const endpoint = parseStreamableHttpEndpoint(line);
+      if (endpoint) {
+        settled = true;
+        clearTimeout(timeout);
+        resolveReady(endpoint);
+      }
+    };
+    const stdoutLineSplitter = createLineSplitter((line) => {
+      tryResolveEndpointLine(line);
+    });
+
     const handleStdoutChunk = (chunk: Buffer | string): void => {
       const decoded = typeof chunk === 'string' ? chunk : stdoutDecoder.write(chunk);
       if (!decoded) return;
       const safe = this.redact(decoded);
       stdoutScan = `${stdoutScan}${safe}`.slice(-STDOUT_SCAN_MAX_CHARS);
-      if (!settled) {
-        const endpoint = parseStreamableHttpEndpoint(stdoutScan);
-        if (endpoint) {
-          settled = true;
-          clearTimeout(timeout);
-          resolveReady(endpoint);
-        }
-      }
+      // Parse complete newline-terminated lines only so a TCP/pipe chunk split
+      // mid-port (e.g. "Endpoint http://127.0.0.1:43" + "210\r\n") can never
+      // lock onto a truncated port number.
+      stdoutLineSplitter.pushText(safe);
     };
 
     const handleStderrChunk = (chunk: Buffer | string): void => {
@@ -527,6 +568,7 @@ export class CodeBuddyStreamableHttpServer {
     child.stdout.once('end', () => {
       const flushed = stdoutDecoder.end();
       if (flushed) handleStdoutChunk(flushed);
+      stdoutLineSplitter.flush();
       stdoutEnded();
     });
     child.stdout.once('close', stdoutEnded);
@@ -700,6 +742,7 @@ export class CodeBuddyStreamableHttpServer {
     let closePromise: Promise<void> | null = null;
     let readableController: ReadableStreamDefaultController<AnyMessage> | null = null;
     let readableClosed = false;
+    let sseReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
 
     const sendBestEffortDelete = async (): Promise<void> => {
       if (this.serverToken !== serverToken || !this.password) return;
@@ -718,22 +761,34 @@ export class CodeBuddyStreamableHttpServer {
       }
     };
 
-    const sseRes = await fetchWithTimeout(
-      this.fetchImpl,
+    // Keep sseAbort.signal bound directly to the GET SSE fetch for the full
+    // stream lifetime (only clear the connect timer once headers return), so
+    // closing this session immediately aborts the underlying GET stream even
+    // when DELETE fails or does not close the server side.
+    const sseConnectTimer = setTimeout(() => {
+      sseAbort.abort(new StreamableHttpTransportError(
+        `${this.loggerDisplayName} ACP SSE connect timed out after ${connectTimeoutMs}ms`,
+        { code: 'TIMEOUT', recoverable: true },
+      ));
+    }, connectTimeoutMs);
+    sseConnectTimer.unref?.();
+
+    const sseRes = await this.fetchImpl(
       `${endpoint}${CODEBUDDY_ACP_API_PATH}`,
       {
         method: 'GET',
         headers: sessionHeaders({ Accept: 'text/event-stream' }),
         signal: sseAbort.signal,
       },
-      connectTimeoutMs,
     ).catch(async (err: unknown) => {
+      clearTimeout(sseConnectTimer);
       await sendBestEffortDelete();
       throw new StreamableHttpTransportError(
         this.redact(`${this.loggerDisplayName} ACP SSE connect failed: ${err instanceof Error ? err.message : String(err)}`),
         { code: 'SSE_CONNECT_FAILED', recoverable: true },
       );
     });
+    clearTimeout(sseConnectTimer);
 
     if (!sseRes.ok || !sseRes.body) {
       const status = sseRes.status;
@@ -769,6 +824,8 @@ export class CodeBuddyStreamableHttpServer {
       closePromise = (async () => {
         this.openSessions.delete(registryEntry);
         sseAbort.abort(exitErr);
+        void sseReader?.cancel(exitErr).catch(() => {});
+        sseReader = null;
         for (const ctrl of [...inFlightPosts]) {
           ctrl.abort(exitErr);
         }
@@ -789,6 +846,7 @@ export class CodeBuddyStreamableHttpServer {
 
     const dispatchPost = (message: AnyMessage): void => {
       const isReq = isJsonRpcRequest(message);
+      const isControlCritical = isJsonRpcReply(message) || isJsonRpcCancelNotification(message);
       const reqId = isReq ? message.id : undefined;
       const postAbort = new AbortController();
       inFlightPosts.add(postAbort);
@@ -799,6 +857,16 @@ export class CodeBuddyStreamableHttpServer {
           sawResponse = true;
           safeEnqueue(makeJsonRpcErrorResponse(reqId, code, this.redact(errMsg)));
         }
+      };
+
+      const failControlDelivery = (errMsg: string, status?: number): void => {
+        if (!isControlCritical || closed) return;
+        const redacted = this.redact(errMsg);
+        void shutdown(false, new StreamableHttpTransportError(redacted, {
+          status,
+          code: status === 409 ? 'ACP_CONNECTION_NOT_FOUND' : status ? `HTTP_${status}` : 'CONTROL_DELIVERY_FAILED',
+          recoverable: true,
+        }));
       };
 
       void (async () => {
@@ -816,7 +884,9 @@ export class CodeBuddyStreamableHttpServer {
         } catch (err) {
           if (closed) return;
           const detail = err instanceof Error ? err.message : String(err);
-          failPendingRequest(`${this.loggerDisplayName} ACP POST failed: ${detail}`);
+          const msg = `${this.loggerDisplayName} ACP POST failed: ${detail}`;
+          failPendingRequest(msg);
+          failControlDelivery(msg);
           return;
         }
 
@@ -834,7 +904,7 @@ export class CodeBuddyStreamableHttpServer {
               ? `${this.loggerDisplayName} ACP connection limit reached (HTTP 503)`
               : `${this.loggerDisplayName} gateway request failed (HTTP ${status})`;
           failPendingRequest(safeDetail, -32001);
-          if (status === 409 || status === 401 || status === 403) {
+          if (isControlCritical || status === 409 || status === 401 || status === 403) {
             void shutdown(false, new StreamableHttpTransportError(safeDetail, {
               status,
               code: status === 409 ? 'ACP_CONNECTION_NOT_FOUND' : `HTTP_${status}`,
@@ -960,11 +1030,13 @@ export class CodeBuddyStreamableHttpServer {
           `${this.loggerDisplayName} ACP SSE JSON parse error`,
         );
       },
+      (reader) => { sseReader = reader; },
     ).then(
       () => {
         if (!closed) {
+          const shouldDelete = this.isAlive() && this.serverToken === serverToken;
           void shutdown(
-            false,
+            shouldDelete,
             new StreamableHttpTransportError(`${this.loggerDisplayName} ACP SSE stream closed unexpectedly`, {
               code: 'CONNECTION_LOST',
               recoverable: true,
@@ -974,8 +1046,9 @@ export class CodeBuddyStreamableHttpServer {
       },
       (err: unknown) => {
         if (!closed) {
+          const shouldDelete = this.isAlive() && this.serverToken === serverToken;
           void shutdown(
-            false,
+            shouldDelete,
             new StreamableHttpTransportError(
               this.redact(`${this.loggerDisplayName} ACP SSE stream error: ${err instanceof Error ? err.message : String(err)}`),
               { code: 'CONNECTION_LOST', recoverable: true },
