@@ -2536,19 +2536,27 @@ if [ "$HAS_CRED" -eq 1 ]; then
 fi
 
 # Verify parent system directory is protected and persist the pending marker BEFORE launching Edge.
-# If creating the directory or persisting/verifying the marker fails, skip Edge cleanly.
-if [ -e "$LIB_DIR" ]; then
+# If any existing state directory/marker is untrusted or creating the marker fails, skip Edge cleanly
+# without modifying or chmodding pre-existing entries.
+if [ -L "$LIB_DIR" ] || [ -e "$LIB_DIR" ]; then
   if ! is_protected_node "$LIB_DIR" 1 dir; then
     echo "[IM.codes pkg postinstall] unsafe Library directory; skipping controlled-node installation" >&2
     exit 0
   fi
 fi
+if [ -L "$APP_SUPPORT_DIR" ] || { [ -e "$APP_SUPPORT_DIR" ] && [ ! -d "$APP_SUPPORT_DIR" ]; }; then
+  echo "[IM.codes pkg postinstall] unsafe Application Support directory; skipping controlled-node installation" >&2
+  exit 0
+fi
 if [ ! -e "$APP_SUPPORT_DIR" ]; then
-  mkdir -p "$APP_SUPPORT_DIR" 2>/dev/null || {
+  OLD_UMASK="$(umask)"
+  umask 022
+  mkdir -p -m 0755 "$APP_SUPPORT_DIR" 2>/dev/null || {
+    umask "$OLD_UMASK"
     echo "[IM.codes pkg postinstall] failed to create Application Support directory; skipping controlled-node installation" >&2
     exit 0
   }
-  chmod 0755 "$APP_SUPPORT_DIR" 2>/dev/null || true
+  umask "$OLD_UMASK"
 fi
 if ! is_protected_node "$APP_SUPPORT_DIR" 1 dir; then
   echo "[IM.codes pkg postinstall] unsafe Application Support directory; skipping controlled-node installation" >&2
@@ -2561,14 +2569,14 @@ for protected_sub in "$IMCODES_SUPPORT_DIR" "$STATE_DIR"; do
     exit 0
   fi
   if [ ! -d "$protected_sub" ]; then
-    mkdir "$protected_sub" 2>/dev/null || {
+    OLD_UMASK="$(umask)"
+    umask 022
+    mkdir -m 0755 "$protected_sub" 2>/dev/null || {
+      umask "$OLD_UMASK"
       echo "[IM.codes pkg postinstall] failed to create pending state directory; skipping controlled-node installation" >&2
       exit 0
     }
-    chmod 0755 "$protected_sub" 2>/dev/null || {
-      echo "[IM.codes pkg postinstall] failed to secure pending state directory; skipping controlled-node installation" >&2
-      exit 0
-    }
+    umask "$OLD_UMASK"
   fi
   if ! is_protected_node "$protected_sub" 0 dir; then
     echo "[IM.codes pkg postinstall] untrusted pending state directory permissions or owner; skipping controlled-node installation" >&2
@@ -2576,21 +2584,24 @@ for protected_sub in "$IMCODES_SUPPORT_DIR" "$STATE_DIR"; do
   fi
 done
 
-if [ -L "$PENDING_MARKER" ] || { [ -e "$PENDING_MARKER" ] && [ ! -f "$PENDING_MARKER" ]; }; then
-  echo "[IM.codes pkg postinstall] unsafe pending marker path; skipping controlled-node installation" >&2
-  exit 0
-fi
-if ! printf 'pending\\n' > "$PENDING_MARKER" 2>/dev/null; then
-  echo "[IM.codes pkg postinstall] failed to write pending marker; skipping controlled-node installation" >&2
-  exit 0
-fi
-chmod 0644 "$PENDING_MARKER" 2>/dev/null || {
-  echo "[IM.codes pkg postinstall] failed to secure pending marker; skipping controlled-node installation" >&2
-  exit 0
-}
-if ! pending_marker_trusted; then
-  echo "[IM.codes pkg postinstall] failed to verify protected pending marker; skipping controlled-node installation" >&2
-  exit 0
+if [ -L "$PENDING_MARKER" ] || [ -e "$PENDING_MARKER" ]; then
+  if ! pending_marker_trusted; then
+    echo "[IM.codes pkg postinstall] unsafe or untrusted existing pending marker; skipping controlled-node installation" >&2
+    exit 0
+  fi
+else
+  OLD_UMASK="$(umask)"
+  umask 022
+  if ! (set -C; printf 'pending\\n' > "$PENDING_MARKER") 2>/dev/null; then
+    umask "$OLD_UMASK"
+    echo "[IM.codes pkg postinstall] failed to create pending marker; skipping controlled-node installation" >&2
+    exit 0
+  fi
+  umask "$OLD_UMASK"
+  if ! pending_marker_trusted; then
+    echo "[IM.codes pkg postinstall] failed to verify protected pending marker; skipping controlled-node installation" >&2
+    exit 0
+  fi
 fi
 
 read_apple_lang_tag() {

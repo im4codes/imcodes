@@ -5,6 +5,7 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -3358,6 +3359,112 @@ exit 0
       expect(wfRes.status, wfRes.stderr).toBe(0);
       expect(readFileSync(resumeCallsLog, 'utf8').trim().split('\n')).toHaveLength(callsBeforeFailWrite);
     }
+
+    // 3g. Without credential.json, pre-existing untrusted pending markers or parent dirs MUST fail closed
+    //     BEFORE touching/chmodding/truncating the entry or invoking Edge; trusted pre-existing marker retries cleanly.
+    for (const noCredCase of [
+      'world-writable-file',
+      'group-writable-file',
+      'symlink-file',
+      'group-writable-state-dir',
+      'dangling-app-support-symlink',
+    ] as const) {
+      const ncIso = join(work, `iso-nocred-untrusted-${noCredCase}`);
+      const ncAppSup = join(ncIso, 'Library', 'Application Support');
+      const ncImcodesDir = join(ncAppSup, 'IM.codes');
+      const ncStateDir = join(ncImcodesDir, 'pc-app');
+      const ncMarker = join(ncStateDir, 'edge-install.pending');
+      const callsBeforeNc = readFileSync(resumeCallsLog, 'utf8').trim().split('\n').length;
+
+      if (noCredCase === 'dangling-app-support-symlink') {
+        mkdirSync(join(ncIso, 'Library'), { recursive: true });
+        chmodSync(join(ncIso, 'Library'), 0o755);
+        symlinkSync(join(work, 'nonexistent-app-support-target'), ncAppSup);
+      } else {
+        mkdirSync(ncStateDir, { recursive: true });
+        chmodSync(ncAppSup, 0o755);
+        chmodSync(ncImcodesDir, 0o755);
+        if (noCredCase === 'world-writable-file') {
+          chmodSync(ncStateDir, 0o755);
+          writeFileSync(ncMarker, 'untouched-0666\n', 'utf8');
+          chmodSync(ncMarker, 0o666);
+        } else if (noCredCase === 'group-writable-file') {
+          chmodSync(ncStateDir, 0o755);
+          writeFileSync(ncMarker, 'untouched-0664\n', 'utf8');
+          chmodSync(ncMarker, 0o664);
+        } else if (noCredCase === 'symlink-file') {
+          chmodSync(ncStateDir, 0o755);
+          const ncDecoy = join(work, `nc-decoy-${noCredCase}`);
+          writeFileSync(ncDecoy, 'untouched-link\n', 'utf8');
+          symlinkSync(ncDecoy, ncMarker);
+        } else {
+          chmodSync(ncStateDir, 0o775);
+          writeFileSync(ncMarker, 'untouched-dir\n', 'utf8');
+          chmodSync(ncMarker, 0o644);
+        }
+      }
+
+      const ncRes = spawnSync('/bin/sh', [join(resumeDir, 'postinstall')], {
+        env: {
+          PATH: `${mockBinDir}:/usr/bin:/bin`,
+          LC_ALL: 'en_US.UTF-8',
+          IMCODES_ISOLATED_ROOT: ncIso,
+        },
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      expect(ncRes.status, `${noCredCase}: ${ncRes.stderr}`).toBe(0);
+      expect(readFileSync(resumeCallsLog, 'utf8').trim().split('\n'), noCredCase).toHaveLength(callsBeforeNc);
+
+      if (noCredCase === 'world-writable-file') {
+        expect(readFileSync(ncMarker, 'utf8')).toBe('untouched-0666\n');
+        expect(lstatSync(ncMarker).mode & 0o777).toBe(0o666);
+      } else if (noCredCase === 'group-writable-file') {
+        expect(readFileSync(ncMarker, 'utf8')).toBe('untouched-0664\n');
+        expect(lstatSync(ncMarker).mode & 0o777).toBe(0o664);
+      } else if (noCredCase === 'symlink-file') {
+        expect(lstatSync(ncMarker).isSymbolicLink()).toBe(true);
+      } else if (noCredCase === 'group-writable-state-dir') {
+        expect(lstatSync(ncStateDir).mode & 0o777).toBe(0o775);
+        expect(readFileSync(ncMarker, 'utf8')).toBe('untouched-dir\n');
+      } else if (noCredCase === 'dangling-app-support-symlink') {
+        expect(lstatSync(ncAppSup).isSymbolicLink()).toBe(true);
+      }
+    }
+
+    // Trusted pre-existing marker WITHOUT credential.json proceeds to retry and clears the marker on exit 0.
+    const ncTrustedIso = join(work, 'iso-nocred-trusted');
+    const ncTrustedAppSup = join(ncTrustedIso, 'Library', 'Application Support');
+    const ncTrustedImcodesDir = join(ncTrustedAppSup, 'IM.codes');
+    const ncTrustedStateDir = join(ncTrustedImcodesDir, 'pc-app');
+    const ncTrustedMarker = join(ncTrustedStateDir, 'edge-install.pending');
+    const ncTrustedCallsLog = join(work, 'nc-trusted-calls.log');
+    const ncTrustedDir = join(work, 'postinstall-nc-trusted');
+    mkdirSync(join(ncTrustedDir, 'controlled-node'), { recursive: true });
+    writeFileSync(join(ncTrustedDir, 'postinstall'), renderMacosPcAppPostinstallScript(), { mode: 0o755 });
+    writeFileSync(
+      join(ncTrustedDir, 'controlled-node', 'imcodes-edge-macos'),
+      `#!/bin/sh\necho call >> "${ncTrustedCallsLog}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    mkdirSync(ncTrustedStateDir, { recursive: true });
+    chmodSync(ncTrustedAppSup, 0o755);
+    chmodSync(ncTrustedImcodesDir, 0o755);
+    chmodSync(ncTrustedStateDir, 0o755);
+    writeFileSync(ncTrustedMarker, 'pending\n', 'utf8');
+    chmodSync(ncTrustedMarker, 0o644);
+    const ncTrustedRes = spawnSync('/bin/sh', [join(ncTrustedDir, 'postinstall')], {
+      env: {
+        PATH: `${mockBinDir}:/usr/bin:/bin`,
+        LC_ALL: 'en_US.UTF-8',
+        IMCODES_ISOLATED_ROOT: ncTrustedIso,
+      },
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    expect(ncTrustedRes.status, ncTrustedRes.stderr).toBe(0);
+    expect(readFileSync(ncTrustedCallsLog, 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(existsSync(ncTrustedMarker)).toBe(false);
 
     // 4. Mocked macOS pkgbuild + productbuild + sign + notarize + latest-mac.yml keeps .zip and appends .pkg
     mkdirSync(outDir, { recursive: true });
