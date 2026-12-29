@@ -214,9 +214,10 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
       });
       expect(nonDevArtifact.sessionSystemText).toContain('Current User UI Mode: non_developer');
       expect(nonDevArtifact.sessionSystemText).toContain('auditor="none"');
+      expect(nonDevArtifact.sessionSystemText).toContain('applies when audit mode is on or explicitly requested; when audit mode is off, pair dispatch is unchanged and auditor defaults to "none" unless requested');
       expect(nonDevArtifact.sessionSystemText).toContain('Objective self-verifiable, bounded tasks');
       expect(nonDevArtifact.sessionSystemText).toContain('network reachability to target IP');
-      expect(nonDevArtifact.sessionSystemText).toContain('NOT exempt even if one probe passes');
+      expect(nonDevArtifact.sessionSystemText).toContain('NOT exempt regardless of task size even if one probe passes');
       expect(nonDevArtifact.sessionSystemText).toContain('MUST use one independent executor + auditor pair');
       expect(nonDevArtifact.sessionSystemText).toContain('PPT decks');
       expect(nonDevArtifact.sessionSystemText).toContain('critical financial/business/statistical data tables and reconciliations');
@@ -312,11 +313,13 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     expect(refreshCalls).toEqual(['prov-1']);
     expect(sentPayloads[1]?.sessionSystemText).toContain('Current User UI Mode: non_developer');
     expect(sentPayloads[1]?.turnSystemText).toContain('non_developer');
+    expect(sentPayloads[1]?.turnSystemText).toContain('when audit mode is on or explicitly requested');
     expect(sentPayloads[1]?.turnSystemText).toContain('bounded objective self-verifiable tasks');
-    expect(sentPayloads[1]?.turnSystemText).toContain('irreversible/security/wide-regression NOT exempt');
+    expect(sentPayloads[1]?.turnSystemText).toContain('irreversible/security/wide-regression NOT exempt regardless of size');
     expect(sentPayloads[1]?.turnSystemText).toContain('auditor="none"');
     expect(sentPayloads[1]?.turnSystemText).toContain('MUST use one independent executor+auditor pair');
     expect(sentPayloads[1]?.turnSystemText).toContain('never split into two auditor="none" tasks');
+    expect(sentPayloads[1]?.turnSystemText).toContain('when off, pair dispatch is unchanged and auditor defaults to "none" unless requested');
     await runtime.kill();
   });
 
@@ -345,10 +348,12 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     const nonDevPool = await poolTools.execution_pool_get() as Record<string, unknown>;
     expect(nonDevPool.nonDeveloperMode).toBe(true);
     expect(nonDevPool.userUiMode).toBe(USER_UI_MODES.NON_DEVELOPER);
+    expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('when audit mode is on (or explicitly requested)');
     expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('bounded objective self-verifiable tasks');
-    expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('irreversible/security/wide-regression NOT exempt');
+    expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('irreversible/security/wide-regression NOT exempt regardless of size');
     expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('MUST use one executor+auditor pair');
     expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('never split into two auditor="none" tasks');
+    expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('when audit mode is off, pair dispatch is unchanged and auditor defaults to "none" unless requested.');
     expect(nonDevPool.askUser).toBeUndefined();
     expect(typeof nonDevPool.autoExecutionGuidance).toBe('string');
 

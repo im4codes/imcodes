@@ -418,14 +418,17 @@ describe('task-pair marker grammar', () => {
     expect(body).toContain('what changed, the worktree path and HEAD or file paths, and your validation result');
   });
 
-  it('encodes the first-principles binary audit rule (objective self-verifiable vs blind-spot/high-consequence) and bans splitting into two auditor="none" tasks', () => {
+  it('encodes the first-principles binary audit rule (objective self-verifiable vs blind-spot/high-consequence), scopes it to audit mode on/explicit request, and bans unconditional small-edit exemptions or splitting into two auditor="none" tasks', () => {
     const body = buildTaskPairMarkerContract();
     const policy = body.slice(body.indexOf('Automatic pairing policy:'));
-    expect(policy).toContain('First-principles audit decision rule');
+    expect(policy).toContain('quick small tasks that finish right away are handled directly by Brain (only when they pass the objective/low-risk gate below)');
+    expect(policy).toContain('Simple tasks, small edits, and queries that pass the objective/low-risk gate below use one executor with `auditor="none"`');
+    expect(policy).not.toContain('Simple tasks, small edits, and queries use one executor with `auditor="none"`');
+    expect(policy).toContain('First-principles audit decision rule (applies when audit mode is on, or whenever the user explicitly requests auditing; when audit mode is off, pair dispatch is unchanged and auditor defaults to `auditor="none"` unless explicitly requested)');
     expect(policy).toContain('Objective self-verifiable tasks default to single-executor (`auditor="none"`)');
     expect(policy).toContain('reaching the target IP');
     expect(policy).toContain('passing health check');
-    expect(policy).toContain('Safety gate — NOT exempt');
+    expect(policy).toContain('Safety gate — NOT exempt regardless of task size');
     expect(policy).toContain('high-risk or irreversible production changes');
     expect(policy).toContain('security/permission boundaries');
     expect(policy).toContain('wide regression surface');
@@ -439,20 +442,24 @@ describe('task-pair marker grammar', () => {
     expect(policy).toContain('when audit mode is off, still use `pair_create` for longer tasks with `auditor="none"` by default');
     expect(policy).toContain('Explicit user choices always win');
 
-    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('Objective self-verifiable, bounded tasks');
+    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('When audit mode is on (or user requests audit):');
     expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('target-IP reachability');
-    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('irreversible/security/wide-regression changes are NOT exempt');
+    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('irreversible/security/wide-regression changes are NOT exempt regardless of size');
     expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('MUST use one executor+auditor pair');
     expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('never split into two auditor="none" tasks');
+    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('When audit mode is off, pair dispatch is unchanged and auditor defaults to "none" unless explicitly requested.');
 
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('quick small tasks that finish right away are handled directly by Brain (only when they pass the objective/low-risk gate below)');
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('When audit mode is on (or whenever the user explicitly requests auditing)');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('first-principles binary rule');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('network reachability to target IP');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('service health check');
-    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('NOT exempt even if one probe passes');
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('NOT exempt regardless of task size even if one probe passes');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('MUST use one independent executor + auditor pair');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('PPT decks');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('critical financial/business/statistical data tables and reconciliations');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('Never split a single task that needs execution plus audit (or dual-model review) into two parallel auditor="none" tasks');
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('When audit mode is off, pair dispatch is unchanged and auditor defaults to auditor="none" unless the user explicitly requests auditing.');
     expect(buildTaskPairMarkerContract({ nonDeveloperMode: true })).toContain(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY);
   });
 
