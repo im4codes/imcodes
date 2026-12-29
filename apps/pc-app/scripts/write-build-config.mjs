@@ -12,6 +12,7 @@ import {
 import { writePcAppSharedApiKeyBindJson } from '../src/shared-api-key-bind.ts';
 import { writePcAppSharedUpdaterJson } from '../src/shared-pc-app-updater.ts';
 import { writePcAppSharedGlobalVoiceJson } from '../src/shared-pc-voice-global.ts';
+import { writePcAppSharedLocalAutomationJson } from '../src/shared-local-automation.ts';
 
 const GLOBAL_VOICE_PRELOAD_PLACEHOLDERS = Object.freeze({
   setEnginePreference: '__IMCODES_SHARED_GLOBAL_VOICE_SET_ENGINE_PREFERENCE__',
@@ -19,6 +20,44 @@ const GLOBAL_VOICE_PRELOAD_PLACEHOLDERS = Object.freeze({
   globalDictationEvent: '__IMCODES_SHARED_GLOBAL_VOICE_GLOBAL_DICTATION_EVENT__',
   ackGlobalDictation: '__IMCODES_SHARED_GLOBAL_VOICE_ACK_GLOBAL_DICTATION__',
 });
+
+const LOCAL_AUTOMATION_PRELOAD_PLACEHOLDERS = Object.freeze({
+  getState: '__IMCODES_SHARED_LOCAL_AUTOMATION_GET_STATE__',
+  updateConfig: '__IMCODES_SHARED_LOCAL_AUTOMATION_UPDATE_CONFIG__',
+  upsertRule: '__IMCODES_SHARED_LOCAL_AUTOMATION_UPSERT_RULE__',
+  deleteRule: '__IMCODES_SHARED_LOCAL_AUTOMATION_DELETE_RULE__',
+  refreshDevices: '__IMCODES_SHARED_LOCAL_AUTOMATION_REFRESH_DEVICES__',
+  setProximityUnlockEnabled: '__IMCODES_SHARED_LOCAL_AUTOMATION_SET_PROXIMITY_UNLOCK_ENABLED__',
+  getProximityPairQr: '__IMCODES_SHARED_LOCAL_AUTOMATION_GET_PROXIMITY_PAIR_QR__',
+  clearProximityPairSecret: '__IMCODES_SHARED_LOCAL_AUTOMATION_CLEAR_PROXIMITY_PAIR_SECRET__',
+  testAction: '__IMCODES_SHARED_LOCAL_AUTOMATION_TEST_ACTION__',
+  changed: '__IMCODES_SHARED_LOCAL_AUTOMATION_CHANGED__',
+  notifySession: '__IMCODES_SHARED_LOCAL_AUTOMATION_NOTIFY_SESSION__',
+});
+
+export function injectPreloadLocalAutomationChannels({
+  preloadJsPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'preload.cjs'),
+  jsonPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'shared-local-automation.json'),
+} = {}) {
+  const payload = JSON.parse(readFileSync(jsonPath, 'utf8'));
+  const channels = payload?.PC_APP_LOCAL_AUTOMATION_CHANNELS;
+  if (!channels || typeof channels !== 'object') {
+    throw new Error(`Missing PC_APP_LOCAL_AUTOMATION_CHANNELS in ${jsonPath}`);
+  }
+  let content = readFileSync(preloadJsPath, 'utf8');
+  for (const [key, placeholder] of Object.entries(LOCAL_AUTOMATION_PRELOAD_PLACEHOLDERS)) {
+    const channel = channels[key];
+    if (typeof channel !== 'string' || !channel.trim()) {
+      throw new Error(`Missing PC_APP_LOCAL_AUTOMATION_CHANNELS.${key} in ${jsonPath}`);
+    }
+    if (!content.includes(placeholder)) {
+      throw new Error(`Missing placeholder ${placeholder} in ${preloadJsPath}`);
+    }
+    content = content.replaceAll(placeholder, channel);
+  }
+  writeFileSync(preloadJsPath, content, 'utf8');
+  return content;
+}
 
 export function injectPreloadGlobalVoiceChannels({
   preloadJsPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'preload.cjs'),
@@ -382,12 +421,16 @@ export function writePcAppBuildConfig({
   writePcAppSharedGlobalVoiceJson({
     outFile: join(dirname(outFile), 'src', 'shared-pc-voice-global.json'),
   });
+  writePcAppSharedLocalAutomationJson({
+    outFile: join(dirname(outFile), 'src', 'shared-local-automation.json'),
+  });
   return payload;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes('--inject-preload')) {
     injectPreloadGlobalVoiceChannels();
+    injectPreloadLocalAutomationChannels();
   } else {
     writePcAppBuildConfig();
   }

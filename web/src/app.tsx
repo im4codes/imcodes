@@ -212,9 +212,11 @@ import { resetOnlyOfficePrewarm, scheduleOnlyOfficePrewarm } from './onlyoffice-
 import { SharedEntriesPanel, type GroupParticipantServerSummary } from './components/SharedEntriesPanel.js';
 import { MobileSharedEntriesMenu } from './components/MobileSharedEntriesMenu.js';
 import { MobileServerMenuToolbar } from './components/MobileServerMenuToolbar.js';
+import { SidebarQrScanButton } from './components/QrScanButton.js';
 import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
 import { QrScannerDialog } from './components/QrScannerDialog.js';
 import { QrAuthConfirmModal } from './components/QrAuthConfirmModal.js';
+import { saveProximityPairing } from './plugins/proximity-presence.js';
 import { ProviderAuthModal } from './components/ProviderAuthModal.js';
 import {
   PROVIDER_AUTH_MSG,
@@ -370,6 +372,8 @@ import {
 import { StartSubSessionDialog } from './components/StartSubSessionDialog.js';
 import { CloneSessionGroupDialog } from './components/CloneSessionGroupDialog.js';
 import { SessionSettingsDialog, type PeerAuditSettingsSession } from './components/SessionSettingsDialog.js';
+import { CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY } from './components/chat-starter-prompts.js';
+import { invokeStarterPromptSender } from './stores/starter-sender-store.js';
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
 import { AskQuestionDialog, resolveAskQuestionSource, type AskQuestionDeckItem, type PendingQuestion } from './components/AskQuestionDialog.js';
@@ -424,6 +428,9 @@ import { FloatingPanel } from './components/FloatingPanel.js';
 import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { InitialCredentialSetupModal } from './components/InitialCredentialSetupModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
+import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel.js';
+import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotifySession.js';
+import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
 import {
@@ -11170,6 +11177,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null;
   });
   getCurrentBoundWsRef.current = getCurrentBoundWs;
+  useLocalAutomationNotifySession({
+    getWsClient: (targetServerId) => getCurrentBoundWsRef.current(targetServerId),
+    getActiveServerId: () => selectedServerIdRef.current,
+    getActiveSession: () => activeSessionRef.current,
+  });
 
   // ── Classic discussion startup feedback (optimistic launch + failure UX) ──
   // requestIds this tab dispatched — gates initiator-only failure toasts.
@@ -25820,10 +25832,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       e.stopImmediatePropagation?.();
       openSettingsPage();
     };
+    const onOpenLocalAutomation = () => {
+      markPendingLocalAutomationTab();
+      openSettingsPage();
+    };
     window.addEventListener('imcodes:open-settings', onOpenSettings);
+    window.addEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
     window.addEventListener('keydown', onOpenSettingsKeyDown, true);
     return () => {
       window.removeEventListener('imcodes:open-settings', onOpenSettings);
+      window.removeEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
       window.removeEventListener('keydown', onOpenSettingsKeyDown, true);
     };
   }, [openSettingsPage]);
@@ -27889,6 +27907,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 enabled={Boolean(auth?.userId)}
                 onClick={toggleWorkReports}
               />
+              <SidebarQrScanButton
+                className="btn desktop-sidebar-scan-btn"
+                testId="desktop-sidebar-scan-qr-btn"
+                size={16}
+                active={showQrScanner}
+                title={trans('qr_auth.scanner.trigger_label')}
+                onClick={() => setShowQrScanner(true)}
+              />
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button
                 class="btn"
@@ -27993,6 +28019,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             )}
           </span>
           <span class="sidebar-header-actions" style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+            <SidebarQrScanButton
+              testId="sidebar-scan-qr-btn"
+              size={14}
+              title={trans('qr_auth.scanner.trigger_label')}
+              style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: 'var(--light-text-muted, #94a3b8)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+              onClick={() => setShowQrScanner(true)}
+            />
             {isAdmin && (
               <button
                 onClick={() => setShowAdminPage(true)}
@@ -28089,6 +28122,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onUpdateServerRemark={confirmUpdateServerRemark}
                 onLogout={handleLogout}
                 onOpenUsageSummary={() => setShowUsageSummaryPage(true)}
+                onOpenControlledNodes={openControlledNodes}
+                onOpenDownloads={() => setShowDownloadsModal(true)}
+                isMobile={isMobile}
                 onServersLoaded={applyServerInventory}
                 serverInventoryVersion={serverInventoryMeta.version}
                 serverInventoryRequestStartedAt={serverInventoryMeta.requestStartedAt}
@@ -28714,6 +28750,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 }}
                 onDiff={(apply) => registerDiffApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
                 onHistory={(apply) => registerHistoryApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
+                starterSenderKey={paneSessionKey}
                 onStopProject={(project) => {
                   if (!isLivePaneTarget()) return;
                   handleStopProject(project);
@@ -29362,6 +29399,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   onClick={() => { handleBackToDashboard(); closeSidebar(); }}
                   title="Home"
                 >🏠</button>
+                <SidebarQrScanButton
+                  className="mobile-sidebar-hdr-btn mobile-sidebar-scan-btn"
+                  testId="mobile-sidebar-scan-qr-btn"
+                  size={13}
+                  title={trans('qr_auth.scanner.trigger_label')}
+                  onClick={() => { closeSidebar(); setShowQrScanner(true); }}
+                />
                 <button
                   class="mobile-sidebar-hdr-btn"
                   data-testid="mobile-sidebar-downloads"
@@ -29470,6 +29514,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               )}
               <div class="mobile-sidebar-add-section">
                 {renderMobileAddServerButton('mobile-sidebar-add-api-key')}
+                {mobileSidebarOpen && (
+                  <button
+                    type="button"
+                    class="server-add-action"
+                    data-testid="mobile-sidebar-controlled-nodes-btn"
+                    title={trans('controlled_nodes.title')}
+                    aria-label={trans('controlled_nodes.title')}
+                    onClick={() => { openControlledNodes(); closeSidebar(); }}
+                  >
+                    <span class="server-item-text">{trans('controlled_nodes.title')}</span>
+                  </button>
+                )}
               </div>
               {/* Session tree — collapsible via sidebar toggle */}
               {selectedServerId && !mobileHideTabBar && <SessionTree
@@ -29912,6 +29968,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               setSettingsFocusTarget(null);
             }}
             onReplayNewUserGuide={handleReplayNewUserGuide}
+            onOpenQrScanner={() => setShowQrScanner(true)}
             onDisplayNameChanged={(name) => setUserDisplayName(name)}
             onUserAuthUpdated={(next) => {
               setUsername(next.username);
@@ -30980,6 +31037,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       )}
 
       {settingsTarget && selectedServerId && (() => {
+        const isMainSettingsTarget = !settingsTarget.subId
+          && !settingsTarget.parentSession
+          && !isSubSessionName(settingsTarget.sessionName);
+        const settingsPaneKey = isMainSettingsTarget
+          ? buildPaneSessionKey(selectedServerId, settingsTarget.sessionName, activeAggregateRelayUrl)
+          : null;
         return (
         <SessionSettingsDialog
           surface={settingsTarget.openIntent?.surface === 'supervision' ? 'supervision' : 'session'}
@@ -31006,6 +31069,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onAddPoolSession={canCreateSubSession ? (pool) => {
             setPoolAddTarget(pool);
             setShowSubDialog(true);
+          } : undefined}
+          guidedSetupPaneKey={settingsPaneKey}
+          onGuidedIdentitySetup={settingsPaneKey ? () => {
+            invokeStarterPromptSender(settingsPaneKey, trans(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY));
           } : undefined}
           openIntent={settingsTarget.openIntent}
           ws={boundRenderWs}
@@ -31266,6 +31333,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         onScanned={(payload) => {
           setShowQrScanner(false);
           setQrAuthModalTarget({ sessionId: payload.sessionId, qrSecret: payload.qrSecret });
+        }}
+        onProximityPairScanned={(payload) => {
+          setShowQrScanner(false);
+          void saveProximityPairing(payload).then((res) => {
+            if (res.ok) {
+              showSuccessToast(trans('proximity_presence.paired_toast', { name: payload.pcName }));
+            } else {
+              showErrorToast(trans('proximity_presence.pair_failed_toast', { error: res.error }));
+            }
+          });
         }}
       />
 

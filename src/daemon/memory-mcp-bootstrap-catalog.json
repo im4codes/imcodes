@@ -2707,7 +2707,8 @@
               "project",
               "pair",
               "session"
-            ]
+            ],
+            "description": "user:global; project:Brain+ALL sub-sessions+peers (repo only); pair:taskId; session:this window only (Brain role, not inherited)."
           },
           "target": {
             "type": "string"
@@ -2728,6 +2729,7 @@
             "maximum": 9007199254740991
           },
           "all": {
+            "description": "session: true->children; omit/false->window only.",
             "type": "boolean"
           },
           "append": {

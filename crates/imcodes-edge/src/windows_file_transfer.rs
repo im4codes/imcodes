@@ -203,6 +203,18 @@ pub fn build_windows_partition_root_sddl() -> String {
     format!("O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 }
 
+/// Protected non-inherited DACL for privileged-only directories (`SYSTEM` + `Administrators`).
+/// Omits `O:SY` so elevated Administrators can create directories without `SeRestorePrivilege`
+/// while handle ACL inspection strictly enforces owner in `{S-1-5-18, S-1-5-32-544}`.
+pub fn build_windows_privileged_only_dir_sddl() -> &'static str {
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+}
+
+/// Protected non-inherited DACL for privileged-only files (`SYSTEM` + `Administrators`).
+pub fn build_windows_privileged_only_file_sddl() -> &'static str {
+    "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+}
+
 pub fn build_windows_user_upload_dir_sddl(user_sid: &str) -> Result<String, &'static str> {
     let sid = normalize_windows_user_sid(user_sid).ok_or("invalid_user_sid")?;
     Ok(format!(
@@ -1501,6 +1513,101 @@ pub mod win32 {
         let handle = dir_file.as_raw_handle() as HANDLE;
         inspect_handle_acl(handle, expected_rx_user_sid, true).map_err(|_| "forbidden")?;
         Ok(dir_file)
+    }
+
+    pub(crate) fn verify_protected_dir_acl_win(dir: &Path) -> Result<(), &'static str> {
+        assert_no_reparse_points_from_root_win(dir, true)?;
+        let (dir_file, info) = open_handle_nofollow(
+            dir,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_SHARE_DIR_LOCK,
+        )
+        .map_err(|_| "forbidden")?;
+        if (info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err("forbidden_path");
+        }
+        let handle = dir_file.as_raw_handle() as HANDLE;
+        inspect_handle_acl(handle, None, true)
+    }
+
+    /// Verifies every ancestor directory of `file_path` is a real directory with zero reparse
+    /// points, and checks that `file_path` itself (if present) is not a reparse point.
+    /// Unlike `assert_no_reparse_points_from_root_win(file_path, ...)`, this accepts regular
+    /// files at the leaf while still rejecting junctions/symlinks on both parents and leaf.
+    pub(crate) fn verify_file_no_reparse_win(
+        file_path: &Path,
+        require_parent_exists: bool,
+    ) -> Result<(), &'static str> {
+        let parent = file_path.parent().ok_or("forbidden_path")?;
+        assert_no_reparse_points_from_root_win(parent, require_parent_exists)?;
+        if path_has_reparse_point_win(file_path)? {
+            return Err("forbidden_path");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_and_verify_protected_file_win(path: &Path) -> Result<fs::File, &'static str> {
+        verify_file_no_reparse_win(path, true)?;
+        let (file, info) = open_handle_nofollow(
+            path,
+            GENERIC_READ | READ_CONTROL,
+            0,
+            FILE_SHARE_READ,
+        )
+        .map_err(|err| {
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                "not_found"
+            } else {
+                "forbidden"
+            }
+        })?;
+        if (info.dwFileAttributes & WINDOWS_FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err("forbidden_path");
+        }
+        let handle = file.as_raw_handle() as HANDLE;
+        inspect_handle_acl(handle, None, false)?;
+        Ok(file)
+    }
+
+    pub(crate) fn create_protected_temp_file_win(path: &Path) -> Result<fs::File, &'static str> {
+        verify_file_no_reparse_win(path, true)?;
+        let sddl_w = to_wide_str(build_windows_privileged_only_file_sddl())?;
+        let mut sd_ptr: LPVOID = ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd_ptr,
+                ptr::null_mut(),
+            )
+        } == 0
+            || sd_ptr.is_null()
+        {
+            return Err("create_failed");
+        }
+        let _sd_guard = LocalMemGuard(sd_ptr);
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: 0,
+        };
+        let wide = to_wide_path(path)?;
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                (&sa as *const SECURITY_ATTRIBUTES) as *const c_void,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err("create_failed");
+        }
+        Ok(unsafe { fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
     }
 
     pub fn ensure_windows_user_upload_root(

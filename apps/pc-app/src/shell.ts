@@ -26,6 +26,12 @@ import {
   type MenuItemOptionsLike,
   type PcAppBeforeInputEventInput,
 } from './menu.js';
+import {
+  createPcAppLocalAutomationController,
+  type PcAppLocalAutomationController,
+  type PcAppLocalAutomationControllerDeps,
+} from './local-automation-ipc.js';
+import { LOCAL_AUTOMATION_OPEN_EVENT } from './shared-local-automation.js';
 import { createPcAppMicTestController } from './mic-test.js';
 import {
   attachWindowSecurityGuards,
@@ -389,6 +395,12 @@ export interface PcAppShellDeps {
       'arch' | 'env' | 'tempRoot' | 'identityPaths' | 'fetchImpl' | 'runCommand' | 'isRoot' | 'pollAttempts' | 'pollIntervalMs'
     >
   >;
+  localAutomationDeps?: Partial<
+    Pick<
+      PcAppLocalAutomationControllerDeps,
+      'resourcesPath' | 'helperBinaryPath' | 'ocrBinaryPath' | 'edgeBinaryPath' | 'localPanelBaseUrl' | 'fetchImpl' | 'spawnImpl' | 'runElevatedGrant' | 'isRoot' | 'autoStart'
+    >
+  >;
   webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
   getTotalMemoryBytes?: () => number;
@@ -405,6 +417,7 @@ export interface PcAppShellInstance {
   auth: PcAppAuthController;
   tcpTunnel: PcAppTcpTunnelController;
   localNode: PcAppLocalNodeController;
+  localAutomation: PcAppLocalAutomationController;
   relayBridge: PcAppRelayBridge;
   webBundle: PcAppWebBundleController;
   getLocale: () => PcAppLocale;
@@ -917,6 +930,17 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       ?.catch(() => {});
   };
 
+  const handleOpenLocalAutomation = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!controller.currentTrustedOrigin()) return;
+    void mainWindow.webContents
+      .executeJavaScript?.(
+        `window.dispatchEvent(new CustomEvent(${JSON.stringify(LOCAL_AUTOMATION_OPEN_EVENT)}))`,
+        true,
+      )
+      ?.catch(() => {});
+  };
+
   const reloadFromRecoveryTarget = (win: ShellWindowLike, options: { ignoreCache: boolean }) => {
     const targetUrl = windowRecovery.getRecoveryTargetUrl();
     const targetOrigin = windowRecovery.getRecoveryTargetOrigin();
@@ -1060,6 +1084,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onRebindLocalNode: () => void handleRebindLocalNode(),
       onOpenDocs: () => void openExternalSafely(DOCS_HELP_URL),
       onOpenSettings: deps.onOpenSettings ?? handleOpenSettings,
+      onOpenLocalAutomation: handleOpenLocalAutomation,
       onCheckForUpdates: deps.onCheckForUpdates,
       settingsEnabled: Boolean(controller.currentTrustedOrigin()),
     });
@@ -1283,6 +1308,20 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     ...(deps.localNodeDeps ?? {}),
   });
   localNodeControllerRef = localNodeController;
+  const localAutomationController = createPcAppLocalAutomationController({
+    platform: deps.platform,
+    userDataDir: deps.userDataDir,
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    safeStorage: deps.safeStorage ?? null,
+    resourcesPath: deps.voiceDeps?.resourcesPath ?? deps.bindDeps?.resourcesPath ?? null,
+    sendToRenderer: (channel, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
+        mainWindow.webContents.send?.(channel, payload);
+      }
+    },
+    autoStart: true,
+    ...(deps.localAutomationDeps ?? {}),
+  });
   const deepLinkController = createPcAppDeepLinkController({
     isTrustedSender: isTrustedMainWindowTopFrameSender,
     getTrustedOrigins: () => store.trustedOrigins(),
@@ -1579,6 +1618,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     authController.registerIpc(deps.ipcMain);
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
+    localAutomationController.registerIpc(deps.ipcMain);
     relayBridge.registerIpc(deps.ipcMain);
     webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
     deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
@@ -2344,6 +2384,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         authController.unregisterIpc(deps.ipcMain);
         tcpTunnelController.unregisterIpc(deps.ipcMain);
         localNodeController.unregisterIpc(deps.ipcMain);
+        localAutomationController.unregisterIpc(deps.ipcMain);
         relayBridge.unregisterIpc(deps.ipcMain);
         webBundle.unregisterIpc(deps.ipcMain);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
@@ -2356,6 +2397,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.globalDictationEvent);
       }
       resetMenuShortcutSuppression();
+      localAutomationController.stop();
       bind.dispose();
       trustedWindowWebContents.clear();
     })();
@@ -2373,6 +2415,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     auth: authController,
     tcpTunnel: tcpTunnelController,
     localNode: localNodeController,
+    localAutomation: localAutomationController,
     relayBridge,
     webBundle,
     getLocale: () => activeLocale,

@@ -7,11 +7,12 @@
  */
 
 import { recordPerfRender } from '../perf-render-debug.js';
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
+import { isSubSessionName } from '@shared/session-scope.js';
 import { ChatView } from './ChatView.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
@@ -42,7 +43,8 @@ import type { FileBrowserPreviewRequest, FileBrowserRevealRequest } from './file
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
-import { isShareScopedState } from '../tab-sharing-ui.js';
+import { canSharedActorControlSession, isShareScopedState } from '../tab-sharing-ui.js';
+import { registerStarterPromptSender } from '../stores/starter-sender-store.js';
 import { focusComposerElement } from '../keyboard-shortcuts.js';
 import type { SessionSettingsOpenIntent } from '../session-settings-open-intent.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
@@ -126,6 +128,8 @@ export interface SessionPaneProps {
   onDiff?: (apply: (diff: TerminalDiff) => void) => void | (() => void);
   /** Called with the terminal history applier for this session. */
   onHistory?: (apply: (content: string) => void) => void | (() => void);
+  /** Stable pane key used to register this main pane's gated starter-prompt sender. */
+  starterSenderKey?: string | null;
 
   // ── Action callbacks ────────────────────────────────────────────────────────
   onStopProject?: (project: string) => void;
@@ -229,6 +233,7 @@ export function SessionPane({
   onInputRef,
   onDiff,
   onHistory,
+  starterSenderKey,
   onStopProject,
   onRestart,
   onRenameSession,
@@ -613,6 +618,59 @@ export function SessionPane({
   const isShareScopedSession = isShareScopedState(session.sharedState);
   const terminalReadOnly = isShareScopedSession
     && session.sharedState?.effectiveRole !== 'participant';
+  const canControlStarter = canSharedActorControlSession(session.sharedState);
+  const isStarterAllowed = hasChatTimeline && !isShellLike && !isSubSessionName(sessionName) && canControlStarter;
+  const starterSendInFlightRef = useRef(false);
+  const starterTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (starterTimerRef.current !== null) {
+      window.clearTimeout(starterTimerRef.current);
+      starterTimerRef.current = null;
+    }
+  }, []);
+  const handleStarterPrompt = useCallback((prompt: string): boolean => {
+    const trimmed = prompt.trim();
+    if (!trimmed || !isStarterAllowed || !connected || !ws || starterSendInFlightRef.current) return false;
+    starterSendInFlightRef.current = true;
+    const commandId = globalThis.crypto?.randomUUID?.()
+      ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      dispatchSessionSend(ws, serverId, {
+        sessionName,
+        text: trimmed,
+        commandId,
+      }, (err) => {
+        markOptimisticFailed(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
+      }, undefined, externalRelayOrigin !== undefined ? { externalRelayOrigin } : undefined);
+      addOptimisticUserMessage(trimmed, commandId);
+      requestActiveTimelineRefreshAfterUserAction();
+      scrollToBottom();
+      if (starterTimerRef.current !== null) window.clearTimeout(starterTimerRef.current);
+      starterTimerRef.current = window.setTimeout(() => {
+        starterTimerRef.current = null;
+        starterSendInFlightRef.current = false;
+      }, 600);
+      return true;
+    } catch {
+      if (starterTimerRef.current !== null) {
+        window.clearTimeout(starterTimerRef.current);
+        starterTimerRef.current = null;
+      }
+      starterSendInFlightRef.current = false;
+      return false;
+    }
+  }, [addOptimisticUserMessage, connected, externalRelayOrigin, isStarterAllowed, markOptimisticFailed, scrollToBottom, serverId, sessionName, ws]);
+  const starterSenderImplRef = useRef(handleStarterPrompt);
+  starterSenderImplRef.current = handleStarterPrompt;
+  const stableStarterSender = useCallback((prompt: string): boolean => starterSenderImplRef.current(prompt), []);
+  const hasWs = Boolean(ws);
+  useLayoutEffect(() => {
+    if (!starterSenderKey) return undefined;
+    return registerStarterPromptSender(
+      starterSenderKey,
+      isStarterAllowed && connected && hasWs ? stableStarterSender : null,
+    );
+  }, [connected, hasWs, isStarterAllowed, stableStarterSender, starterSenderKey]);
   const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSession, detectedModel, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? legacyCodexModel ?? undefined;
 
@@ -699,6 +757,8 @@ export function SessionPane({
           onQuote={addQuote}
           agentType={session.agentType}
           onResendFailed={handleResendFailed}
+          onStarterPrompt={isStarterAllowed ? handleStarterPrompt : undefined}
+          starterDisabled={!connected || !ws}
           onAskAnswer={onAskAnswer}
           messagePinsEnabled
           pendingCollapseOverlay={pendingCollapseOverlay}

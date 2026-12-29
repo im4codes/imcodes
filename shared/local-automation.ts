@@ -1,0 +1,276 @@
+/**
+ * Canonical shared contract for local desktop automation:
+ * - Paired Bluetooth proximity lock/unlock + PC lock/unlock actions
+ * - Phone screen custom keyword triggers + custom actions
+ * - PC App IPC channel names & renderer-safe state snapshots
+ *
+ * Strictly neutral, general-purpose terminology («custom keyword» + «custom action»).
+ * Sensitive secrets (proximity unlock authorizationGrant / bearer token) are NEVER
+ * part of any renderer-facing state type.
+ */
+
+export const PC_APP_LOCAL_AUTOMATION_CHANNELS = Object.freeze({
+  getState: 'imcodes:pc-local-automation:get-state',
+  updateConfig: 'imcodes:pc-local-automation:update-config',
+  upsertRule: 'imcodes:pc-local-automation:upsert-rule',
+  deleteRule: 'imcodes:pc-local-automation:delete-rule',
+  refreshDevices: 'imcodes:pc-local-automation:refresh-devices',
+  setProximityUnlockEnabled: 'imcodes:pc-local-automation:set-proximity-unlock-enabled',
+  getProximityPairQr: 'imcodes:pc-local-automation:get-proximity-pair-qr',
+  clearProximityPairSecret: 'imcodes:pc-local-automation:clear-proximity-pair-secret',
+  testAction: 'imcodes:pc-local-automation:test-action',
+  changed: 'imcodes:pc-local-automation:changed',
+  notifySession: 'imcodes:pc-local-automation:notify-session',
+} as const);
+
+export const LOCAL_AUTOMATION_OPEN_EVENT = 'imcodes:open-local-automation' as const;
+
+export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
+  configVersion: 1,
+  btPollIntervalMs: 2000,
+  minBtPollIntervalMs: 1000,
+  maxBtPollIntervalMs: 15_000,
+  btLockThresholdDbm: -75,
+  btUnlockThresholdDbm: -58,
+  btConsecutiveWeakCount: 3,
+  btConsecutiveNearCount: 2,
+  btCooldownSeconds: 30,
+  deviceUnlockProofTimeoutMs: 4000,
+  minDeviceUnlockProofTimeoutMs: 1000,
+  maxDeviceUnlockProofTimeoutMs: 10_000,
+  phoneCheckIntervalSec: 3.0,
+  minPhoneCheckIntervalSec: 0.5,
+  maxPhoneCheckIntervalSec: 30.0,
+  phoneCooldownSec: 3.0,
+  scanPercent: 15,
+  actionTimeoutSec: 10,
+  maxActionTimeoutSec: 120,
+} as const);
+
+export type LocalAutomationBtLockMode = 'any' | 'all';
+export type LocalAutomationDetectionMode = 'ui_text' | 'ocr' | 'ui_text_then_ocr';
+export type LocalAutomationMatchMode = 'any' | 'all' | 'regex';
+export type LocalAutomationPhonePlatform = 'ios' | 'android';
+
+export type LocalAutomationPhoneGestureKind =
+  | 'swipe_up'
+  | 'swipe_down'
+  | 'swipe_left'
+  | 'swipe_right'
+  | 'tap_matched'
+  | 'tap_xy'
+  | 'key_home'
+  | 'key_back';
+
+export type LocalAutomationScanRegion =
+  | { kind: 'bottom_percent'; percent: number }
+  | { kind: 'top_percent'; percent: number }
+  | { kind: 'full' }
+  | { kind: 'rect'; x: number; y: number; w: number; h: number };
+
+export type LocalAutomationAction =
+  | { type: 'lock_pc' }
+  | { type: 'unlock_pc' }
+  | { type: 'lock_phone'; devicePlatform: LocalAutomationPhonePlatform; deviceId: string }
+  | {
+    type: 'phone_gesture';
+    devicePlatform: LocalAutomationPhonePlatform;
+    deviceId: string;
+    gesture: LocalAutomationPhoneGestureKind;
+    x?: number | null;
+    y?: number | null;
+  }
+  | { type: 'run_command'; command: string; args?: string[]; timeoutSec?: number }
+  | {
+    type: 'webhook';
+    url: string;
+    headers?: Record<string, string>;
+    bodyTemplate?: string;
+    timeoutSec?: number;
+  }
+  | {
+    type: 'notify_session';
+    sessionName?: string | null;
+    serverId?: string | null;
+    messageTemplate: string;
+  };
+
+export interface LocalAutomationBluetoothConfig {
+  enabled: boolean;
+  pollIntervalMs: number;
+  lockDeviceIds: string[];
+  unlockDeviceIds: string[];
+  lockMode: LocalAutomationBtLockMode;
+  lockThresholdDbm: number;
+  unlockThresholdDbm: number;
+  triggerOnSignalLost: boolean;
+  consecutiveWeakCount: number;
+  consecutiveNearCount: number;
+  cooldownSeconds: number;
+  autoUnlockEnabled: boolean;
+  requireDeviceUnlocked: boolean;
+  deviceUnlockProofTimeoutMs: number;
+  lockActions: LocalAutomationAction[];
+  unlockActions: LocalAutomationAction[];
+}
+
+export interface LocalAutomationPhoneKeywordRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  devicePlatform: LocalAutomationPhonePlatform | null;
+  deviceId: string | null;
+  detectionMode: LocalAutomationDetectionMode;
+  checkIntervalSec: number;
+  cooldownSec: number;
+  pauseWhenPcLocked: boolean;
+  scanRegion: LocalAutomationScanRegion;
+  matchMode: LocalAutomationMatchMode;
+  keywords: string[];
+  excludeKeywords: string[];
+  actions: LocalAutomationAction[];
+}
+
+export interface LocalAutomationConfig {
+  version: number;
+  bluetooth: LocalAutomationBluetoothConfig;
+  pcLockActions: LocalAutomationAction[];
+  pcUnlockActions: LocalAutomationAction[];
+  phoneKeywordRules: LocalAutomationPhoneKeywordRule[];
+}
+
+export interface PairedBluetoothDeviceInfo {
+  id: string;
+  name: string;
+  paired: boolean;
+  connected: boolean;
+  rssi?: number | null;
+  minorType?: string | null;
+}
+
+export interface ConnectedPhoneDeviceInfo {
+  platform: LocalAutomationPhonePlatform;
+  id: string;
+  name: string;
+  connected: boolean;
+  status?: string | null;
+  osVersion?: string | null;
+  capabilities: string[];
+}
+
+export interface LocalAutomationActionResult {
+  index: number;
+  actionType: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface LocalAutomationNotifySessionEvent {
+  sessionName?: string | null;
+  serverId?: string | null;
+  message: string;
+}
+
+export interface LocalProximityUnlockReadiness {
+  supported: boolean;
+  enabled: boolean;
+  autoUnlockConfigured: boolean;
+  edgeReachable: boolean;
+}
+
+export type LocalAutomationUnavailableReason =
+  | 'binary_missing'
+  | 'helper_exited'
+  | 'spawn_failed'
+  | 'unsupported_platform';
+
+export type LocalAutomationProximityErrorCode =
+  | 'edge_unreachable'
+  | 'edge_binary_missing'
+  | 'elevation_declined'
+  | 'admin_required'
+  | 'grant_failed'
+  | 'screen_locked'
+  | 'remote_control_locked'
+  | 'proximity_authorization_required'
+  | 'unsupported_platform'
+  | 'auto_unlock_not_configured'
+  | 'request_failed';
+
+export type LocalAutomationUnlockBlockReason = 'phone_locked' | 'proof_failed';
+
+export type LocalAutomationProximityPairQrResult =
+  | { ok: true; uri: string; pcId: string; pcName: string }
+  | { ok: false; error: string };
+
+export interface LocalAutomationState {
+  available: boolean;
+  running: boolean;
+  reason: LocalAutomationUnavailableReason | null;
+  helperPath: string | null;
+  configPath: string | null;
+  config: LocalAutomationConfig;
+  pcLocked: boolean;
+  bluetoothDevices: PairedBluetoothDeviceInfo[];
+  phoneDevices: ConnectedPhoneDeviceInfo[];
+  proximityUnlockEnabled: boolean;
+  proximityUnlock: LocalProximityUnlockReadiness;
+  proximityUnlockProofPaired: boolean;
+  lastUnlockBlockReason: LocalAutomationUnlockBlockReason | null;
+  lastUnlockBlockDetail: string | null;
+  lastError: string | null;
+}
+
+export type LocalAutomationCommandResult =
+  | { ok: true; state?: LocalAutomationState; results?: LocalAutomationActionResult[] }
+  | { ok: false; error: string };
+
+export function createDefaultBluetoothConfig(): LocalAutomationBluetoothConfig {
+  return {
+    enabled: false,
+    pollIntervalMs: LOCAL_AUTOMATION_DEFAULTS.btPollIntervalMs,
+    lockDeviceIds: [],
+    unlockDeviceIds: [],
+    lockMode: 'any',
+    lockThresholdDbm: LOCAL_AUTOMATION_DEFAULTS.btLockThresholdDbm,
+    unlockThresholdDbm: LOCAL_AUTOMATION_DEFAULTS.btUnlockThresholdDbm,
+    triggerOnSignalLost: true,
+    consecutiveWeakCount: LOCAL_AUTOMATION_DEFAULTS.btConsecutiveWeakCount,
+    consecutiveNearCount: LOCAL_AUTOMATION_DEFAULTS.btConsecutiveNearCount,
+    cooldownSeconds: LOCAL_AUTOMATION_DEFAULTS.btCooldownSeconds,
+    autoUnlockEnabled: false,
+    requireDeviceUnlocked: false,
+    deviceUnlockProofTimeoutMs: LOCAL_AUTOMATION_DEFAULTS.deviceUnlockProofTimeoutMs,
+    lockActions: [],
+    unlockActions: [],
+  };
+}
+
+export function createDefaultLocalAutomationConfig(): LocalAutomationConfig {
+  return {
+    version: LOCAL_AUTOMATION_DEFAULTS.configVersion,
+    bluetooth: createDefaultBluetoothConfig(),
+    pcLockActions: [],
+    pcUnlockActions: [],
+    phoneKeywordRules: [],
+  };
+}
+
+export function createDefaultPhoneKeywordRule(id: string, name = ''): LocalAutomationPhoneKeywordRule {
+  return {
+    id,
+    name,
+    enabled: true,
+    devicePlatform: null,
+    deviceId: null,
+    detectionMode: 'ui_text',
+    checkIntervalSec: LOCAL_AUTOMATION_DEFAULTS.phoneCheckIntervalSec,
+    cooldownSec: LOCAL_AUTOMATION_DEFAULTS.phoneCooldownSec,
+    pauseWhenPcLocked: true,
+    scanRegion: { kind: 'bottom_percent', percent: LOCAL_AUTOMATION_DEFAULTS.scanPercent },
+    matchMode: 'any',
+    keywords: [],
+    excludeKeywords: [],
+    actions: [],
+  };
+}

@@ -95,6 +95,7 @@ import {
 import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, CURSOR_HEADLESS_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, mergeModelSuggestions } from '../../../src/shared/models/options.js';
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
+import { hasStarterPromptSender, useHasStarterPromptSender } from '../stores/starter-sender-store.js';
 import { dispatchSessionModelSwitch } from '../session-model-switch.js';
 import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 
@@ -134,6 +135,10 @@ interface Props {
   /** Lowers this overlay only while the reused child launcher is open. */
   poolSessionDialogOpen?: boolean;
   openIntent?: SessionSettingsOpenIntent;
+  /** Sends the guided identity setup prompt to the target main session after closing this dialog. */
+  onGuidedIdentitySetup?: () => void;
+  /** Pane key subscribed via starter-sender-store so guided setup tracks live connection & grant state. */
+  guidedSetupPaneKey?: string | null;
   /** Production callers must select one independent settings surface. */
   surface: 'session' | 'supervision';
   /**
@@ -1187,6 +1192,8 @@ export function SessionSettingsDialog({
   parentSession,
   canControlAutomaticSupervision = false,
   openIntent,
+  onGuidedIdentitySetup,
+  guidedSetupPaneKey,
   surface,
   ws,
   onClose,
@@ -1201,6 +1208,16 @@ export function SessionSettingsDialog({
     }
   }, [nonDeveloperMode, onClose, surface]);
   const isMainSession = !subSessionId && !parentSession;
+  const storeHasGuidedSender = useHasStarterPromptSender(isMainSession ? guidedSetupPaneKey : null);
+  const canShowGuidedSetup = isMainSession
+    && Boolean(onGuidedIdentitySetup)
+    && (guidedSetupPaneKey ? storeHasGuidedSender : true);
+  const handleGuidedIdentitySetup = () => {
+    if (!canShowGuidedSetup || !onGuidedIdentitySetup) return;
+    if (guidedSetupPaneKey && !hasStarterPromptSender(guidedSetupPaneKey)) return;
+    onClose();
+    onGuidedIdentitySetup();
+  };
   const hasPersistedSupervision = useMemo(() => !!(transportConfig && typeof transportConfig === 'object' && transportConfig.supervision), [transportConfig]);
   const hasInvalidPersistedSupervision = useMemo(
     () => hasInvalidSessionSupervisionSnapshot(transportConfig),
@@ -2621,6 +2638,7 @@ export function SessionSettingsDialog({
               pairTaskId={pairTaskId}
               ws={ws}
               disabled={saving}
+              onGuidedSetup={canShowGuidedSetup ? handleGuidedIdentitySetup : undefined}
             />
           )}
 

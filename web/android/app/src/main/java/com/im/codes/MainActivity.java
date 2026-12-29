@@ -44,6 +44,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(PushReplyAuthPlugin.class);
         registerPlugin(AndroidApkUpdaterPlugin.class);
         registerPlugin(LocalTcpTunnelPlugin.class);
+        registerPlugin(ProximityPresencePlugin.class);
         if (!isPluginListedInCapacitorPlugins("com.imcodes.speech.StreamingSpeechPlugin")) {
             registerPlugin(StreamingSpeechPlugin.class);
         }

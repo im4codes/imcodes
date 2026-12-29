@@ -88,9 +88,13 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // `quick_collab_send` brings the 125-tool static_full catalog to 96,599 bytes
 // (98,747 raw over full stdio across all groups; dynamic bootstrap 33,749 <=
 // 34,000 bytes, leaving the bootstrap ceiling unchanged).
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 86_000;
-// Raw = authored + the MCP SDK framing (within 99,000 bytes across all groups).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 99_000;
+// Adding `session_pin` plus the `session_identity_set` inheritance-boundary
+// parameter descriptions (`identityScope` / `all`) brings full stdio surface
+// to 86,179 authored / 99,175 raw bytes (dynamic bootstrap ceiling unchanged
+// at 34,000).
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 87_000;
+// Raw = authored + the MCP SDK framing (within 100,000 bytes across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 100_000;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

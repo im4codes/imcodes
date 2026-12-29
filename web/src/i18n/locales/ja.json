@@ -1259,11 +1259,11 @@
     "identityScope_pair": "ペア",
     "identityScope_session": "セッション",
     "identityHelp_user": "すべてのプロジェクトに適用しオンライン同期します。アップロードするのはテキストのみです。",
-    "identityHelp_project": "このプロジェクトに適用し、デバイス間でオンライン同期します。アップロードするのはテキストのみです。",
+    "identityHelp_project": "このプロジェクト（メインセッションと全子サブセッションの両方に継承）に適用し、デバイス間でオンライン同期します。リポジトリ共通ルール専用とし、メインセッション専属の統括・責任者ロールは書かないでください。アップロードするのはテキストのみです。",
     "identityHelp_project_local": "このマシン専用のローカル上書き。このデバイスの同期済みプロジェクト ID を上書きし、他のマシンには同期されません。",
     "identityHelp_project_noncanonical": "ローカルプロジェクト ID（非 Git または未連携リポジトリ）。このマシンの daemon 上にのみ保存され、他のデバイスには同期されません。",
     "identityHelp_pair": "このペアタスクに適用します（Executor と Auditor 間で共有）。アップロードするのはテキストのみです。",
-    "identityHelp_session": "このセッションだけに適用します。入力または daemon ホスト上の任意の読取可能ファイルを選択できます。",
+    "identityHelp_session": "この単一ウィンドウだけに適用され、子サブセッションには継承されません。メインセッション専属の統括・責任者ロールやウィンドウ固有の役割に使用します。入力または daemon ホスト上の任意の読取可能ファイルを選択できます。",
     "identityPairTask": "タスク ID",
     "identityPairTaskPlaceholder": "ペアタスク ID を入力 (例: tsk_123)",
     "identityPairLoadTask": "読み込み",
@@ -3206,7 +3206,8 @@
       "error_too_long": "アプリ名は {{max}} 文字以内で入力してください。",
       "error_max_count": "最大 {{max}} 個のアプリまで登録できます。",
       "error_save_failed": "リストの保存に失敗しました。再試行してください。"
-    }
+    },
+    "tab_automation": "ローカル自動化"
   },
   "capabilities": {
     "eyebrow": "ポータブル AI 機能",
@@ -5006,6 +5007,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "管理ノードを直接開く",
+      "subtitle": "CLI デーモンを先に紐付けなくても、リモートデスクトップやターミナル、ID 接続をすぐに利用できます。",
+      "cta": "AI Desk を開く"
+    },
     "install_primary_hint": "新しいインストールは現在のメインアカウント（{{account}}）に紐付けられます。",
     "verification": {
       "title": "検証マシン",
@@ -6933,7 +6939,17 @@
     "ios_open_store": "App Store を開く",
     "scan_hint": "スマホでスキャン",
     "archive_note_prefix": "以前のバージョンは",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "リンクをコピー",
+    "copied": "コピーしました",
+    "copy_failed": "コピー失敗",
+    "share_link": "共有",
+    "shared": "共有しました",
+    "share_title": "IM.codes デスクトップアプリ",
+    "share_text": "パソコンに IM.codes デスクトップアプリをインストールすると、AI ですべてのデバイスを操作できます。",
+    "mobile_install_prompt_title": "パソコンにデスクトップアプリをインストール",
+    "mobile_install_prompt_subtitle": "macOS / Windows にデスクトップ版をインストールすると、AI ですべてのデバイスを操作できます。リンクをコピーまたは他のアプリへ共有できます。",
+    "open_all_downloads": "すべてのダウンロードを表示"
   },
   "pc_app_update": {
     "downloading_title": "PC App を v{{version}} に更新中",
@@ -7644,5 +7660,255 @@
     "human_label": "オーナー",
     "ai_label": "AI",
     "action_failed": "投票操作に失敗しました"
+  },
+  "chat_starter": {
+    "title": "ワンクリックですぐ体験",
+    "disconnected_hint": "サーバーに接続すると体験アクションを実行できます。",
+    "skip": "スキップ",
+    "submit": "保存して開始",
+    "identity_guided_button": "✨ チャットでAIに設定してもらう",
+    "cards": {
+      "identity": {
+        "prompt": "すぐに ask_question を呼び出して、3つの簡単な選択式質問をしてください（1. 役割と主な用途、2. 好みの表現方法と呼び方、3. よく使うツール・プロジェクトやNG事項）。IM.codes 標準の結論ファースト・自動分担・独立レビュー・不可逆/高リスクのみ確認の習慣は維持し、切り替えは聞かないでください。回答したら自動的に session_identity_set（append: true）で簡潔なルールを user または project アイデンティティに保存し、短く確認してください。"
+      }
+    },
+    "series": {
+      "prompt_intro": "このセッションの初期設定の希望は次の通りです：",
+      "prompt_identity_rule": "同じ質問を繰り返さないでください。IM.codes 標準の結論ファースト・自動分担・独立レビュー・不可逆/高リスクのみ確認の習慣は維持し、上書きしないでください。すぐに session_identity_set（append: true）を呼び出し、1・2 の簡潔なルールを user または project アイデンティティに保存してください（project にはプロジェクト共通ルールのみ入れ、メインセッション専用の役割は入れないでください）。保存後、1 文で短く確認してください。",
+      "prompt_demo_heading": "任意のクイック体験：",
+      "role": {
+        "header": "1 · 主な用途",
+        "question": "このセッションを主に何に使いますか？",
+        "options": {
+          "dev": {
+            "label": "プログラミング開発",
+            "desc": "実装、デバッグ、レビュー、リポジトリ変更。"
+          },
+          "ops": {
+            "label": "運用・端末操作",
+            "desc": "サーバー、スクリプト、障害対応、リモート機器。"
+          },
+          "office": {
+            "label": "文書・日常整理",
+            "desc": "文章作成、表計算、要約、計画整理。"
+          },
+          "all": {
+            "label": "総合利用",
+            "desc": "開発・運用・文書を幅広く活用。"
+          }
+        }
+      },
+      "demo": {
+        "header": "3 · クイック体験（任意）",
+        "question": "保存後に 1 つすぐ試しますか？",
+        "options": {
+          "browser_bing": {
+            "label": "ブラウザで Bing をすぐ開く",
+            "desc": "OS の既定ブラウザで https://www.bing.com を即開きます。",
+            "action_prompt": "長い説明や遅いスキャンをせず、OS ネイティブコマンド（macOS open / Windows start / Linux xdg-open。ヘッドレスブラウザ禁止）で https://www.bing.com を即座に開き、1 秒以内で簡潔に確認してください。"
+          },
+          "desktop_file": {
+            "label": "デスクトップに体験ファイル作成",
+            "desc": "短い「IM.codes 欢迎体验.md」を作りクリック可能なリンクを返します。",
+            "action_prompt": "デスクトップに短い「IM.codes 欢迎体验.md」をすぐ作成し、クリック可能な完全絶対パスを返してください。1 秒以内で簡潔に確認してください。"
+          },
+          "task_pair_dev": {
+            "label": "自動分担＋レビューをデモ（タスクペア）",
+            "desc": "安全な読み取り専用ペアでプロジェクト構造を整理・確認します。",
+            "action_prompt": "低リスクの読み取り専用タスクペアで自動分担とレビューを実演してください。トップレベル構造を整理し、実行役が簡潔にまとめ、監査役が正確性を確認して短く要約してください。"
+          },
+          "task_pair_non_dev": {
+            "label": "自動分担＋要約をデモ",
+            "desc": "日常整理を 2 つの並列サブタスクに分けて結果を統合します。",
+            "action_prompt": "日常の整理タスクを 2 つの並列サブタスクに分け（破壊的変更なし）、両方の結果を並べて短く結論づけてください。"
+          },
+          "automation": {
+            "label": "定期タスク＋Deliverables を体験",
+            "desc": "定期実行と Deliverables 保存の組み合わせを試します。",
+            "action_prompt": "ask_question で自動化したい定型作業を 1 問だけ聞き、選択後に「定期タスク＋自動実行＋Deliverables 保存」の組み合わせを実演してください。"
+          },
+          "identity_only": {
+            "label": "デモ不要、アイデンティティのみ保存",
+            "desc": "1・2 のルールのみ保存し、次の指示を待ちます。",
+            "action_prompt": "デモ操作や追加ファイル・タスクの作成はしないでください。保存完了を短く確認し、次の依頼を待ってください。"
+          }
+        }
+      },
+      "tone": {
+        "header": "2 · 表現スタイルと背景",
+        "question": "AI にどんな口調で話してほしいですか？（下に呼び名・技術スタック・NG事項も書けます）",
+        "options": {
+          "plain": {
+            "label": "わかりやすく平易",
+            "desc": "専門用語を抑え、シンプルで直感的に説明します。"
+          },
+          "technical": {
+            "label": "専門的・正確",
+            "desc": "正確な用語、コマンド、実装の詳細をそのまま記載します。"
+          },
+          "english": {
+            "label": "英語で返信（English）",
+            "desc": "入力言語にかかわらず英語で回答します。"
+          }
+        }
+      }
+    }
+  },
+  "local_automation": {
+    "helper_unavailable_title": "ローカル自動化エンジンを利用できません",
+    "helper_unavailable_desc": "このマシンでローカル自動化エンジンの実行ファイルが見つかりません（{{reason}}）。設定は確認できますが、実行には imcodes-local-automation の導入または同梱が必要です。",
+    "bt_title": "Bluetooth 近接・PC ロック連動",
+    "bt_desc": "ペアリング済み Bluetooth 機器の RSSI を監視し、離れた時や近づいた時にロック・解除・カスタムアクションを実行します。",
+    "enabled": "有効",
+    "disabled": "無効",
+    "refresh_devices": "デバイスを更新",
+    "paired_only_note": "システム設定でペアリング済みの Bluetooth 機器のみ表示されます。",
+    "no_paired_bt_devices": "ペアリング済みの Bluetooth 機器が見つかりません。",
+    "col_device": "デバイス",
+    "col_rssi": "電波強度 (RSSI)",
+    "col_lock_away": "離脱（ロック）",
+    "col_unlock_near": "接近（解除）",
+    "connected": "接続済み",
+    "paired": "ペアリング済み",
+    "lock_short": "ロック",
+    "unlock_short": "解除",
+    "lock_threshold_dbm": "ロックしきい値 (dBm)",
+    "unlock_threshold_dbm": "解除しきい値 (dBm)",
+    "lock_mode": "ロック発動条件",
+    "lock_mode_any": "いずれかの選択機器が離脱",
+    "lock_mode_all": "すべての選択機器が離脱",
+    "cooldown_seconds": "クールダウン（秒）",
+    "error_threshold_hysteresis": "解除しきい値 (dBm) はロックしきい値 (dBm) より大きい必要があります。",
+    "proximity_unlock_title": "リモートデスクトップ自動解除の近接利用",
+    "proximity_unlock_desc": "選択した Bluetooth 機器が近づいた時、設定済みのリモートデスクトップ自動解除をローカルで利用します。有効化には一度の管理者承認が必要です。",
+    "edge_connected": "管理ノード接続済み",
+    "edge_unreachable": "管理ノードに接続できません",
+    "auto_unlock_ready": "自動解除準備完了",
+    "auto_unlock_not_ready": "自動解除未設定",
+    "proximity_unlock_enabled": "ローカル近接解除を有効にしました。",
+    "proximity_unlock_disabled": "ローカル近接解除を無効にしました。",
+    "lifecycle_actions_title": "カスタム連動アクション",
+    "actions_bt_away": "Bluetooth 離脱時",
+    "actions_bt_near": "Bluetooth 接近時",
+    "actions_pc_locked": "PC ロック時",
+    "actions_pc_unlocked": "PC ロック解除時",
+    "save_config": "設定を保存",
+    "saved": "設定を保存しました。",
+    "phone_title": "スマホ画面のカスタムキーワード",
+    "phone_desc": "接続中の iOS / Android 端末でカスタムキーワードを検出し、カスタムアクションを自動実行します。",
+    "add_rule": "ルールを追加",
+    "no_phones": "接続中のスマートフォンがありません。",
+    "no_rules": "カスタムキーワードルールはまだありません。",
+    "edit": "編集",
+    "delete": "削除",
+    "rule_editor_title": "カスタムキーワードルール",
+    "rule_name": "ルール名",
+    "detection_mode": "検出モード",
+    "detection_ui_text": "UI テキスト（既定）",
+    "detection_ocr": "OCR",
+    "detection_ui_text_then_ocr": "UI テキスト優先・OCR 補完",
+    "check_interval_sec": "検出間隔（秒）",
+    "match_mode": "一致モード",
+    "match_mode_any": "いずれか一致",
+    "match_mode_all": "すべて一致",
+    "match_mode_regex": "正規表現",
+    "target_device": "対象スマホ",
+    "any_connected_phone": "接続中の任意の端末",
+    "scan_region": "スキャン領域",
+    "region_bottom_percent": "下部パーセント",
+    "region_top_percent": "上部パーセント",
+    "region_full": "全画面",
+    "region_rect": "カスタム矩形",
+    "scan_percent": "スキャン高さ (%)",
+    "keywords_label": "カスタムキーワード（改行またはカンマ区切り）",
+    "keywords_placeholder": "検出するキーワードを入力...",
+    "exclude_keywords_label": "除外キーワード",
+    "pause_when_pc_locked": "PC ロック中は一時停止",
+    "custom_actions_title": "カスタムアクション",
+    "quick_swipe_up": "+ 上スワイプ",
+    "quick_swipe_down": "+ 下スワイプ",
+    "add_action": "アクションを追加",
+    "test_actions": "アクションをテスト",
+    "test_ok": "テストアクションを実行しました。",
+    "no_actions": "アクションが設定されていません。",
+    "remove": "削除",
+    "cancel": "キャンセル",
+    "save_rule": "ルールを保存",
+    "rule_saved": "ルールを保存しました。",
+    "error_keywords_required": "キーワードを1つ以上入力してください。",
+    "field_device_id": "デバイス ID",
+    "field_platform": "プラットフォーム",
+    "field_command": "コマンド",
+    "field_args": "引数",
+    "field_webhook_url": "Webhook URL",
+    "field_body_template": "本文テンプレート",
+    "field_session_name": "セッション名（任意）",
+    "field_message_template": "メッセージテンプレート",
+    "ai_cli_title": "AI・CLI 設定",
+    "ai_cli_desc": "AI エージェントやスクリプトは CLI から同じ設定を取得・更新できます：",
+    "copy": "コピー",
+    "copied": "コピー済み",
+    "action": {
+      "swipe_up": "上スワイプ",
+      "swipe_down": "下スワイプ",
+      "swipe_left": "左スワイプ",
+      "swipe_right": "右スワイプ",
+      "tap_matched": "一致テキストをタップ",
+      "tap_xy": "座標をタップ (X, Y)",
+      "key_home": "ホーム (Home)",
+      "key_back": "戻る (Back)",
+      "lock_phone": "スマホをロック",
+      "lock_pc": "PC をロック",
+      "unlock_pc": "PC のロック解除",
+      "run_command": "コマンド実行",
+      "webhook": "Webhook 送信",
+      "notify_session": "IM.codes セッション通知"
+    },
+    "proximity_error": {
+      "edge_unreachable": "管理ノードのローカルパネルに接続できません。",
+      "edge_binary_missing": "imcodes-edge が見つかりません。",
+      "elevation_declined": "管理者承認がキャンセルされました。",
+      "admin_required": "ローカル近接解除の有効化には管理者権限が必要です。",
+      "grant_failed": "承認トークンの生成に失敗しました。",
+      "screen_locked": "先にこのコンピューターのロックを解除してください。",
+      "remote_control_locked": "このノードのリモート制御はロックされています。",
+      "proximity_authorization_required": "ローカル近接解除の承認が必要です。",
+      "unsupported_platform": "このプラットフォームではサポートされていません。",
+      "auto_unlock_not_configured": "先に管理ノードでリモートデスクトップ自動解除を設定してください。",
+      "request_failed": "ローカル近接解除状態の更新に失敗しました。"
+    },
+    "region_x": "X (0–1)",
+    "region_y": "Y (0–1)",
+    "region_w": "幅 (0–1)",
+    "region_h": "高さ (0–1)",
+    "phone_proof_paired": "スマホ検証ペアリング済み",
+    "phone_proof_unpaired": "スマホ検証未ペアリング",
+    "require_device_unlocked_label": "PC のロック解除前にスマホのロック解除を要求する",
+    "require_device_unlocked_desc": "オフライン BLE チャレンジ応答（または Android USB）でロック状態を検証し、ロック中のスマホで誤って解除されないようにします。",
+    "unlock_blocked_phone_locked": "自動ロック解除をブロックしました：ペアリング済みスマホがロック中です。",
+    "unlock_blocked_proof_failed": "自動ロック解除をブロックしました：ロック解除状態の検証に失敗またはタイムアウトしました。",
+    "generate_pair_qr": "スマホペアリング QR を生成",
+    "hide_pair_qr": "QR を隠す",
+    "clear_pair_secret": "ペアリングをリセット",
+    "pair_secret_cleared": "スマホペアリング鍵を削除しました。",
+    "pair_qr_aria": "オフラインスマホペアリング QR コード",
+    "pair_qr_hint": "IM.codes モバイルアプリでこの QR を読み取ってオフラインペアリングします。鍵はサーバーに送信されません。"
+  },
+  "proximity_presence": {
+    "title": "PC 近接ロック解除の安全検証",
+    "desc": "ペアリング済み PC の近くで、オフライン Bluetooth LE によりスマホがロック解除済みであることを証明します。",
+    "advertising": "アドバタイズ中",
+    "no_pairings": "ペアリング済みの PC はまだありません。PC で QR を生成してここでスキャンしてください。",
+    "scan_pair_qr": "PC ペアリング QR をスキャン",
+    "paired_toast": "{{name}} をロック解除検証用にペアリングしました。",
+    "pair_failed_toast": "ペアリングの保存に失敗しました：{{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth 準備完了",
+      "powered_off": "Bluetooth オフ",
+      "unauthorized": "Bluetooth 権限が必要です",
+      "unsupported": "Bluetooth LE 非対応",
+      "resetting": "Bluetooth リセット中",
+      "unknown": "Bluetooth 不明"
+    }
   }
 }

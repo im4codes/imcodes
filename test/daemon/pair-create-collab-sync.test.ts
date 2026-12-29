@@ -126,8 +126,9 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
       projectIdentityGovernance: Record<string, unknown>;
     };
     expect(contract.projectIdentityGovernance.scopes).toEqual(['user', 'project', 'session', 'pair']);
-    expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('prefer_project');
-    expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('session_is_local');
+    expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('project_inherited_by_brain_and_all_child_sub_sessions');
+    expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('never_brain_only_lead_owner_roles');
+    expect(String(contract.projectIdentityGovernance.scopeSelectionRule)).toContain('session_is_this_single_window_only_not_inherited_by_sub_sessions');
     expect(String(contract.projectIdentityGovernance.pairSharedWhiteboard)).toContain('identityScope_pair');
     expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('historical_events_debug_facts_and_decision_rationale');
     expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('active_rules_always_injected');

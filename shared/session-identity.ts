@@ -403,3 +403,10 @@ export function upsertCollabTopologyBlock(
     changed: nextNormalized !== prevNormalized,
   };
 }
+
+/** Shared MCP parameter descriptions clarifying project vs session inheritance boundaries. */
+export const SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION =
+  'user:global; project:Brain+ALL sub-sessions+peers (repo only); pair:taskId; session:this window only (Brain role, not inherited).';
+
+export const SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION =
+  'session: true->children; omit/false->window only.';

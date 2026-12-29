@@ -1398,7 +1398,7 @@ async fn watchdog_tracked_cleanup_does_not_stall_ticks_or_run_after_early_exit()
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bridge_initial_negotiation_budget_caps_slow_launch_and_preserves_ice_restart() {
     struct DropTracker(Arc<AtomicBool>);
     impl Drop for DropTracker {
@@ -1496,7 +1496,7 @@ async fn bridge_initial_negotiation_budget_caps_slow_launch_and_preserves_ice_re
         true,
         true,
         Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
-        Duration::from_millis(300),
+        Duration::from_secs(5),
         Duration::from_millis(260),
         Duration::from_secs(60),
     );

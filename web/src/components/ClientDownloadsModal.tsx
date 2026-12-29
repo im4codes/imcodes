@@ -6,6 +6,7 @@ import {
   resolveClientDownloadUrls,
   type AndroidVariant,
 } from '../client-downloads.js';
+import { DesktopLinkShareActions } from './DesktopLinkShareActions.js';
 
 interface Props {
   open: boolean;
@@ -137,6 +138,13 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                   >
                     {t('client_downloads.pc_app_mac_universal')}
                   </a>
+                  <DesktopLinkShareActions
+                    url={urls.pcAppMac}
+                    shareTitle={t('client_downloads.share_title')}
+                    shareText={t('client_downloads.share_text')}
+                    copyTestId="copy-link-pc-app-mac"
+                    shareTestId="share-link-pc-app-mac"
+                  />
                 </div>
               </div>
 
@@ -158,6 +166,13 @@ export function ClientDownloadsModal({ open, onClose }: Props) {
                   >
                     {t('client_downloads.pc_app_win_setup')}
                   </a>
+                  <DesktopLinkShareActions
+                    url={urls.pcAppWin}
+                    shareTitle={t('client_downloads.share_title')}
+                    shareText={t('client_downloads.share_text')}
+                    copyTestId="copy-link-pc-app-win"
+                    shareTestId="share-link-pc-app-win"
+                  />
                 </div>
               </div>
             </div>

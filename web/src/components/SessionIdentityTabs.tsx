@@ -55,6 +55,7 @@ export function SessionIdentityTabs({
   scopes,
   pendingSessionIdentity,
   onPendingSessionIdentityChange,
+  onGuidedSetup,
   disabled = false,
 }: {
   serverId: string;
@@ -66,6 +67,7 @@ export function SessionIdentityTabs({
   scopes?: readonly SessionSettingIdentityScope[];
   pendingSessionIdentity?: string;
   onPendingSessionIdentityChange?: (content: string, sourceFile: string) => void;
+  onGuidedSetup?: () => void;
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
@@ -848,6 +850,17 @@ export function SessionIdentityTabs({
           onClick={() => { void save(); }}>
           {canPersist ? t('session.identityApply') : t('session.identitySaveAfterCreate')}
         </button>
+        {onGuidedSetup && activeScope !== SESSION_IDENTITY_SCOPES.PAIR && (
+          <button
+            type="button"
+            class="btn btn-secondary"
+            data-testid="identity-guided-setup-btn"
+            disabled={disabled || saving}
+            onClick={onGuidedSetup}
+          >
+            {t('chat_starter.identity_guided_button')}
+          </button>
+        )}
         <span class="session-settings-muted">{t('session.identityCharacterCount', {
           count: sessionIdentityContentLength(draft.content), limit: sessionIdentityMaxChars(activeScope),
         })}</span>

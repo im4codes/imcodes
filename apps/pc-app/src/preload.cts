@@ -72,6 +72,20 @@ const LOCAL_NODE_CHANNELS = {
   changed: 'imcodes:pc-local-node:changed',
 } as const;
 
+const LOCAL_AUTOMATION_CHANNELS = {
+  getState: '__IMCODES_SHARED_LOCAL_AUTOMATION_GET_STATE__',
+  updateConfig: '__IMCODES_SHARED_LOCAL_AUTOMATION_UPDATE_CONFIG__',
+  upsertRule: '__IMCODES_SHARED_LOCAL_AUTOMATION_UPSERT_RULE__',
+  deleteRule: '__IMCODES_SHARED_LOCAL_AUTOMATION_DELETE_RULE__',
+  refreshDevices: '__IMCODES_SHARED_LOCAL_AUTOMATION_REFRESH_DEVICES__',
+  setProximityUnlockEnabled: '__IMCODES_SHARED_LOCAL_AUTOMATION_SET_PROXIMITY_UNLOCK_ENABLED__',
+  getProximityPairQr: '__IMCODES_SHARED_LOCAL_AUTOMATION_GET_PROXIMITY_PAIR_QR__',
+  clearProximityPairSecret: '__IMCODES_SHARED_LOCAL_AUTOMATION_CLEAR_PROXIMITY_PAIR_SECRET__',
+  testAction: '__IMCODES_SHARED_LOCAL_AUTOMATION_TEST_ACTION__',
+  changed: '__IMCODES_SHARED_LOCAL_AUTOMATION_CHANGED__',
+  notifySession: '__IMCODES_SHARED_LOCAL_AUTOMATION_NOTIFY_SESSION__',
+} as const;
+
 const WEB_BUNDLE_CHANNELS = {
   getStatus: 'imcodes:pc-web-bundle:get-status',
   check: 'imcodes:pc-web-bundle:check',
@@ -428,6 +442,45 @@ if (isHttpContext) {
       ipcRenderer.invoke(RELAY_CHANNELS.cancelFetch, input),
   });
 
+  const localAutomationBridge = Object.freeze({
+    getState: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.getState),
+    updateConfig: (config: unknown) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.updateConfig, config),
+    upsertRule: (rule: unknown) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.upsertRule, rule),
+    deleteRule: (ruleId: string) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.deleteRule, ruleId),
+    refreshDevices: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.refreshDevices),
+    setProximityUnlockEnabled: (enabled: boolean) =>
+      ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled, Boolean(enabled)),
+    getProximityPairQr: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.getProximityPairQr),
+    clearProximityPairSecret: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret),
+    testAction: (actions: unknown[]) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.testAction, actions),
+    onChanged: (listener: (state: unknown) => void) => {
+      const wrapped = (_event: unknown, state: unknown) => {
+        try {
+          listener(state);
+        } catch {
+          // ignore listener errors
+        }
+      };
+      ipcRenderer.on(LOCAL_AUTOMATION_CHANNELS.changed, wrapped);
+      return () => {
+        ipcRenderer.removeListener(LOCAL_AUTOMATION_CHANNELS.changed, wrapped);
+      };
+    },
+    onNotifySession: (listener: (payload: unknown) => void) => {
+      const wrapped = (_event: unknown, payload: unknown) => {
+        try {
+          listener(payload);
+        } catch {
+          // ignore listener errors
+        }
+      };
+      ipcRenderer.on(LOCAL_AUTOMATION_CHANNELS.notifySession, wrapped);
+      return () => {
+        ipcRenderer.removeListener(LOCAL_AUTOMATION_CHANNELS.notifySession, wrapped);
+      };
+    },
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -445,6 +498,7 @@ if (isHttpContext) {
     auth: authBridge,
     localTunnel: localTunnelBridge,
     localNode: localNodeBridge,
+    localAutomation: localAutomationBridge,
     webBundle: webBundleBridge,
     deepLink: deepLinkBridge,
     shortcuts: shortcutsBridge,

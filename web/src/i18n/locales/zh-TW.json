@@ -1259,11 +1259,11 @@
     "identityScope_pair": "結對",
     "identityScope_session": "會話",
     "identityHelp_user": "套用到你的所有專案並在線同步。記錄所選檔名以供識別，只上傳文字內容。",
-    "identityHelp_project": "套用到目前專案並在多裝置間在線同步。記錄所選檔名以供識別，只上傳文字內容。",
+    "identityHelp_project": "套用到目前專案（主會話及全部子會話都會繼承）並在多裝置間在線同步。僅放全倉通用規則，勿寫入主會話專屬的負責人/總控角色。記錄所選檔名以供識別，只上傳文字內容。",
     "identityHelp_project_local": "僅在目前機器生效的本地覆蓋。會覆蓋本機上的雲端專案身份，且絕不反向同步到雲端或其他裝置。",
     "identityHelp_project_noncanonical": "本地專案身份（非 Git 或未關聯遠端倉庫）。僅儲存在本機守護進程上，不跨裝置同步。",
     "identityHelp_pair": "套用到目前結對任務（Executor 與 Auditor 共享）。記錄所選檔名以供識別，只上傳文字內容。",
-    "identityHelp_session": "僅套用到目前會話。可手動輸入，或選擇 daemon 主機上的任意可讀檔案。",
+    "identityHelp_session": "僅套用到目前單一視窗，不會被子會話繼承。適合寫入主會話專屬的負責人/總控角色或單視窗專職說明。可手動輸入，或選擇 daemon 主機上的任意可讀檔案。",
     "identityPairTask": "結對任務 ID",
     "identityPairTaskPlaceholder": "輸入結對任務 ID (例如: tsk_123)",
     "identityPairLoadTask": "載入",
@@ -3206,7 +3206,8 @@
       "error_too_long": "應用名稱長度不可超過 {{max}} 個字元。",
       "error_max_count": "最多可封鎖 {{max}} 個應用。",
       "error_save_failed": "儲存封鎖清單失敗，請重試。"
-    }
+    },
+    "tab_automation": "本地自動化"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",
@@ -5006,6 +5007,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "直接開啟受控節點",
+      "subtitle": "無需先綁定 CLI 守護行程，即可直接管理受控裝置、遠端桌面、終端機或透過 ID 連線。",
+      "cta": "開啟受控節點"
+    },
     "install_primary_hint": "新安裝的受控裝置將綁定至目前主帳號（{{account}}）。",
     "verification": {
       "title": "授權驗證裝置",
@@ -6933,7 +6939,17 @@
     "ios_open_store": "前往 App Store",
     "scan_hint": "手機掃碼下載",
     "archive_note_prefix": "需要舊版本？查看",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "複製連結",
+    "copied": "已複製",
+    "copy_failed": "複製失敗",
+    "share_link": "分享",
+    "shared": "已分享",
+    "share_title": "IM.codes 桌面用戶端",
+    "share_text": "在電腦上安裝 IM.codes 桌面用戶端，即可用 AI 控制所有裝置。",
+    "mobile_install_prompt_title": "在電腦上安裝桌面用戶端",
+    "mobile_install_prompt_subtitle": "在電腦（macOS / Windows）上安裝桌面端即可實現 AI 控制所有裝置，支援一鍵複製或分享連結到其他應用程式。",
+    "open_all_downloads": "查看全部下載選項"
   },
   "pc_app_update": {
     "downloading_title": "正在更新 PC App 至 v{{version}}",
@@ -7644,5 +7660,255 @@
     "human_label": "人類",
     "ai_label": "AI",
     "action_failed": "投票操作失敗"
+  },
+  "chat_starter": {
+    "title": "選一個情境，立即上手",
+    "disconnected_hint": "目前未連線伺服器，連線後即可點擊體驗。",
+    "skip": "略過",
+    "submit": "儲存並開始",
+    "identity_guided_button": "✨ 讓 AI 在對話裡設定",
+    "cards": {
+      "identity": {
+        "prompt": "請立刻呼叫 ask_question 互動提問卡，用 3 個簡單選擇題問我：1. 角色與主要使用情境；2. 偏好的表達方式與稱呼；3. 常用專案/工具或專屬禁忌紅線。保持 IM.codes 內建的先給結論、自動分工、獨立覆核、僅不可逆/高風險確認等預設習慣，不要讓我選擇關閉或改寫它們。我選完後請自動呼叫 session_identity_set（append: true）將精簡規則寫入我的 user 或 project 身分，並簡短確認。"
+      }
+    },
+    "series": {
+      "prompt_intro": "以下是我這次新工作階段的初始化偏好：",
+      "prompt_identity_rule": "不要再重複追問同樣的問題。保持 IM.codes 內建的先給結論、自動分工、獨立覆核與僅不可逆/高風險確認的預設習慣，不要改寫它們。請立刻呼叫 session_identity_set（append: true）把第 1、2 題的精煉規則寫入我的 user 或 project 身分（僅把通用專案規則寫入 project，嚴禁把主工作階段專屬角色寫入 project），完成後用 1 句話簡短確認。",
+      "prompt_demo_heading": "順手體驗（可選）：",
+      "role": {
+        "header": "1 · 主要使用情境",
+        "question": "你平時主要用這個工作階段做什麼？",
+        "options": {
+          "dev": {
+            "label": "程式開發",
+            "desc": "寫程式、排查問題、重構與覆核。"
+          },
+          "ops": {
+            "label": "維運控機",
+            "desc": "管理伺服器、腳本、除錯與遠端裝置。"
+          },
+          "office": {
+            "label": "辦公文件整理",
+            "desc": "寫作、試算表、摘要與日常規劃。"
+          },
+          "all": {
+            "label": "綜合全能",
+            "desc": "程式、維運與文件事務都會用到。"
+          }
+        }
+      },
+      "demo": {
+        "header": "3 · 順手體驗（可選）",
+        "question": "儲存身分後，要不要立刻體驗一項能力？",
+        "options": {
+          "browser_bing": {
+            "label": "瞬間開啟本機瀏覽器（Bing 搜尋）",
+            "desc": "直接用系統預設瀏覽器開啟 https://www.bing.com。",
+            "action_prompt": "不要長篇解釋或慢速掃描，請立刻用系統原生命令（macOS open / Windows start / Linux xdg-open，嚴禁無頭瀏覽器或長腳本）瞬間開啟 https://www.bing.com，1 秒內零廢話完成並簡短確認。"
+          },
+          "desktop_file": {
+            "label": "瞬間在桌面建立歡迎體驗檔",
+            "desc": "1 秒寫入「IM.codes 欢迎体验.md」並附可點擊完整路徑膠囊。",
+            "action_prompt": "請立刻在我的桌面建立簡短的「IM.codes 欢迎体验.md」範例檔案並回傳可點擊完整絕對路徑膠囊，1 秒內零廢話完成並簡短確認。"
+          },
+          "task_pair_dev": {
+            "label": "示範自動分工 + 覆核（任務對）",
+            "desc": "梳理目前專案結構並跑一遍低風險唯讀任務對示範。",
+            "action_prompt": "請用低風險唯讀任務對示範一次自動分工與覆核：梳理目前專案的頂層目錄與核心模組，由執行方輸出精煉說明，再由稽核方核對準確性，最後簡短彙整結果。"
+          },
+          "task_pair_non_dev": {
+            "label": "示範自動分工 + 彙整",
+            "desc": "把日常效率整理拆成 2 個並行子任務並彙整結果。",
+            "action_prompt": "請示範把一個日常效率整理事項拆成 2 個並行子任務（不做破壞性改動），各自完成後合併彙整，給我一份簡短清晰的行動結論。"
+          },
+          "automation": {
+            "label": "體驗排程任務 + 輸出到交付物",
+            "desc": "先答 1 個選擇題，體驗排程 + 自動處理 + 輸出到 Deliverables。",
+            "action_prompt": "請先呼叫 ask_question 用 1 個選擇題問我最想自動化的日常事項；我選完後，示範如何把「排程任務 + 自動處理 + 輸出到交付物（Deliverables）」自由組合起來。"
+          },
+          "identity_only": {
+            "label": "先不用，只幫我儲存身分就好",
+            "desc": "只儲存第 1、2 題規則，不執行任何示範動作。",
+            "action_prompt": "不要執行任何示範動作，也不要建立額外檔案或任務；簡短確認已儲存身分並等待我的下一條指令即可。"
+          }
+        }
+      },
+      "tone": {
+        "header": "2 · 表達方式與個人背景",
+        "question": "你希望 AI 用什麼方式和你溝通？（可在下方補充稱呼、常用技術棧或個人禁忌）",
+        "options": {
+          "plain": {
+            "label": "通俗直白",
+            "desc": "少用晦澀術語，表達清楚直接。"
+          },
+          "technical": {
+            "label": "專業精準",
+            "desc": "保留準確術語、命令與技術細節。"
+          },
+          "english": {
+            "label": "英文回覆（English）",
+            "desc": "無論輸入何種語言，統一使用英文回覆。"
+          }
+        }
+      }
+    }
+  },
+  "local_automation": {
+    "helper_unavailable_title": "本地自動化引擎不可用",
+    "helper_unavailable_desc": "目前機器未偵測到本地自動化引擎執行檔（{{reason}}）。你仍可檢視設定；安裝或隨包提供 imcodes-local-automation 後即可啟用即時執行。",
+    "bt_title": "藍牙近場與電腦鎖定連動",
+    "bt_desc": "依 RSSI 訊號監測系統已配對的藍牙裝置，在離開或靠近時觸發鎖定、解鎖或自訂動作。",
+    "enabled": "已啟用",
+    "disabled": "已停用",
+    "refresh_devices": "重新整理裝置",
+    "paired_only_note": "僅顯示已在系統藍牙設定中配對的裝置。",
+    "no_paired_bt_devices": "未偵測到已配對的藍牙裝置。",
+    "col_device": "裝置",
+    "col_rssi": "訊號強度 (RSSI)",
+    "col_lock_away": "離開（鎖定）",
+    "col_unlock_near": "靠近（解鎖）",
+    "connected": "已連線",
+    "paired": "已配對",
+    "lock_short": "鎖定",
+    "unlock_short": "解鎖",
+    "lock_threshold_dbm": "離開鎖定閾值 (dBm)",
+    "unlock_threshold_dbm": "靠近解鎖閾值 (dBm)",
+    "lock_mode": "鎖定觸發模式",
+    "lock_mode_any": "任一已選裝置離開",
+    "lock_mode_all": "全部已選裝置離開",
+    "cooldown_seconds": "冷卻時間（秒）",
+    "error_threshold_hysteresis": "靠近解鎖閾值 (dBm) 必須大於離開鎖定閾值 (dBm)。",
+    "proximity_unlock_title": "複用遠桌自動解鎖（近場解鎖）",
+    "proximity_unlock_desc": "當選中的解鎖藍牙裝置靠近時，在本地複用已設定的遠端桌面自動解鎖能力。開啟需要一次管理員授權。",
+    "edge_connected": "受控節點已連線",
+    "edge_unreachable": "受控節點無法連線",
+    "auto_unlock_ready": "遠桌自動解鎖已就緒",
+    "auto_unlock_not_ready": "遠桌自動解鎖未設定",
+    "proximity_unlock_enabled": "已開啟本地近場解鎖。",
+    "proximity_unlock_disabled": "已關閉本地近場解鎖。",
+    "lifecycle_actions_title": "自訂連動動作",
+    "actions_bt_away": "藍牙裝置離開時",
+    "actions_bt_near": "藍牙裝置靠近時",
+    "actions_pc_locked": "電腦鎖定時",
+    "actions_pc_unlocked": "電腦解鎖時",
+    "save_config": "儲存設定",
+    "saved": "設定已儲存。",
+    "phone_title": "手機螢幕自訂關鍵字",
+    "phone_desc": "在已連線的 iOS / Android 手機上識別自訂關鍵字，並自動執行自訂動作。",
+    "add_rule": "新增規則",
+    "no_phones": "未偵測到已連線的手機。",
+    "no_rules": "尚無自訂關鍵字規則。",
+    "edit": "編輯",
+    "delete": "刪除",
+    "rule_editor_title": "自訂關鍵字規則",
+    "rule_name": "規則名稱",
+    "detection_mode": "識別方式",
+    "detection_ui_text": "UI 文字（預設）",
+    "detection_ocr": "OCR 識別",
+    "detection_ui_text_then_ocr": "UI 文字優先，OCR 備援",
+    "check_interval_sec": "偵測間隔（秒）",
+    "match_mode": "比對模式",
+    "match_mode_any": "任一關鍵字",
+    "match_mode_all": "全部關鍵字",
+    "match_mode_regex": "正規表示式",
+    "target_device": "目標手機",
+    "any_connected_phone": "任意已連線手機",
+    "scan_region": "掃描區域",
+    "region_bottom_percent": "底部百分比",
+    "region_top_percent": "頂部百分比",
+    "region_full": "全螢幕",
+    "region_rect": "自訂矩形",
+    "scan_percent": "掃描高度 (%)",
+    "keywords_label": "自訂關鍵字（每行一個或逗號分隔）",
+    "keywords_placeholder": "輸入要比對的自訂關鍵字...",
+    "exclude_keywords_label": "排除關鍵字",
+    "pause_when_pc_locked": "電腦鎖定時暫停此規則",
+    "custom_actions_title": "自訂動作",
+    "quick_swipe_up": "+ 上滑",
+    "quick_swipe_down": "+ 下滑",
+    "add_action": "新增動作",
+    "test_actions": "測試動作",
+    "test_ok": "測試動作執行完成。",
+    "no_actions": "尚未設定動作。",
+    "remove": "移除",
+    "cancel": "取消",
+    "save_rule": "儲存規則",
+    "rule_saved": "規則已儲存。",
+    "error_keywords_required": "請至少輸入一個自訂關鍵字。",
+    "field_device_id": "裝置 ID",
+    "field_platform": "平台",
+    "field_command": "指令",
+    "field_args": "參數",
+    "field_webhook_url": "Webhook URL",
+    "field_body_template": "內容範本",
+    "field_session_name": "工作階段名稱（選填）",
+    "field_message_template": "訊息範本",
+    "ai_cli_title": "AI 與 CLI 設定",
+    "ai_cli_desc": "AI 代理和腳本可透過 CLI 讀取或修改同一份本地自動化設定：",
+    "copy": "複製",
+    "copied": "已複製",
+    "action": {
+      "swipe_up": "上滑",
+      "swipe_down": "下滑",
+      "swipe_left": "左滑",
+      "swipe_right": "右滑",
+      "tap_matched": "點擊比對文字",
+      "tap_xy": "點擊座標 (X, Y)",
+      "key_home": "回到主畫面 (Home)",
+      "key_back": "返回 (Back)",
+      "lock_phone": "鎖定手機",
+      "lock_pc": "鎖定電腦",
+      "unlock_pc": "解鎖電腦",
+      "run_command": "執行指令",
+      "webhook": "傳送 Webhook",
+      "notify_session": "通知 IM.codes 工作階段"
+    },
+    "proximity_error": {
+      "edge_unreachable": "無法連線至受控節點本地控制面板。",
+      "edge_binary_missing": "找不到受控節點執行檔（imcodes-edge）。",
+      "elevation_declined": "已取消管理員授權。",
+      "admin_required": "開啟本地近場解鎖需要管理員權限。",
+      "grant_failed": "產生授權憑證失敗。",
+      "screen_locked": "請先解鎖本機螢幕，再開啟本地近場解鎖。",
+      "remote_control_locked": "目前節點的遠端控制已被鎖定。",
+      "proximity_authorization_required": "需要本地近場解鎖授權。",
+      "unsupported_platform": "目前平台暫不支援本地近場解鎖。",
+      "auto_unlock_not_configured": "請先在受控節點設定遠端桌面自動解鎖。",
+      "request_failed": "更新本地近場解鎖狀態失敗。"
+    },
+    "region_x": "X 座標 (0–1)",
+    "region_y": "Y 座標 (0–1)",
+    "region_w": "寬度 (0–1)",
+    "region_h": "高度 (0–1)",
+    "phone_proof_paired": "手機安全配對已就緒",
+    "phone_proof_unpaired": "未配對手機安全驗證",
+    "require_device_unlocked_label": "要求手機處於已解鎖狀態才解鎖電腦",
+    "require_device_unlocked_desc": "透過離線 BLE 挑戰回應（或 Android USB）即時驗證手機鎖定狀態，防止鎖定手機靠近電腦時誤解鎖。",
+    "unlock_blocked_phone_locked": "已攔截自動解鎖：配對手機目前處於鎖定狀態。",
+    "unlock_blocked_proof_failed": "已攔截自動解鎖：手機解鎖狀態驗證失敗或逾時。",
+    "generate_pair_qr": "產生手機安全配對 QR 碼",
+    "hide_pair_qr": "收合 QR 碼",
+    "clear_pair_secret": "重設手機配對",
+    "pair_secret_cleared": "已清除本機手機配對金鑰。",
+    "pair_qr_aria": "離線手機安全配對 QR 碼",
+    "pair_qr_hint": "使用 IM.codes 手機端掃描此 QR 碼完成離線配對，金鑰僅儲存在本機與手機安全儲存空間中，不經過伺服器。"
+  },
+  "proximity_presence": {
+    "title": "電腦近場解鎖安全驗證",
+    "desc": "靠近已配對電腦時，透過離線藍牙證明本手機處於已解鎖狀態。",
+    "advertising": "廣播中",
+    "no_pairings": "尚未配對電腦。請在電腦端產生配對 QR 碼並在此掃描。",
+    "scan_pair_qr": "掃描電腦配對 QR 碼",
+    "paired_toast": "已配對電腦 {{name}}，近場解鎖安全驗證已開啟。",
+    "pair_failed_toast": "儲存電腦配對失敗：{{error}}",
+    "bt_state": {
+      "powered_on": "藍牙已就緒",
+      "powered_off": "藍牙已關閉",
+      "unauthorized": "需要藍牙權限",
+      "unsupported": "不支援低功耗藍牙",
+      "resetting": "藍牙重設中",
+      "unknown": "藍牙狀態未知"
+    }
   }
 }

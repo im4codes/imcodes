@@ -1259,11 +1259,11 @@
     "identityScope_pair": "Pair",
     "identityScope_session": "Session",
     "identityHelp_user": "Applied to every project and synchronized online. The selected file name is recorded for reference; only its text is uploaded.",
-    "identityHelp_project": "Applied to this project across devices and synchronized online. The selected file name is recorded for reference; only its text is uploaded.",
+    "identityHelp_project": "Applied to this project across devices (both the main session and all child sub-sessions) and synchronized online. Use for repo-wide shared rules only — not main-session-only lead or owner roles. The selected file name is recorded for reference; only its text is uploaded.",
     "identityHelp_project_local": "Local override for this machine only. Overrides the synced project identity on this device and never syncs to other machines.",
     "identityHelp_project_noncanonical": "Local project identity (non-Git or unlinked repository). Stored only on this machine's daemon and never synced to other devices.",
     "identityHelp_pair": "Applied to this task pair (shared between Executor and Auditor). The selected file name is recorded for reference; only its text is uploaded.",
-    "identityHelp_session": "Applied only to this session. You may type text or select any readable file on the daemon host.",
+    "identityHelp_session": "Applied ONLY to this single window and NOT inherited by child sub-sessions. Use for main-session-only lead/owner/coordinator roles or per-window specialization. You may type text or select any readable file on the daemon host.",
     "identityPairTask": "Task ID",
     "identityPairTaskPlaceholder": "Enter task pair ID (e.g. tsk_123)",
     "identityPairLoadTask": "Load",
@@ -3206,7 +3206,8 @@
       "error_too_long": "App name must be {{max}} characters or fewer.",
       "error_max_count": "You can block up to {{max}} apps.",
       "error_save_failed": "Failed to save blocklist. Please try again."
-    }
+    },
+    "tab_automation": "Automation"
   },
   "capabilities": {
     "eyebrow": "Portable AI capabilities",
@@ -5006,6 +5007,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "Open Controlled Nodes",
+      "subtitle": "Connect to remote desktops, terminals, and devices by ID without binding a CLI daemon first.",
+      "cta": "Open AI Desk"
+    },
     "install_primary_hint": "New installations bind to the current primary account ({{account}}).",
     "verification": {
       "title": "Verification machines",
@@ -6933,7 +6939,17 @@
     "ios_open_store": "Open App Store",
     "scan_hint": "Scan with your phone",
     "archive_note_prefix": "Need an older version? Browse",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "Copy link",
+    "copied": "Copied",
+    "copy_failed": "Copy failed",
+    "share_link": "Share",
+    "shared": "Shared",
+    "share_title": "IM.codes Desktop App",
+    "share_text": "Install the IM.codes Desktop App on your computer to enable AI control of all your devices.",
+    "mobile_install_prompt_title": "Install Desktop App on your computer",
+    "mobile_install_prompt_subtitle": "Install IM.codes on macOS or Windows to let AI control all your devices. Copy or share the link to your computer or another app.",
+    "open_all_downloads": "View all downloads"
   },
   "pc_app_update": {
     "downloading_title": "Updating PC App to v{{version}}",
@@ -7644,5 +7660,255 @@
     "human_label": "Owner",
     "ai_label": "AI",
     "action_failed": "Vote action failed"
+  },
+  "chat_starter": {
+    "title": "Start with one click",
+    "disconnected_hint": "Connect to the server to run starter actions.",
+    "skip": "Skip",
+    "submit": "Save & start",
+    "identity_guided_button": "✨ Set with AI in chat",
+    "cards": {
+      "identity": {
+        "prompt": "Use ask_question right away to ask me 3 quick multiple-choice questions (1. my role and main use cases, 2. my preferred communication tone and how to address me, 3. my common tools/projects or personal red lines). Keep IM.codes built-in defaults for conclusion-first updates, automatic task splitting, independent review, and confirming only irreversible/high-risk actions — do not ask me to toggle them. As soon as I answer, automatically call session_identity_set (append: true) to save the concise rules to my user or project identity and confirm briefly."
+      }
+    },
+    "series": {
+      "prompt_intro": "Here are my onboarding preferences for this session:",
+      "prompt_identity_rule": "Do not re-ask these questions. Keep IM.codes built-in defaults (conclusion first, auto-splitting, independent review, confirm only irreversible/high-risk actions) intact — do not override them. Immediately call session_identity_set (append: true) to save the concise rules from Q1 and Q2 into my user or project identity (keep only general project rules in project identity — never put main-session-only roles in project identity), then confirm in 1 short sentence.",
+      "prompt_demo_heading": "Optional first demo:",
+      "role": {
+        "header": "1 · Main scenario",
+        "question": "What will you mostly use this session for?",
+        "options": {
+          "dev": {
+            "label": "Coding & engineering",
+            "desc": "Features, debugging, reviews, and repo changes."
+          },
+          "ops": {
+            "label": "Ops & device control",
+            "desc": "Servers, scripts, troubleshooting, and remote machines."
+          },
+          "office": {
+            "label": "Docs & daily organization",
+            "desc": "Writing, spreadsheets, summaries, and planning."
+          },
+          "all": {
+            "label": "General mix",
+            "desc": "A bit of everything across work and devices."
+          }
+        }
+      },
+      "demo": {
+        "header": "3 · Quick try (optional)",
+        "question": "Want to try one capability right after saving?",
+        "options": {
+          "browser_bing": {
+            "label": "Open Bing in local browser",
+            "desc": "Launch https://www.bing.com instantly with your OS default browser.",
+            "action_prompt": "Immediately open https://www.bing.com using the native OS open command (macOS open / Windows start / Linux xdg-open — never a slow headless browser or long script). Finish in under 1 second with zero fluff and confirm briefly."
+          },
+          "desktop_file": {
+            "label": "Create welcome file on Desktop",
+            "desc": "Write a short \"IM.codes 欢迎体验.md\" file and return a clickable link.",
+            "action_prompt": "Immediately create a short \"IM.codes 欢迎体验.md\" welcome file on my Desktop and return a clickable full absolute path capsule. Finish in under 1 second with zero fluff and confirm briefly."
+          },
+          "task_pair_dev": {
+            "label": "Demo auto-split + review (task pair)",
+            "desc": "Map this project structure with a safe read-only split-and-review demo.",
+            "action_prompt": "Demonstrate automatic task splitting and review with a low-risk read-only task pair: map this project top-level structure, have one worker draft a concise overview, have an auditor verify accuracy, and summarize briefly."
+          },
+          "task_pair_non_dev": {
+            "label": "Demo auto-split + summary",
+            "desc": "Split a daily organization task into 2 parallel sub-tasks and merge results.",
+            "action_prompt": "Demonstrate splitting a daily productivity cleanup task into 2 parallel sub-tasks (no destructive changes), summarize both results side by side, and give me a short actionable takeaway."
+          },
+          "automation": {
+            "label": "Try schedules & Deliverables",
+            "desc": "Wire a scheduled run that saves finished outputs straight to Deliverables.",
+            "action_prompt": "Call ask_question with 1 short multiple-choice question asking which routine task I most want to automate. After I choose, demonstrate how to combine a scheduled task + automatic execution + saving finished outputs straight into Deliverables."
+          },
+          "identity_only": {
+            "label": "Skip demo, just save identity",
+            "desc": "Save Q1 and Q2 only and stay ready for my first message.",
+            "action_prompt": "Do not run any demo action or create extra files/tasks. Just confirm my saved identity briefly and wait for my next request."
+          }
+        }
+      },
+      "tone": {
+        "header": "2 · Tone & background",
+        "question": "How should AI communicate with you? (Optional: add your name, stack, or red lines below.)",
+        "options": {
+          "plain": {
+            "label": "Plain & simple",
+            "desc": "Clear everyday wording with minimal jargon."
+          },
+          "technical": {
+            "label": "Technical & precise",
+            "desc": "Keep exact terms, commands, and implementation details."
+          },
+          "english": {
+            "label": "Reply in English",
+            "desc": "Respond in English regardless of input language."
+          }
+        }
+      }
+    }
+  },
+  "local_automation": {
+    "helper_unavailable_title": "Local automation engine unavailable",
+    "helper_unavailable_desc": "The local automation helper binary is not available on this machine ({{reason}}). You can still review settings; install or bundle imcodes-local-automation to enable live execution.",
+    "bt_title": "Bluetooth Proximity & PC Lock Linkage",
+    "bt_desc": "Monitor already-paired Bluetooth devices by RSSI to trigger lock/unlock or custom actions when leaving or returning.",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "refresh_devices": "Refresh devices",
+    "paired_only_note": "Only Bluetooth devices already paired in your system settings are shown.",
+    "no_paired_bt_devices": "No paired Bluetooth devices found.",
+    "col_device": "Device",
+    "col_rssi": "Signal (RSSI)",
+    "col_lock_away": "Away (Lock)",
+    "col_unlock_near": "Near (Unlock)",
+    "connected": "Connected",
+    "paired": "Paired",
+    "lock_short": "Lock",
+    "unlock_short": "Unlock",
+    "lock_threshold_dbm": "Lock threshold (dBm)",
+    "unlock_threshold_dbm": "Unlock threshold (dBm)",
+    "lock_mode": "Lock trigger mode",
+    "lock_mode_any": "Any selected away device",
+    "lock_mode_all": "All selected away devices",
+    "cooldown_seconds": "Cooldown (seconds)",
+    "error_threshold_hysteresis": "Unlock threshold (dBm) must be greater than lock threshold (dBm).",
+    "proximity_unlock_title": "Remote Desktop Auto-Unlock for Proximity",
+    "proximity_unlock_desc": "Reuse your configured Remote Desktop auto-unlock locally when your selected unlock Bluetooth device returns. Enabling requires one-time administrator approval.",
+    "edge_connected": "Controlled node connected",
+    "edge_unreachable": "Controlled node unreachable",
+    "auto_unlock_ready": "Auto-unlock ready",
+    "auto_unlock_not_ready": "Auto-unlock not configured",
+    "proximity_unlock_enabled": "Local proximity unlock enabled.",
+    "proximity_unlock_disabled": "Local proximity unlock disabled.",
+    "lifecycle_actions_title": "Custom lifecycle actions",
+    "actions_bt_away": "When Bluetooth moves away",
+    "actions_bt_near": "When Bluetooth comes near",
+    "actions_pc_locked": "When PC locks",
+    "actions_pc_unlocked": "When PC unlocks",
+    "save_config": "Save settings",
+    "saved": "Settings saved.",
+    "phone_title": "Phone Screen Custom Keywords",
+    "phone_desc": "Detect custom keywords on connected iOS/Android phones and run custom actions automatically.",
+    "add_rule": "Add rule",
+    "no_phones": "No connected phones detected.",
+    "no_rules": "No custom keyword rules yet.",
+    "edit": "Edit",
+    "delete": "Delete",
+    "rule_editor_title": "Custom keyword rule",
+    "rule_name": "Rule name",
+    "detection_mode": "Detection mode",
+    "detection_ui_text": "UI text (default)",
+    "detection_ocr": "OCR",
+    "detection_ui_text_then_ocr": "UI text then OCR",
+    "check_interval_sec": "Check interval (seconds)",
+    "match_mode": "Match mode",
+    "match_mode_any": "Any keyword",
+    "match_mode_all": "All keywords",
+    "match_mode_regex": "Regular expression",
+    "target_device": "Target phone",
+    "any_connected_phone": "Any connected phone",
+    "scan_region": "Scan region",
+    "region_bottom_percent": "Bottom percentage",
+    "region_top_percent": "Top percentage",
+    "region_full": "Full screen",
+    "region_rect": "Custom rectangle",
+    "scan_percent": "Scan height (%)",
+    "keywords_label": "Custom keywords (one per line or comma-separated)",
+    "keywords_placeholder": "Enter custom keywords to match...",
+    "exclude_keywords_label": "Exclude keywords",
+    "pause_when_pc_locked": "Pause this rule when PC is locked",
+    "custom_actions_title": "Custom actions",
+    "quick_swipe_up": "+ Swipe up",
+    "quick_swipe_down": "+ Swipe down",
+    "add_action": "Add action",
+    "test_actions": "Test actions",
+    "test_ok": "Test actions completed.",
+    "no_actions": "No actions configured.",
+    "remove": "Remove",
+    "cancel": "Cancel",
+    "save_rule": "Save rule",
+    "rule_saved": "Rule saved.",
+    "error_keywords_required": "Enter at least one custom keyword.",
+    "field_device_id": "Device ID",
+    "field_platform": "Platform",
+    "field_command": "Command",
+    "field_args": "Arguments",
+    "field_webhook_url": "Webhook URL",
+    "field_body_template": "Body template",
+    "field_session_name": "Session name (optional)",
+    "field_message_template": "Message template",
+    "ai_cli_title": "AI & CLI Configuration",
+    "ai_cli_desc": "AI agents and scripts can inspect and update the same local automation configuration via the CLI:",
+    "copy": "Copy",
+    "copied": "Copied",
+    "action": {
+      "swipe_up": "Swipe up",
+      "swipe_down": "Swipe down",
+      "swipe_left": "Swipe left",
+      "swipe_right": "Swipe right",
+      "tap_matched": "Tap matched text",
+      "tap_xy": "Tap coordinates (X, Y)",
+      "key_home": "Home button",
+      "key_back": "Back button",
+      "lock_phone": "Lock phone",
+      "lock_pc": "Lock PC",
+      "unlock_pc": "Unlock PC",
+      "run_command": "Run command",
+      "webhook": "Send webhook",
+      "notify_session": "Notify IM.codes session"
+    },
+    "proximity_error": {
+      "edge_unreachable": "Controlled node local panel is unreachable.",
+      "edge_binary_missing": "Controlled node binary (imcodes-edge) was not found.",
+      "elevation_declined": "Administrator approval was cancelled.",
+      "admin_required": "Administrator permission is required to enable local proximity unlock.",
+      "grant_failed": "Failed to create authorization grant.",
+      "screen_locked": "Unlock this computer before enabling local proximity unlock.",
+      "remote_control_locked": "Remote control is currently locked on this node.",
+      "proximity_authorization_required": "Local proximity unlock authorization is required.",
+      "unsupported_platform": "Local proximity unlock is not supported on this platform.",
+      "auto_unlock_not_configured": "Configure Remote Desktop auto-unlock on the controlled node first.",
+      "request_failed": "Failed to update local proximity unlock state."
+    },
+    "region_x": "X (0–1)",
+    "region_y": "Y (0–1)",
+    "region_w": "Width (0–1)",
+    "region_h": "Height (0–1)",
+    "phone_proof_paired": "Phone proof paired",
+    "phone_proof_unpaired": "Phone proof not paired",
+    "require_device_unlocked_label": "Require phone to be unlocked before unlocking PC",
+    "require_device_unlocked_desc": "Uses offline BLE challenge-response (or USB on Android) so a locked phone near your computer will never unlock it.",
+    "unlock_blocked_phone_locked": "Auto-unlock blocked because the paired phone is currently locked.",
+    "unlock_blocked_proof_failed": "Auto-unlock blocked because unlocked-state verification failed or timed out.",
+    "generate_pair_qr": "Generate phone pairing QR",
+    "hide_pair_qr": "Hide QR",
+    "clear_pair_secret": "Reset phone pairing",
+    "pair_secret_cleared": "Phone pairing secret cleared.",
+    "pair_qr_aria": "Offline phone pairing QR code",
+    "pair_qr_hint": "Scan this QR code in the IM.codes mobile app to pair this computer offline. No secret is sent to any server."
+  },
+  "proximity_presence": {
+    "title": "PC Proximity Unlock Verification",
+    "desc": "Prove your phone is unlocked over offline Bluetooth LE when unlocking a paired computer nearby.",
+    "advertising": "Advertising",
+    "no_pairings": "No paired computers yet. Generate a pairing QR code on your computer and scan it here.",
+    "scan_pair_qr": "Scan PC pairing QR",
+    "paired_toast": "Paired {{name}} for unlocked-state verification.",
+    "pair_failed_toast": "Failed to save PC pairing: {{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth ready",
+      "powered_off": "Bluetooth off",
+      "unauthorized": "Bluetooth permission required",
+      "unsupported": "Bluetooth LE unsupported",
+      "resetting": "Bluetooth resetting",
+      "unknown": "Bluetooth unknown"
+    }
   }
 }

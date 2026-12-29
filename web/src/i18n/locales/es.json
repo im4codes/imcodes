@@ -1259,11 +1259,11 @@
     "identityScope_pair": "Pareja",
     "identityScope_session": "Sesión",
     "identityHelp_user": "Se aplica a todos tus proyectos y se sincroniza en línea. Solo se sube el texto.",
-    "identityHelp_project": "Se aplica a este proyecto en todos los dispositivos y se sincroniza en línea. Solo se sube el texto.",
+    "identityHelp_project": "Se aplica a este proyecto en todos los dispositivos (tanto la sesión principal como todas las subsesiones hijas) y se sincroniza en línea. Úsalo solo para reglas compartidas del repositorio, no para roles exclusivos de la sesión principal. Solo se sube el texto.",
     "identityHelp_project_local": "Anulación local solo para esta máquina. Reemplaza la identidad sincronizada del proyecto en este dispositivo y nunca se sincroniza con otras máquinas.",
     "identityHelp_project_noncanonical": "Identidad de proyecto local (sin Git o sin repositorio vinculado). Se guarda solo en el daemon de esta máquina y nunca se sincroniza con otros dispositivos.",
     "identityHelp_pair": "Se aplica a esta tarea en pareja (compartida entre Executor y Auditor). Solo se sube el texto.",
-    "identityHelp_session": "Se aplica solo a esta sesión. Escribe texto o elige cualquier archivo legible del host daemon.",
+    "identityHelp_session": "Se aplica SOLO a esta ventana y NO lo heredan las subsesiones hijas. Úsalo para roles exclusivos de liderazgo/coordinación de la sesión principal o especialización por ventana. Escribe texto o elige cualquier archivo legible del host daemon.",
     "identityPairTask": "ID de tarea",
     "identityPairTaskPlaceholder": "Introduce el ID de la tarea en pareja",
     "identityPairLoadTask": "Cargar",
@@ -3206,7 +3206,8 @@
       "error_too_long": "El nombre no puede superar {{max}} caracteres.",
       "error_max_count": "Puedes bloquear hasta {{max}} apps.",
       "error_save_failed": "No se pudo guardar la lista. Inténtalo de nuevo."
-    }
+    },
+    "tab_automation": "Automatización"
   },
   "capabilities": {
     "eyebrow": "Capacidades de IA portátiles",
@@ -5006,6 +5007,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "Abrir nodos controlados",
+      "subtitle": "Accede a escritorios remotos, terminales y dispositivos por ID sin vincular primero un daemon CLI.",
+      "cta": "Abrir AI Desk"
+    },
     "install_primary_hint": "Las nuevas instalaciones se vinculan a la cuenta principal actual ({{account}}).",
     "verification": {
       "title": "Máquinas de verificación",
@@ -6933,7 +6939,17 @@
     "ios_open_store": "Abrir App Store",
     "scan_hint": "Escanea con tu móvil",
     "archive_note_prefix": "¿Buscas una versión anterior? Visita",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "Copiar enlace",
+    "copied": "Copiado",
+    "copy_failed": "Error al copiar",
+    "share_link": "Compartir",
+    "shared": "Compartido",
+    "share_title": "App de escritorio IM.codes",
+    "share_text": "Instala la app de escritorio IM.codes en tu ordenador para permitir que la IA controle todos tus dispositivos.",
+    "mobile_install_prompt_title": "Instala la app de escritorio en tu ordenador",
+    "mobile_install_prompt_subtitle": "Instala IM.codes en macOS o Windows para que la IA controle todos tus dispositivos. Copia o comparte el enlace con otra aplicación.",
+    "open_all_downloads": "Ver todas las descargas"
   },
   "pc_app_update": {
     "downloading_title": "Actualizando PC App a v{{version}}",
@@ -7644,5 +7660,255 @@
     "human_label": "Propietario",
     "ai_label": "IA",
     "action_failed": "No se pudo completar la votación"
+  },
+  "chat_starter": {
+    "title": "Empieza con un clic",
+    "disconnected_hint": "Conéctate al servidor para probar estas acciones.",
+    "skip": "Omitir",
+    "submit": "Guardar y empezar",
+    "identity_guided_button": "✨ Configurar con IA en el chat",
+    "cards": {
+      "identity": {
+        "prompt": "Llama inmediatamente a ask_question para hacerme 3 preguntas rápidas de opción múltiple (1. mi rol y escenarios principales, 2. mi tono de comunicación y cómo dirigirse a mí, 3. mis herramientas/proyectos frecuentes o límites personales). Mantén los valores integrados de IM.codes (conclusión primero, división automática, revisión independiente y confirmar solo acciones irreversibles o de alto riesgo); no me pidas cambiarlos. Al responder, llama automáticamente a session_identity_set (append: true) para guardar reglas concisas en mi identidad user o project y confirma brevemente."
+      }
+    },
+    "series": {
+      "prompt_intro": "Estas son mis preferencias iniciales para esta sesión:",
+      "prompt_identity_rule": "No vuelvas a hacer estas preguntas. Mantén los valores integrados de IM.codes (conclusión primero, división automática, revisión independiente y confirmar solo acciones irreversibles o de alto riesgo); no los sobrescribas. Llama de inmediato a session_identity_set (append: true) para guardar las reglas concisas de las preguntas 1 y 2 en mi identidad user o project (guarda en project solo reglas generales del proyecto, nunca roles exclusivos de la sesión principal) y confirma en 1 frase breve.",
+      "prompt_demo_heading": "Primera demostración opcional:",
+      "role": {
+        "header": "1 · Escenario principal",
+        "question": "¿Para qué usarás principalmente esta sesión?",
+        "options": {
+          "dev": {
+            "label": "Programación e ingeniería",
+            "desc": "Funciones, depuración, revisiones y cambios en repositorios."
+          },
+          "ops": {
+            "label": "Operaciones y control",
+            "desc": "Servidores, scripts, diagnóstico y equipos remotos."
+          },
+          "office": {
+            "label": "Documentos y organización",
+            "desc": "Redacción, hojas de cálculo, resúmenes y planificación."
+          },
+          "all": {
+            "label": "Uso mixto general",
+            "desc": "Un poco de todo entre código, equipos y documentos."
+          }
+        }
+      },
+      "demo": {
+        "header": "3 · Prueba rápida (opcional)",
+        "question": "¿Quieres probar una función justo después de guardar?",
+        "options": {
+          "browser_bing": {
+            "label": "Abrir Bing en el navegador local",
+            "desc": "Abre https://www.bing.com al instante con el navegador del sistema.",
+            "action_prompt": "Abre de inmediato https://www.bing.com con el comando nativo del sistema (macOS open / Windows start / Linux xdg-open; nunca un navegador headless lento ni scripts largos). Hazlo en menos de 1 segundo sin rodeos y confirma brevemente."
+          },
+          "desktop_file": {
+            "label": "Crear archivo de bienvenida en Escritorio",
+            "desc": "Crea un breve \"IM.codes 欢迎体验.md\" y devuelve su enlace clicable.",
+            "action_prompt": "Crea de inmediato un breve archivo \"IM.codes 欢迎体验.md\" en mi Escritorio y devuelve una cápsula clicable con la ruta absoluta completa. Hazlo en menos de 1 segundo y confirma brevemente."
+          },
+          "task_pair_dev": {
+            "label": "Demostrar división + revisión (par)",
+            "desc": "Mapea la estructura del proyecto con una demo de solo lectura.",
+            "action_prompt": "Demuestra división y revisión automática con un par de tareas de solo lectura de bajo riesgo: mapea la estructura superior del proyecto, redacta un resumen breve, revísalo y sintetiza el resultado."
+          },
+          "task_pair_non_dev": {
+            "label": "Demostrar división + resumen",
+            "desc": "Divide una tarea diaria en 2 subtareas paralelas y une el resultado.",
+            "action_prompt": "Demuestra dividir una tarea diaria de organización en 2 subtareas paralelas (sin cambios destructivos), resume ambos resultados lado a lado y dame una conclusión práctica breve."
+          },
+          "automation": {
+            "label": "Probar horarios y Deliverables",
+            "desc": "Configura una tarea programada que guarde directo en Deliverables.",
+            "action_prompt": "Llama a ask_question con 1 pregunta breve preguntando qué tarea rutinaria quiero automatizar. Al elegir, demuestra cómo combinar tarea programada + ejecución automática + guardado en Deliverables."
+          },
+          "identity_only": {
+            "label": "Omitir demo, solo guardar identidad",
+            "desc": "Guarda solo las preguntas 1 y 2 sin ejecutar demostraciones.",
+            "action_prompt": "No ejecutes ninguna demostración ni crees archivos o tareas extra. Confirma brevemente mi identidad guardada y espera mi siguiente mensaje."
+          }
+        }
+      },
+      "tone": {
+        "header": "2 · Tono y contexto personal",
+        "question": "¿Cómo prefieres que se exprese la IA? (Opcional: añade tu nombre, stack o límites abajo.)",
+        "options": {
+          "plain": {
+            "label": "Claro y sencillo",
+            "desc": "Lenguaje cotidiano y directo, con mínima jerga."
+          },
+          "technical": {
+            "label": "Técnico y preciso",
+            "desc": "Mantener términos exactos, comandos y detalles técnicos."
+          },
+          "english": {
+            "label": "Responder en inglés",
+            "desc": "Responder siempre en inglés sin importar el idioma de entrada."
+          }
+        }
+      }
+    }
+  },
+  "local_automation": {
+    "helper_unavailable_title": "Motor de automatización local no disponible",
+    "helper_unavailable_desc": "El ejecutable de automatización local no está disponible en este equipo ({{reason}}). Puedes revisar los ajustes; instala o incluye imcodes-local-automation para habilitar la ejecución.",
+    "bt_title": "Proximidad Bluetooth y bloqueo del PC",
+    "bt_desc": "Supervisa dispositivos Bluetooth ya emparejados por RSSI para activar bloqueo, desbloqueo o acciones personalizadas al alejarte o acercarte.",
+    "enabled": "Activado",
+    "disabled": "Desactivado",
+    "refresh_devices": "Actualizar dispositivos",
+    "paired_only_note": "Solo se muestran dispositivos Bluetooth ya emparejados en el sistema.",
+    "no_paired_bt_devices": "No se encontraron dispositivos Bluetooth emparejados.",
+    "col_device": "Dispositivo",
+    "col_rssi": "Señal (RSSI)",
+    "col_lock_away": "Alejar (Bloquear)",
+    "col_unlock_near": "Acercar (Desbloquear)",
+    "connected": "Conectado",
+    "paired": "Emparejado",
+    "lock_short": "Bloquear",
+    "unlock_short": "Desbloquear",
+    "lock_threshold_dbm": "Umbral de bloqueo (dBm)",
+    "unlock_threshold_dbm": "Umbral de desbloqueo (dBm)",
+    "lock_mode": "Modo de bloqueo",
+    "lock_mode_any": "Cualquier dispositivo seleccionado",
+    "lock_mode_all": "Todos los dispositivos seleccionados",
+    "cooldown_seconds": "Espera (segundos)",
+    "error_threshold_hysteresis": "El umbral de desbloqueo (dBm) debe ser mayor que el umbral de bloqueo (dBm).",
+    "proximity_unlock_title": "Desbloqueo automático de escritorio remoto por proximidad",
+    "proximity_unlock_desc": "Reutiliza localmente el desbloqueo automático de escritorio remoto cuando regresa tu dispositivo Bluetooth seleccionado. Requiere aprobación única de administrador.",
+    "edge_connected": "Nodo controlado conectado",
+    "edge_unreachable": "Nodo controlado inaccesible",
+    "auto_unlock_ready": "Desbloqueo automático listo",
+    "auto_unlock_not_ready": "Desbloqueo automático no configurado",
+    "proximity_unlock_enabled": "Desbloqueo por proximidad local activado.",
+    "proximity_unlock_disabled": "Desbloqueo por proximidad local desactivado.",
+    "lifecycle_actions_title": "Acciones personalizadas de ciclo de vida",
+    "actions_bt_away": "Al alejarse Bluetooth",
+    "actions_bt_near": "Al acercarse Bluetooth",
+    "actions_pc_locked": "Al bloquearse el PC",
+    "actions_pc_unlocked": "Al desbloquearse el PC",
+    "save_config": "Guardar ajustes",
+    "saved": "Ajustes guardados.",
+    "phone_title": "Palabras clave personalizadas en pantalla móvil",
+    "phone_desc": "Detecta palabras clave personalizadas en teléfonos iOS/Android conectados y ejecuta acciones personalizadas.",
+    "add_rule": "Añadir regla",
+    "no_phones": "No hay teléfonos conectados.",
+    "no_rules": "Aún no hay reglas personalizadas.",
+    "edit": "Editar",
+    "delete": "Eliminar",
+    "rule_editor_title": "Regla de palabras clave personalizadas",
+    "rule_name": "Nombre de la regla",
+    "detection_mode": "Modo de detección",
+    "detection_ui_text": "Texto de UI (predeterminado)",
+    "detection_ocr": "OCR",
+    "detection_ui_text_then_ocr": "Texto de UI y luego OCR",
+    "check_interval_sec": "Intervalo de comprobación (segundos)",
+    "match_mode": "Modo de coincidencia",
+    "match_mode_any": "Cualquier palabra clave",
+    "match_mode_all": "Todas las palabras clave",
+    "match_mode_regex": "Expresión regular",
+    "target_device": "Teléfono destino",
+    "any_connected_phone": "Cualquier teléfono conectado",
+    "scan_region": "Región de escaneo",
+    "region_bottom_percent": "Porcentaje inferior",
+    "region_top_percent": "Porcentaje superior",
+    "region_full": "Pantalla completa",
+    "region_rect": "Rectángulo personalizado",
+    "scan_percent": "Altura de escaneo (%)",
+    "keywords_label": "Palabras clave personalizadas (una por línea o separadas por coma)",
+    "keywords_placeholder": "Introduce palabras clave personalizadas...",
+    "exclude_keywords_label": "Palabras clave excluidas",
+    "pause_when_pc_locked": "Pausar esta regla cuando el PC esté bloqueado",
+    "custom_actions_title": "Acciones personalizadas",
+    "quick_swipe_up": "+ Deslizar arriba",
+    "quick_swipe_down": "+ Deslizar abajo",
+    "add_action": "Añadir acción",
+    "test_actions": "Probar acciones",
+    "test_ok": "Acciones de prueba ejecutadas.",
+    "no_actions": "No hay acciones configuradas.",
+    "remove": "Quitar",
+    "cancel": "Cancelar",
+    "save_rule": "Guardar regla",
+    "rule_saved": "Regla guardada.",
+    "error_keywords_required": "Introduce al menos una palabra clave personalizada.",
+    "field_device_id": "ID del dispositivo",
+    "field_platform": "Plataforma",
+    "field_command": "Comando",
+    "field_args": "Argumentos",
+    "field_webhook_url": "URL de Webhook",
+    "field_body_template": "Plantilla de cuerpo",
+    "field_session_name": "Nombre de sesión (opcional)",
+    "field_message_template": "Plantilla de mensaje",
+    "ai_cli_title": "Configuración de IA y CLI",
+    "ai_cli_desc": "Los agentes de IA y scripts pueden consultar y editar la misma configuración mediante la CLI:",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "action": {
+      "swipe_up": "Deslizar arriba",
+      "swipe_down": "Deslizar abajo",
+      "swipe_left": "Deslizar izquierda",
+      "swipe_right": "Deslizar derecha",
+      "tap_matched": "Tocar texto coincidente",
+      "tap_xy": "Tocar coordenadas (X, Y)",
+      "key_home": "Botón inicio",
+      "key_back": "Botón atrás",
+      "lock_phone": "Bloquear teléfono",
+      "lock_pc": "Bloquear PC",
+      "unlock_pc": "Desbloquear PC",
+      "run_command": "Ejecutar comando",
+      "webhook": "Enviar webhook",
+      "notify_session": "Notificar sesión IM.codes"
+    },
+    "proximity_error": {
+      "edge_unreachable": "No se puede acceder al panel local del nodo controlado.",
+      "edge_binary_missing": "No se encontró el binario imcodes-edge.",
+      "elevation_declined": "Se canceló la aprobación de administrador.",
+      "admin_required": "Se requiere permiso de administrador para activar el desbloqueo local por proximidad.",
+      "grant_failed": "No se pudo generar la credencial de autorización.",
+      "screen_locked": "Desbloquea este equipo antes de activar el desbloqueo local por proximidad.",
+      "remote_control_locked": "El control remoto está bloqueado en este nodo.",
+      "proximity_authorization_required": "Se requiere autorización de desbloqueo local por proximidad.",
+      "unsupported_platform": "El desbloqueo local por proximidad no es compatible con esta plataforma.",
+      "auto_unlock_not_configured": "Configura primero el desbloqueo automático de escritorio remoto en el nodo controlado.",
+      "request_failed": "No se pudo actualizar el estado de desbloqueo por proximidad."
+    },
+    "region_x": "X (0–1)",
+    "region_y": "Y (0–1)",
+    "region_w": "Ancho (0–1)",
+    "region_h": "Alto (0–1)",
+    "phone_proof_paired": "Verificación móvil vinculada",
+    "phone_proof_unpaired": "Verificación móvil sin vincular",
+    "require_device_unlocked_label": "Exigir teléfono desbloqueado antes de desbloquear el PC",
+    "require_device_unlocked_desc": "Usa reto-respuesta BLE sin conexión (o USB en Android) para evitar que un teléfono bloqueado desbloquee el equipo.",
+    "unlock_blocked_phone_locked": "Desbloqueo automático bloqueado: el teléfono vinculado está bloqueado.",
+    "unlock_blocked_proof_failed": "Desbloqueo automático bloqueado: la verificación de desbloqueo falló o agotó el tiempo.",
+    "generate_pair_qr": "Generar QR de vinculación",
+    "hide_pair_qr": "Ocultar QR",
+    "clear_pair_secret": "Restablecer vinculación",
+    "pair_secret_cleared": "Clave de vinculación eliminada.",
+    "pair_qr_aria": "Código QR de vinculación sin conexión",
+    "pair_qr_hint": "Escanea este QR en la app móvil de IM.codes para vincular sin conexión. La clave nunca se sube al servidor."
+  },
+  "proximity_presence": {
+    "title": "Verificación de desbloqueo cercano",
+    "desc": "Demuestra por Bluetooth LE sin conexión que el teléfono está desbloqueado al acercarte al PC.",
+    "advertising": "Anunciando",
+    "no_pairings": "Aún no hay equipos vinculados. Genera un QR en tu PC y escanéalo aquí.",
+    "scan_pair_qr": "Escanear QR del PC",
+    "paired_toast": "Se vinculó {{name}} para verificar el estado de desbloqueo.",
+    "pair_failed_toast": "No se pudo guardar la vinculación: {{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth listo",
+      "powered_off": "Bluetooth apagado",
+      "unauthorized": "Permiso de Bluetooth necesario",
+      "unsupported": "Bluetooth LE no compatible",
+      "resetting": "Reiniciando Bluetooth",
+      "unknown": "Bluetooth desconocido"
+    }
   }
 }

@@ -583,6 +583,31 @@ export function createPcAppLocalNodeController(
     }
   };
 
+  const triggerMacosOnboarding = async (): Promise<void> => {
+    if (platform !== 'darwin' || env.IMCODES_HOME?.trim()) return;
+    try {
+      if (deps.openMacosPermissionOnboarding) {
+        await deps.openMacosPermissionOnboarding();
+        return;
+      }
+      if (deps.runCommand || process.platform !== 'darwin') return;
+      const stateDir = path.join(env.HOME?.trim() || os.homedir(), '.imcodes');
+      const pendingMarker = path.join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
+      const appPath = MACOS_AIDESK_APP_CANDIDATES.find((candidate) => existsSync(candidate));
+      if (appPath) {
+        await rm(pendingMarker, { force: true }).catch(() => {});
+        const child = spawn('/usr/bin/open', ['-a', appPath], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
+        return;
+      }
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(pendingMarker, `${Date.now()}\n`, { mode: 0o600 });
+    } catch {
+      // Best-effort post-install permission onboarding; never fail install or claim.
+    }
+  };
+
   const executeZeroElevationClaim = async (
     initiatedOrigin: string,
     initiatedEpoch: number,
@@ -852,6 +877,7 @@ export function createPcAppLocalNodeController(
     }
     recordAutoState('claimed');
     notifyChanged();
+    await triggerMacosOnboarding();
     return { outcome: 'claimed', nodeId: identity.nodeId };
   };
 
@@ -1176,31 +1202,6 @@ export function createPcAppLocalNodeController(
       if (!isSameTrustedContext()) {
         return { ok: false, errorCode: 'untrusted_origin' };
       }
-
-      const triggerMacosOnboarding = async (): Promise<void> => {
-        if (platform !== 'darwin' || env.IMCODES_HOME?.trim()) return;
-        try {
-          if (deps.openMacosPermissionOnboarding) {
-            await deps.openMacosPermissionOnboarding();
-            return;
-          }
-          if (deps.runCommand || process.platform !== 'darwin') return;
-          const stateDir = path.join(env.HOME?.trim() || os.homedir(), '.imcodes');
-          const pendingMarker = path.join(stateDir, MACOS_PERMISSION_ONBOARDING_PENDING_FILE);
-          const appPath = MACOS_AIDESK_APP_CANDIDATES.find((candidate) => existsSync(candidate));
-          if (appPath) {
-            await rm(pendingMarker, { force: true }).catch(() => {});
-            const child = spawn('/usr/bin/open', ['-a', appPath], { detached: true, stdio: 'ignore' });
-            child.on('error', () => {});
-            child.unref();
-            return;
-          }
-          await mkdir(stateDir, { recursive: true });
-          await writeFile(pendingMarker, `${Date.now()}\n`, { mode: 0o600 });
-        } catch {
-          // Best-effort post-install permission onboarding; never fail install.
-        }
-      };
 
       for (let i = 0; i < pollAttempts; i += 1) {
         if (!isSameTrustedContext()) {
