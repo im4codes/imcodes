@@ -135,6 +135,44 @@ describe('audit mode default-ON, tail placement, dispatch decoupling, and all-mo
     expect(refOff.sessionSystemText!.endsWith(buildBrainWorkDelegationContractRef(false, 'pairs'))).toBe(true);
     expect(JSON.parse(buildBrainWorkDelegationContractRef(false, 'pairs'))).toMatchObject({ auditMode: 'off' });
     expect(JSON.parse(buildBrainWorkDelegationContractRef(true, 'pairs'))).toMatchObject({ auditMode: 'on' });
+
+    // All 4 runtime states keep identical static prefixes and encode (automaticSupervision, auditMode) independently.
+    const stateMatrix = [
+      { label: 'unset/null', automaticSupervisionEnabled: false, auditModeEnabled: true, expectedAuto: true, expectedAudit: 'on' },
+      { label: 'supervised_audit', automaticSupervisionEnabled: true, auditModeEnabled: true, expectedAuto: true, expectedAudit: 'on' },
+      { label: 'supervised', automaticSupervisionEnabled: true, auditModeEnabled: false, expectedAuto: true, expectedAudit: 'off' },
+      { label: 'off', automaticSupervisionEnabled: false, auditModeEnabled: false, expectedAuto: false, expectedAudit: 'off' },
+    ] as const;
+    for (const row of stateMatrix) {
+      const fullArt = await compileAgentContextArtifact({
+        ...baseInput,
+        automaticSupervisionEnabled: row.automaticSupervisionEnabled,
+        auditModeEnabled: row.auditModeEnabled,
+        brainContractRegistered: false,
+      });
+      const expectedFull = row.expectedAudit === 'on'
+        ? buildBrainSupervisedWorkDelegationContract(undefined, { taskPairEngine: 'pairs' })
+        : buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine: 'pairs', automaticSupervision: row.expectedAuto });
+      expect(fullArt.sessionSystemText!.endsWith(expectedFull), `${row.label} full`).toBe(true);
+      expect(fullArt.sessionSystemText!.slice(0, fullArt.sessionSystemText!.length - expectedFull.length), `${row.label} prefix`).toBe(onPrefix);
+      expect(JSON.parse(expectedFull), `${row.label} parsed`).toMatchObject({
+        automaticSupervision: row.expectedAuto,
+        auditMode: row.expectedAudit,
+      });
+
+      const refArt = await compileAgentContextArtifact({
+        ...baseInput,
+        automaticSupervisionEnabled: row.automaticSupervisionEnabled,
+        auditModeEnabled: row.auditModeEnabled,
+        brainContractRegistered: true,
+      });
+      const expectedRef = buildBrainWorkDelegationContractRef(row.expectedAuto, 'pairs', { auditModeEnabled: row.expectedAudit === 'on' });
+      expect(refArt.sessionSystemText!.endsWith(expectedRef), `${row.label} ref`).toBe(true);
+      expect(JSON.parse(expectedRef), `${row.label} ref parsed`).toMatchObject({
+        automaticSupervision: row.expectedAuto,
+        auditMode: row.expectedAudit,
+      });
+    }
   });
 
   it('decouples audit mode from task dispatch in engine state, contracts, and marker rules', () => {

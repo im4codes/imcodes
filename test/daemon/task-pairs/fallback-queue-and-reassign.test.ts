@@ -357,17 +357,23 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
       isWorking: () => false,
     };
 
-    // Executor: Tier 0 pool session ranks ahead of Tier 2 non-pool Brain-identical session.
+    // Executor: when an idle Tier 0 pool session exists, Tier 2 non-pool fallback sessions are NOT returned.
     const execRanked = listTaskPairCandidates({
       brain: BRAIN, role: 'executor', pool: 'primary', exclude: new Set([BRAIN]),
     }, deps);
-    expect(execRanked.map((s) => s.name)).toEqual([poolExecOnly.name, nonPoolBrainSame.name]);
+    expect(execRanked.map((s) => s.name)).toEqual([poolExecOnly.name]);
 
     // When Tier 0 pool session is busy/excluded, Tier 2 idle non-pool Brain-identical session is reused.
     const execFallback = listTaskPairCandidates({
       brain: BRAIN, role: 'executor', pool: 'primary', exclude: new Set([BRAIN, poolExecOnly.name]),
     }, deps);
     expect(execFallback.map((s) => s.name)).toEqual([nonPoolBrainSame.name]);
+
+    // Explicit requestedModel bypasses Tier 0 filtering and selects matching model directly.
+    const namedModel = listTaskPairCandidates({
+      brain: BRAIN, role: 'executor', pool: 'primary', requestedModel: 'gemini-4-hydrogen-high', exclude: new Set([BRAIN]),
+    }, deps);
+    expect(namedModel.map((s) => s.name)).toEqual([nonPoolBrainSame.name]);
 
     // Auditor: pool member restricted to role='executor' stays excluded; non-pool Brain-identical session is allowed.
     const audRanked = listTaskPairCandidates({

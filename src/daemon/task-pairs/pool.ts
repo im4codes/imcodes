@@ -480,6 +480,9 @@ export function listTaskPairCandidates(input: {
       }
       return a.updatedAt - b.updatedAt || a.name.localeCompare(b.name);
     });
+  if (!input.requestedModel && candidates.some((session) => tierOf(session) === 0)) {
+    return candidates.filter((session) => tierOf(session) === 0);
+  }
   return candidates;
 }
 

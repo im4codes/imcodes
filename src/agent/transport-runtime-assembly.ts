@@ -906,6 +906,9 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   const effectiveAuditMode = taskPairEngine === 'pairs'
     ? (input.auditModeEnabled ?? automaticSupervision)
     : automaticSupervision;
+  const effectiveAutomaticSupervision = taskPairEngine === 'pairs'
+    ? (effectiveAuditMode || automaticSupervision)
+    : automaticSupervision;
   // Task-pair markers are the sole active supervision protocol. A stale legacy
   // engine value is inert just like `off`: it must not receive pair nudges or
   // the retired supervision contract.
@@ -915,13 +918,15 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   // Audit toggle (`effectiveAuditMode`) controls ONLY whether auditing is
   // enabled, never task dispatch on the `pairs` engine. It is appended at the
   // very end of `composedSessionSystemText` so toggling ON<->OFF preserves the
-  // entire ~40KB static prefix cache.
+  // entire ~40KB static prefix cache. `effectiveAutomaticSupervision` stays
+  // tracked separately so `mode: 'supervised'` reports
+  // `automaticSupervision: true` with `auditMode: 'off'`.
   const brainDelegationContract = input.sessionIdentity?.role === 'brain' && taskPairEngine === 'pairs'
     ? (input.brainContractRegistered
-      ? buildBrainWorkDelegationContractRef(effectiveAuditMode, taskPairEngine)
+      ? buildBrainWorkDelegationContractRef(effectiveAutomaticSupervision, taskPairEngine, { auditModeEnabled: effectiveAuditMode })
       : effectiveAuditMode
         ? buildBrainSupervisedWorkDelegationContract(undefined, { taskPairEngine })
-        : buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine }))
+        : buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine, automaticSupervision: effectiveAutomaticSupervision }))
     : undefined;
   const userUiModeGuidance = input.sessionIdentity?.role === 'brain' && !input.suppressMcpMemorySearchGuidance
     ? buildUserUiModePromptSection(input.nonDeveloperMode === true)

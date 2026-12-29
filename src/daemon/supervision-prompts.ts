@@ -613,14 +613,15 @@ export const BRAIN_MANUAL_AUDITED_WORK = {
 
 export function buildBrainManualOnlyDelegationContract(
   _locale?: SupervisionUiLocale,
-  options: { taskPairEngine?: TaskPairEngineState } = {},
+  options: { taskPairEngine?: TaskPairEngineState; automaticSupervision?: boolean } = {},
 ): string {
   const taskPairEngine = options.taskPairEngine ?? 'pairs';
   const isPairs = taskPairEngine === 'pairs';
+  const automaticSupervision = isPairs ? options.automaticSupervision === true : false;
   return JSON.stringify({
     contractId: isPairs ? TASK_PAIR_BRAIN_CONTRACT_ID : SUPERVISION_CONTRACT_IDS.BRAIN_WORK_DELEGATION,
     v: 1,
-    automaticSupervision: false,
+    automaticSupervision,
     ...(isPairs ? {
       auditMode: 'off',
       engine: 'pairs',
@@ -672,11 +673,16 @@ export function buildBrainManualOnlyDelegationContract(
  * mechanically distinguishable -- the same discipline the continuation prompts
  * already use.
  */
-export function buildBrainWorkDelegationContractRef(automaticSupervision: boolean, taskPairEngine: TaskPairEngineState = 'legacy'): string {
+export function buildBrainWorkDelegationContractRef(
+  automaticSupervision: boolean,
+  taskPairEngine: TaskPairEngineState = 'legacy',
+  options?: { auditModeEnabled?: boolean },
+): string {
   // A pairs Brain has no supervision decision runs and carries no
   // `supervision_*` contract: both variants are referenced by the pairs id.
   if (taskPairEngine === 'pairs') {
-    return JSON.stringify({ contractRef: TASK_PAIR_BRAIN_CONTRACT_ID, automaticSupervision, auditMode: automaticSupervision ? 'on' : 'off' });
+    const auditMode = (options?.auditModeEnabled ?? automaticSupervision) ? 'on' : 'off';
+    return JSON.stringify({ contractRef: TASK_PAIR_BRAIN_CONTRACT_ID, automaticSupervision, auditMode });
   }
   // Both variants share one contractId, so the reference must say which one it
   // means. The supervised reference is byte-identical to what it always was --

@@ -512,6 +512,8 @@ describe('TransportSessionRuntime memory provenance', () => {
     async function brainRuntime(sessionName: string) {
       let complete: ((sessionId: string, message: AgentMessage) => void) | undefined;
       const provider = makeProvider();
+      const refreshSessionSystemText = vi.fn();
+      provider.refreshSessionSystemText = refreshSessionSystemText;
       provider.onComplete = (callback) => {
         complete = callback;
         return () => undefined;
@@ -534,7 +536,7 @@ describe('TransportSessionRuntime memory provenance', () => {
         await vi.waitFor(() => expect(runtime.getStatus()).toBe('idle'));
         return text;
       };
-      return { runtime, nextTurnText };
+      return { runtime, nextTurnText, refreshSessionSystemText };
     }
 
     const OFF_BODY = '"automaticSupervision":false';
@@ -594,6 +596,53 @@ describe('TransportSessionRuntime memory provenance', () => {
       const unknownText = await unknown.nextTurnText();
       expect(unknownText).toContain(OFF_BODY);
       expect(unknownText).not.toContain('task_assignment');
+    });
+
+    it('tracks automaticSupervision and auditMode separately across supervised / supervised_audit / off transitions and refreshes system text', async () => {
+      const { runtime, nextTurnText, refreshSessionSystemText } = await brainRuntime('deck_mode_four_state_brain');
+      let mode: 'supervised' | 'supervised_audit' | 'off' = 'supervised';
+      runtime.setSupervisionSnapshotResolver(() => ({ mode }));
+
+      // supervised: automaticSupervision=true, auditMode='off'
+      const supFirst = await nextTurnText();
+      expect(supFirst).toContain(FULL);
+      expect(supFirst).toContain(ON_BODY);
+      expect(supFirst).toContain('"auditMode":"off"');
+      expect(supFirst).not.toContain(ON_DUTY);
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(0);
+
+      // Same mode re-asserts by ref with both fields accurate and no refresh.
+      const supRef = await nextTurnText();
+      expect(supRef).toContain(REF);
+      expect(supRef).toContain(ON_BODY);
+      expect(supRef).toContain('"auditMode":"off"');
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(0);
+
+      // supervised -> off: automaticSupervision flips true -> false while auditMode stays 'off'.
+      mode = 'off';
+      const offText = await nextTurnText();
+      expect(offText).toContain(FULL);
+      expect(offText).toContain(OFF_BODY);
+      expect(offText).toContain('"auditMode":"off"');
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(1);
+
+      // off -> supervised_audit: both flip on.
+      mode = 'supervised_audit';
+      const auditOnText = await nextTurnText();
+      expect(auditOnText).toContain(FULL);
+      expect(auditOnText).toContain(ON_BODY);
+      expect(auditOnText).toContain('"auditMode":"on"');
+      expect(auditOnText).toContain(ON_DUTY);
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(2);
+
+      // supervised_audit -> supervised: auditMode flips on -> off while automaticSupervision stays true.
+      mode = 'supervised';
+      const backToSup = await nextTurnText();
+      expect(backToSup).toContain(FULL);
+      expect(backToSup).toContain(ON_BODY);
+      expect(backToSup).toContain('"auditMode":"off"');
+      expect(backToSup).not.toContain(ON_DUTY);
+      expect(refreshSessionSystemText).toHaveBeenCalledTimes(3);
     });
   });
 
