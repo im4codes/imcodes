@@ -5,6 +5,14 @@ import {
   type PcAppAutoUpdateStatus,
 } from '@shared/pc-app-updater.js';
 import type {
+  LocalAutomationAction,
+  LocalAutomationCommandResult,
+  LocalAutomationConfig,
+  LocalAutomationNotifySessionEvent,
+  LocalAutomationPhoneKeywordRule,
+  LocalAutomationState,
+} from '@shared/local-automation.js';
+import type {
   GlobalVoiceDictationAck,
   GlobalVoiceDictationCommand,
   GlobalVoiceDictationEventEnvelope,
@@ -207,6 +215,18 @@ export interface PcAppLocalNodeBridge {
   onChanged?: (listener: (status: PcAppLocalNodeStatus) => void) => () => void;
 }
 
+export interface PcAppLocalAutomationBridge {
+  getState?: () => Promise<LocalAutomationState>;
+  updateConfig?: (config: LocalAutomationConfig) => Promise<LocalAutomationCommandResult>;
+  upsertRule?: (rule: LocalAutomationPhoneKeywordRule) => Promise<LocalAutomationCommandResult>;
+  deleteRule?: (ruleId: string) => Promise<LocalAutomationCommandResult>;
+  refreshDevices?: () => Promise<LocalAutomationCommandResult>;
+  setProximityUnlockEnabled?: (enabled: boolean) => Promise<LocalAutomationCommandResult>;
+  testAction?: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
+  onChanged?: (listener: (state: LocalAutomationState) => void) => () => void;
+  onNotifySession?: (listener: (payload: LocalAutomationNotifySessionEvent) => void) => () => void;
+}
+
 export interface PcAppDeepLinkBridge {
   consumeLaunchUrl?: () => Promise<string | null>;
   ack?: (rawUrl: string) => Promise<unknown> | unknown;
@@ -255,6 +275,7 @@ export interface PcAppBridge {
   auth?: PcAppAuthBridge;
   localTunnel?: PcAppLocalTunnelBridge;
   localNode?: PcAppLocalNodeBridge;
+  localAutomation?: PcAppLocalAutomationBridge;
   webBundle?: PcAppWebBundleBridge;
   deepLink?: PcAppDeepLinkBridge;
   shortcuts?: PcAppShortcutsBridge;

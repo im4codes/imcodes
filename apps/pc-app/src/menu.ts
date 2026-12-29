@@ -58,6 +58,7 @@ export interface AppMenuOptions {
   onRebindLocalNode?: () => void;
   onOpenDocs: () => void;
   onOpenSettings?: () => void;
+  onOpenLocalAutomation?: () => void;
   onCheckForUpdates?: () => void;
   settingsEnabled?: boolean;
 }
@@ -100,6 +101,7 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
     onRebindLocalNode,
     onOpenDocs,
     onOpenSettings,
+    onOpenLocalAutomation,
     onCheckForUpdates,
     settingsEnabled,
   } = options;
@@ -183,6 +185,14 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
         ),
         click: () => onRebindLocalNode?.(),
       },
+      ...(platform !== 'darwin'
+        ? [{
+            id: 'server:local-automation',
+            label: t('menu.app.localAutomation'),
+            enabled: settingsEnabled ?? Boolean(activeOrigin),
+            click: () => onOpenLocalAutomation?.(),
+          } satisfies MenuItemOptionsLike]
+        : []),
       {
         id: 'server:clear-session',
         label: t('menu.server.clearSession'),
@@ -211,6 +221,12 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
           accelerator: 'CmdOrCtrl+,',
           enabled: settingsEnabled ?? Boolean(activeOrigin),
           click: () => onOpenSettings?.(),
+        },
+        {
+          id: 'app:local-automation',
+          label: t('menu.app.localAutomation'),
+          enabled: settingsEnabled ?? Boolean(activeOrigin),
+          click: () => onOpenLocalAutomation?.(),
         },
         { type: 'separator' },
         { role: 'services', label: t('menu.app.services') },

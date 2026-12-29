@@ -1,0 +1,433 @@
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createPcAppLocalAutomationController,
+  PC_APP_LOCAL_AUTOMATION_CHANNELS,
+  type LocalAutomationChildProcessLike,
+  type SafeStorageLike,
+} from '../src/local-automation-ipc.js';
+import {
+  createDefaultLocalAutomationConfig,
+  type LocalAutomationConfig,
+  type LocalAutomationState,
+} from '../src/shared-local-automation.js';
+import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from '../src/voice-ipc.js';
+
+interface FakeSpawnRecord {
+  command: string;
+  args: readonly string[];
+  env: NodeJS.ProcessEnv;
+  proc: LocalAutomationChildProcessLike & {
+    sentLines: Record<string, unknown>[];
+    emitEvent: (ev: Record<string, unknown>) => void;
+    exit: (code?: number) => void;
+  };
+}
+
+function createFakeChild(
+  onCommand?: (
+    cmd: Record<string, unknown>,
+    emitEvent: (ev: Record<string, unknown>) => void,
+  ) => void,
+): FakeSpawnRecord['proc'] {
+  const emitter = new EventEmitter();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const sentLines: Record<string, unknown>[] = [];
+  let buffer = '';
+
+  const emitEvent = (ev: Record<string, unknown>) => {
+    stdout.write(`${JSON.stringify(ev)}\n`);
+  };
+
+  const proc = Object.assign(emitter, {
+    stdout,
+    stderr,
+    stdin: {
+      write: (chunk: string) => {
+        buffer += chunk;
+        let idx = buffer.indexOf('\n');
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (line) {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            sentLines.push(parsed);
+            onCommand?.(parsed, emitEvent);
+          }
+          idx = buffer.indexOf('\n');
+        }
+        return true;
+      },
+      end: vi.fn(),
+    },
+    killed: false,
+    kill: vi.fn(() => {
+      proc.killed = true;
+      queueMicrotask(() => emitter.emit('exit', 0, null));
+      return true;
+    }),
+    sentLines,
+    emitEvent,
+    exit: (code = 0) => {
+      emitter.emit('exit', code, null);
+    },
+  }) as unknown as FakeSpawnRecord['proc'];
+
+  return proc;
+}
+
+function createFakeIpcMain() {
+  const handlers = new Map<string, (event: PcAppIpcInvokeEventLike, ...args: any[]) => any>();
+  const ipcMain: PcAppIpcMainLike = {
+    handle: vi.fn((channel, handler) => {
+      handlers.set(channel, handler);
+    }),
+    removeHandler: vi.fn((channel) => {
+      handlers.delete(channel);
+    }),
+  };
+  return { ipcMain, handlers };
+}
+
+function createFakeSafeStorage(): SafeStorageLike {
+  return {
+    isEncryptionAvailable: () => true,
+    encryptString: (plain) => Buffer.from(`enc:${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+    decryptString: (buf) => {
+      const s = buf.toString('utf8');
+      if (!s.startsWith('enc:')) throw new Error('bad ciphertext');
+      return Buffer.from(s.slice(4), 'base64').toString('utf8');
+    },
+  };
+}
+
+function createMockLocalPanelFetch(options: {
+  enabled?: boolean;
+  autoUnlockConfigured?: boolean;
+  mintedToken?: string;
+} = {}) {
+  let enabled = options.enabled ?? false;
+  const autoUnlockConfigured = options.autoUnlockConfigured ?? true;
+  const mintedToken = options.mintedToken ?? 'secret-proximity-token-xyz-999';
+  const actions: Record<string, unknown>[] = [];
+
+  const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/api/state')) {
+      return new Response(JSON.stringify({
+        localProximityUnlock: {
+          supported: true,
+          autoUnlockConfigured,
+          enabled,
+          screenLocked: false,
+          remoteControlLocked: false,
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (url.endsWith('/')) {
+      return new Response('<script>window.__DATA__={"csrf":"csrf-token-123"}</script>', {
+        status: 200,
+        headers: {
+          'content-type': 'text/html',
+          'set-cookie': 'aidesk-local-session=sess-abc; Path=/; HttpOnly',
+        },
+      });
+    }
+    if (url.endsWith('/api/action')) {
+      const headers = new Headers(init?.headers);
+      if (headers.get('x-aidesk-csrf') !== 'csrf-token-123') {
+        return new Response(JSON.stringify({ ok: false, error: 'bad_csrf' }), { status: 403 });
+      }
+      if (!headers.get('cookie')?.includes('aidesk-local-session=sess-abc')) {
+        return new Response(JSON.stringify({ ok: false, error: 'bad_cookie' }), { status: 401 });
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      actions.push(body);
+      if (body.action === 'set_local_proximity_unlock' && body.enabled === true) {
+        if (!body.authorizationGrant) {
+          return new Response(JSON.stringify({ ok: false, error: 'proximity_authorization_required' }), { status: 403 });
+        }
+        enabled = true;
+        return new Response(JSON.stringify({ ok: true, token: mintedToken }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (body.action === 'set_local_proximity_unlock' && body.enabled === false) {
+        enabled = false;
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+    }
+    return new Response('not found', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  return { fetchImpl, actions, getEnabled: () => enabled };
+}
+
+describe('PC App local-automation IPC controller', () => {
+  let tempDir: string;
+  let helperBin: string;
+  let edgeBin: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-la-ipc-'));
+    helperBin = path.join(tempDir, 'imcodes-local-automation');
+    edgeBin = path.join(tempDir, 'imcodes-edge');
+    writeFileSync(helperBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(edgeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  });
+
+  afterEach(() => {
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it('degrades gracefully when helper binary is missing', async () => {
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: path.join(tempDir, 'missing-helper'),
+      autoStart: true,
+    });
+    const state = await controller.getState();
+    expect(state.available).toBe(false);
+    expect(state.running).toBe(false);
+    expect(state.reason).toBe('binary_missing');
+    controller.stop();
+  });
+
+  it('rejects untrusted senders across all 7 IPC invoke channels', async () => {
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => false,
+      userDataDir: tempDir,
+      helperBinaryPath: path.join(tempDir, 'missing-helper'),
+      autoStart: false,
+    });
+    const { ipcMain, handlers } = createFakeIpcMain();
+    controller.registerIpc(ipcMain);
+
+    const channels = [
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.getState,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.updateConfig,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.upsertRule,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.deleteRule,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.refreshDevices,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
+    ];
+    expect(handlers.size).toBe(7);
+    for (const ch of channels) {
+      await expect(handlers.get(ch)!({ senderFrame: null } as PcAppIpcInvokeEventLike)).rejects.toThrow(
+        'untrusted_local_automation_ipc_sender',
+      );
+    }
+    controller.unregisterIpc(ipcMain);
+    expect(handlers.size).toBe(0);
+  });
+
+  it('handles stdio JSON-RPC lifecycle, refresh_devices sequencing, lock state, and notify_session', async () => {
+    const spawns: FakeSpawnRecord[] = [];
+    const sentToRenderer: Array<{ channel: string; payload: unknown }> = [];
+    const cfg: LocalAutomationConfig = createDefaultLocalAutomationConfig();
+    const { fetchImpl } = createMockLocalPanelFetch();
+
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      edgeBinaryPath: edgeBin,
+      fetchImpl,
+      sendToRenderer: (channel, payload) => {
+        sentToRenderer.push({ channel, payload });
+      },
+      spawnImpl: (command, args, options) => {
+        const proc = createFakeChild((cmd, emitEvent) => {
+          const id = cmd.id as string | undefined;
+          if (cmd.cmd === 'get_state') {
+            emitEvent({
+              event: 'state_snapshot',
+              id,
+              config: cfg,
+              pcLocked: false,
+              bluetoothDevices: [],
+              phoneDevices: [],
+            });
+          } else if (cmd.cmd === 'refresh_devices') {
+            emitEvent({
+              event: 'bluetooth_devices',
+              id,
+              devices: [{ id: 'bt-1', name: 'Watch', paired: true, connected: true, rssi: -55 }],
+            });
+            emitEvent({
+              event: 'phone_devices',
+              id,
+              devices: [{ id: 'ph-1', platform: 'android', name: 'Pixel', connected: true }],
+            });
+          } else if (cmd.cmd === 'update_config') {
+            emitEvent({ event: 'ack', id, ok: true });
+          } else if (cmd.cmd === 'upsert_rule') {
+            emitEvent({ event: 'ack', id, ok: true });
+          } else if (cmd.cmd === 'delete_rule') {
+            emitEvent({ event: 'ack', id, ok: true });
+          } else if (cmd.cmd === 'trigger_action_test') {
+            emitEvent({
+              event: 'action_result',
+              id,
+              results: [{ ok: true, actionType: 'phone_gesture', detail: 'ok' }],
+            });
+          }
+        });
+        spawns.push({ command, args, env: options.env, proc });
+        return proc;
+      },
+      autoStart: true,
+    });
+
+    expect(spawns).toHaveLength(1);
+    const proc = spawns[0].proc;
+
+    // notify_session forwarded to renderer
+    proc.emitEvent({
+      event: 'notify_session',
+      payload: { sessionName: 'deck_test', message: 'matched keyword', trigger: 'phone_keyword' },
+    });
+    expect(sentToRenderer.some((e) => e.channel === PC_APP_LOCAL_AUTOMATION_CHANNELS.notifySession)).toBe(true);
+
+    // refresh_devices waits for phone_devices event
+    const refreshRes = await controller.refreshDevices();
+    expect(refreshRes.ok).toBe(true);
+    expect(refreshRes.state?.bluetoothDevices).toHaveLength(1);
+    expect(refreshRes.state?.phoneDevices).toHaveLength(1);
+
+    // hysteresis validation rejects unlock <= lock
+    const badCfg = createDefaultLocalAutomationConfig();
+    badCfg.bluetooth.lockThresholdDbm = -60;
+    badCfg.bluetooth.unlockThresholdDbm = -60;
+    const badRes = await controller.updateConfig(badCfg);
+    expect(badRes.ok).toBe(false);
+
+    // notifyPcLockState forwards to helper stdin
+    controller.notifyPcLockState(true);
+    expect(proc.sentLines.some((c) => c.cmd === 'notify_pc_lock_state' && c.locked === true)).toBe(true);
+
+    // testAction returns results
+    const testRes = await controller.testAction([
+      { type: 'phone_gesture', devicePlatform: 'android', deviceId: 'ph-1', gesture: 'swipe_up' },
+    ]);
+    expect(testRes.ok).toBe(true);
+    expect(testRes.results?.[0]?.ok).toBe(true);
+
+    controller.stop();
+  });
+
+  it('enables proximity unlock with elevation, keeps token out of renderer/logs, and disables without elevation', async () => {
+    const spawns: FakeSpawnRecord[] = [];
+    const changedSnapshots: LocalAutomationState[] = [];
+    const logs: string[] = [];
+    const secretToken = 'super-secret-proximity-token-42';
+    const { fetchImpl, actions } = createMockLocalPanelFetch({ mintedToken: secretToken });
+    const runElevatedGrant = vi.fn(async () => ({
+      ok: true as const,
+      stdout: JSON.stringify({ ok: true, grant: 'one-shot-grant-abc' }),
+    }));
+
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      edgeBinaryPath: edgeBin,
+      fetchImpl,
+      safeStorage: createFakeSafeStorage(),
+      runElevatedGrant,
+      isRoot: () => false,
+      sendToRenderer: (channel, payload) => {
+        if (channel === PC_APP_LOCAL_AUTOMATION_CHANNELS.changed) {
+          changedSnapshots.push(payload as LocalAutomationState);
+        }
+      },
+      log: (_level, msg) => logs.push(msg),
+      spawnImpl: (command, args, options) => {
+        const proc = createFakeChild((cmd, emitEvent) => {
+          if (cmd.cmd === 'get_state') {
+            emitEvent({
+              event: 'state_snapshot',
+              id: cmd.id,
+              config: createDefaultLocalAutomationConfig(),
+              pcLocked: false,
+              bluetoothDevices: [],
+              phoneDevices: [],
+            });
+          }
+        });
+        spawns.push({ command, args, env: options.env, proc });
+        return proc;
+      },
+      autoStart: true,
+    });
+
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0].env.IMCODES_PROXIMITY_UNLOCK_TOKEN).toBeUndefined();
+
+    const enableRes = await controller.setProximityUnlockEnabled(true);
+    expect(enableRes.ok).toBe(true);
+    expect(runElevatedGrant).toHaveBeenCalledTimes(1);
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({
+      action: 'set_local_proximity_unlock',
+      enabled: true,
+      authorizationGrant: 'one-shot-grant-abc',
+    });
+
+    // Helper restarted with token env var
+    expect(spawns.length).toBe(2);
+    expect(spawns[1].env.IMCODES_PROXIMITY_UNLOCK_TOKEN).toBe(secretToken);
+
+    // Token persisted encrypted on disk (not raw plaintext)
+    const encFile = path.join(tempDir, '.proximity-unlock-token.bin');
+    expect(existsSync(encFile)).toBe(true);
+    expect(readFileSync(encFile, 'utf8')).not.toContain(secretToken);
+
+    // Token and grant NEVER leaked to renderer or logs
+    const state = await controller.getState();
+    const leakedCheck = JSON.stringify({ state, changedSnapshots, logs });
+    expect(leakedCheck).not.toContain(secretToken);
+    expect(leakedCheck).not.toContain('one-shot-grant-abc');
+
+    // Disabling does NOT invoke elevation and clears token + restarts helper without token
+    const disableRes = await controller.setProximityUnlockEnabled(false);
+    expect(disableRes.ok).toBe(true);
+    expect(runElevatedGrant).toHaveBeenCalledTimes(1);
+    expect(existsSync(encFile)).toBe(false);
+    expect(spawns.length).toBe(3);
+    expect(spawns[2].env.IMCODES_PROXIMITY_UNLOCK_TOKEN).toBeUndefined();
+
+    controller.stop();
+  });
+
+  it('maps cancelled elevation to elevation_declined without posting to edge', async () => {
+    const { fetchImpl, actions } = createMockLocalPanelFetch();
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      edgeBinaryPath: edgeBin,
+      fetchImpl,
+      runElevatedGrant: vi.fn(async () => ({ ok: false as const, error: 'elevation_declined' as const })),
+      isRoot: () => false,
+      autoStart: false,
+    });
+
+    const res = await controller.setProximityUnlockEnabled(true);
+    expect(res).toEqual({ ok: false, error: 'elevation_declined' });
+    expect(actions).toHaveLength(0);
+    controller.stop();
+  });
+});

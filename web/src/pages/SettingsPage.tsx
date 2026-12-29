@@ -79,6 +79,9 @@ import { PasskeyManager } from '../components/PasskeyManager.js';
 import { AccountSwitcher } from '../components/AccountSwitcher.js';
 import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection.js';
+import { LocalAutomationPanel, consumePendingLocalAutomationTab } from '../components/LocalAutomationPanel.js';
+import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
+import { getPcAppBridge } from '../native-platform.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
 import { OfflineVoiceModelSection } from '../components/OfflineVoiceModelSection.js';
 import { VoiceHotwordsSection } from '../components/VoiceHotwordsSection.js';
@@ -142,7 +145,7 @@ interface PushServerItem {
   online: boolean;
 }
 
-export type SettingsTab = 'profile' | 'notifications' | 'security' | 'shortcuts' | 'guide';
+export type SettingsTab = 'profile' | 'notifications' | 'security' | 'shortcuts' | 'guide' | 'automation';
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; labelKey: string }> = [
   { id: 'profile', labelKey: 'settings.tab_profile' },
@@ -228,6 +231,12 @@ export function SettingsPage({
   onSignOutAll,
 }: Props) {
   const { t, i18n } = useTranslation();
+  const hasLocalAutomation = Boolean(getPcAppBridge()?.localAutomation);
+  const visibleTabs = useMemo(() => (
+    hasLocalAutomation
+      ? [...SETTINGS_TABS, { id: 'automation' as SettingsTab, labelKey: 'settings.tab_automation' }]
+      : SETTINGS_TABS
+  ), [hasLocalAutomation]);
   const AccountSecurityExtension = enterprisePlugin.enabled ? enterprisePlugin.AccountSecurityExtension : undefined;
   const currentLang = i18n?.language;
   const [globalFontDelta, setGlobalFontDelta] = useGlobalFontDelta();
@@ -364,9 +373,12 @@ export function SettingsPage({
     };
   }, [currentLang]);
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>(
-    focusTarget?.section === 'voice-hotwords' ? 'profile' : initialTab,
-  );
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
+    if (hasLocalAutomation && consumePendingLocalAutomationTab()) return 'automation';
+    if (focusTarget?.section === 'voice-hotwords') return 'profile';
+    if (initialTab === 'automation' && !hasLocalAutomation) return 'profile';
+    return initialTab;
+  });
   const voiceHotwordsRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -652,6 +664,18 @@ export function SettingsPage({
       scrollRef.current.scrollTop = 0;
     }
   };
+
+  useEffect(() => {
+    if (!hasLocalAutomation) return undefined;
+    const onOpenLocalAutomation = () => {
+      consumePendingLocalAutomationTab();
+      handleSelectTab('automation');
+    };
+    window.addEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
+    return () => {
+      window.removeEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
+    };
+  }, [hasLocalAutomation]);
 
   useEffect(() => {
     if (focusTarget?.section !== 'voice-hotwords') return;
@@ -1086,7 +1110,7 @@ export function SettingsPage({
           </div>
 
           <div class="settings-tabs" role="tablist" aria-label={t('settings.title')}>
-            {SETTINGS_TABS.map((tab) => {
+            {visibleTabs.map((tab) => {
               const selected = activeTab === tab.id;
               return (
                 <button
@@ -2630,6 +2654,17 @@ export function SettingsPage({
                 </div>
               )}
               <GuidePage />
+            </div>
+          )}
+
+          {activeTab === 'automation' && hasLocalAutomation && (
+            <div
+              role="tabpanel"
+              id="settings-tabpanel-automation"
+              aria-labelledby="settings-tab-automation"
+              aria-label={t('settings.tab_automation')}
+            >
+              <LocalAutomationPanel />
             </div>
           )}
         </div>

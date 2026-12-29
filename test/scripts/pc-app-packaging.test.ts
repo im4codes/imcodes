@@ -1793,6 +1793,10 @@ exit 0
       buildOrder.push('injectPreload');
       return '';
     });
+    const injectLocalAutoSpy = vi.fn(() => {
+      buildOrder.push('injectLocalAutomation');
+      return '';
+    });
 
     await runBuildPcApp(
       {
@@ -1825,6 +1829,7 @@ exit 0
         },
         writeBuildConfigFn: writeConfigSpy,
         injectPreloadGlobalVoiceChannelsFn: injectPreloadSpy,
+        injectPreloadLocalAutomationChannelsFn: injectLocalAutoSpy,
         ensureBuiltNodeExeFn: () => macExe,
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
@@ -1858,7 +1863,32 @@ exit 0
       preloadJsPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/preload\.cjs$/),
       jsonPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/shared-pc-voice-global\.json$/),
     });
-    expect(buildOrder).toEqual(['writeBuildConfig', 'tsc', 'injectPreload']);
+    expect(injectLocalAutoSpy).toHaveBeenCalledTimes(1);
+    expect(injectLocalAutoSpy).toHaveBeenCalledWith({
+      preloadJsPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/preload\.cjs$/),
+      jsonPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/shared-local-automation\.json$/),
+    });
+    expect(buildOrder).toEqual(['writeBuildConfig', 'tsc', 'injectPreload', 'injectLocalAutomation']);
+
+    // Optional local automation and vision OCR binaries are only included when explicitly enabled/staged.
+    const cfgWithoutOpt = createPcAppElectronBuilderConfig({
+      platform: 'darwin',
+      version: '0.1.0',
+      includeLocalAutomation: false,
+      includeVisionOcr: false,
+      env: {},
+    });
+    expect(cfgWithoutOpt.mac.binaries).not.toContain('Contents/Resources/imcodes-local-automation');
+    expect(cfgWithoutOpt.mac.binaries).not.toContain('Contents/Resources/imcodes-vision-ocr');
+    const cfgWithOpt = createPcAppElectronBuilderConfig({
+      platform: 'darwin',
+      version: '0.1.0',
+      includeLocalAutomation: true,
+      includeVisionOcr: true,
+      env: {},
+    });
+    expect(cfgWithOpt.mac.binaries).toContain('Contents/Resources/imcodes-local-automation');
+    expect(cfgWithOpt.mac.binaries).toContain('Contents/Resources/imcodes-vision-ocr');
   });
 
   it('configures universal x64ArchFiles and conditional nested signing for imcodes-speech-mlx', async () => {

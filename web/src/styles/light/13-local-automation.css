@@ -1,0 +1,54 @@
+html[data-theme="light"] .la-desc,
+html[data-theme="light"] .la-paired-note,
+html[data-theme="light"] .la-muted {
+  color: #475569;
+}
+
+html[data-theme="light"] .la-device-table,
+html[data-theme="light"] .la-readiness-box,
+html[data-theme="light"] .la-action-item,
+html[data-theme="light"] .la-rule-card,
+html[data-theme="light"] .la-rule-editor {
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .la-readiness-box,
+html[data-theme="light"] .la-action-item,
+html[data-theme="light"] .la-rule-card,
+html[data-theme="light"] .la-rule-editor {
+  background: rgba(248, 250, 252, 0.85);
+}
+
+html[data-theme="light"] .la-device-head {
+  background: rgba(15, 23, 42, 0.04);
+  color: #475569;
+}
+
+html[data-theme="light"] .la-pill {
+  background: rgba(15, 23, 42, 0.08);
+  color: #334155;
+}
+
+html[data-theme="light"] .la-pill.is-online {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+html[data-theme="light"] .la-pill.is-warn {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+html[data-theme="light"] .la-status-banner.is-ok {
+  color: #15803d;
+}
+
+html[data-theme="light"] .la-status-banner.is-err,
+html[data-theme="light"] .la-error-text {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .la-cli-code {
+  background: rgba(15, 23, 42, 0.06);
+  color: #0f172a;
+}

@@ -56,6 +56,7 @@ import {
 } from '../apps/pc-app/electron-builder.config.mjs';
 import {
   injectPreloadGlobalVoiceChannels,
+  injectPreloadLocalAutomationChannels,
   writeLocaleServersIni,
   writePcAppBuildConfig,
   writeWindowsEdgeInstallPs1,
@@ -128,6 +129,8 @@ export function parseBuildPcAppArgs(
     daemonRuntimeX64Dir: '',
     edgeNodeExe: '',
     edgeNodeApp: '',
+    localAutomationBin: '',
+    visionOcrBin: '',
     tmuxDir: '',
     outDir: DEFAULT_PC_APP_OUT_DIR,
     stageDir: '',
@@ -170,6 +173,10 @@ export function parseBuildPcAppArgs(
       opts.edgeNodeExe = resolve(argv[++i]);
     } else if (arg === '--edge-node-app' && argv[i + 1]) {
       opts.edgeNodeApp = resolve(argv[++i]);
+    } else if (arg === '--local-automation-bin' && argv[i + 1]) {
+      opts.localAutomationBin = resolve(argv[++i]);
+    } else if (arg === '--vision-ocr-bin' && argv[i + 1]) {
+      opts.visionOcrBin = resolve(argv[++i]);
     } else if (arg === '--channel' && argv[i + 1]) {
       opts.channel = String(argv[++i]).trim();
     } else if (arg === '--r2-prefix' && argv[i + 1] !== undefined) {
@@ -1240,6 +1247,8 @@ export function stagePcAppResources({
   winSpeechRuntimeDlls,
   linuxSpeechBinPath,
   linuxSpeechRuntimeLibs,
+  localAutomationBinPath,
+  visionOcrBinPath,
   requireWinAsr = false,
   requireLinuxAsr = false,
   stageDir,
@@ -1283,6 +1292,22 @@ export function stagePcAppResources({
       }
     }
 
+    let destLocalAutomation = null;
+    if (localAutomationBinPath && inspectRegularFile(localAutomationBinPath).isFile) {
+      accessSync(localAutomationBinPath, fsConstants.X_OK);
+      destLocalAutomation = join(absStageDir, 'imcodes-local-automation');
+      cpSync(localAutomationBinPath, destLocalAutomation);
+      chmodSync(destLocalAutomation, 0o755);
+    }
+
+    let destVisionOcr = null;
+    if (visionOcrBinPath && inspectRegularFile(visionOcrBinPath).isFile) {
+      accessSync(visionOcrBinPath, fsConstants.X_OK);
+      destVisionOcr = join(absStageDir, 'imcodes-vision-ocr');
+      cpSync(visionOcrBinPath, destVisionOcr);
+      chmodSync(destVisionOcr, 0o755);
+    }
+
     const layout = validateBundledTmuxLayout(tmuxDir);
     const destBinDir = join(absStageDir, 'bin');
     const destTmux = join(destBinDir, 'tmux');
@@ -1305,6 +1330,8 @@ export function stagePcAppResources({
       ...(stagedDaemonRuntime ? { daemonRuntimeDir: stagedDaemonRuntime } : {}),
       ...(destSpeech ? { speechBinPath: destSpeech } : {}),
       ...(destMlxSpeech ? { mlxSpeechBinPath: destMlxSpeech } : {}),
+      ...(destLocalAutomation ? { localAutomationBinPath: destLocalAutomation } : {}),
+      ...(destVisionOcr ? { visionOcrBinPath: destVisionOcr } : {}),
       tmuxBin: destTmux,
       terminfoDir: join(absStageDir, 'terminfo'),
       licensesDir: join(absStageDir, 'licenses'),
@@ -1384,12 +1411,18 @@ export function stagePcAppResources({
       requireDaemonRuntime,
       absStageDir,
     });
+    let destLocalAutomationWin = null;
+    if (localAutomationBinPath && inspectRegularFile(localAutomationBinPath).isFile) {
+      destLocalAutomationWin = join(absStageDir, 'imcodes-local-automation.exe');
+      cpSync(localAutomationBinPath, destLocalAutomationWin);
+    }
     return {
       stageDir: absStageDir,
       imcodesPath: destExe,
       ...(stagedDaemonRuntime ? { daemonRuntimeDir: stagedDaemonRuntime } : {}),
       ...(destWinSpeech ? { winSpeechBinPath: destWinSpeech, winSpeechRuntimeDlls: stagedDlls } : {}),
       ...(stagedEdgeExe ? { edgeNodeExePath: stagedEdgeExe, localeServersIni, installEdgePs1 } : {}),
+      ...(destLocalAutomationWin ? { localAutomationBinPath: destLocalAutomationWin } : {}),
     };
   }
 
@@ -1429,11 +1462,19 @@ export function stagePcAppResources({
       requireDaemonRuntime,
       absStageDir,
     });
+    let destLocalAutomationLinux = null;
+    if (localAutomationBinPath && inspectRegularFile(localAutomationBinPath).isFile) {
+      accessSync(localAutomationBinPath, fsConstants.X_OK);
+      destLocalAutomationLinux = join(absStageDir, 'imcodes-local-automation');
+      cpSync(localAutomationBinPath, destLocalAutomationLinux);
+      chmodSync(destLocalAutomationLinux, 0o755);
+    }
     return {
       stageDir: absStageDir,
       imcodesPath: destExe,
       ...(stagedDaemonRuntime ? { daemonRuntimeDir: stagedDaemonRuntime } : {}),
       ...(destLinuxSpeech ? { linuxSpeechBinPath: destLinuxSpeech, linuxSpeechRuntimeLibs: stagedLibs } : {}),
+      ...(destLocalAutomationLinux ? { localAutomationBinPath: destLocalAutomationLinux } : {}),
     };
   }
 
@@ -3504,6 +3545,11 @@ export async function runBuildPcApp(opts, deps = {}) {
       preloadJsPath: join(PC_APP_DIR, 'dist', 'src', 'preload.cjs'),
       jsonPath: join(PC_APP_DIR, 'dist', 'src', 'shared-pc-voice-global.json'),
     });
+    const injectLocalAutoFn = deps.injectPreloadLocalAutomationChannelsFn ?? injectPreloadLocalAutomationChannels;
+    injectLocalAutoFn({
+      preloadJsPath: join(PC_APP_DIR, 'dist', 'src', 'preload.cjs'),
+      jsonPath: join(PC_APP_DIR, 'dist', 'src', 'shared-local-automation.json'),
+    });
   }
 
   const nodeExePath = ensureNodeExeFn(opts);
@@ -3538,6 +3584,8 @@ export async function runBuildPcApp(opts, deps = {}) {
     requireWinAsr: opts.platform === 'win32' ? Boolean(opts.requireWinAsr) : false,
     linuxSpeechBinPath: linuxSpeech?.binPath,
     linuxSpeechRuntimeLibs: linuxSpeech?.runtimeLibs,
+    ...(opts.localAutomationBin ? { localAutomationBinPath: opts.localAutomationBin } : {}),
+    ...(opts.visionOcrBin ? { visionOcrBinPath: opts.visionOcrBin } : {}),
     requireLinuxAsr: opts.platform === 'linux' ? Boolean(opts.requireLinuxAsr) : false,
     stageDir: opts.stageDir,
     hostPlatform: deps.hostPlatform ?? hostPlatform,
@@ -3577,6 +3625,8 @@ export async function runBuildPcApp(opts, deps = {}) {
     winStageDir: opts.platform === 'win32' ? staged.stageDir : join(DEFAULT_STAGE_ROOT, 'win32'),
     linuxStageDir: opts.platform === 'linux' ? staged.stageDir : join(DEFAULT_STAGE_ROOT, 'linux'),
     includeMlxSpeech: opts.platform === 'darwin' ? Boolean(staged.mlxSpeechBinPath) : false,
+    includeLocalAutomation: opts.platform === 'darwin' ? Boolean(staged.localAutomationBinPath) : false,
+    includeVisionOcr: opts.platform === 'darwin' ? Boolean(staged.visionOcrBinPath) : false,
     includeDaemonRuntime: Boolean(staged.daemonRuntimeDir),
     version: opts.version || undefined,
     env: childEnv,

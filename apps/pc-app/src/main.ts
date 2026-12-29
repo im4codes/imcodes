@@ -561,10 +561,15 @@ export async function startPcApp(): Promise<void> {
     void pcShell.recoverMainWindowIfNeeded('power-resume');
   };
   const handleScreenUnlock = () => {
+    pcShell.localAutomation.notifyPcLockState(false);
     void pcShell.recoverMainWindowIfNeeded('screen-unlock');
+  };
+  const handleScreenLock = () => {
+    pcShell.localAutomation.notifyPcLockState(true);
   };
   app.on('child-process-gone', handleChildProcessGone);
   powerMonitor?.on?.('resume', handlePowerResume);
+  powerMonitor?.on?.('lock-screen', handleScreenLock);
   powerMonitor?.on?.('unlock-screen', handleScreenUnlock);
 
   try {
@@ -582,6 +587,7 @@ export async function startPcApp(): Promise<void> {
   app.on('before-quit', () => {
     app.off?.('child-process-gone', handleChildProcessGone);
     powerMonitor?.off?.('resume', handlePowerResume);
+    powerMonitor?.off?.('lock-screen', handleScreenLock);
     powerMonitor?.off?.('unlock-screen', handleScreenUnlock);
     unwireBeforeQuitForUpdate();
     disposeAuxiliaryControllers();

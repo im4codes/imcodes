@@ -1,0 +1,226 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { h } from 'preact';
+import { render, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/preact';
+import {
+  createDefaultLocalAutomationConfig,
+  type LocalAutomationState,
+} from '@shared/local-automation.js';
+import type { PcAppLocalAutomationBridge } from '../../src/native-platform.js';
+import { LocalAutomationPanel } from '../../src/components/LocalAutomationPanel.js';
+
+const enJson = JSON.parse(
+  readFileSync(path.resolve(__dirname, '../../src/i18n/locales/en.json'), 'utf8'),
+) as Record<string, any>;
+
+function lookupEn(key: string, opts?: Record<string, unknown>): string {
+  const parts = key.split('.');
+  let cur: any = enJson;
+  for (const p of parts) {
+    if (cur && typeof cur === 'object' && p in cur) cur = cur[p];
+    else return key;
+  }
+  if (typeof cur !== 'string') return key;
+  if (!opts) return cur;
+  return cur.replace(/\{\{(\w+)\}\}/g, (_, k) => String(opts[k] ?? ''));
+}
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) => lookupEn(key, opts),
+    i18n: { language: 'en' },
+  }),
+}));
+
+function makeBaseState(overrides: Partial<LocalAutomationState> = {}): LocalAutomationState {
+  const config = createDefaultLocalAutomationConfig();
+  return {
+    available: true,
+    running: true,
+    reason: null,
+    configPath: '/tmp/test-user-data/local-automation.json',
+    config,
+    pcLocked: false,
+    proximityUnlockEnabled: false,
+    proximityUnlock: {
+      edgeReachable: true,
+      supported: true,
+      autoUnlockConfigured: true,
+      enabled: false,
+      screenLocked: false,
+      remoteControlLocked: false,
+    },
+    bluetoothDevices: [
+      { id: 'bt-paired-1', name: 'Pixel Watch', paired: true, connected: true, rssi: -52 },
+      { id: 'bt-unpaired-2', name: 'Neighbor Beacon', paired: false, connected: false, rssi: -88 },
+    ],
+    phoneDevices: [
+      { id: 'ph-android-1', platform: 'android', name: 'Pixel 9', connected: true },
+    ],
+    ...overrides,
+  };
+}
+
+function makeMockBridge(initialState: LocalAutomationState): PcAppLocalAutomationBridge & {
+  updateConfig: ReturnType<typeof vi.fn>;
+  upsertRule: ReturnType<typeof vi.fn>;
+  deleteRule: ReturnType<typeof vi.fn>;
+  refreshDevices: ReturnType<typeof vi.fn>;
+  setProximityUnlockEnabled: ReturnType<typeof vi.fn>;
+  testAction: ReturnType<typeof vi.fn>;
+} {
+  let state = initialState;
+  return {
+    getState: vi.fn(async () => state),
+    updateConfig: vi.fn(async (cfg) => {
+      state = { ...state, config: cfg };
+      return { ok: true, state };
+    }),
+    upsertRule: vi.fn(async (rule) => {
+      const nextRules = [...state.config.phoneKeywordRules.filter((r) => r.id !== rule.id), rule];
+      state = { ...state, config: { ...state.config, phoneKeywordRules: nextRules } };
+      return { ok: true, state };
+    }),
+    deleteRule: vi.fn(async (ruleId) => {
+      const nextRules = state.config.phoneKeywordRules.filter((r) => r.id !== ruleId);
+      state = { ...state, config: { ...state.config, phoneKeywordRules: nextRules } };
+      return { ok: true, state };
+    }),
+    refreshDevices: vi.fn(async () => ({ ok: true, state })),
+    setProximityUnlockEnabled: vi.fn(async (enabled) => {
+      state = { ...state, proximityUnlockEnabled: enabled };
+      return { ok: true, state };
+    }),
+    testAction: vi.fn(async () => ({
+      ok: true,
+      results: [{ ok: true, actionType: 'phone_gesture', detail: 'ok' }],
+      state,
+    })),
+    onChanged: vi.fn(() => () => {}),
+    onNotifySession: vi.fn(() => () => {}),
+  };
+}
+
+function collectLeafKeys(obj: Record<string, any>, prefix = ''): string[] {
+  const keys: string[] = [];
+  for (const [k, v] of Object.entries(obj)) {
+    const next = prefix ? `${prefix}.${k}` : k;
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      keys.push(...collectLeafKeys(v, next));
+    } else {
+      keys.push(next);
+    }
+  }
+  return keys.sort();
+}
+
+describe('LocalAutomationPanel', () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('renders nothing when bridge is absent', () => {
+    const { container } = render(h(LocalAutomationPanel, { bridgeOverride: null }));
+    expect(container.innerHTML).toBe('');
+  });
+
+  it('shows unavailable banner when helper binary is missing', async () => {
+    const bridge = makeMockBridge(makeBaseState({ available: false, running: false, reason: 'binary_missing' }));
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+    await waitFor(() => {
+      expect(screen.getByTestId('la-unavailable-banner')).toBeTruthy();
+    });
+  });
+
+  it('filters to paired-only BT devices, supports separate lock/unlock checkboxes, and validates hysteresis', async () => {
+    const bridge = makeMockBridge(makeBaseState());
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Pixel Watch')).toBeTruthy();
+    });
+    expect(screen.queryByText('Neighbor Beacon')).toBeNull();
+    expect(screen.getByText('-52 dBm')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('la-bt-lock-bt-paired-1'));
+    fireEvent.input(screen.getByTestId('la-unlock-threshold'), { target: { value: '-80' } });
+    await waitFor(() => {
+      expect(screen.getByTestId('la-threshold-error')).toBeTruthy();
+    });
+    fireEvent.input(screen.getByTestId('la-unlock-threshold'), { target: { value: '-55' } });
+    await waitFor(() => {
+      expect(screen.queryByTestId('la-threshold-error')).toBeNull();
+    });
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      expect(bridge.updateConfig).toHaveBeenCalledTimes(1);
+    });
+    expect(bridge.updateConfig.mock.calls[0][0].bluetooth.lockDeviceIds).toEqual(['bt-paired-1']);
+    expect(bridge.updateConfig.mock.calls[0][0].bluetooth.unlockDeviceIds).toEqual([]);
+  });
+
+  it('toggles remote desktop proximity unlock and maps elevation_declined errors', async () => {
+    const bridge = makeMockBridge(makeBaseState());
+    bridge.setProximityUnlockEnabled.mockResolvedValueOnce({ ok: false, error: 'elevation_declined' });
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('la-proximity-unlock-toggle')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('la-proximity-unlock-toggle'));
+    await waitFor(() => {
+      expect(screen.getByText('Administrator approval was cancelled.')).toBeTruthy();
+    });
+  });
+
+  it('creates custom keyword rules with ui_text default, 3s interval, and quick swipe_up/swipe_down actions', async () => {
+    const bridge = makeMockBridge(makeBaseState());
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('la-add-rule-btn')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('la-add-rule-btn'));
+
+    const modeSelect = screen.getByTestId('la-detection-mode') as HTMLSelectElement;
+    const intervalInput = screen.getByTestId('la-check-interval') as HTMLInputElement;
+    expect(modeSelect.value).toBe('ui_text');
+    expect(Number(intervalInput.value)).toBe(3);
+
+    fireEvent.input(screen.getByTestId('la-rule-name'), { target: { value: 'Feed auto scroll' } });
+    fireEvent.input(screen.getByTestId('la-rule-keywords'), { target: { value: 'Next item\nContinue' } });
+    fireEvent.change(modeSelect, { target: { value: 'ui_text_then_ocr' } });
+    const editor = within(screen.getByTestId('la-rule-editor'));
+    fireEvent.click(editor.getByTestId('la-quick-swipe-up'));
+    fireEvent.click(editor.getByTestId('la-quick-swipe-down'));
+    fireEvent.click(editor.getByTestId('la-save-rule-btn'));
+
+    await waitFor(() => {
+      expect(bridge.upsertRule).toHaveBeenCalledTimes(1);
+    });
+    const saved = bridge.upsertRule.mock.calls[0][0];
+    expect(saved.detectionMode).toBe('ui_text_then_ocr');
+    expect(saved.keywords).toEqual(['Next item', 'Continue']);
+    expect(saved.actions).toHaveLength(2);
+    expect(saved.actions[0].gesture).toBe('swipe_up');
+    expect(saved.actions[1].gesture).toBe('swipe_down');
+    expect(screen.getByText(/imcodes-local-automation config get --config/)).toBeTruthy();
+  });
+
+  it('maintains 7-locale parity and zero forbidden terminology', () => {
+    const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    const localesDir = path.resolve(__dirname, '../../src/i18n/locales');
+    const enKeys = collectLeafKeys(enJson.local_automation);
+    const forbidden = new RegExp(['\\u5e7f\\u544a', 'skip.?a' + 'd', 'ad_' + 'badge'].join('|'), 'i');
+
+    for (const locale of locales) {
+      const data = JSON.parse(readFileSync(path.join(localesDir, `${locale}.json`), 'utf8')) as Record<string, any>;
+      expect(typeof data.settings?.tab_automation, `${locale} missing settings.tab_automation`).toBe('string');
+      expect(data.settings.tab_automation).not.toMatch(forbidden);
+      expect(collectLeafKeys(data.local_automation), `${locale} local_automation key mismatch`).toEqual(enKeys);
+      expect(JSON.stringify(data.local_automation), `${locale} forbidden term`).not.toMatch(forbidden);
+    }
+  });
+});

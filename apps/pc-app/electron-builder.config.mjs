@@ -27,6 +27,8 @@ export const PC_APP_MAC_NESTED_BINARIES = Object.freeze([
   'Contents/Resources/imcodes-speech',
 ]);
 export const PC_APP_MAC_MLX_BINARY = 'Contents/Resources/imcodes-speech-mlx';
+export const PC_APP_MAC_LOCAL_AUTOMATION_BINARY = 'Contents/Resources/imcodes-local-automation';
+export const PC_APP_MAC_VISION_OCR_BINARY = 'Contents/Resources/imcodes-vision-ocr';
 export const PC_APP_MAC_DAEMON_RUNTIME_NODE = 'Contents/Resources/daemon-runtime/bin/node';
 export const PC_APP_MAC_DAEMON_RUNTIME_OPENCODE = 'Contents/Resources/daemon-runtime/bin/opencode';
 export const PC_APP_MAC_DAEMON_RUNTIME_GLOB = 'Contents/Resources/daemon-runtime/**';
@@ -107,6 +109,8 @@ export function createPcAppElectronBuilderConfig({
   winStageDir = resolve(REPO_ROOT, '.pc-app-stage', 'win32'),
   linuxStageDir = resolve(REPO_ROOT, '.pc-app-stage', 'linux'),
   includeMlxSpeech,
+  includeLocalAutomation,
+  includeVisionOcr,
   includeDaemonRuntime,
   version,
   env = process.env,
@@ -123,12 +127,16 @@ export function createPcAppElectronBuilderConfig({
     ? resolveWindowsSigningConfig(env)
     : null;
   const shouldIncludeMlxBinary = includeMlxSpeech ?? existsSync(join(macStageDir, 'imcodes-speech-mlx'));
+  const shouldIncludeLocalAutomation = includeLocalAutomation ?? existsSync(join(macStageDir, 'imcodes-local-automation'));
+  const shouldIncludeVisionOcr = includeVisionOcr ?? existsSync(join(macStageDir, 'imcodes-vision-ocr'));
   const shouldIncludeDaemonRuntime = includeDaemonRuntime ?? existsSync(join(macStageDir, 'daemon-runtime'));
   const shouldIncludeDaemonRuntimeOpencode = shouldIncludeDaemonRuntime
     && existsSync(join(macStageDir, 'daemon-runtime', 'bin', 'opencode'));
   const macBinaries = [
     ...PC_APP_MAC_NESTED_BINARIES,
     ...(shouldIncludeMlxBinary ? [PC_APP_MAC_MLX_BINARY] : []),
+    ...(shouldIncludeLocalAutomation ? [PC_APP_MAC_LOCAL_AUTOMATION_BINARY] : []),
+    ...(shouldIncludeVisionOcr ? [PC_APP_MAC_VISION_OCR_BINARY] : []),
     ...(shouldIncludeDaemonRuntime ? [PC_APP_MAC_DAEMON_RUNTIME_NODE] : []),
     ...(shouldIncludeDaemonRuntimeOpencode ? [PC_APP_MAC_DAEMON_RUNTIME_OPENCODE] : []),
   ];

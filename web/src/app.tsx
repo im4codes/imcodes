@@ -427,6 +427,8 @@ import { FloatingPanel } from './components/FloatingPanel.js';
 import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { InitialCredentialSetupModal } from './components/InitialCredentialSetupModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
+import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel.js';
+import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
 import {
@@ -25823,10 +25825,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       e.stopImmediatePropagation?.();
       openSettingsPage();
     };
+    const onOpenLocalAutomation = () => {
+      markPendingLocalAutomationTab();
+      openSettingsPage();
+    };
     window.addEventListener('imcodes:open-settings', onOpenSettings);
+    window.addEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
     window.addEventListener('keydown', onOpenSettingsKeyDown, true);
     return () => {
       window.removeEventListener('imcodes:open-settings', onOpenSettings);
+      window.removeEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
       window.removeEventListener('keydown', onOpenSettingsKeyDown, true);
     };
   }, [openSettingsPage]);
