@@ -168,6 +168,36 @@ describe('Unified chat reference capsules', () => {
       expect(parsed).toHaveLength(1);
       expect(parsed[0]).toMatchObject({ type: 'cloud_doc', docId: expected[i]!.id });
     }
+
+    // 300 / 301 / 320 / surrogate-pair (299 + 😀) boundary: serialized citation stays parseable while display keeps full title
+    const boundaryCases = [
+      { title: 'a'.repeat(300), expectedLen: 300, docId: 'cdoc_len300' },
+      { title: 'b'.repeat(301), expectedLen: 300, docId: 'cdoc_len301' },
+      { title: 'c'.repeat(320), expectedLen: 300, docId: 'cdoc_len320' },
+      { title: `${'d'.repeat(299)}😀`, expectedLen: 299, docId: 'cdoc_surr299' },
+    ];
+    for (const tc of boundaryCases) {
+      const rendered = render(
+        <ChatMarkdown
+          text={`[${tc.title}](${tc.docId})`}
+          onCloudDocClick={onCloudDocClick}
+          onRemoteDesktopQuote={onQuote}
+        />,
+      );
+      const link = rendered.container.querySelector('[data-testid="chat-cloud-doc-link"]')!;
+      const copyBtn = rendered.container.querySelector('[data-testid="chat-cloud-doc-copy-btn"]')!;
+      const quoteBtn = rendered.container.querySelector('[data-testid="chat-cloud-doc-quote-btn"]')!;
+      expect(link.querySelector('.chat-cloud-doc-label')?.textContent).toBe(tc.title);
+      const citation = link.getAttribute('data-copy-text')!;
+      fireEvent.click(copyBtn);
+      expect(writeText).toHaveBeenLastCalledWith(citation);
+      fireEvent.click(quoteBtn);
+      expect(onQuote).toHaveBeenLastCalledWith(citation);
+      const parsed = splitTextByCloudDocQuoteTags(citation);
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0]).toMatchObject({ type: 'cloud_doc', docId: tc.docId });
+      expect((parsed[0] as { label: string }).label.length).toBe(tc.expectedLen);
+    }
   });
 
   it('forwards quote callback and labels on tool result inline file path capsules in ChatView', () => {

@@ -2,6 +2,7 @@ import type { WorkspaceBounds, WindowGeometry } from './desktop-window-maximize.
 import { getFrontmostSubSessionId, type MutableDesktopWindowStack } from './window-stack.js';
 import {
   CLOUD_DOC_CITATION_PREFIX,
+  CLOUD_DOC_NAME_MAX_CHARS,
   formatCloudDocCitation,
   sanitizeCloudDocCitationId,
   sanitizeCloudDocQuoteName,
@@ -287,7 +288,6 @@ export interface CloudDocTextSegment {
 }
 
 const CLOUD_DOC_ID_BODY = 'cdoc_[A-Za-z0-9_-]{4,}';
-const CLOUD_DOC_NAME_MAX_CHARS = 300;
 const CLOUD_DOC_ID_MAX_CHARS = 128;
 const CLOUD_DOC_ID_EXACT_RE = new RegExp(`^\\s*(?:id\\s*=\\s*)?(${CLOUD_DOC_ID_BODY})\\s*$`);
 const CLOUD_DOC_ID_GLOBAL_RE = new RegExp(`(?<![A-Za-z0-9_])(?:id\\s*=\\s*)?(${CLOUD_DOC_ID_BODY})(?![A-Za-z0-9_-])`, 'g');

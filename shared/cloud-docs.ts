@@ -985,6 +985,18 @@ export interface CloudDocFileUpdateResponse {
 
 export const CLOUD_DOC_CITATION_PREFIX = '[CloudDoc:' as const;
 export const CLOUD_DOC_CHAT_CITATION_PATTERN = '[CloudDoc: <name> | id=<docId>]' as const;
+export const CLOUD_DOC_NAME_MAX_CHARS = 300;
+
+function truncateUtf16Safe(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  const prev = text.charCodeAt(end - 1);
+  const next = text.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    end -= 1;
+  }
+  return text.slice(0, end).trimEnd();
+}
 
 export function sanitizeCloudDocQuoteName(raw: string): string {
   const cleaned = raw
@@ -992,7 +1004,8 @@ export function sanitizeCloudDocQuoteName(raw: string): string {
     .replace(/[|\]]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  return cleaned || 'Untitled';
+  if (!cleaned) return 'Untitled';
+  return truncateUtf16Safe(cleaned, CLOUD_DOC_NAME_MAX_CHARS).trim() || 'Untitled';
 }
 
 export function sanitizeCloudDocCitationId(raw: string): string {
