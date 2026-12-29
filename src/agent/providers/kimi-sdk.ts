@@ -4933,30 +4933,37 @@ export class KimiSdkProvider implements TransportProvider {
         } else if (state.model && state.acpSessionId && connection) {
           const modelSetter = connection.unstable_setSessionModel;
           if (typeof modelSetter === 'function') {
+            const targetAcpSessionId = state.acpSessionId;
             const modelTimeoutMs = this.resolveModeModelRpcTimeoutMs();
             const modelOutcome = await withTimeoutOutcome(
               modelSetter.call(connection, {
-                sessionId: state.acpSessionId,
+                sessionId: targetAcpSessionId,
                 modelId: state.model,
-              }).then(() => undefined).catch((err: unknown) => {
-                const normalized = this.normalizeError(err, state);
-                if (
-                  !state.incognito
-                  && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
-                ) {
-                  if (!this.profile.perSessionTransport) {
-                    this.sharedAuthFailedError = normalized;
-                    this.sharedAuthFailedConnection = connection;
-                  }
-                  throw normalized;
-                }
-                logger.debug({ provider: this.id, sessionId, ...this.errorLogFields(err, 'err') },
-                  'unstable_setSessionModel pre-turn failed (non-fatal)');
-              }),
+              }).then(() => undefined as { err: unknown } | undefined, (err: unknown) => ({ err })),
               modelTimeoutMs,
             );
             if (modelOutcome.timedOut) {
               throw this.makeAcpRpcTimeoutError(`${this.profile.displayName} ACP unstable_setSessionModel`, modelTimeoutMs);
+            }
+            if (modelOutcome.value) {
+              const { err } = modelOutcome.value;
+              const normalized = this.normalizeError(err, state);
+              if (
+                !state.incognito
+                && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+              ) {
+                this.assertCurrentSession(sessionId, state, connection, expectedGeneration);
+                if (this.isDisconnecting || state.acpSessionId !== targetAcpSessionId) {
+                  throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
+                }
+                if (!this.profile.perSessionTransport) {
+                  this.sharedAuthFailedError = normalized;
+                  this.sharedAuthFailedConnection = connection;
+                }
+                throw normalized;
+              }
+              logger.debug({ provider: this.id, sessionId, ...this.errorLogFields(err, 'err') },
+                'unstable_setSessionModel pre-turn failed (non-fatal)');
             }
           }
         }

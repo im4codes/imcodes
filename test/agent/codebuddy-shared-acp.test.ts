@@ -755,4 +755,74 @@ describe('CodeBuddy shared single-ACP multi-session mode', () => {
     const fresh = await provider.listModels(true);
     expect(fresh.models.map((m) => m.id)).toEqual(['hy4std', 'hy4flash-free']);
   });
+
+  it('ignores late pre-send unstable_setSessionModel 401 after detach, cancel, or timeout so healthy siblings are never poisoned', async () => {
+    const runVariant = async (mode: 'detach' | 'cancel' | 'timeout') => {
+      const provider = new CodeBuddyChinaProvider();
+      if (mode === 'timeout') {
+        (provider as unknown as { acpTimeoutOptions: Record<string, number> }).acpTimeoutOptions = {
+          modeModelRpcTimeoutMs: 40,
+        };
+      }
+      const errors: Array<{ sid: string; code: string }> = [];
+      provider.onError((sid, err) => errors.push({ sid, code: err.code }));
+      let rejectHungSetModel: ((err: unknown) => void) | undefined;
+      let armed = false;
+      const harness = installFakeSharedSpawner(provider, {
+        onSetModel: async (_spawn, params) => {
+          const aId = harness.internals.sessions.get('A')?.acpSessionId;
+          if (armed && aId && params.sessionId === aId) {
+            return new Promise((_resolve, reject) => { rejectHungSetModel = reject; });
+          }
+          return {};
+        },
+      });
+      await provider.connect({ binaryPath: '/opt/codebuddy' });
+      await provider.createSession({ sessionKey: 'B', cwd: '/tmp/b', fresh: true });
+      await provider.createSession({ sessionKey: 'A', cwd: '/tmp/a', fresh: true });
+      await provider.send('B', 'warm B');
+      await provider.send('A', 'warm A');
+      await vi.waitFor(() => {
+        expect(harness.internals.sessions.get('B')?.hasSuccessfulTurn).toBe(true);
+        expect(harness.internals.sessions.get('A')?.hasSuccessfulTurn).toBe(true);
+      });
+      const promptCountBefore = harness.spawns[0]!.connection.prompt.mock.calls.length;
+
+      armed = true;
+      const aSend = provider.send('A', 'second turn A').then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      await vi.waitFor(() => expect(rejectHungSetModel).toBeTypeOf('function'));
+
+      if (mode === 'detach') {
+        await provider.detachSession('A');
+        rejectHungSetModel!(Object.assign(new Error('401 late after detach'), { status: 401 }));
+      } else if (mode === 'cancel') {
+        await provider.cancel('A');
+        rejectHungSetModel!(Object.assign(new Error('401 late after cancel'), { status: 401 }));
+      } else {
+        const timeoutErr = await aSend;
+        expect(timeoutErr).toMatchObject({
+          code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          message: expect.stringMatching(/timed out/i),
+        });
+        rejectHungSetModel!(Object.assign(new Error('401 late after timeout'), { status: 401 }));
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      await aSend;
+
+      // Healthy sibling B must NOT receive AUTH_FAILED and its prompt MUST actually dispatch on spawn #1.
+      await expect(provider.send('B', 'healthy B turn')).resolves.toBeUndefined();
+      expect(harness.spawns).toHaveLength(1);
+      expect(harness.spawns[0]!.connection.prompt.mock.calls.length).toBe(promptCountBefore + 1);
+      expect(errors.filter((e) => e.sid === 'B' && e.code === PROVIDER_ERROR_CODES.AUTH_FAILED)).toEqual([]);
+      expect(harness.internals.pendingSharedRecycle).toBe(false);
+    };
+
+    await runVariant('detach');
+    await runVariant('cancel');
+    await runVariant('timeout');
+  });
 });
