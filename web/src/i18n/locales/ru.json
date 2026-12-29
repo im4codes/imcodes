@@ -7608,6 +7608,7 @@
     "pickAgentSection": "Доступные агенты",
     "pickAgentClear": "Сбросить",
     "selectedBadge": "Выбрано",
+    "targetStatusUnknown": "Статус неизвестен",
     "fieldProjectFollowPlaceholder": "Из диалога: {{project}} (можно изменить)",
     "fieldProjectFollowingHint": "Автоматически из проекта диалога: {{project}}",
     "fieldProjectResetFollow": "Вернуть {{project}}",

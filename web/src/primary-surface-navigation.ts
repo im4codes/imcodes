@@ -233,6 +233,7 @@ export function buildAllOnlineWorkPlanSessions(
   // 1. Selected server's live sessions first (keeps full projectDir, label, project).
   if (selectedId) {
     const serverName = resolveServerName(selectedId);
+    const selectedServerOnline = serverById.get(selectedId)?.online ?? true;
     for (const s of input.activeSessions) {
       if (!s || !s.name || s.incognito || isLegacyWorkerSessionKey(s.name)) continue;
       pushUnique({
@@ -242,6 +243,7 @@ export function buildAllOnlineWorkPlanSessions(
         sessionLabel: resolveReadableLabel(s.name, s.label, s.project),
         projectName: s.project || null,
         projectDir: s.projectDir || null,
+        online: selectedServerOnline,
       });
     }
   }
@@ -277,6 +279,7 @@ export function buildAllOnlineWorkPlanSessions(
         sessionLabel: resolveReadableLabel(brain.sessionName, brain.label || fetched?.label, projectName),
         projectName,
         projectDir: fetched?.project_dir || null,
+        online: true,
       });
     }
 
@@ -289,6 +292,7 @@ export function buildAllOnlineWorkPlanSessions(
         sessionLabel: resolveReadableLabel(row.name, row.label, row.project_name),
         projectName: row.project_name || null,
         projectDir: row.project_dir || null,
+        online: true,
       });
     }
   }

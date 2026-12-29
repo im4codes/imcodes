@@ -167,7 +167,9 @@ export function formatDisplayDefaultName(input: {
   sessionKey: string;
   parentSession?: string | null;
   sessionLabel?: string | null;
+  subLabel?: string | null;
   projectName?: string | null;
+  subFallbackLabel?: string | null;
 }): string {
   const raw = input.defaultName;
   if (!raw) return raw;
@@ -181,48 +183,116 @@ export function formatDisplayDefaultName(input: {
     formatMainDisplayLabel(input.parentSession ?? input.sessionKey, input.sessionLabel, input.projectName),
   );
 
+  let result = raw;
   if (serverPart && humanMain) {
+    let matchedPrefix = false;
     for (const rawMain of rawMainCandidates) {
       const exact = `${serverPart}:${rawMain}`;
-      if (raw === exact) return `${serverPart}:${humanMain}`;
-      if (raw.startsWith(`${exact}:`)) return `${serverPart}:${humanMain}${raw.slice(exact.length)}`;
-    }
-  }
-
-  const parts = raw.split(':');
-  if (parts.length >= 2) {
-    const match = !isQuickCollabSubSessionKey(parts[1]!) ? RAW_MAIN_SESSION_KEY_RE.exec(parts[1]!) : null;
-    if (match?.[1]) {
-      const replacement = cleanDisplaySegment(input.projectName) || match[1];
-      if (replacement) {
-        parts[1] = replacement;
-        return parts.join(':');
+      if (raw === exact) {
+        result = `${serverPart}:${humanMain}`;
+        matchedPrefix = true;
+        break;
+      }
+      if (raw.startsWith(`${exact}:`)) {
+        result = `${serverPart}:${humanMain}${raw.slice(exact.length)}`;
+        matchedPrefix = true;
+        break;
       }
     }
-    if (
-      serverPart
-      && humanMain
-      && parts.length === 2
-      && parts[0] === serverPart
-      && [...raw].length >= QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS
-      && rawMainCandidates.some((rawMain) => rawMain.startsWith(parts[1]!))
-    ) {
-      return `${parts[0]!}:${humanMain}`;
+    if (!matchedPrefix) {
+      const parts = raw.split(':');
+      if (parts.length >= 2) {
+        const match = !isQuickCollabSubSessionKey(parts[1]!) ? RAW_MAIN_SESSION_KEY_RE.exec(parts[1]!) : null;
+        if (match?.[1]) {
+          const replacement = cleanDisplaySegment(input.projectName) || match[1];
+          if (replacement) {
+            parts[1] = replacement;
+            result = parts.join(':');
+          }
+        } else if (
+          parts.length === 2
+          && parts[0] === serverPart
+          && [...raw].length >= QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS
+          && rawMainCandidates.some((rawMain) => rawMain.startsWith(parts[1]!))
+        ) {
+          result = `${parts[0]!}:${humanMain}`;
+        }
+      }
+    }
+  } else {
+    const parts = raw.split(':');
+    if (parts.length >= 2) {
+      const match = !isQuickCollabSubSessionKey(parts[1]!) ? RAW_MAIN_SESSION_KEY_RE.exec(parts[1]!) : null;
+      if (match?.[1]) {
+        const replacement = cleanDisplaySegment(input.projectName) || match[1];
+        if (replacement) {
+          parts[1] = replacement;
+          result = parts.join(':');
+        }
+      }
     }
   }
-  return raw;
+
+  const outParts = result.split(':');
+  if (outParts.some((seg) => isQuickCollabSubSessionKey(seg))) {
+    const fallbackSubSeg = cleanDisplaySegment(input.subFallbackLabel || 'Sub-session') || 'Sub-session';
+    const cleanSubLabelSeg = cleanDisplaySegment(
+      input.subLabel && !isQuickCollabSubSessionKey(input.subLabel) ? input.subLabel : null,
+    );
+    const cleanedParts: string[] = [];
+    for (let i = 0; i < outParts.length; i += 1) {
+      const seg = outParts[i]!;
+      if (!isQuickCollabSubSessionKey(seg)) {
+        cleanedParts.push(seg);
+        continue;
+      }
+      const nextSeg = outParts[i + 1];
+      const hasCleanTrailingLabel = Boolean(
+        nextSeg
+        && !isQuickCollabSubSessionKey(nextSeg)
+        && !RAW_MAIN_SESSION_KEY_RE.test(nextSeg)
+        && (!cleanSubLabelSeg || nextSeg.toLowerCase() === cleanSubLabelSeg.toLowerCase()),
+      );
+      if (hasCleanTrailingLabel) {
+        continue;
+      }
+      const replacement = cleanSubLabelSeg || fallbackSubSeg;
+      const alreadyPresent = outParts.some(
+        (other, idx) => idx !== i && !isQuickCollabSubSessionKey(other) && other.toLowerCase() === replacement.toLowerCase(),
+      );
+      if (!alreadyPresent) {
+        cleanedParts.push(replacement);
+      }
+    }
+    const joined = cleanedParts.filter(Boolean).join(':');
+    return joined || fallbackSubSeg;
+  }
+
+  return result;
 }
 
-export function formatCandidateDisplayName(c: QuickCollabCandidateSession): string {
-  return formatDisplayDefaultName({
+export function formatCandidateDisplayName(
+  c: QuickCollabCandidateSession,
+  subFallbackLabel = 'Sub-session',
+): string {
+  const formatted = formatDisplayDefaultName({
     defaultName: c.defaultName,
     serverName: c.serverName,
     serverId: c.serverId,
     sessionKey: c.sessionKey,
     parentSession: c.parentSession,
     sessionLabel: c.sessionLabel,
+    subLabel: c.subLabel,
     projectName: c.projectName,
+    subFallbackLabel,
   });
+  if (getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.SUB) {
+    const serverPart = cleanDisplaySegment(c.serverName) || cleanDisplaySegment(c.serverId);
+    const fallbackSeg = cleanDisplaySegment(subFallbackLabel) || 'Sub-session';
+    if (!formatted) return serverPart ? `${serverPart}:${fallbackSeg}` : fallbackSeg;
+    if (serverPart && formatted === serverPart) return `${serverPart}:${fallbackSeg}`;
+  }
+  return formatted;
 }
 
 export function formatAgentDefaultDisplayName(a: QuickCollabAgentDto): string {
@@ -397,11 +467,14 @@ export function workPlanSessionOptionsToCandidates(
     const isSub = isQuickCollabSubSessionKey(opt.sessionName);
     const serverName = opt.serverName?.trim() || opt.serverId;
     const mainLabel = formatMainDisplayLabel(opt.sessionName, opt.sessionLabel, opt.projectName);
-    const subLabel = isSub
-      ? (opt.sessionLabel && !isQuickCollabSubSessionKey(opt.sessionLabel) ? opt.sessionLabel.trim() : null)
+    const cleanOptSessionLabel = opt.sessionLabel && !isQuickCollabSubSessionKey(opt.sessionLabel)
+      ? opt.sessionLabel.trim()
       : null;
+    const subLabel = isSub ? cleanOptSessionLabel : null;
     const serverPart = cleanDisplaySegment(serverName) || cleanDisplaySegment(opt.serverId);
-    const sessionPart = cleanDisplaySegment(isSub ? (subLabel || opt.projectName || 'sub') : mainLabel) || cleanDisplaySegment(opt.sessionName);
+    const sessionPart = isSub
+      ? cleanDisplaySegment(subLabel || opt.projectName || '')
+      : (cleanDisplaySegment(mainLabel) || cleanDisplaySegment(opt.sessionName));
     const defaultName = [serverPart, sessionPart].filter(Boolean).join(':');
     const candidate: QuickCollabCandidateSession = {
       serverId: opt.serverId,
@@ -410,10 +483,10 @@ export function workPlanSessionOptionsToCandidates(
       sessionId: null,
       kind: isSub ? QUICK_COLLAB_TARGET_KINDS.SUB : QUICK_COLLAB_TARGET_KINDS.MAIN,
       defaultName,
-      online: true,
+      online: opt.online === true,
       alreadyAdded: false,
       projectName: opt.projectName ?? null,
-      sessionLabel: opt.sessionLabel ?? (isSub ? null : mainLabel || null),
+      sessionLabel: isSub ? cleanOptSessionLabel : (opt.sessionLabel ?? (mainLabel || null)),
       subLabel,
       parentSession: null,
       state: null,
@@ -429,8 +502,10 @@ export function workPlanSessionOptionsToCandidates(
     } else {
       let group = remoteByServer.get(opt.serverId);
       if (!group) {
-        group = { serverId: opt.serverId, serverName, online: true, sessions: [] };
+        group = { serverId: opt.serverId, serverName, online: opt.online === true, sessions: [] };
         remoteByServer.set(opt.serverId, group);
+      } else if (opt.online === true) {
+        group.online = true;
       }
       group.sessions.push(candidate);
     }
@@ -444,6 +519,102 @@ export function workPlanSessionOptionsToCandidates(
 }
 
 /**
+ * Merge authoritative API candidates with local fallback session options.
+ * API entries always come first and keep their authoritative fields (including `online: false`);
+ * fallback entries are appended only when `(serverId, sessionKey)` is absent from the API response
+ * (e.g., the current host session, which Quick-Collab `/candidates` intentionally omits).
+ */
+export function mergeApiAndFallbackCandidates(
+  apiResponse: QuickCollabCandidatesResponse | null | undefined,
+  fallbackOptions: readonly WorkPlanSessionOption[],
+  hostServerId?: string | null,
+  hostSessionKey?: string | null,
+): QuickCollabCandidatesResponse {
+  const fallbackNorm = workPlanSessionOptionsToCandidates(fallbackOptions, hostServerId, hostSessionKey);
+  if (!apiResponse) return fallbackNorm;
+
+  const apiNorm = normalizeCandidatesResponse(apiResponse);
+  const seenApiKeys = new Set<string>();
+  const register = (c: QuickCollabCandidateSession) => {
+    seenApiKeys.add(`${c.serverId}\0${c.sessionKey}`);
+  };
+  apiNorm.currentSubs.forEach(register);
+  apiNorm.sameServer.forEach(register);
+  apiNorm.remoteServers.forEach((srv) => srv.sessions.forEach(register));
+
+  const currentSubs = [...apiNorm.currentSubs];
+  const sameServer = [...apiNorm.sameServer];
+  const remoteServers = apiNorm.remoteServers.map((srv) => ({
+    ...srv,
+    sessions: [...srv.sessions],
+  }));
+  const remoteById = new Map(remoteServers.map((srv) => [srv.serverId, srv]));
+
+  for (const c of fallbackNorm.currentSubs) {
+    if (!seenApiKeys.has(`${c.serverId}\0${c.sessionKey}`)) {
+      seenApiKeys.add(`${c.serverId}\0${c.sessionKey}`);
+      currentSubs.push(c);
+    }
+  }
+  for (const c of fallbackNorm.sameServer) {
+    if (!seenApiKeys.has(`${c.serverId}\0${c.sessionKey}`)) {
+      seenApiKeys.add(`${c.serverId}\0${c.sessionKey}`);
+      sameServer.push(c);
+    }
+  }
+  for (const srv of fallbackNorm.remoteServers) {
+    const missing = srv.sessions.filter((c) => !seenApiKeys.has(`${c.serverId}\0${c.sessionKey}`));
+    if (missing.length === 0) continue;
+    for (const c of missing) {
+      seenApiKeys.add(`${c.serverId}\0${c.sessionKey}`);
+    }
+    const existingGroup = remoteById.get(srv.serverId);
+    if (existingGroup) {
+      existingGroup.sessions.push(...missing);
+    } else {
+      const nextGroup = {
+        serverId: srv.serverId,
+        serverName: srv.serverName,
+        online: missing.some((c) => c.online),
+        sessions: missing,
+      };
+      remoteById.set(srv.serverId, nextGroup);
+      remoteServers.push(nextGroup);
+    }
+  }
+
+  return { currentSubs, sameServer, remoteServers };
+}
+
+/**
+ * Build a tri-state online status lookup (`true` online, `false` offline, `null` unknown).
+ * API candidate entries always win unconditionally over local fallback entries.
+ */
+export function buildCandidateOnlineMap(
+  apiResponse: QuickCollabCandidatesResponse | null | undefined,
+  fallbackOptions: readonly WorkPlanSessionOption[],
+): Map<string, boolean | null> {
+  const map = new Map<string, boolean | null>();
+  for (const opt of fallbackOptions) {
+    if (!opt?.serverId || !opt?.sessionName) continue;
+    map.set(
+      `${opt.serverId}\0${opt.sessionName}`,
+      typeof opt.online === 'boolean' ? opt.online : null,
+    );
+  }
+  if (apiResponse) {
+    const normApi = normalizeCandidatesResponse(apiResponse);
+    const apply = (c: QuickCollabCandidateSession) => {
+      map.set(`${c.serverId}\0${c.sessionKey}`, Boolean(c.online));
+    };
+    normApi.currentSubs.forEach(apply);
+    normApi.sameServer.forEach(apply);
+    normApi.remoteServers.forEach((srv) => srv.sessions.forEach(apply));
+  }
+  return map;
+}
+
+/**
  * Format a selected Work Plan session target for compact display (trigger / badge)
  * without leaking raw `deck_*` or `deck_sub_*` keys.
  */
@@ -451,10 +622,21 @@ export function formatWorkPlanTargetReadable(
   opt: Pick<WorkPlanSessionOption, 'serverId' | 'serverName' | 'sessionName' | 'sessionLabel' | 'projectName'>,
   subFallbackLabel = 'Sub-session',
 ): string {
+  const sanitizedSessionLabel = opt.sessionLabel && opt.sessionLabel.includes('deck_sub_')
+    ? formatDisplayDefaultName({
+        defaultName: opt.sessionLabel,
+        serverName: opt.serverName,
+        serverId: opt.serverId,
+        sessionKey: opt.sessionName,
+        sessionLabel: null,
+        projectName: opt.projectName,
+        subFallbackLabel,
+      })
+    : opt.sessionLabel;
   const origin = formatWorkReportOriginLabel({
     serverName: opt.serverName || opt.serverId,
     projectName: opt.projectName,
-    sessionLabel: opt.sessionLabel,
+    sessionLabel: sanitizedSessionLabel,
     sessionName: opt.sessionName,
   });
   if (origin && !(isQuickCollabSubSessionKey(opt.sessionName) && origin === (opt.serverName || opt.serverId))) {

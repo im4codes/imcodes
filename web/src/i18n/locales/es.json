@@ -7608,6 +7608,7 @@
     "pickAgentSection": "Agentes disponibles",
     "pickAgentClear": "Limpiar",
     "selectedBadge": "Seleccionado",
+    "targetStatusUnknown": "Estado desconocido",
     "fieldProjectFollowPlaceholder": "Sigue a la conversación: {{project}} (editable)",
     "fieldProjectFollowingHint": "Siguiendo el proyecto de la conversación: {{project}}",
     "fieldProjectResetFollow": "Restablecer a {{project}}",

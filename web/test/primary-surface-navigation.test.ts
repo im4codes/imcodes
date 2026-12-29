@@ -147,6 +147,7 @@ describe('primary-surface-navigation', () => {
         sessionLabel: 'Alpha Brain',
         projectName: 'app',
         projectDir: '/srv/app',
+        online: false,
       },
       {
         serverId: 'srv_b',
@@ -155,6 +156,7 @@ describe('primary-surface-navigation', () => {
         sessionLabel: 'Beta Brain',
         projectName: 'beta',
         projectDir: '/beta/repo',
+        online: true,
       },
       {
         serverId: 'srv_c',
@@ -163,6 +165,7 @@ describe('primary-surface-navigation', () => {
         sessionLabel: 'Gamma Brain',
         projectName: 'gamma',
         projectDir: '/gamma/repo',
+        online: true,
       },
     ]);
 

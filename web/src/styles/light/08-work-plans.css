@@ -219,3 +219,8 @@ html[data-theme="light"] .work-plan-project-reset-btn {
 html[data-theme="light"] .work-plan-project-reset-btn:hover {
   color: #0369a1;
 }
+
+html[data-theme="light"] .quick-collab-dot.is-unknown {
+  background: transparent;
+  border-color: #64748b;
+}

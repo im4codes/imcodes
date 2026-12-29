@@ -7608,6 +7608,7 @@
     "pickAgentSection": "可選智能體",
     "pickAgentClear": "清除綁定",
     "selectedBadge": "已選",
+    "targetStatusUnknown": "狀態未知",
     "fieldProjectFollowPlaceholder": "預設跟隨對話專案：{{project}}（可自訂）",
     "fieldProjectFollowingHint": "已自動跟隨所選對話專案：{{project}}",
     "fieldProjectResetFollow": "恢復跟隨 {{project}}",

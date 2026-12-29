@@ -35,6 +35,7 @@ import {
   formatWorkReportReadableSession,
 } from '../util/work-report-origin.js';
 import { AgentSessionPickerModal, AgentSessionPickerTrigger } from './AgentSessionPicker.js';
+import { isLegacyWorkerSessionKey } from '../util/agent-session-picker.js';
 
 export interface WorkPlanPendingRetry {
   planId: string;
@@ -482,8 +483,8 @@ function WorkPlanDetailDrawerBody({
                   )}
                   <AgentSessionPickerModal
                     open={pickerOpen}
-                    hostServerId={defaultTarget?.serverId ?? null}
-                    hostSessionKey={defaultTarget?.sessionName ?? null}
+                    hostServerId={defaultTarget && !isLegacyWorkerSessionKey(defaultTarget.sessionName) ? defaultTarget.serverId : null}
+                    hostSessionKey={defaultTarget && !isLegacyWorkerSessionKey(defaultTarget.sessionName) ? defaultTarget.sessionName : null}
                     availableSessions={availableSessions}
                     selectedTarget={selectedTargetOption ? { serverId: selectedTargetOption.serverId, sessionName: selectedTargetOption.sessionName } : null}
                     testIdPrefix="work-plan-drawer-picker"

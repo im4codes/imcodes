@@ -17,15 +17,15 @@ import {
 import { listQuickCollabCandidates } from '../api/quick-collab.js';
 import type { WorkPlanSessionOption } from '../api/work-plans.js';
 import {
+  buildCandidateOnlineMap,
   candidateMatches,
-  countNormalizedCandidates,
   formatCandidateDisplayName,
   formatMainDisplayLabel,
   formatWorkPlanTargetReadable,
   getEffectiveCandidateKind,
   groupCandidateSessions,
+  mergeApiAndFallbackCandidates,
   normalizeCandidatesResponse,
-  workPlanSessionOptionsToCandidates,
 } from '../util/agent-session-picker.js';
 
 export type AgentSessionPickerTab = 'currentSubs' | 'sameServer' | 'remoteServers';
@@ -42,6 +42,7 @@ export interface AgentSessionCandidateBrowserProps {
   testIdPrefix?: string;
   sectionTitle?: string;
   showCurrentSubsTab?: boolean;
+  gateCurrentSubsByToggle?: boolean;
   renderRow: (candidate: QuickCollabCandidateSession, nested: boolean) => ComponentChildren;
 }
 
@@ -57,11 +58,13 @@ export function AgentSessionCandidateBrowser({
   testIdPrefix = 'quick-collab',
   sectionTitle,
   showCurrentSubsTab = true,
+  gateCurrentSubsByToggle = false,
   renderRow,
 }: AgentSessionCandidateBrowserProps) {
   const { t } = useTranslation();
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
   const needle = search.trim().toLowerCase();
+  const subFallbackLabel = t('quick_collab.kind_sub');
 
   const normalizedCandidates = useMemo(
     () => normalizeCandidatesResponse(candidates),
@@ -71,8 +74,8 @@ export function AgentSessionCandidateBrowser({
   const filteredCurrentSubs = useMemo(
     () => normalizedCandidates.currentSubs
       .filter((c) => candidateMatches(c, needle))
-      .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b))),
-    [normalizedCandidates.currentSubs, needle],
+      .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a, subFallbackLabel).localeCompare(formatCandidateDisplayName(b, subFallbackLabel))),
+    [normalizedCandidates.currentSubs, needle, subFallbackLabel],
   );
 
   const sameServerMainCount = useMemo(
@@ -115,6 +118,25 @@ export function AgentSessionCandidateBrowser({
       .sort((a, b) => Number(b.srv.online) - Number(a.srv.online) || a.srv.serverName.localeCompare(b.srv.serverName))
   ), [normalizedCandidates.remoteServers, needle, showSubSessions]);
 
+  const effectiveShowCurrentSubsTab = showCurrentSubsTab && (!gateCurrentSubsByToggle || showSubSessions);
+  const fallbackNonCurrentTab: AgentSessionPickerTab = (
+    sameServerMainCount > 0 || normalizedRemoteServerCount === 0
+      ? 'sameServer'
+      : 'remoteServers'
+  );
+  const effectiveTab: AgentSessionPickerTab = (
+    gateCurrentSubsByToggle && !showSubSessions && tab === 'currentSubs'
+      ? fallbackNonCurrentTab
+      : tab
+  );
+
+  const handleToggleSubSessions = (checked: boolean) => {
+    onShowSubSessionsChange(checked);
+    if (gateCurrentSubsByToggle && !checked && tab === 'currentSubs') {
+      onTabChange(fallbackNonCurrentTab);
+    }
+  };
+
   const toggleExpanded = (key: string) => {
     setExpandedParents((prev) => ({ ...prev, [key]: !prev[key] }));
   };
@@ -128,19 +150,19 @@ export function AgentSessionCandidateBrowser({
             type="checkbox"
             data-testid={`${testIdPrefix}-show-subs-toggle`}
             checked={showSubSessions}
-            onChange={(e) => onShowSubSessionsChange((e.target as HTMLInputElement).checked)}
+            onChange={(e) => handleToggleSubSessions((e.target as HTMLInputElement).checked)}
           />
           <span>{t('quick_collab.show_sub_sessions')}</span>
         </label>
       </div>
       <div class="quick-collab-tabs" role="tablist">
-        {showCurrentSubsTab && (
+        {effectiveShowCurrentSubsTab && (
           <button
             type="button"
             role="tab"
-            aria-selected={tab === 'currentSubs'}
+            aria-selected={effectiveTab === 'currentSubs'}
             data-testid={`${testIdPrefix}-tab-currentSubs`}
-            class={`quick-collab-tab${tab === 'currentSubs' ? ' is-active' : ''}`}
+            class={`quick-collab-tab${effectiveTab === 'currentSubs' ? ' is-active' : ''}`}
             onClick={() => onTabChange('currentSubs')}
           >
             {t('quick_collab.tab_current_subs')} ({normalizedCandidates.currentSubs.length})
@@ -149,9 +171,9 @@ export function AgentSessionCandidateBrowser({
         <button
           type="button"
           role="tab"
-          aria-selected={tab === 'sameServer'}
+          aria-selected={effectiveTab === 'sameServer'}
           data-testid={`${testIdPrefix}-tab-sameServer`}
-          class={`quick-collab-tab${tab === 'sameServer' ? ' is-active' : ''}`}
+          class={`quick-collab-tab${effectiveTab === 'sameServer' ? ' is-active' : ''}`}
           onClick={() => onTabChange('sameServer')}
         >
           {t('quick_collab.tab_same_server')} ({sameServerMainCount})
@@ -159,9 +181,9 @@ export function AgentSessionCandidateBrowser({
         <button
           type="button"
           role="tab"
-          aria-selected={tab === 'remoteServers'}
+          aria-selected={effectiveTab === 'remoteServers'}
           data-testid={`${testIdPrefix}-tab-remoteServers`}
-          class={`quick-collab-tab${tab === 'remoteServers' ? ' is-active' : ''}`}
+          class={`quick-collab-tab${effectiveTab === 'remoteServers' ? ' is-active' : ''}`}
           onClick={() => onTabChange('remoteServers')}
         >
           {t('quick_collab.tab_remote_servers')} ({normalizedRemoteServerCount})
@@ -178,13 +200,13 @@ export function AgentSessionCandidateBrowser({
       <div class="quick-collab-candidate-list">
         {loading ? (
           <div class="quick-collab-empty">{t('common.loading')}</div>
-        ) : tab === 'currentSubs' ? (
+        ) : effectiveTab === 'currentSubs' ? (
           filteredCurrentSubs.length === 0 ? (
             <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
           ) : (
             filteredCurrentSubs.map((c) => renderRow(c, false))
           )
-        ) : tab === 'sameServer' ? (
+        ) : effectiveTab === 'sameServer' ? (
           sameServerGrouped.mains.length === 0 && sameServerGrouped.orphanSubs.length === 0 ? (
             <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
           ) : (
@@ -334,6 +356,10 @@ export function AgentSessionPickerModal({
   const cleanHostServer = hostServerId?.trim() || '';
   const cleanHostSession = hostSessionKey?.trim() || '';
   const hasHostContext = Boolean(cleanHostServer && cleanHostSession);
+  const scopeKey = hasHostContext
+    ? `${cleanHostServer}\0${cleanHostSession}\0${relayOrigin ?? ''}\0${accountUserId ?? ''}`
+    : '';
+  const subFallbackLabel = t('quick_collab.kind_sub');
 
   const fallbackByKey = useMemo(() => {
     const map = new Map<string, WorkPlanSessionOption>();
@@ -345,31 +371,38 @@ export function AgentSessionPickerModal({
     return map;
   }, [availableSessions]);
 
-  const fallbackCandidates = useMemo(
-    () => workPlanSessionOptionsToCandidates(availableSessions, cleanHostServer, cleanHostSession),
-    [availableSessions, cleanHostServer, cleanHostSession],
+  const [apiCandidatesState, setApiCandidatesState] = useState<{
+    scopeKey: string;
+    data: QuickCollabCandidatesResponse | null;
+  }>({ scopeKey: '', data: null });
+  const activeApiData = apiCandidatesState.scopeKey === scopeKey ? apiCandidatesState.data : null;
+
+  const candidates = useMemo(
+    () => mergeApiAndFallbackCandidates(activeApiData, availableSessions, cleanHostServer, cleanHostSession),
+    [activeApiData, availableSessions, cleanHostServer, cleanHostSession],
   );
 
-  const [candidates, setCandidates] = useState<QuickCollabCandidatesResponse>(fallbackCandidates);
+  const onlineStateByKey = useMemo(
+    () => buildCandidateOnlineMap(activeApiData, availableSessions),
+    [activeApiData, availableSessions],
+  );
+
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<AgentSessionPickerTab>(() => pickInitialTab(fallbackCandidates, hasHostContext));
+  const [tab, setTab] = useState<AgentSessionPickerTab>(() => pickInitialTab(candidates, false));
   const [showSubSessions, setShowSubSessions] = useState(false);
   const [search, setSearch] = useState('');
   const seqRef = useRef(0);
   const tabTouchedRef = useRef(false);
-  const fallbackRef = useRef(fallbackCandidates);
-  fallbackRef.current = fallbackCandidates;
+  const fallbackOptionsRef = useRef(availableSessions);
+  fallbackOptionsRef.current = availableSessions;
 
   const loadCandidates = useCallback(async () => {
-    const initialFallback = fallbackRef.current;
     if (!hasHostContext) {
-      setCandidates(initialFallback);
       setLoading(false);
       return;
     }
     const seq = ++seqRef.current;
-    const hasFallback = countNormalizedCandidates(initialFallback) > 0;
-    setCandidates(initialFallback);
+    const hasFallback = fallbackOptionsRef.current.length > 0;
     if (!hasFallback) setLoading(true);
     try {
       const apiData = await listQuickCollabCandidates(cleanHostServer, cleanHostSession, {
@@ -378,30 +411,43 @@ export function AgentSessionPickerModal({
       });
       if (seqRef.current !== seq) return;
       const normalized = normalizeCandidatesResponse(apiData);
-      if (countNormalizedCandidates(normalized) > 0) {
-        setCandidates(normalized);
-        if (!tabTouchedRef.current) {
-          setTab(pickInitialTab(normalized, hasHostContext));
-        }
-      } else {
-        setCandidates(fallbackRef.current);
+      setApiCandidatesState({ scopeKey, data: normalized });
+      if (!tabTouchedRef.current) {
+        const merged = mergeApiAndFallbackCandidates(normalized, fallbackOptionsRef.current, cleanHostServer, cleanHostSession);
+        setTab(pickInitialTab(merged, false));
       }
     } catch {
       if (seqRef.current !== seq) return;
-      setCandidates(fallbackRef.current);
+      setApiCandidatesState({ scopeKey, data: null });
     } finally {
       if (seqRef.current === seq) setLoading(false);
     }
-  }, [hasHostContext, cleanHostServer, cleanHostSession, relayOrigin, accountUserId]);
+  }, [hasHostContext, scopeKey, cleanHostServer, cleanHostSession, relayOrigin, accountUserId]);
 
   useEffect(() => {
     if (!open) return;
     tabTouchedRef.current = false;
     setShowSubSessions(false);
     setSearch('');
-    setTab(pickInitialTab(fallbackRef.current, hasHostContext));
+    const initialMerged = mergeApiAndFallbackCandidates(null, fallbackOptionsRef.current, cleanHostServer, cleanHostSession);
+    setTab(pickInitialTab(initialMerged, false));
     void loadCandidates();
-  }, [open, hasHostContext, loadCandidates]);
+  }, [open, cleanHostServer, cleanHostSession, loadCandidates]);
+
+  useEffect(() => {
+    if (!open || tabTouchedRef.current) return;
+    const hasSameMain = candidates.sameServer.some(
+      (c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN,
+    );
+    const hasRemoteMain = candidates.remoteServers.some((srv) =>
+      srv.sessions.some((s) => getEffectiveCandidateKind(s) === QUICK_COLLAB_TARGET_KINDS.MAIN),
+    );
+    if (tab === 'remoteServers' && !hasRemoteMain && hasSameMain) {
+      setTab('sameServer');
+    } else if (tab === 'sameServer' && !hasSameMain && hasRemoteMain) {
+      setTab('remoteServers');
+    }
+  }, [open, tab, candidates]);
 
   useEffect(() => {
     if (!open) return;
@@ -418,12 +464,23 @@ export function AgentSessionPickerModal({
 
   if (!open) return null;
 
+  const resolveOnlineState = (c: QuickCollabCandidateSession): boolean | null => {
+    const key = `${c.serverId}\0${c.sessionKey}`;
+    return onlineStateByKey.has(key) ? (onlineStateByKey.get(key) ?? null) : (activeApiData ? Boolean(c.online) : null);
+  };
+
   const handleChoose = (c: QuickCollabCandidateSession) => {
-    const fb = fallbackByKey.get(`${c.serverId}\0${c.sessionKey}`);
+    const key = `${c.serverId}\0${c.sessionKey}`;
+    const fb = fallbackByKey.get(key);
     const isSub = isQuickCollabSubSessionKey(c.sessionKey);
-    const displayName = formatCandidateDisplayName(c);
     const sessionLabel = isSub
-      ? (c.subLabel?.trim() || (c.sessionLabel && !isQuickCollabSubSessionKey(c.sessionLabel) ? c.sessionLabel.trim() : null) || displayName)
+      ? (c.subLabel && !isQuickCollabSubSessionKey(c.subLabel)
+          ? c.subLabel.trim()
+          : (c.sessionLabel && !isQuickCollabSubSessionKey(c.sessionLabel) && !c.sessionLabel.includes('deck_sub_')
+              ? c.sessionLabel.trim()
+              : (fb?.sessionLabel && !isQuickCollabSubSessionKey(fb.sessionLabel) && !fb.sessionLabel.includes('deck_sub_')
+                  ? fb.sessionLabel.trim()
+                  : null)))
       : formatMainDisplayLabel(c.sessionKey, c.sessionLabel ?? fb?.sessionLabel, c.projectName ?? fb?.projectName);
     onSelect({
       serverId: c.serverId,
@@ -432,6 +489,7 @@ export function AgentSessionPickerModal({
       sessionLabel: sessionLabel || null,
       projectName: c.projectName ?? fb?.projectName ?? null,
       projectDir: fb?.projectDir ?? null,
+      online: resolveOnlineState(c),
     });
     onClose();
   };
@@ -443,8 +501,19 @@ export function AgentSessionPickerModal({
       && selectedTarget.serverId === c.serverId
       && selectedTarget.sessionName === c.sessionKey,
     );
-    const displayName = formatCandidateDisplayName(c);
+    const displayName = formatCandidateDisplayName(c, subFallbackLabel);
     const isSub = getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.SUB;
+    const onlineState = resolveOnlineState(c);
+    const dotClass = onlineState === true
+      ? 'quick-collab-dot is-online'
+      : onlineState === false
+        ? 'quick-collab-dot'
+        : 'quick-collab-dot is-unknown';
+    const dotTitle = onlineState === true
+      ? t('quick_collab.online')
+      : onlineState === false
+        ? t('quick_collab.offline')
+        : t('workPlans.targetStatusUnknown');
     return (
       <button
         key={key}
@@ -453,17 +522,14 @@ export function AgentSessionPickerModal({
         data-testid={`${testIdPrefix}-option-${c.serverId}-${c.sessionKey}`}
         onClick={() => handleChoose(c)}
       >
-        <span
-          class={`quick-collab-dot${c.online ? ' is-online' : ''}`}
-          title={c.online ? t('quick_collab.online') : t('quick_collab.offline')}
-        />
+        <span class={dotClass} title={dotTitle} />
         <div class="quick-collab-candidate-info">
           <div class="quick-collab-candidate-name">
             <span>{displayName}</span>
             <span class="quick-collab-kind-badge">
-              {isSub ? t('quick_collab.kind_sub') : t('quick_collab.kind_main')}
+              {isSub ? subFallbackLabel : t('quick_collab.kind_main')}
             </span>
-            {!c.online && <span class="quick-collab-offline-tag">{t('quick_collab.offline')}</span>}
+            {onlineState === false && <span class="quick-collab-offline-tag">{t('quick_collab.offline')}</span>}
           </div>
           {c.agentType && <div class="quick-collab-candidate-sub">{c.agentType}</div>}
         </div>
@@ -530,6 +596,7 @@ export function AgentSessionPickerModal({
             testIdPrefix={testIdPrefix}
             sectionTitle={t('workPlans.pickAgentSection')}
             showCurrentSubsTab={hasHostContext}
+            gateCurrentSubsByToggle
             renderRow={renderSelectRow}
           />
         </div>
@@ -565,6 +632,20 @@ export function AgentSessionPickerTrigger({
   const label = selected
     ? formatWorkPlanTargetReadable(selected, t('quick_collab.kind_sub'))
     : placeholder;
+  const dotClass = selected
+    ? (selected.online === true
+        ? 'quick-collab-dot is-online'
+        : selected.online === false
+          ? 'quick-collab-dot'
+          : 'quick-collab-dot is-unknown')
+    : '';
+  const dotTitle = selected
+    ? (selected.online === true
+        ? t('quick_collab.online')
+        : selected.online === false
+          ? t('quick_collab.offline')
+          : t('workPlans.targetStatusUnknown'))
+    : undefined;
   return (
     <div class="agent-session-picker-trigger-wrap">
       <button
@@ -574,7 +655,7 @@ export function AgentSessionPickerTrigger({
         disabled={disabled}
         onClick={onOpen}
       >
-        {selected && <span class="quick-collab-dot is-online" aria-hidden="true" />}
+        {selected && <span class={dotClass} title={dotTitle} />}
         <span class="agent-session-picker-trigger-text">{label}</span>
         <span class="agent-session-picker-trigger-caret" aria-hidden="true">▾</span>
       </button>

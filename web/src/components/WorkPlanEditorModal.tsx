@@ -26,6 +26,7 @@ import {
   AgentSessionPickerTrigger,
   hasOpenAgentSessionPicker,
 } from './AgentSessionPicker.js';
+import { isLegacyWorkerSessionKey } from '../util/agent-session-picker.js';
 
 export interface WorkPlanEditorModalProps {
   open: boolean;
@@ -102,13 +103,16 @@ function WorkPlanEditorModalBody({
 }: WorkPlanEditorModalBodyProps) {
   const { t } = useTranslation();
   const isEdit = mode === 'edit' && Boolean(editingPlan);
+  const effectiveDefaultTarget = !isEdit && defaultTarget && !isLegacyWorkerSessionKey(defaultTarget.sessionName)
+    ? defaultTarget
+    : null;
 
   const initialTarget = isEdit
     ? (editingPlan!.serverId && editingPlan!.sessionName
         ? makeTargetValue(editingPlan!.serverId, editingPlan!.sessionName)
         : '')
-    : (defaultTarget?.serverId && defaultTarget?.sessionName
-        ? makeTargetValue(defaultTarget.serverId, defaultTarget.sessionName)
+    : (effectiveDefaultTarget?.serverId && effectiveDefaultTarget?.sessionName
+        ? makeTargetValue(effectiveDefaultTarget.serverId, effectiveDefaultTarget.sessionName)
         : '');
 
   // Track every step ID that ever existed in this edit session (including deleted ones)
@@ -129,41 +133,32 @@ function WorkPlanEditorModalBody({
   const [selectedSessionOverride, setSelectedSessionOverride] = useState<WorkPlanSessionOption | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
 
-  const initialSessionOption = (() => {
+  const realInitialSession = (() => {
     const parsed = parseTargetValue(initialTarget);
     if (!parsed) return null;
-    const fromAvailable = availableSessions.find(
+    return availableSessions.find(
       (s) => s.serverId === parsed.serverId && s.sessionName === parsed.sessionName,
-    );
-    if (fromAvailable) return fromAvailable;
-    if (isEdit && editingPlan?.serverId === parsed.serverId && editingPlan?.sessionName === parsed.sessionName) {
-      return {
-        serverId: editingPlan.serverId,
-        serverName: editingPlan.serverName,
-        sessionName: editingPlan.sessionName,
-        sessionLabel: editingPlan.sessionLabel,
-        projectName: editingPlan.projectName,
-        projectDir: editingPlan.projectDir,
-      };
-    }
-    if (!isEdit && defaultTarget?.serverId === parsed.serverId && defaultTarget?.sessionName === parsed.sessionName) {
-      return defaultTarget;
-    }
-    return null;
+    ) ?? null;
   })();
+
+  const [projectLockedToPlan, setProjectLockedToPlan] = useState(() => (
+    isEdit && Boolean(editingPlan?.serverId && editingPlan?.sessionName) && !realInitialSession
+  ));
 
   const [projectManuallyEdited, setProjectManuallyEdited] = useState(() => {
     if (!isEdit || !editingPlan) return false;
     const planProject = (editingPlan.projectName ?? '').trim();
     if (!planProject) return false;
-    const boundProject = (initialSessionOption?.projectName ?? '').trim();
+    if (!realInitialSession) return true;
+    const boundProject = (realInitialSession.projectName ?? '').trim();
     return planProject !== boundProject;
   });
   const [customProjectName, setCustomProjectName] = useState(() => {
     if (!isEdit || !editingPlan) return '';
     const planProject = (editingPlan.projectName ?? '').trim();
     if (!planProject) return '';
-    const boundProject = (initialSessionOption?.projectName ?? '').trim();
+    if (!realInitialSession) return planProject;
+    const boundProject = (realInitialSession.projectName ?? '').trim();
     return planProject !== boundProject ? planProject : '';
   });
   const [tagsText, setTagsText] = useState(isEdit ? editingPlan!.tags.join(', ') : '');
@@ -201,9 +196,10 @@ function WorkPlanEditorModalBody({
         sessionLabel: editingPlan.sessionLabel,
         projectName: editingPlan.projectName,
         projectDir: editingPlan.projectDir,
+        online: null,
       });
     } else {
-      pushIfMissing(defaultTarget);
+      pushIfMissing(effectiveDefaultTarget);
     }
     return out;
   })();
@@ -225,20 +221,31 @@ function WorkPlanEditorModalBody({
 
   const selectedSession = findSessionOption(targetValue) ?? null;
   const derivedProjectName = (selectedSession?.projectName ?? '').trim();
-  const effectiveProjectValue = projectManuallyEdited ? customProjectName : derivedProjectName;
-  const effectiveProjectTrimmed = projectManuallyEdited
-    ? (customProjectName.trim() || derivedProjectName)
-    : derivedProjectName;
-  const pickerHostServerId = (isEdit ? editingPlan?.serverId : null) ?? defaultTarget?.serverId ?? null;
-  const pickerHostSessionKey = (isEdit ? editingPlan?.sessionName : null) ?? defaultTarget?.sessionName ?? null;
+  const planInitialProject = (editingPlan?.projectName ?? '').trim();
+  const effectiveProjectValue = projectLockedToPlan
+    ? planInitialProject
+    : (projectManuallyEdited ? customProjectName : derivedProjectName);
+  const effectiveProjectTrimmed = projectLockedToPlan
+    ? planInitialProject
+    : (projectManuallyEdited ? (customProjectName.trim() || derivedProjectName) : derivedProjectName);
+  const isProjectOverridden = projectLockedToPlan
+    ? planInitialProject !== derivedProjectName
+    : projectManuallyEdited;
+  const pickerHostServerId = (isEdit ? editingPlan?.serverId : null) ?? effectiveDefaultTarget?.serverId ?? null;
+  const pickerHostSessionKey = (isEdit ? editingPlan?.sessionName : null) ?? effectiveDefaultTarget?.sessionName ?? null;
 
   const handleSelectTarget = (session: WorkPlanSessionOption | null) => {
     if (!session) {
       setTargetValue('');
       setSelectedSessionOverride(null);
+      setProjectLockedToPlan(false);
       return;
     }
-    setTargetValue(makeTargetValue(session.serverId, session.sessionName));
+    const nextValue = makeTargetValue(session.serverId, session.sessionName);
+    if (nextValue !== initialTarget) {
+      setProjectLockedToPlan(false);
+    }
+    setTargetValue(nextValue);
     setSelectedSessionOverride(session);
   };
 
@@ -522,18 +529,20 @@ function WorkPlanEditorModalBody({
               value={effectiveProjectValue}
               onInput={(e) => {
                 const nextVal = (e.currentTarget as HTMLInputElement).value;
+                setProjectLockedToPlan(false);
                 setProjectManuallyEdited(true);
                 setCustomProjectName(nextVal);
               }}
             />
             {derivedProjectName && (
               <div class="work-plan-project-hint">
-                {projectManuallyEdited ? (
+                {isProjectOverridden ? (
                   <button
                     type="button"
                     class="work-plan-project-reset-btn"
                     data-testid="work-plan-editor-project-reset"
                     onClick={() => {
+                      setProjectLockedToPlan(false);
                       setProjectManuallyEdited(false);
                       setCustomProjectName('');
                     }}

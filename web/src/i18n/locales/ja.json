@@ -7608,6 +7608,7 @@
     "pickAgentSection": "利用可能なエージェント",
     "pickAgentClear": "解除",
     "selectedBadge": "選択中",
+    "targetStatusUnknown": "状態不明",
     "fieldProjectFollowPlaceholder": "会話のプロジェクトに連動: {{project}}（編集可）",
     "fieldProjectFollowingHint": "選択中の会話プロジェクトに連動: {{project}}",
     "fieldProjectResetFollow": "{{project}} に戻す",

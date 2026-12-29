@@ -680,6 +680,12 @@
   color: #7dd3fc;
 }
 
+.quick-collab-dot.is-unknown {
+  background: transparent;
+  border: 1.5px solid #94a3b8;
+  box-sizing: border-box;
+}
+
 @media (max-width: 640px) {
   .work-plan-kpi-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
