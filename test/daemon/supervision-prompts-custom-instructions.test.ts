@@ -221,6 +221,7 @@ describe('supervision prompt custom-instructions merge', () => {
           pairSharedWhiteboard: 'session_identity_set_identityScope_pair_append_true_syncs_shared_constraints_env_handoffs_to_executor_auditor_and_reassigned_replacements',
           multiMachineQuotaPolicy: 'single_machine_authorized_by_default_confirm_cross_machine_or_account_scope_once_and_record_in_project_identity_then_auto_balance_7d_quota_via_collab_send_or_send_im_message',
           userGuidance: 'auto_save_rules_with_brief_post_notice_only_never_ask_where_to_save_and_proactively_explain_4_scope_identities_when_user_repeats_preferences_or_uses_cross_machine_collab',
+          externalScriptRulePlacement: 'put_static_handling_rules_format_and_sop_once_in_session_project_or_user_identity_single_window_session_without_all_true_send_only_dynamic_payload_per_message_never_repeat_static_rules',
         },
         taskSessionIdentityInjection: {
           purpose: 'persist_task_parameters_across_model_switches_or_resets',
