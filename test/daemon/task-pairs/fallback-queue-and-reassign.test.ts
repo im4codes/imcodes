@@ -1215,5 +1215,119 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
     expect(queuedAfter.auditor).toBeUndefined();
     releaseMidStop!();
     await midStopPromise;
+
+    // 4) Teardown COMPLETED (deleted, flag cleared) BEFORE prepareWorkspace returns -> MUST stay queued.
+    const deletedSub = makeSession({
+      name: `deck_sub_${PROJECT}_deleted_mid_prep`,
+      role: 'worker',
+      parentSession: brain.name,
+      agentType: 'claude-code-sdk',
+      providerId: 'anthropic',
+      runtimeType: 'transport',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    createdSessions.push(deletedSub.name);
+    upsertSession(deletedSub);
+    putTaskPairFixture(getTaskPairStore(), PROJECT, {
+      taskId: 'tsk_queue_deleted_mid_prep',
+      brain: brain.name,
+      status: 'queued',
+      flags: [],
+      flagSides: {},
+      round: 0,
+      blocking: ['P0'],
+      previousAuditors: [],
+      capCounts: {},
+      capRound: 0,
+      brief: '- [ ][ ] 1. Test deleted-before-return race',
+      createdAt: now,
+      updatedAt: now,
+    } satisfies TaskPairState);
+    const prepDeletedSpy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementationOnce(async () => {
+      await actualAutoProvision.discardCreatedSessionIfUnassigned(deletedSub.name, {
+        getSession: (name) => getSession(name),
+        stopSubSession: async (name) => { removeSession(name); return true; },
+      });
+      expect(getSession(deletedSub.name)).toBeUndefined();
+      expect(actualAutoProvision.isSessionBeingDiscarded(deletedSub.name)).toBe(false);
+      return { ok: true, workspace: { status: 'active', kind: 'dir', path: `/tmp/${PROJECT}` } } as never;
+    });
+    const reconcileDeletedSpy = vi.spyOn(taskPairService, 'reconcileUncommittedWorkspace').mockClear().mockImplementation(() => undefined);
+    const deletedPickOrder = [otherSub.name, deletedSub.name];
+    const automationDeleted = new TaskPairAutomation({
+      now: () => now,
+      isBusy: () => false,
+      isRateLimited: () => false,
+      isCapacityLimited: () => false,
+      send: async () => undefined,
+      pickCandidate: () => deletedPickOrder.shift(),
+    });
+    await automationDeleted.runQueue(PROJECT, brain.name);
+    expect(prepDeletedSpy).toHaveBeenCalledTimes(1);
+    expect(reconcileDeletedSpy).toHaveBeenCalledTimes(1);
+    const deletedAfter = getTaskPairStore().getPair(PROJECT, 'tsk_queue_deleted_mid_prep')!.state;
+    expect(deletedAfter.status).toBe('queued');
+    expect(deletedAfter.executor).toBeUndefined();
+    expect(deletedAfter.auditor).toBeUndefined();
+
+    // 5) Same session name replaced by a DIFFERENT sessionInstanceId BEFORE prepareWorkspace returns -> MUST stay queued.
+    const replacedSub = makeSession({
+      name: `deck_sub_${PROJECT}_replaced_mid_prep`,
+      role: 'worker',
+      parentSession: brain.name,
+      agentType: 'claude-code-sdk',
+      providerId: 'anthropic',
+      runtimeType: 'transport',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    createdSessions.push(replacedSub.name);
+    upsertSession(replacedSub);
+    const originalInstanceId = getSession(replacedSub.name)!.sessionInstanceId;
+    putTaskPairFixture(getTaskPairStore(), PROJECT, {
+      taskId: 'tsk_queue_replaced_mid_prep',
+      brain: brain.name,
+      status: 'queued',
+      flags: [],
+      flagSides: {},
+      round: 0,
+      blocking: ['P0'],
+      previousAuditors: [],
+      capCounts: {},
+      capRound: 0,
+      brief: '- [ ][ ] 1. Test replaced-instance race',
+      createdAt: now,
+      updatedAt: now,
+    } satisfies TaskPairState);
+    const prepReplacedSpy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementationOnce(async () => {
+      removeSession(replacedSub.name);
+      upsertSession(makeSession({
+        name: replacedSub.name,
+        role: 'worker',
+        parentSession: brain.name,
+        agentType: 'claude-code-sdk',
+        providerId: 'anthropic',
+        runtimeType: 'transport',
+        activeModel: 'claude-sonnet-4-6',
+      }));
+      expect(getSession(replacedSub.name)!.sessionInstanceId).not.toBe(originalInstanceId);
+      return { ok: true, workspace: { status: 'active', kind: 'dir', path: `/tmp/${PROJECT}` } } as never;
+    });
+    const reconcileReplacedSpy = vi.spyOn(taskPairService, 'reconcileUncommittedWorkspace').mockClear().mockImplementation(() => undefined);
+    const replacedPickOrder = [otherSub.name, replacedSub.name];
+    const automationReplaced = new TaskPairAutomation({
+      now: () => now,
+      isBusy: () => false,
+      isRateLimited: () => false,
+      isCapacityLimited: () => false,
+      send: async () => undefined,
+      pickCandidate: () => replacedPickOrder.shift(),
+    });
+    await automationReplaced.runQueue(PROJECT, brain.name);
+    expect(prepReplacedSpy).toHaveBeenCalledTimes(1);
+    expect(reconcileReplacedSpy).toHaveBeenCalledTimes(1);
+    const replacedAfter = getTaskPairStore().getPair(PROJECT, 'tsk_queue_replaced_mid_prep')!.state;
+    expect(replacedAfter.status).toBe('queued');
+    expect(replacedAfter.executor).toBeUndefined();
+    expect(replacedAfter.auditor).toBeUndefined();
   });
 });

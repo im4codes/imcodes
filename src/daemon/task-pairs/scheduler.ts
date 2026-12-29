@@ -2721,6 +2721,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         executor = await this.#queueProvision({ brain, role: 'executor', pool, exclude: executorExclude, project, taskId: pair.taskId, requestedModel: pair.executorModel, dependsOn: pair.scheduling?.dependsOn });
       }
       if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
+      const selectedExecutor = executor ? getSession(executor) : undefined;
       const auditorExclude = executor ? new Set<string>([brain, executor]) : new Set<string>([brain]);
       const auditorAvoidFamily = executor ? providerFamilyOfSession(executor) : undefined;
       let auditor = pair.auditor;
@@ -2733,6 +2734,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         }
       }
       if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
+      const selectedAuditor = auditor && auditor !== TASK_PAIR_NO_AUDITOR ? getSession(auditor) : undefined;
       if (!executor || !auditor || executor === auditor) {
         // No per-pair notice here (owner correction): a queue miss is common
         // and self-resolving as soon as a matching session frees up or is
@@ -2797,11 +2799,24 @@ export class TaskPairAutomation implements TaskPairScheduler {
           continue;
         }
       }
-      if (isSessionBeingDiscarded(executor) || (auditor !== TASK_PAIR_NO_AUDITOR && isSessionBeingDiscarded(auditor))) {
+      const isSelectedCandidateStillValid = (name: string, snapshot: SessionRecord | undefined): boolean => {
+        if (isSessionBeingDiscarded(name)) return false;
+        if (!snapshot) return true;
+        const current = getSession(name);
+        if (!current) return false;
+        if (isSubSessionPinned(current)) return false;
+        if (snapshot.sessionInstanceId && current.sessionInstanceId !== snapshot.sessionInstanceId) return false;
+        if (current.state !== 'idle' || this.#busy(name) || this.#rateLimited(name) || this.#capacityLimited(name)) return false;
+        return true;
+      };
+      if (
+        !isSelectedCandidateStillValid(executor, selectedExecutor)
+        || (auditor !== TASK_PAIR_NO_AUDITOR && !isSelectedCandidateStillValid(auditor, selectedAuditor))
+      ) {
         if (needsAsyncWorkspace) {
           taskPairService.reconcileUncommittedWorkspace(project, pair.taskId, prepared, this.#now());
         }
-        const detail = 'waiting for replacement session (selected candidate is being discarded)';
+        const detail = 'waiting for replacement session (selected candidate is no longer valid or available)';
         this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity', detail);
         this.#logQueueSkip(project, pair, detail);
         continue;
