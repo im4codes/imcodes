@@ -541,6 +541,8 @@ function matchUnwrappedLocalMarkdownLink(
   return { destinationStart, end: destinationEnd + 1, value: `${source.slice(start, destinationStart)}<${destination}>)` };
 }
 
+const LIST_ITEM_MARKER_RE = /^([ \t]{0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+|$)/;
+
 /**
  * Strip zero or more CommonMark blockquote markers (`>` with optional 0-3 leading
  * spaces and one optional trailing space/tab) from a single line slice.
@@ -566,20 +568,57 @@ function stripBlockquotePrefix(line: string): { depth: number; contentOffset: nu
   return { depth, contentOffset: cursor };
 }
 
+function measureLeadingIndent(text: string): { cols: number; offset: number } {
+  let cols = 0;
+  let offset = 0;
+  while (offset < text.length) {
+    const ch = text[offset];
+    if (ch === ' ') {
+      cols += 1;
+      offset += 1;
+    } else if (ch === '\t') {
+      cols += 4 - (cols % 4);
+      offset += 1;
+    } else {
+      break;
+    }
+  }
+  return { cols, offset };
+}
+
+function matchListItemMarker(content: string): { contentCol: number; restOffset: number } | null {
+  const match = LIST_ITEM_MARKER_RE.exec(content);
+  if (!match) return null;
+  const fullPrefix = match[0];
+  let col = 0;
+  for (let i = 0; i < fullPrefix.length; i += 1) {
+    col += fullPrefix[i] === '\t' ? 4 - (col % 4) : 1;
+  }
+  return { contentCol: col, restOffset: fullPrefix.length };
+}
+
 /**
  * Collect `[start, end)` ranges for CommonMark fenced code blocks (including
- * blocks inside blockquotes). Enforces:
- * - Opening fence: 0-3 spaces + >= 3 backticks or tildes; backtick info strings
+ * blocks inside blockquotes and ordered/unordered list items). Enforces:
+ * - Opening fence: 0-3 spaces relative to enclosing container (document,
+ *   blockquote, or list item) + >= 3 backticks or tildes; backtick info strings
  *   must not contain backticks.
  * - Closing fence: same char, length >= opening length, ONLY optional trailing
  *   spaces/tabs (pseudo-closing lines with trailing text do NOT close the fence).
- * - Blockquote fences close automatically when blockquote nesting drops below
- *   the opening depth.
+ * - Container fences close automatically when blockquote depth drops or a
+ *   non-blank line dedents below the enclosing list item's content column.
  */
 export function findMarkdownFencedCodeBlockRanges(source: string): Array<[number, number]> {
   if (!source || (!source.includes('`') && !source.includes('~'))) return [];
   const ranges: Array<[number, number]> = [];
-  let fence: { char: '`' | '~'; length: number; start: number; quoteDepth: number } | null = null;
+  let fence: {
+    char: '`' | '~';
+    length: number;
+    start: number;
+    quoteDepth: number;
+    containerIndent: number;
+  } | null = null;
+  let activeListContext: { quoteDepth: number; contentIndent: number } | null = null;
   let lineStart = 0;
 
   while (lineStart < source.length) {
@@ -595,28 +634,108 @@ export function findMarkdownFencedCodeBlockRanges(source: string): Array<[number
     const rawLine = source.slice(lineStart, rawLineEnd);
     const { depth, contentOffset } = stripBlockquotePrefix(rawLine);
     const content = rawLine.slice(contentOffset);
+    const isBlank = /^[ \t]*$/.test(content);
 
     if (fence && depth < fence.quoteDepth) {
       ranges.push([fence.start, lineStart]);
       fence = null;
+      activeListContext = null;
+    }
+    if (activeListContext && depth !== activeListContext.quoteDepth) {
+      activeListContext = null;
     }
 
-    let indent = 0;
-    while (indent < content.length && indent < 3 && content[indent] === ' ') indent += 1;
-    const ch = content[indent];
-    if (ch === '`' || ch === '~') {
-      let runEnd = indent + 1;
-      while (runEnd < content.length && content[runEnd] === ch) runEnd += 1;
-      const runLen = runEnd - indent;
-      if (runLen >= 3) {
-        const rest = content.slice(runEnd);
-        if (fence) {
-          if (depth === fence.quoteDepth && fence.char === ch && runLen >= fence.length && /^[ \t]*$/.test(rest)) {
+    const { cols: leadCols, offset: leadOffset } = measureLeadingIndent(content);
+
+    if (fence) {
+      // Check if line dedents out of an enclosing list-item fence.
+      if (fence.containerIndent > 0 && !isBlank && leadCols < fence.containerIndent) {
+        const ch = content[leadOffset];
+        if (ch === fence.char) {
+          let runEnd = leadOffset + 1;
+          while (runEnd < content.length && content[runEnd] === ch) runEnd += 1;
+          if (runEnd - leadOffset >= fence.length && /^[ \t]*$/.test(content.slice(runEnd))) {
+            ranges.push([fence.start, rawLineEnd]);
+            fence = null;
+            activeListContext = null;
+            lineStart = nextLineStart;
+            continue;
+          }
+        }
+        ranges.push([fence.start, lineStart]);
+        fence = null;
+        activeListContext = null;
+        // Fall through to inspect the dedented line normally (it may open a new fence or list).
+      } else {
+        const ch = content[leadOffset];
+        const relIndent = leadCols - fence.containerIndent;
+        if (
+          depth === fence.quoteDepth
+          && relIndent >= 0
+          && relIndent <= 3
+          && ch === fence.char
+        ) {
+          let runEnd = leadOffset + 1;
+          while (runEnd < content.length && content[runEnd] === ch) runEnd += 1;
+          const runLen = runEnd - leadOffset;
+          const rest = content.slice(runEnd);
+          if (runLen >= fence.length && /^[ \t]*$/.test(rest)) {
             ranges.push([fence.start, rawLineEnd]);
             fence = null;
           }
-        } else if (ch === '~' || !rest.includes('`')) {
-          fence = { char: ch, length: runLen, start: lineStart, quoteDepth: depth };
+        }
+        lineStart = nextLineStart;
+        continue;
+      }
+    }
+
+    // Outside any fence: check for a list marker (inline `1. ```lang` or opening a list context),
+    // or a fence indented inside the current list context, or a normal 0-3 space fence.
+    const listMatch = matchListItemMarker(content);
+    let containerIndent = 0;
+    let fenceScanOffset = leadOffset;
+    let allowFenceCheck = leadCols <= 3;
+
+    if (listMatch) {
+      activeListContext = { quoteDepth: depth, contentIndent: listMatch.contentCol };
+      const afterMarker = measureLeadingIndent(content.slice(listMatch.restOffset));
+      if (afterMarker.cols <= 3) {
+        containerIndent = listMatch.contentCol;
+        fenceScanOffset = listMatch.restOffset + afterMarker.offset;
+        allowFenceCheck = true;
+      } else {
+        allowFenceCheck = false;
+      }
+    } else if (activeListContext && !isBlank) {
+      if (leadCols >= activeListContext.contentIndent) {
+        const rel = leadCols - activeListContext.contentIndent;
+        if (rel <= 3) {
+          containerIndent = activeListContext.contentIndent;
+          fenceScanOffset = leadOffset;
+          allowFenceCheck = true;
+        } else {
+          allowFenceCheck = false;
+        }
+      } else {
+        activeListContext = null;
+      }
+    }
+
+    if (allowFenceCheck) {
+      const ch = content[fenceScanOffset];
+      if (ch === '`' || ch === '~') {
+        let runEnd = fenceScanOffset + 1;
+        while (runEnd < content.length && content[runEnd] === ch) runEnd += 1;
+        const runLen = runEnd - fenceScanOffset;
+        const rest = content.slice(runEnd);
+        if (runLen >= 3 && (ch === '~' || !rest.includes('`'))) {
+          fence = {
+            char: ch,
+            length: runLen,
+            start: lineStart,
+            quoteDepth: depth,
+            containerIndent,
+          };
         }
       }
     }

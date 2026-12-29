@@ -179,6 +179,7 @@ function pruneMirrorReplyRetries(now: number): void {
     const oldest = pendingMirrorReplyRetries.keys().next().value;
     if (oldest === undefined) break;
     clearMirrorReplyRetry(oldest);
+    settleMirrorReplyBarrier(oldest, false);
   }
 }
 

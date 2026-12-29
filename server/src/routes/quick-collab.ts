@@ -3847,6 +3847,23 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
   });
 
   if (!txOutcome) {
+    const current = existing.mirrored_at !== null
+      ? existing
+      : await c.env.DB.queryOne<QuickCollabMessageRow>(
+          `SELECT *
+             FROM quick_collab_messages
+            WHERE id = $1
+              AND correlation_id = $2
+              AND origin_server_id = $3
+              AND origin_session_key = $4
+              AND target_server_id = $5
+              AND target_session_key = $6
+            LIMIT 1`,
+          [messageId, correlationId, originServerId, originSessionKey, authResult.auth.serverId, fromSessionKey],
+        );
+    if (current && current.mirrored_at !== null && current.reply_text === replyText) {
+      return c.json({ ok: true, deduplicated: true, messageId: existing.id });
+    }
     return c.json({ error: QUICK_COLLAB_ERRORS.MIRROR_ALREADY_USED }, 409);
   }
 

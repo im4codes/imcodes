@@ -639,4 +639,102 @@ describe('collab implicit path scanning and async tiered relay', () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(events).not.toContain('followup_sent');
   });
+
+  it('counterexample (Round 2 P0 #1): skips fenced code blocks inside ordered, unordered, indented, and nested blockquote list items', () => {
+    const msg = [
+      '1. ```bash',
+      '   /tmp/in-ordered.png',
+      '   ```',
+      '/tmp/after-ordered.png',
+      '- ```md',
+      '  [ignored](/tmp/in-unordered.png)',
+      '  ```',
+      '- [real](/tmp/after-unordered.png)',
+      '- item',
+      '  ```sh',
+      '  /tmp/in-indented-list.png',
+      '  ```',
+      '  /tmp/after-indented-list.png',
+      '> - ```txt',
+      '>   /tmp/in-quote-list.png',
+      '>   ```',
+      '/tmp/final.png',
+    ].join('\n');
+
+    const refs = scanImplicitLocalAttachmentReferences(msg);
+    expect(refs.map((r) => [r.kind, r.normalizedPath])).toEqual([
+      ['bare', '/tmp/after-ordered.png'],
+      ['markdown', '/tmp/after-unordered.png'],
+      ['bare', '/tmp/after-indented-list.png'],
+      ['bare', '/tmp/final.png'],
+    ]);
+  });
+
+  it('counterexample (Round 2 P0 #2): evicting oldest pending mirror retry settles barrier false and frees async relay job slot', async () => {
+    const bigFile = '/tmp/evict-big.bin';
+    const bigSize = COLLAB_ATTACHMENT_RELAY_LIMITS.SYNC_INLINE_MAX_BYTES + 1024;
+    const followUps: string[] = [];
+    const { registerWaitingQuickCollabMirror } = await import('../../src/daemon/quick-collab.js');
+    const nowMs = Date.now();
+    const deps = {
+      loadCredential: async () => ({ serverUrl: 'https://app.invalid', serverId: 'srv-w', token: 'tok' }),
+      allowedFileCheck: async (p: string) => (p === bigFile ? { path: bigFile, size: bigSize } : null),
+      mirrorRetryDelaysMs: [60_000],
+      sendFileToMachine: vi.fn(async () => ({
+        remotePath: '/remote/evict-big.bin',
+        attachmentId: 'att-e',
+        size: bigSize,
+        transport: 'direct' as const,
+      })),
+      sendCollabFollowUp: vi.fn(async () => { followUps.push('sent'); }),
+      fetchImpl: vi.fn(async () => new Response('{}', { status: 503 })) as unknown as typeof fetch,
+      now: () => nowMs,
+    };
+
+    const triggerMirror = (idx: number, withFile: boolean) => {
+      const msgId = `msg-evict-${idx}`;
+      const dispId = `disp-evict-${idx}`;
+      registerWaitingQuickCollabMirror(`deck_w_${idx}`, dispId, {
+        messageId: msgId,
+        correlationId: `corr-${idx}`,
+        originServerId: 'srv-origin',
+        originSessionKey: 'deck_origin',
+        targetServerId: 'srv-w',
+        targetSessionKey: `deck_w_${idx}`,
+        targetAlias: `w${idx}`,
+        hopCount: 1,
+        expiresAt: nowMs + 120_000,
+      }, nowMs);
+      handleQuickCollabTimelineEvent({
+        sessionId: `deck_w_${idx}`,
+        type: 'user.message',
+        payload: { clientMessageId: dispId },
+        ts: nowMs,
+      } as never, deps as never);
+      handleQuickCollabTimelineEvent({
+        sessionId: `deck_w_${idx}`,
+        type: 'assistant.text',
+        payload: { text: withFile ? `See ${bigFile}` : 'plain', streaming: false },
+        ts: nowMs + 1,
+      } as never, deps as never);
+      handleQuickCollabTimelineEvent({
+        sessionId: `deck_w_${idx}`,
+        type: 'session.state',
+        payload: { state: 'idle' },
+        ts: nowMs + 2,
+      } as never, deps as never);
+    };
+
+    // Trigger #0 with a deferred big file so it holds 1 async job slot waiting on its mirror retry barrier.
+    triggerMirror(0, true);
+    await vi.waitFor(() => expect(getActiveCollabAsyncRelayJobsCount()).toBe(1));
+
+    // Fill retry queue past MAX_PENDING_MIRRORS to evict #0.
+    for (let i = 1; i <= QUICK_COLLAB_LIMITS.MAX_PENDING_MIRRORS + 1; i += 1) {
+      triggerMirror(i, false);
+    }
+
+    await vi.waitFor(() => expect(getActiveCollabAsyncRelayJobsCount()).toBe(0));
+    expect(followUps).toEqual([]);
+  });
 });

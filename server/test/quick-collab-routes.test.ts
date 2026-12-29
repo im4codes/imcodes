@@ -1640,6 +1640,27 @@ describe('Quick-Collab @Agent server routes', () => {
     const mirrorFrame = framesByServer.get('srv-1')?.find((f) => f.type === QUICK_COLLAB_WS_MSG.MIRROR_REPLY) as any;
     expect(mirrorFrame.payload.replyText).toBe('QA all green');
 
+    // Exact same auth binding + exact same saved replyText returns idempotent 200 without duplicating WS frames.
+    const countBeforeReplay = (framesByServer.get('srv-1') ?? []).filter((f) => f.type === QUICK_COLLAB_WS_MSG.MIRROR_REPLY).length;
+    const replayMirror = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-2', 'tok-srv-2'),
+      body: JSON.stringify({
+        messageId: qaResult.messageId,
+        correlationId: sendJson.correlationId,
+        originServerId: 'srv-1',
+        originSessionKey: 'deck_cd_brain',
+        fromServerId: 'srv-2',
+        fromSessionKey: 'deck_sub_subrem',
+        replyText: 'QA all green',
+        hopCount: 1,
+      }),
+    });
+    expect(replayMirror.status).toBe(200);
+    expect(await replayMirror.json()).toMatchObject({ ok: true, deduplicated: true, messageId: qaResult.messageId });
+    expect((framesByServer.get('srv-1') ?? []).filter((f) => f.type === QUICK_COLLAB_WS_MSG.MIRROR_REPLY)).toHaveLength(countBeforeReplay);
+
+    // Conflicting replyText still rejects with 409 MIRROR_ALREADY_USED.
     const dupMirror = await app.request(`${QUICK_COLLAB_API_PATH}/mirror-reply`, {
       method: 'POST',
       headers: daemonHeaders('srv-2', 'tok-srv-2'),
