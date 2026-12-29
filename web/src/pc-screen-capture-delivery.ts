@@ -568,10 +568,16 @@ export interface CaptureRouteDecision {
 export function isCaptureSharedTargetCovered(params: {
   upload: PendingSharedSessionUpload;
   selectedShareTarget: { kind: string; sessionName?: string; subSessionId?: string } | null | undefined;
+  /** Effective role of the currently open share connection (`'participant'` vs `'viewer'`). */
+  activeCoverageRole?: string | null;
+  /** Authorized sub-session IDs returned by the active share scope (`/api/shares/open`). */
+  authorizedScopedSubIds?: ReadonlySet<string>;
   subSessions: readonly CaptureSubSessionLike[];
 }): boolean {
-  const { upload, selectedShareTarget, subSessions } = params;
+  const { upload, selectedShareTarget, activeCoverageRole, authorizedScopedSubIds, subSessions } = params;
   if (!selectedShareTarget) return true;
+  // A writable share capture requires write privilege (`participant`) on the active connection.
+  if (activeCoverageRole !== 'participant') return false;
   if (upload.isSub) {
     if (selectedShareTarget.kind === 'subsession' && (
       `deck_sub_${selectedShareTarget.subSessionId}` === upload.sessionName
@@ -579,10 +585,15 @@ export function isCaptureSharedTargetCovered(params: {
     )) {
       return true;
     }
-    return subSessions.some((item) => (
+    const matchedSub = subSessions.find((item) => (
       item.sessionName === upload.sessionName
       || Boolean(upload.subSessionId && item.id === upload.subSessionId)
     ));
+    if (!matchedSub) return false;
+    if (authorizedScopedSubIds !== undefined) {
+      return authorizedScopedSubIds.has(matchedSub.id);
+    }
+    return true;
   }
   return selectedShareTarget.kind === 'main'
     && selectedShareTarget.sessionName === upload.sessionName;

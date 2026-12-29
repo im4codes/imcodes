@@ -610,4 +610,135 @@ describe('App shell PC screen capture cross-server sub-session routing & ack', (
       expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'req-same-b-2', ok: true }));
     });
   });
+
+  it('upgrades from a viewer main share to an independent participant sub-session share even when the sub-session is already loaded', async () => {
+    useSubSessionsState.enableReactiveHydrateShared = true;
+    const viewerMainShare = {
+      id: 'share-viewer-main',
+      serverId: 'srv-shared-upgrade',
+      serverName: 'Upgrade Server',
+      role: 'viewer' as const,
+      status: 'active' as const,
+      target: { kind: 'main' as const, sessionName: 'deck_upgrade_main' },
+      targetLabel: 'Upgrade Main (Viewer)',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      statusObservedAt: Date.now(),
+    };
+    const participantSubShare = {
+      id: 'share-part-sub',
+      serverId: 'srv-shared-upgrade',
+      serverName: 'Upgrade Server',
+      role: 'participant' as const,
+      status: 'active' as const,
+      target: { kind: 'subsession' as const, subSessionId: 'sub-child-priv' },
+      targetLabel: 'Child Sub (Participant)',
+      parentSessionName: 'deck_upgrade_main',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      statusObservedAt: Date.now(),
+    };
+
+    discoverSharedEntriesMock.mockResolvedValue([viewerMainShare, participantSubShare]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; sessionName?: string; subSessionId?: string }) => {
+      if (target.kind === 'main') {
+        return {
+          server: { id: 'srv-shared-upgrade', name: 'Upgrade Server', status: 'online', lastHeartbeatAt: Date.now() },
+          target: { kind: 'main', serverId: 'srv-shared-upgrade', sessionName: 'deck_upgrade_main' },
+          coverage: {
+            effectiveRole: 'viewer',
+            historyCutoffAt: 0,
+            nextCoverageRecheckAt: null,
+            coveringShareIds: ['share-viewer-main'],
+            primaryShareId: 'share-viewer-main',
+            authorizedAt: Date.now(),
+          },
+          sessions: [{ sessionName: 'deck_upgrade_main', title: 'Upgrade Main', state: 'idle', agentType: 'claude-code-sdk' }],
+          // Server includes sub-child-priv inside the viewer main share's loaded sub-session list.
+          subSessions: [{
+            subSessionId: 'sub-child-priv',
+            sessionName: 'deck_sub_sub-child-priv',
+            type: 'claude-code-sdk',
+            title: 'Child Sub',
+            parentSessionName: 'deck_upgrade_main',
+            state: 'idle',
+          }],
+        };
+      }
+      return {
+        server: { id: 'srv-shared-upgrade', name: 'Upgrade Server', status: 'online', lastHeartbeatAt: Date.now() },
+        target: { kind: 'subsession', serverId: 'srv-shared-upgrade', subSessionId: 'sub-child-priv' },
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: ['share-part-sub'],
+          primaryShareId: 'share-part-sub',
+          authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: 'deck_upgrade_main', title: 'Upgrade Main', state: 'idle', agentType: 'claude-code-sdk' }],
+        subSessions: [{
+          subSessionId: 'sub-child-priv',
+          sessionName: 'deck_sub_sub-child-priv',
+          type: 'claude-code-sdk',
+          title: 'Child Sub',
+          parentSessionName: 'deck_upgrade_main',
+          state: 'idle',
+        }],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await screen.findByTestId('session-pane-deck_alpha_brain');
+    await waitFor(() => {
+      const latest = syncTargetSessions.mock.calls.at(-1)?.[0] as PcCaptureTargetSession[] | undefined;
+      expect(latest?.some((t) => t.serverId === 'srv-shared-upgrade' && t.sessionName === 'deck_sub_sub-child-priv')).toBe(true);
+    });
+    const synced = syncTargetSessions.mock.calls.at(-1)![0] as PcCaptureTargetSession[];
+    // Viewer main session must stay excluded from writable capture targets.
+    expect(synced.some((t) => t.serverId === 'srv-shared-upgrade' && t.sessionName === 'deck_upgrade_main')).toBe(false);
+    const childTarget = synced.find((t) => t.serverId === 'srv-shared-upgrade' && t.sessionName === 'deck_sub_sub-child-priv')!;
+
+    // First, open the viewer main share so sub-child-priv is already loaded under a viewer connection.
+    fireEvent.click(screen.getByTestId('server-icon-srv-shared-upgrade'));
+    await waitFor(() => {
+      expect(openSharedEntryMock).toHaveBeenCalledWith({
+        kind: 'main',
+        sessionName: 'deck_upgrade_main',
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-deck_upgrade_main').getAttribute('data-share-role')).toBe('viewer');
+    });
+
+    // Deliver capture to sub-child-priv: despite already being in subSessions, the active connection
+    // is only viewer -> App MUST switch to the participant sub-session share before consuming!
+    openSharedEntryMock.mockClear();
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-upgrade-sub',
+        kind: 'text',
+        mode: 'send_now',
+        target: childTarget,
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Upgrade to participant',
+      });
+    });
+    await waitFor(() => {
+      expect(openSharedEntryMock).toHaveBeenCalledWith({
+        kind: 'subsession',
+        subSessionId: 'sub-child-priv',
+      });
+      const win = screen.getByTestId('sub-session-window-sub-child-priv');
+      expect(win.getAttribute('data-share-role')).toBe('participant');
+      expect(screen.getByTestId('sub-window-pending-capture-sub-child-priv')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('sub-window-consume-capture-sub-child-priv'));
+    await waitFor(() => {
+      expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'req-upgrade-sub', ok: true }));
+    });
+  });
 });

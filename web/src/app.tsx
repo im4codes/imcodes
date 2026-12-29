@@ -24090,6 +24090,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ? isCaptureSharedTargetCovered({
             upload: pendingSharedUpload,
             selectedShareTarget,
+            activeCoverageRole: selectedShareCoverageRole,
+            authorizedScopedSubIds: scopedAuthorizedSubIds,
             subSessions,
           })
         : true;
@@ -24185,7 +24187,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     resolvedAggregateTabs,
     selectAggregateTab,
     selectMainSessionTab,
+    scopedAuthorizedSubIds,
     selectedServerAccountUserId,
+    selectedShareCoverageRole,
     selectedShareTarget,
     servers,
     sharedEntries,
