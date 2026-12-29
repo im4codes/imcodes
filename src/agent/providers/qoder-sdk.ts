@@ -69,6 +69,7 @@ import {
   resolveDefaultQoderProcessRuntime,
   resolveQoderStandaloneCliPathSync,
   sanitizeQoderValue,
+  unwrapWindowsQoderCliCandidate,
 } from '../qoder-sdk-config.js';
 import { prepareSpawnCommand, resolveExecutableForSpawn, normalizeTransportCwd } from '../transport-paths.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
@@ -1177,13 +1178,19 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
       // Pinned @qoder-ai/qoder-agent-sdk routes `sdk.query()` through the shared daemon,
       // which ignores `spawnQoderCLIProcess` and launches `pathToQoderCLIExecutable` via `Eo`/`Nt.spawn`.
       // Wrap the resolved executable path on Linux so the daemon spawns our pre-exec OOM wrapper directly.
-      const explicitQoderCli = state.config.pathToQoderCLIExecutable
+      const rawExplicitQoderCli = state.config.pathToQoderCLIExecutable
         || (this.packageMetadata?.bundledQoderCliPresent !== true ? resolveQoderStandaloneCliPathSync() : undefined);
+      const explicitQoderCli = rawExplicitQoderCli
+        ? unwrapWindowsQoderCliCandidate(rawExplicitQoderCli)
+        : undefined;
       if (explicitQoderCli) {
         options.pathToQoderCLIExecutable = ensureLinuxOomWrapperExecutable(explicitQoderCli, oomWrapOptions);
       } else {
-        const implicitQoderCli = process.env.QODERCLI_PATH?.trim()
+        const rawImplicitQoderCli = process.env.QODERCLI_PATH?.trim()
           || (this.packageMetadata?.bundledQoderCliPresent === true ? this.packageMetadata.bundledQoderCliPath : undefined);
+        const implicitQoderCli = rawImplicitQoderCli
+          ? unwrapWindowsQoderCliCandidate(rawImplicitQoderCli)
+          : undefined;
         if (implicitQoderCli) {
           const wrapped = ensureLinuxOomWrapperExecutable(implicitQoderCli, oomWrapOptions);
           if (wrapped !== implicitQoderCli) options.pathToQoderCLIExecutable = wrapped;

@@ -450,6 +450,37 @@ export function stageProductionNodeModules(sourceNodeModules, destNodeModules, p
     return true;
   };
 
+  const resolveContainedPackageDir = (rootNmDir, relPkg) => {
+    if (!rootNmDir || !existsSync(rootNmDir)) return null;
+    let rootReal;
+    try {
+      rootReal = realpathSync(rootNmDir);
+    } catch {
+      return null;
+    }
+    const rootPrefix = rootReal.endsWith('/') || rootReal.endsWith('\\') ? rootReal : `${rootReal}${rootReal.includes('\\') ? '\\' : '/'}`;
+    let cur = rootNmDir;
+    for (const seg of relPkg.split('/')) {
+      cur = join(cur, seg);
+      let lst;
+      try {
+        lst = lstatSync(cur);
+      } catch {
+        return null;
+      }
+      // Reject symlinks/junctions at scope OR package level below the trusted node_modules root.
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      let curReal;
+      try {
+        curReal = realpathSync(cur);
+      } catch {
+        return null;
+      }
+      if (curReal !== rootReal && !curReal.startsWith(rootPrefix)) return null;
+    }
+    return cur;
+  };
+
   for (const [lockKey, pkgMeta] of Object.entries(lockPackages)) {
     if (!lockKey.startsWith('node_modules/')) continue;
     const rel = lockKey.slice('node_modules/'.length);
@@ -457,15 +488,15 @@ export function stageProductionNodeModules(sourceNodeModules, destNodeModules, p
     if (!shouldKeepPackageLockEntry(lockKey, pkgMeta, targetInfo)) continue;
 
     let copyRootNm = sourceNodeModules;
-    let srcPkgDir = join(sourceNodeModules, ...rel.split('/'));
-    if (!existsSync(srcPkgDir) && isIncludedDaemonRuntimeOptionalPeerPackage(rel) && fallbackNodeModulesDir) {
-      const fallbackDir = join(fallbackNodeModulesDir, ...rel.split('/'));
-      if (existsSync(fallbackDir)) {
+    let srcPkgDir = resolveContainedPackageDir(sourceNodeModules, rel);
+    if (!srcPkgDir && isIncludedDaemonRuntimeOptionalPeerPackage(rel) && fallbackNodeModulesDir) {
+      const fallbackDir = resolveContainedPackageDir(fallbackNodeModulesDir, rel);
+      if (fallbackDir) {
         copyRootNm = fallbackNodeModulesDir;
         srcPkgDir = fallbackDir;
       }
     }
-    if (!existsSync(srcPkgDir)) continue;
+    if (!srcPkgDir) continue;
     const destPkgDir = join(destNodeModules, ...rel.split('/'));
     mkdirSync(dirname(destPkgDir), { recursive: true });
     cpSync(srcPkgDir, destPkgDir, {

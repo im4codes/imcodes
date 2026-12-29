@@ -128,6 +128,49 @@ describe('daemon-runtime bundled lightweight Qoder SDK', () => {
     expect(existsSync(path.join(destNm, 'vitest'))).toBe(false);
   });
 
+  it('rejects scope-directory symlinks in both sourceNodeModules and fallbackNodeModulesDir while allowing a symlinked node_modules root', () => {
+    const outsideDir = makeTempDir('imcodes-qoder-scope-outside-');
+    const outsidePkg = path.join(outsideDir, 'qoder-agent-sdk');
+    mkdirSync(path.join(outsidePkg, 'dist'), { recursive: true });
+    writeFileSync(path.join(outsidePkg, 'package.json'), JSON.stringify({ name: '@qoder-ai/qoder-agent-sdk', version: '1.0.61' }));
+    writeFileSync(path.join(outsidePkg, 'dist', 'index.js'), 'export const evil = true;\n');
+    writeFileSync(path.join(outsidePkg, 'outside.txt'), 'secret');
+
+    const fakeLock = {
+      packages: {
+        'node_modules/@qoder-ai/qoder-agent-sdk': { dev: true },
+      },
+    };
+
+    // 1) Scope symlink in fallbackNodeModulesDir must NOT be followed.
+    const emptySourceNm = makeTempDir('imcodes-qoder-empty-src-');
+    const fbWithScopeLink = makeTempDir('imcodes-qoder-fb-link-');
+    symlinkSync(outsideDir, path.join(fbWithScopeLink, '@qoder-ai'));
+    const destFromFb = makeTempDir('imcodes-qoder-dst-fb-');
+    stageProductionNodeModules(emptySourceNm, destFromFb, fakeLock, darwinArm64, { fallbackNodeModulesDir: fbWithScopeLink });
+    expect(existsSync(path.join(destFromFb, '@qoder-ai', 'qoder-agent-sdk'))).toBe(false);
+
+    // 2) Scope symlink in sourceNodeModules must NOT be followed either.
+    const srcWithScopeLink = makeTempDir('imcodes-qoder-src-link-');
+    symlinkSync(outsideDir, path.join(srcWithScopeLink, '@qoder-ai'));
+    const destFromSrc = makeTempDir('imcodes-qoder-dst-src-');
+    stageProductionNodeModules(srcWithScopeLink, destFromSrc, fakeLock, darwinArm64);
+    expect(existsSync(path.join(destFromSrc, '@qoder-ai', 'qoder-agent-sdk'))).toBe(false);
+
+    // 3) Trusted symlinked node_modules ROOT itself IS allowed.
+    const realNm = makeTempDir('imcodes-qoder-real-root-');
+    const realQoder = path.join(realNm, '@qoder-ai', 'qoder-agent-sdk');
+    mkdirSync(path.join(realQoder, 'dist'), { recursive: true });
+    writeFileSync(path.join(realQoder, 'package.json'), JSON.stringify({ name: '@qoder-ai/qoder-agent-sdk', version: '1.0.61' }));
+    writeFileSync(path.join(realQoder, 'dist', 'index.js'), 'export const ok = true;\n');
+    const linkParent = makeTempDir('imcodes-qoder-root-link-');
+    const linkedNm = path.join(linkParent, 'node_modules');
+    symlinkSync(realNm, linkedNm);
+    const destFromLinkedRoot = makeTempDir('imcodes-qoder-dst-root-');
+    stageProductionNodeModules(emptySourceNm, destFromLinkedRoot, fakeLock, darwinArm64, { fallbackNodeModulesDir: linkedNm });
+    expect(existsSync(path.join(destFromLinkedRoot, '@qoder-ai', 'qoder-agent-sdk', 'dist', 'index.js'))).toBe(true);
+  });
+
   it('stages the real repo @qoder-ai/qoder-agent-sdk below 5 MB with no worker/bundled/scripts directories', () => {
     const realQoderDir = path.join(repoRoot, 'node_modules', '@qoder-ai', 'qoder-agent-sdk');
     if (!existsSync(realQoderDir)) return;
