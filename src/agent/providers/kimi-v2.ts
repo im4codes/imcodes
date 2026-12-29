@@ -91,6 +91,12 @@ import {
   selectAcpPermissionAllowOption,
   selectAcpPermissionDenyResponse,
 } from './kimi-sdk.js';
+import {
+  applyIsolatedKimiHomeEnv,
+  readKimiEnvValue,
+  resolveKimiBaseHomeDir,
+  shouldSkipKimiResumeViewEntry,
+} from './kimi-home-env.js';
 import { getDefaultAcpMcpServers, type AcpMcpServerConfig } from './getDefaultMcpServers.js';
 import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
@@ -802,8 +808,14 @@ export class KimiV2Provider implements TransportProvider {
     const fingerprint = computeExecutableFingerprint(bin);
     const kimiLlm = sessionConfig?.kimiLlm ?? (this.providerConfig?.kimiLlm as KimiLlmConfig | undefined);
     const presetKey = computeKimiLlmKey(kimiLlm);
-    const baseShareDir = env.KIMI_SHARE_DIR?.trim() || path.join(os.homedir(), '.kimi');
-    const envKey = `${env.KIMI_API_KEY ?? ''}\0${env.KIMI_CODE_HOME ?? ''}\0${env.KIMI_CLI_PATH ?? ''}\0${env.KIMI_SHARE_DIR ?? ''}\0${presetKey}`;
+    const baseShareDir = resolveKimiBaseHomeDir(env, bin);
+    const envKey = [
+      readKimiEnvValue(env, 'KIMI_API_KEY') ?? '',
+      readKimiEnvValue(env, 'KIMI_CODE_HOME') ?? '',
+      readKimiEnvValue(env, 'KIMI_CLI_PATH') ?? '',
+      readKimiEnvValue(env, 'KIMI_SHARE_DIR') ?? '',
+      presetKey,
+    ].join('\0');
 
     let defaultResumeViewCwd: string | undefined;
     if (!kimiLlm && !sessionConfig?.fresh && isNonEmptyString(sessionConfig?.resumeId) && isNonEmptyString(sessionConfig?.cwd)) {
@@ -1135,7 +1147,7 @@ export class KimiV2Provider implements TransportProvider {
     try {
       if (existsSync(baseShareDir)) {
         for (const item of readdirSync(baseShareDir)) {
-          if (item === 'kimi.json' || item === 'logs') continue;
+          if (shouldSkipKimiResumeViewEntry(item)) continue;
           const srcPath = path.join(baseShareDir, item);
           const dstPath = path.join(viewDir, item);
           try {
@@ -1154,8 +1166,7 @@ export class KimiV2Provider implements TransportProvider {
     }
   }
 
-  private preparePresetShareDir(entry: KimiConnectionEntry, llm: KimiLlmConfig, spawnEnv: NodeJS.ProcessEnv, workDirs: string[]): string {
-    const baseShareDir = spawnEnv.KIMI_SHARE_DIR?.trim() || path.join(os.homedir(), '.kimi');
+  private preparePresetShareDir(entry: KimiConnectionEntry, llm: KimiLlmConfig, baseShareDir: string, workDirs: string[]): string {
     const shareDir = this.allocateIsolatedShareDir(entry);
 
     try {
@@ -1323,14 +1334,14 @@ export class KimiV2Provider implements TransportProvider {
         }
 
         const cwd = normalizeTransportCwd(canonicalizeTransportCwd(sessionConfig?.cwd)) || process.cwd();
-        const spawnEnv: NodeJS.ProcessEnv = { ...env };
+        let spawnEnv: NodeJS.ProcessEnv = { ...env };
         if (kimiLlm) {
           const knownCwds = [cwd, ...Array.from(this.sessions.values()).filter((s) => s.boundEnvKey === routeKey || computeKimiLlmKey(s.kimiLlm) === presetKey).map((s) => s.cwd)];
-          createdPresetShareDir = this.preparePresetShareDir(entry, kimiLlm, spawnEnv, knownCwds);
-          spawnEnv.KIMI_SHARE_DIR = createdPresetShareDir;
+          createdPresetShareDir = this.preparePresetShareDir(entry, kimiLlm, baseShareDir, knownCwds);
+          spawnEnv = applyIsolatedKimiHomeEnv(spawnEnv, createdPresetShareDir);
         } else if (defaultResumeViewCwd) {
           createdPresetShareDir = this.prepareDefaultResumeMetadataView(entry, baseShareDir, defaultResumeViewCwd);
-          spawnEnv.KIMI_SHARE_DIR = createdPresetShareDir;
+          spawnEnv = applyIsolatedKimiHomeEnv(spawnEnv, createdPresetShareDir);
         }
 
         entry.stderrTail = [];
