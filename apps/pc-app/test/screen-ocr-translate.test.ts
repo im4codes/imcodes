@@ -124,7 +124,7 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
     expect(attemptedV6Ips).toEqual(['127.0.0.1', '::1']);
 
     // Non-pre-connect HTTP 500 must NOT retry on the second loopback address.
-    const http500Ips: string[] = [];
+    const http500Calls: string[] = [];
     const noRetryEngine = createScreenOcrTranslateEngine({
       platform: 'linux',
       dnsLookup: async () => [
@@ -132,7 +132,7 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
         { address: '127.0.0.1', family: 4 },
       ],
       httpRequest: async (input) => {
-        http500Ips.push(input.ip);
+        http500Calls.push(`${input.ip}${input.path}`);
         return { statusCode: 500, body: 'boom' };
       },
     });
@@ -141,7 +141,7 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
       localLlmEndpoint: 'http://localhost:11434',
     });
     expect(noRetryTr.ok).toBe(false);
-    expect(http500Ips).toEqual(['::1']);
+    expect(http500Calls).toEqual(['::1/api/tags', '::1/v1/models']);
 
     evilEngine.dispose();
     mixedEngine.dispose();
