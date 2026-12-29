@@ -147,6 +147,23 @@ html[data-theme="light"] .mobile-sidebar-hdr-btn.active {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .btn.desktop-sidebar-scan-btn {
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #334155;
+}
+
+html[data-theme="light"] .btn.desktop-sidebar-scan-btn:hover:not(:disabled) {
+  border-color: rgba(2, 132, 199, 0.65);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .btn.desktop-sidebar-scan-btn[aria-pressed='true'] {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
 html[data-theme="light"] .mobile-dashboard-menu-button {
   background: #f8fafc;
   border-color: var(--light-border);

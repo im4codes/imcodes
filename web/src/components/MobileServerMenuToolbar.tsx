@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { isNative } from '../native.js';
 import { RemoteDesktopGlyphIcon } from './DaemonRemoteDesktopControl.js';
+import { QrScanGlyphIcon } from './QrScanButton.js';
 
 export interface MobileServerMenuToolbarProps {
   onHome: () => void;
@@ -60,13 +61,7 @@ export function MobileServerMenuToolbar({
             title={t('qr_auth.scanner.trigger_label', { defaultValue: 'Scan QR' })}
             onClick={onScanQr}
           >
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M4 8V5a1 1 0 0 1 1-1h3" />
-              <path d="M16 4h3a1 1 0 0 1 1 1v3" />
-              <path d="M20 16v3a1 1 0 0 1-1 1h-3" />
-              <path d="M8 20H5a1 1 0 0 1-1-1v-3" />
-              <path d="M4 12h16" />
-            </svg>
+            <QrScanGlyphIcon size={15} />
           </button>
         )}
       </div>

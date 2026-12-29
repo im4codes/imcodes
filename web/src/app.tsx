@@ -212,6 +212,7 @@ import { resetOnlyOfficePrewarm, scheduleOnlyOfficePrewarm } from './onlyoffice-
 import { SharedEntriesPanel, type GroupParticipantServerSummary } from './components/SharedEntriesPanel.js';
 import { MobileSharedEntriesMenu } from './components/MobileSharedEntriesMenu.js';
 import { MobileServerMenuToolbar } from './components/MobileServerMenuToolbar.js';
+import { SidebarQrScanButton } from './components/QrScanButton.js';
 import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
 import { QrScannerDialog } from './components/QrScannerDialog.js';
 import { QrAuthConfirmModal } from './components/QrAuthConfirmModal.js';
@@ -27889,6 +27890,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 enabled={Boolean(auth?.userId)}
                 onClick={toggleWorkReports}
               />
+              <SidebarQrScanButton
+                className="btn desktop-sidebar-scan-btn"
+                testId="desktop-sidebar-scan-qr-btn"
+                size={16}
+                active={showQrScanner}
+                title={trans('qr_auth.scanner.trigger_label')}
+                onClick={() => setShowQrScanner(true)}
+              />
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button
                 class="btn"
@@ -27993,6 +28002,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             )}
           </span>
           <span class="sidebar-header-actions" style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+            <SidebarQrScanButton
+              testId="sidebar-scan-qr-btn"
+              size={14}
+              title={trans('qr_auth.scanner.trigger_label')}
+              style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: 'var(--light-text-muted, #94a3b8)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}
+              onClick={() => setShowQrScanner(true)}
+            />
             {isAdmin && (
               <button
                 onClick={() => setShowAdminPage(true)}
@@ -29362,6 +29378,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   onClick={() => { handleBackToDashboard(); closeSidebar(); }}
                   title="Home"
                 >🏠</button>
+                <SidebarQrScanButton
+                  className="mobile-sidebar-hdr-btn mobile-sidebar-scan-btn"
+                  testId="mobile-sidebar-scan-qr-btn"
+                  size={13}
+                  title={trans('qr_auth.scanner.trigger_label')}
+                  onClick={() => { closeSidebar(); setShowQrScanner(true); }}
+                />
                 <button
                   class="mobile-sidebar-hdr-btn"
                   data-testid="mobile-sidebar-downloads"
