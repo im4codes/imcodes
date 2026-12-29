@@ -1066,7 +1066,7 @@ s.listen(0, '127.0.0.1', () => {
 
   it('sends x-codebuddy-request and x-codebuddy-web-ui headers across connect, GET, POST, and DELETE and keeps 3 concurrent sessions alive', async () => {
     const encoder = new TextEncoder();
-    const seenHeaders: Array<{ method: string; path: string; headers: Record<string, string> }> = [];
+    const seenHeaders: Array<{ method: string; path: string; headers: Headers }> = [];
     const webUiCapable = new Map<string, boolean>();
     const sseControllers = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
     const tornDown = new Set<string>();
@@ -1090,20 +1090,16 @@ s.listen(0, '127.0.0.1', () => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const urlPath = new URL(url).pathname;
       const method = (init?.method ?? 'GET').toUpperCase();
-      const rawHeaders = (init?.headers ?? {}) as Record<string, string>;
-      const normalizedHeaders: Record<string, string> = {};
-      for (const [k, v] of Object.entries(rawHeaders)) {
-        normalizedHeaders[k.toLowerCase()] = v;
-      }
-      seenHeaders.push({ method, path: urlPath, headers: normalizedHeaders });
+      const headers = new Headers(init?.headers);
+      seenHeaders.push({ method, path: urlPath, headers });
 
-      const connId = normalizedHeaders[CODEBUDDY_CONNECTION_ID_HEADER] ?? '';
+      const connId = headers.get(CODEBUDDY_CONNECTION_ID_HEADER) ?? '';
 
       if (method === 'POST' && urlPath === CODEBUDDY_ACP_CONNECT_PATH) {
         seq += 1;
         const id = `c-wu-${seq}`;
-        const hasBoth = normalizedHeaders[CODEBUDDY_REQUEST_HEADER] === '1'
-          && normalizedHeaders[CODEBUDDY_WEB_UI_HEADER] === '1';
+        const hasBoth = headers.get(CODEBUDDY_REQUEST_HEADER) === '1'
+          && headers.get(CODEBUDDY_WEB_UI_HEADER) === '1';
         webUiCapable.set(id, hasBoth);
         return new Response(JSON.stringify({ connectionId: id, sessionToken: `tok-wu-${seq}` }), {
           status: 200,
@@ -1194,10 +1190,14 @@ s.listen(0, '127.0.0.1', () => {
     attachMuxServer(provider, () => srv);
     const texts = new Map<string, string>();
     const completes: string[] = [];
+    const errors: Array<{ sid: string; code: string }> = [];
     provider.onDelta((sid, delta) => {
       if (delta.type === 'text') texts.set(sid, (texts.get(sid) ?? '') + delta.delta);
     });
     provider.onComplete((sid) => completes.push(sid));
+    provider.onError((sid, err) => errors.push({ sid, code: err.code }));
+
+    const completeCount = (sid: string): number => completes.filter((s) => s === sid).length;
 
     try {
       await provider.connect({ binaryPath: '/fake/cb' });
@@ -1217,33 +1217,54 @@ s.listen(0, '127.0.0.1', () => {
         expect(texts.get('s1')).toContain('ECHO:CONC_A');
         expect(texts.get('s2')).toContain('ECHO:CONC_B');
         expect(texts.get('s3')).toContain('ECHO:CONC_C');
+        expect(completeCount('s1')).toBe(1);
+        expect(completeCount('s2')).toBe(1);
+        expect(completeCount('s3')).toBe(1);
       });
+      expect(errors).toEqual([]);
 
-      // Follow-up alternating turns keep all 3 sessions responsive.
+      // Follow-up alternating turns keep all 3 sessions responsive and finish with onComplete.
       for (const [sid, tag] of [['s2', 'ALT_2'], ['s1', 'ALT_1'], ['s3', 'ALT_3']] as const) {
+        const before = completeCount(sid);
         await provider.send(sid, tag);
-        await vi.waitFor(() => expect(texts.get(sid)).toContain(`ECHO:${tag}`));
+        await vi.waitFor(() => {
+          expect(texts.get(sid)).toContain(`ECHO:${tag}`);
+          expect(completeCount(sid)).toBe(before + 1);
+        });
       }
+      expect(completeCount('s1')).toBe(2);
+      expect(completeCount('s2')).toBe(2);
+      expect(completeCount('s3')).toBe(2);
+      expect(errors).toEqual([]);
       expect(tornDown.size).toBe(0);
 
-      // Verify extra headers cannot override Authorization, x-codebuddy-request, or x-codebuddy-web-ui.
-      const protectedHeaders = (srv as unknown as {
+      // Verify extra headers (including mixed/duplicate casing) cannot override or merge into
+      // Authorization, x-codebuddy-request, or x-codebuddy-web-ui when parsed by native Headers.
+      const protectedRaw = (srv as unknown as {
         authHeaders: (extra?: Record<string, string>) => Record<string, string>;
       }).authHeaders({
-        Authorization: 'Bearer spoofed',
+        Authorization: 'Bearer spoofed-exact',
+        authorization: 'Bearer spoofed-lower',
+        AUTHORIZATION: 'Bearer spoofed-upper',
         [CODEBUDDY_REQUEST_HEADER]: '0',
+        'X-CodeBuddy-Request': '0',
         [CODEBUDDY_WEB_UI_HEADER]: '0',
+        'X-CodeBuddy-Web-UI': '0',
         'X-Custom': 'kept',
       });
-      expect(protectedHeaders.Authorization).toBe('Bearer pw-webui-1234567890');
-      expect(protectedHeaders[CODEBUDDY_REQUEST_HEADER]).toBe('1');
-      expect(protectedHeaders[CODEBUDDY_WEB_UI_HEADER]).toBe('1');
-      expect(protectedHeaders['X-Custom']).toBe('kept');
+      const protectedHeaders = new Headers(protectedRaw);
+      expect(protectedHeaders.get('authorization')).toBe('Bearer pw-webui-1234567890');
+      expect(protectedHeaders.get(CODEBUDDY_REQUEST_HEADER)).toBe('1');
+      expect(protectedHeaders.get(CODEBUDDY_WEB_UI_HEADER)).toBe('1');
+      expect(protectedHeaders.get('x-custom')).toBe('kept');
+      expect(Object.keys(protectedRaw).filter((k) => k.toLowerCase() === 'authorization')).toEqual(['Authorization']);
+      expect(Object.keys(protectedRaw).filter((k) => k.toLowerCase() === CODEBUDDY_REQUEST_HEADER)).toEqual([CODEBUDDY_REQUEST_HEADER]);
+      expect(Object.keys(protectedRaw).filter((k) => k.toLowerCase() === CODEBUDDY_WEB_UI_HEADER)).toEqual([CODEBUDDY_WEB_UI_HEADER]);
     } finally {
       await provider.disconnect();
     }
 
-    // Verify both required headers were sent on connect, GET, POST, and DELETE.
+    // Verify both required headers were sent cleanly (no comma merging) on connect, GET, POST, and DELETE.
     for (const [method, urlPath] of [
       ['POST', CODEBUDDY_ACP_CONNECT_PATH],
       ['GET', CODEBUDDY_ACP_API_PATH],
@@ -1253,9 +1274,9 @@ s.listen(0, '127.0.0.1', () => {
       const matching = seenHeaders.filter((h) => h.method === method && h.path === urlPath);
       expect(matching.length, `expected ${method} ${urlPath} calls`).toBeGreaterThan(0);
       for (const call of matching) {
-        expect(call.headers[CODEBUDDY_REQUEST_HEADER]).toBe('1');
-        expect(call.headers[CODEBUDDY_WEB_UI_HEADER]).toBe('1');
-        expect(call.headers.authorization).toBe('Bearer pw-webui-1234567890');
+        expect(call.headers.get(CODEBUDDY_REQUEST_HEADER)).toBe('1');
+        expect(call.headers.get(CODEBUDDY_WEB_UI_HEADER)).toBe('1');
+        expect(call.headers.get('authorization')).toBe('Bearer pw-webui-1234567890');
       }
     }
   });

@@ -669,16 +669,28 @@ export class CodeBuddyStreamableHttpServer {
         recoverable: true,
       });
     }
-    return {
-      ...extra,
-      Authorization: `Bearer ${this.password}`,
-      [CODEBUDDY_REQUEST_HEADER]: '1',
-      // Both x-codebuddy-request: 1 and x-codebuddy-web-ui: 1 are required by
-      // CodeBuddy CLI 2.192.0+ so /api/v1/acp/connect grants webUiAcp: true;
-      // otherwise SessionManager.setCurrent() tears down sibling sessions'
-      // resultSubscriptions when 2+ sessions run concurrently.
-      [CODEBUDDY_WEB_UI_HEADER]: '1',
-    };
+    const headers: Record<string, string> = {};
+    if (extra) {
+      for (const [key, value] of Object.entries(extra)) {
+        const lower = key.toLowerCase();
+        if (
+          lower === 'authorization'
+          || lower === CODEBUDDY_REQUEST_HEADER
+          || lower === CODEBUDDY_WEB_UI_HEADER
+        ) {
+          continue;
+        }
+        headers[key] = value;
+      }
+    }
+    headers.Authorization = `Bearer ${this.password}`;
+    headers[CODEBUDDY_REQUEST_HEADER] = '1';
+    // Both x-codebuddy-request: 1 and x-codebuddy-web-ui: 1 are required by
+    // CodeBuddy CLI 2.192.0+ so /api/v1/acp/connect grants webUiAcp: true;
+    // otherwise SessionManager.setCurrent() tears down sibling sessions'
+    // resultSubscriptions when 2+ sessions run concurrently.
+    headers[CODEBUDDY_WEB_UI_HEADER] = '1';
+    return headers;
   }
 
   async openSessionStream(): Promise<StreamableHttpSessionStream> {
