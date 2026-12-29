@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
@@ -76,6 +76,8 @@ import {
   acquireRuntimeUpgradeLock,
   cancelHandoffRuntimeUpgradeLock,
   claimHandoffRuntimeUpgradeLock,
+  extractWindowsTaskExec,
+  isManagedSystemdUnitContent,
   markRuntimeUpgradeHandoffUncertain,
   prepareServiceLaunchTarget,
   pruneOldDaemonRuntimeReleases,
@@ -258,6 +260,12 @@ export interface DaemonRuntimeUpgradeOptions {
   windowsReleaseAnchorDir?: string;
   /** PowerShell Authenticode verifier override for tests; defaults to verifyWindowsAuthenticodeSigners. */
   verifyWindowsSigners?: typeof verifyWindowsAuthenticodeSigners;
+  /** Optional override checking macOS LaunchAgent registration during migration alignment (defaults to real launchctl on darwin). */
+  launchAgentRegistered?: (label: string, path: string) => boolean;
+  /** Optional override inspecting an existing Windows scheduled task XML during migration alignment. */
+  windowsTaskInspector?: (taskName: string) => { exists: boolean; xml?: string; error?: string };
+  /** Optional override for the Windows `schtasks` executable path used by `windows_task_xml` updates/rollbacks. */
+  windowsTaskSchtasksExe?: string;
   now?: () => number;
 }
 
@@ -363,6 +371,7 @@ export type DaemonRuntimeUpgradeResult =
         | 'dev_symlink_exempt'
         | 'downgrade_refused'
         | 'isolated_handoff_unavailable'
+        | 'launcher_alignment_unavailable'
         | 'master_compaction_active'
         | 'native_quiesce_failed'
         | 'no_writable_runtime_root'
@@ -1190,6 +1199,36 @@ function loadAndVerifyFromLocalDir(input: {
   return { status: 'ready', manifest, archivePath, archiveSha256 };
 }
 
+function normalizeExecutableCompare(filePath: string, platform: DaemonRuntimePlatform): string {
+  const norm = filePath.replace(/\\/gu, '/').replace(/\/+$/u, '');
+  return platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function defaultWindowsTaskInspector(
+  taskName: string,
+  env: NodeJS.ProcessEnv,
+): { exists: boolean; xml?: string; error?: string } {
+  if (process.platform !== 'win32') return { exists: false };
+  const resolvedSchtasks = windowsSchtasksExecutablePath(env);
+  const schtasksExe = existsSync(resolvedSchtasks) ? resolvedSchtasks : 'schtasks';
+  try {
+    const out = execFileSync(schtasksExe, ['/Query', '/TN', taskName, '/XML'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      timeout: 10_000,
+    });
+    return { exists: true, xml: out };
+  } catch (err) {
+    const stderr = (err as { stderr?: Buffer | string })?.stderr?.toString?.() ?? '';
+    const msg = `${err instanceof Error ? err.message : String(err)} ${stderr}`;
+    if (/cannot find the file specified|system cannot find/iu.test(msg)) {
+      return { exists: false };
+    }
+    return { exists: true, error: msg.trim() || 'schtasks_query_failed' };
+  }
+}
+
 function buildServiceLaunchConfig(input: {
   platform: DaemonRuntimePlatform;
   runtimeRoot: string;
@@ -1197,6 +1236,11 @@ function buildServiceLaunchConfig(input: {
   homeDir: string;
   stateDir: string;
   env: NodeJS.ProcessEnv;
+  legacyMigration?: boolean;
+  expectedLegacyExecutable?: string;
+  launchAgentRegistered?: (label: string, path: string) => boolean;
+  windowsTaskInspector?: (taskName: string) => { exists: boolean; xml?: string; error?: string };
+  windowsTaskSchtasksExe?: string;
 }): {
   targetNodePath: string;
   targetEntryPath: string;
@@ -1207,6 +1251,7 @@ function buildServiceLaunchConfig(input: {
   windowsTask?: string;
   vbsPath?: string;
   launchTargetSpec: ServiceLaunchTargetSpec;
+  alignmentBlockedReason?: string;
 } {
   const targetNodePath =
     input.platform === 'win32'
@@ -1225,6 +1270,22 @@ function buildServiceLaunchConfig(input: {
       program: targetNodePath,
       args: [targetEntryPath, 'start', '--foreground'],
     });
+    let alignmentBlockedReason: string | undefined;
+    if (input.legacyMigration && existsSync(systemdUnitPath)) {
+      try {
+        const st = lstatSync(systemdUnitPath);
+        if (st.isSymbolicLink()) {
+          alignmentBlockedReason = `Existing systemd unit ${systemdUnitPath} is a symlink; refusing unverified migration`;
+        } else {
+          const text = readFileSync(systemdUnitPath, 'utf8');
+          if (!isManagedSystemdUnitContent(text)) {
+            alignmentBlockedReason = `Existing systemd unit ${systemdUnitPath} could not be verified as an IM.codes daemon unit`;
+          }
+        }
+      } catch (err) {
+        alignmentBlockedReason = `Failed to inspect existing systemd unit ${systemdUnitPath}: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
     return {
       targetNodePath,
       targetEntryPath,
@@ -1235,6 +1296,7 @@ function buildServiceLaunchConfig(input: {
         filePath: systemdUnitPath,
         execStart,
       },
+      ...(alignmentBlockedReason ? { alignmentBlockedReason } : {}),
     };
   }
 
@@ -1248,7 +1310,15 @@ function buildServiceLaunchConfig(input: {
     // grants permission to edit/restart that plist.
     const launchAgentIsolationPath = existsSync(primary) ? primary
       : !svcPaths.scoped && existsSync(legacy) ? legacy : undefined;
-    const launchAgentPath = selectManagedMacosLaunchAgent({ home: input.homeDir, stateDir: input.stateDir });
+    const launchAgentPath = selectManagedMacosLaunchAgent({
+      home: input.homeDir,
+      stateDir: input.stateDir,
+      expectedExecutable: input.expectedLegacyExecutable,
+      registered: input.launchAgentRegistered,
+    });
+    const alignmentBlockedReason = input.legacyMigration && launchAgentIsolationPath && !launchAgentPath
+      ? `Existing macOS LaunchAgent ${launchAgentIsolationPath} could not be verified for safe migration alignment`
+      : undefined;
     return {
       targetNodePath,
       targetEntryPath,
@@ -1259,6 +1329,7 @@ function buildServiceLaunchConfig(input: {
         filePath: launchAgentPath,
         programArguments: [targetNodePath, targetEntryPath, 'start', '--foreground'],
       } : { kind: 'none' },
+      ...(alignmentBlockedReason ? { alignmentBlockedReason } : {}),
     };
   }
 
@@ -1274,6 +1345,65 @@ function buildServiceLaunchConfig(input: {
     vbsPath,
     logPath,
   });
+
+  if (input.legacyMigration && !existsSync(watchdogPath)) {
+    const inspectTask = input.windowsTaskInspector ?? ((name: string) => defaultWindowsTaskInspector(name, input.env));
+    const taskInfo = inspectTask(windowsTask);
+    if (taskInfo.exists) {
+      if (taskInfo.error || !taskInfo.xml) {
+        return {
+          targetNodePath,
+          targetEntryPath,
+          windowsTask,
+          vbsPath,
+          launchTargetSpec: { kind: 'none' },
+          alignmentBlockedReason: `Existing Windows scheduled task ${windowsTask} could not be inspected: ${taskInfo.error ?? 'empty_xml'}`,
+        };
+      }
+      const parsedExec = extractWindowsTaskExec(taskInfo.xml);
+      const expectedNorm = input.expectedLegacyExecutable
+        ? normalizeExecutableCompare(input.expectedLegacyExecutable, 'win32')
+        : '';
+      const taskCmdNorm = parsedExec ? normalizeExecutableCompare(parsedExec.command, 'win32') : '';
+      const argsStr = parsedExec?.arguments ?? '';
+      const matchesStandalone = Boolean(
+        parsedExec
+        && expectedNorm
+        && taskCmdNorm === expectedNorm
+        && /\bstart\b/iu.test(argsStr)
+        && /--foreground\b/iu.test(argsStr),
+      );
+      if (!matchesStandalone) {
+        return {
+          targetNodePath,
+          targetEntryPath,
+          windowsTask,
+          vbsPath,
+          launchTargetSpec: { kind: 'none' },
+          alignmentBlockedReason: `Existing Windows scheduled task ${windowsTask} action (${parsedExec?.command ?? 'unknown'}) does not match the running legacy executable`,
+        };
+      }
+      const resolvedSchtasks = input.windowsTaskSchtasksExe?.trim()
+        || (process.platform === 'win32' && existsSync(windowsSchtasksExecutablePath(input.env))
+          ? windowsSchtasksExecutablePath(input.env)
+          : 'schtasks');
+      return {
+        targetNodePath,
+        targetEntryPath,
+        windowsTask,
+        vbsPath,
+        launchTargetSpec: {
+          kind: 'windows_task_xml',
+          taskName: windowsTask,
+          filePath: join(input.stateDir, 'daemon-task-restore.xml'),
+          existingXml: taskInfo.xml,
+          command: targetNodePath,
+          arguments: `"${targetEntryPath}" start --foreground`,
+          schtasksExe: resolvedSchtasks,
+        },
+      };
+    }
+  }
 
   return {
     targetNodePath,
@@ -1659,6 +1789,20 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   previousVersion?: string;
   previousNodePath?: string;
   previousEntryPath?: string;
+  previousProcess?: {
+    executable: string;
+    args: string[];
+    version?: string;
+  };
+  helperSourcePaths?: {
+    switchHelper: string;
+    lockIdentity: string;
+  };
+  legacyMigration?: boolean;
+  expectedLegacyExecutable?: string;
+  launchAgentRegistered?: (label: string, path: string) => boolean;
+  windowsTaskInspector?: (taskName: string) => { exists: boolean; xml?: string; error?: string };
+  windowsTaskSchtasksExe?: string;
   wasRunning?: boolean;
   targetVersion: string;
   stateDir: string;
@@ -1695,8 +1839,10 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   const helperDestPath = join(scriptDir, 'daemon-runtime-switch-helper.mjs');
   const lockIdentityDestPath = join(scriptDir, 'daemon-lock-identity.mjs');
 
-  copyFileSync(resolveDaemonRuntimeSwitchHelperPath(), helperDestPath);
-  copyFileSync(resolveDaemonLockIdentityPath(), lockIdentityDestPath);
+  const helperSrc = input.helperSourcePaths?.switchHelper ?? resolveDaemonRuntimeSwitchHelperPath();
+  const lockIdentitySrc = input.helperSourcePaths?.lockIdentity ?? resolveDaemonLockIdentityPath();
+  copyFileSync(helperSrc, helperDestPath);
+  copyFileSync(lockIdentitySrc, lockIdentityDestPath);
 
   const env = input.env ?? process.env;
   const nodeExe = input.nodeExe?.trim() || process.execPath;
@@ -1708,6 +1854,11 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
     homeDir: input.homeDir,
     stateDir: input.stateDir,
     env,
+    legacyMigration: input.legacyMigration,
+    expectedLegacyExecutable: input.expectedLegacyExecutable,
+    launchAgentRegistered: input.launchAgentRegistered,
+    windowsTaskInspector: input.windowsTaskInspector,
+    windowsTaskSchtasksExe: input.windowsTaskSchtasksExe,
   });
 
   const previousNodePath =
@@ -1812,6 +1963,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
       targetEntryPath: launchCfg.targetEntryPath,
       ...(previousNodePath ? { previousNodePath } : {}),
       ...(previousEntryPath ? { previousEntryPath } : {}),
+      ...(input.previousProcess ? { previousProcess: input.previousProcess } : {}),
       ...(typeof input.wasRunning === 'boolean' ? { wasRunning: input.wasRunning } : {}),
       ...(launchCfg.systemdUnitPath ? { systemdUnitPath: launchCfg.systemdUnitPath } : {}),
       ...(launchCfg.systemdUnitName ? { systemdUnitName: launchCfg.systemdUnitName } : {}),
@@ -2003,16 +2155,148 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
  * `upgradeBundledDaemonRuntime` returns `fallback_legacy_cli`.
  * Never selects read-only system directories, bundled `daemon-runtime` layouts, or git checkouts.
  */
+function extractNpmPrefixFromImcodesEntry(filePath: string, platform: NodeJS.Platform): string | null {
+  const norm = filePath.replace(/\\/gu, '/');
+  if (norm.includes('/daemon-runtime/')) return null;
+  const marker = '/node_modules/imcodes/';
+  const idx = platform === 'win32'
+    ? norm.toLowerCase().lastIndexOf(marker)
+    : norm.lastIndexOf(marker);
+  if (idx === -1) return null;
+  const before = filePath.slice(0, idx);
+  const beforeNorm = norm.slice(0, idx);
+  if (platform !== 'win32' && beforeNorm.endsWith('/lib')) {
+    return dirname(before);
+  }
+  return before;
+}
+
+function inspectLegacyNpmPrefix(
+  prefixDir: string,
+  platform: NodeJS.Platform,
+  pathEntries: readonly string[],
+  execPath?: string,
+):
+  | { kind: 'eligible'; value: Extract<LegacyNpmCliFallbackResolution, { eligible: true }> }
+  | { kind: 'read_only'; prefixDir: string }
+  | { kind: 'git_checkout' }
+  | { kind: 'missing' } {
+  const nodeModulesDir = platform === 'win32' ? join(prefixDir, 'node_modules') : join(prefixDir, 'lib', 'node_modules');
+  const binDir = platform === 'win32' ? prefixDir : join(prefixDir, 'bin');
+  const pkgDir = join(nodeModulesDir, 'imcodes');
+  const pkgJsonPath = join(pkgDir, 'package.json');
+  if (!existsSync(pkgJsonPath)) return { kind: 'missing' };
+
+  const realPkgDir = safeRealpath(pkgDir);
+  if (realPkgDir.replace(/\\/gu, '/').includes('/daemon-runtime/')) return { kind: 'missing' };
+  if (isPathInsideGitCheckout(realPkgDir)) {
+    return { kind: 'git_checkout' };
+  }
+
+  let pkgName = '';
+  try {
+    pkgName = String((JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { name?: unknown }).name ?? '');
+  } catch {
+    return { kind: 'missing' };
+  }
+  if (pkgName !== 'imcodes') return { kind: 'missing' };
+
+  const cliEntry = join(pkgDir, 'dist', 'src', 'cli.js');
+  if (!existsSync(cliEntry)) return { kind: 'missing' };
+
+  if (!isExistingDirectoryWritable(nodeModulesDir) || !isExistingDirectoryWritable(binDir)) {
+    return { kind: 'read_only', prefixDir };
+  }
+
+  const execIsUsableNode = Boolean(
+    execPath?.trim()
+    && /^node(?:\.exe)?$/iu.test(basename(execPath.trim()))
+    && !execPath.trim().replace(/\\/gu, '/').includes('/daemon-runtime/')
+    && existsSync(execPath.trim()),
+  );
+  const candidateNode = platform === 'win32' ? join(prefixDir, 'node.exe') : join(binDir, 'node');
+  let nodeBin = execIsUsableNode
+    ? execPath!.trim()
+    : (existsSync(candidateNode) ? candidateNode : '');
+  if (!nodeBin) {
+    for (const dirEntry of pathEntries) {
+      const p = join(dirEntry, platform === 'win32' ? 'node.exe' : 'node');
+      if (existsSync(p) && !p.replace(/\\/gu, '/').includes('/daemon-runtime/')) {
+        nodeBin = p;
+        break;
+      }
+    }
+  }
+  if (!nodeBin) nodeBin = execPath ?? process.execPath;
+
+  return {
+    kind: 'eligible',
+    value: {
+      eligible: true,
+      pkgDir,
+      prefixDir,
+      nodeBin,
+      cliEntry,
+    },
+  };
+}
+
 export function resolveLegacyNpmCliFallback(options: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   execPath?: string;
+  entryScriptPath?: string;
   userHome?: string;
   stateDir?: string;
 } = {}): LegacyNpmCliFallbackResolution {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const pathSep = platform === 'win32' ? ';' : ':';
+  const pathEntries = (env.PATH ?? '')
+    .split(pathSep)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+
+  // Priority 0: inspect the ACTUAL running CLI entry & its realpath FIRST.
+  // Never let a minimal PATH hide the running npm install, and never fall through
+  // to a different npm prefix when the running install itself is read-only or in git.
+  if (options.entryScriptPath?.trim()) {
+    const resolvedEntry = resolve(options.entryScriptPath.trim());
+    const realEntry = safeRealpath(resolvedEntry);
+    const entryNorm = realEntry.replace(/\\/gu, '/');
+    if (!entryNorm.includes('/daemon-runtime/')) {
+      if (!isInsideNodeModules(entryNorm) && isPathInsideGitCheckout(realEntry)) {
+        return {
+          eligible: false,
+          reason: 'legacy_npm_cli_is_git_checkout',
+          message: `Running CLI entry resolves into git checkout (${realEntry}); refusing automated fallback`,
+        };
+      }
+      const runningPrefix =
+        extractNpmPrefixFromImcodesEntry(realEntry, platform)
+        ?? extractNpmPrefixFromImcodesEntry(resolvedEntry, platform);
+      if (runningPrefix) {
+        const runningCheck = inspectLegacyNpmPrefix(runningPrefix, platform, pathEntries, options.execPath);
+        if (runningCheck.kind === 'eligible') return runningCheck.value;
+        if (runningCheck.kind === 'read_only') {
+          return {
+            eligible: false,
+            reason: 'legacy_npm_cli_read_only',
+            prefixDir: runningCheck.prefixDir,
+            message: `Running legacy npm CLI prefix ${runningCheck.prefixDir} is read-only`,
+          };
+        }
+        if (runningCheck.kind === 'git_checkout') {
+          return {
+            eligible: false,
+            reason: 'legacy_npm_cli_is_git_checkout',
+            message: `Running legacy CLI resolves inside a git checkout (${runningPrefix})`,
+          };
+        }
+      }
+    }
+  }
+
   const candidatePrefixes: Array<{ prefixDir: string; explicitHint: boolean }> = [];
   const seenPrefixes = new Set<string>();
 
@@ -2025,11 +2309,6 @@ export function resolveLegacyNpmCliFallback(options: {
   };
 
   addPrefix(env.NPM_CONFIG_PREFIX || env.npm_config_prefix, true);
-
-  const pathEntries = (env.PATH ?? '')
-    .split(pathSep)
-    .map((entry) => entry.trim())
-    .filter(Boolean);
 
   for (const dirEntry of pathEntries) {
     const binNames = platform === 'win32' ? ['imcodes.cmd', 'imcodes.exe', 'imcodes.ps1', 'imcodes'] : ['imcodes'];
@@ -2046,17 +2325,9 @@ export function resolveLegacyNpmCliFallback(options: {
           message: `Legacy CLI binary resolves into git checkout (${realBin}); refusing automated fallback`,
         };
       }
-      const nmIdx = platform === 'win32'
-        ? norm.toLowerCase().lastIndexOf('/node_modules/imcodes/')
-        : norm.lastIndexOf('/node_modules/imcodes/');
-      if (nmIdx !== -1) {
-        const prefixGuess =
-          platform === 'win32'
-            ? realBin.slice(0, nmIdx)
-            : norm.slice(0, nmIdx).endsWith('/lib')
-              ? dirname(realBin.slice(0, nmIdx))
-              : realBin.slice(0, nmIdx);
-        addPrefix(prefixGuess, true);
+      const prefixFromBin = extractNpmPrefixFromImcodesEntry(realBin, platform);
+      if (prefixFromBin) {
+        addPrefix(prefixFromBin, true);
       } else if (platform === 'win32') {
         // Windows npm global shims (`imcodes.cmd` / `.ps1`) live directly inside `<prefix>`.
         addPrefix(dirEntry, false);
@@ -2103,55 +2374,13 @@ export function resolveLegacyNpmCliFallback(options: {
   let sawGitCheckout = false;
 
   for (const { prefixDir } of candidatePrefixes) {
-    const nodeModulesDir = platform === 'win32' ? join(prefixDir, 'node_modules') : join(prefixDir, 'lib', 'node_modules');
-    const binDir = platform === 'win32' ? prefixDir : join(prefixDir, 'bin');
-    const pkgDir = join(nodeModulesDir, 'imcodes');
-    const pkgJsonPath = join(pkgDir, 'package.json');
-    if (!existsSync(pkgJsonPath)) continue;
-
-    const realPkgDir = safeRealpath(pkgDir);
-    if (realPkgDir.replace(/\\/gu, '/').includes('/daemon-runtime/')) continue;
-    if (isPathInsideGitCheckout(realPkgDir)) {
+    const check = inspectLegacyNpmPrefix(prefixDir, platform, pathEntries, options.execPath);
+    if (check.kind === 'eligible') return check.value;
+    if (check.kind === 'read_only') {
+      sawReadOnlyPrefix ??= check.prefixDir;
+    } else if (check.kind === 'git_checkout') {
       sawGitCheckout = true;
-      continue;
     }
-
-    let pkgName = '';
-    try {
-      pkgName = String((JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as { name?: unknown }).name ?? '');
-    } catch {
-      continue;
-    }
-    if (pkgName !== 'imcodes') continue;
-
-    const cliEntry = join(pkgDir, 'dist', 'src', 'cli.js');
-    if (!existsSync(cliEntry)) continue;
-
-    if (!isExistingDirectoryWritable(nodeModulesDir) || !isExistingDirectoryWritable(binDir)) {
-      sawReadOnlyPrefix ??= prefixDir;
-      continue;
-    }
-
-    const candidateNode = platform === 'win32' ? join(prefixDir, 'node.exe') : join(binDir, 'node');
-    let nodeBin = existsSync(candidateNode) ? candidateNode : '';
-    if (!nodeBin) {
-      for (const dirEntry of pathEntries) {
-        const p = join(dirEntry, platform === 'win32' ? 'node.exe' : 'node');
-        if (existsSync(p) && !p.replace(/\\/gu, '/').includes('/daemon-runtime/')) {
-          nodeBin = p;
-          break;
-        }
-      }
-    }
-    if (!nodeBin) nodeBin = options.execPath ?? process.execPath;
-
-    return {
-      eligible: true,
-      pkgDir,
-      prefixDir,
-      nodeBin,
-      cliEntry,
-    };
   }
 
   if (sawReadOnlyPrefix) {
@@ -2232,6 +2461,7 @@ export async function upgradeBundledDaemonRuntime(
   }
 
   let writableResolution: WritableDaemonRuntimeResolution | null;
+  const isLegacyMigration = Boolean(options.allowLegacyMigrationToUserRuntime && inspection.mode === 'legacy_cli');
   if (inspection.mode === 'bundled' && inspection.activeRoot) {
     writableResolution = resolveWritableDaemonRuntimeRoot({
       activeRoot: inspection.activeRoot,
@@ -2248,7 +2478,7 @@ export async function upgradeBundledDaemonRuntime(
         message: `Neither ${inspection.activeRoot} nor user daemon-runtime directory is writable`,
       };
     }
-  } else if (options.allowLegacyMigrationToUserRuntime && inspection.mode === 'legacy_cli') {
+  } else if (isLegacyMigration) {
     const userRoot = resolve(resolveUserDaemonRuntimeRoot({ env, userHome: options.userHome }));
     if (isPathInsideGitCheckout(safeRealpath(userRoot))) {
       return {
@@ -2422,26 +2652,93 @@ export async function upgradeBundledDaemonRuntime(
     const prevTargetForHandoff = prev.targetPath && prev.targetPath !== join(resolve(writableResolution.targetRoot), 'current')
       ? prev.targetPath
       : undefined;
-    const previousVersion = prev.version ?? options.currentVersion;
+    // During legacy migration, an unrelated inactive `current` symlink must NOT
+    // mask the actual running legacy process version or executable during rollback.
+    const previousVersion = isLegacyMigration ? options.currentVersion : (prev.version ?? options.currentVersion);
+    const effectiveExecPath = options.execPath ?? process.execPath;
+    const isExecUsableNode = /^node(?:\.exe)?$/iu.test(basename(effectiveExecPath));
+    const resolvedLegacyEntry = options.entryScriptPath ? resolve(options.entryScriptPath) : undefined;
+    const hasSeparateJsEntry = Boolean(
+      isExecUsableNode
+      && resolvedLegacyEntry
+      && safeRealpath(resolvedLegacyEntry) !== safeRealpath(effectiveExecPath)
+      && /\.(?:m|c)?js$/iu.test(resolvedLegacyEntry),
+    );
+    const previousProcess = isLegacyMigration
+      ? {
+          executable: effectiveExecPath,
+          args: hasSeparateJsEntry ? [resolvedLegacyEntry!, 'start', '--foreground'] : ['start', '--foreground'],
+          version: options.currentVersion,
+        }
+      : undefined;
     const keepTargets = [releaseDir, prevTargetForHandoff].filter((v): v is string => Boolean(v));
+    const cleanupStagedIfUnused = (): void => {
+      if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
+        rmSync(releaseDir, { recursive: true, force: true });
+      }
+    };
+
+    const launchCheckCfg = buildServiceLaunchConfig({
+      platform,
+      runtimeRoot: writableResolution.targetRoot,
+      targetCurrent: join(writableResolution.targetRoot, 'current'),
+      homeDir,
+      stateDir,
+      env,
+      legacyMigration: isLegacyMigration,
+      expectedLegacyExecutable: isLegacyMigration ? effectiveExecPath : undefined,
+      launchAgentRegistered: options.launchAgentRegistered,
+      windowsTaskInspector: options.windowsTaskInspector,
+      windowsTaskSchtasksExe: options.windowsTaskSchtasksExe,
+    });
+    if (isLegacyMigration && launchCheckCfg.alignmentBlockedReason) {
+      cleanupStagedIfUnused();
+      return {
+        status: 'blocked',
+        reason: 'launcher_alignment_unavailable',
+        message: launchCheckCfg.alignmentBlockedReason,
+      };
+    }
 
     if (options.detachedHandoff) {
       if (options.canHandoff && !options.canHandoff()) {
-        if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
-          rmSync(releaseDir, { recursive: true, force: true });
-        }
+        cleanupStagedIfUnused();
         return {
           status: 'blocked',
           reason: 'session_busy',
           message: 'Daemon runtime upgrade deferred before handoff: remote desktop session active',
         };
       }
+      const releaseNodePath = join(
+        releaseDir,
+        platform === 'win32' ? 'node.exe' : join('bin', 'node'),
+      );
+      const releaseDaemonDir = join(releaseDir, 'package', 'dist', 'src', 'daemon');
+      const releaseSwitchHelper = join(releaseDaemonDir, 'daemon-runtime-switch-helper.mjs');
+      const releaseLockIdentity = join(releaseDaemonDir, 'daemon-lock-identity.mjs');
+      const migrationHelperPaths = isLegacyMigration
+        ? {
+            switchHelper: existsSync(releaseSwitchHelper) ? releaseSwitchHelper : resolveDaemonRuntimeSwitchHelperPath(),
+            lockIdentity: existsSync(releaseLockIdentity) ? releaseLockIdentity : resolveDaemonLockIdentityPath(),
+          }
+        : undefined;
+      if (isLegacyMigration) {
+        if (!existsSync(releaseNodePath)
+          || !migrationHelperPaths
+          || !existsSync(migrationHelperPaths.switchHelper)
+          || !existsSync(migrationHelperPaths.lockIdentity)) {
+          cleanupStagedIfUnused();
+          return {
+            status: 'blocked',
+            reason: 'isolated_handoff_unavailable',
+            message: 'Verified release archive is missing runner Node binary or switch helper modules required for legacy migration handoff',
+          };
+        }
+      }
       if (options.beforeDetachedHandoff) {
         const preparedHandoff = await options.beforeDetachedHandoff();
         if (!preparedHandoff.ok) {
-          if (!prevTargetForHandoff || resolve(releaseDir) !== resolve(prevTargetForHandoff)) {
-            rmSync(releaseDir, { recursive: true, force: true });
-          }
+          cleanupStagedIfUnused();
           const blockedReason = (
             preparedHandoff.reason === 'master_compaction_active'
             || preparedHandoff.reason === 'native_quiesce_failed'
@@ -2461,12 +2758,14 @@ export async function upgradeBundledDaemonRuntime(
         platform === 'win32' ? 'node.exe' : join('bin', 'node'),
       );
       const layoutEntryCandidate = join(resolve(fallbackLayout), 'package', 'dist', 'src', 'index.js');
-      const fallbackPreviousNodePath = existsSync(layoutNodeCandidate)
-        ? layoutNodeCandidate
-        : (options.execPath ?? process.execPath);
-      const fallbackPreviousEntryPath = existsSync(layoutEntryCandidate)
-        ? layoutEntryCandidate
-        : (options.entryScriptPath ? resolve(options.entryScriptPath) : undefined);
+      const fallbackPreviousNodePath = isLegacyMigration
+        ? undefined
+        : (existsSync(layoutNodeCandidate) ? layoutNodeCandidate : effectiveExecPath);
+      const fallbackPreviousEntryPath = isLegacyMigration
+        ? undefined
+        : (existsSync(layoutEntryCandidate)
+          ? layoutEntryCandidate
+          : (options.entryScriptPath ? resolve(options.entryScriptPath) : undefined));
 
       const detachedScriptDir = mkdtempSync(join(tmpdir(), 'imcodes-rt-upgrade-'));
       const runnerId = `${imcodesHomeHash(stateDir)}-${process.pid}-${randomBytes(3).toString('hex')}`;
@@ -2490,6 +2789,14 @@ export async function upgradeBundledDaemonRuntime(
           previousVersion,
           previousNodePath: fallbackPreviousNodePath,
           previousEntryPath: fallbackPreviousEntryPath,
+          previousProcess,
+          nodeExe: isLegacyMigration ? releaseNodePath : undefined,
+          helperSourcePaths: migrationHelperPaths,
+          legacyMigration: isLegacyMigration,
+          expectedLegacyExecutable: isLegacyMigration ? effectiveExecPath : undefined,
+          launchAgentRegistered: options.launchAgentRegistered,
+          windowsTaskInspector: options.windowsTaskInspector,
+          windowsTaskSchtasksExe: options.windowsTaskSchtasksExe,
           wasRunning: options.wasRunning ?? Boolean(readVerifiedDaemonIdentity(stateDir, platform)),
           targetVersion: targetVer,
           stateDir,
@@ -2599,14 +2906,7 @@ export async function upgradeBundledDaemonRuntime(
     const switched = switchDaemonRuntimeCurrentPointer(writableResolution.targetRoot, releaseDir, platform, nowMs);
     const switchedNodePath = join(switched.currentLink, platform === 'win32' ? 'node.exe' : join('bin', 'node'));
     const switchedEntryPath = join(switched.currentLink, 'package', 'dist', 'src', 'index.js');
-    const launchCfg = buildServiceLaunchConfig({
-      platform,
-      runtimeRoot: writableResolution.targetRoot,
-      targetCurrent: switched.currentLink,
-      homeDir,
-      stateDir,
-      env,
-    });
+    const launchCfg = launchCheckCfg;
 
     let launchBackup: ServiceLaunchBackup | null = null;
     let executedOsServiceRestart = false;
@@ -2681,15 +2981,19 @@ export async function upgradeBundledDaemonRuntime(
         platform,
         options.now?.() ?? Date.now(),
       );
+      let launchRestored = true;
       if (launchBackup) {
-        restoreServiceLaunchTarget(launchBackup);
+        launchRestored = restoreServiceLaunchTarget(launchBackup);
         launchBackup = null;
       }
       let rollbackVerified: boolean | undefined;
       let rollbackError: string | undefined;
-      const expectedPrevVer = switched.previousVersion ?? options.currentVersion;
+      const expectedPrevVer = previousProcess?.version ?? switched.previousVersion ?? options.currentVersion;
 
-      if (options.restartService) {
+      if (!launchRestored) {
+        rollbackVerified = false;
+        rollbackError = 'service_launch_target_restore_failed';
+      } else if (options.restartService) {
         try {
           await options.restartService({
             platform,
@@ -2708,16 +3012,21 @@ export async function upgradeBundledDaemonRuntime(
         const prevRoot = restored.restoredTarget ?? inspection.activeLayout ?? writableResolution.activeRoot;
         const candidatePrevNode = join(resolve(prevRoot), platform === 'win32' ? 'node.exe' : join('bin', 'node'));
         const candidatePrevEntry = join(resolve(prevRoot), 'package', 'dist', 'src', 'index.js');
-        const prevNode = existsSync(candidatePrevNode) ? candidatePrevNode : (options.execPath ?? process.execPath);
-        const prevEntry = existsSync(candidatePrevEntry)
-          ? candidatePrevEntry
-          : (options.entryScriptPath ? resolve(options.entryScriptPath) : candidatePrevEntry);
+        const prevNode = previousProcess
+          ? undefined
+          : (existsSync(candidatePrevNode) ? candidatePrevNode : effectiveExecPath);
+        const prevEntry = previousProcess
+          ? undefined
+          : (existsSync(candidatePrevEntry)
+            ? candidatePrevEntry
+            : (options.entryScriptPath ? resolve(options.entryScriptPath) : candidatePrevEntry));
         try {
           const rbRestartRes = restartDaemonService({
             platform,
             stateDir,
             nodePath: prevNode,
             entryPath: prevEntry,
+            ...(previousProcess ? { executable: previousProcess.executable, args: previousProcess.args } : {}),
             systemdUnitPath: launchCfg.systemdUnitPath,
             systemdUnitName: launchCfg.systemdUnitName,
             launchAgentPath: launchCfg.launchAgentPath,

@@ -924,7 +924,7 @@ function isManagedImcodesExecStartValue(value, trustedDescription) {
   return trustedDescription && /(?:^|[/\\])dist[/\\]src[/\\]index\.js$/iu.test(script);
 }
 
-function isManagedSystemdUnitContent(content) {
+export function isManagedSystemdUnitContent(content) {
   let section = '';
   let hasServiceSection = false;
   let lastDescription;
@@ -1045,16 +1045,86 @@ export function updateSystemdExecStartContent(existingContent, newExecStart) {
 export function updateLaunchdProgramArgsPlist(existingXml, programArgs) {
   const arrayBody = programArgs.map((arg) => `    <string>${escapeXml(arg)}</string>`).join('\n');
   const replacement = `<key>ProgramArguments</key>\n  <array>\n${arrayBody}\n  </array>`;
-  const currentArray = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/u.exec(existingXml);
+  let updated = existingXml;
+  const currentArray = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/u.exec(updated);
   if (currentArray) {
     const current = [...currentArray[1].matchAll(/<string>([\s\S]*?)<\/string>/gu)].map(match => match[1]);
-    if (current.length === programArgs.length && current.every((arg, index) => arg === escapeXml(programArgs[index]))) return existingXml;
-    return existingXml.replace(/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<\/array>/u, replacement);
+    const sameArgs = current.length === programArgs.length
+      && current.every((arg, index) => arg === escapeXml(programArgs[index]));
+    if (!sameArgs) {
+      updated = updated.replace(/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<\/array>/u, replacement);
+    }
+  } else if (/<dict>/u.test(updated)) {
+    updated = updated.replace(/<dict>/u, `<dict>\n  ${replacement}`);
+  } else {
+    throw new Error('launchd_plist_missing_dict');
   }
-  if (/<dict>/u.test(existingXml)) {
-    return existingXml.replace(/<dict>/u, `<dict>\n  ${replacement}`);
+  // Keep <key>Program</key> in sync with ProgramArguments[0] so launchd never invokes the old binary.
+  if (programArgs.length > 0 && /<key>Program<\/key>\s*<string>[\s\S]*?<\/string>/u.test(updated)) {
+    const escapedProgram = escapeXml(programArgs[0]);
+    updated = updated.replace(
+      /<key>Program<\/key>\s*<string>([\s\S]*?)<\/string>/u,
+      `<key>Program</key>\n  <string>${escapedProgram}</string>`,
+    );
   }
-  throw new Error('launchd_plist_missing_dict');
+  return updated;
+}
+
+function unescapeXml(value) {
+  return String(value ?? '')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&quot;', '"')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&amp;', '&');
+}
+
+export function extractWindowsTaskExec(xml) {
+  const execMatch = /<Exec\b[^>]*>([\s\S]*?)<\/Exec>/iu.exec(String(xml ?? ''));
+  if (!execMatch) return null;
+  const body = execMatch[1];
+  const cmdMatch = /<Command>([\s\S]*?)<\/Command>/iu.exec(body);
+  if (!cmdMatch) return null;
+  const argsMatch = /<Arguments>([\s\S]*?)<\/Arguments>/iu.exec(body);
+  return {
+    command: unescapeXml(cmdMatch[1].trim()),
+    arguments: argsMatch ? unescapeXml(argsMatch[1].trim()) : '',
+  };
+}
+
+export function updateWindowsTaskExecXml(existingXml, nextExec) {
+  const xml = String(existingXml ?? '');
+  const execRe = /(<Exec\b[^>]*>)([\s\S]*?)(<\/Exec>)/iu;
+  const match = execRe.exec(xml);
+  if (!match) {
+    throw new Error('windows_task_xml_missing_exec');
+  }
+  const escapedCmd = escapeXml(nextExec.command);
+  const escapedArgs = escapeXml(nextExec.arguments ?? '');
+  let body = match[2];
+  if (/<Command>[\s\S]*?<\/Command>/iu.test(body)) {
+    body = body.replace(/<Command>[\s\S]*?<\/Command>/iu, `<Command>${escapedCmd}</Command>`);
+  } else {
+    throw new Error('windows_task_xml_missing_command');
+  }
+  if (/<Arguments>[\s\S]*?<\/Arguments>/iu.test(body)) {
+    body = body.replace(/<Arguments>[\s\S]*?<\/Arguments>/iu, `<Arguments>${escapedArgs}</Arguments>`);
+  } else {
+    body = body.replace(
+      /<Command>[\s\S]*?<\/Command>/iu,
+      `<Command>${escapedCmd}</Command>\n      <Arguments>${escapedArgs}</Arguments>`,
+    );
+  }
+  return xml.replace(execRe, `${match[1]}${body}${match[3]}`);
+}
+
+function encodeTaskXmlUtf16Le(xml) {
+  const body = xml.replace(/^\uFEFF/u, '');
+  const withDecl = body.replace(
+    /^<\?xml\b[^>]*encoding=["'][^"']+["']/iu,
+    (m) => m.replace(/encoding=["'][^"']+["']/iu, 'encoding="UTF-16"'),
+  );
+  return Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(withDecl, 'utf16le')]);
 }
 
 function runSystemdDaemonReload() {
@@ -1125,13 +1195,69 @@ export function prepareServiceLaunchTarget(spec) {
       const current = execFileSync('plutil', ['-extract', 'ProgramArguments', 'json', '-o', '-', filePath], {
         encoding: 'utf8', timeout: 10_000,
       });
-      if (JSON.stringify(JSON.parse(current)) === JSON.stringify(spec.programArguments)) return null;
-      execFileSync('plutil', ['-replace', 'ProgramArguments', '-json', JSON.stringify(spec.programArguments), filePath], {
-        stdio: 'pipe',
-        timeout: 10_000,
-      });
+      let changed = false;
+      if (JSON.stringify(JSON.parse(current)) !== JSON.stringify(spec.programArguments)) {
+        execFileSync('plutil', ['-replace', 'ProgramArguments', '-json', JSON.stringify(spec.programArguments), filePath], {
+          stdio: 'pipe',
+          timeout: 10_000,
+        });
+        changed = true;
+      }
+      if (spec.programArguments.length > 0) {
+        try {
+          const currentProgram = execFileSync('plutil', ['-extract', 'Program', 'raw', '-o', '-', filePath], {
+            encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'],
+          }).trim();
+          if (currentProgram !== spec.programArguments[0]) {
+            execFileSync('plutil', ['-replace', 'Program', '-string', spec.programArguments[0], filePath], {
+              stdio: 'pipe',
+              timeout: 10_000,
+            });
+            changed = true;
+          }
+        } catch {
+          // Program key absent in plist; nothing to sync.
+        }
+      }
+      if (!changed) return null;
     }
     return { kind: 'launchd', filePath, existed: true, previousBytesBase64 };
+  }
+
+  if (spec.kind === 'windows_task_xml') {
+    const taskName = spec.taskName;
+    if (!taskName || typeof spec.existingXml !== 'string' || !spec.existingXml) return null;
+    const updatedXml = updateWindowsTaskExecXml(spec.existingXml, {
+      command: spec.command,
+      arguments: spec.arguments ?? '',
+    });
+    if (updatedXml === spec.existingXml) return null;
+    const restoreXmlPath = spec.filePath;
+    const updatedXmlPath = `${restoreXmlPath}.next`;
+    const schtasksExe = spec.schtasksExe || 'schtasks';
+    const prevBuf = encodeTaskXmlUtf16Le(spec.existingXml);
+    writeFileAtomicSync(updatedXmlPath, encodeTaskXmlUtf16Le(updatedXml));
+    try {
+      const res = spawnSync(schtasksExe, ['/Create', '/TN', taskName, '/XML', updatedXmlPath, '/F'], {
+        stdio: 'pipe',
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 15_000,
+      });
+      if (res.status !== 0) {
+        throw new Error(`windows_task_update_failed:${(res.stderr || res.stdout || '').trim() || res.status}`);
+      }
+    } finally {
+      try { unlinkSync(updatedXmlPath); } catch {}
+    }
+    return {
+      kind: 'windows_task_xml',
+      taskName,
+      schtasksExe,
+      filePath: restoreXmlPath,
+      existed: true,
+      previousBytesBase64: prevBuf.toString('base64'),
+    };
   }
 
   if (spec.kind === 'windows_watchdog') {
@@ -1155,6 +1281,18 @@ export function prepareServiceLaunchTarget(spec) {
 export function restoreServiceLaunchTarget(backup) {
   if (!backup || !backup.filePath) return false;
   try {
+    if (backup.kind === 'windows_task_xml') {
+      if (!backup.taskName || typeof backup.previousBytesBase64 !== 'string') return false;
+      writeFileAtomicSync(backup.filePath, Buffer.from(backup.previousBytesBase64, 'base64'));
+      const res = spawnSync(backup.schtasksExe || 'schtasks', ['/Create', '/TN', backup.taskName, '/XML', backup.filePath, '/F'], {
+        stdio: 'pipe',
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 15_000,
+      });
+      try { unlinkSync(backup.filePath); } catch {}
+      return res.status === 0;
+    }
     if (backup.existed && typeof backup.previousBytesBase64 === 'string') {
       writeFileAtomicSync(backup.filePath, Buffer.from(backup.previousBytesBase64, 'base64'));
     } else if (!backup.existed && existsSync(backup.filePath)) {
@@ -1169,12 +1307,16 @@ export function restoreServiceLaunchTarget(backup) {
   }
 }
 
-function spawnDetachedForegroundDaemon({ nodePath, entryPath, stateDir, platform }) {
+function spawnDetachedForegroundDaemon({ nodePath, entryPath, executable, args, stateDir, platform }) {
   mkdirSync(resolve(stateDir), { recursive: true });
   const logFile = join(resolve(stateDir), 'daemon.log');
   const logFd = openSync(logFile, 'a');
+  const spawnBin = executable || nodePath;
+  const spawnArgs = Array.isArray(args)
+    ? args
+    : (entryPath ? [entryPath, 'start', '--foreground'] : ['start', '--foreground']);
   try {
-    const child = spawn(nodePath, [entryPath, 'start', '--foreground'], {
+    const child = spawn(spawnBin, spawnArgs, {
       detached: true,
       stdio: ['ignore', logFd, logFd],
       windowsHide: platform === 'win32',
@@ -1196,6 +1338,8 @@ export function restartDaemonService(spec) {
     stateDir,
     nodePath,
     entryPath,
+    executable,
+    args,
     systemdUnitPath,
     systemdUnitName,
     launchAgentPath,
@@ -1206,6 +1350,8 @@ export function restartDaemonService(spec) {
     wasRunning = Boolean(oldIdentity),
     log = () => {},
   } = spec;
+  const spawnBin = executable || nodePath;
+  const canDetachedSpawn = Boolean(wasRunning && spawnBin && (Array.isArray(args) || entryPath));
 
   if (restartCommand) {
     const res = spawnSync('/bin/bash', ['-lc', restartCommand], { stdio: 'pipe', encoding: 'utf8' });
@@ -1229,8 +1375,8 @@ export function restartDaemonService(spec) {
     if (oldIdentity) {
       stopVerifiedDaemon(oldIdentity, { platform });
     }
-    if (wasRunning && nodePath && entryPath) {
-      const spawnedPid = spawnDetachedForegroundDaemon({ nodePath, entryPath, stateDir, platform });
+    if (canDetachedSpawn) {
+      const spawnedPid = spawnDetachedForegroundDaemon({ nodePath, entryPath, executable, args, stateDir, platform });
       return { ok: Boolean(spawnedPid), mode: 'detached_spawn', spawnedPid };
     }
     return { ok: true, mode: 'noop_stopped' };
@@ -1252,8 +1398,8 @@ export function restartDaemonService(spec) {
     if (oldIdentity) {
       stopVerifiedDaemon(oldIdentity, { platform });
     }
-    if (wasRunning && nodePath && entryPath) {
-      const spawnedPid = spawnDetachedForegroundDaemon({ nodePath, entryPath, stateDir, platform });
+    if (canDetachedSpawn) {
+      const spawnedPid = spawnDetachedForegroundDaemon({ nodePath, entryPath, executable, args, stateDir, platform });
       return { ok: Boolean(spawnedPid), mode: 'detached_spawn', spawnedPid };
     }
     return { ok: true, mode: 'noop_stopped' };
@@ -1296,8 +1442,8 @@ export function restartDaemonService(spec) {
       child.unref();
       return { ok: true, mode: 'windows_vbs', spawnedPid: child.pid ?? null };
     }
-    if (wasRunning && nodePath && entryPath) {
-      const spawnedPid = spawnDetachedForegroundDaemon({ nodePath, entryPath, stateDir, platform });
+    if (canDetachedSpawn) {
+      const spawnedPid = spawnDetachedForegroundDaemon({ nodePath, entryPath, executable, args, stateDir, platform });
       return { ok: Boolean(spawnedPid), mode: 'detached_spawn', spawnedPid };
     }
     return { ok: true, mode: 'noop_stopped' };
@@ -1437,23 +1583,35 @@ export function runDetachedSwitchTransaction(cfg) {
       log(`pointer rollback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
     }
     const hadLaunchBackup = Boolean(launchBackup);
+    let launchRestored = true;
     if (launchBackup) {
-      restoreServiceLaunchTarget(launchBackup);
+      launchRestored = restoreServiceLaunchTarget(launchBackup);
+      if (!launchRestored) {
+        log(`launch target rollback failed: ${launchBackup.filePath}`);
+      }
       launchBackup = null;
     }
 
+    const explicitPrevProc = cfg.previousProcess && typeof cfg.previousProcess.executable === 'string' && cfg.previousProcess.executable
+      ? cfg.previousProcess
+      : null;
     const candidatePrevNode = effectivePreviousTarget
       ? join(effectivePreviousTarget, cfg.platform === 'win32' ? 'node.exe' : join('bin', 'node'))
       : null;
     const candidatePrevEntry = effectivePreviousTarget
       ? join(effectivePreviousTarget, 'package', 'dist', 'src', 'index.js')
       : null;
-    const prevNode = candidatePrevNode && existsSync(candidatePrevNode)
-      ? candidatePrevNode
-      : (cfg.previousNodePath ?? candidatePrevNode ?? undefined);
-    const prevEntry = candidatePrevEntry && existsSync(candidatePrevEntry)
-      ? candidatePrevEntry
-      : (cfg.previousEntryPath ?? candidatePrevEntry ?? undefined);
+    const prevNode = explicitPrevProc
+      ? undefined
+      : (candidatePrevNode && existsSync(candidatePrevNode)
+        ? candidatePrevNode
+        : (cfg.previousNodePath ?? candidatePrevNode ?? undefined));
+    const prevEntry = explicitPrevProc
+      ? undefined
+      : (candidatePrevEntry && existsSync(candidatePrevEntry)
+        ? candidatePrevEntry
+        : (cfg.previousEntryPath ?? candidatePrevEntry ?? undefined));
+    const expectedRollbackVersion = explicitPrevProc?.version ?? effectivePreviousVersion ?? undefined;
     const rbOldIdentity = preRbIdentity ?? oldIdentityForRollback;
     const wasRunningBeforeRollback = cfg.wasRunning !== false || Boolean(rbOldIdentity) || hadLaunchBackup;
 
@@ -1462,6 +1620,7 @@ export function runDetachedSwitchTransaction(cfg) {
       stateDir,
       nodePath: prevNode,
       entryPath: prevEntry,
+      ...(explicitPrevProc ? { executable: explicitPrevProc.executable, args: explicitPrevProc.args } : {}),
       systemdUnitPath: cfg.systemdUnitPath,
       systemdUnitName: cfg.systemdUnitName,
       launchAgentPath: cfg.launchAgentPath,
@@ -1473,12 +1632,23 @@ export function runDetachedSwitchTransaction(cfg) {
       log,
     });
 
+    if (!launchRestored) {
+      writeSwitchStateRecord(resolvedRoot, {
+        phase: 'rollback_failed',
+        restoredTarget: effectivePreviousTarget,
+        previousVersion: expectedRollbackVersion ?? null,
+        error: 'service_launch_target_restore_failed',
+        failedAt: Date.now(),
+      });
+      return false;
+    }
+
     if (!rbRestartRes.ok) {
       log(`rollback restart failed: ${rbRestartRes.mode}`);
       writeSwitchStateRecord(resolvedRoot, {
         phase: 'rollback_failed',
         restoredTarget: effectivePreviousTarget,
-        previousVersion: effectivePreviousVersion,
+        previousVersion: expectedRollbackVersion ?? null,
         error: `daemon_rollback_restart_failed:${rbRestartRes.mode}`,
         failedAt: Date.now(),
       });
@@ -1489,7 +1659,7 @@ export function runDetachedSwitchTransaction(cfg) {
       try {
         const rbHealth = waitForHealthyTargetDaemon({
           stateDir,
-          expectedVersion: effectivePreviousVersion || undefined,
+          expectedVersion: expectedRollbackVersion,
           oldIdentity: rbOldIdentity,
           restartBeganAtMs: rollbackBeganAtMs,
           platform: cfg.platform,
@@ -1511,7 +1681,7 @@ export function runDetachedSwitchTransaction(cfg) {
         writeSwitchStateRecord(resolvedRoot, {
           phase: 'rollback_failed',
           restoredTarget: effectivePreviousTarget,
-          previousVersion: effectivePreviousVersion,
+          previousVersion: expectedRollbackVersion ?? null,
           error: msg,
           failedAt: Date.now(),
         });

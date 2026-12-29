@@ -84,13 +84,24 @@ export type ServiceLaunchTargetSpec =
       filePath: string;
       watchdogContent: string;
       createIfMissing?: boolean;
+    }
+  | {
+      kind: 'windows_task_xml';
+      taskName: string;
+      filePath: string;
+      existingXml: string;
+      command: string;
+      arguments?: string;
+      schtasksExe?: string;
     };
 
 export interface ServiceLaunchBackup {
-  kind: 'systemd' | 'launchd' | 'windows_watchdog';
+  kind: 'systemd' | 'launchd' | 'windows_watchdog' | 'windows_task_xml';
   filePath: string;
   existed: boolean;
   previousBytesBase64: string | null;
+  taskName?: string;
+  schtasksExe?: string;
 }
 
 export interface RestartDaemonServiceSpec {
@@ -98,6 +109,8 @@ export interface RestartDaemonServiceSpec {
   stateDir: string;
   nodePath?: string;
   entryPath?: string;
+  executable?: string;
+  args?: string[];
   systemdUnitPath?: string;
   systemdUnitName?: string;
   launchAgentPath?: string;
@@ -125,6 +138,11 @@ export interface DetachedSwitchConfig {
   targetEntryPath?: string;
   previousNodePath?: string;
   previousEntryPath?: string;
+  previousProcess?: {
+    executable: string;
+    args: string[];
+    version?: string;
+  };
   wasRunning?: boolean;
   systemdUnitPath?: string;
   systemdUnitName?: string;
@@ -229,8 +247,14 @@ export declare function pruneOldDaemonRuntimeReleases(
   keepTargets?: readonly (string | undefined)[],
 ): string[];
 
+export declare function isManagedSystemdUnitContent(content: string): boolean;
 export declare function updateSystemdExecStartContent(existingContent: string, newExecStart: string): string;
 export declare function updateLaunchdProgramArgsPlist(existingXml: string, programArgs: readonly string[]): string;
+export declare function extractWindowsTaskExec(xml: string): { command: string; arguments: string } | null;
+export declare function updateWindowsTaskExecXml(
+  existingXml: string,
+  nextExec: { command: string; arguments?: string },
+): string;
 export declare function prepareServiceLaunchTarget(spec: ServiceLaunchTargetSpec | null | undefined): ServiceLaunchBackup | null;
 export declare function restoreServiceLaunchTarget(backup: ServiceLaunchBackup | null | undefined): boolean;
 export declare function restartDaemonService(spec: RestartDaemonServiceSpec): {

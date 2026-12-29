@@ -13257,6 +13257,7 @@ async function handleDaemonUpgrade(
       platform: process.platform,
       env: process.env,
       execPath: process.execPath,
+      entryScriptPath: process.argv[1],
       userHome: homedir(),
       stateDir: imcodesStateDir(),
     });
