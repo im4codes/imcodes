@@ -7,7 +7,7 @@
  */
 
 import { recordPerfRender } from '../perf-render-debug.js';
-import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
@@ -662,7 +662,7 @@ export function SessionPane({
   starterSenderImplRef.current = handleStarterPrompt;
   const stableStarterSender = useCallback((prompt: string): boolean => starterSenderImplRef.current(prompt), []);
   const hasWs = Boolean(ws);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!starterSenderKey) return undefined;
     return registerStarterPromptSender(
       starterSenderKey,

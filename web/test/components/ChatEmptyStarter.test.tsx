@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render as preactRender } from 'preact';
 import { act, cleanup, fireEvent, render } from '@testing-library/preact';
 import { ChatEmptyStarter } from '../../src/components/ChatEmptyStarter.js';
 import { IdentityQuickTemplates } from '../../src/components/IdentityQuickTemplates.js';
@@ -132,6 +133,7 @@ import {
   __resetStarterPromptSenderStoreForTests,
   hasStarterPromptSender,
   invokeStarterPromptSender,
+  useHasStarterPromptSender,
 } from '../../src/stores/starter-sender-store.js';
 import type { SessionInfo } from '../../src/types.js';
 import type { WsClient } from '../../src/ws-client.js';
@@ -543,6 +545,153 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     expect(dispatchSessionSendMock.mock.calls[0]?.[0]).toBe(wsB);
     expect(dispatchSessionSendMock.mock.calls[0]?.[1]).toBe('srv_b');
     expect(dispatchSessionSendMock.mock.calls[0]?.[5]).toEqual({ externalRelayOrigin: 'https://relay-b.example' });
+  });
+
+  it('unregisters synchronously at commit via useLayoutEffect before passive effects flush on disconnect and grant revoke', () => {
+    const ws = { connected: true } as unknown as WsClient;
+    const key = buildPaneSessionKey('srv_race', 'deck_demo_brain', null);
+    const paneRoot = document.createElement('div');
+    const dialogRoot = document.createElement('div');
+    document.body.appendChild(paneRoot);
+    document.body.appendChild(dialogRoot);
+
+    const order: string[] = [];
+    const onClose = vi.fn(() => order.push('close'));
+    const onGuided = () => {
+      if (!hasStarterPromptSender(key)) return;
+      onClose();
+      order.push('send');
+      invokeStarterPromptSender(key, mockT(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY));
+    };
+
+    // Minimal dialog stand-in subscribed directly to the real store hook (no act wrapping).
+    function DialogProbe() {
+      const available = useHasStarterPromptSender(key);
+      if (!available) return null;
+      return (
+        <button type="button" data-testid="race-guided-btn" onClick={onGuided}>
+          guided
+        </button>
+      );
+    }
+
+    try {
+      // 1. Mount connected active participant pane + open dialog.
+      preactRender(
+        <SessionPane
+          serverId="srv_race"
+          serverName="Race"
+          session={makeSession({ sharedState: { targetKind: 'main', status: 'active', effectiveRole: 'participant' } as never })}
+          sessions={[makeSession()]}
+          subSessions={[]}
+          ws={ws}
+          connected={true}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as never}
+          starterSenderKey={key}
+        />,
+        paneRoot,
+      );
+      preactRender(<DialogProbe />, dialogRoot);
+      expect(hasStarterPromptSender(key)).toBe(true);
+      const btnBeforeDisconnect = dialogRoot.querySelector('[data-testid="race-guided-btn"]') as HTMLButtonElement;
+      expect(btnBeforeDisconnect).toBeTruthy();
+
+      // 2. Commit disconnect via native preact.render (NO act flushing passive effects).
+      preactRender(
+        <SessionPane
+          serverId="srv_race"
+          serverName="Race"
+          session={makeSession({ sharedState: { targetKind: 'main', status: 'active', effectiveRole: 'participant' } as never })}
+          sessions={[makeSession()]}
+          subSessions={[]}
+          ws={ws}
+          connected={false}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as never}
+          starterSenderKey={key}
+        />,
+        paneRoot,
+      );
+      // Store must already be unregistered synchronously before any passive effect runs.
+      expect(hasStarterPromptSender(key)).toBe(false);
+      btnBeforeDisconnect.click();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(dispatchSessionSendMock).not.toHaveBeenCalled();
+      expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
+
+      // 3. Reconnect, then commit active -> revoked via native preact.render.
+      preactRender(
+        <SessionPane
+          serverId="srv_race"
+          serverName="Race"
+          session={makeSession({ sharedState: { targetKind: 'main', status: 'active', effectiveRole: 'participant' } as never })}
+          sessions={[makeSession()]}
+          subSessions={[]}
+          ws={ws}
+          connected={true}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as never}
+          starterSenderKey={key}
+        />,
+        paneRoot,
+      );
+      expect(hasStarterPromptSender(key)).toBe(true);
+
+      preactRender(
+        <SessionPane
+          serverId="srv_race"
+          serverName="Race"
+          session={makeSession({ sharedState: { targetKind: 'main', status: 'revoked', effectiveRole: 'participant' } as never })}
+          sessions={[makeSession()]}
+          subSessions={[]}
+          ws={ws}
+          connected={true}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as never}
+          starterSenderKey={key}
+        />,
+        paneRoot,
+      );
+      expect(hasStarterPromptSender(key)).toBe(false);
+      btnBeforeDisconnect.click();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(dispatchSessionSendMock).not.toHaveBeenCalled();
+      expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
+
+      // 4. Restore active + connected -> button works, closes first then sends ONCE.
+      preactRender(
+        <SessionPane
+          serverId="srv_race"
+          serverName="Race"
+          session={makeSession({ sharedState: { targetKind: 'main', status: 'active', effectiveRole: 'participant' } as never })}
+          sessions={[makeSession()]}
+          subSessions={[]}
+          ws={ws}
+          connected={true}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as never}
+          starterSenderKey={key}
+        />,
+        paneRoot,
+      );
+      expect(hasStarterPromptSender(key)).toBe(true);
+      btnBeforeDisconnect.click();
+      expect(order).toEqual(['close', 'send']);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(dispatchSessionSendMock).toHaveBeenCalledTimes(1);
+      expect(addOptimisticUserMessageMock).toHaveBeenCalledTimes(1);
+    } finally {
+      preactRender(null, dialogRoot);
+      preactRender(null, paneRoot);
+      dialogRoot.remove();
+      paneRoot.remove();
+    }
   });
 
   it('maintains exact chat_starter key parity across all 7 locales with instant computer action and zero work-report wording', () => {

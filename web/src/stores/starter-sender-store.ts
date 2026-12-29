@@ -4,7 +4,7 @@
  * SessionSettingsDialog reacts live to connect/disconnect/revoke/unmount without
  * keeping mutable sender state in App() root state.
  */
-import { useEffect, useState } from 'preact/hooks';
+import { useLayoutEffect, useState } from 'preact/hooks';
 
 export type StarterPromptSender = (prompt: string) => boolean;
 
@@ -60,7 +60,7 @@ export function invokeStarterPromptSender(
 export function useHasStarterPromptSender(paneKey: string | null | undefined): boolean {
   const key = paneKey || '';
   const [available, setAvailable] = useState<boolean>(() => Boolean(key && senders.has(key)));
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!key) {
       setAvailable(false);
       return undefined;
