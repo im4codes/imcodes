@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
-import { removeSession, upsertSession } from '../../../src/store/session-store.js';
+import { removeSession, upsertSession, getSession, listSessions } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
 import { TaskPairAutomation, TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV } from '../../../src/daemon/task-pairs/scheduler.js';
@@ -29,6 +29,21 @@ import {
   type TaskPairState,
 } from '../../../shared/task-pair.js';
 import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
+
+const stopSubSessionCalls = vi.hoisted(() => [] as string[]);
+vi.mock('../../../src/daemon/subsession-manager.js', async () => {
+  const actual = await vi.importActual<typeof import('../../../src/daemon/subsession-manager.js')>(
+    '../../../src/daemon/subsession-manager.js',
+  );
+  return {
+    ...actual,
+    stopSubSession: async (name: string) => {
+      stopSubSessionCalls.push(name);
+      removeSession(name);
+      return { ok: true, closed: [name], failed: [] };
+    },
+  };
+});
 
 const provisionCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const provisionHandler = vi.hoisted(() => ({
@@ -97,6 +112,7 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
       isWorking: () => false,
     });
     provisionCalls.length = 0;
+    stopSubSessionCalls.length = 0;
     provisionHandler.fn = async () => ({ ok: false, reason: 'launch_failed' });
     createPairCalls.length = 0;
     createPairHandler.fn = async () => ({ ok: false, reason: 'launch_failed' });
@@ -509,7 +525,7 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
     expect(explicitBuilt.ok).toBe(true);
   });
 
-  it('advances past a hung candidate readiness timeout to the Brain-identical fallback on the same queue dispatch without overlapping calls', async () => {
+  it('aborts and cleans up late-succeeding created candidates after timeout (never reused ones), leaving exactly two participants', async () => {
     const prevTimeout = process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV];
     process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV] = '40';
     try {
@@ -519,15 +535,49 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
         agentType: 'agy-sdk',
         activeModel: 'gemini-4-hydrogen-high',
       });
-      createdSessions.push(BRAIN);
+      const reusedIdle = makeSession({
+        name: `deck_sub_reused_keep`,
+        role: 'worker',
+        parentSession: BRAIN,
+        agentType: 'agy-sdk',
+        activeModel: 'gemini-helium-high',
+        providerResumeId: 'res_reused_keep',
+      });
+      createdSessions.push(BRAIN, reusedIdle.name);
       upsertSession(brain);
+      upsertSession(reusedIdle);
 
+      const releaseLate: Array<() => void> = [];
+      const seenSignals: Array<AbortSignal | undefined> = [];
+      let lateSeq = 0;
       let seq = 0;
       provisionHandler.fn = async (req) => {
         const explicit = req.requestedExecutionConfig as SupervisionExecutionConfig | undefined;
         if (explicit?.model === 'gemini-helium-high') {
-          // Hang past per-candidate timeout to simulate readiness_timeout.
-          return new Promise(() => undefined);
+          seenSignals.push(req.signal as AbortSignal | undefined);
+          const attemptNo = ++lateSeq;
+          return new Promise((resolve) => {
+            releaseLate.push(() => {
+              if (attemptNo === 1) {
+                // First late attempt spawned a brand-new session -> MUST be cleaned up!
+                const lateName = 'deck_sub_late_created_1';
+                const lateRec = makeSession({
+                  name: lateName,
+                  role: 'worker',
+                  parentSession: BRAIN,
+                  agentType: 'agy-sdk',
+                  activeModel: 'gemini-helium-high',
+                  providerResumeId: 'res_late_1',
+                });
+                createdSessions.push(lateName);
+                upsertSession(lateRec);
+                resolve({ ok: true, target: getSession(lateName)!, created: true, evidence: { origin: 'spawned' } });
+              } else {
+                // Second late attempt reused an existing session -> MUST NOT be stopped or removed!
+                resolve({ ok: true, target: reusedIdle, created: false, evidence: { origin: 'reused' } });
+              }
+            });
+          });
         }
         if (explicit?.model === 'gemini-4-hydrogen-high') {
           seq += 1;
@@ -542,7 +592,7 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
           });
           createdSessions.push(name);
           upsertSession(rec);
-          return { ok: true, target: rec, created: true };
+          return { ok: true, target: rec, created: true, evidence: { origin: 'spawned' } };
         }
         return { ok: false, reason: 'launch_failed' };
       };
@@ -570,7 +620,8 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
         isRateLimited: () => false,
         isCapacityLimited: () => false,
         send: async () => undefined,
-        pick: () => undefined,
+        // Force provision path even with reusedIdle present.
+        pickCandidate: () => undefined,
       });
 
       // Trigger two overlapping runQueue calls; single-flight keeps attempts deduplicated.
@@ -583,8 +634,21 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
       expect(after.executor).toBeTruthy();
       expect(after.auditor).toBeTruthy();
       expect(after.executor).not.toBe(after.auditor);
-      expect(provisionCalls.filter((c) => (c.requestedExecutionConfig as SupervisionExecutionConfig | undefined)?.model === 'gemini-helium-high')).toHaveLength(2);
-      expect(provisionCalls.filter((c) => (c.requestedExecutionConfig as SupervisionExecutionConfig | undefined)?.model === 'gemini-4-hydrogen-high')).toHaveLength(2);
+      expect(seenSignals).toHaveLength(2);
+      expect(seenSignals.every((s) => s?.aborted === true)).toBe(true);
+
+      // Now release BOTH late-succeeding promises AFTER the pair is already assigned!
+      for (const release of releaseLate) release();
+      await vi.waitFor(() => {
+        expect(stopSubSessionCalls).toEqual(['deck_sub_late_created_1']);
+      }, { timeout: 2_000, interval: 10 });
+
+      // Newly created late session was cleaned up; reused session was untouched.
+      expect(getSession('deck_sub_late_created_1')).toBeUndefined();
+      expect(getSession(reusedIdle.name)).toBeTruthy();
+      // Only the 2 assigned fallback participants (+ the pre-existing reused fixture) remain.
+      const remainingCreated = listSessions().filter((s) => s.parentSession === BRAIN && s.name !== reusedIdle.name);
+      expect(remainingCreated.map((s) => s.name).sort()).toEqual([after.executor!, after.auditor!].sort());
     } finally {
       if (prevTimeout === undefined) delete process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV];
       else process.env[TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV] = prevTimeout;
@@ -662,5 +726,69 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
       agentType: 'claude-code',
       model: 'claude-opus-4-6',
     });
+  });
+
+  it('aborts the real createPairSubSession and provisionSupervisionTarget readiness poll immediately when signal fires and discards newly created session', async () => {
+    const actualAutoProvision = await vi.importActual<typeof import('../../../src/daemon/supervision-auto-provision.js')>(
+      '../../../src/daemon/supervision-auto-provision.js',
+    );
+    const brain = makeSession({
+      name: BRAIN,
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'process',
+      activeModel: 'claude-opus-4-6',
+    });
+    const records = new Map<string, SessionRecord>([[brain.name, brain]]);
+    const stopped: string[] = [];
+    const controller = new AbortController();
+
+    const procResult = await actualAutoProvision.createPairSubSession({
+      parentSessionName: brain.name,
+      config: makePoolConfig({
+        agentType: 'claude-code',
+        providerFamily: 'anthropic',
+        runtimeType: 'process',
+        model: 'claude-opus-4-6',
+      }),
+      label: 'Executor',
+      idempotencyKey: 'abort-proc-1',
+      signal: controller.signal,
+      metadata: {
+        createdBy: brain.name,
+        pairTaskId: 'tsk_abort_proc',
+        role: 'executor',
+        reason: 'default',
+      },
+    }, {
+      now: () => now,
+      listSessions: () => [...records.values()],
+      getSession: (name) => records.get(name),
+      startSubSession: async (sub) => {
+        records.set(`deck_sub_${sub.id}`, makeSession({
+          name: `deck_sub_${sub.id}`,
+          role: 'worker',
+          parentSession: brain.name,
+          agentType: sub.type,
+          runtimeType: 'process',
+          state: 'starting' as never,
+          activeModel: sub.requestedModel,
+          sessionInstanceId: `inst_abort_${sub.id}`,
+        }));
+        controller.abort();
+      },
+      stopSubSession: async (name) => {
+        stopped.push(name);
+        records.delete(name);
+        return true;
+      },
+      hasRuntime: () => false,
+      wait: async () => undefined,
+      readyTimeoutMs: 15_000,
+      maxPerProject: 30,
+    });
+    expect(procResult).toMatchObject({ ok: false, reason: 'readiness_timeout' });
+    expect(stopped).toHaveLength(1);
+    expect(records.size).toBe(1);
   });
 });

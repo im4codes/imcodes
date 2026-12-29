@@ -734,7 +734,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
   #stageStallMs(): number { return resolveTaskPairStageStallMs(); }
   #stageStallEscalateMs(): number { return resolveTaskPairStageStallEscalateMs(); }
 
-  async #withQueueTimeout<T>(operation: Promise<T>, label: string, taskId: string): Promise<T | undefined> {
+  async #withQueueTimeout<T>(operation: Promise<T>, label: string, taskId: string, onTimeout?: () => void): Promise<T | undefined> {
     const timeoutMs = this.#queueOperationTimeoutMs();
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -743,6 +743,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         new Promise<undefined>((resolve) => {
           timer = setTimeout(() => {
             logger.info({ taskId, label, timeoutMs }, 'task-pair: queue operation timed out');
+            try { onTimeout?.(); } catch { /* ignore */ }
             resolve(undefined);
           }, timeoutMs);
         }),
@@ -1170,12 +1171,18 @@ export class TaskPairAutomation implements TaskPairScheduler {
       const idempotencyKey = i === 0
         ? `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`
         : `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}:fallback-${i}`;
-      const attemptPromise: Promise<{ ok: true; target: { name: string } } | { ok: false; reason: string }> = candidate.config.runtimeType === 'process'
+      const controller = opts?.perCandidateTimeout ? new AbortController() : undefined;
+      let timedOut = false;
+      type ProvisionAttemptOutcome =
+        | { ok: true; target: { name: string; sessionInstanceId?: string }; created?: boolean; evidence?: { origin?: string } }
+        | { ok: false; reason: string };
+      const attemptPromise: Promise<ProvisionAttemptOutcome> = candidate.config.runtimeType === 'process'
         ? createPairSubSession({
             parentSessionName: input.brain,
             config: candidate.config,
             label: taskPairSessionLabel(input.role),
             idempotencyKey,
+            ...(controller ? { signal: controller.signal } : {}),
             metadata: {
               createdBy: input.brain,
               pairTaskId: input.taskId,
@@ -1189,6 +1196,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
             pairTaskId: input.taskId,
             pairDependsOn: input.dependsOn,
             ...(input.exclude?.size ? { excludeSessionNames: [...input.exclude] } : {}),
+            ...(controller ? { signal: controller.signal } : {}),
             // Pool entries stay pool-scoped; secondary/Brain-identical fallbacks
             // and explicitly requested models use manual_explicit with full config
             // so they bypass the pool-membership gate when higher tiers fail.
@@ -1198,8 +1206,29 @@ export class TaskPairAutomation implements TaskPairScheduler {
             idempotencyKey,
             taskPairOnDemand: true,
           });
+      if (controller) {
+        void attemptPromise.then(async (late) => {
+          if (!timedOut || !late?.ok) return;
+          const wasCreated = late.created === true || late.evidence?.origin === 'spawned';
+          if (!wasCreated) return;
+          const targetName = late.target.name;
+          const latest = getSession(targetName);
+          if (latest && isSubSessionPinned(latest)) return;
+          if (late.target.sessionInstanceId && latest?.sessionInstanceId && latest.sessionInstanceId !== late.target.sessionInstanceId) return;
+          if (getTaskPairStore().findOpenPairParticipantConflict(targetName)) return;
+          try {
+            const { stopSubSession } = await import('../subsession-manager.js');
+            await stopSubSession(targetName);
+          } catch (error) {
+            logger.warn({ err: error, targetName, taskId: input.taskId }, 'task-pair: failed to clean up late timed-out provision');
+          }
+        }).catch(() => undefined);
+      }
       const result = opts?.perCandidateTimeout
-        ? await this.#withQueueTimeout(attemptPromise, `provision:${candidate.config.model}`, input.taskId)
+        ? await this.#withQueueTimeout(attemptPromise, `provision:${candidate.config.model}`, input.taskId, () => {
+            timedOut = true;
+            controller?.abort();
+          })
         : await attemptPromise;
       if (!result) continue;
       if (result.ok) return result.target.name;

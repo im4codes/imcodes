@@ -97,6 +97,8 @@ export interface SupervisionAutoProvisionRequest {
    * auto-created session limit (`TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT`) and `maxConcurrency`.
    */
   taskPairOnDemand?: boolean;
+  /** Optional abort signal so timed-out queue attempts stop and discard newly created sessions. */
+  signal?: AbortSignal;
 }
 
 export type SupervisionAutoProvisionResult =
@@ -536,6 +538,17 @@ async function provisionConfig(
     }
 
     if (!existing) {
+      if (request.signal?.aborted) {
+        releaseAutoCreatedSlot(identity.sessionName);
+        return {
+          ok: false,
+          reason: 'readiness_timeout',
+          evidence: failureEvidence(selectedPool, 'readiness_timeout', config, {
+            provisionAttemptId: identity.attemptId,
+            createdSessionName: identity.sessionName,
+          }),
+        };
+      }
       try {
         await deps.startSubSession({
           id: identity.subId,
@@ -563,6 +576,24 @@ async function provisionConfig(
             }
             : {}),
         });
+        if (request.signal?.aborted) {
+          if (createdByAttempt) {
+            const latestAfterLaunch = deps.getSession(identity.sessionName);
+            if (!createdInstanceId && latestAfterLaunch?.sessionInstanceId) {
+              createdInstanceId = latestAfterLaunch.sessionInstanceId;
+            }
+            await discardHalfMade(deps, identity.sessionName, createdInstanceId);
+          }
+          releaseAutoCreatedSlot(identity.sessionName);
+          return {
+            ok: false,
+            reason: 'readiness_timeout',
+            evidence: failureEvidence(selectedPool, 'readiness_timeout', config, {
+              provisionAttemptId: identity.attemptId,
+              createdSessionName: identity.sessionName,
+            }),
+          };
+        }
         releaseAutoCreatedSlot(identity.sessionName);
       } catch (error) {
         logger.warn({
@@ -596,6 +627,7 @@ async function provisionConfig(
       if (createdByAttempt && !createdInstanceId && latestRecord?.sessionInstanceId) {
         createdInstanceId = latestRecord.sessionInstanceId;
       }
+      if (request.signal?.aborted) break;
       if (latestRecord && isSubSessionPinned(latestRecord)) {
         releaseAutoCreatedSlot(identity.sessionName);
         return {
@@ -696,6 +728,8 @@ export interface PairSubSessionRequest {
   label: string;
   /** Stable per pair and role: a retry derives the same session name and reuses the session instead of creating a second. */
   idempotencyKey: string;
+  /** Optional abort signal so timed-out queue attempts stop and discard newly created sessions. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -849,6 +883,10 @@ export async function createPairSubSession(
   }
 
   if (!existing) {
+    if (request.signal?.aborted) {
+      releaseAutoCreatedSlot(sessionName);
+      return { ok: false, reason: 'readiness_timeout', detail: sessionName };
+    }
     try {
       await deps.startSubSession({
         id: subId,
@@ -863,6 +901,17 @@ export async function createPairSubSession(
         label: request.label,
         pairCreatedMetadata: { ...request.metadata, autoCreated: true, source: request.metadata.source ?? TASK_PAIR_CREATED_SESSION_SOURCE, createdAt: deps.now() },
       });
+      if (request.signal?.aborted) {
+        if (createdByAttempt) {
+          const latestAfterLaunch = deps.getSession(sessionName);
+          if (!createdInstanceId && latestAfterLaunch?.sessionInstanceId) {
+            createdInstanceId = latestAfterLaunch.sessionInstanceId;
+          }
+          await discard(createdInstanceId);
+        }
+        releaseAutoCreatedSlot(sessionName);
+        return { ok: false, reason: 'readiness_timeout', detail: sessionName };
+      }
       releaseAutoCreatedSlot(sessionName);
     } catch (error) {
       logger.warn({ err: error, parentSessionName: parent.name, sessionName, model: request.config.model }, 'pair session creation: launch failed');
@@ -877,6 +926,7 @@ export async function createPairSubSession(
     if (createdByAttempt && !createdInstanceId && current?.sessionInstanceId) {
       createdInstanceId = current.sessionInstanceId;
     }
+    if (request.signal?.aborted) break;
     if (current && isSubSessionPinned(current)) {
       releaseAutoCreatedSlot(sessionName);
       return { ok: false, reason: 'identity_collision', detail: sessionName };
