@@ -4,6 +4,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { AnyMessage, Stream } from '@agentclientprotocol/sdk/unstable';
 import { stripAnsi } from '../../daemon/terminal-parser.js';
 import { killProcessTree } from '../../util/kill-process-tree.js';
+import { gateChildStream } from '../../util/event-loop-backpressure.js';
 import logger from '../../util/logger.js';
 import { spawnWithLinuxOomProtection } from '../../util/linux-oom-score.js';
 import { prepareSpawnCommand, type ResolvedExecutable } from '../transport-paths.js';
@@ -565,7 +566,7 @@ export class CodeBuddyStreamableHttpServer {
     const stdoutClosed = new Promise<void>((resolve) => { stdoutEnded = resolve; });
     const stderrClosed = new Promise<void>((resolve) => { stderrEnded = resolve; });
 
-    child.stdout.on('data', handleStdoutChunk);
+    gateChildStream(child.stdout).on('data', handleStdoutChunk);
     child.stdout.once('end', () => {
       const flushed = stdoutDecoder.end();
       if (flushed) handleStdoutChunk(flushed);
@@ -573,7 +574,7 @@ export class CodeBuddyStreamableHttpServer {
       stdoutEnded();
     });
     child.stdout.once('close', stdoutEnded);
-    child.stderr.on('data', handleStderrChunk);
+    gateChildStream(child.stderr).on('data', handleStderrChunk);
     child.stderr.once('end', () => {
       const flushed = stderrDecoder.end();
       if (flushed) handleStderrChunk(flushed);

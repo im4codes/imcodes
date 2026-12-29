@@ -54,6 +54,11 @@ describe('daemon route inventory guards', () => {
     // Loopback /api/daemon/logs is admitted only under src/node/, never outside it.
     expect(isNonDaemonApiUse({ file: 'src/node/local-panel-page.ts', path: '/api/daemon/logs' })).toBe(true);
     expect(isNonDaemonApiUse({ file: 'src/daemon/other.ts', path: '/api/daemon/logs' })).toBe(false);
+    // CodeBuddy local loopback gateway paths are exempted strictly for codebuddy-streamable-http.ts.
+    expect(isNonDaemonApiUse({ file: 'src/agent/providers/codebuddy-streamable-http.ts', path: '/api/v1/acp' })).toBe(true);
+    expect(isNonDaemonApiUse({ file: 'src/agent/providers/codebuddy-streamable-http.ts', path: '/api/v1/acp/connect' })).toBe(true);
+    expect(isNonDaemonApiUse({ file: 'src/daemon/other.ts', path: '/api/v1/acp' })).toBe(false);
+    expect(isNonDaemonApiUse({ file: 'src/daemon/other.ts', path: '/api/v1/acp/connect' })).toBe(false);
     // R2_RELAY_API template segments resolve statically rather than degrading to :param.
     expect(scanApiPaths(
       'src/daemon/machine-r2-relay-client.ts',
