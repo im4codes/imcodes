@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  advanceReaderRetentionState,
   computeBoundedReaderRenderLimit,
   computeHeadTrimHeightDelta,
   computeMeasuredScrollCorrection,
@@ -218,5 +219,35 @@ describe('chat scroll anchoring', () => {
       appendedCount: 10,
       baseLimit: 60,
     })).toBe(60 + READER_WINDOW_EXTRA_LIMIT_CAP);
+  });
+
+  it('advances synchronous reader auto-retention state with strict cap and resets when following', () => {
+    const s0 = { extra: 0, lastTailKey: 'e59' };
+    const keys = Array.from({ length: 65 }, (_, i) => `e${i}`);
+    const s1 = advanceReaderRetentionState(s0, {
+      active: true,
+      tailKey: 'e64',
+      findIndexByKey: (k) => keys.indexOf(k),
+      length: keys.length,
+    });
+    expect(s1).toEqual({ extra: 5, lastTailKey: 'e64' });
+
+    // Capped at READER_WINDOW_EXTRA_LIMIT_CAP regardless of repeated tail growth
+    const big = Array.from({ length: 400 }, (_, i) => `e${i}`);
+    const s2 = advanceReaderRetentionState({ extra: READER_WINDOW_EXTRA_LIMIT_CAP - 2, lastTailKey: 'e390' }, {
+      active: true,
+      tailKey: 'e399',
+      findIndexByKey: (k) => big.indexOf(k),
+      length: big.length,
+    });
+    expect(s2).toEqual({ extra: READER_WINDOW_EXTRA_LIMIT_CAP, lastTailKey: 'e399' });
+
+    // Returning to follow mode resets extra back to 0 cleanly
+    expect(advanceReaderRetentionState(s2, {
+      active: false,
+      tailKey: 'e399',
+      findIndexByKey: (k) => big.indexOf(k),
+      length: big.length,
+    })).toEqual({ extra: 0, lastTailKey: 'e399' });
   });
 });

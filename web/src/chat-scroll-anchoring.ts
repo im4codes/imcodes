@@ -171,3 +171,46 @@ export function computeBoundedReaderRenderLimit({
   const needed = Math.max(currentLimit, Math.min(viewItemsLength, currentLimit + appendedCount));
   return Math.min(cap, needed);
 }
+
+export interface ReaderRetentionState {
+  extra: number;
+  lastTailKey: string | null;
+}
+
+/**
+ * Advance the bounded synchronous auto-retention offset used while scrolled up
+ * reading history, keeping the manual `renderItemLimit` untouched. Resets to
+ * `extra: 0` when inactive (follow mode / preview / scope change).
+ */
+export function advanceReaderRetentionState(
+  prev: ReaderRetentionState,
+  {
+    active,
+    tailKey,
+    findIndexByKey,
+    length,
+    maxExtra = READER_WINDOW_EXTRA_LIMIT_CAP,
+  }: {
+    active: boolean;
+    tailKey: string | null;
+    findIndexByKey: (key: string) => number;
+    length: number;
+    maxExtra?: number;
+  },
+): ReaderRetentionState {
+  if (!active) {
+    return prev.extra === 0 && prev.lastTailKey === tailKey
+      ? prev
+      : { extra: 0, lastTailKey: tailKey };
+  }
+  if (!prev.lastTailKey || !tailKey || prev.lastTailKey === tailKey) {
+    return prev.lastTailKey === tailKey ? prev : { extra: prev.extra, lastTailKey: tailKey };
+  }
+  const prevIdx = findIndexByKey(prev.lastTailKey);
+  if (prevIdx < 0 || prevIdx >= length - 1) {
+    return { extra: prev.extra, lastTailKey: tailKey };
+  }
+  const appended = length - 1 - prevIdx;
+  const nextExtra = Math.min(Math.max(0, maxExtra), prev.extra + appended);
+  return { extra: nextExtra, lastTailKey: tailKey };
+}
