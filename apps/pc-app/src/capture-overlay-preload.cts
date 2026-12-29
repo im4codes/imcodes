@@ -57,7 +57,12 @@ contextBridge.exposeInMainWorld('__IMCODES_CAPTURE_OVERLAY__', Object.freeze({
     ipcRenderer.invoke(OVERLAY_CHANNELS.recordingChunk, { streamId, bytes }),
   recordingFinish: (streamId: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingFinish, { streamId }),
   recordingAbort: (streamId: string) => ipcRenderer.invoke(OVERLAY_CHANNELS.recordingAbort, { streamId }),
-  setRecordingState: (active: boolean, opts?: { allowMic?: boolean; insideCrop?: boolean }) =>
-    ipcRenderer.invoke(OVERLAY_CHANNELS.recordingState, { active, allowMic: Boolean(opts?.allowMic), insideCrop: Boolean(opts?.insideCrop) }),
+  setRecordingState: (active: boolean, opts?: { allowMic?: boolean; allowDisplay?: boolean; insideCrop?: boolean }) =>
+    ipcRenderer.invoke(OVERLAY_CHANNELS.recordingState, {
+      active,
+      allowMic: Boolean(opts?.allowMic),
+      allowDisplay: Boolean(opts?.allowDisplay),
+      insideCrop: Boolean(opts?.insideCrop),
+    }),
   setClickThrough: (ignore: boolean) => ipcRenderer.invoke(OVERLAY_CHANNELS.setClickThrough, { ignore }),
 }));

@@ -5,6 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import {
@@ -90,6 +91,8 @@ export interface ScreenOcrTranslateEngine {
   dispose: () => void;
 }
 
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
 export function resolveScreenCaptureVisionOcrPath({
   explicitPath,
   env = process.env,
@@ -108,6 +111,9 @@ export function resolveScreenCaptureVisionOcrPath({
   if (resourcesPath?.trim()) {
     candidates.push(path.join(resourcesPath.trim(), 'imcodes-vision-ocr'));
   }
+  // Dev-mode fallback: locate the helper compiled by `buildMacosVisionOcrHelper` in `dist-node-exe/speech-helper-macos/`.
+  candidates.push(path.resolve(MODULE_DIR, '..', '..', '..', 'dist-node-exe', 'speech-helper-macos', 'imcodes-vision-ocr'));
+  candidates.push(path.resolve(MODULE_DIR, '..', '..', '..', '..', 'dist-node-exe', 'speech-helper-macos', 'imcodes-vision-ocr'));
   return candidates.find((c) => existsSync(c)) ?? null;
 }
 
@@ -179,13 +185,37 @@ function defaultPinnedHttpRequest(input: LoopbackHttpRequestInput): Promise<Loop
   });
 }
 
-async function resolvePinnedLoopbackTarget(
+interface PinnedLoopbackCandidate {
+  protocol: 'http:' | 'https:';
+  ip: string;
+  family: number;
+  port: number;
+  hostHeader: string;
+  servername?: string;
+  path: string;
+}
+
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'EADDRNOTAVAIL',
+  'EAFNOSUPPORT',
+  'EPROTONOSUPPORT',
+]);
+
+function isPreConnectError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string' && PRE_CONNECT_ERROR_CODES.has(code)) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(ECONNREFUSED|ENETUNREACH|EHOSTUNREACH|EADDRNOTAVAIL|EAFNOSUPPORT)\b/u.test(msg);
+}
+
+async function resolvePinnedLoopbackTargets(
   rawUrl: string,
   dnsLookup: LoopbackDnsLookupFn,
-): Promise<
-  | { ok: true; protocol: 'http:' | 'https:'; ip: string; family: number; port: number; hostHeader: string; servername?: string; path: string }
-  | { ok: false; error: string }
-> {
+): Promise<{ ok: true; targets: PinnedLoopbackCandidate[] } | { ok: false; error: string }> {
   const validated = validateLoopbackHttpUrl(rawUrl);
   if (!validated) {
     return { ok: false, error: 'non_loopback_llm_endpoint' };
@@ -200,13 +230,15 @@ async function resolvePinnedLoopbackTarget(
   if (isLoopbackIpAddress(rawHost)) {
     return {
       ok: true,
-      protocol,
-      ip: rawHost,
-      family: rawHost.includes(':') ? 6 : 4,
-      port,
-      hostHeader,
-      servername: rawHost,
-      path: reqPath,
+      targets: [{
+        protocol,
+        ip: rawHost,
+        family: rawHost.includes(':') ? 6 : 4,
+        port,
+        hostHeader,
+        servername: rawHost,
+        path: reqPath,
+      }],
     };
   }
 
@@ -225,17 +257,22 @@ async function resolvePinnedLoopbackTarget(
       return { ok: false, error: 'non_loopback_resolved_address' };
     }
   }
-  const chosen = resolved[0]!;
-  return {
-    ok: true,
-    protocol,
-    ip: chosen.address,
-    family: chosen.family === 6 || chosen.address.includes(':') ? 6 : 4,
-    port,
-    hostHeader,
-    servername: rawHost,
-    path: reqPath,
-  };
+  const seen = new Set<string>();
+  const targets: PinnedLoopbackCandidate[] = [];
+  for (const addr of resolved) {
+    if (seen.has(addr.address)) continue;
+    seen.add(addr.address);
+    targets.push({
+      protocol,
+      ip: addr.address,
+      family: addr.family === 6 || addr.address.includes(':') ? 6 : 4,
+      port,
+      hostHeader,
+      servername: rawHost,
+      path: reqPath,
+    });
+  }
+  return { ok: true, targets };
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
@@ -277,9 +314,9 @@ async function fetchLoopbackJson(
     httpRequest: LoopbackHttpRequestFn;
   },
 ): Promise<{ ok: true; json: any } | { ok: false; error: string }> {
-  const target = await resolvePinnedLoopbackTarget(url, transport.dnsLookup);
-  if (!target.ok) {
-    return target;
+  const resolved = await resolvePinnedLoopbackTargets(url, transport.dnsLookup);
+  if (!resolved.ok) {
+    return resolved;
   }
 
   // When a caller explicitly injects fetchImpl (legacy unit mocks) without custom httpRequest,
@@ -312,35 +349,50 @@ async function fetchLoopbackJson(
     }
   }
 
-  try {
-    const res = await transport.httpRequest({
-      protocol: target.protocol,
-      ip: target.ip,
-      family: target.family,
-      port: target.port,
-      hostHeader: target.hostHeader,
-      servername: target.servername,
-      path: target.path,
-      method: init.method,
-      headers: init.headers ?? {},
-      body: init.body,
-      timeoutMs,
-      maxResponseBytes: PC_SCREEN_CAPTURE_LIMITS.maxLlmResponseBytes,
-    });
-    if (res.statusCode >= 300 && res.statusCode < 400) {
-      return { ok: false, error: 'redirect_blocked' };
-    }
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      return { ok: false, error: `http_${res.statusCode}` };
+  const deadline = Date.now() + timeoutMs;
+  let lastError = 'request_failed';
+  for (let i = 0; i < resolved.targets.length; i += 1) {
+    const target = resolved.targets[i]!;
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      return { ok: false, error: 'timeout' };
     }
     try {
-      return { ok: true, json: JSON.parse(res.body) };
-    } catch {
-      return { ok: false, error: 'invalid_json_response' };
+      const res = await transport.httpRequest({
+        protocol: target.protocol,
+        ip: target.ip,
+        family: target.family,
+        port: target.port,
+        hostHeader: target.hostHeader,
+        servername: target.servername,
+        path: target.path,
+        method: init.method,
+        headers: init.headers ?? {},
+        body: init.body,
+        timeoutMs: remainingMs,
+        maxResponseBytes: PC_SCREEN_CAPTURE_LIMITS.maxLlmResponseBytes,
+      });
+      // Never retry once an HTTP response has been received.
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        return { ok: false, error: 'redirect_blocked' };
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        return { ok: false, error: `http_${res.statusCode}` };
+      }
+      try {
+        return { ok: true, json: JSON.parse(res.body) };
+      } catch {
+        return { ok: false, error: 'invalid_json_response' };
+      }
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'request_failed';
+      // Fall back to the next validated loopback family ONLY on pre-connect errors.
+      if (!isPreConnectError(err) || i === resolved.targets.length - 1) {
+        return { ok: false, error: lastError };
+      }
     }
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'request_failed' };
   }
+  return { ok: false, error: lastError };
 }
 
 interface ProbeLlmResult {

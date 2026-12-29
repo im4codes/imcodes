@@ -475,20 +475,33 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
     expect(win.opts.webPreferences.sandbox).toBe(true);
     expect(win.loadedUrl).toBe(CAPTURE_OVERLAY_INDEX_URL);
 
-    // Permission handler rejects audio when mic not requested, allows video on overlay top frame, rejects other senders.
-    const askPerm = (wc: any, url: string, mediaTypes?: string[]) =>
+    // Permission handler distinguishes Electron 45 'display-capture' vs 'media'.
+    const askPerm = (wc: any, perm: string, url: string, mediaTypes?: string[]) =>
       new Promise<boolean>((resolve) => {
-        permHandler!(wc, 'media', resolve, { requestingUrl: url, mediaTypes });
+        permHandler!(wc, perm, resolve, { requestingUrl: url, mediaTypes });
       });
-    expect(await askPerm({}, CAPTURE_OVERLAY_INDEX_URL, ['video'])).toBe(false);
-    expect(await askPerm(win.webContents, 'https://evil.example', ['video'])).toBe(false);
-    expect(await askPerm(win.webContents, CAPTURE_OVERLAY_INDEX_URL, ['audio'])).toBe(false);
-    expect(await askPerm(win.webContents, CAPTURE_OVERLAY_INDEX_URL, ['video'])).toBe(true);
+    expect(await askPerm({}, 'media', CAPTURE_OVERLAY_INDEX_URL, ['video'])).toBe(false);
+    expect(await askPerm(win.webContents, 'media', 'https://evil.example', ['video'])).toBe(false);
+    expect(await askPerm(win.webContents, 'media', CAPTURE_OVERLAY_INDEX_URL, ['audio'])).toBe(false);
+    expect(await askPerm(win.webContents, 'display-capture', CAPTURE_OVERLAY_INDEX_URL, ['video'])).toBe(false);
+    // Once renderer prepares display capture, display-capture is granted ONLY to overlay top frame.
+    await handlers.get('imcodes:capture-overlay:recording-state')!({ sender: win.webContents }, { active: false, allowMic: false, allowDisplay: true, insideCrop: false });
+    expect(await askPerm(win.webContents, 'display-capture', CAPTURE_OVERLAY_INDEX_URL, ['video'])).toBe(true);
+    expect(await askPerm(win.webContents, 'display-capture', 'https://evil.example', ['video'])).toBe(false);
+    expect(await askPerm({}, 'display-capture', CAPTURE_OVERLAY_INDEX_URL, ['video'])).toBe(false);
+    expect(await askPerm(win.webContents, 'media', CAPTURE_OVERLAY_INDEX_URL, ['video'])).toBe(true);
 
     // Recording state enables content protection so fullscreen floating bar is excluded from OS capture.
-    await handlers.get('imcodes:capture-overlay:recording-state')!({ sender: win.webContents }, { active: true, allowMic: true, insideCrop: true });
+    await handlers.get('imcodes:capture-overlay:recording-state')!({ sender: win.webContents }, { active: true, allowMic: true, allowDisplay: true, insideCrop: true });
     expect(win.contentProtected).toBe(true);
-    expect(await askPerm(win.webContents, CAPTURE_OVERLAY_INDEX_URL, ['audio'])).toBe(true);
+    expect(await askPerm(win.webContents, 'media', CAPTURE_OVERLAY_INDEX_URL, ['audio'])).toBe(true);
+
+    // Main process refuses overwriting an unclosed active recording stream.
+    const firstOpen = await handlers.get('imcodes:capture-overlay:recording-open')!({ sender: win.webContents }, { ext: 'mp4' });
+    expect(firstOpen.ok).toBe(true);
+    const secondOpen = await handlers.get('imcodes:capture-overlay:recording-open')!({ sender: win.webContents }, { ext: 'mp4' });
+    expect(secondOpen).toEqual({ ok: false, error: 'recording_stream_already_active' });
+    await handlers.get('imcodes:capture-overlay:recording-abort')!({ sender: win.webContents }, { streamId: firstOpen.streamId });
 
     // Range streaming preview works ONLY for active token; arbitrary token returns 403.
     const fin = await handlers.get('imcodes:capture-overlay:recording-finish')!({ sender: win.webContents }, { streamId: 'abc' });
@@ -802,5 +815,82 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
     await new Promise((r) => setTimeout(r, 20));
     expect(events).toEqual(['open', 'chunk:7,8,9', 'finish']);
     expect(dom.getEl('rec-video').src).toBe('imcodes-capture://preview/t1');
+  });
+
+  it('aborts opened recording stream on MediaRecorder start failure, hides bar/border in fullscreen, and allows clean retry', async () => {
+    let attempt = 0;
+    const aborted: string[] = [];
+    const opened: string[] = [];
+
+    class FlakyMediaRecorder {
+      state = 'inactive';
+      ondataavailable: ((ev: any) => void) | null = null;
+      onstop: (() => void) | null = null;
+      static isTypeSupported(mime: string) { return mime === 'video/webm'; }
+      start() {
+        attempt += 1;
+        if (attempt === 1) throw new Error('encoder_start_boom');
+        this.state = 'recording';
+      }
+      stop() {
+        this.state = 'inactive';
+        this.onstop?.();
+      }
+    }
+
+    const scriptPath = resolveOverlayRendererScriptPath();
+    const compiled = new vm.Script(readFileSync(scriptPath, 'utf8'), { filename: 'capture-overlay-renderer.js' });
+    const dom = createMockOverlayDom();
+    dom.sandbox.MediaRecorder = FlakyMediaRecorder;
+    dom.sandbox.navigator = {
+      mediaDevices: {
+        getUserMedia: async () => ({ getAudioTracks: () => [], getTracks: () => [{ stop: vi.fn() }] }),
+      },
+    };
+    const origCreateEl = dom.sandbox.document.createElement;
+    dom.sandbox.document.createElement = (tag: string) => {
+      const el = origCreateEl(tag);
+      if (tag === 'video') { el.play = async () => {}; el.videoWidth = 1440; el.videoHeight = 900; }
+      if (tag === 'canvas') { el.captureStream = () => ({ addTrack: vi.fn() }); }
+      return el;
+    };
+    dom.sandbox.window.__IMCODES_CAPTURE_OVERLAY__.recordingOpen = vi.fn(async () => {
+      const id = `sid-${opened.length + 1}`;
+      opened.push(id);
+      return { ok: true, streamId: id, filePath: `/tmp/${id}.webm` };
+    });
+    dom.sandbox.window.__IMCODES_CAPTURE_OVERLAY__.recordingAbort = vi.fn(async (sid: string) => {
+      aborted.push(sid);
+    });
+
+    compiled.runInNewContext(dom.sandbox);
+    dom.triggerInit({
+      mode: 'record',
+      sourceId: 'screen:1:0',
+      frozenFrameDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      sessions: [],
+      capabilities: { translateAvailable: false },
+      translateTargetLang: 'zh-Hans',
+    });
+
+    // Select fullscreen (insideCrop === true -> floating bar and border MUST both stay hidden).
+    const ui = dom.getEl('ui');
+    ui.dispatchEvent('mousedown', { button: 0, clientX: 0, clientY: 0 });
+    ui.dispatchEvent('mousemove', { clientX: 1440, clientY: 900 });
+    ui.dispatchEvent('mouseup', {});
+
+    dom.getEl('rec-start-btn').click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(opened).toEqual(['sid-1']);
+    expect(aborted).toEqual(['sid-1']);
+    expect(dom.getEl('rec-bar').style.display).toBe('none');
+    expect(dom.getEl('rec-border').style.display).toBe('none');
+
+    // Retry succeeds cleanly with sid-2 while keeping bar/border hidden in fullscreen.
+    dom.getEl('rec-start-btn').click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(opened).toEqual(['sid-1', 'sid-2']);
+    expect(dom.getEl('rec-bar').style.display).toBe('none');
+    expect(dom.getEl('rec-border').style.display).toBe('none');
   });
 });

@@ -3816,7 +3816,33 @@ export async function runBuildPcApp(opts, deps = {}) {
   };
 }
 
+export function ensureDevMacosVisionOcrHelper({
+  srcPath = DEFAULT_VISION_OCR_SWIFT_SRC,
+  outPath = join(DEFAULT_SPEECH_BIN_DIR, 'imcodes-vision-ocr'),
+  arch = process.arch === 'x64' ? 'x64' : 'arm64',
+  platform = process.platform,
+  execFn = execFileSync,
+} = {}) {
+  if (platform !== 'darwin') return null;
+  if (!existsSync(srcPath)) return null;
+  if (existsSync(outPath)) {
+    try {
+      if (statSync(outPath).mtimeMs >= statSync(srcPath).mtimeMs) {
+        return outPath;
+      }
+    } catch {
+      // Rebuild below.
+    }
+  }
+  return buildMacosVisionOcrHelper({ srcPath, outPath, arch, execFn });
+}
+
 async function main() {
+  if (process.argv.includes('--ensure-vision-ocr-dev')) {
+    const out = ensureDevMacosVisionOcrHelper();
+    process.stdout.write(`${JSON.stringify({ ok: true, visionOcrBin: out })}\n`);
+    return;
+  }
   const opts = parseBuildPcAppArgs();
   if (opts.fetchEdge) {
     const fetched = await fetchVerifiedEdgeArtifactsForPcApp({

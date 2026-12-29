@@ -288,6 +288,7 @@ export function createElectronCaptureOverlayController(
   let win: ElectronBrowserWindow | null = null;
   let recordingActive = false;
   let allowMicPermission = false;
+  let allowDisplayCapturePermission = false;
   let ipcWired = false;
   let sessionConfigured = false;
   let openGeneration = 0;
@@ -360,21 +361,33 @@ export function createElectronCaptureOverlayController(
       return true;
     };
 
-    overlaySession.setPermissionRequestHandler((wc, permission, callback, details) => {
-      if (permission !== 'media') {
-        callback(false);
-        return;
+    const isAllowedOverlayPermission = (
+      wc: unknown,
+      permission: string,
+      requestingUrl: string | undefined,
+      mediaTypes?: string[],
+    ): boolean => {
+      // Electron 45 reports getUserMedia({ video: { mandatory: { chromeMediaSource: 'desktop' } } })
+      // as 'display-capture' instead of 'media'.
+      if (permission === 'display-capture') {
+        return isOverlaySender(wc) && isOverlayTopFrameUrl(requestingUrl) && allowDisplayCapturePermission;
       }
+      if (permission === 'media') {
+        return isAllowedOverlayMedia(wc, requestingUrl, mediaTypes);
+      }
+      return false;
+    };
+
+    overlaySession.setPermissionRequestHandler((wc, permission, callback, details) => {
       const reqUrl = details?.requestingUrl || (win && !win.isDestroyed() ? win.webContents.getURL() : '');
       const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes;
-      callback(isAllowedOverlayMedia(wc, reqUrl, mediaTypes));
+      callback(isAllowedOverlayPermission(wc, permission, reqUrl, mediaTypes));
     });
 
     overlaySession.setPermissionCheckHandler?.((wc, permission, requestingOrigin, details) => {
-      if (permission !== 'media') return false;
       const reqUrl = requestingOrigin || (win && !win.isDestroyed() ? win.webContents.getURL() : '');
       const mediaType = (details as { mediaType?: string } | undefined)?.mediaType;
-      return isAllowedOverlayMedia(wc, reqUrl, mediaType ? [mediaType] : undefined);
+      return isAllowedOverlayPermission(wc, permission, reqUrl, mediaType ? [mediaType] : undefined);
     });
 
     return overlaySession;
@@ -448,6 +461,10 @@ export function createElectronCaptureOverlayController(
     });
     ipcMain.handle(OVERLAY_CHANNELS.recordingOpen, (ev, payload: { ext?: 'mp4' | 'webm' }) => {
       if (!isOverlaySender(ev.sender)) return { ok: false, error: 'untrusted' };
+      // Refuse overwriting an unclosed active recording stream so previous fd/file can never leak.
+      if (activeStreamId) {
+        return { ok: false, error: 'recording_stream_already_active' };
+      }
       const opened = host.openRecordingStream(payload?.ext === 'webm' ? 'webm' : 'mp4');
       if (opened.ok) activeStreamId = opened.streamId;
       return opened;
@@ -481,10 +498,11 @@ export function createElectronCaptureOverlayController(
       if (activeStreamId === id) activeStreamId = null;
       host.abortRecordingStream(id);
     });
-    ipcMain.handle(OVERLAY_CHANNELS.recordingState, (ev, payload: { active?: boolean; allowMic?: boolean; insideCrop?: boolean }) => {
+    ipcMain.handle(OVERLAY_CHANNELS.recordingState, (ev, payload: { active?: boolean; allowMic?: boolean; allowDisplay?: boolean; insideCrop?: boolean }) => {
       if (!isOverlaySender(ev.sender)) return;
       recordingActive = Boolean(payload?.active);
       allowMicPermission = Boolean(payload?.allowMic);
+      allowDisplayCapturePermission = Boolean(payload?.allowDisplay || payload?.active);
       if (win && !win.isDestroyed()) {
         win.setContentProtection?.(recordingActive);
       }
@@ -499,6 +517,7 @@ export function createElectronCaptureOverlayController(
   const cleanupWindowState = (): void => {
     recordingActive = false;
     allowMicPermission = false;
+    allowDisplayCapturePermission = false;
     activePreviewToken = null;
     activePreviewPath = null;
     if (activeStreamId) {

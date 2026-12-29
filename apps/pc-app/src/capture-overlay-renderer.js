@@ -733,6 +733,8 @@
     recChunkError = null;
     recChunkChain = Promise.resolve();
     try {
+      // Authorize Electron 45 'display-capture' permission on the isolated overlay session before getUserMedia.
+      await api.setRecordingState(false, { allowMic: false, allowDisplay: true, insideCrop: false });
       const videoStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
@@ -759,14 +761,14 @@
       const outStream = cropCanvas.captureStream(30);
       if (wantsMic) {
         // Authorize microphone permission on the isolated overlay session BEFORE calling getUserMedia.
-        await api.setRecordingState(false, { allowMic: true, insideCrop: false });
+        await api.setRecordingState(false, { allowMic: true, allowDisplay: true, insideCrop: false });
         try {
           const mic = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
           for (const t of mic.getAudioTracks()) outStream.addTrack(t);
           recMedia = [videoStream, mic];
         } catch (micErr) {
           recMedia = [videoStream];
-          await api.setRecordingState(false, { allowMic: false, insideCrop: false });
+          await api.setRecordingState(false, { allowMic: false, allowDisplay: true, insideCrop: false });
           showStatus('Microphone unavailable; recording video only', false);
         }
       } else {
@@ -782,6 +784,7 @@
       const opened = await api.recordingOpen(ext);
       if (!opened || !opened.ok) {
         cleanupMediaHandles();
+        await api.setRecordingState(false, { allowMic: false, allowDisplay: false, insideCrop: false });
         showStatus('Failed to open recording file: ' + ((opened && opened.error) || 'open_failed'), true);
         placeBar(recSetupBar, sel);
         return;
@@ -833,7 +836,7 @@
         recRecorder = null;
         // Wait for every queued chunk (including final tail chunk) before finishing the stream.
         await recChunkChain;
-        await api.setRecordingState(false, { allowMic: false, insideCrop: false });
+        await api.setRecordingState(false, { allowMic: false, allowDisplay: false, insideCrop: false });
         api.setClickThrough(false);
         recStreamId = null;
         if (recAborted) {
@@ -872,13 +875,26 @@
       annot.style.display = 'none';
       ui.style.display = 'none';
       sizeBadge.style.display = 'none';
-      recBorder.style.display = 'block';
-      recBorder.style.left = sel.x + 'px';
-      recBorder.style.top = sel.y + 'px';
-      recBorder.style.width = sel.w + 'px';
-      recBorder.style.height = sel.h + 'px';
-      recBar.style.display = 'flex';
-      await api.setRecordingState(true, { allowMic: wantsMic, insideCrop: recInsideCrop });
+      if (recInsideCrop) {
+        // ScreenCaptureKit on macOS can ignore setContentProtection; when no margin exists outside
+        // the crop rect (e.g. fullscreen via F), hide both the floating bar and border completely
+        // so zero overlay pixels enter the captured video. Stop via global shortcut or app menu.
+        recBorder.style.display = 'none';
+        recBar.style.display = 'none';
+      } else {
+        const hasBorderMargin = sel.x >= 2 && sel.y >= 2 && sel.x + sel.w <= W - 2 && sel.y + sel.h <= H - 2;
+        if (hasBorderMargin) {
+          recBorder.style.display = 'block';
+          recBorder.style.left = (sel.x - 2) + 'px';
+          recBorder.style.top = (sel.y - 2) + 'px';
+          recBorder.style.width = (sel.w + 4) + 'px';
+          recBorder.style.height = (sel.h + 4) + 'px';
+        } else {
+          recBorder.style.display = 'none';
+        }
+        recBar.style.display = 'flex';
+      }
+      await api.setRecordingState(true, { allowMic: wantsMic, allowDisplay: true, insideCrop: recInsideCrop });
       api.setClickThrough(true);
       recRecorder.start(1000);
       drawFrame();
@@ -889,8 +905,20 @@
       }, 500);
     } catch (err) {
       cleanupMediaHandles();
-      await api.setRecordingState(false, { allowMic: false, insideCrop: false });
+      recRecorder = null;
+      const failedSid = recStreamId;
+      recStreamId = null;
+      if (failedSid) {
+        try {
+          await api.recordingAbort(failedSid);
+        } catch {
+          // ignore abort failure during startup recovery
+        }
+      }
+      await api.setRecordingState(false, { allowMic: false, allowDisplay: false, insideCrop: false });
       api.setClickThrough(false);
+      recBorder.style.display = 'none';
+      recBar.style.display = 'none';
       bg.style.display = 'block';
       annot.style.display = 'block';
       ui.style.display = 'block';
@@ -931,7 +959,7 @@
     const sid = recStreamId;
     recStreamId = null;
     if (sid) await api.recordingAbort(sid);
-    await api.setRecordingState(false, { allowMic: false, insideCrop: false });
+    await api.setRecordingState(false, { allowMic: false, allowDisplay: false, insideCrop: false });
     api.close();
   };
   document.getElementById('rec-preview-close').onclick = () => api.close();

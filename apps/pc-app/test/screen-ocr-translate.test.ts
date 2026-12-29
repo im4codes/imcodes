@@ -71,9 +71,84 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
     expect(okCap.translateAvailable).toBe(true);
     expect(httpReq).toHaveBeenCalledWith(expect.objectContaining({ ip: '127.0.0.1', hostHeader: 'localhost:11434' }));
 
+    // Dual-stack localhost fallback: ::1 ECONNREFUSED falls back to validated 127.0.0.1 (IPv4-only listener).
+    const attemptedIps: string[] = [];
+    const fallbackV4Engine = createScreenOcrTranslateEngine({
+      platform: 'linux',
+      dnsLookup: async () => [
+        { address: '::1', family: 6 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+      httpRequest: async (input) => {
+        attemptedIps.push(input.ip);
+        if (input.ip === '::1') {
+          const e = new Error('connect ECONNREFUSED ::1:11434') as NodeJS.ErrnoException;
+          e.code = 'ECONNREFUSED';
+          throw e;
+        }
+        return { statusCode: 200, body: JSON.stringify({ models: [{ name: 'v4-only-model' }] }) };
+      },
+    });
+    const fbV4Cap = await fallbackV4Engine.probeCapabilities({
+      ...createDefaultPcScreenCaptureConfig(),
+      localLlmEndpoint: 'http://localhost:11434',
+    });
+    expect(fbV4Cap.translateAvailable).toBe(true);
+    expect(fbV4Cap.localLlmModel).toBe('v4-only-model');
+    expect(attemptedIps).toEqual(['::1', '127.0.0.1']);
+
+    // Reverse fallback: 127.0.0.1 ECONNREFUSED falls back to validated ::1 (IPv6-only listener).
+    const attemptedV6Ips: string[] = [];
+    const fallbackV6Engine = createScreenOcrTranslateEngine({
+      platform: 'linux',
+      dnsLookup: async () => [
+        { address: '127.0.0.1', family: 4 },
+        { address: '::1', family: 6 },
+      ],
+      httpRequest: async (input) => {
+        attemptedV6Ips.push(input.ip);
+        if (input.ip === '127.0.0.1') {
+          const e = new Error('connect ECONNREFUSED 127.0.0.1:11434') as NodeJS.ErrnoException;
+          e.code = 'ECONNREFUSED';
+          throw e;
+        }
+        return { statusCode: 200, body: JSON.stringify({ models: [{ name: 'v6-only-model' }] }) };
+      },
+    });
+    const fbV6Cap = await fallbackV6Engine.probeCapabilities({
+      ...createDefaultPcScreenCaptureConfig(),
+      localLlmEndpoint: 'http://localhost:11434',
+    });
+    expect(fbV6Cap.translateAvailable).toBe(true);
+    expect(fbV6Cap.localLlmModel).toBe('v6-only-model');
+    expect(attemptedV6Ips).toEqual(['127.0.0.1', '::1']);
+
+    // Non-pre-connect HTTP 500 must NOT retry on the second loopback address.
+    const http500Ips: string[] = [];
+    const noRetryEngine = createScreenOcrTranslateEngine({
+      platform: 'linux',
+      dnsLookup: async () => [
+        { address: '::1', family: 6 },
+        { address: '127.0.0.1', family: 4 },
+      ],
+      httpRequest: async (input) => {
+        http500Ips.push(input.ip);
+        return { statusCode: 500, body: 'boom' };
+      },
+    });
+    const noRetryTr = await noRetryEngine.translateText('hi', {
+      ...createDefaultPcScreenCaptureConfig(),
+      localLlmEndpoint: 'http://localhost:11434',
+    });
+    expect(noRetryTr.ok).toBe(false);
+    expect(http500Ips).toEqual(['::1']);
+
     evilEngine.dispose();
     mixedEngine.dispose();
     okEngine.dispose();
+    fallbackV4Engine.dispose();
+    fallbackV6Engine.dispose();
+    noRetryEngine.dispose();
   });
 
   it('kills and rotates OCR worker on timeout so late responses never leak into successor requests, and blocks respawn after dispose', async () => {

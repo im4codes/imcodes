@@ -9,7 +9,7 @@
     "build": "node scripts/write-build-config.mjs && tsc -p tsconfig.json && node scripts/write-build-config.mjs --inject-preload",
     "typecheck": "node scripts/write-build-config.mjs && tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "start": "npm run build && electron .",
+    "start": "npm run build && node ../../scripts/build-pc-app.mjs --ensure-vision-ocr-dev && electron .",
     "pack:mac": "node ../../scripts/build-pc-app.mjs --platform darwin",
     "pack:win": "node ../../scripts/build-pc-app.mjs --platform win32",
     "verify:bundle": "node ../../scripts/build-pc-app.mjs --verify-only"

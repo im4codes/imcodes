@@ -181,30 +181,50 @@ func detectSourceLanguageIdentifier(_ text: String, explicit: String?) -> String
     return nil
 }
 
-final class AsyncResultBox<T>: @unchecked Sendable {
-    var value: T?
-    var done: Bool = false
+final class SynchronizedResultBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+    private var done: Bool = false
+
+    func publish(_ result: T) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !done else { return }
+        value = result
+        done = true
+    }
+
+    func snapshot() -> (done: Bool, value: T?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (done, value)
+    }
 }
 
 /// Execute an async closure synchronously while pumping `RunLoop.main` so macOS frameworks
 /// such as `Translation.LanguageAvailability` that dispatch XPC callbacks via the main run loop
-/// never deadlock in a synchronous CLI worker. Always bounded by `timeoutSeconds`.
+/// never deadlock in a synchronous CLI worker. Publishes completion atomically under `NSLock`
+/// and enforces `timeoutSeconds` without blocking on XPC after cancellation.
 func runAsyncSync<T>(timeoutSeconds: TimeInterval = 5.0, _ work: @escaping @Sendable () async -> T) -> T? {
-    let box = AsyncResultBox<T>()
+    let box = SynchronizedResultBox<T>()
     let task = Task {
         let res = await work()
-        box.value = res
-        box.done = true
+        box.publish(res)
     }
     let deadline = Date().addingTimeInterval(timeoutSeconds)
-    while !box.done && Date() < deadline {
+    while Date() < deadline {
+        let snap = box.snapshot()
+        if snap.done {
+            return snap.value
+        }
         RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
     }
-    if !box.done {
-        task.cancel()
-        return nil
+    let finalSnap = box.snapshot()
+    if finalSnap.done {
+        return finalSnap.value
     }
-    return box.value
+    task.cancel()
+    return nil
 }
 
 func isAppleTranslationInstalled(sourceLang: String?, sourceText: String?, targetLang: String) -> Bool {
