@@ -22,6 +22,8 @@ const { mockSpawn, mockKillProcessTree, state } = vi.hoisted(() => {
   const state = {
     handlers: null as AcpClientHandlers | null,
     connQueue: [] as Array<Record<string, ReturnType<typeof vi.fn>>>,
+    symlinkFileError: null as (Error & { code?: string }) | null,
+    readFileErrorPath: null as string | null,
     children: [] as Array<EventEmitter & {
       stdin: PassThrough;
       stdout: PassThrough;
@@ -43,6 +45,25 @@ const { mockSpawn, mockKillProcessTree, state } = vi.hoisted(() => {
       }
     }),
     state,
+  };
+});
+
+vi.mock('node:fs', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...orig,
+    symlinkSync: ((target: Parameters<typeof orig.symlinkSync>[0], linkPath: Parameters<typeof orig.symlinkSync>[1], type?: Parameters<typeof orig.symlinkSync>[2]) => {
+      if (state.symlinkFileError && type === 'file') {
+        throw state.symlinkFileError;
+      }
+      return orig.symlinkSync(target, linkPath, type);
+    }) as typeof orig.symlinkSync,
+    readFileSync: ((filePath: Parameters<typeof orig.readFileSync>[0], ...args: unknown[]) => {
+      if (state.readFileErrorPath && String(filePath) === state.readFileErrorPath) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return (orig.readFileSync as (...a: unknown[]) => unknown)(filePath, ...args);
+    }) as typeof orig.readFileSync,
   };
 });
 
@@ -69,6 +90,8 @@ vi.mock('../../src/daemon/timeline-emitter.js', () => ({
 
 import {
   applyIsolatedKimiHomeEnv,
+  materializeIsolatedKimiCredentialFile,
+  mirrorKimiResumeViewEntry,
   readKimiEnvValue,
   resolveKimiBaseHomeDir,
   shouldSkipKimiResumeViewEntry,
@@ -268,6 +291,8 @@ describe('KimiV2Provider preset & resume home isolation', () => {
     mockKillProcessTree.mockClear();
     state.handlers = null;
     state.connQueue = [];
+    state.symlinkFileError = null;
+    state.readFileErrorPath = null;
     state.children = [];
     mockSpawn.mockImplementation(() => {
       const child = makeFakeChild();
@@ -280,6 +305,8 @@ describe('KimiV2Provider preset & resume home isolation', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    state.symlinkFileError = null;
+    state.readFileErrorPath = null;
     if (savedEnv.KIMI_CODE_HOME !== undefined) process.env.KIMI_CODE_HOME = savedEnv.KIMI_CODE_HOME;
     else delete process.env.KIMI_CODE_HOME;
     if (savedEnv.KIMI_SHARE_DIR !== undefined) process.env.KIMI_SHARE_DIR = savedEnv.KIMI_SHARE_DIR;
@@ -475,5 +502,130 @@ describe('KimiV2Provider preset & resume home isolation', () => {
     chmodSync(roBase, 0o700);
     chmodSync(roParent, 0o700);
     await provider.disconnect();
+  });
+
+  it('falls back to a private 0o600 copy in defaultResumeViewCwd when file symlinks fail (Windows EPERM) and fails loudly if config.toml cannot be copied', async () => {
+    const fakeHome = makeTempDir('imcodes-kimi-eperm-home-');
+    const projCwd = makeTempDir('imcodes-kimi-eperm-cwd-');
+    const kimiCodeDir = path.join(fakeHome, '.kimi-code');
+    const pathMd5 = createHash('md5').update(projCwd, 'utf8').digest('hex');
+    const srcConfigPath = path.join(kimiCodeDir, 'config.toml');
+    const srcMcpPath = path.join(kimiCodeDir, 'mcp.json');
+    const originalConfig = 'default_model = "kimi-k2.5"\n';
+    const originalMcp = '{"mcpServers":{}}\n';
+
+    mkdirSync(path.join(kimiCodeDir, 'sessions', pathMd5, 'sess-eperm-1'), { recursive: true });
+    mkdirSync(path.join(kimiCodeDir, 'credentials'), { recursive: true });
+    mkdirSync(path.join(kimiCodeDir, 'logs'), { recursive: true });
+    mkdirSync(path.join(kimiCodeDir, 'locks'), { recursive: true });
+    writeFileSync(srcConfigPath, originalConfig, { mode: 0o600 });
+    writeFileSync(srcMcpPath, originalMcp, { mode: 0o600 });
+    writeFileSync(path.join(kimiCodeDir, 'kimi.json'), JSON.stringify({ work_dirs: [] }));
+
+    vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
+    process.env.HOME = fakeHome;
+    state.symlinkFileError = Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+
+    const provider = new KimiV2Provider();
+    await provider.connect({});
+    await provider.createSession({
+      sessionKey: 'resume-eperm',
+      cwd: projCwd,
+      resumeId: 'sess-eperm-1',
+      strictResume: true,
+    });
+
+    const resumeEnv = (mockSpawn.mock.calls[0]![2] as { env: NodeJS.ProcessEnv }).env;
+    const viewDir = resumeEnv.KIMI_SHARE_DIR!;
+    expect(resumeEnv.KIMI_CODE_HOME).toBe(viewDir);
+    expect(lstatSync(path.join(viewDir, 'sessions')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(path.join(viewDir, 'credentials')).isSymbolicLink()).toBe(true);
+    expect(existsSync(path.join(viewDir, 'logs'))).toBe(false);
+    expect(existsSync(path.join(viewDir, 'locks'))).toBe(false);
+
+    const viewConfigPath = path.join(viewDir, 'config.toml');
+    const viewMcpPath = path.join(viewDir, 'mcp.json');
+    expect(lstatSync(viewConfigPath).isSymbolicLink()).toBe(false);
+    expect(statSync(viewConfigPath).mode & 0o777).toBe(0o600);
+    expect(readFileSync(viewConfigPath, 'utf8')).toBe(originalConfig);
+    expect(lstatSync(viewMcpPath).isSymbolicLink()).toBe(false);
+    expect(statSync(viewMcpPath).mode & 0o777).toBe(0o600);
+    expect(readFileSync(viewMcpPath, 'utf8')).toBe(originalMcp);
+
+    writeFileSync(viewConfigPath, 'default_model = "mutated"\n', { mode: 0o600 });
+    expect(readFileSync(srcConfigPath, 'utf8')).toBe(originalConfig);
+    await provider.disconnect();
+
+    // If config.toml cannot be symlinked OR read for copying, fail explicitly instead of booting empty config.
+    const viewDirFail = makeTempDir('imcodes-kimi-eperm-fail-');
+    state.readFileErrorPath = srcConfigPath;
+    expect(() => mirrorKimiResumeViewEntry(kimiCodeDir, viewDirFail, 'config.toml', 'win32'))
+      .toThrow(/Failed to mirror Kimi config/i);
+
+    // Auxiliary non-config unreadable files stay non-fatal.
+    state.readFileErrorPath = srcMcpPath;
+    expect(() => mirrorKimiResumeViewEntry(kimiCodeDir, viewDirFail, 'mcp.json', 'win32')).not.toThrow();
+  });
+
+  it('isolates preset credentials/kimi-code.json as standalone 0o600 copies when user credentials already exist', async () => {
+    const fakeHome = makeTempDir('imcodes-kimi-cred-iso-home-');
+    const projCwd = makeTempDir('imcodes-kimi-cred-iso-cwd-');
+    const kimiCodeDir = path.join(fakeHome, '.kimi-code');
+    const credsDir = path.join(kimiCodeDir, 'credentials');
+    const baseCredPath = path.join(credsDir, 'kimi-code.json');
+    const originalCred = JSON.stringify({
+      access_token: 'real-user-oauth-token',
+      refresh_token: 'real-user-refresh-token',
+    });
+    mkdirSync(credsDir, { recursive: true });
+    mkdirSync(path.join(kimiCodeDir, 'sessions'), { recursive: true });
+    writeFileSync(baseCredPath, originalCred, { mode: 0o600 });
+
+    vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
+    process.env.HOME = fakeHome;
+
+    const provider = new KimiV2Provider();
+    await provider.connect({});
+    await provider.createSession({
+      sessionKey: 'preset-cred-a',
+      cwd: projCwd,
+      kimiLlm: makePreset('preset-cred-a', 'secret-cred-a'),
+    });
+    await provider.createSession({
+      sessionKey: 'preset-cred-b',
+      cwd: projCwd,
+      kimiLlm: makePreset('preset-cred-b', 'secret-cred-b'),
+    });
+
+    const shareDirA = (mockSpawn.mock.calls[0]![2] as { env: NodeJS.ProcessEnv }).env.KIMI_SHARE_DIR!;
+    const shareDirB = (mockSpawn.mock.calls[1]![2] as { env: NodeJS.ProcessEnv }).env.KIMI_SHARE_DIR!;
+    const credA = path.join(shareDirA, 'credentials', 'kimi-code.json');
+    const credB = path.join(shareDirB, 'credentials', 'kimi-code.json');
+
+    expect(lstatSync(credA).isSymbolicLink()).toBe(false);
+    expect(lstatSync(credB).isSymbolicLink()).toBe(false);
+    expect(realpathSync(credA)).not.toBe(realpathSync(baseCredPath));
+    expect(realpathSync(credB)).not.toBe(realpathSync(baseCredPath));
+    expect(realpathSync(credA)).not.toBe(realpathSync(credB));
+    expect(statSync(credA).mode & 0o777).toBe(0o600);
+    expect(statSync(credB).mode & 0o777).toBe(0o600);
+    expect(readFileSync(credA, 'utf8')).toBe(originalCred);
+    expect(readFileSync(credB, 'utf8')).toBe(originalCred);
+
+    // Mutating preset A's credential file cannot affect user's default credential or preset B.
+    writeFileSync(credA, '{"access_token":"mutated-by-preset-a"}', { mode: 0o600 });
+    expect(readFileSync(baseCredPath, 'utf8')).toBe(originalCred);
+    expect(readFileSync(credB, 'utf8')).toBe(originalCred);
+
+    await provider.disconnect();
+    expect(readFileSync(baseCredPath, 'utf8')).toBe(originalCred);
+
+    // Unreadable existing credential falls back cleanly to standalone 0o600 placeholder JSON.
+    const fallbackTarget = path.join(makeTempDir('imcodes-kimi-cred-fb-'), 'kimi-code.json');
+    state.readFileErrorPath = baseCredPath;
+    materializeIsolatedKimiCredentialFile(baseCredPath, fallbackTarget);
+    expect(lstatSync(fallbackTarget).isSymbolicLink()).toBe(false);
+    expect(statSync(fallbackTarget).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(fallbackTarget, 'utf8'))).toMatchObject({ access_token: 'imcodes-preset-local' });
   });
 });

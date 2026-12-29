@@ -93,9 +93,10 @@ import {
 } from './kimi-sdk.js';
 import {
   applyIsolatedKimiHomeEnv,
+  materializeIsolatedKimiCredentialFile,
+  mirrorKimiResumeViewEntry,
   readKimiEnvValue,
   resolveKimiBaseHomeDir,
-  shouldSkipKimiResumeViewEntry,
 } from './kimi-home-env.js';
 import { getDefaultAcpMcpServers, type AcpMcpServerConfig } from './getDefaultMcpServers.js';
 import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
@@ -1147,15 +1148,7 @@ export class KimiV2Provider implements TransportProvider {
     try {
       if (existsSync(baseShareDir)) {
         for (const item of readdirSync(baseShareDir)) {
-          if (shouldSkipKimiResumeViewEntry(item)) continue;
-          const srcPath = path.join(baseShareDir, item);
-          const dstPath = path.join(viewDir, item);
-          try {
-            const st = statSync(srcPath);
-            symlinkSync(srcPath, dstPath, st.isDirectory() ? (process.platform === 'win32' ? 'junction' : 'dir') : 'file');
-          } catch {
-            /* ignore dangling or unreadable entries */
-          }
+          mirrorKimiResumeViewEntry(baseShareDir, viewDir, item);
         }
       }
       this.writePresetWorkDirsMetadata(entry, viewDir, baseShareDir, [cwd]);
@@ -1185,31 +1178,9 @@ export class KimiV2Provider implements TransportProvider {
       chmodSync(credsDir, 0o700);
       const baseCredPath = path.join(baseShareDir, 'credentials', 'kimi-code.json');
       const targetCredPath = path.join(credsDir, 'kimi-code.json');
-      if (existsSync(baseCredPath)) {
-        try {
-          symlinkSync(baseCredPath, targetCredPath);
-        } catch {
-          writeFileSync(targetCredPath, JSON.stringify({
-            access_token: 'imcodes-preset-local',
-            refresh_token: '',
-            expires_at: 0,
-            scope: '',
-            token_type: 'Bearer',
-            expires_in: 0,
-          }), { mode: 0o600 });
-        }
-      } else {
-        // kimi acp checks credentials/kimi-code.json even when config uses a third-party provider api_key.
-        writeFileSync(targetCredPath, JSON.stringify({
-          access_token: 'imcodes-preset-local',
-          refresh_token: '',
-          expires_at: 0,
-          scope: '',
-          token_type: 'Bearer',
-          expires_in: 0,
-        }), { mode: 0o600 });
-        chmodSync(targetCredPath, 0o600);
-      }
+      // kimi acp checks credentials/kimi-code.json even when config uses a third-party provider api_key;
+      // always write a standalone 0o600 file so presets never symlink/write into the user's real credential.
+      materializeIsolatedKimiCredentialFile(baseCredPath, targetCredPath);
 
       const configPath = path.join(shareDir, 'config.toml');
       writeFileSync(configPath, buildKimiPresetConfigToml(llm), { mode: 0o600 });
