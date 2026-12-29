@@ -1105,4 +1105,70 @@ describe('agent-cli-installer', () => {
       await rm(winTempRoot, { recursive: true, force: true });
     }
   });
+
+  it('passes isolated vc-crt directory at END of PATH to Windows install scripts when System32 is missing CRT DLLs', async () => {
+    const winTempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-win-crt-script-'));
+    try {
+      const winRoot = path.join(winTempRoot, 'Windows');
+      const sys32 = path.join(winRoot, 'System32');
+      const rtDir = path.join(winTempRoot, 'daemon-runtime');
+      const crtDir = path.join(rtDir, 'vc-crt');
+      const homeDir = path.join(winTempRoot, 'home');
+      await mkdir(sys32, { recursive: true });
+      await mkdir(crtDir, { recursive: true });
+      await mkdir(homeDir, { recursive: true });
+      const nodeExe = path.join(rtDir, 'node.exe');
+      await writeFile(nodeExe, 'node');
+      await writeFile(path.join(rtDir, 'daemon-runtime.files.json'), '{}');
+      for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+        await writeFile(path.join(crtDir, dll), `crt:${dll}`);
+      }
+
+      const observedPaths: string[] = [];
+      const winEnv: NodeJS.ProcessEnv = {
+        SystemRoot: winRoot,
+        IMCODES_NODE_BIN: nodeExe,
+        PATH: 'C:\\Tools;C:\\Windows\\System32',
+      };
+      const resMissing = await installAgentCli('trae-cli', {
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: winEnv,
+          fetchImpl: async () => new Response('Write-Host ok', { status: 200 }),
+          runCommand: async (cmd, _args, opts) => {
+            expect(cmd).toBe('powershell.exe');
+            observedPaths.push(String(opts.env.PATH ?? opts.env.Path ?? ''));
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(resMissing.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(observedPaths[0]).toBe(`C:\\Tools;C:\\Windows\\System32;${crtDir}`);
+
+      for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+        await writeFile(path.join(sys32, dll), `sys32:${dll}`);
+      }
+      const resComplete = await installAgentCli('trae-cli', {
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: winEnv,
+          fetchImpl: async () => new Response('Write-Host ok', { status: 200 }),
+          runCommand: async (_cmd, _args, opts) => {
+            observedPaths.push(String(opts.env.PATH ?? opts.env.Path ?? ''));
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(resComplete.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(observedPaths[1]).toBe('C:\\Tools;C:\\Windows\\System32');
+    } finally {
+      await rm(winTempRoot, { recursive: true, force: true });
+    }
+  });
 });

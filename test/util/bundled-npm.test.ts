@@ -301,4 +301,43 @@ describe('bundled npm/npx runtime resolution and env augmentation', () => {
     expect(sparseExplicit.NPM_CONFIG_REGISTRY).toBe('https://example.org/');
     expect(sparseExplicit.npm_config_registry).toBeUndefined();
   });
+
+  it('appends isolated vc-crt after bundled bin on Windows only when System32 is missing CRT DLLs', () => {
+    const root = makeTempDir('imcodes-bundled-win-crt-');
+    const rtDir = join(root, 'daemon-runtime');
+    const npmBinDir = join(rtDir, 'node_modules', 'npm', 'bin');
+    const crtDir = join(rtDir, 'vc-crt');
+    const winRoot = join(root, 'Windows');
+    const sys32 = join(winRoot, 'System32');
+    mkdirSync(npmBinDir, { recursive: true });
+    mkdirSync(crtDir, { recursive: true });
+    mkdirSync(sys32, { recursive: true });
+
+    const winNode = join(rtDir, 'node.exe');
+    writeFileSync(winNode, 'fake-win-node');
+    writeFileSync(join(rtDir, 'npx.cmd'), '@ECHO off\r\n');
+    writeFileSync(join(rtDir, 'daemon-runtime.files.json'), '{}');
+    writeFileSync(join(npmBinDir, 'npm-cli.js'), '// npm');
+    writeFileSync(join(npmBinDir, 'npx-cli.js'), '// npx');
+    for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+      writeFileSync(join(crtDir, dll), `bundled:${dll}`);
+    }
+
+    // Missing System32 CRT DLLs -> appends vc-crt strictly AFTER rtDir at END of PATH.
+    const missingEnv = augmentEnvWithBundledNodeToolchain(
+      { SystemRoot: winRoot, Path: 'C:\\Tools;C:\\Windows\\System32' },
+      { nodeExecPath: winNode, platform: 'win32', configRegistry: null, systemRoot: winRoot },
+    );
+    expect(missingEnv.Path).toBe(`C:\\Tools;C:\\Windows\\System32;${rtDir};${crtDir}`);
+
+    // Complete System32 CRT DLLs -> no vc-crt appended.
+    for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+      writeFileSync(join(sys32, dll), `sys32:${dll}`);
+    }
+    const completeEnv = augmentEnvWithBundledNodeToolchain(
+      { SystemRoot: winRoot, Path: 'C:\\Tools;C:\\Windows\\System32' },
+      { nodeExecPath: winNode, platform: 'win32', configRegistry: null, systemRoot: winRoot },
+    );
+    expect(completeEnv.Path).toBe(`C:\\Tools;C:\\Windows\\System32;${rtDir}`);
+  });
 });

@@ -9,6 +9,7 @@ import {
 import { getWindowsEnvValue } from '../agent/transport-paths.js';
 import { imcodesStateDir } from './imcodes-state-dir.js';
 import { resolveNpmCliJs, resolveNpxCliJs } from './npm-cli-paths.mjs';
+import { resolveWindowsCrtFallbackDir } from './windows-crt-fallback.js';
 
 const BUNDLE_FILES_MARKER = 'daemon-runtime.files.json';
 
@@ -28,6 +29,12 @@ export interface AugmentBundledNodeEnvOptions {
   preferMirror?: boolean;
   /** Force moving the bundled bin dir to the very end even if layout markers are absent. */
   forceAppendBundledLast?: boolean;
+  /** Optional override for Windows `%SystemRoot%` when checking System32 CRT completeness. */
+  systemRoot?: string;
+  /** Optional override for PC App `resources/` directory containing Microsoft VC++ CRT DLLs. */
+  pcAppResourcesDir?: string;
+  /** Optional override for IM.codes state directory used to materialize isolated `vc-crt/`. */
+  stateDir?: string;
 }
 
 function resolveEffectiveNodeExecPath(nodeExecPath?: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -274,6 +281,22 @@ export function augmentEnvWithBundledNodeToolchain(
     platform,
     options.forceAppendBundledLast,
   );
+  if (isWindows) {
+    const crtFallbackDir = resolveWindowsCrtFallbackDir({
+      platform,
+      env: result,
+      nodeExecPath: options.nodeExecPath,
+      systemRoot: options.systemRoot,
+      pcAppResourcesDir: options.pcAppResourcesDir,
+      stateDir: options.stateDir,
+    });
+    if (crtFallbackDir) {
+      const crtNorm = normalizePathEntryForCompare(crtFallbackDir, true);
+      if (!orderedEntries.some((entry) => normalizePathEntryForCompare(entry, true) === crtNorm)) {
+        orderedEntries.push(crtFallbackDir);
+      }
+    }
+  }
   if (orderedEntries.length > 0 || pathKey in result) {
     result[pathKey] = orderedEntries.join(delimiter);
   }
