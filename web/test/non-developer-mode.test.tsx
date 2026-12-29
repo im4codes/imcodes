@@ -1137,7 +1137,7 @@ describe('Global Non-Developer UI Mode', () => {
         activeSession={makeBrainSession({
           name: 'deck_beta_brain',
           project: 'beta',
-          transportConfig: buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF }),
+          transportConfig: null,
         })}
         quickData={quickData}
         onTransportConfigSaved={savedSpy}
@@ -1152,7 +1152,8 @@ describe('Global Non-Developer UI Mode', () => {
       autoConfigured: false,
     });
     await waitFor(() => {
-      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+      // deck_beta_brain has no persisted snapshot, so default-ON stays active while alpha's delayed response is ignored.
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
     });
     expect(savedSpy).not.toHaveBeenCalled();
   });
@@ -1723,12 +1724,13 @@ describe('Global Non-Developer UI Mode', () => {
     // 3) Explicit toggle ON retries once on 409 non-supervision CAS race, and respects concurrent OFF on 409
     await saveUserPrefMock(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, ['srv-1::deck_app_brain']);
     autoResolveSessionSupervisionMock.mockReset();
+    const persistedOffConfig = buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF });
     autoResolveSessionSupervisionMock
       .mockResolvedValueOnce({
         ok: false,
         error: 'stale_session_version',
         status: 409,
-        transportConfig: null,
+        transportConfig: persistedOffConfig,
       })
       .mockResolvedValueOnce({
         ok: true,
@@ -1755,7 +1757,7 @@ describe('Global Non-Developer UI Mode', () => {
         connected
         serverId="srv-1"
         activeSession={makeBrainSession({
-          transportConfig: buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF }),
+          transportConfig: persistedOffConfig,
         })}
         quickData={quickData}
       />,

@@ -24,6 +24,7 @@ import type { McpRuntimeCaller } from '../../../src/daemon/memory-mcp-caller.js'
 import { createMemoryMcpToolHandlers } from '../../../src/daemon/memory-mcp-tools.js';
 import { listSessions, removeSession, upsertSession, getSession, type SessionRecord } from '../../../src/store/session-store.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
+import * as supervisionAutoProvision from '../../../src/daemon/supervision-auto-provision.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
 import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { TaskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
@@ -140,6 +141,7 @@ describe('queue admission with no pool uses the default, with distinct sessions 
     upsertSession(brainRecord());
     automation = new TaskPairAutomation({ now: () => now, importLegacy: () => undefined });
     taskPairService.setScheduler(automation);
+    vi.spyOn(supervisionAutoProvision, 'provisionSupervisionTarget').mockResolvedValue({ ok: false, reason: 'launch_failed' });
     vi.spyOn(taskPairService, 'prepareWorkspace').mockResolvedValue({ ok: true, workspace: undefined });
   });
   afterEach(() => {

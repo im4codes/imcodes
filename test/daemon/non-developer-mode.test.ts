@@ -196,7 +196,8 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     });
     expect(devArtifact.sessionSystemText).toContain('Current User UI Mode: developer');
     expect(devArtifact.sessionSystemText).toContain('never the flagship');
-    expect(devArtifact.sessionSystemText).toContain('explicitly ask the user which executor');
+    expect(devArtifact.sessionSystemText).not.toContain('explicitly ask the user which executor');
+    expect(devArtifact.sessionSystemText).toContain('do NOT block waiting for user confirmation');
     expect(devArtifact.turnSystemText).toBeUndefined();
 
     // First turn, registered follow-up turn, and post-toggle turn in Non-Developer Mode MUST NOT carry contradictory Developer clauses.

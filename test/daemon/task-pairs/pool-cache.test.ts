@@ -84,7 +84,12 @@ describe('task-pair pool authority: unsynced-cache visibility', () => {
     // the default allowlist wants claude-code-sdk for the auditor -- so the
     // pick genuinely misses regardless of the cache.
     upsertSession(brainSession(configuredPool('gpt-5.6-sol')));
-    automation = new TaskPairAutomation({ now: () => now, importLegacy: () => undefined });
+    automation = new TaskPairAutomation({
+      now: () => now,
+      importLegacy: () => undefined,
+      // Simulate provisioning unavailable so these tests verify the needs_auditor cache-sync diagnostic wording.
+      provision: async () => undefined,
+    });
     taskPairService.setScheduler(automation);
   });
 
