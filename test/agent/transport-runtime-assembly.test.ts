@@ -655,10 +655,10 @@ describe('buildProviderContextPayload', () => {
       expect(workReportLine).toContain('category="decision_request"');
       expect(workReportLine).toContain('category="incident_alert"');
       expect(workReportLine).toContain('Never mirror live ask_question');
-      expect(workReportLine).toContain('same dedupKey once resolved');
+      expect(workReportLine).toContain('category="task_result", outcome="success" with same dedupKey once resolved');
       expect(workReportLine).toContain('awaiting_brain_decision');
       expect(workReportLine).toContain('Global Task Mode');
-      expect(workReportLine!.length).toBeLessThanOrEqual(620);
+      expect(workReportLine!.length).toBeLessThanOrEqual(650);
       expect(payload.sessionSystemText).toContain('cross-sdk identity sentinel');
       expect(payload.assembledMessage).toBe('What did we decide about memory recall last week?');
     }

@@ -595,7 +595,7 @@ describe('work report MCP tools', () => {
       expect(submit?.description).toContain('completed plans');
       expect(submit?.description).toContain('real incidents');
       expect(submit?.description).toContain('offline owner decisions');
-      expect(submit?.description).toContain('dedupKey');
+      expect(submit?.description).toContain('same dedupKey with category="task_result", outcome="success"');
       expect(submit?.description).toContain('Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts');
     } finally {
       await client.close();

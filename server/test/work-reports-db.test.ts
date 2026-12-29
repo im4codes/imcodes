@@ -632,6 +632,92 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         expect(mig173FilteredAfterArchive.total).toBe(0);
         expect(mig173FilteredAfterArchive.counts.needsDecision).toBe(0);
 
+        // Resolving an offline decision_request via same dedupKey MUST pass
+        // category='task_result' AND outcome='success' to clear needsDecision;
+        // omitting category preserves existing 'decision_request' and leaves it pending.
+        psqlExec('test_work_reports', ['-c', `INSERT INTO users (id) VALUES ('user-resolve-dedup');`]);
+        const openD1 = await createOrUpsertWorkReport(db, {
+          userId: 'user-resolve-dedup',
+          input: {
+            dedupKey: 'offline:d1',
+            sourceKind: 'mcp',
+            category: 'decision_request',
+            outcome: 'blocked',
+            title: 'Offline decision 1',
+          },
+        });
+        const openD2 = await createOrUpsertWorkReport(db, {
+          userId: 'user-resolve-dedup',
+          input: {
+            dedupKey: 'offline:d2',
+            sourceKind: 'mcp',
+            category: 'decision_request',
+            outcome: 'blocked',
+            title: 'Offline decision 2',
+          },
+        });
+        expect(openD1.status).toBe('ok');
+        expect(openD2.status).toBe('ok');
+        if (openD1.status !== 'ok' || openD2.status !== 'ok') throw new Error('expected ok');
+        const beforeResolve = await listWorkReports(db, { userId: 'user-resolve-dedup', needsDecisionOnly: true });
+        expect(beforeResolve.counts.needsDecision).toBe(2);
+
+        // Counterexample: updating only outcome='success' keeps category='decision_request' in pending queue.
+        const outcomeOnly = await createOrUpsertWorkReport(db, {
+          userId: 'user-resolve-dedup',
+          input: {
+            dedupKey: 'offline:d1',
+            sourceKind: 'mcp',
+            outcome: 'success',
+            title: 'Offline decision 1 (outcome only)',
+          },
+        });
+        expect(outcomeOnly.status).toBe('ok');
+        if (outcomeOnly.status !== 'ok') throw new Error('expected ok');
+        expect(outcomeOnly.report.id).toBe(openD1.report.id);
+        expect(outcomeOnly.report.category).toBe('decision_request');
+        const afterOutcomeOnly = await listWorkReports(db, { userId: 'user-resolve-dedup', needsDecisionOnly: true });
+        expect(afterOutcomeOnly.counts.needsDecision).toBe(2);
+
+        // Corrected contract: passing category='task_result' + outcome='success' updates the same row ID
+        // and clears d1 from both count and filter while keeping unresolved d2.
+        const resolvedD1 = await createOrUpsertWorkReport(db, {
+          userId: 'user-resolve-dedup',
+          input: {
+            dedupKey: 'offline:d1',
+            sourceKind: 'mcp',
+            category: 'task_result',
+            outcome: 'success',
+            title: 'Offline decision 1 resolved',
+          },
+        });
+        expect(resolvedD1.status).toBe('ok');
+        if (resolvedD1.status !== 'ok') throw new Error('expected ok');
+        expect(resolvedD1.report.id).toBe(openD1.report.id);
+        expect(resolvedD1.created).toBe(false);
+        expect(resolvedD1.updated).toBe(true);
+        const afterResolveD1 = await listWorkReports(db, { userId: 'user-resolve-dedup', needsDecisionOnly: true });
+        expect(afterResolveD1.counts.needsDecision).toBe(1);
+        expect(afterResolveD1.items.map((r) => r.id)).toEqual([openD2.report.id]);
+
+        // Resolve d2 as well -> both count and filter drop to 0.
+        const resolvedD2 = await createOrUpsertWorkReport(db, {
+          userId: 'user-resolve-dedup',
+          input: {
+            dedupKey: 'offline:d2',
+            sourceKind: 'mcp',
+            category: 'task_result',
+            outcome: 'success',
+            title: 'Offline decision 2 resolved',
+          },
+        });
+        expect(resolvedD2.status).toBe('ok');
+        if (resolvedD2.status !== 'ok') throw new Error('expected ok');
+        expect(resolvedD2.report.id).toBe(openD2.report.id);
+        const afterResolveAll = await listWorkReports(db, { userId: 'user-resolve-dedup', needsDecisionOnly: true });
+        expect(afterResolveAll.counts.needsDecision).toBe(0);
+        expect(afterResolveAll.total).toBe(0);
+
         // Real Global Task Mode persistence keeps working while emitting 0 work_reports rows
         psqlExec('test_work_reports', ['-c', `
           ALTER TABLE servers

@@ -45,7 +45,7 @@ export interface WorkReportMcpToolDeps {
 
 const descriptions: Readonly<Record<WorkReportMcpToolName, string>> = {
   [WORK_REPORT_MCP_TOOLS.SUBMIT]:
-    'Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; update resolved ones to success via dedupKey). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.',
+    'Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category="task_result", outcome="success"). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.',
   [WORK_REPORT_MCP_TOOLS.LIST]:
     'Search/filter work reports by text, category, outcome, review status, server, project, or time range.',
   [WORK_REPORT_MCP_TOOLS.DELETE]:

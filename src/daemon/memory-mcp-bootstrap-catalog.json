@@ -2055,7 +2055,7 @@
     },
     {
       "name": "submit_work_report",
-      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; update resolved ones to success via dedupKey). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
+      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category=\"task_result\", outcome=\"success\"). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -8200,7 +8200,7 @@
     },
     {
       "name": "submit_work_report",
-      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; update resolved ones to success via dedupKey). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
+      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category=\"task_result\", outcome=\"success\"). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
       "inputSchema": {
         "type": "object",
         "properties": {
