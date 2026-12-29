@@ -112,4 +112,98 @@ describe('MuseCodeSdkProvider auth refresh vs disconnect race', () => {
     expect(internals.config).toBeNull();
     expect(internals.pendingAuthRefresh).toBe(false);
   });
+
+  it('defers refresh during createSession approval wait and routes retry to the new client preserving history ID', async () => {
+    const oldSend = vi.fn(async () => ({ turnId: 'old-turn' }));
+    const newSend = vi.fn(async () => ({ turnId: 'new-turn' }));
+    const oldClose = vi.fn(async () => {});
+    let resolveApproval!: () => void;
+    const oldResume = vi.fn(async () => ({
+      sessionId: 'history-1',
+      onApproval: vi.fn(),
+      sendUserTurn: oldSend,
+    }));
+    const newResume = vi.fn(async () => ({
+      sessionId: 'history-1',
+      onApproval: vi.fn(),
+      sendUserTurn: newSend,
+    }));
+
+    const muse = new MuseCodeSdkProvider();
+    const internals = muse as unknown as {
+      config: Record<string, unknown> | null;
+      client: Record<string, unknown> | null;
+      spawned: Record<string, unknown> | null;
+      pendingAuthRefresh: boolean;
+      connectWithGeneration: (cfg: Record<string, unknown>, gen: number) => Promise<void>;
+    };
+    internals.config = { cliPath: process.execPath, approvalMode: 'onRequest' };
+    internals.client = { close: oldClose, resumeSession: oldResume };
+    internals.spawned = {
+      connection: {
+        command: (method: string) => {
+          if (method === 'session/setApprovalMode') {
+            return new Promise<void>((res) => { resolveApproval = res; });
+          }
+          return Promise.resolve();
+        },
+      },
+    };
+
+    const createP = muse.createSession({ sessionKey: 'route', cwd: process.cwd(), resumeId: 'history-1' });
+    await vi.waitFor(() => expect(oldResume).toHaveBeenCalledTimes(1));
+
+    // Refresh while createSession is awaiting session/setApprovalMode MUST defer (no close yet).
+    const refreshP = muse.refreshAuthAfterLogin();
+    await refreshP;
+    expect(internals.pendingAuthRefresh).toBe(true);
+    expect(oldClose).not.toHaveBeenCalled();
+
+    resolveApproval();
+    await createP;
+
+    vi.spyOn(internals, 'connectWithGeneration').mockImplementationOnce(async () => {
+      internals.client = { close: vi.fn(async () => {}), resumeSession: newResume };
+      internals.spawned = { connection: { command: async () => {} } };
+    });
+
+    await muse.send('route', 'retry');
+    expect(oldClose).toHaveBeenCalledTimes(1);
+    expect(newResume).toHaveBeenCalledWith({ sessionId: 'history-1' });
+    expect(oldSend).toHaveBeenCalledTimes(0);
+    expect(newSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a stale startSession handle when the client swaps mid-createSession without attaching onApproval or storing the route', async () => {
+    const staleOnApproval = vi.fn();
+    let resolveStart!: (s: Record<string, unknown>) => void;
+    const oldClient = {
+      startSession: () => new Promise<Record<string, unknown>>((res) => { resolveStart = res; }),
+      close: vi.fn(async () => {}),
+    };
+    const newClient = {
+      startSession: vi.fn(),
+      close: vi.fn(async () => {}),
+    };
+
+    const muse = new MuseCodeSdkProvider();
+    const internals = muse as unknown as {
+      config: Record<string, unknown> | null;
+      client: Record<string, unknown> | null;
+      sessions: Map<string, unknown>;
+      connectionGeneration: number;
+    };
+    internals.config = { cliPath: process.execPath };
+    internals.client = oldClient;
+
+    const createP = muse.createSession({ sessionKey: 'new-route', cwd: process.cwd() });
+    // Simulate a client swap happening while startSession is in flight.
+    internals.connectionGeneration += 1;
+    internals.client = newClient;
+    resolveStart({ sessionId: 'stale-sid', onApproval: staleOnApproval, sendUserTurn: vi.fn() });
+
+    await expect(createP).rejects.toMatchObject({ code: 'CONNECTION_LOST' });
+    expect(staleOnApproval).not.toHaveBeenCalled();
+    expect(internals.sessions.has('new-route')).toBe(false);
+  });
 });
