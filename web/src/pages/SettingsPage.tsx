@@ -79,10 +79,11 @@ import { PasskeyManager } from '../components/PasskeyManager.js';
 import { AccountSwitcher } from '../components/AccountSwitcher.js';
 import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection.js';
+import { ScreenCaptureSettingsCard } from '../components/ScreenCaptureSettingsCard.js';
 import { LocalAutomationPanel, consumePendingLocalAutomationTab } from '../components/LocalAutomationPanel.js';
 import { ProximityPresenceSettingsCard } from '../components/ProximityPresenceSettingsCard.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
-import { getPcAppBridge } from '../native-platform.js';
+import { getPcAppBridge, getPcAppScreenCaptureBridge } from '../native-platform.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
 import { OfflineVoiceModelSection } from '../components/OfflineVoiceModelSection.js';
 import { VoiceHotwordsSection } from '../components/VoiceHotwordsSection.js';
@@ -235,6 +236,7 @@ export function SettingsPage({
 }: Props) {
   const { t, i18n } = useTranslation();
   const hasLocalAutomation = Boolean(getPcAppBridge()?.localAutomation);
+  const hasScreenCapture = Boolean(getPcAppScreenCaptureBridge());
   const visibleTabs = useMemo(() => (
     hasLocalAutomation
       ? [...SETTINGS_TABS, { id: 'automation' as SettingsTab, labelKey: 'settings.tab_automation' }]
@@ -2628,6 +2630,7 @@ export function SettingsPage({
                 overrides={shortcutOverrides}
                 onChangeOverrides={onChangeShortcutOverrides}
               />
+              {hasScreenCapture && <ScreenCaptureSettingsCard />}
             </div>
           )}
 

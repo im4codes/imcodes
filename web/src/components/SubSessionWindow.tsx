@@ -75,6 +75,7 @@ import { usePendingTaskQuote, type PendingTaskQuotePayload } from '../hooks/useP
 import type { PendingTaskPanelCollapseTarget } from '../task-pair-panel-state.js';
 import { useStableCallback } from '../hooks/useStableCallback.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
+import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { RESIZE_DIRS, resizeHandleClass, resizeHandleHoverEvents, type ResizeDir } from './window-resize.js';
 
 function isExecutionCloneTemplateLike(sub: { executionCloneKind?: string | null; parentRunId?: string | null }): boolean {
@@ -193,6 +194,8 @@ interface Props {
   externalRelayOrigin?: string | null;
   pendingPrefillText?: string | null;
   onPendingPrefillApplied?: () => void;
+  pendingSharedUpload?: PendingSharedSessionUpload | null;
+  onPendingSharedUploadConsumed?: (id: string) => void;
   pendingTaskQuote?: PendingTaskQuotePayload | null;
   onPendingTaskQuoteConsumed?: (nonce: number) => void;
   pendingVoiceOpenNonce?: number | null;
@@ -366,7 +369,7 @@ function saveLocal(id: string, geom: WindowGeometry, viewMode: ViewMode) {
 }
 
 export function SubSessionWindow({
-  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onErrorToast, onSuccessToast, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, sessionPinned = false, pinExcludesPairs = false, onToggleSessionPin, onPin, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
+  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onErrorToast, onSuccessToast, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onRevealDirectory, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, onCollabJump, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, sessionPinned = false, pinExcludesPairs = false, onToggleSessionPin, onPin, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
 }: Props) {
   recordPerfRender(visible ? 'SubSessionWindow:visible' : 'SubSessionWindow:hidden');
   const effectiveCostServerId = serverId ?? sub.serverId ?? null;
@@ -1590,6 +1593,8 @@ export function SubSessionWindow({
         onRemoveTaskQuote={clearTaskQuote}
         pendingPrefillText={pendingPrefillText}
         onPendingPrefillApplied={onPendingPrefillApplied}
+        pendingSharedUpload={pendingSharedUpload}
+        onPendingSharedUploadConsumed={onPendingSharedUploadConsumed}
         pendingVoiceOpenNonce={pendingVoiceOpenNonce}
         onPendingVoiceOpenConsumed={onPendingVoiceOpenConsumed}
         onVersionSensitiveAction={onVersionSensitiveAction}

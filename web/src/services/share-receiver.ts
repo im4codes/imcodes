@@ -33,6 +33,16 @@ export interface PendingSharedSessionUpload {
   files: File[];
   text?: string;
   preserveAggregateView?: boolean;
+  /** Target sub-session id when delivering directly to a sub-session window. */
+  subSessionId?: string;
+  /** Parent main session name when switching servers to reach a sub-session. */
+  parentSessionName?: string;
+  /** True when the target is a sub-session rather than a main session. */
+  isSub?: boolean;
+  /** Automatically send the message once all files in this upload finish uploading. */
+  autoSend?: boolean;
+  /** Optional completion callback for callers expecting a delivery receipt (e.g. PC App capture ack). */
+  onDeliveryResult?: (result: { ok: boolean; error?: string }) => void;
 }
 
 export interface ReadSharedFileChunkResult {

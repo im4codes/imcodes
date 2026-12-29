@@ -1,0 +1,50 @@
+html[data-theme="light"] .sc-card-desc,
+html[data-theme="light"] .sc-hint,
+html[data-theme="light"] .sc-kbd-unset {
+  color: #475569;
+}
+
+html[data-theme="light"] .sc-shortcut-row,
+html[data-theme="light"] .sc-llm-details,
+html[data-theme="light"] .sc-cap-section {
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .sc-shortcut-row {
+  background: rgba(248, 250, 252, 0.85);
+}
+
+html[data-theme="light"] .sc-kbd {
+  border-color: rgba(15, 23, 42, 0.2);
+  background: #ffffff;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .sc-banner.is-warn {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+html[data-theme="light"] .sc-banner.is-err,
+html[data-theme="light"] .sc-shortcut-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .sc-banner.is-ok {
+  color: #15803d;
+}
+
+html[data-theme="light"] .sc-pill {
+  background: rgba(15, 23, 42, 0.08);
+  color: #334155;
+}
+
+html[data-theme="light"] .sc-pill.is-ready {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+html[data-theme="light"] .sc-pill.is-ocr-only {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}

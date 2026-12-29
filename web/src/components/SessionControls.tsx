@@ -14524,6 +14524,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       preferRelay?: boolean;
     }>,
     replaceIds: readonly string[] = [],
+    options?: { requireAll?: boolean },
   ): Promise<boolean> => {
     if (entries.length === 0 || !serverId) return false;
     setBackgroundTransferKeepAliveLabels({
@@ -14801,14 +14802,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadRetryFiles.delete(id);
       composerUploadClientIds.delete(id);
     }
-    return successfulAttachments.length > 0;
+    return options?.requireAll
+      ? successfulAttachments.length === prepared.length
+      : successfulAttachments.length > 0;
   }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, attachmentPreviewAccountResolved, attachmentPreviewAccountUserId, composerUploadKey, matchedExternalRelayOrigin, serverId, t, ws]);
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],
-    options?: { preferRelay?: boolean },
+    options?: { preferRelay?: boolean; requireAll?: boolean },
   ): Promise<boolean> => (
-    startComposerUploads(files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })))
+    startComposerUploads(
+      files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })),
+      [],
+      options?.requireAll ? { requireAll: true } : undefined,
+    )
   ), [startComposerUploads]);
   const uploadAttachmentFilesRef = useRef(uploadAttachmentFiles);
   uploadAttachmentFilesRef.current = uploadAttachmentFiles;
@@ -15224,6 +15231,65 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   requestOrUploadFilesRef.current = requestOrUploadFiles;
 
   const consumedSharedUploadIdsRef = useRef<Set<string>>(new Set());
+  const sharedUploadKeyRef = useRef(composerUploadKey);
+  sharedUploadKeyRef.current = composerUploadKey;
+  const pendingSharedAutoSendRef = useRef<{
+    id: string;
+    uploadKey: string;
+    expectedNames: readonly string[];
+    expectedMinAdded: number;
+    beforePaths: Set<string>;
+    text: string;
+    onDeliveryResult?: (result: { ok: boolean; error?: string }) => void;
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+  const [sharedAutoSendTick, setSharedAutoSendTick] = useState(0);
+
+  const settleSharedAutoSend = useCallback((
+    entry: NonNullable<typeof pendingSharedAutoSendRef.current>,
+    result: { ok: boolean; error?: string },
+  ) => {
+    if (pendingSharedAutoSendRef.current !== entry) return;
+    pendingSharedAutoSendRef.current = null;
+    clearTimeout(entry.timer);
+    entry.onDeliveryResult?.(result);
+  }, []);
+
+  useEffect(() => () => {
+    const pending = pendingSharedAutoSendRef.current;
+    if (!pending) return;
+    pendingSharedAutoSendRef.current = null;
+    clearTimeout(pending.timer);
+    pending.onDeliveryResult?.({ ok: false, error: 'unmounted' });
+  }, []);
+
+  useEffect(() => {
+    const pending = pendingSharedAutoSendRef.current;
+    if (!pending) return;
+    if (pending.uploadKey !== composerUploadKey) {
+      settleSharedAutoSend(pending, { ok: false, error: 'session_changed' });
+      return;
+    }
+    const added = attachments.filter((item) => !pending.beforePaths.has(item.path));
+    const namesReady = pending.expectedNames.every((name) => added.some((item) => item.name === name));
+    if (added.length < pending.expectedMinAdded || !namesReady) return;
+    pendingSharedAutoSendRef.current = null;
+    clearTimeout(pending.timer);
+    const payload = buildSendPayload(pending.text ? { textOverride: pending.text } : undefined);
+    const outcome = requestSend(payload, {
+      clearComposer: true,
+      retainOnRejection: true,
+      onConfirmedAccepted: () => pending.onDeliveryResult?.({ ok: true }),
+      onConfirmedRejected: () => pending.onDeliveryResult?.({ ok: false, error: 'send_rejected' }),
+      onCanceled: () => pending.onDeliveryResult?.({ ok: false, error: 'send_canceled' }),
+    });
+    if (outcome === 'accepted') {
+      pending.onDeliveryResult?.({ ok: true });
+    } else if (outcome === 'rejected') {
+      pending.onDeliveryResult?.({ ok: false, error: 'send_rejected' });
+    }
+  }, [attachments, buildSendPayload, composerUploadKey, requestSend, settleSharedAutoSend, sharedAutoSendTick]);
+
   useEffect(() => {
     if (!pendingSharedUpload || !divRef.current) return;
     if (consumedSharedUploadIdsRef.current.has(pendingSharedUpload.id)) return;
@@ -15235,11 +15301,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     onPendingSharedUploadConsumed?.(pendingSharedUpload.id);
 
     const sharedText = typeof pendingSharedUpload.text === 'string' ? pendingSharedUpload.text.trim() : '';
+    let composedText = readComposerElementText(divRef.current);
     if (sharedText) {
-      const currentText = readComposerElementText(divRef.current);
-      const nextText = currentText.trim().length === 0
+      const nextText = composedText.trim().length === 0
         ? sharedText
-        : `${currentText}${currentText.endsWith('\n') || currentText.endsWith(' ') ? '' : '\n'}${sharedText}`;
+        : `${composedText}${composedText.endsWith('\n') || composedText.endsWith(' ') ? '' : '\n'}${sharedText}`;
+      composedText = nextText;
       quickPhraseInputSuppressRef.current = true;
       closeQuickSuggestions();
       writeComposerManualText(divRef.current, nextText);
@@ -15249,16 +15316,83 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       divRef.current.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
-    if (pendingSharedUpload.files.length > 0) {
-      closeQuickSuggestions();
-      void uploadAttachmentFiles(pendingSharedUpload.files);
+    const deliveryCb = pendingSharedUpload.onDeliveryResult;
+    const files = pendingSharedUpload.files;
+    if (!pendingSharedUpload.autoSend) {
+      if (files.length > 0) {
+        closeQuickSuggestions();
+        void uploadAttachmentFiles(files);
+      }
+      deliveryCb?.({ ok: true });
+      focusComposerForTyping({ moveCursorToEnd: true });
+      return;
     }
 
-    focusComposerForTyping({ moveCursorToEnd: true });
+    if (inputDisabledRef.current) {
+      deliveryCb?.({ ok: false, error: 'input_disabled' });
+      return;
+    }
+
+    const beforePaths = new Set(attachmentsRef.current.map((item) => item.path));
+    const expectedNames = files.map((file) => file.name).filter(Boolean);
+    const startedUploadKey = composerUploadKey;
+    const armAutoSend = (expectedMinAdded: number, names: readonly string[]) => {
+      if (pendingSharedAutoSendRef.current) {
+        settleSharedAutoSend(pendingSharedAutoSendRef.current, { ok: false, error: 'superseded' });
+      }
+      const entry = {
+        id: pendingSharedUpload.id,
+        uploadKey: startedUploadKey,
+        expectedNames: names,
+        expectedMinAdded,
+        beforePaths,
+        text: composedText,
+        onDeliveryResult: deliveryCb,
+        timer: setTimeout(() => {
+          settleSharedAutoSend(entry, { ok: false, error: 'upload_commit_timeout' });
+        }, NOTEPAD_ATTACHMENT_SEND_TIMEOUT_MS),
+      };
+      pendingSharedAutoSendRef.current = entry;
+      setSharedAutoSendTick((tick) => tick + 1);
+    };
+
+    if (files.length > 0) {
+      closeQuickSuggestions();
+      const uploadId = pendingSharedUpload.id;
+      void uploadAttachmentFiles(files, { requireAll: true }).then((allUploaded) => {
+        if (!mountedRef.current) {
+          deliveryCb?.({ ok: false, error: 'unmounted' });
+          return;
+        }
+        if (sharedUploadKeyRef.current !== startedUploadKey) {
+          deliveryCb?.({ ok: false, error: 'session_changed' });
+          return;
+        }
+        if (!allUploaded) {
+          if (pendingSharedAutoSendRef.current?.id === uploadId) {
+            settleSharedAutoSend(pendingSharedAutoSendRef.current, { ok: false, error: 'upload_failed' });
+          } else {
+            deliveryCb?.({ ok: false, error: 'upload_failed' });
+          }
+          return;
+        }
+        armAutoSend(files.length, expectedNames);
+      }).catch(() => {
+        deliveryCb?.({ ok: false, error: 'upload_failed' });
+      });
+      return;
+    }
+
+    if (!composedText.trim()) {
+      deliveryCb?.({ ok: false, error: 'empty_text' });
+      return;
+    }
+    armAutoSend(0, []);
   }, [
     activeSession,
     attachmentDraftKey,
     closeQuickSuggestions,
+    composerUploadKey,
     draftKey,
     focusComposerForTyping,
     hydratedAttachmentDraftKey,
@@ -15266,6 +15400,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     pendingSharedUpload,
     publishComposerText,
     serverId,
+    settleSharedAutoSend,
     uploadAttachmentFiles,
   ]);
 
