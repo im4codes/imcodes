@@ -55,16 +55,18 @@ function makeTrackedConnection(
   };
 }
 
-function makeIsolatedTransport(connection: ReturnType<typeof makeTrackedConnection>['connection']) {
-  return {
-    child: { killed: false, exitCode: null, signalCode: null },
-    connection,
-    initPromise: Promise.resolve(),
-    sessionListSupported: false,
-    systemPromptMetaAppendSupported: false,
-    stderrTail: '',
-    stderrTruncated: false,
+function attachSharedConnection(
+  provider: CodeBuddyChinaProvider | CodeBuddyInternationalProvider,
+  connection: ReturnType<typeof makeTrackedConnection>['connection'],
+) {
+  const internal = provider as unknown as {
+    child: { killed: boolean; exitCode: number | null; signalCode: NodeJS.Signals | null };
+    connection: ReturnType<typeof makeTrackedConnection>['connection'];
+    initPromise: Promise<void>;
   };
+  internal.child = { killed: false, exitCode: null, signalCode: null };
+  internal.connection = connection;
+  internal.initPromise = Promise.resolve();
 }
 
 describe('CodeBuddy ACP providers', () => {
@@ -103,8 +105,8 @@ describe('CodeBuddy ACP providers', () => {
       activePromptAdmissions: new Map(),
       cancelled: false,
       acpSessionId: 'acp-next',
-      isolatedTransport: makeIsolatedTransport(tracked.connection),
     });
+    attachSharedConnection(provider, tracked.connection);
 
     await expect(provider.notifyActiveDelegation('route-next', {
       notificationId: 'append-next',
@@ -147,8 +149,8 @@ describe('CodeBuddy ACP providers', () => {
       activePromptAdmissions: new Map(),
       cancelled: false,
       acpSessionId: 'acp-write-failure',
-      isolatedTransport: makeIsolatedTransport(tracked.connection),
     });
+    attachSharedConnection(provider, tracked.connection);
 
     const admission = provider.notifyActiveDelegation('route-write-failure', {
       notificationId: 'append-write-failure',
@@ -183,8 +185,8 @@ describe('CodeBuddy ACP providers', () => {
       activePromptAdmissions: new Map(),
       cancelled: false,
       acpSessionId: 'acp-late-write',
-      isolatedTransport: makeIsolatedTransport(tracked.connection),
     });
+    attachSharedConnection(provider, tracked.connection);
     const notification = {
       notificationId: 'append-late-write',
       delegationId: 'queue-append:append-late-write',
@@ -233,8 +235,8 @@ describe('CodeBuddy ACP providers', () => {
       activePromptAdmissions: new Map(),
       cancelled: false,
       acpSessionId: 'acp-next',
-      isolatedTransport: makeIsolatedTransport(tracked.connection),
     });
+    attachSharedConnection(provider, tracked.connection);
 
     const first = provider.notifyActiveDelegation('route-next', {
       notificationId: 'append-B',
@@ -277,8 +279,8 @@ describe('CodeBuddy ACP providers', () => {
       activePromptAdmissions: new Map(),
       cancelled: false,
       acpSessionId: 'acp-starting',
-      isolatedTransport: makeIsolatedTransport(tracked.connection),
     });
+    attachSharedConnection(provider, tracked.connection);
 
     await expect(provider.notifyActiveDelegation('route-starting', {
       notificationId: 'append-too-early',
@@ -304,7 +306,7 @@ describe('CodeBuddy ACP providers', () => {
     internal.config = {};
     await provider.createSession({ sessionKey: 'route-admission', cwd: '/tmp', resumeId: 'acp-admission' });
     const state = internal.sessions.get('route-admission')!;
-    state.isolatedTransport = makeIsolatedTransport(tracked.connection);
+    attachSharedConnection(provider, tracked.connection);
     state.loaded = true;
     state.modeApplied = true;
 

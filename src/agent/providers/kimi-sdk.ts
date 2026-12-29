@@ -4884,8 +4884,7 @@ export class KimiSdkProvider implements TransportProvider {
               }).then(() => undefined).catch((err: unknown) => {
                 const normalized = this.normalizeError(err, state);
                 if (
-                  this.profile.perSessionTransport === true
-                  && !state.incognito
+                  !state.incognito
                   && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
                 ) {
                   throw normalized;
@@ -6454,6 +6453,9 @@ export class KimiSdkProvider implements TransportProvider {
       if (this.isDisconnecting || !this.config) return;
       if (this.hasActiveSharedSessionWork(excludeSessionId)) {
         this.pendingSharedRecycle = true;
+        if (reason === 'auth_refreshed') {
+          this.pendingSharedAuthReset = true;
+        }
         return;
       }
       this.pendingSharedRecycle = false;

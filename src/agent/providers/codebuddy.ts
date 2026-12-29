@@ -611,8 +611,6 @@ function profile(providerId: CodeBuddyProviderId, displayName: string, defaultMo
     args: ['--acp'],
     approval: 'auto-allow',
     loadFailure: 'error',
-    perSessionTransport: true,
-    perSessionModelProbe: true,
     privacySafeErrors: true,
     ...(defaultModel ? { defaultModel } : {}),
     compact: {
@@ -735,16 +733,6 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
     ...args: Parameters<KimiSdkProvider['resolveEffectiveEnv']>
   ): Record<string, string | undefined> {
     return this.applyPinnedEnv(super.resolveEffectiveEnv(...args));
-  }
-
-  override async refreshAuthAfterLogin(options?: { source?: 'login' | 'retry' }): Promise<void> {
-    if (options?.source === 'retry') {
-      // CodeBuddy uses isolated per-session ACP processes and already recycles
-      // the failing session's own child on AUTH_FAILED. A retry from one session
-      // must never clear the shared model cache or recycle/defer healthy siblings.
-      return;
-    }
-    return super.refreshAuthAfterLogin(options);
   }
 
   override async connect(config: ProviderConfig): Promise<void> {

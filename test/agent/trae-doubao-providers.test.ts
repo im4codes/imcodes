@@ -679,7 +679,7 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
     }
 
     // refreshAuthAfterLogin clears cached models without dropping existing sessions, and defers recycle when sibling session is active
-    // Use shared-transport TraeCliProvider (CodeBuddy uses perSessionTransport isolation, covered in codebuddy-per-session-isolation.test.ts).
+    // Use shared-transport TraeCliProvider (CodeBuddy also uses shared single-ACP multi-session transport, covered in codebuddy-shared-acp.test.ts).
     const sharedProvider = new TraeCliProvider();
     let spawnCount = 0;
     spawnHook.impl = () => {
