@@ -7178,7 +7178,14 @@
       "completing": "サインインを確認中...",
       "succeeded": "{{provider}} にサインインしました。",
       "failed": "{{provider}} のサインインに失敗しました。",
-      "cancelled": "{{provider}} のサインインがキャンセルされました。"
+      "cancelled": "{{provider}} のサインインがキャンセルされました。",
+      "select_account_type": "続行するには {{provider}} のアカウント種別を選択してください。"
+    },
+    "account_type": {
+      "personal_label": "個人版",
+      "personal_hint": "trae.cn 個人アカウントでログイン",
+      "enterprise_label": "企業版",
+      "enterprise_hint": "企業 SSO でログイン"
     }
   },
   "initial_setup": {

@@ -7178,7 +7178,14 @@
       "completing": "正在驗證登入...",
       "succeeded": "已登入 {{provider}}。",
       "failed": "{{provider}} 登入失敗。",
-      "cancelled": "已取消 {{provider}} 登入。"
+      "cancelled": "已取消 {{provider}} 登入。",
+      "select_account_type": "請選擇要登入的 {{provider}} 帳號類型。"
+    },
+    "account_type": {
+      "personal_label": "個人版",
+      "personal_hint": "trae.cn 個人帳號登入",
+      "enterprise_label": "企業版",
+      "enterprise_hint": "企業 SSO 帳號登入"
     }
   },
   "initial_setup": {

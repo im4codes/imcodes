@@ -2,11 +2,13 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   PROVIDER_AUTH_STATUS,
+  TRAE_AUTH_ACCOUNT_TYPES,
   isTerminalProviderAuthStatus,
   validateSafeHttpsUrl,
   validateSafePngDataUrl,
   type AutoLoginCapableAgentType,
   type ProviderAuthStateMessage,
+  type TraeAuthAccountType,
 } from '@shared/provider-auth.js';
 import { buildQrMatrixPath } from '../client-downloads.js';
 import { getSessionAgentLabelById } from './session-agent-options.js';
@@ -14,6 +16,11 @@ import { getSessionAgentLabelById } from './session-agent-options.js';
 export interface ProviderAuthModalProps {
   state: ProviderAuthStateMessage;
   onSubmitCode: (flowId: string, input: string) => void;
+  onSelectAccountType?: (
+    agentId: AutoLoginCapableAgentType,
+    accountType: TraeAuthAccountType,
+    sessionName?: string,
+  ) => void;
   onCancel: (flowId: string, agentId: AutoLoginCapableAgentType) => void;
   onRetry: (agentId: AutoLoginCapableAgentType, sessionName?: string) => void;
   onClose: () => void;
@@ -39,6 +46,7 @@ function statusTranslationKey(status: ProviderAuthStateMessage['status']): strin
 export function ProviderAuthModal({
   state,
   onSubmitCode,
+  onSelectAccountType,
   onCancel,
   onRetry,
   onClose,
@@ -70,6 +78,7 @@ export function ProviderAuthModal({
   );
   const isTerminal = isTerminalProviderAuthStatus(state.status);
   const isSubmitting = state.status === PROVIDER_AUTH_STATUS.COMPLETING;
+  const awaitingAccountType = !isTerminal && state.needsAccountType === true;
 
   const handleCodeSubmit = (event: Event) => {
     event.preventDefault();
@@ -104,10 +113,46 @@ export function ProviderAuthModal({
 
         <div class="dialog-body provider-auth-body">
           <div class={`provider-auth-status provider-auth-status-${state.status}`} data-testid="provider-auth-status">
-            {t(statusTranslationKey(state.status), { provider: providerLabel })}
+            {t(
+              awaitingAccountType
+                ? 'provider_auth.status.select_account_type'
+                : statusTranslationKey(state.status),
+              { provider: providerLabel },
+            )}
           </div>
 
-          {!isTerminal && (safeQrPng || qrSvg) && (
+          {awaitingAccountType && (
+            <div class="provider-auth-account-types" data-testid="provider-auth-account-types">
+              <button
+                type="button"
+                class="provider-auth-account-type-btn"
+                data-testid="provider-auth-account-personal"
+                onClick={() => onSelectAccountType?.(
+                  state.agentId,
+                  TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+                  state.sessionName,
+                )}
+              >
+                <span class="provider-auth-account-type-label">{t('provider_auth.account_type.personal_label')}</span>
+                <span class="provider-auth-account-type-hint">{t('provider_auth.account_type.personal_hint')}</span>
+              </button>
+              <button
+                type="button"
+                class="provider-auth-account-type-btn"
+                data-testid="provider-auth-account-enterprise"
+                onClick={() => onSelectAccountType?.(
+                  state.agentId,
+                  TRAE_AUTH_ACCOUNT_TYPES.ENTERPRISE,
+                  state.sessionName,
+                )}
+              >
+                <span class="provider-auth-account-type-label">{t('provider_auth.account_type.enterprise_label')}</span>
+                <span class="provider-auth-account-type-hint">{t('provider_auth.account_type.enterprise_hint')}</span>
+              </button>
+            </div>
+          )}
+
+          {!isTerminal && !awaitingAccountType && (safeQrPng || qrSvg) && (
             <div class="provider-auth-qr-box" data-testid="provider-auth-qr-box">
               {safeQrPng ? (
                 <img
@@ -132,7 +177,7 @@ export function ProviderAuthModal({
             </div>
           )}
 
-          {!isTerminal && safeAuthUrl && (
+          {!isTerminal && !awaitingAccountType && safeAuthUrl && (
             <div class="provider-auth-link-row">
               <a
                 href={safeAuthUrl}
@@ -146,14 +191,14 @@ export function ProviderAuthModal({
             </div>
           )}
 
-          {!isTerminal && state.userCode && (
+          {!isTerminal && !awaitingAccountType && state.userCode && (
             <div class="provider-auth-user-code-box" data-testid="provider-auth-user-code">
               <span class="provider-auth-user-code-label">{t('provider_auth.user_code_label')}</span>
               <code class="provider-auth-user-code-value">{state.userCode}</code>
             </div>
           )}
 
-          {!isTerminal && state.needsCodeInput && (
+          {!isTerminal && !awaitingAccountType && state.needsCodeInput && (
             <form class="provider-auth-code-form" onSubmit={handleCodeSubmit} data-testid="provider-auth-code-form">
               <label class="provider-auth-code-label" for="provider-auth-code-input">
                 {t('provider_auth.code_input_label')}

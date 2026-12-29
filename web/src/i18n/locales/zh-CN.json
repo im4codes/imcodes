@@ -7178,7 +7178,14 @@
       "completing": "正在验证登录...",
       "succeeded": "已登录 {{provider}}。",
       "failed": "{{provider}} 登录失败。",
-      "cancelled": "已取消 {{provider}} 登录。"
+      "cancelled": "已取消 {{provider}} 登录。",
+      "select_account_type": "请选择要登录的 {{provider}} 账号类型。"
+    },
+    "account_type": {
+      "personal_label": "个人版",
+      "personal_hint": "trae.cn 个人账号登录",
+      "enterprise_label": "企业版",
+      "enterprise_hint": "企业 SSO 账号登录"
     }
   },
   "initial_setup": {

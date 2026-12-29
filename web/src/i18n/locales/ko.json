@@ -7178,7 +7178,14 @@
       "completing": "로그인 확인 중...",
       "succeeded": "{{provider}}에 로그인되었습니다.",
       "failed": "{{provider}} 로그인에 실패했습니다.",
-      "cancelled": "{{provider}} 로그인이 취소되었습니다."
+      "cancelled": "{{provider}} 로그인이 취소되었습니다.",
+      "select_account_type": "계속하려면 {{provider}} 계정 유형을 선택하세요."
+    },
+    "account_type": {
+      "personal_label": "개인용",
+      "personal_hint": "trae.cn 개인 계정 로그인",
+      "enterprise_label": "기업용",
+      "enterprise_hint": "기업 SSO 로그인"
     }
   },
   "initial_setup": {

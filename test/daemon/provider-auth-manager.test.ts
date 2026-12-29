@@ -14,9 +14,11 @@ import {
   PROVIDER_AUTH_STATUS,
   QODER_CLI_AUTH_PROVIDER_ID,
   validateProviderAuthCancelMessage,
+  validateProviderAuthStartMessage,
+  validateProviderAuthStateMessage,
   type ProviderAuthStateMessage,
 } from '../../shared/provider-auth.js';
-import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import { TRAE_AUTH_ACCOUNT_TYPES, TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
 import { prepareSpawnCommand, type ResolvedExecutable } from '../../src/agent/transport-paths.js';
 import { PROVIDER_ERROR_CODES } from '../../src/agent/transport-provider.js';
 import {
@@ -294,10 +296,27 @@ describe('ProviderAuthManager', () => {
       onAuthSucceeded: () => {},
     });
 
-    // 1. TRAE CLI routed cleanly through cmd.exe /d /s /c with windowsVerbatimArguments + hidden window
-    const traeStart = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: TRAE_CLI_PROVIDER_ID });
+    // 1. TRAE CLI waits for accountType selection, then routes cleanly through cmd.exe /d /s /c with --personal
+    const traeWaiting = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: TRAE_CLI_PROVIDER_ID });
+    expect(spawnCalls).toHaveLength(0);
+    await vi.waitFor(() => {
+      expect(emitted.some((m) => (
+        m.agentId === TRAE_CLI_PROVIDER_ID
+        && m.status === PROVIDER_AUTH_STATUS.AWAITING_USER
+        && m.needsAccountType === true
+      ))).toBe(true);
+    });
+    const traeStart = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+    });
+    expect(traeStart?.flowId).toBe(traeWaiting?.flowId);
+    expect(traeStart?.accountType).toBe(TRAE_AUTH_ACCOUNT_TYPES.PERSONAL);
+    expect(traeStart?.needsAccountType).toBeUndefined();
     expect(spawnCalls[0].cmd).toBe('C:\\Windows\\System32\\cmd.exe');
     expect(spawnCalls[0].args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(spawnCalls[0].args.join(' ')).toContain('--personal');
     expect(spawnCalls[0].opts.windowsHide).toBe(true);
     expect(spawnCalls[0].opts.shell).toBe(false);
     expect(spawnCalls[0].opts.detached).toBe(false);
@@ -316,14 +335,14 @@ describe('ProviderAuthManager', () => {
 
     expect(manager.submitCode({
       type: PROVIDER_AUTH_MSG.SUBMIT_CODE,
-      flowId: traeStart.flowId,
+      flowId: traeStart!.flowId,
       input: 'https://localhost:12345/callback?code=secret_code',
     })).toBe(true);
     expect(traeChild.stdinChunks).toEqual(['https://localhost:12345/callback?code=secret_code\n']);
     expect(emitted.some((m) => m.status === PROVIDER_AUTH_STATUS.COMPLETING)).toBe(true);
 
     traeChild.finish(0);
-    const traeDone = await manager.waitForFlow(traeStart.flowId);
+    const traeDone = await manager.waitForFlow(traeStart!.flowId);
     expect(traeDone?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
 
     // 2. Qoder CLI runs direct .exe without cmd.exe wrapper
@@ -375,11 +394,19 @@ describe('ProviderAuthManager', () => {
     expect(manager.maybeStartAutoAuth(TRAE_CLI_PROVIDER_ID, { code: PROVIDER_ERROR_CODES.RATE_LIMITED })).toBeNull();
     expect(children).toHaveLength(0);
 
-    // Rapid repeated AUTH_FAILED only starts one active flow
+    // Rapid repeated AUTH_FAILED only starts one active flow (waiting for account type until user picks one)
     const first = manager.maybeStartAutoAuth(TRAE_CLI_PROVIDER_ID, { code: PROVIDER_ERROR_CODES.AUTH_FAILED }, 'deck_s1');
     const second = manager.maybeStartAutoAuth(TRAE_CLI_PROVIDER_ID, { code: PROVIDER_ERROR_CODES.AUTH_FAILED }, 'deck_s1');
     expect(first?.flowId).toBeTruthy();
     expect(second?.flowId).toBe(first?.flowId);
+    expect(children).toHaveLength(0);
+    // Picking accountType spawns exactly one child on the same flowId.
+    const launched = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+    });
+    expect(launched?.flowId).toBe(first?.flowId);
     expect(children).toHaveLength(1);
 
     // Cancel invokes killProcessTree with ownsProcessGroup=true on POSIX and activates cooldown
@@ -391,11 +418,16 @@ describe('ProviderAuthManager', () => {
     nowMs += 5_000;
     expect(manager.maybeStartAutoAuth(TRAE_CLI_PROVIDER_ID, { code: PROVIDER_ERROR_CODES.AUTH_FAILED })).toBeNull();
 
-    // Past cooldown -> allowed, and timeout kills child tree cleanly
+    // Past cooldown -> allowed, and timeout after launch kills child tree cleanly
     nowMs += 6_000;
     const third = manager.maybeStartAutoAuth(TRAE_CLI_PROVIDER_ID, { code: PROVIDER_ERROR_CODES.AUTH_FAILED });
     expect(third?.flowId).toBeTruthy();
     expect(third?.flowId).not.toBe(first?.flowId);
+    manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+    });
     const timedOut = await manager.waitForFlow(third!.flowId);
     expect(timedOut?.status).toBe(PROVIDER_AUTH_STATUS.FAILED);
     expect(timedOut?.error).toContain('timed out');
@@ -455,10 +487,135 @@ describe('ProviderAuthManager', () => {
 
     expect(await manager.cancelAuth({
       type: PROVIDER_AUTH_MSG.CANCEL,
-      flowId: started.flowId,
+      flowId: started!.flowId,
       agentId: TRAE_CLI_PROVIDER_ID,
     })).toBe(true);
     expect(emitted.at(-1)?.status).toBe(PROVIDER_AUTH_STATUS.CANCELLED);
+    expect(emitted.at(-1)?.needsAccountType).toBeUndefined();
+  });
+
+  it('handles TRAE account-type picker (auto -> personal/enterprise), traecli 0.226.0 stderr prompt, legacy unknown-flag fallback, timeout, and validator sanitization', async () => {
+    // Validator sanitization: strip invalid/injected/non-TRAE accountType & needsAccountType
+    expect(validateProviderAuthStartMessage({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: 'personal',
+    })?.accountType).toBe(TRAE_AUTH_ACCOUNT_TYPES.PERSONAL);
+    expect(validateProviderAuthStartMessage({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: 'enterprise',
+    })?.accountType).toBe(TRAE_AUTH_ACCOUNT_TYPES.ENTERPRISE);
+    for (const bad of ['--foo', 'personal; calc', 123, null]) {
+      expect(validateProviderAuthStartMessage({
+        type: PROVIDER_AUTH_MSG.START,
+        agentId: TRAE_CLI_PROVIDER_ID,
+        accountType: bad,
+      })?.accountType).toBeUndefined();
+    }
+    expect(validateProviderAuthStartMessage({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: CODEBUDDY_PROVIDER_IDS.CHINA,
+      accountType: 'personal',
+    })?.accountType).toBeUndefined();
+    expect(validateProviderAuthStateMessage({
+      type: PROVIDER_AUTH_MSG.STATE,
+      flowId: 'flow_1',
+      agentId: CODEBUDDY_PROVIDER_IDS.CHINA,
+      status: PROVIDER_AUTH_STATUS.AWAITING_USER,
+      needsAccountType: true,
+      accountType: 'personal',
+      updatedAt: 1,
+    })).not.toHaveProperty('needsAccountType');
+    expect(validateProviderAuthStateMessage({
+      type: PROVIDER_AUTH_MSG.STATE,
+      flowId: 'flow_1',
+      agentId: TRAE_CLI_PROVIDER_ID,
+      status: PROVIDER_AUTH_STATUS.AWAITING_USER,
+      needsAccountType: true,
+      accountType: 'personal',
+      updatedAt: 1,
+    })).toMatchObject({ needsAccountType: true, accountType: 'personal' });
+
+    const spawnArgs: string[][] = [];
+    const children: FakeChildProcess[] = [];
+    const emitted: ProviderAuthStateMessage[] = [];
+    const manager = new ProviderAuthManager({
+      platform: 'linux',
+      resolveBinary: () => '/usr/bin/traecli',
+      prepareCommand: (bin, args) => ({ command: bin, args: [...args] }),
+      spawnProcess: (_bin, args) => {
+        spawnArgs.push([...args]);
+        const child = new FakeChildProcess();
+        children.push(child);
+        return child;
+      },
+      sendState: (msg) => emitted.push(msg),
+      onAuthSucceeded: () => {},
+      flowTimeoutMs: 120,
+      autoCooldownMs: 60_000,
+    });
+
+    // 1. Auto-triggered TRAE auth enters needsAccountType with 0 spawns; manual selection transitions immediately despite auto-cooldown.
+    const autoWait = manager.maybeStartAutoAuth(TRAE_CLI_PROVIDER_ID, { code: PROVIDER_ERROR_CODES.AUTH_FAILED }, 'deck_t_brain');
+    expect(spawnArgs).toHaveLength(0);
+    await vi.waitFor(() => {
+      expect(emitted.some((m) => m.flowId === autoWait?.flowId && m.needsAccountType === true)).toBe(true);
+    });
+    const personalStart = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      trigger: 'manual',
+      accountType: TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+    });
+    expect(personalStart?.flowId).toBe(autoWait?.flowId);
+    expect(personalStart?.needsAccountType).toBeUndefined();
+    expect(personalStart?.accountType).toBe(TRAE_AUTH_ACCOUNT_TYPES.PERSONAL);
+    expect(spawnArgs[0]).toEqual(['login', '--personal']);
+
+    // Exact traecli 0.226.0 stderr prompt triggers authUrl + needsCodeInput without needsAccountType.
+    children[0]!.stderr.write(
+      'Opening personal sign-in in your browser. If your browser did not open, visit:\n'
+      + 'https://www.trae.cn/authorization?state=s1&auth_type=code\n'
+      + 'After authenticating, copy the code displayed in the browser and paste it below. If typing manually, press Enter to verify.\n',
+    );
+    await vi.waitFor(() => {
+      expect(emitted.some((m) => (
+        m.flowId === personalStart?.flowId
+        && m.status === PROVIDER_AUTH_STATUS.AWAITING_USER
+        && m.authUrl === 'https://www.trae.cn/authorization?state=s1&auth_type=code'
+        && m.needsCodeInput === true
+        && m.needsAccountType === undefined
+        && m.accountType === TRAE_AUTH_ACCOUNT_TYPES.PERSONAL
+      ))).toBe(true);
+    });
+    expect(manager.submitCode({ type: PROVIDER_AUTH_MSG.SUBMIT_CODE, flowId: personalStart!.flowId, input: 'code123' })).toBe(true);
+    expect(children[0]!.stdinChunks).toEqual(['code123\n']);
+    children[0]!.finish(0);
+    expect((await manager.waitForFlow(personalStart!.flowId))?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
+
+    // 2. Enterprise edition launches ['login', '--enterprise'], and legacy unknown-flag error before URL retries once with ['login'].
+    const entStart = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: TRAE_AUTH_ACCOUNT_TYPES.ENTERPRISE,
+    });
+    expect(spawnArgs[1]).toEqual(['login', '--enterprise']);
+    children[1]!.stderr.write('error: unknown flag: --enterprise\n');
+    children[1]!.finish(2);
+    await vi.waitFor(() => expect(spawnArgs).toHaveLength(3));
+    expect(spawnArgs[2]).toEqual(['login']);
+    children[2]!.stderr.write('error: unknown flag: --enterprise\n');
+    children[2]!.finish(2);
+    expect((await manager.waitForFlow(entStart!.flowId))?.status).toBe(PROVIDER_AUTH_STATUS.FAILED);
+    expect(spawnArgs).toHaveLength(3); // single-shot fallback only; never loops.
+
+    // 3. Timeout while awaiting account type settles FAILED cleanly with no child spawned.
+    const timedWait = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: TRAE_CLI_PROVIDER_ID });
+    const timedDone = await manager.waitForFlow(timedWait!.flowId);
+    expect(timedDone?.status).toBe(PROVIDER_AUTH_STATUS.FAILED);
+    expect(timedDone?.needsAccountType).toBeUndefined();
+    expect(spawnArgs).toHaveLength(3);
   });
 
   it('extracts Qoder device userCode, strips userCode on terminal state, awaits onAuthSucceeded before SUCCEEDED, and re-emits snapshot on manual reopen', async () => {
@@ -548,18 +705,26 @@ describe('ProviderAuthManager', () => {
       onAuthSucceeded: () => {},
     });
 
-    const first = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: TRAE_CLI_PROVIDER_ID });
+    const first = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: TRAE_AUTH_ACCOUNT_TYPES.PERSONAL,
+    });
     expect(spawnCalls[0].cmd).toBe('C:\\Windows\\System32\\cmd.exe');
     expect(spawnCalls[0].opts.detached).toBe(false);
     expect(spawnCalls[0].opts.windowsHide).toBe(true);
     expect(spawnCalls[0].opts.shell).toBe(false);
     expect(spawnCalls[0].opts.windowsVerbatimArguments).toBe(true);
 
-    expect(await manager.cancelAuth({ type: PROVIDER_AUTH_MSG.CANCEL, flowId: first.flowId })).toBe(true);
+    expect(await manager.cancelAuth({ type: PROVIDER_AUTH_MSG.CANCEL, flowId: first!.flowId })).toBe(true);
     expect(killCalls).toEqual([{ ownsProcessGroup: false }]);
 
-    const second = manager.startAuth({ type: PROVIDER_AUTH_MSG.START, agentId: TRAE_CLI_PROVIDER_ID });
-    const timedOut = await manager.waitForFlow(second.flowId);
+    const second = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: TRAE_CLI_PROVIDER_ID,
+      accountType: TRAE_AUTH_ACCOUNT_TYPES.ENTERPRISE,
+    });
+    const timedOut = await manager.waitForFlow(second!.flowId);
     expect(timedOut?.status).toBe(PROVIDER_AUTH_STATUS.FAILED);
     expect(killCalls).toEqual([{ ownsProcessGroup: false }, { ownsProcessGroup: false }]);
   });

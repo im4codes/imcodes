@@ -7178,7 +7178,14 @@
       "completing": "Проверка входа...",
       "succeeded": "Выполнен вход в {{provider}}.",
       "failed": "Ошибка входа в {{provider}}.",
-      "cancelled": "Вход в {{provider}} отменён."
+      "cancelled": "Вход в {{provider}} отменён.",
+      "select_account_type": "Выберите тип аккаунта {{provider}} для входа."
+    },
+    "account_type": {
+      "personal_label": "Личный аккаунт",
+      "personal_hint": "Вход в личный аккаунт trae.cn",
+      "enterprise_label": "Корпоративный аккаунт",
+      "enterprise_hint": "Вход через корпоративный SSO"
     }
   },
   "initial_setup": {

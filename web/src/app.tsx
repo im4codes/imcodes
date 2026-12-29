@@ -31523,6 +31523,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onSubmitCode={(flowId, input) => {
             getCurrentBoundWs()?.submitProviderAuthCode(flowId, input);
           }}
+          onSelectAccountType={(agentId, accountType, sessionName) => {
+            getCurrentBoundWs()?.startProviderAuth(agentId, sessionName, 'manual', accountType);
+          }}
           onCancel={(flowId, agentId) => {
             dismissedProviderAuthFlowIdsRef.current.add(flowId);
             getCurrentBoundWs()?.cancelProviderAuth({ flowId, agentId });

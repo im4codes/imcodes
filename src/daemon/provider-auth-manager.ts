@@ -33,7 +33,12 @@ import {
   type ProviderAuthStatus,
   type ProviderAuthSubmitCodeMessage,
 } from '../../shared/provider-auth.js';
-import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import {
+  TRAE_AUTH_ACCOUNT_TYPES,
+  TRAE_CLI_PROVIDER_ID,
+  isTraeAuthAccountType,
+  type TraeAuthAccountType,
+} from '../../shared/trae-cli.js';
 import { resolveCodeBuddyBinaryPath } from '../agent/providers/codebuddy.js';
 import { resolveDoubaoCliBinaryPath } from '../agent/providers/doubao-cli.js';
 import { resolveTraeCliBinaryPath } from '../agent/providers/trae-cli.js';
@@ -60,7 +65,8 @@ const ANSI_CSI_OSC_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|
 const URL_IN_TEXT_RE = /https:\/\/[^\s<>"'`)\]]+/gi;
 const QUOTED_PNG_PATH_RE = /["']((?:[A-Za-z]:\\|\/)[^"'\r\n]+\.png)["']/gi;
 const BARE_PNG_PATH_RE = /((?:[A-Za-z]:\\|\/)[^\s"'<>|?*\r\n]+\.png)\b/gi;
-const CODE_PROMPT_RE = /paste\s+authorization\s+code|callback\s+url|verification\s+code|enter\s+(?:the\s+)?code/i;
+const CODE_PROMPT_RE = /paste\s+authorization\s+code|callback\s+url|verification\s+code|enter\s+(?:the\s+)?code|copy\s+the\s+code|paste\s+it\s+below/i;
+const UNKNOWN_FLAG_RE = /unknown\s+(?:flag|option)|unrecognized\s+(?:argument|option)|unexpected\s+argument/i;
 
 export interface ProviderAuthSpawnChild {
   pid?: number;
@@ -105,6 +111,7 @@ interface ActiveAuthFlow {
   flowId: string;
   agentId: AutoLoginCapableAgentType;
   trigger: 'auto' | 'manual';
+  accountType?: TraeAuthAccountType;
   sessionName?: string;
   state: ProviderAuthStateMessage;
   child: ProviderAuthSpawnChild | null;
@@ -380,8 +387,40 @@ export class ProviderAuthManager {
   }
 
   startAuth(msg: ProviderAuthStartMessage): ProviderAuthStateMessage | null {
+    const requestedAccountType = msg.agentId === TRAE_CLI_PROVIDER_ID && isTraeAuthAccountType(msg.accountType)
+      ? msg.accountType
+      : undefined;
     const existing = this.activeFlows.get(msg.agentId);
     if (existing) {
+      if (
+        msg.agentId === TRAE_CLI_PROVIDER_ID
+        && msg.trigger !== 'auto'
+        && existing.state.needsAccountType === true
+        && !existing.child
+        && !existing.settled
+        && !existing.cancelled
+        && !existing.terminating
+        && requestedAccountType !== undefined
+      ) {
+        existing.accountType = requestedAccountType;
+        existing.trigger = 'manual';
+        if (msg.sessionName) existing.sessionName = msg.sessionName;
+        if (existing.timer) clearTimeout(existing.timer);
+        existing.timer = setTimeout(() => {
+          if (existing.settled) return;
+          void this.terminateFlow(existing, PROVIDER_AUTH_STATUS.FAILED, {
+            error: 'Authentication timed out',
+          });
+        }, this.flowTimeoutMs);
+        existing.timer.unref?.();
+        const nextState = this.updateFlowState(existing, PROVIDER_AUTH_STATUS.STARTING, {
+          accountType: requestedAccountType,
+          needsAccountType: undefined,
+          needsCodeInput: undefined,
+        });
+        void this.runTraeFlow(existing);
+        return nextState;
+      }
       if (msg.trigger !== 'auto') {
         if (msg.sessionName) {
           existing.sessionName = msg.sessionName;
@@ -410,6 +449,7 @@ export class ProviderAuthManager {
       flowId,
       agentId: msg.agentId,
       status: PROVIDER_AUTH_STATUS.STARTING,
+      ...(requestedAccountType !== undefined ? { accountType: requestedAccountType } : {}),
       ...(msg.sessionName ? { sessionName: msg.sessionName } : {}),
       updatedAt: this.now(),
     };
@@ -418,6 +458,7 @@ export class ProviderAuthManager {
       flowId,
       agentId: msg.agentId,
       trigger: msg.trigger === 'auto' ? 'auto' : 'manual',
+      ...(requestedAccountType !== undefined ? { accountType: requestedAccountType } : {}),
       sessionName: msg.sessionName,
       state: initialState,
       child: null,
@@ -497,14 +538,20 @@ export class ProviderAuthManager {
       ...(flow.state.qrImageDataUrl ? { qrImageDataUrl: flow.state.qrImageDataUrl } : {}),
       ...(flow.state.userCode ? { userCode: flow.state.userCode } : {}),
       ...(flow.state.needsCodeInput !== undefined ? { needsCodeInput: flow.state.needsCodeInput } : {}),
+      ...(flow.state.needsAccountType !== undefined ? { needsAccountType: flow.state.needsAccountType } : {}),
+      ...(flow.state.accountType !== undefined ? { accountType: flow.state.accountType } : {}),
       ...(flow.sessionName ? { sessionName: flow.sessionName } : {}),
       ...patch,
       updatedAt: this.now(),
     };
+    if (next.needsAccountType !== true) {
+      delete next.needsAccountType;
+    }
     if (isTerminalProviderAuthStatus(status)) {
       delete next.qrImageDataUrl;
       delete next.authUrl;
       delete next.needsCodeInput;
+      delete next.needsAccountType;
       delete next.userCode;
     }
     flow.state = next;
@@ -831,35 +878,66 @@ export class ProviderAuthManager {
   }
 
   private async runTraeFlow(flow: ActiveAuthFlow): Promise<void> {
+    if (!flow.accountType) {
+      this.updateFlowState(flow, PROVIDER_AUTH_STATUS.AWAITING_USER, {
+        needsAccountType: true,
+      });
+      return;
+    }
+
     const binaryPath = this.resolveBinary(TRAE_CLI_PROVIDER_ID);
-    const child = this.spawnPrepared(binaryPath, ['login']);
-    flow.child = child;
-    flow.canAcceptCode = true;
-    flow.sendCode = (input: string) => {
-      if (!child.stdin || flow.settled || flow.cancelled) return;
-      child.stdin.write(`${input.trim()}\n`);
+    const accountFlag = flow.accountType === TRAE_AUTH_ACCOUNT_TYPES.ENTERPRISE
+      ? '--enterprise'
+      : '--personal';
+
+    const runAttempt = async (args: readonly string[], allowLegacyFallback: boolean): Promise<boolean> => {
+      const child = this.spawnPrepared(binaryPath, args);
+      flow.child = child;
+      flow.canAcceptCode = true;
+      flow.sendCode = (input: string) => {
+        if (!child.stdin || flow.settled || flow.cancelled) return;
+        child.stdin.write(`${input.trim()}\n`);
+      };
+
+      let combinedTail = '';
+      let sawAuthUrl = false;
+      const handleOutputChunk = (rawChunk: Buffer | string) => {
+        combinedTail = `${combinedTail}${String(rawChunk)}`.slice(-8192);
+        if (flow.settled || flow.cancelled) return;
+        const cleaned = stripAnsiAndNormalizeLineEndings(combinedTail);
+        const urls = extractSafeHttpsUrls(cleaned);
+        const authUrl = urls[urls.length - 1];
+        if (authUrl) sawAuthUrl = true;
+        const promptSeen = CODE_PROMPT_RE.test(cleaned);
+        if ((authUrl && authUrl !== flow.state.authUrl) || (promptSeen && !flow.state.needsCodeInput)) {
+          this.updateFlowState(flow, PROVIDER_AUTH_STATUS.AWAITING_USER, {
+            ...(authUrl ? { authUrl } : {}),
+            needsCodeInput: true,
+            needsAccountType: undefined,
+            accountType: flow.accountType,
+          });
+        }
+      };
+
+      child.stdout?.on('data', handleOutputChunk);
+      child.stderr?.on('data', handleOutputChunk);
+
+      return this.awaitCliLoginExit(
+        flow,
+        child,
+        () => combinedTail,
+        'TRAE login failed',
+        undefined,
+        allowLegacyFallback
+          ? (code) => code !== 0 && code !== null && !sawAuthUrl && UNKNOWN_FLAG_RE.test(combinedTail)
+          : undefined,
+      );
     };
 
-    let combinedTail = '';
-    const handleOutputChunk = (rawChunk: Buffer | string) => {
-      combinedTail = `${combinedTail}${String(rawChunk)}`.slice(-8192);
-      if (flow.settled || flow.cancelled) return;
-      const cleaned = stripAnsiAndNormalizeLineEndings(combinedTail);
-      const urls = extractSafeHttpsUrls(cleaned);
-      const authUrl = urls[urls.length - 1];
-      const promptSeen = CODE_PROMPT_RE.test(cleaned);
-      if ((authUrl && authUrl !== flow.state.authUrl) || (promptSeen && !flow.state.needsCodeInput)) {
-        this.updateFlowState(flow, PROVIDER_AUTH_STATUS.AWAITING_USER, {
-          ...(authUrl ? { authUrl } : {}),
-          needsCodeInput: true,
-        });
-      }
-    };
-
-    child.stdout?.on('data', handleOutputChunk);
-    child.stderr?.on('data', handleOutputChunk);
-
-    await this.awaitCliLoginExit(flow, child, () => combinedTail, 'TRAE login failed');
+    const retryLegacy = await runAttempt(['login', accountFlag], true);
+    if (retryLegacy && !flow.settled && !flow.cancelled && !flow.terminating) {
+      await runAttempt(['login'], false);
+    }
   }
 
   private async runQoderFlow(flow: ActiveAuthFlow): Promise<void> {
@@ -908,8 +986,9 @@ export class ProviderAuthManager {
     getTail: () => string,
     defaultError: string,
     beforeSettle?: Promise<void>,
-  ): Promise<void> {
-    await new Promise<void>((resolve) => {
+    shouldRetry?: (code: number | null) => boolean,
+  ): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
       let finished = false;
       const finishError = (err: unknown) => {
         if (finished) return;
@@ -921,7 +1000,7 @@ export class ProviderAuthManager {
               error: sanitizeAuthErrorMessage(err),
             });
           }
-          resolve();
+          resolve(false);
         })();
       };
 
@@ -936,18 +1015,23 @@ export class ProviderAuthManager {
         void (async () => {
           if (beforeSettle) await beforeSettle.catch(() => {});
           if (flow.settled || flow.cancelled || flow.terminating) {
-            resolve();
+            resolve(false);
             return;
           }
           if (code === 0) {
             await this.settleFlow(flow, PROVIDER_AUTH_STATUS.SUCCEEDED);
-          } else {
-            const tail = stripAnsiAndNormalizeLineEndings(getTail()).trim();
-            await this.settleFlow(flow, PROVIDER_AUTH_STATUS.FAILED, {
-              error: sanitizeAuthErrorMessage(tail || `${defaultError} (exit ${String(code ?? 'null')})`),
-            });
+            resolve(false);
+            return;
           }
-          resolve();
+          if (shouldRetry?.(code)) {
+            resolve(true);
+            return;
+          }
+          const tail = stripAnsiAndNormalizeLineEndings(getTail()).trim();
+          await this.settleFlow(flow, PROVIDER_AUTH_STATUS.FAILED, {
+            error: sanitizeAuthErrorMessage(tail || `${defaultError} (exit ${String(code ?? 'null')})`),
+          });
+          resolve(false);
         })();
       });
     });

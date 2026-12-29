@@ -1444,3 +1444,16 @@ html[data-theme="light"] .supervision-task-console-status.status-pushed {
   border-color: rgba(22, 163, 74, 0.34);
 }
 
+html[data-theme="light"] .provider-auth-account-type-btn {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+html[data-theme="light"] .provider-auth-account-type-btn:hover {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.44);
+}
+html[data-theme="light"] .provider-auth-account-type-hint {
+  color: var(--light-text-muted);
+}
+

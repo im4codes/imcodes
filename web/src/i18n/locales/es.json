@@ -7178,7 +7178,14 @@
       "completing": "Verificando inicio de sesión...",
       "succeeded": "Sesión iniciada en {{provider}}.",
       "failed": "Error al iniciar sesión en {{provider}}.",
-      "cancelled": "Inicio de sesión en {{provider}} cancelado."
+      "cancelled": "Inicio de sesión en {{provider}} cancelado.",
+      "select_account_type": "Elige tu tipo de cuenta de {{provider}} para continuar."
+    },
+    "account_type": {
+      "personal_label": "Cuenta personal",
+      "personal_hint": "Inicio de sesión personal en trae.cn",
+      "enterprise_label": "Cuenta empresarial",
+      "enterprise_hint": "Inicio de sesión SSO empresarial"
     }
   },
   "initial_setup": {

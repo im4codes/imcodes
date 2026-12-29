@@ -241,4 +241,69 @@ describe('WsBridge: provider.auth owner-only relay', () => {
       originalType: PROVIDER_AUTH_MSG.START,
     });
   });
+
+  it('forwards validated TRAE accountType/needsAccountType and strips invalid or non-TRAE values', async () => {
+    const bridge = WsBridge.get(serverId);
+    const db = makeOwnerDb('full');
+    const daemon = new MockWs();
+    const ownerBrowser = new MockWs();
+
+    bridge.handleDaemonConnection(daemon as never, db, {} as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'tok' }));
+    await flushAsync();
+    bridge.handleBrowserConnection(ownerBrowser as never, 'owner-1', db);
+    await flushAsync();
+
+    ownerBrowser.emit('message', JSON.stringify({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: 'trae-cli',
+      accountType: 'personal',
+    }));
+    ownerBrowser.emit('message', JSON.stringify({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: 'trae-cli',
+      accountType: 'personal; calc',
+    }));
+    ownerBrowser.emit('message', JSON.stringify({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: 'codebuddy-cn',
+      accountType: 'enterprise',
+    }));
+    await flushAsync();
+
+    const startMsgs = daemon.sentJson.filter((m) => m.type === PROVIDER_AUTH_MSG.START);
+    expect(startMsgs).toEqual([
+      { type: PROVIDER_AUTH_MSG.START, agentId: 'trae-cli', accountType: 'personal' },
+      { type: PROVIDER_AUTH_MSG.START, agentId: 'trae-cli' },
+      { type: PROVIDER_AUTH_MSG.START, agentId: 'codebuddy-cn' },
+    ]);
+
+    daemon.emit('message', JSON.stringify({
+      type: PROVIDER_AUTH_MSG.STATE,
+      flowId: 'flow_trae_pick',
+      agentId: 'trae-cli',
+      status: PROVIDER_AUTH_STATUS.AWAITING_USER,
+      needsAccountType: true,
+      updatedAt: 1_700_000_000_100,
+    }));
+    daemon.emit('message', JSON.stringify({
+      type: PROVIDER_AUTH_MSG.STATE,
+      flowId: 'flow_cb_strip',
+      agentId: 'codebuddy-cn',
+      status: PROVIDER_AUTH_STATUS.AWAITING_USER,
+      needsAccountType: true,
+      accountType: 'personal',
+      updatedAt: 1_700_000_000_200,
+    }));
+    await flushAsync();
+
+    expect(ownerBrowser.sentJson.find((m) => m.flowId === 'flow_trae_pick')).toMatchObject({
+      agentId: 'trae-cli',
+      needsAccountType: true,
+    });
+    const cbState = ownerBrowser.sentJson.find((m) => m.flowId === 'flow_cb_strip');
+    expect(cbState).toBeTruthy();
+    expect(cbState).not.toHaveProperty('needsAccountType');
+    expect(cbState).not.toHaveProperty('accountType');
+  });
 });

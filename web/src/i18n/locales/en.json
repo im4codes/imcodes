@@ -7178,7 +7178,14 @@
       "completing": "Verifying sign-in...",
       "succeeded": "Signed in to {{provider}}.",
       "failed": "{{provider}} sign-in failed.",
-      "cancelled": "{{provider}} sign-in cancelled."
+      "cancelled": "{{provider}} sign-in cancelled.",
+      "select_account_type": "Choose your {{provider}} account type to continue."
+    },
+    "account_type": {
+      "personal_label": "Personal Account",
+      "personal_hint": "trae.cn personal sign-in",
+      "enterprise_label": "Enterprise Account",
+      "enterprise_hint": "Enterprise SSO sign-in"
     }
   },
   "initial_setup": {
