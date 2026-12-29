@@ -4,6 +4,8 @@ import {
   TASK_PAIR_BRAIN_MCP_ONLY_RULE,
   TASK_PAIR_ECONOMY_POOL_RULE,
   TASK_PAIR_ECONOMY_POOL_SHORT_RULE,
+  TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE,
+  TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY,
   TASK_PAIR_NEEDS_DECISION_RULE,
   TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
   TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE,
@@ -416,18 +418,33 @@ describe('task-pair marker grammar', () => {
     expect(body).toContain('what changed, the worktree path and HEAD or file paths, and your validation result');
   });
 
-  it('defaults non-code and office tasks to single-executor auditor="none" + Brain acceptance unless strict verification is needed', () => {
+  it('requires independent single-pair audit for important/formal docs & data, defaults only routine lightweight non-code tasks to auditor="none", and bans splitting into two auditor="none" tasks', () => {
     const body = buildTaskPairMarkerContract();
     const policy = body.slice(body.indexOf('Automatic pairing policy:'));
-    expect(policy).toContain('Non-code / non-development tasks');
-    expect(policy).toContain('spreadsheets/tables');
+    expect(policy).toContain('Non-code / non-development tasks split into two tiers:');
+    expect(policy).toContain('Important or formal deliverables MUST use a single independent `executor + auditor` task pair');
+    expect(policy).toContain('Brain must not bypass a task pair by authoring and publishing them alone');
+    expect(policy).toContain('PPT decks/public copy');
+    expect(policy).toContain('compliance/security/contract review materials');
+    expect(policy).toContain('critical financial/business/statistical data tables and reports');
+    expect(policy).toContain('Only routine, lightweight internal non-code tasks');
     expect(policy).toContain('default to single-executor (`auditor="none"`)');
     expect(policy).toContain('direct Brain acceptance (`pair_close action=done`)');
-    expect(policy).toContain('ONLY when strict independent verification is genuinely necessary');
-    expect(policy).toContain('or explicitly requested by the user');
+    expect(policy).toContain('Never split a single goal requiring execution plus audit (or dual-model review) into two parallel `auditor="none"` tasks');
     expect(policy).toContain('When audit mode is on, complex/cross-file/engineering tasks use an executor plus an independent auditor and heartbeat');
     expect(policy).toContain('when audit mode is off, still use `pair_create` for longer tasks with `auditor="none"` by default');
     expect(policy).toContain('Explicit user choices always win');
+
+    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('MUST use one executor+auditor pair');
+    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('never split into two auditor="none" tasks');
+    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('only routine lightweight internal non-code work defaults to auditor="none"');
+
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('Important or formal deliverables MUST use one independent executor + auditor pair');
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('PPT decks');
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('critical financial/business/statistical data tables and reports');
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('only simple tasks and routine lightweight internal non-code tasks');
+    expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('Never split a single task that needs execution plus audit (or dual-model review) into two parallel auditor="none" tasks');
+    expect(buildTaskPairMarkerContract({ nonDeveloperMode: true })).toContain(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY);
   });
 
   it('routes bounded low-risk routine tasks to economy pool when configured and audits via primary pool', () => {

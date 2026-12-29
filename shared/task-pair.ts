@@ -1278,17 +1278,23 @@ export const TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE: string =
   'Sub-session first & pin exclusion (Brain): When setting up pipelines, specialist roles, or related multi-step work, prefer sub-sessions under the current Brain (`pair_create` for tasks, or dedicated sub-sessions + `session_pin` for standing pipeline roles) instead of calling `session_create`. Call `session_create` ONLY when the work belongs to a completely unrelated project/domain AND needs its own Brain coordinating sub-sessions for complex tasks (or when the user explicitly asks for a new main session). Pinning a sub-session with `session_pin(target, pinned=true)` (or UI 📌) immediately removes it from automatic Task Pair / execution-pool dispatch while keeping normal `send_im_message`/`send_message`, quick-collab, and pipeline messaging intact; `session_pin(target, pinned=false)` returns it to the pool.';
 
 /**
- * Owner rule: non-code / non-development tasks (office work, spreadsheets,
- * documents, summaries, general research, routine ops) default to a single
- * executor (`auditor="none"`) with Brain direct acceptance (`pair_close action=done`)
- * unless strict independent verification is genuinely necessary or requested.
+ * Owner rule: important/formal non-code deliverables (important files, formal
+ * reports/proposals/business plans/PPT decks/public copy, compliance/security/
+ * contract materials, critical financial/business/statistical data) MUST use a
+ * single independent `executor + auditor` pair (never split into two
+ * `auditor="none"` tasks). Only routine, lightweight internal non-code tasks
+ * default to a single executor (`auditor="none"`) with Brain direct acceptance.
  */
 export const TASK_PAIR_NON_CODE_NO_AUDIT_RULE: string =
-  'Non-code / non-development tasks (office work, spreadsheets/tables, documents, slides, summaries, routine ops/research) default to single-executor (`auditor="none"`) with direct Brain acceptance (`pair_close action=done`). Enable an auditor for non-code work ONLY when strict independent verification is genuinely necessary (high-stakes accuracy, compliance, or security) or explicitly requested by the user.';
+  'Non-code / non-development tasks split into two tiers: '
+  + '(1) Important or formal deliverables MUST use a single independent `executor + auditor` task pair (never `auditor="none"`, and Brain must not bypass a task pair by authoring and publishing them alone) — this covers important files, formal external or executive reports/proposals/business plans/PPT decks/public copy, compliance/security/contract review materials, and critical financial/business/statistical data tables and reports. '
+  + '(2) Only routine, lightweight internal non-code tasks (simple drafts/notes, temporary summaries, everyday read-only lookups, and light routine ops) default to single-executor (`auditor="none"`) with direct Brain acceptance (`pair_close action=done`). '
+  + 'Always enable an independent auditor whenever the user explicitly requests one. '
+  + 'Never split a single goal requiring execution plus audit (or dual-model review) into two parallel `auditor="none"` tasks — combine it into one `executor + auditor` pair driven by `REWORK`/`PASS`.';
 
 /** Short form for MCP tool schema descriptions with a tight byte budget. */
 export const TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE: string =
-  'Non-code/non-development tasks (office/tables/docs/research) default to auditor="none" (single executor + Brain acceptance) unless strict verification is genuinely necessary or requested.';
+  'Important/formal docs, decks, reports, public copy, compliance/contract files & key financial/business/stats data MUST use one executor+auditor pair (never split into two auditor="none" tasks); only routine lightweight internal non-code work defaults to auditor="none".';
 
 /**
  * Routing rule: when an economy pool is configured (executionPoolsState="configured"),
@@ -3554,7 +3560,7 @@ export const TASK_PAIR_NON_DEVELOPER_POOL_AUTO_RULE: string =
   'Execution pool auto-handling (Non-Developer Mode): do NOT ask the user to configure an execution pool or pick executor/auditor models, and do NOT block waiting for execution-pool setup prompts. Call pair_create directly so the daemon automatically picks or provisions sub-sessions (configured pool -> same-family secondary tier -> Brain\'s own exact model fallback).';
 
 export const TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY: string =
-  'Automatic pairing policy (Non-Developer Mode): quick small tasks that finish right away are handled directly by Brain. Longer, multi-step, or parallel tasks default to `pair_create` regardless of whether audit mode is on or off (the audit toggle only controls whether auditing is enabled, never task dispatch). Simple tasks and routine non-code tasks (documents, tables, summaries, everyday ops) run as single-executor with auditor="none" (direct Brain acceptance). Configure an independent auditor (executor + auditor) ONLY for complex/high-difficulty, high-precision calculations, compliance/security, or cross-cutting tasks when audit mode is on (or when the user explicitly requests auditing). Explicit user choices always win. Never ask the user to select models, configure execution pools, or create sub-sessions manually: pair_create automatically selects or creates distinct sub-sessions via configured pool -> same-family secondary tier -> fallback to the Brain\'s exact own model up to the per-project cap ('
+  'Automatic pairing policy (Non-Developer Mode): quick small tasks that finish right away are handled directly by Brain. Longer, multi-step, or parallel tasks default to `pair_create` regardless of whether audit mode is on or off (the audit toggle only controls whether auditing is enabled, never task dispatch). Keep auditing proportional — only simple tasks and routine lightweight internal non-code tasks (simple drafts/notes, temporary summaries, everyday read-only lookups, light ops) run as single-executor with auditor="none" (direct Brain acceptance, no complex audit). Important or formal deliverables MUST use one independent executor + auditor pair when audit mode is on (or whenever the user explicitly requests auditing; never auditor="none", and Brain must not skip the pair to author and ship them alone): important files, formal external/executive reports, proposals, business plans, PPT decks, public copy, compliance/security/contract materials, critical financial/business/statistical data tables and reports, and complex/high-difficulty or large/cross-cutting engineering tasks. Never split a single task that needs execution plus audit (or dual-model review) into two parallel auditor="none" tasks — use one executor + auditor pair driven by REWORK/PASS. Explicit user choices always win. Never ask the user to select models, configure execution pools, or create sub-sessions manually: pair_create automatically selects or creates distinct sub-sessions via configured pool -> same-family secondary tier -> fallback to the Brain\'s exact own model up to the per-project cap ('
   + TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT
   + ').';
 

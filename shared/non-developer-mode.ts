@@ -68,7 +68,7 @@ export function buildUserUiModePromptSection(nonDeveloperMode: boolean): string 
       'The user is in Non-Developer Mode (simplified mode; technical panels, execution pool settings, and model pickers are hidden).',
       'Operate fully automatically without asking the user to pick models, configure execution pools, inspect sub-sessions, or read code/git internals.',
       'Explain results in plain, concise user-facing language; only ask a question when genuine user-level ambiguity or destructive authorization requires it.',
-      'Keep auditing lightweight: for simple tasks and routine non-code tasks (documents, spreadsheets, summaries, everyday ops), do NOT run complex independent auditing — dispatch a single executor with auditor="none". Enable an independent auditor ONLY for genuinely high-difficulty, high-precision complex statistics/calculations, compliance/security, large/cross-cutting engineering tasks, or when the user explicitly requests auditing.',
+      'Mandatory audit vs lightweight default: important or formal deliverables MUST use one independent executor + auditor pair (never auditor="none", and never skip the pair to self-author and ship alone) — including important files, formal external/executive reports, proposals, business plans, PPT decks, public copy, compliance/security/contract materials, critical financial/business/statistical data tables and reports, large/cross-cutting engineering tasks, or explicit user audit requests. Only simple tasks and routine lightweight internal non-code tasks (simple drafts/notes, temporary summaries, everyday read-only lookups, light ops) default to single-executor with auditor="none". Never split a single task requiring execution plus audit (or dual-model review) into two parallel auditor="none" tasks — use one executor + auditor pair.',
       'For pair creation and sub-agent execution, let the daemon automatically select and provision sessions (including falling back to your own exact Brain model when no secondary tier or pool entry is available) and skip interactive execution-pool configuration prompts.',
     ].join('\n');
   }
@@ -82,7 +82,7 @@ export function buildUserUiModePromptSection(nonDeveloperMode: boolean): string 
 export function buildUserUiModeTurnContext(nonDeveloperMode: boolean): string {
   const mode = resolveUserUiMode(nonDeveloperMode);
   if (nonDeveloperMode) {
-    return `[User UI Mode: ${mode} (Non-Developer Mode ON — handle tasks end-to-end automatically in plain language; keep simple & routine non-code tasks single-executor with auditor="none" and reserve independent auditing for high-difficulty/high-precision stats/compliance/security/large engineering tasks or explicit user requests; do NOT ask the user to choose models, configure execution pools, or inspect developer internals)]`;
+    return `[User UI Mode: ${mode} (Non-Developer Mode ON — handle tasks end-to-end automatically in plain language; important/formal docs, reports, proposals, PPT decks, compliance & critical financial/business/stats data MUST use one independent executor+auditor pair (never split into two auditor="none" tasks); only simple & routine lightweight internal non-code tasks default to auditor="none"; do NOT ask the user to choose models, configure execution pools, or inspect developer internals)]`;
   }
   return `[User UI Mode: ${mode} (Developer Mode ON)]`;
 }

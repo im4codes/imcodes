@@ -214,7 +214,11 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
       });
       expect(nonDevArtifact.sessionSystemText).toContain('Current User UI Mode: non_developer');
       expect(nonDevArtifact.sessionSystemText).toContain('auditor="none"');
-      expect(nonDevArtifact.sessionSystemText).toMatch(/high-difficulty.*complex statistics|compliance\/security/i);
+      expect(nonDevArtifact.sessionSystemText).toContain('important or formal deliverables MUST use one independent executor + auditor pair');
+      expect(nonDevArtifact.sessionSystemText).toContain('PPT decks');
+      expect(nonDevArtifact.sessionSystemText).toContain('critical financial/business/statistical data tables and reports');
+      expect(nonDevArtifact.sessionSystemText).toContain('Never split a single task requiring execution plus audit');
+      expect(nonDevArtifact.sessionSystemText).toMatch(/compliance\/security/i);
       expect(nonDevArtifact.sessionSystemText).toContain('falling back to your own exact Brain model');
       expect(nonDevArtifact.sessionSystemText).not.toContain('never the flagship');
       expect(nonDevArtifact.sessionSystemText).not.toContain('explicitly ask the user which executor');
@@ -306,6 +310,8 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     expect(sentPayloads[1]?.sessionSystemText).toContain('Current User UI Mode: non_developer');
     expect(sentPayloads[1]?.turnSystemText).toContain('non_developer');
     expect(sentPayloads[1]?.turnSystemText).toContain('auditor="none"');
+    expect(sentPayloads[1]?.turnSystemText).toContain('MUST use one independent executor+auditor pair');
+    expect(sentPayloads[1]?.turnSystemText).toContain('never split into two auditor="none" tasks');
     await runtime.kill();
   });
 
@@ -334,6 +340,9 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     const nonDevPool = await poolTools.execution_pool_get() as Record<string, unknown>;
     expect(nonDevPool.nonDeveloperMode).toBe(true);
     expect(nonDevPool.userUiMode).toBe(USER_UI_MODES.NON_DEVELOPER);
+    expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('MUST use one executor+auditor pair');
+    expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('never split into two auditor="none" tasks');
+    expect(String(nonDevPool.autoExecutionGuidance ?? '')).toContain('only simple and routine lightweight internal non-code tasks default to single-executor (auditor="none")');
     expect(nonDevPool.askUser).toBeUndefined();
     expect(typeof nonDevPool.autoExecutionGuidance).toBe('string');
 

@@ -241,7 +241,7 @@ const UNCONFIGURED_POOL_ASK_ONLY_GUIDANCE =
   'No execution pool is configured and no usable recommended preset is available yet. If unknownModels exist, attempt online verification and save learnedModelTiers; if recommendedPresets remains empty, do NOT guess or announce an active pool — ask the user which models to configure and call execution_pool_set only after confirmation.';
 
 const NON_DEVELOPER_UNCONFIGURED_POOL_AUTO_GUIDANCE =
-  'Non-Developer Mode is active: operate fully automatically without asking the user to configure execution pools or pick models. Proceed directly with pair_create and let the daemon automatically select or provision sessions (falling back to the Brain model when needed), keeping simple tasks and routine non-code tasks single-executor (auditor="none").';
+  'Non-Developer Mode is active: operate fully automatically without asking the user to configure execution pools or pick models. Proceed directly with pair_create and let the daemon automatically select or provision sessions (falling back to the Brain model when needed): important/formal docs, PPT decks, reports, compliance & critical financial/business/stats data MUST use one executor+auditor pair (never split into two auditor="none" tasks); only simple and routine lightweight internal non-code tasks default to single-executor (auditor="none").';
 
 function poolOutput(
   defaults: SupervisorDefaultConfig | null,
