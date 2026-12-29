@@ -1,6 +1,6 @@
 use imcodes_local_automation::bluetooth::{
-    apply_linux_device_info, parse_linux_paired_devices, parse_macos_sp_bluetooth_json,
-    PairedBluetoothDevice, ProximityEvent, ProximityStateMachine,
+    apply_linux_device_info, effective_proximity_actions, parse_linux_paired_devices,
+    parse_macos_sp_bluetooth_json, PairedBluetoothDevice, ProximityEvent, ProximityStateMachine,
 };
 use imcodes_local_automation::config::{
     load_config, save_config_atomic, AutomationAction, BluetoothProximityConfig, BtLockMode,
@@ -86,6 +86,54 @@ fn config_defaults_and_validation_enforce_bounds_and_hysteresis() {
     let mut empty_kw = cfg;
     empty_kw.phone_keyword_rules[0].keywords = vec!["   ".into()];
     assert!(empty_kw.validate().is_err());
+
+    // Empty device_id rejected for LockPhone and PhoneGesture
+    let mut bad_lock_phone = LocalAutomationConfig::default();
+    bad_lock_phone.pc_lock_actions.push(AutomationAction::LockPhone {
+        device_platform: imcodes_local_automation::config::PhonePlatform::Android,
+        device_id: "   ".into(),
+    });
+    assert!(bad_lock_phone.validate().is_err());
+
+    let mut bad_gesture = LocalAutomationConfig::default();
+    bad_gesture.pc_lock_actions.push(AutomationAction::PhoneGesture {
+        device_platform: imcodes_local_automation::config::PhonePlatform::Ios,
+        device_id: "".into(),
+        gesture: imcodes_local_automation::config::PhoneGestureKind::SwipeUp,
+        x: None,
+        y: None,
+    });
+    assert!(bad_gesture.validate().is_err());
+}
+
+#[test]
+fn effective_proximity_actions_prepends_defaults_without_duplicating() {
+    let mut bt = BluetoothProximityConfig::default();
+    assert_eq!(
+        effective_proximity_actions(ProximityEvent::Lock, &bt),
+        vec![AutomationAction::LockPc]
+    );
+    assert_eq!(
+        effective_proximity_actions(ProximityEvent::Unlock, &bt),
+        vec![AutomationAction::UnlockPc]
+    );
+
+    let note = AutomationAction::NotifySession {
+        session_name: None,
+        server_id: None,
+        message_template: "changed".into(),
+    };
+    bt.lock_actions = vec![note.clone()];
+    assert_eq!(
+        effective_proximity_actions(ProximityEvent::Lock, &bt),
+        vec![AutomationAction::LockPc, note.clone()]
+    );
+
+    bt.unlock_actions = vec![note.clone(), AutomationAction::UnlockPc];
+    assert_eq!(
+        effective_proximity_actions(ProximityEvent::Unlock, &bt),
+        vec![note, AutomationAction::UnlockPc]
+    );
 }
 
 #[test]

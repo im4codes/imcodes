@@ -4,7 +4,8 @@ use imcodes_local_automation::actions::{
     execute_actions, ActionContext, DefaultActionHost, NotifySessionEvent,
 };
 use imcodes_local_automation::bluetooth::{
-    list_paired_bluetooth_devices, PairedBluetoothDevice, ProximityEvent, ProximityStateMachine,
+    effective_proximity_actions, list_paired_bluetooth_devices, PairedBluetoothDevice,
+    ProximityEvent, ProximityStateMachine,
 };
 use imcodes_local_automation::config::{
     load_config, save_config_atomic, LocalAutomationConfig, PhoneKeywordRule, PhonePlatform,
@@ -14,7 +15,9 @@ use imcodes_local_automation::keyword_watcher::{KeywordWatcherState, RuleEvaluat
 use imcodes_local_automation::ocr::default_ocr_engine;
 use imcodes_local_automation::phone::android::AndroidBackend;
 use imcodes_local_automation::phone::ios::IosBackend;
-use imcodes_local_automation::phone::{PhoneBackend, PhoneDeviceInfo};
+use imcodes_local_automation::phone::{
+    has_unmatched_enabled_rule, should_refresh_phones, PhoneBackend, PhoneDeviceInfo,
+};
 use imcodes_local_automation::protocol::{RpcCommand, RpcEvent};
 use imcodes_local_automation::screen_lock;
 use std::collections::HashMap;
@@ -246,7 +249,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     let mut proximity = ProximityStateMachine::new();
     let mut watcher = KeywordWatcherState::new();
     let mut last_bt_poll = Instant::now() - Duration::from_secs(60);
+    let mut last_phone_refresh = Instant::now();
+    let mut last_lock_check = Instant::now();
     let mut last_rule_poll: HashMap<String, Instant> = HashMap::new();
+    const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+    const PC_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
     emit_event(
         &ev_tx,
@@ -293,6 +300,14 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         match config.validate_and_normalize().and_then(|_| save_config_atomic(&cfg_path, &config)) {
                             Ok(()) => {
                                 cfg = config;
+                                if has_unmatched_enabled_rule(&cfg.phone_keyword_rules, &phone_devices) {
+                                    let refreshed = list_all_phones(&android, &ios).await;
+                                    last_phone_refresh = Instant::now();
+                                    if refreshed != phone_devices {
+                                        phone_devices = refreshed;
+                                        emit_event(&ev_tx, RpcEvent::PhoneDevices { id: None, devices: phone_devices.clone() });
+                                    }
+                                }
                                 emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
                             }
                             Err(e) => {
@@ -314,6 +329,14 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         match save_config_atomic(&cfg_path, &next) {
                             Ok(()) => {
                                 cfg = next;
+                                if has_unmatched_enabled_rule(&cfg.phone_keyword_rules, &phone_devices) {
+                                    let refreshed = list_all_phones(&android, &ios).await;
+                                    last_phone_refresh = Instant::now();
+                                    if refreshed != phone_devices {
+                                        phone_devices = refreshed;
+                                        emit_event(&ev_tx, RpcEvent::PhoneDevices { id: None, devices: phone_devices.clone() });
+                                    }
+                                }
                                 emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
                             }
                             Err(e) => {
@@ -384,24 +407,27 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
             }
             _ = tick.tick() => {
                 let now = Instant::now();
-                if let Ok(live_locked) = screen_lock::is_pc_locked() {
-                    if live_locked != pc_locked {
-                        pc_locked = live_locked;
-                        let ctx = ActionContext {
-                            trigger: if pc_locked { "pc_locked" } else { "pc_unlocked" }.to_string(),
-                            ..Default::default()
-                        };
-                        if pc_locked {
-                            proximity.notify_screen_locked();
-                            let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
-                            if !results.is_empty() {
-                                emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
-                            }
-                        } else {
-                            proximity.notify_screen_unlocked();
-                            let results = execute_actions(&cfg.pc_unlock_actions, &ctx, &host).await;
-                            if !results.is_empty() {
-                                emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                if now.saturating_duration_since(last_lock_check) >= PC_LOCK_POLL_INTERVAL {
+                    last_lock_check = now;
+                    if let Ok(Ok(live_locked)) = tokio::task::spawn_blocking(screen_lock::is_pc_locked).await {
+                        if live_locked != pc_locked {
+                            pc_locked = live_locked;
+                            let ctx = ActionContext {
+                                trigger: if pc_locked { "pc_locked" } else { "pc_unlocked" }.to_string(),
+                                ..Default::default()
+                            };
+                            if pc_locked {
+                                proximity.notify_screen_locked();
+                                let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
+                                if !results.is_empty() {
+                                    emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                                }
+                            } else {
+                                proximity.notify_screen_unlocked();
+                                let results = execute_actions(&cfg.pc_unlock_actions, &ctx, &host).await;
+                                if !results.is_empty() {
+                                    emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                                }
                             }
                         }
                     }
@@ -414,21 +440,32 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         Ok(list) => {
                             bt_devices = list;
                             if let Some(ev) = proximity.evaluate(&cfg.bluetooth, &bt_devices, pc_locked, now) {
-                                let (trigger, actions) = match ev {
-                                    ProximityEvent::Lock => ("bluetooth_away", &cfg.bluetooth.lock_actions),
-                                    ProximityEvent::Unlock => ("bluetooth_near", &cfg.bluetooth.unlock_actions),
+                                let trigger = match ev {
+                                    ProximityEvent::Lock => "bluetooth_away",
+                                    ProximityEvent::Unlock => "bluetooth_near",
                                 };
+                                let actions = effective_proximity_actions(ev, &cfg.bluetooth);
                                 let ctx = ActionContext {
                                     trigger: trigger.to_string(),
                                     ..Default::default()
                                 };
-                                let results = execute_actions(actions, &ctx, &host).await;
+                                let results = execute_actions(&actions, &ctx, &host).await;
                                 emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: trigger.to_string(), results });
                             }
                         }
                         Err(err) => {
                             emit_event(&ev_tx, RpcEvent::Log { level: "warn".into(), message: err });
                         }
+                    }
+                }
+
+                // Periodic phone refresh when at least one keyword rule is enabled.
+                if should_refresh_phones(&cfg.phone_keyword_rules, last_phone_refresh, now, PHONE_REFRESH_INTERVAL) {
+                    last_phone_refresh = now;
+                    let refreshed = list_all_phones(&android, &ios).await;
+                    if refreshed != phone_devices {
+                        phone_devices = refreshed;
+                        emit_event(&ev_tx, RpcEvent::PhoneDevices { id: None, devices: phone_devices.clone() });
                     }
                 }
 

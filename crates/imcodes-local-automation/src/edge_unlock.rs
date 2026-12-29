@@ -95,6 +95,7 @@ pub async fn trigger_edge_proximity_unlock(
 
     let client = Client::builder()
         .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|e| format!("failed to build loopback HTTP client: {e}"))?;
@@ -151,6 +152,16 @@ pub async fn trigger_edge_proximity_unlock(
             status.as_u16(),
             safe_body.chars().take(240).collect::<String>()
         ));
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&resp_text) {
+        if parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            let reason = parsed
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("request rejected");
+            let safe_reason = redact_secret(reason.trim(), token);
+            return Err(format!("edge proximity_unlock failed: {safe_reason}"));
+        }
     }
     Ok(())
 }

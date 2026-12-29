@@ -4,9 +4,10 @@ pub mod android;
 pub mod ios;
 pub mod xml_tree;
 
-use crate::config::{PhoneGestureKind, PhonePlatform, ScanRegion};
+use crate::config::{PhoneGestureKind, PhoneKeywordRule, PhonePlatform, ScanRegion};
 use crate::ocr::{BoxFuture, TextHit};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +22,34 @@ pub struct PhoneDeviceInfo {
     pub os_version: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+/// Returns true when any enabled rule has no matching connected phone in `cached`.
+pub fn has_unmatched_enabled_rule(
+    rules: &[PhoneKeywordRule],
+    cached: &[PhoneDeviceInfo],
+) -> bool {
+    rules.iter().filter(|r| r.enabled).any(|rule| {
+        !cached.iter().any(|d| {
+            d.connected
+                && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
+                && rule
+                    .device_id
+                    .as_deref()
+                    .map(|id| id == d.id)
+                    .unwrap_or(true)
+        })
+    })
+}
+
+/// Determine whether `serve` should refresh the cached phone list on its periodic tick.
+pub fn should_refresh_phones(
+    rules: &[PhoneKeywordRule],
+    last_refresh: Instant,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    rules.iter().any(|r| r.enabled) && now.saturating_duration_since(last_refresh) >= interval
 }
 
 /// Filter normalized `TextHit` entries to those whose center falls inside `region`.

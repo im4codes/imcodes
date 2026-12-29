@@ -3,11 +3,37 @@
 //! Unpaired devices are excluded during discovery and rejected inside the state
 //! machine even if passed directly with RSSI values.
 
-use crate::config::{BluetoothProximityConfig, BtLockMode};
+use crate::config::{AutomationAction, BluetoothProximityConfig, BtLockMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+/// Resolve the effective action list for a Bluetooth proximity event, ensuring
+/// the core `LockPc` / `UnlockPc` action always runs without duplicating it if
+/// the user already included it in `lock_actions` / `unlock_actions`.
+pub fn effective_proximity_actions(
+    event: ProximityEvent,
+    cfg: &BluetoothProximityConfig,
+) -> Vec<AutomationAction> {
+    let (default_action, configured) = match event {
+        ProximityEvent::Lock => (AutomationAction::LockPc, &cfg.lock_actions),
+        ProximityEvent::Unlock => (AutomationAction::UnlockPc, &cfg.unlock_actions),
+    };
+    let already_present = configured.iter().any(|a| {
+        matches!(
+            (event, a),
+            (ProximityEvent::Lock, AutomationAction::LockPc)
+                | (ProximityEvent::Unlock, AutomationAction::UnlockPc)
+        )
+    });
+    let mut actions = Vec::with_capacity(configured.len() + usize::from(!already_present));
+    if !already_present {
+        actions.push(default_action);
+    }
+    actions.extend(configured.iter().cloned());
+    actions
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

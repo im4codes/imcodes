@@ -17,7 +17,9 @@ use imcodes_local_automation::phone::ios::parse_devicectl_devices_json;
 use imcodes_local_automation::phone::xml_tree::{
     parse_android_uiautomator_xml, parse_ios_wda_source_xml,
 };
-use imcodes_local_automation::phone::{PhoneBackend, PhoneDeviceInfo};
+use imcodes_local_automation::phone::{
+    has_unmatched_enabled_rule, should_refresh_phones, PhoneBackend, PhoneDeviceInfo,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -487,4 +489,75 @@ async fn edge_unlock_client_performs_csrf_handshake_and_redacts_bearer_token() {
     assert!(trigger_edge_proximity_unlock("http://10.0.0.2:43751", secret)
         .await
         .is_err());
+
+    // HTTP 200 with {"ok": false} must fail and redact bearer token
+    let ok_false_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_false_addr = ok_false_listener.local_addr().unwrap();
+    let secret_clone2 = secret.to_string();
+    tokio::spawn(async move {
+        let (mut s1, _) = ok_false_listener.accept().await.unwrap();
+        let mut b1 = vec![0u8; 2048];
+        let _ = s1.read(&mut b1).await;
+        let html = r#"<script>var B={"csrf":"csrf_tok_3"};</script>"#;
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: aidesk-local-session=sess_3\r\nContent-Length: {}\r\n\r\n{}",
+            html.len(),
+            html
+        );
+        let _ = s1.write_all(resp1.as_bytes()).await;
+        drop(s1);
+
+        let (mut s2, _) = ok_false_listener.accept().await.unwrap();
+        let mut b2 = vec![0u8; 4096];
+        let _ = s2.read(&mut b2).await;
+        let err_body = format!(r#"{{"ok":false,"error":"bad token {secret_clone2}"}}"#);
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        let _ = s2.write_all(resp2.as_bytes()).await;
+    });
+    let err2 = trigger_edge_proximity_unlock(
+        &format!("http://127.0.0.1:{}", ok_false_addr.port()),
+        secret,
+    )
+    .await
+    .unwrap_err();
+    assert!(!err2.contains(secret), "token leaked in ok:false error: {err2}");
+    assert!(err2.contains("[REDACTED]"));
+}
+
+#[test]
+fn phone_refresh_helpers_detect_unmatched_rules_and_interval_elapsed() {
+    let disabled = PhoneKeywordRule {
+        id: "r0".into(),
+        enabled: false,
+        keywords: vec!["x".into()],
+        ..Default::default()
+    };
+    let enabled = PhoneKeywordRule {
+        id: "r1".into(),
+        enabled: true,
+        device_platform: Some(PhonePlatform::Android),
+        device_id: Some("pixel-1".into()),
+        keywords: vec!["ok".into()],
+        ..Default::default()
+    };
+    let connected_pixel = PhoneDeviceInfo {
+        platform: PhonePlatform::Android,
+        id: "pixel-1".into(),
+        name: "Pixel".into(),
+        connected: true,
+        status: Some("device".into()),
+        os_version: None,
+        capabilities: vec![],
+    };
+    let t0 = Instant::now();
+    assert!(!has_unmatched_enabled_rule(&[disabled.clone()], &[]));
+    assert!(has_unmatched_enabled_rule(&[enabled.clone()], &[]));
+    assert!(!has_unmatched_enabled_rule(&[enabled.clone()], &[connected_pixel]));
+    assert!(!should_refresh_phones(&[disabled], t0, t0 + Duration::from_secs(60), Duration::from_secs(10)));
+    assert!(!should_refresh_phones(&[enabled.clone()], t0, t0 + Duration::from_secs(5), Duration::from_secs(10)));
+    assert!(should_refresh_phones(&[enabled], t0, t0 + Duration::from_secs(10), Duration::from_secs(10)));
 }

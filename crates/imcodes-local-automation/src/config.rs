@@ -458,6 +458,9 @@ fn validate_action(action: &mut AutomationAction) -> Result<(), ConfigError> {
         AutomationAction::LockPc | AutomationAction::UnlockPc => Ok(()),
         AutomationAction::LockPhone { device_id, .. } => {
             *device_id = device_id.trim().to_string();
+            if device_id.is_empty() {
+                return Err(ConfigError("lock_phone requires a non-empty deviceId".into()));
+            }
             Ok(())
         }
         AutomationAction::PhoneGesture {
@@ -468,6 +471,11 @@ fn validate_action(action: &mut AutomationAction) -> Result<(), ConfigError> {
             ..
         } => {
             *device_id = device_id.trim().to_string();
+            if device_id.is_empty() {
+                return Err(ConfigError(
+                    "phone_gesture requires a non-empty deviceId".into(),
+                ));
+            }
             if *gesture == PhoneGestureKind::TapXy {
                 let (Some(px), Some(py)) = (*x, *y) else {
                     return Err(ConfigError(
