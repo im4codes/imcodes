@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WINDOWS_CRT_DLL_FILENAMES, WINDOWS_CRT_SUBDIR } from '../../shared/windows-crt-dlls.js';
 import {
   augmentEnvWithWindowsCrtFallback,
@@ -349,6 +349,84 @@ describe('windows-crt-fallback', () => {
       systemRoot: winRoot,
       nodeExecPath: join(root, 'plain', 'node.exe'),
       stateDir: symCachedStateDir,
+    })).toBe('');
+  });
+
+  it('stages atomic temp files outside vc-crt/ so an interrupted copy recovers cleanly on next start', async () => {
+    const root = makeTempDir();
+    const winRoot = join(root, 'Windows');
+    mkdirSync(join(winRoot, 'System32'), { recursive: true });
+    const resourcesDir = join(root, 'resources');
+    const runtimeDir = join(resourcesDir, 'daemon-runtime');
+    const stateDir = join(root, 'state');
+    const nodeExe = writeFakeRuntimeMarker(runtimeDir);
+    writeAllCrtDlls(resourcesDir, 'res');
+
+    // Simulate a hard crash right after the first copyFileSync succeeds and before renameSync executes.
+    const stagedTempPaths: string[] = [];
+    vi.resetModules();
+    vi.doMock('node:fs', async () => {
+      const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+      return {
+        ...actual,
+        renameSync: (src: Parameters<typeof actual.renameSync>[0], dest: Parameters<typeof actual.renameSync>[1]) => {
+          stagedTempPaths.push(String(src));
+          // Leave the staged temp file on disk as if the process died before renameSync.
+          if (stagedTempPaths.length === 1) {
+            throw new Error('simulated crash before rename');
+          }
+          return actual.renameSync(src, dest);
+        },
+      };
+    });
+    try {
+      const crashMod = await import('../../src/util/windows-crt-fallback.js');
+      // Copy 1 throws inside renameSync (caught & cleaned up by normal error handler);
+      // also verify a leftover temp file manually left in stateDir never blocks recovery.
+      crashMod.resolveWindowsCrtFallbackDir({
+        platform: 'win32',
+        systemRoot: winRoot,
+        nodeExecPath: nodeExe,
+        stateDir,
+      });
+    } finally {
+      vi.doUnmock('node:fs');
+      vi.resetModules();
+    }
+
+    const crtDir = join(stateDir, WINDOWS_CRT_SUBDIR);
+    expect(stagedTempPaths.length).toBeGreaterThan(0);
+    // Every staged temp file MUST live in the parent stateDir, never inside vc-crt/.
+    for (const tmp of stagedTempPaths) {
+      expect(tmp.startsWith(`${stateDir}/`)).toBe(true);
+      expect(tmp.startsWith(`${crtDir}/`)).toBe(false);
+    }
+
+    // Plant an uncleaned crash-leftover temp file in stateDir (matching real SIGKILL before renameSync).
+    const leftoverTmp = join(stateDir, `.${WINDOWS_CRT_SUBDIR}.vcruntime140.dll.99999.deadbeef.tmp`);
+    writeFileSync(leftoverTmp, 'partial-temp');
+    // Reset vc-crt/ to empty as it would be after a hard crash on the very first DLL.
+    rmSync(crtDir, { recursive: true, force: true });
+    mkdirSync(crtDir, { recursive: true });
+
+    const recovered = resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      nodeExecPath: nodeExe,
+      stateDir,
+    });
+    expect(recovered).toBe(crtDir);
+    expect(readdirSync(crtDir).sort()).toEqual([...WINDOWS_CRT_DLL_FILENAMES].sort());
+    expect(existsSync(leftoverTmp)).toBe(true);
+    // Verify a stray .tmp inside vc-crt/ itself is still strictly rejected by the allowlist.
+    const poisonedDir = join(root, 'poisoned-state');
+    mkdirSync(join(poisonedDir, WINDOWS_CRT_SUBDIR), { recursive: true });
+    writeFileSync(join(poisonedDir, WINDOWS_CRT_SUBDIR, '.vcruntime140.dll.1.tmp'), 'stray');
+    expect(resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      pcAppResourcesDir: resourcesDir,
+      stateDir: poisonedDir,
     })).toBe('');
   });
 });

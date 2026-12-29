@@ -153,6 +153,7 @@ function materializeAllowlistedCrtDir(
     mkdirSync(targetDir, { recursive: true });
     if (!isNonSymlinkDirectory(targetDir)) return '';
 
+    const stagingDir = targetPathMod.dirname(targetDir);
     for (const dllName of WINDOWS_CRT_DLL_FILENAMES) {
       const srcPath = sourcePathMod.join(sourceDir, dllName);
       const srcInfo = inspectNonSymlinkRegularFile(srcPath);
@@ -162,7 +163,12 @@ function materializeAllowlistedCrtDir(
       if (destInfo.ok && destInfo.size === srcInfo.size) {
         continue;
       }
-      const tmpPath = targetPathMod.join(targetDir, `.${dllName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+      // Stage temp files in the parent directory (same volume, outside PATH-mounted vc-crt/)
+      // so a crash between copyFileSync and renameSync never poisons vc-crt/'s strict allowlist.
+      const tmpPath = targetPathMod.join(
+        stagingDir,
+        `.${WINDOWS_CRT_SUBDIR}.${dllName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`,
+      );
       try {
         copyFileSync(srcPath, tmpPath);
         renameSync(tmpPath, destPath);
