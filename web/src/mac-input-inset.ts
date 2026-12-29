@@ -46,7 +46,8 @@ type MacInsetWindow = Window & typeof globalThis & {
   __IMCODES_MAC_BOTTOM_INSET__?: unknown;
 };
 
-function sanitizeRawInsetPx(raw: unknown, innerHeight?: number): number {
+/** Sanitize a raw native bottom-inset reading in unzoomed window pixels/points. */
+export function sanitizeMacBottomInsetPx(raw: unknown, innerHeight?: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < MIN_EFFECTIVE_INSET_PX) {
     return 0;
   }
@@ -63,7 +64,7 @@ export function readNativeMacBottomInsetPx(
   win: MacInsetWindow | undefined = globalThis as MacInsetWindow,
 ): number {
   if (!win) return 0;
-  return sanitizeRawInsetPx(win.__IMCODES_MAC_BOTTOM_INSET__, win.innerHeight);
+  return sanitizeMacBottomInsetPx(win.__IMCODES_MAC_BOTTOM_INSET__, win.innerHeight);
 }
 
 /**
@@ -103,7 +104,7 @@ export function computeVisualViewportBottomInsetPx(params: {
     ? Math.max(0, visualViewportOffsetTop)
     : 0;
   const shrink = innerHeight - (visualViewportHeight + offsetTop);
-  return sanitizeRawInsetPx(shrink, innerHeight);
+  return sanitizeMacBottomInsetPx(shrink, innerHeight);
 }
 
 /**
@@ -226,7 +227,7 @@ export function installMacInputInset(options: InstallMacInputInsetOptions = {}):
   const onNativeInset = (event: Event) => {
     const detailInset = (event as CustomEvent<{ inset?: unknown }>).detail?.inset;
     if (detailInset !== undefined) {
-      nativeInsetPx = sanitizeRawInsetPx(detailInset, win.innerHeight);
+      nativeInsetPx = sanitizeMacBottomInsetPx(detailInset, win.innerHeight);
       win.__IMCODES_MAC_BOTTOM_INSET__ = nativeInsetPx;
     } else {
       nativeInsetPx = readNativeMacBottomInsetPx(win);

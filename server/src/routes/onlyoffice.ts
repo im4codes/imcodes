@@ -204,7 +204,7 @@ const EXTENSION_META: Record<string, Omit<OnlyOfficeDocumentMeta, 'ext'>> = {
 
 export function getOnlyOfficeDocumentMeta(filePath: string): OnlyOfficeDocumentMeta | null {
   const ext = path.posix.extname(filePath).toLowerCase();
-  const entry = EXTENSION_META[ext];
+  const entry = EXTENSION_META[ext === '.markdown' ? '.md' : ext];
   if (!entry) return null;
   return { ext, ...entry };
 }

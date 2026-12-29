@@ -153,9 +153,13 @@ import {
   SUPERVISION_CONTRACT_PREAMBLE_END,
   SUPERVISION_CONTRACT_PREAMBLE_START,
   SUPERVISION_CONTRACTS_IN_FORCE_REFERENCE,
+  SUPERVISION_TRANSPORT_CONFIG_KEY,
+  TRANSPORT_CONFIG_UI_LOCALE_KEY,
+  isAuditModeEnabled,
   isAutomaticSupervisionEnabled,
   type SessionSupervisionSnapshot,
 } from '../../shared/supervision-config.js';
+import { normalizeStrictUiLocaleTag } from '../../shared/ui-locale.js';
 import { clampUserSessionText } from '../../shared/user-session-text-caps.js';
 import { resolveRuntimeAuthoredContext, getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
 import {
@@ -195,7 +199,18 @@ import {
   notifyQuickCollabMirrorRestored,
   RESEND_EXPIRY_MS,
 } from '../daemon/transport-resend-queue.js';
-import { parseQuickCollabMirrorContext, type QuickCollabMirrorContext } from '../../shared/quick-collab-agents.js';
+import {
+  parseQuickCollabMirrorContext,
+  parseQuickCollabWakeupCoverage,
+  type QuickCollabMirrorContext,
+  type QuickCollabWakeupCoverage,
+} from '../../shared/quick-collab-agents.js';
+import {
+  hasUnseenQuickCollabHostActivity,
+  markQuickCollabHostActivitySeen,
+  prepareQuickCollabHostActivityPreamble,
+  type PreparedQuickCollabHostActivity,
+} from '../daemon/quick-collab-host-context.js';
 import { notifyRootTreeBusyReleased } from '../daemon/shared-machine-authority-context.js';
 import {
   clearPreEvaluatedParticipantToolDecisions,
@@ -274,6 +289,8 @@ export interface PendingTransportMessage {
   collabMessageId?: string;
   /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
   quickCollabMirror?: QuickCollabMirrorContext;
+  /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
+  quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -425,6 +442,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   // hash, and the onDrain consumer needs it to anchor the final user.message.
   delete publicEntry.peerAudit;
   delete publicEntry.delegationReply;
+  delete publicEntry.quickCollabWakeupCoverage;
   delete publicEntry.commandMode;
   delete publicEntry.emergency;
   delete publicEntry.askAnswer;
@@ -465,6 +483,8 @@ export interface TransportSendMetadata {
   collabMessageId?: string;
   /** Durable 1-hop quick-collab reply mirror context preserved across requeue & restart. */
   quickCollabMirror?: QuickCollabMirrorContext;
+  /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
+  quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
   /** @internal: opaque server-signed device authority for this exact shared turn. */
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority for this exact owner turn. */
@@ -905,14 +925,17 @@ function takeDrainBatch(
     || entry.askAnswer === true
     || isSlashControlCommandText(entry.text.trim())
   ),
+  splitBy?: (entry: PendingTransportMessage) => boolean,
 ): PendingTransportMessage[] {
   if (entries.length === 0) return [];
   if (isolate(entries[0]!)) return [entries[0]!];
   const headTarget = pendingTargetMachineKey(entries[0]);
+  const headSplit = splitBy?.(entries[0]!);
   const splitIndex = entries.findIndex((entry, index) => (
     index > 0 && (
       isolate(entry)
       || pendingTargetMachineKey(entry) !== headTarget
+      || (splitBy !== undefined && splitBy(entry) !== headSplit)
     )
   ));
   if (splitIndex < 0) return entries;
@@ -958,13 +981,14 @@ export function transportAutoCompactRatio(_env: NodeJS.ProcessEnv = process.env)
 /** At most one automatic compaction per session in this window. */
 export const TRANSPORT_AUTO_COMPACT_MIN_INTERVAL_MS = 10 * 60 * 1000;
 
-/** One registration per Brain contract variant: supervision mode, engine, and user UI mode. */
+/** One registration per Brain contract variant: supervision mode, audit mode, engine, and user UI mode. */
 function brainContractVariantKey(
   automaticSupervision: boolean,
   taskPairEngine: TaskPairEngineState,
   nonDeveloperMode = false,
+  auditMode = automaticSupervision,
 ): string {
-  return `${automaticSupervision ? 'automatic' : 'manual'}:${taskPairEngine}:${nonDeveloperMode ? 'nondev' : 'dev'}`;
+  return `${automaticSupervision ? 'automatic' : 'manual'}:${auditMode ? 'audit-on' : 'audit-off'}:${taskPairEngine}:${nonDeveloperMode ? 'nondev' : 'dev'}`;
 }
 
 function hasManagedSkillsInStartupArtifact(artifact: TransportMemoryRecallArtifact | null | undefined): boolean {
@@ -1004,6 +1028,19 @@ let quickCollabRosterInvalidator: ((sessionKey: string) => void) | null = null;
 /** Register daemon Quick-Collab change-only roster invalidator (avoids import cycles). */
 export function setQuickCollabRosterInvalidator(fn: ((sessionKey: string) => void) | null): void {
   quickCollabRosterInvalidator = fn;
+}
+
+export interface QuickCollabMirrorRuntimeHooks {
+  onTurnBound?: (sessionKey: string, dispatchMessageIds: string[], opts: { replaceActive: boolean }) => void;
+  onTurnComplete?: (sessionKey: string, dispatchMessageIds: string[], finalReplyText: string) => void;
+  onTurnFailed?: (sessionKey: string) => void;
+}
+
+let quickCollabMirrorHooks: QuickCollabMirrorRuntimeHooks | null = null;
+
+/** Register daemon Quick-Collab SDK turn-boundary mirror hooks (avoids import cycles). */
+export function setQuickCollabMirrorRuntimeHooks(hooks: QuickCollabMirrorRuntimeHooks | null): void {
+  quickCollabMirrorHooks = hooks;
 }
 
 export class TransportSessionRuntime implements SessionRuntime {
@@ -1067,6 +1104,9 @@ export class TransportSessionRuntime implements SessionRuntime {
    */
   private _brainContractRegisteredVariant: string | null = null;
   private _lastDispatchedNonDeveloperMode: boolean | undefined = undefined;
+  private _lastDispatchedAuditModeEnabled: boolean | undefined = undefined;
+  private _lastDispatchedAutomaticSupervisionEnabled: boolean | undefined = undefined;
+  private _lastDispatchedUiLocale: string | null | undefined = undefined;
   /**
    * Reads the session's CURRENT supervision snapshot. Consulted on every turn,
    * so a mode change takes effect on the next turn without a restart.
@@ -1156,6 +1196,7 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   /** Messages queued while a turn is in flight. Drained and merged on turn completion. */
   private _pendingMessages: PendingTransportMessage[] = [];
+  private _activeDispatchHostCollabActivity?: { dispatchId: number; handle: PreparedQuickCollabHostActivity };
   private readonly _queuedViaRuntimeIds = new Set<string>();
   /**
    * Monotonic version of the pending-queue, bumped on EVERY mutation
@@ -1459,6 +1500,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // before onComplete releases the active entries instead.
         if (this._activeDispatchId !== null && !this._activeDispatchProviderAccepted) {
           this._activeDispatchProviderAccepted = true;
+          this.commitActiveDispatchHostCollabActivity();
           this.recordDirectDispatchDelivery(this._activeDispatchId);
         }
         this._sending = false;
@@ -1490,6 +1532,15 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._activeDispatchProviderStarted = false;
         this.clearActiveDispatchOwner();
         this._activeDispatchStaleRecoveryStarted = false;
+        try {
+          quickCollabMirrorHooks?.onTurnComplete?.(
+            this.sessionKey,
+            completedEntries.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+            typeof message.content === 'string' ? message.content : '',
+          );
+        } catch (err) {
+          logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onTurnComplete hook threw');
+        }
         // Provider completion is authoritative terminal evidence for the
         // foreground turn. Some SDKs can deliver the final assistant message
         // without a matching final tool event for every previously-running
@@ -2105,6 +2156,21 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
   /**
+   * Default-ON audit mode authority for `pairs`-engine Brain sessions.
+   * Absent snapshot or resolver error keeps audit mode enabled unless the
+   * user explicitly saved mode='off' or mode='supervised'.
+   */
+  private resolveAuditModeEnabled(): boolean {
+    const resolver = this._supervisionSnapshotResolver;
+    if (!resolver) return true;
+    try {
+      return isAuditModeEnabled(resolver() ?? null);
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'audit mode unavailable; defaulting audit mode to on');
+      return true;
+    }
+  }
+  /**
    * Which task-pair engine state governs this session's manual-audited-work
    * contract: `pairs`, `legacy`, or `off` (no engine explicitly configured,
    * or the project is unknown -- neither pairs nor legacy automation may
@@ -2133,6 +2199,33 @@ export class TransportSessionRuntime implements SessionRuntime {
       return resolveTaskPairTurnCwd(this.sessionKey)?.cwd;
     } catch (err) {
       logger.warn({ err, sessionKey: this.sessionKey }, 'pair turn cwd unavailable; the turn runs in the session cwd');
+      return undefined;
+    }
+  }
+  private resolveSessionUiLocale(): string | undefined {
+    try {
+      const visited = new Set<string>();
+      let currentKey: string | undefined = this.sessionKey;
+      while (currentKey && !visited.has(currentKey)) {
+        visited.add(currentKey);
+        const record = getSession(currentKey);
+        if (!record) break;
+        const cfg = record.transportConfig;
+        const cfgObj = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+          ? cfg
+          : undefined;
+        const rawTopLevel = cfgObj?.[TRANSPORT_CONFIG_UI_LOCALE_KEY];
+        const rawSupervision = cfgObj?.[SUPERVISION_TRANSPORT_CONFIG_KEY];
+        const rawSnapshotUiLocale = rawSupervision && typeof rawSupervision === 'object' && !Array.isArray(rawSupervision)
+          ? (rawSupervision as Record<string, unknown>).uiLocale
+          : undefined;
+        const normalized = normalizeStrictUiLocaleTag(rawTopLevel)
+          ?? normalizeStrictUiLocaleTag(rawSnapshotUiLocale);
+        if (normalized) return normalized;
+        currentKey = record.parentSession?.trim() || undefined;
+      }
+      return undefined;
+    } catch {
       return undefined;
     }
   }
@@ -2857,6 +2950,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           const material = JSON.parse(materialJson) as {
             collabMessageId?: unknown;
             quickCollabMirror?: unknown;
+            quickCollabWakeupCoverage?: unknown;
             text?: unknown;
             providerText?: unknown;
             aliasAudit?: unknown;
@@ -2894,6 +2988,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             materialCollabMessageId = material.collabMessageId.trim();
           }
           const rehydratedQuickCollabMirror = parseQuickCollabMirrorContext(material.quickCollabMirror);
+          const rehydratedWakeupCoverage = parseQuickCollabWakeupCoverage(material.quickCollabWakeupCoverage);
           if (rehydratedQuickCollabMirror) {
             notifyQuickCollabMirrorRestored(this.sessionKey, clientMessageId, rehydratedQuickCollabMirror);
           }
@@ -2921,6 +3016,7 @@ export class TransportSessionRuntime implements SessionRuntime {
               })(),
               ...(materialCollabMessageId ? { collabMessageId: materialCollabMessageId } : {}),
               ...(rehydratedQuickCollabMirror ? { quickCollabMirror: rehydratedQuickCollabMirror } : {}),
+              ...(rehydratedWakeupCoverage ? { quickCollabWakeupCoverage: rehydratedWakeupCoverage } : {}),
               ...(Array.isArray(material.attachmentRefs) && material.attachmentRefs.length ? { attachments: material.attachmentRefs as TransportAttachment[] } : {}),
               ...(material.sharedActorEnvelope ? { sharedActor: material.sharedActorEnvelope as SharedActorEnvelope } : {}),
               ...(rehydratedIssueSeq !== undefined && typeof material.sharedMachineAuthority === 'string' && material.sharedMachineAuthority
@@ -3466,6 +3562,87 @@ export class TransportSessionRuntime implements SessionRuntime {
       && typeof providerError.details === 'object'
       && (providerError.details as Record<string, unknown>)[AGY_NATIVE_START_NOT_ATTEMPTED] === true,
     );
+  }
+
+  private isEntryEligibleForHostCollabActivity(entry: PendingTransportMessage): boolean {
+    if (
+      entry.peerAudit
+      || entry.delegationReply
+      || entry.commandMode === true
+      || entry.askQuestionAutoNudge === true
+    ) {
+      return false;
+    }
+    if (isSlashControlCommandText(entry.text.trim())) return false;
+    const origin = classifyUserMessageOrigin({
+      text: entry.text,
+      ...(entry.messageOrigin ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: entry.messageOrigin } : {}),
+    });
+    return origin === CHAT_MESSAGE_ORIGINS.USER;
+  }
+
+  private hostCollabActivitySplitFn(
+    entries: readonly PendingTransportMessage[],
+  ): ((entry: PendingTransportMessage) => boolean) | undefined {
+    if (entries.length <= 1 || !hasUnseenQuickCollabHostActivity(this.sessionKey)) return undefined;
+    const firstEligible = this.isEntryEligibleForHostCollabActivity(entries[0]!);
+    const hasMixed = entries.some(
+      (entry, index) => index > 0 && this.isEntryEligibleForHostCollabActivity(entry) !== firstEligible,
+    );
+    return hasMixed ? (entry) => this.isEntryEligibleForHostCollabActivity(entry) : undefined;
+  }
+
+  private shouldInjectHostCollabActivity(
+    entries: readonly PendingTransportMessage[] | undefined,
+    suppressTurnContext = false,
+  ): boolean {
+    if (suppressTurnContext || !entries || entries.length === 0) return false;
+    return entries.every((entry) => this.isEntryEligibleForHostCollabActivity(entry));
+  }
+
+  private mergeWakeupCoverages(
+    entries: readonly PendingTransportMessage[] | undefined,
+  ): QuickCollabWakeupCoverage | undefined {
+    if (!entries || entries.length === 0) return undefined;
+    const messageIds: string[] = [];
+    const correlationIds: string[] = [];
+    for (const entry of entries) {
+      if (!entry.quickCollabWakeupCoverage) continue;
+      if (entry.quickCollabWakeupCoverage.messageIds) {
+        messageIds.push(...entry.quickCollabWakeupCoverage.messageIds);
+      }
+      if (entry.quickCollabWakeupCoverage.correlationIds) {
+        correlationIds.push(...entry.quickCollabWakeupCoverage.correlationIds);
+      }
+    }
+    if (messageIds.length === 0 && correlationIds.length === 0) return undefined;
+    return {
+      ...(messageIds.length > 0 ? { messageIds: [...new Set(messageIds)] } : {}),
+      ...(correlationIds.length > 0 ? { correlationIds: [...new Set(correlationIds)] } : {}),
+    };
+  }
+
+  private commitWakeupCoverages(entries: readonly PendingTransportMessage[]): void {
+    const merged = this.mergeWakeupCoverages(entries);
+    if (!merged) return;
+    try {
+      markQuickCollabHostActivitySeen(this.sessionKey, merged, Date.now());
+    } catch (err) {
+      logger.debug({ err, sessionKey: this.sessionKey }, 'quickCollabWakeupCoverage commit failed');
+    }
+  }
+
+  private commitActiveDispatchHostCollabActivity(): void {
+    const pending = this._activeDispatchHostCollabActivity;
+    if (pending && (this._activeDispatchId === null || pending.dispatchId === this._activeDispatchId)) {
+      this._activeDispatchHostCollabActivity = undefined;
+      try {
+        pending.handle.commit();
+      } catch (err) {
+        logger.debug({ err, sessionKey: this.sessionKey }, 'hostCollabActivity commit failed');
+      }
+    }
+    this.commitWakeupCoverages(this._activeDispatchEntries);
   }
 
   /**
@@ -4244,6 +4421,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       if (this.provider.id === AGY_SDK_PROVIDER_ID) this.provider.refreshSessionSystemText?.(this._providerSessionId);
       this._brainContractRegisteredVariant = null;
       this._lastDispatchedNonDeveloperMode = undefined;
+      this._lastDispatchedAuditModeEnabled = undefined;
+      this._lastDispatchedAutomaticSupervisionEnabled = undefined;
+      this._lastDispatchedUiLocale = undefined;
       this._registeredSystemContractSignatures.clear();
       quickCollabRosterInvalidator?.(this.sessionKey);
     } finally {
@@ -4560,6 +4740,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         ? (() => {
             const parsed = parseQuickCollabMirrorContext(metadata.quickCollabMirror);
             return parsed ? { quickCollabMirror: parsed } : {};
+          })()
+        : {}),
+      ...(metadata?.quickCollabWakeupCoverage
+        ? (() => {
+            const parsed = parseQuickCollabWakeupCoverage(metadata.quickCollabWakeupCoverage);
+            return parsed ? { quickCollabWakeupCoverage: parsed } : {};
           })()
         : {}),
       ...(metadata?.registeredSystemContract
@@ -5167,7 +5353,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       || isDelegationUnsupportedControlText(entry.text)
       || this.hasUnsupportedAppendAttachments(entry.attachments)
       || !this.canAppendEntriesToCurrentThread([entry]);
-    if (selected.length > 1 && selected.some(needsOwnAdmission)) {
+    const appendActivitySplit = this.hostCollabActivitySplitFn(selected);
+    if (selected.length > 1 && (selected.some(needsOwnAdmission) || appendActivitySplit !== undefined)) {
       let remaining = selected;
       const delivered: PendingTransportMessage[] = [];
       const deliveryFacts: QueueDeliveryFact[] = [];
@@ -5176,7 +5363,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         if (!this.matchesActiveTurnSnapshot(capturedTurnSnapshot)) {
           return { status: this._pendingThreadRotation ? 'deferred' : 'stale' };
         }
-        const batch = takeDrainBatch(remaining, needsOwnAdmission);
+        const batch = takeDrainBatch(remaining, needsOwnAdmission, appendActivitySplit);
         remaining = remaining.slice(batch.length);
         const result = await this.appendPendingMessagesToActiveTurn(
           batch.map((entry) => entry.clientMessageId),
@@ -5340,10 +5527,22 @@ export class TransportSessionRuntime implements SessionRuntime {
       .map((entry) => extractTargetMachinePreamble(entry.messagePreamble)
         ?? (entry.targetMachineNodeId ? buildTargetMachinePreamble({ nodeId: entry.targetMachineNodeId }) : undefined))
       .find(Boolean);
+    const appendWakeupCoverage = this.mergeWakeupCoverages(selected);
+    const appendHostActivity = this.shouldInjectHostCollabActivity(selected)
+      ? prepareQuickCollabHostActivityPreamble(
+          this.sessionKey,
+          appendWakeupCoverage
+            ? {
+                excludeMessageIds: appendWakeupCoverage.messageIds,
+                excludeCorrelationIds: appendWakeupCoverage.correlationIds,
+              }
+            : undefined,
+        )
+      : undefined;
     const appendBodyText = selected.map((entry) => entry.providerText ?? entry.text).join('\n\n');
-    const appendText = appendTargetPreamble
-      ? `${appendTargetPreamble}\n\n${appendBodyText}`
-      : appendBodyText;
+    const appendText = [appendTargetPreamble, appendHostActivity?.text, appendBodyText]
+      .filter(Boolean)
+      .join('\n\n');
     let admission: AgentDelegationNotificationResult;
     try {
       admission = await this.provider.notifyActiveDelegation(providerSessionId, {
@@ -5418,6 +5617,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         ],
       };
       this.notifyTurnAdmitted();
+      appendHostActivity?.commit();
+      this.commitWakeupCoverages(selected);
     }
 
     if (
@@ -5597,6 +5798,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     entry.aliasAudit = expansion?.aliasAudit;
     entry.messagePreamble = preservedTargetPreamble;
     entry.targetMachineNodeId = preservedTargetMachineNodeId;
+    delete entry.quickCollabWakeupCoverage;
     try {
       getTransportQueueStore().edit(this.sessionKey, clientMessageId, nextText, undefined, {
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
@@ -6916,6 +7118,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         clientMessageId: entry.clientMessageId,
         ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
         ...(entry.quickCollabMirror ? { quickCollabMirror: entry.quickCollabMirror } : {}),
+        ...(entry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage } : {}),
         text: entry.text,
         ...(entry.providerText != null ? { providerText: entry.providerText } : {}),
         ...(entry.aliasAudit ? { aliasAudit: entry.aliasAudit } : {}),
@@ -7318,6 +7521,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       text: message,
       ...(attachments?.length ? { attachments } : {}),
     }]).map((entry) => ({ ...entry }));
+    try {
+      quickCollabMirrorHooks?.onTurnBound?.(
+        this.sessionKey,
+        this._activeDispatchEntries.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+        { replaceActive: true },
+      );
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onTurnBound hook threw');
+    }
     const isPrivateControlDispatch = this._activeDispatchEntries.length > 0
       && this._activeDispatchEntries.every((entry) => !!entry.peerAudit || !!entry.delegationReply);
     // A command-mode turn is byte-clean exactly like a provider slash control:
@@ -7561,9 +7773,27 @@ export class TransportSessionRuntime implements SessionRuntime {
       const handoffPreamble = !suppressTurnContext && this._pendingHandoff
         ? `[${this._pendingHandoff.sourceAgentType} handoff — ${this._pendingHandoff.cutoff.ts}]\n${this._pendingHandoff.text}`
         : undefined;
-      const messagePreamble = suppressTurnContext
+      const baseMessagePreamble = suppressTurnContext
         ? undefined
         : this.mergeMessagePreambles(dispatchedEntries, message, handoffPreamble);
+      const dispatchWakeupCoverage = this.mergeWakeupCoverages(dispatchedEntries);
+      const hostCollabActivity = this.shouldInjectHostCollabActivity(dispatchedEntries, suppressTurnContext)
+        ? prepareQuickCollabHostActivityPreamble(
+            this.sessionKey,
+            dispatchWakeupCoverage
+              ? {
+                  excludeMessageIds: dispatchWakeupCoverage.messageIds,
+                  excludeCorrelationIds: dispatchWakeupCoverage.correlationIds,
+                }
+              : undefined,
+          )
+        : undefined;
+      this._activeDispatchHostCollabActivity = hostCollabActivity
+        ? { dispatchId, handle: hostCollabActivity }
+        : undefined;
+      const messagePreamble = hostCollabActivity
+        ? [baseMessagePreamble, hostCollabActivity.text].filter(Boolean).join('\n\n')
+        : baseMessagePreamble;
       const activeContracts = this._activeDispatchEntries
         .map((entry) => entry.registeredSystemContract)
         .filter((contract): contract is NonNullable<typeof contract> => !!contract)
@@ -7607,16 +7837,39 @@ export class TransportSessionRuntime implements SessionRuntime {
       // Decided once per turn and used for both the assembly and the
       // registration below, so the variant sent is the variant recorded.
       const automaticSupervisionEnabled = this.resolveAutomaticSupervisionEnabled();
+      const auditModeEnabled = this.resolveAuditModeEnabled();
       const taskPairEngine = this.resolveTaskPairEngine();
+      const effectiveBrainAuditFlag = taskPairEngine === 'pairs' ? auditModeEnabled : automaticSupervisionEnabled;
+      const effectiveBrainAutomaticFlag = taskPairEngine === 'pairs'
+        ? (effectiveBrainAuditFlag || automaticSupervisionEnabled)
+        : automaticSupervisionEnabled;
       const nonDeveloperMode = getCachedNonDeveloperMode();
       const nonDeveloperModeTransition = !suppressTurnContext
         && this._sessionIdentity?.role === 'brain'
         && this._lastDispatchedNonDeveloperMode !== undefined
         && this._lastDispatchedNonDeveloperMode !== nonDeveloperMode;
-      if (nonDeveloperModeTransition && this._providerSessionId) {
+      const auditModeTransition = !suppressTurnContext
+        && this._sessionIdentity?.role === 'brain'
+        && (
+          (this._lastDispatchedAuditModeEnabled !== undefined
+            && this._lastDispatchedAuditModeEnabled !== effectiveBrainAuditFlag)
+          || (this._lastDispatchedAutomaticSupervisionEnabled !== undefined
+            && this._lastDispatchedAutomaticSupervisionEnabled !== effectiveBrainAutomaticFlag)
+        );
+      const uiLocale = this.resolveSessionUiLocale();
+      const nextUiLocaleState = uiLocale ?? null;
+      const uiLocaleTransition = !suppressTurnContext
+        && this._lastDispatchedUiLocale !== undefined
+        && this._lastDispatchedUiLocale !== nextUiLocaleState;
+      if ((nonDeveloperModeTransition || uiLocaleTransition || auditModeTransition) && this._providerSessionId) {
         this.provider.refreshSessionSystemText?.(this._providerSessionId);
       }
-      const brainContractVariant = brainContractVariantKey(automaticSupervisionEnabled, taskPairEngine, nonDeveloperMode);
+      const brainContractVariant = brainContractVariantKey(
+        effectiveBrainAutomaticFlag,
+        taskPairEngine,
+        nonDeveloperMode,
+        effectiveBrainAuditFlag,
+      );
       // Provider-native slash controls stay byte-clean, like the identity above.
       const pairTurnCwd = suppressTurnContext ? undefined : this.resolvePairTurnCwd();
       const providerTakesTurnCwd = this.provider.capabilities?.turnCwd === true;
@@ -7657,7 +7910,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         authoredContextLanguage: suppressTurnContext ? undefined : this._contextAuthoredContextLanguage,
         authoredContextFilePath: suppressTurnContext ? undefined : this._contextAuthoredContextFilePath,
         ...(this._sessionIdentity ? { sessionIdentity: this._sessionIdentity } : {}),
+        ...(uiLocale ? { uiLocale } : {}),
         automaticSupervisionEnabled,
+        auditModeEnabled,
         taskPairEngine,
         nonDeveloperMode,
         ...(nonDeveloperModeTransition ? { nonDeveloperModeTransition: true } : {}),
@@ -7765,6 +8020,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       // recoverable-retry streak so a later failure starts with a full budget.
       if (this._activeDispatchId === dispatchId) {
         this._activeDispatchProviderAccepted = true;
+        this.commitActiveDispatchHostCollabActivity();
         // A direct dispatch never passed through the durable queue, so nothing
         // else records that it arrived. Without this, "has this message been
         // delivered?" is unanswerable for the ordinary idle send, and a caller
@@ -7784,8 +8040,11 @@ export class TransportSessionRuntime implements SessionRuntime {
       // the Brain contract registered on their behalf.
       if (!isTrueSlashControl) {
         this._brainContractRegisteredVariant = brainContractVariant;
+        this._lastDispatchedUiLocale = nextUiLocaleState;
         if (this._sessionIdentity?.role === 'brain') {
           this._lastDispatchedNonDeveloperMode = nonDeveloperMode;
+          this._lastDispatchedAuditModeEnabled = effectiveBrainAuditFlag;
+          this._lastDispatchedAutomaticSupervisionEnabled = effectiveBrainAutomaticFlag;
         }
       }
       for (const entry of this._activeDispatchEntries) {
@@ -8272,6 +8531,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     for (const candidate of timelineEntries) candidate.timelineCommitted = true;
     if (timelineEntries.length > 0) {
       try {
+        quickCollabMirrorHooks?.onTurnBound?.(
+          this.sessionKey,
+          timelineEntries.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+          { replaceActive: false },
+        );
+      } catch (err) {
+        logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onActiveAppend hook threw');
+      }
+      try {
         this._onActiveAppend?.(timelineEntries, result.queueSnapshot);
       } catch (error) {
         logger.warn({ error, sessionKey: this.sessionKey }, 'transport active append projection callback failed');
@@ -8337,6 +8605,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._providerSessionId) this.provider.refreshSessionSystemText?.(this._providerSessionId);
     this._brainContractRegisteredVariant = null;
     this._lastDispatchedNonDeveloperMode = undefined;
+    this._lastDispatchedAuditModeEnabled = undefined;
+    this._lastDispatchedAutomaticSupervisionEnabled = undefined;
+    this._lastDispatchedUiLocale = undefined;
     this._registeredSystemContractSignatures.clear();
     quickCollabRosterInvalidator?.(this.sessionKey);
   }
@@ -8540,16 +8811,18 @@ export class TransportSessionRuntime implements SessionRuntime {
         // The user removed the whole retried turn during backoff. Its timer no
         // longer owns the queue; drain the next target-consistent batch while
         // preserving target-machine boundaries across queued entries.
-        messages = takeDrainBatch(authorizedIds
+        const drainCandidates = authorizedIds
           ? this._pendingMessages.filter((entry) => authorizedIds!.has(entry.clientMessageId))
-          : [...this._pendingMessages]);
+          : [...this._pendingMessages];
+        messages = takeDrainBatch(drainCandidates, undefined, this.hostCollabActivitySplitFn(drainCandidates));
         const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
         this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
       }
     } else {
-      messages = takeDrainBatch(authorizedIds
+      const drainCandidates = authorizedIds
         ? this._pendingMessages.filter((entry) => authorizedIds!.has(entry.clientMessageId))
-        : [...this._pendingMessages]);
+        : [...this._pendingMessages];
+      messages = takeDrainBatch(drainCandidates, undefined, this.hostCollabActivitySplitFn(drainCandidates));
       const messageIds = new Set(messages.map((entry) => entry.clientMessageId));
       this._pendingMessages = this._pendingMessages.filter((entry) => !messageIds.has(entry.clientMessageId));
     }
@@ -8594,6 +8867,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     // an onDrain listener queues into `_pendingMessages` instead of
     // initiating a parallel dispatch.
     this._sending = true;
+    try {
+      quickCollabMirrorHooks?.onTurnBound?.(
+        this.sessionKey,
+        messages.map((entry) => entry.clientMessageId).filter((id): id is string => Boolean(id)),
+        { replaceActive: true },
+      );
+    } catch (err) {
+      logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onDrain hook threw');
+    }
     // N-R1 fix (audit 0419d1ac-1f4) — isolate `_onDrain` so an observer
     // exception does NOT skip `_dispatchTurn`. Before this fix, the
     // sequence `_sending=true` → `_onDrain throws` → propagation aborted
@@ -8637,6 +8919,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._sending = false;
       this._activeTurn = null;
       this._activeDispatchEntries = [];
+      try {
+        quickCollabMirrorHooks?.onTurnFailed?.(this.sessionKey);
+      } catch { /* ignore */ }
       this.closeOpenTools('errored', 'provider_error');
       this.clearStalePendingCancelFallbackTimer();
       this._activeDispatchProviderStarted = false;
@@ -8731,6 +9016,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (dispatchId === null || this._activeDispatchId === dispatchId) {
       this._activeDispatchId = null;
+      this._activeDispatchHostCollabActivity = undefined;
       this._activeDispatchStartedAt = 0;
       this._unacknowledgedActiveAppends = [];
       clearPreEvaluatedParticipantToolDecisions(this.sessionKey);

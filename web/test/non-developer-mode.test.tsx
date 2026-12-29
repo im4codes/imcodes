@@ -441,9 +441,9 @@ describe('Global Non-Developer UI Mode', () => {
       expect(container.querySelector('.shortcut-btn-stop')).toBeTruthy();
       // Clean 1-click Background Supervision pill is rendered and auto-enabled without opening Settings
       expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
+      expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-1', 'deck_app_brain');
     });
 
-    expect(autoResolveSessionSupervisionMock).toHaveBeenCalledWith('srv-1', 'deck_app_brain');
     expect(onSettings).not.toHaveBeenCalled();
 
     const modelTrigger = screen.getByTestId('session-model-trigger');
@@ -1076,7 +1076,7 @@ describe('Global Non-Developer UI Mode', () => {
     );
 
     await waitFor(() => expect(autoResolveSessionSupervisionMock).toHaveBeenCalledTimes(1));
-    expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+    expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
 
     viewReconnect.rerender(
       <SessionControls
@@ -1134,7 +1134,11 @@ describe('Global Non-Developer UI Mode', () => {
         ws={ws as never}
         connected
         serverId="srv-5"
-        activeSession={makeBrainSession({ name: 'deck_beta_brain', project: 'beta' })}
+        activeSession={makeBrainSession({
+          name: 'deck_beta_brain',
+          project: 'beta',
+          transportConfig: null,
+        })}
         quickData={quickData}
         onTransportConfigSaved={savedSpy}
       />,
@@ -1148,7 +1152,8 @@ describe('Global Non-Developer UI Mode', () => {
       autoConfigured: false,
     });
     await waitFor(() => {
-      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: Off');
+      // deck_beta_brain has no persisted snapshot, so default-ON stays active while alpha's delayed response is ignored.
+      expect(screen.getByTestId('nondev-supervision-toggle').textContent).toContain('Co-pilot: On');
     });
     expect(savedSpy).not.toHaveBeenCalled();
   });
@@ -1719,12 +1724,13 @@ describe('Global Non-Developer UI Mode', () => {
     // 3) Explicit toggle ON retries once on 409 non-supervision CAS race, and respects concurrent OFF on 409
     await saveUserPrefMock(PREF_KEY_NON_DEV_SUPERVISION_DISABLED, ['srv-1::deck_app_brain']);
     autoResolveSessionSupervisionMock.mockReset();
+    const persistedOffConfig = buildTransportConfigWithSupervision(null, { mode: SUPERVISION_MODE.OFF });
     autoResolveSessionSupervisionMock
       .mockResolvedValueOnce({
         ok: false,
         error: 'stale_session_version',
         status: 409,
-        transportConfig: null,
+        transportConfig: persistedOffConfig,
       })
       .mockResolvedValueOnce({
         ok: true,
@@ -1750,7 +1756,9 @@ describe('Global Non-Developer UI Mode', () => {
         ws={ws as never}
         connected
         serverId="srv-1"
-        activeSession={makeBrainSession({ transportConfig: null })}
+        activeSession={makeBrainSession({
+          transportConfig: persistedOffConfig,
+        })}
         quickData={quickData}
       />,
     );

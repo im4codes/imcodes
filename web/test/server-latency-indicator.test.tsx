@@ -1,11 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { fireEvent, render } from '@testing-library/preact';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ServerLatencyIndicator } from '../src/components/ServerLatencyIndicator.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('ServerLatencyIndicator & Layout Integration', () => {
-  const css = readFileSync(join(__dirname, '../src/styles.css'), 'utf8');
+  const css = readStylesheetWithImports(join(__dirname, '../src/styles.css'));
 
   it('renders ServerLatencyIndicator across all connected and latency states with exact color thresholds and titles', () => {
     // 1. Connected + latencyMs = 32ms (< 150 -> green #4ade80)

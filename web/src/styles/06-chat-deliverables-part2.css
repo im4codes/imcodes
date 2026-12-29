@@ -1,0 +1,606 @@
+.chat-collab-card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  display: grid;
+  gap: 0.55rem;
+  padding: 12px 14px;
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  border-left: 3px solid rgba(56, 189, 248, 0.8);
+  border-radius: 10px;
+  background:
+    radial-gradient(circle at 100% 0, rgba(99, 102, 241, 0.12), transparent 46%),
+    linear-gradient(135deg, rgba(12, 20, 38, 0.96) 0%, rgba(15, 23, 42, 0.94) 60%, rgba(18, 28, 48, 0.92) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(226, 232, 240, 0.08),
+    0 8px 22px rgba(2, 6, 23, 0.32);
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+.chat-collab-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.55rem;
+  min-width: 0;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+.chat-collab-card-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.14rem 0.52rem;
+  border-radius: 999px;
+  border: 1px solid rgba(129, 140, 248, 0.36);
+  background: rgba(79, 70, 229, 0.22);
+  color: #c7d2fe;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.35;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.chat-collab-card-badge-icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+}
+.chat-collab-card-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.22rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  background: rgba(14, 116, 144, 0.24);
+  color: #bae6fd;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-collab-card-jump:hover:not(:disabled) {
+  background: rgba(14, 116, 144, 0.38);
+  border-color: rgba(56, 189, 248, 0.62);
+  color: #f0f9ff;
+}
+.chat-collab-card-jump:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: 2px;
+}
+.chat-collab-card-jump:disabled {
+  opacity: 0.62;
+  cursor: default;
+  border-color: rgba(148, 163, 184, 0.26);
+  background: rgba(30, 41, 59, 0.45);
+  color: #cbd5e1;
+}
+.chat-collab-card-jump-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-collab-card-jump-icon {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  opacity: 0.9;
+}
+.chat-collab-card-body-wrap {
+  position: relative;
+  min-width: 0;
+}
+.chat-collab-card-body {
+  min-width: 0;
+  line-height: 1.5;
+  font-size: 0.875rem;
+  color: #e2e8f0;
+  overflow-wrap: anywhere;
+}
+.chat-collab-card-body.is-folded,
+.chat-collab-card-body.is-measuring {
+  max-height: calc(1.5em * 10);
+  overflow: hidden;
+}
+.chat-collab-card-body-wrap.is-folded::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 28px;
+  background: linear-gradient(transparent, rgba(15, 23, 42, 0.96));
+  pointer-events: none;
+}
+.chat-collab-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+.chat-collab-card-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.65rem;
+  min-width: 0;
+}
+.chat-collab-card-footer .chat-bubble-time {
+  margin-top: 0;
+  margin-left: auto;
+  color: #94a3b8;
+  opacity: 0.78;
+}
+.chat-collab-card-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border: 0;
+  padding: 0.1rem 0;
+  color: #7dd3fc;
+  background: transparent;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.chat-collab-card-toggle:hover { color: #bae6fd; }
+.chat-collab-card-toggle:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.chat-collab-card-chevron {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  transition: transform 0.16s ease;
+}
+.chat-collab-card-chevron.is-expanded { transform: rotate(90deg); }
+.chat-collab-card-details {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+  padding-top: 0.45rem;
+  border-top: 1px dashed rgba(148, 163, 184, 0.18);
+}
+.chat-collab-card-detail-grid {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+}
+.chat-collab-card-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.5rem;
+  font-size: 0.76rem;
+  min-width: 0;
+}
+.chat-collab-card-detail-label {
+  color: #94a3b8;
+  flex: 0 0 auto;
+}
+.chat-collab-card-detail-row code,
+.chat-collab-card-detail-text {
+  font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace;
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.chat-collab-card-detail-text {
+  font-family: inherit;
+}
+.chat-collab-card-raw-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+.chat-collab-card-raw {
+  max-height: 14rem;
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 0.5rem;
+  background: rgba(2, 6, 23, 0.56);
+  color: #cbd5e1;
+  font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace;
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+@media (max-width: 640px) {
+  .chat-collab-card {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+  }
+  .chat-collab-card-jump {
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+  .chat-collab-card-jump-label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
+.chat-quick-collab-inbound-header-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.45rem;
+  min-width: 0;
+}
+.chat-quick-collab-inbound-target {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+}
+.chat-quick-collab-inbound-all {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.4rem;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  background: rgba(217, 119, 6, 0.18);
+  color: #fde68a;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.chat-quick-collab-inbound-card .chat-collab-card-detail-text {
+  white-space: pre-wrap;
+}
+
+/* Delegation authority badge — rendered only from the structured
+   delegation-claim projection, never from assistant prose. Deliberately quiet:
+   it states a fact about the turn, it is not a status banner. */
+.delegation-claim { margin-top: 6px; font-size: 11px; line-height: 1.5; color: #94a3b8; }
+.delegation-claim-unsubstantiated { opacity: 0.75; }
+.delegation-claim-substantiated { color: #cbd5e1; }
+.delegation-claim-count { display: block; font-weight: 600; }
+.delegation-claim-dispatches { list-style: none; margin: 2px 0 0; padding: 0; }
+.delegation-claim-dispatch { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 2px 0; }
+.delegation-claim-id code { font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace; color: #e2e8f0; }
+/* The executor is the line the eye should land on, so it is the only part of
+   the row at full contrast and it takes the whole width on its own. */
+.delegation-claim-execution { flex: 1 1 100%; color: #e2e8f0; }
+.delegation-claim-execution code {
+  font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace;
+  color: #f1f5f9;
+  font-weight: 600;
+}
+/* Present, quotable, and quiet. */
+.delegation-claim-secondary { opacity: 0.7; }
+/* The formal task identity: readable title first, then the exact ids. */
+.delegation-claim-task { display: flex; flex: 1 1 100%; flex-wrap: wrap; gap: 2px 12px; }
+.delegation-claim-task-title { flex: 1 1 100%; display: flex; min-width: 0; align-items: flex-start; gap: 4px; color: #e2e8f0; font-weight: 600; overflow-wrap: anywhere; }
+.delegation-claim-task-title > span:first-child { flex: 0 0 auto; }
+.delegation-claim-diagnostics { flex: 1 1 100%; opacity: 0.6; }
+.delegation-claim-diagnostics > summary {
+  cursor: pointer;
+  list-style: none;
+  display: inline-block;
+  user-select: none;
+}
+.delegation-claim-diagnostics > summary::-webkit-details-marker { display: none; }
+.delegation-claim-diagnostics > summary::before { content: '▸ '; }
+.delegation-claim-diagnostics[open] > summary::before { content: '▾ '; }
+.delegation-claim-diagnostics > span { display: block; padding-left: 12px; }
+/* Narrow viewports: ids are long and monospaced, so let the row stack instead
+   of forcing a horizontal scroll that hides the executor off-screen. */
+@media (max-width: 640px) {
+  .delegation-claim-dispatch { gap: 2px 8px; }
+  .delegation-claim-execution code { overflow-wrap: anywhere; }
+  .delegation-claim-id { flex: 1 1 100%; }
+  .delegation-claim-id code { overflow-wrap: anywhere; }
+}
+
+/* Collapsed-by-default cards for the daemon-injected agent-delegation
+   protocol markers (sender identification, reply instructions) that ride
+   inside plain message text — see shared/agent-delegation-markers.ts. */
+.delegation-protocol-card {
+  margin: 4px 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #94a3b8;
+}
+.delegation-protocol-card > summary {
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  color: #64748b;
+}
+.delegation-protocol-card > summary::-webkit-details-marker { display: none; }
+.delegation-protocol-card > summary::before { content: '▸ '; }
+.delegation-protocol-card[open] > summary::before { content: '▾ '; }
+.delegation-protocol-card-body { padding: 4px 0 2px 12px; display: flex; flex-direction: column; gap: 2px; }
+.delegation-protocol-card-field code { font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace; color: #cbd5e1; overflow-wrap: anywhere; }
+.delegation-protocol-card-raw { margin-top: 2px; }
+.delegation-protocol-card-raw > summary { cursor: pointer; list-style: none; user-select: none; }
+.delegation-protocol-card-raw > summary::-webkit-details-marker { display: none; }
+.delegation-protocol-card-raw > summary::before { content: '▸ '; }
+.delegation-protocol-card-raw[open] > summary::before { content: '▾ '; }
+.delegation-protocol-card-raw pre {
+  margin: 2px 0 0;
+  padding: 4px 6px;
+  font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: rgba(148, 163, 184, 0.08);
+  border-radius: 4px;
+}
+.chat-rich-text { white-space: pre-wrap; }
+.chat-code-block { background: #1a1a2e; border-radius: 8px; margin: 8px 0; overflow: hidden; }
+.chat-code-block pre { margin: 0; padding: 12px; overflow-x: auto; -webkit-overflow-scrolling: touch; font-size: 13px; line-height: 1.4; }
+.chat-code-block code { font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace; color: #e2e8f0; }
+.chat-code-header { display: flex; align-items: center; background: #2a2a4a; padding: 3px 6px; }
+.chat-code-titlebar { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.chat-code-header .chat-code-lang { background: transparent; padding: 2px 6px; }
+.chat-code-lang { background: #2a2a4a; color: #94a3b8; font-size: 11px; padding: 4px 12px; font-family: sans-serif; }
+.chat-code-copy-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; background: rgba(15,23,42,0.28); color: #94a3b8; border: 1px solid rgba(148,163,184,0.18); border-radius: 6px; padding: 0; cursor: pointer; line-height: 0; transition: color 0.15s, background 0.15s, border-color 0.15s; -webkit-tap-highlight-color: transparent; }
+.chat-code-copy-btn:hover { color: #e2e8f0; background: rgba(15,23,42,0.58); border-color: rgba(148,163,184,0.36); }
+.chat-code-copy-btn.is-copied { color: #34d399; background: rgba(16,185,129,0.12); border-color: rgba(52,211,153,0.32); }
+.chat-code-copy-btn svg { display: block; }
+.chat-inline-code { background: #1e293b; color: #93c5fd; padding: 1px 5px; border-radius: 3px; font-family: 'Cascadia Code', 'Fira Code', 'SF Mono', monospace; font-size: 0.9em; }
+.chat-tool { color: #94a3b8; font-size: 12px; line-height: 1.45; min-height: 27px; padding: 5px 8px; background: rgba(15, 23, 42, 0.72); border-radius: 0; border: 0; overflow: visible; white-space: normal; word-break: break-word; flex-shrink: 0; }
+.chat-tool-icon { margin-right: 6px; font-weight: 800; color: #22d3ee; font-size: 12px; text-shadow: 0 0 7px rgba(34, 211, 238, 0.48); }
+.chat-tool-name { color: #c4b5fd; font-weight: 700; margin-right: 6px; font-size: 12px; letter-spacing: 0.025em; }
+.chat-tool-input { color: #cbd5e1; font-size: 12px; font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace; }
+.chat-tool-output { font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace; }
+.chat-tool-error { color: #fda4af; font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace; }
+.chat-tool-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.chat-tool-duration {
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.chat-tool-duration.is-running {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  contain: strict;
+  width: 7.5ch;
+  height: 1.25em;
+  line-height: 1.25;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  transform: translateZ(0);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.chat-tool-state { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; margin-left: 0; font-size: 11px; font-weight: 800; }
+.chat-tool-state.is-running { color: #38bdf8; }
+.chat-tool-state-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.72);
+  contain: layout style;
+  isolation: isolate;
+  animation: chat-tool-activity-core 1.25s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-tool-state-dot { animation: none; }
+}
+.chat-tool-state.is-complete { color: #34d399; text-shadow: 0 0 7px rgba(52, 211, 153, 0.45); }
+.chat-tool-state.is-failed { color: #fb7185; text-shadow: 0 0 7px rgba(251, 113, 133, 0.45); }
+.chat-tool-result-preview { border-top: 1px solid rgba(51, 65, 85, 0.54); background: rgba(2, 6, 23, 0.72); font-size: 11px; color: #7dd3fc; margin-top: 0; padding: 4px 8px; min-height: 0; }
+.chat-tool-group { display: flex; flex-direction: column; gap: 2px; }
+.chat-tool-group .chat-event { margin: 0; }
+.chat-tool-group-indent { margin-left: 6px; display: flex; flex-direction: column; gap: 2px; }
+.chat-tool-activity-wrap { display: flex; flex-direction: column; align-items: stretch; gap: 2px; margin: 2px 0; min-width: 0; contain: layout style paint; isolation: isolate; }
+.chat-tool-activity {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* Full width on every client: the chip now carries a variable-length tool
+     descriptor, so sizing to content made it jump around as tools changed and
+     left no room to ellipse. */
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  overflow: hidden;
+  isolation: isolate;
+  contain: layout style paint;
+  border: 1px solid rgba(34, 211, 238, 0.22);
+  border-radius: 6px;
+  background: linear-gradient(100deg, rgba(8, 47, 73, 0.58), rgba(15, 23, 42, 0.82) 62%, rgba(30, 41, 59, 0.72));
+  color: #94a3b8;
+  box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.07), 0 0 0 1px rgba(8, 145, 178, 0.04);
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.chat-tool-activity::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, rgba(103, 232, 249, 0.08) 48%, transparent 56%);
+  transform: translateX(-100%);
+}
+.chat-tool-activity:hover {
+  border-color: rgba(34, 211, 238, 0.48);
+  background: linear-gradient(100deg, rgba(8, 47, 73, 0.76), rgba(15, 23, 42, 0.9) 62%, rgba(30, 41, 59, 0.82));
+  box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.11), 0 0 10px rgba(34, 211, 238, 0.08);
+}
+.chat-tool-activity:focus-visible { outline: 1px solid #67e8f9; outline-offset: 2px; }
+.chat-tool-activity.is-running::before { will-change: transform; contain: strict; animation: chat-tool-activity-scan 2.4s ease-in-out infinite; }
+.chat-tool-activity.has-error { border-color: rgba(248, 113, 113, 0.34); }
+.chat-tool-activity.chat-tool-activity-nondev,
+.chat-tool-activity.chat-tool-activity-nondev:hover {
+  cursor: default;
+  border-color: rgba(34, 211, 238, 0.22);
+  background: linear-gradient(100deg, rgba(8, 47, 73, 0.58), rgba(15, 23, 42, 0.82) 62%, rgba(30, 41, 59, 0.72));
+  box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.07), 0 0 0 1px rgba(8, 145, 178, 0.04);
+}
+.chat-tool-activity.chat-tool-activity-nondev.has-error,
+.chat-tool-activity.chat-tool-activity-nondev.has-error:hover {
+  border-color: rgba(248, 113, 113, 0.34);
+}
+.chat-tool-activity-core {
+  position: relative;
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border: 1px solid #22d3ee;
+  border-radius: 2px;
+  background: rgba(8, 145, 178, 0.5);
+  box-shadow: 0 0 7px rgba(34, 211, 238, 0.62);
+  transform: rotate(45deg);
+}
+.chat-tool-activity.is-running .chat-tool-activity-core { will-change: opacity; contain: strict; animation: chat-tool-activity-core 1.25s ease-in-out infinite; }
+.chat-tool-activity.has-error .chat-tool-activity-core { border-color: #fb7185; background: rgba(225, 29, 72, 0.48); box-shadow: 0 0 7px rgba(251, 113, 133, 0.52); }
+.chat-tool-activity-label { color: #a5f3fc; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; font-size: 10px; line-height: 1; }
+.chat-tool-activity-total {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 4px;
+  border: 1px solid rgba(103, 232, 249, 0.24);
+  border-radius: 4px;
+  background: rgba(6, 182, 212, 0.08);
+  color: #e0f2fe;
+  font-size: 10px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.chat-tool-activity-stats { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; font-size: 10px; line-height: 1; }
+.chat-tool-activity-stat { opacity: 0.88; font-size: 10px; line-height: 1; }
+.chat-tool-activity-stat.is-complete { color: #6ee7b7; }
+.chat-tool-activity-stat.is-running { color: #67e8f9; }
+.chat-tool-activity-stat.is-failed { color: #fda4af; }
+.chat-tool-activity-rail {
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  width: clamp(48px, calc(var(--imcodes-ui-vw, 100vw) * 0.1), 82px);
+  min-width: 42px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(51, 65, 85, 0.7);
+  box-shadow: inset 0 0 0 1px rgba(148, 163, 184, 0.08);
+}
+.chat-tool-activity-segment { flex-basis: 0; min-width: 2px; transition: flex-grow 0.2s ease, background 0.2s ease; }
+.chat-tool-activity-segment.is-complete { background: linear-gradient(90deg, #0f766e, #34d399); }
+.chat-tool-activity-segment.is-running { background: linear-gradient(90deg, #0891b2, #67e8f9); box-shadow: 0 0 6px rgba(34, 211, 238, 0.7); }
+.chat-tool-activity-segment.is-failed { background: linear-gradient(90deg, #be123c, #fb7185); }
+/* Elapsed time of the newest tool. Shown on every client: during a long wait
+   "how long has this been going" is the question the counters cannot answer. */
+.chat-tool-activity-start-time {
+  flex: 0 0 auto;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  font-size: 10px;
+  line-height: 1;
+}
+.chat-tool-activity-time {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 5.2em;
+  height: 1.25em;
+  overflow: hidden;
+  color: #7dd3fc;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  font-size: 10px;
+  line-height: 1;
+  contain: strict;
+  transform: translateZ(0);
+}
+/* Completed tool chips are static text; keep GPU layer promotion strictly on
+   live 1Hz running timers so scrolling chat rows avoid overlap layer bloat. */
+.chat-tool-activity:not(.is-running) .chat-tool-activity-time {
+  contain: layout style;
+  transform: none;
+}
+/* A running timer changes every second; tabular figures above stop the chip
+   from twitching as digit widths change. */
+.chat-tool-activity-time.is-running { color: #67e8f9; }
+
+/* A miniature tool call: which tool, and what it was called with. Kept on every
+   screen size — it is the whole point of the chip during a long wait — so it
+   takes the slack and ellipses instead of being dropped on narrow screens. */
+.chat-tool-activity-last {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1;
+}
+.chat-tool-activity-last-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #cbd5e1;
+  font-weight: 600;
+  font-size: 10px;
+  line-height: 1;
+}
+.chat-tool-activity-last-input {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #94a3b8;
+  opacity: 0.9;
+  font-family: 'SF Mono', 'Cascadia Code', 'Fira Code', monospace;
+  font-size: 10px;
+  line-height: 1;
+}
+.chat-tool-activity-chevron { flex: 0 0 auto; color: #64748b; font-size: 13px; transform: translateY(-1px); transition: transform 0.15s, color 0.15s; }
+.chat-tool-activity-wrap.is-expanded .chat-tool-activity-chevron { color: #67e8f9; transform: rotate(180deg) translateY(1px); }
+

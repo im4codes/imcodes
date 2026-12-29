@@ -110,6 +110,7 @@ import { UiScaleOnboardingCard } from '../src/components/UiScaleOnboardingCard.j
 import { SettingsPage } from '../src/pages/SettingsPage.js';
 import { TerminalView } from '../src/components/TerminalView.js';
 import { NATIVE_HOST_EVENT, type NativePlatformEnvironment } from '../src/native-platform.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const originalNavigatorUserAgent = navigator.userAgent;
 const originalNavigatorPlatform = navigator.platform;
@@ -414,7 +415,7 @@ describe('whole-page UI scale (%) setting & onboarding', () => {
     const cssPath = existsSync(resolve(process.cwd(), 'src/styles.css'))
       ? resolve(process.cwd(), 'src/styles.css')
       : resolve(process.cwd(), 'web/src/styles.css');
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
     const rootRule = css.match(/:root\s*\{[^}]*\}/)?.[0] ?? '';
     expect(rootRule).toContain('--imcodes-ui-zoom-shrink: 1;');
     expect(rootRule).toContain('--imcodes-ui-vw: calc(100vw / var(--imcodes-ui-zoom, 1));');

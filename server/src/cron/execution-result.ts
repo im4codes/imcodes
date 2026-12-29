@@ -2,10 +2,14 @@ import type { Database } from '../db/client.js';
 import {
   CRON_COMPLETION_POLICY,
   CRON_EXECUTION_STATUS_SKIPPED_OK,
+  CRON_RECEIPT_STATES,
   CRON_STATUS,
   normalizeCronCompletionPolicy,
   type CronCompletionPolicy,
+  type CronReceiptState,
 } from '../../../shared/cron-types.js';
+
+export { CRON_RECEIPT_STATES, type CronReceiptState };
 
 /**
  * What a daemon may write into `cron_executions`.
@@ -28,15 +32,6 @@ export const CRON_PENDING_EXECUTION_STATUSES = [
   'sending',
   'awaiting_retry',
 ] as const;
-
-export const CRON_RECEIPT_STATES = {
-  AWAITING_RECEIPT: 'awaiting_receipt',
-  ACCEPTED: 'accepted',
-  CONFIRMED: 'confirmed',
-  UNCERTAIN: 'uncertain',
-} as const;
-
-export type CronReceiptState = typeof CRON_RECEIPT_STATES[keyof typeof CRON_RECEIPT_STATES];
 
 /** Maximum total busy-retry / unconfirmed-receipt window for final or until_complete occurrences (24 hours). */
 export const CRON_BUSY_RETRY_MAX_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -420,7 +415,7 @@ export async function applyCronExecutionResult(
         now,
       });
       if (!win.active) {
-        await db.execute(
+        const expRes = await db.execute(
           `UPDATE cron_executions
               SET status = $1,
                   receipt_state = $2,
@@ -429,10 +424,11 @@ export async function applyCronExecutionResult(
             WHERE id = $4 AND job_id = $5 AND status IN ('dispatched', 'sending') AND (receipt_state IS NULL OR receipt_state IN ('awaiting_receipt', 'accepted'))`,
           [win.terminalStatus, win.terminalReceiptState, win.terminalDetail, existing.id, input.jobId],
         );
-        const expired = win.isFinalOccurrence
+        const updated = (expRes.changes ?? 0) > 0;
+        const expired = updated && win.isFinalOccurrence
           ? await settleCronJobExpiryAfterExecution(db, input.authenticatedServerId, input.jobId, now)
           : false;
-        return { updated: true, stateChanged: true, retrying: false, expired };
+        return { updated, stateChanged: updated || expired, retrying: false, expired };
       }
       const meta = parseCronOccurrenceMeta(existing.occurrence_meta, existing.detail);
       const updatedMeta = JSON.stringify({ ...meta, dispatchedAttemptAt: meta.dispatchedAttemptAt ?? now });
@@ -675,8 +671,16 @@ export async function applyCronExecutionResult(
   if (!update) {
     return { updated: false, stateChanged: false, retrying: false, expired: false };
   }
-  const execRes = await db.execute(update.sql, update.params);
-  const updated = (execRes.changes ?? 0) > 0;
+  let updated = false;
+  if (!input.executionId && input.status && hasQueryOne) {
+    const row = await db.queryOne<{ id: string }>(`${update.sql} RETURNING id`, update.params);
+    if (row?.id) {
+      updated = true;
+    }
+  } else {
+    const execRes = await db.execute(update.sql, update.params);
+    updated = (execRes.changes ?? 0) > 0;
+  }
   let expired = false;
   if (updated || input.status !== undefined) {
     if (updated) {

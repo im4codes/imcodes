@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readStylesheetWithImports } from '../test/helpers/read-css.js';
 
 const widths = [320, 375, 390] as const;
 const labels = ['编辑文件', '查看渲染结果', '查看差异', '下载文件', '复制路径', '插入路径'];
@@ -9,7 +9,7 @@ test.describe('file preview action layout', () => {
   for (const width of widths) {
     test(`keeps every action visible and clickable at ${width}px`, async ({ page }) => {
       const stylesPath = process.env.FILE_BROWSER_STYLES_PATH ?? resolve(process.cwd(), 'src/styles.css');
-      const styles = readFileSync(stylesPath, 'utf8');
+      const styles = readStylesheetWithImports(stylesPath);
       await page.setViewportSize({ width, height: 260 });
       await page.setContent(`
         <style>:root { --sat: 0px; } html, body { margin: 0; padding: 0; } ${styles}</style>

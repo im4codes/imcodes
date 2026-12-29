@@ -8,6 +8,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 // Compact desktop actions deliberately changed the running-meta row's font, gap
 // and wrapping; compare against the approved bottom-aligned desktop layout.
@@ -40,7 +41,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
     const viewPath = resolve(webDir, 'src/components/GlobalTaskModeView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const storePath = resolve(webDir, 'src/global-task-mode-store.ts');
-    const headBaseCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const headBaseCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const headBriefCss = readFileSync(resolve(webDir, 'src/components/global-task-mode-brief.css'), 'utf8');
 
     const baseViewSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/GlobalTaskModeView.tsx');
@@ -362,7 +363,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
     const viewPath = resolve(webDir, 'src/components/GlobalTaskModeView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const storePath = resolve(webDir, 'src/global-task-mode-store.ts');
-    const headBaseCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const headBaseCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const headBriefCss = readFileSync(resolve(webDir, 'src/components/global-task-mode-brief.css'), 'utf8');
 
     const harnessEntry = `
@@ -587,7 +588,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
     const viewPath = resolve(webDir, 'src/components/GlobalTaskModeView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
     const storePath = resolve(webDir, 'src/global-task-mode-store.ts');
-    const headBaseCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const headBaseCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const headBriefCss = readFileSync(resolve(webDir, 'src/components/global-task-mode-brief.css'), 'utf8');
 
     const harnessEntry = `

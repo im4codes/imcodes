@@ -504,4 +504,72 @@ describe('preserveTransportRuntimeQueuesToResend', () => {
       restoreAppendAfterAsk: true,
     });
   });
+
+  it('preserves quickCollabWakeupCoverage across runtime loss (both fresh preserve and existing-row comparison)', async () => {
+    const coverage = { messageIds: ['qcm_r1'], correlationIds: ['qcc_1'] };
+    const sessionFresh = 'deck_preserve_wk_fresh';
+    clearAllResend();
+    const freshRuntime = {
+      activeDispatchEntriesForResend: [],
+      pendingEntriesForResend: [
+        {
+          clientMessageId: 'wk-1',
+          text: 'fanin wakeup body',
+          quickCollabWakeupCoverage: coverage,
+        },
+      ],
+    } as unknown as TransportSessionRuntime;
+
+    const freshResult = preserveTransportRuntimeQueuesToResend(sessionFresh, freshRuntime);
+    expect(freshResult.preservedCount).toBe(1);
+    const preserved = getResendEntries(sessionFresh);
+    expect(preserved[0]?.quickCollabWakeupCoverage).toEqual(coverage);
+
+    const sendCalls: Array<unknown[]> = [];
+    const fakeRuntime = {
+      appendExternalMessageToActiveTurn: async () => 'unsupported' as const,
+      send: (...args: unknown[]) => {
+        sendCalls.push(args);
+        return 'queued' as const;
+      },
+    };
+    await deliverTransportResendEntry(fakeRuntime, preserved[0]!);
+    expect(sendCalls[0]?.[4]).toMatchObject({ quickCollabWakeupCoverage: coverage });
+
+    // Existing row branch: matching coverage succeeds, mismatched coverage is rejected.
+    const sessionExisting = 'deck_preserve_wk_existing';
+    clearAllResend();
+    enqueueResend(sessionExisting, {
+      text: 'fanin wakeup body',
+      commandId: 'wk-legacy',
+      clientMessageId: 'wk-legacy-canonical',
+      quickCollabWakeupCoverage: coverage,
+      queuedAt: Date.now(),
+    });
+    const mismatchedRuntime = {
+      activeDispatchEntriesForResend: [],
+      pendingEntriesForResend: [
+        {
+          clientMessageId: 'wk-legacy',
+          text: 'fanin wakeup body',
+          quickCollabWakeupCoverage: { messageIds: ['qcm_other'], correlationIds: ['qcc_1'] },
+        },
+      ],
+    } as unknown as TransportSessionRuntime;
+    const mismatchResult = preserveTransportRuntimeQueuesToResend(sessionExisting, mismatchedRuntime);
+    expect(mismatchResult.rejectedCount).toBe(1);
+
+    const matchingRuntime = {
+      activeDispatchEntriesForResend: [],
+      pendingEntriesForResend: [
+        {
+          clientMessageId: 'wk-legacy',
+          text: 'fanin wakeup body',
+          quickCollabWakeupCoverage: coverage,
+        },
+      ],
+    } as unknown as TransportSessionRuntime;
+    const matchResult = preserveTransportRuntimeQueuesToResend(sessionExisting, matchingRuntime);
+    expect(matchResult.rejectedCount).toBe(0);
+  });
 });

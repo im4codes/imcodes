@@ -11,6 +11,7 @@ import {
   requestExternalRelayWsTicket,
 } from './multi-relay.js';
 import { USER_PREF_CHANGED_WS_TYPE, type UserPrefChangedWsMessage } from '@shared/non-developer-mode.js';
+import { SUBSESSION_PIN_WIRE_MSG } from '@shared/subsession-pin.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
 import { DAEMON_LIVENESS_MSG, DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
@@ -348,6 +349,7 @@ export type ServerMessage =
   | { type: 'subsession.sync'; id: string; sessionName?: string; sessionInstanceId?: string; runtimeEpoch?: string; activityGeneration?: import('../../shared/session-activity-types.js').ActivityGenerationLike; state?: string; cwd?: string; label?: string; ccPresetId?: string | null; requestedModel?: string | null; activeModel?: string | null; providerId?: string | null; contextNamespace?: import('../../shared/session-context-bootstrap.js').SessionContextBootstrapState['contextNamespace'] | null; contextNamespaceDiagnostics?: string[] | null; contextRemoteProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextLocalProcessedFreshness?: import('../../shared/context-types.js').ContextFreshness | null; contextRetryExhausted?: boolean | null; contextSharedPolicyOverride?: import('../../shared/context-types.js').SharedScopePolicyOverride | null; transportConfig?: Record<string, unknown> | null; supervisionHeartbeat?: import('../../shared/supervision-heartbeat.js').SupervisionHeartbeatSnapshot | null; qwenModel?: string | null; codexAvailableModels?: string[] | null; modelDisplay?: string | null; planLabel?: string | null; permissionLabel?: string | null; quotaLabel?: string | null; quotaUsageLabel?: string | null; quotaMeta?: import('../../shared/provider-quota.js').ProviderQuotaMeta | null; codexCreditsBalance?: string | null; codexCreditsHasCredits?: boolean | null; codexCreditsUnlimited?: boolean | null; effort?: import('../../shared/effort-levels.js').TransportEffortLevel | null; transportPendingMessageEntries?: TransportPendingMessageEntry[]; queueEpoch?: string; queueAuthorityId?: string; failedMessageEntries?: TransportPendingMessageEntry[]; pendingMessageVersion?: number; transportPendingMessageVersion?: number }
   | { type: 'subsession.removed'; id: string; sessionName: string }
   | { type: typeof SESSION_CONTROL_RPC_MSG.SUBSESSION_LABEL_UPDATED; id: string; sessionName: string; label: string | null }
+  | { type: typeof SUBSESSION_PIN_WIRE_MSG.UPDATED; id: string; sessionName: string; pinned: boolean; transportConfig?: Record<string, unknown> | null; transportConfigVersion?: number; configVersion?: number; incognito?: boolean; pinOpId?: string; ok?: boolean; applied?: boolean; error?: string }
   | { type: typeof P2P_MSG.RUN_STARTED; runId: string; session: string }
   | { type: typeof P2P_MSG.CANCEL_RESPONSE; runId: string; ok: boolean }
   | { type: typeof P2P_MSG.STATUS_RESPONSE; requestId: string; runId?: string; run?: any; runs?: any[]; error?: string }
@@ -993,6 +995,23 @@ export class WsClient {
       return;
     }
     this.sendJsonNow(json);
+  }
+
+  /**
+   * Like `send()`, but returns `false` when the socket is not currently open
+   * and writable (including `CLOSING` before the `close` event fires).
+   */
+  sendChecked(msg: object): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      const json = this.serializeOutboundMessage(msg);
+      this.sendJsonNow(json);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private serializeOutboundMessage(msg: object): string {

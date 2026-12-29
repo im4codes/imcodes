@@ -2,11 +2,12 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(TEST_DIR, '..');
 
-const STYLES_CSS = readFileSync(resolve(WEB_DIR, 'src/styles.css'), 'utf8');
+const STYLES_CSS = readStylesheetWithImports(resolve(WEB_DIR, 'src/styles.css'));
 const APP_TSX = readFileSync(resolve(WEB_DIR, 'src/app.tsx'), 'utf8');
 const SERVER_ONLINE_TS = readFileSync(resolve(WEB_DIR, 'src/server-online-state.ts'), 'utf8');
 const WATCH_PROJECTION_TS = readFileSync(resolve(WEB_DIR, 'src/watch-projection.ts'), 'utf8');

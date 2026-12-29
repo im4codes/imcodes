@@ -111,6 +111,7 @@ import {
   getDownloadTransfers,
   retryDownloadTransfer,
 } from '../../src/download-transfer-store.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 // Cleanup DOM/timers after each test
 afterEach(() => {
@@ -535,7 +536,7 @@ describe('FileBrowser', () => {
   });
 
   it.each([320, 375, 390])('keeps preview actions usable at %dpx narrow widths', (width) => {
-    const styles = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const styles = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     const narrowStyles = styles.slice(styles.indexOf('@media (max-width: 640px)'));
     expect(narrowStyles).toContain('.fb-preview-header { flex-wrap: wrap;');
     expect(narrowStyles).toContain('.fb-preview-actions { order: 3; flex: 1 1 100%; width: 100%;');
@@ -544,7 +545,7 @@ describe('FileBrowser', () => {
   });
 
   it('applies --sat safe-area top at most once across mobile fullscreen preview pane and header', () => {
-    const styles = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const styles = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     expect(styles).not.toMatch(/\.fb-body-split\s+\.fb-preview\s*\{[^}]*--sat/);
 
     const allPreviewSatLines = styles
@@ -842,7 +843,6 @@ describe('FileBrowser', () => {
   });
 
   // ── Layout ─────────────────────────────────────────────────────────────
-
 
   it('requests lightweight directory listings even when hidden files are visible by default', () => {
     const { ws, fsListDir } = makeWsFactory();
@@ -2026,7 +2026,7 @@ describe('FileBrowser', () => {
     const { resolve } = await import('node:path');
     const fbSrc = readFileSync(resolve(__dirname, '../../src/components/FileBrowser.tsx'), 'utf8');
     const chatSrc = readFileSync(resolve(__dirname, '../../src/components/ChatView.tsx'), 'utf8');
-    const cssSrc = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const cssSrc = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     expect(fbSrc).toContain("from './ActionIcons.js'");
     expect(chatSrc).toContain("from './ActionIcons.js'");
     expect(cssSrc).not.toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.fb-breadcrumb-actions\s*\{\s*display:\s*none/);
@@ -4187,7 +4187,9 @@ describe('FileBrowser — file-manager preview/folder sync', () => {
       await new Promise((r) => setTimeout(r, 15));
       expect(recentCalls()).toHaveLength(0);
 
-      fireEvent.click(csvView.getByTestId('fb-open-csv-office-btn'));
+      const csvToOfficeBtn = csvView.getByTestId('fb-open-csv-office-btn');
+      expect(csvToOfficeBtn.textContent).toBe('office_preview.open_in_onlyoffice');
+      fireEvent.click(csvToOfficeBtn);
       await waitFor(() => expect(recentCalls()).toHaveLength(1));
       const csvPayload = JSON.parse(String((recentCalls()[0]?.[1] as RequestInit | undefined)?.body ?? '{}'));
       expect(csvPayload).toMatchObject({
@@ -4273,10 +4275,12 @@ describe('FileBrowser — file-manager preview/folder sync', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const recentCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/recent-documents/record'));
+    const onlyofficeConfigCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/onlyoffice/config'));
     const { ws, sendMsg } = makeWsFactory();
 
     try {
-      // Case 1: Opening README.md automatically invokes ONLYOFFICE; when ONLYOFFICE is disabled -> falls back locally, ZERO recent calls
+      // Case 1: Opening README.md defaults to built-in Markdown preview (ZERO /onlyoffice/config & recent calls);
+      // clicking Cloud Doc Preview opts into ONLYOFFICE, and when disabled falls back locally with ZERO recent calls.
       configScenario = 'disabled';
       const vDisabled = render(
         <FileBrowser
@@ -4299,6 +4303,12 @@ describe('FileBrowser — file-manager preview/folder sync', () => {
           encoding: 'utf8',
         } as unknown as ServerMessage);
       });
+      await waitFor(() => expect(vDisabled.getByTestId('mock-file-preview')).toBeTruthy());
+      expect(onlyofficeConfigCalls()).toHaveLength(0);
+      expect(recentCalls()).toHaveLength(0);
+      const disabledBtn = vDisabled.getByTestId('fb-open-csv-office-btn');
+      expect(disabledBtn.textContent).toBe('office_preview.open_in_cloud_doc');
+      fireEvent.click(disabledBtn);
       await waitFor(() => expect(vDisabled.getByTestId('office-preview-text-fallback')).toBeTruthy());
       expect(recentCalls()).toHaveLength(0);
       vDisabled.unmount();
@@ -4330,6 +4340,8 @@ describe('FileBrowser — file-manager preview/folder sync', () => {
           encoding: 'utf8',
         } as unknown as ServerMessage);
       });
+      await waitFor(() => expect(vThrow.getByTestId('mock-file-preview')).toBeTruthy());
+      fireEvent.click(vThrow.getByTestId('fb-open-csv-office-btn'));
       await waitFor(() => expect(vThrow.getByTestId('office-preview-text-fallback')).toBeTruthy());
       expect(recentCalls()).toHaveLength(0);
       vThrow.unmount();
@@ -4363,6 +4375,8 @@ describe('FileBrowser — file-manager preview/folder sync', () => {
           encoding: 'utf8',
         } as unknown as ServerMessage);
       });
+      await waitFor(() => expect(vOk.getByTestId('mock-file-preview')).toBeTruthy());
+      fireEvent.click(vOk.getByTestId('fb-open-csv-office-btn'));
       await waitFor(() => expect(capturedCfgs).toHaveLength(1));
       // Constructor alone MUST NOT record
       expect(recentCalls()).toHaveLength(0);
@@ -4397,108 +4411,6 @@ describe('FileBrowser — file-manager preview/folder sync', () => {
       resetOnlyOfficePrewarm({ clearScriptCache: true, removeDomNodes: true });
       window.DocsAPI = origDocsApi;
       globalThis.ResizeObserver = prevResizeObserver;
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it('creates typed *.md files via createSharedDocItem and opens .md in ONLYOFFICE when serverId is present, falling back to plain text without serverId', async () => {
-    const createSpy = vi.spyOn(api, 'createSharedDocItem').mockResolvedValue({ path: '/repo/notes.md', kind: 'file' });
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.includes('/onlyoffice/config')) {
-        return new Response(JSON.stringify({
-          enabled: false,
-          fallbackReason: 'onlyoffice_disabled',
-          role: 'editor',
-          allowDownload: true,
-          canManageShare: false,
-          isOwner: true,
-          mode: 'view',
-          fileUrl: 'https://files.test/notes.md',
-        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-      }
-      if (url.includes('https://files.test/notes.md')) {
-        return new Response('# Untitled Document\n\n', { status: 200 });
-      }
-      return new Response(JSON.stringify({ item: {} }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const { ws, respond, sendMsg } = makeWsFactory();
-    try {
-      const view = render(
-        <FileBrowser
-          ws={ws}
-          serverId="srv-md-create"
-          mode="file-single"
-          layout="panel"
-          initialPath="/repo"
-          onConfirm={vi.fn()}
-        />,
-      );
-      await act(async () => {
-        respond([{ name: 'existing.txt', isDir: false }], '/repo');
-      });
-
-      fireEvent.click(view.getByLabelText('New file'));
-      const input = view.getByPlaceholderText('File name') as HTMLInputElement;
-      fireEvent.input(input, { target: { value: 'notes.md' } });
-      fireEvent.click(view.getByText('Create'));
-
-      await waitFor(() => {
-        expect(createSpy).toHaveBeenCalledWith('srv-md-create', {
-          parentDir: '/repo',
-          name: 'notes.md',
-          kind: 'file',
-        });
-      });
-      expect(ws.fsReadFile).toHaveBeenCalledWith('/repo/notes.md');
-
-      await act(async () => {
-        sendMsg({
-          type: 'fs.read_response',
-          requestId: 'mock-read-id',
-          path: '/repo/notes.md',
-          status: 'ok',
-          content: '# Untitled Document\n\n',
-          encoding: 'utf8',
-        } as unknown as ServerMessage);
-      });
-      await waitFor(() => expect(view.getByTestId('office-preview-text-fallback')).toBeTruthy());
-      expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/onlyoffice/config'))).toBe(true);
-      view.unmount();
-
-      // Without serverId, .md falls back cleanly to plain-text preview (no ONLYOFFICE config fetch).
-      fetchMock.mockClear();
-      const noServerView = render(
-        <FileBrowser
-          ws={ws}
-          mode="file-single"
-          layout="panel"
-          initialPath="/repo"
-          autoPreviewPath="/repo/local.md"
-          onConfirm={vi.fn()}
-        />,
-      );
-      await act(async () => {
-        sendMsg({
-          type: 'fs.read_response',
-          requestId: 'mock-read-id',
-          path: '/repo/local.md',
-          status: 'ok',
-          content: '# Local Plain Text',
-          encoding: 'utf8',
-        } as unknown as ServerMessage);
-      });
-      await waitFor(() => expect(noServerView.getByText('# Local Plain Text')).toBeTruthy());
-      expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/onlyoffice/config'))).toBe(false);
-      noServerView.unmount();
-    } finally {
-      cleanup();
-      localStorage.clear();
-      createSpy.mockRestore();
       vi.unstubAllGlobals();
     }
   });
@@ -5265,7 +5177,7 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
         />,
       );
 
-      // Initial open enters ONLYOFFICE preview
+      // Initial open defaults to built-in Markdown preview (zero /onlyoffice/config calls)
       expect(readReqs.some((r) => r.path === '/repo/README.md')).toBe(true);
       await act(async () => {
         emit({
@@ -5279,10 +5191,19 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
         } as unknown as ServerMessage);
       });
 
-      const switchBtn = await screen.findByTestId('fb-switch-native-editor-btn');
-      expect(switchBtn.textContent).toBe('file_browser.native_text_editor');
+      expect(await screen.findByTestId('mock-file-preview')).toBeTruthy();
+      expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('/onlyoffice/config'))).toBe(false);
+      const initialToCloudBtn = screen.getByTestId('fb-open-csv-office-btn');
+      expect(initialToCloudBtn.textContent).toBe('office_preview.open_in_cloud_doc');
+      await act(async () => {
+        fireEvent.click(initialToCloudBtn);
+      });
 
-      // Click switch -> re-reads fresh content & bypasses auto-ONLYOFFICE -> opens FileEditor
+      const switchBtn = await screen.findByTestId('fb-switch-native-editor-btn');
+      expect(switchBtn.textContent).toBe('file_browser.builtin_preview');
+
+      // Even with fb_prefer_editor === '1', returning via Built-in Preview lands on FilePreviewPane (never FileEditor)
+      localStorage.setItem('fb_prefer_editor', '1');
       await act(async () => {
         fireEvent.click(switchBtn);
       });
@@ -5302,6 +5223,13 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
         } as unknown as ServerMessage);
       });
 
+      expect(screen.queryByTestId('mock-file-editor-content')).toBeNull();
+      expect(screen.getByTestId('mock-file-preview').textContent).toBe('# Edited in ONLYOFFICE');
+
+      // Clicking Edit still opens FileEditor with fresh mtime 2005
+      await act(async () => {
+        fireEvent.click(screen.getByText('fileBrowser.edit'));
+      });
       const editorEl = await screen.findByTestId('mock-file-editor-content');
       expect(editorEl.getAttribute('data-path')).toBe('/repo/README.md');
       expect(editorEl.getAttribute('data-mtime')).toBe('2005');
@@ -5329,6 +5257,7 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       });
       expect(await screen.findByTestId('fb-switch-native-editor-btn')).toBeTruthy();
     } finally {
+      try { localStorage.removeItem('fb_prefer_editor'); } catch {}
       fetchSpy.mockRestore();
       globalThis.ResizeObserver = prevResizeObserver;
     }
@@ -5448,8 +5377,14 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
         } as unknown as ServerMessage);
       });
 
+      expect(screen.getByTestId('mock-file-preview').textContent).toBe('# Read Only Doc');
+      expect(screen.queryByTestId('mock-file-editor-content')).toBeNull();
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('fb-open-csv-office-btn'));
+      });
       const switchBtn = await screen.findByTestId('fb-switch-native-editor-btn');
-      expect(switchBtn.textContent).toBe('file_browser.native_text_preview');
+      expect(switchBtn.textContent).toBe('file_browser.builtin_preview');
 
       await act(async () => {
         fireEvent.click(switchBtn);
@@ -5641,7 +5576,8 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
         } as unknown as ServerMessage);
       });
 
-      // Trigger forceNativeText read for notes.md (req index 1), then immediately click other.ts (req index 2)
+      // Opt into Cloud Doc Preview, trigger forceNativeText read for notes.md (req index 1), then immediately click other.ts (req index 2)
+      await act(async () => { fireEvent.click(await screen.findByTestId('fb-open-csv-office-btn')); });
       await act(async () => { fireEvent.click(await screen.findByTestId('fb-switch-native-editor-btn')); });
       await act(async () => { fireEvent.click(screen.getByText('other.ts')); });
       expect(race.readReqs[1]!.path).toBe('/repo/notes.md');
@@ -5723,6 +5659,11 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
         } as unknown as ServerMessage);
       });
 
+      expect(screen.queryByTestId('mock-file-editor-content')).toBeNull();
+      expect(screen.getByTestId('mock-file-preview').textContent).toBe('# Streamed inline Markdown');
+      await act(async () => {
+        fireEvent.click(screen.getByText('fileBrowser.edit'));
+      });
       const editorEl = await screen.findByTestId('mock-file-editor-content');
       expect(editorEl.getAttribute('data-path')).toBe('/repo/stream-inline.md');
       expect(editorEl.getAttribute('data-mtime')).toBe('4321');
@@ -5787,7 +5728,7 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       });
 
       const switchBtn = await screen.findByTestId('fb-switch-native-editor-btn');
-      expect(switchBtn.textContent).toBe('file_browser.native_text_preview');
+      expect(switchBtn.textContent).toBe('file_browser.builtin_preview');
 
       await act(async () => {
         fireEvent.click(switchBtn);

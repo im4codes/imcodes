@@ -47,6 +47,10 @@ import { mcpClientCallOptions } from '../../../shared/mcp-tool-discovery.js';
 import logger from '../../util/logger.js';
 import { imcodesStatePath } from '../../util/imcodes-state-dir.js';
 import {
+  DEFAULT_EMBEDDED_CATALOG_WARMUP_MAX_WAIT_MS,
+  warmupOpenCodeEmbeddedCatalog,
+} from './opencode-catalog-warmup.js';
+import {
   OPENCODE_TRANSPORT_MODES,
   compareOpenCodeSessionSnapshots,
   evaluateOpenCodeTransportPolicy,
@@ -118,8 +122,6 @@ import { DEFAULT_OPENCODE_MODEL_ID } from '../../shared/models/options.js';
 
 const LOOPBACK_HOST = '127.0.0.1';
 const MODEL_CACHE_TTL_MS = 30_000;
-const PLUGIN_WARMUP_MAX_WAIT_MS = 4_000;
-const PLUGIN_WARMUP_POLL_MS = 75;
 // OpenCode loads its models.dev catalog (including each model's `limit.context`)
 // asynchronously after an OpenCode host starts. A session created in that window
 // primes the model→context-window map from a catalog that still lacks limits,
@@ -1144,22 +1146,12 @@ export const openCodeSdkRuntimeHooks: OpenCodeSdkRuntimeHooks = {
     if (options.warmupCatalog) {
       // `PluginSupervisor` registers internal provider/model plugins asynchronously
       // after `OpenCode.create()` returns; poll the target location so initial `listModels()`
-      // sees the populated catalog immediately after `connect()`.
-      const warmupLocation = { directory: safeString(options.directory) ?? process.cwd() };
-      const warmupMs = Math.min(options.timeout || 10_000, PLUGIN_WARMUP_MAX_WAIT_MS);
-      const deadline = Date.now() + warmupMs;
-      while (Date.now() < deadline && !options.signal.aborted) {
-        try {
-          const [providersRes, modelsRes] = await Promise.all([
-            entry.instance.provider.list({ location: warmupLocation }),
-            entry.instance.model.list({ location: warmupLocation }),
-          ]);
-          if ((providersRes?.data?.length ?? 0) > 0 && (modelsRes?.data?.length ?? 0) > 0) break;
-        } catch {
-          break;
-        }
-        await sleep(PLUGIN_WARMUP_POLL_MS);
-      }
+      // sees the built-in `opencode` catalog even when cached local plugins appear first.
+      await warmupOpenCodeEmbeddedCatalog(entry.instance, {
+        directory: safeString(options.directory) ?? process.cwd(),
+        maxWaitMs: Math.min(options.timeout || 10_000, DEFAULT_EMBEDDED_CATALOG_WARMUP_MAX_WAIT_MS),
+        signal: options.signal,
+      });
     }
 
     return {
@@ -3151,7 +3143,7 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
       {
         messageCount: v1Snap!.messageCount,
         timeUpdated: v1Snap!.timeUpdated,
-        latestMessageTime: v1Snap!.timeUpdated,
+        latestMessageTime: v1Snap!.latestMessageTime,
       },
     );
     return cmp > 0 ? 'embedded' : 'v1-cli';

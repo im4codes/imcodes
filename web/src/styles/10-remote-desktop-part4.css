@@ -1,0 +1,731 @@
+/* Quick access: home / Desktop / Downloads / Documents (+ This PC). Wraps
+   rather than clipping: the labels are translated, and Russian and Japanese
+   are far wider than English. */
+.fb-quick-access {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 6px 0;
+}
+
+.fb-quick-access-btn {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  min-width: 0;
+  padding: 3px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #cfe8f5;
+  white-space: nowrap;
+  cursor: pointer;
+  background: rgb(20 46 66 / 70%);
+  border: 1px solid rgb(91 207 255 / 26%);
+  border-radius: 999px;
+}
+
+.fb-quick-access-btn:hover {
+  color: #eaf8ff;
+  background: rgb(31 74 103 / 82%);
+  border-color: rgb(91 207 255 / 52%);
+}
+
+.fb-quick-access-btn:focus-visible {
+  outline: 2px solid rgb(91 207 255 / 70%);
+  outline-offset: 1px;
+}
+
+.fb-quick-access-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fb-macos-fda-prompt {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 10px;
+  margin: 4px 6px 0;
+  font-size: 12px;
+  color: #ffe8b8;
+  background: rgb(89 58 8 / 55%);
+  border: 1px solid rgb(255 196 92 / 40%);
+  border-radius: 8px;
+}
+
+.fb-macos-fda-prompt-text {
+  flex: 1 1 auto;
+  min-width: 160px;
+}
+
+.fb-macos-fda-prompt-btn {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  font-size: 12px;
+  color: #1a1200;
+  white-space: nowrap;
+  cursor: pointer;
+  background: #ffc45c;
+  border: none;
+  border-radius: 999px;
+}
+
+.fb-macos-fda-prompt-btn:hover:not(:disabled) {
+  background: #ffd685;
+}
+
+.fb-macos-fda-prompt-btn:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.remote-desktop-file-drawer {
+  /* Covers the whole remote desktop panel. It used to be a draggable window,
+     which fought the desktop for pointer input along its edges and could not
+     be moved anyway once it was large enough to be useful -- the clamp confines
+     a window to `workspace - size`. Covering everything removes the edges, the
+     geometry and the contest at once. */
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  min-height: 0;
+  overflow: hidden;
+  padding: 12px;
+  display: grid;
+  /* The fix for "the tree will not scroll and the transfer list disappears".
+     These rows were implicitly `auto`, so the explorer grew to its content,
+     pushed the queue past the clip edge, and left .fb-tree's overflow-y:auto
+     with no bounded ancestor to scroll against. `minmax(0, 1fr)` gives the
+     explorer the leftover space AND permits it to shrink below its content,
+     which is what turns the inner overflow into a real scrollbar. */
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 11px;
+  color: #e7f7ff;
+  background:
+    linear-gradient(145deg, rgb(8 29 45 / 98%), rgb(3 14 24 / 98%)),
+    repeating-linear-gradient(0deg, transparent 0 27px, rgb(87 207 255 / 4%) 28px);
+  border: 1px solid rgb(91 207 255 / 58%);
+  border-radius: 14px;
+  box-shadow: 0 22px 64px rgb(0 0 0 / 64%), inset 0 1px 0 rgb(255 255 255 / 8%), 0 0 30px rgb(31 184 255 / 12%);
+}
+
+.remote-desktop-file-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.remote-desktop-file-drawer-copy {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.remote-desktop-file-drawer .remote-desktop-file-drawer-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.remote-desktop-file-drawer .remote-desktop-file-control {
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  color: #a9d9ed;
+  background: rgb(12 42 60 / 66%);
+  border: 1px solid rgb(87 184 224 / 30%);
+  border-radius: 999px;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 6%);
+  transition: color .15s ease, background .15s ease, border-color .15s ease, transform .15s ease;
+}
+
+.remote-desktop-file-drawer .remote-desktop-file-control svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+
+.remote-desktop-file-drawer .remote-desktop-file-control:hover {
+  color: #e6f9ff;
+  background: rgb(25 76 102 / 80%);
+  border-color: rgb(102 210 251 / 58%);
+  transform: translateY(-1px);
+}
+
+.remote-desktop-file-drawer .remote-desktop-file-control.is-close:hover {
+  color: #ffd7dc;
+  background: rgb(118 33 48 / 60%);
+  border-color: rgb(251 113 133 / 60%);
+}
+
+.remote-desktop-file-drawer-head strong {
+  color: #f1fbff;
+  font-size: 15px;
+}
+
+.remote-desktop-file-drawer-head span,
+.remote-desktop-file-compatibility {
+  color: #9ebfd2;
+  font-size: 11px;
+}
+
+.remote-desktop-file-destination {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  background: rgb(4 17 28 / 72%);
+  border: 1px solid rgb(93 199 239 / 24%);
+  border-radius: 9px;
+}
+
+.remote-desktop-file-destination > span {
+  color: #9ac9df;
+  font-size: 11px;
+}
+
+.remote-desktop-file-destination code {
+  overflow: hidden;
+  color: #8fe7ff;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-file-drawer:where(:not(.is-mobile)) button,
+.remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"])) {
+  min-height: 34px;
+  padding: 6px 10px;
+  color: #dff6ff;
+  background: #102d42;
+  border: 1px solid #346b89;
+  border-radius: 8px;
+}
+
+.remote-desktop-file-drawer:where(:not(.is-mobile)) button:disabled,
+.remote-desktop-file-drawer:where(.is-mobile) button:where(:not([class*="fb-"])):disabled {
+  opacity: .45;
+}
+
+.remote-desktop-file-drop {
+  min-height: 112px !important;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 3px;
+  color: #bfeeff !important;
+  background: rgb(8 34 52 / 62%) !important;
+  border: 1px dashed rgb(91 208 255 / 58%) !important;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+
+.remote-desktop-file-drop > span {
+  font-size: 26px;
+}
+
+.remote-desktop-file-drop small {
+  color: #91afc1;
+}
+
+.remote-desktop-file-drop.is-active {
+  background: rgb(20 79 104 / 72%) !important;
+  border-color: #75e0ff !important;
+  box-shadow: inset 0 0 28px rgb(61 206 255 / 14%);
+}
+
+.remote-desktop-fetch-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px;
+}
+
+.remote-desktop-fetch-row input {
+  min-width: 0;
+  min-height: 34px;
+  padding: 7px 9px;
+  color: #edfaff;
+  background: #05131f;
+  border: 1px solid #2b5872;
+  border-radius: 8px;
+}
+
+.remote-desktop-directory-picker {
+  position: absolute;
+  z-index: 2;
+  inset: 10px;
+  min-height: 340px;
+  overflow: hidden;
+  background: #06111d;
+  border: 1px solid #3b7898;
+  border-radius: 11px;
+  box-shadow: 0 16px 52px rgb(0 0 0 / 70%);
+}
+
+.remote-desktop-directory-picker > * {
+  width: 100%;
+  height: 100%;
+  min-height: 340px;
+}
+
+.remote-desktop-file-explorer {
+  /* A 360px floor here re-broke the chain: a row that cannot shrink below its
+     content is the same as an auto row. The window's own minH keeps it
+     usable instead. */
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 126px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.remote-desktop-file-pane {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  background: rgb(3 15 25 / 76%);
+  border: 1px solid rgb(89 186 226 / 24%);
+  border-radius: 10px;
+}
+
+.remote-desktop-file-pane-head {
+  min-width: 0;
+  min-height: 48px;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid rgb(90 190 230 / 16%);
+}
+
+.remote-desktop-file-pane-head > div:first-child {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-desktop-file-pane-head strong {
+  overflow: hidden;
+  color: #eaf9ff;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-file-pane-head span {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  color: #b7cad5;
+  background: rgb(124 150 168 / 18%);
+  border: 1px solid rgb(154 181 199 / 18%);
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.remote-desktop-file-pane-head span.is-remote {
+  color: #8ff3c1;
+  background: rgb(41 191 120 / 14%);
+  border-color: rgb(72 220 148 / 26%);
+}
+
+.remote-desktop-file-pane-head > small {
+  max-width: 48%;
+  overflow: hidden;
+  color: #789db3;
+  font-size: 10px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-file-pane-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.remote-desktop-file-pane-actions button {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+}
+
+.remote-desktop-file-path {
+  min-width: 0;
+  padding: 6px 10px;
+  overflow: hidden;
+  color: #8fdcf8;
+  background: rgb(2 12 20 / 78%);
+  border-bottom: 1px solid rgb(90 190 230 / 12%);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-local-file-list {
+  min-height: 0;
+  overflow: auto;
+  padding: 5px;
+  transition: background .15s ease, box-shadow .15s ease;
+}
+
+.remote-desktop-local-file-list.is-active {
+  background: rgb(18 73 98 / 52%);
+  box-shadow: inset 0 0 0 1px rgb(100 221 255 / 42%);
+}
+
+.remote-desktop-file-empty {
+  width: 100%;
+  height: 100%;
+  min-height: 260px !important;
+  display: grid;
+  place-content: center;
+  gap: 5px;
+  color: #bcecff !important;
+  background: transparent !important;
+  border: 1px dashed rgb(91 208 255 / 36%) !important;
+}
+
+.remote-desktop-file-empty small {
+  color: #7699ac;
+  font-size: 10.5px;
+}
+
+.remote-desktop-local-file-row {
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 6px 5px 9px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid rgb(109 178 211 / 10%);
+}
+
+.remote-desktop-local-file-row > span {
+  overflow: hidden;
+  color: #d8edf7;
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-local-file-row > small {
+  color: #7897aa;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-desktop-local-file-row > button {
+  min-height: 26px;
+  padding: 3px 7px;
+  font-size: 10px;
+}
+
+.remote-desktop-file-direction-actions {
+  display: grid;
+  align-content: center;
+  gap: 10px;
+}
+
+.remote-desktop-file-direction-actions button {
+  min-width: 0;
+  min-height: 64px;
+  padding: 9px 8px;
+  display: grid;
+  place-content: center;
+  gap: 4px;
+  border-color: rgb(83 198 241 / 42%);
+}
+
+.remote-desktop-file-direction-actions button:not(:disabled):hover {
+  background: #174866;
+  border-color: rgb(105 220 255 / 74%);
+}
+
+.remote-desktop-file-direction-actions strong {
+  color: #dff8ff;
+  font-size: 11.5px;
+}
+
+.remote-desktop-file-direction-actions small {
+  max-width: 105px;
+  overflow: hidden;
+  color: #7fa4b8;
+  font-size: 9.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-remote-browser {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.remote-desktop-remote-browser > .fb-panel {
+  height: 100%;
+  color: #e2e8f0;
+  background: rgba(12, 15, 20, 0.72);
+}
+
+.remote-desktop-legacy-fetch {
+  height: 100%;
+  min-height: 260px;
+  padding: 20px;
+  display: grid;
+  align-content: center;
+  gap: 9px;
+  color: #cbd5e1;
+  background: rgba(12, 15, 20, 0.72);
+  font-size: 11px;
+}
+
+.remote-desktop-legacy-fetch input {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 10px;
+  color: #eaf9ff;
+  background: #05131f;
+  border: 1px solid #2b5872;
+  border-radius: 8px;
+  font: inherit;
+}
+
+.remote-desktop-legacy-fetch input:focus {
+  border-color: #67d8ff;
+  box-shadow: 0 0 0 2px rgb(99 216 255 / 15%);
+  outline: none;
+}
+
+.remote-desktop-legacy-fetch small {
+  color: #7699ac;
+  line-height: 1.45;
+}
+
+.remote-desktop-file-empty.is-compatibility {
+  margin: 5px;
+  padding: 18px;
+  color: #89aabd !important;
+  text-align: center;
+}
+
+.remote-desktop-remote-browser .fb-nav-stack {
+  border-top: 0;
+}
+
+.remote-desktop-transfer-queue {
+  /* Always visible: it is the third grid row and sizes to content, capped so a
+     long queue cannot eat the explorer. */
+  min-height: 118px;
+  max-height: min(230px, 40%);
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  background: rgb(3 15 25 / 76%);
+  border: 1px solid rgb(89 186 226 / 20%);
+  border-radius: 10px;
+}
+
+.remote-desktop-transfer-queue-head {
+  min-height: 42px;
+  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid rgb(90 190 230 / 15%);
+}
+
+.remote-desktop-transfer-queue-head > div {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.remote-desktop-transfer-queue-head strong {
+  color: #eaf9ff;
+  font-size: 12px;
+}
+
+.remote-desktop-transfer-queue-head span {
+  color: #7898aa;
+  font-size: 10.5px;
+}
+
+.remote-desktop-transfer-queue-head button {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 10.5px;
+}
+
+.remote-desktop-file-drawer .remote-desktop-transfer-list {
+  max-height: none;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 6px 6px;
+}
+
+.remote-desktop-transfer-empty {
+  min-height: 70px;
+  display: grid;
+  place-items: center;
+  color: #65889b;
+  font-size: 11px;
+}
+
+.remote-desktop-transfer-direction {
+  padding: 2px 6px;
+  color: #8ee3ff;
+  background: rgb(37 143 185 / 16%);
+  border: 1px solid rgb(79 193 235 / 22%);
+  border-radius: 5px;
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.remote-desktop-transfer-direction.is-fetch {
+  color: #8ff0bf;
+  background: rgb(40 169 106 / 14%);
+  border-color: rgb(71 211 139 / 22%);
+}
+
+.remote-desktop-transfer-paths {
+  min-width: 0;
+  overflow: hidden;
+  color: #7898aa;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-diagnostics,
+.remote-desktop-stats,
+.remote-desktop-files {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Telemetry reads as instrument fields, not a paragraph: each fact is its own
+   chip with a hairline separator, so a glance can find one number. */
+.remote-desktop-diagnostics,
+.remote-desktop-stats {
+  gap: 0 14px;
+  row-gap: 6px;
+  color: #8fb4d0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .01em;
+}
+
+.remote-desktop-diagnostics {
+  flex: 1 0 100%;
+}
+
+.remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  z-index: 25;
+  padding: 8px 14px;
+  background: rgb(11 24 40 / 96%);
+  border-top: 1px solid rgb(122 178 218 / 24%);
+  box-shadow: 0 -8px 24px rgb(0 0 0 / 35%);
+  max-height: min(42vh, 240px);
+  overflow-y: auto;
+}
+
+/* Takes the row and lets the nerd toggle keep its natural width at the end.
+   min-width:0 so a long field scrolls horizontally instead of wrapping or
+   shoving the button off. */
+.remote-desktop-stats {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.remote-desktop-panel > .remote-desktop-footer .remote-desktop-stats {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  scrollbar-width: none;
+  min-width: 0;
+}
+
+.remote-desktop-panel > .remote-desktop-footer .remote-desktop-stats::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-panel > .remote-desktop-footer .remote-desktop-stats > span {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.remote-desktop-diagnostics > span,
+.remote-desktop-stats > span {
+  position: relative;
+  white-space: nowrap;
+}
+
+/* Drawn after each field rather than before the next one: when the row wraps,
+   a mark trailing a line reads as continuation, while one leading a line reads
+   as a mistake. */
+.remote-desktop-diagnostics > span:not(:last-child)::after,
+.remote-desktop-stats > span:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  right: -7px;
+  top: 50%;
+  width: 1px;
+  height: 11px;
+  translate: 0 -50%;
+  background: rgb(122 178 218 / 22%);
+}
+
+.remote-desktop-files {
+  margin-left: auto;
+}
+
+.remote-desktop-transfer-list {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 6px;
+}
+
+.remote-desktop-transfer-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 1fr) auto auto minmax(90px, 150px) auto minmax(130px, 1.2fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 5px 4px;
+  border-bottom: 1px solid rgb(109 178 211 / 9%);
+}
+
+.remote-desktop-transfer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-transfer-row progress {
+  width: 100%;
+}
+

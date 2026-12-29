@@ -1,13 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -31,7 +31,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
     const sharedDir = resolve(webDir, '../shared');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const dialogPath = resolve(webDir, 'src/components/AskQuestionDialog.tsx');
 
@@ -757,7 +757,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
 
     const webDir = resolve(import.meta.dirname, '..');
     const sharedDir = resolve(webDir, '..', 'shared');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const esbuild = await import('esbuild');
     const compiled = await esbuild.build({
       stdin: {
@@ -931,7 +931,7 @@ describe('ask.question option clickability & real computed styles in Chromium', 
 
     const webDir = resolve(import.meta.dirname, '..');
     const sharedDir = resolve(webDir, '..', 'shared');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const esbuild = await import('esbuild');
     const compiled = await esbuild.build({
       stdin: {

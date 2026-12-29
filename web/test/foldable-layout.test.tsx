@@ -51,6 +51,7 @@ vi.mock('../src/mobile-device.js', async () => {
 });
 
 import { SessionControls } from '../src/components/SessionControls.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const quickData: UseQuickDataResult = {
   data: { history: [], sessionHistory: {}, commands: [], phrases: [] },
@@ -147,7 +148,7 @@ describe('Foldable & iPhone Duo responsive behavior', () => {
   });
 
   it('applies horizontal safe-area insets, expanded foldable rules, and dual-segment hinge avoidance in styles.css', () => {
-    const css = readFileSync(join(REPO_WEB_DIR, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(REPO_WEB_DIR, 'src/styles.css'));
     expect(css).toContain('--sal: env(safe-area-inset-left, 0px);');
     expect(css).toContain('--sar: env(safe-area-inset-right, 0px);');
     expect(css).toContain('padding-left: var(--sal); padding-right: var(--sar);');
@@ -188,7 +189,7 @@ describe('Foldable & iPhone Duo responsive behavior', () => {
     }
     if (!existsSync(chromium.executablePath())) return;
 
-    const css = readFileSync(join(REPO_WEB_DIR, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(REPO_WEB_DIR, 'src/styles.css'));
     const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>
       <div class="layout layout-mobile layout-mobile-expanded" data-testid="layout">
         <main class="main" data-testid="main">

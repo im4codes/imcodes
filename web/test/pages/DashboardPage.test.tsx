@@ -36,6 +36,7 @@ vi.mock('../../src/api.js', () => ({
 }));
 
 import { DashboardPage } from '../../src/pages/DashboardPage.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -285,7 +286,7 @@ describe('DashboardPage', () => {
   });
 
   it('defines dark-theme .input, .btn-ghost, hidden tabpanel, and mobile responsive dashboard CSS rules', () => {
-    const css = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
     expect(css).toContain('.btn-ghost {');
     expect(css).toContain('.input {');
     expect(css).toContain('.dashboard-tabs {');

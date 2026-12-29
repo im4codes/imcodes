@@ -425,7 +425,8 @@ describe('task-pair marker grammar', () => {
     expect(policy).toContain('direct Brain acceptance (`pair_close action=done`)');
     expect(policy).toContain('ONLY when strict independent verification is genuinely necessary');
     expect(policy).toContain('or explicitly requested by the user');
-    expect(policy).toContain('substantial code/engineering tasks use an executor plus auditor and heartbeat');
+    expect(policy).toContain('When audit mode is on, complex/cross-file/engineering tasks use an executor plus an independent auditor and heartbeat');
+    expect(policy).toContain('when audit mode is off, still use `pair_create` for longer tasks with `auditor="none"` by default');
     expect(policy).toContain('Explicit user choices always win');
   });
 
@@ -1008,7 +1009,9 @@ describe('pair contract consistency regressions', () => {
     expect(contract).toContain('IMCODES_TASK_END');
     expect(contract).toContain('pair_create carries new briefs');
     expect(contract).toContain(`per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT})`);
-    expect(contract).toContain('auto-creates missing same-family secondary-tier sub-sessions');
+    expect(contract).toContain('unified 3-tier fallback chain up to the per-project cap');
+    expect(contract).toContain('(2) same-vendor secondary model');
+    expect(contract).toContain('(3) Brain-identical model fallback');
     expect(contract).not.toContain('no session is created');
     expect(contract).not.toContain('no execution pool configured must name the role models or sessions explicitly');
     expect(contract).toContain('Your turns start inside that workspace: never write or commit there');

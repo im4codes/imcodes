@@ -57,6 +57,9 @@
 .remote-desktop-wall-standalone {
   position: fixed;
   inset: 0;
+  height: var(--vvh, var(--imcodes-ui-dvh));
+  max-height: var(--vvh, var(--imcodes-ui-dvh));
+  box-sizing: border-box;
   overflow: hidden;
 }
 
@@ -66,6 +69,9 @@
 .remote-desktop-workspace-standalone {
   position: fixed;
   inset: 0;
+  height: var(--vvh, var(--imcodes-ui-dvh));
+  max-height: var(--vvh, var(--imcodes-ui-dvh));
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   overflow: hidden;

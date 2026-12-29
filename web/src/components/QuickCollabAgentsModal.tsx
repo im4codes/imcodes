@@ -16,10 +16,12 @@ import {
   QUICK_COLLAB_LIMITS,
   QUICK_COLLAB_TARGET_KINDS,
   isQuickCollabSubSessionKey,
+  sanitizeQuickCollabAlias,
   type QuickCollabAgentDto,
   type QuickCollabCandidateSession,
   type QuickCollabCandidatesResponse,
 } from '@shared/quick-collab-agents.js';
+import { isWorkerSessionName } from '@shared/session-scope.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { SESSION_IDENTITY_SCOPES } from '@shared/session-identity.js';
 import { listQuickCollabCandidates } from '../api/quick-collab.js';
@@ -45,6 +47,7 @@ export interface QuickCollabAgentsModalProps {
   onUpdate: (id: string, patch: UpdateQuickCollabAgentInput) => Promise<QuickCollabAgentDto | null>;
   onRemove: (id: string) => Promise<boolean>;
   onJump?: (target: CollabJumpTarget) => void;
+  onMention?: (target: Pick<QuickCollabAgentDto, 'targetServerId' | 'targetSessionKey' | 'effectiveAlias'>) => void;
   onRefreshAgents?: () => Promise<QuickCollabAgentDto[]>;
 }
 
@@ -52,6 +55,101 @@ function getEffectiveCandidateKind(c: QuickCollabCandidateSession): QuickCollabC
   return isQuickCollabSubSessionKey(c.sessionKey)
     ? QUICK_COLLAB_TARGET_KINDS.SUB
     : c.kind;
+}
+
+function pickPreferredCandidate(
+  existing: QuickCollabCandidateSession,
+  incoming: QuickCollabCandidateSession,
+): QuickCollabCandidateSession {
+  const rank = (c: QuickCollabCandidateSession): number => (
+    (c.kind === QUICK_COLLAB_TARGET_KINDS.SUB ? 4 : 0)
+    + (c.parentSession ? 2 : 0)
+    + (c.subLabel ? 1 : 0)
+  );
+  const preferred = rank(incoming) > rank(existing) ? incoming : existing;
+  const fallback = preferred === incoming ? existing : incoming;
+  return {
+    ...preferred,
+    parentSession: preferred.parentSession ?? fallback.parentSession ?? null,
+    subLabel: preferred.subLabel ?? fallback.subLabel ?? null,
+    sessionLabel: preferred.sessionLabel ?? fallback.sessionLabel ?? null,
+    projectName: preferred.projectName ?? fallback.projectName ?? null,
+    agentType: preferred.agentType ?? fallback.agentType ?? null,
+    online: existing.online || incoming.online,
+    alreadyAdded: existing.alreadyAdded || incoming.alreadyAdded,
+  };
+}
+
+function mergeIntoCandidateBucket(
+  globalByKey: Map<string, { bucket: string; candidate: QuickCollabCandidateSession }>,
+  buckets: Map<string, QuickCollabCandidateSession[]>,
+  bucketId: string,
+  candidate: QuickCollabCandidateSession,
+): void {
+  if (!isQuickCollabSubSessionKey(candidate.sessionKey) && isWorkerSessionName(candidate.sessionKey)) {
+    return;
+  }
+  const key = `${candidate.serverId}\0${candidate.sessionKey}`;
+  const existing = globalByKey.get(key);
+  if (existing) {
+    const merged = pickPreferredCandidate(existing.candidate, candidate);
+    existing.candidate = merged;
+    const ownerList = buckets.get(existing.bucket);
+    if (ownerList) {
+      const idx = ownerList.findIndex((item) => item.serverId === candidate.serverId && item.sessionKey === candidate.sessionKey);
+      if (idx >= 0) ownerList[idx] = merged;
+    }
+    return;
+  }
+  let list = buckets.get(bucketId);
+  if (!list) {
+    list = [];
+    buckets.set(bucketId, list);
+  }
+  list.push(candidate);
+  globalByKey.set(key, { bucket: bucketId, candidate });
+}
+
+function normalizeCandidatesResponse(response: QuickCollabCandidatesResponse): QuickCollabCandidatesResponse {
+  const globalByKey = new Map<string, { bucket: string; candidate: QuickCollabCandidateSession }>();
+  const buckets = new Map<string, QuickCollabCandidateSession[]>();
+  const CURRENT_BUCKET = '__currentSubs__';
+  const SAME_BUCKET = '__sameServer__';
+
+  for (const c of response.currentSubs) {
+    mergeIntoCandidateBucket(globalByKey, buckets, CURRENT_BUCKET, c);
+  }
+  for (const c of response.sameServer) {
+    mergeIntoCandidateBucket(globalByKey, buckets, SAME_BUCKET, c);
+  }
+  const remoteGroups: QuickCollabCandidatesResponse['remoteServers'] = [];
+  const remoteMetaByServer = new Map<string, { serverId: string; serverName: string; online: boolean; bucketId: string }>();
+  for (const srv of response.remoteServers) {
+    const bucketId = `__remote__${srv.serverId}`;
+    let meta = remoteMetaByServer.get(srv.serverId);
+    if (!meta) {
+      meta = { serverId: srv.serverId, serverName: srv.serverName, online: srv.online, bucketId };
+      remoteMetaByServer.set(srv.serverId, meta);
+      remoteGroups.push({ serverId: srv.serverId, serverName: srv.serverName, online: srv.online, sessions: [] });
+    } else {
+      meta.online = meta.online || srv.online;
+    }
+    for (const c of srv.sessions) {
+      mergeIntoCandidateBucket(globalByKey, buckets, meta.bucketId, c);
+    }
+  }
+
+  return {
+    currentSubs: buckets.get(CURRENT_BUCKET) ?? [],
+    sameServer: buckets.get(SAME_BUCKET) ?? [],
+    remoteServers: remoteGroups
+      .map((srv) => {
+        const meta = remoteMetaByServer.get(srv.serverId)!;
+        const sessions = buckets.get(meta.bucketId) ?? [];
+        return { ...srv, online: meta.online, sessions };
+      })
+      .filter((srv) => srv.sessions.length > 0),
+  };
 }
 
 function candidateMatches(c: QuickCollabCandidateSession, needle: string): boolean {
@@ -233,6 +331,7 @@ export function QuickCollabAgentsModal({
   onUpdate,
   onRemove,
   onJump,
+  onMention,
   onRefreshAgents,
 }: QuickCollabAgentsModalProps) {
   const { t } = useTranslation();
@@ -241,6 +340,7 @@ export function QuickCollabAgentsModal({
   const onRefreshAgentsRef = useRef(onRefreshAgents);
   onRefreshAgentsRef.current = onRefreshAgents;
   const [tab, setTab] = useState<AddTab>('currentSubs');
+  const [showSubSessions, setShowSubSessions] = useState(false);
   const [candidates, setCandidates] = useState<QuickCollabCandidatesResponse>({
     currentSubs: [],
     sameServer: [],
@@ -288,6 +388,8 @@ export function QuickCollabAgentsModal({
 
   useEffect(() => {
     if (!open) return;
+    setShowSubSessions(false);
+    setTab('currentSubs');
     setSearch('');
     setEditingId(null);
     setIdentityAgent(null);
@@ -322,36 +424,47 @@ export function QuickCollabAgentsModal({
     return () => document.removeEventListener('keydown', onKey, true);
   }, [open, identityAgent, onClose]);
 
-  const pinnedKeySet = useMemo(
-    () => new Set(agents.map((a) => `${a.targetServerId}\0${a.targetSessionKey}`)),
+  const pinnedByKey = useMemo(
+    () => new Map(agents.map((a) => [`${a.targetServerId}\0${a.targetSessionKey}`, a])),
     [agents],
   );
 
   const needle = search.trim().toLowerCase();
 
-  const filteredCurrentSubs = useMemo(
-    () => candidates.currentSubs
-      .filter((c) => candidateMatches(c, needle))
-      .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b))),
-    [candidates.currentSubs, needle],
+  const normalizedCandidates = useMemo(
+    () => normalizeCandidatesResponse(candidates),
+    [candidates],
   );
 
-  const groupSessions = useCallback((list: QuickCollabCandidateSession[], keepAllOnServerMatch = false) => {
+  const filteredCurrentSubs = useMemo(
+    () => normalizedCandidates.currentSubs
+      .filter((c) => candidateMatches(c, needle))
+      .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b))),
+    [normalizedCandidates.currentSubs, needle],
+  );
+
+  const groupSessions = useCallback((
+    list: QuickCollabCandidateSession[],
+    keepAllOnServerMatch = false,
+    includeSubs = showSubSessions,
+  ) => {
     const allMains = list
       .filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN)
       .sort((a, b) => Number(b.online) - Number(a.online) || formatCandidateDisplayName(a).localeCompare(formatCandidateDisplayName(b)));
     const allSubsByParent = new Map<string, QuickCollabCandidateSession[]>();
     const allOrphanSubs: QuickCollabCandidateSession[] = [];
     const allMainKeys = new Set(allMains.map((m) => `${m.serverId}\0${m.sessionKey}`));
-    for (const c of list) {
-      if (getEffectiveCandidateKind(c) !== QUICK_COLLAB_TARGET_KINDS.SUB) continue;
-      const pKey = c.parentSession ? `${c.serverId}\0${c.parentSession}` : '';
-      if (pKey && allMainKeys.has(pKey)) {
-        const arr = allSubsByParent.get(pKey) ?? [];
-        arr.push(c);
-        allSubsByParent.set(pKey, arr);
-      } else {
-        allOrphanSubs.push(c);
+    if (includeSubs) {
+      for (const c of list) {
+        if (getEffectiveCandidateKind(c) !== QUICK_COLLAB_TARGET_KINDS.SUB) continue;
+        const pKey = c.parentSession ? `${c.serverId}\0${c.parentSession}` : '';
+        if (pKey && allMainKeys.has(pKey)) {
+          const arr = allSubsByParent.get(pKey) ?? [];
+          arr.push(c);
+          allSubsByParent.set(pKey, arr);
+        } else {
+          allOrphanSubs.push(c);
+        }
       }
     }
     const autoExpandedParents = new Set<string>();
@@ -399,20 +512,29 @@ export function QuickCollabAgentsModal({
       autoExpandedParents,
       autoExpandOrphans: matchingOrphans.length > 0,
     };
-  }, [needle]);
+  }, [needle, showSubSessions]);
 
   const sameServerMainCount = useMemo(
-    () => candidates.sameServer.filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN).length,
-    [candidates.sameServer],
+    () => normalizedCandidates.sameServer.filter((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN).length,
+    [normalizedCandidates.sameServer],
   );
 
   const sameServerGrouped = useMemo(
-    () => groupSessions(candidates.sameServer),
-    [candidates.sameServer, groupSessions],
+    () => groupSessions(normalizedCandidates.sameServer),
+    [normalizedCandidates.sameServer, groupSessions],
+  );
+
+  const normalizedRemoteServerCount = useMemo(
+    () => (showSubSessions
+      ? normalizedCandidates.remoteServers.length
+      : normalizedCandidates.remoteServers.filter((srv) =>
+          srv.sessions.some((s) => getEffectiveCandidateKind(s) === QUICK_COLLAB_TARGET_KINDS.MAIN),
+        ).length),
+    [normalizedCandidates.remoteServers, showSubSessions],
   );
 
   const filteredRemoteServers = useMemo(() => (
-    candidates.remoteServers
+    normalizedCandidates.remoteServers
       .map((srv) => {
         const serverMatches = Boolean(needle && (
           srv.serverName.toLowerCase().includes(needle)
@@ -422,7 +544,7 @@ export function QuickCollabAgentsModal({
       })
       .filter(({ grouped }) => grouped.mains.length > 0 || grouped.orphanSubs.length > 0)
       .sort((a, b) => Number(b.srv.online) - Number(a.srv.online) || a.srv.serverName.localeCompare(b.srv.serverName))
-  ), [candidates.remoteServers, groupSessions, needle]);
+  ), [normalizedCandidates.remoteServers, groupSessions, needle]);
 
   const handleAdd = async (c: QuickCollabCandidateSession) => {
     const key = `${c.serverId}\0${c.sessionKey}`;
@@ -479,9 +601,12 @@ export function QuickCollabAgentsModal({
 
   const renderCandidateRow = (c: QuickCollabCandidateSession, nested = false) => {
     const key = `${c.serverId}\0${c.sessionKey}`;
-    const alreadyAdded = c.alreadyAdded || pinnedKeySet.has(key);
+    const pinnedAgent = pinnedByKey.get(key);
+    const alreadyAdded = c.alreadyAdded || Boolean(pinnedAgent);
     const isBusy = busyKey === key;
     const displayName = formatCandidateDisplayName(c);
+    const mentionAlias = sanitizeQuickCollabAlias(aliasDraft[key])
+      ?? (pinnedAgent ? formatAgentDisplayAlias(pinnedAgent) : displayName);
     return (
       <div
         key={key}
@@ -516,15 +641,37 @@ export function QuickCollabAgentsModal({
             disabled={isBusy}
           />
         )}
-        <button
-          type="button"
-          class={`quick-collab-btn${alreadyAdded ? ' is-added' : ' is-primary'}`}
-          disabled={alreadyAdded || isBusy}
-          data-testid={`quick-collab-add-${c.serverId}-${c.sessionKey}`}
-          onClick={() => void handleAdd(c)}
-        >
-          {alreadyAdded ? t('quick_collab.added') : t('quick_collab.add')}
-        </button>
+        <div class="quick-collab-candidate-actions">
+          {onMention && (
+            <button
+              type="button"
+              class="quick-collab-btn is-mention"
+              disabled={isBusy}
+              title={t('quick_collab.mention_title', { target: mentionAlias })}
+              aria-label={t('quick_collab.mention_title', { target: mentionAlias })}
+              data-testid={`quick-collab-mention-${c.serverId}-${c.sessionKey}`}
+              onClick={() => {
+                onMention({
+                  targetServerId: c.serverId,
+                  targetSessionKey: c.sessionKey,
+                  effectiveAlias: mentionAlias,
+                });
+                onClose();
+              }}
+            >
+              @
+            </button>
+          )}
+          <button
+            type="button"
+            class={`quick-collab-btn${alreadyAdded ? ' is-added' : ' is-primary'}`}
+            disabled={alreadyAdded || isBusy}
+            data-testid={`quick-collab-add-${c.serverId}-${c.sessionKey}`}
+            onClick={() => void handleAdd(c)}
+          >
+            {alreadyAdded ? t('quick_collab.added') : t('quick_collab.add')}
+          </button>
+        </div>
       </div>
     );
   };
@@ -643,6 +790,26 @@ export function QuickCollabAgentsModal({
                       </div>
                       {!isEditing && (
                         <div class="quick-collab-pinned-actions">
+                          {onMention && (
+                            <button
+                              type="button"
+                              class="quick-collab-btn is-mention"
+                              disabled={a.missing || isBusy}
+                              title={t('quick_collab.mention_title', { target: displayAlias })}
+                              aria-label={t('quick_collab.mention_title', { target: displayAlias })}
+                              data-testid={`quick-collab-mention-pinned-${a.id}`}
+                              onClick={() => {
+                                onMention({
+                                  targetServerId: a.targetServerId,
+                                  targetSessionKey: a.targetSessionKey,
+                                  effectiveAlias: displayAlias,
+                                });
+                                onClose();
+                              }}
+                            >
+                              @
+                            </button>
+                          )}
                           <button
                             type="button"
                             class="quick-collab-btn"
@@ -683,9 +850,22 @@ export function QuickCollabAgentsModal({
             )}
           </section>
 
-          {/* Add Agents (3 tabs) */}
+          {/* Add Agents */}
           <section class="quick-collab-section">
-            <h3 class="quick-collab-section-title">{t('quick_collab.add_section')}</h3>
+            <div class="quick-collab-section-head">
+              <h3 class="quick-collab-section-title">{t('quick_collab.add_section')}</h3>
+              <label class="quick-collab-sub-toggle">
+                <input
+                  type="checkbox"
+                  data-testid="quick-collab-show-subs-toggle"
+                  checked={showSubSessions}
+                  onChange={(e) => {
+                    setShowSubSessions((e.target as HTMLInputElement).checked);
+                  }}
+                />
+                <span>{t('quick_collab.show_sub_sessions')}</span>
+              </label>
+            </div>
             <div class="quick-collab-tabs" role="tablist">
               <button
                 type="button"
@@ -695,7 +875,7 @@ export function QuickCollabAgentsModal({
                 class={`quick-collab-tab${tab === 'currentSubs' ? ' is-active' : ''}`}
                 onClick={() => setTab('currentSubs')}
               >
-                {t('quick_collab.tab_current_subs')} ({candidates.currentSubs.length})
+                {t('quick_collab.tab_current_subs')} ({normalizedCandidates.currentSubs.length})
               </button>
               <button
                 type="button"
@@ -715,7 +895,7 @@ export function QuickCollabAgentsModal({
                 class={`quick-collab-tab${tab === 'remoteServers' ? ' is-active' : ''}`}
                 onClick={() => setTab('remoteServers')}
               >
-                {t('quick_collab.tab_remote_servers')} ({candidates.remoteServers.length})
+                {t('quick_collab.tab_remote_servers')} ({normalizedRemoteServerCount})
               </button>
             </div>
             <input

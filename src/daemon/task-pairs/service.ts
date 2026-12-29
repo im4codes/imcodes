@@ -17,6 +17,7 @@ import { COLLAB_LIMITS } from '../../../shared/cross-server-collab.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { extractFullTaskPairLiveSummary, toGlobalTaskFleetSnapshotPair } from './fleet-snapshot.js';
 import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
+import { isSessionBeingDiscarded } from '../supervision-auto-provision.js';
 import { taskPairBriefRevision } from '../supervision-console-pair-projection.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
@@ -151,6 +152,7 @@ import { resolveSupervisionWorktreesRoot } from '../supervision-worktree-inspect
 import { isUsableTaskPairTitle, taskPairTitlePlaceholder } from './title-generator.js';
 import { resolveTaskPairNudgeFromIndex } from './wake-authority.js';
 import { getSession, listSessions } from '../../store/session-store.js';
+import { isSubSessionPinned } from '../../../shared/subsession-pin.js';
 import { getTransportQueueStore } from '../transport-queue-store.js';
 import { resolveProjectAuthoritativeSupervisionSnapshot } from '../supervision-snapshot.js';
 import { resolveSupervisionAuditBlockingSeverities } from '../../../shared/supervision-config.js';
@@ -1093,6 +1095,62 @@ export class TaskPairService {
       : undefined;
     const namedSessions = [input.marker.attrs.executor, input.marker.attrs.auditor]
       .filter((session): session is string => !!session && session !== TASK_PAIR_NO_AUDITOR);
+    if (
+      input.marker.knownVerb === 'DISPATCH'
+      || input.marker.knownVerb === 'QUEUE'
+      || input.marker.knownVerb === 'REASSIGN'
+    ) {
+      const slotEntries: Array<['executor' | 'auditor', string | undefined]> = [
+        ['executor', input.marker.attrs.executor],
+        ['auditor', input.marker.attrs.auditor],
+      ];
+      const existingOpen = existing && !isTerminalTaskPairStatus(existing.state.status)
+        ? existing.state
+        : undefined;
+      const discardingTarget = slotEntries.find(([slotName, session]) => {
+        if (!session || session === TASK_PAIR_NO_AUDITOR) return false;
+        if (!isSessionBeingDiscarded(session)) return false;
+        return existingOpen?.[slotName] !== session;
+      })?.[1];
+      if (discardingTarget) {
+        const rejected: TaskPairTransition = {
+          effect: 'recorded',
+          unusual: true,
+          intents: [{
+            kind: 'policy_notice',
+            to: input.writer,
+            taskId: taskId ?? input.marker.taskId,
+            text: `cannot assign '${discardingTarget}': sub-session is currently being discarded after timeout/cancel; choose another sub-session`,
+          }],
+        };
+        this.#emitEvent(input, taskId ?? input.marker.taskId, taskPairRoleOf(existing?.state, input.writer), rejected, existing?.state);
+        this.#track(this.#executeIntents(input.project, existing?.state, rejected.intents));
+        return rejected;
+      }
+      const pinnedTarget = slotEntries.find(([slotName, session]) => {
+        if (!session || session === TASK_PAIR_NO_AUDITOR) return false;
+        const record = getSession(session);
+        if (!record || !isSubSessionPinned(record)) return false;
+        // Continuing an already-bound role on the same open (e.g. queued) pair is allowed;
+        // new bindings or cross-role swaps onto a pinned sub-session remain blocked.
+        return existingOpen?.[slotName] !== session;
+      })?.[1];
+      if (pinnedTarget) {
+        const rejected: TaskPairTransition = {
+          effect: 'recorded',
+          unusual: true,
+          intents: [{
+            kind: 'policy_notice',
+            to: input.writer,
+            taskId: taskId ?? input.marker.taskId,
+            text: `cannot assign '${pinnedTarget}': sub-session is pinned and excluded from task pairs; unpin via session_pin(target="${pinnedTarget}", pinned=false) or choose another sub-session`,
+          }],
+        };
+        this.#emitEvent(input, taskId ?? input.marker.taskId, taskPairRoleOf(existing?.state, input.writer), rejected, existing?.state);
+        this.#track(this.#executeIntents(input.project, existing?.state, rejected.intents));
+        return rejected;
+      }
+    }
     const busySessions = new Set(namedSessions.filter((session) => store.isParticipantOfOpenPair(session, taskId)));
     const transition = taskId
       ? applyTaskPairMarker(existing?.state, { ...input.marker, taskId }, {

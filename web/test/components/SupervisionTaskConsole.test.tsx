@@ -25,6 +25,7 @@ import {
   clearAllSupervisionTaskConsoleCaches,
   writeSupervisionTaskConsoleCache,
 } from '../../src/supervision-task-console-cache.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 const PAIR_CONSOLE_STATUSES = [
   'queued',
@@ -1274,7 +1275,7 @@ describe('SupervisionTaskConsole', () => {
     for (const status of historyStatuses) {
       expect(screen.getByText(`supervision_task_console.status.${status}`)).toBeTruthy();
     }
-    const css = readFileSync(resolve(import.meta.dirname, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(import.meta.dirname, '../../src/styles.css'));
     expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*?activity-running[\s\S]*?animation:\s*none/);
     expect(css).toMatch(/container-name:\s*supervision-console/);
     expect(css).toMatch(/@container supervision-console \(min-width: 1080px\)[\s\S]*?grid-template-columns:\s*repeat\(2/);

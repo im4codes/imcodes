@@ -5,9 +5,11 @@ import {
   collabUtf8ByteLength,
   isValidCollabHistoryKind,
   type CollabDeliverPayload,
+  type CollabFailedAttachment,
   type CollabHistorySummaryItem,
   type CollabHistoryToolEvent,
   type CollabPendingCursor,
+  type CollabRelayedAttachment,
   type CollabRoutingHint,
   type CollabSelfServerSummary,
   type CollabSendOutcome,
@@ -134,6 +136,8 @@ export interface CollabSendParams {
   correlationId?: string;
   replyToMessageId?: string;
   idempotencyKey?: string;
+  files?: string[];
+  relayedAttachments?: CollabRelayedAttachment[];
   sharedMachineAuthority?: string | null;
 }
 
@@ -150,6 +154,8 @@ export interface CollabSendResponse {
   toServerId: string;
   toSession: string;
   deduplicated?: boolean;
+  relayedFiles?: CollabRelayedAttachment[];
+  failedFiles?: CollabFailedAttachment[];
 }
 
 export interface CollabGetSessionHistoryParams {
@@ -582,6 +588,7 @@ export async function collabSendMessage(
     toServerId: raw.toServerId,
     toSession: raw.toSession,
     ...(raw.deduplicated ? { deduplicated: true } : {}),
+    ...(params.relayedAttachments && params.relayedAttachments.length > 0 ? { relayedFiles: params.relayedAttachments } : {}),
   };
 }
 

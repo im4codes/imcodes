@@ -4,7 +4,7 @@ import { claudeNativeAgentFenceFlag } from '../native-agent-fence.js';
 import type { WinLaunchSpec } from '../win-launch.js';
 import type { AgentStatus } from '../detect.js';
 import { detectStatus } from '../detect.js';
-import { CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE } from '../../../shared/cron-types.js';
+import { buildProcessSessionSystemPrompt } from '../../../shared/transport-runtime-prompts.js';
 import { quoteShellArg } from '../../util/shell-quote.js';
 import { quoteShellBinary } from '../opencode-cli-path.js';
 import { resolveClaudeCodePathForPty } from '../transport-paths.js';
@@ -17,8 +17,15 @@ const OVERLAY_PATTERNS = [
   /─{10,}/, // CC uses box-drawing chars for dialogs
 ];
 
-const CRON_TRUST_SYSTEM_PROMPT_FLAG =
-  ` --append-system-prompt ${JSON.stringify(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE)}`;
+const PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt();
+const CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt({ cmdSafe: true });
+
+function buildSystemPromptFlag(platform: NodeJS.Platform): string {
+  const value = platform === 'win32'
+    ? CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT
+    : PROCESS_SESSION_SYSTEM_PROMPT;
+  return ` --append-system-prompt ${quoteShellArg(value, platform)}`;
+}
 
 // Startup dialogs to auto-dismiss after launch
 const STARTUP_PROMPTS: Array<{
@@ -74,7 +81,7 @@ function buildCommonClaudeArgs(opts?: LaunchOptions): string[] {
   const args = [
     '--dangerously-skip-permissions',
     '--append-system-prompt',
-    CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+    PROCESS_SESSION_SYSTEM_PROMPT,
   ];
   if (opts?.requestedModel) {
     args.push('--model', opts.requestedModel);
@@ -116,14 +123,15 @@ export class ClaudeCodeDriver implements AgentDriver {
     const platform = opts?.platform ?? process.platform;
     const bin = quoteShellBinary(resolveClaudeCodePathForPty('claude', { platform }), platform);
     const fence = opts?.nativeAgentsFenced ? claudeNativeAgentFenceFlag() : '';
+    const systemPromptFlag = buildSystemPromptFlag(platform);
     const modelFlag = opts?.requestedModel ? ` --model ${quoteShellArg(opts.requestedModel, opts?.platform)}` : '';
     if (opts?.ccSessionId) {
-      return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} --session-id ${opts.ccSessionId}`;
+      return `${cwd}${bin} --dangerously-skip-permissions${fence}${systemPromptFlag}${modelFlag} --session-id ${opts.ccSessionId}`;
     }
     if (opts?.fresh) {
-      return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag}`;
+      return `${cwd}${bin} --dangerously-skip-permissions${fence}${systemPromptFlag}${modelFlag}`;
     }
-    return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} -c || ${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag}`;
+    return `${cwd}${bin} --dangerously-skip-permissions${fence}${systemPromptFlag}${modelFlag} -c || ${bin} --dangerously-skip-permissions${fence}${systemPromptFlag}${modelFlag}`;
   }
 
   buildResumeCommand(_sessionName: string, opts?: LaunchOptions): string {
@@ -131,9 +139,10 @@ export class ClaudeCodeDriver implements AgentDriver {
     const platform = opts?.platform ?? process.platform;
     const bin = quoteShellBinary(resolveClaudeCodePathForPty('claude', { platform }), platform);
     const fence = opts?.nativeAgentsFenced ? claudeNativeAgentFenceFlag() : '';
+    const systemPromptFlag = buildSystemPromptFlag(platform);
     const modelFlag = opts?.requestedModel ? ` --model ${quoteShellArg(opts.requestedModel, opts?.platform)}` : '';
     if (opts?.ccSessionId) {
-      return `${cwd}${bin} --dangerously-skip-permissions${fence}${CRON_TRUST_SYSTEM_PROMPT_FLAG}${modelFlag} --resume ${opts.ccSessionId}`;
+      return `${cwd}${bin} --dangerously-skip-permissions${fence}${systemPromptFlag}${modelFlag} --resume ${opts.ccSessionId}`;
     }
     return this.buildLaunchCommand(_sessionName, opts);
   }

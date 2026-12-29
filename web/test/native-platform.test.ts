@@ -23,6 +23,7 @@ import {
   shouldUseIosMacTextScale,
   type NativePlatformEnvironment,
 } from '../src/native-platform';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const nativeIos = {
   isNativePlatform: () => true,
@@ -280,7 +281,7 @@ describe('native platform detection and uniform UI scaling', () => {
     expect(root.classList.contains(IOS_MAC_TEXT_SCALE_CLASS)).toBe(false);
 
     const dir = dirname(fileURLToPath(import.meta.url));
-    const styles = readFileSync(resolve(dir, '../src/styles.css'), 'utf8');
+    const styles = readStylesheetWithImports(resolve(dir, '../src/styles.css'));
     const androidBlockStart = styles.indexOf('html[data-native-platform="android"]');
     expect(androidBlockStart).toBeGreaterThan(-1);
     const androidSection = styles.slice(Math.max(0, androidBlockStart - 120));

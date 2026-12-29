@@ -1,7 +1,7 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
-
+import { readStylesheetWithImports } from './helpers/read-css.js';
 const LAYOUT_HTML = `<!doctype html>
 <html>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
@@ -93,7 +93,7 @@ describe('UI scale layout geometry in real Chromium', () => {
     }
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const uiScalePath = resolve(here, '../src/ui-scale.ts');
     const viewportPath = resolve(here, '../src/visual-viewport.ts');
     const mobileKbPath = resolve(here, '../src/mobile-keyboard.ts');
@@ -528,7 +528,7 @@ describe('UI scale layout geometry in real Chromium', () => {
     }
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const uiScalePath = resolve(here, '../src/ui-scale.ts');
     const sidebarPath = resolve(here, '../src/components/Sidebar.tsx');
 
@@ -787,7 +787,7 @@ describe('UI scale layout geometry in real Chromium', () => {
     const require = createRequire(import.meta.url);
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const uiScalePath = resolve(here, '../src/ui-scale.ts');
     const viewportPath = resolve(here, '../src/visual-viewport.ts');
     const onlyOfficeZoomPath = resolve(here, '../src/onlyoffice-zoom.ts');
@@ -1248,7 +1248,7 @@ Gtk.main()
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const hereDir = import.meta.dirname;
-    const css = readFileSync(resolve(hereDir, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(hereDir, '../src/styles.css'));
     const uiScalePath = resolve(hereDir, '../src/ui-scale.ts');
     const chatViewPath = resolve(hereDir, '../src/components/ChatView.tsx');
 
@@ -1446,7 +1446,7 @@ Gtk.main()
 
     const { build } = require('esbuild') as typeof import('esbuild');
     const hereDir = import.meta.dirname;
-    const css = readFileSync(resolve(hereDir, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(hereDir, '../src/styles.css'));
     const uiScalePath = resolve(hereDir, '../src/ui-scale.ts');
     const chatViewPath = resolve(hereDir, '../src/components/ChatView.tsx');
 
@@ -1604,7 +1604,7 @@ Gtk.main()
     }
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const sessionTabsPath = resolve(here, '../src/components/SessionTabs.tsx');
 
     const compiled = await build({
@@ -2021,7 +2021,7 @@ Gtk.main()
       return;
     }
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
 
     const html = `<!doctype html>
 <html>
@@ -2197,7 +2197,7 @@ Gtk.main()
       return;
     }
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
 
     const html = `<!doctype html>
 <html>

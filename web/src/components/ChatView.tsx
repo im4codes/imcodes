@@ -51,11 +51,16 @@ import {
 } from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import { ConfirmButton } from './ConfirmButton.js';
+import {
+  computeTimelineItemErrorResetKey,
+  TimelineItemErrorBoundary,
+  TimelineItemRenderSlot,
+} from './TimelineItemErrorBoundary.js';
 import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
 import { PROVIDER_ERROR_CODES } from '@shared/provider-error-codes.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
-import { buildTargetAccountKey, getCurrentAuthScope, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
+import { buildTargetAccountKey, getCurrentAuthScope, getCurrentAuthUserId, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -216,6 +221,14 @@ import {
   type QuickCollabMirrorReplyPayload,
   type QuickCollabOutboundPayload,
 } from '@shared/quick-collab-agents.js';
+import {
+  QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  QUICK_COLLAB_VOTE_WS_MSG,
+  hasRenderableQuickCollabVotePayload,
+  type QuickCollabVoteUpdatedFrame,
+} from '@shared/quick-collab-votes.js';
+import { QuickCollabVoteCard } from './QuickCollabVoteCard.js';
+import { setQuickCollabVoteUpdate } from '../stores/quick-collab-vote-store.js';
 import { closeQuickCollabThread } from '../api/quick-collab.js';
 import {
   markQuickCollabThreadClosed,
@@ -1264,6 +1277,7 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
     event.type !== 'command.ack' &&
     event.type !== 'terminal.snapshot' &&
     (event.type !== 'session.state' || isVisibleSessionStatePayload(event.payload)) &&
+    (event.type !== QUICK_COLLAB_VOTE_TIMELINE_EVENT || hasRenderableQuickCollabVotePayload(event.payload)) &&
     (showToolCalls || !TOOL_LIKE_EVENT_TYPES.has(event.type) || isAskQuestionToolCallEvent(event))
   );
 }
@@ -3978,6 +3992,16 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     // A different conversation: nothing recorded about the previous one applies.
     resetVirtualizerStateForScope(true);
   }
+  const renderIsolatedItem = (item: ViewItem) => (
+    <TimelineItemErrorBoundary
+      key={item.key}
+      itemKey={item.key}
+      resetKey={computeTimelineItemErrorResetKey(item)}
+      eventType={item.event?.type ?? item.type}
+    >
+      <TimelineItemRenderSlot item={item} renderItem={renderItem} />
+    </TimelineItemErrorBoundary>
+  );
   if (!enabled || items.length <= 24 || viewportRef.current <= 0) {
     wasVirtualizedRef.current = false;
     collapsedDuringRoRef.current = false;
@@ -3993,7 +4017,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       // Preview / disabled panes have no top-offset spacer.
       biasRef.current = 0;
       pendingPrependBiasRef.current = false;
-      return <>{items.map(renderItem)}</>;
+      return <>{items.map(renderIsolatedItem)}</>;
     }
     if (viewportRef.current <= 0 || Boolean(isFollowingRef.current?.())) {
       biasRef.current = 0;
@@ -4002,7 +4026,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const shortTopStyle = topOffsetStyle(biasRef.current);
     return <>
       <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${shortTopStyle.height}px`, marginTop: `${shortTopStyle.marginTop}px`, flexShrink: 0 }} />
-      {items.map(renderItem)}
+      {items.map(renderIsolatedItem)}
     </>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
@@ -4129,7 +4153,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${topStyle.height}px`, marginTop: `${topStyle.marginTop}px`, flexShrink: 0 }} />
     {items.slice(range.start, range.end).map((item) => (
       <div class="chat-virtual-item" data-virtual-key={item.key} key={item.key}>
-        {renderItem(item)}
+        {renderIsolatedItem(item)}
       </div>
     ))}
     <div aria-hidden="true" data-virtual-spacer="true" style={{ height: `${range.bottomSpacer}px`, flexShrink: 0 }} />
@@ -4724,6 +4748,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if ((msg as { type?: unknown }).type === QUICK_COLLAB_WS_MSG.THREAD_CLOSED) {
         const tid = (msg as { threadId?: unknown }).threadId;
         if (typeof tid === 'string' && tid) markQuickCollabThreadClosed(tid);
+        return;
+      }
+      if ((msg as { type?: unknown }).type === QUICK_COLLAB_VOTE_WS_MSG) {
+        const vote = (msg as unknown as Partial<QuickCollabVoteUpdatedFrame>).vote;
+        if (vote && typeof vote.id === 'string') {
+          setQuickCollabVoteUpdate(vote, {
+            serverId: serverId ?? vote.hostServerId,
+            relayOrigin: normalizedPropRelayOrigin,
+          });
+        }
         return;
       }
       if (msg.type !== 'fs.read_response') return;
@@ -9671,30 +9705,41 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return (
                 <>
                   {linkedEvents.map((linkedEvent) => (
-                    <ChatEvent
+                    <TimelineItemErrorBoundary
                       key={linkedEvent.eventId}
-                      event={linkedEvent}
-                      visible={visible}
-                      sessionName={sessionId ?? undefined}
-                      sessions={sessions}
-                      onPathClick={pathClickHandler}
-                      onCloudDocClick={cloudDocClickHandler}
-                      onRemoteDesktopClick={remoteDesktopClickHandler}
-                      onRemoteDesktopQuote={remoteDesktopQuoteHandler}
-                      onCollabJump={collabJumpHandler}
-                      onUrlClick={urlClickHandler}
-                      onFileChangeOpen={fileChangeOpenHandler}
-                      onDownload={downloadHandler}
-                      onHtmlPreview={htmlPreviewHandler}
-                      onImagePreview={imagePreviewHandler}
-                      onOpenLocalWebPreview={onOpenLocalWebPreview}
-                      serverId={serverId}
-                      externalRelayOrigin={resolvedExternalRelayOrigin}
-                      onResendFailed={onResendFailed}
-                      isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
-                      answeredText={askAnswerMap.get(linkedEvent.eventId)}
-                      onAskAnswer={handleTimelineAskAnswer}
-                    />
+                      itemKey={linkedEvent.eventId}
+                      resetKey={`${linkedEvent.seq}:${linkedEvent.ts}`}
+                      eventType={linkedEvent.type}
+                    >
+                      <TimelineItemRenderSlot
+                        item={linkedEvent}
+                        renderItem={(le) => (
+                          <ChatEvent
+                            event={le}
+                            visible={visible}
+                            sessionName={sessionId ?? undefined}
+                            sessions={sessions}
+                            onPathClick={pathClickHandler}
+                            onCloudDocClick={cloudDocClickHandler}
+                            onRemoteDesktopClick={remoteDesktopClickHandler}
+                            onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                            onCollabJump={collabJumpHandler}
+                            onUrlClick={urlClickHandler}
+                            onFileChangeOpen={fileChangeOpenHandler}
+                            onDownload={downloadHandler}
+                            onHtmlPreview={htmlPreviewHandler}
+                            onImagePreview={imagePreviewHandler}
+                            onOpenLocalWebPreview={onOpenLocalWebPreview}
+                            serverId={serverId}
+                            externalRelayOrigin={resolvedExternalRelayOrigin}
+                            onResendFailed={onResendFailed}
+                            isPendingAskQuestion={isInlineTimelineAskPending(le)}
+                            answeredText={askAnswerMap.get(le.eventId)}
+                            onAskAnswer={handleTimelineAskAnswer}
+                          />
+                        )}
+                      />
+                    </TimelineItemErrorBoundary>
                   ))}
                   {!canEmbedInLinkedBubble && linkedCapsuleNode}
                 </>
@@ -9705,20 +9750,31 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           {dockedPendingAskEntries.length > 0 && (
             <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
               {dockedPendingAskEntries.map((entry) => (
-                <AskQuestionTimelineCard
+                <TimelineItemErrorBoundary
                   key={entry.event.eventId}
-                  event={entry.event}
-                  serverId={serverId}
-                  showTime
-                  isPending
-                  onAskAnswer={handleDockedAskAnswer}
-                  {...(entry.questionsOverride
-                    ? {
-                        questionsOverride: entry.questionsOverride,
-                        toolUseIdOverride: entry.toolUseIdOverride,
-                      }
-                    : {})}
-                />
+                  itemKey={entry.event.eventId}
+                  resetKey={`${entry.event.seq}:${entry.event.ts}`}
+                  eventType={entry.event.type}
+                >
+                  <TimelineItemRenderSlot
+                    item={entry}
+                    renderItem={(askEntry) => (
+                      <AskQuestionTimelineCard
+                        event={askEntry.event}
+                        serverId={serverId}
+                        showTime
+                        isPending
+                        onAskAnswer={handleDockedAskAnswer}
+                        {...(askEntry.questionsOverride
+                          ? {
+                              questionsOverride: askEntry.questionsOverride,
+                              toolUseIdOverride: askEntry.toolUseIdOverride,
+                            }
+                          : {})}
+                      />
+                    )}
+                  />
+                </TimelineItemErrorBoundary>
               ))}
             </div>
           )}
@@ -12141,6 +12197,21 @@ const ChatEvent = memo(function ChatEvent({
       );
     }
 
+    case QUICK_COLLAB_VOTE_TIMELINE_EVENT: {
+      if (!hasRenderableQuickCollabVotePayload(event.payload)) return null;
+      const { vote } = event.payload;
+      return (
+        <QuickCollabVoteCard
+          eventId={event.eventId}
+          initialVote={vote}
+          serverId={serverId ?? vote.hostServerId}
+          relayOrigin={externalRelayOrigin ?? null}
+          currentUserId={getCurrentAuthUserId()}
+          ts={event.ts}
+        />
+      );
+    }
+
     default:
       return null;
   }
@@ -13293,7 +13364,9 @@ function splitPathsAndUrlsCore(
       badgePrefix,
       hideInlineImagePreview: shouldHoist,
       labels: { download: downloadLabel, htmlPreview: htmlPreviewLabel },
+      actionLabels: remoteDesktopLabels,
       handlers: { onPathClick, onDownload, onHtmlPreview, onImagePreview },
+      onQuote: onRemoteDesktopQuote,
     });
     if (shouldHoist && onImagePreview) {
       imagePreviews.push(

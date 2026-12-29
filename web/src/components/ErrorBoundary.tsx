@@ -2,9 +2,11 @@ import { Component } from 'preact';
 import type { ComponentChildren } from 'preact';
 import i18next from 'i18next';
 import { dispatchAppUpdateRequired, getLoadedWebBuildId, isChunkLoadFailure } from '../app-update.js';
+import { dismissHtmlSplashForDirectEntry } from '../html-splash.js';
 
 interface Props {
   fallback?: ComponentChildren;
+  fullScreen?: boolean;
   children: ComponentChildren;
 }
 
@@ -19,7 +21,7 @@ interface State {
  * last few crashes (message + stack head + component stack head + build id)
  * so a screenshot or a quick localStorage dump identifies the culprit.
  */
-const ERROR_BOUNDARY_LOG_KEY = 'imcodes_error_boundary_log';
+export const ERROR_BOUNDARY_LOG_KEY = 'imcodes_error_boundary_log';
 const ERROR_BOUNDARY_LOG_MAX = 10;
 
 interface BoundaryErrorRecord {
@@ -48,6 +50,34 @@ function headLines(text: string | undefined | null, lines: number): string | und
   return text.split('\n').slice(0, lines).join('\n');
 }
 
+export function safeBoundaryT(key: string, fallback: string): string {
+  if (!i18next.isInitialized) return fallback;
+  const value = i18next.t(key, fallback);
+  return typeof value === 'string' && value.trim() ? value : fallback;
+}
+
+export function recordErrorBoundaryCrash(
+  error: Error,
+  componentStack?: string,
+  logTag = '[ErrorBoundary]',
+): void {
+  console.error(logTag, error, componentStack);
+  persistBoundaryError({
+    at: Date.now(),
+    buildId: getLoadedWebBuildId(),
+    message: error?.message ? String(error.message) : String(error),
+    stack: headLines(error?.stack, 6),
+    componentStack: headLines(componentStack, 6),
+  });
+  if (isChunkLoadFailure(error)) {
+    dispatchAppUpdateRequired({
+      reason: 'chunk_load_failed',
+      loadedBuildId: getLoadedWebBuildId(),
+      blocking: true,
+    });
+  }
+}
+
 /** Catches render errors in children — prevents one broken panel from crashing the whole app. */
 export class ErrorBoundary extends Component<Props, State> {
   state: State = { error: null };
@@ -57,40 +87,71 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, errorInfo?: { componentStack?: string }) {
-    console.error('[ErrorBoundary]', error, errorInfo?.componentStack);
-    persistBoundaryError({
-      at: Date.now(),
-      buildId: getLoadedWebBuildId(),
-      message: error?.message ? String(error.message) : String(error),
-      stack: headLines(error?.stack, 6),
-      componentStack: headLines(errorInfo?.componentStack, 6),
-    });
-    if (isChunkLoadFailure(error)) {
-      dispatchAppUpdateRequired({
-        reason: 'chunk_load_failed',
-        loadedBuildId: getLoadedWebBuildId(),
-        blocking: true,
-      });
-    }
+    dismissHtmlSplashForDirectEntry();
+    recordErrorBoundaryCrash(error, errorInfo?.componentStack, '[ErrorBoundary]');
   }
 
   render() {
     if (this.state.error) {
       const chunkLoadFailure = isChunkLoadFailure(this.state.error);
       const detail = this.state.error?.message ? String(this.state.error.message) : String(this.state.error);
+      const buttonStyle = {
+        background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))',
+        border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))',
+        color: 'var(--light-text-muted, #94a3b8)',
+        padding: this.props.fullScreen ? '8px 16px' : '4px 12px',
+        borderRadius: this.props.fullScreen ? 8 : 4,
+        cursor: 'pointer',
+        fontSize: this.props.fullScreen ? 13 : 11,
+      };
       return this.props.fallback ?? (
-        <div style={{ padding: 12, fontSize: 11, color: 'var(--light-danger, #ef4444)', textAlign: 'center' }}>
-          {chunkLoadFailure
-            ? i18next.t('appUpdate.error_reload_message', 'App updated — reload to continue')
-            : i18next.t('appUpdate.error_retry_message', 'Component error — tap to retry')}
-          <button
-            style={{ display: 'block', margin: '8px auto', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.06))', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', color: 'var(--light-text-muted, #94a3b8)', padding: '4px 12px', borderRadius: 4, cursor: 'pointer', fontSize: 11 }}
-            onClick={() => chunkLoadFailure ? window.location.reload() : this.setState({ error: null })}
-          >
+        <div
+          data-testid={this.props.fullScreen ? 'root-error-boundary' : undefined}
+          style={this.props.fullScreen
+            ? {
+                minHeight: '100vh',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 12,
+                padding: 24,
+                fontSize: 13,
+                background: 'var(--light-bg, #0a0e1a)',
+                color: 'var(--light-danger, #ef4444)',
+                textAlign: 'center',
+              }
+            : { padding: 12, fontSize: 11, color: 'var(--light-danger, #ef4444)', textAlign: 'center' }}
+        >
+          <div>
             {chunkLoadFailure
-              ? i18next.t('appUpdate.reload', 'Reload')
-              : i18next.t('appUpdate.retry', 'Retry')}
-          </button>
+              ? safeBoundaryT('appUpdate.error_reload_message', 'App updated — reload to continue')
+              : safeBoundaryT('appUpdate.error_retry_message', 'Component error — tap to retry')}
+          </div>
+          {this.props.fullScreen ? (
+            <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+              <button style={buttonStyle} onClick={() => this.setState({ error: null })}>
+                {safeBoundaryT('appUpdate.retry', 'Retry')}
+              </button>
+              <button
+                style={chunkLoadFailure
+                  ? { ...buttonStyle, borderColor: 'var(--chrome-accent, #0ea5e9)', color: 'var(--light-text, #e2e8f0)', fontWeight: 600 }
+                  : buttonStyle}
+                onClick={() => window.location.reload()}
+              >
+                {safeBoundaryT('appUpdate.reload', 'Reload')}
+              </button>
+            </div>
+          ) : (
+            <button
+              style={{ ...buttonStyle, display: 'block', margin: '8px auto' }}
+              onClick={() => chunkLoadFailure ? window.location.reload() : this.setState({ error: null })}
+            >
+              {chunkLoadFailure
+                ? safeBoundaryT('appUpdate.reload', 'Reload')
+                : safeBoundaryT('appUpdate.retry', 'Retry')}
+            </button>
+          )}
           {!chunkLoadFailure && (
             // Raw error message (dynamic data, not a translatable label) so a
             // screenshot of this fallback is enough to identify the crash.

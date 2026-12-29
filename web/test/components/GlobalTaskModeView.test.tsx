@@ -22,7 +22,7 @@ import ko from '../../src/i18n/locales/ko.json';
 import ru from '../../src/i18n/locales/ru.json';
 import zhCN from '../../src/i18n/locales/zh-CN.json';
 import zhTW from '../../src/i18n/locales/zh-TW.json';
-
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 const voiceOverlayMock = vi.hoisted(() => ({
   renders: [] as Array<{ open: boolean; autoStartListening?: boolean; sessionLabel?: string; initialText?: string }>,
   lastOnSend: null as ((text: string) => 'accepted' | 'pending' | 'rejected') | null,
@@ -931,7 +931,7 @@ describe('GlobalTaskModeView', () => {
     // Verify CSS contracts for horizontal overflow prevention, 2-row mobile topbar, and 2-row quickbar grid
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'));
     expect(css).toMatch(/\.global-task-mode-body\s*\{[^}]*overflow-x:\s*hidden;[^}]*overscroll-behavior-x:\s*none;/s);
     expect(css).toMatch(/\.global-task-card-title\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
     expect(css).toMatch(/\.global-task-quickbar-list\s*\{[^}]*max-height:\s*58px;[^}]*overflow-y:\s*auto;[^}]*overflow-x:\s*hidden;/s);
@@ -2114,7 +2114,7 @@ describe('GlobalTaskModeView', () => {
     // Verify CSS compactness, 1-line collapsed clamping, expansion unclamping, and mobile containment
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'));
     expect(css).toMatch(/\.global-task-mode-grid\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(310px,\s*1fr\)\);[^}]*gap:\s*6px;/s);
     expect(css).toMatch(/\.global-task-card-meta\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow:\s*hidden;/s);
     expect(css).toMatch(/\.global-task-card-title\s*\{[^}]*-webkit-line-clamp:\s*1;[^}]*overflow:\s*hidden;/s);
@@ -2274,7 +2274,7 @@ describe('GlobalTaskModeView', () => {
     // Verify mobile <=720px compact spacing rules in styles.css
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'));
     const mobileBlock = css.slice(css.lastIndexOf('@media (max-width: 720px)'));
     expect(mobileBlock).toMatch(/\.global-task-mode-body\s*\{[^}]*padding:\s*8px;[^}]*gap:\s*6px;/s);
     expect(mobileBlock).toMatch(/\.global-task-quickbar\s*\{[^}]*padding:\s*6px 8px;[^}]*gap:\s*5px;/s);
@@ -3641,7 +3641,7 @@ describe('GlobalTaskModeView', () => {
     // CSS contract: desktop overrides strictly scoped to @media (min-width: 721px), mobile @media (max-width: 720px) unchanged
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'));
     expect(css).toMatch(/\.global-task-desktop-running-meta\s*\{\s*display:\s*none;\s*\}/s);
     const desktopStart = css.indexOf('@media (min-width: 721px)');
     const mobileStart = css.lastIndexOf('@media (max-width: 720px)');
@@ -7093,7 +7093,7 @@ describe('GlobalTaskModeView', () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
     const webRoot = process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web');
-    const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     const briefCss = readFileSync(resolve(webRoot, 'src/components/global-task-mode-brief.css'), 'utf8');
 
     expect(stylesCss).toMatch(/\.global-task-card-quick-actions\s*\{[^}]*display:\s*inline-flex;[^}]*flex:\s*0\s+0\s+auto;[^}]*margin-left:\s*auto;/s);

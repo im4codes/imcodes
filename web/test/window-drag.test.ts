@@ -2,7 +2,6 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { h } from 'preact';
 import { cleanup, fireEvent, render } from '@testing-library/preact';
@@ -20,6 +19,7 @@ import {
   startFloatingWindowResize,
 } from '../src/components/window-drag.js';
 import { FloatingPanel } from '../src/components/FloatingPanel.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('window-drag interaction guard and GPU transform lifecycle', () => {
   let rafQueue: FrameRequestCallback[];
@@ -245,7 +245,7 @@ describe('window-drag interaction guard and GPU transform lifecycle', () => {
   });
 
   it('keeps WebKit selection-lock CSS rules in styles.css', () => {
-    const css = readFileSync(resolve(import.meta.dirname, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(import.meta.dirname, '../src/styles.css'));
     expect(css).toContain('html.imcodes-window-dragging');
     expect(css).toContain('-webkit-user-select: none !important;');
     expect(css).toContain('-webkit-touch-callout: none !important;');

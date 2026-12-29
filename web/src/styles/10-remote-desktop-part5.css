@@ -1,0 +1,768 @@
+/* Mobile-first file transfer drawer: remote browser takes the dominant area,
+   no drag-and-drop dropzone, compact bottom staged strip + thumb-friendly actions,
+   and collapsible transfer queue sheet. */
+.remote-desktop-file-drawer.is-mobile {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  padding: 10px;
+  overflow: hidden;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  background:
+    linear-gradient(160deg, rgb(10 24 38 / 96%), rgb(4 12 20 / 98%));
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-file-drawer-head {
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-file-drawer-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  color: #8fdcf8;
+}
+
+.remote-desktop-mobile-explorer {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-file-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser {
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-legacy-fetch {
+  min-height: 0;
+  height: 100%;
+  align-content: start;
+  padding: 14px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-quick-access {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  gap: 6px;
+  padding: 6px 8px 3px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-quick-access::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-quick-access-btn {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-nav {
+  padding: 4px 8px;
+  gap: 4px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-remote-browser .fb-breadcrumb-row {
+  padding: 0 8px 6px;
+}
+
+.remote-desktop-mobile-dock {
+  position: relative;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.remote-desktop-mobile-transfer-error,
+.remote-desktop-mobile-queue-error {
+  padding: 6px 9px;
+  color: #fecdd3;
+  background: rgb(127 29 44 / 42%);
+  border: 1px solid rgb(251 113 133 / 44%);
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.remote-desktop-mobile-staged-strip {
+  min-width: 0;
+  max-height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  background: rgb(7 22 35 / 84%);
+  border: 1px solid rgb(91 207 255 / 26%);
+  border-radius: 10px;
+}
+
+.remote-desktop-mobile-staged-chips {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.remote-desktop-mobile-staged-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-mobile-staged-chip {
+  flex: 0 0 auto;
+  max-width: 190px;
+  height: 30px;
+  padding: 0 4px 0 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgb(16 48 70 / 82%);
+  border: 1px solid rgb(95 205 248 / 32%);
+  border-radius: 999px;
+  color: #e2f6ff;
+  font-size: 11px;
+}
+
+.remote-desktop-mobile-staged-chip > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-mobile-staged-chip > small {
+  flex: 0 0 auto;
+  color: #8bb4ca;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-staged-chip > button {
+  flex: 0 0 auto;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 999px;
+  border-color: rgb(126 203 238 / 28%);
+  background: rgb(8 27 42 / 78%);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.remote-desktop-mobile-staged-controls {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-chip-btn {
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  white-space: nowrap;
+  background: rgb(13 38 56 / 84%);
+  border-color: rgb(91 207 255 / 26%);
+}
+
+.remote-desktop-mobile-action-bar {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: stretch;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn,
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill {
+  min-width: 0;
+  min-height: 42px;
+  padding: 6px 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgb(13 38 56 / 86%);
+  border: 1px solid rgb(91 207 255 / 30%);
+  color: #e6f8ff;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-primary {
+  color: #041d2e;
+  background: linear-gradient(135deg, #7be0ff, #42c4f6);
+  border-color: #a9edff;
+  font-weight: 700;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-download.is-ready {
+  color: #d6fff0;
+  background: linear-gradient(135deg, rgb(18 89 69 / 90%), rgb(12 62 49 / 92%));
+  border-color: rgb(74 222 168 / 55%);
+}
+
+.remote-desktop-mobile-action-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill {
+  flex: 0 0 auto;
+  padding: 6px 11px;
+  white-space: nowrap;
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill.is-open {
+  background: rgb(22 64 90 / 92%);
+  border-color: rgb(109 216 255 / 62%);
+}
+
+.remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill.is-active {
+  border-color: rgb(93 219 255 / 70%);
+}
+
+.remote-desktop-mobile-queue-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #5eead4;
+  box-shadow: 0 0 8px rgb(94 234 212 / 80%);
+}
+
+.remote-desktop-mobile-queue-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 999px;
+  background: rgb(91 207 255 / 18%);
+  color: #9be8ff;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-desktop-mobile-queue-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 4;
+  max-height: min(44vh, 270px);
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: rgb(6 19 31 / 96%);
+  border: 1px solid rgb(94 206 248 / 45%);
+  border-radius: 12px;
+  box-shadow: 0 18px 44px rgb(0 0 0 / 72%), inset 0 1px 0 rgb(255 255 255 / 8%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.remote-desktop-mobile-queue-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-list {
+  max-height: none;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 8px 8px;
+}
+
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-row {
+  grid-template-columns: minmax(90px, 1fr) auto auto;
+}
+
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-row progress,
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-meta,
+.remote-desktop-mobile-queue-sheet .remote-desktop-transfer-paths {
+  grid-column: 1 / -1;
+}
+
+.remote-desktop-files input:not([type="file"]) {
+  width: min(290px, calc(var(--imcodes-ui-vw, 100vw) * 0.44));
+  min-height: 34px;
+  padding: 6px 9px;
+  color: #e8f5ff;
+  background: #06111d;
+  border: 1px solid #294a64;
+  border-radius: 7px;
+}
+
+.controlled-nodes-remote-desktop {
+  color: #062031;
+  background: #69d1ff;
+  border-color: #a3e5ff;
+  font-weight: 700;
+}
+
+.controlled-nodes-install-worker {
+  color: #ffe7b0;
+  background: linear-gradient(180deg, rgb(83 55 15 / 94%), rgb(48 31 10 / 94%));
+  border-color: rgb(245 179 74 / 55%);
+  font-weight: 700;
+}
+
+.controlled-nodes-install-worker:hover:not(:disabled) {
+  border-color: rgb(255 207 112 / 85%);
+  box-shadow: 0 0 14px rgb(245 179 74 / 18%);
+}
+
+@media (max-width: 720px) {
+  .remote-desktop-floating-shell {
+    min-width: 0;
+    min-height: 0;
+    border-radius: 0 !important;
+  }
+
+  .remote-desktop-panel {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .remote-desktop-header,
+  .remote-desktop-toolbar,
+  .remote-desktop-footer {
+    padding: 8px;
+  }
+
+  /* On phones the columns stack, so let the whole drawer scroll as one
+     document instead of three nested scrollers fighting for a short viewport.
+     `display: block` deliberately drops the grid rows that the desktop layout
+     needs. */
+  .remote-desktop-file-drawer {
+    max-height: none;
+    overflow: auto;
+    display: block;
+  }
+
+  .remote-desktop-file-drawer.kvm-msd-drawer,
+  .remote-desktop-file-drawer.is-mobile.kvm-msd-drawer {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    overflow: hidden;
+  }
+
+  .remote-desktop-file-explorer {
+    min-height: 0;
+    grid-template-columns: minmax(0, 1fr);
+    margin-top: 11px;
+  }
+
+  .remote-desktop-file-pane {
+    min-height: 300px;
+  }
+
+  .remote-desktop-file-direction-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .remote-desktop-file-direction-actions button {
+    min-height: 54px;
+  }
+
+  .remote-desktop-file-direction-actions small {
+    max-width: calc(var(--imcodes-ui-vw, 100vw) * 0.36);
+  }
+
+  .remote-desktop-transfer-queue {
+    max-height: 300px;
+    margin-top: 11px;
+  }
+
+  .remote-desktop-transfer-row {
+    grid-template-columns: minmax(100px, 1fr) auto auto;
+  }
+
+  .remote-desktop-transfer-row progress,
+  .remote-desktop-transfer-meta,
+  .remote-desktop-transfer-paths {
+    grid-column: 1 / -1;
+  }
+
+  .remote-desktop-file-destination {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .remote-desktop-file-destination > span {
+    grid-column: 1 / -1;
+  }
+
+  .remote-desktop-presence {
+    display: none;
+  }
+
+  .remote-desktop-maximize {
+    display: none;
+  }
+
+  /* On mobile phones, collapse the toolbar to ONE compact ~36px primary HUD bar
+     plus an on-demand floating tools tray so the remote desktop canvas keeps
+     maximum vertical real estate even with the keyboard open. */
+  .remote-desktop-toolbar {
+    flex-wrap: nowrap;
+    gap: 5px;
+    padding: 4px 8px;
+    min-height: 36px;
+    overflow: visible;
+  }
+
+  .remote-desktop-toolbar-primary {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .remote-desktop-toolbar-primary > * {
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-toolbar-shell:not(.is-tools-open) .remote-desktop-toolbar-secondary {
+    display: none;
+  }
+
+  .remote-desktop-toolbar-shell.is-tools-open .remote-desktop-toolbar-secondary {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 8px;
+    right: 8px;
+    z-index: 30;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(100% - 16px);
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border: 1px solid rgb(148 163 184 / 20%);
+    border-radius: 11px;
+    background: linear-gradient(180deg, var(--chrome-panel-2) 0%, var(--chrome-bg) 100%);
+    box-shadow:
+      0 14px 32px rgb(0 0 0 / 58%),
+      inset 0 1px 0 rgb(255 255 255 / 7%);
+  }
+
+  .remote-desktop-toolbar .remote-desktop-tools-trigger,
+  .remote-desktop-toolbar .remote-desktop-audio-retry-quick {
+    display: inline-flex;
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-display-tabs {
+    max-width: none;
+  }
+
+  .remote-desktop-display-tabs button {
+    max-width: 14ch;
+  }
+
+  .remote-desktop-view-switch {
+    width: auto;
+    overflow: visible;
+  }
+
+  .remote-desktop-zoom-switch {
+    margin-left: 0;
+  }
+
+  /* The quality trigger is a compact glyph beside the worded toolbar groups. */
+  .remote-desktop-toolbar .remote-desktop-quality-trigger {
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-toolbar button {
+    min-height: 28px;
+    padding-inline: 8px;
+    font-size: 11.5px;
+  }
+
+  .remote-desktop-mobile-input-switch {
+    display: flex;
+  }
+
+  .remote-desktop-keyboard-trigger:not([hidden]) {
+    display: grid;
+  }
+
+  .remote-desktop-stage {
+    overflow: hidden;
+  }
+
+  .remote-desktop-menubar-restore {
+    min-width: 52px;
+    height: 26px;
+  }
+
+  .remote-desktop-footer {
+    /* Keep status reflow from changing the stage geometry. Long summaries and
+       nerd diagnostics scroll inside this fixed-height footer instead. */
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    padding: 7px 10px;
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer {
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    padding: 7px 10px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-connection-summary {
+    height: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    padding: 0;
+    background: none;
+    border-top: 0;
+    box-shadow: none;
+    max-height: none;
+    overflow-y: visible;
+  }
+
+  .remote-desktop-diagnostics {
+    gap: 0 12px;
+    row-gap: 5px;
+    font-size: 11px;
+  }
+
+  /* Two columns of fields rather than one stack of half-empty lines, and each
+     field wraps inside itself instead of pushing the row off the screen. */
+  .remote-desktop-diagnostics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+    /* Claim the row: as a bare flex item it was sized to less than the phone's
+       width, which left the grid no room for a second column. */
+    flex: 1 1 100%;
+    column-gap: 14px;
+  }
+
+  .remote-desktop-diagnostics > span {
+    white-space: normal;
+    /* A capability string has no break opportunity, and one unbreakable token
+       is enough to collapse the grid back to a single column. */
+    overflow-wrap: anywhere;
+  }
+
+  .remote-desktop-diagnostics > span:not(:last-child)::after {
+    display: none;
+  }
+
+  /* The capability string is the one field with no natural break; give it the
+     whole row instead of letting it stagger down a column. */
+  .remote-desktop-diagnostics > span:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .remote-desktop-files {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .remote-desktop-files input:not([type="file"]) {
+    flex: 1 1 150px;
+    width: auto;
+  }
+
+  .remote-desktop-transfer-row {
+    grid-template-columns: minmax(80px, 1fr) auto;
+  }
+
+  .remote-desktop-transfer-row progress {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Sideways, the picture is limited by the short edge instead of the long one,
+   so every toolbar row comes straight out of it. Give the height back and let
+   the controls swipe in one compact HUD strip. */
+@media (max-height: 520px) {
+  .remote-desktop-toolbar {
+    flex-wrap: nowrap;
+    gap: 6px;
+    padding: 4px 8px;
+    min-height: 34px;
+  }
+
+  .remote-desktop-toolbar-primary > *,
+  .remote-desktop-toolbar-secondary > * {
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-toolbar button {
+    min-height: 28px;
+  }
+
+  .remote-desktop-footer { height: 44px; min-height: 44px; max-height: 44px; }
+
+  .remote-desktop-panel > .remote-desktop-footer {
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-connection-summary {
+    height: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    padding: 0;
+    background: none;
+    border-top: 0;
+    box-shadow: none;
+    max-height: none;
+    overflow-y: visible;
+  }
+}
+
+@media (max-height: 520px) and (min-width: 721px) {
+  .remote-desktop-toolbar {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .remote-desktop-toolbar > * {
+    flex: 0 0 auto;
+  }
+
+  .remote-desktop-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .remote-desktop-mobile-input-switch {
+    display: flex;
+  }
+
+  .remote-desktop-keyboard-trigger:not([hidden]) {
+    display: grid;
+  }
+
+  .remote-desktop-touch-hint {
+    display: inline-flex;
+  }
+
+  .remote-desktop-touch-ring {
+    display: block;
+  }
+
+  .remote-desktop-virtual-pointer.is-touch-ring-marker {
+    display: block;
+  }
+
+  .remote-desktop-stage.is-controlling {
+    cursor: default;
+  }
+
+  /* Wide mobile WebViews are not covered by the width media query, but their
+     status bar must obey the same fixed-height contract. */
+  .remote-desktop-footer {
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer {
+    height: 44px;
+    min-height: 44px;
+    max-height: 44px;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-connection-summary {
+    height: auto;
+  }
+
+  .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    position: static;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    padding: 0;
+    background: none;
+    border-top: 0;
+    box-shadow: none;
+    max-height: none;
+    overflow-y: visible;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-desktop-panel,
+  .remote-desktop-panel * {
+    scroll-behavior: auto !important;
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
+  }
+}

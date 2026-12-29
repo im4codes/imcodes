@@ -16,6 +16,7 @@ import type {
   RemoteMcpExtensionInvokeResponse,
 } from '../../shared/mcp-extensions.js';
 import type { GlobalTaskAuditSummary, GlobalTaskGroupMetadata, GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
+import type { WORK_REPORT_ACCESS_ROLES, WorkReportRecord } from '../../shared/work-reports.js';
 import type { TaskPairVerdictJudgement } from '../../shared/task-pair.js';
 import type {
   EnterpriseDelegationPayload,
@@ -288,6 +289,17 @@ export interface GlobalTaskExtraAccessEntry extends GlobalTaskGroupMetadata {
   allowedBrainSessions?: readonly string[];
   /** Extra organizational oversight is strictly read-only (`viewer`). */
   role?: 'viewer';
+}
+
+export interface WorkReportExtraAccessEntry {
+  ownerUserId: string;
+  ownerDisplayName?: string | null;
+  groupId: string;
+  groupName: string;
+  parentGroupId?: string | null;
+  groupPath?: string;
+  /** Extra group oversight access is strictly read-only (`viewer`). */
+  role?: typeof WORK_REPORT_ACCESS_ROLES.VIEWER;
 }
 
 export interface EnterpriseMcpCallerContext {
@@ -563,6 +575,15 @@ export interface EnterpriseServerPlugin {
     userId: string,
     now: number,
   ) => Promise<GlobalTaskExtraAccessEntry[]>;
+  resolveWorkReportExtraAccess?: (
+    db: Database,
+    userId: string,
+    now: number,
+  ) => Promise<WorkReportExtraAccessEntry[]>;
+  onWorkReportSaved?: (
+    db: Database,
+    report: WorkReportRecord,
+  ) => Promise<void>;
   resolveSharedContextNamespace?: (
     db: Database,
     ctx: EnterpriseSharedContextNamespaceContext,

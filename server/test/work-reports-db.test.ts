@@ -1,0 +1,693 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createDatabase } from '../src/db/client.js';
+import {
+  batchMarkWorkReportsRead,
+  createOrUpsertWorkReport,
+  deleteWorkReport,
+  getWorkReport,
+  listWorkReports,
+  updateWorkReport,
+} from '../src/db/work-reports.js';
+import { generateWorkReportDigest } from '../src/work-reports/digest.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
+const MIGRATION_167_PATH = resolve(__dirname, '../src/db/migrations/167_work_reports.sql');
+const MIGRATION_169_PATH = resolve(__dirname, '../src/db/migrations/169_cleanup_cron_noise_work_reports.sql');
+
+const pgBinDir = [
+  '/usr/lib/postgresql/18/bin',
+  '/usr/lib/postgresql/17/bin',
+  '/usr/lib/postgresql/16/bin',
+  '/opt/homebrew/bin',
+  '/opt/homebrew/opt/postgresql@16/bin',
+  '/usr/local/bin',
+].find((d) => existsSync(join(d, 'initdb')) && existsSync(join(d, 'pg_ctl')) && existsSync(join(d, 'psql')));
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('work_reports DB & migration 167 on real PostgreSQL', () => {
+  it.skipIf(!pgBinDir || process.getuid?.() === 0)(
+    'applies 167_work_reports.sql idempotently, recovers invalid index, enforces search/JSON safety, dedup, cross-tenant deliverable isolation, and read-only viewer privacy',
+    async () => {
+      const binDir = pgBinDir!;
+      const pgRoot = mkdtempSync(join(tmpdir(), 'imcodes-work-reports-pg-'));
+      tempDirs.push(pgRoot);
+      const pgDataDir = join(pgRoot, 'pgdata');
+      const pgSockDir = join(pgRoot, 'pgsock');
+      const pgLog = join(pgRoot, 'pg.log');
+      mkdirSync(pgSockDir, { recursive: true });
+      const pgEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+
+      execFileSync(join(binDir, 'initdb'), ['-D', pgDataDir, '-U', 'postgres', '--auth=trust', '--encoding=UTF8', '--locale=C'], {
+        stdio: 'pipe',
+        env: pgEnv,
+      });
+      execFileSync(
+        join(binDir, 'pg_ctl'),
+        ['-D', pgDataDir, '-l', pgLog, '-w', '-o', `-k ${pgSockDir} -h ''`, 'start'],
+        { stdio: 'pipe', env: pgEnv },
+      );
+
+      const psqlExec = (dbName: string, args: string[]) =>
+        execFileSync(join(binDir, 'psql'), ['-h', pgSockDir, '-U', 'postgres', '-d', dbName, '-XqAt', '-v', 'ON_ERROR_STOP=1', ...args], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          env: pgEnv,
+        });
+
+      const dbUrl = `postgres://postgres@localhost/test_work_reports?host=${encodeURIComponent(pgSockDir)}`;
+      let db: ReturnType<typeof createDatabase> | null = null;
+      try {
+        psqlExec('postgres', ['-c', 'CREATE DATABASE test_work_reports;']);
+        psqlExec('test_work_reports', ['-c', `
+          CREATE TABLE users (id TEXT PRIMARY KEY);
+          CREATE TABLE servers (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), name TEXT);
+          CREATE TABLE sessions (
+            server_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            project_name TEXT NOT NULL DEFAULT '',
+            project_dir TEXT NOT NULL DEFAULT '',
+            label TEXT,
+            PRIMARY KEY (server_id, name)
+          );
+          CREATE TABLE sub_sessions (
+            id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            type TEXT NOT NULL DEFAULT 'claude-code',
+            cwd TEXT,
+            label TEXT,
+            parent_session TEXT,
+            PRIMARY KEY (id, server_id)
+          );
+          INSERT INTO users (id) VALUES ('user-a'), ('user-b'), ('user-c');
+          INSERT INTO servers (id, user_id, name) VALUES
+            ('srv-1', 'user-a', 'AlphaBox'),
+            ('srv-2', 'user-b', 'BetaBox');
+          INSERT INTO sessions (server_id, name, project_name, project_dir, label) VALUES
+            ('srv-1', 'deck_u5bf9_u63a5_brain', '对接', '/home/k/codes/对接', '对接总控');
+          INSERT INTO sub_sessions (id, server_id, type, cwd, label, parent_session) VALUES
+            ('pair_xyz', 'srv-1', 'codex', '/home/k/codes/对接', NULL, 'deck_u5bf9_u63a5_brain');
+        `]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_161_PATH]);
+        // Apply 167 twice to prove idempotency, and run 169 safely on empty table
+        psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_169_PATH]);
+
+        // Verify subject index exists and is valid, and migration 167 recovers cleanly if invalidated
+        const validBefore = psqlExec('test_work_reports', ['-c', `
+          SELECT indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          WHERE c.relname = 'idx_work_reports_user_subject';
+        `]).trim();
+        expect(validBefore).toBe('t');
+        psqlExec('test_work_reports', ['-c', `
+          UPDATE pg_index SET indisvalid = FALSE
+           WHERE indexrelid = 'idx_work_reports_user_subject'::regclass;
+        `]);
+        const sql167 = readFileSync(MIGRATION_167_PATH, 'utf8');
+        expect(sql167).toContain('-- imcodes:no-transaction');
+        psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
+        const validAfter = psqlExec('test_work_reports', ['-c', `
+          SELECT indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+          WHERE c.relname = 'idx_work_reports_user_subject';
+        `]).trim();
+        expect(validAfter).toBe('t');
+
+        // Seed deliverables owned by user-a and user-b
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO deliverables (id, user_id, title, summary, created_at, updated_at) VALUES
+            ('del-a1', 'user-a', 'Q4_100% Launch Deck', 'Summary', 1000, 1000),
+            ('del-b1', 'user-b', 'Secret B Deck', 'Summary', 1000, 1000);
+          INSERT INTO deliverable_items (id, deliverable_id, sort_order, kind, name, created_at) VALUES
+            ('di-a1', 'del-a1', 0, 'local_file', 'final_cut\\v2.mp4', 1000);
+        `]);
+
+        db = createDatabase(dbUrl);
+        const now = Date.now();
+
+        // 1. Cross-tenant deliverable attachment blocked
+        const badDel = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: { title: 'Steal deliverable', deliverableIds: ['del-b1'] },
+        });
+        expect(badDel.status).toBe('deliverable_forbidden');
+
+        // 2. Create report for user-a linked to del-a1 + private userNote + subjectKind/subjectId
+        const createdA = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'task_pair:srv-1:t1:done',
+            serverId: 'srv-1',
+            projectName: 'alpha',
+            sourceKind: 'task_pair',
+            subjectKind: 'ticket',
+            subjectId: 'TK-9',
+            category: 'task_result',
+            outcome: 'success',
+            title: 'Alpha release done',
+            summary: '100%_clean\\ship',
+            structuredBody: {
+              metrics: [{ label: 'Coverage', value: '98%', tone: 'positive' }],
+              risksOrDecisions: ['Confirm rollout window'],
+            },
+            deliverableIds: ['del-a1'],
+            tags: ['release', '100%_ok'],
+            userNote: 'SUPER_PRIVATE_OWNER_NOTE',
+            reportedAt: now,
+          },
+        });
+        expect(createdA.status).toBe('ok');
+        if (createdA.status !== 'ok') return;
+        expect(createdA.created).toBe(true);
+        expect(createdA.report.linkedDeliverables).toHaveLength(1);
+        expect(createdA.report.subjectKind).toBe('ticket');
+        expect(createdA.report.subjectId).toBe('TK-9');
+
+        // Mark read & star, then replay identical dedupKey => preserves read/star/note & updated=false
+        await updateWorkReport(db, {
+          id: createdA.report.id,
+          userId: 'user-a',
+          patch: { reviewStatus: 'read', starred: true },
+        });
+        const replay = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          resetUnreadOnChange: true,
+          input: {
+            dedupKey: 'task_pair:srv-1:t1:done',
+            serverId: 'srv-1',
+            projectName: 'alpha',
+            sourceKind: 'task_pair',
+            subjectKind: 'ticket',
+            subjectId: 'TK-9',
+            category: 'task_result',
+            outcome: 'success',
+            title: 'Alpha release done',
+            summary: '100%_clean\\ship',
+            structuredBody: {
+              metrics: [{ label: 'Coverage', value: '98%', tone: 'positive' }],
+              risksOrDecisions: ['Confirm rollout window'],
+            },
+            deliverableIds: ['del-a1'],
+            tags: ['release', '100%_ok'],
+            reportedAt: now + 5000,
+          },
+        });
+        expect(replay.status).toBe('ok');
+        if (replay.status === 'ok') {
+          expect(replay.created).toBe(false);
+          expect(replay.updated).toBe(false);
+          expect(replay.report.reviewStatus).toBe('read');
+          expect(replay.report.starred).toBe(true);
+          expect(replay.report.userNote).toBe('SUPER_PRIVATE_OWNER_NOTE');
+        }
+
+        // Insert a legacy row with corrupted JSON fields — search must still succeed without throwing
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO work_reports (
+            id, user_id, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          ) VALUES (
+            'wr_corrupt', 'user-a', 'mcp', 'task_result', 'partial', 'Legacy row', 'Old summary',
+            '{not-json', 'not-array', 'broken-tags', ${now - 86_400_000 * 2}, ${now}, ${now}
+          );
+        `]);
+
+        // Search with SQL LIKE wildcards (% _ \) matches exact literal text & linked deliverable item name
+        const wildSearch = await listWorkReports(db, { userId: 'user-a', q: 'final_cut\\v2' });
+        expect(wildSearch.total).toBe(1);
+        expect(wildSearch.items[0]!.id).toBe(createdA.report.id);
+
+        const pctSearch = await listWorkReports(db, { userId: 'user-a', q: '100%_ok' });
+        expect(pctSearch.total).toBe(1);
+        expect(pctSearch.items[0]!.id).toBe(createdA.report.id);
+
+        const subjSearch = await listWorkReports(db, { userId: 'user-a', subjectKind: 'ticket', subjectId: 'TK-9' });
+        expect(subjSearch.total).toBe(1);
+
+        // Strict needsDecision purity: success/task_result with risksOrDecisions notes does NOT count as needsDecision!
+        const decisionFilter = await listWorkReports(db, { userId: 'user-a', needsDecisionOnly: true });
+        expect(decisionFilter.total).toBe(0);
+        expect(decisionFilter.counts.needsDecision).toBe(0);
+        expect(decisionFilter.counts.total).toBe(2);
+        expect(decisionFilter.counts.todayDone).toBe(1);
+        expect(decisionFilter.groups).toEqual([]); // uncluttered when no plugin extra access
+
+        // Cross-tenant isolation WITHOUT plugin extra access
+        const deniedB = await getWorkReport(db, { id: createdA.report.id, userId: 'user-b' });
+        expect(deniedB).toBeNull();
+        const listBEmpty = await listWorkReports(db, { userId: 'user-b', scope: 'all' });
+        expect(listBEmpty.total).toBe(0);
+
+        // With read-only viewer extra access grant: user-b can read user-a's report,
+        // user_note is redacted, searching private user_note finds 0, linked deliverable still hydrates
+        // (scoped to owner user-a), and PATCH/DELETE return 'forbidden'!
+        const extraGrant = [{
+          ownerUserId: 'user-a',
+          ownerDisplayName: 'Alice',
+          groupId: 'grp-eng',
+          groupName: 'Engineering',
+          role: 'viewer' as const,
+        }];
+        const viewerList = await listWorkReports(db, {
+          userId: 'user-b',
+          scope: 'group',
+          groupId: 'grp-eng',
+          extraAccess: extraGrant,
+        });
+        expect(viewerList.total).toBe(2);
+        expect(viewerList.groups).toEqual([{ groupId: 'grp-eng', groupName: 'Engineering', count: 2 }]);
+        const viewedA = viewerList.items.find((r) => r.id === createdA.report.id)!;
+        expect(viewedA.accessRole).toBe('viewer');
+        expect(viewedA.ownerDisplayName).toBe('Alice');
+        expect(viewedA.groupId).toBe('grp-eng');
+        expect(viewedA.userNote).toBe('');
+        expect(viewedA.starred).toBe(false);
+        expect(viewedA.linkedDeliverables).toHaveLength(1);
+        expect(viewedA.linkedDeliverables[0]!.id).toBe('del-a1');
+
+        // Viewer CANNOT probe owner's private userNote via q search
+        const noteProbe = await listWorkReports(db, {
+          userId: 'user-b',
+          scope: 'all',
+          q: 'SUPER_PRIVATE_OWNER_NOTE',
+          extraAccess: extraGrant,
+        });
+        expect(noteProbe.total).toBe(0);
+
+        // Owner CAN search own userNote
+        const ownerNoteSearch = await listWorkReports(db, {
+          userId: 'user-a',
+          q: 'SUPER_PRIVATE_OWNER_NOTE',
+        });
+        expect(ownerNoteSearch.total).toBe(1);
+
+        // Viewer PATCH / DELETE / batchMarkRead isolation
+        expect((await updateWorkReport(db, {
+          id: createdA.report.id,
+          userId: 'user-b',
+          patch: { userNote: 'hacked' },
+          extraAccess: extraGrant,
+        })).status).toBe('forbidden');
+        expect(await deleteWorkReport(db, {
+          id: createdA.report.id,
+          userId: 'user-b',
+          extraAccess: extraGrant,
+        })).toBe('forbidden');
+        const batchByViewer = await batchMarkWorkReportsRead(db, {
+          userId: 'user-b',
+          input: { ids: ['wr_corrupt'], filter: { scope: 'all' } },
+        });
+        expect(batchByViewer.updatedCount).toBe(0);
+        const stillUnread = await getWorkReport(db, { id: 'wr_corrupt', userId: 'user-a' });
+        expect(stillUnread?.reviewStatus).toBe('unread');
+
+        // Unauthorized groupId fails closed
+        const badGroup = await listWorkReports(db, {
+          userId: 'user-b',
+          scope: 'group',
+          groupId: 'grp-unknown',
+          extraAccess: extraGrant,
+        });
+        expect(badGroup.total).toBe(0);
+
+        // Finding 3 regression: caller (user-a) HAS unread row wr_corrupt;
+        // explicit empty ids, other-owner filter, and unauthorized group filter must update 0 rows!
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: { ids: [] },
+        })).updatedCount).toBe(0);
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: { filter: { ownerUserId: 'user-b' } },
+        })).updatedCount).toBe(0);
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: { filter: { scope: 'group', groupId: 'grp-eng' } },
+        })).updatedCount).toBe(0);
+        expect((await getWorkReport(db, { id: 'wr_corrupt', userId: 'user-a' }))?.reviewStatus).toBe('unread');
+        // Unfiltered batch-read still marks caller's own unread row read!
+        expect((await batchMarkWorkReportsRead(db, {
+          userId: 'user-a',
+          input: {},
+        })).updatedCount).toBe(1);
+        expect((await getWorkReport(db, { id: 'wr_corrupt', userId: 'user-a' }))?.reviewStatus).toBe('read');
+
+        // Finding 5 regression on real PG: 205 non-digest reports (oldest 1 is blocked) + 1 prior digest.
+        // Digest KPIs MUST count ALL 205 non-digest rows (no LIMIT 200 truncation!) and separate custom windows.
+        const winStart = 1_700_000_000_000;
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO work_reports (
+            id, user_id, project_name, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          )
+          SELECT
+            'wr_bulk_' || gs,
+            'user-c',
+            'scale-proj',
+            'task_pair',
+            CASE WHEN gs = 1 THEN 'decision_request' ELSE 'task_result' END,
+            CASE WHEN gs = 1 THEN 'blocked' ELSE 'success' END,
+            'Bulk report #' || gs,
+            '',
+            '{}',
+            '[]',
+            '[]',
+            ${winStart} + gs * 1000,
+            ${winStart},
+            ${winStart}
+          FROM generate_series(1, 205) AS gs;
+          INSERT INTO work_reports (
+            id, user_id, project_name, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          ) VALUES (
+            'wr_bulk_digest_old', 'user-c', 'scale-proj', 'digest', 'digest', 'success', 'Old Digest', '',
+            '{}', '[]', '[]', ${winStart + 206_000}, ${winStart}, ${winStart}
+          );
+        `]);
+        const fullDigest = await generateWorkReportDigest(db, {
+          userId: 'user-c',
+          input: { period: 'custom', fromTs: winStart, toTs: winStart + 300_000 },
+        });
+        expect(fullDigest.status).toBe('ok');
+        if (fullDigest.status === 'ok') {
+          expect(fullDigest.sourceCount).toBe(205);
+          expect(fullDigest.report.outcome).toBe('blocked');
+          expect(fullDigest.report.structuredBody.metrics).toEqual(expect.arrayContaining([
+            { label: 'Total', value: '205', tone: 'neutral' },
+            { label: 'Completed', value: '204', tone: 'positive' },
+            { label: 'Decisions', value: '1', tone: 'warning' },
+          ]));
+        }
+        // Same-day distinct custom windows produce distinct digest rows (no collision!)
+        const customB = await generateWorkReportDigest(db, {
+          userId: 'user-c',
+          input: { period: 'custom', fromTs: winStart + 10_000, toTs: winStart + 50_000 },
+        });
+        expect(customB.status).toBe('ok');
+        if (fullDigest.status === 'ok' && customB.status === 'ok') {
+          expect(customB.report.id).not.toBe(fullDigest.report.id);
+        }
+
+        // Round 2 P0 regression on real PG: digest picks the exact 20 most recent distinct deliverables
+        // deterministically (WITH ORDINALITY + DISTINCT ON), even with reverse ID order and duplicates.
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-d');
+          INSERT INTO deliverables (id, user_id, title, summary, created_at, updated_at)
+          SELECT
+            'del_r_' || LPAD(gs::text, 2, '0'),
+            'user-d',
+            'Deliverable ' || gs,
+            '',
+            ${winStart},
+            ${winStart}
+          FROM generate_series(1, 22) AS gs;
+          -- Newest report carries del_r_22 (highest ID) AND duplicate del_r_21; oldest carries del_r_01 & del_r_02.
+          INSERT INTO work_reports (
+            id, user_id, project_name, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          )
+          SELECT
+            'wr_ord_' || LPAD(gs::text, 2, '0'),
+            'user-d',
+            'ord-proj',
+            'task_pair',
+            'task_result',
+            'success',
+            'Order Report ' || gs,
+            '',
+            '{}',
+            CASE
+              WHEN gs = 22 THEN '["del_r_22","del_r_22","del_r_21"]'
+              WHEN gs = 1 THEN '["del_r_01","del_r_22"]'
+              ELSE '["del_r_' || LPAD(gs::text, 2, '0') || '"]'
+            END,
+            '[]',
+            ${winStart} + gs * 1000,
+            ${winStart},
+            ${winStart}
+          FROM generate_series(1, 22) AS gs;
+        `]);
+        const expectedLatest20 = Array.from({ length: 20 }, (_, i) => `del_r_${String(22 - i).padStart(2, '0')}`);
+        const d1 = await generateWorkReportDigest(db, {
+          userId: 'user-d',
+          input: { period: 'custom', fromTs: winStart, toTs: winStart + 30_000 },
+        });
+        const d2 = await generateWorkReportDigest(db, {
+          userId: 'user-d',
+          input: { period: 'custom', fromTs: winStart, toTs: winStart + 30_000 },
+        });
+        expect(d1.status).toBe('ok');
+        expect(d2.status).toBe('ok');
+        if (d1.status === 'ok' && d2.status === 'ok') {
+          expect(d1.report.deliverableIds).toEqual(expectedLatest20);
+          expect(d2.report.deliverableIds).toEqual(expectedLatest20);
+          expect(d1.report.id).toBe(d2.report.id);
+          expect(d1.report.deliverableIds).not.toContain('del_r_01');
+          expect(d1.report.deliverableIds).not.toContain('del_r_02');
+        }
+
+        // Concurrent dedup upsert produces exactly 1 row
+        const concurrent = await Promise.all(
+          Array.from({ length: 4 }, () =>
+            createOrUpsertWorkReport(db!, {
+              userId: 'user-a',
+              input: {
+                dedupKey: 'concurrent:k1',
+                title: 'Concurrent report',
+                summary: 'Same key',
+              },
+            }),
+          ),
+        );
+        expect(concurrent.every((r) => r.status === 'ok')).toBe(true);
+        const dedupCount = psqlExec('test_work_reports', ['-c', `SELECT COUNT(*) FROM work_reports WHERE dedup_key = 'concurrent:k1';`]).trim();
+        expect(dedupCount).toBe('1');
+
+        // Real-PG check: strict needsDecision purity (failed alert != decision; blocked/decision_request == decision)
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-purity');
+          INSERT INTO work_reports (
+            id, user_id, server_id, server_name, session_name, session_label, project_name,
+            source_kind, category, outcome, title, summary, structured_body_json, deliverable_ids_json,
+            tags_json, dedup_key, reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_p_success_note', 'user-purity', 'srv-1', 'AlphaBox', 'deck_u5bf9_u63a5_brain', NULL, 'u5bf9_u63a5', 'mcp', 'task_result', 'success', 'Done with note', '', '{"risksOrDecisions":["FYI note only"]}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_p_failed', 'user-purity', 'srv-1', 'AlphaBox', 'deck_sub_pair_xyz', NULL, NULL, 'mcp', 'incident_alert', 'failed', 'Alert failed', '', '{"risksOrDecisions":["Crash log"]}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_p_blocked', 'user-purity', 'srv-1', 'AlphaBox', 'deck_u5bf9_u63a5_w1', 'deck_u5bf9_u63a5_w1', NULL, 'task_pair', 'task_result', 'blocked', 'Blocked task', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_p_decision', 'user-purity', 'srv-1', 'AlphaBox', NULL, NULL, 'ops', 'mcp', 'decision_request', 'attention', 'Approve deploy', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now});
+        `]);
+        const purityList = await listWorkReports(db, { userId: 'user-purity' });
+        expect(purityList.counts.needsDecision).toBe(2);
+        const purityFiltered = await listWorkReports(db, { userId: 'user-purity', needsDecisionOnly: true });
+        expect(purityFiltered.items.map((r) => r.id).sort()).toEqual(['wr_p_blocked', 'wr_p_decision']);
+        // Legacy raw deck_* / encoded slug rows hydrate to readable labels without raw deck_ prefix
+        const byId = new Map(purityList.items.map((r) => [r.id, r]));
+        expect(byId.get('wr_p_success_note')?.sessionLabel).toBe('对接总控');
+        expect(byId.get('wr_p_success_note')?.projectName).toBe('对接');
+        expect(byId.get('wr_p_failed')?.sessionLabel).toBe('对接总控 · codex');
+        expect(byId.get('wr_p_blocked')?.sessionLabel).toBe('对接 · w1');
+        // Digest KPIs match pure needsDecision & omit ordinary failed alerts from risksOrDecisions
+        const purityDigest = await generateWorkReportDigest(db, {
+          userId: 'user-purity',
+          input: { period: 'custom', fromTs: now - 10_000, toTs: now + 10_000 },
+        });
+        expect(purityDigest.status).toBe('ok');
+        if (purityDigest.status === 'ok') {
+          expect(purityDigest.report.structuredBody.metrics).toEqual(expect.arrayContaining([
+            { label: 'Decisions', value: '2', tone: 'warning' },
+            { label: 'Failures', value: '2', tone: 'danger' },
+          ]));
+          expect(purityDigest.report.structuredBody.risksOrDecisions).toEqual(
+            expect.arrayContaining(['[blocked] Blocked task', '[attention] Approve deploy']),
+          );
+          expect(purityDigest.report.structuredBody.risksOrDecisions?.join('\n')).not.toContain('Alert failed');
+        }
+
+        // Migration 169 idempotency on mixed cron_exec noise vs legal rows
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-mig169');
+          INSERT INTO work_reports (
+            id, user_id, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, dedup_key,
+            reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_noise_1', 'user-mig169', 'cron_job', 'incident_alert', 'failed', 'Noise 1', '', '{}', '[]', '[]', 'cron_exec:e1', ${now}, ${now}, ${now}),
+            ('wr_noise_2', 'user-mig169', 'cron_job', 'cron_report', 'success', 'Noise 2', '', '{}', '[]', '[]', 'cron_exec:e2', ${now}, ${now}, ${now}),
+            ('wr_keep_dash_prefix', 'user-mig169', 'cron_job', 'cron_report', 'success', 'Dash Prefix', '', '{}', '[]', '[]', 'cron-exec:manual', ${now}, ${now}, ${now}),
+            ('wr_keep_x_prefix', 'user-mig169', 'cron_job', 'cron_report', 'success', 'X Prefix', '', '{}', '[]', '[]', 'cronXexec:foo', ${now}, ${now}, ${now}),
+            ('wr_keep_ai_cron', 'user-mig169', 'cron_job', 'cron_report', 'success', 'AI Business Cron', '', '{}', '[]', '[]', 'custom:ai-cron-1', ${now}, ${now}, ${now}),
+            ('wr_keep_ai_cron_null', 'user-mig169', 'cron_job', 'cron_report', 'success', 'AI Cron No Dedup', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_keep_mcp', 'user-mig169', 'mcp', 'task_result', 'success', 'MCP Report', '', '{}', '[]', '[]', 'cron_exec:not-cron-source', ${now}, ${now}, ${now}),
+            ('wr_keep_pair', 'user-mig169', 'task_pair', 'task_result', 'success', 'Pair Report', '', '{}', '[]', '[]', 'task_pair:s:t:done', ${now}, ${now}, ${now}),
+            ('wr_keep_webhook', 'user-mig169', 'webhook', 'incident_alert', 'failed', 'Webhook Alert', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr_keep_digest', 'user-mig169', 'digest', 'digest', 'success', 'Daily Digest', '', '{}', '[]', '[]', 'digest:daily:1', ${now}, ${now}, ${now});
+        `]);
+        // Execute migration 169 twice to verify idempotency
+        psqlExec('test_work_reports', ['-f', MIGRATION_169_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_169_PATH]);
+        const keptIds = psqlExec('test_work_reports', ['-c', `
+          SELECT id FROM work_reports WHERE user_id = 'user-mig169' ORDER BY id;
+        `]).trim().split('\n').filter(Boolean);
+        expect(keptIds).toEqual([
+          'wr_keep_ai_cron',
+          'wr_keep_ai_cron_null',
+          'wr_keep_dash_prefix',
+          'wr_keep_digest',
+          'wr_keep_mcp',
+          'wr_keep_pair',
+          'wr_keep_webhook',
+          'wr_keep_x_prefix',
+        ]);
+
+        // Digest grouping preserves distinct session_label values when project_name is empty
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-digest-origin');
+          INSERT INTO work_reports (
+            id, user_id, project_name, session_label, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_do_1', 'user-digest-origin', NULL, '甲', 'mcp', 'task_result', 'success', 'Task A', '', '{}', '[]', '[]', ${now}, ${now}, ${now}),
+            ('wr_do_2', 'user-digest-origin', NULL, '乙', 'mcp', 'task_result', 'success', 'Task B', '', '{}', '[]', '[]', ${now}, ${now}, ${now});
+        `]);
+        const originDigest = await generateWorkReportDigest(db, {
+          userId: 'user-digest-origin',
+          input: { period: 'custom', fromTs: now - 10_000, toTs: now + 10_000 },
+        });
+        expect(originDigest.status).toBe('ok');
+        if (originDigest.status === 'ok') {
+          expect(originDigest.report.structuredBody.metrics).toEqual(expect.arrayContaining([
+            { label: 'Projects', value: '2', tone: 'neutral' },
+          ]));
+          expect(originDigest.report.structuredBody.highlights).toEqual(expect.arrayContaining([
+            '甲: 1 reports (1 done)',
+            '乙: 1 reports (1 done)',
+          ]));
+        }
+
+        // Cross-server same-name tuple isolation on real PostgreSQL (no Cartesian read of srv-1/Y or srv-2/X)
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO sessions (server_id, name, project_name, project_dir, label) VALUES
+            ('srv-1', 'deck_shared_x_brain', 'x', '/x1', 'S1-X'),
+            ('srv-1', 'deck_shared_y_brain', 'y', '/y1', 'S1-Y-DECOY'),
+            ('srv-2', 'deck_shared_x_brain', 'x', '/x2', 'S2-X-DECOY'),
+            ('srv-2', 'deck_shared_y_brain', 'y', '/y2', 'S2-Y');
+          INSERT INTO sub_sessions (id, server_id, type, cwd, label, parent_session) VALUES
+            ('sub_same', 'srv-1', 'codex', '/s1', 'S1-SUB', 'deck_shared_x_brain'),
+            ('sub_same', 'srv-2', 'claude-code', '/s2', NULL, 'deck_shared_y_brain');
+        `]);
+        const { resolveSessionOriginsBatch } = await import('../src/work-reports/session-origin.js');
+        const executedBatchSql: string[] = [];
+        const spyDb = {
+          query: async <T>(sql: string, params?: unknown[]) => {
+            executedBatchSql.push(sql);
+            return db!.query<T>(sql, params);
+          },
+        } as typeof db;
+        const crossResolved = await resolveSessionOriginsBatch(spyDb, [
+          { serverId: 'srv-1', serverName: null, sessionName: 'deck_shared_x_brain', sessionLabel: null, projectName: null, projectDir: null },
+          { serverId: 'srv-2', serverName: null, sessionName: 'deck_shared_y_brain', sessionLabel: null, projectName: null, projectDir: null },
+          { serverId: 'srv-2', serverName: null, sessionName: 'deck_sub_sub_same', sessionLabel: null, projectName: null, projectDir: null },
+        ]);
+        expect(executedBatchSql.filter((s) => s.includes('FROM sessions'))).toHaveLength(1);
+        expect(crossResolved).toEqual([
+          { serverName: 'AlphaBox', sessionLabel: 'S1-X', projectName: 'x', projectDir: '/x1' },
+          { serverName: 'BetaBox', sessionLabel: 'S2-Y', projectName: 'y', projectDir: '/y2' },
+          { serverName: 'BetaBox', sessionLabel: 'S2-Y · claude-code', projectName: 'y', projectDir: '/y2' },
+        ]);
+
+        // Rebind & unbind upsert on real PostgreSQL must never keep stale server/session metadata
+        const boundReport = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            serverId: 'srv-1',
+            sessionName: 'deck_shared_x_brain',
+            title: 'Bound report',
+          },
+        });
+        expect(boundReport.status).toBe('ok');
+        if (boundReport.status === 'ok') {
+          expect(boundReport.report.serverName).toBe('AlphaBox');
+          expect(boundReport.report.sessionLabel).toBe('S1-X');
+        }
+        const reboundReport = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            serverId: 'srv-2',
+            sessionName: 'deck_shared_y_brain',
+            title: 'Rebound report',
+          },
+        });
+        expect(reboundReport.status).toBe('ok');
+        if (reboundReport.status === 'ok') {
+          expect(reboundReport.report.serverName).toBe('BetaBox');
+          expect(reboundReport.report.sessionLabel).toBe('S2-Y');
+          expect(reboundReport.report.projectDir).toBe('/y2');
+        }
+        const unboundSession = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            sessionName: null,
+            sessionLabel: '旧会话',
+            title: 'Unbound session report',
+          },
+        });
+        expect(unboundSession.status).toBe('ok');
+        if (unboundSession.status === 'ok') {
+          expect(unboundSession.report.serverName).toBe('BetaBox');
+          expect(unboundSession.report.sessionName).toBeNull();
+          expect(unboundSession.report.sessionLabel).toBeNull();
+        }
+        // Legacy row in DB with session_name=NULL and stale session_label still hydrates as NULL
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO work_reports (
+            id, user_id, server_id, server_name, session_name, session_label, project_name,
+            source_kind, category, outcome, title, summary, structured_body_json, deliverable_ids_json,
+            tags_json, reported_at, created_at, updated_at
+          ) VALUES (
+            'wr_legacy_null_sess', 'user-a', 'srv-1', 'AlphaBox', NULL, '旧会话', 'alpha',
+            'mcp', 'task_result', 'success', 'Legacy null session', '', '{}', '[]', '[]', ${now}, ${now}, ${now}
+          );
+        `]);
+        const legacyNull = await getWorkReport(db, { id: 'wr_legacy_null_sess', userId: 'user-a' });
+        expect(legacyNull?.sessionName).toBeNull();
+        expect(legacyNull?.sessionLabel).toBeNull();
+        const unboundServer = await createOrUpsertWorkReport(db, {
+          userId: 'user-a',
+          input: {
+            dedupKey: 'rebind:wr-1',
+            serverId: null,
+            title: 'Unbound server report',
+          },
+        });
+        expect(unboundServer.status).toBe('ok');
+        if (unboundServer.status === 'ok') {
+          expect(unboundServer.report.serverId).toBeNull();
+          expect(unboundServer.report.serverName).toBeNull();
+          expect(unboundServer.report.sessionLabel).toBeNull();
+        }
+      } finally {
+        await db?.close().catch(() => {});
+        try {
+          execFileSync(join(binDir, 'pg_ctl'), ['-D', pgDataDir, '-m', 'immediate', 'stop'], { stdio: 'pipe', env: pgEnv });
+        } catch {
+          // ignore stop failure on cleanup
+        }
+      }
+    },
+    60_000,
+  );
+});

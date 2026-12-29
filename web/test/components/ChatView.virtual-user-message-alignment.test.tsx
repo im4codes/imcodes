@@ -8,7 +8,7 @@
  * - Preserved origin-based alignment: human right, agent full-width stretch, system left
  * - Preserved user states: pending, queued, failed retry
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { cleanup, render } from '@testing-library/preact';
@@ -41,6 +41,7 @@ import { ChatView } from '../../src/components/ChatView.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
 import { AGENT_DELEGATION_SENDER_MARKER } from '../../../shared/agent-delegation.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../../shared/chat-message-origin.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 let seq = 0;
 function makeMessage(
@@ -141,7 +142,7 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
 
   it('verifies stylesheet rules for .chat-virtual-item, .chat-linked-event-group and .chat-user alignment', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
 
     // .chat-virtual-item flex column wrapper
     expect(css).toMatch(/\.chat-virtual-item\s*\{[^}]*display:\s*flex;/);
@@ -650,7 +651,7 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     if (!existsSync(chromium.executablePath())) return;
 
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     // Tall portrait SVG (180x360) and landscape SVG (400x220) embedded as data URIs
     const portraitSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="360"><rect width="180" height="360" fill="#1e293b"/></svg>')}`;
     const landscapeSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220"><rect width="400" height="220" fill="#0f172a"/></svg>')}`;

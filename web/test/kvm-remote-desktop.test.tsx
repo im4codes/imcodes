@@ -63,7 +63,7 @@ import { FILE_UPLOAD_TRANSPORT_MODE } from '../src/direct-file-transfer.js';
 import { RemoteDesktopPanel } from '../src/components/RemoteDesktopPanel.js';
 import type { ControlledMachineRecord } from '../src/controlled-node-remote-desktop.js';
 import type { RemoteDesktopConnectionManager } from '../src/remote-desktop-connection-manager.js';
-
+import { readStylesheetWithImports } from './helpers/read-css.js';
 const POINTER_EVENT_PROPS = ['onpointerdown', 'onpointermove', 'onpointerup', 'onpointercancel'] as const;
 const originalPointerEventDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'PointerEvent');
 const originalHtmlElementPointerDescriptors = POINTER_EVENT_PROPS.map((prop) => ({
@@ -1274,8 +1274,8 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
 
     // CSS contract: .remote-desktop-file-drawer.kvm-msd-drawer has z-index: 35 and scrollable body in dark & light themes
     const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-    const darkCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const darkCss = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(webRoot, 'src/styles-light.css'));
     expect(darkCss).toMatch(/\.remote-desktop-file-drawer\.kvm-msd-drawer[\s\S]*?z-index:\s*35/);
     expect(darkCss).toMatch(/\.remote-desktop-file-drawer\.kvm-msd-drawer \.kvm-msd-body[\s\S]*?overflow-y:\s*auto/);
     expect(lightCss).toMatch(/html\[data-theme="light"\] \.remote-desktop-file-drawer\.kvm-msd-drawer/);

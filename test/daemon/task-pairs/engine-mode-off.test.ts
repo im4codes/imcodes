@@ -68,17 +68,14 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
 
   // ---- resolveTaskPairEngineState: the root cause ------------------------
 
-  it('mode off with nothing explicitly configured resolves to the inert off state', () => {
+  it('mode off with nothing explicitly configured still keeps pairs active (audit toggle only affects auditing)', () => {
     upsertSession(brainWithMode(SUPERVISION_MODE.OFF));
-    expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
-    expect(isPairsEngineProject(PROJECT)).toBe(false);
-    expect(isPairsEngineSession(EXEC)).toBe(false);
-    expect(isTaskPairEngineActive(PROJECT)).toBe(false);
-    // The deprecated boolean-shaped API must never silently fall back to
-    // legacy automation for a project the owner left uncovered by either
-    // engine -- callers not yet updated to the tri-state result still see
-    // "not pairs", never a false claim of "must be legacy".
-    expect(resolveTaskPairEngine(PROJECT)).toBe('legacy');
+    upsertSession(session(EXEC, 'w1'));
+    expect(resolveTaskPairEngineState(PROJECT)).toBe('pairs');
+    expect(isPairsEngineProject(PROJECT)).toBe(true);
+    expect(isPairsEngineSession(EXEC)).toBe(true);
+    expect(isTaskPairEngineActive(PROJECT)).toBe(true);
+    expect(resolveTaskPairEngine(PROJECT)).toBe('pairs');
   });
 
   it('mode supervised_audit with nothing explicitly configured still defaults to pairs (no regression for the default project)', () => {
@@ -93,11 +90,11 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
     expect(resolveTaskPairEngineState(PROJECT)).toBe('pairs');
   });
 
-  it('a Brain session with no supervision snapshot at all is inert (no saved config -> off, owner decision)', () => {
+  it('a Brain session with no supervision snapshot at all defaults to pairs (audit mode default ON)', () => {
     upsertSession(session(BRAIN, 'brain'));
-    expect(isPairsEngineProject(PROJECT)).toBe(false);
-    expect(isTaskPairEngineActive(PROJECT)).toBe(false);
-    expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
+    expect(isPairsEngineProject(PROJECT)).toBe(true);
+    expect(isTaskPairEngineActive(PROJECT)).toBe(true);
+    expect(resolveTaskPairEngineState(PROJECT)).toBe('pairs');
   });
 
   it('a project with no Brain session at all is also inert', () => {
@@ -151,26 +148,26 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
 
   // ---- legacy import: no import for a mode-off unconfigured project ------
 
-  it('never imports a mode-off unconfigured project\'s legacy tasks as pairs', () => {
+  it('imports legacy tasks even when mode is off because pairs engine stays active (unless explicit legacy rollback)', () => {
     upsertSession(brainWithMode(SUPERVISION_MODE.OFF));
     const task: SupervisionTaskSnapshot = {
       taskId: 'tsk_external', projectName: PROJECT, status: 'implementing', objective: 'owned by the project\'s own flow',
       assignments: [{ role: 'implementer', status: 'implementing', identity: { sessionName: EXEC } }],
     } as unknown as SupervisionTaskSnapshot;
     const registry = { list: () => [task] };
-    expect(importLegacyTasks(registry, 5_000)).toBe(0);
-    expect(getTaskPairStore().getPair(PROJECT, 'tsk_external')).toBeUndefined();
+    expect(importLegacyTasks(registry, 5_000)).toBe(1);
+    expect(getTaskPairStore().getPair(PROJECT, 'tsk_external')).toBeDefined();
   });
 
-  it('imports the same task once the project switches to supervised_audit', () => {
-    upsertSession(brainWithMode(SUPERVISION_MODE.OFF));
+  it('never imports legacy tasks when project explicitly rolls back to legacy engine', () => {
+    upsertSession(brainWithMode(SUPERVISION_MODE.OFF, { pairEngine: 'legacy' }));
     const task: SupervisionTaskSnapshot = {
       taskId: 'tsk_external2', projectName: PROJECT, status: 'implementing', objective: 'owned by the project\'s own flow',
       assignments: [{ role: 'implementer', status: 'implementing', identity: { sessionName: EXEC } }],
     } as unknown as SupervisionTaskSnapshot;
     const registry = { list: () => [task] };
     expect(importLegacyTasks(registry, 5_000)).toBe(0);
-    upsertSession(brainWithMode(SUPERVISION_MODE.SUPERVISED_AUDIT));
+    upsertSession(brainWithMode(SUPERVISION_MODE.SUPERVISED_AUDIT, { pairEngine: 'pairs' }));
     expect(importLegacyTasks(registry, 6_000)).toBe(1);
     expect(getTaskPairStore().getPair(PROJECT, 'tsk_external2')).toBeDefined();
   });
@@ -224,61 +221,55 @@ describe('task-pair engine: mode off with no explicit engine is inert', () => {
       setTaskPairDeliveryDepsForTests(undefined);
     });
 
-    it('stops nudging while mode is off, keeps the stored pair, and resumes nudging once mode is switched back', async () => {
-      // Confirm the pair is actually live and nudged while supervised_audit,
-      // or "stops nudging in mode off" would be a vacuous pass.
+    it('keeps nudging an open pair when mode is off (audit switch only affects audit), and goes quiet only on explicit legacy rollback', async () => {
+      // Confirm the pair is live and nudged while supervised_audit.
       sent = [];
       await tick(2);
       expect(sentTo(EXEC, 'nudge-executor').length).toBeGreaterThan(0);
       expect(getTaskPairStore().getPair(PROJECT, 'offpair')).toBeDefined();
 
+      // Mode OFF keeps pairs engine and heartbeat active.
       upsertSession(brainWithMode(SUPERVISION_MODE.OFF));
+      sent = [];
+      await tick(2);
+      expect(sent.length).toBeGreaterThan(0);
+
+      // Explicit rollback to legacy stops nudging while preserving the stored pair.
+      upsertSession(brainWithMode(SUPERVISION_MODE.OFF, { pairEngine: 'legacy' }));
       sent = [];
       await tick(3);
       expect(sent).toHaveLength(0);
-      // Not deleted -- still there, unchanged, ready to resume.
       const quiet = getTaskPairStore().getPair(PROJECT, 'offpair');
       expect(quiet).toBeDefined();
       expect(quiet?.state.status).not.toBe('cancelled');
       expect(quiet?.state.status).not.toBe('done');
-
-      upsertSession(brainWithMode(SUPERVISION_MODE.SUPERVISED_AUDIT));
-      sent = [];
-      await tick(2);
-      expect(sent.length).toBeGreaterThan(0);
     });
 
-    it('lets Non-Developer OFF stop real daemon heartbeat even with existing project engine=pairs, lets Non-Developer ON run with existing engine=legacy, and preserves explicit pairs on Developer OFF', async () => {
-      // 1) Existing project has stored engine='pairs' AND Brain snapshot pairEngine='pairs',
-      //    then Non-Developer toggles OFF -> heartbeat stops immediately while manual pairs stay available.
+    it('keeps pairs engine active on Non-Developer OFF (audit switch only affects auditing) and respects explicit legacy rollback', async () => {
       getTaskPairStore().setProjectEngine(PROJECT, 'pairs');
       upsertSession(brainWithMode(SUPERVISION_MODE.OFF, {
         pairEngine: 'pairs',
         nonDeveloperAutoCollaboration: 'off',
       }));
-      expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
-      expect(isPairsEngineProject(PROJECT)).toBe(false);
-      expect(sent.length).toBe(0);
-      await tick(3);
-      expect(sent).toHaveLength(0);
+      expect(resolveTaskPairEngineState(PROJECT)).toBe('pairs');
+      expect(isPairsEngineProject(PROJECT)).toBe(true);
       expect(getSession(BRAIN)?.transportConfig?.supervision).toMatchObject({
         mode: SUPERVISION_MODE.OFF,
         pairEngine: 'pairs',
         nonDeveloperAutoCollaboration: 'off',
       });
 
-      // 2) Existing project has stored engine='legacy' AND Brain snapshot pairEngine='legacy',
-      //    then Non-Developer toggles ON -> daemon actually fires pair heartbeat.
+      // Explicit legacy rollback remains inert even with supervised_audit mode.
       getTaskPairStore().setProjectEngine(PROJECT, 'legacy');
       upsertSession(brainWithMode(SUPERVISION_MODE.SUPERVISED_AUDIT, {
         pairEngine: 'legacy',
         nonDeveloperAutoCollaboration: 'on',
       }));
-      expect(resolveTaskPairEngineState(PROJECT)).toBe('pairs');
-      expect(isPairsEngineProject(PROJECT)).toBe(true);
+      expect(resolveTaskPairEngineState(PROJECT)).toBe('off');
+      expect(isPairsEngineProject(PROJECT)).toBe(false);
       sent = [];
       await tick(2);
-      expect(sentTo(EXEC, 'nudge-executor').length).toBeGreaterThan(0);
+      expect(sent).toHaveLength(0);
 
       // Deployment env override=legacy still wins over Non-Developer ON.
       process.env.IMCODES_SUPERVISION_ENGINE = 'legacy';

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const WEB_ROOT = resolve(__dirname, '..');
 
@@ -18,7 +19,7 @@ describe('heartbeat UI wiring and accessibility contract', () => {
   });
 
   it('uses fixed chip geometry and disables every new animation for reduced motion', () => {
-    const css = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
     expect(css).toMatch(/\.supervision-heartbeat-badge\s*\{[^}]*position:\s*absolute[^}]*font-variant-numeric:\s*tabular-nums/s);
     expect(css).toContain('@keyframes supervision-heartbeat-pulse');
     expect(css).toContain('@keyframes chat-heartbeat-beat');
@@ -34,7 +35,7 @@ describe('heartbeat UI wiring and accessibility contract', () => {
   });
 
   it('keeps the toolbar heartbeat superscript above siblings without clipping it', () => {
-    const css = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
     const rootRule = css.match(/:root\s*\{[^}]*\}/s)?.[0];
     expect(rootRule).toMatch(/--toolbar-raised-control-z:\s*2/);
     expect(rootRule).toMatch(/--toolbar-badge-z:\s*3/);
@@ -55,7 +56,7 @@ describe('heartbeat UI wiring and accessibility contract', () => {
 
   it('gives the neutral idle glyph its own theme-safe presentation', () => {
     const component = readFileSync(resolve(WEB_ROOT, 'src/components/SupervisionHeartbeatBadge.tsx'), 'utf8');
-    const css = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
     expect(component).toContain('supervision-heartbeat-glyph is-idle');
     expect(css).toMatch(/\.supervision-heartbeat-glyph\.is-idle\s*\{[^}]*color:\s*var\(--[^)]+\)/s);
   });

@@ -404,7 +404,11 @@ describe('Quick-Collab Phase 2', () => {
       />,
     );
 
+    // Default open: currentSubs tab is visible and active, external toggle is unchecked
     await waitFor(() => expect(screen.getByTestId('quick-collab-add-srv-host-deck_sub_w1')).toBeTruthy());
+    expect((screen.getByTestId('quick-collab-show-subs-toggle') as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByTestId('quick-collab-tab-currentSubs').getAttribute('aria-selected')).toBe('true');
+
     fireEvent.click(screen.getByTestId('quick-collab-add-srv-host-deck_sub_w1'));
     expect(onAdd).toHaveBeenCalledWith({
       targetServerId: 'srv-host',
@@ -675,13 +679,22 @@ describe('Quick-Collab Phase 2', () => {
       />,
     );
 
-    // tab_same_server counts ONLY main sessions (1), NOT collapsed/orphan/version-skew subs
+    // Default open: currentSubs is visible & active, external toggle is unchecked, sameServer hides external subs
     await waitFor(() => {
       expect(screen.getByTestId('quick-collab-tab-sameServer').textContent).toContain('(1)');
     });
-
-    // Switch to sameServer: ONLY main row visible by default; ALL subs collapsed
+    expect(screen.getByTestId('quick-collab-tab-currentSubs').getAttribute('aria-selected')).toBe('true');
     fireEvent.click(screen.getByTestId('quick-collab-tab-sameServer'));
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_ops_brain')).toBeTruthy();
+    expect(screen.queryByTestId('quick-collab-expand-srv-host-deck_ops_brain')).toBeNull();
+    expect(screen.queryByTestId('quick-collab-orphan-group-same')).toBeNull();
+    // Searching an external sub-session name while unchecked does not surface hidden external sub-sessions
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: 'DeployBot' } });
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_ops_child')).toBeNull();
+    fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: '' } });
+
+    // Enable showSubSessions: external parent/orphan toggles appear on sameServer & remoteServers
+    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
     expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_ops_brain')).toBeTruthy();
     expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_ops_child')).toBeNull();
     expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_3x8cb')).toBeNull();
@@ -980,6 +993,7 @@ describe('Quick-Collab Phase 2', () => {
     await waitFor(() => {
       expect(screen.getByTestId('quick-collab-tab-remoteServers').textContent).toContain('(1)');
     });
+    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
     fireEvent.click(screen.getByTestId('quick-collab-tab-remoteServers'));
     const mainCand = screen.getByTestId('quick-collab-candidate-srv-remote-deck_ops_brain');
     expect(mainCand.textContent).toContain('remote:OpsProject');
@@ -996,6 +1010,168 @@ describe('Quick-Collab Phase 2', () => {
     expect(screen.getByTestId('quick-collab-candidate-srv-remote-deck_sub_ops_worker')).toBeTruthy();
     fireEvent.input(screen.getByTestId('quick-collab-search-input'), { target: { value: 'deck_ops_brain' } });
     expect(screen.getByTestId('quick-collab-candidate-srv-remote-deck_ops_brain')).toBeTruthy();
+  });
+
+  it('hides sub-only remote servers when unchecked, preserves pinned sub-sessions, falls back from currentSubs on uncheck, and resets on reopen', async () => {
+    const pinnedSub = makeAgent({
+      id: 'qca_pinned_sub',
+      targetServerId: 'srv-host',
+      targetSessionKey: 'deck_sub_pinned',
+      targetKind: 'sub',
+      parentSession: 'deck_app_brain',
+      subLabel: 'PinnedWorker',
+      effectiveAlias: 'PinnedWorker',
+      customAlias: 'PinnedWorker',
+    });
+    const candidates: QuickCollabCandidatesResponse = {
+      currentSubs: [
+        {
+          serverId: 'srv-host',
+          serverName: 'Host',
+          sessionKey: 'deck_sub_cur',
+          kind: 'sub',
+          parentSession: 'deck_app_brain',
+          subLabel: 'CurSub',
+          online: true,
+          alreadyAdded: false,
+          defaultName: 'Host:App:CurSub',
+        },
+      ],
+      sameServer: [
+        {
+          serverId: 'srv-host',
+          serverName: 'Host',
+          sessionKey: 'deck_ops_brain',
+          kind: 'main',
+          projectName: 'Ops',
+          online: true,
+          alreadyAdded: false,
+          defaultName: 'Host:Ops',
+        },
+      ],
+      remoteServers: [
+        {
+          serverId: 'srv-main',
+          serverName: 'MainRemote',
+          online: true,
+          sessions: [
+            {
+              serverId: 'srv-main',
+              serverName: 'MainRemote',
+              sessionKey: 'deck_api_brain',
+              kind: 'main',
+              projectName: 'Api',
+              online: true,
+              alreadyAdded: false,
+              defaultName: 'MainRemote:Api',
+            },
+          ],
+        },
+        {
+          serverId: 'srv-sub-only',
+          serverName: 'SubOnlyRemote',
+          online: true,
+          sessions: [
+            {
+              serverId: 'srv-sub-only',
+              serverName: 'SubOnlyRemote',
+              sessionKey: 'deck_sub_orphan',
+              kind: 'sub',
+              subLabel: 'OrphanSub',
+              online: true,
+              alreadyAdded: false,
+              defaultName: 'SubOnlyRemote:OrphanSub',
+            },
+          ],
+        },
+      ],
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/quick-collab/candidates')) {
+        return new Response(JSON.stringify(candidates), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    const { rerender } = render(
+      <QuickCollabAgentsModal
+        open={true}
+        hostServerId="srv-host"
+        hostSessionKey="deck_app_brain"
+        agents={[pinnedSub]}
+        onClose={vi.fn()}
+        onAdd={vi.fn(async () => null)}
+        onUpdate={vi.fn(async () => null)}
+        onRemove={vi.fn(async () => true)}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur')).toBeTruthy();
+    });
+
+    // Current project sub-session is visible immediately without checking external sub-sessions
+    expect((screen.getByTestId('quick-collab-show-subs-toggle') as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByTestId('quick-collab-tab-currentSubs').getAttribute('aria-selected')).toBe('true');
+
+    // Pinned sub-session stays visible even when showSubSessions is false
+    expect(screen.getByTestId('quick-collab-pinned-qca_pinned_sub')).toBeTruthy();
+    // Sub-only remote server is excluded from count and list while unchecked
+    expect(screen.getByTestId('quick-collab-tab-remoteServers').textContent).toContain('(1)');
+    fireEvent.click(screen.getByTestId('quick-collab-tab-remoteServers'));
+    expect(screen.getByText('MainRemote')).toBeTruthy();
+    expect(screen.queryByText('SubOnlyRemote')).toBeNull();
+
+    // Check showSubSessions -> count becomes 2 and SubOnlyRemote appears
+    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
+    expect(screen.getByTestId('quick-collab-tab-remoteServers').textContent).toContain('(2)');
+    expect(screen.getByText('SubOnlyRemote')).toBeTruthy();
+
+    // Switch to currentSubs, then uncheck -> stays on currentSubs and keeps it visible
+    fireEvent.click(screen.getByTestId('quick-collab-tab-currentSubs'));
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
+    expect(screen.getByTestId('quick-collab-tab-currentSubs').getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur')).toBeTruthy();
+
+    // Re-check, switch away, close, then reopen -> resets to unchecked & currentSubs
+    fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
+    fireEvent.click(screen.getByTestId('quick-collab-tab-remoteServers'));
+    rerender(
+      <QuickCollabAgentsModal
+        open={false}
+        hostServerId="srv-host"
+        hostSessionKey="deck_app_brain"
+        agents={[pinnedSub]}
+        onClose={vi.fn()}
+        onAdd={vi.fn(async () => null)}
+        onUpdate={vi.fn(async () => null)}
+        onRemove={vi.fn(async () => true)}
+      />,
+    );
+    rerender(
+      <QuickCollabAgentsModal
+        open={true}
+        hostServerId="srv-host"
+        hostSessionKey="deck_app_brain"
+        agents={[pinnedSub]}
+        onClose={vi.fn()}
+        onAdd={vi.fn(async () => null)}
+        onUpdate={vi.fn(async () => null)}
+        onRemove={vi.fn(async () => true)}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur')).toBeTruthy();
+    });
+    expect((screen.getByTestId('quick-collab-show-subs-toggle') as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByTestId('quick-collab-tab-currentSubs').getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByTestId('quick-collab-tab-remoteServers').textContent).toContain('(1)');
   });
 
   it('QuickCollabAgentsModal hides raw deck_<project>_brain labels in subtitles, preserves canonical jump keys, and opens session-only Identity modal with cross-server ws isolation', async () => {

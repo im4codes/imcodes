@@ -437,6 +437,8 @@ function renderToken(
             kind: 'id',
             code: true,
             onCloudDocClick: ctx.onCloudDocClick,
+            onQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
           });
         }
       }
@@ -457,6 +459,8 @@ function renderToken(
             kind: 'paired_file',
             code: true,
             onCloudDocClick: ctx.onCloudDocClick,
+            onQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
           });
         }
         if (ctx.onPathClick || ctx.onImagePreview) {
@@ -469,8 +473,10 @@ function renderToken(
             onDownload: ctx.onDownload,
             onHtmlPreview: ctx.onHtmlPreview,
             onImagePreview: ctx.onImagePreview,
+            onQuote: ctx.onRemoteDesktopQuote,
             downloadLabel: ctx.downloadLabel,
             htmlPreviewLabel: ctx.htmlPreviewLabel,
+            actionLabels: ctx.remoteDesktopLabels,
           });
         }
       }
@@ -508,8 +514,11 @@ function renderToken(
           key,
           docId: cloudHref.docId,
           content: renderInlineTokens(t.tokens, ctx, true),
+          copyLabel: t.text,
           kind: 'id',
           onCloudDocClick: ctx.onCloudDocClick,
+          onQuote: ctx.onRemoteDesktopQuote,
+          labels: ctx.remoteDesktopLabels,
         });
       }
       const path = markdownLocalPath(t.raw, t.href);
@@ -523,8 +532,10 @@ function renderToken(
           onDownload: ctx.onDownload,
           onHtmlPreview: ctx.onHtmlPreview,
           onImagePreview: ctx.onImagePreview,
+          onQuote: ctx.onRemoteDesktopQuote,
           downloadLabel: ctx.downloadLabel,
           htmlPreviewLabel: ctx.htmlPreviewLabel,
+          actionLabels: ctx.remoteDesktopLabels,
         });
       }
       const sanitizedHref = trimDetectedUrl(t.href);
@@ -584,8 +595,10 @@ function renderToken(
           onDownload: ctx.onDownload,
           onHtmlPreview: ctx.onHtmlPreview,
           onImagePreview: ctx.onImagePreview,
+          onQuote: ctx.onRemoteDesktopQuote,
           downloadLabel: ctx.downloadLabel,
           htmlPreviewLabel: ctx.htmlPreviewLabel,
+          actionLabels: ctx.remoteDesktopLabels,
         });
       }
       const safeSrc = sanitizePublicImageSrc(t.href);
@@ -748,6 +761,8 @@ function splitPathsAndUrlsInternal(
             content: standaloneRaw,
             kind: 'paired_file',
             onCloudDocClick: ctx.onCloudDocClick,
+            onQuote: ctx.onRemoteDesktopQuote,
+            labels: ctx.remoteDesktopLabels,
           })
         : renderChatPathActions({
             key: 'standalone-path',
@@ -757,8 +772,10 @@ function splitPathsAndUrlsInternal(
             onDownload: ctx.onDownload,
             onHtmlPreview: ctx.onHtmlPreview,
             onImagePreview: ctx.onImagePreview,
+            onQuote: ctx.onRemoteDesktopQuote,
             downloadLabel: ctx.downloadLabel,
             htmlPreviewLabel: ctx.htmlPreviewLabel,
+            actionLabels: ctx.remoteDesktopLabels,
           });
       return [
         ...(leadingLength > 0 ? [<span key="standalone-leading">{text.slice(0, leadingLength)}</span>] : []),
@@ -798,6 +815,8 @@ function splitPathsAndUrlsInternal(
               content: match.raw,
               kind: 'paired_file',
               onCloudDocClick: ctx.onCloudDocClick,
+              onQuote: ctx.onRemoteDesktopQuote,
+              labels: ctx.remoteDesktopLabels,
             }),
           );
         } else if (ctx.onPathClick || ctx.onImagePreview) {
@@ -810,8 +829,10 @@ function splitPathsAndUrlsInternal(
               onDownload: ctx.onDownload,
               onHtmlPreview: ctx.onHtmlPreview,
               onImagePreview: ctx.onImagePreview,
+              onQuote: ctx.onRemoteDesktopQuote,
               downloadLabel: ctx.downloadLabel,
               htmlPreviewLabel: ctx.htmlPreviewLabel,
+              actionLabels: ctx.remoteDesktopLabels,
             }),
           );
         } else {

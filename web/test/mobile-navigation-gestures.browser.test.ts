@@ -1,13 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('mobile-navigation-gestures real Chromium touch & unmount recovery', () => {
   it('supports consecutive 1-finger long-press multi-step drags across DOM unmount in Chromium CDP', { timeout: 45000 }, async () => {
@@ -284,8 +284,8 @@ describe('mobile-navigation-gestures real Chromium touch & unmount recovery', ()
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webDir, 'src/styles-light.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(webDir, 'src/styles-light.css'));
     const gesturesPath = resolve(webDir, 'src/mobile-navigation-gestures.ts');
     const hudPath = resolve(webDir, 'src/components/MobileSwipeHud.tsx');
     const tabsPath = resolve(webDir, 'src/components/SessionTabs.tsx');

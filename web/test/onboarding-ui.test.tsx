@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/pr
 import { NewUserRolePrompt } from '../src/components/NewUserRolePrompt.js';
 import { NewUserGuide } from '../src/components/NewUserGuide.js';
 import { NON_DEVELOPER_MODE_PREF_VALUES } from '@shared/non-developer-mode.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -326,8 +327,8 @@ describe('onboarding UI & i18n contracts', () => {
   });
 
   it('defines responsive mobile layout and light-theme overrides for the role onboarding card', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     expect(css).toContain('.onboarding-role-grid');
     expect(css).toMatch(/@media\s*\(max-width:\s*540px\)\s*\{\s*\.onboarding-role-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
     expect(lightCss).toContain('html[data-theme="light"] .onboarding-role-card');

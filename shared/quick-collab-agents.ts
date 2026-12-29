@@ -17,6 +17,8 @@
 import { neutralizeUnbalancedParens } from './machine-reference.js';
 import { SERVER_MARKER_PREFIX } from './server-reference.js';
 
+import { QUICK_COLLAB_VOTE_MCP_TOOL } from './quick-collab-votes.js';
+
 export const QUICK_COLLAB_API_PATH = '/api/quick-collab' as const;
 export const QUICK_COLLAB_MARKER_PREFIX = '@(' as const;
 export const QUICK_COLLAB_SEND_FIELD = 'resolvedQuickCollabAgents' as const;
@@ -77,6 +79,7 @@ export const QUICK_COLLAB_MCP_TOOLS = Object.freeze({
   ADD: 'quick_collab_add',
   REMOVE: 'quick_collab_remove',
   SEND: 'quick_collab_send',
+  VOTE: QUICK_COLLAB_VOTE_MCP_TOOL,
 } as const);
 
 export type QuickCollabMcpToolName =
@@ -87,6 +90,7 @@ export const QUICK_COLLAB_MCP_TOOL_NAME_LIST = Object.freeze([
   QUICK_COLLAB_MCP_TOOLS.ADD,
   QUICK_COLLAB_MCP_TOOLS.REMOVE,
   QUICK_COLLAB_MCP_TOOLS.SEND,
+  QUICK_COLLAB_MCP_TOOLS.VOTE,
 ] as const);
 
 export const QUICK_COLLAB_WS_MSG = Object.freeze({
@@ -108,6 +112,7 @@ export const QUICK_COLLAB_NOTIFY_KINDS = Object.freeze({
   MIRROR_REPLY: 'mirror_reply',
   AGENTS_UPDATED: 'agents_updated',
   THREAD_CLOSED: 'thread_closed',
+  VOTE_UPDATED: 'vote_updated',
 } as const);
 export type QuickCollabNotifyKind =
   (typeof QUICK_COLLAB_NOTIFY_KINDS)[keyof typeof QUICK_COLLAB_NOTIFY_KINDS];
@@ -273,6 +278,20 @@ export interface QuickCollabRecentContextItem {
   kind?: 'outbound' | 'reply';
 }
 
+export interface QuickCollabWakeupCoverage {
+  /** Exact mirrored reply messageIds covered by this host wakeup. */
+  messageIds?: string[];
+  /** Exact outbound correlationIds whose original prompt is included in this host wakeup. */
+  correlationIds?: string[];
+}
+
+export interface QuickCollabOriginAttachment {
+  seq: number;
+  path: string;
+  name?: string;
+  attachmentId?: string;
+}
+
 export interface QuickCollabDeliverPayload {
   messageId: string;
   correlationId: string;
@@ -294,11 +313,16 @@ export interface QuickCollabDeliverPayload {
   targetKind: QuickCollabTargetKind;
   targetAlias: string;
   body: string;
+  originAttachments?: QuickCollabOriginAttachment[];
   roster?: QuickCollabRosterMember[];
   recentContext?: QuickCollabRecentContextItem[];
   hopCount: 1;
   expiresAt: number;
   createdAt: number;
+  /** Exact mirrored reply messageIds covered by this host wakeup (any arrival order). */
+  coveredReplyMessageIds?: string[];
+  /** Exact outbound correlationIds whose original prompt is included in this host wakeup. */
+  coveredOutboundCorrelationIds?: string[];
 }
 
 export interface QuickCollabDeliverFrame {
@@ -316,6 +340,7 @@ export interface QuickCollabOutboundPayload {
   originSessionKey: string;
   displayText: string;
   body: string;
+  originAttachments?: QuickCollabOriginAttachment[];
   targets: Array<{
     messageId: string;
     serverId: string;
@@ -384,12 +409,28 @@ export interface QuickCollabNotifyPayload {
   count?: number;
   closedBy?: string | null;
   closedReason?: string | null;
+  voteId?: string;
 }
 
 export interface QuickCollabSendTargetInput {
   serverId: string;
   sessionKey: string;
   alias?: string;
+}
+
+export interface QuickCollabSendRequest {
+  hostServerId: string;
+  hostSessionKey: string;
+  body: string;
+  /** Optional per-target-server message body overrides (e.g. rewritten local attachment paths). */
+  bodyByServer?: Record<string, string>;
+  /** Lightweight host attachment metadata so remote daemons pull directly via P2P or R2 (no server byte relay). */
+  originAttachments?: QuickCollabOriginAttachment[];
+  displayText?: string;
+  targets?: QuickCollabSendTargetInput[];
+  all?: boolean;
+  wakeHostOnReply?: boolean;
+  threadId?: string;
 }
 
 export interface QuickCollabSendTargetResult {
@@ -1038,6 +1079,14 @@ export function buildQuickCollabGroupContract(options: {
 }
 
 /**
+ * Canonical cross-machine / group-chat local file & attachment rule shared by
+ * `quick_collab_group_v1` (Transport/SDK sessions) and process-based CLI drivers.
+ * Intentionally free of backticks, `$`, and `file_output_v1` id tokens.
+ */
+export const QUICK_COLLAB_FILE_PATH_RULE =
+  '- For local files, screenshots, images, videos, or reports in cross-machine or group chats: NEVER use bare filenames or relative paths. In auto-mirrored direct replies, emit #N:(/absolute/full/path) (e.g. #1:(/absolute/full/path)) for real attachments to relay automatically (paths with unbalanced parens require files[] on a send tool), and [display name](/absolute/full/path) for clickable inline references (relayed links rewrite to the receiver path). When calling send tools, prefer files[] (so paths containing spaces or parentheses stay exact) or #N:(/absolute/full/path).';
+
+/**
  * Compact, static, session-stable Quick-Collab behavioral contract registered
  * once in every managed session's system prompt so per-message envelopes carry
  * only dynamic metadata and changed roster state.
@@ -1050,6 +1099,7 @@ export function buildQuickCollabSystemContract(): string {
     `- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.`,
     `- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).`,
     `- Reuse session_history (same server) or collab_session_history (remote server, including deck_sub_*) for deeper discussion context, and use quick_collab_add/quick_collab_remove to adjust helpers.`,
+    QUICK_COLLAB_FILE_PATH_RULE,
     `- As Host Brain, autonomously close finished or unproductive discussions by summarizing without @-mentions, or call ${QUICK_COLLAB_MCP_TOOLS.SEND}(closeThread=true, threadId=...) to cancel pending fan-in/peer relays.`,
   ].join('\n');
 }
@@ -1549,6 +1599,27 @@ export function parseQuickCollabMirrorContext(raw: unknown): QuickCollabMirrorCo
     targetAlias,
     hopCount: 1,
     expiresAt,
+  };
+}
+
+/** Validate and normalize a wakeup-coverage object preserved across requeue & restart. */
+export function parseQuickCollabWakeupCoverage(raw: unknown): QuickCollabWakeupCoverage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const cleanIds = (value: unknown): string[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const ids = value
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    return ids.length > 0 ? [...new Set(ids)] : undefined;
+  };
+  const messageIds = cleanIds(obj.messageIds);
+  const correlationIds = cleanIds(obj.correlationIds);
+  if (!messageIds && !correlationIds) return null;
+  return {
+    ...(messageIds ? { messageIds } : {}),
+    ...(correlationIds ? { correlationIds } : {}),
   };
 }
 

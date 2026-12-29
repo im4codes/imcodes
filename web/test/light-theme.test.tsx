@@ -25,6 +25,7 @@ import {
 } from '../src/theme.js';
 import { DEFAULT_CHAT_FONT, FontPrefsDropdown } from '../src/components/FontPrefsDropdown.js';
 import { SUPPORTED_LOCALES } from '../src/i18n/locales/index.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const apiSpies = vi.hoisted(() => ({
   getUserPref: vi.fn(async () => null as unknown),
@@ -451,7 +452,7 @@ describe('global light theme infrastructure & isolation', () => {
   });
 
   it('strictly scopes EVERY rule in styles-light.css under html[data-theme="light"] with zero backdrop-filter blur, readable FileBrowser markdown preview children, and dark Remote Desktop stage preserved', () => {
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     const mainTsx = readFileSync(resolve(__dirname, '../src/main.tsx'), 'utf8');
 
     expect(mainTsx.indexOf("import './styles.css';")).toBeGreaterThan(-1);

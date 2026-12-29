@@ -24,7 +24,11 @@ import {
   TASK_PAIR_SPLIT_UNRELATED_RULE,
   TASK_PAIR_SPLIT_UNRELATED_TOKEN,
 } from '../../shared/task-pair.js';
-import { buildCloudDocOutputContract, buildFileOutputContract } from '../../shared/file-output-contract.js';
+import {
+  FILE_OUTPUT_MANDATORY_RULE,
+  buildCloudDocOutputContract,
+  buildFileOutputContract,
+} from '../../shared/file-output-contract.js';
 import {
   CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
   CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE,
@@ -633,6 +637,7 @@ describe('buildProviderContextPayload', () => {
       expect(payload.systemText).toContain('"repoRelative":"resolve_against_workspace_if_only_known"');
       expect(payload.systemText).toContain('"scope":"local_files_only_never_cloud_docs"');
       expect(payload.systemText).toContain('"cloudDocs":"use_cloud_doc_output_v1"');
+      expect(payload.systemText).toContain(FILE_OUTPUT_MANDATORY_RULE);
       expect(payload.systemText).toContain('[CloudDoc: <name> | id=<docId>]');
       expect(payload.systemText).toContain('"turns":"required_in_turn_1_turn_2_and_all_later_replies"');
       expect(payload.systemText).toContain('"repeatedMentions":"full_token_on_every_occurrence_never_drop_id"');

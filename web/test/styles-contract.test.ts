@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { TASK_PAIR_STATUSES, TASK_PAIR_STATUS_FAILED } from '../../shared/task-pair.js';
 import { TASK_PAIR_WAIT_KINDS } from '../../shared/task-pair-suspension.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 function* cssStructuralBraces(source: string, start = 0): Generator<{ character: '{' | '}'; index: number }> {
   let quote: '"' | "'" | undefined;
@@ -79,7 +80,7 @@ function extractDirectStyleRule(block: string, selector: RegExp): string | undef
  */
 
 describe('styles.css regression contracts', () => {
-  const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+  const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
   const builtCssDir = resolve(__dirname, '../dist/assets');
   const builtCss = existsSync(builtCssDir)
     ? readdirSync(builtCssDir).filter((file) => file.endsWith('.css')).map((file) => readFileSync(join(builtCssDir, file), 'utf8')).join('\n')
@@ -93,7 +94,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('styles .chat-skill-chip consistently in dark and light themes with wrapping support', () => {
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     const skillChip = css.match(/\.chat-skill-chip\s*\{[^}]*\}/)?.[0] ?? '';
     expect(skillChip).toContain('display: inline-flex');
     expect(skillChip).toContain('max-width: 100%');
@@ -103,7 +104,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('styles .chat-alias-ref-chip consistently in dark and light themes and resets wrap chip margins', () => {
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     const aliasChip = css.match(/\.chat-alias-ref-chip\s*\{[^}]*\}/)?.[0] ?? '';
     expect(aliasChip).toContain('display: inline-flex');
     expect(aliasChip).toContain('max-width: 100%');
@@ -948,7 +949,7 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/\.shortcut-btn-stop:disabled\s*\{/);
     expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*\.shortcut-btn-stop::before,\s*\.shortcut-btn-stop-pending\s*\{[^}]*animation:\s*none/);
 
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.layout\s+\.shortcut-btn-stop\s*\{/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.layout\s+\.shortcut-btn-stop\.is-running\s*\{/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.layout\s+\.shortcut-btn-stop-queue-count\s*\{/);
@@ -1033,7 +1034,7 @@ describe('styles.css regression contracts', () => {
 
     const panelRule = css.match(/\.daemon-details-panel\s*\{[^}]*\}/);
     expect(panelRule).not.toBeNull();
-    expect(panelRule![0]).toMatch(/max-height:\s*min\(calc\(var\(--imcodes-ui-dvh\) \* 0\.82\),\s*680px\)/);
+    expect(panelRule![0]).toMatch(/max-height:\s*min\(calc\(var\(--vvh,\s*var\(--imcodes-ui-dvh\)\) \* 0\.82\),\s*680px\)/);
     expect(panelRule![0]).toMatch(/overflow:\s*auto/);
 
     const triggerRule = css.match(/\.daemon-stats-trigger\s*\{[^}]*\}/);
@@ -1467,7 +1468,7 @@ describe('styles.css regression contracts', () => {
     expect(nonDevErrRule).toMatch(/border-color:\s*rgba\(248,\s*113,\s*113,\s*0\.34\)/);
     expect(cssWithoutComments).not.toMatch(/\.chat-tool-activity-nondev-text/);
 
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css')).replace(/\/\*[\s\S]*?\*\//g, '');
     const lightNonDevHover = lightCss.match(/html\[data-theme="light"\]\s+\.chat-tool-activity\.chat-tool-activity-nondev:hover\s*\{[^}]*\}/)?.[0];
     expect(lightNonDevHover, 'light non-dev hover rule missing').toBeTruthy();
     expect(lightNonDevHover).toMatch(/background:\s*#ffffff/);
@@ -1736,7 +1737,6 @@ describe('styles.css regression contracts', () => {
       expect(rule, `${selector} must meet the 44px tap target`).toMatch(/min-height:\s*44px/);
     }
   });
-
 
   // tsk_5zv. The running indicator was a 3.6s whole-card border/glow pulse
   // (`subcard-sci-fi`) that users could not identify at a glance. It is replaced
@@ -2932,7 +2932,10 @@ describe('styles.css regression contracts', () => {
     const returningMainRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinch-returning-task-mode\s*>\s*\.main\s*/) ?? '';
     expect(returningMainRule).toMatch(/animation:\s*pinch-task-mode-return\s+360ms/);
 
-    const pinchingOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay\s*/) ?? '';
+    const pinchingOverlayRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.layout\.is-pinching-task-mode\s+\.global-task-mode-overlay,\s*\.layout\.is-pinching-task-mode\s+\.work-reports-overlay\s*/,
+    ) ?? '';
     expect(pinchingOverlayRule).toMatch(/transform:\s*scale\(calc\(1\s*-\s*var\(--pinch-task-progress,\s*0\)\s*\*\s*0\.56\)\)/);
     expect(pinchingOverlayRule).not.toMatch(/border-radius:/);
 
@@ -2946,19 +2949,28 @@ describe('styles.css regression contracts', () => {
     const swipingExitMainElRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s*>\s*\.main\s*/) ?? '';
     expect(swipingExitMainElRule).toBe('');
 
-    const swipingExitOverlayRule = extractDirectStyleRule(topLevelCss, /\.layout\.is-swiping-task-mode-exit\s+\.global-task-mode-overlay\s*/) ?? '';
+    const swipingExitOverlayRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.layout\.is-swiping-task-mode-exit\s+\.global-task-mode-overlay,\s*\.layout\.is-swiping-task-mode-exit\s+\.work-reports-overlay,\s*\.layout\.is-swiping-task-mode-switch\s+\.global-task-mode-overlay,\s*\.layout\.is-swiping-task-mode-switch\s+\.work-reports-overlay\s*/,
+    ) ?? '';
     expect(swipingExitOverlayRule).toMatch(/animation:\s*none/);
     expect(swipingExitOverlayRule).toMatch(/translate3d\(calc\(var\(--swipe-task-progress,\s*0\)\s*\*\s*var\(--swipe-task-sign,\s*-1\)\s*\*\s*100%\)/);
     expect(swipingExitOverlayRule).not.toMatch(/border-radius:/);
 
-    const swipeExitingOverlayRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-swipe-exiting\s*/) ?? '';
+    const swipeExitingOverlayRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.global-task-mode-overlay\.is-swipe-exiting,\s*\.work-reports-overlay\.is-swipe-exiting\s*/,
+    ) ?? '';
     expect(swipeExitingOverlayRule).toMatch(/animation:\s*none/);
     expect(swipeExitingOverlayRule).toMatch(/pointer-events:\s*none/);
     expect(swipeExitingOverlayRule).toMatch(/translate3d\(calc\(var\(--task-mode-swipe-exit-sign,\s*-1\)\s*\*\s*100%\),\s*0,\s*0\)/);
     expect(swipeExitingOverlayRule).toMatch(/opacity:\s*0/);
     expect(swipeExitingOverlayRule).not.toMatch(/border-radius:/);
 
-    const swipeSettledRule = extractDirectStyleRule(topLevelCss, /\.global-task-mode-overlay\.is-transition-settled\s*/) ?? '';
+    const swipeSettledRule = extractDirectStyleRule(
+      topLevelCss,
+      /\.global-task-mode-overlay\.is-transition-settled,\s*\.work-reports-overlay\.is-transition-settled\s*/,
+    ) ?? '';
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
     expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
 
@@ -2974,7 +2986,7 @@ describe('styles.css regression contracts', () => {
     expect(swipeScrimRule).toMatch(/--swipe-task-progress/);
     expect(swipeScrimRule).not.toMatch(/backdrop-filter:/);
 
-    const swipeExitScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\.is-exit\s*\{[^}]*\}/m)?.[0] ?? '';
+    const swipeExitScrimRule = cssWithoutComments.match(/^\.task-mode-swipe-scrim\.is-exit,\s*\.task-mode-swipe-scrim\.is-switch\s*\{[^}]*\}/m)?.[0] ?? '';
     expect(swipeExitScrimRule).toMatch(/z-index:\s*9988/);
     expect(swipeExitScrimRule).toMatch(/opacity:\s*calc\(\(1\s*-\s*var\(--swipe-task-progress,\s*0\)\)/);
     expect(swipeExitScrimRule).not.toMatch(/backdrop-filter:/);
@@ -2996,7 +3008,7 @@ describe('styles.css regression contracts', () => {
     expect(armedIndicatorRule).toMatch(/border-color:/);
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
-    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
+    expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.work-reports-overlay[\s\S]*?\.work-reports-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-scrim\.is-switch[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
     expect(reducedBlocks).toMatch(/\.controls-wrapper-running\s+\.controls-wrapper-sweep::before\s*\{[^}]*animation:\s*none;[^}]*left:\s*0;[^}]*width:\s*100%/);
   });
 
@@ -3149,13 +3161,13 @@ describe('styles.css regression contracts', () => {
   });
 
   it('orders merged UsageFooter quota on the far right of the wide desktop stats row', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
     expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)\s*\{[\s\S]*?\.session-usage-meta\s*>\s*\.session-usage-codex-row\s*\{[^}]*order:\s*2/);
     expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)\s*\{[\s\S]*?\.session-usage-meta\s*>\s*\.session-usage-stats\s*\{[^}]*order:\s*1/);
   });
 
   it('allows Task Mode Pro overview slot and banner to auto-expand for multi-line content with :empty collapse and bounded scroll', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
     const slotRule = css.match(/\.global-task-overview-slot\s*\{[^}]*\}/)?.[0] ?? '';
     expect(slotRule).toContain('flex: 0 0 auto');
     expect(slotRule).toContain('min-height: 0');
@@ -3180,7 +3192,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('scopes Obsidian-Gold borders, task progress bars, and muted gold scrollbars strictly under html.pro-unlocked', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css')).replace(/\/\*[\s\S]*?\*\//g, '');
     expect(css).toMatch(/html\.pro-unlocked\s*\{[^}]*--pro-gold-border:/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.global-task-progress-impl-bar\s*\{[^}]*background:/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.global-task-progress-audit-bar\s*\{[^}]*background:/);
@@ -3196,7 +3208,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('styles auto-dictate mic A glyph in cyan by default and champagne gold under html.pro-unlocked without breaking touch-callout suppression', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css')).replace(/\/\*[\s\S]*?\*\//g, '');
     expect(css).toMatch(/\.voice-mic-auto-glyph\s*\{[^}]*color:\s*#38bdf8;[^}]*stroke:\s*#38bdf8/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.voice-mic-auto-glyph\s*\{[^}]*color:\s*#f5c451;[^}]*stroke:\s*#f5c451/);
     expect(css).toMatch(/\.btn-voice-embedded\s*\{[^}]*-webkit-touch-callout:\s*none;/);
@@ -3290,7 +3302,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('gates login brand Pro crown and Obsidian-Gold logo overrides strictly behind html.pro-unlocked', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css')).replace(/\/\*[\s\S]*?\*\//g, '');
     expect(css).toMatch(/\.login-brand-pro-crown\s*\{[^}]*display:\s*none;/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.login-brand-pro-crown\s*\{[^}]*display:\s*block;/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.login-brand-logo\s*\{[^}]*border-color:\s*rgba\(245,\s*196,\s*81/);
@@ -3564,7 +3576,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('scopes aggregated workbench per-server accent styles solely to .tab-server-badge without whole-tab tinting', () => {
-    const lightCssWithoutComments = readFileSync(resolve(import.meta.dirname, '../src/styles-light.css'), 'utf8')
+    const lightCssWithoutComments = readStylesheetWithImports(resolve(import.meta.dirname, '../src/styles-light.css'))
       .replace(/\/\*[\s\S]*?\*\//g, '');
     expect(cssWithoutComments).not.toMatch(/\.tab(?:\.brain)?\[data-server-color-slot\]/);
     expect(lightCssWithoutComments).not.toMatch(/\.tab(?:\.brain)?\[data-server-color-slot\]/);
@@ -3593,7 +3605,7 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.login-github-bottom-row\s*\{[^}]*justify-content:\s*center/);
     expect(cssWithoutComments).toMatch(/\.login-card\s+\.btn\.login-github-bottom-btn\s*\{[^}]*width:\s*auto/);
 
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.lang-switcher\s*\{/);
     expect(lightCss).toMatch(/html\[data-theme="light"\]\s+\.login-card\s+\.btn\.login-github-bottom-btn\s*\{/);
   });
@@ -3618,7 +3630,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('strictly scopes every selector branch in styles-light.css under html[data-theme="light"] with zero :root or @keyframes dark-mode leakage', () => {
-    const clean = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8')
+    const clean = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'))
       .replace(/\/\*[\s\S]*?\*\//g, '');
 
     const splitTopLevelCommas = (sel: string): string[] => {
@@ -3679,8 +3691,8 @@ describe('styles.css regression contracts', () => {
   });
 
   it('styles task-pair decision error retry button and light-mode disabled settings primary buttons with high contrast', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     const settingsTsx = readFileSync(resolve(__dirname, '../src/pages/SettingsPage.tsx'), 'utf8');
 
     // Dark Mode at-rest styles for non-KB/non-2-image widgets stay untouched; Light overrides live in styles-light.css.
@@ -3768,7 +3780,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('keeps high-frequency animations on lightweight GPU transform/opacity and pauses continuous iOS ambient loops', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
     const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
     const scanSweepKeyframe = cssWithoutComments.match(/@keyframes\s+scan-sweep\s*\{[^\n]+\}/)?.[0] ?? '';
@@ -3842,7 +3854,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('enforces light-mode rounded capsule tabs, crisp inner badges, uniform card borders, bottom dock separation, and visible resize handles', () => {
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8')
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'))
       .replace(/\/\*[\s\S]*?\*\//g, '');
 
     // 1. Crisp rectangular 4-corner-uniform light tabs with full-background active tint (zero purple top bar)
@@ -3909,7 +3921,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('styles all Remote Desktop chrome, stage, file transfer, and workspace surfaces for Light Liquid Glass without dark-preservation traps', () => {
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
 
     expect(lightCss).toContain('--light-canvas: #f4f6f9;');
     expect(lightCss).toContain('html[data-theme="light"] .remote-desktop-floating-shell::before');
@@ -3941,8 +3953,8 @@ describe('styles.css regression contracts', () => {
   });
 
   it('gives .controls-task-pair-status-badge distinct semantic colors across all statuses, unknown fallback, and selected rows in dark and light themes', { timeout: 30000 }, async () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
 
     const allStatuses = Array.from(new Set<string>([
       ...TASK_PAIR_STATUSES,
@@ -4056,7 +4068,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('disables ambient infinite animations on native iOS in both dark and light themes without altering browser animations', async () => {
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'));
     const remoteWallCss = readFileSync(resolve(__dirname, '../src/components/remote-desktop-workspace.css'), 'utf8');
     const iosBlockMatch = css.match(/\/\* Pause ambient\/decorative idle infinite animations on native iOS[\s\S]*?animation:\s*none\s*!important;/);
     expect(iosBlockMatch).toBeTruthy();
@@ -4523,9 +4535,9 @@ describe('styles.css regression contracts', () => {
   });
 
   it('enhances active session tab highlight contrast across dark, brain, Pro, incognito, and light themes without altering --nd-pill-selected', () => {
-    const darkCss = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8')
+    const darkCss = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'))
       .replace(/\/\*[\s\S]*?\*\//g, '');
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8')
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css'))
       .replace(/\/\*[\s\S]*?\*\//g, '');
 
     // Shared pill variable stays unchanged for unrelated components
@@ -4563,7 +4575,7 @@ describe('styles.css regression contracts', () => {
   });
 
   it('positions all inline pickers above the fullscreen expanded mobile composer within visual viewport bounds', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
     const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
     const rule = mobileBlocks.match(/\.controls-wrapper-mobile-expanded\s+\.controls\s+:is\(\s*([\s\S]*?)\)\s*\{([^}]*)\}/);
@@ -4590,8 +4602,8 @@ describe('styles.css regression contracts', () => {
   });
 
   it('anchors .deliverables-panel below .chat-titlebar and portals 720px-capped full-height panel on desktop', () => {
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    const lightCss = readFileSync(resolve(__dirname, '../src/styles-light.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css')).replace(/\/\*[\s\S]*?\*\//g, '');
+    const lightCss = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css')).replace(/\/\*[\s\S]*?\*\//g, '');
 
     const barRule = css.match(/\.deliverables-bar\s*\{([^}]*)\}/);
     expect(barRule).not.toBeNull();

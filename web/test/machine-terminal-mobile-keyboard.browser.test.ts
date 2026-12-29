@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regression', () => {
   it(
@@ -31,7 +32,7 @@ describe('MachineTerminalPanel mobile virtual keyboard real Chromium layout regr
       const panelPath = resolve(webDir, 'src/components/MachineTerminalPanel.tsx');
       const i18nPath = resolve(webDir, 'src/i18n/index.ts');
       const machineMsgPath = resolve(webDir, '../shared/machine-terminal.ts');
-      const appCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+      const appCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
       const xtermCss = readFileSync(resolve(webDir, 'node_modules/xterm/css/xterm.css'), 'utf8');
 
       const harnessEntry = `

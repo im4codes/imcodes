@@ -2090,7 +2090,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
   async inspectSessionSnapshot(
     sessionId: string,
     cwd?: string,
-  ): Promise<{ exists: true; timeUpdated: number; messageCount: number } | null> {
+  ): Promise<{ exists: true; timeUpdated: number; messageCount: number; latestMessageTime: number } | null> {
     const client = this.assertConnected();
     const dir = safeString(cwd);
     try {
@@ -2104,6 +2104,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
         ?? positiveNumber(response.data?.time?.created)
         ?? 0;
       let messageCount = 0;
+      let latestMessageTime = timeUpdated;
       if (typeof client.session.messages === 'function') {
         try {
           const msgRes = await client.session.messages({
@@ -2113,17 +2114,25 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           });
           const rows = Array.isArray(msgRes?.data) ? msgRes.data : [];
           messageCount = rows.length;
-          for (const msg of rows) {
-            const msgUpdated = positiveNumber(msg?.info?.time?.completed)
-              ?? positiveNumber(msg?.info?.time?.created)
-              ?? 0;
-            if (msgUpdated > timeUpdated) timeUpdated = msgUpdated;
+          if (rows.length === 0) {
+            latestMessageTime = 0;
+          } else {
+            let maxMsgTime = 0;
+            for (const msg of rows) {
+              const msgUpdated = positiveNumber(msg?.info?.time?.completed)
+                ?? positiveNumber(msg?.info?.time?.created)
+                ?? 0;
+              if (msgUpdated > maxMsgTime) maxMsgTime = msgUpdated;
+              if (msgUpdated > timeUpdated) timeUpdated = msgUpdated;
+            }
+            latestMessageTime = maxMsgTime > 0 ? maxMsgTime : timeUpdated;
           }
         } catch {
           // Best-effort message count; session existence and session.time.updated remain authoritative
+          latestMessageTime = timeUpdated;
         }
       }
-      return { exists: true, timeUpdated, messageCount };
+      return { exists: true, timeUpdated, messageCount, latestMessageTime };
     } catch (error) {
       if (isNotFoundError(error)) return null;
       throw error;

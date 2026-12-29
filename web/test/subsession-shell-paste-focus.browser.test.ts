@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 describe('SubSessionWindow shell focus & paste real Chromium verification', () => {
   it('restores xterm focus when reactivated over another composer, accepts paste events, and sends clipboard via terminal-paste-btn on desktop and mobile', { timeout: 45000 }, async () => {
@@ -24,7 +25,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
     const webDir = resolve(here, '..');
     const subWinPath = resolve(webDir, 'src/components/SubSessionWindow.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const appCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const appCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const xtermCss = readFileSync(resolve(webDir, 'node_modules/xterm/css/xterm.css'), 'utf8');
 
     const harnessEntry = `
@@ -341,7 +342,7 @@ describe('SubSessionWindow shell focus & paste real Chromium verification', () =
     const webDir = resolve(here, '..');
     const subWinPath = resolve(webDir, 'src/components/SubSessionWindow.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const appCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const appCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const xtermCss = readFileSync(resolve(webDir, 'node_modules/xterm/css/xterm.css'), 'utf8');
 
     const harnessEntry = `

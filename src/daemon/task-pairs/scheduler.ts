@@ -33,10 +33,12 @@ import { resolve as resolvePath } from 'node:path';
 import { getSession, listSessions, type SessionRecord } from '../../store/session-store.js';
 import { getTransportRuntime, isStoredTransportSession, restartSession } from '../../agent/session-manager.js';
 import { isUnrecoverableAgySession } from '../../../shared/agy-agent.js';
+import { isSubSessionPinned } from '../../../shared/subsession-pin.js';
 import {
   TASK_PAIR_AGGREGATE_NOTICE_ID,
   TASK_PAIR_BOTH_IDLE_NUDGE_MS,
   TASK_PAIR_BRAIN_HEARTBEAT_REASON,
+  TASK_PAIR_CREATED_SESSION_REASONS,
   TASK_PAIR_NUDGE_REASON_PREFIX,
   TASK_PAIR_WORKSPACE_NONE,
   hasTaskPairNeedsDecisionMarker,
@@ -63,7 +65,9 @@ import { resolveDependencyBase } from './dependency-base.js';
 import { queuedWorktreeNeedsBaseReverify, taskPairProjectRoot } from './workspace.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
-import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
+import { isSessionBeingDiscarded } from '../supervision-auto-provision.js';
+import { taskPairSessionLabel } from '../../../shared/task-pair-display.js';
+import { buildCreationCandidateConfigs } from './session-creation.js';
 import { runIntegrationDriftPass } from './integration-drift.js';
 import { sendTaskPairMessage, taskPairMessageIdPrefix } from './delivery.js';
 import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
@@ -73,7 +77,6 @@ import { hasRecentTaskPairProviderError } from './provider-errors.js';
 import { mainCheckoutGuard } from './main-checkout-guard.js';
 import { ensureTaskPairWorkspaceAvailable, refreshTaskPairWorkspaceHead, taskPairService, type TaskPairScheduler } from './service.js';
 import {
-  roleEligibleProvisionConfig,
   brainHasConfiguredPools,
   describeAuditorPoolGap,
   describeDefaultPoolGap,
@@ -284,6 +287,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
   #bothIdleTimer?: NodeJS.Timeout;
   #deps: TaskPairSchedulerDeps;
   #queueRuns = new Map<string, Promise<void>>();
+  #inFlightProvisions = new Map<string, Promise<string | undefined>>();
 
   constructor(deps: TaskPairSchedulerDeps = {}) {
     this.#deps = deps;
@@ -731,7 +735,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
   #stageStallMs(): number { return resolveTaskPairStageStallMs(); }
   #stageStallEscalateMs(): number { return resolveTaskPairStageStallEscalateMs(); }
 
-  async #withQueueTimeout<T>(operation: Promise<T>, label: string, taskId: string): Promise<T | undefined> {
+  async #withQueueTimeout<T>(operation: Promise<T>, label: string, taskId: string, onTimeout?: () => void): Promise<T | undefined> {
     const timeoutMs = this.#queueOperationTimeoutMs();
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -740,6 +744,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         new Promise<undefined>((resolve) => {
           timer = setTimeout(() => {
             logger.info({ taskId, label, timeoutMs }, 'task-pair: queue operation timed out');
+            try { onTimeout?.(); } catch { /* ignore */ }
             resolve(undefined);
           }, timeoutMs);
         }),
@@ -753,7 +758,19 @@ export class TaskPairAutomation implements TaskPairScheduler {
   }
 
   async #queueProvision(input: { brain: string; role: TaskPairPickRole; pool: 'primary' | 'economy'; exclude?: ReadonlySet<string>; project: string; taskId: string; requestedModel?: string; avoidProviderFamily?: string; dependsOn?: readonly string[] }): Promise<string | undefined> {
-    return this.#withQueueTimeout(this.#provision(input), 'provision', input.taskId);
+    const key = `${input.project}\0${input.taskId}\0${input.role}`;
+    const existing = this.#inFlightProvisions.get(key);
+    if (existing) return existing;
+    const promise = (async () => {
+      if (this.#deps.provision) {
+        return this.#withQueueTimeout(this.#deps.provision(input), 'provision', input.taskId);
+      }
+      return this.#provision(input, { perCandidateTimeout: true });
+    })().finally(() => {
+      if (this.#inFlightProvisions.get(key) === promise) this.#inFlightProvisions.delete(key);
+    });
+    this.#inFlightProvisions.set(key, promise);
+    return promise;
   }
 
   #clearRecoveredErrorNotices(stored: StoredTaskPair): void {
@@ -1131,28 +1148,105 @@ export class TaskPairAutomation implements TaskPairScheduler {
     return listTaskPairCandidates(input)[0]?.name;
   }
 
-  async #provision(input: { brain: string; role: TaskPairPickRole; pool: 'primary' | 'economy'; exclude?: ReadonlySet<string>; project: string; taskId: string; requestedModel?: string; avoidProviderFamily?: string; dependsOn?: readonly string[] }): Promise<string | undefined> {
+  async #provision(
+    input: { brain: string; role: TaskPairPickRole; pool: 'primary' | 'economy'; exclude?: ReadonlySet<string>; project: string; taskId: string; requestedModel?: string; avoidProviderFamily?: string; dependsOn?: readonly string[] },
+    opts?: { perCandidateTimeout?: boolean },
+  ): Promise<string | undefined> {
     if (this.#deps.provision) return this.#deps.provision(input);
-    const config = roleEligibleProvisionConfig(input);
-    if (!config) return undefined;
-    const { provisionSupervisionTarget } = await import('../supervision-auto-provision.js');
-    const result = await provisionSupervisionTarget({
-      parentSessionName: input.brain,
-      pool: input.role === 'auditor' ? 'primary' : input.pool,
-      pairTaskId: input.taskId,
-      pairDependsOn: input.dependsOn,
-      ...(input.exclude?.size ? { excludeSessionNames: [...input.exclude] } : {}),
-      // Owner rule: a named model is provisioned as-is even when it is not a
-      // pool member -- manual_explicit is the only provenance that bypasses
-      // the "pool must be configured" gate, so it must carry the full config
-      // rather than just a capabilityId the pool may not actually contain.
-      ...(input.requestedModel
-        ? { provenance: 'manual_explicit' as const, requestedExecutionConfig: config }
-        : { requestedCapabilityId: config.capabilityId }),
-      idempotencyKey: `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`,
-      taskPairOnDemand: true,
-    });
-    return result.ok ? result.target.name : undefined;
+    const parent = getSession(input.brain);
+    if (!parent) return undefined;
+    const targetPool = input.role === 'auditor' ? 'primary' : input.pool;
+    const resolved = buildCreationCandidateConfigs(
+      parent,
+      input.requestedModel ? { model: input.requestedModel } : undefined,
+      {
+        role: input.role,
+        pool: targetPool,
+        ...(input.avoidProviderFamily ? { avoidProviderFamily: input.avoidProviderFamily } : {}),
+      },
+    );
+    if (!resolved.ok) return undefined;
+    const { createPairSubSession, discardCreatedSessionIfUnassigned, provisionSupervisionTarget } = await import('../supervision-auto-provision.js');
+    for (let i = 0; i < resolved.candidates.length; i += 1) {
+      const candidate = resolved.candidates[i]!;
+      const idempotencyKey = i === 0
+        ? `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`
+        : `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}:fallback-${i}`;
+      const controller = opts?.perCandidateTimeout ? new AbortController() : undefined;
+      let timedOut = false;
+      type ProvisionAttemptOutcome =
+        | { ok: true; target: { name: string; sessionInstanceId?: string }; created?: boolean; evidence?: { origin?: string } }
+        | { ok: false; reason: string };
+      const attemptPromise: Promise<ProvisionAttemptOutcome> = candidate.config.runtimeType === 'process'
+        ? createPairSubSession({
+            parentSessionName: input.brain,
+            config: candidate.config,
+            label: taskPairSessionLabel(input.role),
+            idempotencyKey,
+            ...(controller ? { signal: controller.signal } : {}),
+            metadata: {
+              createdBy: input.brain,
+              pairTaskId: input.taskId,
+              role: input.role,
+              reason: candidate.reason,
+            },
+          })
+        : provisionSupervisionTarget({
+            parentSessionName: input.brain,
+            pool: targetPool,
+            pairTaskId: input.taskId,
+            pairDependsOn: input.dependsOn,
+            ...(input.exclude?.size ? { excludeSessionNames: [...input.exclude] } : {}),
+            ...(controller ? { signal: controller.signal } : {}),
+            // Pool entries stay pool-scoped; secondary/Brain-identical fallbacks
+            // and explicitly requested models use manual_explicit with full config
+            // so they bypass the pool-membership gate when higher tiers fail.
+            ...(input.requestedModel || candidate.reason !== TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL
+              ? { provenance: 'manual_explicit' as const, requestedExecutionConfig: candidate.config }
+              : { requestedCapabilityId: candidate.config.capabilityId }),
+            idempotencyKey,
+            taskPairOnDemand: true,
+          });
+      if (controller) {
+        void attemptPromise.then(async (late) => {
+          if (!timedOut || !late?.ok) return;
+          const wasCreated = late.created === true || late.evidence?.origin === 'spawned';
+          if (!wasCreated) return;
+          const targetName = late.target.name;
+          try {
+            const [{ stopSubSession }, { getActiveServerLink }] = await Promise.all([
+              import('../subsession-manager.js'),
+              import('../active-server-link.js'),
+            ]);
+            await discardCreatedSessionIfUnassigned(targetName, {
+              expectedInstanceId: late.target.sessionInstanceId,
+              getSession,
+              stopSubSession: (name) => stopSubSession(name, getActiveServerLink()),
+            });
+          } catch (error) {
+            logger.warn({ err: error, targetName, taskId: input.taskId }, 'task-pair: failed to clean up late timed-out provision');
+          }
+        }).catch(() => undefined);
+      }
+      const result = opts?.perCandidateTimeout
+        ? await this.#withQueueTimeout(attemptPromise, `provision:${candidate.config.model}`, input.taskId, () => {
+            timedOut = true;
+            controller?.abort();
+          })
+        : await attemptPromise;
+      if (!result) continue;
+      if (result.ok) return result.target.name;
+      if (
+        result.reason === 'parent_unavailable'
+        || result.reason === 'cap_reached'
+        || result.reason === 'auto_created_cap_reached'
+        || result.reason === 'max_spawned'
+        || result.reason === 'max_concurrency'
+      ) {
+        break;
+      }
+    }
+    return undefined;
   }
 
   // ---- intents from marker ingestion ------------------------------------
@@ -2243,6 +2337,9 @@ export class TaskPairAutomation implements TaskPairScheduler {
 
   #isUnusableCandidate(candidate: string, exclude: ReadonlySet<string>, exceptTaskId: string, dependsOn?: readonly string[]): boolean {
     const record = getSession(candidate);
+    if (record && isSubSessionPinned(record)) {
+      return true;
+    }
     if (record && isUnrecoverableAgySession({ ...record, hasLiveRuntime: () => Boolean(getTransportRuntime(candidate)?.providerSessionId) })) {
       return true;
     }
@@ -2400,10 +2497,8 @@ export class TaskPairAutomation implements TaskPairScheduler {
     if (requestedModel || need <= 0) return false;
     if (this.#deps.pickCandidate || this.#deps.provision) return false;
     if (brainHasConfiguredPools(brain)) return false;
-    if (getCachedNonDeveloperMode()) {
-      const parent = getSession(brain);
-      if (parent && resolveBrainIdenticalProvisionConfig(parent)) return false;
-    }
+    const parent = getSession(brain);
+    if (parent && resolveBrainIdenticalProvisionConfig(parent)) return false;
     return listDefaultPoolSessions(brain, new Set([brain, ...exclude])).length < need;
   }
 
@@ -2626,6 +2721,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         executor = await this.#queueProvision({ brain, role: 'executor', pool, exclude: executorExclude, project, taskId: pair.taskId, requestedModel: pair.executorModel, dependsOn: pair.scheduling?.dependsOn });
       }
       if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
+      const selectedExecutor = executor ? getSession(executor) : undefined;
       const auditorExclude = executor ? new Set<string>([brain, executor]) : new Set<string>([brain]);
       const auditorAvoidFamily = executor ? providerFamilyOfSession(executor) : undefined;
       let auditor = pair.auditor;
@@ -2638,6 +2734,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         }
       }
       if (!this.#scheduleStillCurrent(project, pair) || store.getPair(project, pair.taskId)?.revision !== expectedRevision) continue;
+      const selectedAuditor = auditor && auditor !== TASK_PAIR_NO_AUDITOR ? getSession(auditor) : undefined;
       if (!executor || !auditor || executor === auditor) {
         // No per-pair notice here (owner correction): a queue miss is common
         // and self-resolving as soon as a matching session frees up or is
@@ -2701,6 +2798,28 @@ export class TaskPairAutomation implements TaskPairScheduler {
           taskPairService.reconcileUncommittedWorkspace(project, pair.taskId, prepared, this.#now());
           continue;
         }
+      }
+      const isSelectedCandidateStillValid = (name: string, snapshot: SessionRecord | undefined): boolean => {
+        if (isSessionBeingDiscarded(name)) return false;
+        if (!snapshot) return true;
+        const current = getSession(name);
+        if (!current) return false;
+        if (isSubSessionPinned(current)) return false;
+        if (snapshot.sessionInstanceId && current.sessionInstanceId !== snapshot.sessionInstanceId) return false;
+        if (current.state !== 'idle' || this.#busy(name) || this.#rateLimited(name) || this.#capacityLimited(name)) return false;
+        return true;
+      };
+      if (
+        !isSelectedCandidateStillValid(executor, selectedExecutor)
+        || (auditor !== TASK_PAIR_NO_AUDITOR && !isSelectedCandidateStillValid(auditor, selectedAuditor))
+      ) {
+        if (needsAsyncWorkspace) {
+          taskPairService.reconcileUncommittedWorkspace(project, pair.taskId, prepared, this.#now());
+        }
+        const detail = 'waiting for replacement session (selected candidate is no longer valid or available)';
+        this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity', detail);
+        this.#logQueueSkip(project, pair, detail);
+        continue;
       }
       const result = taskPairService.applyMarker({
         project,

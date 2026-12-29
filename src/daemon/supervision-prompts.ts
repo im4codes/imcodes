@@ -340,7 +340,14 @@ function toTaskPairSupervisedContract(contract: ReturnType<typeof buildBrainSupe
     // Its own id: a pairs Brain carries no `supervision_*` contract at all.
     contractId: TASK_PAIR_BRAIN_CONTRACT_ID,
     ...rest,
+    auditMode: 'on',
     engine: 'pairs',
+    smallTasks: 'brain_direct',
+    longTasks: 'pair_create_default',
+    nonCodeOrSimple: 'auditor_none',
+    complexTasks: 'independent_auditor',
+    auditSwitchEffect: 'controls_audit_mode_only_never_disables_pair_dispatch',
+    fallbackChain: ['configured_pool', 'same_family_secondary', 'brain_identical_model'],
     default: {
       ...rest.default,
       route: 'imcodes_visible_subsession',
@@ -606,20 +613,28 @@ export const BRAIN_MANUAL_AUDITED_WORK = {
 
 export function buildBrainManualOnlyDelegationContract(
   _locale?: SupervisionUiLocale,
-  options: { taskPairEngine?: TaskPairEngineState } = {},
+  options: { taskPairEngine?: TaskPairEngineState; automaticSupervision?: boolean } = {},
 ): string {
   const taskPairEngine = options.taskPairEngine ?? 'pairs';
   const isPairs = taskPairEngine === 'pairs';
+  const automaticSupervision = isPairs ? options.automaticSupervision === true : false;
   return JSON.stringify({
     contractId: isPairs ? TASK_PAIR_BRAIN_CONTRACT_ID : SUPERVISION_CONTRACT_IDS.BRAIN_WORK_DELEGATION,
     v: 1,
-    automaticSupervision: false,
+    automaticSupervision,
+    ...(isPairs ? {
+      auditMode: 'off',
+      engine: 'pairs',
+      smallTasks: 'brain_direct',
+      longTasks: 'pair_create_with_auditor_none_unless_user_requests_audit',
+      nonCodeOrSimple: 'auditor_none',
+      defaultAuditor: 'none',
+      auditSwitchEffect: 'controls_audit_mode_only_never_disables_pair_dispatch',
+      fallbackChain: ['configured_pool', 'same_family_secondary', 'brain_identical_model'],
+    } : {}),
     actor: 'Brain',
-    // `legacy` and `off` share this shape -- both describe "nothing
-    // automatic happens", which is equally true whether the project rolled
-    // back to the legacy engine or is simply uncovered by either engine.
     automatic: isPairs
-      ? { delegation: 'none', pair: 'none', audit: 'none', scheduledOrAutomatedTurn: 'no_pair_no_dispatch_no_audit' }
+      ? { delegation: 'pair_create_default', pair: 'allowed_default_pair_create', audit: 'none', scheduledOrAutomatedTurn: 'pair_dispatch_allowed_no_auto_audit' }
       : {
           delegation: 'none',
           supervisionTask: 'none',
@@ -635,9 +650,9 @@ export function buildBrainManualOnlyDelegationContract(
           auditedWork: BRAIN_MANUAL_AUDITED_WORK[taskPairEngine],
         },
     delegation: {
-      when: 'explicit_user_request',
+      when: isPairs ? 'longer_or_multistep_task_or_explicit_user_request' : 'explicit_user_request',
       route: 'imcodes_visible_subsession',
-      sequence: ['send_list_targets', 'send_message'],
+      sequence: isPairs ? ['analyze_and_plan_readonly', 'pair_create', 'pair_dispatch_if_queued'] : ['send_list_targets', 'send_message'],
       forbid: ['provider_native_task_participation'],
       nativeCollaboration: BRAIN_NATIVE_COLLABORATION_BOUNDARY,
     },
@@ -658,11 +673,16 @@ export function buildBrainManualOnlyDelegationContract(
  * mechanically distinguishable -- the same discipline the continuation prompts
  * already use.
  */
-export function buildBrainWorkDelegationContractRef(automaticSupervision: boolean, taskPairEngine: TaskPairEngineState = 'legacy'): string {
+export function buildBrainWorkDelegationContractRef(
+  automaticSupervision: boolean,
+  taskPairEngine: TaskPairEngineState = 'legacy',
+  options?: { auditModeEnabled?: boolean },
+): string {
   // A pairs Brain has no supervision decision runs and carries no
   // `supervision_*` contract: both variants are referenced by the pairs id.
   if (taskPairEngine === 'pairs') {
-    return JSON.stringify({ contractRef: TASK_PAIR_BRAIN_CONTRACT_ID, automaticSupervision });
+    const auditMode = (options?.auditModeEnabled ?? automaticSupervision) ? 'on' : 'off';
+    return JSON.stringify({ contractRef: TASK_PAIR_BRAIN_CONTRACT_ID, automaticSupervision, auditMode });
   }
   // Both variants share one contractId, so the reference must say which one it
   // means. The supervised reference is byte-identical to what it always was --

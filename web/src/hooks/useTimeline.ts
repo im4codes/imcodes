@@ -1,6 +1,11 @@
 import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-incognito-types.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import {
+  DESKTOP_BACKGROUND_TRIM_HISTORY_TAIL,
+  DESKTOP_MAX_STORED_SNAPSHOT_KEYS,
+  DESKTOP_MEMORY_WARNING_HISTORY_TAIL,
+} from '../desktop-memory-budget.js';
+import {
   MCP_EVENT_ANCHOR_TOLERANCE_MS,
   isDeliverableTurnBoundaryEvent,
   isQualifiedDeliverableReplyEvent,
@@ -1168,18 +1173,23 @@ function runLocalHistoryPrune(cacheKey: string, rawSessionId: string | undefined
 
 /**
  * Reclaim bloated `timeline_snapshot:` keys left behind by closed/deleted
- * sessions on constrained mobile runtimes (and clear duplicate `sessionStorage`
- * copies once `localStorage` is authoritative).
+ * sessions (clearing duplicate `sessionStorage` copies on constrained mobile
+ * runtimes and bounding both storage tiers on desktop).
  */
-function pruneExcessMobileTimelineSnapshots(): void {
-  if (!isConstrainedMobileRuntime()) return;
+function pruneExcessTimelineSnapshots(): void {
+  const mobile = isConstrainedMobileRuntime();
+  const maxKeys = mobile ? MAX_MOBILE_STORED_SNAPSHOT_KEYS : DESKTOP_MAX_STORED_SNAPSHOT_KEYS;
   try {
     const ssKeys: string[] = [];
     for (let i = 0; i < sessionStorage.length; i += 1) {
       const k = sessionStorage.key(i);
       if (k?.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX)) ssKeys.push(k);
     }
-    for (const k of ssKeys) sessionStorage.removeItem(k);
+    if (mobile) {
+      for (const k of ssKeys) sessionStorage.removeItem(k);
+    } else if (ssKeys.length > maxKeys) {
+      for (const k of ssKeys.slice(0, ssKeys.length - maxKeys)) sessionStorage.removeItem(k);
+    }
   } catch { /* ignore */ }
   try {
     const protectedKeys = new Set<string>();
@@ -1192,7 +1202,7 @@ function pruneExcessMobileTimelineSnapshots(): void {
       const raw = localStorage.getItem(k);
       entries.push({ key: k, bytes: raw ? raw.length : 0 });
     }
-    const maxUnprotected = Math.max(4, MAX_MOBILE_STORED_SNAPSHOT_KEYS - protectedKeys.size);
+    const maxUnprotected = Math.max(4, maxKeys - protectedKeys.size);
     if (entries.length > maxUnprotected) {
       const toRemove = entries.slice(0, entries.length - maxUnprotected);
       for (const entry of toRemove) {
@@ -1211,7 +1221,7 @@ function pruneExcessMobileTimelineSnapshots(): void {
  */
 function runGlobalTimelineCleanup(): Promise<void> {
   if (globalTimelineCleanupDisabledForTests || sharedDb.memoryOnly) return Promise.resolve();
-  pruneExcessMobileTimelineSnapshots();
+  pruneExcessTimelineSnapshots();
   const run = localPruneChain.then(async () => {
     if (sharedDb.memoryOnly || globalTimelineCleanupDisabledForTests) return;
     const stored = await sharedDb.listStoredSessions().catch(() => []);
@@ -2783,6 +2793,23 @@ function runMobileMemoryPressureTrim(): void {
   compactSubscribedTimelineCaches(MAX_MOBILE_MEMORY_WARNING_TAIL);
 }
 
+function runDesktopBackgroundTrim(): void {
+  flushTimelineSnapshotsBeforeFreeze();
+  enforceEventsCacheLimit();
+  enforceTimelineStoreLimit();
+  pruneOrphanedIdleMetadata();
+  pruneExcessTimelineSnapshots();
+  compactSubscribedTimelineCaches(DESKTOP_BACKGROUND_TRIM_HISTORY_TAIL);
+}
+
+function runDesktopMemoryPressureTrim(): void {
+  flushTimelineSnapshotsBeforeFreeze();
+  pruneIdleTimelineCaches();
+  pruneOrphanedIdleMetadata();
+  pruneExcessTimelineSnapshots();
+  compactSubscribedTimelineCaches(DESKTOP_MEMORY_WARNING_HISTORY_TAIL);
+}
+
 function handleTimelinePageHide(): void {
   flushTimelineSnapshotsBeforeFreeze();
   if (isConstrainedMobileRuntime()) {
@@ -2793,25 +2820,27 @@ function handleTimelinePageHide(): void {
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'hidden') return;
-    flushTimelineSnapshotsBeforeFreeze();
     if (isConstrainedMobileRuntime()) {
       runRoutineMobileBackgroundTrim();
+    } else {
+      runDesktopBackgroundTrim();
     }
   });
   window.addEventListener('pagehide', handleTimelinePageHide);
   window.addEventListener('beforeunload', flushTimelineSnapshotsBeforeFreeze);
   window.addEventListener('imcodes:background-trim', () => {
-    flushTimelineSnapshotsBeforeFreeze();
     if (isConstrainedMobileRuntime()) {
       runRoutineMobileBackgroundTrim();
+    } else {
+      runDesktopBackgroundTrim();
     }
   });
   window.addEventListener('imcodes:memory-warning', () => {
     if (isConstrainedMobileRuntime()) {
       runMobileMemoryPressureTrim();
-      return;
+    } else {
+      runDesktopMemoryPressureTrim();
     }
-    pruneIdleTimelineCaches();
   });
 }
 

@@ -42,6 +42,8 @@ import {
 } from './memory-mcp-tools.js';
 import { registerMessagePinMcpTools, type MessagePinMcpToolDeps } from './message-pin-mcp-tools.js';
 import { registerDeliverableMcpTools, type DeliverableMcpToolDeps } from './deliverable-mcp-tools.js';
+import { registerWorkReportMcpTools, type WorkReportMcpToolDeps } from './work-report-mcp-tools.js';
+import { registerWorkPlanMcpTools, type WorkPlanMcpToolDeps } from './work-plan-mcp-tools.js';
 import { registerVoiceHotwordsMcpTools, type VoiceHotwordsMcpToolDeps } from './voice-hotwords-mcp-tools.js';
 import { registerSupervisionMcpTools, type SupervisionMcpToolDeps } from './supervision-mcp-tools.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
@@ -80,6 +82,7 @@ import {
   MEMORY_MCP_SESSION_RESTART_BATCH_HOOK_PATH,
   MEMORY_MCP_SESSION_CLOSE_HOOK_PATH,
   MEMORY_MCP_SESSION_RENAME_HOOK_PATH,
+  MEMORY_MCP_SESSION_PIN_HOOK_PATH,
   MEMORY_MCP_SESSION_CREATE_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH,
@@ -585,7 +588,7 @@ function installDispatchIdentityGate(
   }) as typeof server.registerTool;
 }
 
-type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps;
+type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps & WorkReportMcpToolDeps & WorkPlanMcpToolDeps;
 
 export function createMemoryMcpServer(
   caller: McpRuntimeCaller,
@@ -620,26 +623,45 @@ export function createMemoryMcpServer(
   ]);
   // Exact server-backed stores share this MCP server surface but stay outside
   // the fuzzy-memory contract list and schema firewall.
+  const sharedAuthorityOptions = {
+    ...(toolDeps.cronOptions?.loadSharedMachineAuthority
+      ? { loadSharedMachineAuthority: toolDeps.cronOptions.loadSharedMachineAuthority }
+      : {}),
+    ...(toolDeps.cronOptions?.refreshSharedMachineAuthority
+      ? { refreshSharedMachineAuthority: toolDeps.cronOptions.refreshSharedMachineAuthority }
+      : {}),
+  };
+  const fallbackLoadAuthority = exactStoreToolDeps.clientOptions?.loadSharedMachineAuthority
+    ?? toolDeps.cronOptions?.loadSharedMachineAuthority;
+  const fallbackRefreshAuthority = exactStoreToolDeps.clientOptions?.refreshSharedMachineAuthority
+    ?? toolDeps.cronOptions?.refreshSharedMachineAuthority;
+  const mergedWorkReportClientOptions = {
+    ...(fallbackLoadAuthority ? { loadSharedMachineAuthority: fallbackLoadAuthority } : {}),
+    ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
+    ...exactStoreToolDeps.workReportClientOptions,
+  };
+  const mergedWorkPlanClientOptions = {
+    ...(fallbackLoadAuthority ? { loadSharedMachineAuthority: fallbackLoadAuthority } : {}),
+    ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
+    ...exactStoreToolDeps.workPlanClientOptions,
+  };
   const effectiveExactStoreToolDeps: ExactStoreMcpToolDeps = {
     ...(toolDeps.aliasClientOptions ? { aliasClientOptions: toolDeps.aliasClientOptions } : {}),
     ...(toolDeps.voiceHotwordsClientOptions ? { voiceHotwordsClientOptions: toolDeps.voiceHotwordsClientOptions } : {}),
-    ...(toolDeps.cronOptions?.loadSharedMachineAuthority || toolDeps.cronOptions?.refreshSharedMachineAuthority
-      ? {
-          clientOptions: {
-            ...(toolDeps.cronOptions?.loadSharedMachineAuthority
-              ? { loadSharedMachineAuthority: toolDeps.cronOptions.loadSharedMachineAuthority }
-              : {}),
-            ...(toolDeps.cronOptions?.refreshSharedMachineAuthority
-              ? { refreshSharedMachineAuthority: toolDeps.cronOptions.refreshSharedMachineAuthority }
-              : {}),
-          },
-        }
-      : {}),
+    ...(Object.keys(sharedAuthorityOptions).length > 0 ? { clientOptions: sharedAuthorityOptions } : {}),
     ...exactStoreToolDeps,
+    ...(Object.keys(mergedWorkReportClientOptions).length > 0
+      ? { workReportClientOptions: mergedWorkReportClientOptions }
+      : {}),
+    ...(Object.keys(mergedWorkPlanClientOptions).length > 0
+      ? { workPlanClientOptions: mergedWorkPlanClientOptions }
+      : {}),
   };
   for (const [name, tool] of registerAliasMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMessagePinMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerDeliverableMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerWorkReportMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerWorkPlanMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   // Supervision registry: exact server-backed operations, same separation as
   // alias/message-pin tools -- outside the fuzzy-memory contract + firewall.
@@ -1144,6 +1166,24 @@ export function mergeDefaultToolDeps(
       } catch (hookError) {
         if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
           throw new Error('this daemon does not support session_rename; upgrade the daemon');
+        }
+        throw hookError;
+      }
+    }),
+    setSubSessionPin: toolDeps.setSubSessionPin ?? (async (request) => {
+      const port = await resolveHookPort();
+      if (!port) throw new Error('daemon session pin control is unavailable');
+      if (!caller.sessionName) throw new Error('session_pin requires a scoped caller');
+      try {
+        const response = await postHookSend(port, {
+          from: caller.sessionName,
+          ...(request.target ? { target: request.target } : {}),
+          pinned: request.pinned,
+        }, MEMORY_MCP_SESSION_PIN_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
+        return response as unknown as import('../../shared/subsession-pin.js').SubSessionPinResponse;
+      } catch (hookError) {
+        if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
+          throw new Error('this daemon does not support session_pin; upgrade the daemon');
         }
         throw hookError;
       }

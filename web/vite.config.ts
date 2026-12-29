@@ -1,9 +1,9 @@
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig } from 'vite';
 import preact from '@preact/preset-vite';
 import path from 'path';
 import { createHash } from 'node:crypto';
 import { remoteDesktopAppManifestPlugin } from './vite-plugin-remote-desktop-app';
-import { transformCssFontSizes } from './src/global-font-css';
+import { scaleFontSizeCssValue } from './src/global-font-css';
 import { parseLocaleDefaultServers } from '../shared/locale-default-servers';
 import {
   resolveBuildTime,
@@ -12,19 +12,19 @@ import {
   resolveEnterpriseWebEntry,
 } from './enterprise-alias';
 
-function globalFontCssPlugin(): Plugin {
-  const srcRoot = `${path.resolve(__dirname, 'src')}${path.sep}`;
+export function globalFontPostCssPlugin(srcRoot = `${path.resolve(__dirname, 'src')}${path.sep}`) {
+  const normalizedRoot = srcRoot.endsWith(path.sep) ? srcRoot : `${srcRoot}${path.sep}`;
   return {
-    name: 'imcodes-global-font-css',
-    enforce: 'pre',
-    transform(code, id) {
-      const cleanId = id.split('?')[0] ?? id;
-      if (!cleanId.endsWith('.css')) return null;
-      if (cleanId.includes('node_modules')) return null;
-      if (!cleanId.startsWith(srcRoot)) return null;
-      const next = transformCssFontSizes(code);
-      if (next === code) return null;
-      return { code: next, map: null };
+    postcssPlugin: 'imcodes-global-font-css',
+    Declaration(decl: { prop: string; value: string; source?: { input?: { file?: string } } }) {
+      if (decl.prop.toLowerCase() !== 'font-size') return;
+      const rawFile = decl.source?.input?.file;
+      if (!rawFile) return;
+      const cleanId = rawFile.split('?')[0] ?? rawFile;
+      if (cleanId.includes('node_modules')) return;
+      if (!cleanId.startsWith(normalizedRoot)) return;
+      const next = scaleFontSizeCssValue(decl.value);
+      if (next !== decl.value) decl.value = next;
     },
   };
 }
@@ -57,8 +57,12 @@ export default defineConfig(({ mode }) => ({
     __LOCALE_DEFAULT_SERVERS__: JSON.stringify(localeDefaultServers),
     __IMCODES_EDITION__: JSON.stringify(enterpriseEdition),
   },
+  css: {
+    postcss: {
+      plugins: [globalFontPostCssPlugin()],
+    },
+  },
   plugins: [
-    globalFontCssPlugin(),
     preact(),
     remoteDesktopAppManifestPlugin(),
     {

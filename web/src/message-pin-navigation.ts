@@ -1,4 +1,5 @@
 import type { MessagePin } from '@shared/message-pins.js';
+import { registerTestCacheReset } from './test-cache-reset-registry.js';
 
 const MESSAGE_PIN_NAVIGATION_EVENT = 'imcodes:message-pin-navigation';
 
@@ -16,6 +17,8 @@ export function clearMessagePinNavigation(): void {
 export function __resetMessagePinNavigationForTests(): void {
   clearMessagePinNavigation();
 }
+
+registerTestCacheReset('message-pin-navigation', __resetMessagePinNavigationForTests);
 
 export function requestMessagePinNavigation(pin: MessagePin, sourceSessionName?: string | null): void {
   pendingNavigation = { pin, sourceSessionName: sourceSessionName ?? null };

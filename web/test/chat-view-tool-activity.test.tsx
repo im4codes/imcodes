@@ -62,6 +62,7 @@ import {
   __setToolCallRowRenderProbeForTests,
 } from '../src/components/ChatView.js';
 import type { TimelineEvent } from '../src/ws-client.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 function makeEvent(
   eventId: string,
@@ -1226,7 +1227,7 @@ describe('ChatView compact tool activity', () => {
       const fs = await import('fs');
       const path = await import('path');
       const cssPath = path.resolve(__dirname, '../src/styles.css');
-      const css = fs.readFileSync(cssPath, 'utf8');
+      const css = readStylesheetWithImports(cssPath);
       const match = css.match(/\.chat-tool-peek-pre\s*\{[^}]*\}/);
       expect(match).not.toBeNull();
       expect(match![0]).toMatch(/max-height:\s*400px/);

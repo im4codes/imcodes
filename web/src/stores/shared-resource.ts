@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect } from 'preact/hooks';
 import { registerAuthScopedCleanup } from './auth-scope.js';
+import { registerTestCacheReset } from '../test-cache-reset-registry.js';
 
 export interface SharedResourceSnapshot<T> {
   value: T | null;
@@ -270,3 +271,5 @@ export function resetAllSharedResources(): void {
 export function __resetSharedResourcesForTests(): void {
   for (const resource of Array.from(registry)) resource.disposeForTests();
 }
+
+registerTestCacheReset('shared-resource', __resetSharedResourcesForTests);

@@ -2,8 +2,8 @@ import { expect, test, type Page, type Route } from '@playwright/test';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
 import { attachmentContentDisposition, resolveAttachmentDelivery } from '../../shared/attachment-delivery.js';
+import { readStylesheetWithImports } from '../test/helpers/read-css.js';
 
 /**
  * Real-browser proof for the attachment download policy (shared/attachment-delivery.ts, applied by the download routes).
@@ -155,7 +155,7 @@ for (const source of ['local', 'restored'] as const) {
     test(`the real composer hover and lightbox safely render ${source} ${id}`, async ({ page }) => {
       const seen = await serveDownloads(page);
       await page.goto('/probe');
-      await page.addStyleTag({ content: await readFile(new URL('../src/styles.css', import.meta.url), 'utf8') });
+      await page.addStyleTag({ content: readStylesheetWithImports(fileURLToPath(new URL('../src/styles.css', import.meta.url))) });
       await page.addScriptTag({ content: composerBundle });
       const origin = new URL(page.url()).origin;
       const bytes = id === 'svg' ? Buffer.from(SCRIPT_SVG(`${origin}/beacon/composer-svg`)) : PNG;

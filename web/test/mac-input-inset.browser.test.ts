@@ -1,12 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const MAC_SHELL_HTML = `<!doctype html>
 <html>
@@ -55,7 +56,7 @@ describe('Mac bottom input-bar inset geometry in real Chromium', () => {
     }
     const { build } = require('esbuild') as typeof import('esbuild');
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     const uiScalePath = resolve(here, '../src/ui-scale.ts');
     const macInsetPath = resolve(here, '../src/mac-input-inset.ts');
     const nativePlatformPath = resolve(here, '../src/native-platform.ts');

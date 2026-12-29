@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import en from '../src/i18n/locales/en.json';
@@ -24,7 +26,7 @@ const read = (relative: string) => readFileSync(
   'utf8',
 );
 
-const styles = read('../src/styles.css');
+const styles = readStylesheetWithImports(resolve(import.meta.dirname, '../src/styles.css'));
 const fileBrowser = read('../src/components/FileBrowser.tsx');
 const remoteDesktop = read('../src/components/RemoteDesktopPanel.tsx');
 

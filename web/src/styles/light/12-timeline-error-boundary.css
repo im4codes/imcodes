@@ -1,0 +1,25 @@
+/* Light theme overrides for inline timeline item error boundary fallback */
+html[data-theme="light"] .chat-item-error-fallback {
+  border-color: rgba(220, 38, 38, 0.28);
+  background: rgba(254, 242, 242, 0.92);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .chat-item-error-fallback-btn {
+  border-color: rgba(220, 38, 38, 0.3);
+  background: rgba(255, 255, 255, 0.92);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-item-error-fallback-btn:hover {
+  background: #ffffff;
+}
+
+html[data-theme="light"] .chat-item-error-fallback-btn.is-reload {
+  border-color: var(--chrome-accent, #0284c7);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-item-error-fallback-detail {
+  color: #64748b;
+}

@@ -5,6 +5,7 @@ import {
   getSubSessionById,
   createSubSession,
   updateSubSession,
+  patchSubSessionPinned,
   deleteSubSession,
   reorderSubSessions,
 } from '../db/queries.js';
@@ -26,6 +27,7 @@ import { getSessionRuntimeType, isSessionAgentType } from '../../../shared/agent
 import { SESSION_INCOGNITO_UNSUPPORTED, supportsSessionIncognito } from '../../../shared/session-incognito-types.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
+import { SUBSESSION_PIN_WIRE_MSG } from '../../../shared/subsession-pin.js';
 import {
   extractSessionSupervisionSnapshot,
   hasInvalidSessionSupervisionSnapshot,
@@ -494,6 +496,7 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
     requestedModel?: string | null;
     activeModel?: string | null;
     effort?: string | null;
+    pinned?: boolean;
     transportConfig?: Record<string, unknown> | null;
   };
   try {
@@ -528,9 +531,48 @@ subSessionRoutes.patch('/:id/sub-sessions/:subId', async (c) => {
   const isWholeServerShare = effectiveShareAccess ? isWholeServerShareAccess(effectiveShareAccess) : false;
   if (isShareActor
     && (Object.prototype.hasOwnProperty.call(body, 'transportConfig')
+      || Object.prototype.hasOwnProperty.call(body, 'pinned')
       || (!isWholeServerShare
         && Object.prototype.hasOwnProperty.call(body, 'cwd')))) {
     return c.json({ error: 'forbidden', reason: 'share-role-denied' }, 403);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(body, 'pinned')) {
+    if (typeof body.pinned !== 'boolean') {
+      return c.json({ error: 'invalid_pinned' }, 400);
+    }
+    const pinRes = await patchSubSessionPinned(c.env.DB, subId, serverId, body.pinned);
+    if (!pinRes.updated) return c.json({ error: 'not_found' }, 404);
+    const wireConfig = pinRes.transportConfig ?? null;
+    const version = pinRes.transportConfigVersion;
+    const bridge = WsBridge.get(serverId);
+    try {
+      bridge.sendToDaemon(JSON.stringify({
+        type: DAEMON_COMMAND_TYPES.SUBSESSION_UPDATE_TRANSPORT_CONFIG,
+        sessionName: subSessionName,
+        transportConfig: wireConfig,
+        pinExplicit: true,
+        ...(version !== undefined ? { configVersion: version } : {}),
+      }));
+    } catch (err) {
+      logger.error({ serverId, subId, err }, 'WsBridge sub-session pinned relay failed');
+      return c.json({ error: 'relay_failed' }, 502);
+    }
+    if (typeof bridge.broadcastSubSessionPinUpdated === 'function') {
+      bridge.broadcastSubSessionPinUpdated({
+        type: SUBSESSION_PIN_WIRE_MSG.UPDATED,
+        id: subId,
+        sessionName: subSessionName,
+        pinned: body.pinned,
+        transportConfig: wireConfig,
+        ...(version !== undefined ? { transportConfigVersion: version } : {}),
+      });
+    }
+    return c.json({
+      ok: true,
+      transportConfig: wireConfig,
+      ...(version !== undefined ? { transportConfigVersion: version } : {}),
+    });
   }
 
   const fields: {

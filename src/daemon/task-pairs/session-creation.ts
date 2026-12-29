@@ -1,3 +1,4 @@
+import { isSubSessionPinned } from '../../../shared/subsession-pin.js';
 import { taskPairSessionLabel } from '../../../shared/task-pair-display.js';
 /**
  * Sub-sessions that pair_create creates for a pair.
@@ -35,12 +36,13 @@ import { resolveTaskPairMaxConcurrency } from './engine.js';
 import { getInitializedTaskPairStore } from './store.js';
 import {
   describeNoPoolDefaultShortfall,
+  isFallbackConfigAllowedByPools,
+  isSameExecutionConfig,
   isSessionBusy,
   listTaskPairCandidates,
   providerFamilyOfSession,
   resolveBrainIdenticalProvisionConfig,
   resolveRequestedModelProvisionConfig,
-  roleEligibleProvisionConfig,
   roleEligibleProvisionConfigs,
   sameModelId,
   sessionProviderFamily,
@@ -101,13 +103,13 @@ function pushUniqueCandidate(
   reason: TaskPairCreatedSessionReason,
 ): void {
   if (!config) return;
-  if (out.some((entry) => entry.config.agentType === config.agentType && sameModelId(entry.config.model, config.model))) {
+  if (out.some((entry) => isSameExecutionConfig(entry.config, config))) {
     return;
   }
   out.push({ config, reason });
 }
 
-function buildCreationCandidateConfigs(
+export function buildCreationCandidateConfigs(
   parent: SessionRecord,
   spec: PairSessionCreateSpec | undefined,
   options?: {
@@ -118,7 +120,6 @@ function buildCreationCandidateConfigs(
     deps?: TaskPairPoolDeps;
   },
 ): { ok: true; candidates: ResolvedCandidateEntry[] } | { ok: false; error: string } {
-  const nonDeveloperMode = options?.nonDeveloperMode ?? options?.deps?.nonDeveloperMode ?? getCachedNonDeveloperMode();
   const targetPool: SupervisionExecutionPoolKind = options?.role === 'auditor' ? 'primary' : (options?.pool ?? 'primary');
   if (spec?.model) {
     const primaryDef = poolDefinition(parent, 'primary');
@@ -151,34 +152,30 @@ function buildCreationCandidateConfigs(
         spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL,
       );
     }
-    if (!nonDeveloperMode && candidates.length > 0) {
-      // Preserve existing Developer Mode behavior: explicit pool match stays pool-scoped.
-      return { ok: true, candidates: [candidates[0]!] };
-    }
   }
 
+  const effectiveRole = options?.role ?? 'executor';
   const family = spec?.providerFamily ?? sessionProviderFamily(parent);
   const secondaryModel = supervisionSecondaryLaunchModelOfFamily(family);
   const secondaryConfig = secondaryModel ? resolveRequestedModelProvisionConfig(secondaryModel) : undefined;
   const validSecondary = secondaryConfig && secondaryConfig.providerFamily === family ? secondaryConfig : undefined;
-  if (validSecondary) {
+  if (validSecondary && (spec || isFallbackConfigAllowedByPools(parent, validSecondary, effectiveRole, targetPool))) {
     pushUniqueCandidate(
       candidates,
       validSecondary,
       spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
     );
-    if (!nonDeveloperMode) {
-      return { ok: true, candidates: [candidates[0]!] };
-    }
   }
 
-  if (nonDeveloperMode && (!spec?.providerFamily || spec.providerFamily === sessionProviderFamily(parent))) {
+  if (!spec?.providerFamily || spec.providerFamily === sessionProviderFamily(parent)) {
     const brainIdentical = resolveBrainIdenticalProvisionConfig(parent);
-    pushUniqueCandidate(
-      candidates,
-      brainIdentical,
-      spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
-    );
+    if (brainIdentical && (spec || isFallbackConfigAllowedByPools(parent, brainIdentical, effectiveRole, targetPool))) {
+      pushUniqueCandidate(
+        candidates,
+        brainIdentical,
+        spec ? TASK_PAIR_CREATED_SESSION_REASONS.EXPLICIT : TASK_PAIR_CREATED_SESSION_REASONS.DEFAULT,
+      );
+    }
   }
 
   if (candidates.length > 0) {
@@ -340,26 +337,19 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         reserved.add(picked.name);
         resolvedExecutorFamily = sessionProviderFamily(picked);
       } else if (remainingCap > 0) {
-        const execConfig = roleEligibleProvisionConfig({
-          brain: input.brain,
-          role: 'executor',
-          pool: executorPool,
-        }, poolLookupDeps);
-        if (execConfig || nonDeveloperMode) {
-          const execPlan = buildCreationCandidateConfigs(parent, undefined, { role: 'executor', pool: executorPool, nonDeveloperMode, deps });
-          if (execPlan.ok) {
-            const primary = execPlan.candidates[0]!;
-            wanted.push({
-              role: 'executor',
-              spec: undefined,
-              pool: executorPool,
-              reason: primary.reason,
-              config: primary.config,
-              candidates: execPlan.candidates,
-            });
-            remainingCap -= 1;
-            resolvedExecutorFamily = primary.config.providerFamily;
-          }
+        const execPlan = buildCreationCandidateConfigs(parent, undefined, { role: 'executor', pool: executorPool, nonDeveloperMode, deps });
+        if (execPlan.ok) {
+          const primary = execPlan.candidates[0]!;
+          wanted.push({
+            role: 'executor',
+            spec: undefined,
+            pool: executorPool,
+            reason: primary.reason,
+            config: primary.config,
+            candidates: execPlan.candidates,
+          });
+          remainingCap -= 1;
+          resolvedExecutorFamily = primary.config.providerFamily;
         }
       }
     }
@@ -379,32 +369,24 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         pickedAuditorName = picked.name;
         reserved.add(picked.name);
       } else if (remainingCap > 0) {
-        const audConfig = roleEligibleProvisionConfig({
-          brain: input.brain,
+        const audPlan = buildCreationCandidateConfigs(parent, undefined, {
           role: 'auditor',
           pool: 'primary',
-          avoidProviderFamily: resolvedExecutorFamily,
-        }, poolLookupDeps);
-        if (audConfig || nonDeveloperMode) {
-          const audPlan = buildCreationCandidateConfigs(parent, undefined, {
+          ...(resolvedExecutorFamily ? { avoidProviderFamily: resolvedExecutorFamily } : {}),
+          nonDeveloperMode,
+          deps,
+        });
+        if (audPlan.ok) {
+          const primary = audPlan.candidates[0]!;
+          wanted.push({
             role: 'auditor',
+            spec: undefined,
             pool: 'primary',
-            ...(resolvedExecutorFamily ? { avoidProviderFamily: resolvedExecutorFamily } : {}),
-            nonDeveloperMode,
-            deps,
+            reason: primary.reason,
+            config: primary.config,
+            candidates: audPlan.candidates,
           });
-          if (audPlan.ok) {
-            const primary = audPlan.candidates[0]!;
-            wanted.push({
-              role: 'auditor',
-              spec: undefined,
-              pool: 'primary',
-              reason: primary.reason,
-              config: primary.config,
-              candidates: audPlan.candidates,
-            });
-            remainingCap -= 1;
-          }
+          remainingCap -= 1;
         }
       }
     }
@@ -425,7 +407,7 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         });
     if (!resolved.ok) return { ok: false, error: `cannot create the ${entry.role}: ${resolved.error}` };
     const candidates = entry.config
-      ? [{ config: entry.config, reason: entry.reason }, ...resolved.candidates.filter((c) => !(c.config.agentType === entry.config!.agentType && sameModelId(c.config.model, entry.config!.model)))]
+      ? [{ config: entry.config, reason: entry.reason }, ...resolved.candidates.filter((c) => !isSameExecutionConfig(c.config, entry.config!))]
       : resolved.candidates;
     planned.push({ entry, candidates });
   }
@@ -458,9 +440,6 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
           return { entry, result: attempt, reason: candidate.reason };
         }
         if (attempt.reason === 'cap_reached' || attempt.reason === 'parent_unavailable') {
-          break;
-        }
-        if (!nonDeveloperMode) {
           break;
         }
       }
@@ -514,6 +493,8 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
  */
 export async function discardCreatedPairSessions(created: readonly CreatedPairSession[], deps: Pick<PairSessionCreationDeps, 'stopSession'> = {}): Promise<void> {
   for (const entry of created) {
+    // Never stop a session that was pinned after creation.
+    if (isSubSessionPinned(getSession(entry.session))) continue;
     try { await (deps.stopSession ?? testDeps.stopSession ?? defaultStop)(entry.session); } catch { /* best effort */ }
   }
 }

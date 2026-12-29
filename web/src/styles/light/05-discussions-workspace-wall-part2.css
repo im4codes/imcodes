@@ -1,0 +1,1168 @@
+/* Remote Desktop Non-Stage Panels, Access, Guest, Wall Chrome, Drawers & Mobile Keyboards */
+html[data-theme="light"] .remote-desktop-access header p,
+html[data-theme="light"] .remote-desktop-access-card p,
+html[data-theme="light"] .remote-desktop-access label,
+html[data-theme="light"] .remote-desktop-link-list span,
+html[data-theme="light"] .remote-desktop-link-audit-summary span,
+html[data-theme="light"] .remote-desktop-link-audit-history li span,
+html[data-theme="light"] .remote-desktop-guest-card > p,
+html[data-theme="light"] .remote-desktop-guest-card label,
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-exit,
+html[data-theme="light"] .remote-desktop-guest-section-header h2,
+html[data-theme="light"] .remote-desktop-guest-item-meta,
+html[data-theme="light"] .remote-desktop-guest-item-meta code {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-access input,
+html[data-theme="light"] .remote-desktop-access select,
+html[data-theme="light"] .remote-desktop-guest-card input,
+html[data-theme="light"] .remote-desktop-link-list li,
+html[data-theme="light"] .remote-desktop-link-audit-history,
+html[data-theme="light"] .remote-desktop-link-audit-history li,
+html[data-theme="light"] .remote-desktop-guest-list-item,
+html[data-theme="light"] .controlled-nodes-saved-remote-edit input {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-access button,
+html[data-theme="light"] .remote-desktop-guest-card button,
+html[data-theme="light"] .remote-desktop-guest-auth-back,
+html[data-theme="light"] .remote-desktop-guest-state {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-item-main,
+html[data-theme="light"] .remote-desktop-guest-item-title strong {
+  background: transparent;
+  border-color: transparent;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-item-main:hover {
+  background: rgba(15, 23, 42, 0.05);
+}
+
+html[data-theme="light"] .remote-desktop-guest-section {
+  border-top-color: var(--light-border);
+}
+
+html[data-theme="light"] .remote-desktop-guest-badge,
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-clear-btn {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-notice {
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-guest-overlay,
+html[data-theme="light"] .remote-desktop-guest,
+html[data-theme="light"] .remote-desktop-guest-auth {
+  background: var(--light-canvas);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-access button.danger {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .remote-desktop-access-alert,
+html[data-theme="light"] .remote-desktop-guest-card .remote-desktop-guest-hint,
+html[data-theme="light"] .remote-desktop-window-blocked,
+html[data-theme="light"] .remote-desktop-input-blocked,
+html[data-theme="light"] .remote-desktop-retry-reason,
+html[data-theme="light"] .remote-desktop-audio-toggle.is-blocked,
+html[data-theme="light"] .remote-desktop-control-notice,
+html[data-theme="light"] .remote-desktop-readiness-permissions i.is-required {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .remote-desktop-link-audit-history code {
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .remote-desktop-file-badge,
+html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control,
+html[data-theme="light"] .remote-desktop-file-drawer button:where(:not([class*="fb-"])),
+html[data-theme="light"] .remote-desktop-files button,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-staged-chip,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-staged-chip > button,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-chip-btn,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile,
+html[data-theme="light"] .remote-desktop-file-pane,
+html[data-theme="light"] .remote-desktop-remote-browser > .fb-panel,
+html[data-theme="light"] .remote-desktop-legacy-fetch,
+html[data-theme="light"] .remote-desktop-directory-picker,
+html[data-theme="light"] .remote-desktop-file-destination,
+html[data-theme="light"] .remote-desktop-file-path,
+html[data-theme="light"] .remote-desktop-transfer-queue,
+html[data-theme="light"] .remote-desktop-mobile-staged-strip,
+html[data-theme="light"] .remote-desktop-mobile-queue-sheet,
+html[data-theme="light"] .remote-desktop-fetch-row input,
+html[data-theme="light"] .remote-desktop-files input:not([type="file"]),
+html[data-theme="light"] .remote-desktop-legacy-fetch input,
+html[data-theme="light"] .remote-desktop-quality-popover select,
+html[data-theme="light"] .remote-desktop-workspace-mobile-selector select {
+  background: #ffffff;
+  background-image: none;
+  border-color: var(--light-border);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer {
+  background-color: rgba(255, 255, 255, 0.96);
+  background-image: var(--lg-surface-strong);
+  border-color: var(--lg-edge-border);
+  box-shadow: var(--lg-shadow);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile {
+  background: #f8fafc;
+  background-image: none;
+}
+
+html[data-theme="light"] .remote-desktop-file-pane-head,
+html[data-theme="light"] .remote-desktop-file-path,
+html[data-theme="light"] .remote-desktop-transfer-queue-head {
+  border-color: var(--light-border-soft);
+}
+
+html[data-theme="light"] .remote-desktop-file-path {
+  background: #f8fafc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-file-drop {
+  background: #f0f9ff !important;
+  border-color: rgba(2, 132, 199, 0.45) !important;
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .remote-desktop-file-drop.is-active {
+  background: #e0f2fe !important;
+  border-color: #0284c7 !important;
+  box-shadow: inset 0 0 24px rgba(2, 132, 199, 0.12);
+}
+
+html[data-theme="light"] .remote-desktop-local-file-list.is-active {
+  background: #f0f9ff;
+  box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.35);
+}
+
+html[data-theme="light"] .remote-desktop-file-empty,
+html[data-theme="light"] .remote-desktop-file-empty.is-compatibility {
+  background: transparent !important;
+  border-color: rgba(2, 132, 199, 0.34) !important;
+  color: var(--light-text-secondary) !important;
+}
+
+html[data-theme="light"] .remote-desktop-file-empty small,
+html[data-theme="light"] .remote-desktop-file-pane-head > small,
+html[data-theme="light"] .remote-desktop-local-file-row > small,
+html[data-theme="light"] .remote-desktop-transfer-queue-head span,
+html[data-theme="light"] .remote-desktop-transfer-empty,
+html[data-theme="light"] .remote-desktop-transfer-paths,
+html[data-theme="light"] .remote-desktop-legacy-fetch small {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .remote-desktop-local-file-row,
+html[data-theme="light"] .remote-desktop-transfer-row {
+  border-bottom-color: var(--light-border-soft);
+}
+
+html[data-theme="light"] .remote-desktop-file-pane-head span {
+  background: #f1f5f9;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-file-destination code {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-legacy-fetch input:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.16);
+}
+
+html[data-theme="light"] .remote-desktop-transfer-direction {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.30);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-transfer-direction.is-fetch {
+  background: #dcfce7;
+  border-color: rgba(22, 163, 74, 0.30);
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-file-badge {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(2, 132, 199, 0.38);
+  color: #0369a1;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .remote-desktop-file-badge-track {
+  stroke: rgba(2, 132, 199, 0.18);
+}
+
+html[data-theme="light"] .remote-desktop-file-badge-ring {
+  stroke: #0284c7;
+}
+
+html[data-theme="light"] .fb-macos-fda-prompt {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .fb-macos-fda-prompt-btn {
+  background: #b45309;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .fb-macos-fda-prompt-btn:hover:not(:disabled) {
+  background: #92400e;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer-head strong,
+html[data-theme="light"] .remote-desktop-file-pane-head strong,
+html[data-theme="light"] .remote-desktop-file-direction-actions strong,
+html[data-theme="light"] .remote-desktop-local-file-row > span,
+html[data-theme="light"] .remote-desktop-transfer-queue-head strong,
+html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control:hover,
+html[data-theme="light"] .remote-desktop-readiness.is-collapsed > summary > strong,
+html[data-theme="light"] .remote-desktop-readiness > strong,
+html[data-theme="light"] .remote-desktop-readiness-permissions b {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer-head span,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-file-drawer-copy span,
+html[data-theme="light"] .remote-desktop-file-compatibility,
+html[data-theme="light"] .remote-desktop-file-destination > span,
+html[data-theme="light"] .remote-desktop-file-drop small,
+html[data-theme="light"] .remote-desktop-file-pane-head span,
+html[data-theme="light"] .remote-desktop-file-direction-actions small,
+html[data-theme="light"] .remote-desktop-mobile-staged-chip > small,
+html[data-theme="light"] .remote-desktop-readiness p,
+html[data-theme="light"] .remote-desktop-readiness-unsupported li,
+html[data-theme="light"] .remote-desktop-resolution-note {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-file-direction-actions button {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-file-direction-actions button:not(:disabled):hover,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-primary {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-file-direction-actions button:not(:disabled):hover strong,
+html[data-theme="light"] .remote-desktop-file-direction-actions button:not(:disabled):hover small {
+  color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer button:where(:not([class*="fb-"])):disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-primary:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-download:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-chip-btn:disabled,
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill:disabled,
+html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled,
+html[data-theme="light"] .remote-desktop-files button:disabled,
+html[data-theme="light"] .fb-macos-fda-prompt-btn:disabled {
+  opacity: 1;
+  background: #eef2f6;
+  background-image: none;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #475569;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled strong,
+html[data-theme="light"] .remote-desktop-file-direction-actions button:disabled small {
+  color: #475569;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control:hover {
+  background: #eef2f6;
+  border-color: var(--light-border-strong);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer .remote-desktop-file-control.is-close:hover,
+html[data-theme="light"] .remote-desktop-mobile-transfer-error,
+html[data-theme="light"] .remote-desktop-mobile-queue-error {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.34);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill.is-open {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-queue-pill.is-active {
+  border-color: rgba(2, 132, 199, 0.55);
+}
+
+html[data-theme="light"] .remote-desktop-mobile-queue-dot {
+  background: #059669;
+  box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.22);
+}
+
+html[data-theme="light"] .remote-desktop-file-drawer.is-mobile .remote-desktop-mobile-action-btn.is-download.is-ready,
+html[data-theme="light"] .remote-desktop-capture-hint {
+  background: #ecfdf5;
+  border-color: rgba(22, 163, 74, 0.34);
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-file-pane-head span.is-remote {
+  background: #dcfce7;
+  border-color: rgba(22, 163, 74, 0.34);
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-mobile-keyboard,
+html[data-theme="light"] .remote-desktop-virtual-mouse {
+  background-color: rgba(242, 248, 255, 0.80);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.78) 0%, rgba(235, 244, 254, 0.72) 100%);
+  border-color: rgba(255, 255, 255, 0.88);
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.96), 0 -6px 22px -6px rgba(15, 23, 42, 0.12), 0 0 0 0.5px rgba(15, 23, 42, 0.08);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button,
+html[data-theme="light"] .remote-desktop-mobile-keyboard-head button,
+html[data-theme="light"] .remote-desktop-combo-quick-keys button,
+html[data-theme="light"] .remote-desktop-combo-modifiers button,
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button,
+html[data-theme="light"] .remote-desktop-virtual-mouse button,
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle,
+html[data-theme="light"] .remote-desktop-keyboard-trigger {
+  background-color: rgba(255, 255, 255, 0.86);
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.96) 0%, rgba(240, 246, 254, 0.78) 100%);
+  border-color: rgba(255, 255, 255, 0.92);
+  color: var(--light-text);
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), 0 1.5px 3px rgba(15, 23, 42, 0.12), 0 0 0 0.5px rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .remote-desktop-virtual-wheel span {
+  background: repeating-linear-gradient(to bottom, #0369a1 0 3px, #bae6fd 3px 6px);
+  box-shadow: 0 0 6px rgba(2, 132, 199, 0.24);
+}
+
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle {
+  background: radial-gradient(circle at 50% 48%, rgba(224, 242, 254, 0.96) 0 16%, rgba(241, 247, 255, 0.94) 17% 38%, rgba(248, 251, 255, 0.92) 39% 100%) !important;
+  border-color: rgba(255, 255, 255, 0.92);
+  color: #0369a1;
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.98), 0 1.5px 4px rgba(15, 23, 42, 0.12), 0 0 0 0.5px rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle span {
+  color: #0369a1;
+  border-color: rgba(2, 132, 199, 0.34);
+  box-shadow: inset 0 0 10px rgba(14, 165, 233, 0.14), 0 0 8px rgba(14, 165, 233, 0.10);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-switcher {
+  color: #0f172a;
+  background: linear-gradient(180deg, rgb(255 255 255 / 72%), rgb(236 244 254 / 64%));
+  border-color: rgb(14 116 144 / 22%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 88%),
+    0 6px 18px rgb(15 23 42 / 14%),
+    0 0 12px rgb(14 165 233 / 10%);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-switcher:hover,
+html[data-theme="light"] .remote-desktop-macos-space-switcher:focus-within,
+html[data-theme="light"] .remote-desktop-macos-space-switcher:active {
+  border-color: rgb(14 116 144 / 44%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 96%),
+    0 8px 22px rgb(15 23 42 / 20%),
+    0 0 16px rgb(14 165 233 / 18%);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn:hover:not(:disabled) {
+  background: rgb(14 165 233 / 14%);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+  background: rgb(14 165 233 / 24%);
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-btn:focus-visible {
+  outline-color: rgb(2 132 199 / 72%);
+}
+
+html[data-theme="light"] .remote-desktop-macos-space-divider {
+  background: linear-gradient(180deg, transparent, rgb(14 116 144 / 24%), transparent);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar {
+  color: var(--light-text-secondary);
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:hover,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:focus-within,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar:active {
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn {
+  color: var(--light-text-secondary);
+  background: transparent;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:is(:active, .is-key-pressed):not(:disabled) {
+  background-color: #e0f2fe;
+  background-image: linear-gradient(180deg, rgba(224, 242, 254, 0.96) 0%, rgba(186, 230, 253, 0.86) 100%);
+  color: #075985;
+  box-shadow: inset 0 -2px 0 #0284c7, inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:focus-visible {
+  outline-color: #0284c7;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-btn:disabled {
+  background: #eef2f6;
+  background-image: none;
+  color: #475569;
+  box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-macos-space-switcher.is-toolbar .remote-desktop-macos-space-divider {
+  background: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button.is-active,
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active,
+html[data-theme="light"] .remote-desktop-mobile-keyboard-head .remote-desktop-mobile-keyboard-tabs .remote-desktop-voice-trigger {
+  background-color: rgba(224, 242, 254, 0.90);
+  background-image: linear-gradient(175deg, rgba(255, 255, 255, 0.88) 0%, rgba(224, 242, 254, 0.86) 100%);
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping {
+  background-color: #e0f2fe;
+  background-image: linear-gradient(175deg, #f0f9ff 0%, #bae6fd 100%);
+  border-color: rgba(2, 132, 199, 0.58);
+  color: var(--light-text);
+  box-shadow: inset 0 1.5px 0 rgba(255, 255, 255, 0.96), 0 4px 12px rgba(2, 132, 199, 0.22);
+  transform: translateY(-2px);
+}
+
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed {
+  background: linear-gradient(165deg, #0369a1 0%, #075985 100%);
+  background-color: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 0 0 2px rgba(56, 189, 248, 0.38), 0 -4px 12px rgba(2, 132, 199, 0.32);
+  transform: translateY(-4px);
+}
+
+html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button:is(:active, .is-key-pressed):not(:disabled),
+html[data-theme="light"] .remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
+html[data-theme="light"] .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
+html[data-theme="light"] .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled),
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
+html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled),
+html[data-theme="light"] .remote-desktop-keyboard-trigger:active:not(:disabled),
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled) {
+  transition: none;
+  background: linear-gradient(180deg, #0369a1 0%, #075985 100%);
+  background-color: #0369a1;
+  border-color: #075985;
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 0 0 2px rgba(14, 165, 233, 0.42), 0 4px 14px rgba(2, 132, 199, 0.40);
+  transform: translateY(-1px) scale(0.94);
+}
+
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled) {
+  background: radial-gradient(circle at 50% 48%, #0ea5e9 0 22%, #0284c7 23% 56%, #0369a1 57% 100%) !important;
+}
+
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled) .remote-desktop-computer-key-upper,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed .remote-desktop-computer-key-upper,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed::after,
+html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled) span {
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.68);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="light"] .remote-desktop-mobile-keyboard-tabs button:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-mobile-keyboard-head button:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-combo-quick-keys button:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-combo-modifiers button:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]),
+  html[data-theme="light"] .remote-desktop-computer-keyboard-row button:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-virtual-mouse button:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-virtual-mouse-handle:is(:active, .is-key-pressed):not(:disabled),
+  html[data-theme="light"] .remote-desktop-keyboard-trigger:active:not(:disabled),
+  html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping,
+  html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swipe-armed {
+    transform: none;
+    transition: none;
+  }
+}
+
+html[data-theme="light"] .remote-desktop-combo-modifiers button.is-held,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.is-held {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.44);
+  color: #92400e;
+}
+
+html[data-theme="light"] .remote-desktop-combo-modifiers button.is-locked,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.is-locked {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad .dpad-arrow {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-up .dpad-arrow-up,
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-down .dpad-arrow-down,
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-left .dpad-arrow-left,
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad.shortcut-dpad-active.dpad-dir-right .dpad-arrow-right {
+  color: #0369a1;
+  text-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-combo-bar .remote-desktop-combo-dpad:is(:active, .is-key-pressed):not([aria-disabled="true"]) .dpad-arrow {
+  color: #ffffff;
+}
+
+html[data-theme="light"] .remote-desktop-computer-key-upper,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button.has-upper.is-swiping .remote-desktop-computer-key-upper {
+  color: #0369a1;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-mobile-queue-count,
+html[data-theme="light"] .remote-desktop-transfer-meta,
+html[data-theme="light"] .remote-desktop-resolution-menu strong,
+html[data-theme="light"] .remote-desktop-diagnostic-machine,
+html[data-theme="light"] .remote-desktop-minimized-restore {
+  color: #0369a1 !important;
+}
+
+html[data-theme="light"] .remote-desktop-header,
+html[data-theme="light"] .remote-desktop-toolbar,
+html[data-theme="light"] .remote-desktop-footer {
+  background-color: rgba(248, 251, 255, 0.90);
+  background-image: var(--lg-surface-chrome);
+  border-color: rgba(15, 23, 42, 0.10);
+  color: var(--light-text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar-shell {
+  background: transparent;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-header strong {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-header span,
+html[data-theme="light"] .remote-desktop-footer span,
+html[data-theme="light"] .remote-desktop-diagnostics,
+html[data-theme="light"] .remote-desktop-stats {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+  background-color: rgba(248, 251, 255, 0.96);
+  background-image: var(--lg-surface-chrome);
+  border-top-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 -8px 24px rgba(15, 23, 42, 0.12);
+}
+
+@media (max-width: 720px), (max-height: 520px), (pointer: coarse) {
+  html[data-theme="light"] .remote-desktop-panel > .remote-desktop-footer > .remote-desktop-diagnostics {
+    background: none;
+    background-image: none;
+    border-top-color: transparent;
+    box-shadow: none;
+  }
+}
+
+html[data-theme="light"] .remote-desktop-header > div:first-child > span::before {
+  background: #10b981;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.20);
+}
+
+html[data-theme="light"] .remote-desktop-panel:not(.is-direct) .remote-desktop-header > div:first-child > span::before {
+  background: #d97706;
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.20);
+}
+
+html[data-theme="light"] .remote-desktop-diagnostics > span:not(:last-child)::after,
+html[data-theme="light"] .remote-desktop-stats > span:not(:last-child)::after {
+  background: rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar-toggle,
+html[data-theme="light"] .remote-desktop-toolbar-shell.is-toolbar-expanded .remote-desktop-toolbar-toggle {
+  background-color: rgba(255, 255, 255, 0.90);
+  background-image: var(--lg-surface-pill);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0369a1;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .remote-desktop-display-tabs,
+html[data-theme="light"] .remote-desktop-mode-switch,
+html[data-theme="light"] .remote-desktop-view-switch,
+html[data-theme="light"] .remote-desktop-quality-switch,
+html[data-theme="light"] .remote-desktop-zoom-switch,
+html[data-theme="light"] .remote-desktop-clipboard-switch,
+html[data-theme="light"] .remote-desktop-audio-switch,
+html[data-theme="light"] .remote-desktop-mobile-input-switch,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-files-trigger,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-quick-input,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-tools-trigger {
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar :is(
+  .remote-desktop-display-tabs,
+  .remote-desktop-mode-switch,
+  .remote-desktop-view-switch,
+  .remote-desktop-quality-switch,
+  .remote-desktop-zoom-switch,
+  .remote-desktop-clipboard-switch,
+  .remote-desktop-mobile-input-switch
+) button + button {
+  border-left-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .remote-desktop-header button,
+html[data-theme="light"] .remote-desktop-footer button,
+html[data-theme="light"] .remote-desktop-nerd-toggle {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar button {
+  color: var(--light-text-secondary);
+  background: transparent;
+}
+
+html[data-theme="light"] .remote-desktop-header button:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-footer button:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-toolbar button:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar button[aria-pressed="true"],
+html[data-theme="light"] .remote-desktop-toolbar button[aria-expanded="true"],
+html[data-theme="light"] .remote-desktop-display-tabs button[aria-selected="true"],
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-tools-trigger.has-active,
+html[data-theme="light"] .remote-desktop-nerd-toggle:hover,
+html[data-theme="light"] .remote-desktop-nerd-toggle[aria-expanded="true"] {
+  background-color: #e0f2fe;
+  background-image: linear-gradient(180deg, rgba(224, 242, 254, 0.96) 0%, rgba(186, 230, 253, 0.86) 100%);
+  border-color: rgba(2, 132, 199, 0.40);
+  color: #075985;
+  box-shadow: inset 0 -2px 0 #0284c7, inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .remote-desktop-mode-switch button:last-child[aria-pressed="true"] {
+  background-color: #dcfce7;
+  background-image: linear-gradient(180deg, rgba(220, 252, 231, 0.96) 0%, rgba(187, 247, 208, 0.86) 100%);
+  color: #166534;
+  box-shadow: inset 0 -2px 0 #059669, inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-audio-retry-quick,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-audio-retry,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-tools-trigger.has-warning {
+  background: #fef3c7;
+  background-image: none;
+  border-color: rgba(217, 119, 6, 0.44);
+  color: #92400e;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger:hover:not(:disabled) {
+  background: #fde68a;
+  border-color: rgba(217, 119, 6, 0.65);
+  color: #78350f;
+}
+
+html[data-theme="light"] .remote-desktop-toolbar button:disabled,
+html[data-theme="light"] .remote-desktop-display-tabs button:disabled,
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled,
+html[data-theme="light"] .remote-desktop-quality-mode:disabled {
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-header button:disabled,
+html[data-theme="light"] .remote-desktop-toolbar button:disabled:not([aria-pressed="true"]):not([aria-expanded="true"]):not([aria-selected="true"]):not(.has-active):not(.has-warning),
+html[data-theme="light"] .remote-desktop-display-tabs button:disabled:not([aria-selected="true"]),
+html[data-theme="light"] .remote-desktop-footer button:disabled,
+html[data-theme="light"] .remote-desktop-toolbar .remote-desktop-unlock-trigger:disabled,
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled:not([aria-checked="true"]),
+html[data-theme="light"] .remote-desktop-quality-mode:disabled:not([aria-checked="true"]),
+html[data-theme="light"] .remote-desktop-stage-placeholder button:disabled,
+html[data-theme="light"] .remote-desktop-keyboard-trigger:disabled,
+html[data-theme="light"] .remote-desktop-combo-quick-keys button:disabled,
+html[data-theme="light"] .remote-desktop-combo-modifiers button:disabled,
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button:disabled,
+html[data-theme="light"] .remote-desktop-virtual-mouse button:disabled,
+html[data-theme="light"] .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add:disabled {
+  background: #eef2f6;
+  background-image: none;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #475569;
+  box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-computer-keyboard-row button:disabled .remote-desktop-computer-key-upper {
+  color: #475569;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-quality-caret {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .remote-desktop-audio-volume {
+  accent-color: #0284c7;
+}
+
+html[data-theme="light"] .remote-desktop-tools-dots > span.is-cyan {
+  background: #0284c7;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-tools-dots > span.is-emerald {
+  background: #059669;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-tools-dots > span.is-amber {
+  background: #d97706;
+  box-shadow: none;
+}
+
+@media (max-width: 720px) {
+  html[data-theme="light"] .remote-desktop-toolbar-shell.is-tools-open .remote-desktop-toolbar-secondary {
+    background-color: rgba(255, 255, 255, 0.96);
+    background-image: var(--lg-surface-strong);
+    border-color: var(--light-border);
+    box-shadow: var(--lg-shadow);
+  }
+}
+
+html[data-theme="light"] .remote-desktop-readiness,
+html[data-theme="light"] .remote-desktop-readiness.is-compact {
+  background: #f8fafc;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-readiness-permissions > span {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-readiness-permissions i.is-ready {
+  color: #166534;
+}
+
+html[data-theme="light"] .remote-desktop-readiness-permissions i.is-required,
+html[data-theme="light"] .remote-desktop-readiness-error {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .remote-desktop-readiness-unsupported li {
+  background: #eef2f6;
+  border-color: var(--light-border);
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-connection-progress,
+html[data-theme="light"] .remote-desktop-clipboard-toast,
+html[data-theme="light"] .remote-desktop-media-recovery,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop, [data-native-platform="ios"]) .remote-desktop-media-recovery,
+html[data-theme="light"] .remote-desktop-touch-hint,
+html[data-theme="light"]:is(.native-ios-mac, .native-mac-desktop, [data-native-platform="ios"]) .remote-desktop-touch-hint,
+html[data-theme="light"] .remote-desktop-minimized-dock,
+html[data-theme="light"] .remote-desktop-minimize-ghost,
+html[data-theme="light"] .remote-desktop-quality-popover,
+html[data-theme="light"] .remote-desktop-resolution-menu,
+html[data-theme="light"] .remote-desktop-workspace-chrome-button,
+html[data-theme="light"] .remote-desktop-workspace-icon-button,
+html[data-theme="light"] .remote-desktop-wall-tile-retry {
+  background-color: rgba(255, 255, 255, 0.96);
+  background-image: var(--lg-surface-strong);
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--lg-shadow-sm);
+}
+
+html[data-theme="light"] .remote-desktop-quality-popover,
+html[data-theme="light"] .remote-desktop-resolution-menu,
+html[data-theme="light"] .remote-desktop-minimized-dock,
+html[data-theme="light"] .remote-desktop-minimize-ghost {
+  box-shadow: var(--lg-shadow);
+}
+
+html[data-theme="light"] .remote-desktop-connection-progress > strong,
+html[data-theme="light"] .remote-desktop-quality-popover-title {
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-connection-step-label,
+html[data-theme="light"] .remote-desktop-minimized-copy small,
+html[data-theme="light"] .remote-desktop-quality-mode,
+html[data-theme="light"] .remote-desktop-quality-mode-hint,
+html[data-theme="light"] .remote-desktop-quality-popover-note,
+html[data-theme="light"] .remote-desktop-workspace-tab {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .remote-desktop-connection-dot {
+  background: #e2e8f0;
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+html[data-theme="light"] .remote-desktop-connection-dots li.is-complete .remote-desktop-connection-dot {
+  background: #10b981;
+  border-color: #059669;
+}
+
+html[data-theme="light"] .remote-desktop-connection-dots li.is-current .remote-desktop-connection-dot {
+  background: #0284c7;
+  border-color: #0369a1;
+  box-shadow: 0 0 0 4px rgba(2, 132, 199, 0.14);
+}
+
+html[data-theme="light"] .remote-desktop-quality-custom,
+html[data-theme="light"] .remote-desktop-dpi-col,
+html[data-theme="light"] .remote-desktop-dpi-auto {
+  border-color: var(--light-border-soft);
+}
+
+html[data-theme="light"] .remote-desktop-quality-relay-cap,
+html[data-theme="light"] .remote-desktop-control-notice {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.36);
+  color: #92400e;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button {
+  background: transparent;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button:hover,
+html[data-theme="light"] .remote-desktop-resolution-menu button:focus-visible {
+  background: #eef2f6;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #075985;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu small {
+  color: var(--light-text-secondary);
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"] small {
+  color: #ffffff;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button[aria-checked="true"]:disabled small {
+  color: #075985;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-resolution-menu button:disabled:not([aria-checked="true"]) small {
+  color: #475569;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-clipboard-toast {
+  color: #0369a1;
+}
+
+/* Multi-host Workspace & Wall Light Apple Liquid Glass */
+html[data-theme="light"] .remote-desktop-workspace,
+html[data-theme="light"] .remote-desktop-wall,
+html[data-theme="light"] .remote-desktop-workspace-wall {
+  background: var(--light-canvas);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-wall-header,
+html[data-theme="light"] .remote-desktop-workspace-tabbar,
+html[data-theme="light"] .remote-desktop-workspace-mobile-selector {
+  background-color: rgba(246, 250, 255, 0.90);
+  background-image: var(--lg-surface-chrome);
+  border-bottom-color: rgba(15, 23, 42, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-host-tab {
+  background: rgba(255, 255, 255, 0.68);
+  border-color: rgba(15, 23, 42, 0.12);
+  color: var(--light-text-secondary);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-workspace-host-tab:hover {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(15, 23, 42, 0.22);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-host-tab.is-active {
+  background-color: #ffffff;
+  background-image: var(--lg-surface-active);
+  border-color: rgba(2, 132, 199, 0.36);
+  color: #075985;
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-host-tab.is-active::before {
+  background: #0284c7;
+}
+
+html[data-theme="light"] .remote-desktop-workspace-tab[aria-selected="true"] {
+  background: transparent;
+  color: #075985;
+}
+
+html[data-theme="light"] .remote-desktop-workspace-tab-close {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-host-tab.is-active .remote-desktop-workspace-tab-close {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add {
+  background: transparent;
+  border-color: transparent;
+  color: var(--light-text-secondary);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"],
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"]:disabled {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #075985;
+  box-shadow: none;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"] .remote-desktop-quality-mode-hint,
+html[data-theme="light"] .remote-desktop-quality-mode[aria-checked="true"]:disabled .remote-desktop-quality-mode-hint {
+  color: #075985;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-workspace-tab:hover,
+html[data-theme="light"] .remote-desktop-workspace-icon-button:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-chrome-button:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-tabbar > .remote-desktop-workspace-add:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-wall-retry-all > span,
+html[data-theme="light"] .remote-desktop-wall-context-menu button:focus-visible,
+html[data-theme="light"] .remote-desktop-quality-mode:hover {
+  background: #eef2f6;
+  background-image: none;
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-tab:hover {
+  background: transparent;
+}
+
+html[data-theme="light"] .remote-desktop-workspace-icon-button:disabled,
+html[data-theme="light"] .remote-desktop-workspace-chrome-button:disabled {
+  background: #f1f5f9;
+  background-image: none;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #475569;
+  opacity: 1;
+}
+
+html[data-theme="light"] .remote-desktop-wall-tile-retry:hover,
+html[data-theme="light"] .remote-desktop-wall-tile-retry:focus-visible {
+  background: #e0f2fe;
+  background-image: none;
+  border-color: rgba(2, 132, 199, 0.42);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-wall-add-slot {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(15, 23, 42, 0.22);
+  color: var(--light-text-secondary);
+  box-shadow: none;
+}
+
+html[data-theme="light"] .remote-desktop-wall-add-slot:hover,
+html[data-theme="light"] .remote-desktop-wall-add-slot:focus-visible {
+  background: #ffffff;
+  border-color: rgba(2, 132, 199, 0.48);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-wall-tile {
+  background: #ffffff;
+  border-color: var(--light-border);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .remote-desktop-wall-tile[data-health="failed"],
+html[data-theme="light"] .remote-desktop-wall-tile[data-health="stale"] {
+  border-color: #dc2626;
+}
+
+html[data-theme="light"] .remote-desktop-wall-tile-title {
+  background: rgba(255, 255, 255, 0.92);
+  border-bottom-color: var(--light-border-soft);
+  color: var(--light-text);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .remote-desktop-wall-state {
+  background-color: rgba(241, 245, 249, 0.92);
+  background-image: linear-gradient(180deg, rgba(248, 250, 252, 0.72), rgba(241, 245, 249, 0.94));
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-wall-state-copy {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: var(--light-text);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .remote-desktop-wall-picker,
+html[data-theme="light"] .remote-desktop-wall-context-menu {
+  background-color: rgba(255, 255, 255, 0.96);
+  background-image: var(--lg-surface-strong);
+  border-color: var(--light-border);
+  box-shadow: var(--lg-shadow);
+  color: var(--light-text);
+}
+
+html[data-theme="light"] .remote-desktop-wall-context-group {
+  border-block-color: var(--light-border-soft);
+}
+
+html[data-theme="light"] .remote-desktop-wall-context-group > span {
+  color: var(--light-text-muted);
+}
+
+html[data-theme="light"] .remote-desktop-workspace-icon-button.is-danger:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-chrome-button.is-danger:hover:not(:disabled),
+html[data-theme="light"] .remote-desktop-workspace-tab-close:hover,
+html[data-theme="light"] .remote-desktop-workspace-tab-close:focus-visible,
+html[data-theme="light"] .remote-desktop-wall-context-menu button.is-danger {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .remote-desktop-menubar-restore {
+  background: #ffffff;
+  border-color: var(--light-border);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .remote-desktop-menubar-restore:hover,
+html[data-theme="light"] .remote-desktop-menubar-restore:focus-visible {
+  background: #e0f2fe;
+}
+

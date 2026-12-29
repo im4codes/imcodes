@@ -1,0 +1,64 @@
+/* Inline error boundary fallback for a single timeline message or card */
+.chat-item-error-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  margin: 4px 0;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.34);
+  background: rgba(127, 29, 29, 0.16);
+  color: var(--light-danger, #fca5a5);
+  font-size: 12px;
+  line-height: 1.4;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.chat-item-error-fallback-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.chat-item-error-fallback-msg {
+  font-weight: 500;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-item-error-fallback-btn {
+  flex-shrink: 0;
+  padding: 2px 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text, #f1f5f9);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.chat-item-error-fallback-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.chat-item-error-fallback-btn.is-reload {
+  border-color: var(--chrome-accent, #0ea5e9);
+  font-weight: 600;
+}
+
+.chat-item-error-fallback-detail {
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--text-muted, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}

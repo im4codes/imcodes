@@ -48,6 +48,7 @@ import { domNodeToPlainText } from '../../src/util/dom-to-text.js';
 import { SUPPORTED_LOCALES } from '../../src/i18n/locales/index.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../../shared/chat-message-origin.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 let seq = 0;
 function makeUserEvent(payload: Record<string, unknown>, ts = 1_700_000_000_000): TimelineEvent {
@@ -301,7 +302,7 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
 
   it('keeps full-width/grid CSS rules safe for mobile/desktop widths, single-image/theme contracts intact, and defines i18n keys across all 7 locales', async () => {
     const cssPath = join(__dirname, '..', '..', 'src', 'styles.css');
-    const css = readFileSync(cssPath, 'utf8');
+    const css = readStylesheetWithImports(cssPath);
 
     // Multi-image user bubbles expand full width instead of wasted fit-content
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user:has\(\.chat-user-message-fold\.has-multi-images\)\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*100%;/);
@@ -340,8 +341,8 @@ describe('ChatView — multi-image user bubble collapse & expand', () => {
     if (!existsSync(chromium.executablePath())) return;
 
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
-    const lightCss = readFileSync(join(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(join(WEB_ROOT, 'src/styles-light.css'));
     const portraitSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="180" height="360"><rect width="180" height="360" fill="#1e293b"/></svg>')}`;
     const landscapeSrc = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="220"><rect width="400" height="220" fill="#0f172a"/></svg>')}`;
 

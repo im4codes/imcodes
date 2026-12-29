@@ -39,6 +39,9 @@ bin/* text eol=lf
 *.bat text eol=crlf
 *.vbs text eol=crlf
 *.ps1 text eol=crlf
+# Embedded verbatim via include_str!() into Rust and Base64-sent as raw LF bytes;
+# override *.ps1 CRLF so clean git checkouts preserve exact baseline bytes.
+crates/imcodes-edge/src/computer_use/windows_sendinput_script.ps1 text eol=lf
 
 # ── Native sources and their spec fixtures: LF everywhere ──
 #

@@ -1,0 +1,27 @@
+/* Global inline voice dictation button — light theme overrides */
+
+html[data-theme="light"] .global-inline-voice-btn {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #475569;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .global-inline-voice-btn:hover {
+  border-color: rgba(2, 132, 199, 0.55);
+  color: #0369a1;
+  background: #e0f2fe;
+}
+
+html[data-theme="light"] .global-inline-voice-btn.is-listening {
+  border-color: #0284c7;
+  color: #0369a1;
+  background: #e0f2fe;
+}
+
+html[data-theme="light"] .global-inline-voice-toast {
+  background: #ffffff;
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #991b1b;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+}

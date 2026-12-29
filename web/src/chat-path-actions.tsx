@@ -1,16 +1,10 @@
-import { createContext, Fragment, h, type ComponentChildren } from 'preact';
-import { useContext, useEffect, useRef, useState } from 'preact/hooks';
+import { createContext, h, type ComponentChildren } from 'preact';
+import { useContext, useEffect } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import {
-  DELIVERABLE_ITEM_KINDS,
-  deliverableItemIdentityKey,
-} from '@shared/deliverables.js';
 import { ChatMachinePresenceContext } from './chat-machine-presence.js';
 import { resolveMachineReferenceMachine } from './remote-desktop-open.js';
 import { canOpenMachineTerminal } from './controlled-node-terminal.js';
 import { canOpenRemoteDesktopMachine } from './remote-desktop-profile.js';
-import { copyToClipboard } from './util/clipboard.js';
-import { isHtmlPreviewPath } from '@shared/html-preview.js';
 import {
   chatPathHasFileExtension,
   findNonLocalReferenceRanges,
@@ -19,7 +13,7 @@ import {
   isLikelyDomainPath,
   isLocalChatPath,
 } from '@shared/chat-local-path.js';
-import { FileTypeIcon } from './components/FileTypeIcon.js';
+import { formatCloudDocCitation } from '@shared/cloud-docs.js';
 import {
   splitPlainTextByCloudDocIds,
   splitTextByCloudDocQuoteTags,
@@ -49,431 +43,57 @@ import {
 import { dispatchOpenQuickCollabManager } from './hooks/useQuickCollabAgents.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { splitTextByHttpUrls } from './link-detection.js';
-import { formatCopyReference } from './util/dom-to-text.js';
-import {
-  ChatLocalImagePreview,
-  type ChatLocalImagePreviewLoader,
-} from './components/ChatLocalImagePreview.js';
 import {
   ChatLoopbackLink,
   type ChatLocalWebPreviewOpenHandler,
 } from './components/ChatLoopbackLink.js';
+import {
+  ChatDeliverableBookmarkContext,
+  ChatFileCapsule,
+  ChatInlineRefTrailingActions,
+  CloudDocSaveBookmarkButton,
+  canRenderHtmlPreviewAction,
+  chatPathBasename,
+  isImagePreviewPath,
+  useCopiedFlag,
+  type ChatDeliverableBookmarkContextValue,
+  type ChatDeliverableBookmarkTarget,
+  type ChatInlineRefActionLabels,
+  type ChatPathActionHandlers,
+  type ChatPathActionLabels,
+  type ChatPathActionOptions,
+  type ChatPathDownloadHandler,
+} from './components/ChatFileCapsule.js';
 
-export type ChatPathDownloadHandler = (path: string) => void | string | Promise<void | string>;
-
-export interface ChatDeliverableBookmarkTarget {
-  kind: typeof DELIVERABLE_ITEM_KINDS.LOCAL_FILE | typeof DELIVERABLE_ITEM_KINDS.LOCAL_DIR | typeof DELIVERABLE_ITEM_KINDS.CLOUD_DOC | 'local_auto';
-  name: string;
-  targetPath?: string;
-  cloudDocId?: string;
-}
-
-export interface ChatDeliverableBookmarkContextValue {
-  serverId?: string | null;
-  savedItemKeys?: ReadonlySet<string>;
-  savedLocalPaths?: ReadonlySet<string>;
-  resolvePath?: (path: string) => string;
-  saveLabel: string;
-  savedLabel: string;
-  onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) => void | Promise<unknown>;
-}
-
-export const ChatDeliverableBookmarkContext = createContext<ChatDeliverableBookmarkContextValue | null>(null);
-
-function DeliverableSaveButton({
-  target,
-  saved,
-  saveLabel,
-  savedLabel,
-  onSave,
-}: {
-  target: ChatDeliverableBookmarkTarget;
-  saved: boolean;
-  saveLabel: string;
-  savedLabel: string;
-  onSave: (target: ChatDeliverableBookmarkTarget) => void | Promise<unknown>;
-}) {
-  const [busy, setBusy] = useState(false);
-  const title = saved ? savedLabel : saveLabel;
-  return (
-    <button
-      type="button"
-      class={`chat-dl-btn chat-deliverable-save-btn${saved ? ' is-saved' : ''}${busy ? ' is-busy' : ''}`}
-      data-testid="chat-save-deliverable-btn"
-      data-copy-ignore="true"
-      title={title}
-      aria-label={title}
-      aria-pressed={saved}
-      disabled={busy}
-      onClick={(e: Event) => {
-        e.stopPropagation();
-        if (busy) return;
-        setBusy(true);
-        void Promise.resolve(onSave(target)).finally(() => setBusy(false));
-      }}
-    >
-      {busy ? '…' : saved ? '★' : '☆'}
-    </button>
-  );
-}
-
-function CloudDocSaveBookmarkButton({ docId, name }: { docId: string; name: string }) {
-  const ctx = useContext(ChatDeliverableBookmarkContext);
-  if (!ctx) return null;
-  const key = deliverableItemIdentityKey({
-    kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
-    cloudDocId: docId,
-  });
-  const saved = Boolean(ctx.savedItemKeys?.has(key));
-  return (
-    <DeliverableSaveButton
-      target={{
-        kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC,
-        cloudDocId: docId,
-        name,
-      }}
-      saved={saved}
-      saveLabel={ctx.saveLabel}
-      savedLabel={ctx.savedLabel}
-      onSave={ctx.onSaveDeliverable}
-    />
-  );
-}
-
-export interface ChatPathActionLabels {
-  download: string;
-  htmlPreview: string;
-}
-
-export interface ChatPathActionHandlers {
-  onPathClick?: (path: string) => void;
-  onDownload?: ChatPathDownloadHandler;
-  onHtmlPreview?: (path: string) => void;
-  onImagePreview?: ChatLocalImagePreviewLoader;
-}
-
-export interface ChatPathActionOptions {
-  key?: string | number;
-  path: string;
-  children?: ComponentChildren;
-  content?: ComponentChildren;
-  copyLabel?: string;
-  asCode?: boolean;
-  code?: boolean;
-  pathClass?: string;
-  compactPathBadge?: boolean;
-  badgePrefix?: string;
-  hideInlineImagePreview?: boolean;
-  labels?: ChatPathActionLabels;
-  handlers?: ChatPathActionHandlers;
-  onPathClick?: (path: string) => void;
-  onDownload?: ChatPathDownloadHandler;
-  onHtmlPreview?: (path: string) => void;
-  onImagePreview?: ChatLocalImagePreviewLoader;
-  downloadLabel?: string;
-  htmlPreviewLabel?: string;
-}
-
-export function chatPathBasename(path: string): string {
-  return path.split(/[/\\]/).filter(Boolean).pop() || path;
-}
-
-const IMAGE_PREVIEW_EXTENSIONS = new Set([
-  'apng',
-  'avif',
-  'bmp',
-  'gif',
-  'ico',
-  'jpg',
-  'jpeg',
-  'png',
-  'svg',
-  'webp',
-]);
-
-export { chatPathHasFileExtension, findNonLocalReferenceRanges, hasExplicitLocalPathPrefix, isKnownBareFilename, isLikelyDomainPath, isLocalChatPath };
-
-export function isImagePreviewPath(path: string): boolean {
-  const basename = path.split(/[/\\]/).pop() ?? '';
-  const match = /\.([a-z0-9]{1,10})(?:[?#].*)?$/i.exec(basename);
-  return !!match && IMAGE_PREVIEW_EXTENSIONS.has(match[1].toLowerCase());
-}
-
-export function canRenderHtmlPreviewAction(
-  path: string,
-  handlers: ChatPathActionHandlers,
-): boolean {
-  return !!handlers.onPathClick && !!handlers.onHtmlPreview && isLocalChatPath(path) && isHtmlPreviewPath(path);
-}
-
-function ChatPathActions({
-  path,
-  children,
-  content,
-  copyLabel,
-  asCode = false,
-  code,
-  pathClass,
-  compactPathBadge = false,
-  badgePrefix,
-  hideInlineImagePreview = false,
-  labels,
-  handlers,
-  onPathClick,
-  onDownload,
-  onHtmlPreview,
-  onImagePreview,
-  downloadLabel,
-  htmlPreviewLabel,
-}: ChatPathActionOptions): h.JSX.Element {
-  const [downloadState, setDownloadState] = useState<'idle' | 'busy' | 'error'>('idle');
-  const [downloadError, setDownloadError] = useState('');
-  const [downloadResult, setDownloadResult] = useState('');
-  const deliverableCtx = useContext(ChatDeliverableBookmarkContext);
-  const resolvedHandlers = handlers ?? { onPathClick, onDownload, onHtmlPreview, onImagePreview };
-  const resolvedLabels = labels ?? {
-    download: downloadLabel ?? '',
-    htmlPreview: htmlPreviewLabel ?? '',
-  };
-  const nodeContent = children ?? content ?? (compactPathBadge ? chatPathBasename(path) : path);
-  const label = copyLabel ?? (typeof nodeContent === 'string' && !compactPathBadge ? nodeContent : undefined);
-  const copyText = badgePrefix ? `${badgePrefix}:(${path})` : formatCopyReference(path, label);
-  const shouldRenderCode = asCode || code;
-  const resolvedPathClass = pathClass ?? (shouldRenderCode ? 'chat-inline-code chat-path-link' : 'chat-path-link');
-  const useBadgeContentGroup = Boolean(compactPathBadge && badgePrefix);
-  const pathCopyProps = useBadgeContentGroup ? {} : { 'data-copy-text': copyText };
-  const pathLabel = resolvedHandlers.onPathClick
-    ? shouldRenderCode
-      ? <code class={resolvedPathClass} {...pathCopyProps} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</code>
-      : <span class={resolvedPathClass} {...pathCopyProps} onClick={() => resolvedHandlers.onPathClick?.(path)} title={path}>{nodeContent}</span>
-    : shouldRenderCode
-      ? <code class={resolvedPathClass} {...pathCopyProps} title={path}>{nodeContent}</code>
-      : <span class={resolvedPathClass} {...pathCopyProps} title={path}>{nodeContent}</span>;
-  const showDownload = !!resolvedHandlers.onDownload && chatPathHasFileExtension(path);
-  const showHtmlPreview = canRenderHtmlPreviewAction(path, resolvedHandlers);
-  const showImagePreview = !hideInlineImagePreview && !!resolvedHandlers.onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
-  const downloadTitle = downloadState === 'error' && downloadError
-    ? downloadError
-    : downloadResult || resolvedLabels.download;
-  const actionsClass = compactPathBadge ? 'chat-path-actions chat-path-actions-badge' : 'chat-path-actions';
-
-  return (
-    <>
-      <span class={actionsClass}>
-        {useBadgeContentGroup ? (
-          <span class="chat-path-badge-content" data-copy-text={copyText}>
-            {!hideInlineImagePreview && (
-              <span class="chat-path-badge-icon" data-copy-ignore="true" aria-hidden="true">
-                <FileTypeIcon name={chatPathBasename(path)} isDir={false} />
-              </span>
-            )}
-            <span class="chat-path-badge-index">{badgePrefix}</span>
-            {pathLabel}
-          </span>
-        ) : pathLabel}
-        {showDownload && (
-          <button
-            type="button"
-            class={`chat-dl-btn${downloadState === 'busy' ? ' is-busy' : ''}${downloadState === 'error' ? ' is-error' : ''}`}
-            data-copy-ignore="true"
-            title={downloadTitle}
-            aria-label={downloadTitle}
-            aria-busy={downloadState === 'busy'}
-            disabled={downloadState === 'busy'}
-            onClick={async (e: Event) => {
-              e.stopPropagation();
-              if (!resolvedHandlers.onDownload) return;
-              setDownloadState('busy');
-              setDownloadError('');
-              setDownloadResult('');
-              try {
-                const result = await resolvedHandlers.onDownload(path);
-                if (typeof result === 'string') setDownloadResult(result);
-                setDownloadState('idle');
-              } catch (err) {
-                const message = err instanceof Error ? err.message : String(err);
-                setDownloadError(message || resolvedLabels.download);
-                setDownloadState('error');
-              }
-            }}
-          >
-            {downloadState === 'busy' ? '…' : downloadState === 'error' ? '!' : '⬇'}
-          </button>
-        )}
-        {showHtmlPreview && (
-          <button
-            type="button"
-            class="chat-dl-btn chat-html-preview-btn"
-            data-copy-ignore="true"
-            title={resolvedLabels.htmlPreview}
-            aria-label={resolvedLabels.htmlPreview}
-            onClick={(e: Event) => {
-              e.stopPropagation();
-              resolvedHandlers.onHtmlPreview?.(path);
-            }}
-          >
-            👁
-          </button>
-        )}
-        {deliverableCtx && isLocalChatPath(path) && (() => {
-          const resolvedPath = (deliverableCtx.resolvePath ? deliverableCtx.resolvePath(path) : path).trim();
-          const localPathKey = `${deliverableCtx.serverId ?? ''}\0${resolvedPath}`;
-          const saved = deliverableCtx.savedLocalPaths
-            ? deliverableCtx.savedLocalPaths.has(localPathKey)
-            : Boolean(
-              deliverableCtx.savedItemKeys?.has(deliverableItemIdentityKey({
-                kind: DELIVERABLE_ITEM_KINDS.LOCAL_FILE,
-                serverId: deliverableCtx.serverId ?? undefined,
-                targetPath: resolvedPath,
-              }))
-              || deliverableCtx.savedItemKeys?.has(deliverableItemIdentityKey({
-                kind: DELIVERABLE_ITEM_KINDS.LOCAL_DIR,
-                serverId: deliverableCtx.serverId ?? undefined,
-                targetPath: resolvedPath,
-              })),
-            );
-          return (
-            <DeliverableSaveButton
-              target={{
-                kind: 'local_auto',
-                name: chatPathBasename(path),
-                targetPath: path,
-              }}
-              saved={saved}
-              saveLabel={deliverableCtx.saveLabel}
-              savedLabel={deliverableCtx.savedLabel}
-              onSave={deliverableCtx.onSaveDeliverable}
-            />
-          );
-        })()}
-      </span>
-      {showImagePreview && resolvedHandlers.onImagePreview && (
-        <ChatLocalImagePreview
-          path={path}
-          loadImagePreview={resolvedHandlers.onImagePreview}
-          onDownload={resolvedHandlers.onDownload
-            ? async (downloadPath) => { await resolvedHandlers.onDownload?.(downloadPath); }
-            : undefined}
-        />
-      )}
-    </>
-  );
-}
+export {
+  ChatDeliverableBookmarkContext,
+  canRenderHtmlPreviewAction,
+  chatPathBasename,
+  chatPathHasFileExtension,
+  findNonLocalReferenceRanges,
+  hasExplicitLocalPathPrefix,
+  isImagePreviewPath,
+  isKnownBareFilename,
+  isLikelyDomainPath,
+  isLocalChatPath,
+  type ChatDeliverableBookmarkContextValue,
+  type ChatDeliverableBookmarkTarget,
+  type ChatPathActionHandlers,
+  type ChatPathActionLabels,
+  type ChatPathActionOptions,
+  type ChatPathDownloadHandler,
+};
 
 export function renderChatPathActions(options: ChatPathActionOptions): h.JSX.Element {
   const { key, ...rest } = options;
-  return <ChatPathActions key={key} {...rest} />;
-}
-
-function useCopiedFlag(timeoutMs = 2000): [boolean, (text: string, e: Event) => void] {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | null>(null);
-  useEffect(() => () => {
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-  }, []);
-  const handleCopy = (text: string, e: Event) => {
-    e.stopPropagation();
-    copyToClipboard(text, () => {
-      setCopied(true);
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => {
-        timerRef.current = null;
-        setCopied(false);
-      }, timeoutMs);
-    });
-  };
-  return [copied, handleCopy];
-}
-
-interface ChatInlineRefTrailingActionsProps {
-  copyText: string;
-  onQuote?: (text: string) => void;
-  labels?: ChatRemoteDesktopActionLabels;
-  copyTestId: string;
-  quoteTestId: string;
-  leadingAction?: ComponentChildren;
-  copied?: boolean;
-  onCopy?: (e: Event) => void;
-}
-
-function ChatInlineRefTrailingActions({
-  copyText,
-  onQuote,
-  labels,
-  copyTestId,
-  quoteTestId,
-  leadingAction,
-  copied: externalCopied,
-  onCopy: externalOnCopy,
-}: ChatInlineRefTrailingActionsProps): h.JSX.Element {
-  const { t } = useTranslation();
-  const [localCopied, triggerLocalCopy] = useCopiedFlag();
-  const copied = externalCopied ?? localCopied;
-  const copyLabel = labels?.copy ?? t('common.copy');
-  const copiedLabel = labels?.copied ?? t('common.copied');
-  const quoteLabel = labels?.quote ?? t('common.quote');
-
-  const handleCopy = (e: Event) => {
-    if (externalOnCopy) {
-      externalOnCopy(e);
-      return;
-    }
-    triggerLocalCopy(copyText, e);
-  };
-
-  const handleQuote = (e: Event) => {
-    if (!onQuote) return;
-    e.stopPropagation();
-    onQuote(copyText);
-  };
-
-  return (
-    <span class="chat-remote-desktop-actions" data-copy-ignore="true">
-      {leadingAction}
-      <button
-        type="button"
-        class={`chat-remote-desktop-action-btn is-copy${copied ? ' is-copied' : ''}`}
-        data-testid={copyTestId}
-        data-copy-ignore="true"
-        title={copied ? copiedLabel : copyLabel}
-        aria-label={copied ? copiedLabel : copyLabel}
-        onClick={handleCopy}
-      >
-        {copied ? (
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="20 6 9 17 4 12" />
-          </svg>
-        ) : (
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="9" y="9" width="11" height="11" rx="2" ry="2" />
-            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-          </svg>
-        )}
-      </button>
-      {onQuote && (
-        <button
-          type="button"
-          class="chat-remote-desktop-action-btn is-quote"
-          data-testid={quoteTestId}
-          data-copy-ignore="true"
-          title={quoteLabel}
-          aria-label={quoteLabel}
-          onClick={handleQuote}
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z" />
-            <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z" />
-          </svg>
-        </button>
-      )}
-    </span>
-  );
+  return <ChatFileCapsule key={key} {...rest} />;
 }
 
 export interface ChatCloudDocActionOptions {
   key?: string | number;
   docId: string;
   content: ComponentChildren;
+  copyLabel?: string;
   kind?: CloudDocTextSegment['kind'];
   code?: boolean;
   onCloudDocClick?: (docId: string) => void;
@@ -486,125 +106,70 @@ export function renderCloudDocAction({
   key,
   docId,
   content,
+  copyLabel,
   kind = 'id',
   code = false,
   onCloudDocClick,
   onQuote,
   labels,
 }: ChatCloudDocActionOptions): h.JSX.Element {
-  const labelText = typeof content === 'string' ? content : docId;
-  const title = kind === 'quote'
-    ? `[CloudDoc: ${labelText} | id=${docId}]`
-    : docId;
+  const labelText = copyLabel?.trim() || (typeof content === 'string' ? content.trim() : '');
+  const copyText = formatCloudDocCitation(labelText || docId, docId);
+  const title = copyText;
   const handleActivate = (e: Event) => {
     if (!onCloudDocClick) return;
     e.stopPropagation();
     onCloudDocClick(docId);
   };
-  const handleKeyDown = (e: KeyboardEvent) => {
-    if (!onCloudDocClick) return;
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      e.stopPropagation();
-      onCloudDocClick(docId);
-    }
-  };
-
-  if (kind === 'quote') {
-    return (
-      <span key={key} class="chat-remote-desktop-actions-wrap">
-        <button
-          type="button"
-          class="chat-cloud-doc-chip"
-          data-testid="chat-cloud-doc-link"
-          data-cloud-doc-id={docId}
-          data-cloud-doc-kind={kind}
-          data-copy-text={title}
-          title={title}
-          aria-label={title}
-          disabled={!onCloudDocClick}
-          onClick={handleActivate}
-        >
-          <svg class="chat-cloud-doc-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path
-              d="M5.5 3.5h7.25L16.5 7.25V19a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 19V5a1.5 1.5 0 0 1 1.5-1.5Z"
-              stroke="currentColor"
-              stroke-width="1.8"
-              stroke-linejoin="round"
-            />
-            <path d="M12.5 3.75v3.5h3.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-            <path
-              d="M15.7 9.8h4.2a2.1 2.1 0 0 0 .25-4.18 2.85 2.85 0 0 0-5.4-.52A2.35 2.35 0 0 0 15.7 9.8Z"
-              fill="#38bdf8"
-              stroke="#0f172a"
-              stroke-width="1.2"
-              stroke-linejoin="round"
-            />
-          </svg>
-          <span class="chat-cloud-doc-label">{content}</span>
-        </button>
-        <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
-        <ChatInlineRefTrailingActions
-          copyText={title}
-          onQuote={onQuote}
-          labels={labels}
-          copyTestId="chat-cloud-doc-copy-btn"
-          quoteTestId="chat-cloud-doc-quote-btn"
-        />
-      </span>
-    );
-  }
-
-  const className = code
-    ? `chat-inline-code chat-cloud-doc-link${onCloudDocClick ? ' is-clickable' : ''}`
-    : `chat-cloud-doc-link${onCloudDocClick ? ' is-clickable' : ''}`;
-
-  if (code) {
-    return (
-      <Fragment key={key}>
-        <code
-          role={onCloudDocClick ? 'button' : undefined}
-          tabIndex={onCloudDocClick ? 0 : undefined}
-          class={className}
-          data-testid="chat-cloud-doc-link"
-          data-cloud-doc-id={docId}
-          data-cloud-doc-kind={kind}
-          title={title}
-          onClick={handleActivate}
-          onKeyDown={handleKeyDown}
-        >
-          {content}
-        </code>
-        <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
-      </Fragment>
-    );
-  }
+  const chipClass = kind === 'quote'
+    ? 'chat-cloud-doc-chip'
+    : `chat-cloud-doc-link${onCloudDocClick ? ' is-clickable' : ''}${code ? ' chat-inline-code' : ''}`;
 
   return (
-    <Fragment key={key}>
-      <span
-        role={onCloudDocClick ? 'button' : undefined}
-        tabIndex={onCloudDocClick ? 0 : undefined}
-        class={className}
+    <span key={key} class="chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-cloud-doc">
+      <button
+        type="button"
+        class={chipClass}
         data-testid="chat-cloud-doc-link"
         data-cloud-doc-id={docId}
         data-cloud-doc-kind={kind}
+        data-copy-text={title}
         title={title}
+        aria-label={title}
+        disabled={!onCloudDocClick}
         onClick={handleActivate}
-        onKeyDown={handleKeyDown}
       >
-        {content}
-      </span>
-      <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
-    </Fragment>
+        <svg class="chat-cloud-doc-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M5.5 3.5h7.25L16.5 7.25V19a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 19V5a1.5 1.5 0 0 1 1.5-1.5Z"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linejoin="round"
+          />
+          <path d="M12.5 3.75v3.5h3.5" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+          <path
+            d="M15.7 9.8h4.2a2.1 2.1 0 0 0 .25-4.18 2.85 2.85 0 0 0-5.4-.52A2.35 2.35 0 0 0 15.7 9.8Z"
+            fill="#38bdf8"
+            stroke="#0f172a"
+            stroke-width="1.2"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span class="chat-cloud-doc-label">{content}</span>
+      </button>
+      <CloudDocSaveBookmarkButton docId={docId} name={labelText || docId} />
+      <ChatInlineRefTrailingActions
+        copyText={copyText}
+        onQuote={onQuote}
+        labels={labels}
+        copyTestId="chat-cloud-doc-copy-btn"
+        quoteTestId="chat-cloud-doc-quote-btn"
+      />
+    </span>
   );
 }
 
-export interface ChatRemoteDesktopActionLabels {
-  copy?: string;
-  copied?: string;
-  quote?: string;
-}
+export type ChatRemoteDesktopActionLabels = ChatInlineRefActionLabels;
 
 export interface ChatRemoteDesktopActionOptions {
   key?: string | number;
@@ -640,7 +205,7 @@ function ChatRemoteDesktopActions({
   };
 
   return (
-    <span class="chat-remote-desktop-actions-wrap">
+    <span class={`chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-remote-desktop is-${presence}`}>
       <button
         type="button"
         class={`chat-remote-desktop-chip is-${presence}`}
@@ -718,11 +283,7 @@ export function SkillSparkIcon({ class: className }: { class?: string }): h.JSX.
   );
 }
 
-export interface ChatSkillActionLabels {
-  copy?: string;
-  copied?: string;
-  quote?: string;
-}
+export type ChatSkillActionLabels = ChatInlineRefActionLabels;
 
 export interface ChatAgentSkillActionOptions {
   key?: string | number;
@@ -750,7 +311,7 @@ function ChatAgentSkillChip({
   const handleCopy = (e: Event) => triggerCopy(rawMarker, e);
 
   return (
-    <span class="chat-remote-desktop-actions-wrap">
+    <span class="chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-skill">
       <button
         type="button"
         class={`chat-skill-chip${copied ? ' is-copied' : ''}`}
@@ -834,7 +395,7 @@ function ChatServerRefChip({
   const handleCopy = (e: Event) => triggerCopy(rawMarker, e);
 
   return (
-    <span class="chat-remote-desktop-actions-wrap">
+    <span class="chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-server">
       <button
         type="button"
         class={`chat-server-ref-chip${copied ? ' is-copied' : ''}`}
@@ -913,7 +474,7 @@ function ChatAliasRefChip({
   const handleCopy = (e: Event) => triggerCopy(rawMarker, e);
 
   return (
-    <span class="chat-remote-desktop-actions-wrap">
+    <span class="chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-alias">
       <button
         type="button"
         class={`chat-alias-ref-chip${copied ? ' is-copied' : ''}`}
@@ -1009,7 +570,7 @@ function ChatQuickCollabRefChip({
       : `${displayAlias} (${serverId}/${sessionKey})`;
 
   return (
-    <span class="chat-remote-desktop-actions-wrap">
+    <span class={`chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-quick-collab${isAllCapsule ? ' is-all' : ''}`}>
       <button
         type="button"
         class={`chat-quick-collab-chip${isAllCapsule ? ' is-all' : ''}`}
@@ -1048,15 +609,13 @@ function ChatQuickCollabRefChip({
         <AtSignIcon class="chat-quick-collab-chip-icon" />
         <span class="chat-quick-collab-chip-label">{displayAlias}</span>
       </button>
-      {onQuote && (
-        <ChatInlineRefTrailingActions
-          copyText={rawMarker}
-          onQuote={onQuote}
-          labels={labels}
-          copyTestId="chat-quick-collab-copy-btn"
-          quoteTestId="chat-quick-collab-quote-btn"
-        />
-      )}
+      <ChatInlineRefTrailingActions
+        copyText={rawMarker}
+        onQuote={onQuote}
+        labels={labels}
+        copyTestId="chat-quick-collab-copy-btn"
+        quoteTestId="chat-quick-collab-quote-btn"
+      />
     </span>
   );
 }
@@ -1277,6 +836,8 @@ export function splitTextWithCloudDocsAndUrls(
                     content: idSeg.label ?? idSeg.value,
                     kind: idSeg.kind ?? 'id',
                     onCloudDocClick: options.onCloudDocClick,
+                    onQuote: options.onRemoteDesktopQuote,
+                    labels: actionLabels,
                   }));
                 } else {
                   parts.push(...options.renderPlainText(idSeg.value, segBase));

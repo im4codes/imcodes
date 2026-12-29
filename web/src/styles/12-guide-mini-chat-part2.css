@@ -1,0 +1,1207 @@
+/* ── Cloud Docs & Recent Documents Panel ──────────────────────────────────── */
+.cloud-docs-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+  background: var(--nd-bg, #080b10);
+  color: #e2e8f0;
+  font-size: 13px;
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
+}
+
+.cloud-docs-standalone-root,
+.cloud-docs-standalone-root body,
+.cloud-docs-standalone-root #app {
+  width: var(--imcodes-ui-vw, 100vw);
+  height: var(--imcodes-ui-dvh);
+  margin: 0;
+  overflow: hidden;
+  background: #080b10;
+}
+
+.cloud-docs-panel.is-standalone {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+}
+
+.cloud-docs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.02));
+}
+
+.cloud-docs-header-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cloud-docs-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 8px;
+  border-radius: 9px;
+  background: rgba(59, 130, 246, 0.14);
+  color: #60a5fa;
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  flex-shrink: 0;
+}
+
+.cloud-docs-brand-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f8fafc;
+  letter-spacing: -0.01em;
+  margin-right: 4px;
+}
+
+.cloud-docs-account-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.cloud-docs-account-pill {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.cloud-docs-account-pill:hover {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cloud-docs-account-pill.is-active {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.15);
+  border: 1px solid rgba(255, 255, 255, 0.20);
+}
+
+.cloud-docs-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.cloud-docs-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.cloud-docs-tab:hover {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.cloud-docs-tab.is-active {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.20);
+  color: #f8fafc;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.cloud-docs-tab-count {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.10);
+  color: #cbd5e1;
+}
+
+.cloud-docs-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 260px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.cloud-docs-search-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  min-width: 160px;
+  flex: 0 1 230px;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
+}
+
+.cloud-docs-search-pill:focus-within {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+.cloud-docs-search-icon {
+  display: inline-flex;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.cloud-docs-search {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: #f1f5f9;
+  font-size: 12.5px;
+}
+
+.cloud-docs-search::placeholder {
+  color: #64748b;
+}
+
+.cloud-docs-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 999px;
+}
+
+.cloud-docs-search-clear:hover {
+  color: #e2e8f0;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.cloud-docs-tab-label-compact,
+.cloud-docs-search-toggle,
+.cloud-docs-search-collapse {
+  display: none;
+}
+
+.cloud-docs-select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.055);
+  color: #f1f5f9;
+  font-size: 12px;
+  outline: none;
+  cursor: pointer;
+}
+
+.cloud-docs-select:focus {
+  border-color: var(--chrome-accent);
+}
+
+.cloud-docs-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.cloud-docs-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.cloud-docs-icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.10);
+  color: #f8fafc;
+}
+
+.cloud-docs-icon-btn.is-active {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.cloud-docs-icon-btn.is-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+.cloud-docs-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.cloud-docs-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  font-size: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.cloud-docs-banner.is-error {
+  background: rgba(127, 29, 29, 0.35);
+  color: #fecaca;
+}
+
+.cloud-docs-banner.is-warn,
+.cloud-docs-banner.is-warning {
+  background: rgba(120, 53, 15, 0.35);
+  color: #fde68a;
+}
+
+.cloud-docs-banner.is-info {
+  background: rgba(30, 58, 138, 0.38);
+  color: #bfdbfe;
+}
+
+.cloud-docs-link-btn {
+  border: none;
+  background: transparent;
+  color: #60a5fa;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.cloud-docs-link-btn:hover {
+  background: rgba(59, 130, 246, 0.14);
+  text-decoration: underline;
+}
+
+.cloud-docs-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  position: relative;
+}
+
+.cloud-docs-body.is-drag-over {
+  outline: 2px dashed #3b82f6;
+  outline-offset: -6px;
+  background: rgba(30, 58, 138, 0.14);
+}
+
+.cloud-docs-drop-overlay {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  border: 1px dashed rgba(255, 255, 255, 0.36);
+  background: rgba(20, 24, 31, 0.94);
+  color: #f1f5f9;
+  font-weight: 500;
+}
+
+.cloud-docs-gallery-section {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-docs-gallery-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cloud-docs-gallery-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #94a3b8;
+  letter-spacing: 0.02em;
+}
+
+.cloud-docs-gallery-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cloud-docs-gallery-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cloud-docs-template-card {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  min-width: 0;
+  width: auto;
+  max-width: 100%;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f1f5f9;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 120ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.cloud-docs-template-card:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  transform: translateY(-1px);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.cloud-docs-template-card.is-md:hover:not(:disabled) {
+  border-color: #2dd4bf;
+}
+
+.cloud-docs-template-card.is-docx:hover:not(:disabled) {
+  border-color: #60a5fa;
+}
+
+.cloud-docs-template-card.is-xlsx:hover:not(:disabled) {
+  border-color: #34d399;
+}
+
+.cloud-docs-template-card.is-pptx:hover:not(:disabled) {
+  border-color: #fbbf24;
+}
+
+.cloud-docs-template-card:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.cloud-docs-template-plus {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  color: #93c5fd;
+}
+
+.cloud-docs-template-ext {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.cloud-docs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cloud-docs-breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cloud-docs-crumb {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.cloud-docs-crumb:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #f8fafc;
+}
+
+.cloud-docs-crumb.is-current {
+  color: #f8fafc;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.cloud-docs-crumb-sep {
+  color: #475569;
+  font-size: 12px;
+}
+
+.cloud-docs-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+}
+
+.cloud-docs-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.055);
+  color: #f1f5f9;
+  font-size: 12.5px;
+  outline: none;
+  min-width: 140px;
+}
+
+.cloud-docs-input:focus {
+  border-color: var(--chrome-accent);
+}
+
+.cloud-docs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.cloud-docs-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.cloud-docs-btn.is-primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.cloud-docs-btn.is-primary:hover:not(:disabled) {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+}
+
+.cloud-docs-btn.is-danger {
+  background: rgba(185, 28, 28, 0.25);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.cloud-docs-btn.is-danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.4);
+  color: #ffffff;
+}
+
+.cloud-docs-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cloud-docs-loading {
+  padding: 28px 16px;
+  text-align: center;
+  color: #94a3b8;
+}
+
+.cloud-docs-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 36px 16px;
+  text-align: center;
+  color: #94a3b8;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.cloud-docs-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: rgba(59, 130, 246, 0.12);
+  color: #60a5fa;
+}
+
+.cloud-docs-panel {
+  --cloud-docs-list-cols: minmax(0, 1.85fr) minmax(0, 1.15fr) minmax(90px, 0.75fr) 104px;
+}
+
+.cloud-docs-list-head {
+  display: grid;
+  grid-template-columns: var(--cloud-docs-list-cols);
+  align-items: center;
+  gap: 12px;
+  padding: 2px 12px 7px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  box-sizing: border-box;
+}
+
+.cloud-docs-list-head > span {
+  min-width: 0;
+}
+
+.cloud-docs-list-head > span:last-child {
+  text-align: right;
+}
+
+.cloud-docs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cloud-docs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloud-docs-row {
+  display: grid;
+  grid-template-columns: var(--cloud-docs-list-cols);
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.045);
+  position: relative;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.cloud-docs-row:hover {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.cloud-docs-row.is-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  padding: 12px;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.cloud-docs-row.is-inaccessible {
+  opacity: 0.72;
+}
+
+.cloud-docs-row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+}
+
+.cloud-docs-row-main:disabled {
+  cursor: not-allowed;
+}
+
+.cloud-docs-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.08);
+  flex-shrink: 0;
+}
+
+.cloud-docs-row-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  gap: 3px;
+  flex: 1 1 auto;
+}
+
+.cloud-docs-row-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: #f1f5f9;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-docs-row-subtitle {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: #94a3b8;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-docs-row-col,
+.cloud-docs-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: #94a3b8;
+}
+
+.cloud-docs-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+}
+
+.cloud-docs-badge.is-cloud {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+}
+
+.cloud-docs-badge.is-server {
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+
+.cloud-docs-badge.is-warning {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.cloud-docs-badge.is-muted {
+  background: rgba(100, 116, 139, 0.2);
+  color: #94a3b8;
+}
+
+.cloud-docs-badge.is-ai {
+  background: rgba(20, 184, 166, 0.16);
+  color: #5eead4;
+}
+
+.cloud-docs-team-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  background: rgba(99, 102, 241, 0.16);
+  color: #c7d2fe;
+}
+
+.cloud-docs-path {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #64748b;
+}
+
+.cloud-docs-time {
+  color: #64748b;
+}
+
+.cloud-docs-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.cloud-docs-row.is-card .cloud-docs-row-actions {
+  justify-content: flex-end;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.cloud-docs-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.cloud-docs-popover-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  min-width: 156px;
+  padding: 4px;
+  border-radius: 12px;
+  background: rgba(20, 24, 31, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cloud-docs-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cloud-docs-popover-item:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.cloud-docs-popover-item.is-danger {
+  color: #fca5a5;
+}
+
+.cloud-docs-popover-item.is-danger:hover {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.cloud-docs-popover-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cloud-docs-context-menu {
+  position: fixed;
+  z-index: 9500;
+  min-width: 176px;
+  max-width: calc(var(--imcodes-ui-vw, 100vw) - 16px);
+  max-height: calc(var(--vvh, var(--imcodes-ui-vh, 100vh)) - 16px);
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 12px;
+  background: rgba(20, 24, 31, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cloud-docs-context-divider {
+  height: 1px;
+  margin: 3px 6px;
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.cloud-docs-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.045);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.cloud-docs-preview-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.cloud-docs-preview-title-input {
+  flex: 1 1 auto;
+  min-width: 120px;
+  max-width: 440px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #f8fafc;
+  font-size: 14px;
+  font-weight: 600;
+  outline: none;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.cloud-docs-preview-title-input:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.cloud-docs-preview-title-input:focus {
+  border-color: var(--chrome-accent);
+  background: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+}
+
+.cloud-docs-preview-edit-hint {
+  display: inline-flex;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.cloud-docs-preview-save-state {
+  font-size: 11.5px;
+  color: #94a3b8;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cloud-docs-preview-save-state.is-saved {
+  color: #34d399;
+}
+
+.cloud-docs-preview-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-docs-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cloud-docs-preview-stage {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.cloud-docs-preview-stage:has(> .office-preview-embedded) {
+  overflow: hidden;
+}
+
+.floating-panel.is-mobile:has(> .floating-panel-content > .cloud-docs-panel),
+.floating-panel.is-mobile.cloud-docs-floating-panel {
+  width: 100% !important;
+  height: var(--vvh, 100%) !important;
+  max-height: var(--vvh, 100%) !important;
+}
+
+.office-preview-embedded.is-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: var(--vvh, 100%) !important;
+  max-height: var(--vvh, 100%) !important;
+  min-height: var(--vvh, 100%) !important;
+  z-index: 9999;
+  box-sizing: border-box;
+}
+
+.floating-panel:has(.office-preview-embedded.is-fullscreen) {
+  z-index: 9999 !important;
+}
+
+.office-preview-embedded {
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
+}
+
+.office-preview-editor-wrap > div,
+.office-preview-editor-wrap iframe {
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 100% !important;
+  display: block;
+  border: 0;
+}
+
+.office-preview-editor-wrap > .office-preview-editor-host {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: calc(100% * var(--imcodes-ui-zoom, 1));
+  height: calc(100% * var(--imcodes-ui-zoom, 1));
+  max-height: none !important;
+  zoom: calc(1 / var(--imcodes-ui-zoom, 1));
+}
+
+.office-preview-editor-host > div,
+.office-preview-editor-host iframe {
+  width: 100% !important;
+  height: 100% !important;
+  max-height: 100% !important;
+  display: block;
+  border: 0;
+}
+
+.cloud-docs-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  width: var(--imcodes-ui-vw, 100%);
+  height: var(--vvh, var(--imcodes-ui-dvh));
+  box-sizing: border-box;
+  z-index: 2147483645;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(4, 6, 10, 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.cloud-docs-share-panel {
+  width: 100%;
+  max-width: 500px;
+  max-height: calc(var(--vvh, var(--imcodes-ui-dvh)) - 32px);
+  overflow-y: auto;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(155deg, rgba(24, 28, 36, 0.98), rgba(14, 18, 24, 0.99));
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cloud-docs-share-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cloud-docs-share-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloud-docs-share-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cloud-docs-share-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #cbd5e1;
+  cursor: pointer;
+}
+
+.cloud-docs-share-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.cloud-docs-share-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.cloud-docs-share-principal {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #f1f5f9;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cloud-docs-share-hint,
+.cloud-docs-share-no-teams {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+@media (max-width: 480px) {
+  .cloud-docs-body {
+    padding: 10px 12px;
+  }
+
+  .cloud-docs-gallery-strip {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 6px;
+    overflow-x: auto;
+  }
+
+  .cloud-docs-template-card {
+    flex: 1 1 0;
+    padding: 0 8px;
+  }
+
+  .cloud-docs-list-head {
+    display: none;
+  }
+
+  .cloud-docs-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cloud-docs-row {
+    display: flex;
+    align-items: stretch;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .cloud-docs-row-actions {
+    align-self: flex-end;
+    justify-content: flex-end;
+  }
+}
+
+.office-preview-btn-icon {
+  display: none;
+}
+

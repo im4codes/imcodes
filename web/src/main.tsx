@@ -1,11 +1,14 @@
 import { render } from 'preact';
 import { marked } from 'marked';
 import { App } from './app.js';
+import { GlobalInlineVoiceController } from './components/GlobalInlineVoiceController.js';
 import { applyNativePlatformClasses, NATIVE_HOST_EVENT } from './native-platform.js';
 import { initGlobalFontScale } from './global-font.js';
 import { initAppTheme } from './theme.js';
 import { applyUiScale, initUiScale, readUiScale } from './ui-scale.js';
 import { installGlobalZoomedInputCaretFix } from './zoom-caret.js';
+import { installGlobalKeyboardAvoidance } from './global-keyboard-avoidance.js';
+import { installBrowserMemoryWatchdog } from './desktop-memory-budget.js';
 import {
   isRemoteDesktopWallWindow,
   readRemoteDesktopWindowServerId,
@@ -52,6 +55,7 @@ initAppTheme();
 initGlobalFontScale();
 initUiScale();
 installGlobalZoomedInputCaretFix();
+installBrowserMemoryWatchdog();
 window.addEventListener(NATIVE_HOST_EVENT, () => {
   applyNativePlatformClasses();
   applyUiScale(readUiScale());
@@ -70,6 +74,13 @@ const remoteDesktopGuestEntry = window.__IMCODES_REMOTE_DESKTOP_INVITE_REQUESTED
   || window.location.pathname === '/remote-desktop/access';
 const cloudDocsStandaloneEntry = isCloudDocsStandaloneWindow();
 const machineTerminalParams = readMachineTerminalWindowParams();
+const isStandaloneEntry = remoteDesktopNativeStepUpEntry
+  || remoteDesktopGuestEntry
+  || Boolean(remoteDesktopServerId)
+  || remoteDesktopWallEntry
+  || cloudDocsStandaloneEntry
+  || Boolean(machineTerminalParams);
+installGlobalKeyboardAvoidance({ publishViewportCssVars: isStandaloneEntry });
 async function mountApp(): Promise<void> {
   await initialLocaleReady;
   if (remoteDesktopNativeStepUpEntry) {
@@ -108,6 +119,7 @@ async function mountApp(): Promise<void> {
           initialDocId={cloudDocsParams.docId ?? null}
         />
         <DownloadTransferCenter />
+        <GlobalInlineVoiceController />
       </>,
       document.getElementById('app')!,
     );
@@ -124,10 +136,16 @@ async function mountApp(): Promise<void> {
       document.getElementById('app')!,
     );
   } else {
-    render(<App />, document.getElementById('app')!);
+    render(
+      <>
+        <App />
+        <GlobalInlineVoiceController />
+      </>,
+      document.getElementById('app')!,
+    );
   }
 
-  if (remoteDesktopNativeStepUpEntry || remoteDesktopGuestEntry || remoteDesktopServerId || remoteDesktopWallEntry || cloudDocsStandaloneEntry || machineTerminalParams) {
+  if (isStandaloneEntry) {
     dismissHtmlSplashForDirectEntry();
   }
 }

@@ -68,6 +68,7 @@ vi.mock('../../src/hooks/usePref.js', () => ({
 import { DelegationClaimBadge, readDelegationClaimMetadata } from '../../src/components/DelegationClaimBadge.js';
 import { ChatView } from '../../src/components/ChatView.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 /** Words a UI may only ever show when real dispatch facts back them. */
 const SUCCESS_LABELLING = /assigned|queued|recovered|dispatched|delegated/i;
@@ -542,7 +543,7 @@ describe('delegation.claim locale coverage', () => {
 
 describe('delegation-claim visual demotion', () => {
   const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-  const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+  const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
 
   it('gives the executor its own full-width, full-contrast line', () => {
     // Reordering the DOM is only half of "emphasise the executor"; without the

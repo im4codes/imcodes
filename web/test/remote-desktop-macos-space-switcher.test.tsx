@@ -14,6 +14,7 @@ import {
   RemoteDesktopMacSpaceSwitcher,
 } from '../src/components/RemoteDesktopMacSpaceSwitcher.js';
 import { MOBILE_KEY_TAP_FLASH_MS } from '../src/components/key-tap-flash.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -253,8 +254,8 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
   });
 
   it('keeps dark/light glass CSS contracts, non-overlapping virtual-mouse clearance, and 7-locale i18n keys', () => {
-    const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+    const darkCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles-light.css'));
 
     expect(darkCss).toMatch(/\.remote-desktop-macos-space-switcher\s*\{[^}]*backdrop-filter:\s*blur\(14px\)/);
     expect(darkCss).toMatch(/\.remote-desktop-macos-space-switcher\.is-elevated\s*\{[^}]*bottom:\s*(\d+)px/);
@@ -309,8 +310,8 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     }
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
-      const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
-      const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+      const darkCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
+      const lightCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles-light.css'));
 
       for (const theme of ['dark', 'light'] as const) {
         for (const reducedMotion of ['no-preference', 'reduce'] as const) {
@@ -372,8 +373,8 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     }
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
-      const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
-      const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+      const darkCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
+      const lightCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles-light.css'));
       const cases = [
         { label: 'wide-desktop', width: 1280, height: 800, hasTouch: false, isMobile: false, narrow: false },
         { label: 'narrow-desktop', width: 640, height: 700, hasTouch: false, isMobile: false, narrow: true },
@@ -493,8 +494,8 @@ describe('RemoteDesktopMacSpaceSwitcher', () => {
     }
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
-      const darkCss = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
-      const lightCss = readFileSync(resolve(WEB_ROOT, 'src/styles-light.css'), 'utf8');
+      const darkCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
+      const lightCss = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles-light.css'));
       const localeData = Object.fromEntries(
         LOCALES.map((loc) => [
           loc,

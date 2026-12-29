@@ -34,6 +34,7 @@ vi.mock('../src/db/queries.js', () => ({
   getSubSessionById: vi.fn(),
   createSubSession: (...args: unknown[]) => createSubSessionMock(...args),
   updateSubSession: (...args: unknown[]) => updateSubSessionMock(...args),
+  patchSubSessionPinned: vi.fn(async () => ({ updated: true, transportConfig: { pinned: true }, transportConfigVersion: 1 })),
   deleteSubSession: vi.fn(async () => {}),
   reorderSubSessions: vi.fn(),
 }));

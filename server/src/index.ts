@@ -132,6 +132,8 @@ import { PostgresPortForwardClusterStore } from './ws/port-forward-cluster.js';
 import { PORT_FORWARD_API_PATH } from '../../shared/port-forward.js';
 import { serverRoutes } from './routes/server.js';
 import { webhookRoutes } from './routes/webhook.js';
+import { automationWebhookApiRoutes } from './routes/automation-webhooks.js';
+import { AUTOMATION_WEBHOOK_API_PATH } from '../../shared/automation-webhooks.js';
 import { outboundRoutes } from './routes/outbound.js';
 import { botRoutes } from './routes/bot.js';
 import { teamRoutes } from './routes/team.js';
@@ -142,6 +144,8 @@ import { quickDataRoutes } from './routes/quick-data.js';
 import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
 import { deliverablesRoutes } from './routes/deliverables.js';
+import { createWorkReportsRoutes } from './routes/work-reports.js';
+import { workPlansRoutes } from './routes/work-plans.js';
 import { capabilityRoutes } from './routes/capabilities.js';
 import { memoryRoutes } from './routes/memory.js';
 import { mcpExtensionsRoutes } from './routes/mcp-extensions.js';
@@ -156,7 +160,9 @@ import { onlyofficeRoutes } from './routes/onlyoffice.js';
 import { collabRoutes } from './routes/collab.js';
 import { COLLAB_API_PATH } from '../../shared/cross-server-collab.js';
 import { quickCollabRoutes, startQuickCollabFanInSweeper } from './routes/quick-collab.js';
+import { quickCollabVoteRoutes } from './routes/quick-collab-votes.js';
 import { QUICK_COLLAB_API_PATH } from '../../shared/quick-collab-agents.js';
+import { QUICK_COLLAB_VOTE_API_PATH } from '../../shared/quick-collab-votes.js';
 import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
 import { createCollaboraBrowserProxyRoutes } from './routes/collabora-proxy.js';
@@ -1099,6 +1105,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(PORT_FORWARD_API_PATH, portForwardRoutes);
   app.route('/api/server', serverRoutes);
   app.route('/webhook', webhookRoutes);
+  app.route(AUTOMATION_WEBHOOK_API_PATH, automationWebhookApiRoutes);
   app.route('/api/outbound', outboundRoutes);
   app.route('/api/bot', botRoutes);
   app.route('/api/team', teamRoutes);
@@ -1123,6 +1130,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api', tabSharingRoutes);
   app.route('/api', onlyofficeRoutes);
   app.route(COLLAB_API_PATH, collabRoutes);
+  app.route(QUICK_COLLAB_VOTE_API_PATH, quickCollabVoteRoutes);
   app.route(QUICK_COLLAB_API_PATH, quickCollabRoutes);
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
@@ -1135,6 +1143,8 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     jwtSigningKey: env.JWT_SIGNING_KEY,
   });
   app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
+  app.route('/api', createWorkReportsRoutes(cloudDocStorage));
+  app.route('/api', workPlansRoutes);
   app.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { hub: activeHub }));
   app.route('/collabora/browser', createCollaboraBrowserProxyRoutes());
   app.route('/api', documentSharingRoutes);

@@ -10,7 +10,6 @@
  * - Cron run cards stretch to 100% full width without a double wrapper box
  * - Stylesheet assertions for .chat-user.chat-user-origin-system
  */
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cleanup, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -41,6 +40,7 @@ vi.mock('../../src/hooks/usePref.js', () => ({
 import { ChatView } from '../../src/components/ChatView.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../../shared/chat-message-origin.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 let seq = 0;
 function makeMessage(
@@ -124,7 +124,7 @@ describe('System message full-width card layout in ChatView', () => {
 
   it('verifies stylesheet rules for .chat-user.chat-user-origin-system full-width stretch', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
 
     // System origin messages stretch to 100% full width with border-box
     expect(css).toMatch(/\.chat-user\.chat-user-origin-system\s*\{[^}]*align-self:\s*stretch;/);

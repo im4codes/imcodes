@@ -331,9 +331,9 @@ describe('POST supervision/auto-resolve routes', () => {
     };
     expect(body.ok).toBe(true);
     expect(body.transportConfig.supervision.mode).toBe(SUPERVISION_MODE.SUPERVISED_AUDIT);
-    expect(body.transportConfig.supervision.backend).toBe('claude-code-sdk');
-    expect(body.transportConfig.supervision.model).toBe('sonnet');
-    expect(body.transportConfig.supervision.executionPools.primaryDevelopmentPool.configs.length).toBeGreaterThan(0);
+    // Empty pools are valid under the all-mode Brain-identical fallback policy, so existing runtime settings are preserved.
+    expect(body.transportConfig.supervision.backend).toBe('codex-sdk');
+    expect(body.transportConfig.supervision.executionPools.primaryDevelopmentPool.configs).toEqual([]);
   });
 
   it('returns 409 stale_session_version if session supervision changed concurrently while resolving defaults', async () => {
@@ -853,19 +853,11 @@ describe('POST supervision/auto-resolve routes', () => {
 
   it('fails closed with 409 after delayed probe when owner disables device override mid-probe and neither re-enables it nor mutates account defaults', async () => {
     const prefs = new Map<string, string>();
-    // Initially device override is enabled with unconfigured pools (`legacy_unconfigured`),
-    // while account defaults are also unconfigured.
+    // Initially device override is enabled with no saved defaults (`defaults: null`),
+    // while account defaults are also unset, so auto-resolve MUST probe the daemon.
     prefs.set('supervision.server_override:srv-1', JSON.stringify({
       enabled: true,
-      defaults: {
-        backend: 'codex-sdk',
-        model: 'gpt-5.4',
-        executionPools: {
-          state: 'legacy_unconfigured',
-          primaryDevelopmentPool: { configs: [] },
-          economyTaskPool: { configs: [] },
-        },
-      },
+      defaults: null,
     }));
     mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
     mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
@@ -950,15 +942,7 @@ describe('POST supervision/auto-resolve routes', () => {
     const prefs = new Map<string, string>();
     prefs.set('supervision.server_override:srv-1', JSON.stringify({
       enabled: true,
-      defaults: {
-        backend: 'codex-sdk',
-        model: 'gpt-5.4',
-        executionPools: {
-          state: 'legacy_unconfigured',
-          primaryDevelopmentPool: { configs: [] },
-          economyTaskPool: { configs: [] },
-        },
-      },
+      defaults: null,
     }));
     mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
     mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {

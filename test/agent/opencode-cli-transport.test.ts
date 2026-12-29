@@ -1907,13 +1907,13 @@ describe('opencode-cli transport discovery, classification, and guards', () => {
     // 4. Same-ID collision: BOTH v1 DB (older 2 msgs) and default embedded opencode-sdk.db (follow-up 3+ msgs) hold same ID!
     // Unowned legacy restore must choose embedded DB so follow-up history is preserved & new messages append there.
     const { DatabaseSync } = await import('node:sqlite');
-    const embeddedDbFile = join(stateHome, 'opencode-sdk.db');
-    const embDb = new DatabaseSync(embeddedDbFile);
-    const v2MsgsBefore = Number((embDb.prepare('SELECT COUNT(*) AS cnt FROM session_message WHERE session_id = ?').get(oldSessionId) as any).cnt);
-    embDb.prepare(
-      'INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    ).run('msg_emb_followup', oldSessionId, 'user', v2MsgsBefore + 1, Date.now() + 5000, Date.now() + 5000, JSON.stringify({ type: 'user', text: 'embedded follow-up' }));
-    embDb.prepare('UPDATE session_v2 SET time_updated = ? WHERE id = ?').run(Date.now() + 5000, oldSessionId);
+    const embeddedDbFile = join(stateHome, 'opencode-sdk.db'), embDb = new DatabaseSync(embeddedDbFile);
+    const nextSeq = Number((embDb.prepare('SELECT COALESCE(MAX(seq), -1) + 1 AS next_seq FROM session_message WHERE session_id = ?').get(oldSessionId) as any).next_seq);
+    const embNow = Date.now(), embFollowupTs = embNow + 5000;
+    const insertEmbMsg = embDb.prepare('INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    insertEmbMsg.run('msg_emb_initial', oldSessionId, 'user', nextSeq, embNow, embNow, JSON.stringify({ type: 'user', text: 'embedded initial' }));
+    insertEmbMsg.run('msg_emb_followup', oldSessionId, 'user', nextSeq + 1, embFollowupTs, embFollowupTs, JSON.stringify({ type: 'user', text: 'embedded follow-up' }));
+    embDb.prepare('UPDATE session_v2 SET time_updated = ? WHERE id = ?').run(embFollowupTs, oldSessionId);
     embDb.close();
 
     const collisionGet = vi.fn(async ({ path: reqPath }: any) => {

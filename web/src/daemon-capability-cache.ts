@@ -1,3 +1,5 @@
+import { registerTestCacheReset } from './test-cache-reset-registry.js';
+
 export const DAEMON_CAPABILITY_CACHE_STORAGE_KEY = 'imcodes_daemon_capability_cache_v1';
 export const MAX_CACHED_SERVERS = 32;
 
@@ -244,3 +246,5 @@ export function __resetDaemonCapabilityCacheForTests(): void {
   memoryCache.clear();
   lastUpdatedAt = 0;
 }
+
+registerTestCacheReset('daemon-capability-cache', __resetDaemonCapabilityCacheForTests);

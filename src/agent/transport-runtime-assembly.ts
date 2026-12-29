@@ -49,6 +49,7 @@ import { buildTaskPairMarkerContract, type TaskPairEngineState } from '../../sha
 import {
   CRON_CONTROL_PROTOCOL,
   CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+  CRON_JOB_NAME_LANGUAGE_RULE,
   CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE,
 } from '../../shared/cron-types.js';
 import { BYOK_OCU_WEB_SEARCH_GUIDANCE } from '../../shared/cc-presets.js';
@@ -98,11 +99,17 @@ export interface TransportRuntimeAssemblyInput {
   brainContractRegistered?: boolean;
   /**
    * This turn's answer of `isAutomaticSupervisionEnabled` for the session.
-   * Absent is treated exactly like false: a runtime that cannot establish the
-   * mode must never hand a Brain the automatic supervision duties.
+   * Absent is treated exactly like false for the legacy engine: a runtime that
+   * cannot establish the mode must never hand a legacy Brain automatic duties.
    * `brainContractRegistered` must refer to THIS variant's registration.
    */
   automaticSupervisionEnabled?: boolean;
+  /**
+   * This turn's answer of `isAuditModeEnabled` for a `pairs`-engine Brain.
+   * When provided, drives the trailing `auditMode` contract (`on` | `off`);
+   * when omitted, falls back to `automaticSupervisionEnabled === true`.
+   */
+  auditModeEnabled?: boolean;
   /**
    * The task-pair engine state governing the session's project: `pairs` (the
    * default; absent means `pairs`), `legacy`, or `off` (mode `off`, no engine
@@ -115,6 +122,8 @@ export interface TransportRuntimeAssemblyInput {
   nonDeveloperMode?: boolean;
   /** True only on turns immediately following a live mid-session Developer <-> Non-Developer toggle. */
   nonDeveloperModeTransition?: boolean;
+  /** Persisted user UI locale for this session (or inherited from parent session). */
+  uiLocale?: string | null;
   /** Full dynamic contracts that are not yet registered on this provider thread. */
   registeredSystemContractText?: string;
   attachments?: TransportAttachment[];
@@ -889,24 +898,35 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   const cronScriptFirstGuidance = input.suppressMcpMemorySearchGuidance
     ? undefined
     : CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE;
+  const cronJobNameLanguageRule = input.suppressMcpMemorySearchGuidance
+    ? undefined
+    : CRON_JOB_NAME_LANGUAGE_RULE;
   const automaticSupervision = input.automaticSupervisionEnabled === true;
   const taskPairEngine = input.taskPairEngine ?? 'pairs';
+  const effectiveAuditMode = taskPairEngine === 'pairs'
+    ? (input.auditModeEnabled ?? automaticSupervision)
+    : automaticSupervision;
+  const effectiveAutomaticSupervision = taskPairEngine === 'pairs'
+    ? (effectiveAuditMode || automaticSupervision)
+    : automaticSupervision;
   // Task-pair markers are the sole active supervision protocol. A stale legacy
   // engine value is inert just like `off`: it must not receive pair nudges or
   // the retired supervision contract.
   const taskPairContract = input.suppressMcpMemorySearchGuidance || taskPairEngine !== 'pairs'
     ? undefined
     : (input.nonDeveloperMode === true ? TASK_PAIR_NON_DEVELOPER_SYSTEM_CONTRACT : TASK_PAIR_SYSTEM_CONTRACT);
-  // Legacy supervision is retired.  Only an explicitly enabled pairs
-  // project receives the marker-driven Brain contract; inert projects must
-  // not inherit the old supervision contract merely because a stale snapshot
-  // still says supervised.
+  // Audit toggle (`effectiveAuditMode`) controls ONLY whether auditing is
+  // enabled, never task dispatch on the `pairs` engine. It is appended at the
+  // very end of `composedSessionSystemText` so toggling ON<->OFF preserves the
+  // entire ~40KB static prefix cache. `effectiveAutomaticSupervision` stays
+  // tracked separately so `mode: 'supervised'` reports
+  // `automaticSupervision: true` with `auditMode: 'off'`.
   const brainDelegationContract = input.sessionIdentity?.role === 'brain' && taskPairEngine === 'pairs'
     ? (input.brainContractRegistered
-      ? buildBrainWorkDelegationContractRef(automaticSupervision, taskPairEngine)
-      : automaticSupervision
+      ? buildBrainWorkDelegationContractRef(effectiveAutomaticSupervision, taskPairEngine, { auditModeEnabled: effectiveAuditMode })
+      : effectiveAuditMode
         ? buildBrainSupervisedWorkDelegationContract(undefined, { taskPairEngine })
-        : buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine }))
+        : buildBrainManualOnlyDelegationContract(undefined, { taskPairEngine, automaticSupervision: effectiveAutomaticSupervision }))
     : undefined;
   const userUiModeGuidance = input.sessionIdentity?.role === 'brain' && !input.suppressMcpMemorySearchGuidance
     ? buildUserUiModePromptSection(input.nonDeveloperMode === true)
@@ -933,6 +953,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
         input.sessionIdentity.sessionName,
         input.sessionIdentity.label ?? undefined,
         input.sessionIdentity.role,
+        input.uiLocale,
       )
     : undefined;
   // The identity span is recorded here, from the lengths of the parts being
@@ -946,8 +967,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     mcpToolRefreshGuidance,
     cronControlTrustedSystemClause,
     cronScriptFirstGuidance,
-    brainDelegationContract,
-    userUiModeGuidance,
+    cronJobNameLanguageRule,
     input.registeredSystemContractText,
     input.description?.trim(),
     input.systemPrompt?.trim(),
@@ -962,6 +982,8 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     byokOcuWebSearchGuidance,
     agentProgressGuidance,
     agyWorkStyleGuidance,
+    userUiModeGuidance,
+    brainDelegationContract,
   ], '\n\n');
   const sessionSystemText = composedSessionSystemText?.text;
   const sessionSystemTextIdentity = composedSessionSystemText?.identity;

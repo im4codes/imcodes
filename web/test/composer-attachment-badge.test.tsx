@@ -26,8 +26,8 @@ import { ComposerAttachmentBadge } from '../src/components/ComposerAttachmentBad
 import { forgetAttachmentPreview, rememberAttachmentPreview } from '../src/attachment-preview-cache.js';
 import { ATTACHMENT_PREVIEW_LAYER_CLASS } from '../src/components/ComposerAttachmentBadge.js';
 import { attachmentPreviewSize, attachmentPreviewLeft, ATTACHMENT_PREVIEW_CHROME } from '../src/attachment-preview-size.js';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const base = { seq: 1, name: 'image.png', path: '/tmp/up/image.png', removing: false, onRemove: vi.fn() };
 
@@ -273,7 +273,7 @@ describe('ComposerAttachmentBadge', () => {
     });
 
     it('the layer sits above every other app layer except the settings / OpenSpec dialogs, and follows the visual viewport', () => {
-      const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+      const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
       const layer = Number(/--layer-attachment-preview:\s*(\d+)/.exec(css)![1]);
       const zIndexes = [...css.matchAll(/z-index:\s*(\d+)/g)].map((m) => Number(m[1]));
       const DIALOG_FLOOR = 2147483645;

@@ -68,6 +68,16 @@ import { useTranslation } from 'react-i18next';
 import type { WsClient, ServerMessage } from '../ws-client.js';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { parseUnifiedDiff } from '@shared/unified-diff.js';
+import {
+  buildManualOfficePreviewState,
+  getAutoOfficePreviewType,
+  getOfficeType,
+  isManualOfficeSwitchablePath,
+  isNativeTextSwitchableFile,
+  readPreferEditorPref,
+  resolveInitialIsEditing,
+  shouldDefaultEditorOnOpen,
+} from './file-browser-preview-helpers.js';
 import { isInternalUploadTempFilePath, isMarkdownFilePath } from '@shared/cloud-docs.js';
 import { isHtmlPreviewPath, type HtmlPreviewViewMode } from '@shared/html-preview.js';
 import { FS_SESSION_ROOT_PATH, FS_WRITE_ERROR } from '../../../src/shared/transport/fs.js';
@@ -506,41 +516,6 @@ export function mergePreviewState(
   return filePreviewStatesEqual(current, incoming) ? current : incoming;
 }
 
-/** File extensions that can be previewed with office document libraries or ONLYOFFICE. */
-const OFFICE_EXTENSIONS: Record<string, string> = {
-  '.md': 'text/markdown',
-  '.pdf': 'application/pdf',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  '.csv': 'text/csv',
-  '.doc': 'application/msword',
-  '.xls': 'application/vnd.ms-excel',
-  '.ppt': 'application/vnd.ms-powerpoint',
-  '.odt': 'application/vnd.oasis.opendocument.text',
-  '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
-  '.odp': 'application/vnd.oasis.opendocument.presentation',
-};
-
-function getOfficeType(path: string): string | null {
-  const ext = path.match(/\.[a-zA-Z0-9]+$/i)?.[0]?.toLowerCase();
-  return ext ? (OFFICE_EXTENSIONS[ext] ?? null) : null;
-}
-
-/** Keep `.csv` as plain text on automatic `fs.read_response` entry paths; ONLYOFFICE stays explicit opt-in. */
-function getAutoOfficePreviewType(path: string): string | null {
-  const mimeType = getOfficeType(path);
-  return mimeType && mimeType !== 'text/csv' ? mimeType : null;
-}
-
-const NATIVE_TEXT_SWITCHABLE_MIMES = new Set(['text/markdown', 'text/plain', 'text/csv']);
-
-/** Plain-text-capable formats opened in ONLYOFFICE can switch back to the native text preview/editor. */
-function isNativeTextSwitchableFile(path: string, mimeType?: string): boolean {
-  if (/\.(md|markdown|txt|csv)$/i.test(path)) return true;
-  return !!mimeType && NATIVE_TEXT_SWITCHABLE_MIMES.has(mimeType.toLowerCase());
-}
-
 function detectExternalDocShareToken(): string | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -958,10 +933,18 @@ export function FileBrowser({
   }, []);
 
   // Editor state (logic lives in FileEditor component)
-  const [isEditing, setIsEditing] = useState(() => {
-    if (readOnly) return false;
-    try { return localStorage.getItem(PREF_KEY) === '1'; } catch { return false; }
-  });
+  const [isEditing, setIsEditing] = useState(() => resolveInitialIsEditing({
+    readOnly,
+    autoPreviewPath,
+    initialPreview: initialPreview && initialPreview.status !== 'idle'
+      ? {
+          status: initialPreview.status,
+          path: initialPreview.path,
+          mimeType: 'mimeType' in initialPreview ? initialPreview.mimeType : undefined,
+        }
+      : undefined,
+    prefEnabled: readPreferEditorPref(PREF_KEY),
+  }));
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
   const [editDirty, setEditDirty] = useState(false);
@@ -2042,10 +2025,12 @@ export function FileBrowser({
     setEditDirty(false);
     setEditContent('');
     setOriginalMtime(undefined);
-    setIsEditing(() => {
-      if (effectiveReadOnlyForRequest || forceNativeText) return false;
-      try { return localStorage.getItem(PREF_KEY) === '1'; } catch { return false; }
-    });
+    setIsEditing(() => shouldDefaultEditorOnOpen({
+      readOnly: effectiveReadOnlyForRequest,
+      filePath,
+      forceNativeText,
+      prefEnabled: readPreferEditorPref(PREF_KEY),
+    }));
     pendingPreviewDiffRef.current.clear();
     const active = getActivePreviewCycle(filePath);
     const canReuseActiveCycle = !forceNativeText
@@ -2487,7 +2472,12 @@ export function FileBrowser({
 
   useEffect(() => {
     if (!initialPreview || initialPreview.status === 'idle') return;
+    const prevPreview = previewRef.current;
+    const switchedPath = prevPreview.status === 'idle' || prevPreview.path !== initialPreview.path;
     setPreview((prev) => mergePreviewState(prev, initialPreview));
+    if (switchedPath && isMarkdownFilePath(initialPreview.path, 'mimeType' in initialPreview ? initialPreview.mimeType : undefined)) {
+      setIsEditing(false);
+    }
   }, [initialPreview]);
 
   useEffect(() => {
@@ -3938,51 +3928,46 @@ export function FileBrowser({
             try { localStorage.setItem(PREF_KEY, '1'); } catch {}
           }}>{t('fileBrowser.edit')}</button>
         )}
-        {preview.status === 'ok' && !isEditing && serverId && /\.(csv|md|markdown|txt|rtf)$/i.test(preview.path) && (
+        {preview.status === 'ok' && !isEditing && serverId && isManualOfficeSwitchablePath(preview.path) && (
           <button
             class="fb-diff-toggle"
             data-testid="fb-open-csv-office-btn"
             onClick={() => {
-              const lower = preview.path.toLowerCase();
-              const mime = lower.endsWith('.csv')
-                ? 'text/csv'
-                : (lower.endsWith('.md') || lower.endsWith('.markdown'))
-                  ? 'text/markdown'
-                  : lower.endsWith('.rtf')
-                    ? 'application/rtf'
-                    : 'text/plain';
-              setPreview({
-                status: 'office',
-                path: preview.path,
-                srcUrl: '',
-                mimeType: mime,
-                downloadId: preview.downloadId,
-                verified: true,
-              });
+              activePreviewCycleRef.current = null;
+              clearAllPendingPreviewRequests();
+              pendingPreviewDiffRef.current.clear();
+              setPreview(buildManualOfficePreviewState(preview));
             }}
           >
-            {t('office_preview.open_in_onlyoffice', 'ONLYOFFICE')}
+            {preview.path.toLowerCase().endsWith('.csv')
+              ? t('office_preview.open_in_onlyoffice', 'ONLYOFFICE')
+              : t('office_preview.open_in_cloud_doc', 'Cloud Doc Preview')}
           </button>
         )}
         {preview.status === 'office'
           && serverId
           && !(activeSharedDocServerId && activeSharedDocServerId !== serverId)
-          && isNativeTextSwitchableFile(preview.path, preview.mimeType) && (
-          <button
-            class="fb-diff-toggle"
-            data-testid="fb-switch-native-editor-btn"
-            onClick={() => {
-              fetchPreview(preview.path, false, 'source', true, {
-                forceNativeText: true,
-                openEditor: !effectivePreviewReadOnly,
-              });
-            }}
-          >
-            {effectivePreviewReadOnly
-              ? t('file_browser.native_text_preview', 'Plain Text')
-              : t('file_browser.native_text_editor', 'Plain Text Editor')}
-          </button>
-        )}
+          && isNativeTextSwitchableFile(preview.path, preview.mimeType) && (() => {
+            const isMarkdown = isMarkdownFilePath(preview.path, preview.mimeType);
+            return (
+              <button
+                class="fb-diff-toggle"
+                data-testid="fb-switch-native-editor-btn"
+                onClick={() => {
+                  fetchPreview(preview.path, false, 'source', true, {
+                    forceNativeText: true,
+                    openEditor: isMarkdown ? false : !effectivePreviewReadOnly,
+                  });
+                }}
+              >
+                {isMarkdown
+                  ? t('file_browser.builtin_preview', 'Built-in Preview')
+                  : (effectivePreviewReadOnly
+                    ? t('file_browser.native_text_preview', 'Plain Text')
+                    : t('file_browser.native_text_editor', 'Plain Text Editor'))}
+              </button>
+            );
+          })()}
         {serverId && !effectivePreviewReadOnly && canShare && 'path' in preview && (
           <button
             class="fb-diff-toggle"
@@ -4361,7 +4346,7 @@ export function FileBrowser({
                 <div
                   key={f.path}
                   class={`fb-changes-item${previewPath === f.path ? ' active' : ''}`}
-                  onClick={() => fetchPreview(f.path, true)}
+                  onClick={() => fetchPreview(f.path, !isMarkdownFilePath(f.path))}
                   title={f.path}
                 >
                   <span class="fb-changes-item-badge">{f.code === '??' ? 'U' : f.code}</span>

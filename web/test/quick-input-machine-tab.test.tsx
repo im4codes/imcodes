@@ -5,7 +5,6 @@
  * node inserts its stable ref marker; offline is an informational state.
  */
 import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
-import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +24,7 @@ vi.mock('../src/hooks/useAliases.js', () => ({
 import { MACHINE_GROUP_ALL, MACHINE_GROUP_DIRECT, MACHINE_GROUP_STORAGE_KEY, loadMachineGroup, saveMachineGroup } from '../src/machine-grouping.js';
 
 import { QuickInputPanel } from '../src/components/QuickInputPanel.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const machine = (over: Partial<MachineListItem>): MachineListItem => ({
   serverId: 'machine-1',
@@ -301,7 +301,7 @@ describe('QuickInputPanel AI Desk (machines) search', () => {
     expect(screen.queryByTestId('qp-machine-other-group-m2')).toBeNull();
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
     expect(css).toContain('.qp-machine-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }');
     expect(css).toContain('.qp-machine-search-row { gap: 7px; }');
     expect(css).toContain('.qp-machine-search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }');

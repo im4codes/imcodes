@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ContextTargetRef, LocalContextEvent } from '../../shared/context-types.js';
 import type { TimelineEvent } from '../daemon/timeline-event.js';
 import { isUserDeletedTimelineEvent, preferTimelineEvent } from '../shared/timeline/merge.js';
+import { QUICK_COLLAB_TIMELINE_EVENTS } from '../../shared/quick-collab-agents.js';
 import type { SessionRecord } from '../store/session-store.js';
 import { ContextStoreError, getContextStoreClient } from '../store/context-store-worker-client.js';
 import { CONTEXT_STORE_RPC_ERROR, CONTEXT_STORE_RPC_SELF_HEAL, CONTEXT_STORE_RPC_TIMEOUT_MS } from '../../shared/context-store-rpc.js';
@@ -1098,6 +1099,38 @@ function mapTimelineEvent(event: TimelineEvent): Pick<LocalContextEvent, 'eventT
         content: stringifyContent(event.payload.text ?? event.payload.question),
         metadata: { timelineType: event.type },
       };
+    case QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND: {
+      if (event.payload.memoryExcluded === true) return null;
+      const content = stringifyContent(event.payload.displayText) ?? stringifyContent(event.payload.body);
+      if (!content) return null;
+      return {
+        eventType: 'user.turn',
+        content: `[Quick-Collab Outbound] ${content}`,
+        metadata: {
+          timelineType: event.type,
+          quickCollab: true,
+          ...(typeof event.payload.correlationId === 'string' ? { correlationId: event.payload.correlationId } : {}),
+        },
+      };
+    }
+    case QUICK_COLLAB_TIMELINE_EVENTS.REPLY: {
+      if (event.payload.memoryExcluded === true) return null;
+      const replyText = stringifyContent(event.payload.replyText);
+      if (!replyText) return null;
+      const from = stringifyContent(event.payload.banner)
+        ?? stringifyContent(event.payload.fromAlias)
+        ?? 'agent';
+      return {
+        eventType: 'assistant.turn',
+        content: `[Quick-Collab Reply from ${from}]: ${replyText}`,
+        metadata: {
+          timelineType: event.type,
+          quickCollab: true,
+          ...(typeof event.payload.messageId === 'string' ? { messageId: event.payload.messageId } : {}),
+          ...(typeof event.payload.correlationId === 'string' ? { correlationId: event.payload.correlationId } : {}),
+        },
+      };
+    }
     default:
       return null;
   }

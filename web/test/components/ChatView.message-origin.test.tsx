@@ -6,7 +6,6 @@
  * OpenSpec) are `user.message` events too, but they are incoming messages and
  * sit on the left, in main sessions and sub-sessions alike.
  */
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { cleanup, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -40,6 +39,7 @@ import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../../share
 import { CRON_CONTROL_PROTOCOL } from '../../../shared/cron-types.js';
 import { TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND } from '../../../shared/task-pair.js';
 import { SUPERVISION_WAITING_HEARTBEAT_AUTOMATION_KIND } from '../../../shared/supervision-config.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 let seq = 0;
 function userMessage(sessionId: string, payload: Record<string, unknown>): TimelineEvent {
@@ -111,7 +111,7 @@ describe('ChatView user.message alignment by origin', () => {
 
   it('right-aligns only the user origin in the stylesheet', () => {
     const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     expect(css).toMatch(/\.chat-user \{[^}]*align-self: flex-end;/);
     expect(css).toMatch(/\.chat-user\.chat-user-origin-agent,\s*\.chat-user\.chat-user-origin-system \{[^}]*align-self: flex-start;/);
   });

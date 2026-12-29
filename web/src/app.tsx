@@ -171,6 +171,10 @@ import {
 } from './components/SupervisionTaskConsole.js';
 import { CloudDocsGlyphIcon } from './components/CloudDocsGlyphIcon.js';
 import { GlobalTaskModeEntryButton, GlobalTaskModeView } from './components/GlobalTaskModeView.js';
+import { WorkReportsEntryButton } from './components/WorkReportsEntryButton.js';
+import { WorkReportsView } from './components/WorkReportsView.js';
+import { setWorkReportsAuthScope } from './work-reports-store.js';
+import { requestDeliverableOpenRemote } from './deliverable-navigation.js';
 import {
   brainKey,
   clearGlobalTaskModeSessionState,
@@ -178,7 +182,6 @@ import {
   formatTaskJumpQuote,
   globalTaskModeStore,
   matchesPendingTaskQuoteTarget,
-  readInitialTaskModeOpen,
   RELOAD_INTENT_STORAGE_KEY,
   setGlobalTaskModeAuthScope,
   syncTaskModeOpenPersistence,
@@ -502,7 +505,13 @@ import { useDesktopAndSecurityNotifications } from './hooks/useDesktopAndSecurit
 import { AndroidUpdateBanner } from './components/AndroidUpdateBanner.js';
 import { ServerSwitchWatermark } from './components/ServerSwitchWatermark.js';
 import { MobileSwipeHudOverlay, resolveMobileSwipeTargets, type MobileSwipeHudOverlayHandle } from './components/MobileSwipeHud.js';
-import { TaskModeGestureHud, type TaskModeGestureHudHandle } from './components/TaskModeGestureHud.js';
+import { TaskModeGestureHud } from './components/TaskModeGestureHud.js';
+import {
+  useAllOnlineWorkPlanSessions,
+  usePrimarySurfaceGestures,
+  usePrimarySurfaceNavigation,
+} from './hooks/usePrimarySurfaceNavigation.js';
+import { PRIMARY_SURFACES } from './primary-surface-navigation.js';
 import { mergeUsageUpdate } from './usage-data.js';
 import { FoldedServerToggle } from './components/FoldedServerToggle.js';
 import { ServerIconBar } from './components/ServerIconBar.js';
@@ -642,6 +651,7 @@ import {
 } from './preferences/p2p-config-pref.js';
 import { readHashState, readTabRouteState, resolveInitialRouteState, writeHashState } from './hooks/useHashState.js';
 import { useSubSessions, mergeLoadedSubSession, type SubSession } from './hooks/useSubSessions.js';
+import { useSubSessionPinSync } from './hooks/useSubSessionPinSync.js';
 import { useProviderStatus } from './hooks/useProviderStatus.js';
 import { getCurrentAuthScopeKey } from './stores/auth-scope.js';
 import { useProgressiveMount } from './hooks/useProgressiveMount.js';
@@ -704,13 +714,9 @@ import {
   isPinchTouchSupported,
   markPinchTaskModeHintUsed,
   readPinchTaskModeHintUsed,
-  type PinchGestureProgress,
-  useTaskModePinchGesture,
 } from './task-mode-pinch-gesture.js';
 import {
   canReserveTaskModeSwipeStart,
-  type SwipeGestureProgress,
-  useTaskModeSwipeGesture,
 } from './task-mode-swipe-gesture.js';
 import {
   getAuthKey,
@@ -844,6 +850,16 @@ import {
   nextTransportQueueVersion,
   removeTransportPendingEntryForUserMessage,
 } from './transport-queue.js';
+import {
+  DESKTOP_BACKGROUND_TRIM_HIDDEN_SUB_WINDOWS,
+  DESKTOP_BACKGROUND_TRIM_KEEPALIVE_PANES,
+  DESKTOP_MAX_HIDDEN_RETAINED_SUB_WINDOWS,
+  DESKTOP_MAX_SAME_SERVER_KEEPALIVE_PANES,
+  DESKTOP_PREWARM_TARGET_LIMIT,
+  pruneHiddenRetainedIds,
+  touchExistingRetainedIds,
+  updateRecentPaneKeys,
+} from './desktop-memory-budget.js';
 import {
   getCachedTimelineEvents,
   ingestTimelineEventForCache,
@@ -1711,6 +1727,7 @@ interface ServerInfo {
   latestDaemonVersion?: string | null;
   createdAt: number;
   isOwner?: boolean;
+  memberRole?: 'owner' | 'admin' | 'member' | 'none';
   blockMyPrivateDevices?: boolean;
   accountUserId?: string;
   accountBadge?: string;
@@ -2153,7 +2170,11 @@ export function App() {
     return <ExternalDocShareSpace token={externalDocShareToken} />;
   }
 
-  return <InternalMainApp key={accountRemountKey} onRemountAccountRoot={() => setAccountRemountKey((k) => k + 1)} />;
+  return (
+    <ErrorBoundary fullScreen>
+      <InternalMainApp key={accountRemountKey} onRemountAccountRoot={() => setAccountRemountKey((k) => k + 1)} />
+    </ErrorBoundary>
+  );
 }
 
 function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () => void }) {
@@ -3091,12 +3112,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [selectedServerId]);
   const [showCloudDocs, setShowCloudDocs] = useState(false);
   const [cloudDocsPreviewActive, setCloudDocsPreviewActive] = useState(false);
-  const [showTaskMode, setShowTaskMode] = useState(() =>
-    readInitialTaskModeOpen({ isSharedRoute: Boolean(initialHashStateRef.current.sharedEntryId) }),
-  );
-  useEffect(() => {
-    syncTaskModeOpenPersistence(showTaskMode);
-  }, [showTaskMode]);
   const [pinchTouchSupported, setPinchTouchSupported] = useState(() => isPinchTouchSupported());
   useEffect(() => subscribeDeviceLayoutChange(() => {
     setPinchTouchSupported(isPinchTouchSupported());
@@ -3106,6 +3121,45 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     markPinchTaskModeHintUsed();
     setPinchHintUsed(true);
   }, []);
+  const {
+    activePrimarySurface,
+    activePrimarySurfaceRef,
+    showTaskMode,
+    showWorkReports,
+    showTaskModeRef,
+    setShowTaskMode,
+    openWorkspace,
+    openTaskMode,
+    openWorkReports,
+    toggleTaskMode,
+    toggleWorkReports,
+    layoutRef,
+    taskModeOverlayRef,
+    workReportsOverlayRef,
+    taskModeGestureHudRef,
+    taskModeEntryKind,
+    workReportsEntryKind,
+    taskModeTransitionSettledRef,
+    workReportsTransitionSettledRef,
+    swipeExitClosingSurface,
+    swipeExitSuppressedRef,
+    swipeEnabledRef: taskModeSwipeEnabledRef,
+    syncGestureAvailability,
+    clearSwipeExitClosing,
+    markTaskModeTransitionSettled,
+    markWorkReportsTransitionSettled,
+    handleTaskModePinchStart,
+    handleTaskModePinchTrigger,
+    handleTaskModeSwipeStart,
+    handleTaskModeSwipeTrigger,
+    handleTaskModePinchProgress,
+    handleTaskModeSwipeProgress,
+    handleGestureSwitchSurface,
+    handleGesturePinchUsed,
+  } = usePrimarySurfaceNavigation({
+    isSharedRoute: Boolean(initialHashStateRef.current.sharedEntryId),
+    onPinchUsed: markPinchHintUsed,
+  });
   const showCloudDocsRef = useRef(showCloudDocs);
   showCloudDocsRef.current = showCloudDocs;
   const [cloudDocsMinimized, setCloudDocsMinimized] = useState(false);
@@ -7012,6 +7066,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       autoRestored?: boolean;
       manualIds?: Iterable<string>;
       dropSuppressedIds?: Iterable<string>;
+      touchRetainedIds?: Iterable<string>;
     },
   ) => {
     // Resolve functional updates against the synchronous ref. Several window
@@ -7048,7 +7103,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     setRetainedOpenSubIds((retained) => {
-      const updated = new Set(retained);
+      const updated = touchExistingRetainedIds(retained, options?.touchRetainedIds);
       // Ordinary window actions replace the active tab's retained membership
       // (so minimize/close really unmounts it). A main-tab switch instead keeps
       // the previous tab mounted and only adds the target tab's restored set.
@@ -7059,39 +7114,87 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         updated.delete(id);
         updated.add(id);
       }
+      const mobileBounded = isConstrainedMobileRuntime() || (isNative() && !isNativeMacDesktop()) || isMobileDevice();
+      const capped = mobileBounded
+        ? updated
+        : pruneHiddenRetainedIds(updated, next, DESKTOP_MAX_HIDDEN_RETAINED_SUB_WINDOWS);
       const prevOrder = [...retained];
-      const nextOrder = [...updated];
+      const nextOrder = [...capped];
       if (nextOrder.length === prevOrder.length && nextOrder.every((id, index) => id === prevOrder[index])) {
         return retained;
       }
-      return updated;
+      return capped as Set<string>;
     });
     setOpenSubIdsRaw(next);
   });
 
+  const [recentSameServerPaneKeys, setRecentSameServerPaneKeys] = useState<readonly string[]>([]);
+  const recentSameServerPaneKeySet = useMemo(() => new Set(recentSameServerPaneKeys), [recentSameServerPaneKeys]);
+  const activeSameServerPaneKey = !showTaskMode && selectedServerId && activeSession
+    ? buildPaneSessionKey(selectedServerId, activeSession, activeAggregateRelayUrl)
+    : null;
+  const activeSameServerPaneKeyRef = useRef<string | null>(activeSameServerPaneKey);
+  activeSameServerPaneKeyRef.current = activeSameServerPaneKey;
+  const aggregateNavKey = [
+    aggregateViewActive ? '1' : '0',
+    showTaskMode ? '1' : '0',
+    selectedServerId ?? '',
+    activeSession ?? '',
+    activeAggregateRelayUrl ?? '',
+    selectedShareTarget
+      ? `${selectedShareTarget.kind}:${selectedShareTarget.serverId}:${selectedShareTarget.kind === 'main' ? selectedShareTarget.sessionName : selectedShareTarget.kind === 'subsession' ? selectedShareTarget.subSessionId : ''}`
+      : '',
+  ].join('\0');
+  const aggregateNavKeyRef = useRef<string>(aggregateNavKey);
+  aggregateNavKeyRef.current = aggregateNavKey;
+  const memoryWarningEpochRef = useRef(0);
+  const memoryWarningPausedNavKeyRef = useRef<string | null>(null);
+  const [memoryWarningResumeSeq, setMemoryWarningResumeSeq] = useState(0);
+  const cancelAggregatePrewarmRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
+    if (memoryWarningPausedNavKeyRef.current !== null && memoryWarningPausedNavKeyRef.current !== aggregateNavKey) {
+      memoryWarningPausedNavKeyRef.current = null;
+    }
+  }, [aggregateNavKey]);
+
+  useEffect(() => {
+    if (!activeSameServerPaneKey) return;
+    const mobileBounded = isConstrainedMobileRuntime() || (isNative() && !isNativeMacDesktop()) || isMobileDevice();
+    const maxRecent = mobileBounded ? 2 : DESKTOP_MAX_SAME_SERVER_KEEPALIVE_PANES;
+    setRecentSameServerPaneKeys((prev) => updateRecentPaneKeys(prev, activeSameServerPaneKey, maxRecent));
+  }, [activeSameServerPaneKey]);
+
+  useEffect(() => {
+    const isMobileBounded = () => isConstrainedMobileRuntime() || (isNative() && !isNativeMacDesktop()) || isMobileDevice();
     const pruneHiddenRetained = (maxHiddenToKeep = 0) => {
       setRetainedOpenSubIds((retained) => {
-        const currentOpen = openSubIdsRef.current;
-        const hiddenIds: string[] = [];
-        for (const id of retained) {
-          if (!currentOpen.has(id)) hiddenIds.push(id);
-        }
-        if (hiddenIds.length <= maxHiddenToKeep) return retained;
-        const keptHidden = new Set(maxHiddenToKeep > 0 ? hiddenIds.slice(-maxHiddenToKeep) : []);
-        const next = new Set<string>();
-        for (const id of retained) {
-          if (currentOpen.has(id) || keptHidden.has(id)) next.add(id);
-        }
-        return next;
+        const pruned = pruneHiddenRetainedIds(retained, openSubIdsRef.current, maxHiddenToKeep);
+        return pruned === retained ? retained : (pruned as Set<string>);
       });
     };
     const onMemoryWarning = () => {
+      memoryWarningEpochRef.current += 1;
+      memoryWarningPausedNavKeyRef.current = aggregateNavKeyRef.current;
+      cancelAggregatePrewarmRef.current?.();
       pruneHiddenRetained(0);
+      setAggregateResidentPanes((prev) => {
+        if (prev.length === 0) return prev;
+        aggregateResidentPanesRef.current = [];
+        return [];
+      });
+      setRecentSameServerPaneKeys((prev) => {
+        const activeKey = activeSameServerPaneKeyRef.current;
+        return updateRecentPaneKeys(prev, activeKey, activeKey ? 1 : 0);
+      });
     };
     const onRoutineHide = () => {
-      if (!isConstrainedMobileRuntime() && !(isNative() && !isNativeMacDesktop()) && !isMobileDevice()) return;
-      pruneHiddenRetained(1);
+      const mobileBounded = isMobileBounded();
+      pruneHiddenRetained(mobileBounded ? 1 : DESKTOP_BACKGROUND_TRIM_HIDDEN_SUB_WINDOWS);
+      setRecentSameServerPaneKeys((prev) => {
+        const activeKey = activeSameServerPaneKeyRef.current;
+        return updateRecentPaneKeys(prev, activeKey, mobileBounded ? 1 : DESKTOP_BACKGROUND_TRIM_KEEPALIVE_PANES);
+      });
     };
     const onVisibilityChange = () => {
       if (document.visibilityState !== 'hidden') return;
@@ -7160,15 +7263,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     () => resolveMacVoiceInlineModifier(shortcutOverrides),
     [shortcutOverrides],
   );
-  const [pinnedSubSessionArr, setPinnedSubSessionArr] = useSyncedPreference<string[]>('subsession_pinned', [], 0, undefined, { enabled: Boolean(auth?.userId) });
-  const pinnedSubSessionIds = useMemo(() => new Set(pinnedSubSessionArr), [pinnedSubSessionArr]);
-  const togglePinnedSubSession = useStableCallback((id: string) => {
-    setPinnedSubSessionArr((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id); else next.add(id);
-      return [...next];
-    });
-  });
+  const [pinnedSubSessionArr, setPinnedSubSessionArr, pinnedSubSessionHydrated] = useSyncedPreference<string[]>('subsession_pinned', [], 0, undefined, { enabled: Boolean(auth?.userId) });
+  const handleRemotePinUpdatedRef = useRef<(update: import('./subsession-pin-sync.js').SubSessionPinWireUpdate) => void>(() => {});
   const togglePinnedTab = useStableCallback((name: string) => {
     setScopedPinnedTabsArr((prev) => {
       const set = new Set(prev);
@@ -7394,13 +7490,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     if (targets.length > 0) {
       const mobileBounded = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
-      void prewarmTimelineCacheFromDb(targets, mobileBounded ? { limit: 2 } : undefined);
+      void prewarmTimelineCacheFromDb(targets, { limit: mobileBounded ? 2 : DESKTOP_PREWARM_TARGET_LIMIT });
     }
   }, []);
 
   useEffect(() => {
     if (!auth || orderedServers.length === 0) return;
     if (isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop())) return;
+    if (memoryWarningPausedNavKeyRef.current === aggregateNavKeyRef.current) return;
     // Prioritize every server's remembered active session first so bounded
     // background prewarming never starves later servers behind multi-tab lists.
     const rememberedTargets: { serverId: string; sessionId: string }[] = [];
@@ -7419,8 +7516,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const targets = [...rememberedTargets, ...secondaryTargets];
     if (targets.length === 0) return;
     let cancelled = false;
+    const startWarningEpoch = memoryWarningEpochRef.current;
     const run = () => {
-      if (!cancelled) void prewarmTimelineCacheFromDb(targets);
+      if (
+        !cancelled
+        && memoryWarningEpochRef.current === startWarningEpoch
+        && memoryWarningPausedNavKeyRef.current !== aggregateNavKeyRef.current
+      ) {
+        void prewarmTimelineCacheFromDb(targets, { limit: DESKTOP_PREWARM_TARGET_LIMIT });
+      }
     };
     if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
       const idleId = window.requestIdleCallback(run, { timeout: 1_500 });
@@ -9950,7 +10054,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           else suppressedOpenSubIdsRef.current.delete(targetScopeKey);
         }
         autoRestoredSubIdsRef.current.clear();
-        setOpenSubIds(new Set(), { retainPrevious: true, skipPersist: suppressSubAutoOpen });
+        setOpenSubIds(new Set(), {
+          retainPrevious: true,
+          skipPersist: suppressSubAutoOpen,
+          touchRetainedIds: savedForTarget,
+        });
       }
     }
     // scroll chat to bottom on session switch (rAF + onChatScrollFn registration handles async mount)
@@ -11278,6 +11386,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     close: closeSubSession,
     restart: restartSubSession,
     rename: renameSubSession,
+    setSubSessionPinned,
     updateLocal: updateSubLocal,
     hydrateShared: hydrateSharedSubSessions,
     seedServerSnapshot: seedSubSessionsSnapshot,
@@ -11290,6 +11399,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     Boolean(selectedShareTarget) && !activeAggregateRelayUrl,
     showErrorToast,
     activeAggregateRelayUrl,
+    (update) => {
+      handleRemotePinUpdatedRef.current(update);
+    },
   );
   rawSubSessionsRef.current = rawSubSessions;
   useEffect(() => {
@@ -14519,7 +14631,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             if (next.delete(id)) changed = true;
           }
           return changed ? next : prev;
-        }, { retainPrevious: true, skipPersist: true });
+        }, { retainPrevious: true, skipPersist: true, touchRetainedIds: toClose });
       }
     };
     syncDesktopSidebar();
@@ -18881,6 +18993,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (selectedShareTarget !== null) return true;
     return !ownedServerIdsRef.current.has(selectedServerId) && unifiedServers.some((s) => s.id === selectedServerId && s.isSharedIn);
   }, [selectedServerId, selectedShareTarget, unifiedServers]);
+  const selectedServerPinInfo = useMemo(
+    () => servers.find((s) => s.id === selectedServerId) ?? null,
+    [servers, selectedServerId],
+  );
+  const canPersistSubSessionPin = !selectedServerIsSharedIn
+    && !selectedShareTarget
+    && (selectedServerPinInfo?.isOwner === true || selectedServerPinInfo?.memberRole === 'admin');
+  const {
+    pinnedSubSessionIds,
+    togglePinnedSubSession,
+    handleRemotePinUpdated,
+  } = useSubSessionPinSync({
+    serverId: selectedServerId,
+    subSessions,
+    rawSubSessions,
+    rawSubSessionsRef,
+    subSessionsAuthoritativelyLoaded,
+    canPersistSubSessionPin,
+    legacyPinnedArr: pinnedSubSessionArr,
+    legacyPinnedHydrated: pinnedSubSessionHydrated,
+    setLegacyPinnedArr: setPinnedSubSessionArr,
+    setSubSessionPinned,
+  });
+  handleRemotePinUpdatedRef.current = handleRemotePinUpdated;
 
   /**
    * The single consumer of route changes this document did not initiate.
@@ -22541,6 +22677,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || showControlledNodes
     || (showCloudDocs && !cloudDocsMinimized)
     || showTaskMode
+    || showWorkReports
     || showSharedContextDiagnostics
     || showDiscussionsPage
     || showDiscussionDialog
@@ -22604,6 +22741,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const askQuestionChatObscured = manualDashboard
     || !selectedServerId
     || showTaskMode
+    || showWorkReports
     || showRepoPage
     || showDownloadsModal
     || showSettingsPage
@@ -22703,8 +22841,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => () => setActiveAppShortcutConfig(null), []);
   tabOrderRef.current = scopedTabOrder;
   pinnedTabsRef.current = scopedPinnedTabs;
-  const showTaskModeRef = useRef(showTaskMode);
-  showTaskModeRef.current = showTaskMode;
   useEffect(() => {
     (window as Window & { __imcodesTaskPairSplitModifiers?: ShortcutModifierKey[] }).__imcodesTaskPairSplitModifiers = resolvedTaskPairSplitModifiers;
     window.dispatchEvent(new CustomEvent('deck:task-pair-split-modifiers'));
@@ -23140,9 +23276,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // (including bounded mobile prewarm strictly within MAX_MOBILE_CACHED_SESSIONS).
   useEffect(() => {
     if (!auth || !aggregateViewActive || resolvedAggregateTabs.length === 0) return;
+    if (memoryWarningPausedNavKeyRef.current === aggregateNavKey) return;
     const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
     const maxPoolEntries = getAggregateWsPoolMax(isMobilePoolRuntime);
-    const maxPrewarmTargets = isMobilePoolRuntime ? 4 : 12;
+    const maxPrewarmTargets = isMobilePoolRuntime ? 4 : DESKTOP_PREWARM_TARGET_LIMIT;
 
     const prewarmServers: Array<{ serverId: string; accountUserId: string | null }> = [];
     const seenServers = new Set<string>();
@@ -23171,6 +23308,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (prewarmServers.length === 0 && timelineTargets.length === 0) return;
     let cancelled = false;
     let seedsSettled = false;
+    let idleId: number | undefined;
+    const startWarningEpoch = memoryWarningEpochRef.current;
+    const isPrewarmAlive = () => (
+      !cancelled
+      && memoryWarningEpochRef.current === startWarningEpoch
+      && memoryWarningPausedNavKeyRef.current !== aggregateNavKeyRef.current
+    );
     const timers: ReturnType<typeof setTimeout>[] = [];
     const registeredReadyKeys = new Set<string>();
     const abortController = typeof AbortController === 'function' ? new AbortController() : null;
@@ -23180,8 +23324,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       registeredReadyKeys.clear();
     };
+    const cancelPrewarm = () => {
+      cancelled = true;
+      cleanupReadyListeners();
+      abortController?.abort();
+      if (idleId !== undefined) {
+        window.cancelIdleCallback?.(idleId);
+        idleId = undefined;
+      }
+      for (const t of timers) clearTimeout(t);
+      timers.length = 0;
+    };
+    cancelAggregatePrewarmRef.current = cancelPrewarm;
     const start = () => {
-      if (cancelled) return;
+      if (!isPrewarmAlive()) return;
       const maxResidentPanes = getAggregatePaneResidentMax(isMobilePoolRuntime);
       const validResidentKeys = new Set<string>();
       for (const tab of resolvedAggregateTabs) {
@@ -23194,7 +23350,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         key: string,
         candidatesForServer: ReadonlyArray<{ serverId: string; sessionName: string }>,
       ) => {
-        if (cancelled || !seedsSettled || !aggregateViewActiveRef.current || !authRef.current) return;
+        if (!isPrewarmAlive() || !seedsSettled || !aggregateViewActiveRef.current || !authRef.current) return;
         if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
         if (!aggregateWsPool.hasUsableHotSnapshot(key)) return;
         const currentEntry = aggregateWsPool.get(key);
@@ -23207,6 +23363,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         aggregateWsPool.setBackgroundReadyListener(key, null);
         registeredReadyKeys.delete(key);
         setAggregateResidentPanes((prev) => {
+          if (!isPrewarmAlive()) return prev;
           const next = prewarmAggregateResidentPanes(prev, resolvable, validResidentKeys, maxResidentPanes);
           aggregateResidentPanesRef.current = next;
           return next;
@@ -23214,7 +23371,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       };
       const seedsReadyPromise = timelineTargets.length > 0
         ? Promise.resolve(prewarmTimelineCacheFromDb(timelineTargets, { limit: maxPrewarmTargets })).finally(() => {
-            if (cancelled || !aggregateViewActiveRef.current) return;
+            if (!isPrewarmAlive() || !aggregateViewActiveRef.current) return;
             const seedTargets = timelineTargets.map((target) => {
               const acct = ownedServerIdsRef.current.has(target.serverId)
                 ? null
@@ -23229,13 +23386,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           })
         : Promise.resolve();
       void seedsReadyPromise.finally(() => {
-        if (cancelled) return;
+        if (!isPrewarmAlive()) return;
         seedsSettled = true;
       });
 
       prewarmServers.forEach((entry, idx) => {
         const timer = setTimeout(() => {
-          if (cancelled || !aggregateViewActiveRef.current || !authRef.current) return;
+          if (!isPrewarmAlive() || !aggregateViewActiveRef.current || !authRef.current) return;
           if (authRef.current.userId !== auth.userId || authRef.current.baseUrl !== auth.baseUrl) return;
           const acctScope = buildAggregateWsAccountScope(auth.baseUrl, auth.userId, entry.accountUserId);
           const key = buildAggregateWsPoolKey(acctScope, entry.serverId, null);
@@ -23251,7 +23408,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }),
           });
           if (poolEntry) {
-            const refresh = attachBackgroundSubSessionRefresher(key, entry.serverId, auth, entry.accountUserId, () => !cancelled);
+            const refresh = attachBackgroundSubSessionRefresher(key, entry.serverId, auth, entry.accountUserId, isPrewarmAlive);
             if (!poolEntry.snapshot.subSessionsLoaded) {
               refresh();
             }
@@ -23274,24 +23431,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
 
     if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-      const idleId = window.requestIdleCallback(start, { timeout: 1_500 });
+      idleId = window.requestIdleCallback(start, { timeout: 1_500 });
       return () => {
-        cancelled = true;
-        cleanupReadyListeners();
-        abortController?.abort();
-        window.cancelIdleCallback?.(idleId);
-        for (const t of timers) clearTimeout(t);
+        cancelPrewarm();
+        if (cancelAggregatePrewarmRef.current === cancelPrewarm) {
+          cancelAggregatePrewarmRef.current = null;
+        }
       };
     }
     const startTimer = setTimeout(start, 150);
     timers.push(startTimer);
     return () => {
-      cancelled = true;
-      cleanupReadyListeners();
-      abortController?.abort();
-      for (const t of timers) clearTimeout(t);
+      cancelPrewarm();
+      if (cancelAggregatePrewarmRef.current === cancelPrewarm) {
+        cancelAggregatePrewarmRef.current = null;
+      }
     };
-  }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId, attachBackgroundSubSessionRefresher]);
+  }, [auth, aggregateViewActive, resolvedAggregateTabs, selectedServerId, attachBackgroundSubSessionRefresher, aggregateNavKey, memoryWarningResumeSeq]);
 
   // Bounded LRU resident cross-server `<SessionPane>` pool for aggregate workbench.
   useEffect(() => {
@@ -23929,6 +24085,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const enterWorkspaceAggregateView = useStableCallback(() => {
     const wasAggregateView = aggregateViewActiveRef.current;
+    if (memoryWarningPausedNavKeyRef.current !== null) {
+      memoryWarningPausedNavKeyRef.current = null;
+      setMemoryWarningResumeSeq((seq) => seq + 1);
+    }
     setMobileSidebarOpen(false);
     dismissAppLevelNavigationOverlays();
     closeMobileServerMenu();
@@ -25680,8 +25840,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     },
   }), []);
 
-  const taskModeSwipeEnabledRef = useRef(false);
-
   useEffect(() => {
     mobileSwipeHudRef.current?.setProgress(null);
     return attachMobileNavigationGestures({
@@ -25693,6 +25851,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         {
           enabled: taskModeSwipeEnabledRef.current,
           inTaskMode: showTaskModeRef.current,
+          activeSurface: activePrimarySurfaceRef.current,
           document,
         },
       ),
@@ -26711,7 +26870,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || visibleMainSessions.some((session) => isWorkingSessionState(session.state))
     || subSessions.some((session) => isWorkingSessionState(session.state))
   ), [hasActiveGlobalTask, subSessions, visibleMainSessions]);
-  const hasBlockingTaskModePinchOverlay = showTaskMode
+  const hasBlockingTaskModePinchOverlay = activePrimarySurface !== PRIMARY_SURFACES.WORKSPACE
     ? (
       pendingQuestions.length > 0
       || hasActiveFilePreview
@@ -26719,168 +26878,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
     )
     : hasBlockingComposerOverlay;
-  const layoutRef = useRef<HTMLDivElement | null>(null);
-  const taskModeOverlayRef = useRef<HTMLDivElement | null>(null);
-  const taskModeGestureHudRef = useRef<TaskModeGestureHudHandle | null>(null);
-  const prevShowTaskModeRef = useRef(showTaskMode);
-  const taskModeReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const swipeExitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTaskModeTransitionRef = useRef<'pinch' | 'swipe'>('pinch');
-  const [taskModeEntryKind, setTaskModeEntryKind] = useState<'pinch' | 'swipe'>('pinch');
-  const taskModeTransitionSettledRef = useRef(false);
-  const [swipeExitClosing, setSwipeExitClosing] = useState(false);
-  const swipeExitClosingRef = useRef(swipeExitClosing);
-  swipeExitClosingRef.current = swipeExitClosing;
-  const swipeExitSuppressedRef = useRef(false);
-  taskModeSwipeEnabledRef.current = Boolean(auth) && !hasBlockingTaskModePinchOverlay && !mobileSidebarOpen;
-  const markTaskModeTransitionSettled = useCallback(() => {
-    if (!taskModeTransitionSettledRef.current) {
-      taskModeTransitionSettledRef.current = true;
-      taskModeOverlayRef.current?.classList.add('is-transition-settled');
-    }
-  }, []);
-  const clearSwipeExitClosing = useCallback(() => {
-    if (swipeExitTimerRef.current) {
-      clearTimeout(swipeExitTimerRef.current);
-      swipeExitTimerRef.current = null;
-    }
-    swipeExitSuppressedRef.current = false;
-    taskModeOverlayRef.current?.style.removeProperty('display');
-    layoutRef.current?.style.removeProperty('--task-mode-swipe-exit-sign');
-    if (swipeExitClosingRef.current) {
-      setSwipeExitClosing(false);
-    }
-  }, []);
-  const suppressSwipeExitClosingForGesture = useCallback(() => {
-    if (swipeExitClosingRef.current && !swipeExitSuppressedRef.current) {
-      swipeExitSuppressedRef.current = true;
-      taskModeOverlayRef.current?.style.setProperty('display', 'none');
-    }
-  }, []);
-  const clearTaskModeReturnClasses = useCallback((el: HTMLDivElement) => {
-    el.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
-    if (taskModeReturnTimerRef.current) {
-      clearTimeout(taskModeReturnTimerRef.current);
-      taskModeReturnTimerRef.current = null;
-    }
-  }, []);
-  const handleTaskModePinchStart = useStableCallback(() => {
-    suppressSwipeExitClosingForGesture();
-    const el = layoutRef.current;
-    if (el) clearTaskModeReturnClasses(el);
-    if (showTaskModeRef.current) {
-      markTaskModeTransitionSettled();
-    }
+  const pinchGestureEnabled = Boolean(auth) && !hasBlockingTaskModePinchOverlay;
+  const swipeGestureEnabled = pinchGestureEnabled && !mobileSidebarOpen;
+  syncGestureAvailability({
+    pinchEnabled: pinchGestureEnabled,
+    swipeEnabled: swipeGestureEnabled,
   });
-  const handleTaskModePinchTrigger = useStableCallback(() => {
-    clearSwipeExitClosing();
-    lastTaskModeTransitionRef.current = 'pinch';
-    setTaskModeEntryKind('pinch');
-    if (!showTaskModeRef.current) {
-      taskModeTransitionSettledRef.current = false;
-      taskModeOverlayRef.current?.classList.remove('is-transition-settled');
-    }
-  });
-  const handleTaskModeSwipeStart = useStableCallback((direction: 'enter' | 'exit') => {
-    suppressSwipeExitClosingForGesture();
-    const el = layoutRef.current;
-    if (el) clearTaskModeReturnClasses(el);
-    if (direction === 'exit') {
-      markTaskModeTransitionSettled();
-    }
-  });
-  const handleTaskModeSwipeTrigger = useStableCallback((state: SwipeGestureProgress, swipeSign: 1 | -1) => {
-    lastTaskModeTransitionRef.current = 'swipe';
-    const el = layoutRef.current;
-    if (state.direction === 'enter') {
-      clearSwipeExitClosing();
-      el?.style.setProperty('--task-mode-swipe-enter-sign', String(swipeSign));
-      setTaskModeEntryKind('swipe');
-      taskModeTransitionSettledRef.current = false;
-      taskModeOverlayRef.current?.classList.remove('is-transition-settled');
-      return;
-    }
-    el?.style.setProperty('--task-mode-swipe-exit-sign', String(swipeSign));
-    const reducedMotion = typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (!reducedMotion) {
-      swipeExitSuppressedRef.current = false;
-      taskModeOverlayRef.current?.style.removeProperty('display');
-      setSwipeExitClosing(true);
-      if (swipeExitTimerRef.current) clearTimeout(swipeExitTimerRef.current);
-      swipeExitTimerRef.current = setTimeout(() => {
-        swipeExitTimerRef.current = null;
-        swipeExitSuppressedRef.current = false;
-        layoutRef.current?.style.removeProperty('--task-mode-swipe-exit-sign');
-        taskModeOverlayRef.current?.style.removeProperty('display');
-        setSwipeExitClosing(false);
-      }, 220);
-    } else {
-      clearSwipeExitClosing();
-    }
-  });
-  const handleTaskModePinchProgress = useCallback((state: PinchGestureProgress | null) => {
-    taskModeGestureHudRef.current?.setPinchProgress(state);
-  }, []);
-  const handleTaskModeSwipeProgress = useCallback((state: SwipeGestureProgress | null) => {
-    taskModeGestureHudRef.current?.setSwipeProgress(state);
-  }, []);
 
-  useEffect(() => {
-    const prev = prevShowTaskModeRef.current;
-    prevShowTaskModeRef.current = showTaskMode;
-    const el = layoutRef.current;
-    if (!el) return;
-    if (showTaskMode) {
-      clearSwipeExitClosing();
-      clearTaskModeReturnClasses(el);
-      return;
-    }
-    if (prev && !showTaskMode) {
-      taskModeGestureHudRef.current?.clearLayoutVars();
-      el.style.removeProperty('--task-mode-swipe-enter-sign');
-      const returnClass = lastTaskModeTransitionRef.current === 'swipe'
-        ? 'is-swipe-returning-task-mode'
-        : 'is-pinch-returning-task-mode';
-      lastTaskModeTransitionRef.current = 'pinch';
-      setTaskModeEntryKind('pinch');
-      taskModeTransitionSettledRef.current = false;
-      taskModeOverlayRef.current?.classList.remove('is-transition-settled');
-      el.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
-      el.classList.add(returnClass);
-      if (taskModeReturnTimerRef.current) clearTimeout(taskModeReturnTimerRef.current);
-      taskModeReturnTimerRef.current = setTimeout(() => {
-        taskModeReturnTimerRef.current = null;
-        layoutRef.current?.classList.remove('is-pinch-returning-task-mode', 'is-swipe-returning-task-mode');
-      }, 360);
-    }
-  }, [showTaskMode, clearSwipeExitClosing, clearTaskModeReturnClasses]);
-
-  useEffect(() => () => {
-    if (taskModeReturnTimerRef.current) {
-      clearTimeout(taskModeReturnTimerRef.current);
-      taskModeReturnTimerRef.current = null;
-    }
-    if (swipeExitTimerRef.current) {
-      clearTimeout(swipeExitTimerRef.current);
-      swipeExitTimerRef.current = null;
-    }
-  }, []);
-
-  useTaskModePinchGesture({
-    enabled: Boolean(auth) && !hasBlockingTaskModePinchOverlay,
-    showTaskMode,
-    onToggleTaskMode: () => setShowTaskMode((prev) => !prev),
-    onPinchUsed: markPinchHintUsed,
+  usePrimarySurfaceGestures({
+    pinchEnabled: pinchGestureEnabled,
+    swipeEnabled: swipeGestureEnabled,
+    activeSurface: activePrimarySurface,
+    onSwitchSurface: handleGestureSwitchSurface,
+    onPinchUsed: handleGesturePinchUsed,
     onPinchProgress: handleTaskModePinchProgress,
+    onSwipeProgress: handleTaskModeSwipeProgress,
   });
 
-  useTaskModeSwipeGesture({
-    enabled: Boolean(auth) && !hasBlockingTaskModePinchOverlay && !mobileSidebarOpen,
-    showTaskMode,
-    onToggleTaskMode: () => setShowTaskMode((prev) => !prev),
-    onSwipeProgress: handleTaskModeSwipeProgress,
+  const allOnlineWorkPlanSessions = useAllOnlineWorkPlanSessions({
+    enabled: showWorkReports,
+    selectedServerId,
+    selectedServerName: resolvedSelectedServerName,
+    activeSessions: sessions,
+    servers,
+    serverOrder,
+    accountUserId: auth?.userId ?? null,
   });
 
   const peerAuditSettingsSessions = useMemo<PeerAuditSettingsSession[]>(() => subSessions
@@ -26938,6 +26960,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const scope = auth ? { userId: auth.userId, baseUrl: auth.baseUrl } : null;
     setVoiceHotwordsAuthScope(scope);
     setGlobalTaskModeAuthScope(scope);
+    setWorkReportsAuthScope(scope);
   }, [auth]);
   useEffect(() => {
     if (!auth || (!hasNativeProPlugin() && !isPcAppStatusTickerSupported())) return;
@@ -27073,8 +27096,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       });
     const remaining = visibleSubSessions.filter((sub) => !seen.has(sub.id));
     if (pinnedSubSessionIds.size > 0 && remaining.length > 1) {
-      const pinned = remaining.filter((sub) => pinnedSubSessionIds.has(sub.id) || pinnedSubSessionIds.has(sub.sessionName));
-      const unpinned = remaining.filter((sub) => !pinnedSubSessionIds.has(sub.id) && !pinnedSubSessionIds.has(sub.sessionName));
+      const pinned = remaining.filter((sub) => pinnedSubSessionIds.has(sub.id));
+      const unpinned = remaining.filter((sub) => !pinnedSubSessionIds.has(sub.id));
       return [...ordered, ...pinned, ...unpinned];
     }
     return [...ordered, ...remaining];
@@ -27694,6 +27717,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const showTaskModeOnboardingHint = Boolean(auth)
     && hasRunningTask
     && !showTaskMode
+    && !showWorkReports
     && !pinchHintUsed
     && !hasBlockingComposerOverlay
     && (isMobile ? pinchTouchSupported : taskModeOnboardingShortcutKeycaps.length > 0);
@@ -27853,7 +27877,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 active={showTaskMode}
                 title={trans('taskMode.title', 'Task Mode')}
                 ariaLabel={trans('taskMode.title', 'Task Mode')}
-                onClick={() => setShowTaskMode((prev) => !prev)}
+                onClick={toggleTaskMode}
+              />
+              <WorkReportsEntryButton
+                className="btn work-reports-entry-btn desktop-work-reports-btn"
+                testId="desktop-work-reports-btn"
+                badgeTestId="desktop-work-reports-badge"
+                active={showWorkReports}
+                title={trans('workReports.title', 'Work Reports')}
+                ariaLabel={trans('workReports.title', 'Work Reports')}
+                enabled={Boolean(auth?.userId)}
+                onClick={toggleWorkReports}
               />
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button
@@ -28231,6 +28265,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <button class="view-toggle" title={trans('localWebPreview.title')} onClick={() => setShowDesktopLocalWebPreview((o) => !o)} style={{ position: 'relative' }}>
                   🌐
                 </button>
+                <WorkReportsEntryButton
+                  className="view-toggle work-reports-entry-btn mobile-work-reports-btn"
+                  testId="mobile-work-reports-btn"
+                  badgeTestId="mobile-work-reports-badge"
+                  active={showWorkReports}
+                  title={trans('workReports.title', 'Work Reports')}
+                  ariaLabel={trans('workReports.title', 'Work Reports')}
+                  enabled={Boolean(auth?.userId)}
+                  onClick={toggleWorkReports}
+                />
                 <GlobalTaskModeEntryButton
                   className="view-toggle global-task-mode-entry-btn mobile-task-mode-btn"
                   testId="mobile-task-mode-btn"
@@ -28238,7 +28282,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   active={showTaskMode}
                   title={trans('taskMode.title', 'Task Mode')}
                   ariaLabel={trans('taskMode.title', 'Task Mode')}
-                  onClick={() => setShowTaskMode((prev) => !prev)}
+                  onClick={toggleTaskMode}
                 />
                 <button
                   class="view-toggle mobile-cloud-docs-marquee-btn"
@@ -28456,6 +28500,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 );
                 const renderedKeys = new Set<string>();
                 for (const s of workspaceVisibleMainSessions) {
+                  const isActivePane = !showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab));
+                  const paneKey = buildPaneSessionKey(activeServerIdNow, s.name, activeAggregateRelayUrl);
+                  // In Workspace Aggregate mode, unmount inactive same-server main panes outside the
+                  // LRU budget so their `useTimeline` store subscriptions release immediately.
+                  if (
+                    aggregateViewActive
+                    && !selectedShareTarget
+                    && !isActivePane
+                    && (!isActiveServerOwnedOrCompanion || !recentSameServerPaneKeySet.has(paneKey))
+                  ) {
+                    continue;
+                  }
                   const isMainSessionAuthorizedForPane = !selectedShareTarget
                     || selectedShareTarget.kind === 'server'
                     || (selectedShareTarget.kind === 'main' && selectedShareTarget.sessionName === s.name);
@@ -28471,8 +28527,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                           activeDispatchId: null,
                         },
                       };
-                  const isActivePane = !showTaskMode && s.name === activeSession && (!aggregateViewActive || Boolean(activeListedAggregateTab));
-                  renderedKeys.add(buildPaneSessionKey(activeServerIdNow, s.name, activeAggregateRelayUrl));
+                  renderedKeys.add(paneKey);
                   descriptors.push({
                     paneServerId: activeServerIdNow,
                     paneServerName: activeAggregateRelayUrl
@@ -28615,7 +28670,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ws={paneWs}
                 connected={paneConnected}
                 isActive={isActivePane}
-                keepAlive={Boolean(aggregateViewActive && !selectedShareTarget && (isCrossServerResident || isActiveServerOwnedOrCompanion))}
+                keepAlive={Boolean(
+                  aggregateViewActive
+                  && !selectedShareTarget
+                  && (
+                    isCrossServerResident
+                    || (isActiveServerOwnedOrCompanion && (isActivePane || recentSameServerPaneKeySet.has(paneSessionKey)))
+                  ),
+                )}
                 prewarmMount={Boolean(aggregateViewActive && !selectedShareTarget && isCrossServerResident)}
                 keyboardActive={isActivePane && openSubIds.size === 0}
                 viewMode={resolveSessionViewMode(
@@ -29128,6 +29190,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onErrorToast={showErrorToast}
                 onSuccessToast={showSuccessToast}
                 pinnedSubSessionIds={pinnedSubSessionIds}
+                pinnedSubSessionIdsCanonical
+                pinExcludesPairs={canPersistSubSessionPin}
                 onToggleSubSessionPin={togglePinnedSubSession}
                 onNew={canCreateSubSession ? () => setShowSubDialog(true) : undefined}
                 onViewDiscussions={() => runVersionSensitiveAction(trans('p2p.discussions.title'), () => { setDiscussionInitialId(null); setShowDiscussionsPage(true); })}
@@ -30322,35 +30386,88 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ref={taskModeGestureHudRef}
         layoutRef={layoutRef}
         showTaskMode={showTaskMode}
+        activeSurface={activePrimarySurface}
         onPinchStart={handleTaskModePinchStart}
         onPinchTrigger={handleTaskModePinchTrigger}
         onSwipeStart={handleTaskModeSwipeStart}
         onSwipeTrigger={handleTaskModeSwipeTrigger}
       />
 
-      {(showTaskMode || swipeExitClosing) && (
+      {(showTaskMode || swipeExitClosingSurface === PRIMARY_SURFACES.TASK_MODE) && (
         <div
           ref={taskModeOverlayRef}
-          class={`global-task-mode-overlay${taskModeEntryKind === 'swipe' ? ' is-swipe-enter' : ''}${taskModeTransitionSettledRef.current ? ' is-transition-settled' : ''}${!showTaskMode && swipeExitClosing ? ' is-swipe-exiting' : ''}`}
-          style={swipeExitSuppressedRef.current ? { display: 'none' } : undefined}
+          class={`global-task-mode-overlay${taskModeEntryKind === 'swipe' ? ' is-swipe-enter' : ''}${taskModeTransitionSettledRef.current ? ' is-transition-settled' : ''}${!showTaskMode && swipeExitClosingSurface === PRIMARY_SURFACES.TASK_MODE ? ' is-swipe-exiting' : ''}`}
+          style={swipeExitSuppressedRef.current && !showTaskMode ? { display: 'none' } : undefined}
           data-testid="global-task-mode-overlay"
-          aria-hidden={!showTaskMode && swipeExitClosing ? 'true' : undefined}
+          aria-hidden={!showTaskMode && swipeExitClosingSurface === PRIMARY_SURFACES.TASK_MODE ? 'true' : undefined}
           onAnimationEnd={markTaskModeTransitionSettled}
         >
-          <GlobalTaskModeView
-            onExit={() => {
-              clearSwipeExitClosing();
-              setShowTaskMode(false);
-              setTaskModeInitialGroupId(null);
-            }}
-            onJumpToSession={handleJumpToGlobalTaskSession}
-            pinnedServerIds={pinnedServerIds}
-            pinnedSessionNames={scopedPinnedTabs}
-            serverOrder={serverOrder}
-            tabOrder={scopedTabOrder}
-            proUnlocked={nativeProUnlocked}
-            initialGroupId={taskModeInitialGroupId}
-          />
+          <ErrorBoundary key="eb-global-task-mode">
+            <GlobalTaskModeView
+              onExit={() => {
+                clearSwipeExitClosing();
+                openWorkspace();
+                setTaskModeInitialGroupId(null);
+              }}
+              onSwitchToWorkReports={openWorkReports}
+              onJumpToSession={handleJumpToGlobalTaskSession}
+              pinnedServerIds={pinnedServerIds}
+              pinnedSessionNames={scopedPinnedTabs}
+              serverOrder={serverOrder}
+              tabOrder={scopedTabOrder}
+              proUnlocked={nativeProUnlocked}
+              initialGroupId={taskModeInitialGroupId}
+            />
+          </ErrorBoundary>
+        </div>
+      )}
+
+      {(showWorkReports || swipeExitClosingSurface === PRIMARY_SURFACES.WORK_REPORTS) && (
+        <div
+          ref={workReportsOverlayRef}
+          class={`work-reports-overlay${workReportsEntryKind === 'swipe' ? ' is-swipe-enter' : ''}${workReportsTransitionSettledRef.current ? ' is-transition-settled' : ''}${!showWorkReports && swipeExitClosingSurface === PRIMARY_SURFACES.WORK_REPORTS ? ' is-swipe-exiting' : ''}`}
+          style={swipeExitSuppressedRef.current && !showWorkReports ? { display: 'none' } : undefined}
+          data-testid="work-reports-overlay"
+          aria-hidden={!showWorkReports && swipeExitClosingSurface === PRIMARY_SURFACES.WORK_REPORTS ? 'true' : undefined}
+          onAnimationEnd={markWorkReportsTransitionSettled}
+        >
+          <ErrorBoundary key="eb-work-reports">
+            <WorkReportsView
+              onClose={openWorkspace}
+              onSwitchToTaskMode={openTaskMode}
+              availableSessions={allOnlineWorkPlanSessions}
+              defaultTarget={selectedServerId && activeSession ? (() => {
+                const cur = sessions.find((s) => s.name === activeSession && !s.incognito);
+                if (!cur) return null;
+                return {
+                  serverId: selectedServerId,
+                  serverName: resolvedSelectedServerName || selectedServerId,
+                  sessionName: cur.name,
+                  sessionLabel: cur.label || cur.name,
+                  projectName: cur.project || null,
+                  projectDir: cur.projectDir || null,
+                };
+              })() : null}
+              onJumpToSession={(srvId, sessName, title) => {
+                openWorkspace();
+                handleJumpToGlobalTaskSession(srvId, sessName, title ? { title } : undefined);
+              }}
+              onOpenCloudDoc={(docId) => {
+                openWorkspace();
+                openCloudDocPreview(docId);
+              }}
+              onOpenLocalDeliverable={(item, deliverable) => {
+                if (!item.serverId || !item.targetPath?.trim()) return;
+                openWorkspace();
+                requestDeliverableOpenRemote({
+                  serverId: item.serverId,
+                  item,
+                  deliverable,
+                  mode: 'preview',
+                });
+              }}
+            />
+          </ErrorBoundary>
         </div>
       )}
 
@@ -30446,7 +30563,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             data-subsession-retained={sub.id}
             style={{ display: windowVisible ? 'contents' : 'none' }}
           >
-            <SubSessionWindow
+            <ErrorBoundary key={`eb-sub-${selectedServerId ?? ''}:${sub.id}`}>
+              <SubSessionWindow
               sub={sub}
               ws={boundRenderWs}
               connected={boundRenderConnected}
@@ -30501,6 +30619,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onRename={() => {
                 setRenameSubTarget({ id: sub.id, label: sub.label ?? null });
               }}
+              sessionPinned={pinnedSubSessionIds.has(sub.id)}
+              pinExcludesPairs={canPersistSubSessionPin}
+              onToggleSessionPin={sub.incognito && !canPersistSubSessionPin ? undefined : () => togglePinnedSubSession(sub.id, sub.sessionName)}
               onSettings={(openIntent) => setSettingsTarget({ sessionName: sub.sessionName, sessionInstanceId: sub.sessionInstanceId ?? undefined, runtimeEpoch: sub.runtimeEpoch ?? undefined, activeModel: sub.activeModel, requestedModel: sub.requestedModel, modelDisplay: sub.modelDisplay, providerId: sub.providerId, subId: sub.id, label: sub.label || '', description: sub.description || '', cwd: sub.cwd || '', type: sub.type, parentSession: sub.parentSession, transportConfig: sub.transportConfig ?? null, supervisionMode: sub.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: false })}
               onShareSession={selectedShareTarget || activeAggregateRelayUrl ? undefined : openShareDialogForSession}
               onErrorToast={showErrorToast}
@@ -30619,6 +30740,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
               onVersionSensitiveAction={runVersionSensitiveAction}
             />
+            </ErrorBoundary>
           </div>
         );
       })}

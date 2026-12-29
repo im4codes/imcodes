@@ -21,6 +21,7 @@ import {
 } from '../src/tab-sharing-ui.js';
 import type { SessionInfo } from '../src/types.js';
 import { SHARED_ENTRIES_PANEL_COLLAPSED_STORAGE_KEY } from '../src/shared-entries-panel-preference.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
 
@@ -700,7 +701,7 @@ describe('collaborative tab sharing UI', () => {
 
     const list = document.querySelector('.shared-entries-list');
     expect(list).not.toBeNull();
-    const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
     expect(css).toMatch(/\.shared-entries-list\s*\{[^}]*max-height:/s);
     expect(css).toMatch(/\.shared-entries-list\s*\{[^}]*overflow-y:\s*auto/s);
     expect(screen.getAllByRole('button', { name: /Entry|very long/ })).toHaveLength(7);

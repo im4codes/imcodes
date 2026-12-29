@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/preact';
@@ -19,6 +18,7 @@ import {
   GITHUB_RELEASES_URL,
   IOS_APP_STORE_URL,
 } from '../../src/client-downloads.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 afterEach(() => {
   cleanup();
@@ -141,7 +141,7 @@ describe('ClientDownloadsModal', () => {
     expect(androidSvg?.getAttribute('width')).toBe('136');
     expect(androidSvg?.getAttribute('height')).toBe('136');
 
-    const css = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     expect(css).toMatch(/\.client-downloads-mobile-card\s+\.client-downloads-qr-frame\s*\{[^}]*margin-top:\s*auto/s);
     expect(css).toMatch(/\.client-downloads-mobile-card\s+\.client-downloads-btn-full\s*\{[^}]*margin-top:\s*0/s);
     expect(css).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*\.client-downloads-pc-app-grid\s*\{[^}]*grid-template-columns:\s*1fr/s);

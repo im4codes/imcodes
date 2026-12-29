@@ -1249,6 +1249,7 @@
             "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -1368,6 +1369,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -1450,7 +1452,8 @@
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI)."
           },
           "cronExpr": {
             "type": "string",
@@ -1542,6 +1545,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "cronExpr": {
@@ -2030,6 +2034,284 @@
     {
       "name": "delete_deliverable",
       "description": "Remove a deliverable record by id (never deletes files on disk).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "submit_work_report",
+      "description": "Submit or idempotently upsert a structured work report (metrics, highlights, risks/decisions, next steps, linked deliverables). Auto-binds caller server/session/project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "task_result",
+              "cron_report",
+              "publish_report",
+              "incident_alert",
+              "decision_request",
+              "digest"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "partial",
+              "attention",
+              "blocked",
+              "failed"
+            ]
+          },
+          "metrics": {
+            "maxItems": 12,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 48
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "tone": {
+                  "type": "string",
+                  "enum": [
+                    "neutral",
+                    "positive",
+                    "warning",
+                    "danger"
+                  ]
+                }
+              },
+              "required": [
+                "label",
+                "value"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "highlights": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 400
+            }
+          },
+          "risksOrDecisions": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 400
+            }
+          },
+          "nextSteps": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 400
+            }
+          },
+          "detailsMarkdown": {
+            "type": "string",
+            "maxLength": 16000
+          },
+          "deliverableIds": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "tags": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 40
+            }
+          },
+          "dedupKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "reportId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "sourceKind": {
+            "type": "string",
+            "enum": [
+              "mcp",
+              "task_pair",
+              "cron_job",
+              "webhook",
+              "digest"
+            ]
+          },
+          "sourceRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "subjectKind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "subjectId": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "reportedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "projectName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "sessionLabel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "list_work_reports",
+      "description": "Search/filter work reports by text, category, outcome, review status, server, project, or time range.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "task_result",
+              "cron_report",
+              "publish_report",
+              "incident_alert",
+              "decision_request",
+              "digest"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "partial",
+              "attention",
+              "blocked",
+              "failed"
+            ]
+          },
+          "reviewStatus": {
+            "type": "string",
+            "enum": [
+              "unread",
+              "read",
+              "starred",
+              "archived"
+            ]
+          },
+          "starredOnly": {
+            "type": "boolean"
+          },
+          "needsDecisionOnly": {
+            "type": "boolean"
+          },
+          "failedOrAttentionOnly": {
+            "type": "boolean"
+          },
+          "serverId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "projectName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "fromTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "toTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "delete_work_report",
+      "description": "Delete a work report by id.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3710,8 +3992,33 @@
       }
     },
     {
+      "name": "session_pin",
+      "description": "Pin/unpin a sub-session (pinned excludes from Task Pairs, keeps normal chat). Brain: project sub-session; sub-session: self.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "pinned": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "pinned"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "session_create",
-      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).",
+      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only). Prefer sub-sessions (pair_create or session_pin for standing pipeline roles); call this only for a completely unrelated domain needing its own Brain + sub-sessions for complex work, or when the user explicitly asks.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -4551,6 +4858,7 @@
             "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -4670,6 +4978,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "timezone": {
@@ -4752,7 +5061,8 @@
         "type": "object",
         "properties": {
           "name": {
-            "type": "string"
+            "type": "string",
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI)."
           },
           "cronExpr": {
             "type": "string",
@@ -4844,6 +5154,7 @@
             "type": "string"
           },
           "name": {
+            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
             "type": "string"
           },
           "cronExpr": {
@@ -5443,6 +5754,7 @@
             "type": "string",
             "enum": [
               "direct",
+              "r2_relay",
               "relay"
             ]
           }
@@ -5517,6 +5829,7 @@
             "type": "string",
             "enum": [
               "direct",
+              "r2_relay",
               "relay"
             ]
           }
@@ -6888,6 +7201,14 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128
+          },
+          "files": {
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           }
         },
         "required": [
@@ -6929,6 +7250,26 @@
           },
           "deduplicated": {
             "type": "boolean"
+          },
+          "relayedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "failedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
           }
         },
         "required": [
@@ -7253,7 +7594,7 @@
     },
     {
       "name": "quick_collab_send",
-      "description": "Send quick-collab message (all=true, wakeHostOnReply, threadId, closeThread=true).",
+      "description": "Send quick-collab message (files, all=true, wakeHostOnReply, threadId, closeThread=true).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7270,6 +7611,14 @@
           "message": {
             "type": "string",
             "minLength": 1
+          },
+          "files": {
+            "maxItems": 10,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
           },
           "alias": {
             "type": "string",
@@ -7326,10 +7675,112 @@
           },
           "closed": {
             "type": "boolean"
+          },
+          "relayedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "failedAttachments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
           }
         },
         "required": [
           "status"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "quick_collab_vote",
+      "description": "Group vote (create/cast/status/close).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "cast",
+              "status",
+              "close"
+            ]
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "options": {
+            "minItems": 2,
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            }
+          },
+          "threadId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "voteId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "optionIndex": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 240
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "vote": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          }
+        },
+        "required": [
+          "status",
+          "vote"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
@@ -7726,6 +8177,641 @@
     {
       "name": "delete_deliverable",
       "description": "Remove a deliverable record by id (never deletes files on disk).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "submit_work_report",
+      "description": "Submit or idempotently upsert a structured work report (metrics, highlights, risks/decisions, next steps, linked deliverables). Auto-binds caller server/session/project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "task_result",
+              "cron_report",
+              "publish_report",
+              "incident_alert",
+              "decision_request",
+              "digest"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "partial",
+              "attention",
+              "blocked",
+              "failed"
+            ]
+          },
+          "metrics": {
+            "maxItems": 12,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 48
+                },
+                "value": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "tone": {
+                  "type": "string",
+                  "enum": [
+                    "neutral",
+                    "positive",
+                    "warning",
+                    "danger"
+                  ]
+                }
+              },
+              "required": [
+                "label",
+                "value"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "highlights": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 400
+            }
+          },
+          "risksOrDecisions": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 400
+            }
+          },
+          "nextSteps": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 400
+            }
+          },
+          "detailsMarkdown": {
+            "type": "string",
+            "maxLength": 16000
+          },
+          "deliverableIds": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "tags": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 40
+            }
+          },
+          "dedupKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "reportId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "sourceKind": {
+            "type": "string",
+            "enum": [
+              "mcp",
+              "task_pair",
+              "cron_job",
+              "webhook",
+              "digest"
+            ]
+          },
+          "sourceRef": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "subjectKind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "subjectId": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "reportedAt": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "projectName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "sessionLabel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "list_work_reports",
+      "description": "Search/filter work reports by text, category, outcome, review status, server, project, or time range.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "task_result",
+              "cron_report",
+              "publish_report",
+              "incident_alert",
+              "decision_request",
+              "digest"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "partial",
+              "attention",
+              "blocked",
+              "failed"
+            ]
+          },
+          "reviewStatus": {
+            "type": "string",
+            "enum": [
+              "unread",
+              "read",
+              "starred",
+              "archived"
+            ]
+          },
+          "starredOnly": {
+            "type": "boolean"
+          },
+          "needsDecisionOnly": {
+            "type": "boolean"
+          },
+          "failedOrAttentionOnly": {
+            "type": "boolean"
+          },
+          "serverId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "projectName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "fromTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "toTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "delete_work_report",
+      "description": "Delete a work report by id.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "submit_work_plan",
+      "description": "Create or idempotently upsert a structured Work Plan (goal, cadence, steps, tags, deliverables). Auto-binds caller server/session/project.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "goal": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "cadence": {
+            "type": "string",
+            "enum": [
+              "one_shot",
+              "recurring"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "proposed",
+              "active",
+              "paused",
+              "completed",
+              "cancelled"
+            ]
+          },
+          "steps": {
+            "maxItems": 50,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "detail": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "done",
+                    "blocked",
+                    "skipped"
+                  ]
+                },
+                "note": {
+                  "type": "string",
+                  "maxLength": 1000
+                }
+              },
+              "required": [
+                "title"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "deliverableIds": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "tags": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 40
+            }
+          },
+          "subjectKind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "subjectId": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "dedupKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "projectName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "sessionLabel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "update_work_plan",
+      "description": "Update a Work Plan or patch a single step (status/note/title) to track execution progress.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "goal": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "cadence": {
+            "type": "string",
+            "enum": [
+              "one_shot",
+              "recurring"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "proposed",
+              "active",
+              "paused",
+              "completed",
+              "cancelled"
+            ]
+          },
+          "steps": {
+            "maxItems": 50,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                },
+                "detail": {
+                  "type": "string",
+                  "maxLength": 1000
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "in_progress",
+                    "done",
+                    "blocked",
+                    "skipped"
+                  ]
+                },
+                "note": {
+                  "type": "string",
+                  "maxLength": 1000
+                }
+              },
+              "required": [
+                "title"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "stepPatch": {
+            "type": "object",
+            "properties": {
+              "stepId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "detail": {
+                "type": "string",
+                "maxLength": 1000
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "in_progress",
+                  "done",
+                  "blocked",
+                  "skipped"
+                ]
+              },
+              "note": {
+                "type": "string",
+                "maxLength": 1000
+              }
+            },
+            "required": [
+              "stepId"
+            ],
+            "additionalProperties": false
+          },
+          "deliverableIds": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "tags": {
+            "maxItems": 20,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 40
+            }
+          },
+          "userNote": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "starred": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "planId"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "list_work_plans",
+      "description": "Search and filter Work Plans with feedback report counts from linked Work Reports.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "draft",
+              "proposed",
+              "active",
+              "paused",
+              "completed",
+              "cancelled"
+            ]
+          },
+          "cadence": {
+            "type": "string",
+            "enum": [
+              "one_shot",
+              "recurring"
+            ]
+          },
+          "starredOnly": {
+            "type": "boolean"
+          },
+          "serverId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "projectName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "delete_work_plan",
+      "description": "Delete a Work Plan by id (linked reports and deliverables remain intact).",
       "inputSchema": {
         "type": "object",
         "properties": {

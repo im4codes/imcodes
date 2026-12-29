@@ -54,6 +54,7 @@ import {
   writeVoiceNotepadDraft,
   type VoiceNotepadSendRequest,
 } from '../../src/voice-notepad.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 /** Native recognizer ending a segment by itself (silence / per-request cap). */
 function recognizerEndsSegment(): void {
@@ -1102,7 +1103,7 @@ describe('VoiceOverlay mobile microphone gestures', () => {
     // Reduced-motion override must appear AFTER ambient animation rules in CSS cascade.
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
-    const css = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(__dirname, '../../src/styles.css'));
     const overlayAmbientIdx = css.indexOf('.voice-waveform-bg.is-ambient-wave .voice-waveform-bar {');
     const holdAmbientIdx = css.indexOf('.voice-hold-hud-waveform.is-ambient-wave .voice-hold-hud-bar {');
     const reducedBlockIdx = css.indexOf('@media (prefers-reduced-motion: reduce) {\n  .btn-voice-active');

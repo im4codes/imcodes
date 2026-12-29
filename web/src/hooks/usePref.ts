@@ -3,6 +3,7 @@ import { useEffect, useMemo } from 'preact/hooks';
 import { getUserPref, onUserPrefChanged, saveUserPref, type UserPrefChangedMeta } from '../api.js';
 import { registerAuthScopedCleanup } from '../stores/auth-scope.js';
 import { createSharedResource, type SharedResource } from '../stores/shared-resource.js';
+import { registerTestCacheReset } from '../test-cache-reset-registry.js';
 
 export interface UsePrefOptions<T> {
   legacyKey?: string | readonly string[];
@@ -604,3 +605,5 @@ export function __resetPrefCacheForTests(): void {
   try { prefDispatcherUnsubscribe?.(); } catch { /* ignore */ }
   prefDispatcherUnsubscribe = null;
 }
+
+registerTestCacheReset('usePref', __resetPrefCacheForTests);

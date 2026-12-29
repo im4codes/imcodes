@@ -1,12 +1,13 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 const TEST_VIEWPORTS = [
   { name: 'narrow', width: 390, height: 844 },
@@ -26,9 +27,9 @@ describe('PcAppUpdateBanner real Chromium layout & overlay non-overlap', () => {
     const bannerPath = resolve(webDir, 'src/components/PcAppUpdateBanner.tsx');
     const downloadsModalPath = resolve(webDir, 'src/components/ClientDownloadsModal.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
-    const lightCss = readFileSync(resolve(webDir, 'src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(webDir, 'src/styles-light.css'));
     const compiled = await build({
       absWorkingDir: webDir,
       stdin: {

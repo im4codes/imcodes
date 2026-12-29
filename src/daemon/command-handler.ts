@@ -1,4 +1,5 @@
 import { R2_RELAY_MSG } from '../../shared/r2-relay.js';
+import { scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
 import {
@@ -10,6 +11,8 @@ import {
   type SessionRenameResult,
 } from '../../shared/session-mcp-control.js';
 import { isSubSessionName } from '../../shared/session-scope.js';
+import { isSubSessionPinned, patchTransportConfigPinned, SUBSESSION_PIN_WIRE_MSG } from '../../shared/subsession-pin.js';
+import { acknowledgeSubSessionPinSync, discardPendingSubSessionPinSync, getPendingSubSessionPinSync } from './subsession-pin.js';
 import { finalizeRemoteLabelOnDaemon, renameSessionOnDaemon } from './session-rename.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { TASK_PAIR_DECISION_MSG } from '../../shared/task-pair-decision.js';
@@ -38,6 +41,11 @@ import {
 } from '../../shared/task-pair-brief.js';
 import { ENTERPRISE_DELEGATION_MSG } from '../../shared/enterprise-delegation.js';
 import { handleEnterpriseDelegation } from './enterprise-delegation-handler.js';
+import {
+  AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD,
+  AUTOMATION_WEBHOOK_SOURCE,
+  INLINE_FILE_TOKEN_SOURCE,
+} from '../../shared/automation-webhooks.js';
 import { queuedUserMessageAttribution } from '../agent/transport-queued-user-message.js';
 /**
  * Handle commands from the web UI and inbound chat messages via ServerLink.
@@ -143,6 +151,7 @@ import {
   getActiveQuickCollabThreadId,
   prepareQuickCollabHostRosterPreamble,
 } from './quick-collab.js';
+import { prepareQuickCollabHostActivityPreamble } from './quick-collab-host-context.js';
 import {
   recordFsWorkerMetric,
   recordTimelineBudgetShape,
@@ -756,7 +765,6 @@ interface InFlightSessionSend {
 const inFlightSessionSends = new Map<string, InFlightSessionSend>();
 const processRecallRepositoryIdentityService = new GitOriginRepositoryIdentityService();
 const processPreferenceContextSignatures = new Map<string, string>();
-const TAGGED_ATTACHMENT_REFERENCE_RE = /#(\d+):\(([^)\r\n]+)\)/g;
 const pendingSessionRelaunches = new Map<string, Promise<void>>();
 const activeMainSessionStarts = new Set<string>();
 const pendingMcpSessionRestarts = new Map<string, { reset: boolean; result: Promise<boolean> }>();
@@ -771,7 +779,7 @@ const DISCUSS_TOKEN_RE = /@@discuss\(([^,]+),\s*([^)]+)\)/g;
 // @@all(mode) or @@all(mode, exclude-same-type)
 const ALL_TOKEN_RE = /@@all\(([^)]+)\)/g;
 const P2P_CONFIG_TOKEN_RE = /@@p2p-config\([^)]*\)/g;
-const FILE_TOKEN_RE = /@((?:[a-zA-Z0-9_.\-/]+\/)*[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]+)/g;
+const FILE_TOKEN_RE = new RegExp(INLINE_FILE_TOKEN_SOURCE, 'g');
 const PROCESS_MEMORY_RECALL_DEADLINE_MS = 2_500;
 const processDeliveryChains = new Map<string, Promise<void>>();
 const sessionDedups = new Map<string, CommandDedup>();
@@ -1266,9 +1274,9 @@ function prepareProcessPreferenceProviderText(input: {
 function buildAttachmentRetentionPreamble(text: string, now = Date.now()): string | undefined {
   const labels: string[] = [];
   const seen = new Set<string>();
-  for (const match of text.matchAll(TAGGED_ATTACHMENT_REFERENCE_RE)) {
-    const sequence = match[1];
-    const daemonPath = match[2];
+  for (const ref of scanTaggedAttachmentReferences(text).refs) {
+    const sequence = String(ref.sequence);
+    const daemonPath = ref.rawPath;
     if (!sequence || !daemonPath) continue;
     const entry = lookupAttachment(daemonPath);
     if (!entry || entry.source !== 'upload' || entry.expiresAt <= now) continue;
@@ -1584,8 +1592,24 @@ async function handleSessionTransportConfigUpdate(cmd: Record<string, unknown>, 
   await handleGetSessions(serverLink);
 }
 
-async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+export async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const sessionName = cmd.sessionName as string | undefined;
+  const echoOpId = typeof cmd.pinOpId === 'string' && cmd.pinOpId ? cmd.pinOpId : undefined;
+  const echoInstanceId = typeof cmd.pinInstanceId === 'string' && cmd.pinInstanceId ? cmd.pinInstanceId : undefined;
+  const sendPinAck = (payload: { ok: boolean; pinned?: boolean; transportConfig?: Record<string, unknown> | null; error?: string }) => {
+    if (!echoOpId || !sessionName || cmd.incognito !== true) return;
+    try {
+      serverLink.send({
+        type: SUBSESSION_PIN_WIRE_MSG.ACK,
+        id: sessionName.replace(/^deck_sub_/, ''),
+        sessionName,
+        pinOpId: echoOpId,
+        ...payload,
+      });
+    } catch {
+      // not connected
+    }
+  };
   if (!sessionName) {
     logger.warn('subsession.update_transport_config: missing sessionName');
     return;
@@ -1593,6 +1617,20 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
   const record = getSession(sessionName);
   if (!record) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: session not found in store');
+    sendPinAck({ ok: false, error: 'session_not_found' });
+    return;
+  }
+  // Drop the entire frame when it explicitly targets an older replaced instance.
+  if (echoInstanceId && record.sessionInstanceId && echoInstanceId !== record.sessionInstanceId) {
+    const stalePending = getPendingSubSessionPinSync(sessionName);
+    if (stalePending?.instanceId && stalePending.instanceId !== record.sessionInstanceId) {
+      discardPendingSubSessionPinSync(sessionName);
+    }
+    logger.debug(
+      { sessionName, echoInstanceId, currentInstanceId: record.sessionInstanceId },
+      'subsession.update_transport_config: stale pinInstanceId — ignoring entire frame',
+    );
+    sendPinAck({ ok: false, error: 'session_instance_changed' });
     return;
   }
   const versionCheck = isStaleTransportConfigVersion(record, cmd);
@@ -1601,20 +1639,45 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
       { sessionName, incomingVersion: versionCheck.incomingVersion, currentVersion: record.transportConfigVersion },
       'subsession.update_transport_config: stale configVersion — ignoring',
     );
+    sendPinAck({ ok: false, error: 'stale_version' });
     return;
   }
   if (!('transportConfig' in cmd)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: missing transportConfig field — ignoring');
+    sendPinAck({ ok: false, error: 'missing_transport_config' });
     return;
   }
-  const nextTransportConfig = normalizeTransportConfigUpdate(cmd.transportConfig);
+  const rawNextTransportConfig = normalizeTransportConfigUpdate(cmd.transportConfig);
+  const existingPending = getPendingSubSessionPinSync(sessionName);
+  let effectivePending = existingPending;
+  if (existingPending) {
+    // Discard stale pending intent if the session name now points to a replaced instance.
+    if (existingPending.instanceId && record.sessionInstanceId && existingPending.instanceId !== record.sessionInstanceId) {
+      discardPendingSubSessionPinSync(sessionName);
+      effectivePending = undefined;
+    } else if (cmd.pinExplicit === true) {
+      // Explicit Web PATCH { pinned } is an authoritative newer user mutation and supersedes older pending MCP sync.
+      discardPendingSubSessionPinSync(sessionName);
+      effectivePending = undefined;
+    } else if (acknowledgeSubSessionPinSync(sessionName, echoOpId, record.sessionInstanceId, echoInstanceId)) {
+      effectivePending = undefined;
+    }
+  }
+  // When a newer local pin sync is still unconfirmed, merge sibling fields and
+  // version from the incoming frame while preserving the pending local `pinned`
+  // intent so an older/unrelated echo never reverts Pair exclusion.
+  const nextTransportConfig = effectivePending
+    ? patchTransportConfigPinned(rawNextTransportConfig, effectivePending.pinned)
+    : rawNextTransportConfig;
   if (hasInvalidSessionSupervisionSnapshot(nextTransportConfig ?? null)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: invalid supervision snapshot — ignoring');
+    sendPinAck({ ok: false, error: 'invalid_supervision_config' });
     return;
   }
   const nextSupervision = extractSessionSupervisionSnapshot(nextTransportConfig ?? null);
   if (isAutomaticSupervisionEnabled(nextSupervision)) {
     logger.warn({ sessionName }, 'subsession.update_transport_config: automatic supervision requires Brain session — ignoring');
+    sendPinAck({ ok: false, error: 'brain_session_required' });
     return;
   }
   const nextRecord: SessionRecord = {
@@ -1625,6 +1688,11 @@ async function handleSubSessionTransportConfigUpdate(cmd: Record<string, unknown
   };
   upsertSession(nextRecord);
   persistSessionRecord(nextRecord, sessionName);
+  sendPinAck({
+    ok: true,
+    pinned: isSubSessionPinned({ transportConfig: nextTransportConfig }),
+    transportConfig: nextTransportConfig ?? null,
+  });
   supervisionAutomation.applySnapshotUpdate(sessionName, nextSupervision);
   invalidateTransportListModelsCache('subsession_transport_config_update');
   const id = sessionName.replace(/^deck_sub_/, '');
@@ -6402,20 +6470,26 @@ async function handleSendBound(
     emitCommandAck(sessionName, effectiveId, status, undefined, serverLink);
     receiptAcked = true;
   };
+  const skipInlineRouting = cmd[AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD] === true
+    || cmd.externalEventSource === AUTOMATION_WEBHOOK_SOURCE;
   const trimmedText = text.trim();
-  const wantsStructuredP2pRouting = Boolean(
+  const wantsStructuredP2pRouting = !skipInlineRouting && Boolean(
     clientP2pSessionConfig ||
     (cmd as any).p2pMode ||
     directTargetSession ||
     (Array.isArray((cmd as any).p2pAtTargets) && (cmd as any).p2pAtTargets.length > 0),
   );
-  const wantsLegacyP2pRouting = text.includes('@@discuss(')
+  const wantsLegacyP2pRouting = !skipInlineRouting && (
+    text.includes('@@discuss(')
     || text.includes('@@all(')
-    || text.includes('@@p2p-config(');
-  const isDaemonHandledControlSend = trimmedText === '/stop'
+    || text.includes('@@p2p-config(')
+  );
+  const isDaemonHandledControlSend = !skipInlineRouting && (
+    trimmedText === '/stop'
     || isDaemonHandledSessionControlSend(trimmedText)
     || /^\/model\s+\S+/.test(trimmedText)
-    || /^\/(?:thinking|effort)\s+\S+/.test(trimmedText);
+    || /^\/(?:thinking|effort)\s+\S+/.test(trimmedText)
+  );
 
   // For ordinary user turns, command.ack is a daemon-receipt acknowledgement:
   // once the daemon owns the commandId, the browser should stop waiting on the
@@ -6710,7 +6784,11 @@ async function handleSendBound(
 
   // Build P2P tokens from structured fields (frontend no longer injects @@tokens into text)
   let tokens: ParsedTokens;
-  if (explicitTargets && explicitTargets.length > 0) {
+  if (skipInlineRouting) {
+    // External event payloads (e.g. automation webhooks) are untrusted data bound
+    // strictly to the target session; never interpret inline P2P or @file tokens.
+    tokens = { agents: [], files: [], cleanText: text };
+  } else if (explicitTargets && explicitTargets.length > 0) {
     // @ picker targets — expand __all__ or use specific sessions
     const agents: P2pTarget[] = [];
     const files: string[] = [];
@@ -6744,7 +6822,7 @@ async function handleSendBound(
   }
 
   // Extract rounds from @@p2p-config(rounds=N) text token if not in WS field
-  if (!p2pRounds) {
+  if (!skipInlineRouting && !p2pRounds) {
     const roundsMatch = /@@p2p-config\(rounds=(\d+)\)/.exec(text);
     if (roundsMatch) p2pRounds = Math.min(parseInt(roundsMatch[1], 10), 6);
   }
@@ -7059,7 +7137,15 @@ async function handleSendBound(
   // Skill markers are kept in the user-facing timeline, while the daemon
   // reads only known ~/.agents/skills/<name>/SKILL.md files for the provider
   // copy. Unknown or malformed references remain literal and recoverable.
-  const skillExpansion = await expandAgentSkillReferences(displayText, undefined, { projectDir: record.projectDir });
+  if (skipInlineRouting && (record.agentType === 'shell' || record.agentType === 'script')) {
+    logger.warn({ sessionName, agentType: record.agentType, commandId: effectiveId }, 'session.send: refusing external webhook delivery to raw executor session');
+    timelineEmitter.emit(sessionName, 'command.ack', { commandId: effectiveId, status: 'error', error: 'unsupported_target_session' });
+    emitCommandAckReliable(serverLink, { commandId: effectiveId, sessionName, status: 'error', error: 'unsupported_target_session' });
+    return;
+  }
+  const skillExpansion = skipInlineRouting
+    ? { text: displayText, matched: [], expanded: [] }
+    : await expandAgentSkillReferences(displayText, undefined, { projectDir: record.projectDir });
   const skillProviderText = skillExpansion.text !== displayText ? skillExpansion.text : undefined;
   // Alias quick-insert expansion (A′) — pure/synchronous, computed ONCE here and
   // reused by every dispatch branch below. The timeline ALWAYS uses `displayText`
@@ -7071,7 +7157,9 @@ async function handleSendBound(
   // `aliasProviderText` is set only when the agent-bound text actually differs, so
   // the no-alias path stays byte-identical. Values are never logged.
   const aliasMode = aliasExpansionModeFor(record.agentType ?? '');
-  const aliasExpansion = expandForAgent(skillProviderText ?? displayText, resolvedAliases, aliasMode, resolvedAliasNotes);
+  const aliasExpansion = skipInlineRouting
+    ? { deliver: true as const, text: displayText, usedNames: [], unresolved: [] as string[] }
+    : expandForAgent(skillProviderText ?? displayText, resolvedAliases, aliasMode, resolvedAliasNotes);
   // ── Alias fail-closed guard (A′, CRITICAL) ─────────────────────────────────
   // `deliver === false` ONLY for a raw executor (inline mode: shell/script, or an
   // unknown agent type that defaults to inline) with an UNRESOLVED `;;(name)`
@@ -7175,6 +7263,16 @@ async function handleSendBound(
         projectName: record?.projectName,
       });
   const hostGroupRosterPreamble = hostGroupRoster?.text;
+  const isTransportSession = record?.runtimeType === 'transport'
+    || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
+  // Transport sessions prepare and commit unseen quick-collab host activity
+  // directly inside TransportSessionRuntime at provider dispatch/acceptance
+  // time (handling resend queues, edits, native APPEND, and retries cleanly
+  // with zero work on command.ack). Process sessions commit in `onTyped`.
+  const hostCollabActivity = (isControlOrVerbatimCommand || isTransportSession)
+    ? undefined
+    : prepareQuickCollabHostActivityPreamble(sessionName);
+  const hostCollabActivityPreamble = hostCollabActivity?.text;
   const targetMachineNodeId = targetMachinePreamble
     ? extractTargetMachineNodeIdFromPreamble(targetMachinePreamble)
     : undefined;
@@ -7183,6 +7281,7 @@ async function handleSendBound(
     referencedServersPreamble,
     referencedQuickCollabPreamble,
     hostGroupRosterPreamble,
+    hostCollabActivityPreamble,
     attachmentRetentionPreamble,
   );
   const persistedSupervisionSnapshot = isSupportedSupervisionTargetSessionType(record?.agentType)
@@ -7237,8 +7336,6 @@ async function handleSendBound(
   });
   const attachments: TransportAttachment[] = [];
   const transportUserEventId = (clientMessageId: string) => `transport-user:${clientMessageId}`;
-  const isTransportSession = record?.runtimeType === 'transport'
-    || (typeof record?.agentType === 'string' && isTransportAgent(record.agentType));
   const isTransportHandoff = isSessionControlCommandText(trimmedText, 'handoff');
   if (isTransportSession && (isSessionControlCommandText(trimmedText, 'clear') || isTransportHandoff) && supportsTransportClear(record?.agentType)) {
     emitTransportUserMessage(text);
@@ -7910,7 +8007,10 @@ async function handleSendBound(
     await sendProcessSessionMessage(sessionName, finalText, attachments, {
       onTyped: () => {
         authorityBinding.current?.typed();
-        if (!isVerbatimRequested) hostGroupRoster?.commit();
+        if (!isVerbatimRequested) {
+          hostGroupRoster?.commit();
+          hostCollabActivity?.commit();
+        }
       },
       originalText: displayText,
       ...((processAgentPreamble && !isVerbatimRequested) ? { agentMessagePreamble: processAgentPreamble } : {}),
@@ -10669,6 +10769,9 @@ async function handleSubSessionStart(cmd: Record<string, unknown>, serverLink: S
       ccInitPrompt: subCcInitPrompt,
       description,
       effort,
+      ...(Object.prototype.hasOwnProperty.call(cmd, 'transportConfig') && cmd.transportConfig !== undefined
+        ? { transportConfig: cmd.transportConfig as Record<string, unknown> | null }
+        : {}),
     });
     // Sync to server DB so frontend can see the sub-session
     try {

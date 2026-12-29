@@ -1,0 +1,1475 @@
+:is(html.native-ios-mac, html.native-mac-desktop) .queue-append-success-toast,
+:is(html.native-ios-mac, html.native-mac-desktop) .session-file-drop-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .agent-todos,
+:is(html.native-ios-mac, html.native-mac-desktop) .openspec-auto-details-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-overlay-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-overlay-text,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-atmosphere,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-transcript,
+:is(html.native-ios-mac, html.native-mac-desktop) .chat-tool-peek,
+:is(html.native-ios-mac, html.native-mac-desktop) .chat-history-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .daemon-details-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .session-settings-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .session-settings-footer,
+:is(html.native-ios-mac, html.native-mac-desktop) .controlled-node-quick-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .fb-lightbox-nav,
+:is(html.native-ios-mac, html.native-mac-desktop) .fb-lightbox-actions,
+:is(html.native-ios-mac, html.native-mac-desktop) .html-fullscreen-preview-close,
+:is(html.native-ios-mac, html.native-mac-desktop) .html-fullscreen-preview-open-window,
+:is(html.native-ios-mac, html.native-mac-desktop) .external-link-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .zoom-text-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .peer-audit-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .cron-manager--history .cron-manager-toolbar,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-media-recovery,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-touch-hint,
+:is(html.native-ios-mac, html.native-mac-desktop) .download-transfer-center,
+:is(html.native-ios-mac, html.native-mac-desktop) .capability-global-operation .capability-operation-card,
+:is(html.native-ios-mac, html.native-mac-desktop) .task-pair-card-hover-preview,
+:is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-modal-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .server-switch-watermark-card,
+:is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card,
+:is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-edge-indicator,
+:is(html.native-ios-mac, html.native-mac-desktop) .chat-tts-settings-popover,
+:is(html.native-ios-mac, html.native-mac-desktop) .chat-sel-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .menu-dropdown-models:has(.quick-sdk-model-split),
+:is(html.native-ios-mac, html.native-mac-desktop) .client-downloads-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .pc-app-update-banner,
+:is(html.native-ios-mac, html.native-mac-desktop) .qp::before,
+:is(html.native-ios-mac, html.native-mac-desktop) .cc-preset-manager-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .controlled-nodes-mobile-menu-panel.is-desktop,
+:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-hint,
+:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-indicator,
+:is(html.native-ios-mac, html.native-mac-desktop) .task-mode-swipe-scrim,
+:is(html.native-ios-mac, html.native-mac-desktop) .task-mode-swipe-scrim.is-exit,
+:is(html.native-ios-mac, html.native-mac-desktop) .fb-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .fb-context-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-popover-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-context-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu-language,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-file-drawer.is-mobile,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-mobile-queue-sheet,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-macos-space-switcher,
+html[data-native-platform="ios"] .queue-append-success-toast,
+html[data-native-platform="ios"] .session-file-drop-overlay,
+html[data-native-platform="ios"] .agent-todos,
+html[data-native-platform="ios"] .openspec-auto-details-backdrop,
+html[data-native-platform="ios"] .voice-overlay-backdrop,
+html[data-native-platform="ios"] .voice-overlay-text,
+html[data-native-platform="ios"] .voice-hold-hud-atmosphere,
+html[data-native-platform="ios"] .voice-hold-hud-transcript,
+html[data-native-platform="ios"] .chat-tool-peek,
+html[data-native-platform="ios"] .chat-history-overlay,
+html[data-native-platform="ios"] .daemon-details-backdrop,
+html[data-native-platform="ios"] .session-settings-overlay,
+html[data-native-platform="ios"] .session-settings-footer,
+html[data-native-platform="ios"] .controlled-node-quick-menu,
+html[data-native-platform="ios"] .fb-lightbox-nav,
+html[data-native-platform="ios"] .fb-lightbox-actions,
+html[data-native-platform="ios"] .html-fullscreen-preview-close,
+html[data-native-platform="ios"] .html-fullscreen-preview-open-window,
+html[data-native-platform="ios"] .external-link-overlay,
+html[data-native-platform="ios"] .zoom-text-overlay,
+html[data-native-platform="ios"] .peer-audit-overlay,
+html[data-native-platform="ios"] .cron-manager--history .cron-manager-toolbar,
+html[data-native-platform="ios"] .remote-desktop-media-recovery,
+html[data-native-platform="ios"] .remote-desktop-touch-hint,
+html[data-native-platform="ios"] .download-transfer-center,
+html[data-native-platform="ios"] .capability-global-operation .capability-operation-card,
+html[data-native-platform="ios"] .task-pair-card-hover-preview,
+html[data-native-platform="ios"] .cloud-docs-modal-backdrop,
+html[data-native-platform="ios"] .server-switch-watermark-card,
+html[data-native-platform="ios"] .mobile-swipe-hud-card,
+html[data-native-platform="ios"] .mobile-swipe-edge-indicator,
+html[data-native-platform="ios"] .chat-tts-settings-popover,
+html[data-native-platform="ios"] .chat-sel-menu,
+html[data-native-platform="ios"] .menu-dropdown-models:has(.quick-sdk-model-split),
+html[data-native-platform="ios"] .client-downloads-overlay,
+html[data-native-platform="ios"] .pc-app-update-banner,
+html[data-native-platform="ios"] .qp::before,
+html[data-native-platform="ios"] .cc-preset-manager-overlay,
+html[data-native-platform="ios"] .controlled-nodes-mobile-menu-panel.is-desktop,
+html[data-native-platform="ios"] .pinch-task-mode-hint,
+html[data-native-platform="ios"] .pinch-task-mode-indicator,
+html[data-native-platform="ios"] .task-mode-swipe-scrim,
+html[data-native-platform="ios"] .task-mode-swipe-scrim.is-exit,
+html[data-native-platform="ios"] .fb-overlay,
+html[data-native-platform="ios"] .fb-context-menu,
+html[data-native-platform="ios"] .cloud-docs-popover-menu,
+html[data-native-platform="ios"] .cloud-docs-context-menu,
+html[data-native-platform="ios"] .layout .mobile-server-menu,
+html[data-native-platform="ios"] .layout .mobile-server-menu-language,
+html[data-native-platform="ios"] .remote-desktop-file-drawer.is-mobile,
+html[data-native-platform="ios"] .remote-desktop-mobile-queue-sheet,
+html[data-native-platform="ios"] .remote-desktop-macos-space-switcher {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-native-platform="ios"] .shared-context-shell-tech *,
+:is(html.native-ios-mac, html.native-mac-desktop) .shared-context-shell-tech * {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Pause ambient/decorative idle infinite animations on native iOS so scrolling
+   and typing run without continuous compositor churn, while keeping active
+   running/recording/loading/busy/speaking/progress status indicators smooth. */
+html[data-native-platform="ios"] .controls-queued-hint::after,
+html[data-native-platform="ios"] .controls-target-bubble::after,
+html[data-native-platform="ios"] .controls-target-pulse,
+html[data-native-platform="ios"] .controls-composer-voice-ready::after,
+html[data-native-platform="ios"] .voice-hold-hud-aurora,
+html[data-native-platform="ios"] .voice-hold-hud-aurora-core,
+html[data-native-platform="ios"] .voice-hold-hud-waveform.is-ambient-wave .voice-hold-hud-bar,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-wave-halo,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-wave-bar,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-antenna,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-aura,
+html[data-native-platform="ios"] .voice-streaming-robot-cursor.is-active .voice-robot-eye,
+html[data-native-platform="ios"] .voice-waveform-bg.is-ambient-wave .voice-waveform-bar,
+html[data-native-platform="ios"] .shortcut-btn-stop:hover:not(:disabled)::before,
+html[data-native-platform="ios"] .shortcut-btn-tools.is-undecided,
+html[data-native-platform="ios"] .shortcut-btn-tools-bubble,
+html[data-native-platform="ios"] .controls-target-chip.is-active::before,
+html[data-native-platform="ios"] .delegation-reply-card[data-verdict]::before,
+html[data-native-platform="ios"] .discussions-pulse,
+html[data-native-platform="ios"] .cloud-docs-fab::before,
+html[data-native-platform="ios"] .cloud-docs-fab-aura,
+html[data-native-platform="ios"] .cloud-docs-fab-ring::before,
+html[data-native-platform="ios"] .desktop-cloud-docs-btn::before,
+html[data-native-platform="ios"] .btn.desktop-cloud-docs-marquee-btn::before,
+html[data-native-platform="ios"] .view-toggle.mobile-cloud-docs-marquee-btn::before,
+html[data-native-platform="ios"] .supervision-task-console-task.activity-idle,
+html[data-native-platform="ios"] .daemon-upgrade-icon,
+html[data-native-platform="ios"] .server-icon-upgrade,
+html[data-native-platform="ios"] .pinch-task-mode-hint-finger--left,
+html[data-native-platform="ios"] .pinch-task-mode-hint-finger--right,
+html[data-native-platform="ios"] .queue-append-success-toast::after,
+html[data-native-platform="ios"] .controlled-nodes-empty-radar i {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .controls-queued-pill::after,
+  .remote-desktop-connection-dots li.is-current .remote-desktop-connection-dot,
+  .voice-active-service-dot,
+  .voice-model-loading-dot,
+  .voice-overlay-mic-active,
+  .session-file-drop-overlay,
+  .cloud-docs-mini-chat-status.busy .cloud-docs-mini-chat-status-dot,
+  .chat-tts-autoread-btn.is-speaking,
+  .repo-tab-live-dot,
+  .repo-status-dot.is-pulsing,
+  .discussions-progress-segment.is-active,
+  .discussions-progress-node.is-active,
+  .discussions-progress-node.is-active .discussions-progress-node-label,
+  .discussions-progress-node.is-active .discussions-progress-node-dot {
+    animation: none !important;
+    transform: none;
+    opacity: 1;
+  }
+}
+
+html[data-native-platform="ios"] .discussions-pulse {
+  will-change: auto;
+}
+
+html[data-native-platform="ios"] .discussions-active-pulse,
+html[data-native-platform="ios"] .discussions-active-chip,
+html[data-native-platform="ios"] .discussions-active-text,
+html[data-native-platform="ios"] .cloud-docs-fab-aura,
+html[data-native-platform="ios"] .cloud-docs-fab-ring::before,
+html[data-native-platform="ios"] .desktop-cloud-docs-btn::before,
+html[data-native-platform="ios"] .btn.desktop-cloud-docs-marquee-btn::before,
+html[data-native-platform="ios"] .view-toggle.mobile-cloud-docs-marquee-btn::before,
+html[data-native-platform="ios"] .idle-flash-layer,
+html[data-native-platform="ios"] .voice-hold-hud-bar,
+html[data-native-platform="ios"] .voice-waveform-bar {
+  will-change: auto;
+}
+
+/* Preserve contrast and readability for translucent modals, floating controls, and tooltops
+   when compositor blur is disabled. */
+html[data-native-platform="ios"] .openspec-auto-details-backdrop,
+html[data-native-platform="ios"] .peer-audit-overlay,
+html[data-native-platform="ios"] .cloud-docs-modal-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .openspec-auto-details-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .peer-audit-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-modal-backdrop {
+  background: rgba(4, 6, 10, 0.88);
+}
+
+html[data-native-platform="ios"] .chat-sel-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .chat-sel-menu {
+  background: rgba(20, 24, 31, 0.96);
+}
+
+html[data-native-platform="ios"] .layout .mobile-server-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu {
+  background: linear-gradient(168deg, rgba(24, 30, 40, 0.96), rgba(12, 16, 23, 0.985));
+}
+
+html[data-native-platform="ios"] .layout .mobile-server-menu-language,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu-language {
+  background: linear-gradient(180deg, rgba(22, 27, 36, 0.97), rgba(12, 16, 23, 0.99));
+}
+
+html[data-native-platform="android"] .layout .mobile-server-menu,
+html[data-native-platform="android"] .layout .mobile-server-menu-language {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-native-platform="android"] .layout .mobile-server-menu {
+  background: linear-gradient(168deg, rgba(24, 30, 40, 0.96), rgba(12, 16, 23, 0.985));
+}
+
+html[data-native-platform="android"] .layout .mobile-server-menu-language {
+  background: linear-gradient(180deg, rgba(22, 27, 36, 0.97), rgba(12, 16, 23, 0.99));
+}
+
+html[data-native-platform="ios"] .voice-overlay-backdrop,
+html[data-native-platform="ios"] .zoom-text-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-overlay-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .zoom-text-overlay {
+  background: rgba(4, 6, 10, 0.90);
+}
+
+html[data-native-platform="ios"] .daemon-details-backdrop,
+:is(html.native-ios-mac, html.native-mac-desktop) .daemon-details-backdrop {
+  background: rgba(4, 6, 10, 0.88);
+}
+
+html[data-native-platform="ios"] .session-settings-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .session-settings-overlay {
+  background: rgba(4, 6, 10, 0.92);
+}
+
+html[data-native-platform="ios"] .client-downloads-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .client-downloads-overlay {
+  background: rgba(4, 6, 10, 0.92);
+}
+
+html[data-native-platform="ios"] .cc-preset-manager-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .cc-preset-manager-overlay {
+  background: rgba(4, 6, 10, 0.92);
+}
+
+html[data-native-platform="ios"] .session-settings-footer,
+:is(html.native-ios-mac, html.native-mac-desktop) .session-settings-footer {
+  background: linear-gradient(180deg, rgba(16, 20, 26, 0.96), rgba(10, 13, 18, 0.99));
+}
+
+html[data-native-platform="ios"] .external-link-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .external-link-overlay {
+  background: rgba(4, 6, 10, 0.88);
+}
+
+html[data-native-platform="ios"] .chat-tool-peek,
+:is(html.native-ios-mac, html.native-mac-desktop) .chat-tool-peek {
+  background:
+    linear-gradient(180deg, rgba(20, 24, 31, 0.96), rgba(10, 13, 18, 0.98)),
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.03) 0 1px, transparent 1px 3px);
+}
+
+html[data-native-platform="ios"] .chat-history-overlay,
+html[data-native-platform="ios"] .fb-lightbox-actions,
+:is(html.native-ios-mac, html.native-mac-desktop) .chat-history-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .fb-lightbox-actions {
+  background: rgba(20, 24, 31, 0.94);
+}
+
+html[data-native-platform="ios"] .fb-lightbox-nav,
+html[data-native-platform="ios"] .html-fullscreen-preview-close,
+html[data-native-platform="ios"] .html-fullscreen-preview-open-window,
+:is(html.native-ios-mac, html.native-mac-desktop) .fb-lightbox-nav,
+:is(html.native-ios-mac, html.native-mac-desktop) .html-fullscreen-preview-close,
+:is(html.native-ios-mac, html.native-mac-desktop) .html-fullscreen-preview-open-window {
+  background: rgba(20, 24, 31, 0.84);
+}
+
+html[data-native-platform="ios"] .cron-manager--history .cron-manager-toolbar,
+:is(html.native-ios-mac, html.native-mac-desktop) .cron-manager--history .cron-manager-toolbar {
+  background: linear-gradient(180deg, rgba(16, 20, 26, 0.99) 72%, rgba(16, 20, 26, 0.94));
+}
+
+html[data-native-platform="ios"] .remote-desktop-media-recovery,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-media-recovery {
+  background: rgba(14, 17, 22, 0.94);
+}
+
+html[data-native-platform="ios"] .remote-desktop-touch-hint,
+:is(html.native-ios-mac, html.native-mac-desktop) .remote-desktop-touch-hint {
+  background: rgba(14, 17, 22, 0.88);
+}
+
+html[data-native-platform="ios"] .server-switch-watermark-card,
+:is(html.native-ios-mac, html.native-mac-desktop) .server-switch-watermark-card {
+  background: rgba(20, 24, 31, 0.95);
+}
+
+html[data-native-platform="ios"] .mobile-swipe-hud-card,
+html[data-native-platform="ios"] .mobile-swipe-hud-card.is-server,
+html[data-native-platform="ios"] .mobile-swipe-hud-card.is-session,
+:is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card,
+:is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-server,
+:is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-session {
+  background:
+    radial-gradient(circle at 50% 48%, rgba(255, 255, 255, 0.06), transparent 60%),
+    linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    rgba(12, 15, 20, 0.96);
+  background-size: 100% 100%, 18px 18px, 18px 18px, 100% 100%;
+}
+
+html[data-native-platform="ios"] .voice-hold-hud-transcript,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-transcript {
+  background: linear-gradient(180deg, rgba(12, 24, 48, 0.94) 0%, rgba(8, 17, 36, 0.97) 100%);
+}
+
+html[data-native-platform="ios"] .voice-hold-hud-zone-cancel .voice-hold-hud-transcript,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-zone-cancel .voice-hold-hud-transcript {
+  background: linear-gradient(180deg, rgba(44, 12, 22, 0.95) 0%, rgba(28, 8, 16, 0.98) 100%);
+}
+
+html[data-native-platform="ios"] .voice-hold-hud-zone-edit .voice-hold-hud-transcript,
+:is(html.native-ios-mac, html.native-mac-desktop) .voice-hold-hud-zone-edit .voice-hold-hud-transcript {
+  background: linear-gradient(180deg, rgba(8, 38, 28, 0.95) 0%, rgba(6, 26, 20, 0.98) 100%);
+}
+
+/* Mobile Capacitor iOS: stop continuous idle conic-gradient mask animation and multi-layer
+   blur shadows on the composer when not actively holding for voice capture. */
+html[data-native-platform="ios"] .controls-composer-voice-ready:not(.controls-composer-voice-holding)::after {
+  animation: none;
+}
+
+html[data-native-platform="ios"] .controls-composer-voice-ready:not(.controls-composer-voice-holding) .controls-input {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+html[data-native-platform="ios"] .controls-composer-voice-pending .controls-input {
+  box-shadow:
+    0 0 0 1px rgba(56, 189, 248, 0.42),
+    0 0 12px rgba(34, 211, 238, 0.24);
+}
+
+@media (prefers-color-scheme: light) {
+  .controlled-nodes-inline-rename,
+  .controlled-nodes-inline-remark-btn {
+    border-color: rgba(100, 116, 139, 0.34);
+    background: rgba(241, 245, 249, 0.9);
+    color: #475569;
+  }
+  .controlled-nodes-inline-rename:hover:not(:disabled),
+  .controlled-nodes-inline-remark-btn:hover:not(:disabled) {
+    border-color: rgba(2, 132, 199, 0.55);
+    background: rgba(14, 165, 233, 0.12);
+    color: #0369a1;
+  }
+  .controlled-nodes-group-dialog-title { color: #0f172a; }
+  .controlled-nodes-group-dialog-hint,
+  .controlled-nodes-group-option-role { color: #475569; }
+  .controlled-nodes-group-dialog-close {
+    border-color: rgba(100, 116, 139, 0.3);
+    background: rgba(241, 245, 249, 0.9);
+    color: #334155;
+  }
+  .controlled-nodes-group-option {
+    border-color: rgba(148, 163, 184, 0.42);
+    background: rgba(248, 250, 252, 0.92);
+    color: #0f172a;
+  }
+  .controlled-nodes-group-option.is-checked {
+    border-color: rgba(2, 132, 199, 0.55);
+    background: rgba(14, 165, 233, 0.12);
+  }
+
+  html[data-native-platform="ios"] .server-switch-watermark-card,
+  :is(html.native-ios-mac, html.native-mac-desktop) .server-switch-watermark-card {
+    background: rgba(255, 255, 255, 0.94);
+  }
+
+  html[data-native-platform="ios"] .mobile-swipe-hud-card,
+  html[data-native-platform="ios"] .mobile-swipe-hud-card.is-server,
+  html[data-native-platform="ios"] .mobile-swipe-hud-card.is-session,
+  :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card,
+  :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-server,
+  :is(html.native-ios-mac, html.native-mac-desktop) .mobile-swipe-hud-card.is-session {
+    background:
+      radial-gradient(circle at 50% 48%, rgba(2, 132, 199, 0.07), transparent 60%),
+      linear-gradient(rgba(2, 132, 199, 0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(2, 132, 199, 0.045) 1px, transparent 1px),
+      rgba(248, 250, 252, 0.96);
+    background-size: 100% 100%, 18px 18px, 18px 18px, 100% 100%;
+  }
+}
+
+/* Mac native shell ("Designed for iPad" / Mac Catalyst): when macOS displays a
+   bottom input-assistant / IME bar while an input is focused, lift the entire
+   desktop shell and bottom-pinned fixed overlays above `--imcodes-mac-bottom-inset`
+   without activating mobile `.kb-open` / `.input-focused` chrome hiding. */
+html.native-mac-desktop .layout {
+  height: calc(var(--imcodes-ui-vh, 100vh) - env(safe-area-inset-top, 0px) - var(--imcodes-mac-bottom-inset, 0px));
+  height: calc(var(--imcodes-ui-dvh, 100dvh) - env(safe-area-inset-top, 0px) - var(--imcodes-mac-bottom-inset, 0px));
+}
+
+html.native-mac-desktop .login-page {
+  height: calc(var(--imcodes-ui-vh, 100vh) - var(--imcodes-mac-bottom-inset, 0px));
+  height: calc(var(--imcodes-ui-dvh, 100dvh) - var(--imcodes-mac-bottom-inset, 0px));
+}
+
+html.native-mac-desktop .toast-container {
+  bottom: calc(80px + var(--imcodes-mac-bottom-inset, 0px));
+}
+
+html.native-mac-desktop .feature-announcement {
+  bottom: calc(18px + var(--sab, 0px) + var(--imcodes-mac-bottom-inset, 0px));
+}
+
+html.native-mac-desktop .download-transfer-center {
+  bottom: calc(14px + var(--imcodes-mac-bottom-inset, 0px));
+}
+
+html.native-mac-desktop .capability-global-operation {
+  bottom: calc(max(16px, env(safe-area-inset-bottom, 0px)) + var(--imcodes-mac-bottom-inset, 0px));
+}
+
+html.native-mac-desktop .remote-desktop-minimized-dock {
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px) + var(--imcodes-mac-bottom-inset, 0px));
+}
+
+html.native-mac-desktop .remote-desktop-window-blocked {
+  bottom: calc(24px + var(--imcodes-mac-bottom-inset, 0px));
+}
+
+@media (max-width: 640px) {
+  html.native-mac-desktop .qp {
+    bottom: calc(var(--kbh, 0px) + var(--imcodes-mac-bottom-inset, 0px) + env(safe-area-inset-bottom, 0px) + 12px);
+  }
+
+  html.native-mac-desktop .menu-dropdown-p2p {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + var(--imcodes-mac-bottom-inset, 0px) + 64px);
+  }
+
+  html.native-mac-desktop .capability-global-operation {
+    bottom: calc(max(72px, calc(env(safe-area-inset-bottom, 0px) + 64px)) + var(--imcodes-mac-bottom-inset, 0px));
+  }
+}
+
+/* Android WebView (with native setTextZoom(100)): compact mobile sizing on narrow phones (<= 420 CSS px)
+   to match iOS density (~7 sub-session cards across ~360px, unclipped top-bar controls) without CSS zoom. */
+@media (max-width: 420px) {
+  html[data-native-platform="android"] {
+    --subsession-compact-card-width: 46px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-bar {
+    gap: 4px;
+    padding: 4px 6px;
+  }
+
+  html[data-native-platform="android"] .mobile-sidebar-toggle {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    font-size: 15px;
+  }
+
+  html[data-native-platform="android"] .mobile-shared-return-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    font-size: 13px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-btn {
+    min-height: 32px;
+    gap: 3px;
+    padding: 3px 5px;
+    border-radius: 10px;
+    font-size: 12px;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  html[data-native-platform="android"] .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-btn-chevron {
+    width: 18px;
+    height: 18px;
+    border-radius: 6px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-actions {
+    gap: 2px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-actions .view-toggle {
+    padding: 2px 4px;
+    font-size: 11px;
+    height: 26px;
+    min-width: 20px;
+    box-sizing: border-box;
+  }
+
+  html[data-native-platform="android"] .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn {
+    padding: 3px 5px;
+    font-size: 12px;
+    min-height: 26px;
+    border: 0;
+    background: transparent;
+  }
+
+  html[data-native-platform="android"] .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 2px 4px;
+    font-size: 11px;
+    height: 26px;
+    box-sizing: border-box;
+  }
+
+  html[data-native-platform="android"] .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 13px;
+    min-width: 13px;
+    height: 26px;
+    font-size: 9px;
+    box-sizing: border-box;
+  }
+
+  html[data-native-platform="android"] .tab-bar {
+    min-height: 36px;
+    gap: 4px;
+    padding: 3px 6px 0;
+  }
+
+  html[data-native-platform="android"] .tab-bar.is-workspace-aggregate {
+    gap: 3px;
+  }
+
+  html[data-native-platform="android"] .tab {
+    min-height: 30px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+
+  html[data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab {
+    padding: 0;
+  }
+
+  html[data-native-platform="android"] .tab-bar.is-workspace-aggregate .tab-agg-main {
+    padding: 0 10px;
+  }
+
+  html[data-native-platform="android"] .tab-tool {
+    max-width: 48px;
+    font-size: 8.5px;
+  }
+
+  html[data-native-platform="android"] .tab-add-btn {
+    width: 26px;
+    height: 26px;
+    font-size: 14px;
+  }
+
+  html[data-native-platform="android"] .subsession-bar,
+  html[data-native-platform="android"] .subcard-bar-mobile .subsession-bar {
+    gap: 7px;
+    padding: 9px 9px calc(4px + env(safe-area-inset-bottom, 0px));
+  }
+
+  html[data-native-platform="android"] .subcard-bar-mobile:has(> .subcard-mobile-footer-status) .subsession-bar {
+    padding: 7px 9px 6px;
+  }
+
+  html[data-native-platform="android"] .subsession-card:not(.subsession-card-rail) {
+    min-height: 38px;
+    gap: 1px;
+    padding: 2px 1px 6px;
+    border-radius: 7px;
+  }
+
+  html[data-native-platform="android"] .subsession-card-icon {
+    font-size: 12px;
+  }
+
+  html[data-native-platform="android"] .subsession-card-label {
+    font-size: 9px;
+  }
+
+  html[data-native-platform="android"] .subsession-card-model {
+    font-size: 8px;
+  }
+
+  html[data-native-platform="android"] .subsession-card-seq {
+    font-size: 8px;
+  }
+
+  html[data-native-platform="android"] .session-tab-seq {
+    font-size: 8px;
+    padding: 0 3px;
+  }
+
+  html[data-native-platform="android"] .tab-top-left-badges .agent-badge {
+    font-size: 8px;
+    padding: 0 3px;
+  }
+
+  html[data-native-platform="android"] .tab-top-left-badges .tab-server-badge {
+    font-size: 8px;
+    padding: 0 3px;
+  }
+
+  html[data-native-platform="android"] .tab-top-left-badges .share-state-indicator-icon-only .share-state-icon {
+    font-size: 8px;
+  }
+
+  html[data-native-platform="android"] .tab-top-left-badges .share-state-indicator-icon-only .share-state-icon-return {
+    width: 8px;
+    height: 8px;
+  }
+
+  html[data-native-platform="android"] .tab-pin {
+    font-size: 8px;
+    bottom: 1px;
+    left: 1px;
+    z-index: 4;
+  }
+
+
+
+  html[data-native-platform="android"] .shortcuts {
+    gap: 3px;
+    padding: 3px 6px;
+  }
+
+  html[data-native-platform="android"] .shortcuts-model {
+    padding: 3px 6px 3px 0;
+  }
+
+  html[data-native-platform="android"] .controls {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+
+  html[data-native-platform="android"] .controls-input {
+    min-height: 30px;
+    padding: 6px 9px;
+    font-size: 14px;
+    line-height: 1.4;
+  }
+
+  html[data-native-platform="android"] .btn {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+
+  html[data-native-platform="android"] .chat-view {
+    padding: 6px 10px;
+  }
+
+  html[data-native-platform="android"] .chat-user,
+  html[data-native-platform="android"] .chat-assistant,
+  html[data-native-platform="android"] .chat-bubble-content {
+    font-size: var(--imcodes-chat-font-size, 13.5px);
+    line-height: 1.45;
+  }
+}
+
+@media (max-width: 360px) {
+  html[data-native-platform="android"] .mobile-server-bar {
+    gap: 3px;
+    padding: 3px 4px;
+  }
+
+  html[data-native-platform="android"] .mobile-sidebar-toggle {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    font-size: 13px;
+  }
+
+  html[data-native-platform="android"] .mobile-shared-return-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    font-size: 11px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-btn {
+    min-height: 28px;
+    gap: 2.5px;
+    padding: 2px 4px;
+    border-radius: 8px;
+    font-size: 11px;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  html[data-native-platform="android"] .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-btn-chevron {
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+    border-radius: 5px;
+    font-size: 10px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-btn-name {
+    min-width: 20px;
+    font-size: 11px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-latency {
+    font-size: 9px;
+    gap: 1.5px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-actions {
+    gap: 1.5px;
+  }
+
+  html[data-native-platform="android"] .mobile-server-actions .view-toggle {
+    padding: 1px 3px;
+    font-size: 10px;
+    height: 24px;
+    min-width: 18px;
+    box-sizing: border-box;
+  }
+
+  html[data-native-platform="android"] .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn {
+    padding: 1px 3px;
+    font-size: 10px;
+    min-height: 24px;
+    height: 24px;
+    border: 0;
+    background: transparent;
+  }
+
+  html[data-native-platform="android"] .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 1px 3px;
+    font-size: 10px;
+    height: 24px;
+    box-sizing: border-box;
+  }
+
+  html[data-native-platform="android"] .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 12px;
+    min-width: 12px;
+    height: 24px;
+    font-size: 8.5px;
+    box-sizing: border-box;
+  }
+}
+
+/* Reclaim inline header capacity when the shared-workspace quick-return button is shown alongside full mobile actions. */
+@media (max-width: 640px) {
+  .mobile-server-bar.has-shared-return,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return {
+    gap: 3px;
+    padding: 4px 5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle {
+    width: 28px;
+    height: 28px;
+    font-size: 13.5px;
+    border-radius: 7px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-shared-return-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    font-size: 13px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    min-height: 30px;
+    gap: 3px;
+    padding: 2px 5px;
+    border-radius: 9px;
+    font-size: 12px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  .mobile-server-bar.has-shared-return .mobile-server-btn-chevron,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-chevron {
+    width: 17px;
+    height: 17px;
+    min-width: 17px;
+    border-radius: 5px;
+    font-size: 10.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-name,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-name {
+    min-width: 20px;
+    font-size: 11.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only {
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-latency,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-latency {
+    font-size: 9.5px;
+    gap: 2px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions {
+    gap: 2px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 1px 4px;
+    font-size: 11px;
+    height: 26px;
+    min-height: 26px;
+    min-width: 20px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 12px;
+    min-width: 12px;
+    height: 26px;
+    font-size: 9px;
+  }
+}
+
+@media (max-width: 420px) {
+  .mobile-server-bar.has-shared-return,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return {
+    gap: 2.5px;
+    padding: 4px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    font-size: 13px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-shared-return-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    font-size: 12px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    min-height: 28px;
+    gap: 2.5px;
+    padding: 2px 4px;
+    border-radius: 9px;
+    font-size: 11.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  .mobile-server-bar.has-shared-return .mobile-server-btn-chevron,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-chevron {
+    width: 16px;
+    height: 16px;
+    min-width: 16px;
+    border-radius: 5px;
+    font-size: 10px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-name,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-name {
+    min-width: 20px;
+    font-size: 11px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only {
+    width: 15px;
+    height: 15px;
+    min-width: 15px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-latency,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-latency {
+    font-size: 9px;
+    gap: 1.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions {
+    gap: 1.5px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 1px 3px;
+    font-size: 10px;
+    height: 24px;
+    min-height: 24px;
+    min-width: 18px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 11px;
+    min-width: 11px;
+    height: 24px;
+    font-size: 8.5px;
+  }
+}
+
+@media (max-width: 360px) {
+  .mobile-server-bar.has-shared-return,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return {
+    gap: 2px;
+    padding: 3px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  .mobile-server-bar.has-shared-return .mobile-shared-return-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    font-size: 11px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    gap: 2px;
+    padding: 2px 3px;
+    min-height: 26px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  .mobile-server-bar.has-shared-return .mobile-server-btn-chevron,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-icon,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn-chevron {
+    width: 14px;
+    height: 14px;
+    min-width: 14px;
+    border-radius: 4px;
+    font-size: 9px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-btn > .share-state-indicator-icon-only {
+    width: 14px;
+    height: 14px;
+    min-width: 14px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions {
+    gap: 1px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    padding: 1px 2px;
+    font-size: 9.5px;
+    height: 22px;
+    min-height: 22px;
+    min-width: 16px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle svg,
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn svg,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-server-actions .view-toggle svg,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .daemon-remote-desktop-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger,
+  html[data-native-platform="android"] .mobile-server-bar.has-shared-return .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 10px;
+    min-width: 10px;
+    height: 22px;
+    font-size: 8px;
+  }
+}
+
+/* Android WebView: system navigation/gesture bars occupy the bottom safe-area inset
+   without iOS's 18px home-indicator slack, so preserve full bottom clearance across all
+   viewport widths and read Capacitor SystemBars --safe-area-inset-bottom as well as --sab/env. */
+html[data-native-platform="android"] .subcard-mobile-footer-status:not(.subcard-mobile-footer-status-inline) {
+  padding: 1px 8px calc(4px + max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-platform="android"] .subcard-bar-mobile-empty:not(.subcard-bar-mobile-inline-footer) .subcard-mobile-footer-status {
+  padding: 0 8px calc(4px + max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-platform="android"] .subcard-bar-mobile-inline-footer {
+  padding-bottom: calc(4px + max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
+  max-height: calc(var(--subcard-h, 250px) - 4px - max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+/* Chat typography follows the Aa chat preference, including event cards and
+   portalled tool previews. Preview cards intentionally keep their compact
+   inherited sizing. */
+.chat-view:not(.chat-view-preview) [class*="chat-"],
+.chat-view:not(.chat-view-preview) [class*="delegation-"],
+.chat-view:not(.chat-view-preview) [class*="peer-audit"],
+.chat-view:not(.chat-view-preview) [class*="task-pair-"],
+.chat-view:not(.chat-view-preview) [class*="agent-todos"],
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card [class*="ask-"],
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card button,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card input,
+.chat-view:not(.chat-view-preview) .task-pair-event-card pre,
+.chat-view:not(.chat-view-preview) .task-pair-event-card code,
+.chat-view:not(.chat-view-preview) .task-pair-event-card button,
+.chat-view:not(.chat-view-preview) .task-pair-event-card textarea,
+.chat-view:not(.chat-view-preview) .chat-code-block code,
+.chat-view:not(.chat-view-preview) .delegation-claim-id code,
+.chat-view:not(.chat-view-preview) .delegation-claim-execution code,
+.chat-view:not(.chat-view-preview) .delegation-protocol-card-field code,
+.chat-view:not(.chat-view-preview) .delegation-protocol-card-raw pre,
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card) code,
+.chat-view:not(.chat-view-preview) .expandable-task-objective-toggle,
+.chat-view:not(.chat-view-preview) .expandable-task-objective-activate,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-row code {
+  font-family: var(--imcodes-chat-font-family, var(--imcodes-app-font-family, ui-monospace, monospace));
+}
+.chat-tool-peek {
+  font-family: var(--imcodes-chat-font-family, var(--imcodes-app-font-family, ui-monospace, monospace));
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-tool-peek * {
+  font-family: var(--imcodes-chat-font-family, var(--imcodes-app-font-family, ui-monospace, monospace));
+}
+.chat-tool-peek-status,
+.chat-tool-peek-start-time,
+.chat-tool-peek-label {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+.chat-view:not(.chat-view-preview) .chat-tool,
+.chat-view:not(.chat-view-preview) .chat-tool-icon,
+.chat-view:not(.chat-view-preview) .chat-tool-name,
+.chat-view:not(.chat-view-preview) .chat-tool-input,
+.chat-view:not(.chat-view-preview) .chat-tool-chooser-title,
+.chat-view:not(.chat-view-preview) .chat-tool-chooser-btn-label,
+.chat-view:not(.chat-view-preview) .chat-code-block pre,
+.chat-view:not(.chat-view-preview) .chat-code-lang,
+.chat-view:not(.chat-view-preview) .chat-file-change-title,
+.chat-view:not(.chat-view-preview) .chat-file-change-path,
+.chat-view:not(.chat-view-preview) .chat-tool-chooser-title,
+.chat-view:not(.chat-view-preview) .chat-tool-chooser-btn-label,
+.chat-view:not(.chat-view-preview) .chat-memory-context-title,
+.chat-view:not(.chat-view-preview) .chat-memory-context-item-summary,
+.chat-view:not(.chat-view-preview) .chat-memory-context-status-title,
+.chat-view:not(.chat-view-preview) .chat-memory-context-status-summary,
+.chat-view:not(.chat-view-preview) .chat-thinking-bar,
+.chat-view:not(.chat-view-preview) .chat-thinking-toggle,
+.chat-view:not(.chat-view-preview) .chat-thinking-label {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) [class*="chat-tool-"],
+.chat-view:not(.chat-view-preview) [class*="chat-file-change-"],
+.chat-view:not(.chat-view-preview) [class*="chat-memory-context-"],
+.chat-view:not(.chat-view-preview) [class*="chat-cron-run-"],
+.chat-view:not(.chat-view-preview) [class*="chat-supervision-"] {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .chat-tool-activity,
+.chat-view:not(.chat-view-preview) .chat-tool-activity *,
+.chat-view:not(.chat-view-preview) .chat-tool-peek-status,
+.chat-view:not(.chat-view-preview) .chat-tool-peek-start-time,
+.chat-view:not(.chat-view-preview) .chat-file-change-chip,
+.chat-view:not(.chat-view-preview) .chat-memory-context-chip {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+.chat-view:not(.chat-view-preview) .chat-file-change-title,
+.chat-view:not(.chat-view-preview) .chat-file-change-path,
+.chat-view:not(.chat-view-preview) .chat-memory-context-title,
+.chat-view:not(.chat-view-preview) .chat-memory-context-item-summary,
+.chat-view:not(.chat-view-preview) .chat-memory-context-status-title,
+.chat-view:not(.chat-view-preview) .chat-memory-context-status-summary,
+.chat-view:not(.chat-view-preview) .chat-cron-run-task-label {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) .chat-tool-fold-btn,
+.chat-view:not(.chat-view-preview) .chat-tool-fold-inline,
+.chat-view:not(.chat-view-preview) .chat-tool-fold-collapse,
+.chat-view:not(.chat-view-preview) .chat-tool-detail-summary,
+.chat-view:not(.chat-view-preview) .chat-tool-detail-label,
+.chat-view:not(.chat-view-preview) .chat-tool-detail-pre,
+.chat-view:not(.chat-view-preview) .chat-file-change-diff-pre,
+.chat-view:not(.chat-view-preview) .chat-file-change-coarse-text,
+.chat-view:not(.chat-view-preview) .chat-memory-context-summary,
+.chat-view:not(.chat-view-preview) .chat-memory-context-query,
+.chat-view:not(.chat-view-preview) .chat-memory-context-section-title,
+.chat-view:not(.chat-view-preview) .chat-memory-context-status-detail,
+.chat-view:not(.chat-view-preview) .chat-system,
+.chat-view:not(.chat-view-preview) .chat-mode,
+.chat-view:not(.chat-view-preview) .chat-bubble-time,
+.chat-view:not(.chat-view-preview) .chat-user-status,
+.chat-view:not(.chat-view-preview) [class*="chat-cron-run-"] {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .chat-execution-status-chip,
+.chat-view:not(.chat-view-preview) .chat-supervision-prompt-toggle,
+.chat-view:not(.chat-view-preview) .chat-supervision-prompt-details,
+.chat-view:not(.chat-view-preview) .chat-supervision-status-run-toggle,
+.chat-view:not(.chat-view-preview) .chat-file-change-chip,
+.chat-view:not(.chat-view-preview) .chat-memory-context-chip {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+.chat-view:not(.chat-view-preview) .chat-tool-state,
+.chat-view:not(.chat-view-preview) .chat-tool-result-preview,
+.chat-view:not(.chat-view-preview) .chat-tool-detail,
+.chat-view:not(.chat-view-preview) .chat-tool-fold,
+.chat-view:not(.chat-view-preview) .chat-file-change-diff-pre,
+.chat-view:not(.chat-view-preview) .chat-memory-context,
+.chat-view:not(.chat-view-preview) .chat-system,
+.chat-view:not(.chat-view-preview) .chat-mode,
+.chat-view:not(.chat-view-preview) .chat-supervision-prompt-details,
+.chat-view:not(.chat-view-preview) .chat-cron-run,
+.chat-view:not(.chat-view-preview) [class*="delegation-"],
+.chat-view:not(.chat-view-preview) [class*="peer-audit"] {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .chat-cron-run-title {
+  font-size: var(--imcodes-chat-font-size, 14px);
+}
+/* Task-pair inline timeline cards: title may stay bold (700) without exceeding
+   ordinary chat prose; body and metadata scale down strictly <= prose size. */
+.chat-view:not(.chat-view-preview) .task-pair-event-card,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-session,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-unassigned,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-role-model,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-time,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-brain-notice,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-time,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-step,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-status,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-status,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-counts,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-verdict,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-held,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-unusual,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-arrow,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-ellipsis,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-split-btn,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-split-icon,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-payload pre,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-collapse-bottom,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision small {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview-note {
+  line-height: 1.4;
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview .task-pair-chip-session {
+  height: auto;
+  min-height: 20px;
+  line-height: 1.3;
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-kicker,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-rework-badge,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-p0,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-progression-delta,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history h4,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-audit-details h4,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding-severity,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-event-meta > span:first-child,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview .task-pair-card-event-meta,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-role-label,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview .task-pair-card-role-label,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-role-thinking,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-payload-label,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .expandable-task-objective-toggle {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-body,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-text,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-overview-note,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-actor,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-history-note,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding p,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-finding-summary,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-detail-line,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-details-unavailable,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-notice,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-cancel-meta,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision p,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-decision-error,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision textarea,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-decision button {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-task,
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-card-chevron {
+  font-size: var(--imcodes-chat-font-size, 14px);
+}
+.chat-view:not(.chat-view-preview) .task-pair-event-card .task-pair-chip-task strong {
+  font-size: var(--imcodes-chat-font-size, 14px);
+  font-weight: 700;
+}
+/* Cross-server collab cards: body matches ordinary chat prose; chrome scales below. */
+.chat-view:not(.chat-view-preview) .chat-collab-card,
+.chat-view:not(.chat-view-preview) .chat-collab-card-badge,
+.chat-view:not(.chat-view-preview) .chat-collab-card-jump,
+.chat-view:not(.chat-view-preview) .chat-collab-card-jump-label,
+.chat-view:not(.chat-view-preview) .chat-collab-card-toggle,
+.chat-view:not(.chat-view-preview) .chat-collab-card-details,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-row,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-label,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-text,
+.chat-view:not(.chat-view-preview) .chat-collab-card-detail-row code,
+.chat-view:not(.chat-view-preview) .chat-collab-card-raw-label,
+.chat-view:not(.chat-view-preview) .chat-collab-card-raw {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .chat-collab-card-body {
+  font-size: var(--imcodes-chat-font-size, 14px);
+}
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) .chat-rich-text {
+  font-size: inherit;
+}
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) :is(.chat-heading, h1, h2, h3, h4, h5, h6) {
+  font-size: inherit;
+}
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) :is(.chat-table, .chat-table th, .chat-table td) {
+  font-size: inherit;
+}
+.chat-view:not(.chat-view-preview) :is(.chat-collab-card, .delegation-reply-card, .peer-audit-result-card, .task-pair-event-card, .ask-question-timeline-card) .katex {
+  font-size: 1em;
+}
+/* Inline ask-question timeline cards (leaving external modal dialogs untouched). */
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-question,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-pager-btn {
+  font-size: var(--imcodes-chat-font-size, 14px);
+}
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-option-label,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-input,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-question,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-answer,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-btn-cancel,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-btn-submit {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-header,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-header,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-status,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-timeline-empty,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-option-desc,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-pager-counter,
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-btn-clear {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .ask-question-timeline-card .ask-question-compact-badge {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+/* Delegation, peer-audit, quote, snapshot, and todo inline cards. */
+.chat-view:not(.chat-view-preview) .delegation-reply-card-head strong,
+.chat-view:not(.chat-view-preview) .delegation-reply-card-head .delegation-reply-card-objective,
+.chat-view:not(.chat-view-preview) .peer-audit-result-card > strong,
+.chat-view:not(.chat-view-preview) .peer-audit-result-objective,
+.chat-view:not(.chat-view-preview) .chat-user-quote-block,
+.chat-view:not(.chat-view-preview) .agent-todos-title,
+.chat-view:not(.chat-view-preview) .agent-todos-item {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 1px));
+}
+.chat-view:not(.chat-view-preview) .delegation-reply-card-findings > summary,
+.chat-view:not(.chat-view-preview) .delegation-protocol-card-raw pre,
+.chat-view:not(.chat-view-preview) .chat-user-quote-toggle,
+.chat-view:not(.chat-view-preview) .chat-user-quote-label,
+.chat-view:not(.chat-view-preview) .chat-user-quote-preview,
+.chat-view:not(.chat-view-preview) .chat-user-quote-chevron,
+.chat-view:not(.chat-view-preview) .chat-user-message-fold-toggle,
+.chat-view:not(.chat-view-preview) .chat-user-retry-btn,
+.chat-view:not(.chat-view-preview) .chat-shared-actor-label,
+.chat-view:not(.chat-view-preview) .chat-snapshot-toggle,
+.chat-view:not(.chat-view-preview) .chat-snapshot-content,
+.chat-view:not(.chat-view-preview) .agent-todos-count,
+.chat-view:not(.chat-view-preview) .agent-todos-chevron {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 2px));
+}
+.chat-view:not(.chat-view-preview) .delegation-reply-card-kicker,
+.chat-view:not(.chat-view-preview) .delegation-reply-card-head .delegation-reply-verdict,
+.chat-view:not(.chat-view-preview) .delegation-reply-task-ids,
+.chat-view:not(.chat-view-preview) .peer-audit-result-outcome,
+.chat-view:not(.chat-view-preview) .peer-audit-round-chip,
+.chat-view:not(.chat-view-preview) .delegation-reply-card .expandable-task-objective-toggle,
+.chat-view:not(.chat-view-preview) .chat-user-status-queued,
+.chat-view:not(.chat-view-preview) .chat-user-status-icon {
+  font-size: max(8px, calc(var(--imcodes-chat-font-size, 14px) - 3px));
+}
+.chat-tool-activity {
+  min-height: 26px;
+  height: auto;
+  padding: 4px 7px;
+}
+.chat-tool-activity-total { min-height: 16px; height: auto; }
+.chat-tool-block-fold.is-collapsed .chat-tool-block-fold-content {
+  max-height: max(55px, 4.2em);
+}
+@media (max-width: 640px) {
+  .chat-tool-block-fold.is-collapsed .chat-tool-block-fold-content {
+    max-height: max(96px, 7.2em);
+  }
+  .chat-tool-fold-header {
+    flex-wrap: wrap;
+    row-gap: 3px;
+  }
+  .chat-tool-fold-header > .chat-tool-name {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .chat-tool-command-row > .chat-tool-input,
+  .chat-tool-result-row > .chat-tool-output,
+  .chat-tool-result-row > .chat-tool-error {
+    order: 4;
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+/* Global Task Mode entry button: calm emerald/teal breathing glow (distinct from Cloud Docs rainbow marquee) */
+.global-task-mode-entry-btn,
+html.native-ios-mac .global-task-mode-entry-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: visible;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1.5px solid rgba(20, 184, 166, 0.72);
+  background: linear-gradient(180deg, rgba(15, 118, 110, 0.28), rgba(15, 23, 42, 0.92));
+  color: #ccfbf1;
+  box-shadow: 0 0 8px rgba(20, 184, 166, 0.3), inset 0 1px 0 rgba(94, 234, 212, 0.14);
+  isolation: isolate;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease, color 0.18s ease, background-color 0.18s ease;
+}
+
+.global-task-mode-entry-btn::after,
+html.native-ios-mac .global-task-mode-entry-btn::after {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  border-radius: inherit;
+  border: 1.5px solid rgba(52, 211, 153, 0.95);
+  box-shadow: 0 0 13px rgba(45, 212, 191, 0.46), inset 0 1px 0 rgba(167, 243, 208, 0.22);
+  pointer-events: none;
+  contain: layout style;
+  transform: translateZ(0);
+  will-change: opacity;
+  animation: global-task-mode-breathe 3s ease-in-out infinite;
+}
+
+.view-toggle.global-task-mode-entry-btn.mobile-task-mode-btn {
+  padding: 4px 7px;
+  min-height: 28px;
+}
+
+.global-task-mode-entry-btn:hover:not(:disabled) {
+  border-color: rgba(45, 212, 191, 0.95);
+  color: #ffffff;
+}
+
+.global-task-mode-entry-btn[aria-pressed='true'] {
+  border-color: #2dd4bf;
+  background: linear-gradient(180deg, rgba(13, 148, 136, 0.55), rgba(15, 23, 42, 0.95));
+  color: #ffffff;
+}
+
+.global-task-mode-entry-btn.is-attention {
+  border-color: rgba(245, 158, 11, 0.85);
+  background: linear-gradient(180deg, rgba(180, 83, 9, 0.34), rgba(15, 23, 42, 0.92));
+  color: #fef3c7;
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.38), inset 0 1px 0 rgba(252, 211, 77, 0.16);
+}
+
+.global-task-mode-entry-btn.is-attention::after {
+  border-color: rgba(251, 191, 36, 0.98);
+  box-shadow: 0 0 14px rgba(245, 158, 11, 0.52), inset 0 1px 0 rgba(253, 230, 138, 0.24);
+  animation-name: global-task-mode-breathe-amber;
+}
+
+.global-task-mode-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  z-index: 1;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #14b8a6;
+  color: #042f2e;
+  box-shadow: 0 0 0 1.5px rgba(15, 23, 42, 0.92);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.global-task-mode-entry-btn.is-attention .global-task-mode-badge {
+  background: #f59e0b;
+  color: #451a03;
+}
+
+@keyframes global-task-mode-breathe {
+  0%, 100% { opacity: 0.15; }
+  50% { opacity: 1; }
+}
+
+@keyframes global-task-mode-breathe-amber {
+  0%, 100% { opacity: 0.18; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .global-task-mode-entry-btn::after,
+  .global-task-mode-entry-btn.is-attention::after {
+    animation: none;
+    opacity: 0.55;
+  }
+}
+

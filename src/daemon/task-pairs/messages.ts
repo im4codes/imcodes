@@ -924,7 +924,10 @@ function workplaceLine(pair: TaskPairState): string {
     const initNote = nonGit?.mode === 'git_init'
       ? ` ${nonGit.projectRoot} was not a git repository: IM.codes made it a LOCAL git repo (no remote, never push). Do not commit in ${nonGit.projectRoot} yourself; after PASS and DONE the daemon merges your branch into the project (it refuses any file the user has uncommitted edits in and tells Brain).`
       : '';
-    return line + initNote + moved + duplicateWorktreeWarning(workspace);
+    const depsNote = workspace.kind === 'worktree'
+      ? ' Matching node_modules may be symlinked from the main checkout; if you change dependencies, remove the symlink first (rm node_modules) before running npm install/ci so the main checkout is never mutated.'
+      : '';
+    return line + initNote + moved + depsNote + duplicateWorktreeWarning(workspace);
   }
   return `No workspace could be created for this pair: use your own git worktree under ~/.imcodes/worktrees for code in a git project, else a task directory under ~/.imcodes/${TASK_PAIR_WORKS_DIR}/<project>/${pair.taskId}/, and name it on READY_FOR_AUDIT.`;
 }

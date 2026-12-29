@@ -162,6 +162,11 @@ import {
   useQuickCollabAgents,
 } from '../hooks/useQuickCollabAgents.js';
 import { sendQuickCollabMessage } from '../api/quick-collab.js';
+import {
+  buildQuickCollabOriginAttachments,
+  injectAttachmentRefsIntoDisplayText,
+  prependAttachmentRefsToBody,
+} from '../util/quick-collab-attachment-fanout.js';
 import { buildQuickCollabSendExtra } from '../util/quick-collab-send.js';
 import { QuickCollabAgentsModal } from './QuickCollabAgentsModal.js';
 import {
@@ -330,6 +335,7 @@ import {
   extractSessionSupervisionSnapshot,
   hasInvalidSessionSupervisionSnapshot,
   isSupportedSupervisionTargetSessionType,
+  normalizeSessionSupervisionSnapshot,
   SUPERVISION_MODE,
   type SessionSupervisionSnapshot,
   type SupervisionMode,
@@ -1119,6 +1125,8 @@ interface Props {
   onShareSession?: (session: SessionInfo, subSessionId?: string | null) => void;
   /** Whether the active session tab is pinned. */
   sessionPinned?: boolean;
+  /** Whether pinning also excludes the active sub-session from Task Pairs. */
+  pinExcludesPairs?: boolean;
   /** Whether stopping the active project is blocked because one of its tabs is pinned. */
   stopBlockedByPinned?: boolean;
   /** Called when the active session should be pinned/unpinned from the menu. */
@@ -4208,9 +4216,9 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, quickCollabOpenNonce, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onSuccessToast, onOpenTaskConsole, onCollabJump, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, pinExcludesPairs = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, mobileFileBrowserInitialPath, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, externalRelayOrigin: externalRelayOriginProp, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, quickCollabOpenNonce, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const [quickCollabModalOpen, setQuickCollabModalOpen] = useState(false);
-  const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(false);
+  const [quickCollabWakeHost, setQuickCollabWakeHost] = useState(true);
   const [quickCollabHasLeadingTargets, setQuickCollabHasLeadingTargets] = useState(false);
   const quickCollabInFlightKeysRef = useRef<Set<string>>(new Set());
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
@@ -5955,9 +5963,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     relayCacheScope: quickCollabRelayCacheScope,
     enabled: quickCollabAvailable,
   });
+  const quickCollabOpenedFromAtPickerRef = useRef(false);
   useEffect(() => {
     if (!quickCollabAvailable && quickCollabModalOpen) {
       setQuickCollabModalOpen(false);
+    }
+    if (!quickCollabModalOpen) {
+      quickCollabOpenedFromAtPickerRef.current = false;
     }
   }, [quickCollabAvailable, quickCollabModalOpen]);
   const lastQuickCollabOpenNonceRef = useRef<number>(quickCollabOpenNonce ?? 0);
@@ -6557,7 +6569,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && activeSession.userCreated !== false
     && (!isShareScopedSession || canManageSharedServer);
   const canShowPinAction = !!activeSession
-    && !subSessionId
     && !compact
     && !!onToggleSessionPin;
   // Input only disabled when there's no session or the active share cannot dispatch messages.
@@ -6604,14 +6615,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const currentTransportConfig = localTransportConfig ?? activeSession?.transportConfig ?? null;
   const hasInvalidSupervisionConfig = hasInvalidSessionSupervisionSnapshot(currentTransportConfig);
   const supervisionSnapshot = extractSessionSupervisionSnapshot(currentTransportConfig);
+  const {
+    loaded: nonDevDisabledPrefLoaded,
+    isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
+    setSessionDisabled: setNonDevSupervisionDisabled,
+  } = useNonDevSupervisionDisabledSessions();
+  const isNonDevUnconfiguredManualOff = !isShareScopedSession
+    && !supervisionSnapshot
+    && nonDeveloperMode
+    && !!serverId
+    && !!activeSession?.name
+    && isNonDevSupervisionManuallyDisabled(serverId, activeSession.name);
   const quickSupervisionMode = isShareScopedSession
     ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
-    : supervisionSnapshot?.mode ?? SUPERVISION_MODE.OFF;
+    : supervisionSnapshot?.mode ?? (isNonDevUnconfiguredManualOff ? SUPERVISION_MODE.OFF : SUPERVISION_MODE.SUPERVISED_AUDIT);
   const isPairEngineDisabledByDeployment = activeSession?.taskPairEngineEnvDisabled === true
     || ws?.isTaskPairEngineEnvDisabled?.() === true;
   const activeDaemonSupervisionMode = isShareScopedSession
     ? activeSession?.supervisionMode ?? SUPERVISION_MODE.OFF
-    : extractSessionSupervisionSnapshot(activeSession?.transportConfig)?.mode ?? SUPERVISION_MODE.OFF;
+    : extractSessionSupervisionSnapshot(activeSession?.transportConfig)?.mode ?? (isNonDevUnconfiguredManualOff ? SUPERVISION_MODE.OFF : SUPERVISION_MODE.SUPERVISED_AUDIT);
   const daemonTaskPairOffWhileSupposedlyOn = quickSupervisionMode !== SUPERVISION_MODE.OFF
     && activeSession?.taskPairEngineState === 'off'
     && activeDaemonSupervisionMode === quickSupervisionMode;
@@ -6629,11 +6651,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     && isTransport
     && isSupportedSupervisionTargetSessionType(activeSession.agentType)
   );
-  const {
-    loaded: nonDevDisabledPrefLoaded,
-    isManuallyDisabled: isNonDevSupervisionManuallyDisabled,
-    setSessionDisabled: setNonDevSupervisionDisabled,
-  } = useNonDevSupervisionDisabledSessions();
   type SupervisionCoordEntry = {
     tail: Promise<void>;
     intentEpoch: number;
@@ -7782,6 +7799,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       const initialSnapJson = JSON.stringify(supervisionSnapshot);
+      let fallbackToDirectPatch = false;
       const runAutoOn = coord.tail.catch(() => undefined).then(async () => {
         for (let attempt = 0; attempt < 2; attempt += 1) {
           if (coord.intentEpoch !== myEpoch) return;
@@ -7821,6 +7839,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             coord.status = 'permanent_error';
             return;
           }
+          if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_USABLE_PRESET) {
+            // Audit mode can be enabled without a preset/pool via Brain-identical fallback;
+            // fall through to the direct pool-less patchSessionSupervision write path below.
+            fallbackToDirectPatch = true;
+            return;
+          }
           if (resolved.error === SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER) {
             coord.status = 'permanent_error';
             if (currentSupervisionKeyRef.current === targetKey) {
@@ -7836,7 +7860,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
       coord.tail = runAutoOn;
       await runAutoOn;
-      return;
+      if (!fallbackToDirectPatch || coord.intentEpoch !== myEpoch) return;
     }
 
     // Share-scoped rows never see the owner's actual stored snapshot (see
@@ -7868,24 +7892,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       };
     } else {
       const defaults = supervisorDefaultsPref.value ?? (supervisorDefaultsPref.loaded ? null : await supervisorDefaultsPref.reload());
-      if (!defaults) {
-        openSettingsForMode();
-        return;
-      }
-      nextSnapshot = {
-        mode: nextMode,
-        ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
-        backend: defaults.backend,
-        model: defaults.model,
-        timeoutMs: defaults.timeoutMs,
-        promptVersion: defaults.promptVersion,
-        maxAutoContinueStreak: defaults.maxAutoContinueStreak,
-        maxAutoContinueTotal: defaults.maxAutoContinueTotal,
-        // Carry the configured pools through. Dropping them here would both
-        // lose the operator's choice and make the pool gate below unsatisfiable
-        // for any session enabled straight from defaults.
-        executionPools: defaults.executionPools,
-      };
+      nextSnapshot = defaults
+        ? {
+            mode: nextMode,
+            ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
+            backend: defaults.backend,
+            model: defaults.model,
+            timeoutMs: defaults.timeoutMs,
+            promptVersion: defaults.promptVersion,
+            maxAutoContinueStreak: defaults.maxAutoContinueStreak,
+            maxAutoContinueTotal: defaults.maxAutoContinueTotal,
+            // Carry the configured pools through. Dropping them here would both
+            // lose the operator's choice and make the pool gate below unsatisfiable
+            // for any session enabled straight from defaults.
+            executionPools: defaults.executionPools,
+          }
+        : normalizeSessionSupervisionSnapshot({
+            mode: nextMode,
+            ...(nonDeveloperMode ? { nonDeveloperAutoCollaboration: 'on' as const } : {}),
+          });
     }
 
     // Fail closed on execution pools, asking the SAME shared question the
@@ -7961,7 +7986,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!nonDeveloperMode || !canQuickViewSupervision || !canQuickControlSupervision) return;
     if (!serverId || !activeSession?.name || !connected) return;
-    if (isNonDevSupervisionActive || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
+    if (supervisionSnapshot || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
     if (!nonDevDisabledPrefLoaded) return;
     if (isNonDevSupervisionManuallyDisabled(serverId, activeSession.name)) return;
     if (typeof autoResolveSessionSupervision !== 'function') return;
@@ -11237,6 +11262,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       savedButtonSelection?: SavedPickerSelection | null;
       activeTrigger?: ActiveButtonTrigger | null;
       recordedRange?: RecordedInlineTriggerRange | null;
+      preserveTrailingText?: boolean;
     },
   ): string | null => {
     const marker = buildQuickCollabComposerReference(
@@ -11244,9 +11270,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       agent.targetSessionKey,
       agent.effectiveAlias,
     );
-    const range = resolveTriggerReplaceRange('at', options?.activeTrigger ?? null, {
-      recorded: options?.recordedRange ?? null,
-    });
+    const shouldResolveRange = !options?.preserveTrailingText
+      || options.activeTrigger?.kind === 'at'
+      || options.recordedRange?.kind === 'at';
+    const range = shouldResolveRange
+      ? resolveTriggerReplaceRange('at', options?.activeTrigger ?? null, {
+          recorded: options?.recordedRange ?? null,
+        })
+      : null;
     if (range?.stale) return null;
     if (range) {
       return replaceComposerRange(range.start, range.end, marker, {
@@ -11258,8 +11289,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return applyButtonPickerInsertion(marker, options.savedButtonSelection);
     }
     const el = divRef.current;
-    const text = el ? readComposerElementText(el) : '';
-    const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+    const text = el
+      ? readComposerElementText(el, options?.preserveTrailingText ? { preserveEditingLines: true } : undefined)
+      : '';
+    const before = options?.preserveTrailingText ? text : text.replace(TRAILING_AT_TRIGGER_RE, '');
     const nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
     if (el) {
       writeComposerManualText(el, nextText);
@@ -11294,12 +11327,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           kind: a.targetKind,
           effectiveAlias: a.effectiveAlias,
           defaultName: a.defaultName,
+          missing: a.missing,
         }));
         const parsedLead = parseLeadingQuickCollabMentions(rawBody, parsedMembers);
-        if (parsedLead.targets.length > 0 && parsedLead.body.length > 0) {
+        if (parsedLead.targets.length > 0 && (parsedLead.body.length > 0 || attachments.length > 0 || uploading)) {
           if (
-            attachments.length > 0
-            || uploading
+            uploading
             || (quotes?.length ?? 0) > 0
             || Boolean(taskQuote)
             || mountedSkills.length > 0
@@ -11317,23 +11350,37 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const hostServerId = serverId;
           const hostSessionKey = activeSession.name;
           const sentDraftKey = draftKey;
+          const sentAttachmentDraftKey = attachmentDraftKey;
           const sentRawBody = rawBody;
           const sentWakeHost = quickCollabWakeHost;
+          const sentAttachments = attachments.slice();
+          const hasAttachments = sentAttachments.length > 0;
+          const hostBody = hasAttachments
+            ? prependAttachmentRefsToBody(parsedLead.body, sentAttachments)
+            : parsedLead.body;
+          const hostDisplayText = hasAttachments
+            ? injectAttachmentRefsIntoDisplayText(parsedLead.displayText, parsedLead.body, sentAttachments)
+            : parsedLead.displayText;
+          const originAttachments = hasAttachments
+            ? buildQuickCollabOriginAttachments(sentAttachments)
+            : undefined;
+          const bindTargetsSnapshot = !parsedLead.isAll || hasAttachments;
           void sendQuickCollabMessage(
             {
               hostServerId,
               hostSessionKey,
-              body: parsedLead.body,
-              displayText: parsedLead.displayText,
+              body: hostBody,
+              displayText: hostDisplayText,
+              ...(originAttachments ? { originAttachments } : {}),
               ...(parsedLead.isAll ? { all: true } : {}),
-              ...(sentWakeHost ? { wakeHostOnReply: true } : {}),
-              targets: parsedLead.isAll
-                ? []
-                : parsedLead.targets.map((tgt) => ({
+              wakeHostOnReply: sentWakeHost,
+              targets: bindTargetsSnapshot
+                ? parsedLead.targets.map((tgt) => ({
                     serverId: tgt.serverId,
                     sessionKey: tgt.sessionKey,
                     alias: tgt.effectiveAlias,
-                  })),
+                  }))
+                : [],
             },
             {
               relayOrigin: quickCollabExternalRelayOrigin,
@@ -11347,9 +11394,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               lastComposerSelectionRef.current = null;
               hasTextRef.current = false;
               setHasText(false);
-              setQuickCollabWakeHost(false);
               publishComposerText('');
               if (sentDraftKey) safeSessionStorageRemoveItem(sentDraftKey);
+            }
+            const sameAttachments = attachmentDraftRef.current.length === sentAttachments.length
+              && attachmentDraftRef.current.every((a, i) => a.path === sentAttachments[i]?.path && a.id === sentAttachments[i]?.id);
+            if (sameWindow && hasAttachments && sameAttachments) {
+              setAttachments([]);
+              setAttachmentsExpanded(false);
+              attachmentDraftRef.current = [];
+              if (sentAttachmentDraftKey) safeSessionStorageRemoveItem(sentAttachmentDraftKey);
             }
             if (!sameWindow) return;
             clearSendWarning();
@@ -11383,7 +11437,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         focusComposerForTyping({ moveCursorToEnd: true });
       }
     }
-  }, [activeSession?.name, attachments.length, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
+  }, [activeSession?.name, attachmentDraftKey, attachments, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
 
   const handleQuickAgentDelegationDispatch = useCallback((input: {
     sessionName: string;
@@ -15554,6 +15608,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const isStop = action === 'stop';
 
     if (isSub) {
+      if (isStop && stopBlockedByPinned) {
+        onErrorToast?.(t('session.unpin_to_stop'));
+        setMenuOpen(false); resetConfirm(); onAfterAction?.();
+        return;
+      }
       // Sub-session stop: 2-level (warn → execute), restart/new: 1-click
       if (confirm !== action) { startConfirm(action, 1); return; }
       if (action === 'stop') {
@@ -19172,6 +19231,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
             } : undefined}
             onOpenQuickCollabManager={quickCollabAvailable ? () => {
+              quickCollabOpenedFromAtPickerRef.current = true;
               setAtPickerOpen(false);
               setAtPickerStage('choose');
               setQuickCollabModalOpen(true);
@@ -20776,6 +20836,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 <>
                   <button
                     class="menu-item session-action-menu-item"
+                    title={pinExcludesPairs
+                      ? (sessionPinned
+                        ? t('session.unpin_allows_pairs_hint', { defaultValue: 'Unpin and allow Task Pair participation' })
+                        : t('session.pin_excludes_pairs_hint', { defaultValue: 'Pin to front and exclude from Task Pairs' }))
+                      : (sessionPinned ? t('session.unpin_plain') : t('session.pin_plain'))}
                     onClick={() => {
                       if (!activeSession) return;
                       onToggleSessionPin?.(activeSession.name);
@@ -21312,11 +21377,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ws={ws}
         agents={quickCollab.agents}
         loading={quickCollab.loading}
-        onClose={() => setQuickCollabModalOpen(false)}
+        onClose={() => {
+          quickCollabOpenedFromAtPickerRef.current = false;
+          setQuickCollabModalOpen(false);
+        }}
         onAdd={quickCollab.addAgent}
         onUpdate={quickCollab.updateAgent}
         onRemove={quickCollab.removeAgent}
         onJump={onCollabJump}
+        onMention={(target) => {
+          const openedFromAtPicker = quickCollabOpenedFromAtPickerRef.current;
+          quickCollabOpenedFromAtPickerRef.current = false;
+          const savedButtonSelection = openedFromAtPicker ? consumeButtonPickerSelection('at') : null;
+          const activeTrigger = openedFromAtPicker ? consumeActiveButtonTrigger('at') : null;
+          const recordedRange = openedFromAtPicker ? consumeInlineTriggerRange('at', ['at']) : null;
+          const nextText = openedFromAtPicker && (savedButtonSelection || activeTrigger || recordedRange)
+            ? insertQuickCollabMarker(target, {
+                savedButtonSelection,
+                activeTrigger,
+                recordedRange,
+                preserveTrailingText: true,
+              })
+            : null;
+          if (nextText === null) {
+            insertQuickCollabMarker(target, { preserveTrailingText: true });
+          }
+          setQuickCollabModalOpen(false);
+        }}
         onRefreshAgents={quickCollab.refetch}
       />
     )}

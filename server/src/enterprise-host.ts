@@ -20,9 +20,11 @@ import type {
   EphemeralTokenStore,
   PresenceRouteStore,
   TaskPairAuditEventContext,
+  WorkReportExtraAccessEntry,
 } from './enterprise-contract.js';
 import type { TurnIceServerAuthority } from './ws/turn-credentials.js';
 import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
+import { WORK_REPORT_ACCESS_ROLES, type WorkReportRecord } from '../../shared/work-reports.js';
 import logger from './util/logger.js';
 import { MACHINE_LIST_MAX_ITEMS_HARD_CAP, NODE_ROLE } from '../../shared/remote-exec.js';
 import { isLiteralPluginDaemonTokenPath } from '../../shared/daemon-token-routes.js';
@@ -148,6 +150,43 @@ export async function notifyEnterpriseTaskPairSummaryUpdated(
     logger.warn(
       { err, serverId: summary.serverId, taskId: summary.taskId },
       'Enterprise onTaskPairSummaryUpdated failed',
+    );
+  }
+}
+
+export async function resolveEnterpriseWorkReportExtraAccess(
+  db: Database,
+  userId: string,
+  now = Date.now(),
+): Promise<WorkReportExtraAccessEntry[]> {
+  const hook = loadedEnterprisePlugin?.resolveWorkReportExtraAccess;
+  if (!hook) return [];
+  try {
+    const entries = await hook(db, userId, now);
+    if (!Array.isArray(entries)) return [];
+    // Defensively enforce strictly read-only viewer role on plugin-supplied extra access.
+    return entries.map((entry) => ({ ...entry, role: WORK_REPORT_ACCESS_ROLES.VIEWER }));
+  } catch (err) {
+    const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+    if (code !== '42P01') {
+      logger.warn({ err, userId }, 'Enterprise resolveWorkReportExtraAccess failed');
+    }
+    return [];
+  }
+}
+
+export async function notifyEnterpriseWorkReportSaved(
+  db: Database,
+  report: WorkReportRecord,
+): Promise<void> {
+  const hook = loadedEnterprisePlugin?.onWorkReportSaved;
+  if (!hook) return;
+  try {
+    await hook(db, report);
+  } catch (err) {
+    logger.warn(
+      { err, reportId: report.id, ownerUserId: report.ownerUserId },
+      'Enterprise onWorkReportSaved failed',
     );
   }
 }

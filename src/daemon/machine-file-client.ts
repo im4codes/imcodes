@@ -44,6 +44,7 @@ import {
   startMachineDirectSender,
 } from './machine-direct-transfer.js';
 import { lstatWithExactIds } from './file-transfer-handler.js';
+import { tryFetchFileViaR2Relay, trySendFileViaR2Relay } from './machine-r2-relay-client.js';
 import { AUTHORITY_DENIAL_HEADER, SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../shared/shared-machine-authority.js';
 
 const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
@@ -56,6 +57,13 @@ interface MachineFileBaseOptions {
   sharedMachineAuthority?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  /**
+   * When `false`, strictly forbids Tier 3 IM.codes Server HTTP byte relay
+   * (`/upload` and `/uploads/:id/download`). Transfers use Tier 1 direct P2P
+   * and Tier 2 Cloudflare R2 presigned relay (only when enabled) and fail
+   * cleanly otherwise. Defaults to `true` for explicit manual CLI/MCP tools.
+   */
+  allowHttpRelay?: boolean;
   /** Internal seam for bounded timeout tests; production callers use defaults. */
   timeoutPolicy?: Partial<MachineFileTransferTimeoutPolicy>;
 }
@@ -112,6 +120,8 @@ export interface FetchFileFromMachineOptions extends MachineFileBaseOptions {
   sourcePath: string;
   destinationPath: string;
   overwrite?: boolean;
+  /** Optional known attachment id on the target machine to skip an extra handle RPC on R2 download. */
+  sourceAttachmentId?: string;
 }
 
 export interface MachineFileTransferResult {
@@ -204,7 +214,7 @@ async function readBoundedJson(response: Response, signal?: AbortSignal): Promis
   }
 }
 
-async function resolveReadableRegularFile(sourcePath: string): Promise<{
+export async function resolveReadableRegularFile(sourcePath: string): Promise<{
   path: string;
   size: number;
   mtimeMs: number;
@@ -372,6 +382,35 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
         sender.close();
       }
     }
+  }
+  // Tier 2: Cloudflare R2 presigned relay (control-plane only; 204 means disabled).
+  const allowHttpRelay = options.allowHttpRelay !== false;
+  let r2Failure = 'r2 relay skipped';
+  const r2Outcome = await trySendFileViaR2Relay({
+    auth: {
+      serverUrl: options.serverUrl,
+      sourceServerId: options.sourceServerId,
+      sourceToken: options.sourceToken,
+      targetServerId: options.targetServerId,
+      sharedMachineAuthority: options.sharedMachineAuthority,
+      fetchImpl: doFetch,
+      signal: options.signal,
+      timeoutMs: timeouts.relayAttemptMs,
+    },
+    sourcePath: source.path,
+    filename: basename(source.path),
+    size: source.size,
+    clientUploadId,
+  });
+  if (r2Outcome.kind === 'ok') {
+    return r2Outcome.result;
+  }
+  r2Failure = r2Outcome.kind === 'disabled' ? 'r2 relay disabled' : r2Outcome.reason;
+  if (!allowHttpRelay) {
+    throw new MachineControlPlaneError(
+      'transport',
+      `${directFailure}; ${r2Failure}; http_relay_disabled`,
+    );
   }
   if (source.size > FILE_TRANSFER_LIMITS.MAX_FILE_SIZE) {
     throw new MachineControlPlaneError('malformed', 'source file is too large for Server relay fallback');
@@ -584,35 +623,102 @@ export async function fetchFileFromMachine(options: FetchFileFromMachineOptions)
     }
   }
 
-  let handleResponse: Response;
-  let handleSignal: AbortSignal;
-  try {
-    // Nothing is sent when the connect phase fails, so a flaky link is retried
-    // here instead of failing the whole fetch. Each try gets its own signal so
-    // its timeout is independent.
-    ({ response: handleResponse, signal: handleSignal } = await withPreConnectRetry(async () => {
-      const signal = boundedTransferSignal(options.signal, FILE_TRANSFER_LIMITS.DOWNLOAD_TIMEOUT_MS);
-      const response = await doFetch(`${base}/api/server/${encodeURIComponent(options.targetServerId)}/machine-file-handle`, {
-        method: 'POST',
-        headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify({ path: options.sourcePath }),
-        signal,
-      });
-      return { response, signal };
-    }, timeouts.preConnectRetry));
-  } catch (error) {
-    throw new MachineControlPlaneError('transport', `${directFailure}; relay file handle transport failed: ${transferErrorDetail(error)}`);
-  }
-  const handleBody = await readBoundedJson(handleResponse, handleSignal);
-  if (!handleResponse.ok) {
-    const details = extractHttpErrorDetailsFromObject(handleBody, handleResponse.status);
-    if (details.serverError === FILE_PATH_HANDLE_ERROR.FILE_TOO_LARGE) {
-      throw new MachineControlPlaneError('malformed', 'source file is too large for Server relay fallback');
+  const resolveRemoteFileHandle = async (): Promise<{
+    attachment: AttachmentRef;
+    sourceIdentity: FileTransferSourceIdentity;
+  }> => {
+    let handleResponse: Response;
+    let handleSignal: AbortSignal;
+    try {
+      // Nothing is sent when the connect phase fails, so a flaky link is retried
+      // here instead of failing the whole fetch. Each try gets its own signal so
+      // its timeout is independent.
+      ({ response: handleResponse, signal: handleSignal } = await withPreConnectRetry(async () => {
+        const signal = boundedTransferSignal(options.signal, FILE_TRANSFER_LIMITS.DOWNLOAD_TIMEOUT_MS);
+        const response = await doFetch(`${base}/api/server/${encodeURIComponent(options.targetServerId)}/machine-file-handle`, {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({ path: options.sourcePath }),
+          signal,
+        });
+        return { response, signal };
+      }, timeouts.preConnectRetry));
+    } catch (error) {
+      throw new MachineControlPlaneError('transport', `${directFailure}; relay file handle transport failed: ${transferErrorDetail(error)}`);
     }
-    throw httpRejectionError(`${directFailure}; relay file handle rejected: `, handleBody, handleResponse);
+    const handleBody = await readBoundedJson(handleResponse, handleSignal);
+    if (!handleResponse.ok) {
+      const details = extractHttpErrorDetailsFromObject(handleBody, handleResponse.status);
+      if (details.serverError === FILE_PATH_HANDLE_ERROR.FILE_TOO_LARGE) {
+        throw new MachineControlPlaneError('malformed', 'source file is too large for Server relay fallback');
+      }
+      throw httpRejectionError(`${directFailure}; relay file handle rejected: `, handleBody, handleResponse);
+    }
+    const resolvedAttachment = parseAttachmentResponse(handleBody, handleResponse.status);
+    const resolvedSourceIdentity = parseMachineFileSourceIdentity(handleBody, resolvedAttachment);
+    return { attachment: resolvedAttachment, sourceIdentity: resolvedSourceIdentity };
+  };
+
+  // Tier 2: Cloudflare R2 presigned relay (control-plane only; 204 means disabled).
+  const allowHttpRelay = options.allowHttpRelay !== false;
+  let cachedHandle: { attachment: AttachmentRef; sourceIdentity: FileTransferSourceIdentity } | null = null;
+  let cachedHandleError: unknown = null;
+  const r2Outcome = await tryFetchFileViaR2Relay({
+    auth: {
+      serverUrl: options.serverUrl,
+      sourceServerId: options.sourceServerId,
+      sourceToken: options.sourceToken,
+      targetServerId: options.targetServerId,
+      sharedMachineAuthority: options.sharedMachineAuthority,
+      fetchImpl: doFetch,
+      signal: options.signal,
+      timeoutMs: timeouts.relayAttemptMs,
+    },
+    sourcePath: options.sourcePath,
+    tempPath: prepared.temp,
+    sourceAttachmentId: options.sourceAttachmentId,
+    readHandle: async () => {
+      try {
+        cachedHandle = await resolveRemoteFileHandle();
+        return {
+          ok: true,
+          attachment: cachedHandle.attachment,
+          sourceIdentity: cachedHandle.sourceIdentity as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        cachedHandleError = err;
+        if (err instanceof MachineControlPlaneError && err.kind === 'http_status' && err.details?.status === 403) {
+          throw err;
+        }
+        if (err instanceof MachineControlPlaneError && err.kind === 'malformed') {
+          throw err;
+        }
+        return { ok: false, reason: transferErrorDetail(err) };
+      }
+    },
+  });
+  if (r2Outcome.kind === 'ok') {
+    await commitDownloadedFile(prepared.temp, prepared.destination, options.overwrite === true);
+    await removeMachineFetchResumeIdentity(prepared.temp);
+    return {
+      size: r2Outcome.size,
+      attachmentId: r2Outcome.attachmentId,
+      transport: MACHINE_FILE_TRANSFER_TRANSPORT.R2_RELAY,
+      destinationPath: prepared.destination,
+    };
   }
-  const attachment = parseAttachmentResponse(handleBody, handleResponse.status);
-  const sourceIdentity = parseMachineFileSourceIdentity(handleBody, attachment);
+  const r2Failure = r2Outcome.kind === 'disabled' ? 'r2 relay disabled' : r2Outcome.reason;
+  if (!allowHttpRelay) {
+    throw new MachineControlPlaneError(
+      'transport',
+      `${directFailure}; ${r2Failure}; http_relay_disabled`,
+    );
+  }
+  if (!cachedHandle && cachedHandleError) {
+    throw cachedHandleError;
+  }
+
+  const { attachment, sourceIdentity } = cachedHandle ?? await resolveRemoteFileHandle();
 
   let file;
   try {

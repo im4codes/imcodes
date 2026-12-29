@@ -8,6 +8,8 @@ import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { CAPABILITY_MCP_TOOL, CAPABILITY_MCP_TOOL_CONTRACTS } from '../../shared/capability-management.js';
 import { CAPABILITY_MCP_INPUT_SCHEMAS } from '../../src/daemon/capability-mcp-tools.js';
+import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
+import { WORK_PLAN_MCP_TOOL_NAME_LIST } from '../../shared/work-plans.js';
 
 async function liveCatalog(mode?: 'static_full') {
   const server = createMemoryMcpServerFromEnv({
@@ -38,6 +40,19 @@ describe('memory MCP bootstrap catalog', () => {
       expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(delivTool);
       expect(catalog.dynamic.map((tool) => tool.name)).toContain(delivTool);
       expect(catalog.static_full.map((tool) => tool.name)).toContain(delivTool);
+    }
+    const workReportsGroup = MCP_TOOL_GROUPS.find((group) => group.id === 'work-reports')?.tools ?? [];
+    for (const wrTool of WORK_REPORT_MCP_TOOL_NAME_LIST) {
+      expect(workReportsGroup).toContain(wrTool);
+      expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(wrTool);
+      expect(catalog.dynamic.map((tool) => tool.name)).toContain(wrTool);
+      expect(catalog.static_full.map((tool) => tool.name)).toContain(wrTool);
+    }
+    const workPlansGroup = MCP_TOOL_GROUPS.find((group) => group.id === 'work-plans')?.tools ?? [];
+    for (const wpTool of WORK_PLAN_MCP_TOOL_NAME_LIST) {
+      expect(workPlansGroup).toContain(wpTool);
+      expect(catalog.dynamic.map((tool) => tool.name)).not.toContain(wpTool);
+      expect(catalog.static_full.map((tool) => tool.name)).toContain(wpTool);
     }
     expect(mcpToolSurfaceBytes(catalog.dynamic)).toBeLessThanOrEqual(MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES);
     expect(staticFull.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining([
@@ -111,10 +126,10 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after adding ui_tree_blocklist_get/set to file-transfer-computer-use:
-    // 86,260 bytes raw / 74,236 bytes authored (dynamic bootstrap 29,869 <= 34,000 bytes).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(86_500);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(74_500);
+    // Measured after combining quick_collab_vote (group:collab) with
+    // quick_collab_send `files`/attachments + `r2_relay` enum (dynamic <= 34,000 bytes).
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(97_500);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(84_500);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };

@@ -27,6 +27,10 @@ import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
+import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
+import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
+import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
+import { WORK_PLAN_MCP_TOOL_NAME_LIST } from '../../shared/work-plans.js';
 import {
   REMOTE_MCP_EXTENSION_MAX_TEXT_CHARS,
   type RemoteMcpExtensionCatalogResponse,
@@ -47,6 +51,11 @@ import {
 } from './mcp-extensions-client.js';
 import logger from '../util/logger.js';
 import { IMCODES_MEMORY_MCP_BACKEND_ENV } from './mcp-stdio-lifecycle.js';
+
+const WORK_REPORT_TOOL_NAME_SET: ReadonlySet<string> = new Set([
+  ...WORK_REPORT_MCP_TOOL_NAME_LIST,
+  ...WORK_PLAN_MCP_TOOL_NAME_LIST,
+]);
 
 const REMOTE_INVOCATION_LOCK_SYMBOL = Symbol('imcodesRemoteInvocationLock');
 const REMOTE_INVOCATION_LOCK_SKIP_SYMBOLS: ReadonlySet<symbol> = new Set([REMOTE_INVOCATION_LOCK_SYMBOL]);
@@ -715,8 +724,24 @@ export function registerMcpToolDiscovery(
       const schema = normalizeObjectSchema(tool.inputSchema) ?? tool.inputSchema;
       const parsed = await safeParseAsync(schema, rawArgs ?? {});
       if (!parsed.success) {
+        const detail = 'error' in parsed && parsed.error
+          ? (parsed.error instanceof z.ZodError && parsed.error.issues[0]
+            ? `${parsed.error.issues[0].path.length > 0 ? `${parsed.error.issues[0].path.join('.')}: ` : ''}${parsed.error.issues[0].message}`
+            : String(parsed.error))
+          : 'Invalid arguments';
+        if (WORK_REPORT_TOOL_NAME_SET.has(name)) {
+          const result = {
+            status: MCP_TOOL_DISCOVERY_STATUS.ERROR,
+            reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+            message: sanitizeMcpErrorMessage(`Invalid arguments for tool ${name}: ${detail}`),
+          };
+          return {
+            structuredContent: result,
+            content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+            isError: true,
+          };
+        }
         if (mode === 'direct') {
-          const detail = 'error' in parsed && parsed.error ? String(parsed.error) : 'Invalid arguments';
           throw new McpError(ErrorCode.InvalidParams, `Input validation error: Invalid arguments for tool ${name}: ${detail}`);
         }
         return discoveryError('fallback tool arguments failed validation');

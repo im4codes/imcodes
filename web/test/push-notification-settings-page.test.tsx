@@ -18,6 +18,7 @@ import {
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
 } from '@shared/push-notifications.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const apiFetchMock = vi.fn();
 
@@ -851,7 +852,7 @@ describe('SettingsPage push notification settings', () => {
 
       const { readFileSync } = await import('node:fs');
       const { resolve } = await import('node:path');
-      const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+      const css = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
       expect(css).toMatch(/\.settings-checkbox-row\s+input\[type="checkbox"\]\s*\{[^}]*color-scheme:\s*dark;[^}]*accent-color:\s*#38bdf8;/);
     } finally {
       localStorage.removeItem(APP_THEME_STORAGE_KEY);

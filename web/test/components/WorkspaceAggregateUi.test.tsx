@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +12,7 @@ import { WorkspaceSessionPickerModal } from '../../src/components/WorkspaceSessi
 import type { SessionInfo } from '../../src/types.js';
 import type { UnifiedServerItem } from '../../src/unified-server-projection.js';
 import { encodeWorkspaceAggregateTabId, type ResolvedWorkspaceAggregateTab } from '../../src/workspace-aggregate.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 vi.mock('react-i18next', () => {
   const dict: Record<string, string> = {
@@ -1051,7 +1051,7 @@ describe('WorkspaceAggregate UI components', () => {
     expect(normalTab.style.minWidth).toBe('');
 
     // CSS contract: .tab-server-badge must not shrink or clamp to 60px, aggregate tabs size via CSS Grid with 2–3px gap, and bulky drag handles are removed
-    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(dirname(fileURLToPath(import.meta.url)), '../../src/styles.css'));
     expect(css).toMatch(/\.tab-server-badge\s*\{[^}]*max-width:\s*none;[^}]*flex-shrink:\s*0;/s);
     expect(css).toMatch(/\.tab-bar\.is-workspace-aggregate,\s*\.layout\s+\.tab-bar\.is-workspace-aggregate,\s*\.layout\.layout-mobile\s+\.tab-bar\.is-workspace-aggregate\s*\{\s*gap:\s*3px;/s);
     expect(css).toMatch(/html\[data-native-platform="android"\]\s+\.tab-bar\.is-workspace-aggregate\s*\{\s*gap:\s*3px;/s);

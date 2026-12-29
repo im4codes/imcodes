@@ -1,0 +1,176 @@
+/* Light theme overrides for unified chat inline reference capsules. */
+
+html[data-theme="light"] .chat-ref-capsule-wrap {
+  --chat-ref-btn-bg: #ffffff;
+  --chat-ref-btn-border: rgba(100, 116, 139, 0.34);
+  --chat-ref-btn-color: #334155;
+  --chat-ref-btn-hover-bg: #e2e8f0;
+  --chat-ref-btn-hover-border: rgba(71, 85, 105, 0.56);
+  --chat-ref-btn-hover-color: #0f172a;
+  --chat-ref-btn-focus: #475569;
+}
+
+html[data-theme="light"] .chat-ref-capsule-wrap.is-file {
+  --chat-ref-btn-border: rgba(79, 70, 229, 0.32);
+  --chat-ref-btn-color: #4338ca;
+  --chat-ref-btn-hover-bg: #e0e7ff;
+  --chat-ref-btn-hover-border: rgba(79, 70, 229, 0.62);
+  --chat-ref-btn-hover-color: #312e81;
+  --chat-ref-btn-focus: #4f46e5;
+}
+
+html[data-theme="light"] .chat-ref-capsule-wrap.is-cloud-doc,
+html[data-theme="light"] .chat-ref-capsule-wrap.is-server {
+  --chat-ref-btn-border: rgba(2, 132, 199, 0.34);
+  --chat-ref-btn-color: #0369a1;
+  --chat-ref-btn-hover-bg: #e0f2fe;
+  --chat-ref-btn-hover-border: rgba(2, 132, 199, 0.62);
+  --chat-ref-btn-hover-color: #0c4a6e;
+  --chat-ref-btn-focus: #0284c7;
+}
+
+html[data-theme="light"] .chat-ref-capsule-wrap.is-remote-desktop.is-online {
+  --chat-ref-btn-border: rgba(5, 150, 105, 0.36);
+  --chat-ref-btn-color: #047857;
+  --chat-ref-btn-hover-bg: #d1fae5;
+  --chat-ref-btn-hover-border: rgba(5, 150, 105, 0.68);
+  --chat-ref-btn-hover-color: #065f46;
+  --chat-ref-btn-focus: #047857;
+}
+
+html[data-theme="light"] .chat-ref-capsule-wrap.is-remote-desktop:is(.is-offline, .is-unknown) {
+  --chat-ref-btn-border: rgba(100, 116, 139, 0.34);
+  --chat-ref-btn-color: #334155;
+  --chat-ref-btn-hover-bg: #e2e8f0;
+  --chat-ref-btn-hover-border: rgba(71, 85, 105, 0.56);
+  --chat-ref-btn-hover-color: #0f172a;
+  --chat-ref-btn-focus: #475569;
+}
+
+html[data-theme="light"] .chat-ref-capsule-wrap.is-skill,
+html[data-theme="light"] .chat-ref-capsule-wrap.is-quick-collab {
+  --chat-ref-btn-border: rgba(124, 58, 237, 0.34);
+  --chat-ref-btn-color: #5b21b6;
+  --chat-ref-btn-hover-bg: #ede9fe;
+  --chat-ref-btn-hover-border: rgba(124, 58, 237, 0.62);
+  --chat-ref-btn-hover-color: #4c1d95;
+  --chat-ref-btn-focus: #7c3aed;
+}
+
+html[data-theme="light"] .chat-ref-capsule-wrap.is-alias {
+  --chat-ref-btn-border: rgba(217, 119, 6, 0.34);
+  --chat-ref-btn-color: #b45309;
+  --chat-ref-btn-hover-bg: #fef3c7;
+  --chat-ref-btn-hover-border: rgba(217, 119, 6, 0.62);
+  --chat-ref-btn-hover-color: #78350f;
+  --chat-ref-btn-focus: #d97706;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-file-chip,
+html[data-theme="light"] .chat-file-chip {
+  background-color: #eef2ff;
+  background-image: linear-gradient(170deg, rgba(255, 255, 255, 0.94), rgba(224, 231, 255, 0.88));
+  border-color: rgba(79, 70, 229, 0.34);
+  color: #312e81;
+}
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-file-chip:hover,
+html[data-theme="light"] .chat-file-chip:hover {
+  background-color: #e0e7ff;
+  border-color: rgba(79, 70, 229, 0.6);
+  color: #1e1b4b;
+}
+html[data-theme="light"] .chat-file-chip.chat-inline-code {
+  background-color: #eef2ff;
+  border-color: rgba(79, 70, 229, 0.36);
+  color: #312e81;
+}
+
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap.is-cloud-doc > :is(.chat-cloud-doc-chip, .chat-cloud-doc-link),
+html[data-theme="light"] .chat-ref-capsule-wrap.is-cloud-doc > :is(.chat-cloud-doc-chip, .chat-cloud-doc-link) {
+  background-color: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.34);
+  color: #0c4a6e;
+  text-decoration: none;
+}
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap.is-cloud-doc > :is(.chat-cloud-doc-chip, .chat-cloud-doc-link):hover:not(:disabled),
+html[data-theme="light"] .chat-ref-capsule-wrap.is-cloud-doc > :is(.chat-cloud-doc-chip, .chat-cloud-doc-link):hover:not(:disabled) {
+  background-color: #bae6fd;
+  border-color: rgba(2, 132, 199, 0.62);
+  color: #082f49;
+}
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap.is-cloud-doc .chat-cloud-doc-icon,
+html[data-theme="light"] .chat-ref-capsule-wrap.is-cloud-doc .chat-cloud-doc-icon {
+  color: #0369a1;
+}
+
+/* Override the older emerald-hardcoded light action button rule using the scoped palette tokens */
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap .chat-ref-action-btn,
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-ref-action-btn,
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap .chat-remote-desktop-action-btn,
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-remote-desktop-action-btn {
+  background-color: var(--chat-ref-btn-bg);
+  border-color: var(--chat-ref-btn-border);
+  color: var(--chat-ref-btn-color);
+}
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap .chat-ref-action-btn:hover:not(:disabled),
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-ref-action-btn:hover:not(:disabled),
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap .chat-remote-desktop-action-btn:hover:not(:disabled),
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-remote-desktop-action-btn:hover:not(:disabled) {
+  background-color: var(--chat-ref-btn-hover-bg);
+  border-color: var(--chat-ref-btn-hover-border);
+  color: var(--chat-ref-btn-hover-color);
+}
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-ref-action-btn:focus-visible,
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-remote-desktop-action-btn:focus-visible {
+  outline: 1.5px solid var(--chat-ref-btn-focus);
+  outline-offset: 1px;
+}
+html[data-theme="light"] .chat-view:not(.chat-view-preview) .chat-ref-capsule-wrap .chat-remote-desktop-action-btn.is-copied,
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-remote-desktop-action-btn.is-copied {
+  background-color: #d1fae5;
+  border-color: rgba(5, 150, 105, 0.68);
+  color: #065f46;
+}
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-deliverable-save-btn.is-saved {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.56);
+  background-color: #fef3c7;
+}
+html[data-theme="light"] .chat-ref-capsule-wrap .chat-dl-btn.is-error {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.56);
+}
+
+html[data-theme="light"] .chat-path-actions-badge .chat-ref-action-btn.is-copy {
+  background-color: rgba(255, 255, 255, 0.85);
+  border-color: rgba(79, 70, 229, 0.3);
+  color: #4338ca;
+}
+html[data-theme="light"] .chat-path-actions-badge .chat-ref-action-btn.is-copy.is-copied {
+  background-color: #d1fae5;
+  border-color: rgba(5, 150, 105, 0.68);
+  color: #065f46;
+}
+
+/* User blue bubble in light theme */
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-ref-capsule-wrap.is-file > .chat-file-chip {
+  background-color: rgba(255, 255, 255, 0.22);
+  background-image: none;
+  border-color: rgba(255, 255, 255, 0.48);
+  color: #ffffff;
+}
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-ref-capsule-wrap.is-file > .chat-file-chip:hover {
+  background-color: rgba(255, 255, 255, 0.32);
+  border-color: rgba(255, 255, 255, 0.72);
+}
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-ref-action-btn,
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-remote-desktop-action-btn {
+  background-color: rgba(15, 23, 42, 0.22);
+  border-color: rgba(255, 255, 255, 0.42);
+  color: #ffffff;
+}
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-ref-action-btn:hover:not(:disabled),
+html[data-theme="light"] .chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-remote-desktop-action-btn:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.28);
+  border-color: rgba(255, 255, 255, 0.72);
+}

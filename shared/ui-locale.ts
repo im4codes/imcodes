@@ -52,6 +52,29 @@ export function matchUiLocale(tag: unknown): UiLocale | null {
 }
 
 /**
+ * Strictly validate a raw BCP-47 locale tag via `Intl.getCanonicalLocales` /
+ * `Intl.Locale` and map its extension-free `baseName` to a supported UiLocale.
+ * Rejects control characters (including CR/LF), malformed syntax, and duplicate
+ * variants while accepting valid extension tags (e.g. `ja-JP-u-ca-japanese`,
+ * `zh-Hant-HK-u-nu-hanidec`) and underscore aliases (e.g. `zh_CN`).
+ */
+export function normalizeStrictUiLocaleTag(value: unknown): UiLocale | null {
+  if (typeof value !== 'string') return null;
+  if (/[\u0000-\u001f\u007f]/u.test(value)) return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  const canonical = trimmed.replace(/_/gu, '-');
+  try {
+    const [normalized] = Intl.getCanonicalLocales(canonical);
+    if (!normalized) return null;
+    const baseName = new Intl.Locale(normalized).baseName;
+    return matchUiLocale(baseName);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The system language, from a preference-ordered list such as
  * `navigator.languages`: the first entry that is one of ours wins, and a
  * language we do not offer (`de`, `fr`) is skipped in favour of a later one.

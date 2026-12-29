@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { WORKSPACE_AGGREGATE_SERVER_COLOR_PALETTE } from '../src/workspace-aggregate-colors.js';
 import { APP_THEME_MODE, APP_THEME_STORAGE_KEY } from '../../shared/theme.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
-
+import { readStylesheetWithImports } from './helpers/read-css.js';
 function decodePngPixels(pngBuffer: Buffer): { width: number; height: number; getRgb: (x: number, y: number) => [number, number, number] } {
   const ihdrLen = pngBuffer.readUInt32BE(8);
   const width = pngBuffer.readUInt32BE(16);
@@ -123,12 +123,12 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const webRoot = resolve(here, '..');
     const sharedDir = resolve(webRoot, '../shared');
 
-    const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     const briefCss = readFileSync(resolve(webRoot, 'src/components/global-task-mode-brief.css'), 'utf8');
     const daemonRdCss = readFileSync(resolve(webRoot, 'src/components/daemon-remote-desktop-setup.css'), 'utf8');
     const rdAccessCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-access.css'), 'utf8');
     const rdWorkspaceCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-workspace.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(webRoot, 'src/styles-light.css'));
 
     const themePath = resolve(webRoot, 'src/theme.ts');
     const usageSummaryPath = resolve(webRoot, 'src/pages/UsageSummaryPage.tsx');
@@ -1046,12 +1046,12 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     const webRoot = resolve(here, '..');
     const sharedDir = resolve(webRoot, '../shared');
 
-    const stylesCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const stylesCss = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     const briefCss = readFileSync(resolve(webRoot, 'src/components/global-task-mode-brief.css'), 'utf8');
     const daemonRdCss = readFileSync(resolve(webRoot, 'src/components/daemon-remote-desktop-setup.css'), 'utf8');
     const rdAccessCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-access.css'), 'utf8');
     const rdWorkspaceCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-workspace.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(webRoot, 'src/styles-light.css'));
     const zhJson = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/zh-CN.json'), 'utf8')) as Record<string, unknown>;
 
     const entrySource = `
@@ -5156,9 +5156,9 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     if (!executablePath) return;
 
     const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-    const baseCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const baseCss = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     const rdWorkspaceCss = readFileSync(resolve(webRoot, 'src/components/remote-desktop-workspace.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const lightCss = readStylesheetWithImports(resolve(webRoot, 'src/styles-light.css'));
 
     const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
     try {
@@ -5611,8 +5611,8 @@ describe('Global Light Theme & Secondary Panels in real Chromium', () => {
     if (!executablePath) return;
 
     const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-    const baseCss = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webRoot, 'src/styles-light.css'), 'utf8');
+    const baseCss = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(webRoot, 'src/styles-light.css'));
 
     const browser = await chromium.launch({ executablePath, args: ['--no-sandbox'] });
     try {

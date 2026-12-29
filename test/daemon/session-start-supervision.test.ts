@@ -285,7 +285,7 @@ describe('handleStart initial supervision transportConfig persistence', () => {
       expect(taskPairSupervisionStatus('race')).toEqual({ supervision: 'on', heartbeat: true });
       expect(isTaskPairsAvailable('race')).toBe(true);
 
-      // 2) Turn OFF (configVersion 201) stops heartbeat while keeping manual pairs and configured pools
+      // 2) Turn OFF (configVersion 201) turns audit/supervision mode off while keeping pairs engine/heartbeat active and configured pools preserved
       link.send.mockClear();
       handleWebCommand({
         type: DAEMON_COMMAND_TYPES.SESSION_UPDATE_TRANSPORT_CONFIG,
@@ -294,11 +294,11 @@ describe('handleStart initial supervision transportConfig persistence', () => {
         configVersion: 201,
       }, link as never);
       await vi.waitFor(() => {
-        expect(resolveTaskPairEngineState('race')).toBe('off');
+        expect(taskPairSupervisionStatus('race')).toEqual({ supervision: 'off', heartbeat: true });
         expect(link.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'session_list' }));
       });
-      expect(isPairsEngineProject('race')).toBe(false);
-      expect(taskPairSupervisionStatus('race')).toEqual({ supervision: 'off', heartbeat: false });
+      expect(resolveTaskPairEngineState('race')).toBe('pairs');
+      expect(isPairsEngineProject('race')).toBe(true);
       expect(isTaskPairsAvailable('race')).toBe(true);
       expect(parseSessionSupervisionSnapshot(
         (localStore.get('deck_race_brain')?.transportConfig as Record<string, unknown> | undefined)?.supervision,
@@ -315,7 +315,8 @@ describe('handleStart initial supervision transportConfig persistence', () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(applySnapshotUpdateMock).not.toHaveBeenCalled();
-      expect(resolveTaskPairEngineState('race')).toBe('off');
+      expect(resolveTaskPairEngineState('race')).toBe('pairs');
+      expect(taskPairSupervisionStatus('race')).toEqual({ supervision: 'off', heartbeat: true });
       expect(localStore.get('deck_race_brain')?.transportConfigVersion).toBe(201);
 
       // 4) Backward compatibility: unversioned frame from older server (configVersion omitted) still applies
@@ -405,7 +406,8 @@ describe('handleStart initial supervision transportConfig persistence', () => {
       await Promise.resolve();
       await Promise.resolve();
       expect(applySnapshotUpdateMock).not.toHaveBeenCalled();
-      expect(resolveTaskPairEngineState('race')).toBe('off');
+      expect(resolveTaskPairEngineState('race')).toBe('pairs');
+      expect(taskPairSupervisionStatus('race')).toEqual({ supervision: 'off', heartbeat: true });
       expect(localStore.get('deck_sub_worker1')?.transportConfig).toEqual({ provider: { mode: 'off-1001' } });
     } finally {
       vi.mocked(listSessions).mockReturnValue([]);

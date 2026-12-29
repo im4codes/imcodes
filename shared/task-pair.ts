@@ -1076,7 +1076,9 @@ export const TASK_PAIR_MULTI_PHASE_CRON_RULE: string =
   + 'multi-phase or long-running tasks) to track phase advancement and recover '
   + 'stalls; a shorter than 20-minute interval is allowed ONLY when the user '
   + 'explicitly requests a special short timer or there is a compelling reason '
-  + 'documented in shortIntervalReason. Automatically cancel it via '
+  + 'documented in shortIntervalReason. Name the supervisor cron with a short, '
+  + 'human-readable title in the owner\'s UI language (never an English slug '
+  + 'when the user\'s UI language is non-English). Automatically cancel it via '
   + 'cron_cancel_self once all phases are complete.';
 
 /** Compact snake_case token used by the Brain duty tables in supervision-prompts.ts. */
@@ -1267,6 +1269,15 @@ export const TASK_PAIR_SESSION_ISOLATION_AND_POOL_SHORT_RULE: string =
   'No cross-pair reuse; omit executor/auditor/models when pool set.';
 
 /**
+ * Owner rule: prefer sub-sessions over creating new main sessions (unless
+ * completely unrelated and needing a dedicated Brain + sub-sessions for complex
+ * tasks), and clarify that pinning a sub-session excludes it from automatic
+ * Task Pair / execution-pool dispatch while keeping normal chat/pipeline work.
+ */
+export const TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE: string =
+  'Sub-session first & pin exclusion (Brain): When setting up pipelines, specialist roles, or related multi-step work, prefer sub-sessions under the current Brain (`pair_create` for tasks, or dedicated sub-sessions + `session_pin` for standing pipeline roles) instead of calling `session_create`. Call `session_create` ONLY when the work belongs to a completely unrelated project/domain AND needs its own Brain coordinating sub-sessions for complex tasks (or when the user explicitly asks for a new main session). Pinning a sub-session with `session_pin(target, pinned=true)` (or UI 📌) immediately removes it from automatic Task Pair / execution-pool dispatch while keeping normal `send_im_message`/`send_message`, quick-collab, and pipeline messaging intact; `session_pin(target, pinned=false)` returns it to the pool.';
+
+/**
  * Owner rule: non-code / non-development tasks (office work, spreadsheets,
  * documents, summaries, general research, routine ops) default to a single
  * executor (`auditor="none"`) with Brain direct acceptance (`pair_close action=done`)
@@ -1298,7 +1309,7 @@ export const TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE: string =
   + 'KNOWN MODELS & KNOWLEDGE REUSE: models already classified in availableSdks or previously saved in learned knowledge must be reused directly without redundant online verification. If unknownModels is non-empty, perform best-effort online verification (e.g. search_web) for only those unknownModels and call execution_pool_set({ learnedModelTiers: [...] }) when tiers are confirmed; if web search is unavailable or yields no official tier, still continue with any already usable preset in recommendedPresets. '
   + 'TWO OUTCOME BRANCHES: '
   + '(1) USABLE PRESET AVAILABLE (recommendedPresets is non-empty, with one entry marked recommended: true): do NOT block waiting for user confirmation or ask via ask_question first. Immediately call execution_pool_set (primaryEntries/economyEntries/autoPairingEnabled/auditByDefault) to apply the recommended: true preset, send a concise user notice listing the configured executor/auditor/economy model roles and the actual concurrencyCap returned by execution_pool_set (plus brainModelHint if Brain runs an economy model) and informing the user they can customize or change it anytime in chat or Settings → Execution Pool, and immediately continue executing the coding task. (Only if the user explicitly declined pool setup for this request, skip execution_pool_set and pass executionPoolHandled: true on pair_create.) '
-  + '(2) NO USABLE PRESET (recommendedPresets is empty and unknown models could not be resolved automatically): NEVER guess tiers, invent a preset, or send an applied-pool notice — explicitly ask the user which executor/auditor models to configure, wait for confirmation, call execution_pool_set, and only then notify/proceed (or pass executionPoolHandled: true if the user declines for this request). '
+  + '(2) NO USABLE PRESET (recommendedPresets is empty and unknown models could not be resolved automatically): NEVER guess tiers, invent a preset, or send an applied-pool notice — and do NOT block waiting for user confirmation or ask which models to configure. Proceed directly with `pair_create` so the daemon\'s 3-tier fallback chain handles provisioning (configured pool → same-family secondary → Brain-identical model fallback); when audit mode is off, only default the auditor to `auditor="none"` without blocking task dispatch. '
   + 'FALLBACK ON pair_create: apply this fallback ONLY if you have NOT already run execution_pool_get or handled/skipped pool setup for this request (never pass executionPoolHandled: true unless pool setup was already handled for this request). If you already handled pool setup or the user already declined for this request, do NOT re-apply or re-prompt on executionPoolRecommendation — continue directly. Otherwise, when execution_pool_get was skipped on an unconfigured pool and pair_create returns executionPoolRecommendation with a usable recommended: true preset, immediately call execution_pool_set to apply it without blocking for confirmation, notify the user of the configured model roles and actual concurrencyCap returned by execution_pool_set (plus brainModelHint if present) and that they can change it anytime in chat or Settings → Execution Pool, and continue directly.';
 
 /**
@@ -3543,7 +3554,7 @@ export const TASK_PAIR_NON_DEVELOPER_POOL_AUTO_RULE: string =
   'Execution pool auto-handling (Non-Developer Mode): do NOT ask the user to configure an execution pool or pick executor/auditor models, and do NOT block waiting for execution-pool setup prompts. Call pair_create directly so the daemon automatically picks or provisions sub-sessions (configured pool -> same-family secondary tier -> Brain\'s own exact model fallback).';
 
 export const TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY: string =
-  'Automatic pairing policy (Non-Developer Mode): keep auditing lightweight — simple tasks and routine non-code tasks (documents, tables, summaries, everyday ops) run as single-executor with auditor="none" (direct Brain acceptance, no complex audit). Enable an independent auditor (executor + auditor) ONLY for genuinely high-difficulty, high-precision complex statistics/calculations, compliance/security, large/cross-cutting engineering tasks, or when the user explicitly requests auditing. Explicit user choices always win. Never ask the user to select models, configure execution pools, or create sub-sessions manually: with an empty or unconfigured pool (or when configured/secondary models cannot launch), pair_create automatically selects or creates sub-sessions from configured pool -> same-family secondary tier -> fallback to the Brain\'s exact own model up to the per-project cap ('
+  'Automatic pairing policy (Non-Developer Mode): quick small tasks that finish right away are handled directly by Brain. Longer, multi-step, or parallel tasks default to `pair_create` regardless of whether audit mode is on or off (the audit toggle only controls whether auditing is enabled, never task dispatch). Simple tasks and routine non-code tasks (documents, tables, summaries, everyday ops) run as single-executor with auditor="none" (direct Brain acceptance). Configure an independent auditor (executor + auditor) ONLY for complex/high-difficulty, high-precision calculations, compliance/security, or cross-cutting tasks when audit mode is on (or when the user explicitly requests auditing). Explicit user choices always win. Never ask the user to select models, configure execution pools, or create sub-sessions manually: pair_create automatically selects or creates distinct sub-sessions via configured pool -> same-family secondary tier -> fallback to the Brain\'s exact own model up to the per-project cap ('
   + TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT
   + ').';
 
@@ -3557,7 +3568,7 @@ export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolea
   const nonDeveloperMode = options.nonDeveloperMode === true;
   const pairingPolicy = nonDeveloperMode
     ? TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY
-    : `Automatic pairing policy: multi-step, cross-file, test/real-machine, integration, performance, security or substantial code/engineering tasks use an executor plus auditor and heartbeat; small edits and queries use one executor with no auditor. ${TASK_PAIR_NON_CODE_NO_AUDIT_RULE} ${TASK_PAIR_ECONOMY_POOL_RULE} Explicit user choices always win. With a configured execution pool, pair_create reuses idle role-eligible pool sessions and auto-creates missing ones up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}), and explicit createExecutor/createAuditor remain freely available. With an empty or unconfigured pool the daemon uses idle sub-sessions of the Brain in the SAME provider family that run the secondary model of that family (Anthropic Sonnet, OpenAI Sol, DeepSeek Pro; never another vendor, never the flagship), and pair_create auto-creates missing same-family secondary-tier sub-sessions up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}); executor and auditor are different sessions, and when the cap or quota blocks provisioning the daemon tells you how to fix it (create a sub-session, name executor/auditor, or execution_pool_set). Prefer configured Luna→Sol, then Haiku→Sonnet, then DeepSeek Flash→Pro tiers.`;
+    : `Automatic pairing policy: quick small tasks that finish right away are handled directly by Brain. Longer, multi-step, cross-file, parallel, test/real-machine, integration, performance, security or substantial tasks default to \`pair_create\` regardless of whether audit mode is on or off (the audit toggle only controls whether auditing is enabled, never task dispatch). When audit mode is on, complex/cross-file/engineering tasks use an executor plus an independent auditor and heartbeat; when audit mode is off, still use \`pair_create\` for longer tasks with \`auditor="none"\` by default (unless the user explicitly requests auditing for that task). Simple tasks, small edits, and queries use one executor with \`auditor="none"\` (or Brain direct when very quick). ${TASK_PAIR_NON_CODE_NO_AUDIT_RULE} ${TASK_PAIR_ECONOMY_POOL_RULE} Explicit user choices always win. Pair provisioning follows the unified 3-tier fallback chain up to the per-project cap (${TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT}): (1) configured execution pool (reusing idle role-eligible members, auto-creating missing ones, with explicit createExecutor/createAuditor freely available), (2) same-vendor secondary model (Anthropic Sonnet, OpenAI Sol, DeepSeek Pro; never the flagship), and (3) Brain-identical model fallback (even when no other model is available or higher-tier launches fail); executor and auditor are always two distinct sub-sessions. Prefer configured Luna→Sol, then Haiku→Sonnet, then DeepSeek Flash→Pro tiers.`;
   const poolRecommendationRule = nonDeveloperMode
     ? TASK_PAIR_NON_DEVELOPER_POOL_AUTO_RULE
     : TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE;
@@ -3600,6 +3611,7 @@ export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolea
     TASK_PAIR_EAGER_DEPENDS_ON_RULE,
     pairingPolicy,
     TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
+    TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE,
     poolRecommendationRule,
     TASK_PAIR_BRAIN_MCP_ONLY_RULE,
     TASK_PAIR_USER_FACING_TITLE_RULE,

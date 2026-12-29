@@ -539,7 +539,7 @@ async function claimExecutionForSend(
       await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
         ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
-      ).catch(() => {});
+      ).catch(() => ({ changes: 0 }));
       return { claimed: false, shareRevoked: true };
     }
     let persistentAuth: SharedCronDispatchAuth | null = null;
@@ -552,7 +552,7 @@ async function claimExecutionForSend(
         await tx.execute(
           'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
           ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
-        ).catch(() => {});
+        ).catch(() => ({ changes: 0 }));
         return { claimed: false, shareRevoked: true };
       }
     }
@@ -565,7 +565,7 @@ async function claimExecutionForSend(
       await tx.execute(
         'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status IN ($4, $5)',
         ['error', 'share_revoked', executionId, 'pending_dispatch', 'dispatching'],
-      ).catch(() => {});
+      ).catch(() => ({ changes: 0 }));
       return { claimed: false, shareRevoked: true };
     }
 
@@ -708,10 +708,9 @@ async function claimExecutionForSend(
       : { claimed: false };
   };
 
-  if (inTransaction) {
-    return await txFn!.call(db, runClaim) as { claimed: true; occurrenceMeta?: string; preClaimOccurrenceMeta?: string } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean };
-  }
-  return runClaim(db);
+  return inTransaction
+    ? await txFn!.call(db, runClaim) as { claimed: true; occurrenceMeta?: string; preClaimOccurrenceMeta?: string } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }
+    : await runClaim(db);
 }
 
 /**
@@ -841,7 +840,7 @@ export async function dispatchJobNow(
   });
   if (!auth.authorized) {
     await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
-    await logExecution(env, randomHex(12), job.id, 'error', 'share_revoked');
+    await logTerminalCronErrorAndIngest(env, job, 'share_revoked', now);
     throw new Error('share_revoked');
   }
   let persistentAuth: SharedCronDispatchAuth | undefined;
@@ -851,13 +850,13 @@ export async function dispatchJobNow(
     });
     if (!persistentAuth.authorized) {
       await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, now, job.id]).catch(() => {});
-      await logExecution(env, randomHex(12), job.id, 'error', 'share_revoked');
+      await logTerminalCronErrorAndIngest(env, job, 'share_revoked', now);
       throw new Error('share_revoked');
     }
   }
   const prepared = await prepareCronAction(env, job, effectiveAuthProv);
   if (!prepared.ok) {
-    await logExecution(env, randomHex(12), job.id, 'error', prepared.reason);
+    await logTerminalCronErrorAndIngest(env, job, prepared.reason, now);
     throw new Error(prepared.reason);
   }
   const action = auth.exactTargetSessionName && prepared.action.type === 'send'
@@ -876,7 +875,7 @@ export async function dispatchJobNow(
     const supportsExact = typeof (bridge as { hasDaemonCapability?: unknown }).hasDaemonCapability === 'function'
       && (bridge as { hasDaemonCapability: (cap: string) => boolean }).hasDaemonCapability(CRON_EXACT_SEND_CAPABILITY_V1);
     if (!supportsExact) {
-      await logExecution(env, randomHex(12), job.id, 'error', 'daemon_upgrade_required_exact_cron_send');
+      await logTerminalCronErrorAndIngest(env, job, 'daemon_upgrade_required_exact_cron_send', now);
       throw new Error('daemon_upgrade_required_exact_cron_send');
     }
   }
@@ -1088,7 +1087,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
     transaction?: <T>(fn: (tx: typeof env.DB) => Promise<T>) => Promise<T>;
   }).transaction!;
   const now = Date.now();
-  return transaction.call<typeof env.DB, [(tx: typeof env.DB) => Promise<ClaimedCronJob[]>], Promise<ClaimedCronJob[]>>(env.DB, async (tx) => {
+  const claimed = await transaction.call<typeof env.DB, [(tx: typeof env.DB) => Promise<ClaimedCronJob[]>], Promise<ClaimedCronJob[]>>(env.DB, async (tx) => {
     const rows = await tx.query<ClaimedCronJob & {
       execution_status?: string | null;
       execution_detail?: string | null;
@@ -1271,6 +1270,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
     }
     return claimed;
   });
+  return claimed;
 }
 
 export async function jobDispatchCron(env: Env): Promise<void> {
@@ -1297,7 +1297,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
             'pending_dispatch', job.execution_id, 'dispatching',
           ]).catch(() => {});
         } else {
-          await logExecution(env, randomHex(12), job.id, 'error', 'provenance_read_failed');
+          await logTerminalCronErrorAndIngest(env, job, 'provenance_read_failed', now);
         }
         continue;
       }
@@ -1317,24 +1317,14 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       if (!auth.authorized) {
         logger.info({ jobId: job.id }, 'Pausing shared cron job because creator access was revoked');
         await env.DB.execute('UPDATE cron_jobs SET status = $1, updated_at = $2 WHERE id = $3', [CRON_STATUS.PAUSED, jobNow, job.id]).catch(() => {});
-        if (job.execution_id) {
-          await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
-            'error', 'share_revoked', job.execution_id, 'dispatching',
-          ]);
-        }
-        await logExecution(env, randomHex(12), job.id, 'error', 'share_revoked');
+        await recordCronErrorAndIngest(env, job, 'share_revoked', jobNow);
         continue;
       }
       const prepared = await prepareCronAction(env, job, provenance.row);
       if (!prepared.ok) {
         logger.error({ jobId: job.id, reason: prepared.reason }, 'Cron job has invalid action/control state, marking as error');
         await env.DB.execute('UPDATE cron_jobs SET status = $1 WHERE id = $2', [CRON_STATUS.ERROR, job.id]);
-        if (job.execution_id) {
-          await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
-            'error', prepared.reason, job.execution_id, 'dispatching',
-          ]);
-        }
-        await logExecution(env, randomHex(12), job.id, 'error', prepared.reason);
+        await recordCronErrorAndIngest(env, job, prepared.reason, jobNow);
         continue;
       }
       const action = auth.exactTargetSessionName && prepared.action.type === 'send'
@@ -1363,12 +1353,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
           && (bridge as { hasDaemonCapability: (cap: string) => boolean }).hasDaemonCapability(CRON_EXACT_SEND_CAPABILITY_V1);
         if (!supportsExact) {
           logger.error({ jobId: job.id }, 'Daemon does not support exact scoped cron send; refusing dispatch');
-          if (job.execution_id) {
-            await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
-              'error', 'daemon_upgrade_required_exact_cron_send', job.execution_id, 'dispatching',
-            ]);
-          }
-          await logExecution(env, randomHex(12), job.id, 'error', 'daemon_upgrade_required_exact_cron_send');
+          await recordCronErrorAndIngest(env, job, 'daemon_upgrade_required_exact_cron_send', jobNow);
           continue;
         }
       }
@@ -1612,11 +1597,37 @@ export async function jobDispatchCron(env: Env): Promise<void> {
   }
 }
 
-async function logExecution(env: Env, executionId: string, jobId: string, status: string, detail?: string): Promise<void> {
-  await env.DB.execute(
-    'INSERT INTO cron_executions (id, job_id, status, detail, created_at) VALUES ($1, $2, $3, $4, $5)',
-    [executionId, jobId, status, detail ?? null, Date.now()],
-  ).catch((err) => logger.error({ jobId, err }, 'Failed to log cron execution'));
+async function recordCronErrorAndIngest(env: Env, job: ClaimedCronJob, detail: string, _reportedAt: number): Promise<void> {
+  if (job.execution_id) {
+    await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
+      'error', detail, job.execution_id, 'dispatching',
+    ]);
+    await logExecution(env, randomHex(12), job.id, 'error', detail);
+    return;
+  }
+  await logTerminalCronErrorAndIngest(env, job, detail, _reportedAt);
+}
+
+async function logTerminalCronErrorAndIngest(
+  env: Env,
+  job: Pick<ClaimedCronJob, 'id' | 'server_id'>,
+  detail: string,
+  _reportedAt: number,
+): Promise<void> {
+  await logExecution(env, randomHex(12), job.id, 'error', detail);
+}
+
+async function logExecution(env: Env, executionId: string, jobId: string, status: string, detail?: string): Promise<boolean> {
+  try {
+    const res = await env.DB.execute(
+      'INSERT INTO cron_executions (id, job_id, status, detail, created_at) VALUES ($1, $2, $3, $4, $5)',
+      [executionId, jobId, status, detail ?? null, Date.now()],
+    );
+    return (res.changes ?? 0) > 0;
+  } catch (err) {
+    logger.error({ jobId, err }, 'Failed to log cron execution');
+    return false;
+  }
 }
 
 function calculateNextRun(cronExpr: string, fromMs: number, timezone?: string | null): number {

@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(here, '..');
@@ -220,7 +221,7 @@ describe('VoiceOverlay responsive mobile header layout in Chromium', () => {
     if (!executablePath) return;
 
     const { build } = require('esbuild') as typeof import('esbuild');
-    const css = readFileSync(resolve(webRoot, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webRoot, 'src/styles.css'));
     const enJson = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/en.json'), 'utf8'));
     const zhCNJson = JSON.parse(readFileSync(resolve(webRoot, 'src/i18n/locales/zh-CN.json'), 'utf8'));
     const voiceOverlayPath = resolve(webRoot, 'src/components/VoiceOverlay.tsx');

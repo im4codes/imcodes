@@ -1,0 +1,868 @@
+/* Production remote desktop keeps native video as the live path. A bounded
+   last-presented-frame canvas is used only during an explicit media gap. */
+.remote-desktop-floating-shell {
+  min-width: min(640px, var(--imcodes-ui-vw, 100vw));
+  min-height: min(420px, var(--imcodes-ui-vh, 100vh));
+  border-color: rgb(104 196 255 / 45%) !important;
+  background: #07101c !important;
+  box-shadow: 0 28px 90px rgb(0 0 0 / 58%), 0 0 0 1px rgb(74 193 255 / 10%) !important;
+}
+
+.remote-desktop-floating-shell > .floating-panel-content {
+  min-height: 0;
+}
+
+.remote-desktop-panel,
+.remote-desktop-panel * {
+  /* Apply these properties to the concrete hit target too. iOS WebKit does
+     not reliably inherit the panel-level value through native buttons/video,
+     which allowed a held touch-ring to open the magnifying loupe and the
+     Copy/Translate selection UI despite the parent already saying `none`. */
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+  -webkit-user-drag: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.remote-desktop-panel {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  /* A remote screen and its controls: the phone's own copy/paste/select
+     popups and text-selection handles mean nothing anywhere in it. Fields that
+     are typed into keep selection (below). */
+  display: grid;
+  /* Keep auto-sized footer/toolbar rows content-sized; the stage's 1fr row
+     must receive the remaining height instead of stretching the footer. */
+  align-content: start;
+  /* The control notice gets its own auto row, so it can never consume the
+     stage's 1fr row. The 4th row only gets a grid item (the docked mobile
+     keyboard) while it is open; with no item placed there it collapses to 0
+     height, so the stage (row 3) and footer (last row) keep their space. */
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  overflow: hidden;
+  color: var(--text-primary, #eef5ff);
+  background: #07101c;
+  border: 0;
+  border-radius: inherit;
+}
+
+.remote-desktop-panel.is-menubar-hidden {
+  grid-template-rows: 0px auto minmax(0, 1fr) auto auto;
+}
+
+.remote-desktop-panel:fullscreen {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+}
+
+.remote-desktop-header,
+.remote-desktop-toolbar,
+.remote-desktop-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: rgb(11 24 40 / 96%);
+}
+
+.remote-desktop-header {
+  justify-content: space-between;
+  border-bottom: 1px solid rgb(122 178 218 / 18%);
+  cursor: grab;
+  user-select: none;
+}
+
+.remote-desktop-header:active {
+  cursor: grabbing;
+}
+
+.remote-desktop-header button,
+.remote-desktop-header [role="button"] {
+  cursor: pointer;
+}
+
+.remote-desktop-header > div:first-child {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.remote-desktop-header strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: .01em;
+}
+
+/* The connection state carries a lamp: link quality is the first thing looked
+   for, and it should be readable before the words are. */
+.remote-desktop-header > div:first-child > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-desktop-header > div:first-child > span::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #64d2a4;
+  box-shadow: 0 0 8px rgb(100 210 164 / 70%);
+}
+
+/* Relayed and in-progress states are not failures, but they are not a clean
+   direct link either; amber says so without a sentence. */
+.remote-desktop-panel:not(.is-direct) .remote-desktop-header > div:first-child > span::before {
+  background: #e8b667;
+  box-shadow: 0 0 8px rgb(232 182 103 / 65%);
+}
+
+.remote-desktop-header span,
+.remote-desktop-footer span {
+  color: #aac0d3;
+  font-size: 12px;
+}
+
+.remote-desktop-presence {
+  display: flex;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.remote-desktop-window-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.remote-desktop-toolbar-shell {
+  position: relative;
+  min-width: 0;
+  grid-row: 1;
+  z-index: 20;
+  container-type: inline-size;
+  container-name: rd-toolbar;
+}
+
+.remote-desktop-toolbar-shell[hidden] {
+  display: none;
+}
+
+.remote-desktop-menubar-toggle svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.remote-desktop-menubar-restore {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  display: inline-grid;
+  min-width: 44px;
+  height: 22px;
+  padding: 0 12px;
+  place-items: center;
+  border: 1px solid rgb(56 189 248 / 42%);
+  border-radius: 999px;
+  color: #cff7ff;
+  background: rgb(8 20 35 / 78%);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 45%);
+  opacity: .76;
+  cursor: pointer;
+  transition: opacity 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.remote-desktop-menubar-restore:hover,
+.remote-desktop-menubar-restore:focus-visible {
+  opacity: 1;
+  border-color: rgb(34 211 238 / 82%);
+  background: rgb(12 34 58 / 92%);
+  outline: none;
+}
+
+.remote-desktop-menubar-restore:focus-visible {
+  outline: 2px solid rgb(56 189 248 / 76%);
+  outline-offset: 2px;
+}
+
+.remote-desktop-menubar-restore svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.remote-desktop-toolbar[hidden] {
+  display: none;
+}
+
+/* With the phone keyboard open, a single shallow strip replaces the toolbar.
+   Expanding keeps the same button pinned at the top-right so the toolbar can
+   be folded again without hunting for a second control. */
+.remote-desktop-toolbar-toggle {
+  position: relative;
+  z-index: 10;
+  width: 100%;
+  min-height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  color: #9ceeff;
+  background: linear-gradient(180deg, rgb(14 35 58 / 96%) 0%, rgb(8 20 35 / 98%) 100%);
+  border: 0;
+  border-bottom: 1px solid rgb(34 211 238 / 32%);
+  box-shadow: inset 0 1px 0 rgb(125 211 252 / 12%);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.remote-desktop-toolbar-shell.is-toolbar-expanded .remote-desktop-toolbar-toggle {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  width: 34px;
+  min-height: 28px;
+  border: 1px solid rgb(56 189 248 / 34%);
+  border-radius: 8px;
+  background: linear-gradient(180deg, rgb(17 41 66 / 95%), rgb(8 20 35 / 96%));
+  box-shadow: inset 0 1px 0 rgb(125 211 252 / 14%), 0 2px 8px rgb(0 0 0 / 35%);
+}
+
+.remote-desktop-toolbar-shell.is-toolbar-expanded .remote-desktop-toolbar {
+  padding-right: 50px;
+}
+
+.remote-desktop-toolbar-toggle:focus-visible {
+  outline: 2px solid #6ee7ff;
+  outline-offset: -2px;
+}
+
+.remote-desktop-toolbar {
+  cursor: grab;
+  user-select: none;
+}
+
+.remote-desktop-toolbar:active { cursor: grabbing; }
+.remote-desktop-toolbar button { cursor: pointer; }
+
+.remote-desktop-diagnostic-machine {
+  color: #d9f3ff !important;
+  font-weight: 700;
+}
+
+.remote-desktop-window-host[hidden] {
+  display: none;
+}
+
+.remote-desktop-standalone-root,
+.remote-desktop-standalone-root body,
+.remote-desktop-standalone-root #app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #050b13;
+}
+
+/* Its own browser window: fill it completely from the first paint. The panel
+   normally gets its size from the floating window around it, which a standalone
+   window does not have -- without this it collapses to content height in the
+   corner of a black page. */
+.remote-desktop-panel.is-standalone {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  border: 0;
+  border-radius: 0;
+}
+
+.remote-desktop-standalone-status {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  color: #aac0d3;
+  background: radial-gradient(circle at 50% 35%, rgb(15 62 89 / 38%), transparent 45%), #050b13;
+}
+
+.remote-desktop-minimized-dock {
+  /* Corner fallback; the component pins it under the AI Desk shortcut when
+     that is on screen. Small on purpose -- it is only a way back. */
+  position: fixed;
+  right: calc(14px + env(safe-area-inset-right, 0px));
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  z-index: 10020;
+  max-width: min(220px, calc(var(--imcodes-ui-vw, 100vw) - 28px));
+  height: 23px;
+  padding: 0 9px;
+  overflow: hidden;
+  color: #dbeafe;
+  font-size: 11px;
+  line-height: 21px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-align: left;
+  background: linear-gradient(145deg, rgb(11 24 40 / 98%), rgb(5 14 25 / 98%));
+  border: 1px solid rgb(104 196 255 / 42%);
+  border-radius: 7px;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 40%);
+  cursor: pointer;
+}
+
+/* Frame of the window that just minimized, flying into the chip. */
+.remote-desktop-minimize-ghost {
+  position: fixed;
+  z-index: 10019;
+  box-sizing: border-box;
+  pointer-events: none;
+  background: linear-gradient(145deg, rgb(11 24 40 / 92%), rgb(5 14 25 / 92%));
+  border: 1px solid rgb(104 196 255 / 55%);
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 40%);
+}
+
+.remote-desktop-minimized-dock:hover {
+  border-color: rgb(104 196 255 / 72%);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 50%), 0 0 12px rgb(34 211 238 / 18%);
+}
+
+.remote-desktop-minimized-status {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  background: #f59e0b;
+  box-shadow: 0 0 10px rgb(245 158 11 / 55%);
+}
+
+.remote-desktop-minimized-status.is-online {
+  background: #22c55e;
+  box-shadow: 0 0 10px rgb(34 197 94 / 60%);
+}
+
+.remote-desktop-minimized-copy {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.remote-desktop-minimized-copy strong,
+.remote-desktop-minimized-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-desktop-minimized-copy small {
+  color: #8ca9be;
+  font-size: 11px;
+}
+
+.remote-desktop-minimized-restore {
+  color: #67d5ff;
+  font-size: 16px;
+}
+
+.remote-desktop-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 38px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  background:
+    radial-gradient(100% 130% at 50% -25%, rgb(34 211 238 / 6%), transparent 62%),
+    linear-gradient(180deg, var(--chrome-panel) 0%, var(--chrome-bg) 100%);
+  border-bottom: 1px solid rgb(148 163 184 / 16%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 5%),
+    inset 0 -1px 0 rgb(0 0 0 / 45%),
+    0 4px 14px rgb(2 8 18 / 32%);
+}
+
+.remote-desktop-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-toolbar-primary,
+.remote-desktop-toolbar-secondary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.remote-desktop-toolbar-primary {
+  min-width: 0;
+}
+
+.remote-desktop-toolbar-primary::-webkit-scrollbar {
+  display: none;
+}
+
+.remote-desktop-tools-trigger,
+.remote-desktop-audio-retry-quick {
+  display: none;
+}
+
+.remote-desktop-readiness {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  padding: 9px 11px;
+  color: #b9d8ef;
+  background: rgb(13 31 49 / 82%);
+  border: 1px solid rgb(94 165 214 / 24%);
+  border-radius: 9px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.remote-desktop-toolbar > .remote-desktop-readiness {
+  flex: 1 1 100%;
+}
+
+/* Everything granted: one line, details on demand. */
+.remote-desktop-readiness.is-collapsed {
+  padding: 5px 10px;
+  gap: 4px;
+}
+
+.remote-desktop-readiness.is-collapsed > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.remote-desktop-readiness.is-collapsed > summary::-webkit-details-marker {
+  display: none;
+}
+
+.remote-desktop-readiness.is-collapsed > summary::after {
+  content: '▸';
+  margin-left: auto;
+  color: #6f93ad;
+  transition: transform 0.15s ease;
+}
+
+.remote-desktop-readiness.is-collapsed[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.remote-desktop-readiness.is-collapsed > summary > strong {
+  color: #e8fbff;
+  font-size: 11.5px;
+}
+
+.remote-desktop-readiness.is-collapsed > summary > i {
+  font-style: normal;
+  color: #5eead4;
+}
+
+.remote-desktop-readiness > strong {
+  color: #e8fbff;
+  font-size: 11.5px;
+}
+
+.remote-desktop-readiness p {
+  margin: 0;
+  color: #9fb9cd;
+}
+
+.remote-desktop-readiness-permissions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.remote-desktop-readiness-permissions > span {
+  min-width: min(180px, 100%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  background: rgb(3 15 25 / 58%);
+  border: 1px solid rgb(99 201 255 / 16%);
+  border-radius: 6px;
+}
+
+.remote-desktop-readiness-permissions b {
+  color: #cfeaff;
+  font-weight: 650;
+}
+
+.remote-desktop-readiness-permissions i {
+  flex: 0 0 auto;
+  font-style: normal;
+  font-weight: 750;
+}
+
+.remote-desktop-readiness-permissions i.is-ready {
+  color: #5eead4;
+}
+
+.remote-desktop-readiness-permissions i.is-required,
+.remote-desktop-readiness-error {
+  color: #ffbd75 !important;
+}
+
+.remote-desktop-readiness-unsupported {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  color: #7894a9;
+}
+
+.remote-desktop-readiness-unsupported ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-desktop-readiness-unsupported li {
+  padding: 2px 6px;
+  color: #91a7b8;
+  background: rgb(100 116 139 / 12%);
+  border: 1px solid rgb(148 163 184 / 15%);
+  border-radius: 999px;
+}
+
+.remote-desktop-readiness.is-compact {
+  gap: 5px;
+  padding: 7px 8px;
+  background: rgb(3 15 25 / 40%);
+}
+
+.remote-desktop-readiness.is-compact .remote-desktop-readiness-permissions > span {
+  min-width: 156px;
+  flex: 1 1 156px;
+}
+
+/* Each toolbar group is a sleek dark frosted HUD module matching IM.codes
+   cockpit tokens with restrained hairline borders; cyan/emerald accents illuminate active state. */
+.remote-desktop-display-tabs,
+.remote-desktop-mode-switch,
+.remote-desktop-view-switch,
+.remote-desktop-quality-switch,
+.remote-desktop-zoom-switch,
+.remote-desktop-clipboard-switch,
+.remote-desktop-audio-switch,
+.remote-desktop-mobile-input-switch {
+  display: inline-flex;
+  align-items: stretch;
+  flex: 0 0 auto;
+  border: 1px solid rgb(148 163 184 / 15%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 4%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 5%);
+  overflow: hidden;
+}
+
+.remote-desktop-mobile-input-switch {
+  display: none;
+}
+
+.remote-desktop-toolbar .remote-desktop-quality-trigger {
+  gap: 6px;
+  padding-inline: 11px 9px;
+}
+
+.remote-desktop-quality-caret {
+  font-size: 10px;
+  color: #67e8f9;
+  opacity: .8;
+}
+
+/* Relayed through a capped TURN: an amber dot on the one button, the
+   details inside the menu. */
+.remote-desktop-quality-trigger.is-relay-capped::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--chrome-warm);
+  box-shadow: 0 0 8px rgb(245 158 11 / 78%);
+}
+
+.remote-desktop-quality-popover {
+  position: fixed;
+  z-index: 10050;
+  width: 280px;
+  max-height: calc(var(--vvh, var(--imcodes-ui-vh, 100vh)) - 16px);
+  overflow-y: auto;
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  color: #cfe8f7;
+  background:
+    radial-gradient(120% 100% at 50% 0%, rgb(34 211 238 / 8%), transparent 55%),
+    linear-gradient(180deg, var(--chrome-panel-2) 0%, var(--chrome-bg) 100%);
+  border: 1px solid rgb(56 189 248 / 34%);
+  border-radius: 12px;
+  box-shadow:
+    0 16px 38px rgb(0 0 0 / 62%),
+    inset 0 1px 0 rgb(125 211 252 / 14%);
+  font-size: 12.5px;
+}
+
+.remote-desktop-quality-popover-title {
+  color: #ecfeff;
+  font-weight: 600;
+}
+
+.remote-desktop-quality-modes {
+  display: grid;
+  gap: 3px;
+}
+
+.remote-desktop-quality-mode {
+  display: grid;
+  gap: 2px;
+  padding: 7px 10px;
+  text-align: left;
+  color: #a9cbe0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.remote-desktop-quality-mode:hover {
+  color: #e6fbff;
+  background: rgb(34 211 238 / 9%);
+  border-color: rgb(56 189 248 / 18%);
+}
+
+.remote-desktop-quality-mode[aria-checked="true"] {
+  color: #ecfeff;
+  background: linear-gradient(180deg, rgb(34 211 238 / 20%) 0%, rgb(14 116 144 / 12%) 100%);
+  border-color: rgb(34 211 238 / 45%);
+  box-shadow: inset 0 1px 0 rgb(165 243 252 / 18%);
+}
+
+.remote-desktop-quality-mode-name {
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+.remote-desktop-quality-mode-hint {
+  color: #7ea3ba;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.remote-desktop-quality-custom {
+  display: grid;
+  gap: 8px;
+  padding: 10px 2px 2px;
+  border-top: 1px solid rgb(56 189 248 / 14%);
+}
+
+.remote-desktop-quality-relay-cap {
+  margin: 0;
+  padding: 7px 9px;
+  color: #fde68a;
+  font-size: 11.5px;
+  line-height: 1.4;
+  background: rgb(245 158 11 / 11%);
+  border: 1px solid rgb(245 158 11 / 32%);
+  border-radius: 8px;
+}
+
+.remote-desktop-quality-popover label {
+  display: grid;
+  grid-template-columns: 1fr 118px;
+  align-items: center;
+  gap: 10px;
+}
+
+.remote-desktop-quality-popover select {
+  min-height: 30px;
+  padding: 4px 8px;
+  color: #e6f7ff;
+  background: rgb(11 28 48 / 90%);
+  border: 1px solid rgb(56 189 248 / 28%);
+  border-radius: 8px;
+  font: inherit;
+}
+
+.remote-desktop-quality-popover-note {
+  margin: 0;
+  color: #8fa1b3;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.remote-desktop-keyboard-trigger {
+  position: absolute;
+  z-index: 8;
+  right: 12px;
+  bottom: 12px;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  display: none;
+  place-items: center;
+  color: #eaffff;
+  background: linear-gradient(145deg, rgb(14 57 78 / 96%), rgb(5 27 42 / 96%));
+  border: 1px solid rgb(95 218 255 / 68%);
+  border-radius: 15px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 42%), inset 0 1px 0 rgb(255 255 255 / 12%);
+  font-size: 21px;
+  line-height: 1;
+  touch-action: manipulation;
+}
+
+.remote-desktop-keyboard-trigger:active {
+  color: #03111a;
+  background: #76dcff;
+}
+
+.remote-desktop-keyboard-trigger:disabled {
+  opacity: .45;
+}
+
+.remote-desktop-display-tabs {
+  min-width: 0;
+  max-width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.46), max(0px, calc(100cqi - 120px)));
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.remote-desktop-display-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+/* A monitor mark, so the display picker is recognisable before it is read. */
+.remote-desktop-display-tabs button::before {
+  content: '';
+  width: 11px;
+  height: 8px;
+  margin-right: 7px;
+  border: 1.5px solid currentcolor;
+  border-radius: 2px;
+  opacity: .75;
+}
+
+.remote-desktop-display-tabs button {
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Segmented-control HUD skin for toolbar instruments and standalone chips. */
+.remote-desktop-toolbar button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 4px 9px;
+  color: #94a3b8;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: .015em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: color .14s ease, background .14s ease, box-shadow .14s ease;
+}
+
+/* Crisp hairline between segments, never before the first one. */
+.remote-desktop-toolbar :is(
+  .remote-desktop-display-tabs,
+  .remote-desktop-mode-switch,
+  .remote-desktop-view-switch,
+  .remote-desktop-quality-switch,
+  .remote-desktop-zoom-switch,
+  .remote-desktop-clipboard-switch,
+  .remote-desktop-mobile-input-switch
+) button + button {
+  border-left: 1px solid rgb(148 163 184 / 13%);
+}
+
+.remote-desktop-toolbar button:hover:not(:disabled) {
+  color: #e2e8f0;
+  background: rgb(255 255 255 / 6%);
+}
+
+/* Telemetry highlight aligned with IM.codes --chrome-accent cyan plasma beam. */
+.remote-desktop-toolbar button[aria-pressed="true"],
+.remote-desktop-toolbar button[aria-expanded="true"],
+.remote-desktop-display-tabs button[aria-selected="true"] {
+  color: #ecfeff;
+  font-weight: 600;
+  background:
+    linear-gradient(180deg, rgb(34 211 238 / 24%) 0%, rgb(14 116 144 / 15%) 62%, rgb(8 68 94 / 22%) 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(165 243 252 / 28%),
+    inset 0 -2px 0 rgb(34 211 238 / 80%),
+    inset 0 0 14px rgb(34 211 238 / 12%);
+  text-shadow: 0 0 10px rgb(34 211 238 / 38%);
+}
+
+/* Armed interactive control mode uses semantic emerald-cyan (--chrome-accent-2)
+   so it reads distinctly from view/fit/touch states across all locales. */
+.remote-desktop-mode-switch button:last-child[aria-pressed="true"] {
+  color: #ecfdf5;
+  background:
+    linear-gradient(180deg, rgb(52 211 153 / 25%) 0%, rgb(16 185 129 / 14%) 65%, rgb(6 78 59 / 22%) 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(167 243 208 / 30%),
+    inset 0 -2px 0 rgb(52 211 153 / 85%),
+    inset 0 0 14px rgb(52 211 153 / 14%);
+  text-shadow: 0 0 10px rgb(52 211 153 / 42%);
+}
+
+.remote-desktop-toolbar button:focus-visible {
+  outline: 2px solid var(--chrome-accent);
+  outline-offset: -2px;
+}
+
+.remote-desktop-toolbar button:disabled {
+  opacity: .38;
+  cursor: default;
+}
+
+.remote-desktop-files button,
+.controlled-nodes-remote-desktop,
+.controlled-nodes-install-worker {
+  min-height: 34px;
+  padding: 6px 12px;
+  color: #cfeaff;
+  background: linear-gradient(180deg, rgb(20 41 62 / 92%), rgb(12 27 44 / 92%));
+  border: 1px solid rgb(56 189 248 / 28%);
+  border-radius: 9px;
+  white-space: nowrap;
+}
+

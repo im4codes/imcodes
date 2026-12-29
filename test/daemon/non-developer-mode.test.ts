@@ -196,7 +196,8 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
     });
     expect(devArtifact.sessionSystemText).toContain('Current User UI Mode: developer');
     expect(devArtifact.sessionSystemText).toContain('never the flagship');
-    expect(devArtifact.sessionSystemText).toContain('explicitly ask the user which executor');
+    expect(devArtifact.sessionSystemText).not.toContain('explicitly ask the user which executor');
+    expect(devArtifact.sessionSystemText).toContain('do NOT block waiting for user confirmation');
     expect(devArtifact.turnSystemText).toBeUndefined();
 
     // First turn, registered follow-up turn, and post-toggle turn in Non-Developer Mode MUST NOT carry contradictory Developer clauses.
@@ -357,11 +358,12 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
       model: 'deepseek-reasoner',
     });
 
-    // Developer Mode (`false`) keeps failing cleanly when family has no secondary launch model.
+    // Developer Mode (`false`) now also falls back to Brain's exact own agentType + model
+    // when no pool entry or secondary launch model exists.
     __setCachedNonDeveloperModeForTests(false);
     expect(resolveCreationConfig(deepseekBrain, undefined)).toMatchObject({
-      ok: false,
-      error: expect.stringContaining('no default secondary model'),
+      ok: true,
+      config: { agentType: 'deepseek-harness', model: 'deepseek-reasoner' },
     });
 
     // Non-Developer Mode (`true`) resolves directly to Brain's exact own agentType + model.
@@ -581,7 +583,7 @@ describe('Daemon Non-Developer Mode sync, Brain awareness & Brain-identical mode
       },
     );
     expect(devPoolFail.ok).toBe(false);
-    expect(devAttempts).toEqual(['gpt-6-luna']);
+    expect(devAttempts).toEqual(['gpt-6-luna', 'sonnet', 'claude-opus-4-6']);
     __setCachedNonDeveloperModeForTests(true);
 
     // Per-project auto-creation cap must still be honored in Non-Developer Mode.

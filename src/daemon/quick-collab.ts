@@ -11,23 +11,43 @@ import {
   computeQuickCollabRosterFingerprint,
   parseQuickCollabMirrorPayload,
   resolveQuickCollabMainSessionDisplayName,
-  type QuickCollabAgentDto,
   type QuickCollabAgentsUpdatedFrame,
-  type QuickCollabCandidatesResponse,
   type QuickCollabDeliverFrame,
   type QuickCollabDeliverPayload,
   type QuickCollabMirrorContext,
-  type QuickCollabMirrorReplyPayload,
   type QuickCollabOutboundFrame,
   type QuickCollabRosterMember,
-  type QuickCollabSendStatus,
   type QuickCollabThreadClosedFrame,
 } from '../../shared/quick-collab-agents.js';
+import {
+  QuickCollabClientError,
+  callQuickCollabMcpApi,
+  quickCollabMcpAdd,
+  quickCollabMcpList,
+  quickCollabMcpRemove,
+  quickCollabMcpSend,
+} from './quick-collab-mcp-client.js';
+export {
+  QuickCollabClientError,
+  callQuickCollabMcpApi,
+  quickCollabMcpAdd,
+  quickCollabMcpList,
+  quickCollabMcpRemove,
+  quickCollabMcpSend,
+};
 import { createSendDispatchId, deterministicSendMessageId } from '../../shared/send-message-id.js';
 import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
+import { hasPotentialLocalAttachmentRefs, relayCollabSendAttachments } from './collab-attachment-relay.js';
+import type { finalizeDirectUploadedFile } from './file-transfer-handler.js';
+import type {
+  fetchFileFromMachine as clientFetchFileFromMachine,
+  sendFileToMachine as clientSendFileToMachine,
+} from './machine-file-client.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
-import { resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
+import { materializeQuickCollabInboundAttachments } from './quick-collab-inbound-attachments.js';
+import { drainPendingQuickCollabMessagesFromServer } from './quick-collab-pending-drain.js';
+import { resolveDaemonServerAuthHeaders, type RefreshSharedMachineAuthorityFn } from './shared-machine-authority.js';
 import type { ServerLink } from './server-link.js';
 import {
   dispatchSessionMessage,
@@ -35,18 +55,25 @@ import {
   type SessionDispatchMessageResult,
 } from './session-dispatch.js';
 import { setQuickCollabResendRestoreHook } from './transport-resend-queue.js';
-import { setQuickCollabRosterInvalidator } from '../agent/transport-session-runtime.js';
+import {
+  setQuickCollabMirrorRuntimeHooks,
+  setQuickCollabRosterInvalidator,
+} from '../agent/transport-session-runtime.js';
 import {
   readProcessSharedMachineActivityEpoch,
   readTimelineEventActivityEpoch,
 } from './shared-machine-authority-context.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import type { TimelineEvent } from './timeline-event.js';
+import {
+  __resetQuickCollabHostContextForTests,
+  markQuickCollabHostActivitySeen,
+  recordQuickCollabHostOutbound,
+  recordQuickCollabHostReply,
+} from './quick-collab-host-context.js';
 
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const MAX_SEEN_DELIVERIES = 2_000;
-const DRAIN_PAGE_LIMIT = 50;
-const MAX_DRAIN_PAGES = 20;
 
 export interface QuickCollabDaemonDeps {
   getSession?: (name: string) => SessionRecord | null | undefined;
@@ -62,10 +89,27 @@ export interface QuickCollabDaemonDeps {
     meta?: { source: 'daemon'; confidence: 'high'; eventId?: string },
   ) => unknown;
   loadCredential?: () => Promise<DaemonCredential | null>;
+  sendFileToMachine?: typeof clientSendFileToMachine;
+  fetchFileFromMachine?: typeof clientFetchFileFromMachine;
+  finalizeInboundUpload?: typeof finalizeDirectUploadedFile;
+  prepareInboundDestination?: (safeName: string, storageId: string) => Promise<string>;
+  allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>;
+  loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   readActivityEpoch?: (sessionId: string) => number | null | undefined;
   fetchImpl?: typeof fetch;
   now?: () => number;
   retryDelayMs?: number;
+  mirrorRetryDelaysMs?: readonly number[];
+}
+
+const MIRROR_REPLY_RETRY_DELAYS_MS = [500, 1_500, 4_000, 10_000, 30_000] as const;
+
+interface PendingMirrorReplyRetry {
+  entry: PendingMirrorEntry;
+  replyText: string;
+  attempt: number;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 interface PendingMirrorEntry extends QuickCollabMirrorContext {
@@ -74,15 +118,46 @@ interface PendingMirrorEntry extends QuickCollabMirrorContext {
   enqueuedAt: number;
 }
 
-interface DrainCursor {
-  afterCreatedAt: number;
-  afterId: string;
-}
-
 // Waiting mirrors keyed by exact deterministic dispatchMessageId (queued, turn not started yet).
 const waitingMirrorsByDispatchId = new Map<string, PendingMirrorEntry>();
-// Currently executing turn per session (at most one active mirror bound to that exact turn's dispatchMessageId).
-const activeMirrorBySession = new Map<string, PendingMirrorEntry>();
+// Currently executing quick-collab mirror entries per session (supports back-to-back/coalesced deliveries in one turn).
+const activeMirrorsBySession = new Map<string, PendingMirrorEntry[]>();
+// Sessions driven directly by TransportSessionRuntime turn-boundary hooks (immune to mixed-batch user.message clearing and idle-less back-to-back turns).
+const transportManagedSessions = new Set<string>();
+// Bounded retry queue for completed /mirror-reply POSTs that hit transient 5xx/timeout/network failures.
+const pendingMirrorReplyRetries = new Map<string, PendingMirrorReplyRetry>();
+
+function clearMirrorReplyRetry(messageId: string): void {
+  const existing = pendingMirrorReplyRetries.get(messageId);
+  if (!existing) return;
+  if (existing.timer) clearTimeout(existing.timer);
+  pendingMirrorReplyRetries.delete(messageId);
+}
+
+function clearAllMirrorReplyRetries(): void {
+  for (const entry of pendingMirrorReplyRetries.values()) {
+    if (entry.timer) clearTimeout(entry.timer);
+  }
+  pendingMirrorReplyRetries.clear();
+}
+
+function pruneMirrorReplyRetries(now: number): void {
+  for (const [id, retry] of pendingMirrorReplyRetries) {
+    if (retry.entry.expiresAt <= now) {
+      if (retry.timer) clearTimeout(retry.timer);
+      pendingMirrorReplyRetries.delete(id);
+    }
+  }
+  while (pendingMirrorReplyRetries.size > QUICK_COLLAB_LIMITS.MAX_PENDING_MIRRORS) {
+    const oldest = pendingMirrorReplyRetries.keys().next().value;
+    if (oldest === undefined) break;
+    clearMirrorReplyRetry(oldest);
+  }
+}
+
+export function getPendingMirrorReplyRetryCount(): number {
+  return pendingMirrorReplyRetries.size;
+}
 // Accepted deliveries (ACK allowed on replay).
 const seenDeliveries = new Map<string, number>();
 // Deliveries currently awaiting dispatchMessage() settlement (replay must NOT ACK yet).
@@ -162,9 +237,28 @@ export function invalidateQuickCollabRosterFingerprints(sessionKey?: string): vo
 }
 
 // Register immediately so in-place compaction / reset / restart inside
-// TransportSessionRuntime invalidates both host and target roster fingerprints.
+// TransportSessionRuntime invalidates both host and target roster fingerprints,
+// and SDK turns bind/settle quick-collab mirrors on exact turn boundaries.
 setQuickCollabRosterInvalidator((sessionKey) => {
   invalidateQuickCollabRosterFingerprints(sessionKey);
+});
+let mirrorHookDepsOverride: QuickCollabDaemonDeps | undefined;
+
+export function setQuickCollabMirrorHookDepsForTests(deps?: QuickCollabDaemonDeps): void {
+  mirrorHookDepsOverride = deps;
+}
+
+setQuickCollabMirrorRuntimeHooks({
+  onTurnBound: (sessionKey, ids, opts) => {
+    bindQuickCollabMirrorBatch(sessionKey, ids, opts, (mirrorHookDepsOverride?.now ?? Date.now)());
+  },
+  onTurnComplete: (sessionKey, ids, finalReplyText) => {
+    settleQuickCollabMirrorBatch(sessionKey, ids, finalReplyText, mirrorHookDepsOverride);
+  },
+  onTurnFailed: (sessionKey) => {
+    activeMirrorsBySession.delete(sessionKey);
+    transportManagedSessions.delete(sessionKey);
+  },
 });
 
 function pruneSeen(now: number): void {
@@ -178,14 +272,25 @@ function pruneSeen(now: number): void {
   }
 }
 
+function countActiveMirrors(): number {
+  let count = 0;
+  for (const list of activeMirrorsBySession.values()) count += list.length;
+  return count;
+}
+
 function prunePendingMirrors(now: number): void {
   for (const [dispatchId, entry] of waitingMirrorsByDispatchId) {
     if (entry.expiresAt <= now) waitingMirrorsByDispatchId.delete(dispatchId);
   }
-  for (const [sessionKey, entry] of activeMirrorBySession) {
-    if (entry.expiresAt <= now) activeMirrorBySession.delete(sessionKey);
+  for (const [sessionKey, list] of activeMirrorsBySession) {
+    const alive = list.filter((entry) => entry.expiresAt > now);
+    if (alive.length === 0) {
+      activeMirrorsBySession.delete(sessionKey);
+    } else if (alive.length !== list.length) {
+      activeMirrorsBySession.set(sessionKey, alive);
+    }
   }
-  let total = waitingMirrorsByDispatchId.size + activeMirrorBySession.size;
+  let total = waitingMirrorsByDispatchId.size + countActiveMirrors();
   while (total > QUICK_COLLAB_LIMITS.MAX_PENDING_MIRRORS) {
     let oldestWaitingKey: string | null = null;
     let oldestWaitingTs = Infinity;
@@ -200,23 +305,34 @@ function prunePendingMirrors(now: number): void {
       total -= 1;
       continue;
     }
-    let oldestActiveKey: string | null = null;
+    let oldestActiveSession: string | null = null;
+    let oldestActiveIdx = -1;
     let oldestActiveTs = Infinity;
-    for (const [sessionKey, entry] of activeMirrorBySession) {
-      if (entry.enqueuedAt < oldestActiveTs) {
-        oldestActiveTs = entry.enqueuedAt;
-        oldestActiveKey = sessionKey;
+    for (const [sessionKey, list] of activeMirrorsBySession) {
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i]!;
+        if (entry.enqueuedAt < oldestActiveTs) {
+          oldestActiveTs = entry.enqueuedAt;
+          oldestActiveSession = sessionKey;
+          oldestActiveIdx = i;
+        }
       }
     }
-    if (!oldestActiveKey) break;
-    activeMirrorBySession.delete(oldestActiveKey);
+    if (!oldestActiveSession || oldestActiveIdx < 0) break;
+    const list = activeMirrorsBySession.get(oldestActiveSession);
+    if (!list) break;
+    list.splice(oldestActiveIdx, 1);
+    if (list.length === 0) activeMirrorsBySession.delete(oldestActiveSession);
     total -= 1;
   }
 }
 
 export function __resetQuickCollabDaemonStateForTests(): void {
   waitingMirrorsByDispatchId.clear();
-  activeMirrorBySession.clear();
+  activeMirrorsBySession.clear();
+  transportManagedSessions.clear();
+  clearAllMirrorReplyRetries();
+  mirrorHookDepsOverride = undefined;
   seenDeliveries.clear();
   inFlightDeliveries.clear();
   closedThreadIds.clear();
@@ -225,6 +341,7 @@ export function __resetQuickCollabDaemonStateForTests(): void {
   hostRosterRefreshInFlight.clear();
   lastSentHostRosterFingerprint.clear();
   lastSentTargetRosterFingerprint.clear();
+  __resetQuickCollabHostContextForTests();
   ensureQuickCollabResendRestoreHook();
 }
 
@@ -431,7 +548,7 @@ export function registerWaitingQuickCollabMirror(
   prunePendingMirrors(now);
   if (
     waitingMirrorsByDispatchId.has(dispatchMessageId)
-    || activeMirrorBySession.get(sessionKey)?.dispatchMessageId === dispatchMessageId
+    || activeMirrorsBySession.get(sessionKey)?.some((e) => e.dispatchMessageId === dispatchMessageId)
   ) {
     return;
   }
@@ -467,8 +584,8 @@ export function activateQuickCollabMirrorTurn(
 ): boolean {
   if (!sessionKey || !dispatchMessageId) return false;
   prunePendingMirrors(now);
-  const currentActive = activeMirrorBySession.get(sessionKey);
-  if (currentActive?.dispatchMessageId === dispatchMessageId) {
+  const currentActive = activeMirrorsBySession.get(sessionKey);
+  if (currentActive?.some((e) => e.dispatchMessageId === dispatchMessageId)) {
     return true;
   }
   const waiting = waitingMirrorsByDispatchId.get(dispatchMessageId);
@@ -476,7 +593,11 @@ export function activateQuickCollabMirrorTurn(
     return false;
   }
   waitingMirrorsByDispatchId.delete(dispatchMessageId);
-  activeMirrorBySession.set(sessionKey, waiting);
+  if (currentActive) {
+    currentActive.push(waiting);
+  } else {
+    activeMirrorsBySession.set(sessionKey, [waiting]);
+  }
   return true;
 }
 
@@ -487,31 +608,43 @@ export function cancelWaitingQuickCollabMirror(
 ): void {
   waitingMirrorsByDispatchId.delete(dispatchMessageId);
   if (alsoClearActive && sessionKey) {
-    if (activeMirrorBySession.get(sessionKey)?.dispatchMessageId === dispatchMessageId) {
-      activeMirrorBySession.delete(sessionKey);
+    const list = activeMirrorsBySession.get(sessionKey);
+    if (list) {
+      const next = list.filter((e) => e.dispatchMessageId !== dispatchMessageId);
+      if (next.length === 0) {
+        activeMirrorsBySession.delete(sessionKey);
+      } else if (next.length !== list.length) {
+        activeMirrorsBySession.set(sessionKey, next);
+      }
     }
   }
 }
 
 export function getPendingQuickCollabMirrorCount(sessionKey?: string): number {
   if (!sessionKey) {
-    return waitingMirrorsByDispatchId.size + activeMirrorBySession.size;
+    return waitingMirrorsByDispatchId.size + countActiveMirrors();
   }
-  let total = activeMirrorBySession.has(sessionKey) ? 1 : 0;
+  let total = activeMirrorsBySession.get(sessionKey)?.length ?? 0;
   for (const entry of waitingMirrorsByDispatchId.values()) {
     if (entry.targetSessionKey === sessionKey) total += 1;
   }
   return total;
 }
 
-async function postDaemonQuickCollabJson(
+interface DaemonPostResult {
+  ok: boolean;
+  /** HTTP status code, or null on network error/timeout; 'no_cred' when unbound. */
+  status: number | null | 'no_cred';
+}
+
+async function postDaemonQuickCollabJsonWithStatus(
   path: string,
   body: Record<string, unknown>,
   deps?: QuickCollabDaemonDeps,
-): Promise<boolean> {
+): Promise<DaemonPostResult> {
   const loadCred = deps?.loadCredential ?? loadDaemonCredential;
   const cred = await loadCred();
-  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return false;
+  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return { ok: false, status: 'no_cred' };
   const fetchFn = deps?.fetchImpl ?? fetch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
@@ -526,23 +659,107 @@ async function postDaemonQuickCollabJson(
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    return res.ok;
+    return { ok: res.ok, status: res.status };
   } catch (err) {
     logger.debug({ err, path }, 'Quick-collab daemon HTTP POST failed');
-    return false;
+    return { ok: false, status: null };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function postDaemonQuickCollabJson(
+  path: string,
+  body: Record<string, unknown>,
+  deps?: QuickCollabDaemonDeps,
+): Promise<boolean> {
+  return (await postDaemonQuickCollabJsonWithStatus(path, body, deps)).ok;
+}
+
+function isRetryableMirrorReplyStatus(status: number | null | 'no_cred'): boolean {
+  if (status === 'no_cred') return false;
+  if (status === null) return true; // network error / timeout / disconnect
+  return status >= 500 || status === 408 || status === 429;
+}
+
+function scheduleMirrorReplyRetry(
+  entry: PendingMirrorEntry,
+  replyText: string,
+  attempt: number,
+  deps?: QuickCollabDaemonDeps,
+): void {
+  const now = (deps?.now ?? Date.now)();
+  pruneMirrorReplyRetries(now);
+  const delays = deps?.mirrorRetryDelaysMs ?? MIRROR_REPLY_RETRY_DELAYS_MS;
+  if (attempt >= delays.length || now >= entry.expiresAt) {
+    clearMirrorReplyRetry(entry.messageId);
+    return;
+  }
+  const delayMs = Math.max(0, delays[attempt]!);
+  if (now + delayMs >= entry.expiresAt) {
+    clearMirrorReplyRetry(entry.messageId);
+    return;
+  }
+  clearMirrorReplyRetry(entry.messageId);
+  const timer = setTimeout(() => {
+    const current = pendingMirrorReplyRetries.get(entry.messageId);
+    if (!current) return;
+    current.timer = null;
+    void sendMirrorReplyAsync(current.entry, current.replyText, deps, current.attempt + 1);
+  }, delayMs);
+  timer.unref?.();
+  pendingMirrorReplyRetries.set(entry.messageId, { entry, replyText, attempt, timer });
+  pruneMirrorReplyRetries(now);
 }
 
 async function sendMirrorReplyAsync(
   entry: PendingMirrorEntry,
   replyText: string,
   deps?: QuickCollabDaemonDeps,
+  attempt = 0,
 ): Promise<boolean> {
   const trimmed = replyText.trim();
   if (!trimmed) return false;
-  return postDaemonQuickCollabJson(
+  const now = (deps?.now ?? Date.now)();
+  if (now >= entry.expiresAt) {
+    clearMirrorReplyRetry(entry.messageId);
+    return false;
+  }
+  let outboundReplyText = trimmed;
+  if (
+    attempt === 0
+    && entry.originServerId
+    && (!entry.targetServerId || entry.originServerId !== entry.targetServerId)
+    && hasPotentialLocalAttachmentRefs(outboundReplyText)
+  ) {
+    try {
+      const relayRes = await relayCollabSendAttachments({
+        targetServer: entry.originServerId,
+        targetServerId: entry.originServerId,
+        message: outboundReplyText,
+        allowHttpRelay: false,
+        loadCredential: deps?.loadCredential ?? loadDaemonCredential,
+        sendFileToMachine: deps?.sendFileToMachine,
+        fetchImpl: deps?.fetchImpl,
+        allowedFileCheck: deps?.allowedFileCheck,
+        loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+      });
+      outboundReplyText = relayRes.message;
+      if (relayRes.failed.length > 0) {
+        logger.debug(
+          { messageId: entry.messageId, failed: relayRes.failed },
+          'Quick-collab mirror-reply attachment relay had partial failures; preserving reply text',
+        );
+      }
+    } catch (err) {
+      logger.warn(
+        { err, messageId: entry.messageId, originServerId: entry.originServerId },
+        'Quick-collab mirror-reply attachment relay failed; falling back to text-only reply',
+      );
+    }
+  }
+  const res = await postDaemonQuickCollabJsonWithStatus(
     '/mirror-reply',
     {
       messageId: entry.messageId,
@@ -551,11 +768,23 @@ async function sendMirrorReplyAsync(
       originSessionKey: entry.originSessionKey,
       fromServerId: entry.targetServerId,
       fromSessionKey: entry.targetSessionKey,
-      replyText: clampUtf8Chars(trimmed, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+      replyText: clampUtf8Chars(outboundReplyText, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
       hopCount: 1,
     },
     deps,
   );
+  if (res.ok) {
+    clearMirrorReplyRetry(entry.messageId);
+    return true;
+  }
+  if (!isRetryableMirrorReplyStatus(res.status)) {
+    // Terminal response (409 already-used duplicate, 410 expired, 404, 400/401/403, or unbound): stop retrying.
+    clearMirrorReplyRetry(entry.messageId);
+    return false;
+  }
+  // Cache already-rewritten text across retries so attachments are never transferred twice.
+  scheduleMirrorReplyRetry(entry, outboundReplyText, attempt, deps);
+  return false;
 }
 
 function readUserMessageDispatchId(payload: Record<string, unknown> | undefined): string | null {
@@ -572,12 +801,107 @@ function readUserMessageDispatchId(payload: Record<string, unknown> | undefined)
  * that turn's final non-streaming assistant reply, and clear only that turn on
  * completion/cancel/unrelated user turn.
  */
+export function bindQuickCollabMirrorBatch(
+  sessionKey: string,
+  dispatchMessageIds: readonly string[],
+  opts: { replaceActive: boolean },
+  now = Date.now(),
+): void {
+  if (!sessionKey) return;
+  transportManagedSessions.add(sessionKey);
+  prunePendingMirrors(now);
+
+  const uniqueIds = new Set(dispatchMessageIds.filter((id) => Boolean(id)));
+  if (opts.replaceActive) {
+    const existing = activeMirrorsBySession.get(sessionKey);
+    // Idempotent when _drainPending and _dispatchTurn both report the same turn batch.
+    if (
+      existing
+      && existing.length > 0
+      && existing.every((e) => uniqueIds.has(e.dispatchMessageId))
+    ) {
+      for (const id of uniqueIds) {
+        activateQuickCollabMirrorTurn(sessionKey, id, now);
+      }
+      return;
+    }
+    activeMirrorsBySession.delete(sessionKey);
+  }
+  for (const id of uniqueIds) {
+    activateQuickCollabMirrorTurn(sessionKey, id, now);
+  }
+}
+
+export function settleQuickCollabMirrorBatch(
+  sessionKey: string,
+  dispatchMessageIds: readonly string[],
+  finalReplyText: string,
+  deps?: QuickCollabDaemonDeps,
+): number {
+  if (!sessionKey) return 0;
+  const now = (deps?.now ?? Date.now)();
+  prunePendingMirrors(now);
+
+  const toSend: PendingMirrorEntry[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (entry: PendingMirrorEntry) => {
+    if (seen.has(entry.dispatchMessageId)) return;
+    seen.add(entry.dispatchMessageId);
+    toSend.push(entry);
+  };
+
+  // All active mirrors on the completed SDK turn belong to this turn (including active-appends).
+  const activeList = activeMirrorsBySession.get(sessionKey);
+  if (activeList) {
+    activeMirrorsBySession.delete(sessionKey);
+    for (const entry of activeList) {
+      pushUnique(entry);
+    }
+  }
+  // Handle synchronous provider completion before user.message/onDrain activated the waiting mirror.
+  for (const id of dispatchMessageIds) {
+    const waiting = waitingMirrorsByDispatchId.get(id);
+    if (waiting && waiting.targetSessionKey === sessionKey) {
+      waitingMirrorsByDispatchId.delete(id);
+      pushUnique(waiting);
+    }
+  }
+
+  const completionText = finalReplyText.trim();
+  for (const entry of toSend) {
+    const replyToSend = completionText || entry.latestReplyText.trim();
+    if (replyToSend) {
+      void sendMirrorReplyAsync(entry, replyToSend, deps);
+    }
+  }
+  return toSend.length;
+}
+
 export function handleQuickCollabTimelineEvent(
   event: TimelineEvent,
   deps?: QuickCollabDaemonDeps,
 ): void {
   const now = (deps?.now ?? Date.now)();
   prunePendingMirrors(now);
+
+  if (event.type === 'session.state') {
+    const payloadObj = event.payload as Record<string, unknown> | undefined;
+    const state = payloadObj?.state;
+    if (state === 'error' || state === 'stopped') {
+      activeMirrorsBySession.delete(event.sessionId);
+      return;
+    }
+    if (transportManagedSessions.has(event.sessionId)) {
+      return;
+    }
+  }
+
+  // TransportSessionRuntime binds and settles mirrors atomically on exact turn boundaries
+  // (immune to mixed batches and idle-less back-to-back turns), while still capturing
+  // finalized non-streaming assistant.text so empty onComplete after final:true preserves the reply.
+  if (transportManagedSessions.has(event.sessionId) && event.type !== 'assistant.text') {
+    return;
+  }
 
   if (event.type === 'user.message') {
     const payload = event.payload as Record<string, unknown> | undefined;
@@ -586,17 +910,17 @@ export function handleQuickCollabTimelineEvent(
       return;
     }
     // An unrelated user/automation message started a new turn on this session:
-    // retire any stale active mirror so its reply cannot leak, while leaving
+    // retire any stale active mirrors so their replies cannot leak, while leaving
     // queued waiting quick-collab entries untouched until their own turn starts.
-    const active = activeMirrorBySession.get(event.sessionId);
-    if (active && active.dispatchMessageId !== msgId) {
-      activeMirrorBySession.delete(event.sessionId);
+    const activeList = activeMirrorsBySession.get(event.sessionId);
+    if (activeList && !activeList.some((e) => e.dispatchMessageId === msgId)) {
+      activeMirrorsBySession.delete(event.sessionId);
     }
     return;
   }
 
-  const active = activeMirrorBySession.get(event.sessionId);
-  if (!active) return;
+  const activeList = activeMirrorsBySession.get(event.sessionId);
+  if (!activeList || activeList.length === 0) return;
 
   if (event.type === 'assistant.text') {
     const payload = event.payload as Record<string, unknown> | undefined;
@@ -604,7 +928,9 @@ export function handleQuickCollabTimelineEvent(
     if (payload.streaming === true || payload.automation === true || payload.memoryExcluded === true) return;
     const text = typeof payload.text === 'string' ? payload.text.trim() : '';
     if (text) {
-      active.latestReplyText = text;
+      for (const entry of activeList) {
+        entry.latestReplyText = text;
+      }
     }
     return;
   }
@@ -626,12 +952,14 @@ export function handleQuickCollabTimelineEvent(
           return;
         }
       }
-      activeMirrorBySession.delete(event.sessionId);
-      if (active.latestReplyText) {
-        void sendMirrorReplyAsync(active, active.latestReplyText, deps);
+      activeMirrorsBySession.delete(event.sessionId);
+      for (const entry of activeList) {
+        if (entry.latestReplyText) {
+          void sendMirrorReplyAsync(entry, entry.latestReplyText, deps);
+        }
       }
     } else if (state === 'error' || state === 'stopped') {
-      activeMirrorBySession.delete(event.sessionId);
+      activeMirrorsBySession.delete(event.sessionId);
     }
   }
 }
@@ -821,7 +1149,61 @@ export async function deliverQuickCollabPayload(
   const includeRoster = Boolean(
     targetRosterFp && lastSentTargetRosterFingerprint.get(targetFpKey) !== targetRosterFp,
   );
-  const inboundText = buildQuickCollabInboundText(payload, { includeRoster });
+  let effectivePayload = payload;
+  if (
+    Array.isArray(payload.originAttachments)
+    && payload.originAttachments.length > 0
+    && payload.originServerId
+    && payload.originServerId !== payload.targetServerId
+  ) {
+    try {
+      const pullRes = await materializeQuickCollabInboundAttachments({
+        body: payload.body,
+        messageId: payload.messageId,
+        originServerId: payload.originServerId,
+        selfServerId: payload.targetServerId,
+        targetSessionName: target.name,
+        originAttachments: payload.originAttachments,
+        loadCredential: deps?.loadCredential ?? loadDaemonCredential,
+        fetchFileFromMachine: deps?.fetchFileFromMachine,
+        finalizeUploadedFile: deps?.finalizeInboundUpload,
+        prepareDestination: deps?.prepareInboundDestination,
+        fetchImpl: deps?.fetchImpl,
+        loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
+        refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+      });
+      effectivePayload = { ...payload, body: pullRes.body };
+    } catch (err) {
+      logger.warn(
+        { err, messageId: payload.messageId, originServerId: payload.originServerId },
+        'Quick-collab inbound attachment materialization failed; continuing with text body',
+      );
+    }
+  }
+  const inboundText = buildQuickCollabInboundText(effectivePayload, { includeRoster });
+  const wakeupCoverage = (() => {
+    if (!isSelfHostWakeup) return undefined;
+    const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)
+      || Array.isArray(payload.coveredOutboundCorrelationIds);
+    if (hasExplicitCoverage) {
+      const messageIds = payload.coveredReplyMessageIds?.filter(Boolean);
+      const correlationIds = payload.coveredOutboundCorrelationIds?.filter(Boolean);
+      if ((messageIds && messageIds.length > 0) || (correlationIds && correlationIds.length > 0)) {
+        return {
+          ...(messageIds && messageIds.length > 0 ? { messageIds } : {}),
+          ...(correlationIds && correlationIds.length > 0 ? { correlationIds } : {}),
+        };
+      }
+      return undefined;
+    }
+    if (payload.batchId?.startsWith('host-relay:')) {
+      const sourceReplyId = payload.batchId.slice('host-relay:'.length).trim();
+      return sourceReplyId ? { messageIds: [sourceReplyId] } : undefined;
+    }
+    // Legacy fanin: rows without explicit coveredReplyMessageIds have no proof
+    // of which replies were rendered; conservatively leave unseen activity intact.
+    return undefined;
+  })();
   let dispatchResult: SessionDispatchMessageResult | unknown;
   try {
     dispatchResult = await dispatchFn(target, inboundText, {
@@ -831,8 +1213,13 @@ export async function deliverQuickCollabPayload(
       preserveExistingOnFull: true,
       messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
       ...(isSelfHostWakeup ? {} : { quickCollabMirror: mirrorContext }),
+      ...(wakeupCoverage ? { quickCollabWakeupCoverage: wakeupCoverage } : {}),
       onProcessDelivered: () => {
-        if (!isSelfHostWakeup) {
+        if (isSelfHostWakeup) {
+          if (wakeupCoverage) {
+            markQuickCollabHostActivitySeen(target.name, wakeupCoverage, (deps?.now ?? Date.now)());
+          }
+        } else {
           activateQuickCollabMirrorTurn(target.name, dispatchMessageId, (deps?.now ?? Date.now)());
         }
       },
@@ -872,6 +1259,9 @@ export async function deliverQuickCollabPayload(
   }
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
+  // Self-host wakeup coverage is committed strictly at actual model acceptance
+  // (`onProcessDelivered` for process sessions, or provider acceptance / accepted
+  // active append inside TransportSessionRuntime for SDK sessions) — never here.
   if (includeRoster && targetRosterFp) {
     setBoundedFingerprint(lastSentTargetRosterFingerprint, targetFpKey, targetRosterFp);
   }
@@ -934,6 +1324,17 @@ export function handleQuickCollabOutboundFrame(
       void refreshQuickCollabHostRosterCache(payload.originSessionKey, deps);
     }
   }
+  const now = (deps?.now ?? Date.now)();
+  recordQuickCollabHostOutbound(
+    payload.originSessionKey,
+    {
+      id: payload.correlationId,
+      targets: payload.targets.map((t) => t.alias || t.sessionKey),
+      body: payload.body,
+      ts: payload.createdAt || now,
+    },
+    now,
+  );
   emitFn(
     payload.originSessionKey,
     QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
@@ -950,7 +1351,6 @@ export function handleQuickCollabOutboundFrame(
       targets: payload.targets,
       createdAt: payload.createdAt,
       displayOnly: true,
-      memoryExcluded: true,
     },
     {
       source: 'daemon',
@@ -973,6 +1373,19 @@ export function handleQuickCollabMirrorReplyFrame(
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
   const parsed = parseQuickCollabMirrorPayload((msg as Record<string, unknown>).payload);
   if (!parsed) return false;
+  const now = (deps?.now ?? Date.now)();
+  recordQuickCollabHostReply(
+    parsed.originSessionKey,
+    {
+      id: parsed.messageId,
+      correlationId: parsed.correlationId,
+      fromAlias: parsed.fromAlias,
+      fromServerName: parsed.fromServerName,
+      replyText: parsed.replyText,
+      ts: parsed.createdAt || now,
+    },
+    now,
+  );
   const emitFn = deps?.emitTimeline ?? timelineEmitter.emit.bind(timelineEmitter);
   emitFn(
     parsed.originSessionKey,
@@ -981,7 +1394,6 @@ export function handleQuickCollabMirrorReplyFrame(
       ...parsed,
       banner: buildQuickCollabOriginMirrorBanner(parsed),
       displayOnly: true,
-      memoryExcluded: true,
     },
     {
       source: 'daemon',
@@ -999,220 +1411,10 @@ export function handleQuickCollabMirrorReplyFrame(
  * so failing entries never block later pages.
  */
 export async function drainPendingQuickCollabMessages(deps?: QuickCollabDaemonDeps): Promise<number> {
-  const loadCred = deps?.loadCredential ?? loadDaemonCredential;
-  const cred = await loadCred();
-  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) return 0;
-  const fetchFn = deps?.fetchImpl ?? fetch;
-  const baseUrl = `${cred.serverUrl.replace(/\/+$/, '')}${QUICK_COLLAB_API_PATH}/pending`;
-
-  let delivered = 0;
-  let msgCursor: DrainCursor | null = null;
-  let replyCursor: DrainCursor | null = null;
-  let moreMessages = true;
-  let moreReplies = true;
-
-  for (let page = 0; page < MAX_DRAIN_PAGES && (moreMessages || moreReplies); page += 1) {
-    const params = new URLSearchParams();
-    params.set('limit', String(DRAIN_PAGE_LIMIT));
-    if (moreMessages && msgCursor) {
-      params.set('afterCreatedAt', String(msgCursor.afterCreatedAt));
-      params.set('afterId', msgCursor.afterId);
-    }
-    if (!moreMessages) {
-      params.set('includeMessages', '0');
-    }
-    if (moreReplies && replyCursor) {
-      params.set('replyAfterCreatedAt', String(replyCursor.afterCreatedAt));
-      params.set('replyAfterId', replyCursor.afterId);
-    }
-    if (!moreReplies) {
-      params.set('includeReplies', '0');
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
-    let json: {
-      messages?: QuickCollabDeliverPayload[];
-      nextCursor?: DrainCursor | null;
-      mirrorReplies?: QuickCollabMirrorReplyPayload[];
-      mirrorRepliesNextCursor?: DrainCursor | null;
-    } | null = null;
-    try {
-      const headers = await resolveDaemonServerAuthHeaders({
-        serverId: cred.serverId,
-        token: cred.token,
-      });
-      const res = await fetchFn(`${baseUrl}?${params.toString()}`, {
-        method: 'GET',
-        headers,
-        signal: controller.signal,
-      });
-      if (!res.ok) break;
-      json = await res.json() as {
-        messages?: QuickCollabDeliverPayload[];
-        nextCursor?: DrainCursor | null;
-        mirrorReplies?: QuickCollabMirrorReplyPayload[];
-        mirrorRepliesNextCursor?: DrainCursor | null;
-      };
-    } catch {
-      break;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    const messages = Array.isArray(json?.messages) ? json.messages : [];
-    for (const m of messages) {
-      const outcome = await deliverQuickCollabPayload(m, deps);
-      if (outcome === 'delivered') delivered += 1;
-    }
-    const nextMsgCursor = json?.nextCursor ?? null;
-    if (
-      nextMsgCursor
-      && typeof nextMsgCursor.afterCreatedAt === 'number'
-      && typeof nextMsgCursor.afterId === 'string'
-      && (
-        !msgCursor
-        || nextMsgCursor.afterCreatedAt !== msgCursor.afterCreatedAt
-        || nextMsgCursor.afterId !== msgCursor.afterId
-      )
-    ) {
-      msgCursor = nextMsgCursor;
-      moreMessages = true;
-    } else {
-      moreMessages = false;
-    }
-
-    const mirrorReplies = Array.isArray(json?.mirrorReplies) ? json.mirrorReplies : [];
-    for (const reply of mirrorReplies) {
-      handleQuickCollabMirrorReplyFrame(
-        { type: QUICK_COLLAB_WS_MSG.MIRROR_REPLY, payload: reply },
-        deps,
-      );
-    }
-    const nextReplyCursor = json?.mirrorRepliesNextCursor ?? null;
-    if (
-      nextReplyCursor
-      && typeof nextReplyCursor.afterCreatedAt === 'number'
-      && typeof nextReplyCursor.afterId === 'string'
-      && (
-        !replyCursor
-        || nextReplyCursor.afterCreatedAt !== replyCursor.afterCreatedAt
-        || nextReplyCursor.afterId !== replyCursor.afterId
-      )
-    ) {
-      replyCursor = nextReplyCursor;
-      moreReplies = true;
-    } else {
-      moreReplies = false;
-    }
-  }
-
-  return delivered;
-}
-
-export class QuickCollabClientError extends Error {
-  readonly code: string;
-  readonly httpStatus?: number;
-  constructor(code: string, message: string, httpStatus?: number) {
-    super(message);
-    this.name = 'QuickCollabClientError';
-    this.code = code;
-    this.httpStatus = httpStatus;
-  }
-}
-
-async function callQuickCollabMcpApi<T>(
-  path: string,
-  body: Record<string, unknown>,
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<T> {
-  const loadCred = deps?.loadCredential ?? loadDaemonCredential;
-  const cred = await loadCred();
-  if (!cred?.serverUrl || !cred?.serverId || !cred?.token) {
-    throw new QuickCollabClientError('quick_collab_not_connected', 'Daemon is not bound to a server');
-  }
-  const fetchFn = deps?.fetchImpl ?? fetch;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DEFAULT_HTTP_TIMEOUT_MS);
-  try {
-    const headers = await resolveDaemonServerAuthHeaders(
-      {
-        serverId: cred.serverId,
-        token: cred.token,
-        ...(deps?.sharedMachineAuthority !== undefined ? { sharedMachineAuthority: deps.sharedMachineAuthority } : {}),
-      },
-      { extraHeaders: { 'Content-Type': 'application/json' } },
-    );
-    const res = await fetchFn(`${cred.serverUrl.replace(/\/+$/, '')}${QUICK_COLLAB_API_PATH}${path}`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!res.ok) {
-      const code = typeof json.error === 'string' ? json.error : 'quick_collab_request_failed';
-      const msg = typeof json.message === 'string' ? json.message : code;
-      throw new QuickCollabClientError(code, msg, res.status);
-    }
-    return json as T;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-export async function quickCollabMcpList(
-  params: { hostSessionKey: string; includeCandidates?: boolean },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{ agents: QuickCollabAgentDto[]; candidates?: QuickCollabCandidatesResponse }> {
-  return callQuickCollabMcpApi('/mcp/list', params, deps);
-}
-
-export async function quickCollabMcpAdd(
-  params: {
-    hostSessionKey: string;
-    targetSessionKey: string;
-    targetServerId?: string;
-    customAlias?: string;
-  },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{ agent: QuickCollabAgentDto; duplicated?: boolean; count: number }> {
-  return callQuickCollabMcpApi('/mcp/add', params, deps);
-}
-
-export async function quickCollabMcpRemove(
-  params: {
-    hostSessionKey: string;
-    agentId?: string;
-    targetServerId?: string;
-    targetSessionKey?: string;
-    alias?: string;
-  },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{ ok: true; id: string; removedAlias?: string; count: number }> {
-  return callQuickCollabMcpApi('/mcp/remove', params, deps);
-}
-
-export async function quickCollabMcpSend(
-  params: {
-    hostSessionKey: string;
-    targetServerId?: string;
-    targetSessionKey?: string;
-    message?: string;
-    alias?: string;
-    all?: boolean;
-    wakeHostOnReply?: boolean;
-    threadId?: string;
-    closeThread?: boolean;
-  },
-  deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
-): Promise<{
-  correlationId?: string;
-  messageId?: string;
-  threadId?: string;
-  batchId?: string;
-  deliveryStatus?: QuickCollabSendStatus;
-  closed?: boolean;
-}> {
-  return callQuickCollabMcpApi('/mcp/send', params, deps);
+  return drainPendingQuickCollabMessagesFromServer({
+    loadCredential: deps?.loadCredential,
+    fetchImpl: deps?.fetchImpl,
+    deliverPayload: (payload) => deliverQuickCollabPayload(payload, deps),
+    onMirrorReply: (frame) => handleQuickCollabMirrorReplyFrame(frame, deps),
+  });
 }

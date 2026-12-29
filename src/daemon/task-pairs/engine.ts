@@ -19,8 +19,8 @@
 import { getSession, listSessions, type SessionRecord } from '../../store/session-store.js';
 import {
   extractSessionSupervisionSnapshot,
+  isAuditModeEnabled,
   readTransportConfigUiLocale,
-  SUPERVISION_MODE,
   type SessionSupervisionSnapshot,
   type SupervisionUiLocale,
 } from '../../../shared/supervision-config.js';
@@ -45,27 +45,14 @@ export function resolveTaskPairEngineState(project: string | undefined, env: Nod
   if (envOverride === 'pairs') return TASK_PAIR_DEFAULT_ENGINE;
   if (envOverride === 'legacy') return 'off';
   if (!project) return 'off';
-  const brainSettings = brainSupervisionSettings(project);
-  if (brainSettings?.nonDeveloperAutoCollaboration === 'off') {
-    return 'off';
-  }
-  if (brainSettings?.nonDeveloperAutoCollaboration === 'on') {
-    return (brainSettings.mode === SUPERVISION_MODE.SUPERVISED || brainSettings.mode === SUPERVISION_MODE.SUPERVISED_AUDIT)
-      ? TASK_PAIR_DEFAULT_ENGINE
-      : 'off';
-  }
   const choice = explicitTaskPairEngineChoice(project, env);
   if (choice === 'pairs') return TASK_PAIR_DEFAULT_ENGINE;
-  // A persisted/global legacy value is migration input only. It resolves to
-  // inert/off rather than silently opting the project into marker supervision.
+  // Explicit rollback to legacy remains inert (no pairs, no retired engine).
   if (choice === 'legacy') return 'off';
-  // No explicit engine choice anywhere: `pairs` only when the Brain has
-  // explicitly turned automatic supervision on (mode supervised or
-  // supervised_audit) -- that is the project opting in, even if only to
-  // supervision and not to pairs by name. No saved snapshot, no Brain
-  // session, or an explicit mode=off snapshot are all inert.
-  const mode = brainSettings?.mode;
-  if (mode === SUPERVISION_MODE.SUPERVISED || mode === SUPERVISION_MODE.SUPERVISED_AUDIT) {
+  // Audit mode toggle only controls whether auditing is enabled, never task
+  // dispatch or the pairs engine. Any project with a Brain session defaults to
+  // `pairs` regardless of missing snapshot or explicit mode=off.
+  if (listSessions().some((session: SessionRecord) => session.projectName === project && session.role === 'brain')) {
     return TASK_PAIR_DEFAULT_ENGINE;
   }
   return 'off';
@@ -129,19 +116,11 @@ export function isTaskPairsAvailableForBrainSession(
   const directSnapshot = brainSessionRecord
     ? extractSessionSupervisionSnapshot(brainSessionRecord.transportConfig ?? null)
     : null;
-  if (directSnapshot?.nonDeveloperAutoCollaboration === 'on'
-    && (directSnapshot.mode === SUPERVISION_MODE.SUPERVISED || directSnapshot.mode === SUPERVISION_MODE.SUPERVISED_AUDIT)) {
-    return true;
-  }
   if (directSnapshot?.pairEngine === 'legacy') return false;
   if (directSnapshot?.pairEngine === 'pairs') return true;
   if (!project) return true;
   try {
     const storeBrainSnapshot = brainSupervisionSettings(project);
-    if (storeBrainSnapshot?.nonDeveloperAutoCollaboration === 'on'
-      && (storeBrainSnapshot.mode === SUPERVISION_MODE.SUPERVISED || storeBrainSnapshot.mode === SUPERVISION_MODE.SUPERVISED_AUDIT)) {
-      return true;
-    }
     if (storeBrainSnapshot?.pairEngine === 'legacy') return false;
     if (storeBrainSnapshot?.pairEngine === 'pairs') return true;
   } catch {
@@ -228,8 +207,7 @@ export function isTaskPairsAvailableForSession(sessionName: string): boolean {
  */
 export function taskPairSupervisionStatus(project: string): { supervision: 'on' | 'off'; heartbeat: boolean } {
   const heartbeat = resolveTaskPairEngineState(project) === 'pairs';
-  const mode = brainSupervisionSettings(project)?.mode;
-  const supervision = mode === SUPERVISION_MODE.SUPERVISED || mode === SUPERVISION_MODE.SUPERVISED_AUDIT ? 'on' : 'off';
+  const supervision = isAuditModeEnabled(brainSupervisionSettings(project) ?? null) ? 'on' : 'off';
   return { supervision, heartbeat };
 }
 

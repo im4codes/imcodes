@@ -2580,6 +2580,66 @@ export async function updateSubSession(
   return { updated: (res.changes ?? 0) > 0 };
 }
 
+/**
+ * Atomically set or remove only the `pinned` key inside `sub_sessions.transport_config`
+ * without clobbering concurrent updates to sibling keys (such as `uiLocale` or
+ * `supervision`). Returns the committed JSONB object and monotonic `updated_at` version.
+ */
+export async function patchSubSessionPinned(
+  db: Database,
+  id: string,
+  serverId: string,
+  pinned: boolean,
+): Promise<{
+  updated: boolean;
+  transportConfig?: Record<string, unknown> | null;
+  transportConfigVersion?: number;
+}> {
+  const now = Date.now();
+  const patchExpr = pinned
+    ? `COALESCE(transport_config, '{}'::jsonb) || '{"pinned":true}'::jsonb`
+    : `COALESCE(transport_config, '{}'::jsonb) - 'pinned'`;
+  if (typeof db.queryOne === 'function') {
+    const row = await db.queryOne<{ updated_at?: number | string; transport_config?: unknown }>(
+      `UPDATE sub_sessions
+          SET transport_config = ${patchExpr},
+              updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $1)
+        WHERE id = $2 AND server_id = $3
+        RETURNING updated_at, transport_config`,
+      [now, id, serverId],
+    );
+    if (!row) return { updated: false };
+    const transportConfigVersion = parseCommittedRowVersion(row.updated_at);
+    const raw = row.transport_config;
+    let parsed: Record<string, unknown> | null = null;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = Object.keys(raw as Record<string, unknown>).length > 0 ? (raw as Record<string, unknown>) : null;
+    } else if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const obj = JSON.parse(raw);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0) {
+          parsed = obj as Record<string, unknown>;
+        }
+      } catch {
+        parsed = null;
+      }
+    }
+    return {
+      updated: true,
+      transportConfig: parsed,
+      ...(transportConfigVersion !== undefined ? { transportConfigVersion } : {}),
+    };
+  }
+  const res = await db.execute(
+    `UPDATE sub_sessions
+        SET transport_config = ${patchExpr},
+            updated_at = GREATEST(COALESCE(updated_at, 0) + 1, $1)
+      WHERE id = $2 AND server_id = $3`,
+    [now, id, serverId],
+  );
+  return { updated: (res.changes ?? 0) > 0 };
+}
+
 export async function reorderSubSessions(db: Database, serverId: string, ids: string[]): Promise<void> {
   const now = Date.now();
   for (let i = 0; i < ids.length; i++) {

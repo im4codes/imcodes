@@ -845,11 +845,33 @@ function isDisallowedEditableOrFormElement(
   return false;
 }
 
-export function hasDomBlockingOverlay(doc: Document | undefined = typeof document !== 'undefined' ? document : undefined): boolean {
+export function hasVisibleDomMatch(
+  doc: Document | undefined,
+  selector: string,
+): boolean {
   if (!doc) return false;
-  return Boolean(
-    doc.querySelector(`[data-shortcut-recording="true"], ${BLOCKING_DIALOG_SELECTOR}`),
-  );
+  if (typeof doc.querySelectorAll === 'function') {
+    const matches = doc.querySelectorAll(selector);
+    for (let i = 0; i < matches.length; i += 1) {
+      const el = matches[i];
+      if (!el) continue;
+      if (typeof el.closest === 'function' && el.closest('[aria-hidden="true"], [hidden]')) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+  const match = doc.querySelector(selector);
+  if (!match) return false;
+  if (typeof match.closest === 'function' && match.closest('[aria-hidden="true"], [hidden]')) {
+    return false;
+  }
+  return true;
+}
+
+export function hasDomBlockingOverlay(doc: Document | undefined = typeof document !== 'undefined' ? document : undefined): boolean {
+  return hasVisibleDomMatch(doc, `[data-shortcut-recording="true"], ${BLOCKING_DIALOG_SELECTOR}`);
 }
 
 /**

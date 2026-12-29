@@ -114,6 +114,7 @@ import { useDaemonMachines } from '../src/hooks/useDaemonMachines.js';
 import { projectUnifiedServerList } from '../src/unified-server-projection.js';
 import { buildPinnedMachineEntries } from '../src/util/machine-targets.js';
 import { filterMachines } from '../src/hooks/useMachines.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 afterEach(() => {
   cleanup();
@@ -159,7 +160,7 @@ describe('server and controlled-node remark UI, CSS, and i18n contracts', () => 
   });
 
   it('enforces single-line ellipsis truncation CSS across remark subtitle surfaces', () => {
-    const css = readFileSync(resolve(WEB_ROOT, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(WEB_ROOT, 'src/styles.css'));
     const wallCss = readFileSync(resolve(WEB_ROOT, 'src/components/remote-desktop-workspace.css'), 'utf8');
 
     const subtitleRule = css.match(/\.server-remark-subtitle\s*\{[^}]*\}/)?.[0] ?? '';

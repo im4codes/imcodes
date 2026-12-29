@@ -1,0 +1,275 @@
+/* Work Reports Center — light theme overrides */
+
+html[data-theme="light"] .work-reports-entry-btn {
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #334155;
+}
+
+html[data-theme="light"] .work-reports-entry-btn:hover:not(:disabled) {
+  border-color: rgba(2, 132, 199, 0.65);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-reports-entry-btn[aria-pressed='true'] {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-reports-entry-btn.is-attention {
+  border-color: rgba(217, 119, 6, 0.55);
+  color: #b45309;
+}
+
+html[data-theme="light"] .work-reports-overlay {
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-reports-header,
+html[data-theme="light"] .work-report-drawer-footer {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .work-reports-title,
+html[data-theme="light"] .work-report-card-title,
+html[data-theme="light"] .work-report-drawer-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-reports-more-menu {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+}
+
+html[data-theme="light"] .work-reports-more-item {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .work-reports-more-item:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-reports-more-item.is-primary {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-reports-filter-panel {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .work-reports-filter-toggle.is-active {
+  border-color: rgba(2, 132, 199, 0.55);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-report-star-icon-btn {
+  color: #64748b;
+}
+
+html[data-theme="light"] .work-report-star-icon-btn.is-starred {
+  color: #d97706;
+}
+
+html[data-theme="light"] .work-report-card-origin.is-clickable {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-report-card-origin.is-clickable:hover {
+  color: #075985;
+}
+
+html[data-theme="light"] .work-reports-scope-bar {
+  background: transparent;
+}
+
+html[data-theme="light"] .work-reports-scope-pill {
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #475569;
+}
+
+html[data-theme="light"] .work-reports-scope-pill.is-active {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-reports-date-pills {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .work-reports-seg-btn {
+  color: #475569;
+}
+
+html[data-theme="light"] .work-reports-seg-btn.is-active {
+  background: #ffffff;
+  color: #0369a1;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .work-report-btn {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .work-report-btn:hover:not(:disabled) {
+  background: #f1f5f9;
+  border-color: rgba(2, 132, 199, 0.55);
+}
+
+html[data-theme="light"] .work-report-btn.is-primary {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .work-report-btn.is-danger {
+  color: #b91c1c;
+  border-color: rgba(185, 28, 28, 0.35);
+}
+
+html[data-theme="light"] .work-report-btn.is-danger.is-confirming {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .work-report-icon-btn {
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #475569;
+}
+
+html[data-theme="light"] .work-reports-kpi-card,
+html[data-theme="light"] .work-report-card,
+html[data-theme="light"] .work-report-drawer-panel {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-report-card:hover {
+  background: #f8fafc;
+  border-color: rgba(2, 132, 199, 0.48);
+}
+
+html[data-theme="light"] .work-reports-kpi-card.is-warning.is-active {
+  background: #fef3c7;
+  border-color: #d97706;
+}
+
+html[data-theme="light"] .work-reports-kpi-card.is-accent.is-active {
+  background: #e0f2fe;
+  border-color: #0284c7;
+}
+
+html[data-theme="light"] .work-reports-kpi-card.is-positive.is-active {
+  background: #dcfce7;
+  border-color: #16a34a;
+}
+
+html[data-theme="light"] .work-reports-kpi-card.is-danger.is-active {
+  background: #fee2e2;
+  border-color: #dc2626;
+}
+
+html[data-theme="light"] .work-reports-search,
+html[data-theme="light"] .work-reports-select,
+html[data-theme="light"] .work-report-textarea {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .work-report-card-summary,
+html[data-theme="light"] .work-report-summary-text,
+html[data-theme="light"] .work-report-bullet-list {
+  color: #334155;
+}
+
+html[data-theme="light"] .work-report-outcome.is-success {
+  background: #dcfce7;
+  color: #166534;
+}
+
+html[data-theme="light"] .work-report-outcome.is-partial {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-report-outcome.is-attention {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+html[data-theme="light"] .work-report-outcome.is-blocked {
+  background: #ffedd5;
+  color: #9a3412;
+}
+
+html[data-theme="light"] .work-report-outcome.is-failed {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .work-report-category-pill,
+html[data-theme="light"] .work-report-tag {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+html[data-theme="light"] .work-report-viewer-pill {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .work-report-metric-capsule,
+html[data-theme="light"] .work-report-metric-tile,
+html[data-theme="light"] .work-report-section {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .work-report-section.is-risk-callout {
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.45);
+}
+
+html[data-theme="light"] .work-report-card-del-chip,
+html[data-theme="light"] .work-report-deliverable-chip {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.3);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-report-details-pre {
+  background: #f1f5f9;
+  color: #1e293b;
+}
+
+html[data-theme="light"] .work-reports-notice {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.35);
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .work-reports-notice.is-error {
+  background: #fee2e2;
+  border-color: rgba(220, 38, 38, 0.35);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .work-report-reply-label {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .work-report-drawer-backdrop {
+  background: rgba(15, 23, 42, 0.36);
+}

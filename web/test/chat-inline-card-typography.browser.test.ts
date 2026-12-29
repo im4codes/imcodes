@@ -17,6 +17,7 @@ import { buildCollabInboundMessageText } from '../../shared/cross-server-collab.
 import { transformCssFontSizes } from '../src/global-font-css.js';
 import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
 import { nodeBuiltinBrowserStubPlugin } from './helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const TEST_HTML = `<!doctype html>
 <html>
@@ -40,7 +41,7 @@ describe('Chat inline card typography follows Aa preference in Chromium', () => 
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
     const sharedDir = resolve(webDir, '../shared');
-    const rawCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const rawCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
     const css = transformCssFontSizes(rawCss);
     const zhJson = JSON.parse(readFileSync(resolve(webDir, 'src/i18n/locales/zh-CN.json'), 'utf8'));
 

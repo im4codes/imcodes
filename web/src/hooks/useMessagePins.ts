@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { CreateMessagePinInput, MessagePin } from '@shared/message-pins.js';
 import { fetchMessagePins, removeMessagePin, saveMessagePin } from '../api/message-pins.js';
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from '../stores/auth-scope.js';
+import { registerTestCacheReset } from '../test-cache-reset-registry.js';
 
 const MESSAGE_PINS_CHANGED_EVENT = 'imcodes:message-pins-changed';
 const pinsCache = new Map<string, MessagePin[]>();
@@ -34,6 +35,8 @@ export function clearMessagePinsCache(): void {
 export function __resetMessagePinsCacheForTests(): void {
   clearMessagePinsCache();
 }
+
+registerTestCacheReset('useMessagePins', __resetMessagePinsCacheForTests);
 
 function broadcastPinsChanged(cacheKey: string, serverId: string, pins: MessagePin[]): void {
   pinsCache.set(cacheKey, pins);

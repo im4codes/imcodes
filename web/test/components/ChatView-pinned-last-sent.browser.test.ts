@@ -6,12 +6,13 @@
  * thresholds in small scroll steps (including 1px boundary crossings where native
  * IntersectionObserver `[0, 1]` alone delivers no further events).
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 describe('ChatView — pinned last-sent banner real Chromium boundary geometry', () => {
   it('shows and hides .chat-pinned-last-sent reliably for tall rows across 1px top-boundary steps in real Chromium', { timeout: 45000 }, async () => {
@@ -25,7 +26,7 @@ describe('ChatView — pinned last-sent banner real Chromium boundary geometry',
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const compiled = await build({
       absWorkingDir: webDir,
@@ -180,7 +181,7 @@ describe('ChatView — pinned last-sent banner real Chromium boundary geometry',
     const webDir = resolve(here, '../..');
     const chatViewPath = resolve(webDir, 'src/components/ChatView.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const css = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const compiled = await build({
       absWorkingDir: webDir,

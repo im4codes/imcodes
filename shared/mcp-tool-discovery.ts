@@ -4,6 +4,8 @@ import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from './computer-use.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
 import { DELIVERABLE_MCP_TOOL_NAME_LIST } from './deliverables.js';
+import { WORK_REPORT_MCP_TOOL_NAME_LIST } from './work-reports.js';
+import { WORK_PLAN_MCP_TOOL_NAME_LIST } from './work-plans.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
@@ -56,7 +58,7 @@ export interface McpToolGroupDefinition {
 export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze([
   Object.freeze({
     id: 'supervision',
-    aliases: Object.freeze(['rename session', 'create session', '改名', '创建会话', 'session_rename', 'session_create']),
+    aliases: Object.freeze(['rename session', 'create session', 'pin session', '改名', '创建会话', '置顶', '不参与pair', 'session_rename', 'session_pin', 'session_create']),
     summary: 'Delegate work, report audits, and operate the supervised task lifecycle.',
     tools: Object.freeze([
       MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE, MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE, MEMORY_MCP_TOOL_NAMES.SEND_LIST_TARGETS,
@@ -73,6 +75,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
       MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
       MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+      MEMORY_MCP_TOOL_NAMES.SESSION_PIN,
       MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
       MEMORY_MCP_TOOL_NAMES.DELEGATION_REPLY,
       MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE,
@@ -123,6 +126,18 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     aliases: Object.freeze(['deliverable', 'deliverables', '交付物', '最近交付物']),
     summary: 'Save, list, search, and remove user deliverables (single files, docs, URLs, or groups).',
     tools: Object.freeze([...DELIVERABLE_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
+    id: 'work-reports',
+    aliases: Object.freeze(['work report', 'work reports', 'work-reports', '工作汇报', '汇报', '日报', '周报']),
+    summary: 'Submit, list, search, and delete structured work reports in the Work Reports Center.',
+    tools: Object.freeze([...WORK_REPORT_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
+    id: 'work-plans',
+    aliases: Object.freeze(['work plan', 'work plans', 'work-plans', '工作计划', '计划']),
+    summary: 'Create, update, list, and delete structured Work Plans linked to Work Reports.',
+    tools: Object.freeze([...WORK_PLAN_MCP_TOOL_NAME_LIST]),
   }),
   Object.freeze({
     id: 'aliases-pins',
@@ -211,7 +226,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   Object.freeze({
     id: 'collab',
     aliases: Object.freeze(['cross server', 'cross machine', 'collab', 'quick collab', '@agent', '跨机器', '跨server', '跨机协作', '拉人', '踢人', '快速协作']),
-    summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster (collab_*, quick_collab_list, quick_collab_add, quick_collab_remove, quick_collab_send).',
+    summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster/votes (collab_*, quick_collab_*).',
     tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST, ...QUICK_COLLAB_MCP_TOOL_NAME_LIST]),
   }),
 ]);
@@ -288,6 +303,8 @@ export const MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE: readonly string[] = Object.freez
   MEMORY_MCP_TOOL_NAMES.ASK_USER,
   // Core deliverables tracking stays always-active without discovery round-trips.
   ...DELIVERABLE_MCP_TOOL_NAME_LIST,
+  // Work reports submission and lookup stay always-active without discovery round-trips.
+  ...WORK_REPORT_MCP_TOOL_NAME_LIST,
 ]);
 
 export function isDefaultActiveMcpTool(name: string): boolean {

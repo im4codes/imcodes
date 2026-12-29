@@ -4,6 +4,8 @@ import { ALIAS_API_PATH } from './alias-types.js';
 import { VERIFICATION_MACHINE_API_PATH } from './verification-machine.js';
 import { MESSAGE_PINS_API_PATH } from './message-pins.js';
 import { DELIVERABLES_API_PATH } from './deliverables.js';
+import { WORK_REPORTS_API_PATH } from './work-reports.js';
+import { WORK_PLANS_API_PATH } from './work-plans.js';
 import { CAPABILITY_HTTP_PATH } from './capability-management.js';
 import {
   CLOUD_DOCS_API_PATH,
@@ -31,6 +33,8 @@ import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
 import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
 import { COLLAB_API_PATH } from './cross-server-collab.js';
 import { QUICK_COLLAB_API_PATH } from './quick-collab-agents.js';
+import { QUICK_COLLAB_VOTE_API_PATH } from './quick-collab-votes.js';
+import { R2_RELAY_API } from './r2-relay.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
@@ -73,6 +77,16 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', DELIVERABLES_API_PATH),
   full('PATCH', `${DELIVERABLES_API_PATH}/:id`),
   full('DELETE', `${DELIVERABLES_API_PATH}/:id`),
+  full('GET', WORK_REPORTS_API_PATH),
+  full('GET', `${WORK_REPORTS_API_PATH}/:id`),
+  full('POST', WORK_REPORTS_API_PATH),
+  full('PATCH', `${WORK_REPORTS_API_PATH}/:id`),
+  full('DELETE', `${WORK_REPORTS_API_PATH}/:id`),
+  full('GET', WORK_PLANS_API_PATH),
+  full('GET', `${WORK_PLANS_API_PATH}/:id`),
+  full('POST', WORK_PLANS_API_PATH),
+  full('PATCH', `${WORK_PLANS_API_PATH}/:id`),
+  full('DELETE', `${WORK_PLANS_API_PATH}/:id`),
   full('GET', CAPABILITY_HTTP_PATH.LIST),
   full('POST', CAPABILITY_HTTP_PATH.INSTALL),
   full('GET', `${CAPABILITY_HTTP_PATH.MANAGE_PREFIX}/:capabilityId`),
@@ -122,12 +136,20 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${QUICK_COLLAB_API_PATH}/mcp/remove`),
   full('POST', `${QUICK_COLLAB_API_PATH}/mcp/send`),
   full('POST', `${QUICK_COLLAB_API_PATH}/threads/:threadId/close`),
+  full('POST', `${QUICK_COLLAB_VOTE_API_PATH}/create`),
+  full('GET', `${QUICK_COLLAB_VOTE_API_PATH}/:id`),
+  full('POST', `${QUICK_COLLAB_VOTE_API_PATH}/:id/cast`),
+  full('POST', `${QUICK_COLLAB_VOTE_API_PATH}/:id/close`),
   full('POST', `${COLLAB_API_PATH}${SESSION_CONTROL_COLLAB_PATHS.RENAME}`),
   full('POST', `${COLLAB_API_PATH}${SESSION_CONTROL_COLLAB_PATHS.CREATE}`),
   { method: 'POST', path: `${server}/heartbeat`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'GET', path: `${server}/health/daemon`, roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   { method: 'POST', path: '/api/qr-auth/create', roles: [NODE_ROLE.FULL, NODE_ROLE.CONTROLLED] },
   full('POST', `${server}/machine-direct-upload`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId/parts`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:uploadId/commit`),
+  full('POST', `${server}/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:attachmentId`),
   full('POST', `${server}/machine-direct-fetch`),
   full('POST', `${server}/machine-file-handle`),
   full('POST', `${server}/upload`),

@@ -75,6 +75,7 @@ import {
 } from './dependency-base.js';
 import type { TaskPairDependencySource } from '../../../shared/task-pair-suspension.js';
 import { getTaskPairStore } from './store.js';
+import { linkSharedWorktreeDependencies, type WorktreeDepsLinkResult } from './worktree-deps.js';
 
 export interface TaskPairDependencyUpdate {
   base?: string;
@@ -349,6 +350,8 @@ export interface TaskPairWorkspaceDeps {
   now?: number;
   /** Release: decide exactly as a real release would (same checks, same answer) but remove nothing; `removed` then means "would be removed". */
   dryRun?: boolean;
+  /** Optional override for sharing ignored `node_modules` symlinks into freshly provisioned worktrees. */
+  linkSharedDeps?: (projectRoot: string, worktreePath: string) => Promise<WorktreeDepsLinkResult>;
 }
 
 function allowWorkspaceRemoval(deps: TaskPairWorkspaceDeps): boolean | Promise<boolean> {
@@ -659,6 +662,7 @@ export async function provisionTaskPairWorkspace(
   // effort) so commits the executor makes continue that branch's history
   // instead of drifting into a detached HEAD no one is tracking.
   if (resolved.source === 'branch' && resolved.branch) await checkoutExistingBranch(result.worktreePath, resolved.branch);
+  await (deps.linkSharedDeps ?? linkSharedWorktreeDependencies)(projectRoot, result.worktreePath).catch(() => undefined);
   const branch = await gitBranch(result.worktreePath);
   return {
     ok: true, kind: 'worktree', path: result.worktreePath, base: baseRevision, source: resolved.source, ...(branch ? { branch } : {}),

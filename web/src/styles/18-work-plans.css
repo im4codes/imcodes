@@ -1,0 +1,595 @@
+/* Work Plans closed-loop UI (Plans -> Execute -> Feedback Reports) */
+
+.work-reports-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: rgba(2, 6, 23, 0.52);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.work-reports-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #94a3b8;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.work-reports-tab-btn:hover {
+  color: #e2e8f0;
+}
+
+.work-reports-tab-btn.is-active {
+  background: rgba(14, 116, 144, 0.42);
+  color: #f8fafc;
+}
+
+.work-reports-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #d97706;
+  color: #fffbeb;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.work-report-plan-link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(139, 92, 246, 0.42);
+  background: rgba(109, 40, 217, 0.22);
+  color: #ddd6fe;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.work-report-plan-link-pill:hover {
+  background: rgba(109, 40, 217, 0.36);
+  color: #f5f3ff;
+}
+
+.work-plans-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.work-plan-status-pill,
+.work-plan-cadence-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.work-plan-status-pill.is-proposed {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+}
+
+.work-plan-status-pill.is-active {
+  background: rgba(14, 165, 233, 0.22);
+  color: #7dd3fc;
+}
+
+.work-plan-status-pill.is-completed {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+.work-plan-status-pill.is-paused {
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+
+.work-plan-status-pill.is-draft {
+  background: rgba(139, 92, 246, 0.2);
+  color: #c4b5fd;
+}
+
+.work-plan-status-pill.is-cancelled {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.work-plan-cadence-pill {
+  background: rgba(51, 65, 85, 0.72);
+  color: #cbd5e1;
+}
+
+.work-plan-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.work-plan-progress-track {
+  flex: 1 1 auto;
+  min-width: 60px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+}
+
+.work-plan-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0ea5e9, #10b981);
+  transition: width 0.2s ease;
+}
+
+.work-plan-progress-text {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.work-plan-feedback-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.65);
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.work-plan-feedback-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #94a3b8;
+}
+
+.work-plan-feedback-dot.is-success { background: #10b981; }
+.work-plan-feedback-dot.is-partial { background: #38bdf8; }
+.work-plan-feedback-dot.is-attention { background: #f59e0b; }
+.work-plan-feedback-dot.is-blocked { background: #f97316; }
+.work-plan-feedback-dot.is-failed { background: #ef4444; }
+
+.work-plan-feedback-latest {
+  color: #94a3b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-plan-execute-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(14, 165, 233, 0.55);
+  background: rgba(14, 116, 144, 0.28);
+  color: #bae6fd;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.work-plan-execute-btn:hover:not(:disabled) {
+  background: rgba(14, 116, 144, 0.48);
+  color: #f0f9ff;
+}
+
+.work-plan-execute-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.work-plan-dispatch-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.work-plan-dispatch-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #bae6fd;
+}
+
+.work-plan-dispatch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.work-plan-dispatch-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  background: rgba(2, 6, 23, 0.65);
+  color: #f1f5f9;
+  font: inherit;
+  font-size: 12px;
+}
+
+.work-plan-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.work-plan-step-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(2, 6, 23, 0.42);
+}
+
+.work-plan-step-row.is-done {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.work-plan-step-row.is-blocked {
+  border-color: rgba(249, 115, 22, 0.42);
+}
+
+.work-plan-step-row.is-in_progress {
+  border-color: rgba(14, 165, 233, 0.42);
+}
+
+.work-plan-step-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.work-plan-step-content {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.work-plan-step-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f1f5f9;
+  overflow-wrap: anywhere;
+}
+
+.work-plan-step-row.is-done .work-plan-step-title {
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+
+.work-plan-step-detail {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #94a3b8;
+  overflow-wrap: anywhere;
+}
+
+.work-plan-step-note {
+  margin-top: 3px;
+  font-size: 11px;
+  color: #7dd3fc;
+  overflow-wrap: anywhere;
+}
+
+.work-plan-step-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.work-plan-step-status-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(51, 65, 85, 0.72);
+  color: #cbd5e1;
+}
+
+.work-plan-step-status-badge.is-done {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+.work-plan-step-status-badge.is-in_progress {
+  background: rgba(14, 165, 233, 0.22);
+  color: #7dd3fc;
+}
+
+.work-plan-step-status-badge.is-blocked {
+  background: rgba(249, 115, 22, 0.22);
+  color: #fdba74;
+}
+
+.work-plan-step-status-badge.is-skipped {
+  background: rgba(148, 163, 184, 0.16);
+  color: #94a3b8;
+}
+
+.work-plan-add-step-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.work-plan-feedback-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.work-plan-feedback-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(2, 6, 23, 0.45);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.work-plan-feedback-item:hover {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.work-plan-feedback-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.work-plan-feedback-item-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+.work-plan-feedback-item-summary {
+  margin: 0;
+  font-size: 12px;
+  color: #cbd5e1;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.work-plan-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px 0 6px;
+}
+
+/* Editor modal (visibility: hidden when closed for WKWebView perf hygiene) */
+.work-plan-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  height: var(--vvh, var(--imcodes-ui-dvh));
+  max-height: var(--vvh, var(--imcodes-ui-dvh));
+  box-sizing: border-box;
+  z-index: 10020;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(2, 6, 23, 0.68);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s ease, visibility 0.16s ease;
+}
+
+.work-plan-modal-backdrop.is-open {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.work-plan-modal-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(620px, 100%);
+  max-height: min(100%, 820px);
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: #0f172a;
+  color: #e2e8f0;
+  overflow: hidden;
+}
+
+.work-plan-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.work-plan-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.work-plan-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  overflow-y: auto;
+}
+
+.work-plan-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.work-plan-field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.work-plan-field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.work-plan-editor-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.work-plan-editor-step {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(2, 6, 23, 0.45);
+}
+
+.work-plan-editor-step-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.work-plan-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.work-plan-step-checkbox {
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  cursor: pointer;
+  accent-color: #0ea5e9;
+  flex-shrink: 0;
+}
+
+.work-plan-step-lead {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.work-plan-target-select {
+  min-width: 160px;
+  max-width: 100%;
+}
+
+.work-plan-status-select {
+  max-width: 150px;
+}
+
+.work-plan-retry-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 640px) {
+  .work-plan-kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    padding: 8px 0 6px;
+  }
+
+  .work-plan-field-row {
+    grid-template-columns: 1fr;
+  }
+
+  .work-plan-modal-backdrop {
+    padding: 8px;
+  }
+
+  .work-plan-modal-panel {
+    width: 100%;
+    max-height: 100%;
+  }
+
+  html.kb-open .work-plan-modal-backdrop {
+    padding-bottom: 8px;
+  }
+
+  .work-plan-dispatch-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .work-plan-step-main {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

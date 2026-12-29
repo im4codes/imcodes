@@ -10,6 +10,7 @@ import {
 } from '../../shared/supervision-execution-pool.js';
 import { listSessions, type SessionRecord } from '../store/session-store.js';
 import { configMatchesSession } from './supervision-auto-provision.js';
+import { isSubSessionPinned } from '../../shared/subsession-pin.js';
 import { isSessionBusy } from './task-pairs/pool.js';
 import type { ServerLink } from './server-link.js';
 
@@ -21,6 +22,7 @@ export interface SwitchMatchingPoolSubSessionsParams {
   dryRun?: boolean;
   serverLink?: ServerLink;
   listSessionsFn?: () => readonly SessionRecord[];
+  getSessionFn?: (sessionName: string) => SessionRecord | undefined;
   isSessionBusyFn?: (sessionName: string) => boolean;
   switchSessionModelFn?: (
     sessionName: string,
@@ -71,6 +73,7 @@ export async function switchMatchingPoolSubSessions(
     session.parentSession === brainSessionName
     && session.role !== 'brain'
     && !session.executionCloneMetadata
+    && !isSubSessionPinned(session)
     && (!filterSet || filterSet.has(session.name))
   ));
 
@@ -137,6 +140,45 @@ export async function switchMatchingPoolSubSessions(
       results.push({
         ...base,
         status: 'would_switch',
+      });
+      continue;
+    }
+
+    // Re-read the live session record immediately before switching so a pin,
+    // stop, restart, or busy transition that happened while awaiting an earlier
+    // target skips this session cleanly.
+    const latestSession = params.getSessionFn
+      ? params.getSessionFn(session.name)
+      : (params.listSessionsFn ?? listSessions)().find((item) => item.name === session.name);
+    if (!latestSession || latestSession.state === 'stopped') {
+      results.push({
+        ...base,
+        status: 'skipped',
+        reason: 'session_not_found',
+      });
+      continue;
+    }
+    if (session.sessionInstanceId && latestSession.sessionInstanceId && latestSession.sessionInstanceId !== session.sessionInstanceId) {
+      results.push({
+        ...base,
+        status: 'skipped',
+        reason: 'session_instance_changed',
+      });
+      continue;
+    }
+    if (isSubSessionPinned(latestSession)) {
+      results.push({
+        ...base,
+        status: 'skipped',
+        reason: 'session_pinned',
+      });
+      continue;
+    }
+    if (skipBusySessions && checkBusy(session.name)) {
+      results.push({
+        ...base,
+        status: 'skipped',
+        reason: 'session_busy',
       });
       continue;
     }

@@ -9,6 +9,30 @@ import {
   resolveBinaryWithWindowsFallbacks,
 } from './transport-paths.js';
 import { quoteShellArg } from '../util/shell-quote.js';
+import { buildProcessSessionSystemPrompt } from '../../shared/transport-runtime-prompts.js';
+
+const PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt();
+const CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt({ cmdSafe: true });
+const CODEX_DEV_INSTRUCTIONS_PREFIX = 'developer_instructions=';
+const CODEX_DEV_INSTRUCTIONS_ARG = `${CODEX_DEV_INSTRUCTIONS_PREFIX}${JSON.stringify(PROCESS_SESSION_SYSTEM_PROMPT)}`;
+const CMD_SAFE_CODEX_DEV_INSTRUCTIONS_ARG = `${CODEX_DEV_INSTRUCTIONS_PREFIX}'${CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT}'`;
+
+/**
+ * Convert arguments for unparsed Windows `.cmd`/`.bat` wrappers (`cmd.exe /d /s /c` + `%*`).
+ * `cmd.exe` does not treat `\"` as escaping quotes during batch re-parsing, so known
+ * system-prompt arguments switch to their quote-free, single-line equivalent (and Codex
+ * switches to a TOML 1.0 single-quoted literal string `'...'`). Direct `.exe`/`.com` and
+ * parsed npm `.cmd` shim argv paths keep the exact raw multiline arguments.
+ */
+function toCmdSafeWrapperArg(arg: string): string {
+  if (arg === PROCESS_SESSION_SYSTEM_PROMPT) {
+    return CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT;
+  }
+  if (arg === CODEX_DEV_INSTRUCTIONS_ARG) {
+    return CMD_SAFE_CODEX_DEV_INSTRUCTIONS_ARG;
+  }
+  return arg.replace(/[\r\n]+/g, ' ');
+}
 
 export interface WinExecutableCommand {
   program: string;
@@ -134,7 +158,9 @@ export function materializeWindowsExecutableForConpty(
     }
     return {
       kind: 'cmd',
-      commandLine: [target.executablePath, ...cmd.args].map((arg) => quoteShellArg(arg, platform === 'win32' ? 'win32' : undefined)).join(' '),
+      commandLine: [target.executablePath, ...cmd.args]
+        .map((arg) => quoteShellArg(toCmdSafeWrapperArg(arg), platform === 'win32' ? 'win32' : undefined))
+        .join(' '),
     };
   }
   return {

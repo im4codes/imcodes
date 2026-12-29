@@ -1,8 +1,9 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 import { describe, expect, it } from 'vitest';
 
 const cssPath = existsSync('src/styles.css') ? 'src/styles.css' : 'web/src/styles.css';
-const css = readFileSync(cssPath, 'utf8');
+const css = readStylesheetWithImports(cssPath);
 
 function declarationBlock(selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

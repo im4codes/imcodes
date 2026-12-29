@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +19,7 @@ import { resetCloudDocsWindowNoticeForTests } from '../src/cloud-docs-window-not
 import { CloudDocsWindowBlockedNotice } from '../src/components/CloudDocsWindowBlockedNotice.js';
 import { hydrateStandaloneAuthFromStorage } from '../src/standalone-auth.js';
 import * as api from '../src/api.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -31,7 +31,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const stylesCss = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+const stylesCss = readStylesheetWithImports(resolve(__dirname, '../src/styles.css'));
 
 afterEach(() => {
   cleanup();
@@ -134,57 +134,68 @@ describe('cloud-docs-window helpers & blocked notice', () => {
   });
 
   it('routes ?cloudDocs=1 in main entrypoint without rcc_auth and renders standalone CloudDocsPanel', async () => {
-    vi.resetModules();
-    const renderSpy = vi.fn();
-    vi.doMock('preact', async () => {
-      const actual = await vi.importActual<typeof import('preact')>('preact');
-      return { ...actual, render: renderSpy };
-    });
-    vi.doMock('../src/i18n/index.js', () => ({ initialLocaleReady: Promise.resolve() }));
-    vi.doMock('../src/styles.css', () => ({}));
-    vi.doMock('../src/app.js', () => ({ App: () => null }));
-    vi.doMock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null }));
-    vi.doMock('../src/components/DownloadTransferCenter.js', () => ({ DownloadTransferCenter: () => null }));
-    vi.doMock('../src/pwa-install.js', () => ({
-      ensureRemoteDesktopAppManifestLink: () => {},
-      installPwaInstallCapture: () => {},
-      isStandaloneDisplayMode: () => false,
-    }));
-
-    document.documentElement.className = '';
     const appRoot = document.createElement('div');
     appRoot.id = 'app';
-    document.body.appendChild(appRoot);
-    window.history.replaceState({}, '', '/?cloudDocs=1&cloudDocsTab=shared&cloudDocsFolder=fld-9&cloudDocsDoc=doc-7');
+    const previousClassName = document.documentElement.className;
+    const renderSpy = vi.fn();
 
-    await import('../src/main.js');
-    await vi.dynamicImportSettled();
+    try {
+      vi.resetModules();
+      vi.doMock('preact', async () => {
+        const actual = await vi.importActual<typeof import('preact')>('preact');
+        return { ...actual, render: renderSpy };
+      });
+      vi.doMock('../src/i18n/index.js', () => ({ initialLocaleReady: Promise.resolve() }));
+      vi.doMock('../src/styles.css', () => ({}));
+      vi.doMock('../src/app.js', () => ({ App: () => null }));
+      vi.doMock('../src/components/CloudDocsPanel.js', () => ({ CloudDocsPanel: () => null }));
+      vi.doMock('../src/components/DownloadTransferCenter.js', () => ({ DownloadTransferCenter: () => null }));
+      vi.doMock('../src/components/GlobalInlineVoiceController.js', () => ({ GlobalInlineVoiceController: () => null }));
+      vi.doMock('../src/pwa-install.js', () => ({
+        ensureRemoteDesktopAppManifestLink: () => {},
+        installPwaInstallCapture: () => {},
+        isStandaloneDisplayMode: () => false,
+      }));
 
-    expect(document.documentElement.classList.contains('cloud-docs-standalone-root')).toBe(true);
-    expect(renderSpy).toHaveBeenCalledTimes(1);
-    const vnode = renderSpy.mock.calls[0]![0] as { props?: { children?: unknown } };
-    const children = Array.isArray(vnode.props?.children) ? vnode.props.children as Array<{ type?: unknown; props?: Record<string, unknown> }> : [];
-    expect(children).toHaveLength(2);
-    expect(children[0]?.props).toMatchObject({
-      standalone: true,
-      initialTab: 'shared',
-      initialFolderId: 'fld-9',
-      initialDocId: 'doc-7',
-    });
-    const { DownloadTransferCenter } = await import('../src/components/DownloadTransferCenter.js');
-    expect(children[1]?.type).toBe(DownloadTransferCenter);
+      document.documentElement.className = '';
+      document.body.appendChild(appRoot);
+      window.history.replaceState({}, '', '/?cloudDocs=1&cloudDocsTab=shared&cloudDocsFolder=fld-9&cloudDocsDoc=doc-7');
 
-    appRoot.remove();
-    document.documentElement.className = '';
-    window.history.replaceState({}, '', '/');
-    vi.doUnmock('preact');
-    vi.doUnmock('../src/i18n/index.js');
-    vi.doUnmock('../src/styles.css');
-    vi.doUnmock('../src/app.js');
-    vi.doUnmock('../src/components/CloudDocsPanel.js');
-    vi.doUnmock('../src/components/DownloadTransferCenter.js');
-    vi.doUnmock('../src/pwa-install.js');
-    vi.resetModules();
+      await import('../src/main.js');
+      await vi.dynamicImportSettled();
+
+      expect(document.documentElement.classList.contains('cloud-docs-standalone-root')).toBe(true);
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+      const vnode = renderSpy.mock.calls[0]![0] as { props?: { children?: unknown } };
+      const children = Array.isArray(vnode.props?.children) ? vnode.props.children as Array<{ type?: unknown; props?: Record<string, unknown> }> : [];
+      expect(children).toHaveLength(3);
+      expect(children[0]?.props).toMatchObject({
+        standalone: true,
+        initialTab: 'shared',
+        initialFolderId: 'fld-9',
+        initialDocId: 'doc-7',
+      });
+      const { DownloadTransferCenter } = await import('../src/components/DownloadTransferCenter.js');
+      expect(children[1]?.type).toBe(DownloadTransferCenter);
+      const { GlobalInlineVoiceController } = await import('../src/components/GlobalInlineVoiceController.js');
+      expect(children[2]?.type).toBe(GlobalInlineVoiceController);
+    } finally {
+      try {
+        appRoot.remove();
+        document.documentElement.className = previousClassName;
+        vi.doUnmock('preact');
+        vi.doUnmock('../src/i18n/index.js');
+        vi.doUnmock('../src/styles.css');
+        vi.doUnmock('../src/app.js');
+        vi.doUnmock('../src/components/CloudDocsPanel.js');
+        vi.doUnmock('../src/components/DownloadTransferCenter.js');
+        vi.doUnmock('../src/components/GlobalInlineVoiceController.js');
+        vi.doUnmock('../src/pwa-install.js');
+        vi.resetModules();
+      } finally {
+        window.history.replaceState({}, '', '/');
+      }
+    }
   });
 
   it('publishes and subscribes Cloud Docs quotes across same-origin BroadcastChannel safely', () => {

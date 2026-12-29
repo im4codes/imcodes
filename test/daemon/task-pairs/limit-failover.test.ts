@@ -15,6 +15,7 @@ import { removeSession, upsertSession } from '../../../src/store/session-store.j
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
 import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
+import * as supervisionAutoProvision from '../../../src/daemon/supervision-auto-provision.js';
 import { TaskPairAutomation } from '../../../src/daemon/task-pairs/scheduler.js';
 import { describeLimitedProviderFamilies, listTaskPairCandidates } from '../../../src/daemon/task-pairs/pool.js';
 import { DELEGATION_LIMIT_REASONS, PROVIDER_LIMIT_EVIDENCE_KINDS } from '../../../shared/delegation-availability.js';
@@ -189,6 +190,8 @@ describe('scheduler: limit-triggered failover, needs_auditor invariant, and real
   });
 
   it('sets all_providers_limited and sends one notice naming the limited family when no replacement exists anywhere', async () => {
+    vi.spyOn(supervisionAutoProvision, 'provisionSupervisionTarget').mockResolvedValue({ ok: false, reason: 'provider_limited' } as never);
+    vi.spyOn(supervisionAutoProvision, 'createPairSubSession').mockResolvedValue({ ok: false, reason: 'provider_limited' });
     automation = new TaskPairAutomation({ now: () => now, importLegacy: () => undefined });
     taskPairService.setScheduler(automation);
 

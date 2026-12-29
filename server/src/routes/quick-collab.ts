@@ -17,7 +17,12 @@ import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-
 import { resolveEffectiveShareCoverage, listActiveSharesForUser } from '../db/tab-sharing.js';
 import { isExecutionCloneRow } from '../db/queries.js';
 import { loadUserAccess } from '../security/user-status.js';
-import { COLLAB_ERRORS, isEligibleCollabTargetSession } from '../../../shared/cross-server-collab.js';
+import { COLLAB_ERRORS } from '../../../shared/cross-server-collab.js';
+import {
+  isNavigableMainSession,
+  isSubSessionName,
+  isWorkerSessionName,
+} from '../../../shared/session-scope.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { SUBSESSION_NAME_PREFIX } from '../../../shared/task-pair.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
@@ -53,6 +58,7 @@ import {
   type QuickCollabDeliverPayload,
   type QuickCollabMirrorReplyFrame,
   type QuickCollabMirrorReplyPayload,
+  type QuickCollabOriginAttachment,
   type QuickCollabOutboundFrame,
   type QuickCollabRecentContextItem,
   type QuickCollabRosterMember,
@@ -62,6 +68,8 @@ import {
   type QuickCollabTargetKind,
   type QuickCollabThreadClosedFrame,
 } from '../../../shared/quick-collab-agents.js';
+import { COLLAB_ATTACHMENT_RELAY_LIMITS } from '../../../shared/cross-server-collab.js';
+import { FILE_TRANSFER_PATH_MAX_BYTES } from '../../../shared/transport/file-transfer.js';
 
 interface QuickCollabAgentRow {
   id: string;
@@ -87,6 +95,7 @@ interface QuickCollabMessageRow {
   turn_seq?: number | string | null;
   fan_in_deadline_at?: number | string | null;
   fan_in_flushed_at?: number | string | null;
+  covered_reply_ids?: string[] | string | null;
   claim_token?: string | null;
   claim_expires_at?: number | string | null;
   user_id: string;
@@ -99,6 +108,9 @@ interface QuickCollabMessageRow {
   target_kind: QuickCollabTargetKind;
   target_alias: string;
   body: string;
+  origin_body?: string | null;
+  origin_display_text?: string | null;
+  origin_attachments?: QuickCollabOriginAttachment[] | string | null;
   reply_text: string | null;
   status: string;
   hop_count: number;
@@ -549,7 +561,7 @@ async function resolveQuickCollabSubSessionAccess(
   const sessionKey = `${SUBSESSION_NAME_PREFIX}${sub.id}`;
   const isFull = access.accessKind === 'owner' || access.accessKind === 'server_member';
   const resolvedRootMain = resolveRootMainSession(sub.parent_session, subById);
-  const rootMainRow = resolvedRootMain && isEligibleCollabTargetSession({ name: resolvedRootMain })
+  const rootMainRow = resolvedRootMain && !isSubSessionName(resolvedRootMain) && !isWorkerSessionName(resolvedRootMain)
     ? await getMainRow(resolvedRootMain)
     : null;
 
@@ -661,7 +673,7 @@ interface AuthorizedTargetInfo {
   defaultName: string;
 }
 
-async function authorizeQuickCollabSession(
+export async function authorizeQuickCollabSession(
   db: Database,
   userId: string,
   serverId: string,
@@ -754,7 +766,7 @@ async function authorizeQuickCollabSession(
             LIMIT 1`,
           [trimmedServerId, name, SUBSESSION_NAME_PREFIX],
         );
-        const eligible = row && isEligibleCollabTargetSession({ name: row.name, role: row.role, label: row.label })
+        const eligible = row && isNavigableMainSession({ name: row.name, role: row.role })
           ? row
           : null;
         mainCache.set(name, eligible);
@@ -804,8 +816,8 @@ async function authorizeQuickCollabSession(
       LIMIT 1`,
     [trimmedServerId, trimmedKey],
   );
-  if (!main) {
-    if (options?.allowMissingHost && isFullAccess) {
+  if (!main || !isNavigableMainSession({ name: main.name, role: main.role })) {
+    if (!main && options?.allowMissingHost && isFullAccess) {
       const defaultName = buildQuickCollabDefaultName({
         serverName: access.server.name,
         serverId: access.server.id,
@@ -895,7 +907,7 @@ async function enrichQuickCollabAgents(
   const sessionByKey = new Map<string, SessionLookupRow>();
   for (const s of sessionRows) {
     if (isQuickCollabSubSessionKey(s.name)) continue;
-    if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+    if (!isNavigableMainSession({ name: s.name, role: s.role })) continue;
     sessionByKey.set(`${s.server_id}\0${s.name}`, s);
   }
 
@@ -1060,7 +1072,164 @@ async function enrichQuickCollabAgents(
 }
 
 function isWakeupBatchId(batchId: string | null | undefined): boolean {
-  return Boolean(batchId && (batchId.startsWith('fanin:') || batchId.startsWith('wakeup:')));
+  return Boolean(
+    batchId
+    && (batchId.startsWith('fanin:') || batchId.startsWith('wakeup:') || batchId.startsWith('host-relay:')),
+  );
+}
+
+function parseCoveredReplyIds(raw: QuickCollabMessageRow['covered_reply_ids']): string[] | undefined {
+  if (raw == null) return undefined;
+  const parsed = typeof raw === 'string'
+    ? (() => {
+        try {
+          return JSON.parse(raw) as unknown;
+        } catch {
+          return null;
+        }
+      })()
+    : raw;
+  if (!Array.isArray(parsed)) return undefined;
+  const ids = parsed
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return ids.length > 0 ? [...new Set(ids)] : undefined;
+}
+
+function resolveWakeupCoverage(
+  row: QuickCollabMessageRow,
+): { coveredReplyMessageIds?: string[]; coveredOutboundCorrelationIds?: string[] } {
+  const batchId = row.batch_id;
+  if (!batchId) return {};
+  if (batchId.startsWith('host-relay:')) {
+    const sourceReplyId = batchId.slice('host-relay:'.length).trim();
+    return sourceReplyId ? { coveredReplyMessageIds: [sourceReplyId] } : {};
+  }
+  if (batchId.startsWith('fanin:')) {
+    // Only trust exact reply IDs persisted inside the flushFanInBatch transaction
+    // alongside the rendered body. Legacy pre-migration rows (NULL) return {} so
+    // late/unconfirmed replies remain unseen instead of being mis-marked delivered.
+    const persistedReplyIds = parseCoveredReplyIds(row.covered_reply_ids);
+    if (!persistedReplyIds || persistedReplyIds.length === 0) return {};
+    return {
+      coveredReplyMessageIds: persistedReplyIds,
+      coveredOutboundCorrelationIds: [row.correlation_id],
+    };
+  }
+  return {};
+}
+
+function parseStoredOriginAttachments(raw: QuickCollabOriginAttachment[] | string | null | undefined): QuickCollabOriginAttachment[] | undefined {
+  if (!raw) return undefined;
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return undefined;
+  const out: QuickCollabOriginAttachment[] = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const seq = typeof obj.seq === 'number' && Number.isInteger(obj.seq) && obj.seq >= 1 ? obj.seq : 0;
+    const path = typeof obj.path === 'string' ? obj.path.trim() : '';
+    if (!seq || !path || quickCollabUtf8ByteLength(path) > FILE_TRANSFER_PATH_MAX_BYTES) continue;
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 255) : undefined;
+    const attachmentId = typeof obj.attachmentId === 'string' && obj.attachmentId.trim() ? obj.attachmentId.trim().slice(0, 128) : undefined;
+    out.push({
+      seq,
+      path,
+      ...(name ? { name } : {}),
+      ...(attachmentId ? { attachmentId } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizeOriginAttachmentsInput(
+  raw: unknown,
+): { ok: true; value: QuickCollabOriginAttachment[] | undefined } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+  if (!Array.isArray(raw)) return { ok: false, message: 'originAttachments must be an array' };
+  if (raw.length === 0) return { ok: true, value: undefined };
+  if (raw.length > COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE) {
+    return { ok: false, message: `originAttachments exceeds limit (${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE})` };
+  }
+  const out: QuickCollabOriginAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, message: 'Invalid originAttachments entry' };
+    }
+    const obj = item as Record<string, unknown>;
+    const seq = obj.seq;
+    const rawPath = obj.path;
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 1 || seq > 1000) {
+      return { ok: false, message: 'Invalid originAttachments seq' };
+    }
+    if (typeof rawPath !== 'string' || !rawPath.trim() || quickCollabUtf8ByteLength(rawPath.trim()) > FILE_TRANSFER_PATH_MAX_BYTES) {
+      return { ok: false, message: 'Invalid originAttachments path' };
+    }
+    const path = rawPath.trim();
+    if (/[\u0000-\u001f\u007f]/.test(path)) {
+      return { ok: false, message: 'Invalid control character in originAttachments path' };
+    }
+    let name: string | undefined;
+    if (obj.name !== undefined && obj.name !== null) {
+      if (typeof obj.name !== 'string' || obj.name.length > 255 || /[\u0000-\u001f\u007f]/.test(obj.name)) {
+        return { ok: false, message: 'Invalid originAttachments name' };
+      }
+      if (obj.name.trim()) name = obj.name.trim();
+    }
+    let attachmentId: string | undefined;
+    if (obj.attachmentId !== undefined && obj.attachmentId !== null) {
+      if (typeof obj.attachmentId !== 'string' || obj.attachmentId.length > 128 || /[\u0000-\u001f\u007f/\\]/.test(obj.attachmentId)) {
+        return { ok: false, message: 'Invalid originAttachments attachmentId' };
+      }
+      if (obj.attachmentId.trim()) attachmentId = obj.attachmentId.trim();
+    }
+    out.push({
+      seq,
+      path,
+      ...(name ? { name } : {}),
+      ...(attachmentId ? { attachmentId } : {}),
+    });
+  }
+  return { ok: true, value: out };
+}
+
+function normalizeBodyByServerMap(
+  raw: unknown,
+): { ok: true; map: Map<string, string> | null } | { ok: false; status: 400 | 413; error: string; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, map: null };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'bodyByServer must be an object' };
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND) {
+    return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED, message: 'Too many bodyByServer entries' };
+  }
+  const map = new Map<string, string>();
+  for (const [k, v] of entries) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const serverId = k.trim();
+    if (!serverId || serverId.length > QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS) {
+      return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid serverId in bodyByServer' };
+    }
+    if (typeof v !== 'string') {
+      return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'bodyByServer values must be strings' };
+    }
+    const trimmed = v.trim();
+    if (!trimmed) continue;
+    if (quickCollabUtf8ByteLength(trimmed) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+      return { ok: false, status: 413, error: QUICK_COLLAB_ERRORS.BODY_TOO_LARGE, message: 'Per-server message body exceeds limit' };
+    }
+    map.set(serverId, trimmed);
+  }
+  return { ok: true, map: map.size > 0 ? map : null };
 }
 
 function buildDeliverPayloadFromRow(
@@ -1072,10 +1241,13 @@ function buildDeliverPayloadFromRow(
     roster?: QuickCollabRosterMember[];
     recentContext?: QuickCollabRecentContextItem[];
     isAll?: boolean;
+    coveredReplyMessageIds?: string[];
+    coveredOutboundCorrelationIds?: string[];
   },
 ): QuickCollabDeliverPayload {
   const turnSeq = row.turn_seq !== undefined && row.turn_seq !== null ? toNum(row.turn_seq) : undefined;
   const isWakeup = isWakeupBatchId(row.batch_id);
+  const originAttachments = parseStoredOriginAttachments(row.origin_attachments);
   return {
     messageId: row.id,
     correlationId: row.correlation_id,
@@ -1097,8 +1269,15 @@ function buildDeliverPayloadFromRow(
     targetKind: row.target_kind,
     targetAlias: row.target_alias,
     body: row.body,
+    ...(originAttachments ? { originAttachments } : {}),
     ...(extras?.roster && extras.roster.length > 0 ? { roster: extras.roster } : {}),
     ...(extras?.recentContext && extras.recentContext.length > 0 ? { recentContext: extras.recentContext } : {}),
+    ...(extras?.coveredReplyMessageIds && extras.coveredReplyMessageIds.length > 0
+      ? { coveredReplyMessageIds: extras.coveredReplyMessageIds }
+      : {}),
+    ...(extras?.coveredOutboundCorrelationIds && extras.coveredOutboundCorrelationIds.length > 0
+      ? { coveredOutboundCorrelationIds: extras.coveredOutboundCorrelationIds }
+      : {}),
     hopCount: 1,
     expiresAt: toNum(row.expires_at),
     createdAt: toNum(row.created_at),
@@ -1226,19 +1405,22 @@ async function loadThreadContext(
         ts: toNum(r.mirrored_at ?? r.updated_at),
         kind: 'reply',
       });
-    } else if (r.body && r.body.trim()) {
-      recentContext.push({
-        senderAlias: r.origin_alias || r.origin_session_key,
-        text: r.body,
-        ts: toNum(r.created_at),
-        kind: 'outbound',
-      });
+    } else {
+      const hostBody = r.origin_body ?? r.body;
+      if (hostBody && hostBody.trim()) {
+        recentContext.push({
+          senderAlias: r.origin_alias || r.origin_session_key,
+          text: hostBody,
+          ts: toNum(r.created_at),
+          kind: 'outbound',
+        });
+      }
     }
   }
   return { thread, hostLabel, roster, recentContext: recentContext.slice(-QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT) };
 }
 
-async function deliverQuickCollabMessageOnPod(
+export async function deliverQuickCollabMessageOnPod(
   db: Database,
   messageId: string,
   targetServerId: string,
@@ -1294,6 +1476,10 @@ async function deliverQuickCollabMessageOnPod(
     );
     return false;
   }
+  const isSelfHostWakeup = isWakeupBatchId(row.batch_id)
+    && row.origin_server_id === row.target_server_id
+    && row.origin_session_key === row.target_session_key;
+  const coverage = isSelfHostWakeup ? resolveWakeupCoverage(row) : {};
   const frame: QuickCollabDeliverFrame = {
     type: QUICK_COLLAB_WS_MSG.DELIVER,
     message: buildDeliverPayloadFromRow(row, {
@@ -1305,6 +1491,7 @@ async function deliverQuickCollabMessageOnPod(
       roster: threadCtx.roster,
       recentContext: threadCtx.recentContext,
       isAll: options?.isAll,
+      ...coverage,
     }),
   };
   return bridge.trySendQuickCollabFrame(frame as unknown as Record<string, unknown>);
@@ -1387,6 +1574,11 @@ async function deliverQuickCollabOutboundOnPod(
   );
   if (rows.length === 0) return false;
   const first = rows[0]!;
+  const hostBody = first.origin_body ?? first.body;
+  const hostDisplayText = first.origin_display_text && first.origin_display_text.trim()
+    ? first.origin_display_text
+    : `${rows.map((r) => buildQuickCollabComposerReference(r.target_server_id, r.target_session_key, r.target_alias)).join(' ')} ${hostBody}`.trim();
+  const originAttachments = parseStoredOriginAttachments(first.origin_attachments);
   const frame: QuickCollabOutboundFrame = {
     type: QUICK_COLLAB_WS_MSG.OUTBOUND,
     payload: {
@@ -1396,8 +1588,9 @@ async function deliverQuickCollabOutboundOnPod(
       ...(first.wake_host_on_reply ? { wakeHostOnReply: true } : {}),
       originServerId: first.origin_server_id,
       originSessionKey: first.origin_session_key,
-      displayText: `${rows.map((r) => buildQuickCollabComposerReference(r.target_server_id, r.target_session_key, r.target_alias)).join(' ')} ${first.body}`.trim(),
-      body: first.body,
+      displayText: hostDisplayText,
+      body: hostBody,
+      ...(originAttachments ? { originAttachments } : {}),
       targets: rows.map((r) => ({
         messageId: r.id,
         serverId: r.target_server_id,
@@ -1414,7 +1607,7 @@ async function deliverQuickCollabOutboundOnPod(
   return bridge.trySendQuickCollabFrame(frame as unknown as Record<string, unknown>);
 }
 
-async function ensureActiveQuickCollabThread(
+export async function ensureActiveQuickCollabThread(
   db: Database,
   userId: string,
   hostServerId: string,
@@ -1465,27 +1658,30 @@ async function ensureActiveQuickCollabThread(
   return { ok: true, thread: inserted! };
 }
 
-async function dispatchWakeupRow(
-  db: Database,
-  input: {
-    userId: string;
-    correlationId: string;
-    threadId: string;
-    batchId: string;
-    turnSeq: number;
-    originServerId: string;
-    originServerName: string;
-    originSessionKey: string;
-    originAlias: string;
-    targetServerId: string;
-    targetSessionKey: string;
-    targetKind: QuickCollabTargetKind;
-    targetAlias: string;
-    body: string;
-    now: number;
-  },
+interface WakeupRowInput {
+  userId: string;
+  correlationId: string;
+  threadId: string;
+  batchId: string;
+  turnSeq: number;
+  originServerId: string;
+  originServerName: string;
+  originSessionKey: string;
+  originAlias: string;
+  targetServerId: string;
+  targetSessionKey: string;
+  targetKind: QuickCollabTargetKind;
+  targetAlias: string;
+  body: string;
+  now: number;
+}
+
+async function insertWakeupRowInTx(
+  tx: Database,
+  input: WakeupRowInput,
+  options?: { threadAlreadyLockedActive?: boolean },
 ): Promise<{ inserted: boolean; messageId: string; threadClosed?: boolean }> {
-  const txResult = await db.transaction(async (tx) => {
+  if (!options?.threadAlreadyLockedActive) {
     const thread = await tx.queryOne<{ status: string }>(
       `SELECT status
          FROM quick_collab_threads
@@ -1496,62 +1692,63 @@ async function dispatchWakeupRow(
     if (!thread || thread.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
       return { inserted: false, messageId: '', threadClosed: true };
     }
-    const dedup = await tx.queryOne<{ id: string }>(
-      `SELECT id
-         FROM quick_collab_messages
-        WHERE thread_id = $1
-          AND batch_id = $2
-          AND target_server_id = $3
-          AND target_session_key = $4
-        LIMIT 1`,
-      [input.threadId, input.batchId, input.targetServerId, input.targetSessionKey],
-    );
-    if (dedup) {
-      return { inserted: false, messageId: dedup.id };
-    }
-    const messageId = `qcm_${randomUUID()}`;
-    const expiresAt = input.now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
-    const insertedRow = await tx.queryOne<QuickCollabMessageRow>(
-      `INSERT INTO quick_collab_messages (
-         id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
-         origin_server_id, origin_server_name, origin_session_key, origin_alias,
-         target_server_id, target_session_key, target_kind, target_alias,
-         body, status, hop_count, expires_at, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
-       ON CONFLICT DO NOTHING
-       RETURNING *`,
-      [
-        messageId,
-        input.correlationId,
-        input.threadId,
-        input.batchId,
-        input.turnSeq,
-        input.userId,
-        input.originServerId,
-        input.originServerName,
-        input.originSessionKey,
-        input.originAlias,
-        input.targetServerId,
-        input.targetSessionKey,
-        input.targetKind,
-        input.targetAlias,
-        clampUtf8Chars(input.body, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
-        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-        expiresAt,
-        input.now,
-      ],
-    );
-    if (!insertedRow) {
-      return { inserted: false, messageId: '' };
-    }
-    return { inserted: true, messageId: insertedRow.id };
-  });
-
-  if (!txResult.inserted || !txResult.messageId) {
-    return txResult;
   }
+  const dedup = await tx.queryOne<{ id: string }>(
+    `SELECT id
+       FROM quick_collab_messages
+      WHERE thread_id = $1
+        AND batch_id = $2
+        AND target_server_id = $3
+        AND target_session_key = $4
+      LIMIT 1`,
+    [input.threadId, input.batchId, input.targetServerId, input.targetSessionKey],
+  );
+  if (dedup) {
+    return { inserted: false, messageId: dedup.id };
+  }
+  const messageId = `qcm_${randomUUID()}`;
+  const expiresAt = input.now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
+  const insertedRow = await tx.queryOne<QuickCollabMessageRow>(
+    `INSERT INTO quick_collab_messages (
+       id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
+       origin_server_id, origin_server_name, origin_session_key, origin_alias,
+       target_server_id, target_session_key, target_kind, target_alias,
+       body, status, hop_count, expires_at, created_at, updated_at
+     ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
+     ON CONFLICT DO NOTHING
+     RETURNING *`,
+    [
+      messageId,
+      input.correlationId,
+      input.threadId,
+      input.batchId,
+      input.turnSeq,
+      input.userId,
+      input.originServerId,
+      input.originServerName,
+      input.originSessionKey,
+      input.originAlias,
+      input.targetServerId,
+      input.targetSessionKey,
+      input.targetKind,
+      input.targetAlias,
+      clampUtf8Chars(input.body, QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+      QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+      expiresAt,
+      input.now,
+    ],
+  );
+  if (!insertedRow) {
+    return { inserted: false, messageId: '' };
+  }
+  return { inserted: true, messageId: insertedRow.id };
+}
 
-  const localSent = await deliverQuickCollabMessageOnPod(db, txResult.messageId, input.targetServerId, input.now);
+async function notifyDispatchedWakeupRow(
+  db: Database,
+  input: { messageId: string; targetServerId: string; correlationId: string; threadId: string; now: number },
+): Promise<void> {
+  const localSent = await deliverQuickCollabMessageOnPod(db, input.messageId, input.targetServerId, input.now);
   if (!localSent) {
     const targetServer = await db.queryOne<CollabServerRecord>(
       `SELECT id, node_id, user_id, name, node_role, revoked_at, status, last_heartbeat_at
@@ -1563,14 +1760,131 @@ async function dispatchWakeupRow(
     if (targetServer && await resolveServerOnline(targetServer, input.now)) {
       await runtimeDeps.publishNotify(db, {
         kind: QUICK_COLLAB_NOTIFY_KINDS.DELIVER,
-        messageId: txResult.messageId,
+        messageId: input.messageId,
         serverId: input.targetServerId,
         correlationId: input.correlationId,
         threadId: input.threadId,
       }).catch(() => false);
     }
   }
-  return txResult;
+}
+
+export function formatQuickCollabFanInBody(
+  rows: ReadonlyArray<Pick<QuickCollabMessageRow, 'target_alias' | 'reply_text'>>,
+  reason: 'complete' | 'timeout',
+  originalMessage?: string | null,
+): { body: string; singleOriginAlias?: string } {
+  const maxTotal = QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS;
+  const clampExact = (text: string, maxChars: number): string => {
+    if (maxChars <= 0) return '';
+    const cps = [...text];
+    if (cps.length <= maxChars) return text;
+    return maxChars === 1 ? '…' : `${cps.slice(0, maxChars - 1).join('')}…`;
+  };
+  const replied = rows.filter((r) => r.reply_text && r.reply_text.trim().length > 0);
+  const pending = rows.filter((r) => !r.reply_text || r.reply_text.trim().length === 0);
+  const trimmedOrig = (originalMessage ?? '').trim();
+
+  // Single-target batch: preserve speaker attribution in originAlias.
+  // When originalMessage is omitted, preserve full MAX_REPLY_CHARS reply body for backwards compatibility.
+  if (rows.length === 1 && replied.length === 1) {
+    const only = replied[0]!;
+    const replyText = only.reply_text!.trim();
+    if (!trimmedOrig) {
+      return {
+        body: clampExact(replyText, maxTotal),
+        singleOriginAlias: only.target_alias,
+      };
+    }
+    const origPrefix = `Original message to @${only.target_alias}: `;
+    const replyPrefix = `\nReply from @${only.target_alias}: `;
+    const fixedLen = [...origPrefix].length + [...replyPrefix].length;
+    const avail = Math.max(0, maxTotal - fixedLen);
+    const origLen = [...trimmedOrig].length;
+    const replyLen = [...replyText].length;
+    let origAlloc = origLen;
+    let replyAlloc = replyLen;
+    if (origLen + replyLen > avail) {
+      // Reserve at least 70% of remaining budget for the reply (or all of it if shorter),
+      // giving unused slack back to the original prompt.
+      const minReplyShare = Math.min(replyLen, Math.ceil(avail * 0.7));
+      const maxOrigShare = Math.max(0, avail - minReplyShare);
+      origAlloc = Math.min(origLen, maxOrigShare);
+      replyAlloc = Math.min(replyLen, avail - origAlloc);
+    }
+    const combined = `${origPrefix}${clampExact(trimmedOrig, origAlloc)}${replyPrefix}${clampExact(replyText, replyAlloc)}`;
+    return {
+      body: [...combined].length > maxTotal ? clampExact(combined, maxTotal) : combined,
+      singleOriginAlias: only.target_alias,
+    };
+  }
+
+  const targetList = rows.map((r) => `@${r.target_alias}`).join(', ');
+  const origPrefix = trimmedOrig ? `Original message to ${targetList}: ` : '';
+  const header = `${trimmedOrig ? '\n' : ''}${
+    reason === 'timeout'
+      ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
+      : `Fan-in summary (all ${replied.length} replied):`
+  }`;
+  const rawFooter = pending.length > 0
+    ? `\n- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`
+    : '';
+  const prefixes = replied.map((r) => `\n- @${r.target_alias}: `);
+  const origPrefixLen = [...origPrefix].length;
+  const headerLen = [...header].length;
+  const prefixTotalLen = prefixes.reduce((sum, p) => sum + [...p].length, 0);
+  const rawFooterLen = [...rawFooter].length;
+  // Reserve full header, original prefix, and all replied member prefixes first so no replied member is dropped.
+  const maxFooterLen = Math.max(0, maxTotal - origPrefixLen - headerLen - prefixTotalLen - replied.length);
+  const footer = rawFooterLen > maxFooterLen ? clampExact(rawFooter, maxFooterLen) : rawFooter;
+  const fixedLen = origPrefixLen + headerLen + prefixTotalLen + [...footer].length;
+
+  const trimmedReplies = replied.map((r) => r.reply_text!.trim());
+  const replyLens = trimmedReplies.map((t) => [...t].length);
+  const totalAvail = Math.max(0, maxTotal - fixedLen);
+  const origLen = [...trimmedOrig].length;
+  const totalReplyLen = replyLens.reduce((sum, l) => sum + l, 0);
+  let origAlloc = 0;
+  let remaining = totalAvail;
+  if (trimmedOrig) {
+    if (origLen + totalReplyLen <= totalAvail) {
+      origAlloc = origLen;
+    } else {
+      const capWhileCompeting = Math.min(1_000, Math.floor(totalAvail * 0.25));
+      origAlloc = Math.min(origLen, Math.max(0, Math.min(capWhileCompeting, totalAvail - replied.length)));
+    }
+    remaining = Math.max(0, totalAvail - origAlloc);
+  }
+
+  const allocations = new Array<number>(replied.length).fill(0);
+  // Water-fill remaining budget across replied members (short replies keep full text; long ones share equally).
+  const order = replyLens.map((len, idx) => ({ len, idx })).sort((a, b) => a.len - b.len);
+  for (let i = 0; i < order.length; i += 1) {
+    const slotsLeft = order.length - i;
+    const share = Math.floor(remaining / slotsLeft);
+    const { len, idx } = order[i]!;
+    const take = Math.min(len, share);
+    allocations[idx] = take;
+    remaining -= take;
+  }
+  // If replies left unused space and the original message was clipped, give the leftover back.
+  if (trimmedOrig && remaining > 0 && origAlloc < origLen) {
+    const extra = Math.min(origLen - origAlloc, remaining);
+    origAlloc += extra;
+  }
+
+  const lines: string[] = [];
+  if (trimmedOrig) {
+    lines.push(`${origPrefix}${clampExact(trimmedOrig, origAlloc)}`);
+  }
+  lines.push(header);
+  for (let i = 0; i < replied.length; i += 1) {
+    lines.push(`${prefixes[i]!}${clampExact(trimmedReplies[i]!, allocations[i]!)}`);
+  }
+  const combined = `${lines.join('')}${footer}`;
+  return {
+    body: [...combined].length > maxTotal ? clampExact(combined, maxTotal) : combined,
+  };
 }
 
 async function flushFanInBatch(
@@ -1651,15 +1965,8 @@ async function flushFanInBatch(
 
     const first = rows[0]!;
     const maxTurn = rows.reduce((m, r) => Math.max(m, toNum(r.turn_seq) || 1), 1);
-    const summaryLines = [
-      reason === 'timeout'
-        ? `Fan-in summary (${replied.length}/${rows.length} replied before timeout):`
-        : `Fan-in summary (all ${replied.length} replied):`,
-      ...replied.map((r) => `- @${r.target_alias}: ${clampUtf8Chars(r.reply_text!.trim(), 1_200)}`),
-    ];
-    if (pending.length > 0) {
-      summaryLines.push(`- Pending/no reply: ${pending.map((r) => `@${r.target_alias}`).join(', ')}`);
-    }
+    const formatted = formatQuickCollabFanInBody(rows, reason, first.origin_body ?? first.body);
+    const coveredReplyIds = [...new Set(replied.map((r) => r.id).filter(Boolean))];
 
     const messageId = `qcm_${randomUUID()}`;
     const expiresAt = now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
@@ -1668,8 +1975,8 @@ async function flushFanInBatch(
          id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq, user_id,
          origin_server_id, origin_server_name, origin_session_key, origin_alias,
          target_server_id, target_session_key, target_kind, target_alias,
-         body, status, hop_count, expires_at, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17, $18, $18)
+         body, covered_reply_ids, status, hop_count, expires_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, FALSE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, 1, $18, $19, $19)
        ON CONFLICT DO NOTHING
        RETURNING *`,
       [
@@ -1682,14 +1989,15 @@ async function flushFanInBatch(
         thread.host_server_id,
         first.origin_server_name || thread.host_server_id,
         thread.host_session_key,
-        'group-fan-in',
+        formatted.singleOriginAlias ?? 'group-fan-in',
         thread.host_server_id,
         thread.host_session_key,
         isQuickCollabSubSessionKey(thread.host_session_key)
           ? QUICK_COLLAB_TARGET_KINDS.SUB
           : QUICK_COLLAB_TARGET_KINDS.MAIN,
         first.origin_alias || thread.host_session_key,
-        clampUtf8Chars(summaryLines.join('\n'), QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS),
+        formatted.body,
+        JSON.stringify(coveredReplyIds),
         QUICK_COLLAB_MESSAGE_STATUS.PENDING,
         expiresAt,
         now,
@@ -1875,6 +2183,25 @@ async function closeQuickCollabThread(
   return row;
 }
 
+type QuickCollabVoteNotifyHandler = (db: Database, voteId: string, serverId: string) => Promise<void>;
+let voteNotifyHandler: QuickCollabVoteNotifyHandler | null = null;
+
+export function setQuickCollabVoteNotifyHandler(handler: QuickCollabVoteNotifyHandler | null): void {
+  voteNotifyHandler = handler;
+}
+
+export function getQuickCollabRuntimeDeps(): QuickCollabRuntimeDeps {
+  return runtimeDeps;
+}
+
+export async function __deliverQuickCollabOutboundOnPodForTests(
+  db: Database,
+  correlationId: string,
+  originServerId: string,
+): Promise<boolean> {
+  return deliverQuickCollabOutboundOnPod(db, correlationId, originServerId);
+}
+
 setDefaultQuickCollabNotifyHandler(async (db, payload) => {
   try {
     if (payload.kind === QUICK_COLLAB_NOTIFY_KINDS.DELIVER) {
@@ -1903,6 +2230,8 @@ setDefaultQuickCollabNotifyHandler(async (db, payload) => {
         closedReason: payload.closedReason ?? null,
         closedAt: payload.ts,
       });
+    } else if (payload.kind === QUICK_COLLAB_NOTIFY_KINDS.VOTE_UPDATED && payload.voteId) {
+      await voteNotifyHandler?.(db, payload.voteId, payload.serverId);
     }
   } catch (err) {
     logger.warn({ err, payload }, 'Quick-collab cross-pod notify handler failed');
@@ -1995,7 +2324,7 @@ async function buildCandidatesForWindow(
     const serverCandidates: QuickCollabCandidateSession[] = [];
 
     for (const s of sessions) {
-      if (!isEligibleCollabTargetSession({ name: s.name, role: s.role, label: s.label })) continue;
+      if (!isNavigableMainSession({ name: s.name, role: s.role })) continue;
       sessionByName.set(s.name, s);
       const ok = isFull
         ? true
@@ -2347,31 +2676,65 @@ quickCollabRoutes.delete('/agents/:id', requireAuth(), async (c) => {
 });
 
 // 6. Multi-target quick-collab send (supports @all broadcast with bounded concurrency, threads & fan-in).
-async function executeQuickCollabSendBatch(
+export async function executeQuickCollabSendBatch(
   db: Database,
   input: {
     userId: string;
     hostServerId: string;
     hostSessionKey: string;
     messageBody: string;
+    bodyByServer?: unknown;
+    originAttachments?: QuickCollabOriginAttachment[];
     rawDisplayText?: string;
     rawTargets?: unknown[];
     all?: boolean;
     wakeHostOnReply?: boolean;
     requestedThreadId?: string;
     now: number;
+    /** Optional hook invoked inside Phase A's transaction after the thread is locked active and targets are resolved. */
+    beforeInsertMessages?: (
+      tx: Database,
+      args: {
+        threadId: string;
+        targets: Array<{ serverId: string; sessionKey: string; alias: string }>;
+      },
+    ) => Promise<void>;
   },
 ): Promise<
   | { ok: true; response: QuickCollabSendResponse }
   | { ok: false; status: 400 | 403 | 404 | 409 | 413; error: string; message?: string; target?: { serverId: string; sessionKey: string } }
 > {
-  const { userId, hostServerId, hostSessionKey, messageBody, rawDisplayText, rawTargets, all, wakeHostOnReply, requestedThreadId, now } = input;
+  const {
+    userId,
+    hostServerId,
+    hostSessionKey,
+    messageBody,
+    bodyByServer,
+    originAttachments,
+    rawDisplayText,
+    rawTargets,
+    all,
+    wakeHostOnReply,
+    requestedThreadId,
+    now,
+    beforeInsertMessages,
+  } = input;
   if (!messageBody) {
     return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Message body is required' };
   }
   if (quickCollabUtf8ByteLength(messageBody) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
     return { ok: false, status: 413, error: QUICK_COLLAB_ERRORS.BODY_TOO_LARGE };
   }
+  const normalizedBodyByServer = normalizeBodyByServerMap(bodyByServer);
+  if (!normalizedBodyByServer.ok) {
+    return {
+      ok: false,
+      status: normalizedBodyByServer.status,
+      error: normalizedBodyByServer.error,
+      message: normalizedBodyByServer.message,
+    };
+  }
+  const bodyByServerMap = normalizedBodyByServer.map;
   const hostAuth = await authorizeQuickCollabSession(db, userId, hostServerId, hostSessionKey, now, {
     allowMissingHost: true,
   });
@@ -2395,7 +2758,8 @@ async function executeQuickCollabSendBatch(
   const seenTargets = new Set<string>();
   const resolvedTargets: Array<{ info: AuthorizedTargetInfo; alias: string }> = [];
 
-  if (all) {
+  const hasBoundAllSnapshot = all && Array.isArray(rawTargets) && rawTargets.length > 0;
+  if (all && !hasBoundAllSnapshot) {
     const agentRows = await db.query<QuickCollabAgentRow>(
       `SELECT *
          FROM quick_collab_agents
@@ -2459,6 +2823,27 @@ async function executeQuickCollabSendBatch(
     }
   }
 
+  // Guard against roster drift during attachment upload on @all broadcasts:
+  // every remote target must have a corresponding entry in bodyByServer so a
+  // newly added member can never receive a foreign host local path.
+  if (all && bodyByServerMap) {
+    const missingServer = resolvedTargets.find(
+      (t) => t.info.access.server.id !== hostServerId && !bodyByServerMap.has(t.info.access.server.id),
+    );
+    if (missingServer) {
+      return {
+        ok: false,
+        status: 409,
+        error: QUICK_COLLAB_ERRORS.INVALID_REQUEST,
+        message: 'Quick-collab roster changed during attachment upload; please retry',
+      };
+    }
+  }
+
+  const canonicalDisplayText = rawDisplayText && rawDisplayText.includes('@(')
+    ? rawDisplayText
+    : `${resolvedTargets.map((t) => buildQuickCollabComposerReference(t.info.access.server.id, t.info.sessionKey, t.alias)).join(' ')} ${messageBody}`.trim();
+
   const correlationId = `qcc_${randomUUID()}`;
   const shouldFanIn = Boolean(wakeHostOnReply);
   const batchId = shouldFanIn ? `qcb_${randomUUID()}` : undefined;
@@ -2483,17 +2868,29 @@ async function executeQuickCollabSendBatch(
     if (!lockedThread || lockedThread.status !== QUICK_COLLAB_THREAD_STATUS.ACTIVE) {
       return null;
     }
+    if (beforeInsertMessages) {
+      await beforeInsertMessages(tx, {
+        threadId: thread.thread_id,
+        targets: resolvedTargets.map(({ info, alias }) => ({
+          serverId: info.access.server.id,
+          sessionKey: info.sessionKey,
+          alias,
+        })),
+      });
+    }
     const rows: Array<{ messageId: string; info: AuthorizedTargetInfo; alias: string }> = [];
     for (const { info, alias } of resolvedTargets) {
       const messageId = `qcm_${randomUUID()}`;
+      const targetBody = bodyByServerMap?.get(info.access.server.id) ?? messageBody;
       const inserted = await tx.queryOne<QuickCollabMessageRow>(
         `INSERT INTO quick_collab_messages (
            id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
            fan_in_deadline_at, user_id,
            origin_server_id, origin_server_name, origin_session_key, origin_alias,
            target_server_id, target_session_key, target_kind, target_alias,
-           body, status, hop_count, expires_at, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19)
+           body, status, hop_count, expires_at, created_at, updated_at,
+           origin_body, origin_display_text, origin_attachments
+         ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19, $20, $21, $22)
          RETURNING *`,
         [
           messageId,
@@ -2511,10 +2908,13 @@ async function executeQuickCollabSendBatch(
           info.sessionKey,
           info.kind,
           alias,
-          messageBody,
+          targetBody,
           QUICK_COLLAB_MESSAGE_STATUS.PENDING,
           expiresAt,
           now,
+          messageBody,
+          canonicalDisplayText,
+          originAttachments && originAttachments.length > 0 ? JSON.stringify(originAttachments) : null,
         ],
       );
       if (inserted) {
@@ -2579,9 +2979,6 @@ async function executeQuickCollabSendBatch(
     };
   });
 
-  const canonicalDisplayText = rawDisplayText && rawDisplayText.includes('@(')
-    ? rawDisplayText
-    : `${resolvedTargets.map((t) => buildQuickCollabComposerReference(t.info.access.server.id, t.info.sessionKey, t.alias)).join(' ')} ${messageBody}`.trim();
   const outboundFrame: QuickCollabOutboundFrame = {
     type: QUICK_COLLAB_WS_MSG.OUTBOUND,
     payload: {
@@ -2594,6 +2991,7 @@ async function executeQuickCollabSendBatch(
       originSessionKey: hostSessionKey,
       displayText: canonicalDisplayText,
       body: messageBody,
+      ...(originAttachments && originAttachments.length > 0 ? { originAttachments } : {}),
       targets: outboundTargets,
       createdAt: now,
     },
@@ -2637,15 +3035,21 @@ quickCollabRoutes.post('/send', requireAuth(), async (c) => {
     ? body.displayText.trim()
     : undefined;
   const all = body.all === true;
-  const wakeHostOnReply = body.wakeHostOnReply === true;
+  const wakeHostOnReply = body.wakeHostOnReply !== false;
   const requestedThreadId = typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined;
   const rawTargets = Array.isArray(body.targets) ? body.targets : undefined;
+  const normalizedOriginAttachments = normalizeOriginAttachmentsInput(body.originAttachments);
+  if (!normalizedOriginAttachments.ok) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: normalizedOriginAttachments.message }, 400);
+  }
 
   const outcome = await executeQuickCollabSendBatch(c.env.DB, {
     userId,
     hostServerId,
     hostSessionKey,
     messageBody,
+    bodyByServer: body.bodyByServer,
+    originAttachments: normalizedOriginAttachments.value,
     rawDisplayText,
     rawTargets,
     all,
@@ -2877,7 +3281,11 @@ quickCollabRoutes.get('/pending', async (c) => {
         );
         continue;
       }
-      messages.push(buildDeliverPayloadFromRow(row));
+      const isSelfHostWakeup = isWakeupBatchId(row.batch_id)
+        && row.origin_server_id === row.target_server_id
+        && row.origin_session_key === row.target_session_key;
+      const coverage = isSelfHostWakeup ? resolveWakeupCoverage(row) : {};
+      messages.push(buildDeliverPayloadFromRow(row, coverage));
     }
     if (hasMore && pageRows.length > 0) {
       const last = pageRows[pageRows.length - 1]!;
@@ -3266,41 +3674,186 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
   if (toNum(existing.expires_at) <= now) {
     return c.json({ error: QUICK_COLLAB_ERRORS.MIRROR_EXPIRED }, 410);
   }
-  const updated = await c.env.DB.queryOne<QuickCollabMessageRow>(
-    `UPDATE quick_collab_messages
-        SET status = $1,
-            reply_text = $2,
-            mirrored_at = $3,
-            claim_token = NULL,
-            claim_expires_at = NULL,
-            updated_at = $3
-      WHERE id = $4
-        AND target_server_id = $5
-        AND status IN ($6, $7)
-        AND mirrored_at IS NULL
-        AND hop_count = 1
-      RETURNING *`,
-    [
-      QUICK_COLLAB_MESSAGE_STATUS.MIRRORED,
-      replyText,
-      now,
-      existing.id,
-      authResult.auth.serverId,
-      QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-      QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
-    ],
-  );
-  if (!updated) {
+  // Load thread context + sender server name before entering the atomic reply+wakeup transaction;
+  // thread.status is re-read authoritatively under FOR UPDATE inside the transaction.
+  const preloadedThreadCtx = await loadThreadContext(c.env.DB, existing, now);
+  const fromServer = preloadedThreadCtx.thread
+    ? await c.env.DB.queryOne<{ name: string }>(
+        'SELECT name FROM servers WHERE id = $1 LIMIT 1',
+        [existing.target_server_id],
+      )
+    : null;
+  const fromServerName = fromServer?.name ?? existing.target_server_id;
+
+  // Lock the thread row (matching flushFanInBatch lock order) and commit BOTH the reply
+  // transition AND all required wakeup / host-relay rows inside ONE atomic transaction.
+  // If persisting any wakeup / host-relay row fails, the source reply rolls back so retry
+  // succeeds and creates exactly one delivery row (zero lost replies between transactions).
+  const txOutcome = await c.env.DB.transaction(async (tx) => {
+    let lockedThreadStatus: string | null = preloadedThreadCtx.thread?.status ?? null;
+    if (existing.thread_id) {
+      const locked = await tx.queryOne<{ status: string }>(
+        `SELECT status
+           FROM quick_collab_threads
+          WHERE thread_id = $1
+          FOR UPDATE`,
+        [existing.thread_id],
+      );
+      lockedThreadStatus = locked?.status ?? null;
+    }
+    const updatedRow = await tx.queryOne<QuickCollabMessageRow>(
+      `UPDATE quick_collab_messages
+          SET status = $1,
+              reply_text = $2,
+              mirrored_at = $3,
+              claim_token = NULL,
+              claim_expires_at = NULL,
+              updated_at = $3
+        WHERE id = $4
+          AND target_server_id = $5
+          AND status IN ($6, $7)
+          AND mirrored_at IS NULL
+          AND hop_count = 1
+        RETURNING *`,
+      [
+        QUICK_COLLAB_MESSAGE_STATUS.MIRRORED,
+        replyText,
+        now,
+        existing.id,
+        authResult.auth.serverId,
+        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+        QUICK_COLLAB_MESSAGE_STATUS.DELIVERED,
+      ],
+    );
+    if (!updatedRow) {
+      return null;
+    }
+
+    const threadClosedInTx = lockedThreadStatus === QUICK_COLLAB_THREAD_STATUS.CLOSED;
+    const isLateAfterFanInFlush = Boolean(
+      updatedRow.wake_host_on_reply && updatedRow.batch_id && updatedRow.fan_in_flushed_at != null,
+    );
+    const hasPendingFanIn = Boolean(
+      updatedRow.wake_host_on_reply && updatedRow.batch_id && !isLateAfterFanInFlush,
+    );
+    const wokeTargetsInTx: string[] = [];
+    const wakeupDispatches: Array<{ messageId: string; targetServerId: string; correlationId: string; threadId: string }> = [];
+
+    if (!threadClosedInTx && lockedThreadStatus === QUICK_COLLAB_THREAD_STATUS.ACTIVE && preloadedThreadCtx.thread) {
+      const isFromHost = updatedRow.target_server_id === preloadedThreadCtx.thread.host_server_id
+        && updatedRow.target_session_key === preloadedThreadCtx.thread.host_session_key;
+      const isPeerRelayRow = Boolean(updatedRow.batch_id && updatedRow.batch_id.startsWith('wakeup:'));
+      const hostKey = `${preloadedThreadCtx.thread.host_server_id}\0${preloadedThreadCtx.thread.host_session_key}`;
+
+      const excludeKeys = new Set<string>([`${updatedRow.target_server_id}\0${updatedRow.target_session_key}`]);
+      if (hasPendingFanIn) {
+        // Avoid double-waking the host when this message is included in an active fan-in batch.
+        excludeKeys.add(hostKey);
+      }
+      const mentioned = parseQuickCollabWakeupMentions(replyText, preloadedThreadCtx.roster, excludeKeys);
+      const hostMentioned = mentioned.some((m) => `${m.serverId}\0${m.sessionKey}` === hostKey);
+      const shouldHostRelay = !isFromHost && !hasPendingFanIn && !hostMentioned && (isPeerRelayRow || isLateAfterFanInFlush);
+      const nextTurnSeq = (toNum(updatedRow.turn_seq) || 1) + 1;
+
+      if (mentioned.length > 0) {
+        const wakeupBatchId = `wakeup:${updatedRow.id}`;
+        for (const member of mentioned) {
+          // Anchor ALL thread relay rows' origin to thread.host_* so every peer reply
+          // mirrors directly onto the host window timeline (live, /pending, and session_history),
+          // while preserving speaker attribution in originServerName/originAlias.
+          const res = await insertWakeupRowInTx(
+            tx,
+            {
+              userId: preloadedThreadCtx.thread.user_id,
+              correlationId: updatedRow.correlation_id,
+              threadId: preloadedThreadCtx.thread.thread_id,
+              batchId: wakeupBatchId,
+              turnSeq: nextTurnSeq,
+              originServerId: preloadedThreadCtx.thread.host_server_id,
+              originServerName: fromServerName,
+              originSessionKey: preloadedThreadCtx.thread.host_session_key,
+              originAlias: updatedRow.target_alias,
+              targetServerId: member.serverId,
+              targetSessionKey: member.sessionKey,
+              targetKind: member.kind,
+              targetAlias: member.alias,
+              body: replyText,
+              now,
+            },
+            { threadAlreadyLockedActive: true },
+          );
+          if (res.inserted && res.messageId) {
+            wokeTargetsInTx.push(member.alias);
+            wakeupDispatches.push({
+              messageId: res.messageId,
+              targetServerId: member.serverId,
+              correlationId: updatedRow.correlation_id,
+              threadId: preloadedThreadCtx.thread.thread_id,
+            });
+          }
+        }
+      }
+
+      if (shouldHostRelay) {
+        const speakerLabel = fromServerName && fromServerName !== updatedRow.target_alias
+          ? `@${updatedRow.target_alias} (${fromServerName})`
+          : `@${updatedRow.target_alias}`;
+        const hostRelayBody = clampUtf8Chars(
+          `Relay from ${speakerLabel}:\n${replyText}`,
+          QUICK_COLLAB_LIMITS.MAX_REPLY_CHARS,
+        );
+        const hostRelayRes = await insertWakeupRowInTx(
+          tx,
+          {
+            userId: preloadedThreadCtx.thread.user_id,
+            correlationId: updatedRow.correlation_id,
+            threadId: preloadedThreadCtx.thread.thread_id,
+            batchId: `host-relay:${updatedRow.id}`,
+            turnSeq: nextTurnSeq,
+            originServerId: preloadedThreadCtx.thread.host_server_id,
+            originServerName: fromServerName,
+            originSessionKey: preloadedThreadCtx.thread.host_session_key,
+            originAlias: updatedRow.target_alias,
+            targetServerId: preloadedThreadCtx.thread.host_server_id,
+            targetSessionKey: preloadedThreadCtx.thread.host_session_key,
+            targetKind: isQuickCollabSubSessionKey(preloadedThreadCtx.thread.host_session_key)
+              ? QUICK_COLLAB_TARGET_KINDS.SUB
+              : QUICK_COLLAB_TARGET_KINDS.MAIN,
+            targetAlias: preloadedThreadCtx.hostLabel,
+            body: hostRelayBody,
+            now,
+          },
+          { threadAlreadyLockedActive: true },
+        );
+        if (hostRelayRes.inserted && hostRelayRes.messageId) {
+          wokeTargetsInTx.push(preloadedThreadCtx.hostLabel);
+          wakeupDispatches.push({
+            messageId: hostRelayRes.messageId,
+            targetServerId: preloadedThreadCtx.thread.host_server_id,
+            correlationId: updatedRow.correlation_id,
+            threadId: preloadedThreadCtx.thread.thread_id,
+          });
+        }
+      }
+    }
+
+    return {
+      updated: updatedRow,
+      threadClosed: threadClosedInTx,
+      hasPendingFanIn,
+      wokeTargets: wokeTargetsInTx,
+      wakeupDispatches,
+    };
+  });
+
+  if (!txOutcome) {
     return c.json({ error: QUICK_COLLAB_ERRORS.MIRROR_ALREADY_USED }, 409);
   }
 
-  const threadCtx = await loadThreadContext(c.env.DB, updated, now);
-  const threadClosed = threadCtx.thread?.status === QUICK_COLLAB_THREAD_STATUS.CLOSED;
-  const wokeTargets: string[] = [];
+  const { updated, threadClosed, hasPendingFanIn, wokeTargets, wakeupDispatches } = txOutcome;
 
-  if (!threadClosed && threadCtx.thread) {
-    let fanInTriggered = false;
-    if (updated.wake_host_on_reply && updated.batch_id) {
+  if (!threadClosed && preloadedThreadCtx.thread) {
+    if (hasPendingFanIn && updated.batch_id) {
       const pendingBatch = await c.env.DB.queryOne<{ cnt: number | string }>(
         `SELECT COUNT(*) AS cnt
            FROM quick_collab_messages
@@ -3312,59 +3865,24 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
         [updated.batch_id, QUICK_COLLAB_MESSAGE_STATUS.PENDING, QUICK_COLLAB_MESSAGE_STATUS.DELIVERED, now],
       );
       if (toNum(pendingBatch?.cnt) === 0) {
-        fanInTriggered = await flushFanInBatch(c.env.DB, updated.batch_id, 'complete');
+        const fanInTriggered = await flushFanInBatch(c.env.DB, updated.batch_id, 'complete');
         if (fanInTriggered) {
-          wokeTargets.push(threadCtx.hostLabel);
+          wokeTargets.push(preloadedThreadCtx.hostLabel);
         }
       } else {
         armFanInTimer(c.env.DB, {
           batchId: updated.batch_id,
-          threadId: threadCtx.thread.thread_id,
-          userId: threadCtx.thread.user_id,
-          originServerId: threadCtx.thread.host_server_id,
-          originSessionKey: threadCtx.thread.host_session_key,
+          threadId: preloadedThreadCtx.thread.thread_id,
+          userId: preloadedThreadCtx.thread.user_id,
+          originServerId: preloadedThreadCtx.thread.host_server_id,
+          originSessionKey: preloadedThreadCtx.thread.host_session_key,
         });
       }
     }
 
-    // Explicit @-mention wakeup (host or group peer; zero arbitrary hop cap; self & @all ignored).
-    const excludeKeys = new Set<string>([`${updated.target_server_id}\0${updated.target_session_key}`]);
-    if (updated.wake_host_on_reply && updated.batch_id) {
-      // Avoid double-waking the host when this message is part of an active fan-in batch.
-      excludeKeys.add(`${threadCtx.thread.host_server_id}\0${threadCtx.thread.host_session_key}`);
-    }
-    const mentioned = parseQuickCollabWakeupMentions(replyText, threadCtx.roster, excludeKeys);
-    if (mentioned.length > 0) {
-      const fromServer = await c.env.DB.queryOne<{ name: string }>(
-        'SELECT name FROM servers WHERE id = $1 LIMIT 1',
-        [updated.target_server_id],
-      );
-      const nextTurnSeq = (toNum(updated.turn_seq) || 1) + 1;
-      const wakeupBatchId = `wakeup:${updated.id}`;
-      await runWithConcurrency(mentioned, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async (member) => {
-        // Anchor ALL thread relay rows' origin to thread.host_* so every peer reply
-        // mirrors directly onto the host window timeline (live, /pending, and session_history),
-        // while preserving speaker attribution in originServerName/originAlias.
-        const res = await dispatchWakeupRow(c.env.DB, {
-          userId: threadCtx.thread!.user_id,
-          correlationId: updated.correlation_id,
-          threadId: threadCtx.thread!.thread_id,
-          batchId: wakeupBatchId,
-          turnSeq: nextTurnSeq,
-          originServerId: threadCtx.thread!.host_server_id,
-          originServerName: fromServer?.name ?? updated.target_server_id,
-          originSessionKey: threadCtx.thread!.host_session_key,
-          originAlias: updated.target_alias,
-          targetServerId: member.serverId,
-          targetSessionKey: member.sessionKey,
-          targetKind: member.kind,
-          targetAlias: member.alias,
-          body: replyText,
-          now,
-        });
-        if (res.inserted) {
-          wokeTargets.push(member.alias);
-        }
+    if (wakeupDispatches.length > 0) {
+      await runWithConcurrency(wakeupDispatches, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async (dispatch) => {
+        await notifyDispatchedWakeupRow(c.env.DB, { ...dispatch, now });
       });
     }
   }
@@ -3403,7 +3921,7 @@ quickCollabRoutes.post('/mirror-reply', async (c) => {
 });
 
 // 10. Daemon-authenticated MCP helpers: auto pull/kick (拉人/踢人) strictly scoped to caller's own window.
-async function resolveMcpQuickCollabCaller(
+export async function resolveMcpQuickCollabCaller(
   c: { env: Env; req: { header: (name: string) => string | undefined }; json: (body: unknown, status?: number) => Response },
   requestedHostSessionKey: string,
 ): Promise<
@@ -3660,7 +4178,7 @@ quickCollabRoutes.post('/mcp/send', async (c) => {
   }
 
   const all = body.all === true;
-  const wakeHostOnReply = body.wakeHostOnReply === true;
+  const wakeHostOnReply = body.wakeHostOnReply !== false;
   const messageBody = typeof body.message === 'string' ? body.message.trim() : '';
   const targetSessionKey = typeof body.targetSessionKey === 'string' ? body.targetSessionKey.trim() : '';
   const targetServerId = typeof body.targetServerId === 'string' && body.targetServerId.trim()
@@ -3675,15 +4193,24 @@ quickCollabRoutes.post('/mcp/send', async (c) => {
     return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'targetSessionKey is required unless all=true' }, 400);
   }
 
+  const rawSnapshotTargets = all && Array.isArray(body.targets) && body.targets.length > 0 ? body.targets : undefined;
+  const normalizedOriginAttachments = normalizeOriginAttachmentsInput(body.originAttachments);
+  if (!normalizedOriginAttachments.ok) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: normalizedOriginAttachments.message }, 400);
+  }
   const outcome = await executeQuickCollabSendBatch(c.env.DB, {
     userId: resolved.actingUserId,
     hostServerId: resolved.serverId,
     hostSessionKey: resolved.hostSessionKey,
     messageBody,
+    bodyByServer: body.bodyByServer,
+    originAttachments: normalizedOriginAttachments.value,
     all,
     wakeHostOnReply,
     requestedThreadId,
-    rawTargets: all ? undefined : [{ serverId: targetServerId, sessionKey: targetSessionKey, ...(alias ? { alias } : {}) }],
+    rawTargets: all
+      ? rawSnapshotTargets
+      : [{ serverId: targetServerId, sessionKey: targetSessionKey, ...(alias ? { alias } : {}) }],
     now: resolved.now,
   });
   if (!outcome.ok) {

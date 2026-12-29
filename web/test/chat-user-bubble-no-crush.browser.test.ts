@@ -7,12 +7,12 @@
  * `.chat-assistant`) keep `flex-shrink: 0` and are never vertically crushed or
  * clipped by `overflow: hidden`.
  */
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { resolveChromiumExecutable } from './helpers/chromium-executable.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const TEST_HTML = `<!doctype html>
 <html data-theme="light">
@@ -34,8 +34,8 @@ describe('Light-theme user message bubble does not vertically crush on small vie
 
     const here = dirname(fileURLToPath(import.meta.url));
     const webDir = resolve(here, '..');
-    const baseCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
-    const lightCss = readFileSync(resolve(webDir, 'src/styles-light.css'), 'utf8');
+    const baseCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
+    const lightCss = readStylesheetWithImports(resolve(webDir, 'src/styles-light.css'));
 
     const browser = await chromium.launch({ executablePath, headless: true });
     try {

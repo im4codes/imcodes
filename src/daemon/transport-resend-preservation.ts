@@ -50,6 +50,7 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'historyCommitted'
   | 'registeredSystemContract'
   | 'collabMessageId'
+  | 'quickCollabWakeupCoverage'
 >) {
   return canonicalizeOriginalAskPolicy({
     text: entry.text,
@@ -84,6 +85,7 @@ function canonicalResendComparisonShape(entry: Pick<
     historyCommitted: entry.historyCommitted,
     registeredSystemContract: entry.registeredSystemContract,
     collabMessageId: entry.collabMessageId,
+    quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage,
   });
 }
 
@@ -140,6 +142,7 @@ function preserveEntries(
       commandId: entry.clientMessageId,
       clientMessageId: entry.clientMessageId,
       ...(entry.collabMessageId ? { collabMessageId: entry.collabMessageId } : {}),
+      ...(entry.quickCollabWakeupCoverage ? { quickCollabWakeupCoverage: entry.quickCollabWakeupCoverage } : {}),
       ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
       ...(entry.sharedActor ? { sharedActor: entry.sharedActor } : {}),
       ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),

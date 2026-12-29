@@ -4,6 +4,7 @@ import { resolve, dirname } from 'node:path';
 import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from '../../shared/worker-session-snapshot.js';
 import { USAGE_INGEST_ROUTE_SUFFIX } from '../../shared/usage-analytics.js';
 import { CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH } from '../../shared/controlled-node-install.js';
+import { R2_RELAY_API } from '../../shared/r2-relay.js';
 
 const sharedSources = new Map<string, ts.SourceFile | null>();
 
@@ -40,7 +41,10 @@ export function scanApiPaths(file: string, text: string): ApiPathUse[] {
         const staticValue = symbol === 'WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT' ? WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT
           : symbol === 'USAGE_INGEST_ROUTE_SUFFIX' ? USAGE_INGEST_ROUTE_SUFFIX
             : symbol === 'CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH' ? CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH
-              : undefined;
+              : symbol === 'R2_RELAY_API.ROOT' ? R2_RELAY_API.ROOT
+                : symbol === 'R2_RELAY_API.UPLOADS' ? R2_RELAY_API.UPLOADS
+                  : symbol === 'R2_RELAY_API.DOWNLOADS' ? R2_RELAY_API.DOWNLOADS
+                    : undefined;
         // A suffix helper can select several routes. Check its base here; the
         // real method+suffix combinations are checked by client flow tests.
         value += staticValue ?? (symbol === 'suffix' ? '' : ':param');

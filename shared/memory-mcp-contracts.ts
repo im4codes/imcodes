@@ -86,7 +86,7 @@ import {
   VOICE_HOTWORDS_MCP_TOOLS,
 } from './voice-hotwords.js';
 export { VOICE_HOTWORDS_MCP_TOOLS };
-import { CRON_COMPLETION_POLICY, CRON_PRECHECK_DEFAULTS } from './cron-types.js';
+import { CRON_COMPLETION_POLICY, CRON_JOB_NAME_FIELD_DESC, CRON_PRECHECK_DEFAULTS } from './cron-types.js';
 import { AGENT_DELEGATION_PURPOSES, AGENT_DELEGATION_REPLY_RESULT_BYTES } from './agent-delegation.js';
 import {
   SUPERVISION_CI_SMOKE_STATUSES,
@@ -120,8 +120,9 @@ import {
   VERIFICATION_MACHINE_SCOPE_LIST,
 } from './verification-machine.js';
 import { CALLBACK_MAX_METADATA_BYTES, CALLBACK_MAX_RELATED_TASK_ID_CHARS, CALLBACK_MAX_SOURCE_CHARS, CALLBACK_MAX_SUMMARY_CHARS, CALLBACK_MCP_TOOLS, CALLBACK_UPDATE_STATUSES } from './callback-types.js';
-import { COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
+import { COLLAB_ATTACHMENT_RELAY_LIMITS, COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
 import { QUICK_COLLAB_LIMITS, QUICK_COLLAB_MCP_TOOLS } from './quick-collab-agents.js';
+import { QUICK_COLLAB_VOTE_ACTIONS } from './quick-collab-votes.js';
 export {
   MEMORY_MCP_SEND_DELIVERY_MODES,
   type MemoryMcpSendDeliveryMode,
@@ -173,6 +174,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   SESSION_CLOSE: 'session_close',
   SESSION_MODEL: 'session_model',
   SESSION_RENAME: 'session_rename',
+  SESSION_PIN: 'session_pin',
   SESSION_CREATE: 'session_create',
   SEND_MESSAGE: 'send_message',
   SEND_IM_MESSAGE: 'send_im_message',
@@ -230,6 +232,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   QUICK_COLLAB_ADD: QUICK_COLLAB_MCP_TOOLS.ADD,
   QUICK_COLLAB_REMOVE: QUICK_COLLAB_MCP_TOOLS.REMOVE,
   QUICK_COLLAB_SEND: QUICK_COLLAB_MCP_TOOLS.SEND,
+  QUICK_COLLAB_VOTE: QUICK_COLLAB_MCP_TOOLS.VOTE,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -286,6 +289,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.SESSION_CLOSE,
   MEMORY_MCP_TOOL_NAMES.SESSION_MODEL,
   MEMORY_MCP_TOOL_NAMES.SESSION_RENAME,
+  MEMORY_MCP_TOOL_NAMES.SESSION_PIN,
   MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
   MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE,
   MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE,
@@ -336,6 +340,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -414,6 +419,7 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
+  MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -474,6 +480,7 @@ export const MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH = '/session/models' as cons
 export const MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH = '/session/model' as const;
 /** Local daemon ingress for `session_rename` (sub-session or main session display label). */
 export const MEMORY_MCP_SESSION_RENAME_HOOK_PATH = '/session/rename' as const;
+export { MEMORY_MCP_SESSION_PIN_HOOK_PATH } from './subsession-pin.js';
 /** Local daemon ingress for `session_create` (launch a new main session, Brain-only). */
 export const MEMORY_MCP_SESSION_CREATE_HOOK_PATH = '/session/create' as const;
 
@@ -1004,6 +1011,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
             }, ['taskId', 'role', 'status', 'round']),
           },
           inOpenPair: booleanSchema('In open pair.'),
+          pinned: booleanSchema('Pinned (excluded from Task Pairs).'),
           providerFamily: stringSchema('Observed provider family used by audit/task policy.'),
           availability: stringSchema('Authoritative delegation availability.'),
           eligiblePools: {
@@ -1292,9 +1300,18 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     }, ['label']),
     outputSchema: statusSchema,
   },
+  [MEMORY_MCP_TOOL_NAMES.SESSION_PIN]: {
+    name: MEMORY_MCP_TOOL_NAMES.SESSION_PIN,
+    description: 'Pin/unpin a sub-session (pinned excludes from Task Pairs, keeps normal chat). Brain: project sub-session; sub-session: self.',
+    inputSchema: objectSchema({
+      target: stringSchema('Exact sub-session name; defaults to caller.'),
+      pinned: booleanSchema('True pins and excludes from Task Pairs; false unpins.'),
+    }, ['pinned']),
+    outputSchema: statusSchema,
+  },
   [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
-    description: 'Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).',
+    description: 'Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only). Prefer sub-sessions (pair_create or session_pin for standing pipeline roles); call this only for a completely unrelated domain needing its own Brain + sub-sessions for complex work, or when the user explicitly asks.',
     inputSchema: objectSchema({
       project: stringSchema('Project name (sanitized to deck_<project>_brain).'),
       dir: stringSchema('Absolute working directory.'),
@@ -1507,7 +1524,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; >=${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m keepalive default; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       message: stringSchema('Wakeup message (supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}} when preCheck triggers; otherwise summary + Result file path is auto-appended).'),
-      name: stringSchema('Optional job name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       timezone: stringSchema('Optional cron timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<= ${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d).`),
       completionPolicy: stringSchema('recurring or bounded until_complete (self-cancel only after overall goal completes).', {
@@ -1525,7 +1542,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       message: stringSchema('Replacement message (supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}).'),
-      name: stringSchema('Replacement name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       timezone: stringSchema('Replacement timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<= ${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d).`),
       completionPolicy: stringSchema('Lifecycle policy.', {
@@ -1551,7 +1568,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
     description: `Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason.`,
     inputSchema: objectSchema({
-      name: stringSchema('Job name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       projectName: stringSchema('Caller project.'),
@@ -1580,7 +1597,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     description: `Update cross-session cron (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`,
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
-      name: stringSchema('Replacement name.'),
+      name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       projectName: stringSchema('Project filter.'),
@@ -2063,6 +2080,12 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       correlationId: stringSchema('Thread correlation id.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
       replyToMessageId: stringSchema('Reply parent message id.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
       idempotencyKey: stringSchema('Deduplication key.', { minLength: 1, maxLength: COLLAB_LIMITS.MAX_ID_CHARS }),
+      files: {
+        type: 'array',
+        description: `Local files to relay (<= ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE}).`,
+        items: stringSchema('Local file path.', { minLength: 1 }),
+        maxItems: COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE,
+      },
     }, ['targetServer', 'message']),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
@@ -2072,6 +2095,8 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       toServerId: stringSchema('Target server id.'),
       toSession: stringSchema('Target session.'),
       deduplicated: booleanSchema('True when deduplicated.'),
+      relayedAttachments: { type: 'array', description: 'Relayed files.' },
+      failedAttachments: { type: 'array', description: 'Failed files.' },
     }, ['status', 'deliveryStatus', 'messageId', 'correlationId', 'toServerId', 'toSession']),
   },
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: {
@@ -2145,11 +2170,17 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
-    description: 'Send quick-collab message (all=true, wakeHostOnReply, threadId, closeThread=true).',
+    description: 'Send quick-collab message (files, all=true, wakeHostOnReply, threadId, closeThread=true).',
     inputSchema: objectSchema({
       targetServerId: stringSchema('Server id.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
       targetSessionKey: stringSchema('Session/sub key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
       message: stringSchema('Body (<=32 KiB).', { minLength: 1 }),
+      files: {
+        type: 'array',
+        description: `Local files to relay (<= ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE}).`,
+        items: stringSchema('Local file path.', { minLength: 1 }),
+        maxItems: COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE,
+      },
       alias: stringSchema('Alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
       all: booleanSchema('Broadcast to roster.'),
       wakeHostOnReply: booleanSchema('Fan-in wake host.'),
@@ -2165,6 +2196,23 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       deliveryStatus: stringSchema('Outcome.', { enum: ['delivered', 'queued', 'failed'] }),
       closed: booleanSchema('Thread closed.'),
     }, ['status']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: {
+    name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
+    description: 'Group vote (create/cast/status/close).',
+    inputSchema: objectSchema({
+      action: stringSchema(QUICK_COLLAB_VOTE_ACTIONS.join('|'), { enum: [...QUICK_COLLAB_VOTE_ACTIONS] }),
+      question: stringSchema('Question.'),
+      options: { type: 'array', description: '2-8 choices.', items: { type: 'string' } },
+      threadId: stringSchema('Thread id.'),
+      voteId: stringSchema('Vote id.'),
+      optionIndex: numberSchema('0-based choice.'),
+      reason: stringSchema('Brief reason.'),
+    }, ['action']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      vote: { type: 'object', additionalProperties: true, description: 'Vote record.' },
+    }, ['status', 'vote']),
   },
 };
 

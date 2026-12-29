@@ -1,11 +1,12 @@
 /**
  * @vitest-environment node
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 const MIC_GEOMETRY_HTML = `<!doctype html>
 <html>
@@ -52,7 +53,7 @@ describe('Composer mic stationary geometry in real Chromium', () => {
     }
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
 
     const browser = await chromium.launch({ headless: true });
     try {
@@ -235,7 +236,7 @@ describe('Composer mic stationary geometry in real Chromium', () => {
     }
 
     const here = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(here, '../src/styles.css'));
 
     const browser = await chromium.launch({ headless: true });
     try {

@@ -22,8 +22,25 @@ export const FILE_OUTPUT_CONTRACT = Object.freeze({
   rawPath: 'do_not_print_separately',
   angleDestination: '<...> for space/parentheses',
   repoRelative: 'resolve_against_workspace_if_only_known',
+  turns: 'required_in_turn_1_turn_2_and_all_later_replies',
+  repeatedMentions: 'full_markdown_link_with_absolute_path_on_every_occurrence',
+  forbidden: [
+    'bare_filename',
+    'backtick_filename_only',
+    'relative_path',
+    'unlinked_filename',
+    'missing_absolute_path',
+  ],
   cloudDocs: `use_${CLOUD_DOC_OUTPUT_CONTRACT_ID}`,
 } as const);
+
+/**
+ * Plain-text mandatory rule paired with `buildFileOutputContract()`.
+ * Intentionally free of backticks, `$` variables, and the `file_output_v1` id token
+ * so it is safe to embed in shell/TOML prompts and keeps contract-id counts exact.
+ */
+export const FILE_OUTPUT_MANDATORY_RULE =
+  'MANDATORY: In every reply and every mention of any created, edited, sent, or referenced local file, image, video, doc, or report, format it as a full-absolute-path Markdown link [display name](/absolute/full/path) (wrap spaces/parentheses in <...>; resolve relative paths against the workspace). NEVER emit a bare filename, relative path, unlinked filename, or backtick-only filename/path--IM.codes cannot open or preview them on click without the full absolute path. Cloud Docs still strictly use [CloudDoc: <name> | id=<docId>].';
 
 export const CLOUD_DOC_OUTPUT_CONTRACT = Object.freeze({
   contractId: CLOUD_DOC_OUTPUT_CONTRACT_ID,
@@ -53,6 +70,18 @@ export const REMOTE_DESKTOP_OUTPUT_CONTRACT = Object.freeze({
 
 export function buildFileOutputContract(): string {
   return JSON.stringify(FILE_OUTPUT_CONTRACT);
+}
+
+/**
+ * Quote-free, single-line rendering of `FILE_OUTPUT_CONTRACT` for unparsed Windows
+ * `.cmd`/`.bat` wrappers (`cmd.exe /d /s /c` + `%*`). Avoids `"`, `'`, `%`, `!`, `\`,
+ * `^`, and CR/LF so `cmd.exe` never breaks quote mode on JSON quotes during double parsing
+ * while keeping every field derived from `FILE_OUTPUT_CONTRACT`.
+ */
+export function buildCmdSafeFileOutputContract(): string {
+  return Object.entries(FILE_OUTPUT_CONTRACT)
+    .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join('|') : String(value)}`)
+    .join('; ');
 }
 
 export function buildCloudDocOutputContract(): string {

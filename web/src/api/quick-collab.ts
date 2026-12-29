@@ -6,8 +6,8 @@ import {
   QUICK_COLLAB_API_PATH,
   type QuickCollabAgentDto,
   type QuickCollabCandidatesResponse,
+  type QuickCollabSendRequest,
   type QuickCollabSendResponse,
-  type QuickCollabSendTargetInput,
 } from '@shared/quick-collab-agents.js';
 import { relayApiFetch } from '../multi-relay.js';
 
@@ -41,16 +41,7 @@ export interface UpdateQuickCollabAgentInput {
   sortOrder?: number;
 }
 
-export interface SendQuickCollabMessageInput {
-  hostServerId: string;
-  hostSessionKey: string;
-  body: string;
-  displayText?: string;
-  targets?: QuickCollabSendTargetInput[];
-  all?: boolean;
-  wakeHostOnReply?: boolean;
-  threadId?: string;
-}
+export type SendQuickCollabMessageInput = QuickCollabSendRequest;
 
 export async function closeQuickCollabThread(
   threadId: string,

@@ -1,4 +1,5 @@
 import { getAuthKey } from './biometric-auth.js';
+import { registerTestCacheReset } from './test-cache-reset-registry.js';
 import { getSavedAccountCredentialsStatus } from './biometric-auth-v3.js';
 import {
   clearNativePushReplyAuth,
@@ -514,6 +515,8 @@ export function resetHistoryPushRetryTimersForTests(): void {
   }
   historyRetryTimers.clear();
 }
+
+registerTestCacheReset('push-account-switch', resetHistoryPushRetryTimersForTests);
 
 export async function drainPendingHistoryTargetsForTests(serverUrl: string): Promise<void> {
   await drainPendingHistoryTargets(serverUrl, 0);

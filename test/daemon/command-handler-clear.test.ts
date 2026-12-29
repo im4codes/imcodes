@@ -1149,4 +1149,81 @@ describe('process session /clear handling', () => {
     expect(emitMock).not.toHaveBeenCalled();
     expect(freshAfterStop.send).not.toHaveBeenCalled();
   });
+
+  it('delivers external automation webhook session.send verbatim without parsing inline P2P, @file, or skill markers and rejects raw shell targets', async () => {
+    const rec = {
+      name: 'deck_wh_brain',
+      projectName: 'wh',
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'process' as const,
+      state: 'idle' as const,
+      projectDir: '/tmp/wh',
+    };
+    getSessionMock.mockReturnValue(rec);
+
+    const benignWebhookText = '<imcodes-webhook-trigger id="awh_1" provider="github" event="issues">\nDocs note: @@discuss(deck_nonexistent, audit) @@all(review) @@p2p-config(rounds=3) $$(review) ;;(secret) @README.md\n</imcodes-webhook-trigger>';
+
+    // Negative control: without skipInlineRouting, legacy @@discuss triggers no_valid_targets error ack.
+    handleWebCommand({
+      type: 'session.send',
+      session: rec.name,
+      sessionName: rec.name,
+      text: benignWebhookText,
+      commandId: 'auto_wh_inline_control_1',
+    }, serverLink as any);
+    await flushAsync();
+    expect(emitMock).toHaveBeenCalledWith(
+      rec.name,
+      'command.ack',
+      expect.objectContaining({ status: 'error' }),
+    );
+    expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
+
+    // With skipInlineRouting + externalEventSource, message is delivered verbatim without P2P/skill/alias expansion.
+    emitMock.mockClear();
+    sendKeysDelayedEnterMock.mockClear();
+    handleWebCommand({
+      type: 'session.send',
+      session: rec.name,
+      sessionName: rec.name,
+      text: benignWebhookText,
+      commandId: 'auto_wh_inline_bypass_1',
+      skipInlineRouting: true,
+      externalEventSource: 'automation_webhook',
+    }, serverLink as any);
+    await vi.waitFor(() => {
+      expect(sendKeysDelayedEnterMock).toHaveBeenCalledTimes(1);
+    }, { timeout: 2000 });
+
+    expect(emitMock).not.toHaveBeenCalledWith(
+      rec.name,
+      'command.ack',
+      expect.objectContaining({ status: 'error' }),
+    );
+    expect(sendKeysDelayedEnterMock.mock.calls[0]?.[0]).toBe(rec.name);
+    expect(sendKeysDelayedEnterMock.mock.calls[0]?.[1]).toBe(benignWebhookText);
+
+    // Raw shell target is rejected before typing into PTY.
+    emitMock.mockClear();
+    sendKeysDelayedEnterMock.mockClear();
+    getSessionMock.mockReturnValue({ ...rec, name: 'deck_wh_shell', agentType: 'shell' });
+    handleWebCommand({
+      type: 'session.send',
+      session: 'deck_wh_shell',
+      sessionName: 'deck_wh_shell',
+      text: benignWebhookText,
+      commandId: 'auto_wh_shell_reject_1',
+      skipInlineRouting: true,
+      externalEventSource: 'automation_webhook',
+    }, serverLink as any);
+    await vi.waitFor(() => {
+      expect(emitMock).toHaveBeenCalledWith(
+        'deck_wh_shell',
+        'command.ack',
+        expect.objectContaining({ status: 'error', error: 'unsupported_target_session' }),
+      );
+    }, { timeout: 2000 });
+    expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
+  });
 });

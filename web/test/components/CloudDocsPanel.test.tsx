@@ -145,7 +145,7 @@ vi.mock('../../src/api.js', () => ({
 }));
 
 import { CloudDocsPanel, buildUniqueAutoDocName, clampCloudDocsContextMenuPosition } from '../../src/components/CloudDocsPanel.js';
-
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const stylesPath = resolve(__dirname, '../../src/styles.css');
 
@@ -506,7 +506,7 @@ describe('CloudDocsPanel', () => {
   });
 
   it('keeps narrow-screen mobile remote desktop group and cloud docs responsive styles defined', () => {
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     expect(css).toContain('.mobile-remote-desktop-group');
     expect(css).toContain('@media (max-width: 420px)');
     expect(css).toContain('.cloud-docs-panel');
@@ -1288,7 +1288,7 @@ describe('CloudDocsPanel', () => {
   });
 
   it('uses shared 4-column list layout and min-width: 0 shrink rules across grid and list styles', () => {
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     expect(css).toContain('--cloud-docs-list-cols:');
     expect(css).toContain('grid-template-columns: var(--cloud-docs-list-cols)');
     expect(css).toContain('grid-template-columns: minmax(0, 1fr)');
@@ -1344,7 +1344,7 @@ describe('CloudDocsPanel', () => {
       expect(btn.getAttribute('aria-label')).toBeTruthy();
     }
 
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     const galleryStart = css.indexOf('.cloud-docs-gallery-strip {');
     expect(galleryStart).toBeGreaterThan(-1);
     const mobile480Idx = css.indexOf('@media (max-width: 480px)', galleryStart);
@@ -1696,7 +1696,7 @@ describe('CloudDocsPanel', () => {
 
     // Check CSS boundaries: desktop rule untouched above media queries, mobile rules strictly inside @media (max-width: 600px)
     const testDir = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(testDir, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(testDir, '../../src/styles.css'));
     const previewHeaderIdx = css.indexOf('.cloud-docs-preview-header {');
     expect(previewHeaderIdx).toBeGreaterThan(-1);
     const media600Idx = css.indexOf('@media (max-width: 600px)', previewHeaderIdx);
@@ -1830,7 +1830,7 @@ describe('CloudDocsPanel', () => {
     // Verify CSS boundaries: desktop base untouched, @media (max-width: 480px) no longer stacks header-right,
     // and single-row compact header rules live strictly inside @media (max-width: 600px).
     const testDir = dirname(fileURLToPath(import.meta.url));
-    const css = readFileSync(resolve(testDir, '../../src/styles.css'), 'utf8');
+    const css = readStylesheetWithImports(resolve(testDir, '../../src/styles.css'));
     const cloudDocsStart = css.indexOf('.cloud-docs-header {');
     expect(cloudDocsStart).toBeGreaterThan(-1);
     const media480Idx = css.indexOf('@media (max-width: 480px)', cloudDocsStart);
@@ -2693,7 +2693,7 @@ describe('CloudDocsPanel', () => {
   });
 
   it('renders AI Skill badges for auto-matched/pinned items and toggles AI index mode on folders and docs', async () => {
-    expect(readFileSync(stylesPath, 'utf8')).toContain('.cloud-docs-badge.is-ai');
+    expect(readStylesheetWithImports(stylesPath)).toContain('.cloud-docs-badge.is-ai');
     const skillFolder = makeFolder({ id: 'fld-skills', name: 'Skills', aiIndexMode: 'auto' });
     const excludedFolder = makeFolder({ id: 'fld-excl', name: 'Archive', aiIndexMode: 'exclude' });
     const normalFolder = makeFolder({ id: 'fld-plain', name: 'Finance', aiIndexMode: 'auto' });
@@ -2971,7 +2971,7 @@ describe('CloudDocsPanel', () => {
   });
 
   it('keeps single-line ellipsis truncation CSS on .cloud-docs-row-subtitle', () => {
-    const css = readFileSync(stylesPath, 'utf8');
+    const css = readStylesheetWithImports(stylesPath);
     expect(css).toMatch(
       /\.cloud-docs-row-subtitle\s*\{[^}]*color:\s*#94a3b8;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
     );

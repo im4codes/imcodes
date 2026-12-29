@@ -194,4 +194,109 @@ describe('TaskModeGestureHud', () => {
     expect(onSwipeTrigger.mock.calls[0]?.[1]).toBe(-1);
     expect(parentRenderCount).toBe(1);
   });
+
+  it('shows explicit localized target-surface labels for 3-surface circular swipe and pinch exit in work_reports', () => {
+    let parentRenderCount = 0;
+    let hudHandle: TaskModeGestureHudHandle | null = null;
+
+    function ParentShell({ activeSurface }: { activeSurface: 'workspace' | 'task_mode' | 'work_reports' }) {
+      parentRenderCount += 1;
+      const layoutRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={layoutRef} data-testid="layout" class="layout">
+          <TaskModeGestureHud
+            ref={(instance) => { hudHandle = instance; }}
+            layoutRef={layoutRef}
+            showTaskMode={activeSurface === 'task_mode'}
+            activeSurface={activeSurface}
+          />
+        </div>
+      );
+    }
+
+    const view = render(<ParentShell activeSurface="workspace" />);
+    const layoutEl = view.getByTestId('layout');
+    expect(parentRenderCount).toBe(1);
+
+    // workspace -> work_reports
+    act(() => {
+      hudHandle!.setSwipeProgress({
+        active: true,
+        direction: 'enter',
+        swipeSign: -1,
+        fromSurface: 'workspace',
+        targetSurface: 'work_reports',
+        progress: 0.4,
+        armed: false,
+        triggered: false,
+      });
+    });
+    expect(view.getByTestId('pinch-task-mode-indicator').textContent).toBe('taskMode.swipe_to_work_reports_keep');
+    expect(view.getByTestId('task-mode-swipe-preview').getAttribute('data-target-surface')).toBe('work_reports');
+    expect(parentRenderCount).toBe(1);
+
+    // task_mode -> work_reports (switch shows preview and .is-swiping-task-mode-switch without shifting .main)
+    act(() => {
+      hudHandle!.setSwipeProgress({
+        active: true,
+        direction: 'switch',
+        swipeSign: 1,
+        fromSurface: 'task_mode',
+        targetSurface: 'work_reports',
+        progress: 1,
+        armed: true,
+        triggered: false,
+      });
+    });
+    expect(layoutEl.classList.contains('is-swiping-task-mode-switch')).toBe(true);
+    expect(layoutEl.classList.contains('is-swiping-task-mode-exit')).toBe(false);
+    expect(view.getByTestId('pinch-task-mode-indicator').textContent).toBe('taskMode.swipe_to_work_reports_release');
+    expect(view.getByTestId('task-mode-swipe-preview')).toBeTruthy();
+
+    // work_reports -> task_mode
+    act(() => {
+      hudHandle!.setSwipeProgress({
+        active: true,
+        direction: 'switch',
+        swipeSign: -1,
+        fromSurface: 'work_reports',
+        targetSurface: 'task_mode',
+        progress: 0.5,
+        armed: false,
+        triggered: false,
+      });
+    });
+    expect(view.getByTestId('pinch-task-mode-indicator').textContent).toBe('taskMode.swipe_to_task_mode_keep');
+
+    // work_reports -> workspace
+    act(() => {
+      hudHandle!.setSwipeProgress({
+        active: true,
+        direction: 'exit',
+        swipeSign: 1,
+        fromSurface: 'work_reports',
+        targetSurface: 'workspace',
+        progress: 1,
+        armed: true,
+        triggered: false,
+      });
+    });
+    expect(view.getByTestId('pinch-task-mode-indicator').textContent).toBe('taskMode.swipe_to_workspace_release');
+    expect(view.queryByTestId('task-mode-swipe-preview')).toBeNull();
+    expect(parentRenderCount).toBe(1);
+
+    // pinch inside work_reports shows exit label
+    view.rerender(<ParentShell activeSurface="work_reports" />);
+    act(() => {
+      hudHandle!.setPinchProgress({
+        active: true,
+        progress: 0.5,
+        armed: false,
+        centerXPercent: 50,
+        centerYPercent: 50,
+        triggered: false,
+      });
+    });
+    expect(view.getByTestId('pinch-task-mode-indicator').textContent).toBe('taskMode.pinch_exit_keep');
+  });
 });

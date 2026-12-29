@@ -61,6 +61,7 @@ export const TEXT_MIME_BY_EXTENSION = {
   cjs: 'text/javascript',
   json: 'application/json',
   md: 'text/markdown',
+  markdown: 'text/markdown',
   txt: 'text/plain',
   html: 'text/html',
   css: 'text/css',

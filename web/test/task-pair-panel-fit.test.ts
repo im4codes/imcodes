@@ -1,7 +1,6 @@
 /**
  * @vitest-environment jsdom
  */
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -11,6 +10,7 @@ import {
   bindTaskPairPanelFit,
   computeTaskPairPanelFit,
 } from '../src/task-pair-panel-fit.js';
+import { readStylesheetWithImports } from './helpers/read-css.js';
 
 /**
  * The expanded mobile task-status panel used to be `65vh` tall regardless of
@@ -187,7 +187,7 @@ describe('bindTaskPairPanelFit', () => {
 
 describe('stylesheet: mobile expanded panel is bounded by the measured variable', () => {
   const WEB_ROOT = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
-  const css = readFileSync(join(WEB_ROOT, 'src/styles.css'), 'utf8');
+  const css = readStylesheetWithImports(join(WEB_ROOT, 'src/styles.css'));
   const bound = new RegExp(`max-height:\\s*var\\(${TASK_PAIR_PANEL_MAX_HEIGHT_VAR},\\s*min\\(calc\\(var\\(--imcodes-ui-vh, 100vh\\) \\* 0\\.65\\), calc\\(var\\(--imcodes-ui-dvh\\) - 160px\\)\\)\\)`);
 
   it('never uses the viewport-relative height for the expanded mobile panel (only as the pre-measurement fallback)', () => {

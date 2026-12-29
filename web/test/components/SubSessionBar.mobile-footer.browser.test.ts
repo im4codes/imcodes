@@ -8,6 +8,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { nodeBuiltinBrowserStubPlugin } from '../helpers/esbuild-browser-stubs.js';
+import { readStylesheetWithImports } from '../helpers/read-css.js';
 
 const BASE_REF = 'e6414393dfc7b9e5d7c9d91cab2acd5208190d8a';
 
@@ -41,7 +42,7 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
     const repoRoot = resolve(webDir, '..');
     const componentPath = resolve(webDir, 'src/components/SubSessionBar.tsx');
     const i18nPath = resolve(webDir, 'src/i18n/index.ts');
-    const headCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+    const headCss = readStylesheetWithImports(resolve(webDir, 'src/styles.css'));
 
     const baseBarSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/SubSessionBar.tsx');
     const baseCardSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/SubSessionCard.tsx');

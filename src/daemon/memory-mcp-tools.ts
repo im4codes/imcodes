@@ -43,6 +43,7 @@ import { withPairsLegacyTools } from './task-pairs/legacy-tools.js';
 import { SEND_COMMAND_FIELD } from '../../shared/send-command-mode.js';
 import { CROSS_PROJECT_FORCE_DESCRIPTION, CROSS_PROJECT_FORCE_FIELD } from '../../shared/cross-project-send.js';
 import {
+  COLLAB_ATTACHMENT_RELAY_LIMITS,
   COLLAB_ERRORS,
   COLLAB_LIMITS,
   COLLAB_SEND_OUTCOMES,
@@ -56,6 +57,13 @@ import {
   type CollabTargetServer,
 } from '../../shared/cross-server-collab.js';
 import { loadDaemonCredential } from './machine-mcp-deps.js';
+import type { sendFileToMachine as clientSendFileToMachine } from './machine-file-client.js';
+import {
+  buildLocalMessageWithFiles,
+  createConcurrencyLimiter,
+  hasPotentialLocalAttachmentRefs,
+  relayCollabSendAttachments,
+} from './collab-attachment-relay.js';
 import {
   CollabClientError,
   collabCreateSession as clientCollabCreateSession,
@@ -81,6 +89,12 @@ import {
   type QuickCollabDaemonDeps,
 } from './quick-collab.js';
 import {
+  QUICK_COLLAB_VOTE_ACTIONS,
+  QUICK_COLLAB_VOTE_ERRORS,
+  QUICK_COLLAB_VOTE_LIMITS,
+} from '../../shared/quick-collab-votes.js';
+import { executeQuickCollabVoteMcp } from './quick-collab-vote-mcp.js';
+import {
   SESSION_CREATE_ERROR,
   SESSION_LABEL_MAX_CHARS,
   SESSION_RENAME_ERROR,
@@ -90,6 +104,13 @@ import {
   type SessionRenameRequest,
   type SessionRenameResult,
 } from '../../shared/session-mcp-control.js';
+import {
+  SESSION_PIN_ERROR,
+  isSubSessionPinned,
+  normalizeSubSessionPinInput,
+  type SubSessionPinInput,
+  type SubSessionPinResponse,
+} from '../../shared/subsession-pin.js';
 import { isSessionAgentType } from '../../shared/agent-types.js';
 import { isSubSessionName } from '../../shared/session-scope.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
@@ -233,6 +254,7 @@ import {
   type CronAction,
   type CronCompletionPolicy,
   type CronScriptPreCheck,
+  CRON_JOB_NAME_FIELD_DESC,
 } from '../../shared/cron-types.js';
 import { EXECUTION_CLONE_KIND, EXECUTION_CLONE_PARENT_STAGES, isExecutionCloneParentStage } from '../../shared/execution-clone.js';
 import {
@@ -598,6 +620,8 @@ export interface MemoryMcpToolDeps {
   closeSession?: (request: SessionCloseRequest) => Promise<SessionCloseResult> | SessionCloseResult;
   /** Daemon-owned local rename of a sub-session or main session display label. */
   renameSession?: (request: SessionRenameRequest) => Promise<SessionRenameResult> | SessionRenameResult;
+  /** Daemon-owned update of a sub-session's `pinned` flag. */
+  setSubSessionPin?: (request: SubSessionPinInput) => Promise<SubSessionPinResponse> | SubSessionPinResponse;
   /** Daemon-owned local creation of a main session (Brain-only). */
   createSession?: (request: SessionCreateRequest) => Promise<SessionCreateResult> | SessionCreateResult;
   /** Daemon-owned model control by exact session name (no ownership check). */
@@ -659,6 +683,7 @@ export interface MemoryMcpToolDeps {
     getSessionHistory?: typeof clientCollabGetSessionHistory;
     renameSession?: typeof clientCollabRenameSession;
     createSession?: typeof clientCollabCreateSession;
+    sendFileToMachine?: typeof clientSendFileToMachine;
     clientDeps?: CollabClientDeps;
     isOwnerTurnAuthority?: () => Promise<boolean>;
     /** @deprecated No longer blocks participant turns; preserved only for test compatibility. */
@@ -3110,6 +3135,13 @@ function createPairSupportHelpers(
       const executionPool = stringArg(args, 'executionPool') as 'primary' | 'economy' | undefined;
       for (const [role, named] of [['executor', executorArg], ['auditor', auditorArg]] as const) {
         if (!named || (role === 'auditor' && named === TASK_PAIR_NO_AUDITOR)) continue;
+        const namedRecord = getSession(named);
+        if (namedRecord && isSubSessionPinned(namedRecord)) {
+          return error(
+            MCP_ERROR_REASONS.VALIDATION_FAILED,
+            `cannot assign ${role} '${named}': '${named}' is pinned and excluded from task pairs; unpin via session_pin(target="${named}", pinned=false) or choose another sub-session`,
+          );
+        }
         const conflict = openPairParticipantConflict(named, taskId, dependencies);
         if (conflict) return openPairReuseError(role, named, conflict);
       }
@@ -5733,6 +5765,38 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(renameError));
       }
     },
+    [MEMORY_MCP_TOOL_NAMES.SESSION_PIN]: async (input) => {
+      if (!caller.sessionName) return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'session_pin requires a scoped caller');
+      const args = pickAllowedMcpArgs(input, ['target', 'pinned']);
+      const normalized = normalizeSubSessionPinInput(args);
+      if (!normalized.ok) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, normalized.error);
+      if (!deps.setSubSessionPin) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'daemon session pin control is unavailable');
+      }
+      try {
+        const result = await deps.setSubSessionPin(normalized.value);
+        if (!result.ok) {
+          const reason = result.error === SESSION_PIN_ERROR.SCOPE_FORBIDDEN
+            ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+            : result.error === SESSION_PIN_ERROR.SESSION_NOT_FOUND
+              ? MCP_ERROR_REASONS.TARGET_UNAVAILABLE
+              : result.error === SESSION_PIN_ERROR.INTERNAL_ERROR
+                ? MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE
+                : MCP_ERROR_REASONS.VALIDATION_FAILED;
+          return error(reason, result.message);
+        }
+        return {
+          status: 'ok',
+          target: result.target,
+          pinned: result.pinned,
+          changed: result.changed,
+          ...(result.syncPending ? { syncPending: true } : {}),
+          ...(result.activeOpenPairs?.length ? { activeOpenPairs: result.activeOpenPairs } : {}),
+        };
+      } catch (pinError) {
+        return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(pinError));
+      }
+    },
     [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: async (input) => {
       const args = pickAllowedMcpArgs(input, ['project', 'dir', 'agentType', 'label', 'model', 'effort', 'targetServer', 'targetServerId']);
       if (!caller.sessionName) return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'session_create requires a scoped caller');
@@ -6497,9 +6561,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       for (const role of ['executor', 'auditor'] as const) {
         const named = attrs[role];
         if (!named || named === TASK_PAIR_NO_AUDITOR || replay) continue;
+        const namedRecord = getSession(named);
+        if (namedRecord && isSubSessionPinned(namedRecord)) {
+          return error(
+            MCP_ERROR_REASONS.VALIDATION_FAILED,
+            `cannot reassign ${role} to '${named}': '${named}' is pinned and excluded from task pairs; unpin via session_pin(target="${named}", pinned=false) or choose another sub-session`,
+          );
+        }
         const conflict = openPairParticipantConflict(named, taskId, stored?.state.scheduling?.dependsOn ?? []);
         if (conflict) return openPairReuseError(role, named, conflict);
-        const problem = pairSessionNotLiveReason(getSession(named), () => true);
+        const problem = pairSessionNotLiveReason(namedRecord, () => true);
         if (problem) namedProblems.push({ role, session: named, problem });
       }
       if (namedProblems.length > 0) return sessionNotLiveError(taskId, namedProblems, { nothingChanged: true });
@@ -8499,6 +8570,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'correlationId',
             'replyToMessageId',
             'idempotencyKey',
+            'files',
           ]);
           const targetServer = stringArg(args, 'targetServer');
           if (!targetServer || targetServer.length > COLLAB_LIMITS.MAX_SERVER_CHARS) {
@@ -8509,6 +8581,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           if (collabUtf8ByteLength(message) > COLLAB_LIMITS.MAX_BODY_BYTES) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `message exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`);
           }
+          let files: string[] | undefined;
+          if (args.files !== undefined) {
+            if (!Array.isArray(args.files) || args.files.some((entry) => typeof entry !== 'string' || !entry.trim())) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'files must be an array of non-empty path strings');
+            }
+            if (args.files.length > COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `files exceeds ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE} item limit`);
+            }
+            files = args.files.map((entry) => (entry as string).trim());
+          }
           const targetSession = stringArg(args, 'targetSession');
           const project = stringArg(args, 'project');
           const correlationId = stringArg(args, 'correlationId');
@@ -8518,10 +8600,50 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const actorKey = await resolveActorScopeKey();
           const knownServerIdsByName = getKnownServerIdsMap(actorKey);
           const cachedServerId = knownServerIdsByName.get(nameKey);
+          let outboundMessage = message;
+          let boundTargetServerId: string | undefined;
+          let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
+          let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+          if (hasPotentialLocalAttachmentRefs(message, files)) {
+            const listFn = deps.collabDeps?.listTargets ?? clientCollabListTargets;
+            const relayRes = await relayCollabSendAttachments({
+              targetServer,
+              cachedServerId,
+              message,
+              files,
+              allowHttpRelay: false,
+              loadCredential: deps.collabDeps?.clientDeps?.loadCredential ?? loadDaemonCredential,
+              listTargets: () => listFn({
+                sameProjectOnly: false,
+                includeOffline: true,
+                server: targetServer,
+                ...authorityOption(),
+              }, deps.collabDeps?.clientDeps),
+              sendFileToMachine: deps.collabDeps?.sendFileToMachine,
+              fetchImpl: deps.collabDeps?.clientDeps?.fetchImpl,
+              ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
+              loadSharedMachineAuthority: deps.collabDeps?.clientDeps?.loadSharedMachineAuthority,
+              refreshSharedMachineAuthority: deps.collabDeps?.clientDeps?.refreshSharedMachineAuthority,
+            });
+            outboundMessage = relayRes.message;
+            relayedAttachments = relayRes.relayed;
+            failedAttachments = relayRes.failed;
+            if (relayedAttachments.length > 0 && relayRes.targetServerId?.trim()) {
+              boundTargetServerId = relayRes.targetServerId.trim();
+            }
+            if (collabUtf8ByteLength(outboundMessage) > COLLAB_LIMITS.MAX_BODY_BYTES) {
+              return error(
+                MCP_ERROR_REASONS.VALIDATION_FAILED,
+                `message with rewritten attachment paths exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
+              );
+            }
+          }
           const buildSendPayload = (stickyId?: string) => ({
             targetServer,
+            ...(boundTargetServerId ? { targetServerId: boundTargetServerId } : {}),
             ...(stickyId ? { stickyServerId: stickyId } : {}),
-            message,
+            message: outboundMessage,
+            ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
             ...(targetSession ? { targetSession } : {}),
             ...(project ? { project } : {}),
             ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
@@ -8536,9 +8658,11 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
             let res;
             try {
-              res = await sendFn(buildSendPayload(cachedServerId), deps.collabDeps?.clientDeps);
+              res = await sendFn(buildSendPayload(boundTargetServerId ?? cachedServerId), deps.collabDeps?.clientDeps);
             } catch (err) {
-              if (!cachedServerId) throw err;
+              // Once attachments have landed on `boundTargetServerId`, never clear
+              // target binding and retry (that would send A's paths to machine B).
+              if (boundTargetServerId || !cachedServerId) throw err;
               knownServerIdsByName.delete(nameKey);
               const isStaleStickyError = err instanceof CollabClientError
                 && err.code === COLLAB_ERRORS.INVALID_REQUEST
@@ -8558,6 +8682,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               toServerId: res.toServerId,
               toSession: res.toSession,
               ...(res.deduplicated ? { deduplicated: true } : {}),
+              ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
+              ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
             };
           } catch (err) {
             return mapCollabError(err);
@@ -8776,6 +8902,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'targetServerId',
             'targetSessionKey',
             'message',
+            'files',
             'alias',
             'all',
             'wakeHostOnReply',
@@ -8785,11 +8912,22 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const targetServerId = stringArg(args, 'targetServerId');
           const targetSessionKey = stringArg(args, 'targetSessionKey');
           const message = stringArg(args, 'message');
+          const files = Array.isArray(args.files)
+            ? args.files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+            : undefined;
           const alias = stringArg(args, 'alias');
           const all = args.all === true;
-          const wakeHostOnReply = args.wakeHostOnReply === true;
+          const wakeHostOnReply = typeof args.wakeHostOnReply === 'boolean' ? args.wakeHostOnReply : undefined;
           const threadId = stringArg(args, 'threadId');
           const closeThread = args.closeThread === true;
+          if (args.files !== undefined) {
+            if (!Array.isArray(args.files) || args.files.some((entry) => typeof entry !== 'string' || entry.trim().length === 0)) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'files must be an array of non-empty paths');
+            }
+            if (args.files.length > COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE) {
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `files exceeds ${COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE} item limit`);
+            }
+          }
           if (closeThread) {
             if (!threadId) {
               return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'threadId is required when closeThread=true');
@@ -8802,20 +8940,118 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey and message are required');
           }
           try {
+            const daemonDeps = { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() };
+            let hostMessage = message;
+            let bodyByServer: Record<string, string> | undefined;
+            let snapshotTargets: Array<{ serverId: string; sessionKey: string; alias?: string }> | undefined;
+            let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
+            let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+            if (!closeThread && message && hasPotentialLocalAttachmentRefs(message, files)) {
+              const loadCred = daemonDeps.loadCredential ?? loadDaemonCredential;
+              const creds = await loadCred().catch(() => null);
+              const selfServerId = creds?.serverId?.trim() || '';
+              const remoteServerIds = new Set<string>();
+              if (all) {
+                const listFn = deps.quickCollabDeps?.list ?? clientQuickCollabList;
+                const listed = await listFn({ hostSessionKey: caller.sessionName }, daemonDeps);
+                const liveMembers = listed.agents.filter((a) => !a.missing);
+                if (liveMembers.length === 0) {
+                  return error(
+                    MCP_ERROR_REASONS.MACHINE_NOT_FOUND,
+                    'No active quick-collab members found in this window roster',
+                  );
+                }
+                snapshotTargets = liveMembers.map((a) => ({
+                  serverId: a.targetServerId,
+                  sessionKey: a.targetSessionKey,
+                  ...(a.effectiveAlias ? { alias: a.effectiveAlias } : {}),
+                }));
+                for (const agent of liveMembers) {
+                  if (agent.targetServerId && (!selfServerId || agent.targetServerId !== selfServerId)) {
+                    remoteServerIds.add(agent.targetServerId);
+                  }
+                }
+              } else if (targetServerId && (!selfServerId || targetServerId !== selfServerId)) {
+                remoteServerIds.add(targetServerId);
+              }
+              if (files && files.length > 0) {
+                const localRes = await buildLocalMessageWithFiles(
+                  message,
+                  files,
+                  daemonDeps.allowedFileCheck,
+                  undefined,
+                  { sessionName: caller.sessionName },
+                );
+                if (collabUtf8ByteLength(localRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                  return error(
+                    MCP_ERROR_REASONS.VALIDATION_FAILED,
+                    `message with attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
+                  );
+                }
+                hostMessage = localRes.message;
+                if (localRes.failed.length > 0) {
+                  failedAttachments = failedAttachments.concat(localRes.failed);
+                }
+              }
+              if (remoteServerIds.size > 0) {
+                const nextBodyByServer: Record<string, string> = {};
+                const sharedLimiter = createConcurrencyLimiter(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
+                const perServer = await Promise.all(
+                  [...remoteServerIds].map(async (remoteServerId) => {
+                    const relayRes = await relayCollabSendAttachments({
+                      targetServer: remoteServerId,
+                      targetServerId: remoteServerId,
+                      message,
+                      files,
+                      allowHttpRelay: false,
+                      withTransferSlot: sharedLimiter,
+                      loadCredential: loadCred,
+                      sendFileToMachine: deps.quickCollabDeps?.daemonDeps?.sendFileToMachine ?? deps.collabDeps?.sendFileToMachine,
+                      fetchImpl: daemonDeps.fetchImpl,
+                      ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
+                      loadSharedMachineAuthority: daemonDeps.loadSharedMachineAuthority,
+                      refreshSharedMachineAuthority: daemonDeps.refreshSharedMachineAuthority,
+                      allowedFileCheck: daemonDeps.allowedFileCheck,
+                    });
+                    return { remoteServerId, relayRes };
+                  }),
+                );
+                for (const { remoteServerId, relayRes } of perServer) {
+                  if (collabUtf8ByteLength(relayRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                    return error(
+                      MCP_ERROR_REASONS.VALIDATION_FAILED,
+                      `message with rewritten attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
+                    );
+                  }
+                  nextBodyByServer[remoteServerId] = relayRes.message;
+                  relayedAttachments = relayedAttachments.concat(relayRes.relayed);
+                  for (const entry of relayRes.failed) {
+                    if (!failedAttachments.some((prev) => prev.sourcePath === entry.sourcePath && prev.reason === entry.reason)) {
+                      failedAttachments.push(entry);
+                    }
+                  }
+                }
+                if (Object.keys(nextBodyByServer).length > 0) {
+                  bodyByServer = nextBodyByServer;
+                }
+              }
+            }
             const sendFn = deps.quickCollabDeps?.send ?? clientQuickCollabSend;
             const res = await sendFn(
               {
                 hostSessionKey: caller.sessionName,
                 ...(targetServerId ? { targetServerId } : {}),
                 ...(targetSessionKey ? { targetSessionKey } : {}),
-                ...(message ? { message } : {}),
+                ...(hostMessage ? { message: hostMessage } : {}),
+                ...(bodyByServer ? { bodyByServer } : {}),
+                ...(snapshotTargets ? { targets: snapshotTargets } : {}),
                 ...(alias ? { alias } : {}),
                 ...(all ? { all: true } : {}),
-                ...(wakeHostOnReply ? { wakeHostOnReply: true } : {}),
+                ...(wakeHostOnReply !== undefined ? { wakeHostOnReply } : {}),
                 ...(threadId ? { threadId } : {}),
                 ...(closeThread ? { closeThread: true } : {}),
               },
-              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+              daemonDeps,
             );
             return {
               status: 'ok',
@@ -8825,6 +9061,8 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(res.batchId ? { batchId: res.batchId } : {}),
               ...(res.deliveryStatus ? { deliveryStatus: res.deliveryStatus } : {}),
               ...(res.closed ? { closed: true } : {}),
+              ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
+              ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
             };
           } catch (err) {
             if (err instanceof QuickCollabClientError) {
@@ -8837,6 +9075,58 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                     || err.code === QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED
                     || err.code === QUICK_COLLAB_ERRORS.BODY_TOO_LARGE
                     || err.code === QUICK_COLLAB_ERRORS.THREAD_CLOSED
+                    ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                    : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+              return error(reason, err.message);
+            }
+            return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: async (input) => {
+          const denied = assertCollabAllowed();
+          if (denied) return denied;
+          if (!caller.sessionName) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
+          }
+          const args = pickAllowedMcpArgs(input, [
+            'action',
+            'question',
+            'options',
+            'threadId',
+            'voteId',
+            'optionIndex',
+            'reason',
+          ]);
+          const action = stringArg(args, 'action') as (typeof QUICK_COLLAB_VOTE_ACTIONS)[number];
+          const options = Array.isArray(args.options)
+            ? args.options.filter((item): item is string => typeof item === 'string')
+            : undefined;
+          const optionIndex = typeof args.optionIndex === 'number' ? args.optionIndex : undefined;
+          try {
+            const res = await executeQuickCollabVoteMcp(
+              caller.sessionName,
+              {
+                action,
+                ...(stringArg(args, 'question') ? { question: stringArg(args, 'question') } : {}),
+                ...(options ? { options } : {}),
+                ...(stringArg(args, 'threadId') ? { threadId: stringArg(args, 'threadId') } : {}),
+                ...(stringArg(args, 'voteId') ? { voteId: stringArg(args, 'voteId') } : {}),
+                ...(optionIndex !== undefined ? { optionIndex } : {}),
+                ...(stringArg(args, 'reason') ? { reason: stringArg(args, 'reason') } : {}),
+              },
+              { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
+            );
+            return { status: 'ok', vote: res.vote as unknown as Record<string, unknown> };
+          } catch (err) {
+            if (err instanceof QuickCollabClientError) {
+              const reason: MCPErrorReason = err.code === QUICK_COLLAB_VOTE_ERRORS.FORBIDDEN || err.httpStatus === 403
+                ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                : err.code === QUICK_COLLAB_VOTE_ERRORS.NOT_FOUND || err.httpStatus === 404
+                  ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
+                  : err.code === QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST
+                    || err.code === QUICK_COLLAB_VOTE_ERRORS.CLOSED
+                    || err.code === QUICK_COLLAB_VOTE_ERRORS.NO_ELIGIBLE_VOTERS
+                    || err.code === 'validation_failed'
                     ? MCP_ERROR_REASONS.VALIDATION_FAILED
                     : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
               return error(reason, err.message);
@@ -9155,6 +9445,10 @@ const schemas = {
     targetServer: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
     targetServerId: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
   }).strict(),
+  [MEMORY_MCP_TOOL_NAMES.SESSION_PIN]: z.object({
+    target: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SESSION_CHARS).optional(),
+    pinned: z.boolean(),
+  }).strict(),
   [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: z.object({
     project: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS),
     dir: z.string().max(1024).optional(),
@@ -9362,7 +9656,7 @@ const schemas = {
     cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason; >=20m default).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     message: z.string().describe('Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}.'),
-    name: z.string().optional(),
+    name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/ISO.'),
     completionPolicy: z.enum([
@@ -9390,7 +9684,7 @@ const schemas = {
     cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     message: z.string().optional(),
-    name: z.string().optional(),
+    name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('Epoch-ms/ISO.'),
     completionPolicy: z.enum([
@@ -9409,7 +9703,7 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_PAUSE_SELF]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_RESUME_SELF]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: z.object({
-    name: z.string(),
+    name: z.string().describe(CRON_JOB_NAME_FIELD_DESC),
     cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     projectName: z.string().optional(),
@@ -9429,7 +9723,7 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE]: z.object({
     id: z.string(),
-    name: z.string().optional(),
+    name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
     cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     projectName: z.string().optional(),
@@ -9574,6 +9868,7 @@ const schemas = {
     correlationId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
     replyToMessageId: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
     idempotencyKey: z.string().min(1).max(COLLAB_LIMITS.MAX_ID_CHARS).optional(),
+    files: z.array(z.string().min(1)).max(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: z.strictObject({
     targetServer: z.string().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
@@ -9623,11 +9918,21 @@ const schemas = {
     targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
     targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
     message: z.string().min(1).optional(),
+    files: z.array(z.string().min(1)).max(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE).optional(),
     alias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
     all: z.boolean().optional(),
     wakeHostOnReply: z.boolean().optional(),
     threadId: z.string().min(1).max(128).optional(),
     closeThread: z.boolean().optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: z.strictObject({
+    action: z.enum(QUICK_COLLAB_VOTE_ACTIONS),
+    question: z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS).optional(),
+    options: z.array(z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS)).min(QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS).optional(),
+    threadId: z.string().min(1).max(128).optional(),
+    voteId: z.string().min(1).max(128).optional(),
+    optionIndex: z.number().int().min(0).optional(),
+    reason: z.string().max(QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS).optional(),
   }),
 } as const;
 
@@ -9719,7 +10024,11 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     remotePath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
     attachmentId: z.string().min(1).max(128),
     size: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
-    transport: z.enum([MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT, MACHINE_FILE_TRANSFER_TRANSPORT.RELAY]),
+    transport: z.enum([
+      MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT,
+      MACHINE_FILE_TRANSFER_TRANSPORT.R2_RELAY,
+      MACHINE_FILE_TRANSFER_TRANSPORT.RELAY,
+    ]),
   }),
   [MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE]: z.strictObject({
     status: z.literal('ok'),
@@ -9727,7 +10036,11 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     destinationPath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
     attachmentId: z.string().min(1).max(128),
     size: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
-    transport: z.enum([MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT, MACHINE_FILE_TRANSFER_TRANSPORT.RELAY]),
+    transport: z.enum([
+      MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT,
+      MACHINE_FILE_TRANSFER_TRANSPORT.R2_RELAY,
+      MACHINE_FILE_TRANSFER_TRANSPORT.RELAY,
+    ]),
   }),
   [MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS]: z.strictObject({
     status: z.literal('ok'),
@@ -9877,6 +10190,8 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     toServerId: z.string().min(1),
     toSession: z.string().min(1),
     deduplicated: z.boolean().optional(),
+    relayedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
+    failedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.COLLAB_SESSION_HISTORY]: z.strictObject({
     status: z.literal('ok'),
@@ -9916,6 +10231,12 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     batchId: z.string().min(1).optional(),
     deliveryStatus: z.enum(['delivered', 'queued', 'failed']).optional(),
     closed: z.boolean().optional(),
+    relayedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
+    failedAttachments: z.array(z.record(z.string(), z.unknown())).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: z.strictObject({
+    status: z.literal('ok'),
+    vote: z.record(z.string(), z.unknown()),
   }),
 } as const;
 
