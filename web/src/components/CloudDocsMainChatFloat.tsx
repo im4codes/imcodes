@@ -1350,7 +1350,7 @@ export function CloudDocsMainChatFloat({
     bootstrapWhenVisible: true,
     disableHistory: !hasChatTimeline,
     authoritativeSessionState: session.state,
-    ...(session.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: session.authoritativeIdleAt } : {}),
+    ...(session.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: session.authoritativeIdleAt } : {}), ...(session.sessionInstanceId !== undefined ? { sessionInstanceId: session.sessionInstanceId } : {}), ...(session.runtimeEpoch !== undefined ? { runtimeEpoch: session.runtimeEpoch } : {}),
   });
 
   const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(timelineEvents), [timelineEvents]);

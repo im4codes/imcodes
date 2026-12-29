@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, act, cleanup } from '@testing-library/preact';
-import { useState } from 'preact/hooks';
+import { useLayoutEffect, useState } from 'preact/hooks';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -23,7 +23,8 @@ import {
   seedSessionUsageFromHistory,
   subscribeSessionUsage,
 } from '../src/stores/session-usage-store.js';
-import { mergeUsageUpdate } from '../src/usage-data.js';
+import { extractLatestUsage, mergeUsageUpdate } from '../src/usage-data.js';
+import { mergeTimelineEventsWithTextPriority } from '../../src/shared/timeline/merge.js';
 import { runTimelineAccountCleanup } from '../src/timeline-account-cleanup.js';
 import type { TimelineEvent, WsClient } from '../src/ws-client.js';
 
@@ -651,5 +652,315 @@ describe('session-usage-store & full-mode live context bar', () => {
     vi.advanceTimersByTime(SESSION_USAGE_NOTIFY_THROTTLE_MS * 2);
     expect(seenTokens).toEqual([10_000, 50_000]);
     unsub();
+  });
+
+  it('counterexample (R3 P0 #1): old ws emitting inside useLayoutEffect during server or relay switch cannot write into new scope', () => {
+    const ws1 = makeMockWs('r3-audit-1', null);
+    const ws2 = makeMockWs('r3-audit-2', null);
+    const wsRelay2 = makeMockWs('r3-audit-2', 'https://r3-relay-2.example');
+
+    let setTarget!: (s: string, r: string | null, w: WsClient) => void;
+    let latestLen = 0;
+
+    function Host() {
+      const [state, setState] = useState<{ serverId: string; relay: string | null; ws: WsClient }>({
+        serverId: 'r3-audit-1',
+        relay: null,
+        ws: ws1,
+      });
+      setTarget = (s, r, w) => setState({ serverId: s, relay: r, ws: w });
+      const { events } = useTimeline('deck_cd_brain', state.ws, state.serverId, {
+        externalRelayOrigin: state.relay,
+        isActiveSession: true,
+        isVisible: true,
+        subscriptionMode: 'full',
+      });
+      latestLen = events.length;
+
+      // Fire stale old socket callbacks synchronously during commit/layout
+      // phase, BEFORE passive useEffect cleanup unsubscribes the old ws.
+      useLayoutEffect(() => {
+        if (state.serverId === 'r3-audit-2' && state.relay === null) {
+          ws1.emit({
+            type: 'timeline.event',
+            event: makeUsageEvent({
+              eventId: 'u-stale-ws1-full',
+              sessionId: 'deck_cd_brain',
+              ts: 1_000,
+              seq: 1,
+              payload: { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+            }),
+          });
+          ws1.emit({
+            type: 'timeline.event',
+            event: makeUsageEvent({
+              eventId: 'u-stale-ws1-summary',
+              sessionId: 'deck_cd_brain',
+              summary: true,
+              ts: 1_001,
+              seq: 2,
+              payload: { inputTokens: 170_000, cacheTokens: 30_000, contextWindow: 1_000_000 },
+            }),
+          });
+        }
+        if (state.serverId === 'r3-audit-2' && state.relay === 'https://r3-relay-2.example') {
+          ws2.emit({
+            type: 'timeline.event',
+            event: makeUsageEvent({
+              eventId: 'u-stale-ws2-relay',
+              sessionId: 'deck_cd_brain',
+              ts: 2_000,
+              seq: 3,
+              payload: { inputTokens: 210_000, cacheTokens: 20_000, contextWindow: 1_000_000 },
+            }),
+          });
+        }
+      }, [state.serverId, state.relay]);
+
+      return <div data-len={events.length} />;
+    }
+
+    render(<Host />);
+
+    // 1. Same-name switch across servers: r3-audit-1 -> r3-audit-2.
+    act(() => {
+      setTarget('r3-audit-2', null, ws2);
+      vi.advanceTimersByTime(250);
+    });
+    expect(getSessionUsageSnapshot({ sessionName: 'deck_cd_brain', serverId: 'r3-audit-2' })).toBeNull();
+    expect(latestLen).toBe(0);
+
+    // New ws2 must still update r3-audit-2 normally.
+    act(() => {
+      ws2.emit({
+        type: 'timeline.event',
+        event: makeUsageEvent({
+          eventId: 'u-fresh-ws2',
+          sessionId: 'deck_cd_brain',
+          ts: 1_500,
+          seq: 1,
+          payload: { inputTokens: 90_000, cacheTokens: 10_000, contextWindow: 1_000_000 },
+        }),
+      });
+      vi.advanceTimersByTime(250);
+    });
+    expect(getSessionUsageSnapshot({ sessionName: 'deck_cd_brain', serverId: 'r3-audit-2' })?.usage.inputTokens).toBe(90_000);
+
+    // 2. Relay-only switch on same serverId/sessionName: null -> r3-relay-2.
+    act(() => {
+      setTarget('r3-audit-2', 'https://r3-relay-2.example', wsRelay2);
+      vi.advanceTimersByTime(250);
+    });
+    expect(
+      getSessionUsageSnapshot({
+        sessionName: 'deck_cd_brain',
+        serverId: 'r3-audit-2',
+        externalRelayOrigin: 'https://r3-relay-2.example',
+      }),
+    ).toBeNull();
+
+    // New relay socket updates r3-relay-2 cleanly.
+    act(() => {
+      wsRelay2.emit({
+        type: 'timeline.event',
+        event: makeUsageEvent({
+          eventId: 'u-fresh-relay2',
+          sessionId: 'deck_cd_brain',
+          ts: 2_500,
+          seq: 1,
+          payload: { inputTokens: 55_000, cacheTokens: 5_000, contextWindow: 1_000_000 },
+        }),
+      });
+      vi.advanceTimersByTime(250);
+    });
+    expect(
+      getSessionUsageSnapshot({
+        sessionName: 'deck_cd_brain',
+        serverId: 'r3-audit-2',
+        externalRelayOrigin: 'https://r3-relay-2.example',
+      })?.usage.inputTokens,
+    ).toBe(55_000);
+  });
+
+  it('counterexample (R3 P0 #2): untargeted history replay never resets newer explicit live instance, while explicit target switch does', () => {
+    const scope = { sessionName: 'deck_dual_obs', serverId: 'srv-1' };
+
+    // Active pane writes explicit live instance B/2 at ts=1000.
+    ingestSessionUsageEvent(
+      scope,
+      makeUsageEvent({
+        eventId: 'live-b2',
+        sessionId: 'deck_dual_obs',
+        ts: 1_000,
+        seq: 10,
+        sessionInstanceId: 'B',
+        runtimeEpoch: '2',
+        payload: { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+      }),
+      { sessionInstanceId: 'B', runtimeEpoch: '2' },
+    );
+
+    // Secondary observer without target identity replays stale A/1 at ts=500.
+    seedSessionUsageFromEvents(
+      scope,
+      [
+        makeUsageEvent({
+          eventId: 'hist-a1',
+          sessionId: 'deck_dual_obs',
+          ts: 500,
+          seq: 1,
+          sessionInstanceId: 'A',
+          runtimeEpoch: '1',
+          payload: { inputTokens: 20_000, cacheTokens: 5_000, contextWindow: 1_000_000 },
+        }),
+      ],
+      { sessionInstanceId: null, runtimeEpoch: null },
+    );
+
+    // B/2 must remain intact with 160k+40k.
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'B', runtimeEpoch: '2' })?.usage).toMatchObject({
+      inputTokens: 160_000,
+      cacheTokens: 40_000,
+    });
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'A', runtimeEpoch: '1' })).toBeNull();
+
+    // Mixed untargeted batch containing both stale A/1 and newer B/2 keeps only B/2.
+    seedSessionUsageFromEvents(
+      scope,
+      [
+        makeUsageEvent({
+          eventId: 'hist-a1-mixed',
+          sessionId: 'deck_dual_obs',
+          ts: 600,
+          seq: 2,
+          sessionInstanceId: 'A',
+          runtimeEpoch: '1',
+          payload: { inputTokens: 30_000, cacheTokens: 0, contextWindow: 1_000_000 },
+        }),
+        makeUsageEvent({
+          eventId: 'hist-b2-mixed',
+          sessionId: 'deck_dual_obs',
+          ts: 1_200,
+          seq: 12,
+          sessionInstanceId: 'B',
+          runtimeEpoch: '2',
+          payload: { inputTokens: 180_000, cacheTokens: 20_000, contextWindow: 1_000_000 },
+        }),
+      ],
+      null,
+    );
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'B', runtimeEpoch: '2' })?.usage).toMatchObject({
+      inputTokens: 180_000,
+      cacheTokens: 20_000,
+    });
+
+    // Untargeted delayed live frame from dead A/1 (ts < 1200) must not roll back B/2.
+    ingestSessionUsageEvent(
+      scope,
+      makeUsageEvent({
+        eventId: 'live-stale-a1',
+        sessionId: 'deck_dual_obs',
+        ts: 800,
+        seq: 3,
+        sessionInstanceId: 'A',
+        runtimeEpoch: '1',
+        payload: { inputTokens: 10_000, cacheTokens: 0, contextWindow: 1_000_000 },
+      }),
+      null,
+    );
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'B', runtimeEpoch: '2' })?.usage.inputTokens).toBe(180_000);
+
+    // Untargeted batch into an empty scope picks newest explicit instance (B/2), never A/1.
+    const scopeEmpty = { sessionName: 'deck_mixed_empty', serverId: 'srv-1' };
+    seedSessionUsageFromEvents(
+      scopeEmpty,
+      [
+        makeUsageEvent({
+          eventId: 'empty-a1',
+          sessionId: 'deck_mixed_empty',
+          ts: 500,
+          seq: 1,
+          sessionInstanceId: 'A',
+          runtimeEpoch: '1',
+          payload: { inputTokens: 11_000, cacheTokens: 0, contextWindow: 1_000_000 },
+        }),
+        makeUsageEvent({
+          eventId: 'empty-b2',
+          sessionId: 'deck_mixed_empty',
+          ts: 1_000,
+          seq: 5,
+          sessionInstanceId: 'B',
+          runtimeEpoch: '2',
+          payload: { inputTokens: 99_000, cacheTokens: 0, contextWindow: 1_000_000 },
+        }),
+      ],
+      null,
+    );
+    expect(getSessionUsageSnapshot(scopeEmpty, { sessionInstanceId: 'B', runtimeEpoch: '2' })?.usage.inputTokens).toBe(99_000);
+
+    // Confirmed explicit target switch to C/3 resets B/2 immediately.
+    seedSessionUsageFromEvents(scope, [], { sessionInstanceId: 'C', runtimeEpoch: '3' });
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'B', runtimeEpoch: '2' })).toBeNull();
+  });
+
+  it('counterexample (R3 P0 #3): extractLatestUsage stays at 160k after 350-tool trim with sourceless gemini-4-flash 1.2M/2M tail, and keeps 1.2M when provider-sourced', () => {
+    const valid = makeUsageEvent({
+      eventId: 'u-valid-160k',
+      sessionId: 'deck_trim',
+      ts: 10,
+      seq: 1,
+      payload: {
+        inputTokens: 160_000,
+        cacheTokens: 40_000,
+        contextWindow: 1_000_000,
+        model: 'gemini-4-flash',
+      },
+    });
+    const tools: TimelineEvent[] = [];
+    for (let i = 0; i < 350; i += 1) {
+      tools.push({
+        eventId: `tool-r3-${i}`,
+        sessionId: 'deck_trim',
+        ts: 100 + i,
+        seq: 10 + i,
+        epoch: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: i % 2 === 0 ? 'tool.call' : 'tool.result',
+        payload: { tool: 'read' },
+      } as TimelineEvent);
+    }
+    const sourcelessTail = makeUsageEvent({
+      eventId: 'u-sourceless-tail',
+      sessionId: 'deck_trim',
+      ts: 500,
+      seq: 500,
+      payload: {
+        inputTokens: 1_200_000,
+        cacheTokens: 0,
+        contextWindow: 2_000_000,
+        model: 'gemini-4-flash',
+      },
+    });
+    const untrimmed = [valid, ...tools, sourcelessTail];
+    expect(extractLatestUsage(untrimmed)?.inputTokens).toBe(160_000);
+    const trimmedSourceless = mergeTimelineEventsWithTextPriority([valid], [...tools, sourcelessTail], 300, 300, 300);
+    expect(extractLatestUsage(trimmedSourceless)?.inputTokens).toBe(160_000);
+
+    const providerTail = makeUsageEvent({
+      eventId: 'u-provider-tail',
+      sessionId: 'deck_trim',
+      ts: 500,
+      seq: 500,
+      payload: {
+        inputTokens: 1_200_000,
+        cacheTokens: 0,
+        contextWindow: 2_000_000,
+        contextWindowSource: 'provider',
+        model: 'gemini-4-flash',
+      },
+    });
+    const trimmedProvider = mergeTimelineEventsWithTextPriority([valid], [...tools, providerTail], 300, 300, 300);
+    expect(extractLatestUsage(trimmedProvider)?.inputTokens).toBe(1_200_000);
   });
 });

@@ -254,25 +254,38 @@ function cancelEntryTimer(entry: StoredSessionUsageEntry | undefined): void {
   entry.pendingTimer = null;
 }
 
-function extractEventIdentity(event: TimelineEvent, sessionTarget?: SessionUsageInstanceIdentity | null): {
+function hasExplicitIdentity(identity: { sessionInstanceId: string | null; runtimeEpoch: string | null }): boolean {
+  return Boolean(identity.sessionInstanceId || identity.runtimeEpoch);
+}
+
+function getEventInstanceIdentity(event: TimelineEvent): {
   sessionInstanceId: string | null;
   runtimeEpoch: string | null;
   instanceKey: string;
 } {
   const payload = event.payload as Record<string, unknown> | undefined;
-  const eventSessionInstanceId = normalizeInstanceToken(
+  const sessionInstanceId = normalizeInstanceToken(
     (event as { sessionInstanceId?: string | null }).sessionInstanceId
     ?? (typeof payload?.sessionInstanceId === 'string' ? payload.sessionInstanceId : null),
   );
-  const eventRuntimeEpoch = normalizeInstanceToken(
+  const runtimeEpoch = normalizeInstanceToken(
     (event as { runtimeEpoch?: string | number | null }).runtimeEpoch
     ?? (typeof payload?.runtimeEpoch === 'string' || typeof payload?.runtimeEpoch === 'number' ? payload.runtimeEpoch : null),
   );
+  return normalizeIdentity({ sessionInstanceId, runtimeEpoch });
+}
+
+function extractEventIdentity(event: TimelineEvent, sessionTarget?: SessionUsageInstanceIdentity | null): {
+  sessionInstanceId: string | null;
+  runtimeEpoch: string | null;
+  instanceKey: string;
+} {
+  const raw = getEventInstanceIdentity(event);
   const targetId = normalizeInstanceToken(sessionTarget?.sessionInstanceId);
   const targetEpoch = normalizeInstanceToken(sessionTarget?.runtimeEpoch);
   return normalizeIdentity({
-    sessionInstanceId: targetId ?? eventSessionInstanceId,
-    runtimeEpoch: targetEpoch ?? eventRuntimeEpoch,
+    sessionInstanceId: targetId ?? raw.sessionInstanceId,
+    runtimeEpoch: targetEpoch ?? raw.runtimeEpoch,
   });
 }
 
@@ -421,16 +434,29 @@ function applyUsageFrame(
   }
 
   const key = buildSessionUsageKey(scope);
+  const targetIdentity = normalizeIdentity(sessionTarget);
+  const hasExplicitTarget = hasExplicitIdentity(targetIdentity);
   const incomingIdentity = extractEventIdentity(event, sessionTarget);
+  const order = makeOrderCursor(event, source, source === 'live' ? Date.now() : 0);
   const existing = entriesByKey.get(key);
-  const instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
+  let instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
   if (instanceReset && existing) {
+    // Untargeted history replay (e.g. secondary window/card without explicit
+    // sessionInstanceId/runtimeEpoch) must never evict or roll back an existing
+    // explicit instance snapshot.
+    if (source === 'history' && !hasExplicitTarget) {
+      return;
+    }
+    // Untargeted delayed live frames from an older instance must not roll back
+    // a newer explicit instance snapshot.
+    if (source === 'live' && !hasExplicitTarget && order.ts < existing.lastEventTs) {
+      return;
+    }
     cancelEntryTimer(existing);
     entriesByKey.delete(key);
   }
 
   const activeExisting = instanceReset ? undefined : existing;
-  const order = makeOrderCursor(event, source, source === 'live' ? Date.now() : 0);
   const payload = (event.payload ?? {}) as Record<string, unknown>;
   const isTerminal = payload.streaming === false;
 
@@ -533,17 +559,50 @@ export function seedSessionUsageFromEvents(
   if (!scope.sessionName) return;
   const key = buildSessionUsageKey(scope);
   const incomingIdentity = normalizeIdentity(instanceIdentity);
+  const hasExplicitTarget = hasExplicitIdentity(incomingIdentity);
   const existing = entriesByKey.get(key);
-  const instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
+  const instanceReset = Boolean(hasExplicitTarget && existing && hasInstanceConflict(existing, incomingIdentity));
   if (instanceReset && existing) {
     cancelEntryTimer(existing);
     entriesByKey.delete(key);
+  }
+
+  const activeExisting = instanceReset ? undefined : existing;
+  let filterIdentity: { sessionInstanceId: string | null; runtimeEpoch: string | null } | null = null;
+  if (hasExplicitTarget) {
+    filterIdentity = incomingIdentity;
+  } else if (activeExisting && hasExplicitIdentity(activeExisting)) {
+    // Untargeted replay must only consider events compatible with the active
+    // explicit instance so stale mixed batches cannot wipe live tokens.
+    filterIdentity = {
+      sessionInstanceId: activeExisting.sessionInstanceId,
+      runtimeEpoch: activeExisting.runtimeEpoch,
+    };
+  } else {
+    // No explicit target and no active explicit instance: pick the newest
+    // explicit instance identity in the batch (if any) so older rows in a
+    // mixed history batch cannot seed or overwrite a newer instance.
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]!;
+      if (ev.type !== 'usage.update') continue;
+      const evId = getEventInstanceIdentity(ev);
+      if (hasExplicitIdentity(evId)) {
+        filterIdentity = {
+          sessionInstanceId: evId.sessionInstanceId,
+          runtimeEpoch: evId.runtimeEpoch,
+        };
+        break;
+      }
+    }
   }
 
   let matchedAny = false;
   for (let i = 0; i < events.length; i += 1) {
     const ev = events[i]!;
     if (ev.type !== 'usage.update') continue;
+    if (filterIdentity && hasInstanceConflict(filterIdentity, getEventInstanceIdentity(ev))) {
+      continue;
+    }
     matchedAny = true;
     applyUsageFrame(scope, ev, 'history', instanceIdentity);
   }

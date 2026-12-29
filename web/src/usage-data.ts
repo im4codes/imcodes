@@ -6,7 +6,9 @@ import {
   type UsageContextWindowSource,
 } from '@shared/usage-context-window.js';
 import type { TimelineEvent } from './ws-client.js';
-import { resolveContextWindow } from './model-context.js';
+import { isPlausibleUsagePayload } from '../../src/shared/timeline/usage-plausibility.js';
+
+export { isPlausibleUsagePayload };
 
 export interface UsageData {
   inputTokens: number;
@@ -17,35 +19,8 @@ export interface UsageData {
   codexStatus?: CodexStatusSnapshot;
 }
 
-const MAX_CONTEXT_USAGE_OVERRUN_RATIO = 1.05;
-
 function isCodexStatusSnapshot(value: unknown): value is CodexStatusSnapshot {
   return !!value && typeof value === 'object' && 'capturedAt' in value;
-}
-
-export function isPlausibleUsagePayload(payload: Record<string, unknown>): boolean {
-  if (typeof payload.inputTokens !== 'number') return false;
-  const inputTokens = payload.inputTokens;
-  const cacheTokens = typeof payload.cacheTokens === 'number' ? payload.cacheTokens : 0;
-  if (!Number.isFinite(inputTokens) || !Number.isFinite(cacheTokens) || inputTokens < 0 || cacheTokens < 0) {
-    return false;
-  }
-  if (typeof payload.contextWindow !== 'number' || !Number.isFinite(payload.contextWindow) || payload.contextWindow <= 0) {
-    return true;
-  }
-  const contextWindow = resolveContextWindow(
-    payload.contextWindow,
-    typeof payload.model === 'string' ? payload.model : undefined,
-    1_000_000,
-    { preferExplicit: isAuthoritativeUsageContextWindowSource(payload.contextWindowSource) },
-  );
-  const total = inputTokens + cacheTokens;
-  // Provider context meters describe current prompt/window occupancy, not
-  // cumulative billing totals. A live context snapshot cannot materially exceed
-  // the window; stale Codex/Cursor builds have emitted cumulative totals that
-  // made the UI show impossible values like "1.3M / 1M". Skip those snapshots
-  // and fall back to the latest plausible usage/model event.
-  return total <= contextWindow * MAX_CONTEXT_USAGE_OVERRUN_RATIO;
 }
 
 export function mergeUsageUpdate(

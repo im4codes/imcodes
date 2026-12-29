@@ -13,6 +13,7 @@ import {
 import { AGENT_DELEGATION_REPLY_TIMELINE_EVENT } from '../../../shared/agent-delegation.js';
 import { isPeerAuditVerdict } from '../../../shared/peer-audit.js';
 import { getTimelineSendId, TIMELINE_OPTIMISTIC_EVENT_ID_PREFIX, TIMELINE_SEND_METADATA_FIELDS } from '../../../shared/timeline-send-identity.js';
+import { isPlausibleUsagePayload } from './usage-plausibility.js';
 
 export const TIMELINE_DETAIL_FIELD_PATHS = Object.values(SHARED_TIMELINE_DETAIL_FIELD_PATHS) as TimelineDetailFieldPath[];
 export type { TimelineDetailFieldPath };
@@ -363,18 +364,7 @@ export function mergeTimelineEvents(
 }
 
 function isPlausibleUsageEvent(event: TimelineEvent): boolean {
-  const payload = event.payload as Record<string, unknown> | undefined;
-  if (!payload || typeof payload.inputTokens !== 'number') return false;
-  const inputTokens = payload.inputTokens;
-  const cacheTokens = typeof payload.cacheTokens === 'number' ? payload.cacheTokens : 0;
-  if (!Number.isFinite(inputTokens) || !Number.isFinite(cacheTokens) || inputTokens < 0 || cacheTokens < 0) {
-    return false;
-  }
-  const contextWindow = typeof payload.contextWindow === 'number' ? payload.contextWindow : 0;
-  if (Number.isFinite(contextWindow) && contextWindow > 0) {
-    return inputTokens + cacheTokens <= contextWindow * 1.05;
-  }
-  return true;
+  return isPlausibleUsagePayload(event.payload as Record<string, unknown> | undefined);
 }
 
 function findLatestUsageEventToPreserve(merged: TimelineEvent[]): TimelineEvent | null {

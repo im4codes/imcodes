@@ -4377,6 +4377,8 @@ export function useTimeline(
   authoritativeSessionStateRef.current = authoritativeSessionState;
   const authoritativeIdleAtRef = useRef(authoritativeIdleAt);
   authoritativeIdleAtRef.current = authoritativeIdleAt;
+  const activeWsRef = useRef(ws);
+  activeWsRef.current = ws;
   const usageSessionIdRef = useRef(sessionId);
   usageSessionIdRef.current = sessionId;
   const usageServerIdRef = useRef(serverId);
@@ -8626,8 +8628,24 @@ export function useTimeline(
   // Listen for WS messages
   useEffect(() => {
     if (disableHistory || !ws || !sessionId) return;
+    const boundWs = ws;
+    const boundSessionId = sessionId;
+    const boundServerId = serverId;
+    const boundRelayOrigin = externalRelayOrigin;
+    const boundCacheKey = cacheKey;
+    let subscriptionActive = true;
+    // Guard against stale callbacks delivered synchronously during commit /
+    // useLayoutEffect before the previous passive effect cleanup unsubscribes.
+    const isSubscriptionCurrent = () =>
+      subscriptionActive
+      && activeWsRef.current === boundWs
+      && usageSessionIdRef.current === boundSessionId
+      && usageServerIdRef.current === boundServerId
+      && usageRelayOriginRef.current === boundRelayOrigin
+      && cacheKeyRef.current === boundCacheKey;
 
     const handler = (msg: ServerMessage) => {
+      if (!isSubscriptionCurrent()) return;
       if (isTransportQueueEvent(msg)) {
         applyTransportQueueEvidence(msg);
         return;
@@ -9410,6 +9428,7 @@ export function useTimeline(
     // only this low-frequency control path on the global bus; high-volume
     // timeline/terminal frames remain exact-session routed.
     const unsubGlobal = hasSessionRouting ? ws.onMessage((msg) => {
+      if (!isSubscriptionCurrent()) return;
       if (msg.type === DAEMON_MSG.RECONNECTED) {
         handler(msg);
       } else if (
@@ -9422,8 +9441,12 @@ export function useTimeline(
         handler(msg);
       }
     }) : () => {};
-    return () => { unsub(); unsubGlobal(); };
-  }, [applyTimelineTransportQueueEvidence, applyTransportQueueEvidence, beginReconnectRefresh, buildForwardHistoryArgs, clearAutoRetryState, clearForwardHistoryTimeout, clearTerminalTailIdleReconcile, disableHistory, isActiveSession, ws, sessionId, appendEvent, clearOptimisticTimer, idbPutEvents, loading, markOptimisticFailed, mergeEvents, reconcileQueuedOptimisticMessages, recordTimelineResponse, rememberSettledCommandId, replaceEvents, resetOlderState, scheduleAutoRetry, scheduleLiveGapCatchup, scheduleReconnectUnackedReplay, scheduleTerminalTailIdleReconcile, sendForwardHistoryRequest, sendNewerHistoryPage, serverId, settleOptimisticByCommandAck, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress, updateHistoryStep]);
+    return () => {
+      subscriptionActive = false;
+      unsub();
+      unsubGlobal();
+    };
+  }, [applyTimelineTransportQueueEvidence, applyTransportQueueEvidence, beginReconnectRefresh, buildForwardHistoryArgs, cacheKey, clearAutoRetryState, clearForwardHistoryTimeout, clearTerminalTailIdleReconcile, disableHistory, externalRelayOrigin, isActiveSession, ws, sessionId, appendEvent, clearOptimisticTimer, idbPutEvents, loading, markOptimisticFailed, mergeEvents, reconcileQueuedOptimisticMessages, recordTimelineResponse, rememberSettledCommandId, replaceEvents, resetOlderState, scheduleAutoRetry, scheduleLiveGapCatchup, scheduleReconnectUnackedReplay, scheduleTerminalTailIdleReconcile, sendForwardHistoryRequest, sendNewerHistoryPage, serverId, settleOptimisticByCommandAck, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress, updateHistoryStep]);
 
   useEffect(() => {
     if (loading || refreshing || httpRefreshing || loadingOlder) return;

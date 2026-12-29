@@ -160,4 +160,43 @@ describe('mergeTimelineEventsWithTextPriority usage.update retention', () => {
     expect(interleavedMerged.some((e) => e.eventId === 'iu-valid')).toBe(true);
     expect(interleavedMerged.some((e) => e.eventId === 'iu-model-only')).toBe(true);
   });
+
+  it('counterexample (R3 P0 #3): shares resolveContextWindow plausibility so sourceless gemini-4-flash 1.2M/2M tail does not evict valid 160k, while provider-sourced 2M tail is kept', () => {
+    const existing: TimelineEvent[] = [
+      makeEvent('u-valid-160k', 'usage.update', 10, 1, {
+        inputTokens: 160_000,
+        cacheTokens: 40_000,
+        contextWindow: 1_000_000,
+        model: 'gemini-4-flash',
+      }),
+    ];
+    const burst: TimelineEvent[] = [];
+    for (let i = 0; i < 350; i += 1) {
+      burst.push(makeEvent(`t-${i}`, i % 2 === 0 ? 'tool.call' : 'tool.result', 100 + i, 10 + i, { tool: 'read' }));
+    }
+
+    // Legacy sourceless frame: gemini-4-flash infers 1M, so 1.2M > 1.05M -> implausible.
+    const sourcelessTail = makeEvent('u-sourceless-bogus', 'usage.update', 500, 500, {
+      inputTokens: 1_200_000,
+      cacheTokens: 0,
+      contextWindow: 2_000_000,
+      model: 'gemini-4-flash',
+    });
+    const trimmedSourceless = mergeTimelineEventsWithTextPriority(existing, [...burst, sourcelessTail], 300, 300, 300);
+    expect(trimmedSourceless.length).toBeLessThanOrEqual(300);
+    expect(trimmedSourceless.some((e) => e.eventId === 'u-valid-160k')).toBe(true);
+
+    // Same numbers WITH authoritative contextWindowSource: 'provider' -> plausible (1.2M <= 2.1M).
+    const providerTail = makeEvent('u-provider-valid', 'usage.update', 500, 500, {
+      inputTokens: 1_200_000,
+      cacheTokens: 0,
+      contextWindow: 2_000_000,
+      contextWindowSource: 'provider',
+      model: 'gemini-4-flash',
+    });
+    const trimmedProvider = mergeTimelineEventsWithTextPriority(existing, [...burst, providerTail], 300, 300, 300);
+    expect(trimmedProvider.length).toBeLessThanOrEqual(300);
+    expect(trimmedProvider.some((e) => e.eventId === 'u-provider-valid')).toBe(true);
+    expect(trimmedProvider.some((e) => e.eventId === 'u-valid-160k')).toBe(false);
+  });
 });
