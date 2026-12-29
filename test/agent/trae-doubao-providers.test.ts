@@ -678,8 +678,8 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
       }
     }
 
-    // refreshAuthAfterLogin clears cached models without dropping existing sessions, and defers recycle when sibling session is active
-    const cb = new CodeBuddyChinaProvider();
+    // refreshAuthAfterLogin clears cached models without dropping existing sessions, and defers recycle when sibling session is active (shared ACP transport)
+    const cb = new TraeCliProvider();
     let spawnCount = 0;
     spawnHook.impl = () => {
       spawnCount += 1;
