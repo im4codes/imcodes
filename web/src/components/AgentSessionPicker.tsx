@@ -43,6 +43,7 @@ export interface AgentSessionCandidateBrowserProps {
   sectionTitle?: string;
   showCurrentSubsTab?: boolean;
   gateCurrentSubsByToggle?: boolean;
+  resetKey?: string | number;
   renderRow: (candidate: QuickCollabCandidateSession, nested: boolean) => ComponentChildren;
 }
 
@@ -59,10 +60,17 @@ export function AgentSessionCandidateBrowser({
   sectionTitle,
   showCurrentSubsTab = true,
   gateCurrentSubsByToggle = false,
+  resetKey,
   renderRow,
 }: AgentSessionCandidateBrowserProps) {
   const { t } = useTranslation();
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
+  const [currentSubsExpanded, setCurrentSubsExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpandedParents({});
+    setCurrentSubsExpanded(false);
+  }, [resetKey]);
   const needle = search.trim().toLowerCase();
   const subFallbackLabel = t('quick_collab.kind_sub');
 
@@ -203,9 +211,23 @@ export function AgentSessionCandidateBrowser({
         ) : effectiveTab === 'currentSubs' ? (
           filteredCurrentSubs.length === 0 ? (
             <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
-          ) : (
-            filteredCurrentSubs.map((c) => renderRow(c, false))
-          )
+          ) : (() => {
+            const expanded = currentSubsExpanded || needle.length > 0;
+            return (
+              <div class="quick-collab-parent-group" data-testid={`${testIdPrefix}-current-subs-group`}>
+                <button
+                  type="button"
+                  class="quick-collab-expand-btn is-current-subs"
+                  aria-expanded={expanded}
+                  data-testid={`${testIdPrefix}-current-subs-toggle`}
+                  onClick={() => setCurrentSubsExpanded((prev) => !prev)}
+                >
+                  {expanded ? '▾' : '▸'} {t('quick_collab.sub_sessions_count', { count: filteredCurrentSubs.length })}
+                </button>
+                {expanded && filteredCurrentSubs.map((c) => renderRow(c, false))}
+              </div>
+            );
+          })()
         ) : effectiveTab === 'sameServer' ? (
           sameServerGrouped.mains.length === 0 && sameServerGrouped.orphanSubs.length === 0 ? (
             <div class="quick-collab-empty">{t('quick_collab.candidates_empty')}</div>
@@ -322,6 +344,22 @@ export interface AgentSessionPickerModalProps {
   testIdPrefix?: string;
   onSelect: (session: WorkPlanSessionOption | null) => void;
   onClose: () => void;
+}
+
+export function pickMainFirstAgentSessionTab(data: QuickCollabCandidatesResponse): AgentSessionPickerTab {
+  const normalized = normalizeCandidatesResponse(data);
+  if (normalized.sameServer.some((c) => getEffectiveCandidateKind(c) === QUICK_COLLAB_TARGET_KINDS.MAIN)) {
+    return 'sameServer';
+  }
+  if (normalized.remoteServers.some((srv) =>
+    srv.sessions.some((s) => getEffectiveCandidateKind(s) === QUICK_COLLAB_TARGET_KINDS.MAIN),
+  )) {
+    return 'remoteServers';
+  }
+  if (normalized.currentSubs.length > 0) return 'currentSubs';
+  if (normalized.sameServer.length > 0) return 'sameServer';
+  if (normalized.remoteServers.length > 0) return 'remoteServers';
+  return 'sameServer';
 }
 
 function pickInitialTab(data: QuickCollabCandidatesResponse, showCurrentSubs: boolean): AgentSessionPickerTab {
@@ -597,6 +635,7 @@ export function AgentSessionPickerModal({
             sectionTitle={t('workPlans.pickAgentSection')}
             showCurrentSubsTab={hasHostContext}
             gateCurrentSubsByToggle
+            resetKey={scopeKey}
             renderRow={renderSelectRow}
           />
         </div>

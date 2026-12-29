@@ -29,10 +29,13 @@ html[data-theme="light"] .quick-collab-modal-count {
 }
 
 html[data-theme="light"] .quick-collab-close-btn {
-  color: var(--light-text-secondary);
+  border-color: var(--light-border-strong);
+  background: var(--light-bg-muted);
+  color: var(--light-text);
 }
 
 html[data-theme="light"] .quick-collab-close-btn:hover {
+  border-color: var(--light-border-strong);
   background: var(--light-bg-hover);
   color: var(--light-text);
 }
@@ -175,6 +178,18 @@ html[data-theme="light"] .quick-collab-expand-btn {
 }
 
 html[data-theme="light"] .quick-collab-expand-btn:hover {
+  color: #075985;
+}
+
+html[data-theme="light"] .quick-collab-expand-btn.is-current-subs {
+  border-color: var(--light-border);
+  background: var(--light-bg-subtle);
+  color: var(--light-info);
+}
+
+html[data-theme="light"] .quick-collab-expand-btn.is-current-subs:hover {
+  border-color: var(--light-border-strong);
+  background: var(--light-bg-muted);
   color: #075985;
 }
 
