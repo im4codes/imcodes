@@ -1,9 +1,19 @@
 import type { DeliverableRecord } from '../../../shared/deliverables.js';
 import { isSubSessionName } from '../../../shared/session-scope.js';
+import { rawSubSessionIdFromDisplayName } from '../../../shared/tab-sharing.js';
+import { resolveServerMembershipRole } from '../security/authorization.js';
 import type { Database } from './client.js';
+import { resolveEffectiveShareCoverage } from './tab-sharing.js';
 
-const SUB_SESSION_PREFIX = 'deck_sub_';
 const MAX_SUB_SESSION_HOPS = 8;
+const BARE_SUB_SESSION_ID_RE = /^[a-z0-9]{8}$/i;
+
+export interface DeliverableMainSessionViewer {
+  userId: string;
+  restrictServerId?: string;
+  restrictSessionName?: string;
+  now?: number;
+}
 
 interface SubSessionParentRow {
   id: string;
@@ -22,6 +32,11 @@ interface SessionLookupRow {
   updated_at: number | string;
 }
 
+interface SessionShareRow {
+  server_id: string;
+  session_name: string;
+}
+
 function serverScopedKey(serverId: string, value: string): string {
   return `${serverId}\u0000${value}`;
 }
@@ -31,6 +46,23 @@ function normalizeProjectDir(raw: string | null | undefined): string {
   if (!trimmed) return '';
   const stripped = trimmed.replace(/[\\/]+$/, '');
   return stripped || trimmed;
+}
+
+/**
+ * Extract the canonical raw sub-session ID from either a `deck_sub_<id>` display name
+ * or a bare 8-character sub-session ID accepted by sub-session APIs and share coverage.
+ */
+function extractSubSessionId(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return null;
+  const fromPrefixed = rawSubSessionIdFromDisplayName(trimmed);
+  if (fromPrefixed) return fromPrefixed;
+  if (BARE_SUB_SESSION_ID_RE.test(trimmed)) return trimmed;
+  return null;
+}
+
+function isActiveSessionState(state: string | null | undefined): boolean {
+  return state === 'running' || state === 'idle';
 }
 
 function pickSessionLabel(row: SessionLookupRow | undefined, fallbackProjectName: string | null): string | null {
@@ -50,37 +82,134 @@ function chooseBetterFallback(
   const curBrain = current.role === 'brain' ? 0 : 1;
   const candBrain = candidate.role === 'brain' ? 0 : 1;
   if (candBrain !== curBrain) return candBrain < curBrain ? candidate : current;
-  const curRunning = current.state === 'running' ? 0 : 1;
-  const candRunning = candidate.state === 'running' ? 0 : 1;
-  if (candRunning !== curRunning) return candRunning < curRunning ? candidate : current;
+  const curActive = isActiveSessionState(current.state) ? 0 : 1;
+  const candActive = isActiveSessionState(candidate.state) ? 0 : 1;
+  if (candActive !== curActive) return candActive < curActive ? candidate : current;
   const curUpdated = Number(current.updated_at ?? 0);
   const candUpdated = Number(candidate.updated_at ?? 0);
   return candUpdated > curUpdated ? candidate : current;
 }
 
 /**
+ * Resolve which `(serverId, mainSessionName)` tuples the caller is actually allowed
+ * to see. Server owners/members and whole-server share holders see all main sessions
+ * on that server; sub-session-only share holders MUST NOT receive unauthorized parent
+ * main-session names or labels.
+ */
+async function resolveAuthorizedMainSessionKeys(
+  db: Database,
+  viewer: DeliverableMainSessionViewer,
+  candidatePairs: ReadonlyArray<{ serverId: string; sessionName: string }>,
+): Promise<Set<string>> {
+  const allowed = new Set<string>();
+  if (candidatePairs.length === 0) return allowed;
+
+  const now = viewer.now ?? Date.now();
+  const filtered: Array<{ serverId: string; sessionName: string; key: string }> = [];
+  const candidateServers = new Set<string>();
+  const seenKeys = new Set<string>();
+
+  for (const pair of candidatePairs) {
+    if (viewer.restrictServerId && pair.serverId !== viewer.restrictServerId) continue;
+    if (viewer.restrictSessionName && pair.sessionName !== viewer.restrictSessionName) continue;
+    const key = serverScopedKey(pair.serverId, pair.sessionName);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    filtered.push({ ...pair, key });
+    candidateServers.add(pair.serverId);
+  }
+
+  if (filtered.length === 0) return allowed;
+
+  const serverWideAllowed = new Set<string>();
+  const serverWideDenied = new Set<string>();
+
+  for (const serverId of candidateServers) {
+    const membership = await resolveServerMembershipRole(db, serverId, viewer.userId);
+    if (membership !== 'none') {
+      serverWideAllowed.add(serverId);
+      continue;
+    }
+    const serverCoverage = await resolveEffectiveShareCoverage(db, {
+      userId: viewer.userId,
+      target: { kind: 'server', serverId },
+      now,
+    });
+    if (serverCoverage) {
+      serverWideAllowed.add(serverId);
+    } else {
+      serverWideDenied.add(serverId);
+    }
+  }
+
+  const sessionCheckServerIds = new Set<string>();
+  const sessionCheckNames = new Set<string>();
+  const sessionCheckPairs: Array<{ serverId: string; sessionName: string; key: string }> = [];
+
+  for (const item of filtered) {
+    if (serverWideAllowed.has(item.serverId)) {
+      allowed.add(item.key);
+    } else if (serverWideDenied.has(item.serverId)) {
+      sessionCheckServerIds.add(item.serverId);
+      sessionCheckNames.add(item.sessionName);
+      sessionCheckPairs.push(item);
+    }
+  }
+
+  if (sessionCheckPairs.length > 0) {
+    const rows = await db.query<SessionShareRow>(`
+      SELECT server_id, session_name
+      FROM session_shares
+      WHERE revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > $1)
+        AND target_user_id = $2
+        AND server_id = ANY($3::text[])
+        AND session_name = ANY($4::text[])
+    `, [now, viewer.userId, [...sessionCheckServerIds], [...sessionCheckNames]]);
+    const grantedKeys = new Set<string>();
+    for (const row of rows) {
+      if (row.server_id && row.session_name) {
+        grantedKeys.add(serverScopedKey(row.server_id, row.session_name));
+      }
+    }
+    for (const item of sessionCheckPairs) {
+      if (grantedKeys.has(item.key)) {
+        allowed.add(item.key);
+      }
+    }
+  }
+
+  return allowed;
+}
+
+/**
  * Enrich deliverables with canonical owning main-session attribution (`mainSessionName`,
- * `mainSessionLabel`) using batched, server-scoped SQL queries (zero N+1 queries, no DB migration).
+ * `mainSessionLabel`) using batched, server-scoped SQL queries (zero N+1 queries, no DB migration)
+ * and caller-scoped authorization filtering.
  *
  * Resolution order per deliverable (strictly scoped to `record.serverId`):
  * 1. Main session name directly -> look up `sessions(server_id, name)` for label.
- * 2. Sub-session (`deck_sub_<id>`) -> follow `sub_sessions.parent_session` chain (bounded hops,
- *    cycle-safe) to its owning main session, then look up `sessions(server_id, name)`.
+ * 2. Sub-session (`deck_sub_<id>` or bare 8-char ID) -> follow `sub_sessions.parent_session`
+ *    chain (bounded hops, cycle-safe over normalized IDs) to its owning main session, then look
+ *    up `sessions(server_id, name)`.
  * 3. Deleted/unparented sub-session or null `sessionName` -> fall back to `sessions` on the same
- *    `server_id` matching `project_dir` (preferring `role = 'brain'`, running, most recently updated),
- *    then matching `project_name`.
+ *    `server_id` matching `project_dir` (preferring `role = 'brain'`, active `running`/`idle`,
+ *    most recently updated), then matching `project_name`.
+ * 4. Authorization filter: strip `mainSessionName` and `mainSessionLabel` for any candidate main
+ *    session the caller is not authorized to access (e.g. sub-session-only share grants).
  */
 export async function enrichDeliverablesMainSession(
   db: Database,
   records: DeliverableRecord[],
+  viewer: DeliverableMainSessionViewer,
 ): Promise<DeliverableRecord[]> {
   if (records.length === 0) return records;
 
   const uniqueServerIds = new Set<string>();
   const resolvedNameByIndex = new Array<string | null>(records.length).fill(null);
 
-  // Track sub-session chain hops per record index: Map<recordIndex, currentSessionName>
-  const pendingSubByIndex = new Map<number, { serverId: string; current: string; seen: Set<string> }>();
+  // Track sub-session chain hops per record index using normalized raw sub-session IDs.
+  const pendingSubByIndex = new Map<number, { serverId: string; currentSubId: string; seen: Set<string> }>();
 
   for (let i = 0; i < records.length; i += 1) {
     const rec = records[i]!;
@@ -89,11 +218,12 @@ export async function enrichDeliverablesMainSession(
     uniqueServerIds.add(serverId);
     const sessionName = rec.sessionName?.trim() ?? '';
     if (!sessionName) continue;
-    if (isSubSessionName(sessionName)) {
+    const subId = extractSubSessionId(sessionName);
+    if (subId) {
       pendingSubByIndex.set(i, {
         serverId,
-        current: sessionName,
-        seen: new Set([sessionName]),
+        currentSubId: subId,
+        seen: new Set([`sub:${subId}`]),
       });
     } else {
       resolvedNameByIndex[i] = sessionName;
@@ -110,8 +240,7 @@ export async function enrichDeliverablesMainSession(
     const subIds = new Set<string>();
     for (const entry of pendingSubByIndex.values()) {
       subServerIds.add(entry.serverId);
-      const subId = entry.current.slice(SUB_SESSION_PREFIX.length).trim();
-      if (subId) subIds.add(subId);
+      subIds.add(entry.currentSubId);
     }
     if (subIds.size === 0) break;
 
@@ -130,16 +259,25 @@ export async function enrichDeliverablesMainSession(
     }
 
     for (const [idx, entry] of [...pendingSubByIndex.entries()]) {
-      const subId = entry.current.slice(SUB_SESSION_PREFIX.length).trim();
-      const parent = subId ? (parentByKey.get(serverScopedKey(entry.serverId, subId)) ?? null) : null;
-      if (!parent || entry.seen.has(parent)) {
+      const parent = parentByKey.get(serverScopedKey(entry.serverId, entry.currentSubId)) ?? null;
+      if (!parent) {
         pendingSubByIndex.delete(idx);
         continue;
       }
-      if (isSubSessionName(parent)) {
-        entry.seen.add(parent);
-        entry.current = parent;
+      const parentSubId = extractSubSessionId(parent);
+      if (parentSubId) {
+        const canonicalKey = `sub:${parentSubId}`;
+        if (entry.seen.has(canonicalKey)) {
+          pendingSubByIndex.delete(idx);
+          continue;
+        }
+        entry.seen.add(canonicalKey);
+        entry.currentSubId = parentSubId;
       } else {
+        if (entry.seen.has(`main:${parent}`)) {
+          pendingSubByIndex.delete(idx);
+          continue;
+        }
         resolvedNameByIndex[idx] = parent;
         pendingSubByIndex.delete(idx);
       }
@@ -203,7 +341,7 @@ export async function enrichDeliverablesMainSession(
         )
       ORDER BY
         CASE WHEN role = 'brain' THEN 0 ELSE 1 END ASC,
-        CASE WHEN state = 'running' THEN 0 ELSE 1 END ASC,
+        CASE WHEN state IN ('running', 'idle') THEN 0 ELSE 1 END ASC,
         updated_at DESC
     `, [[...fallbackServerIds], [...fallbackDirs], [...fallbackProjects]]);
 
@@ -222,20 +360,19 @@ export async function enrichDeliverablesMainSession(
     }
   }
 
-  return records.map((rec, i) => {
+  // Step 4: Determine candidate main sessions per record, then batch-authorize before exposing.
+  const candidates = records.map((rec, i) => {
     const serverId = rec.serverId?.trim() ?? '';
-    if (!serverId) return rec;
-
+    if (!serverId) return null;
     const exactName = resolvedNameByIndex[i];
     if (exactName) {
       const row = sessionByNameKey.get(serverScopedKey(serverId, exactName));
       return {
-        ...rec,
+        serverId,
         mainSessionName: exactName,
         mainSessionLabel: pickSessionLabel(row, rec.projectName),
       };
     }
-
     const normDir = normalizeProjectDir(rec.projectDir);
     const byDir = normDir ? bestByDirKey.get(serverScopedKey(serverId, normDir)) : undefined;
     const proj = rec.projectName?.trim() ?? '';
@@ -243,16 +380,33 @@ export async function enrichDeliverablesMainSession(
     const matched = byDir ?? byProj;
     if (matched) {
       return {
-        ...rec,
+        serverId,
         mainSessionName: matched.name,
         mainSessionLabel: pickSessionLabel(matched, rec.projectName),
       };
     }
+    return null;
+  });
 
+  const authPairs: Array<{ serverId: string; sessionName: string }> = [];
+  for (const cand of candidates) {
+    if (cand) {
+      authPairs.push({ serverId: cand.serverId, sessionName: cand.mainSessionName });
+    }
+  }
+  const authorizedKeys = await resolveAuthorizedMainSessionKeys(db, viewer, authPairs);
+
+  return records.map((rec, i) => {
+    const cand = candidates[i];
+    if (!cand) return rec;
+    if (!authorizedKeys.has(serverScopedKey(cand.serverId, cand.mainSessionName))) {
+      // Caller lacks authorization for the resolved main session: preserve original record fields only.
+      return rec;
+    }
     return {
       ...rec,
-      mainSessionName: null,
-      mainSessionLabel: proj || null,
+      mainSessionName: cand.mainSessionName,
+      mainSessionLabel: cand.mainSessionLabel,
     };
   });
 }

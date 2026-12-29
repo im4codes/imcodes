@@ -158,6 +158,33 @@ describe('Deliverables main session attribution & 1-click open session', () => {
     // Missing serverId cannot open
     expect(canOpenDeliverableSession(makeRecord({ serverId: null }))).toBe(false);
     expect(resolveDeliverableSessionTarget(makeRecord({ serverId: null }))).toBeNull();
+
+    // Null source sessionName with inferred mainSessionName & historical sourceEventTs MUST strip anchors
+    const inferredRec = makeRecord({
+      sessionName: null,
+      mainSessionName: 'deck_cd_brain',
+      sourceEventId: null,
+      sourceEventTs: 12345,
+    });
+    expect(resolveDeliverableSessionTarget(inferredRec)).toEqual({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      isMainSessionRedirect: false,
+      eventId: null,
+      eventTs: null,
+    });
+  });
+
+  it('renders openSession (not jumpToSource) for inferred mainSessionName with historical timestamp and null sessionName', () => {
+    const inferredRec = makeRecord({
+      sessionName: null,
+      mainSessionName: 'deck_cd_brain',
+      mainSessionLabel: 'CodeDeck',
+      sourceEventId: null,
+      sourceEventTs: 12345,
+    });
+    const { getByTestId } = renderBar([inferredRec]);
+    expect(getByTestId('deliverable-open-session-btn').textContent).toBe('deliverables.openSession');
   });
 
   it('displays owning main session badge and openSession button for sub-session deliverables without leaking raw sub id as sole label', () => {

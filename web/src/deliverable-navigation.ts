@@ -42,10 +42,11 @@ export function resolveDeliverableSessionTarget(
   const sessionName = mainName || origName;
   if (!serverId || !sessionName) return null;
   const isMainSessionRedirect = Boolean(mainName && origName && mainName !== origName);
-  const eventId = !isMainSessionRedirect && typeof rec.sourceEventId === 'string' && rec.sourceEventId.trim().length > 0
+  const exactSourceMatch = Boolean(origName && origName === sessionName);
+  const eventId = exactSourceMatch && typeof rec.sourceEventId === 'string' && rec.sourceEventId.trim().length > 0
     ? rec.sourceEventId.trim()
     : null;
-  const eventTs = !isMainSessionRedirect && typeof rec.sourceEventTs === 'number' && Number.isFinite(rec.sourceEventTs) && rec.sourceEventTs > 0
+  const eventTs = exactSourceMatch && typeof rec.sourceEventTs === 'number' && Number.isFinite(rec.sourceEventTs) && rec.sourceEventTs > 0
     ? rec.sourceEventTs
     : null;
   return { serverId, sessionName, isMainSessionRedirect, eventId, eventTs };

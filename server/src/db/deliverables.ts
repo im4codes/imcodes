@@ -446,7 +446,11 @@ export async function listDeliverables(
       rows.map((r) => r.id),
     );
     const rawItems = rows.map((row) => toDeliverableRecord(row, itemsByDeliverable.get(row.id) ?? []));
-    const items = await enrichDeliverablesMainSession(snap, rawItems);
+    const items = await enrichDeliverablesMainSession(snap, rawItems, {
+      userId: params.userId,
+      restrictServerId: params.restrictServerId,
+      restrictSessionName: params.restrictSessionName,
+    });
 
     const countWhere: string[] = ['user_id = $1'];
     const countValues: unknown[] = [params.userId];
@@ -548,7 +552,12 @@ export async function listDeliverables(
 
 export async function getDeliverable(
   db: Database,
-  params: { id: string; userId: string },
+  params: {
+    id: string;
+    userId: string;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+  },
 ): Promise<DeliverableRecord | null> {
   return withReadSnapshot(db, async (snap) => {
     const row = await snap.queryOne<DeliverableRow>(`
@@ -558,9 +567,15 @@ export async function getDeliverable(
     `, [params.id, params.userId]);
     if (!row) return null;
     const itemsByDeliverable = await fetchItemsForDeliverables(snap, [row.id]);
-    const [enriched] = await enrichDeliverablesMainSession(snap, [
-      toDeliverableRecord(row, itemsByDeliverable.get(row.id) ?? []),
-    ]);
+    const [enriched] = await enrichDeliverablesMainSession(
+      snap,
+      [toDeliverableRecord(row, itemsByDeliverable.get(row.id) ?? [])],
+      {
+        userId: params.userId,
+        restrictServerId: params.restrictServerId,
+        restrictSessionName: params.restrictSessionName,
+      },
+    );
     return enriched ?? null;
   });
 }
@@ -780,7 +795,15 @@ export async function recordDeliverable(
         now,
       ]);
       if (!updated) throw new Error('deliverable_update_returned_no_row');
-      const [enriched] = await enrichDeliverablesMainSession(tx, [toDeliverableRecord(updated, resultItems)]);
+      const [enriched] = await enrichDeliverablesMainSession(
+        tx,
+        [toDeliverableRecord(updated, resultItems)],
+        {
+          userId: params.userId,
+          restrictServerId: params.restrictServerId,
+          restrictSessionName: params.restrictSessionName,
+        },
+      );
       return { status: 'ok', deliverable: enriched!, created: false };
     }
 
@@ -861,7 +884,15 @@ export async function recordDeliverable(
       now,
       serverNameCache,
     );
-    const [enriched] = await enrichDeliverablesMainSession(tx, [toDeliverableRecord(inserted, items)]);
+    const [enriched] = await enrichDeliverablesMainSession(
+      tx,
+      [toDeliverableRecord(inserted, items)],
+      {
+        userId: params.userId,
+        restrictServerId: params.restrictServerId,
+        restrictSessionName: params.restrictSessionName,
+      },
+    );
     return { status: 'ok', deliverable: enriched!, created: true };
   });
 }
@@ -985,7 +1016,15 @@ export async function updateDeliverable(
       now,
     ]);
     if (!updated) throw new Error('deliverable_update_returned_no_row');
-    const [enriched] = await enrichDeliverablesMainSession(tx, [toDeliverableRecord(updated, items)]);
+    const [enriched] = await enrichDeliverablesMainSession(
+      tx,
+      [toDeliverableRecord(updated, items)],
+      {
+        userId: params.userId,
+        restrictServerId: params.restrictServerId,
+        restrictSessionName: params.restrictSessionName,
+      },
+    );
     return { status: 'ok', deliverable: enriched! };
   });
 }

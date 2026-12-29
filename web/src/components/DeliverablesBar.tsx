@@ -827,7 +827,7 @@ export function DeliverablesBar({
     const canJump = canJumpToDeliverableSource(rec);
     const canOpenSession = canOpenDeliverableSession(rec);
     const sessionTarget = resolveDeliverableSessionTarget(rec);
-    const showExactEventJump = canJump && !sessionTarget?.isMainSessionRedirect;
+    const showExactEventJump = canJump && Boolean(sessionTarget && (sessionTarget.eventId || sessionTarget.eventTs !== null));
     const ownerMainName = rec.mainSessionName?.trim() || null;
     const origSessionName = rec.sessionName?.trim() || null;
     const ownerLabel = rec.mainSessionLabel?.trim()
