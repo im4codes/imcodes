@@ -18,10 +18,11 @@ const OVERLAY_PATTERNS = [
 ];
 
 const PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt();
+const CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt({ cmdSafe: true });
 
 function buildSystemPromptFlag(platform: NodeJS.Platform): string {
   const value = platform === 'win32'
-    ? PROCESS_SESSION_SYSTEM_PROMPT.replace(/\r?\n/g, ' ')
+    ? CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT
     : PROCESS_SESSION_SYSTEM_PROMPT;
   return ` --append-system-prompt ${quoteShellArg(value, platform)}`;
 }

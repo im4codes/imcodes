@@ -72,6 +72,18 @@ export function buildFileOutputContract(): string {
   return JSON.stringify(FILE_OUTPUT_CONTRACT);
 }
 
+/**
+ * Quote-free, single-line rendering of `FILE_OUTPUT_CONTRACT` for unparsed Windows
+ * `.cmd`/`.bat` wrappers (`cmd.exe /d /s /c` + `%*`). Avoids `"`, `'`, `%`, `!`, `\`,
+ * `^`, and CR/LF so `cmd.exe` never breaks quote mode on JSON quotes during double parsing
+ * while keeping every field derived from `FILE_OUTPUT_CONTRACT`.
+ */
+export function buildCmdSafeFileOutputContract(): string {
+  return Object.entries(FILE_OUTPUT_CONTRACT)
+    .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join('|') : String(value)}`)
+    .join('; ');
+}
+
 export function buildCloudDocOutputContract(): string {
   return JSON.stringify(CLOUD_DOC_OUTPUT_CONTRACT);
 }

@@ -128,7 +128,6 @@ describe('ClaudeCodeDriver', () => {
     // across primary, fallback, and resume specs.
     const defaultLaunchSpec = driver.buildWinLaunchSpec('deck_proj_brain');
     const resumeSpec = driver.buildWinResumeSpec('deck_proj_brain', { ccSessionId: 'cc-1' });
-    const singleLinePrompt = prompt.replace(/[\r\n]+/g, ' ');
     for (const cmdSpec of [
       defaultLaunchSpec.primary,
       defaultLaunchSpec.fallback!,
@@ -146,21 +145,26 @@ describe('ClaudeCodeDriver', () => {
       );
       expect(cmdWrapped.kind).toBe('cmd');
       if (cmdWrapped.kind === 'cmd') {
+        const expectedCmdSafe = buildProcessSessionSystemPrompt({ cmdSafe: true });
+        expect(expectedCmdSafe).not.toMatch(/["'%!\\^\r\n]/);
         expect(cmdWrapped.commandLine).not.toMatch(/[\r\n]/);
         const echoed = parseWin32QuotedCommandLine(cmdWrapped.commandLine);
         const echoedIdx = echoed.indexOf('--append-system-prompt');
         expect(echoedIdx).toBeGreaterThanOrEqual(0);
-        expect(echoed[echoedIdx + 1]).toBe(singleLinePrompt);
+        expect(echoed[echoedIdx + 1]).toBe(expectedCmdSafe);
         expect(echoed[echoedIdx + 1]).toContain(CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE);
+        expect(echoed[echoedIdx + 1]).toContain(`contractId=${FILE_OUTPUT_CONTRACT_ID}`);
         expect(echoed[echoedIdx + 1]).toContain(FILE_OUTPUT_MANDATORY_RULE);
         expect(echoed[echoedIdx + 1]).toContain(QUICK_COLLAB_FILE_PATH_RULE);
-        expect(JSON.parse(echoed[echoedIdx + 1]!.match(/\{"contractId":"file_output_v1".*\}/)?.[0] ?? '')).toEqual(FILE_OUTPUT_CONTRACT);
+        for (const [key, val] of Object.entries(FILE_OUTPUT_CONTRACT)) {
+          expect(echoed[echoedIdx + 1]).toContain(`${key}=${Array.isArray(val) ? val.join('|') : String(val)}`);
+        }
       }
     }
     const winLaunchCmd = driver.buildLaunchCommand('deck_proj_brain', { fresh: true, platform: 'win32' });
     expect(winLaunchCmd).not.toMatch(/[\r\n]/);
     expect(winLaunchCmd).toContain('--append-system-prompt ');
-    expect(winLaunchCmd).toContain(FILE_OUTPUT_CONTRACT_ID);
+    expect(winLaunchCmd).toContain(`contractId=${FILE_OUTPUT_CONTRACT_ID}`);
   });
 
   it('buildResumeCommand includes -c flag', () => {
@@ -480,16 +484,17 @@ describe('CodexDriver', () => {
       );
       expect(cmdWrapped.kind).toBe('cmd');
       if (cmdWrapped.kind === 'cmd') {
+        const expectedCmdSafe = buildProcessSessionSystemPrompt({ cmdSafe: true });
         expect(cmdWrapped.commandLine).not.toMatch(/[\r\n]/);
         const echoed = parseWin32QuotedCommandLine(cmdWrapped.commandLine);
         const echoedOverride = echoed.find((entry) => entry.startsWith('developer_instructions='));
-        expect(echoedOverride).toBe(override);
-        expect(JSON.parse(echoedOverride!.slice('developer_instructions='.length))).toBe(prompt);
+        expect(echoedOverride).toBe(`developer_instructions='${expectedCmdSafe}'`);
+        expect(echoedOverride).not.toContain('"');
       }
     }
     const winLaunchCmd = driver.buildLaunchCommand('deck_proj_w1', { fresh: true, platform: 'win32' });
     expect(winLaunchCmd).not.toMatch(/[\r\n]/);
-    expect(winLaunchCmd).toContain(FILE_OUTPUT_CONTRACT_ID);
+    expect(winLaunchCmd).toContain(`contractId=${FILE_OUTPUT_CONTRACT_ID}`);
   });
 
   it('never unwraps Windows .cmd shims to .js in PTY launch/resume commands', () => {

@@ -1084,7 +1084,7 @@ export function buildQuickCollabGroupContract(options: {
  * Intentionally free of backticks, `$`, and `file_output_v1` id tokens.
  */
 export const QUICK_COLLAB_FILE_PATH_RULE =
-  '- For local files, screenshots, images, videos, or reports in cross-machine or group chats: NEVER use bare filenames or relative paths. In auto-mirrored direct replies, emit #N:(/absolute/full/path) (e.g. #1:(/absolute/full/path)) for real attachments to relay automatically, and [display name](/absolute/full/path) for clickable inline references. When calling send tools, prefer files[] (so paths containing parentheses stay exact) or #N:(/absolute/full/path).';
+  '- For local files, screenshots, images, videos, or reports in cross-machine or group chats: NEVER use bare filenames or relative paths. In auto-mirrored direct replies, emit #N:(/absolute/full/path) (e.g. #1:(/absolute/full/path)) for real attachments to relay automatically (paths with unbalanced parens require files[] on a send tool), and [display name](/absolute/full/path) for clickable inline references (relayed links rewrite to the receiver path). When calling send tools, prefer files[] (so paths containing spaces or parentheses stay exact) or #N:(/absolute/full/path).';
 
 /**
  * Compact, static, session-stable Quick-Collab behavioral contract registered

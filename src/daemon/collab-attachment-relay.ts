@@ -369,6 +369,73 @@ function defaultAllowedFileCheck(expandedPath: string): Promise<{ path: string }
  * `targetServerId` with bounded concurrency, rewrite body references to target `remotePath`,
  * and prepend sequential `#K:(<remotePath>)` tags for explicit `files[]` not already referenced.
  */
+function formatMarkdownLinkDestination(remotePath: string): string {
+  return /[\s()<>]/.test(remotePath) ? `<${remotePath}>` : remotePath;
+}
+
+/**
+ * Rewrite inline Markdown link targets (`[label](src)` or `[label](<src>)`) ONLY
+ * for paths that were already authorized and successfully relayed to the receiver,
+ * so auto-mirrored replies never keep clickable links pointing at the sender's disk.
+ */
+function rewriteRelayedMarkdownLinkTargets(
+  text: string,
+  replacements: ReadonlyMap<string, string>,
+): string {
+  if (!text || replacements.size === 0 || !text.includes('](')) return text;
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const marker = text.indexOf('](', i);
+    if (marker < 0) {
+      out += text.slice(i);
+      break;
+    }
+    const destStart = marker + 2;
+    out += text.slice(i, destStart);
+    if (text[destStart] === '<') {
+      const closeAngle = text.indexOf('>', destStart + 1);
+      if (closeAngle > destStart && text[closeAngle + 1] === ')') {
+        const rawDest = text.slice(destStart + 1, closeAngle).trim();
+        const remote = replacements.get(rawDest);
+        if (remote) {
+          out += `<${remote}>)`;
+          i = closeAngle + 2;
+          continue;
+        }
+      }
+      i = destStart;
+      continue;
+    }
+    let depth = 0;
+    let end = -1;
+    for (let j = destStart; j < text.length; j += 1) {
+      const ch = text[j];
+      if (ch === '\n' || ch === '\r') break;
+      if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+        depth -= 1;
+      }
+    }
+    if (end > destStart) {
+      const rawDest = text.slice(destStart, end).trim();
+      const remote = replacements.get(rawDest);
+      if (remote) {
+        out += `${formatMarkdownLinkDestination(remote)})`;
+        i = end + 1;
+        continue;
+      }
+    }
+    i = destStart;
+  }
+  return out;
+}
+
 export async function relayMessageAttachmentsToServer(
   input: RelayMessageAttachmentsInput,
 ): Promise<RelayMessageAttachmentsResult> {
@@ -638,6 +705,19 @@ export async function relayMessageAttachmentsToServer(
     }
     rebuilt += input.message.slice(cursor);
     rewrittenMessage = rebuilt;
+  }
+
+  if (remotePathByCandidateIndex.size > 0) {
+    const markdownReplacements = new Map<string, string>();
+    for (const [candidateIdx, remotePath] of remotePathByCandidateIndex) {
+      const candidate = toSend[candidateIdx]!;
+      markdownReplacements.set(candidate.displayPath, remotePath);
+      markdownReplacements.set(candidate.expandedPath, remotePath);
+      if (candidate.canonicalPath) {
+        markdownReplacements.set(candidate.canonicalPath, remotePath);
+      }
+    }
+    rewrittenMessage = rewriteRelayedMarkdownLinkTargets(rewrittenMessage, markdownReplacements);
   }
 
   if (prependedTags.length > 0) {

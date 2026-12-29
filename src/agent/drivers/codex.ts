@@ -10,7 +10,9 @@ import { resolveCodexPathForPty } from '../transport-paths.js';
 import { quoteShellArg } from '../../util/shell-quote.js';
 
 const PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt();
+const CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT = buildProcessSessionSystemPrompt({ cmdSafe: true });
 const DEVELOPER_INSTRUCTIONS_OVERRIDE = `developer_instructions=${JSON.stringify(PROCESS_SESSION_SYSTEM_PROMPT)}`;
+const CMD_SAFE_DEVELOPER_INSTRUCTIONS_OVERRIDE = `developer_instructions='${CMD_SAFE_PROCESS_SESSION_SYSTEM_PROMPT}'`;
 
 // Startup prompts to auto-dismiss after launch
 const STARTUP_PROMPTS: Array<{
@@ -87,7 +89,10 @@ export class CodexDriver implements AgentDriver {
     const bin = quoteShellBinary(resolveCodexPathForPty('codex'));
     const modelFlag = opts?.codexModel ? ` -m ${quoteShellArg(opts.codexModel, opts?.platform)}` : '';
     const presetFlags = buildShellCodexPresetFlags(opts);
-    const cronTrust = ` -c ${quoteShellArg(DEVELOPER_INSTRUCTIONS_OVERRIDE, opts?.platform)}`;
+    const cronTrust = ` -c ${quoteShellArg(
+      opts?.platform === 'win32' ? CMD_SAFE_DEVELOPER_INSTRUCTIONS_OVERRIDE : DEVELOPER_INSTRUCTIONS_OVERRIDE,
+      opts?.platform,
+    )}`;
     // Global flags, so they precede `resume`. They fence only threads this
     // process CREATES; a resumed thread keeps its own creation-time state.
     const fence = opts?.nativeAgentsFenced ? codexNativeAgentFenceFlags() : '';

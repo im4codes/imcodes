@@ -48,6 +48,7 @@ import {
   FILE_OUTPUT_CONTRACT_ID,
   FILE_OUTPUT_MANDATORY_RULE,
   buildCloudDocOutputContract,
+  buildCmdSafeFileOutputContract,
   buildFileOutputContract,
   buildRemoteDesktopOutputContract,
 } from './file-output-contract.js';
@@ -141,7 +142,15 @@ export function buildFilePathReportingPrompt(): string {
  * local file absolute-path contract so CLI sessions follow the same click-to-open
  * link rules as Transport/SDK sessions.
  */
-export function buildProcessSessionSystemPrompt(): string {
+export function buildProcessSessionSystemPrompt(options?: { cmdSafe?: boolean }): string {
+  if (options?.cmdSafe) {
+    return [
+      CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+      buildCmdSafeFileOutputContract(),
+      FILE_OUTPUT_MANDATORY_RULE,
+      QUICK_COLLAB_FILE_PATH_RULE,
+    ].join(' ');
+  }
   return [
     CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
     buildFileOutputContract(),

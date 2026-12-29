@@ -532,4 +532,56 @@ describe('collab-attachment-relay', () => {
     expect(result.relayed).toHaveLength(1);
     expect(result.failed).toEqual([]);
   });
+
+  it('rewrites adjacent Markdown links to receiver paths only for successfully relayed attachments (incl. spaces/parens)', async () => {
+    const dir = makeTempDir('collab-relay-md-rewrite-');
+    const plain = join(dir, 'report.png');
+    const parenDir = join(dir, 'my dir');
+    mkdirSync(parenDir, { recursive: true });
+    const parenFile = join(parenDir, 'shot (1).png');
+    const unbalanced = join(dir, 'note (1.txt');
+    const unrelayed = join(dir, 'other.png');
+    writeFileSync(plain, 'PLAIN');
+    writeFileSync(parenFile, 'PAREN');
+    writeFileSync(unbalanced, 'UNBAL');
+    writeFileSync(unrelayed, 'OTHER');
+
+    const map = new Map<string, string>([
+      [plain, '/receiver/uploads/report.png'],
+      // Real paren-safe transfers return paren-free remote paths (spaces still require <...>).
+      [parenFile, '/receiver/uploads/my dir/shot_1.png'],
+      [unbalanced, '/receiver/uploads/note_1.txt'],
+    ]);
+    const sendFile = vi.fn(async (transferPath: string) => {
+      for (const [src, dst] of map) {
+        if (transferPath === src || (readFileSync(transferPath, 'utf8') === readFileSync(src, 'utf8'))) {
+          return { remotePath: dst, attachmentId: 'att', size: 5, transport: 'direct' as const };
+        }
+      }
+      throw new Error(`unexpected ${transferPath}`);
+    });
+
+    const msg = [
+      `#1:(${plain}) [report.png](${plain})`,
+      `#2:(${parenFile}) [shot (1).png](<${parenFile}>) [shot2](${parenFile})`,
+      `[note (1.txt](<${unbalanced}>) [other.png](${unrelayed}) [site](https://example.com)`,
+    ].join('\n');
+
+    const res = await relayMessageAttachmentsToServer({
+      message: msg,
+      files: [unbalanced],
+      sourceServerId: 'srv-a',
+      targetServerId: 'srv-b',
+      sendFile,
+    });
+
+    expect(res.failed).toEqual([]);
+    expect(res.relayed).toHaveLength(3);
+    expect(res.message).toContain('#1:(/receiver/uploads/report.png) [report.png](/receiver/uploads/report.png)');
+    expect(res.message).toContain('#2:(/receiver/uploads/my dir/shot_1.png) [shot (1).png](</receiver/uploads/my dir/shot_1.png>) [shot2](</receiver/uploads/my dir/shot_1.png>)');
+    expect(res.message).toContain('[note (1.txt](</receiver/uploads/note_1.txt>)');
+    expect(res.message).toContain('#3:(/receiver/uploads/note_1.txt)');
+    expect(res.message).toContain(`[other.png](${unrelayed})`);
+    expect(res.message).toContain('[site](https://example.com)');
+  });
 });
