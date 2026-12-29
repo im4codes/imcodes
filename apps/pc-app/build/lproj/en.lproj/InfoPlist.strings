@@ -1,2 +1,3 @@
 "CFBundleDisplayName" = "IM.codes";
 "CFBundleName" = "IM.codes";
+"NSBluetoothAlwaysUsageDescription" = "IM.codes needs Bluetooth access to detect paired devices for proximity lock and unlock.";
