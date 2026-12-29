@@ -7668,6 +7668,9 @@
     "title": "Начните в один клик",
     "disconnected_hint": "Подключитесь к серверу, чтобы запустить примеры.",
     "skip": "Пропустить",
+    "next": "Далее",
+    "back": "Назад",
+    "step_indicator": "Шаг {{current}} из {{total}}",
     "submit": "Сохранить и начать",
     "identity_guided_button": "✨ Настроить с ИИ в чате",
     "cards": {

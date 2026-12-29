@@ -7668,6 +7668,9 @@
     "title": "Empieza con un clic",
     "disconnected_hint": "Conéctate al servidor para probar estas acciones.",
     "skip": "Omitir",
+    "next": "Siguiente",
+    "back": "Atrás",
+    "step_indicator": "Paso {{current}} de {{total}}",
     "submit": "Guardar y empezar",
     "identity_guided_button": "✨ Configurar con IA en el chat",
     "cards": {

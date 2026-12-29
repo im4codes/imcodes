@@ -176,11 +176,11 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders 3-question AskQuestion multi-question series with pager, custom inputs, dev/non-dev defaults, and structured prompt submission', () => {
+  it('renders 3-question AskQuestion onboarding across 2 steps with pager reset, Back/Next preservation, dev/non-dev defaults, and single combined prompt submission', () => {
     const onSelect = vi.fn(() => true);
     const onSkip = vi.fn();
 
-    const { getByTestId, container, rerender } = render(
+    const { getByTestId, queryByTestId, container, rerender } = render(
       <ChatEmptyStarter
         sessionId="srv-1:deck_demo_brain"
         nonDeveloperMode={false}
@@ -196,51 +196,103 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(card.className).toContain('ask-question-timeline-card-interactive');
     expect(card.className).toContain('is-multi-questions');
     expect(card.getAttribute('data-chat-empty')).toBe('true');
+    expect(card.getAttribute('data-starter-step')).toBe('1');
+
+    // Step 1 shows step indicator (1/2) and mobile pager (1/2) across ONLY Q1 + Q2.
+    const stepIndicator = getByTestId('chat-starter-step-indicator');
+    expect(stepIndicator.textContent).toContain('chat_starter.step_indicator');
+    expect(stepIndicator.textContent).toContain('"current":1');
+    expect(stepIndicator.textContent).toContain('"total":2');
 
     const grid = container.querySelector('.ask-question-timeline-list.ask-questions-grid.is-multi');
     expect(grid).toBeTruthy();
-    const counter = container.querySelector('.ask-pager-counter');
-    expect(counter?.textContent).toContain('"current":1');
-    expect(counter?.textContent).toContain('"total":3');
+    const pagerCounter = container.querySelector('.ask-question-pager .ask-pager-counter');
+    expect(pagerCounter?.textContent).toContain('"current":1');
+    expect(pagerCounter?.textContent).toContain('"total":2');
+    expect(queryByTestId('chat-starter-submit')).toBeNull();
+    expect(queryByTestId('chat-starter-back')).toBeNull();
+    expect(container.querySelector('[data-starter-question="demo"]')).toBeNull();
 
     const items = Array.from(container.querySelectorAll('.ask-question-timeline-item'));
-    expect(items).toHaveLength(3);
+    expect(items).toHaveLength(2);
 
     const q1Radios = Array.from(items[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
     const q2Radios = Array.from(items[1]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
-    const q3Radios = Array.from(items[2]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
     expect(q1Radios).toHaveLength(4);
     expect(q2Radios).toHaveLength(3);
-    expect(q3Radios).toHaveLength(5);
 
-    // Dev defaults: Q1=dev (0), Q2=technical (1), Q3=browser_bing (0).
+    // Dev defaults: Q1=dev (0), Q2=technical (1).
     expect(q1Radios[0]!.checked).toBe(true);
     expect(q2Radios[0]!.checked).toBe(false);
     expect(q2Radios[1]!.checked).toBe(true);
-    expect(q3Radios[0]!.checked).toBe(true);
     expect(items[1]!.textContent).toContain('tone.options.plain.label');
     expect(items[1]!.textContent).toContain('tone.options.technical.label');
     expect(items[1]!.textContent).toContain('tone.options.english.label');
     expect(items[1]!.textContent).not.toContain('balanced');
     expect(items[1]!.textContent).not.toContain('fast');
     expect(items[1]!.textContent).not.toContain('careful');
-    expect(items[2]!.textContent).toContain('task_pair_dev.label');
-
-    // Distinct radio group names across all 3 questions.
     expect(q1Radios[0]!.name).not.toBe(q2Radios[0]!.name);
-    expect(q2Radios[0]!.name).not.toBe(q3Radios[0]!.name);
-    expect(q1Radios[0]!.name).not.toBe(q3Radios[0]!.name);
 
-    // Customize selections + custom inputs (including Q2 name/red-line note) and submit once.
+    // Customize Q1 + Q2 + advance pager to Q2 on mobile, then click Next -> Step 2.
     fireEvent.click(q1Radios[1]!); // ops
     fireEvent.click(q2Radios[2]!); // english
-    fireEvent.click(q3Radios[1]!); // desktop_file
     const q1Input = getByTestId('chat-starter-input-role') as HTMLInputElement;
     const q2Input = getByTestId('chat-starter-input-tone') as HTMLInputElement;
-    const q3Input = getByTestId('chat-starter-input-demo') as HTMLInputElement;
     fireEvent.input(q1Input, { target: { value: 'Kubernetes clusters' } });
     fireEvent.input(q2Input, { target: { value: 'Call me Boss; no emojis' } });
+    const q1RadioName = q1Radios[0]!.name;
+    const q2RadioName = q2Radios[0]!.name;
+    fireEvent.click(container.querySelector('.ask-question-pager .ask-pager-btn.is-next') as HTMLButtonElement);
+    expect(grid?.getAttribute('data-active-index')).toBe('1');
+
+    const nextBtn = getByTestId('chat-starter-next') as HTMLButtonElement;
+    expect(nextBtn.type).toBe('button');
+    expect(nextBtn.className).toContain('ask-btn-submit');
+    fireEvent.click(nextBtn);
+
+    // Step 2 renders ONLY Q3 in single-question layout with NO is-multi grid and NO inner 1/1 pager.
+    expect(card.getAttribute('data-starter-step')).toBe('2');
+    expect(card.className).not.toContain('is-multi-questions');
+    expect(container.querySelector('.ask-questions-grid.is-multi')).toBeNull();
+    expect(container.querySelector('.ask-question-pager')).toBeNull();
+    expect(queryByTestId('chat-starter-next')).toBeNull();
+    expect(getByTestId('chat-starter-step-indicator').textContent).toContain('"current":2');
+    expect(getByTestId('chat-starter-step-indicator').textContent).toContain('"total":2');
+    expect(container.querySelector('[data-starter-question="role"]')).toBeNull();
+    expect(container.querySelector('[data-starter-question="tone"]')).toBeNull();
+
+    const step2Items = Array.from(container.querySelectorAll('.ask-question-timeline-item'));
+    expect(step2Items).toHaveLength(1);
+    const q3Radios = Array.from(step2Items[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(q3Radios).toHaveLength(5);
+    expect(q3Radios[0]!.checked).toBe(true);
+    expect(step2Items[0]!.textContent).toContain('task_pair_dev.label');
+    expect(q3Radios[0]!.name).not.toBe(q1RadioName);
+    expect(q3Radios[0]!.name).not.toBe(q2RadioName);
+
+    fireEvent.click(q3Radios[1]!); // desktop_file
+    const q3Input = getByTestId('chat-starter-input-demo') as HTMLInputElement;
     fireEvent.input(q3Input, { target: { value: 'add timestamp' } });
+
+    // Back -> Step 1 preserves Q1 + Q2 and resets mobile pager back to index 0 (Q1).
+    const backBtn = getByTestId('chat-starter-back') as HTMLButtonElement;
+    expect(backBtn.type).toBe('button');
+    expect(backBtn.className).toContain('ask-btn-cancel');
+    fireEvent.click(backBtn);
+    expect(card.getAttribute('data-starter-step')).toBe('1');
+    expect(container.querySelector('.ask-question-timeline-list.ask-questions-grid.is-multi')?.getAttribute('data-active-index')).toBe('0');
+    const backQ1Radios = Array.from(container.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    const backQ2Radios = Array.from(container.querySelectorAll('[data-starter-question="tone"] input[type="radio"]')) as HTMLInputElement[];
+    expect(backQ1Radios[1]!.checked).toBe(true);
+    expect(backQ2Radios[2]!.checked).toBe(true);
+    expect((getByTestId('chat-starter-input-role') as HTMLInputElement).value).toBe('Kubernetes clusters');
+    expect((getByTestId('chat-starter-input-tone') as HTMLInputElement).value).toBe('Call me Boss; no emojis');
+
+    // Return Next -> Step 2 preserves Q3 selection + custom text.
+    fireEvent.click(getByTestId('chat-starter-next'));
+    const resumedQ3Radios = Array.from(container.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
+    expect(resumedQ3Radios[1]!.checked).toBe(true);
+    expect((getByTestId('chat-starter-input-demo') as HTMLInputElement).value).toBe('add timestamp');
 
     const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
     expect(submitBtn.className).toContain('ask-btn-submit');
@@ -271,7 +323,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       vi.advanceTimersByTime(650);
     });
 
-    // Switch to non-developer mode: Q1 defaults to office (2), Q2 defaults to plain (0), Q3 task_pair uses non-dev variant.
+    // External switch to non-developer mode resets cleanly back to Step 1 with non-dev defaults.
     rerender(
       <ChatEmptyStarter
         sessionId="srv-1:deck_demo_brain"
@@ -280,18 +332,24 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
         onSkip={onSkip}
       />,
     );
+    expect(card.getAttribute('data-starter-step')).toBe('1');
     const nonDevItems = Array.from(container.querySelectorAll('.ask-question-timeline-item'));
+    expect(nonDevItems).toHaveLength(2);
     const ndQ1Radios = Array.from(nonDevItems[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
     const ndQ2Radios = Array.from(nonDevItems[1]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
-    const ndQ3Radios = Array.from(nonDevItems[2]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
     expect(ndQ1Radios[2]!.checked).toBe(true);
     expect(ndQ2Radios[0]!.checked).toBe(true);
     expect(ndQ2Radios[1]!.checked).toBe(false);
-    expect(nonDevItems[2]!.textContent).toContain('task_pair_non_dev.label');
+
+    // Advance to Step 2 and verify Q3 task_pair uses non-dev variant.
+    fireEvent.click(getByTestId('chat-starter-next'));
+    const ndStep2Items = Array.from(container.querySelectorAll('.ask-question-timeline-item'));
+    const ndQ3Radios = Array.from(ndStep2Items[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(ndStep2Items[0]!.textContent).toContain('task_pair_non_dev.label');
 
     // Selecting identity_only STILL sends to AI so the LLM saves user identity via MCP session_identity_set.
     fireEvent.click(ndQ3Radios[4]!);
-    fireEvent.click(submitBtn);
+    fireEvent.click(getByTestId('chat-starter-submit'));
     expect(onSelect).toHaveBeenCalledTimes(2);
     const secondPrompt = onSelect.mock.calls[1]![0] as string;
     expect(secondPrompt).toContain('chat_starter.series.prompt_identity_rule');
@@ -328,10 +386,9 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       />,
     );
 
-    const q1Radios = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
-    const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
-    // Default office does NOT call setNonDeveloperMode(false).
-    fireEvent.click(submitBtn);
+    // Default office on Step 1 -> Next -> Submit does NOT call setNonDeveloperMode(false).
+    fireEvent.click(getByTestId('chat-starter-next'));
+    fireEvent.click(getByTestId('chat-starter-submit'));
     expect(failingSetNonDev).not.toHaveBeenCalled();
     expect(onSelect).toHaveBeenCalledTimes(1);
 
@@ -339,17 +396,26 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       vi.advanceTimersByTime(650);
     });
 
-    // Selecting Q1=dev triggers onSetNonDeveloperMode(false); rejection shows alert and unlocks for retry without dispatching prompt.
+    // Go back, select Q1=dev, advance to Step 2, submit -> rejection shows alert on Step 2 and unlocks Back/Submit for retry.
+    fireEvent.click(getByTestId('chat-starter-back'));
+    const q1Radios = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
     fireEvent.click(q1Radios[0]!);
+    fireEvent.click(getByTestId('chat-starter-next'));
+    const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
+    const backBtn = getByTestId('chat-starter-back') as HTMLButtonElement;
     fireEvent.click(submitBtn);
     expect(failingSetNonDev).toHaveBeenCalledWith(false);
+    expect(submitBtn.disabled).toBe(true);
+    expect(backBtn.disabled).toBe(true);
     expect(onSelect).toHaveBeenCalledTimes(1);
     await act(async () => {
       rejectDevMode(new Error('pref write 500'));
     });
+    expect(getByTestId('chat-empty-starter').getAttribute('data-starter-step')).toBe('2');
     expect(getByTestId('chat-starter-error').textContent).toContain('dev_mode_save_failed');
     expect(getByTestId('chat-starter-error').textContent).toContain('pref write 500');
     expect(submitBtn.disabled).toBe(false);
+    expect(backBtn.disabled).toBe(false);
     expect(onSelect).toHaveBeenCalledTimes(1);
 
     // Retry while pending -> Skip cancels stale callback.
@@ -364,9 +430,10 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
         onSkip={onSkip}
       />,
     );
-    fireEvent.click(q1Radios[0]!);
     fireEvent.click(submitBtn);
     expect(pendingSetNonDev1).toHaveBeenCalledTimes(1);
+    expect(getByTestId('chat-starter-back').hasAttribute('disabled')).toBe(true);
+    expect((getByTestId('chat-starter-skip') as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(getByTestId('chat-starter-skip'));
     expect(onSkip).toHaveBeenCalledTimes(1);
     await act(async () => {
@@ -387,7 +454,6 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
         onSkip={onSkip}
       />,
     );
-    fireEvent.click(q1Radios[0]!);
     fireEvent.click(submitBtn);
     rerender(
       <ChatEmptyStarter
@@ -426,7 +492,6 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
         onSkip={onSkip}
       />,
     );
-    fireEvent.click(q1Radios[0]!);
     fireEvent.click(submitBtn);
     unmount();
     await act(async () => {
@@ -448,6 +513,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     );
     const q1RadiosOk = Array.from(view2.container.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
     fireEvent.click(q1RadiosOk[0]!);
+    fireEvent.click(view2.getByTestId('chat-starter-next'));
     fireEvent.click(view2.getByTestId('chat-starter-submit'));
     expect(okSetNonDev).toHaveBeenCalledWith(false);
     expect(onSelect).toHaveBeenCalledTimes(1);
@@ -457,7 +523,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(onSelect).toHaveBeenCalledTimes(2);
   });
 
-  it('preserves Q1/Q2/Q3 answers and retries dev-mode save across synchronous optimistic nonDeveloperMode true -> false re-render', async () => {
+  it('preserves Step 2 and Q1/Q2/Q3 answers and retries dev-mode save across synchronous optimistic nonDeveloperMode true -> false re-render', async () => {
     const onSelect = vi.fn(() => true);
     let rejectAttempt1!: (err: unknown) => void;
     let resolveAttempt2!: () => void;
@@ -485,13 +551,14 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
 
     const q1Radios = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
     const q2Radios = Array.from(document.querySelectorAll('[data-starter-question="tone"] input[type="radio"]')) as HTMLInputElement[];
-    const q3Radios = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
     const toneInput = getByTestId('chat-starter-input-tone') as HTMLInputElement;
 
-    // Choose dev + plain + custom name + identity_only.
+    // Choose dev + plain + custom name on Step 1, then advance to Step 2 and choose identity_only.
     fireEvent.click(q1Radios[0]!); // dev
     fireEvent.click(q2Radios[0]!); // plain
     fireEvent.input(toneInput, { target: { value: 'Call me Alice' } });
+    fireEvent.click(getByTestId('chat-starter-next'));
+    const q3Radios = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
     fireEvent.click(q3Radios[4]!); // identity_only
 
     // Submit 1 -> simulate real usePref optimistic mutate flipping nonDeveloperMode true -> false immediately.
@@ -511,17 +578,21 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     await act(async () => {
       rejectAttempt1(new Error('pref write 500'));
     });
+    expect(getByTestId('chat-empty-starter').getAttribute('data-starter-step')).toBe('2');
     expect(getByTestId('chat-starter-error').textContent).toContain('dev_mode_save_failed');
     expect(onSelect).not.toHaveBeenCalled();
 
-    // User's original answers must still be intact (not wiped to technical + browser_bing).
+    // User's original Step 2 + Step 1 answers must still be intact (not reset to Step 1 / technical + browser_bing).
+    const afterQ3 = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
+    expect(afterQ3[4]!.checked).toBe(true);
+    fireEvent.click(getByTestId('chat-starter-back'));
     const afterQ1 = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
     const afterQ2 = Array.from(document.querySelectorAll('[data-starter-question="tone"] input[type="radio"]')) as HTMLInputElement[];
-    const afterQ3 = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
     expect(afterQ1[0]!.checked).toBe(true);
     expect(afterQ2[0]!.checked).toBe(true);
-    expect(afterQ3[4]!.checked).toBe(true);
     expect((getByTestId('chat-starter-input-tone') as HTMLInputElement).value).toBe('Call me Alice');
+    fireEvent.click(getByTestId('chat-starter-next'));
+    expect(getByTestId('chat-empty-starter').getAttribute('data-starter-step')).toBe('2');
 
     // Retry submit while prop is still optimistically false -> MUST retry onSetNonDeveloperMode(false) and send 0 prompts before success.
     fireEvent.click(getByTestId('chat-starter-submit'));
@@ -543,7 +614,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(sentPrompt).not.toContain('technical');
     expect(parseTimelineDisplayText(sentPrompt)).not.toContain('prompt_identity_rule');
 
-    // Switching sessionId clears the anchor and resets to fresh real nonDeveloperMode.
+    // Switching sessionId clears the anchor, resets back to Step 1, and loads fresh real nonDeveloperMode defaults.
     rerender(
       <ChatEmptyStarter
         sessionId="srv-opt:deck_other_brain"
@@ -552,6 +623,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
         onSetNonDeveloperMode={setNonDevMock}
       />,
     );
+    expect(getByTestId('chat-empty-starter').getAttribute('data-starter-step')).toBe('1');
     const otherQ2 = Array.from(document.querySelectorAll('[data-starter-question="tone"] input[type="radio"]')) as HTMLInputElement[];
     expect(otherQ2[1]!.checked).toBe(true); // dev default technical
   });
@@ -573,8 +645,9 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     );
 
     const q1Radios = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
-    const q3Radios = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
     fireEvent.click(q1Radios[0]!); // dev
+    fireEvent.click(getByTestId('chat-starter-next'));
+    const q3Radios = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
     fireEvent.click(q3Radios[4]!); // identity_only
     fireEvent.click(getByTestId('chat-starter-submit'));
     rerender(
@@ -597,7 +670,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(onSelect.mock.calls[1]![0]).not.toContain('browser_bing');
   });
 
-  it('isolates radio group names across multiple resident empty ChatEmptyStarter instances and guards IME/button Enter', () => {
+  it('isolates radio group names across multiple resident empty ChatEmptyStarter instances and guards IME/button Enter across both steps', () => {
     const onSelectA = vi.fn(() => true);
     const onSelectB = vi.fn(() => true);
     const onSkipA = vi.fn();
@@ -619,25 +692,45 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(q1A[1]!.checked).toBe(true);
     expect(q1B[3]!.checked).toBe(true);
 
-    // IME composition Enter inside input must NOT submit.
+    // IME composition Enter inside Step 1 input must NOT advance or submit.
     const inputA = cards[0]!.querySelector('[data-testid="chat-starter-input-role"]') as HTMLInputElement;
     fireEvent.keyDown(inputA, { key: 'Enter', isComposing: true });
     fireEvent.keyDown(inputA, { key: 'Enter', keyCode: 229 });
     fireEvent.compositionStart(inputA);
     fireEvent.keyDown(inputA, { key: 'Enter' });
     fireEvent.submit(cards[0]!);
+    expect(cards[0]!.getAttribute('data-starter-step')).toBe('1');
     expect(onSelectA).not.toHaveBeenCalled();
 
-    // Enter on pager button or skip button must NOT submit.
-    const nextBtn = cards[0]!.querySelector('.ask-pager-btn.is-next') as HTMLButtonElement;
+    // Enter on pager button, skip button, or next button must NOT advance or submit via form handler.
+    const pagerNextBtn = cards[0]!.querySelector('.ask-pager-btn.is-next') as HTMLButtonElement;
     const skipBtn = cards[0]!.querySelector('[data-testid="chat-starter-skip"]') as HTMLButtonElement;
-    fireEvent.keyDown(nextBtn, { key: 'Enter' });
+    const nextBtn = cards[0]!.querySelector('[data-testid="chat-starter-next"]') as HTMLButtonElement;
+    fireEvent.keyDown(pagerNextBtn, { key: 'Enter' });
     fireEvent.keyDown(skipBtn, { key: 'Enter' });
+    fireEvent.keyDown(nextBtn, { key: 'Enter' });
+    expect(cards[0]!.getAttribute('data-starter-step')).toBe('1');
     expect(onSelectA).not.toHaveBeenCalled();
 
-    // After composition ends, normal Enter in input submits.
+    // After composition ends, normal Enter on Step 1 advances to Step 2 WITHOUT submitting.
     fireEvent.compositionEnd(inputA);
     fireEvent.keyDown(inputA, { key: 'Enter' });
+    expect(cards[0]!.getAttribute('data-starter-step')).toBe('2');
+    expect(cards[1]!.getAttribute('data-starter-step')).toBe('1');
+    expect(onSelectA).not.toHaveBeenCalled();
+
+    // IME composition Enter inside Step 2 input must NOT submit.
+    const demoInputA = cards[0]!.querySelector('[data-testid="chat-starter-input-demo"]') as HTMLInputElement;
+    fireEvent.keyDown(demoInputA, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(demoInputA, { key: 'Enter', keyCode: 229 });
+    fireEvent.compositionStart(demoInputA);
+    fireEvent.keyDown(demoInputA, { key: 'Enter' });
+    fireEvent.submit(cards[0]!);
+    expect(onSelectA).not.toHaveBeenCalled();
+
+    // After composition ends, normal Enter on Step 2 submits once.
+    fireEvent.compositionEnd(demoInputA);
+    fireEvent.keyDown(demoInputA, { key: 'Enter' });
     expect(onSelectA).toHaveBeenCalledTimes(1);
     expect(onSelectB).not.toHaveBeenCalled();
   });
@@ -649,16 +742,35 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       <ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} onSelectPrompt={onSelect} onSkip={onSkip} />,
     );
 
+    // Disconnected on Step 1 disables Next, shows hint, AND still allows skipping.
+    rerender(
+      <ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} disabled={true} onSelectPrompt={onSelect} onSkip={onSkip} />,
+    );
+    expect((getByTestId('chat-starter-next') as HTMLButtonElement).disabled).toBe(true);
+    expect(getByTestId('chat-starter-disconnected').className).toContain('ask-status');
+    fireEvent.submit(getByTestId('chat-empty-starter'));
+    expect(getByTestId('chat-empty-starter').getAttribute('data-starter-step')).toBe('1');
+    expect((getByTestId('chat-starter-skip') as HTMLButtonElement).disabled).toBe(false);
+
+    // Reconnect -> advance to Step 2.
+    rerender(
+      <ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} disabled={false} onSelectPrompt={onSelect} onSkip={onSkip} />,
+    );
+    fireEvent.click(getByTestId('chat-starter-next'));
+
     const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
+    const backBtn = getByTestId('chat-starter-back') as HTMLButtonElement;
     fireEvent.click(submitBtn);
     fireEvent.click(submitBtn);
     expect(onSelect).toHaveBeenCalledTimes(1);
     expect(submitBtn.disabled).toBe(true);
+    expect(backBtn.disabled).toBe(true);
 
     act(() => {
       vi.advanceTimersByTime(650);
     });
     expect(submitBtn.disabled).toBe(false);
+    expect(backBtn.disabled).toBe(false);
 
     const returningFalse = vi.fn(() => false);
     rerender(<ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} onSelectPrompt={returningFalse} onSkip={onSkip} />);
@@ -698,7 +810,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     });
     expect(submitBtn.disabled).toBe(false);
 
-    // Disconnected disables submit, shows hint, AND still allows skipping.
+    // Disconnected on Step 2 disables submit, shows hint, AND still allows skipping.
     const disconnectedSelect = vi.fn();
     rerender(
       <ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} disabled={true} onSelectPrompt={disconnectedSelect} onSkip={onSkip} />,
@@ -819,7 +931,10 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     );
     expect(getByTestId('mock-chat-view').getAttribute('data-starter-disabled')).toBe('true');
     expect(hasStarterPromptSender(keyA)).toBe(false);
-    fireEvent.click(getByTestId('chat-starter-submit'));
+    expect((getByTestId('chat-starter-next') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(getByTestId('chat-starter-next'));
+    fireEvent.submit(getByTestId('chat-empty-starter'));
+    expect(getByTestId('chat-empty-starter').getAttribute('data-starter-step')).toBe('1');
     expect(invokeStarterPromptSender(keyA, 'should not send')).toBe(false);
     expect(dispatchSessionSendMock).not.toHaveBeenCalled();
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
@@ -1240,6 +1355,9 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       'title',
       'disconnected_hint',
       'skip',
+      'next',
+      'back',
+      'step_indicator',
       'submit',
       'identity_guided_button',
       'dev_mode_save_failed',
@@ -1274,6 +1392,10 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       expect(json.chat_starter!.series?.style, `${locale} still has obsolete series.style`).toBeUndefined();
 
       expect(json.chat_starter!.skip, `${locale} missing skip`).toBeTruthy();
+      expect(json.chat_starter!.next, `${locale} missing next`).toBeTruthy();
+      expect(json.chat_starter!.back, `${locale} missing back`).toBeTruthy();
+      expect(json.chat_starter!.step_indicator, `${locale} missing step_indicator`).toContain('{{current}}');
+      expect(json.chat_starter!.step_indicator, `${locale} step_indicator missing total`).toContain('{{total}}');
       expect(json.chat_starter!.submit, `${locale} missing submit`).toBeTruthy();
       expect(json.chat_starter!.identity_guided_button, `${locale} missing identity_guided_button`).toBeTruthy();
       const identityPrompt = String(json.chat_starter!.cards?.identity?.prompt ?? '');

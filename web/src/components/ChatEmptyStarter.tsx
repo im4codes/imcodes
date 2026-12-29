@@ -1,12 +1,13 @@
 /**
- * ChatEmptyStarter — skippable 3-question onboarding series rendered directly
- * with the existing multi-question AskQuestion timeline card primitives and
- * styles (zero custom CSS).
+ * ChatEmptyStarter — skippable 3-question onboarding series split across 2
+ * compact steps (`1 / 2`: Q1 role + Q2 tone; `2 / 2`: Q3 demo) using the
+ * existing AskQuestion timeline card primitives and styles (zero custom CSS).
  *
- * Submitting sends a single message whose visible portion shows only the user's
- * clean natural answers while hidden directives ask the LLM to save Q1+Q2 into
- * `user` identity via MCP `session_identity_set` (`identityScope: "user"`,
- * `append: true`). Selecting Q1=`dev` also turns Developer Mode ON.
+ * Submitting from Step 2 sends a single message whose visible portion shows
+ * only the user's clean natural answers while hidden directives ask the LLM to
+ * save Q1+Q2 into `user` identity via MCP `session_identity_set`
+ * (`identityScope: "user"`, `append: true`). Selecting Q1=`dev` also turns
+ * Developer Mode ON.
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
@@ -142,7 +143,29 @@ export function ChatEmptyStarter({
     selectSingleOption,
     setQuestionText,
   } = useAskQuestionFormState(resetKey, displayQuestions);
-  const pager = useHorizontalPager(questionKeys, resetKey);
+
+  const [stepState, setStepState] = useState<{ resetKey: string; step: 0 | 1 }>(() => ({
+    resetKey,
+    step: 0,
+  }));
+  const step: 0 | 1 = stepState.resetKey === resetKey ? stepState.step : 0;
+  const setStep = (next: 0 | 1) => setStepState({ resetKey, step: next });
+
+  useEffect(() => {
+    setStepState((prev) => (prev.resetKey === resetKey ? prev : { resetKey, step: 0 }));
+  }, [resetKey]);
+
+  const visibleIndices = useMemo(
+    () => (step === 0 ? [0, 1] : [2]).filter((idx) => idx < displayQuestions.length),
+    [step, displayQuestions.length],
+  );
+  const isMultiQuestionStep = visibleIndices.length > 1;
+  const activeStepKeys = useMemo(
+    () => visibleIndices.map((idx) => questionKeys[idx] ?? '').filter(Boolean),
+    [visibleIndices, questionKeys],
+  );
+  const pagerResetKey = `${resetKey}:step-${step}`;
+  const pager = useHorizontalPager(activeStepKeys, pagerResetKey);
 
   const hasAnyAnswer = displayQuestions.some(
     (_, qi) => (selections[qi]?.size ?? 0) > 0 || Boolean(texts[qi]?.trim()),
@@ -216,6 +239,27 @@ export function ChatEmptyStarter({
     pendingDevModeRef.current = null;
     invalidatePendingSubmit();
     onSkip?.();
+  };
+
+  const handleNext = () => {
+    if (disabledRef.current || inFlightRef.current) return;
+    // Clear composition guard in case an unmounted Step 1 input never emits compositionend.
+    composingRef.current = false;
+    setStep(1);
+  };
+
+  const handleBack = () => {
+    if (inFlightRef.current) return;
+    composingRef.current = false;
+    setStep(0);
+  };
+
+  const handleAdvanceOrSubmit = () => {
+    if (step === 0) {
+      handleNext();
+    } else {
+      handleSubmit();
+    }
   };
 
   const handleSubmit = () => {
@@ -302,15 +346,16 @@ export function ChatEmptyStarter({
 
   return (
     <form
-      class="chat-event ask-question-timeline-card ask-question-timeline-card-interactive is-multi-questions"
+      class={`chat-event ask-question-timeline-card ask-question-timeline-card-interactive${isMultiQuestionStep ? ' is-multi-questions' : ''}`}
       data-chat-empty="true"
+      data-starter-step={step + 1}
       data-testid="chat-empty-starter"
       aria-label={t('chat_starter.title')}
       style={{ margin: 'auto', width: '100%', boxSizing: 'border-box' }}
       onSubmit={(e) => {
         e.preventDefault();
         if (composingRef.current) return;
-        handleSubmit();
+        handleAdvanceOrSubmit();
       }}
       onKeyDown={(e) => {
         if (e.key !== 'Enter') return;
@@ -321,29 +366,38 @@ export function ChatEmptyStarter({
         const target = e.target as HTMLElement | null;
         if (target?.tagName === 'BUTTON') return;
         e.preventDefault();
-        handleSubmit();
+        handleAdvanceOrSubmit();
       }}
     >
-      <AskQuestionPagerControls
-        className="ask-question-pager"
-        activeIndex={pager.activeIndex}
-        count={displayQuestions.length}
-        prevLabel={t('askQuestion.prevQuestion', { defaultValue: 'Previous question' })}
-        nextLabel={t('askQuestion.nextQuestion', { defaultValue: 'Next question' })}
-        pagerText={t('askQuestion.questionPager', {
-          current: pager.activeIndex + 1,
-          total: displayQuestions.length,
-          defaultValue: `${pager.activeIndex + 1} / ${displayQuestions.length}`,
-        })}
-        onSelect={pager.scrollToIndex}
-      />
-      <div
-        class="ask-question-timeline-list ask-questions-grid is-multi"
-        ref={pager.trackRef}
-        data-active-index={pager.activeIndex}
-        onScroll={pager.handleTrackScroll}
+      <span
+        class="ask-question-timeline-header ask-pager-counter"
+        data-testid="chat-starter-step-indicator"
       >
-        {displayQuestions.map((q, qi) => {
+        {t('chat_starter.step_indicator', { current: step + 1, total: 2 })}
+      </span>
+      {isMultiQuestionStep && (
+        <AskQuestionPagerControls
+          className="ask-question-pager"
+          activeIndex={pager.activeIndex}
+          count={visibleIndices.length}
+          prevLabel={t('askQuestion.prevQuestion', { defaultValue: 'Previous question' })}
+          nextLabel={t('askQuestion.nextQuestion', { defaultValue: 'Next question' })}
+          pagerText={t('askQuestion.questionPager', {
+            current: pager.activeIndex + 1,
+            total: visibleIndices.length,
+            defaultValue: `${pager.activeIndex + 1} / ${visibleIndices.length}`,
+          })}
+          onSelect={pager.scrollToIndex}
+        />
+      )}
+      <div
+        class={`ask-question-timeline-list${isMultiQuestionStep ? ' ask-questions-grid is-multi' : ''}`}
+        ref={isMultiQuestionStep ? pager.trackRef : undefined}
+        data-active-index={isMultiQuestionStep ? pager.activeIndex : undefined}
+        onScroll={isMultiQuestionStep ? pager.handleTrackScroll : undefined}
+      >
+        {visibleIndices.map((qi) => {
+          const q = displayQuestions[qi]!;
           const qDef = questionDefs[qi]!;
           const radioName = `${radioPrefix}-${qDef.id}`;
           return (
@@ -378,7 +432,7 @@ export function ChatEmptyStarter({
                     e.preventDefault();
                     e.stopPropagation();
                     if (!e.isComposing && e.keyCode !== 229 && !composingRef.current) {
-                      handleSubmit();
+                      handleAdvanceOrSubmit();
                     }
                   }
                 }}
@@ -408,14 +462,37 @@ export function ChatEmptyStarter({
             {t('chat_starter.skip')}
           </button>
         )}
-        <button
-          type="submit"
-          class="ask-btn-submit"
-          data-testid="chat-starter-submit"
-          disabled={isDisabled || !hasAnyAnswer}
-        >
-          {t('chat_starter.submit')}
-        </button>
+        {step === 0 ? (
+          <button
+            type="button"
+            class="ask-btn-submit"
+            data-testid="chat-starter-next"
+            disabled={isDisabled}
+            onClick={handleNext}
+          >
+            {t('chat_starter.next')}
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              class="ask-btn-cancel"
+              data-testid="chat-starter-back"
+              disabled={locked}
+              onClick={handleBack}
+            >
+              {t('chat_starter.back')}
+            </button>
+            <button
+              type="submit"
+              class="ask-btn-submit"
+              data-testid="chat-starter-submit"
+              disabled={isDisabled || !hasAnyAnswer}
+            >
+              {t('chat_starter.submit')}
+            </button>
+          </>
+        )}
       </div>
     </form>
   );

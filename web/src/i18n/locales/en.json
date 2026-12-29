@@ -7668,6 +7668,9 @@
     "title": "Start with one click",
     "disconnected_hint": "Connect to the server to run starter actions.",
     "skip": "Skip",
+    "next": "Next",
+    "back": "Back",
+    "step_indicator": "Step {{current}} of {{total}}",
     "submit": "Save & start",
     "identity_guided_button": "✨ Set with AI in chat",
     "cards": {

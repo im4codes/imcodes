@@ -7668,6 +7668,9 @@
     "title": "한 번의 클릭으로 바로 시작",
     "disconnected_hint": "서버에 연결하면 시작 작업을 실행할 수 있습니다.",
     "skip": "건너뛰기",
+    "next": "다음",
+    "back": "이전",
+    "step_indicator": "{{total}}단계 중 {{current}}단계",
     "submit": "저장 후 시작",
     "identity_guided_button": "✨ 채팅에서 AI로 설정",
     "cards": {

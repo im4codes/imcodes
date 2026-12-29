@@ -7668,6 +7668,9 @@
     "title": "ワンクリックですぐ体験",
     "disconnected_hint": "サーバーに接続すると体験アクションを実行できます。",
     "skip": "スキップ",
+    "next": "次へ",
+    "back": "戻る",
+    "step_indicator": "ステップ {{current}} / {{total}}",
     "submit": "保存して開始",
     "identity_guided_button": "✨ チャットでAIに設定してもらう",
     "cards": {
