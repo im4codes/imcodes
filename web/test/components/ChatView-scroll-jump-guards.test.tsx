@@ -36,19 +36,24 @@ vi.mock('../../src/hooks/usePref.js', () => ({
 import { ChatView, __VirtualizedViewItemsForTests } from '../../src/components/ChatView.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
 
-const resizeCallbacks = new Set<ResizeObserverCallback>();
+const observedTargets = new Map<ResizeObserverCallback, Set<Element>>();
 class FakeResizeObserver {
-  constructor(private readonly cb: ResizeObserverCallback) { resizeCallbacks.add(cb); }
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void { resizeCallbacks.delete(this.cb); }
+  constructor(private readonly cb: ResizeObserverCallback) { observedTargets.set(cb, new Set()); }
+  observe(el: Element): void { observedTargets.get(this.cb)?.add(el); }
+  unobserve(el: Element): void { observedTargets.get(this.cb)?.delete(el); }
+  disconnect(): void { observedTargets.delete(this.cb); }
 }
-function fireResizeObserver(targets: Element[]): void {
+function fireResizeObserverForTarget(target: Element): number {
+  let delivered = 0;
   act(() => {
-    for (const cb of [...resizeCallbacks]) {
-      cb(targets.map((target) => ({ target })) as unknown as ResizeObserverEntry[], {} as ResizeObserver);
+    for (const [cb, set] of [...observedTargets.entries()]) {
+      if (set.has(target)) {
+        delivered += 1;
+        cb([{ target }] as unknown as ResizeObserverEntry[], {} as ResizeObserver);
+      }
     }
   });
+  return delivered;
 }
 class FakeIntersectionObserver {
   observe(): void {}
@@ -117,7 +122,7 @@ describe('ChatView virtual scroll jump guards', () => {
     activeKeyList = [];
     forceOffscreenSlice = false;
     visibilityStateValue = 'visible';
-    resizeCallbacks.clear();
+    observedTargets.clear();
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
     vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
@@ -292,9 +297,9 @@ describe('ChatView virtual scroll jump guards', () => {
     root.remove();
   });
 
-  it('2a. head trim in reading mode preserves top offset idempotently without double-adding on re-render', () => {
-    const items = makeItems(0, 60);
-    activeKeyList = items.map((i) => i.key);
+  it('2a. head trim compensates idempotently per snapshot and still compensates A -> B -> A -> B in same generation', () => {
+    const itemsA = makeItems(0, 60);
+    activeKeyList = itemsA.map((i) => i.key);
     const geom = { scrollTop: 3_000, scrollHeight: 4_320, clientHeight: 400 };
     const root = document.createElement('div');
     document.body.appendChild(root);
@@ -303,7 +308,7 @@ describe('ChatView virtual scroll jump guards', () => {
 
     const { rerender } = render(
       <__VirtualizedViewItemsForTests
-        items={items as never}
+        items={itemsA as never}
         scrollRef={scrollRef}
         enabled
         isFollowing={() => false}
@@ -314,12 +319,13 @@ describe('ChatView virtual scroll jump guards', () => {
     );
 
     const beforeTop = readTopOffset(root).total;
-    const trimmed = makeItems(5, 60);
-    activeKeyList = trimmed.map((i) => i.key);
+    // First trim: A -> B (evicts k-0..k-4 = 360px)
+    const itemsB = makeItems(5, 60);
+    activeKeyList = itemsB.map((i) => i.key);
     act(() => {
       rerender(
         <__VirtualizedViewItemsForTests
-          items={trimmed as never}
+          items={itemsB as never}
           scrollRef={scrollRef}
           enabled
           isFollowing={() => false}
@@ -330,10 +336,11 @@ describe('ChatView virtual scroll jump guards', () => {
     });
     expect(readTopOffset(root).total).toBe(beforeTop);
 
+    // Unrelated re-render on SAME trimmed snapshot must NOT double-add
     act(() => {
       rerender(
         <__VirtualizedViewItemsForTests
-          items={trimmed as never}
+          items={itemsB as never}
           contentRevision={2}
           scrollRef={scrollRef}
           enabled
@@ -344,10 +351,44 @@ describe('ChatView virtual scroll jump guards', () => {
       );
     });
     expect(readTopOffset(root).total).toBe(beforeTop);
+
+    // Prepend back older history (B -> A2) within the SAME resumeGeneration
+    const itemsA2 = makeItems(0, 65);
+    activeKeyList = itemsA2.map((i) => i.key);
+    act(() => {
+      rerender(
+        <__VirtualizedViewItemsForTests
+          items={itemsA2 as never}
+          scrollRef={scrollRef}
+          enabled
+          isFollowing={() => false}
+          resetKey="s2a"
+          renderItem={(item) => <div data-event-id={item.event?.eventId}>{item.key}</div>}
+        />,
+      );
+    });
+    const topAfterPrepend = readTopOffset(root).total;
+
+    // Second real trim (A2 -> B2, evicting k-0..k-4 = 360px again!) MUST compensate again!
+    const itemsB2 = makeItems(5, 60);
+    activeKeyList = itemsB2.map((i) => i.key);
+    act(() => {
+      rerender(
+        <__VirtualizedViewItemsForTests
+          items={itemsB2 as never}
+          scrollRef={scrollRef}
+          enabled
+          isFollowing={() => false}
+          resetKey="s2a"
+          renderItem={(item) => <div data-event-id={item.event?.eventId}>{item.key}</div>}
+        />,
+      );
+    });
+    expect(readTopOffset(root).total).toBe(topAfterPrepend);
     root.remove();
   });
 
-  it('2b. clamp recovery restores browser clamp, preserves intentional anchor writes, and respects touch & locate locks', () => {
+  it('2b. clamp recovery only undoes real maxScrollTop clamps, never overwrites undelivered scroll, anchor writes, touch, or locate', () => {
     const items = makeItems(0, 60);
     activeKeyList = items.map((i) => i.key);
     const geom = { scrollTop: 3_600, scrollHeight: 4_320, clientHeight: 400 };
@@ -378,43 +419,64 @@ describe('ChatView virtual scroll jump guards', () => {
 
     const { rerender } = render(renderView(items), { container: root });
 
-    // (i) Browser clamps 3600 -> 3240 while anchor did NOT write scrollTop -> restores 3600.
+    // (i) Real browser clamp: maxScrollTop shrank to 3240 (scrollHeight 3640 - clientHeight 400)
+    // and scrollTop parked at 3240; onMeasuredLayout restores height to 4320 -> recovers 3600!
+    geom.scrollHeight = 3_640;
     geom.scrollTop = 3_240;
+    measuredHook = () => { geom.scrollHeight = 4_320; };
     const trimmed = makeItems(5, 55);
     activeKeyList = trimmed.map((i) => i.key);
     act(() => { rerender(renderView(trimmed, 1)); });
     expect(geom.scrollTop).toBe(3_600);
     expect(programmaticTops).toContain(3_600);
+    measuredHook = undefined;
 
-    // (ii) Intentional anchor write lowering scrollTop (3600 -> 3528) MUST NOT be overwritten back to 3600!
+    // (ii) Undelivered user scroll: scrollTop drops to 3240 while maxScrollTop stays 3920 (> 3600)
+    // MUST NOT be overwritten back to 3600!
     programmaticTops.length = 0;
-    measuredHook = (el) => { el.scrollTop = 3_528; };
-    const trimmed2 = makeItems(6, 54);
+    geom.scrollHeight = 4_320;
+    geom.scrollTop = 3_240;
+    const trimmedUser = makeItems(6, 54);
+    activeKeyList = trimmedUser.map((i) => i.key);
+    act(() => { rerender(renderView(trimmedUser, 2)); });
+    expect(geom.scrollTop).toBe(3_240);
+    expect(programmaticTops).toEqual([]);
+
+    // (iii) Intentional anchor write lowering scrollTop (3240 -> 3168) MUST NOT be overwritten!
+    programmaticTops.length = 0;
+    geom.scrollHeight = 3_500;
+    geom.scrollTop = 3_100;
+    measuredHook = (el) => { geom.scrollHeight = 4_320; el.scrollTop = 3_168; };
+    const trimmed2 = makeItems(7, 53);
     activeKeyList = trimmed2.map((i) => i.key);
-    act(() => { rerender(renderView(trimmed2, 2)); });
-    expect(geom.scrollTop).toBe(3_528);
+    act(() => { rerender(renderView(trimmed2, 3)); });
+    expect(geom.scrollTop).toBe(3_168);
     expect(programmaticTops).toEqual([]);
     measuredHook = undefined;
 
-    // (iii) Active locate smooth-scroll MUST NOT be interrupted by clamp recovery.
+    // (iv) Active locate smooth-scroll MUST NOT be interrupted even when clamped at maxScrollTop.
     programmaticTops.length = 0;
     locateActive = true;
-    geom.scrollTop = 3_100;
-    const trimmed3 = makeItems(7, 53);
+    geom.scrollHeight = 3_200;
+    geom.scrollTop = 2_800;
+    measuredHook = () => { geom.scrollHeight = 4_320; };
+    const trimmed3 = makeItems(8, 52);
     activeKeyList = trimmed3.map((i) => i.key);
-    act(() => { rerender(renderView(trimmed3, 3)); });
-    expect(geom.scrollTop).toBe(3_100);
+    act(() => { rerender(renderView(trimmed3, 4)); });
+    expect(geom.scrollTop).toBe(2_800);
     expect(programmaticTops).toEqual([]);
     locateActive = false;
+    measuredHook = undefined;
 
-    // (iv) Active touch interaction MUST NOT write scrollTop.
+    // (v) Active touch interaction MUST NOT write scrollTop.
     programmaticTops.length = 0;
     isTouching = true;
-    geom.scrollTop = 2_900;
-    const trimmed4 = makeItems(8, 52);
+    geom.scrollHeight = 3_100;
+    geom.scrollTop = 2_700;
+    const trimmed4 = makeItems(9, 51);
     activeKeyList = trimmed4.map((i) => i.key);
-    act(() => { rerender(renderView(trimmed4, 4)); });
-    expect(geom.scrollTop).toBe(2_900);
+    act(() => { rerender(renderView(trimmed4, 5)); });
+    expect(geom.scrollTop).toBe(2_700);
     expect(programmaticTops).toEqual([]);
     root.remove();
   });
@@ -584,23 +646,51 @@ describe('ChatView virtual scroll jump guards', () => {
     root.remove();
   });
 
-  it('4a. re-engaging follow within 1px via jump button pins on ResizeObserver-only height growth (SAME keys)', () => {
-    const evs = makeEvents(40);
+  it('4a. re-engaging follow within 1px via jump button pins on a single mounted row ResizeObserver growth (stable viewport & SAME keys)', () => {
+    const geom = { scrollTop: 2_480, scrollHeight: 2_880, clientHeight: 400 };
+    const isChatEl = (n: Element) => n.classList.contains('chat-view') && !n.classList.contains('chat-view-preview');
+    const rowExtra = new Map<string, number>();
+    Object.defineProperty(HTMLElement.prototype, 'scrollTop', {
+      configurable: true,
+      get(this: HTMLElement) { return isChatEl(this) ? geom.scrollTop : 0; },
+      set(this: HTMLElement, v: number) { if (isChatEl(this)) geom.scrollTop = v; },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get(this: HTMLElement) { return isChatEl(this) ? geom.scrollHeight : 0; },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get(this: HTMLElement) { return isChatEl(this) ? geom.clientHeight : 0; },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get(this: HTMLElement) { return isChatEl(this) ? 400 : 0; },
+    });
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const node = this as HTMLElement;
+      if (!node.isConnected) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) } as DOMRect;
+      if (isChatEl(node)) return { x: 0, y: 0, top: 0, left: 0, right: 400, bottom: geom.clientHeight, width: 400, height: geom.clientHeight, toJSON: () => ({}) } as DOMRect;
+      const vk = node.dataset?.virtualKey;
+      if (vk) {
+        const h = 72 + (rowExtra.get(vk) ?? 0);
+        return { x: 0, y: 0, top: 0, left: 0, right: 400, bottom: h, width: 400, height: h, toJSON: () => ({}) } as DOMRect;
+      }
+      return { x: 0, y: 0, top: 0, left: 0, right: 400, bottom: 0, width: 400, height: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
     const { container } = render(
       <ChatView
-        events={evs}
+        events={makeEvents(40)}
         loading={false}
         sessionId={SESSION}
         serverId="srv-1"
       />,
     );
     const chatRoot = container.querySelector('.chat-view') as HTMLElement;
-    const geom = { scrollTop: 2_480, scrollHeight: 2_880, clientHeight: 400 };
-    Object.defineProperty(chatRoot, 'scrollTop', { configurable: true, get: () => geom.scrollTop, set: (v: number) => { geom.scrollTop = v; } });
-    Object.defineProperty(chatRoot, 'scrollHeight', { configurable: true, get: () => geom.scrollHeight });
-    Object.defineProperty(chatRoot, 'clientHeight', { configurable: true, get: () => geom.clientHeight });
+    flushFrames();
 
-    // Scroll up into reading mode, then return to maxTop - 0.5px (within 1px of bottom).
+    // Scroll up into reading mode, then return to maxTop - 0.5px (within 1px of bottom) and click real jump button.
     geom.scrollTop = 1_000;
     act(() => {
       fireEvent.wheel(chatRoot, { deltaY: -200 });
@@ -613,11 +703,17 @@ describe('ChatView virtual scroll jump guards', () => {
     act(() => { fireEvent.click(btn); });
     flushFrames();
 
-    // Grow scrollHeight via ResizeObserver ONLY with zero new/changed keys.
+    // Keep clientHeight=400 and EXACT same 40 keys; grow ONE mounted `[data-virtual-key]` row by +300px
+    // and deliver ResizeObserver ONLY for that mounted row (NOT chatRoot).
+    const mountedRows = Array.from(chatRoot.querySelectorAll<HTMLElement>('[data-virtual-key]'));
+    const targetRow = mountedRows[mountedRows.length - 1]!;
+    expect(targetRow).toBeTruthy();
+    rowExtra.set(targetRow.dataset.virtualKey!, 300);
     geom.scrollHeight = 3_180;
-    fireResizeObserver([chatRoot]);
-    flushFrames();
-    expect(geom.scrollTop).toBeGreaterThanOrEqual(2_780);
+    const delivered = fireResizeObserverForTarget(targetRow);
+    expect(delivered).toBeGreaterThan(0);
+    // Must pin to the exact new bottom BEFORE flushing any rAF!
+    expect(geom.scrollTop).toBe(2_780);
   });
 
   it('4b. visibilitychange resume while following keeps bottom pin on the EXACT same keys', () => {
@@ -697,6 +793,78 @@ describe('ChatView virtual scroll jump guards', () => {
     expect(geom.scrollTop).toBe(2_400);
     expect(programmaticTops).toEqual([]);
     expect(readTopOffset(root).total).toBeGreaterThanOrEqual(topWithBias);
+    root.remove();
+  });
+
+  it('5a-pos-clamp-exact. positive bias +200 cleared while browser clamps 3600 -> 3400 lands at 3400 (NOT 3200)', () => {
+    const items = makeItems(0, 60);
+    activeKeyList = items.map((i) => i.key);
+    const geom = { scrollTop: 3_598, scrollHeight: 4_000, clientHeight: 400, clampOnWrite: true };
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    installScrollerGeometry(root, geom);
+    const scrollRef = { current: root };
+    const absorbRef: { current: ((delta: number) => number) | null } = { current: null };
+
+    // Keep scrollHeight at 4000 (maxTop = 3600) while bias = +200 is live (even if virtualizer
+    // trades 1-2 rows between topSpacer and mounted DOM). The instant bias clears to 0 and
+    // topOffset drops by >= 200px, shrink scrollHeight to 3800 (maxTop = 3400) and clamp DOM
+    // scrollTop 3600 -> 3400 BEFORE useLayoutEffect #2 applies pendingBiasTargetTopRef.
+    let clearing = false;
+    let topOffsetWithBias = -1;
+    let observedBrowserClamp = false;
+    const liveScrollHeight = () => {
+      if (clearing && topOffsetWithBias >= 0 && readTopOffset(root).total <= topOffsetWithBias - 200) {
+        return 3_800;
+      }
+      return 4_000;
+    };
+    Object.defineProperty(root, 'scrollHeight', {
+      configurable: true,
+      get: liveScrollHeight,
+    });
+    Object.defineProperty(root, 'scrollTop', {
+      configurable: true,
+      get: () => {
+        const maxTop = Math.max(0, liveScrollHeight() - geom.clientHeight);
+        if (geom.scrollTop > maxTop) {
+          if (clearing) observedBrowserClamp = true;
+          geom.scrollTop = maxTop;
+        }
+        return geom.scrollTop;
+      },
+      set: (v: number) => {
+        const maxTop = Math.max(0, liveScrollHeight() - geom.clientHeight);
+        geom.scrollTop = Math.min(maxTop, Math.max(0, v));
+      },
+    });
+
+    render(
+      <__VirtualizedViewItemsForTests
+        items={items as never}
+        scrollRef={scrollRef}
+        enabled
+        isFollowing={() => false}
+        absorbTopShiftRef={absorbRef}
+        resetKey="s5a_pos_exact"
+        renderItem={(item) => <div data-event-id={item.event?.eventId}>{item.key}</div>}
+      />,
+      { container: root },
+    );
+
+    // Inject +200px bias (delta = -200 => bias = +200) while scrollHeight stays 4000 (maxTop = 3600).
+    act(() => { expect(absorbRef.current?.(-200)).toBe(0); });
+    topOffsetWithBias = readTopOffset(root).total;
+    // Trigger offscreen recovery at scrollTop = 3600 (|3600 - 3598| = 2 > 1).
+    // When bias clears to 0, spacer drops below topOffsetWithBias -> liveScrollHeight drops to 3800
+    // -> browser clamps scrollTop from 3600 to 3400 before the follow-up layout pass runs.
+    // Absolute targetTop = 3600 - 200 = 3400 lands at 3400 (old relative comp would land at 3200!).
+    forceOffscreenSlice = true;
+    clearing = true;
+    geom.scrollTop = 3_600;
+    act(() => { expect(absorbRef.current?.(0)).toBe(0); });
+    expect(observedBrowserClamp).toBe(true);
+    expect(geom.scrollTop).toBe(3_400);
     root.remove();
   });
 

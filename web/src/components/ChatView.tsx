@@ -3148,9 +3148,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   const isLocateSmoothActiveRef = useRef(isLocateSmoothActive);
   isLocateSmoothActiveRef.current = isLocateSmoothActive;
   const pendingPrependBiasRef = useRef(false);
-  const lastHeadTrimAppliedSigRef = useRef('');
+  const lastHeadTrimPrevSnapshotRef = useRef<ItemKeySnapshot | null>(null);
   const preCommitClampInfoRef = useRef<{ preTop: number; domTopAfterCommit: number } | null>(null);
-  const pendingBiasScrollCompRef = useRef(0);
+  const pendingBiasTargetTopRef = useRef<number | null>(null);
 
   const resetVirtualizerStateForScope = (resetScrollTop: boolean) => {
     resetKeyRef.current = resetKey;
@@ -3160,9 +3160,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     nextEstimateAtRef.current = VIRTUAL_ESTIMATE_MIN_SAMPLES;
     biasRef.current = 0;
     pendingPrependBiasRef.current = false;
-    lastHeadTrimAppliedSigRef.current = '';
+    lastHeadTrimPrevSnapshotRef.current = null;
     preCommitClampInfoRef.current = null;
-    pendingBiasScrollCompRef.current = 0;
+    pendingBiasTargetTopRef.current = null;
     viewportAnchorRef.current = null;
     viewportAnchorDirtyRef.current = false;
     lastRenderedWindowRef.current = null;
@@ -3582,6 +3582,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
           !touchActive
           && !isLocateSmoothActiveRef.current?.()
           && root.scrollTop < scrollTopRef.current - 0.5
+          && maxScrollTop < scrollTopRef.current - 0.5
+          && Math.abs(root.scrollTop - maxScrollTop) <= 1
         )
           ? { preTop: scrollTopRef.current, domTopAfterCommit: root.scrollTop }
           : null;
@@ -3883,20 +3885,21 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         return;
       }
       biasRef.current = 0;
+      const targetTop = Math.max(0, root.scrollTop - prevBias);
       if (root.scrollTop > 0 && !isFollowingRef.current?.() && prevBias !== 0) {
-        // Defer scrollTop compensation until after the re-rendered bias=0 spacer commits
-        // so downward compensation for a negative bias is never clamped by the old maxTop.
-        pendingBiasScrollCompRef.current += -prevBias;
+        // Store the absolute pre-conversion logical scrollTop so positive-bias shrink
+        // clamping cannot double-subtract prevBias and negative-bias expansion is never clipped.
+        pendingBiasTargetTopRef.current = targetTop;
       }
-      scrollTopRef.current = Math.max(0, root.scrollTop - prevBias);
+      scrollTopRef.current = targetTop;
       viewportAnchorRef.current = null;
       if (syncLayoutPassCountRef.current < MAX_VIRTUAL_SYNC_LAYOUT_PASSES) {
         syncLayoutPassCountRef.current += 1;
         setLayoutVersion((v) => v + 1);
       }
     };
-    if (pendingBiasScrollCompRef.current !== 0) {
-      const comp = pendingBiasScrollCompRef.current;
+    if (pendingBiasTargetTopRef.current !== null) {
+      const targetTop = pendingBiasTargetTopRef.current;
       const touchActive = (
         touchingRef.current
         || touchMomentumRef.current
@@ -3904,16 +3907,16 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         || Boolean(isTouchMomentumActiveRef.current?.())
       );
       if (!touchActive && !isFollowingRef.current?.() && !isLocateSmoothActiveRef.current?.()) {
-        pendingBiasScrollCompRef.current = 0;
+        pendingBiasTargetTopRef.current = null;
         const maxTopNow = Math.max(0, root.scrollHeight - clientHeight);
-        const nextTop = Math.min(maxTopNow, Math.max(0, root.scrollTop + comp));
+        const nextTop = Math.min(maxTopNow, Math.max(0, targetTop));
         if (Math.abs(nextTop - root.scrollTop) > 0.5) {
           onProgrammaticScrollRef.current?.('reader', nextTop);
           root.scrollTop = nextTop;
         }
         scrollTopRef.current = root.scrollTop;
       } else if (isFollowingRef.current?.()) {
-        pendingBiasScrollCompRef.current = 0;
+        pendingBiasTargetTopRef.current = null;
       }
     }
     if (hasOffscreenMountedMismatch && !needsFollowTopPinRecovery && !layoutMayHaveChanged && !domShrankWhileFollowing) {
@@ -4150,7 +4153,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     </TimelineItemErrorBoundary>
   );
   const followingNow = Boolean(isFollowingRef.current?.());
-  const prevKeys = itemKeysRef.current?.keys;
+  const prevSnapshot = itemKeysRef.current;
+  const prevKeys = prevSnapshot?.keys;
   const prevFirstKey = prevKeys?.[0];
   const itemsPrepended = Boolean(
     !followingNow
@@ -4160,11 +4164,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   );
   // Pre-compensate overlapping head trims BEFORE the `items.length <= 24` short-list
   // branch so 30 -> 22 transitions never drop the evicted prefix or top spacer without bias.
+  // Dedup is bound to the exact committed `prevSnapshot` object so A -> B -> A -> B
+  // within the same resumeGeneration compensates both real trims exactly once.
   let headTrimAppliedThisCommit = false;
   if (
     enabled
     && viewportRef.current > 0
     && !followingNow
+    && prevSnapshot
+    && prevSnapshot !== lastHeadTrimPrevSnapshotRef.current
     && prevKeys
     && prevKeys.length > 0
     && items.length > 0
@@ -4172,18 +4180,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     && items[0]!.key !== prevFirstKey
     && !itemsPrepended
   ) {
-    const headTrimSig = `${resumeGeneration}:${prevFirstKey}->${items[0]!.key}`;
-    if (headTrimSig !== lastHeadTrimAppliedSigRef.current) {
-      const evictedHeight = computeHeadTrimHeightDelta(
-        prevKeys,
-        items.map((item) => item.key),
-        (k) => heightsRef.current.get(k) ?? estimateRef.current,
-      );
-      if (evictedHeight > 0) {
-        biasRef.current += evictedHeight;
-        lastHeadTrimAppliedSigRef.current = headTrimSig;
-        headTrimAppliedThisCommit = true;
-      }
+    const evictedHeight = computeHeadTrimHeightDelta(
+      prevKeys,
+      items.map((item) => item.key),
+      (k) => heightsRef.current.get(k) ?? estimateRef.current,
+    );
+    if (evictedHeight > 0) {
+      biasRef.current += evictedHeight;
+      lastHeadTrimPrevSnapshotRef.current = prevSnapshot;
+      headTrimAppliedThisCommit = true;
     }
   }
   if (!enabled || items.length <= 24 || viewportRef.current <= 0) {
