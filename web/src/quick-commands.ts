@@ -50,19 +50,18 @@ const DEFAULT_QUICK_COMMANDS: Readonly<Record<string, readonly string[]>> = {
   openclaw: [SESSION_COMPACT_COMMAND, SESSION_CLEAR_COMMAND, SESSION_HANDOFF_COMMAND, '/thinking'],
 };
 
+export type QuickTranslateFn = (key: string, options?: Record<string, unknown>) => string;
+
 export const DEFAULT_QUICK_PHRASES = [
   'continue',
+  'yes',
   'fix',
-  'explain',
-  'refactor this',
-  'write tests',
-  'check errors',
   'pull',
   'commit&push',
   'CI failed, fix',
-  'test & push',
-  'yes',
 ] as const;
+
+export type BuiltinQuickPhrase = typeof DEFAULT_QUICK_PHRASES[number];
 
 function uniqueCommands(commands: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -95,6 +94,52 @@ export const BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS: Readonly<Record<string, str
   '/context': 'quick_input.command_desc.context',
 };
 
+export const BUILTIN_QUICK_COMMAND_LABEL_KEYS: Readonly<Record<string, string>> = {
+  [SESSION_STOP_COMMAND]: 'quick_input.command_label.stop',
+  [SESSION_COMPACT_COMMAND]: 'quick_input.command_label.compact',
+  [SESSION_CLEAR_COMMAND]: 'quick_input.command_label.clear',
+  [SESSION_HANDOFF_COMMAND]: 'quick_input.command_label.handoff',
+  [SESSION_MODEL_COMMAND]: 'quick_input.command_label.model',
+  '/thinking': 'quick_input.command_label.thinking',
+  [CODEX_FAST_ON_COMMAND]: 'quick_input.command_label.fast_on',
+  [CODEX_FAST_OFF_COMMAND]: 'quick_input.command_label.fast_off',
+  [CODEX_FAST_STATUS_COMMAND]: 'quick_input.command_label.fast_status',
+  '/usage': 'quick_input.command_label.usage',
+  '/cost': 'quick_input.command_label.cost',
+  '/status': 'quick_input.command_label.status',
+  '/help': 'quick_input.command_label.help',
+  '/approval': 'quick_input.command_label.approval',
+  '/steer': 'quick_input.command_label.steer',
+  '/queue': 'quick_input.command_label.queue',
+  '/tools': 'quick_input.command_label.tools',
+  '/context': 'quick_input.command_label.context',
+};
+
+export const BUILTIN_QUICK_PHRASE_KEYS: Readonly<Record<BuiltinQuickPhrase, string>> = {
+  continue: 'quick_input.phrase_item.continue',
+  yes: 'quick_input.phrase_item.yes',
+  fix: 'quick_input.phrase_item.fix',
+  pull: 'quick_input.phrase_item.pull',
+  'commit&push': 'quick_input.phrase_item.commit_push',
+  'CI failed, fix': 'quick_input.phrase_item.ci_failed_fix',
+};
+
+function resolveQuickTranslation(
+  t: QuickTranslateFn | undefined,
+  key: string,
+  fallback: string,
+): string {
+  if (!t) return fallback;
+  const translated = t(key);
+  if (typeof translated !== 'string') return fallback;
+  const trimmed = translated.trim();
+  if (!trimmed || trimmed === key) return fallback;
+  const parts = key.split('.');
+  const leaf = parts[parts.length - 1];
+  if (leaf && trimmed === leaf && leaf.includes('_')) return fallback;
+  return trimmed;
+}
+
 export function getAllBuiltinQuickCommands(): string[] {
   return uniqueCommands([
     SESSION_STOP_COMMAND,
@@ -108,6 +153,38 @@ export function getQuickCommandDescriptionKey(command: string): string | null {
   return Object.prototype.hasOwnProperty.call(BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS, normalized)
     ? BUILTIN_QUICK_COMMAND_DESCRIPTION_KEYS[normalized]
     : null;
+}
+
+export function getQuickCommandLabelKey(command: string): string | null {
+  const normalized = command.trim().toLocaleLowerCase();
+  if (!normalized) return null;
+  return Object.prototype.hasOwnProperty.call(BUILTIN_QUICK_COMMAND_LABEL_KEYS, normalized)
+    ? BUILTIN_QUICK_COMMAND_LABEL_KEYS[normalized]
+    : null;
+}
+
+export function getQuickCommandShortLabel(command: string, t: QuickTranslateFn): string {
+  const key = getQuickCommandLabelKey(command);
+  if (!key) return '';
+  const label = resolveQuickTranslation(t, key, '');
+  if (!label) return '';
+  const body = command.trim().replace(/^[/\uFF0F]+/u, '').replace(/\s+/gu, ' ').toLocaleLowerCase();
+  if (label.replace(/\s+/gu, ' ').toLocaleLowerCase() === body) return '';
+  return label;
+}
+
+export function getBuiltinQuickPhraseKey(phrase: string): string | null {
+  const trimmed = phrase.trim();
+  if (!trimmed) return null;
+  return Object.prototype.hasOwnProperty.call(BUILTIN_QUICK_PHRASE_KEYS, trimmed)
+    ? BUILTIN_QUICK_PHRASE_KEYS[trimmed as BuiltinQuickPhrase]
+    : null;
+}
+
+export function getLocalizedBuiltinQuickPhrases(t: QuickTranslateFn): string[] {
+  return DEFAULT_QUICK_PHRASES.map((phrase) => (
+    resolveQuickTranslation(t, BUILTIN_QUICK_PHRASE_KEYS[phrase], phrase)
+  ));
 }
 
 export function getDefaultQuickCommands(agentType: string): string[] {
@@ -146,21 +223,54 @@ export function getSlashCommandSuggestions(
   agentType: string,
   customCommands: readonly string[],
   query: string,
+  t?: QuickTranslateFn,
 ): string[] {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
   const prefix = `/${query}`.toLocaleLowerCase();
   return uniqueCommands([...getDefaultQuickCommands(agentType), ...customCommands])
     .filter((command) => command.startsWith('/') && !/[\r\n]/u.test(command))
-    .filter((command) => command.toLocaleLowerCase().startsWith(prefix));
+    .filter((command) => {
+      if (command.toLocaleLowerCase().startsWith(prefix)) return true;
+      if (!t || !normalizedQuery) return false;
+      const label = getQuickCommandShortLabel(command, t);
+      if (label && label.toLocaleLowerCase().includes(normalizedQuery)) return true;
+      const descKey = getQuickCommandDescriptionKey(command);
+      if (descKey) {
+        const desc = resolveQuickTranslation(t, descKey, '');
+        if (desc && desc.toLocaleLowerCase().includes(normalizedQuery)) return true;
+      }
+      return false;
+    });
 }
 
 export function getQuickPhraseSuggestions(
   customPhrases: readonly string[],
   query: string,
+  t?: QuickTranslateFn,
 ): string[] {
   const normalizedQuery = query.toLocaleLowerCase();
-  return uniqueCommands([...DEFAULT_QUICK_PHRASES, ...customPhrases])
-    .filter((phrase) => phrase.length > 0 && !/[\r\n]/u.test(phrase))
-    .filter((phrase) => phrase.toLocaleLowerCase().includes(normalizedQuery));
+  const entries: Array<{ text: string; aliases: readonly string[] }> = t
+    ? [
+      ...DEFAULT_QUICK_PHRASES.map((canonical) => {
+        const localized = resolveQuickTranslation(t, BUILTIN_QUICK_PHRASE_KEYS[canonical], canonical);
+        return { text: localized, aliases: localized === canonical ? [canonical] : [localized, canonical] };
+      }),
+      ...customPhrases.map((phrase) => ({ text: phrase, aliases: [phrase] })),
+    ]
+    : [...DEFAULT_QUICK_PHRASES, ...customPhrases].map((phrase) => ({ text: phrase, aliases: [phrase] }));
+
+  const seen = new Set<string>();
+  const results: string[] = [];
+  for (const entry of entries) {
+    if (entry.text.length === 0 || /[\r\n]/u.test(entry.text)) continue;
+    const dedupKey = entry.text.toLocaleLowerCase();
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    if (entry.aliases.some((alias) => alias.toLocaleLowerCase().includes(normalizedQuery))) {
+      results.push(entry.text);
+    }
+  }
+  return results;
 }
 
 export function getModelCommandSuggestions(models: readonly string[], query: string): string[] {

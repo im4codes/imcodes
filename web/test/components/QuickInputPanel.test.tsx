@@ -19,9 +19,12 @@ function setMockAuthIdentity(userId: string | null, baseUrl = mockApiBaseUrl): v
   for (const listener of [...mockAuthIdentityListeners]) listener();
 }
 
+let mockTranslateOverride: ((key: string) => string) | null = null;
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string) => {
+      if (mockTranslateOverride) return mockTranslateOverride(key);
       const map: Record<string, string> = {
         'quick_input.tab_quick': 'Quick',
         'quick_input.add_command': 'Add command',
@@ -112,6 +115,7 @@ describe('QuickInputPanel history scope', () => {
   });
 
   afterEach(() => {
+    mockTranslateOverride = null;
     cleanup();
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: defaultWidth });
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: defaultHeight });
@@ -139,10 +143,117 @@ describe('QuickInputPanel history scope', () => {
       />,
     );
 
-    expect(screen.getByRole('button', { name: 'commit&push' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'pull' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'CI failed, fix' })).toBeTruthy();
+    const phraseButtons = Array.from(document.querySelectorAll('[data-qp-section="phrase"] .qp-chip-default'))
+      .map((el) => el.textContent?.trim());
+    expect(phraseButtons).toEqual([
+      'continue',
+      'yes',
+      'fix',
+      'pull',
+      'commit&push',
+      'CI failed, fix',
+    ]);
+    expect(screen.queryByRole('button', { name: 'write tests' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'explain' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'refactor this' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'check errors' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'test & push' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'LGTM, commit' })).toBeNull();
+  });
+
+  it('renders localized command labels and phrases in zh-CN while always sending canonical slash commands', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const zhDict = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../src/i18n/locales/zh-CN.json'), 'utf8')) as Record<string, unknown>;
+    mockTranslateOverride = (key: string) => {
+      const val = key.split('.').reduce<unknown>(
+        (node, part) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined),
+        zhDict,
+      );
+      return typeof val === 'string' ? val : key;
+    };
+    const onSend = vi.fn();
+    render(
+      <QuickInputPanel
+        open
+        onClose={vi.fn()}
+        onSelect={vi.fn()}
+        onSend={onSend}
+        agentType="codex-sdk"
+        sessionName="session-zh"
+        data={{ history: [], sessionHistory: {}, commands: [], phrases: [] }}
+        loaded
+        onAddCommand={vi.fn()}
+        onAddPhrase={vi.fn()}
+        onRemoveCommand={vi.fn()}
+        onRemovePhrase={vi.fn()}
+        onRemoveHistory={vi.fn()}
+        onRemoveSessionHistory={vi.fn()}
+        onClearHistory={vi.fn()}
+        onClearSessionHistory={vi.fn()}
+      />,
+    );
+
+    const stopBtn = document.querySelector('[data-builtin-command="/stop"]') as HTMLButtonElement;
+    expect(stopBtn).toBeTruthy();
+    expect(stopBtn.querySelector('.qp-chip-cmd')?.textContent).toBe('/stop');
+    expect(stopBtn.querySelector('.qp-chip-label')?.textContent).toBe('停止');
+    expect(stopBtn.getAttribute('title')).toBe('立即停止当前生成或任务');
+    expect(document.querySelector('[data-builtin-command="/clear"] .qp-chip-label')?.textContent).toBe('清空');
+    expect(document.querySelector('[data-builtin-command="/handoff"] .qp-chip-label')?.textContent).toBe('交接');
+    expect(document.querySelector('[data-builtin-command="/model"] .qp-chip-label')?.textContent).toBe('模型');
+
+    fireEvent.click(stopBtn);
+    expect(onSend).toHaveBeenCalledWith('/stop');
+
+    const phraseButtons = Array.from(document.querySelectorAll('[data-qp-section="phrase"] .qp-chip-default'));
+    expect(phraseButtons.map((el) => el.textContent?.trim())).toEqual([
+      '继续',
+      '好的',
+      '修复',
+      '拉取代码',
+      '提交并推送',
+      'CI 失败，修复一下',
+    ]);
+    fireEvent.click(phraseButtons[1]!);
+    expect(onSend).toHaveBeenCalledWith('好的');
+  });
+
+  it('suppresses redundant command label suffixes in English locale', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const enDict = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../src/i18n/locales/en.json'), 'utf8')) as Record<string, unknown>;
+    mockTranslateOverride = (key: string) => {
+      const val = key.split('.').reduce<unknown>(
+        (node, part) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined),
+        enDict,
+      );
+      return typeof val === 'string' ? val : key;
+    };
+    render(
+      <QuickInputPanel
+        open
+        onClose={vi.fn()}
+        onSelect={vi.fn()}
+        onSend={vi.fn()}
+        agentType="codex-sdk"
+        sessionName="session-en"
+        data={{ history: [], sessionHistory: {}, commands: [], phrases: [] }}
+        loaded
+        onAddCommand={vi.fn()}
+        onAddPhrase={vi.fn()}
+        onRemoveCommand={vi.fn()}
+        onRemovePhrase={vi.fn()}
+        onRemoveHistory={vi.fn()}
+        onRemoveSessionHistory={vi.fn()}
+        onClearHistory={vi.fn()}
+        onClearSessionHistory={vi.fn()}
+      />,
+    );
+
+    expect(document.querySelectorAll('[data-qp-section="command"] .qp-chip-label').length).toBe(0);
+    expect(document.querySelector('[data-builtin-command="/stop"]')?.textContent?.trim()).toBe('/stop');
+    expect(document.querySelector('[data-builtin-command="/fast on"]')?.textContent?.trim()).toBe('/fast on');
   });
 
   it('renders multiline history previews with a visible return marker while selecting raw text', () => {

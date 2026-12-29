@@ -413,6 +413,14 @@ html[data-theme="light"] .qp-section-title-wrap > .qp-section-count {
   color: var(--light-text);
 }
 
+html[data-theme="light"] .qp-chip-label {
+  color: var(--light-text-secondary);
+}
+
+html[data-theme="light"] .qp-chip-default:hover .qp-chip-label {
+  color: var(--light-text);
+}
+
 html[data-theme="light"] .qp-card-edit-btn {
   color: #0369a1;
 }

@@ -2661,6 +2661,20 @@ describe('styles.css regression contracts', () => {
 
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
     expect(mobileBlocks).toMatch(/\.qp-custom-grid\s*\{[^}]*grid-template-columns:\s*1fr/);
+    expect(mobileBlocks).toMatch(/\.qp-custom-grid\s*\{[^}]*gap:\s*9px/);
+    expect(mobileBlocks).toMatch(/\.qp-custom-card-text\s*\{[^}]*padding:\s*9px 6px 9px 10px/);
+    expect(mobileBlocks).toMatch(/\.qp-builtin-chips\s*\{[^}]*gap:\s*8px/);
+    expect(mobileBlocks).toMatch(/\.qp-builtin-chips\s*\{[^}]*padding:\s*6px 10px 12px/);
+    expect(mobileBlocks).toMatch(/\.qp-chip-default\s*\{[^}]*min-height:\s*32px/);
+    expect(mobileBlocks).toMatch(/\.qp-chip-default\s*\{[^}]*padding:\s*6px 11px/);
+    expect(mobileBlocks).toMatch(/\.qp-chip-default\s*\{[^}]*font-size:\s*12px/);
+    expect(mobileBlocks).toMatch(/\.qp-chip-default\.is-command\s*\{[^}]*font-size:\s*12px/);
+
+    // Command label contrast contract across dark & light themes
+    expect(cssWithoutComments).toMatch(/\.qp-chip-default\.is-command\s*\{[^}]*gap:\s*5px/);
+    expect(cssWithoutComments).toMatch(/\.qp-chip-label\s*\{/);
+    const lightCssWithoutComments = readStylesheetWithImports(resolve(__dirname, '../src/styles-light.css')).replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(lightCssWithoutComments).toMatch(/html\[data-theme="light"\]\s*\.qp-chip-label\s*\{/);
 
     // Alias tab selector contract remains intact
     expect(cssWithoutComments).toMatch(/\.qp-pill\.qp-alias-item\s*\{/);

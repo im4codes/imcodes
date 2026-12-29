@@ -6989,7 +6989,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           : [];
   const quickSuggestions = useMemo(() => {
     if (quickSuggestionKind === 'phrase') {
-      return getQuickPhraseSuggestions(quickData.data.phrases, quickSuggestionQuery);
+      return getQuickPhraseSuggestions(quickData.data.phrases, quickSuggestionQuery, t);
     }
     if (quickSuggestionKind === 'model') {
       return getModelCommandSuggestions(availableModelSuggestions, quickSuggestionQuery);
@@ -6998,6 +6998,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       activeSession?.agentType ?? 'claude-code',
       quickData.data.commands,
       quickSuggestionQuery,
+      t,
     );
   }, [
     activeSession?.agentType,
@@ -7006,6 +7007,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     quickData.data.phrases,
     quickSuggestionKind,
     quickSuggestionQuery,
+    t,
   ]);
   const skillSuggestions = useMemo(() => {
     if (quickSuggestionKind !== 'skill') return [] as AgentSkillEntry[];
@@ -20297,7 +20299,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     ? null
                     : matchQuickPhraseTrigger(text);
                   const hasPhraseSuggestions = phraseTrigger !== null
-                    && getQuickPhraseSuggestions(quickData.data.phrases, phraseTrigger).length > 0;
+                    && getQuickPhraseSuggestions(quickData.data.phrases, phraseTrigger, t).length > 0;
                   if (phraseTrigger !== null && hasPhraseSuggestions) {
                     setInlineTriggerRange({
                       owner: 'quick',
