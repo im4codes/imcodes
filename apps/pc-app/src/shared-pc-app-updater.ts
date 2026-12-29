@@ -47,6 +47,10 @@ interface CompiledSharedPcAppUpdaterResult {
 }
 
 let cachedValues: SharedPcAppUpdaterValues | null = null;
+const compiledSourceCache = new Map<
+  string,
+  { mtimeMs: number; size: number; result: CompiledSharedPcAppUpdaterResult }
+>();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) {
@@ -131,6 +135,12 @@ function compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): Compi
   if (!sourcePath) {
     throw new Error('Unable to locate shared/pc-app-updater.ts');
   }
+  const absSourcePath = path.resolve(sourcePath);
+  const stat = statSync(absSourcePath);
+  const cached = compiledSourceCache.get(absSourcePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.result;
+  }
   const req = createRequire(import.meta.url);
   const ts = req('typescript') as typeof import('typescript');
   const sharedDir = path.dirname(sourcePath);
@@ -166,10 +176,16 @@ function compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): Compi
     }
     writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'commonjs' }), 'utf8');
     const loaded = createRequire(path.join(tempDir, 'package.json'))(`./${path.basename(compiledEntry)}`) as RawSharedPcAppUpdaterPayload;
-    return {
+    const result: CompiledSharedPcAppUpdaterResult = {
       values: parseSharedPayload(loaded, sourcePath),
       dtsContent: readFileSync(compiledDts, 'utf8'),
     };
+    compiledSourceCache.set(absSourcePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      result,
+    });
+    return result;
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

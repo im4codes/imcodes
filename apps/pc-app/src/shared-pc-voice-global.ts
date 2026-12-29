@@ -50,6 +50,10 @@ interface CompiledSharedPcVoiceGlobalResult {
 
 let cachedValues: SharedPcVoiceGlobalValues | null = null;
 let cachedNormalizer: ((raw: unknown) => GlobalVoiceEnginePreference) | null = null;
+const compiledSourceCache = new Map<
+  string,
+  { mtimeMs: number; size: number; result: CompiledSharedPcVoiceGlobalResult }
+>();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) {
@@ -107,6 +111,12 @@ function compileSharedPcVoiceGlobalFromSharedTs(sharedSourcePath?: string): Comp
   if (!sourcePath) {
     throw new Error('Unable to locate shared/pc-voice-global.ts');
   }
+  const absSourcePath = path.resolve(sourcePath);
+  const stat = statSync(absSourcePath);
+  const cached = compiledSourceCache.get(absSourcePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.result;
+  }
   const req = createRequire(import.meta.url);
   const ts = req('typescript') as typeof import('typescript');
   const sharedDir = path.dirname(sourcePath);
@@ -136,12 +146,18 @@ function compileSharedPcVoiceGlobalFromSharedTs(sharedSourcePath?: string): Comp
     if (typeof loaded.normalizeGlobalVoiceEnginePreference !== 'function') {
       throw new Error(`Missing normalizeGlobalVoiceEnginePreference in ${sourcePath}`);
     }
-    return {
+    const result: CompiledSharedPcVoiceGlobalResult = {
       values: parseSharedPayload(loaded, sourcePath),
       cjsContent,
       dtsContent: readFileSync(compiledDts, 'utf8'),
       normalizeGlobalVoiceEnginePreference: loaded.normalizeGlobalVoiceEnginePreference,
     };
+    compiledSourceCache.set(absSourcePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      result,
+    });
+    return result;
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }

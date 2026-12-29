@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,6 +14,10 @@ export interface SharedApiKeyBindValues {
 }
 
 let cachedValues: SharedApiKeyBindValues | null = null;
+const compiledSourceCache = new Map<
+  string,
+  { mtimeMs: number; size: number; result: SharedApiKeyBindValues }
+>();
 
 interface SharedApiKeyBindJsonPayload {
   API_KEY_SCOPE_BIND_ONLY?: unknown;
@@ -81,6 +85,12 @@ export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): Sha
   if (!sourcePath) {
     throw new Error('Unable to locate shared/api-key-bind.ts');
   }
+  const absSourcePath = path.resolve(sourcePath);
+  const stat = statSync(absSourcePath);
+  const cached = compiledSourceCache.get(absSourcePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.result;
+  }
 
   const req = createRequire(import.meta.url);
   const ts = req('typescript') as typeof import('typescript');
@@ -115,7 +125,13 @@ export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): Sha
     const tempPkgPath = path.join(tempDir, 'package.json');
     writeFileSync(tempPkgPath, JSON.stringify({ type: 'commonjs' }), 'utf8');
     const loaded = createRequire(tempPkgPath)(`./${path.basename(compiledEntry)}`) as SharedApiKeyBindJsonPayload;
-    return parseSharedApiKeyBindPayload(loaded, sourcePath);
+    const result = parseSharedApiKeyBindPayload(loaded, sourcePath);
+    compiledSourceCache.set(absSourcePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      result,
+    });
+    return result;
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
