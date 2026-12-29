@@ -199,13 +199,30 @@ describe('OpenClawProvider', () => {
         JSON.stringify({ type: 'event', event: 'connect.challenge', payload: { nonce: 'x' } }),
       );
 
-      // Gateway rejects connect
+      // Gateway rejects connect with a non-auth error
+      ws.emit(
+        'message',
+        JSON.stringify({ type: 'res', ok: false, payload: { error: 'gateway unavailable' } }),
+      );
+
+      await expect(connectPromise).rejects.toMatchObject({ code: 'CONNECTION_LOST' });
+    });
+
+    it('rejects with AUTH_FAILED when gateway sends auth error res during handshake', async () => {
+      const connectPromise = provider.connect({ url: 'ws://test', token: 'tok' });
+      const ws = lastWs();
+
+      ws.emit(
+        'message',
+        JSON.stringify({ type: 'event', event: 'connect.challenge', payload: { nonce: 'x' } }),
+      );
+
       ws.emit(
         'message',
         JSON.stringify({ type: 'res', ok: false, payload: { error: 'bad token' } }),
       );
 
-      await expect(connectPromise).rejects.toMatchObject({ code: 'CONNECTION_LOST' });
+      await expect(connectPromise).rejects.toMatchObject({ code: 'AUTH_FAILED' });
     });
   });
 

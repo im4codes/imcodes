@@ -35,6 +35,7 @@ const SYNC_ALLOWLIST: Readonly<Record<string, string>> = {
   'src/daemon/supervision-integration-bundle.ts': 'Retired legacy integration path, git calls need stdin and binary stdout the helper cannot carry. Reachable only from an explicit action (an agent\'s MCP call or a legacy task being integrated), never from a periodic pass: the tick loops and dispatchReadyRework/Integration skip pairs and inert projects (isLegacyDispatchInertProject, send-tool.ts). Every exported entry is wrapped in a named watchdog phase, so a stall here names itself.',
   'src/agent/agy-incognito-isolation.ts': 'Process exit hook (`process.on(\'exit\')`) and constructor error rollback cannot await async child cleanup; runtime reclaim callers use `reclaimOrphanedAgyIncognitoHomes` and `{ skipReclaim: true }`.',
   'src/agent/opencode-cli-path.ts': 'Windows-only, process-lifetime-cached one-shot elevation probe used by synchronous OpenCode binary fallback when `opencode` is absent from PATH (never periodic), while the async path uses `execFileOffMain`.',
+  'src/daemon/daemon-runtime-upgrade.ts': 'Windows-only `defaultWindowsTaskInspector` runs `schtasks /Query /TN ... /XML` once during explicit daemon upgrade / legacy migration ownership checks (`buildServiceLaunchConfig` -> `applyDaemonRuntimeUpgrade`) before process handoff; never called on a periodic hot path.',
 };
 
 /** Direct `execFile` / `exec` imports that are allowed to stay. */
