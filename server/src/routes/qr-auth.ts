@@ -13,8 +13,10 @@ import {
   QR_AUTH_CREATE_PER_SERVER_MINUTELY,
   QR_AUTH_MODE,
   QR_AUTH_POLL_PER_IP_MINUTELY,
+  QR_AUTH_STATUS,
   SERVER_CLAIM_STATE,
 } from '../../../shared/anonymous-qr-auth.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import {
   confirmQrAuthSession,
   createQrAuthSession,
@@ -52,6 +54,28 @@ const EXCHANGE_SCHEMA = z.object({
 
 function resolveQrOrigin(c: { req: { url: string }; env: Env }): string | null {
   return resolveCanonicalServerUrl(c);
+}
+
+function extractPluginHttpError(err: unknown): { status: 400 | 401 | 403 | 404 | 409 | 410 | 429 | 500 | 502 | 503; error: string } | null {
+  if (!err || typeof err !== 'object') return null;
+  const rec = err as { status?: unknown; error?: unknown; code?: unknown };
+  if (typeof rec.status !== 'number' || !Number.isInteger(rec.status) || rec.status < 400 || rec.status > 599) {
+    return null;
+  }
+  const errorStr = typeof rec.error === 'string' && rec.error.trim().length > 0
+    ? rec.error.trim()
+    : typeof rec.code === 'string' && rec.code.trim().length > 0
+      ? rec.code.trim()
+      : null;
+  if (!errorStr) return null;
+  const status = (
+    rec.status === 400 || rec.status === 401 || rec.status === 403 || rec.status === 404
+    || rec.status === 409 || rec.status === 410 || rec.status === 429
+    || rec.status === 500 || rec.status === 502 || rec.status === 503
+  )
+    ? rec.status
+    : (rec.status >= 500 ? 500 : 400);
+  return { status, error: errorStr };
 }
 
 // POST /api/qr-auth/create — initiated by daemon/node (`X-Server-Id` + `Bearer`) or desktop UI (`login_and_claim`)
@@ -139,7 +163,47 @@ qrAuthRoutes.get('/inspect', requireAuth({ refuseDaemonCredential: true, refuseC
   const qrSecret = c.req.query('t') ?? '';
 
   const res = await inspectQrAuthSession(c.env.DB, { sessionId, qrSecret, userId });
-  if (!res.ok) return c.json({ error: res.error }, res.status);
+  if (!res.ok) {
+    if (res.status === 404) {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      if (typeof plugin?.inspectExternalQrClaim === 'function') {
+        let ext: Awaited<ReturnType<NonNullable<typeof plugin.inspectExternalQrClaim>>>;
+        try {
+          ext = await plugin.inspectExternalQrClaim(c.env.DB, sessionId, qrSecret);
+        } catch (err) {
+          const mapped = extractPluginHttpError(err);
+          if (mapped) return c.json({ error: mapped.error }, mapped.status);
+          throw err;
+        }
+        if (ext.handled && ext.claim) {
+          if (ext.claim.status !== QR_AUTH_STATUS.PENDING) {
+            if (ext.claim.status === QR_AUTH_STATUS.EXPIRED) {
+              return c.json({ error: 'qr_session_expired' }, 410);
+            }
+            return c.json({ error: 'qr_session_already_used' }, 409);
+          }
+          return c.json({
+            ok: true as const,
+            sessionId: ext.claim.claimId,
+            mode: QR_AUTH_MODE.CLAIM_ONLY,
+            status: QR_AUTH_STATUS.PENDING,
+            expiresAt: typeof ext.claim.expiresAt === 'number' ? ext.claim.expiresAt : Date.now() + 300_000,
+            device: {
+              serverId: ext.claim.claimId,
+              nodeId: null,
+              nodeRole: NODE_ROLE.CONTROLLED,
+              os: ext.claim.platform ?? null,
+              arch: null,
+              name: ext.claim.deviceLabel || ext.claim.claimId,
+              claimState: SERVER_CLAIM_STATE.UNCLAIMED,
+            },
+            teams: [],
+          });
+        }
+      }
+    }
+    return c.json({ error: res.error }, res.status);
+  }
   return c.json(res);
 });
 
@@ -160,6 +224,38 @@ qrAuthRoutes.post('/confirm', requireAuth({ refuseDaemonCredential: true, refuse
     ip,
   });
   if (!res.ok) {
+    if (res.status === 404) {
+      const plugin = getLoadedEnterpriseServerPlugin();
+      if (typeof plugin?.confirmExternalQrClaim === 'function') {
+        let ext: Awaited<ReturnType<NonNullable<typeof plugin.confirmExternalQrClaim>>>;
+        try {
+          ext = await plugin.confirmExternalQrClaim(
+            c.env.DB,
+            userId,
+            parsed.data.sessionId,
+            parsed.data.qrSecret,
+            resolveQrOrigin(c) ?? undefined,
+          );
+        } catch (err) {
+          const mapped = extractPluginHttpError(err);
+          if (mapped) return c.json({ error: mapped.error }, mapped.status);
+          throw err;
+        }
+        if (ext.handled) {
+          if (ext.result?.ok) {
+            return c.json({
+              ok: true as const,
+              claimed: true,
+              serverId: ext.result.controlledServerId ?? ext.result.deviceId ?? null,
+              nodeId: ext.result.controlledNodeId ?? null,
+              teamId: null,
+              mode: QR_AUTH_MODE.CLAIM_ONLY,
+            });
+          }
+          return c.json({ error: 'claim_failed' }, 409);
+        }
+      }
+    }
     return c.json(
       { error: res.error, ...(res.reason ? { reason: res.reason } : {}) },
       res.status,

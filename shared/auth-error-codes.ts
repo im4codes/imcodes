@@ -26,6 +26,7 @@ export const AUTH_ERROR_CODES = {
   CLIENT_UPGRADE_REQUIRED: 'client_upgrade_required',
   ENTERPRISE_MANAGED_AUTH: 'enterprise_managed_auth',
   OAUTH_PROVIDER_DISABLED: 'oauth_provider_disabled',
+  REMOTE_CONTROL_ACTIVE: 'remote_control_active',
 } as const;
 
 export type AuthErrorCode = (typeof AUTH_ERROR_CODES)[keyof typeof AUTH_ERROR_CODES];

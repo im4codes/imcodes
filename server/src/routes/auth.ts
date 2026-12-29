@@ -93,6 +93,7 @@ import {
 import type { EnterpriseUserSummary, PasswordChangeResponse } from '../../../shared/enterprise-contract.js';
 import { rememberClientTimezone } from '../util/client-timezone.js';
 import { revokeBrowserAccountSession } from '../services/remote-desktop-account-auth.js';
+import { isRemoteControlActiveForUser } from '../security/remote-control-lock.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { r2RelayConfig } from '../services/r2-relay.js';
 
@@ -1735,6 +1736,9 @@ authRoutes.post('/password/reset', async (c) => {
     if (plugin?.canUseExternalAuth && !(await plugin.canUseExternalAuth(tx, lockedUser.id))) {
       return { ok: false as const, status: 403 as const, error: AUTH_ERROR_CODES.ENTERPRISE_MANAGED_AUTH };
     }
+    if (await isRemoteControlActiveForUser(tx, lockedUser.id, { inTransaction: true })) {
+      return { ok: false as const, status: 409 as const, error: AUTH_ERROR_CODES.REMOTE_CONTROL_ACTIVE };
+    }
 
     const consumed = await consumeEmailVerificationCode(tx, c.env.JWT_SIGNING_KEY, {
       email: normalizedEmail,
@@ -1855,6 +1859,9 @@ authRoutes.post('/password/change', async (c) => {
         status: 403 as const,
         error: lockedUser.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED,
       };
+    }
+    if (await isRemoteControlActiveForUser(tx, userId, { inTransaction: true })) {
+      return { ok: false as const, status: 409 as const, error: AUTH_ERROR_CODES.REMOTE_CONTROL_ACTIVE };
     }
 
     const txRequiresEmailCode = emailAuthEnabled

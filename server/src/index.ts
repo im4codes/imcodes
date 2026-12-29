@@ -275,6 +275,7 @@ import {
 import { resolveClusterPubSubBusForStartup } from './ws/pg-cluster-pubsub-bus.js';
 import type { EnterpriseHostDeps, EnterpriseWsUpgradeContext } from './enterprise-contract.js';
 import { parseAndNormalizeCanonicalRepoId } from '../../shared/canonical-repo.js';
+import { isRemoteControlActiveForUser } from './security/remote-control-lock.js';
 
 export function buildEnterpriseHostDeps(options: {
   env?: Partial<EnvConfig>;
@@ -353,6 +354,12 @@ export function buildEnterpriseHostDeps(options: {
     nextSessionValidAfter,
     updateActiveRemoteDesktopIceServers: (params) =>
       WsBridge.updateActiveRemoteDesktopIceServers(params),
+    hasActiveRemoteDesktopForUser: async (userId) => {
+      if (WsBridge.hasActiveRemoteDesktopForUser(userId)) return true;
+      const db = (effectiveEnv as { DB?: Database }).DB;
+      if (!db) return false;
+      return isRemoteControlActiveForUser(db, userId);
+    },
   };
 }
 

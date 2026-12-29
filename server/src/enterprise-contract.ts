@@ -479,6 +479,7 @@ export interface EnterpriseHostDeps {
     authority: TurnIceServerAuthority;
     restartIce?: boolean;
   }) => Promise<number>;
+  hasActiveRemoteDesktopForUser?: (userId: string) => Promise<boolean>;
 }
 
 /**
@@ -721,6 +722,73 @@ export interface EnterpriseServerPlugin {
     db: Database,
     ctx: EnterpriseAccountMachineListLimitContext,
   ) => Promise<number | null | undefined>;
+  /**
+   * Optional fallback for computer-use dispatch when no in-process daemon/node
+   * WebSocket is connected for `targetServerId`. Return `{ handled: false }` to
+   * fall through to default pod-rebalance behavior.
+   */
+  dispatchExternalComputerUse?: (
+    db: Database,
+    targetServerId: string,
+    frame: {
+      tool: string;
+      arguments?: Record<string, unknown>;
+      userId?: string;
+      actorUserId?: string;
+      clientRequestId?: string;
+      isDaemon?: boolean;
+      sourceServerId?: string;
+    },
+    deadlineMs?: number,
+  ) => Promise<{
+    handled: boolean;
+    online: boolean;
+    result?: {
+      ok: boolean;
+      tool: string;
+      content: Array<{ type: 'text' | 'image'; text?: string; data?: string; mimeType?: string }>;
+      durationMs: number;
+      error?: string;
+      timedOut?: boolean;
+    };
+  }>;
+  /**
+   * Optional fallback for `GET /api/qr-auth/inspect` when no native QR session
+   * exists. Return `{ handled: false }` to preserve the default 404 response.
+   */
+  inspectExternalQrClaim?: (
+    db: Database,
+    sessionId: string,
+    secret: string,
+  ) => Promise<{
+    handled: boolean;
+    claim?: {
+      claimId: string;
+      deviceLabel?: string | null;
+      platform?: string | null;
+      status: string;
+      expiresAt?: number;
+    };
+  }>;
+  /**
+   * Optional fallback for `POST /api/qr-auth/confirm` when no native QR session
+   * exists. Return `{ handled: false }` to preserve the default 404 response.
+   */
+  confirmExternalQrClaim?: (
+    db: Database,
+    userId: string,
+    sessionId: string,
+    secret: string,
+    requestOrigin?: string,
+  ) => Promise<{
+    handled: boolean;
+    result?: {
+      ok: boolean;
+      deviceId?: string | null;
+      controlledNodeId?: string | null;
+      controlledServerId?: string | null;
+    };
+  }>;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
 }
 
