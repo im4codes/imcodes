@@ -276,6 +276,9 @@ export interface AcpCliProviderProfile {
   resumeWithoutReplay?: boolean;
   /** Spawn one dedicated ACP process per session instead of one shared front server. */
   perSessionTransport?: boolean;
+  /** When perSessionTransport is true, allow listModels() to probe via a one-shot
+   *  isolated ACP process (mcpServers: []) torn down immediately afterward. */
+  perSessionModelProbe?: boolean;
   /** Defer model selection until idle, and fail rather than run a wrong model. */
   strictModelSelection?: boolean;
   /** Preferred default model for brand-new sessions when supported by the catalogue. */
@@ -1136,6 +1139,10 @@ export class KimiSdkProvider implements TransportProvider {
   private readonly sharedSessionReadyInFlight = new Set<string>();
   private idleHibernateTimer: ReturnType<typeof setTimeout> | null = null;
   private idleSweepInFlight: Promise<void> | null = null;
+  private modelProbeInFlight: Promise<void> | null = null;
+  private activeModelProbeTransport: IsolatedAcpTransport | null = null;
+  private activeModelProbeEpoch = -1;
+  private modelCacheEpoch = 0;
 
   private readonly acpTimeoutOptions: KimiSdkProviderOptions;
 
@@ -1454,10 +1461,15 @@ export class KimiSdkProvider implements TransportProvider {
         this.clearCancelGraceTimer(state);
         this.interruptAndCloseAgyBridges(state.routeId, state);
       }
+      const probeTransport = this.activeModelProbeTransport;
+      this.activeModelProbeTransport = null;
+      this.modelCacheEpoch += 1;
       await Promise.all([
         this.teardownChild(),
+        probeTransport ? this.teardownIsolatedTransportSlot(probeTransport) : Promise.resolve(),
         ...states.map((state) => this.disposeIsolatedSession(state, { removeSession: true })),
       ]);
+      await this.modelProbeInFlight?.catch(() => {});
       this.acpToRoute.clear();
       this.acpRouteOrder.clear();
       this.sessions.clear();
@@ -1544,6 +1556,7 @@ export class KimiSdkProvider implements TransportProvider {
   }
 
   async refreshAuthAfterLogin(): Promise<void> {
+    this.modelCacheEpoch += 1;
     this.cachedModels = null;
     this.cachedDefaultModel = null;
     if (this.isDisconnecting || !this.config) return;
@@ -3570,6 +3583,10 @@ export class KimiSdkProvider implements TransportProvider {
     if (!this.config) {
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, `${this.profile.displayName} ACP server not connected`, false);
     }
+    if (state.isolatedDisposeInFlight) {
+      await state.isolatedDisposeInFlight;
+      assertOwner?.();
+    }
     if (state.isolatedTransport) {
       await this.disposeIsolatedSession(state, { bestEffortCloseSession: true, preserveResumeId: true });
       assertOwner?.();
@@ -4459,6 +4476,23 @@ export class KimiSdkProvider implements TransportProvider {
       state.sessionSystemTextInjected = undefined;
     }
     this.cancelPendingApprovals(sessionId);
+    const normalizedError = this.normalizeError(error, state);
+    if (
+      !this.isDisconnecting
+      && this.profile.perSessionTransport === true
+      && !state.incognito
+      && normalizedError.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+      && Boolean(state.isolatedTransport || state.isolatedDisposeInFlight)
+    ) {
+      if (this.isSessionBusy(state.routeId, state)) {
+        state.pendingAuthRecycle = true;
+      } else {
+        state.pendingAuthRecycle = false;
+        void this.recycleIsolatedSessionForAuth(state).catch((err) => {
+          logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(err) }, `${this.profile.displayName} isolated auth failure teardown failed`);
+        });
+      }
+    }
     this.maybeDrainPendingAuthRecycle(state.routeId, state);
     state.lastStatusSignature = null;
     this.clearStatus(sessionId, state);
@@ -4467,7 +4501,7 @@ export class KimiSdkProvider implements TransportProvider {
     this.refreshIdleHibernateTimer();
     if (this.isDisconnecting) return;
     if (options?.emitError !== false) {
-      this.emitError(sessionId, this.normalizeError(error, state));
+      this.emitError(sessionId, normalizedError);
     }
     this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
     this.scheduleDeferredSharedRecycleIfDrained();
@@ -4894,6 +4928,14 @@ export class KimiSdkProvider implements TransportProvider {
           } else {
             await this.disposeIsolatedSession(state);
           }
+        } else if (
+          this.profile.perSessionTransport
+          && !state.incognito
+          && this.sessions.get(sessionId) === state
+          && (state.isolatedTransport || state.isolatedDisposeInFlight)
+          && this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.AUTH_FAILED
+        ) {
+          await this.recycleIsolatedSessionForAuth(state);
         }
         throw err;
       } finally {
@@ -5123,31 +5165,129 @@ export class KimiSdkProvider implements TransportProvider {
     });
   }
 
+  private async probeModelsInIsolatedTransport(): Promise<void> {
+    if (!this.config || this.isDisconnecting) return;
+    if (this.modelProbeInFlight) {
+      const priorEpoch = this.activeModelProbeEpoch;
+      await this.modelProbeInFlight;
+      if (this.isDisconnecting || this.cachedModels || priorEpoch === this.modelCacheEpoch) return;
+      if (this.modelProbeInFlight) {
+        await this.modelProbeInFlight;
+        return;
+      }
+    }
+    const epoch = this.modelCacheEpoch;
+    this.activeModelProbeEpoch = epoch;
+    const config = this.config;
+    const probeId = `__model_probe_${randomUUID()}`;
+    const probeState: KimiSdkSessionState = {
+      routeId: probeId,
+      cwd: resolveDefaultAcpCwd(),
+      modelRevision: 0,
+      sessionLoadEpoch: 0,
+      loaded: false,
+      modeApplied: false,
+      promptInFlight: false,
+      promptSubmittedGeneration: null,
+      activePromptAdmissions: new Map(),
+      turnGeneration: 0,
+      settledGeneration: 0,
+      activePromptGenerations: new Set(),
+      replaying: false,
+      cancelled: false,
+      currentMessageId: null,
+      currentText: '',
+      toolCalls: new Map(),
+      emittedToolSignatures: new Map(),
+      lastStatusSignature: null,
+      lastActivityAt: Date.now(),
+    };
+    const transport: IsolatedAcpTransport = {
+      child: null,
+      connection: null,
+      initPromise: null,
+      sessionListSupported: false,
+      systemPromptMetaAppendSupported: false,
+      stderrTail: '',
+      stderrTruncated: false,
+    };
+    this.activeModelProbeTransport = transport;
+    const run = (async () => {
+      try {
+        await this.startAcpServer(config, { sessionId: probeId, state: probeState, transport }, { refreshExecutable: true });
+        if (this.isDisconnecting || epoch !== this.modelCacheEpoch || !transport.connection) return;
+        await transport.initPromise;
+        if (this.isDisconnecting || epoch !== this.modelCacheEpoch || !transport.connection) return;
+        const result: NewSessionResponse = await this.runAcpRpcWithTimeout(
+          `${this.profile.displayName} ACP model probe`,
+          this.resolveSessionRpcTimeoutMs(),
+          ACP_ERROR_PHASE.NEW_SESSION,
+          () => transport.connection!.newSession({
+            cwd: probeState.cwd,
+            mcpServers: [],
+          }),
+        );
+        if (!this.isDisconnecting && epoch === this.modelCacheEpoch) {
+          this.cacheModelsFromSessionResponse(result);
+        }
+        const closer = transport.connection?.closeSession;
+        if (typeof closer === 'function') {
+          void closer.call(transport.connection, { sessionId: result.sessionId }).catch(() => {});
+        }
+      } catch (err) {
+        logger.debug({
+          provider: this.id,
+          ...this.errorLogFields(err, 'err'),
+        }, `${this.profile.displayName} isolated model probe failed (non-fatal)`);
+      } finally {
+        if (this.activeModelProbeTransport === transport) {
+          this.activeModelProbeTransport = null;
+        }
+        await this.teardownIsolatedTransportSlot(transport);
+      }
+    })();
+    this.modelProbeInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.modelProbeInFlight === run) {
+        this.modelProbeInFlight = null;
+      }
+    }
+  }
+
   async listModels(force?: boolean): Promise<ProviderModelList> {
     if (force && this.profile.modelDiscovery !== 'session-metadata-only') {
+      this.modelCacheEpoch += 1;
       this.cachedModels = null;
       this.cachedDefaultModel = null;
     }
-    if (!this.cachedModels && this.profile.modelDiscovery !== 'session-metadata-only' && !this.profile.perSessionTransport) {
-      await this.ensureSharedAcpConnected().catch(() => {});
-      if (this.connection) {
-        await this.initPromise;
-        try {
-          const result: NewSessionResponse = await this.connection.newSession({
-            cwd: resolveDefaultAcpCwd(),
-            mcpServers: [],
-          });
-          this.cacheModelsFromSessionResponse(result);
-          // Close the probe session best-effort so it doesn't accumulate
-          const closer = this.connection.closeSession;
-          if (typeof closer === 'function') {
-            void closer.call(this.connection, { sessionId: result.sessionId }).catch(() => {});
+    if (!this.cachedModels && this.profile.modelDiscovery !== 'session-metadata-only') {
+      if (this.profile.perSessionTransport) {
+        if (this.profile.perSessionModelProbe) {
+          await this.probeModelsInIsolatedTransport();
+        }
+      } else {
+        await this.ensureSharedAcpConnected().catch(() => {});
+        if (this.connection) {
+          await this.initPromise;
+          try {
+            const result: NewSessionResponse = await this.connection.newSession({
+              cwd: resolveDefaultAcpCwd(),
+              mcpServers: [],
+            });
+            this.cacheModelsFromSessionResponse(result);
+            // Close the probe session best-effort so it doesn't accumulate
+            const closer = this.connection.closeSession;
+            if (typeof closer === 'function') {
+              void closer.call(this.connection, { sessionId: result.sessionId }).catch(() => {});
+            }
+          } catch (err) {
+            logger.debug({
+              provider: this.id,
+              ...this.errorLogFields(err, 'err'),
+            }, `${this.profile.displayName} model probe failed (non-fatal)`);
           }
-        } catch (err) {
-          logger.debug({
-            provider: this.id,
-            ...this.errorLogFields(err, 'err'),
-          }, `${this.profile.displayName} model probe failed (non-fatal)`);
         }
       }
     }

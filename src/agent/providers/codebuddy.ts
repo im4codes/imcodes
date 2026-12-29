@@ -24,7 +24,7 @@ import { getAcpPosixSearchDirs, KimiSdkProvider, type AcpCliProviderProfile } fr
 
 const CODEBUDDY_CLI_NAME = 'codebuddy';
 const WORKBUDDY_MACOS_CLI = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
-const CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE = 'CODEBUDDY_CODE_MESSAGE_QUEUE_DEFERRED_DISPATCH';
+export const CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE = 'CODEBUDDY_CODE_MESSAGE_QUEUE_DEFERRED_DISPATCH';
 const WORKBUDDY_LITE_WB_ENTRYPOINT = 'codebuddy-lite-wb.mjs';
 const SUPPORTED_WIN_BINARY_EXTS = new Set(['.com', '.exe', '.bat', '.cmd']);
 const DEFAULT_WIN_PATHEXT = '.COM;.EXE;.BAT;.CMD';
@@ -611,6 +611,8 @@ function profile(providerId: CodeBuddyProviderId, displayName: string, defaultMo
     args: ['--acp'],
     approval: 'auto-allow',
     loadFailure: 'error',
+    perSessionTransport: true,
+    perSessionModelProbe: true,
     privacySafeErrors: true,
     ...(defaultModel ? { defaultModel } : {}),
     compact: {
