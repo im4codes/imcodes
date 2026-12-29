@@ -550,7 +550,7 @@ describe('TransportSessionRuntime memory provenance', () => {
 
     it('re-reads the mode every turn and re-registers the full body whenever the variant changes', async () => {
       const { runtime, nextTurnText } = await brainRuntime('deck_mode_switch_brain');
-      let mode: 'off' | 'supervised' = 'off';
+      let mode: 'off' | 'supervised_audit' = 'off';
       runtime.setSupervisionSnapshotResolver(() => ({ mode }));
 
       const offFirst = await nextTurnText();
@@ -563,7 +563,7 @@ describe('TransportSessionRuntime memory provenance', () => {
       expect(offAgain).not.toContain(FULL);
       expect(offAgain).toContain(OFF_BODY);
 
-      mode = 'supervised';
+      mode = 'supervised_audit';
       const onFirst = await nextTurnText();
       expect(onFirst, 'an off registration must not satisfy the on variant').toContain(FULL);
       expect(onFirst).toContain(ON_BODY);
@@ -577,16 +577,16 @@ describe('TransportSessionRuntime memory provenance', () => {
       expect(offAfterOn).not.toMatch(/supervision_[a-z_]+_v\d/);
     });
 
-    it('fails closed to the manual-only contract when the mode cannot be established', async () => {
+    it('defaults audit mode to ON when unset or unreadable while keeping explicit unknown modes OFF', async () => {
       const unresolved = await brainRuntime('deck_mode_unresolved_brain');
       const noResolver = await unresolved.nextTurnText();
-      expect(noResolver).toContain(OFF_BODY);
+      expect(noResolver).toContain(ON_BODY);
       expect(noResolver).not.toContain('task_assignment');
 
       const throwing = await brainRuntime('deck_mode_throwing_brain');
       throwing.runtime.setSupervisionSnapshotResolver(() => { throw new Error('session store unavailable'); });
       const thrown = await throwing.nextTurnText();
-      expect(thrown).toContain(OFF_BODY);
+      expect(thrown).toContain(ON_BODY);
       expect(thrown).not.toContain('task_assignment');
 
       const unknown = await brainRuntime('deck_mode_unknown_brain');
