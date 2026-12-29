@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -176,13 +176,13 @@ describe('PC App local-automation packaging & Bluetooth permission contracts', (
       })).toThrow(/empty.*--require-local-automation/);
     }
 
-    // Valid binaries stage cleanly
+    // Valid binaries stage cleanly as independent regular files (not symlinks)
     const macBin = join(root, 'imcodes-local-automation');
     const winBin = join(root, 'imcodes-local-automation.exe');
     writeExec(macBin, 'mach-o-universal');
     writeFileSync(winBin, 'MZ-local-auto', 'utf8');
 
-    expect(stagePcAppResources({
+    const macStaged = stagePcAppResources({
       platform: 'darwin',
       nodeExePath: nodeExe,
       tmuxDir,
@@ -190,25 +190,58 @@ describe('PC App local-automation packaging & Bluetooth permission contracts', (
       localAutomationBinPath: macBin,
       requireLocalAutomation: true,
       stageDir: join(root, 'stage-darwin-ok'),
-    }).localAutomationBinPath).toMatch(/imcodes-local-automation$/);
+    }).localAutomationBinPath!;
+    expect(macStaged).toMatch(/imcodes-local-automation$/);
+    expect(lstatSync(macStaged).isFile()).toBe(true);
+    expect(lstatSync(macStaged).isSymbolicLink()).toBe(false);
 
-    expect(stagePcAppResources({
+    const winStaged = stagePcAppResources({
       platform: 'win32',
       nodeExePath: nodeExe,
       localAutomationBinPath: winBin,
       requireLocalAutomation: true,
       stageDir: join(root, 'stage-win-ok'),
       hostPlatform: 'darwin',
-    }).localAutomationBinPath).toMatch(/imcodes-local-automation\.exe$/);
+    }).localAutomationBinPath!;
+    expect(winStaged).toMatch(/imcodes-local-automation\.exe$/);
+    expect(lstatSync(winStaged).isFile()).toBe(true);
+    expect(lstatSync(winStaged).isSymbolicLink()).toBe(false);
 
-    expect(stagePcAppResources({
+    const linuxStaged = stagePcAppResources({
       platform: 'linux',
       nodeExePath: nodeExe,
       localAutomationBinPath: macBin,
       requireLocalAutomation: true,
       stageDir: join(root, 'stage-linux-ok'),
       hostPlatform: 'linux',
-    }).localAutomationBinPath).toMatch(/imcodes-local-automation$/);
+    }).localAutomationBinPath!;
+    expect(linuxStaged).toMatch(/imcodes-local-automation$/);
+    expect(lstatSync(linuxStaged).isFile()).toBe(true);
+    expect(lstatSync(linuxStaged).isSymbolicLink()).toBe(false);
+
+    // Symlink inputs MUST be rejected across all 3 platforms (strict and optional modes)
+    const macLink = join(root, 'imcodes-local-automation-link');
+    const winLink = join(root, 'imcodes-local-automation-link.exe');
+    symlinkSync(macBin, macLink);
+    symlinkSync(winBin, winLink);
+    for (const [platform, linkPath] of [
+      ['darwin', macLink],
+      ['win32', winLink],
+      ['linux', macLink],
+    ] as const) {
+      for (const required of [true, false]) {
+        expect(() => stagePcAppResources({
+          platform,
+          nodeExePath: nodeExe,
+          tmuxDir,
+          speechBinPath: speechBin,
+          localAutomationBinPath: linkPath,
+          requireLocalAutomation: required,
+          stageDir: join(root, `stage-${platform}-link-${required}`),
+          hostPlatform: platform === 'win32' ? 'darwin' : platform,
+        })).toThrow(/symbolic link/);
+      }
+    }
   });
 
   it('verifies macOS imcodes-local-automation presence, codesign, and universal arm64+x86_64 archs', () => {
@@ -240,12 +273,28 @@ describe('PC App local-automation packaging & Bluetooth permission contracts', (
       requireLocalAutomation: true,
     })).toThrow(/imcodes-local-automation missing.*--require-local-automation/);
 
-    // Empty fails when requireLocalAutomation=true
+    // Empty fails even in optional mode AND when requireLocalAutomation=true
     const appEmpty = makeFakeMacApp(join(root, 'empty'), { withLocalAutomation: true, localAutomationContent: '' });
     expect(() => verifyPackagedMacosApp(appEmpty, {
       execFn: fakeExec('x86_64 arm64'),
       requireLocalAutomation: true,
     })).toThrow(/imcodes-local-automation is empty.*--require-local-automation/);
+    expect(() => verifyPackagedMacosApp(appEmpty, {
+      execFn: fakeExec('x86_64 arm64'),
+      requireLocalAutomation: false,
+    })).toThrow(/imcodes-local-automation is empty/);
+
+    // Symlink inside .app bundle fails in both strict and optional modes
+    const outsideMacBin = join(root, 'outside-mac-bin');
+    writeExec(outsideMacBin, 'mach-o-universal');
+    const appSymlink = makeFakeMacApp(join(root, 'symlink'), { withLocalAutomation: false });
+    symlinkSync(outsideMacBin, join(appSymlink, 'Contents', 'Resources', 'imcodes-local-automation'));
+    for (const required of [true, false]) {
+      expect(() => verifyPackagedMacosApp(appSymlink, {
+        execFn: fakeExec('x86_64 arm64'),
+        requireLocalAutomation: required,
+      })).toThrow(/symbolic link/);
+    }
 
     // Single-arch fails when requireUniversalLocalAutomation=true
     const appSingle = makeFakeMacApp(join(root, 'single'), { withLocalAutomation: true });
@@ -277,7 +326,27 @@ describe('PC App local-automation packaging & Bluetooth permission contracts', (
     expect(() => verifyPackagedWindowsDir(winMissing, {
       platform: 'darwin',
       requireLocalAutomation: true,
-    })).toThrow(/imcodes-local-automation\.exe missing or empty.*--require-local-automation/);
+    })).toThrow(/imcodes-local-automation\.exe missing.*--require-local-automation/);
+
+    // Empty and symlinked imcodes-local-automation.exe fail in both strict and optional modes
+    const winEmpty = makeFakeWinDir(join(root, 'empty'), { withLocalAutomation: true, localAutomationContent: '' });
+    for (const required of [true, false]) {
+      expect(() => verifyPackagedWindowsDir(winEmpty, {
+        platform: 'darwin',
+        requireLocalAutomation: required,
+      })).toThrow(/imcodes-local-automation\.exe is empty/);
+    }
+    const outsideWinBin = join(root, 'outside-win.exe');
+    writeFileSync(outsideWinBin, 'MZoutside', 'utf8');
+    const winSymlink = makeFakeWinDir(join(root, 'symlink'), { withLocalAutomation: false });
+    const winSymlinkPath = join(winSymlink, 'resources', 'imcodes-local-automation.exe');
+    symlinkSync(outsideWinBin, winSymlinkPath);
+    for (const required of [true, false]) {
+      expect(() => verifyPackagedWindowsDir(winSymlink, {
+        platform: 'darwin',
+        requireLocalAutomation: required,
+      })).toThrow(/symbolic link/);
+    }
 
     const winPresent = makeFakeWinDir(join(root, 'present'), { withLocalAutomation: true });
     const fakeVerifyExec = vi.fn(() => '');
@@ -325,6 +394,17 @@ describe('PC App local-automation packaging & Bluetooth permission contracts', (
       purpose: 'Windows imcodes-local-automation.exe',
     })).toEqual({ signed: true, preserved: false });
     expect(modes).toEqual(['Verify', 'Sign']);
+
+    // ensureWindowsStagedFileSigned refuses symlink targets without invoking signing
+    const neverExec = vi.fn(() => '');
+    expect(() => ensureWindowsStagedFileSigned({
+      filePath: winSymlinkPath,
+      requireSign: true,
+      execFn: neverExec,
+      env: azureEnv,
+      purpose: 'Windows imcodes-local-automation.exe',
+    })).toThrow(/not a symbolic link/);
+    expect(neverExec).not.toHaveBeenCalled();
   });
 
   it('tracks crates/imcodes-local-automation (ignoring target/) and shared contracts in pc-app-shell-hash', () => {

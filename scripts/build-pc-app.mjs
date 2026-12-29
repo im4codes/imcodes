@@ -964,6 +964,12 @@ export function ensureWindowsStagedFileSigned({
   purpose = 'Windows PE',
   windowsSigning = resolveWindowsSigningConfig(env),
 }) {
+  const fileInfo = inspectNonSymlinkRegularFile(filePath);
+  if (fileInfo.isSymlink || !fileInfo.isFile || fileInfo.size === 0) {
+    throw new Error(
+      `${purpose} must be a non-empty regular file (not a symbolic link) before signing at ${filePath}`,
+    );
+  }
   if (!windowsSigning) {
     if (requireSign) {
       throw new Error(
@@ -1122,21 +1128,46 @@ function stageBundledDaemonRuntime({
  * - Windows: `imcodes.exe` (manifest reset to `asInvoker`), `daemon-runtime/`, optional `imcodes-speech-win.exe` (+ companion `.dll`s)
  * - Linux: `imcodes`, `daemon-runtime/`, optional `imcodes-speech-linux` (+ companion `.so`s)
  */
-function resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation = false } = {}) {
-  const info = localAutomationBinPath ? inspectRegularFile(localAutomationBinPath) : null;
-  const valid = Boolean(info?.isFile && info.size > 0);
-  if (!valid) {
-    if (requireLocalAutomation) {
-      const expectedName = platform === 'win32' ? 'imcodes-local-automation.exe' : 'imcodes-local-automation';
-      const reason = !localAutomationBinPath
-        ? 'path not provided'
-        : !info?.exists
-          ? 'missing'
-          : !info.isFile
-            ? 'not a regular file'
-            : 'empty';
-      throw new Error(`Bundled ${expectedName} ${reason} at ${localAutomationBinPath || '(unset)'} (--require-local-automation)`);
+function inspectNonSymlinkRegularFile(filePath) {
+  if (!filePath) return { exists: false, isFile: false, isSymlink: false, size: 0 };
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      return { exists: true, isFile: false, isSymlink: true, size: 0 };
     }
+    return { exists: true, isFile: st.isFile(), isSymlink: false, size: st.size };
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      return { exists: false, isFile: false, isSymlink: false, size: 0 };
+    }
+    throw err;
+  }
+}
+
+function assertNonSymlinkLocalAutomationBinary(info, filePath, expectedName, { required = false } = {}) {
+  const suffix = required ? ' (--require-local-automation)' : '';
+  if (!info.exists) {
+    if (required) {
+      throw new Error(`Bundled ${expectedName} missing at ${filePath || '(unset)'}${suffix}`);
+    }
+    return false;
+  }
+  if (info.isSymlink) {
+    throw new Error(`Bundled ${expectedName} must not be a symbolic link at ${filePath}${suffix}`);
+  }
+  if (!info.isFile) {
+    throw new Error(`Bundled ${expectedName} is not a regular file at ${filePath}${suffix}`);
+  }
+  if (info.size === 0) {
+    throw new Error(`Bundled ${expectedName} is empty at ${filePath}${suffix}`);
+  }
+  return true;
+}
+
+function resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation = false } = {}) {
+  const expectedName = platform === 'win32' ? 'imcodes-local-automation.exe' : 'imcodes-local-automation';
+  const info = inspectNonSymlinkRegularFile(localAutomationBinPath);
+  if (!assertNonSymlinkLocalAutomationBinary(info, localAutomationBinPath, expectedName, { required: requireLocalAutomation })) {
     return null;
   }
   if (platform !== 'win32') {
@@ -1210,7 +1241,7 @@ export function stagePcAppResources({
     const validLocalAutomation = resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation });
     if (validLocalAutomation) {
       destLocalAutomation = join(absStageDir, 'imcodes-local-automation');
-      cpSync(validLocalAutomation, destLocalAutomation);
+      copyFileSync(validLocalAutomation, destLocalAutomation);
       chmodSync(destLocalAutomation, 0o755);
     }
 
@@ -1329,7 +1360,7 @@ export function stagePcAppResources({
     const validLocalAutomationWin = resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation });
     if (validLocalAutomationWin) {
       destLocalAutomationWin = join(absStageDir, 'imcodes-local-automation.exe');
-      cpSync(validLocalAutomationWin, destLocalAutomationWin);
+      copyFileSync(validLocalAutomationWin, destLocalAutomationWin);
     }
     return {
       stageDir: absStageDir,
@@ -1381,7 +1412,7 @@ export function stagePcAppResources({
     const validLocalAutomationLinux = resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation });
     if (validLocalAutomationLinux) {
       destLocalAutomationLinux = join(absStageDir, 'imcodes-local-automation');
-      cpSync(validLocalAutomationLinux, destLocalAutomationLinux);
+      copyFileSync(validLocalAutomationLinux, destLocalAutomationLinux);
       chmodSync(destLocalAutomationLinux, 0o755);
     }
     return {
@@ -1571,21 +1602,13 @@ export function verifyPackagedMacosApp(
   const hasMlxMetallib = metallibInfo.isFile && metallibInfo.size > 0;
 
   const bundledLocalAutomation = join(resourcesDir, 'imcodes-local-automation');
-  const localAutomationInfo = inspectRegularFile(bundledLocalAutomation);
-  if (requireLocalAutomation) {
-    if (!localAutomationInfo.exists) {
-      throw new Error(`Bundled imcodes-local-automation missing at ${bundledLocalAutomation} (--require-local-automation)`);
-    }
-    if (!localAutomationInfo.isFile) {
-      throw new Error(`Bundled imcodes-local-automation is not a regular file at ${bundledLocalAutomation} (--require-local-automation)`);
-    }
-    if (localAutomationInfo.size === 0) {
-      throw new Error(`Bundled imcodes-local-automation is empty at ${bundledLocalAutomation} (--require-local-automation)`);
-    }
-  } else if (localAutomationInfo.exists && !localAutomationInfo.isFile) {
-    throw new Error(`Bundled imcodes-local-automation is not a regular file at ${bundledLocalAutomation}`);
-  }
-  const hasLocalAutomation = localAutomationInfo.isFile && localAutomationInfo.size > 0;
+  const localAutomationInfo = inspectNonSymlinkRegularFile(bundledLocalAutomation);
+  const hasLocalAutomation = assertNonSymlinkLocalAutomationBinary(
+    localAutomationInfo,
+    bundledLocalAutomation,
+    'imcodes-local-automation',
+    { required: requireLocalAutomation },
+  );
   if (hasLocalAutomation) {
     accessSync(bundledLocalAutomation, fsConstants.X_OK);
   }
@@ -1730,11 +1753,13 @@ export function verifyPackagedWindowsDir(
     throw new Error(`Bundled controlled-node imcodes-edge.exe missing at ${bundledEdgeExe} (--require-edge-node)`);
   }
   const localAutomationExe = join(resourcesDir, 'imcodes-local-automation.exe');
-  const localAutomationInfo = inspectRegularFile(localAutomationExe);
-  const localAutomationPresent = localAutomationInfo.isFile && localAutomationInfo.size > 0;
-  if (requireLocalAutomation && !localAutomationPresent) {
-    throw new Error(`Bundled imcodes-local-automation.exe missing or empty at ${localAutomationExe} (--require-local-automation)`);
-  }
+  const localAutomationInfo = inspectNonSymlinkRegularFile(localAutomationExe);
+  const localAutomationPresent = assertNonSymlinkLocalAutomationBinary(
+    localAutomationInfo,
+    localAutomationExe,
+    'imcodes-local-automation.exe',
+    { required: requireLocalAutomation },
+  );
   if (bundledEdgePresent) {
     const iniInfo = inspectRegularFile(bundledEdgeIni);
     if (!iniInfo.isFile || iniInfo.size === 0) {
