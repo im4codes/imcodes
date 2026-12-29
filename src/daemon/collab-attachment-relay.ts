@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { copyFile, link, mkdir, mkdtemp, rm, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { rewriteMarkdownLocalFileDestinations } from '../../shared/chat-local-path.js';
 import {
   COLLAB_ATTACHMENT_RELAY_LIMITS,
   scanTaggedAttachmentReferences,
@@ -373,69 +374,6 @@ function formatMarkdownLinkDestination(remotePath: string): string {
   return /[\s()<>]/.test(remotePath) ? `<${remotePath}>` : remotePath;
 }
 
-/**
- * Rewrite inline Markdown link targets (`[label](src)` or `[label](<src>)`) ONLY
- * for paths that were already authorized and successfully relayed to the receiver,
- * so auto-mirrored replies never keep clickable links pointing at the sender's disk.
- */
-function rewriteRelayedMarkdownLinkTargets(
-  text: string,
-  replacements: ReadonlyMap<string, string>,
-): string {
-  if (!text || replacements.size === 0 || !text.includes('](')) return text;
-  let out = '';
-  let i = 0;
-  while (i < text.length) {
-    const marker = text.indexOf('](', i);
-    if (marker < 0) {
-      out += text.slice(i);
-      break;
-    }
-    const destStart = marker + 2;
-    out += text.slice(i, destStart);
-    if (text[destStart] === '<') {
-      const closeAngle = text.indexOf('>', destStart + 1);
-      if (closeAngle > destStart && text[closeAngle + 1] === ')') {
-        const rawDest = text.slice(destStart + 1, closeAngle).trim();
-        const remote = replacements.get(rawDest);
-        if (remote) {
-          out += `<${remote}>)`;
-          i = closeAngle + 2;
-          continue;
-        }
-      }
-      i = destStart;
-      continue;
-    }
-    let depth = 0;
-    let end = -1;
-    for (let j = destStart; j < text.length; j += 1) {
-      const ch = text[j];
-      if (ch === '\n' || ch === '\r') break;
-      if (ch === '(') {
-        depth += 1;
-      } else if (ch === ')') {
-        if (depth === 0) {
-          end = j;
-          break;
-        }
-        depth -= 1;
-      }
-    }
-    if (end > destStart) {
-      const rawDest = text.slice(destStart, end).trim();
-      const remote = replacements.get(rawDest);
-      if (remote) {
-        out += `${formatMarkdownLinkDestination(remote)})`;
-        i = end + 1;
-        continue;
-      }
-    }
-    i = destStart;
-  }
-  return out;
-}
-
 export async function relayMessageAttachmentsToServer(
   input: RelayMessageAttachmentsInput,
 ): Promise<RelayMessageAttachmentsResult> {
@@ -717,7 +655,13 @@ export async function relayMessageAttachmentsToServer(
         markdownReplacements.set(candidate.canonicalPath, remotePath);
       }
     }
-    rewrittenMessage = rewriteRelayedMarkdownLinkTargets(rewrittenMessage, markdownReplacements);
+    rewrittenMessage = rewriteMarkdownLocalFileDestinations(rewrittenMessage, (normalizedPath, rawDest) => {
+      const remote = markdownReplacements.get(normalizedPath) ?? markdownReplacements.get(rawDest.trim());
+      if (!remote) return null;
+      return rawDest.includes(' ') || rawDest.includes('\t') || /[\s()<>]/.test(remote)
+        ? `<${remote}>`
+        : formatMarkdownLinkDestination(remote);
+    });
   }
 
   if (prependedTags.length > 0) {

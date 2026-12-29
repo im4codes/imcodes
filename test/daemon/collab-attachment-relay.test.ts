@@ -10,6 +10,7 @@ import {
   resolveCollabTargetServerId,
 } from '../../src/daemon/collab-attachment-relay.js';
 import { MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
+import { extractMarkdownLocalFileDestinations } from '../../shared/chat-local-path.js';
 import { COLLAB_ATTACHMENT_RELAY_LIMITS, scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
 
 describe('collab-attachment-relay', () => {
@@ -562,9 +563,13 @@ describe('collab-attachment-relay', () => {
     });
 
     const msg = [
-      `#1:(${plain}) [report.png](${plain})`,
+      `#1:(${plain}) [report.png](${plain}) [report](${plain} "report title")`,
       `#2:(${parenFile}) [shot (1).png](<${parenFile}>) [shot2](${parenFile})`,
       `[note (1.txt](<${unbalanced}>) [other.png](${unrelayed}) [site](https://example.com)`,
+      `Inline code example \`[report.png](${plain})\` stays literal.`,
+      '```markdown',
+      `[fenced-report](${plain})`,
+      '```',
     ].join('\n');
 
     const res = await relayMessageAttachmentsToServer({
@@ -577,11 +582,22 @@ describe('collab-attachment-relay', () => {
 
     expect(res.failed).toEqual([]);
     expect(res.relayed).toHaveLength(3);
-    expect(res.message).toContain('#1:(/receiver/uploads/report.png) [report.png](/receiver/uploads/report.png)');
+    expect(res.message).toContain('#1:(/receiver/uploads/report.png) [report.png](/receiver/uploads/report.png) [report](/receiver/uploads/report.png "report title")');
     expect(res.message).toContain('#2:(/receiver/uploads/my dir/shot_1.png) [shot (1).png](</receiver/uploads/my dir/shot_1.png>) [shot2](</receiver/uploads/my dir/shot_1.png>)');
     expect(res.message).toContain('[note (1.txt](</receiver/uploads/note_1.txt>)');
     expect(res.message).toContain('#3:(/receiver/uploads/note_1.txt)');
     expect(res.message).toContain(`[other.png](${unrelayed})`);
     expect(res.message).toContain('[site](https://example.com)');
+    // Code spans and fenced code blocks MUST stay verbatim.
+    expect(res.message).toContain(`Inline code example \`[report.png](${plain})\` stays literal.`);
+    expect(res.message).toContain(`\`\`\`markdown\n[fenced-report](${plain})\n\`\`\``);
+    // Shared Markdown destination extractor on the receiver sees receiver paths (never sender `plain`).
+    const extracted = extractMarkdownLocalFileDestinations(res.message);
+    expect(extracted).toContain('/receiver/uploads/report.png');
+    expect(extracted).toContain('/receiver/uploads/my dir/shot_1.png');
+    expect(extracted).toContain('/receiver/uploads/note_1.txt');
+    expect(extracted).not.toContain(plain);
+    expect(extracted).not.toContain(parenFile);
+    expect(extracted).not.toContain(unbalanced);
   });
 });

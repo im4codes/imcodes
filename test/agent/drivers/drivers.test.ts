@@ -165,6 +165,17 @@ describe('ClaudeCodeDriver', () => {
     expect(winLaunchCmd).not.toMatch(/[\r\n]/);
     expect(winLaunchCmd).toContain('--append-system-prompt ');
     expect(winLaunchCmd).toContain(`contractId=${FILE_OUTPUT_CONTRACT_ID}`);
+
+    // Default platform fallback (opts.platform omitted, as in session-manager) must match explicit win32.
+    const origPlatform = process.platform;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const cmdSafe = buildProcessSessionSystemPrompt({ cmdSafe: true });
+      expect(driver.buildLaunchCommand('deck_proj_brain', { fresh: true })).toContain(quoteShellArg(cmdSafe, 'win32'));
+      expect(driver.buildResumeCommand('deck_proj_brain', { ccSessionId: 'cc-1' })).toContain(quoteShellArg(cmdSafe, 'win32'));
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    }
   });
 
   it('buildResumeCommand includes -c flag', () => {
@@ -495,6 +506,22 @@ describe('CodexDriver', () => {
     const winLaunchCmd = driver.buildLaunchCommand('deck_proj_w1', { fresh: true, platform: 'win32' });
     expect(winLaunchCmd).not.toMatch(/[\r\n]/);
     expect(winLaunchCmd).toContain(`contractId=${FILE_OUTPUT_CONTRACT_ID}`);
+
+    // Default platform fallback (opts.platform omitted, as in session-manager / WezTerm) must emit
+    // the exact single-quoted TOML literal string validated on real Windows cmd.exe.
+    const origPlatform = process.platform;
+    try {
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      const expectedDefaultOverride = `developer_instructions='${buildProcessSessionSystemPrompt({ cmdSafe: true })}'`;
+      const defaultLaunch = driver.buildLaunchCommand('deck_proj_w1', { fresh: true });
+      const defaultResume = driver.buildResumeCommand('deck_proj_w1', { codexSessionId: 'codex-1' });
+      expect(defaultLaunch).toContain(`-c ${quoteShellArg(expectedDefaultOverride, 'win32')}`);
+      expect(defaultResume).toContain(`-c ${quoteShellArg(expectedDefaultOverride, 'win32')}`);
+      expect(defaultLaunch).not.toContain('developer_instructions=\\"');
+      expect(defaultResume).not.toContain('developer_instructions=\\"');
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    }
   });
 
   it('never unwraps Windows .cmd shims to .js in PTY launch/resume commands', () => {

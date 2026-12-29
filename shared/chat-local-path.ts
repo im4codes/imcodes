@@ -659,6 +659,112 @@ export function extractMarkdownLocalFileDestinations(source: string): string[] {
   return extractMarkdownLocalFileDestinationsInternal(source).paths;
 }
 
+function findMarkdownLinkDestinationSpan(
+  source: string,
+  destinationStart: number,
+  linkEnd: number,
+): { start: number; end: number; raw: string } | null {
+  let innerStart = destinationStart;
+  while (innerStart < linkEnd && /[ \t]/.test(source[innerStart]!)) innerStart += 1;
+  if (innerStart >= linkEnd) return null;
+  if (source[innerStart] === '<') {
+    const closeAngle = source.indexOf('>', innerStart + 1);
+    if (closeAngle > innerStart && closeAngle < linkEnd) {
+      return { start: innerStart, end: closeAngle + 1, raw: source.slice(innerStart + 1, closeAngle) };
+    }
+    return null;
+  }
+  let cursor = innerStart;
+  let parenDepth = 0;
+  for (; cursor < linkEnd; cursor += 1) {
+    const char = source[cursor];
+    if (char === '\\') { cursor += 1; continue; }
+    if (char === '(' || char === '（') { parenDepth += 1; continue; }
+    if (char === ')' || char === '）') {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+      continue;
+    }
+    if (parenDepth === 0 && /[ \t\n\r]/.test(char!)) break;
+  }
+  if (cursor <= innerStart) return null;
+  return { start: innerStart, end: cursor, raw: source.slice(innerStart, cursor) };
+}
+
+/**
+ * Rewrite inline Markdown link/image destination spans outside code spans and fenced
+ * code blocks, reusing the shared delimiter and normalization rules so link titles,
+ * inline code, fenced code blocks, and non-matching links remain untouched.
+ */
+export function rewriteMarkdownLocalFileDestinations(
+  source: string,
+  rewrite: (normalizedPath: string, rawDestination: string) => string | null | undefined,
+): string {
+  if (!source || !source.includes('](') || (!source.includes(')') && !source.includes('）'))) {
+    return source;
+  }
+  const delimiters = buildMatchingDelimiters(source);
+  const replacements: Array<{ start: number; end: number; value: string }> = [];
+  const angleState: MonotonicCharState = { pos: -1, dead: false };
+  const angleParenState: MonotonicCharState = { pos: -1, dead: false };
+  const lfState: MonotonicCharState = { pos: -1, dead: false };
+  const crState: MonotonicCharState = { pos: -1, dead: false };
+
+  scanOutsideMarkdownCode(source, (start) => {
+    const labelStart = source[start] === '!' ? start + 1 : start;
+    if (source[labelStart] !== '[') return -1;
+    const labelEnd = delimiters.closeBracketByOpen.get(labelStart) ?? -1;
+    if (labelEnd < 0 || source[labelEnd + 1] !== '(') return -1;
+    const destinationStart = labelEnd + 2;
+    let end = -1;
+    if (source[destinationStart] === '<') {
+      const lineEnd = findNextLineEndMonotonic(source, destinationStart, lfState, crState);
+      const angleEnd = findNextCharMonotonic(source, '>', destinationStart + 1, angleState);
+      if (angleEnd >= 0 && angleEnd < lineEnd) {
+        const parenEnd = findNextCharMonotonic(source, ')', angleEnd + 1, angleParenState);
+        if (parenEnd >= 0 && parenEnd < lineEnd) end = parenEnd;
+      }
+    } else {
+      end = delimiters.closeParenByOpen.get(labelEnd + 1) ?? -1;
+    }
+    if (end < 0) return -1;
+
+    const span = findMarkdownLinkDestinationSpan(source, destinationStart, end);
+    if (!span) return end + 1;
+    const canonical = normalizeChatFileReference(span.raw);
+    let nextValue = canonical ? rewrite(canonical, span.raw) : null;
+    let replaceStart = span.start;
+    let replaceEnd = span.end;
+
+    // Also match unwrapped destinations containing spaces (e.g. `[a](/my dir/shot (1).png)`).
+    if (!nextValue && source[span.start] !== '<' && end > span.end) {
+      const fullInner = source.slice(span.start, end);
+      if (/[ \t]/.test(fullInner)) {
+        const fullCanonical = normalizeChatFileReference(fullInner);
+        const fullNext = fullCanonical ? rewrite(fullCanonical, fullInner) : null;
+        if (fullNext) {
+          nextValue = fullNext;
+          replaceEnd = end;
+        }
+      }
+    }
+
+    if (nextValue) {
+      replacements.push({ start: replaceStart, end: replaceEnd, value: nextValue });
+    }
+    return end + 1;
+  });
+
+  if (replacements.length === 0) return source;
+  let out = '';
+  let last = 0;
+  for (const rep of replacements) {
+    out += source.slice(last, rep.start) + rep.value;
+    last = rep.end;
+  }
+  return out + source.slice(last);
+}
+
 const FILE_REFERENCE_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’）】》」』\\0]|\\.(?:\\s|$))';
 const ROOTED_FILE_REFERENCE_RE = new RegExp(`(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
 const RELATIVE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])(?:[\\w\\p{L}.$~()（）-]+[/\\\\])+[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');

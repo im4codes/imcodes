@@ -86,12 +86,13 @@ export class CodexDriver implements AgentDriver {
 
   buildLaunchCommand(_sessionName: string, opts?: LaunchOptions): string {
     const cwd = cwdPrefix(opts?.cwd);
+    const platform = opts?.platform ?? process.platform;
     const bin = quoteShellBinary(resolveCodexPathForPty('codex'));
-    const modelFlag = opts?.codexModel ? ` -m ${quoteShellArg(opts.codexModel, opts?.platform)}` : '';
+    const modelFlag = opts?.codexModel ? ` -m ${quoteShellArg(opts.codexModel, platform)}` : '';
     const presetFlags = buildShellCodexPresetFlags(opts);
     const cronTrust = ` -c ${quoteShellArg(
-      opts?.platform === 'win32' ? CMD_SAFE_DEVELOPER_INSTRUCTIONS_OVERRIDE : DEVELOPER_INSTRUCTIONS_OVERRIDE,
-      opts?.platform,
+      platform === 'win32' ? CMD_SAFE_DEVELOPER_INSTRUCTIONS_OVERRIDE : DEVELOPER_INSTRUCTIONS_OVERRIDE,
+      platform,
     )}`;
     // Global flags, so they precede `resume`. They fence only threads this
     // process CREATES; a resumed thread keeps its own creation-time state.
