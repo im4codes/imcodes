@@ -51,6 +51,7 @@ import { getActiveServerLink } from './active-server-link.js';
 
 const DEFAULT_FLOW_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_AUTO_TRIGGER_COOLDOWN_MS = 15_000;
+const DEFAULT_POST_SUCCESS_AUTO_COOLDOWN_MS = 60_000;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 // eslint-disable-next-line no-control-regex
 const ANSI_CSI_OSC_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
@@ -94,12 +95,14 @@ export interface ProviderAuthManagerDeps {
   now?: () => number;
   flowTimeoutMs?: number;
   autoCooldownMs?: number;
+  postSuccessAutoCooldownMs?: number;
   extraSafeTempDirs?: readonly string[];
 }
 
 interface ActiveAuthFlow {
   flowId: string;
   agentId: AutoLoginCapableAgentType;
+  trigger: 'auto' | 'manual';
   sessionName?: string;
   state: ProviderAuthStateMessage;
   child: ProviderAuthSpawnChild | null;
@@ -257,9 +260,15 @@ async function defaultOnAuthSucceeded(agentId: AutoLoginCapableAgentType): Promi
   const { getProvider } = await import('../agent/provider-registry.js');
   const existingProvider = getProvider(agentId);
   if (existingProvider && typeof existingProvider.refreshAuthAfterLogin === 'function') {
-    await existingProvider.refreshAuthAfterLogin().catch((err) => {
+    await existingProvider.refreshAuthAfterLogin({ source: 'login' }).catch((err) => {
       logger.warn({ err, agentId }, 'provider-auth: in-place auth refresh failed');
     });
+  }
+  try {
+    const { clearAuthFailedTransportRuntimes } = await import('../agent/session-manager.js');
+    clearAuthFailedTransportRuntimes(agentId, { providerAuthRefreshed: true });
+  } catch (err) {
+    logger.debug({ err, agentId }, 'provider-auth: failed clearing stale AUTH_FAILED runtimes');
   }
   try {
     modelCacheInvalidator?.('provider_auth_succeeded');
@@ -285,6 +294,7 @@ export class ProviderAuthManager {
   private readonly flowsById = new Map<string, ActiveAuthFlow>();
   private readonly completedPromises = new Map<string, Promise<ProviderAuthStateMessage>>();
   private readonly lastAutoTriggerAt = new Map<AutoLoginCapableAgentType, number>();
+  private readonly lastAuthSucceededAt = new Map<AutoLoginCapableAgentType, number>();
   private readonly sendState: (msg: ProviderAuthStateMessage) => void;
   private readonly onAuthSucceeded: (agentId: AutoLoginCapableAgentType) => Promise<void> | void;
   private readonly resolveBinary: (agentId: AutoLoginCapableAgentType) => string;
@@ -298,6 +308,7 @@ export class ProviderAuthManager {
   private readonly now: () => number;
   private readonly flowTimeoutMs: number;
   private readonly autoCooldownMs: number;
+  private readonly postSuccessAutoCooldownMs: number;
   private readonly extraSafeTempDirs?: readonly string[];
 
   constructor(deps: ProviderAuthManagerDeps = {}) {
@@ -306,6 +317,7 @@ export class ProviderAuthManager {
     this.now = deps.now ?? (() => Date.now());
     this.flowTimeoutMs = deps.flowTimeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS;
     this.autoCooldownMs = deps.autoCooldownMs ?? DEFAULT_AUTO_TRIGGER_COOLDOWN_MS;
+    this.postSuccessAutoCooldownMs = deps.postSuccessAutoCooldownMs ?? DEFAULT_POST_SUCCESS_AUTO_COOLDOWN_MS;
     this.extraSafeTempDirs = deps.extraSafeTempDirs;
     this.sendState = deps.sendState ?? ((msg) => {
       try {
@@ -342,6 +354,10 @@ export class ProviderAuthManager {
     if (!isAutoLoginCapableAgentType(agentId)) return null;
     if (this.activeFlows.has(agentId)) {
       return this.activeFlows.get(agentId)!.state;
+    }
+    const lastSuccess = this.lastAuthSucceededAt.get(agentId) ?? 0;
+    if (lastSuccess > 0 && this.now() - lastSuccess < this.postSuccessAutoCooldownMs) {
+      return null;
     }
     const last = this.lastAutoTriggerAt.get(agentId) ?? 0;
     if (last > 0 && this.now() - last < this.autoCooldownMs) {
@@ -391,6 +407,7 @@ export class ProviderAuthManager {
     const flow: ActiveAuthFlow = {
       flowId,
       agentId: msg.agentId,
+      trigger: msg.trigger === 'auto' ? 'auto' : 'manual',
       sessionName: msg.sessionName,
       state: initialState,
       child: null,
@@ -492,6 +509,8 @@ export class ProviderAuthManager {
   ): Promise<void> {
     if (flow.settled) return;
     if (status === PROVIDER_AUTH_STATUS.SUCCEEDED) {
+      const prevSuccess = this.lastAuthSucceededAt.get(flow.agentId);
+      this.lastAuthSucceededAt.set(flow.agentId, this.now());
       if (flow.state.status !== PROVIDER_AUTH_STATUS.COMPLETING) {
         this.updateFlowState(flow, PROVIDER_AUTH_STATUS.COMPLETING, patch);
       }
@@ -500,7 +519,12 @@ export class ProviderAuthManager {
       } catch (err) {
         logger.debug({ err, agentId: flow.agentId }, 'provider-auth: post-auth refresh hook failed');
       }
-      if (flow.settled || flow.cancelled || flow.terminating) return;
+      if (flow.settled || flow.cancelled || flow.terminating) {
+        if (prevSuccess === undefined) this.lastAuthSucceededAt.delete(flow.agentId);
+        else this.lastAuthSucceededAt.set(flow.agentId, prevSuccess);
+        return;
+      }
+      this.lastAuthSucceededAt.set(flow.agentId, this.now());
     }
     const finalState = this.updateFlowState(flow, status, patch);
     flow.settled = true;
@@ -602,6 +626,7 @@ export class ProviderAuthManager {
     let stdoutBuffer = '';
     let stderrTail = '';
     let initMethodId = preferredMethodId;
+    let initAlreadyAuthenticated = false;
     let initResolve!: () => void;
     let initReject!: (err: Error) => void;
     let authResolve!: () => void;
@@ -643,6 +668,18 @@ export class ProviderAuthManager {
             initReject(new Error(String(errObj.message ?? 'ACP initialize failed')));
           } else {
             const result = msg.result as Record<string, unknown> | undefined;
+            const authObj = result?.auth && typeof result.auth === 'object'
+              ? (result.auth as Record<string, unknown>)
+              : undefined;
+            if (
+              result?.authenticated === true
+              || result?.isAuthenticated === true
+              || result?.authState === 'authenticated'
+              || authObj?.authenticated === true
+              || authObj?.isAuthenticated === true
+            ) {
+              initAlreadyAuthenticated = true;
+            }
             const authMethods = Array.isArray(result?.authMethods) ? result.authMethods : [];
             const matched = authMethods.find((m) => (
               m && typeof m === 'object' && (m as Record<string, unknown>).id === preferredMethodId
@@ -694,6 +731,17 @@ export class ProviderAuthManager {
 
     await initPromise;
     if (flow.settled || flow.cancelled) return;
+
+    // Avoid calling ACP `authenticate` when initialize already reports an
+    // active authenticated session on an auto-triggered flow — CodeBuddy CLI
+    // logs out and revokes the server session when re-authenticating an
+    // already logged-in session.
+    if (flow.trigger === 'auto' && initAlreadyAuthenticated) {
+      await this.killTree(child, { ownsProcessGroup: this.platform !== 'win32' }).catch(() => {});
+      flow.child = null;
+      await this.settleFlow(flow, PROVIDER_AUTH_STATUS.SUCCEEDED);
+      return;
+    }
 
     sendRpc({
       jsonrpc: '2.0',

@@ -150,6 +150,16 @@ export class ClaudeCodeCliSdkProvider implements TransportProvider {
       defaultModel: CLAUDE_CODE_MODEL_IDS.includes(DEFAULT_CLAUDE_CODE_MODEL_ID) ? DEFAULT_CLAUDE_CODE_MODEL_ID : CLAUDE_CODE_MODEL_IDS[0],
     };
   }
+  async refreshAuthAfterLogin(): Promise<void> {
+    for (const s of this.sessions.values()) {
+      if (s.busy) continue;
+      if (s.child) {
+        const child = s.child;
+        s.child = null;
+        await killProcessTree(child, { ownsProcessGroup: true }).catch(() => {});
+      }
+    }
+  }
   async disconnect(): Promise<void> { for (const id of this.sessions.keys()) await this.endSession(id); this.config = null; }
   async createSession(config: SessionConfig): Promise<string> {
     const id = config.bindExistingKey ?? config.sessionKey;

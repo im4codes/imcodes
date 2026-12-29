@@ -349,6 +349,13 @@ interface KimiSdkSessionState {
   /** ACP-level session identifier returned by `newSession` or supplied for
    *  resume. Undefined until the first send actually creates/loads a session. */
   acpSessionId?: string;
+  /** True once this session either resumed an established `config.resumeId`
+   *  or completed at least one turn cleanly. Pre-login sessions that never
+   *  succeeded must clear `acpSessionId` on auth recycle so `loadSession`
+   *  (`loadFailure: 'error'`) never blocks post-login recovery. */
+  hasSuccessfulTurn?: boolean;
+  /** Deferred per-session auth recycle for busy isolated transports. */
+  pendingAuthRecycle?: boolean;
   /** True once newSession or loadSession has returned successfully. */
   loaded: boolean;
   /** True once newSession or loadSession for the active child has returned a non-empty availableModels catalog. */
@@ -1120,6 +1127,9 @@ export class KimiSdkProvider implements TransportProvider {
   private sharedConnectInFlight: Promise<void> | null = null;
   private sharedRecycleInFlight: Promise<void> | null = null;
   private pendingSharedRecycle = false;
+  /** Preserves `'auth_refreshed'` intent across deferred shared recycles so
+   *  never-succeeded pre-login `acpSessionId`s are still cleared once drained. */
+  private pendingSharedAuthReset = false;
   private sharedExecutableFingerprint: AcpExecutableFingerprint | null = null;
   private sharedSpawnedCwd?: string;
   private sharedHasStartedOnce = false;
@@ -1456,6 +1466,7 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedConnectInFlight = null;
       this.sharedRecycleInFlight = null;
       this.pendingSharedRecycle = false;
+      this.pendingSharedAuthReset = false;
       this.sharedExecutableFingerprint = null;
       this.sharedSpawnedCwd = undefined;
       this.sharedHasStartedOnce = false;
@@ -1476,6 +1487,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (!this.profile.perSessionTransport) {
       if (this.hasActiveSharedSessionWork()) {
         this.pendingSharedRecycle = true;
+        this.pendingSharedAuthReset = true;
         this.scheduleDeferredSharedRecycleIfDrained();
         return;
       }
@@ -1486,10 +1498,21 @@ export class KimiSdkProvider implements TransportProvider {
     }
     const idleResets: Array<Promise<void>> = [];
     for (const state of this.sessions.values()) {
-      if (state.promptInFlight || state.replaying) continue;
-      if (!state.loaded || !state.isolatedTransport?.connection) {
+      if (state.promptInFlight || state.replaying) {
+        state.pendingAuthRecycle = true;
+        continue;
+      }
+      state.pendingAuthRecycle = false;
+      const hasLiveOrStaleState = state.loaded
+        || Boolean(state.isolatedTransport?.connection)
+        || Boolean(state.isolatedTransport?.child)
+        || Boolean(state.acpSessionId && !state.hasSuccessfulTurn);
+      if (hasLiveOrStaleState) {
         idleResets.push(
-          this.disposeIsolatedSession(state, { preserveResumeId: !state.incognito, removeSession: false }).catch(() => {}),
+          this.disposeIsolatedSession(state, {
+            preserveResumeId: !state.incognito && Boolean(state.hasSuccessfulTurn),
+            removeSession: false,
+          }).catch(() => {}),
         );
       }
     }
@@ -1559,6 +1582,7 @@ export class KimiSdkProvider implements TransportProvider {
       modelApplyRequest: undefined,
       beforeNativeSessionStart: config.beforeNativeSessionStart ?? existing?.beforeNativeSessionStart,
       acpSessionId: config.resumeId ?? existing?.acpSessionId,
+      hasSuccessfulTurn: Boolean(config.resumeId || existing?.hasSuccessfulTurn),
       loaded: false,
       sessionModelCatalogLoaded: (!config.fresh && existing?.isolatedTransport)
         ? Boolean(existing.sessionModelCatalogLoaded)
@@ -3633,6 +3657,7 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedExecutableFingerprint = fingerprint;
       this.sharedSpawnedCwd = spawnCwd;
       this.pendingSharedRecycle = false;
+      this.pendingSharedAuthReset = false;
     } else {
       isolatedFor.transport.executableFingerprint = fingerprint;
       isolatedFor.transport.spawnedCwd = spawnCwd;
@@ -4363,6 +4388,20 @@ export class KimiSdkProvider implements TransportProvider {
     });
     if (options?.emitError !== false && !this.supportsSystemPromptMetaForState(state)) {
       state.sessionSystemTextInjected = undefined;
+    }
+    if (
+      this.profile.perSessionTransport
+      && state.pendingAuthRecycle
+      && !state.promptInFlight
+      && !state.replaying
+      && !this.isDisconnecting
+      && this.sessions.get(state.routeId) === state
+    ) {
+      state.pendingAuthRecycle = false;
+      void this.disposeIsolatedSession(state, {
+        preserveResumeId: !state.incognito && Boolean(state.hasSuccessfulTurn),
+        removeSession: false,
+      }).catch(() => {});
     }
     this.cancelPendingApprovals(sessionId);
     state.lastStatusSignature = null;
@@ -5367,6 +5406,7 @@ export class KimiSdkProvider implements TransportProvider {
         },
       };
       state.turnModel = undefined;
+      state.hasSuccessfulTurn = true;
       for (const cb of this.completeCallbacks) cb(sessionId, msg);
       this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
       if (
@@ -5382,6 +5422,20 @@ export class KimiSdkProvider implements TransportProvider {
       state.hibernatedByImcodes = undefined;
       this.refreshIdleHibernateTimer();
       this.scheduleDeferredSharedRecycleIfDrained();
+      if (
+        this.profile.perSessionTransport
+        && state.pendingAuthRecycle
+        && !state.promptInFlight
+        && !state.replaying
+        && !this.isDisconnecting
+        && this.sessions.get(state.routeId) === state
+      ) {
+        state.pendingAuthRecycle = false;
+        void this.disposeIsolatedSession(state, {
+          preserveResumeId: !state.incognito && Boolean(state.hasSuccessfulTurn),
+          removeSession: false,
+        }).catch(() => {});
+      }
     }
   }
 
@@ -6130,9 +6184,15 @@ export class KimiSdkProvider implements TransportProvider {
         return;
       }
       this.pendingSharedRecycle = false;
+      const shouldClearUnsucceededSessions = reason === 'auth_refreshed' || this.pendingSharedAuthReset;
+      this.pendingSharedAuthReset = false;
       for (const state of this.sessions.values()) {
         if (state.incognito) continue;
         this.closeAgyBridges(state);
+        if (shouldClearUnsucceededSessions && !state.hasSuccessfulTurn && state.acpSessionId) {
+          this.releaseAcpRoute(state.acpSessionId, state.routeId);
+          state.acpSessionId = undefined;
+        }
         state.loaded = false;
         state.modeApplied = false;
         state.confirmedModel = undefined;

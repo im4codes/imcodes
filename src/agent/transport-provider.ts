@@ -938,8 +938,13 @@ export interface TransportProvider {
   /**
    * Refresh live authentication and model discovery state in-place after an
    * external login completes, without dropping active sessions.
+   *
+   * When `options.source === 'retry'`, the refresh was triggered by a runtime
+   * retry after `AUTH_FAILED` rather than a confirmed interactive login flow,
+   * so providers must re-probe actual auth state instead of blindly marking
+   * auth confirmed.
    */
-  refreshAuthAfterLogin?(): Promise<void>;
+  refreshAuthAfterLogin?(options?: { source?: 'login' | 'retry' }): Promise<void>;
 
   /**
    * Report the provider's live managed-MCP registration state when available.

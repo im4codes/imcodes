@@ -338,6 +338,11 @@ export class CursorHeadlessProvider implements TransportProvider {
     };
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    // Cursor headless spawns a fresh CLI process per turn with no cached auth
+    // state or persistent client process; nothing to recycle.
+  }
+
   async disconnect(): Promise<void> {
     for (const state of this.sessions.values()) {
       if (state.child && !state.child.killed) {

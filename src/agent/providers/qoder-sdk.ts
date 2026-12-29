@@ -586,8 +586,10 @@ export class QoderSdkProvider implements TransportProvider, InteractiveQuestionA
     this.sdkImportError = null;
   }
 
-  async refreshAuthAfterLogin(): Promise<void> {
-    markQoderCliAuthConfirmed(true);
+  async refreshAuthAfterLogin(options?: { source?: 'login' | 'retry' }): Promise<void> {
+    if (options?.source !== 'retry') {
+      markQoderCliAuthConfirmed(true);
+    }
     const defaultNorm = normalizeQoderTransportConfig(this.config);
     const defaultCfg = defaultNorm.ok ? defaultNorm.config : undefined;
     if (defaultCfg) {

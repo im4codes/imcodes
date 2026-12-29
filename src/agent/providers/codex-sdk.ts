@@ -3096,6 +3096,14 @@ export class CodexSdkProvider implements TransportProvider {
     };
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (!this.config) return;
+    await this.refreshAppServerForLatestAuth('provider-auth-login', this.normalChannel);
+    if (this.incognitoChannel.child) {
+      await this.refreshAppServerForLatestAuth('provider-auth-login', this.incognitoChannel);
+    }
+  }
+
   async disconnect(): Promise<void> {
     this.disconnectGeneration += 1;
     // Synchronously clear active config and capture only the starts already in-flight so

@@ -490,4 +490,114 @@ describe('ProviderAuthManager', () => {
     expect(timedOut?.status).toBe(PROVIDER_AUTH_STATUS.FAILED);
     expect(killCalls).toEqual([{ ownsProcessGroup: false }, { ownsProcessGroup: false }]);
   });
+
+  it('suppresses auto-triggered login for 60s after successful login while keeping manual start working', async () => {
+    let clock = 100_000;
+    const children: FakeChildProcess[] = [];
+    const manager = new ProviderAuthManager({
+      platform: 'linux',
+      now: () => clock,
+      autoCooldownMs: 15_000,
+      postSuccessAutoCooldownMs: 60_000,
+      resolveBinary: () => '/usr/bin/codebuddy',
+      prepareCommand: (bin, args) => ({ command: bin, args: [...args] }),
+      spawnProcess: () => {
+        const child = new FakeChildProcess();
+        children.push(child);
+        return child;
+      },
+      killTree: async (child) => {
+        (child as FakeChildProcess).finish(0);
+      },
+      sendState: () => {},
+      onAuthSucceeded: () => {},
+    });
+
+    const first = manager.maybeStartAutoAuth(
+      CODEBUDDY_PROVIDER_IDS.CHINA,
+      { code: PROVIDER_ERROR_CODES.AUTH_FAILED },
+      'deck_cb_1',
+    );
+    expect(first).not.toBeNull();
+    const child0 = children[0]!;
+    await vi.waitFor(() => expect(child0.stdinChunks.length).toBeGreaterThanOrEqual(1));
+    child0.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { authMethods: [{ id: 'internal' }] } })}\n`);
+    await vi.waitFor(() => expect(child0.stdinChunks.length).toBeGreaterThanOrEqual(2));
+    child0.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} })}\n`);
+    const done0 = await manager.waitForFlow(first!.flowId);
+    expect(done0?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
+
+    // 20s after login (exceeds old 15s auto cooldown, inside 60s post-success window) -> auto MUST be suppressed!
+    clock += 20_000;
+    expect(manager.maybeStartAutoAuth(
+      CODEBUDDY_PROVIDER_IDS.CHINA,
+      { code: PROVIDER_ERROR_CODES.AUTH_FAILED },
+      'deck_cb_1',
+    )).toBeNull();
+    expect(children).toHaveLength(1);
+
+    // Explicit manual start STILL works inside the 60s window!
+    const manual = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: CODEBUDDY_PROVIDER_IDS.CHINA,
+      trigger: 'manual',
+    });
+    expect(manual.status).toBe(PROVIDER_AUTH_STATUS.STARTING);
+    expect(children).toHaveLength(2);
+    const child1 = children[1]!;
+    await vi.waitFor(() => expect(child1.stdinChunks.length).toBeGreaterThanOrEqual(1));
+    child1.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { authMethods: [{ id: 'internal' }] } })}\n`);
+    await vi.waitFor(() => expect(child1.stdinChunks.length).toBeGreaterThanOrEqual(2));
+    child1.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} })}\n`);
+    await manager.waitForFlow(manual.flowId);
+
+    // After 60s post-success window, auto-trigger works again.
+    clock += 60_000;
+    const afterCooldown = manager.maybeStartAutoAuth(
+      CODEBUDDY_PROVIDER_IDS.CHINA,
+      { code: PROVIDER_ERROR_CODES.AUTH_FAILED },
+      'deck_cb_1',
+    );
+    expect(afterCooldown).not.toBeNull();
+    expect(children).toHaveLength(3);
+    await manager.cancelAuth({ type: PROVIDER_AUTH_MSG.CANCEL, flowId: afterCooldown!.flowId });
+  });
+
+  it('skips destructive CodeBuddy ACP authenticate on auto-triggered flows when initialize reports authenticated: true', async () => {
+    const children: FakeChildProcess[] = [];
+    const manager = new ProviderAuthManager({
+      platform: 'linux',
+      resolveBinary: () => '/usr/bin/codebuddy',
+      prepareCommand: (bin, args) => ({ command: bin, args: [...args] }),
+      spawnProcess: () => {
+        const child = new FakeChildProcess();
+        children.push(child);
+        return child;
+      },
+      killTree: async (child) => {
+        (child as FakeChildProcess).finish(0);
+      },
+      sendState: () => {},
+      onAuthSucceeded: () => {},
+    });
+
+    const autoFlow = manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: CODEBUDDY_PROVIDER_IDS.CHINA,
+      trigger: 'auto',
+    });
+    const child = children[0]!;
+    await vi.waitFor(() => expect(child.stdinChunks.length).toBeGreaterThanOrEqual(1));
+    child.stdout.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { authenticated: true, authMethods: [{ id: 'internal' }] },
+    })}\n`);
+
+    const finalState = await manager.waitForFlow(autoFlow.flowId);
+    expect(finalState?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
+    // Must NEVER send `authenticate` RPC (which would log out the valid session on CodeBuddy).
+    expect(child.stdinChunks).toHaveLength(1);
+    expect(JSON.parse(child.stdinChunks[0]!).method).toBe('initialize');
+  });
 });

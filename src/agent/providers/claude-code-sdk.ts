@@ -617,6 +617,25 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     };
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (!this.config) return;
+    for (const state of this.sessions.values()) {
+      if (state.currentQuery || state.authRefreshRetryPending) continue;
+      const authEnv = mergeProcessEnv(process.env, state.env ?? {});
+      if (!hasLocalAuthCandidate(this.id, authEnv)) {
+        state.localAuthContext = undefined;
+        continue;
+      }
+      try {
+        const refreshed = await detectLocalAuthContext(this.id, authEnv);
+        state.localAuthContext = refreshed.authenticated && refreshed.reusable ? refreshed : undefined;
+      } catch (err) {
+        state.localAuthContext = undefined;
+        logger.debug({ provider: this.id, routeId: state.routeId, err }, 'Claude SDK auth context re-probe failed after login');
+      }
+    }
+  }
+
   async disconnect(): Promise<void> {
     this.questions.releaseAll();
     for (const state of this.sessions.values()) {
@@ -983,6 +1002,15 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     }
     const payload = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
     state.runtimeActivityGeneration = payload.activityGeneration;
+    if (!state.localAuthContext) {
+      const authEnv = mergeProcessEnv(process.env, state.env ?? {});
+      if (hasLocalAuthCandidate(this.id, authEnv)) {
+        const refreshed = await detectLocalAuthContext(this.id, authEnv).catch(() => null);
+        if (refreshed?.authenticated && refreshed.reusable) {
+          state.localAuthContext = refreshed;
+        }
+      }
+    }
     await this.startQuery(
       sessionId,
       state,

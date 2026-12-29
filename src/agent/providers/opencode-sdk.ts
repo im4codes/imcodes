@@ -3023,6 +3023,27 @@ export class OpenCodeSdkProvider implements TransportProvider, InteractiveQuesti
     }
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    this.modelCache = null;
+    this.modelContextWindows.clear();
+    const tasks: Array<Promise<void>> = [];
+    if (this.v1Delegate && typeof this.v1Delegate.refreshAuthAfterLogin === 'function') {
+      tasks.push(this.v1Delegate.refreshAuthAfterLogin().catch(() => {}));
+    }
+    if (this.embeddedFallbackDelegate && typeof this.embeddedFallbackDelegate.refreshAuthAfterLogin === 'function') {
+      tasks.push(this.embeddedFallbackDelegate.refreshAuthAfterLogin().catch(() => {}));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+    const hasBusy = [...this.sessions.values()].some((s) => s.busy || s.activeTurnParams !== null);
+    if (!hasBusy) {
+      this.knownActiveOpenCodeCredId = undefined;
+      this.knownActiveOpenCodeCredFingerprint = undefined;
+      this.openCodeCredentialEpoch += 1;
+    }
+  }
+
   async disconnect(): Promise<void> {
     this.lifecycleAbort?.abort();
     this.lifecycleAbort = null;

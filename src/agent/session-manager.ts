@@ -3868,6 +3868,23 @@ export function scrubTransportRuntimeTurnAuthorities(): void {
   }
 }
 
+/**
+ * Clear stale `AUTH_FAILED` error states on idle/error transport runtimes for
+ * the given provider after login succeeded, returning them to `idle` without
+ * disturbing busy or healthy sessions.
+ */
+export function clearAuthFailedTransportRuntimes(
+  agentId: string,
+  opts?: { providerAuthRefreshed?: boolean },
+): number {
+  let cleared = 0;
+  for (const runtime of transportRuntimes.values()) {
+    if (runtime.providerId !== agentId) continue;
+    if (runtime.clearAuthFailedState(opts)) cleared += 1;
+  }
+  return cleared;
+}
+
 function hasResolverExport(name: string): boolean {
   return Object.keys(identityResolver).includes(name);
 }

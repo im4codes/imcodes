@@ -584,6 +584,7 @@ export class CursorAcpProvider implements TransportProvider {
   private lifecycleEpoch = 0;
   private connectionGeneration = 0;
   private isDisconnecting = false;
+  private pendingAuthRefresh = false;
 
   private loadSessionSupported = true;
   private sessionListSupported = false;
@@ -635,8 +636,27 @@ export class CursorAcpProvider implements TransportProvider {
     });
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    this.cachedModels = null;
+    this.cachedDefaultModel = null;
+    this.modelContextWindows.clear();
+    if (this.isDisconnecting || !this.config) return;
+    const hasActiveTurns = Array.from(this.sessions.values()).some((s) => s.promptInFlight);
+    if (hasActiveTurns) {
+      this.pendingAuthRefresh = true;
+      return;
+    }
+    this.pendingAuthRefresh = false;
+    this.authenticated = false;
+    for (const state of this.sessions.values()) {
+      state.boundConnectionGeneration = 0;
+    }
+    await this.teardownChildProcess();
+  }
+
   async disconnect(): Promise<void> {
     this.isDisconnecting = true;
+    this.pendingAuthRefresh = false;
     this.lifecycleEpoch += 1;
     this.connectionGeneration += 1;
     this.connectInFlight = null;
@@ -2992,6 +3012,17 @@ export class CursorAcpProvider implements TransportProvider {
     if (state.pendingTurn === turn) {
       state.pendingTurn = null;
       state.promptInFlight = false;
+      if (
+        this.pendingAuthRefresh
+        && !this.isDisconnecting
+        && this.config
+        && !Array.from(this.sessions.values()).some((s) => s.promptInFlight)
+      ) {
+        this.pendingAuthRefresh = false;
+        void this.refreshAuthAfterLogin().catch((err) => {
+          logger.debug({ provider: this.id, err }, 'Cursor ACP deferred auth refresh failed');
+        });
+      }
     }
   }
 

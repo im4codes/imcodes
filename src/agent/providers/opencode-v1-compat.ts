@@ -1662,6 +1662,16 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
     }
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    this.modelCache = null;
+    this.lastContextWindowRefreshAt = 0;
+    if (this.hasActiveSessions()) {
+      return;
+    }
+    this.providerRuntimeOpenCodeApiKey = undefined;
+    this.providerRuntimeAuthPath = undefined;
+  }
+
   async disconnect(): Promise<void> {
     this.lifecycleAbort?.abort();
     this.lifecycleAbort = null;
