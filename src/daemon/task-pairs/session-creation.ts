@@ -36,12 +36,12 @@ import { resolveTaskPairMaxConcurrency } from './engine.js';
 import { getInitializedTaskPairStore } from './store.js';
 import {
   describeNoPoolDefaultShortfall,
+  isSameExecutionConfig,
   isSessionBusy,
   listTaskPairCandidates,
   providerFamilyOfSession,
   resolveBrainIdenticalProvisionConfig,
   resolveRequestedModelProvisionConfig,
-  roleEligibleProvisionConfig,
   roleEligibleProvisionConfigs,
   sameModelId,
   sessionProviderFamily,
@@ -102,13 +102,13 @@ function pushUniqueCandidate(
   reason: TaskPairCreatedSessionReason,
 ): void {
   if (!config) return;
-  if (out.some((entry) => entry.config.agentType === config.agentType && sameModelId(entry.config.model, config.model))) {
+  if (out.some((entry) => isSameExecutionConfig(entry.config, config))) {
     return;
   }
   out.push({ config, reason });
 }
 
-function buildCreationCandidateConfigs(
+export function buildCreationCandidateConfigs(
   parent: SessionRecord,
   spec: PairSessionCreateSpec | undefined,
   options?: {
@@ -403,7 +403,7 @@ export async function ensurePairSessions(input: EnsurePairSessionsInput, injecte
         });
     if (!resolved.ok) return { ok: false, error: `cannot create the ${entry.role}: ${resolved.error}` };
     const candidates = entry.config
-      ? [{ config: entry.config, reason: entry.reason }, ...resolved.candidates.filter((c) => !(c.config.agentType === entry.config!.agentType && sameModelId(c.config.model, entry.config!.model)))]
+      ? [{ config: entry.config, reason: entry.reason }, ...resolved.candidates.filter((c) => !isSameExecutionConfig(c.config, entry.config!))]
       : resolved.candidates;
     planned.push({ entry, candidates });
   }

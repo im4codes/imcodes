@@ -7979,7 +7979,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!nonDeveloperMode || !canQuickViewSupervision || !canQuickControlSupervision) return;
     if (!serverId || !activeSession?.name || !connected) return;
-    if ((supervisionSnapshot ? isNonDevSupervisionActive : false) || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
+    if (supervisionSnapshot || isPairEngineDisabledByDeployment || hasInvalidSupervisionConfig) return;
     if (!nonDevDisabledPrefLoaded) return;
     if (isNonDevSupervisionManuallyDisabled(serverId, activeSession.name)) return;
     if (typeof autoResolveSessionSupervision !== 'function') return;

@@ -38,6 +38,7 @@ import {
   TASK_PAIR_AGGREGATE_NOTICE_ID,
   TASK_PAIR_BOTH_IDLE_NUDGE_MS,
   TASK_PAIR_BRAIN_HEARTBEAT_REASON,
+  TASK_PAIR_CREATED_SESSION_REASONS,
   TASK_PAIR_NUDGE_REASON_PREFIX,
   TASK_PAIR_WORKSPACE_NONE,
   hasTaskPairNeedsDecisionMarker,
@@ -64,7 +65,7 @@ import { resolveDependencyBase } from './dependency-base.js';
 import { queuedWorktreeNeedsBaseReverify, taskPairProjectRoot } from './workspace.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
-import { getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
+import { buildCreationCandidateConfigs } from './session-creation.js';
 import { runIntegrationDriftPass } from './integration-drift.js';
 import { sendTaskPairMessage, taskPairMessageIdPrefix } from './delivery.js';
 import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
@@ -74,7 +75,6 @@ import { hasRecentTaskPairProviderError } from './provider-errors.js';
 import { mainCheckoutGuard } from './main-checkout-guard.js';
 import { ensureTaskPairWorkspaceAvailable, refreshTaskPairWorkspaceHead, taskPairService, type TaskPairScheduler } from './service.js';
 import {
-  roleEligibleProvisionConfig,
   brainHasConfiguredPools,
   describeAuditorPoolGap,
   describeDefaultPoolGap,
@@ -1134,26 +1134,50 @@ export class TaskPairAutomation implements TaskPairScheduler {
 
   async #provision(input: { brain: string; role: TaskPairPickRole; pool: 'primary' | 'economy'; exclude?: ReadonlySet<string>; project: string; taskId: string; requestedModel?: string; avoidProviderFamily?: string; dependsOn?: readonly string[] }): Promise<string | undefined> {
     if (this.#deps.provision) return this.#deps.provision(input);
-    const config = roleEligibleProvisionConfig(input);
-    if (!config) return undefined;
+    const parent = getSession(input.brain);
+    if (!parent) return undefined;
+    const targetPool = input.role === 'auditor' ? 'primary' : input.pool;
+    const resolved = buildCreationCandidateConfigs(
+      parent,
+      input.requestedModel ? { model: input.requestedModel } : undefined,
+      {
+        role: input.role,
+        pool: targetPool,
+        ...(input.avoidProviderFamily ? { avoidProviderFamily: input.avoidProviderFamily } : {}),
+      },
+    );
+    if (!resolved.ok) return undefined;
     const { provisionSupervisionTarget } = await import('../supervision-auto-provision.js');
-    const result = await provisionSupervisionTarget({
-      parentSessionName: input.brain,
-      pool: input.role === 'auditor' ? 'primary' : input.pool,
-      pairTaskId: input.taskId,
-      pairDependsOn: input.dependsOn,
-      ...(input.exclude?.size ? { excludeSessionNames: [...input.exclude] } : {}),
-      // Owner rule: a named model is provisioned as-is even when it is not a
-      // pool member -- manual_explicit is the only provenance that bypasses
-      // the "pool must be configured" gate, so it must carry the full config
-      // rather than just a capabilityId the pool may not actually contain.
-      ...(input.requestedModel
-        ? { provenance: 'manual_explicit' as const, requestedExecutionConfig: config }
-        : { requestedCapabilityId: config.capabilityId }),
-      idempotencyKey: `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`,
-      taskPairOnDemand: true,
-    });
-    return result.ok ? result.target.name : undefined;
+    for (let i = 0; i < resolved.candidates.length; i += 1) {
+      const candidate = resolved.candidates[i]!;
+      const result = await provisionSupervisionTarget({
+        parentSessionName: input.brain,
+        pool: targetPool,
+        pairTaskId: input.taskId,
+        pairDependsOn: input.dependsOn,
+        ...(input.exclude?.size ? { excludeSessionNames: [...input.exclude] } : {}),
+        // Pool entries stay pool-scoped; secondary/Brain-identical fallbacks
+        // and explicitly requested models use manual_explicit with full config
+        // so they bypass the pool-membership gate when higher tiers fail.
+        ...(input.requestedModel || candidate.reason !== TASK_PAIR_CREATED_SESSION_REASONS.CONFIGURED_POOL
+          ? { provenance: 'manual_explicit' as const, requestedExecutionConfig: candidate.config }
+          : { requestedCapabilityId: candidate.config.capabilityId }),
+        idempotencyKey: i === 0
+          ? `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}`
+          : `task-pair:${input.project}:${input.taskId}:${input.role}:${this.#now()}:fallback-${i}`,
+        taskPairOnDemand: true,
+      });
+      if (result.ok) return result.target.name;
+      if (
+        result.reason === 'parent_unavailable'
+        || result.reason === 'auto_created_cap_reached'
+        || result.reason === 'max_spawned'
+        || result.reason === 'max_concurrency'
+      ) {
+        break;
+      }
+    }
+    return undefined;
   }
 
   // ---- intents from marker ingestion ------------------------------------

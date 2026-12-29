@@ -1207,12 +1207,15 @@ export function SessionSettingsDialog({
     [transportConfig],
   );
   const initialSupervision = useMemo<SupervisionDraft>(() => {
+    const defaultMode = isMainSession && canControlAutomaticSupervision
+      ? SUPERVISION_MODE.SUPERVISED_AUDIT
+      : SUPERVISION_MODE.OFF;
     const persisted: SupervisionDraft = hasPersistedSupervision
       ? readSupervisionSnapshotFromTransportConfig(transportConfig)
-      : { mode: supervisionMode ?? SUPERVISION_MODE.OFF };
+      : { mode: supervisionMode ?? defaultMode };
     if (!canControlAutomaticSupervision || !openIntent?.supervisionMode) return persisted;
     return { ...persisted, mode: openIntent.supervisionMode };
-  }, [canControlAutomaticSupervision, hasPersistedSupervision, openIntent?.supervisionMode, supervisionMode, transportConfig]);
+  }, [canControlAutomaticSupervision, hasPersistedSupervision, isMainSession, openIntent?.supervisionMode, supervisionMode, transportConfig]);
 
   const [label, setLabel] = useState(initLabel);
   const [description, setDescription] = useState(initDesc);

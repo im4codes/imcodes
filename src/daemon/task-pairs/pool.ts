@@ -109,6 +109,23 @@ export function isDefaultSecondarySession(parent: SessionRecord, session: Sessio
   });
 }
 
+function normalizedCcPresetId(agentType: string | undefined, ccPreset: string | undefined | null): string | undefined {
+  const trimmed = ccPreset?.trim();
+  if (!trimmed || !agentType) return undefined;
+  const backend = normalizeSharedContextRuntimeBackend(agentType);
+  return backend && doesSharedContextBackendSupportPresets(backend) ? trimmed : undefined;
+}
+
+/** True when two execution configs represent the same runtime, model, and preset. */
+export function isSameExecutionConfig(
+  a: Pick<SupervisionExecutionConfig, 'agentType' | 'model' | 'ccPresetId'>,
+  b: Pick<SupervisionExecutionConfig, 'agentType' | 'model' | 'ccPresetId'>,
+): boolean {
+  return a.agentType === b.agentType
+    && sameModelId(a.model, b.model)
+    && (a.ccPresetId ?? undefined) === (b.ccPresetId ?? undefined);
+}
+
 /**
  * Exact-model fallback provision config derived from the Brain's own runtime/model.
  * Used across both Developer and Non-Developer modes when no pool entry or
@@ -127,11 +144,7 @@ export function resolveBrainIdenticalProvisionConfig(parent: SessionRecord): Sup
   if (!model) return undefined;
   const providerFamily = sessionProviderFamily(parent);
   const runtimeType = parent.runtimeType ?? getSessionRuntimeType(agentType);
-  const backend = normalizeSharedContextRuntimeBackend(agentType);
-  const rawCcPreset = parent.ccPreset?.trim();
-  const ccPresetId = rawCcPreset && backend && doesSharedContextBackendSupportPresets(backend)
-    ? rawCcPreset
-    : undefined;
+  const ccPresetId = normalizedCcPresetId(agentType, parent.ccPreset);
   const base = {
     agentType,
     providerFamily,
@@ -142,14 +155,16 @@ export function resolveBrainIdenticalProvisionConfig(parent: SessionRecord): Sup
   return { ...base, capabilityId: buildSupervisionExecutionCapabilityId(base) };
 }
 
-/** True when `session` is a sub-session of `parent` running the Brain's exact own agentType + model. */
+/** True when `session` is a sub-session of `parent` running the Brain's exact own agentType + model + ccPresetId. */
 export function isBrainIdenticalSession(parent: SessionRecord, session: SessionRecord): boolean {
   if (session.parentSession !== parent.name || session.role === 'brain' || session.executionCloneMetadata || isSubSessionPinned(session)) return false;
   const brainConfig = resolveBrainIdenticalProvisionConfig(parent);
   if (!brainConfig) return false;
   const targetModel = resolveEffectiveSessionModel(session);
+  const targetPreset = normalizedCcPresetId(session.agentType, session.ccPreset);
   return session.agentType === brainConfig.agentType
-    && sameModelId(targetModel, brainConfig.model);
+    && sameModelId(targetModel, brainConfig.model)
+    && targetPreset === brainConfig.ccPresetId;
 }
 
 function isDefaultPoolCandidateSession(
@@ -355,18 +370,32 @@ export function listTaskPairCandidates(input: {
   const hasPending = deps.hasPendingMessages ?? defaultHasPendingMessages;
   const isWorking = deps.isWorking ?? (deps.listSessions || deps.getSession ? (() => false) : isSessionWorking);
   const store = getTaskPairStore();
+  const primaryDef = pools ? poolDefinition(parent, 'primary') : undefined;
+  const economyDef = pools ? poolDefinition(parent, 'economy') : undefined;
   const poolConfigOf = (session: SessionRecord): SupervisionExecutionConfig | undefined => (
     definition?.configs.find((config: SupervisionExecutionConfig) => configMatchesSession(config, session))
   );
-  // Owner rule: a named model is never confined to the pool at all -- not
-  // just its role. Only an AUTOMATIC pick (no requestedModel) is filtered by
-  // pool membership and role; with no pool configured it falls back to the
-  // same-vendor secondary-tier default (isDefaultSecondarySession).
+  const anyPoolConfigOf = (session: SessionRecord): SupervisionExecutionConfig | undefined => (
+    primaryDef?.configs.find((config: SupervisionExecutionConfig) => configMatchesSession(config, session))
+    ?? economyDef?.configs.find((config: SupervisionExecutionConfig) => configMatchesSession(config, session))
+  );
+  // Strict 3-tier priority for automatic picks:
+  //   0: configured pool member allowing this role
+  //   1: non-pool same-vendor secondary session
+  //   2: non-pool Brain-identical fallback session (agentType + model + ccPresetId)
+  // Sessions explicitly listed in a configured pool NEVER bypass their role or
+  // pool assignment via Tier 1/2 fallback.
+  const tierOf = (session: SessionRecord): number => {
+    const config = poolConfigOf(session);
+    if (config && supervisionExecutionConfigAllowsRole(config, input.role)) return 0;
+    if (pools && anyPoolConfigOf(session)) return 99;
+    if (isDefaultSecondarySession(parent, session)) return 1;
+    if (isBrainIdenticalSession(parent, session)) return 2;
+    return 99;
+  };
   const eligibleForRole = (session: SessionRecord): boolean => {
     if (input.requestedModel) return sameModelId(resolveEffectiveSessionModel(session), input.requestedModel);
-    if (!pools) return isDefaultPoolCandidateSession(parent, session);
-    const config = poolConfigOf(session);
-    return !!config && supervisionExecutionConfigAllowsRole(config, input.role);
+    return tierOf(session) < 99;
   };
   const candidates = sessions
     .filter((session) => (
@@ -378,8 +407,7 @@ export function listTaskPairCandidates(input: {
       && !isSubSessionPinned(session)
       && !input.exclude.has(session.name)
       && !SUPERVISION_DEFAULT_EXCLUDED_DEVELOPMENT_SESSIONS.includes(session.name)
-      && (!isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '') || (!pools && isBrainIdenticalSession(parent, session)))
-      && (!!input.requestedModel || !pools || !!poolConfigOf(session))
+      && (!isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '') || (!anyPoolConfigOf(session) && isBrainIdenticalSession(parent, session)))
       && eligibleForRole(session)
       && session.state === 'idle'
       && !isWorking(session.name)
@@ -388,14 +416,18 @@ export function listTaskPairCandidates(input: {
       && !store.findOpenPairParticipantConflict(session.name, { exceptTaskId: input.exceptTaskId, dependsOn: input.dependsOn })
     ))
     .sort((a, b) => {
-      // Tier policy is only an automatic preference. Named models return
-      // through the explicit override path above and are never reordered.
+      // Tier policy is only an automatic preference. Named models bypass tier
+      // ranking and only apply cross-family preference when requested.
       if (!input.requestedModel) {
-        if (!pools) {
-          const aSec = isDefaultSecondarySession(parent, a) ? 0 : 1;
-          const bSec = isDefaultSecondarySession(parent, b) ? 0 : 1;
-          if (aSec !== bSec) return aSec - bSec;
-        }
+        const tierDiff = tierOf(a) - tierOf(b);
+        if (tierDiff !== 0) return tierDiff;
+      }
+      if (input.avoidProviderFamily) {
+        const aSame = sessionProviderFamily(a) === input.avoidProviderFamily ? 1 : 0;
+        const bSame = sessionProviderFamily(b) === input.avoidProviderFamily ? 1 : 0;
+        if (aSame !== bSame) return aSame - bSame;
+      }
+      if (!input.requestedModel) {
         const ar = poolConfigOf(a);
         const br = poolConfigOf(b);
         const aRole = ar?.role === input.role ? 0 : 1;
@@ -407,10 +439,7 @@ export function listTaskPairCandidates(input: {
       }
       return a.updatedAt - b.updatedAt || a.name.localeCompare(b.name);
     });
-  if (!input.avoidProviderFamily) return candidates;
-  const otherFamily = candidates.filter((session) => sessionProviderFamily(session) !== input.avoidProviderFamily);
-  const sameFamily = candidates.filter((session) => sessionProviderFamily(session) === input.avoidProviderFamily);
-  return [...otherFamily, ...sameFamily];
+  return candidates;
 }
 
 export function sessionProviderFamily(session: SessionRecord): string {
