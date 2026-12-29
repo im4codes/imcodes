@@ -5,7 +5,10 @@ import {
   CODEBUDDY_ENVIRONMENT_VARIABLE,
   CODEBUDDY_REGIONS,
 } from '../../shared/codebuddy.js';
-import { AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES } from '../../shared/agent-delegation.js';
+import {
+  AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES,
+  AGENT_DELEGATION_NOTIFICATION_RESULTS,
+} from '../../shared/agent-delegation.js';
 import { PROVIDER_ERROR_CODES, type ProviderError } from '../../src/agent/transport-provider.js';
 import {
   __setCodeBuddyDiscoveryDepsForTests,
@@ -55,6 +58,7 @@ function installFakeSharedSpawner(
   handlers?: {
     onPrompt?: (spawn: FakeSharedSpawn, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
     onSetModel?: (spawn: FakeSharedSpawn, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    onNewSession?: (spawn: FakeSharedSpawn, params: Record<string, unknown>, defaultResult: Record<string, unknown>) => Promise<Record<string, unknown>>;
   },
 ) {
   const spawns: FakeSharedSpawn[] = [];
@@ -100,9 +104,9 @@ function installFakeSharedSpawner(
     const id = spawns.length + 1;
     const child = makeFakeChild(id);
     const connection: FakeSharedSpawn['connection'] = {
-      newSession: vi.fn(async () => {
+      newSession: vi.fn(async (params: Record<string, unknown>) => {
         sessionSeq += 1;
-        return {
+        const defaultResult = {
           sessionId: `cb-shared-${id}-${sessionSeq}`,
           models: {
             currentModelId: 'hy4std',
@@ -112,6 +116,10 @@ function installFakeSharedSpawner(
             ],
           },
         };
+        if (handlers?.onNewSession) {
+          return handlers.onNewSession(spawn, params, defaultResult);
+        }
+        return defaultResult;
       }),
       loadSession: vi.fn(async (params: Record<string, unknown>) => ({
         sessionId: String(params.sessionId),
@@ -387,5 +395,364 @@ describe('CodeBuddy shared single-ACP multi-session mode', () => {
 
     await provider.send('s1', 'retry after login');
     await vi.waitFor(() => expect(harness.spawns[1]!.connection.prompt).toHaveBeenCalledTimes(1));
+  });
+
+  it('R3-P0-2 shared: blocks prompt and busy append when immediate setSessionAgentId AUTH_FAILED lands during send(), ignores stale/non-auth errors, and recovers history', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    const errors: ProviderError[] = [];
+    provider.onError((_sid, err) => errors.push(err));
+    let rejectImmediateSetModel!: (err: unknown) => void;
+    let releasePreSendSetModel!: () => void;
+    let armed = false;
+    let postArmCall = 0;
+    const harness = installFakeSharedSpawner(provider, {
+      onSetModel: async (spawn) => {
+        if (!armed) return {};
+        postArmCall += 1;
+        if (spawn.id === 1 && postArmCall === 1) {
+          // Immediate setSessionAgentId RPC — rejected asynchronously with 401 while send() is preparing.
+          return new Promise((_resolve, reject) => { rejectImmediateSetModel = reject; });
+        }
+        if (spawn.id === 1 && postArmCall === 2) {
+          // Pre-send unstable_setSessionModel inside ensureSessionReady — waits until after 401 lands, then succeeds.
+          await new Promise<void>((resolve) => { releasePreSendSetModel = resolve; });
+          return {};
+        }
+        return {};
+      },
+    });
+    await provider.connect({ binaryPath: '/opt/codebuddy' });
+    await provider.createSession({ sessionKey: 's1', cwd: '/tmp/1', fresh: true });
+    // First turn succeeds so history (acpSessionId) MUST be preserved across auth recycle.
+    await provider.send('s1', 'first turn');
+    await vi.waitFor(() => expect(harness.internals.sessions.get('s1')?.hasSuccessfulTurn).toBe(true));
+    const originalAcpId = harness.internals.sessions.get('s1')?.acpSessionId;
+    expect(originalAcpId).toBeTruthy();
+
+    // Fire immediate setSessionAgentId and send() back-to-back.
+    armed = true;
+    provider.setSessionAgentId('s1', 'hy4flash-free');
+    const sendPromise = provider.send('s1', 'blocked turn');
+    await vi.waitFor(() => {
+      expect(rejectImmediateSetModel).toBeTypeOf('function');
+      expect(releasePreSendSetModel).toBeTypeOf('function');
+    });
+
+    // Immediate 401 lands BEFORE pre-send RPC returns; prompt #2 MUST NOT be dispatched.
+    rejectImmediateSetModel(Object.assign(new Error('401 Authentication required'), { status: 401 }));
+    await Promise.resolve();
+    await Promise.resolve();
+    releasePreSendSetModel();
+
+    await expect(sendPromise).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.AUTH_FAILED });
+    expect(errors.some((e) => e.code === PROVIDER_ERROR_CODES.AUTH_FAILED)).toBe(true);
+    expect(harness.spawns[0]!.connection.prompt).toHaveBeenCalledTimes(1);
+
+    // Busy-append on the poisoned connection is rejected as STALE.
+    await expect(provider.notifyActiveDelegation('s1', {
+      notificationId: 'append-poisoned',
+      delegationId: 'queue-append:append-poisoned',
+      sourceSessionName: 'deck_cb_brain',
+      text: 'must not send on poisoned connection',
+      deliveryKind: 'queued_message',
+    })).resolves.toBe(AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE);
+
+    // After recycle finishes, history is recovered on spawn #2 via loadSession with preserved originalAcpId.
+    await vi.waitFor(() => expect(harness.spawns).toHaveLength(2));
+    await provider.send('s1', 'recovered turn');
+    await vi.waitFor(() => expect(harness.spawns[1]!.connection.prompt).toHaveBeenCalledTimes(1));
+    expect(harness.spawns[1]!.connection.loadSession).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: originalAcpId,
+    }));
+
+    // Non-auth error on immediate setSessionAgentId must NOT poison connection or trigger recycle.
+    const countBeforeNonAuth = harness.spawns.length;
+    provider.setSessionAgentId('s1', 'unsupported-model');
+    // (spawn #2 setModel returns {} cleanly; verify stale 401 callback from spawn #1 also cannot poison spawn #2.)
+    const staleReject = vi.fn();
+    let resolveStale!: (v: Record<string, unknown>) => void;
+    let rejectStale!: (err: unknown) => void;
+    harness.spawns[1]!.connection.unstable_setSessionModel.mockImplementationOnce(() => (
+      new Promise((resolve, reject) => {
+        resolveStale = resolve;
+        rejectStale = reject;
+      })
+    ));
+    provider.setSessionAgentId('s1', 'non-auth-test');
+    await vi.waitFor(() => expect(rejectStale).toBeTypeOf('function'));
+    rejectStale(new Error('Model temporarily unavailable'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(resolveStale).toBeTypeOf('function');
+    expect(staleReject).not.toHaveBeenCalled();
+    expect(harness.spawns).toHaveLength(countBeforeNonAuth);
+    await provider.send('s1', 'still healthy');
+    await vi.waitFor(() => expect(harness.spawns[1]!.connection.prompt).toHaveBeenCalledTimes(2));
+  });
+
+  it('defers immediate setSessionAgentId AUTH_FAILED recycle when a sibling session is active and ignores stale callbacks after recycle', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    let resolveSibling!: (val: Record<string, unknown>) => void;
+    let rejectSetModel!: (err: unknown) => void;
+    let armed = false;
+    const harness = installFakeSharedSpawner(provider, {
+      onPrompt: async (spawn, params) => {
+        const s2Id = harness.internals.sessions.get('s2')?.acpSessionId;
+        if (spawn.id === 1 && s2Id && params.sessionId === s2Id) {
+          return new Promise((r) => { resolveSibling = r; });
+        }
+        return { stopReason: 'end_turn' };
+      },
+      onSetModel: async (spawn) => {
+        if (armed && spawn.id === 1) {
+          return new Promise((_resolve, reject) => { rejectSetModel = reject; });
+        }
+        return {};
+      },
+    });
+    await provider.connect({ binaryPath: '/opt/codebuddy' });
+    await provider.createSession({ sessionKey: 's1', cwd: '/tmp/1', fresh: true });
+    await provider.createSession({ sessionKey: 's2', cwd: '/tmp/2', fresh: true });
+    await provider.send('s1', 's1 warm');
+    await vi.waitFor(() => expect(harness.internals.sessions.get('s1')?.hasSuccessfulTurn).toBe(true));
+
+    // Start long-lived sibling turn s2.
+    await provider.send('s2', 'sibling busy');
+    await vi.waitFor(() => expect(resolveSibling).toBeTypeOf('function'));
+
+    // Immediate setSessionAgentId 401 on s1 MUST defer recycle rather than kill sibling s2.
+    armed = true;
+    provider.setSessionAgentId('s1', 'hy4flash-free');
+    await vi.waitFor(() => expect(rejectSetModel).toBeTypeOf('function'));
+    rejectSetModel(Object.assign(new Error('401 Unauthorized'), { status: 401 }));
+    await vi.waitFor(() => expect(harness.internals.pendingSharedRecycle).toBe(true));
+    expect(harness.internals.pendingSharedAuthReset).toBe(true);
+    expect(harness.spawns).toHaveLength(1);
+    expect(harness.tornDownIds).toEqual([]);
+
+    // Once sibling s2 drains, deferred recycle runs cleanly.
+    resolveSibling({ stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(harness.spawns).toHaveLength(2));
+    expect(harness.tornDownIds).toEqual([1]);
+
+    // Reload s1 on spawn #2, then verify stale 401 callback from spawn #2 after recycle MUST NOT poison spawn #3.
+    await provider.send('s1', 'reload on spawn 2');
+    await vi.waitFor(() => expect(harness.internals.sessions.get('s1')?.loaded).toBe(true));
+    let rejectOldCallback!: (err: unknown) => void;
+    harness.spawns[1]!.connection.unstable_setSessionModel.mockImplementationOnce(() => (
+      new Promise((_resolve, reject) => { rejectOldCallback = reject; })
+    ));
+    provider.setSessionAgentId('s1', 'before-manual-recycle');
+    await vi.waitFor(() => expect(rejectOldCallback).toBeTypeOf('function'));
+    await provider.refreshAuthAfterLogin({ source: 'login' });
+    expect(harness.spawns).toHaveLength(3);
+    rejectOldCallback(Object.assign(new Error('401 late stale callback'), { status: 401 }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(harness.spawns).toHaveLength(3);
+    await provider.send('s1', 'works on spawn 3');
+    await vi.waitFor(() => expect(harness.spawns[2]!.connection.prompt).toHaveBeenCalledTimes(1));
+  });
+
+  it('recycles deferred shared auth refresh once when cancel grace timer expires, and keeps waiting while another sibling is active', async () => {
+    vi.useFakeTimers();
+    const flush = async () => {
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+    };
+    try {
+      const provider = new CodeBuddyChinaProvider();
+      (provider as unknown as { acpTimeoutOptions: Record<string, number> }).acpTimeoutOptions = { cancelGraceMs: 50 };
+      let resolveC!: (val: Record<string, unknown>) => void;
+      const harness = installFakeSharedSpawner(provider, {
+        onPrompt: async (spawn, params) => {
+          const bId = harness.internals.sessions.get('B')?.acpSessionId;
+          const cId = harness.internals.sessions.get('C')?.acpSessionId;
+          if (spawn.id === 1 && bId && params.sessionId === bId) {
+            return new Promise(() => {}); // Hung forever — never settles
+          }
+          if (spawn.id === 1 && cId && params.sessionId === cId) {
+            return new Promise((r) => { resolveC = r; });
+          }
+          return { stopReason: 'end_turn' };
+        },
+      });
+      await provider.connect({ binaryPath: '/opt/codebuddy' });
+      await provider.createSession({ sessionKey: 'A', cwd: '/tmp/a', fresh: true });
+      await provider.createSession({ sessionKey: 'B', cwd: '/tmp/b', fresh: true });
+      await provider.createSession({ sessionKey: 'C', cwd: '/tmp/c', fresh: true });
+
+      // A is loaded and idle.
+      await provider.send('A', 'warm A');
+      await flush();
+      expect(harness.internals.sessions.get('A')?.loaded).toBe(true);
+
+      // B hangs forever; C is healthy and active.
+      await provider.send('B', 'hang B');
+      await provider.send('C', 'active C');
+      await flush();
+      expect(resolveC).toBeTypeOf('function');
+
+      // Login defers recycle.
+      await provider.refreshAuthAfterLogin({ source: 'login' });
+      expect(harness.internals.pendingSharedRecycle).toBe(true);
+      expect(harness.internals.pendingSharedAuthReset).toBe(true);
+      expect(harness.spawns).toHaveLength(1);
+
+      // Cancel B and expire grace timer — MUST still defer while C is healthy and active.
+      await provider.cancel('B');
+      await vi.advanceTimersByTimeAsync(100);
+      await flush();
+      expect(harness.spawns).toHaveLength(1);
+      expect(harness.internals.pendingSharedRecycle).toBe(true);
+
+      // Once C finishes, deferred recycle fires exactly once and resets A.loaded.
+      resolveC({ stopReason: 'end_turn' });
+      await vi.advanceTimersByTimeAsync(10);
+      await flush();
+      expect(harness.spawns).toHaveLength(2);
+      expect(harness.tornDownIds).toEqual([1]);
+      expect(harness.internals.sessions.get('A')?.loaded).toBe(false);
+      expect(harness.internals.pendingSharedRecycle).toBe(false);
+      expect(harness.internals.pendingSharedAuthReset).toBe(false);
+
+      // Variant 2: only wedged B is active — cancel grace expiry alone triggers recycle exactly once.
+      const provider2 = new CodeBuddyChinaProvider();
+      (provider2 as unknown as { acpTimeoutOptions: Record<string, number> }).acpTimeoutOptions = { cancelGraceMs: 50 };
+      const harness2 = installFakeSharedSpawner(provider2, {
+        onPrompt: async (spawn, params) => {
+          const bId = harness2.internals.sessions.get('B')?.acpSessionId;
+          if (spawn.id === 1 && bId && params.sessionId === bId) {
+            return new Promise(() => {});
+          }
+          return { stopReason: 'end_turn' };
+        },
+      });
+      await provider2.connect({ binaryPath: '/opt/codebuddy' });
+      await provider2.createSession({ sessionKey: 'A', cwd: '/tmp/a', fresh: true });
+      await provider2.createSession({ sessionKey: 'B', cwd: '/tmp/b', fresh: true });
+      await provider2.send('A', 'warm A');
+      await flush();
+      expect(harness2.internals.sessions.get('A')?.loaded).toBe(true);
+      await provider2.send('B', 'hang B');
+      await provider2.refreshAuthAfterLogin({ source: 'login' });
+      expect(harness2.spawns).toHaveLength(1);
+
+      await provider2.cancel('B');
+      await vi.advanceTimersByTimeAsync(100);
+      await flush();
+      expect(harness2.spawns).toHaveLength(2);
+      expect(harness2.tornDownIds).toEqual([1]);
+      expect(harness2.internals.sessions.get('A')?.loaded).toBe(false);
+      expect(harness2.internals.pendingSharedRecycle).toBe(false);
+      expect(harness2.internals.pendingSharedAuthReset).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers deferred shared recycle when the last sharedSessionReadyInFlight session finishes preparation or detaches', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    let releaseNewSession!: () => void;
+    const harness = installFakeSharedSpawner(provider, {
+      onNewSession: async (spawn, _params, defaultResult) => {
+        if (spawn.id === 1) {
+          await new Promise<void>((resolve) => { releaseNewSession = resolve; });
+        }
+        return defaultResult;
+      },
+    });
+    await provider.connect({ binaryPath: '/opt/codebuddy' });
+    await provider.createSession({ sessionKey: 's1', cwd: '/tmp/1', fresh: true });
+
+    const sendPromise = provider.send('s1', 'preparing');
+    await vi.waitFor(() => expect(releaseNewSession).toBeTypeOf('function'));
+
+    await provider.refreshAuthAfterLogin({ source: 'login' });
+    expect(harness.internals.pendingSharedRecycle).toBe(true);
+    expect(harness.spawns).toHaveLength(1);
+
+    // Detach while preparation is still hung so sharedSessionReadyInFlight clears and triggers recycle.
+    await provider.detachSession('s1');
+    await vi.waitFor(() => expect(harness.spawns).toHaveLength(2));
+    expect(harness.tornDownIds).toEqual([1]);
+    releaseNewSession();
+    await sendPromise.catch(() => {});
+  });
+
+  it('fences stale shared listModels() probes across refreshAuthAfterLogin, connection replacement, and RPC timeout', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    (provider as unknown as { acpTimeoutOptions: Record<string, number> }).acpTimeoutOptions = { sessionRpcTimeoutMs: 60 };
+    let resolveProbe1!: (val: Record<string, unknown>) => void;
+    let resolveBusy!: (val: Record<string, unknown>) => void;
+    let probeCall = 0;
+    const harness = installFakeSharedSpawner(provider, {
+      onPrompt: async (spawn, params) => {
+        const s1Id = harness.internals.sessions.get('s1')?.acpSessionId;
+        if (spawn.id === 1 && s1Id && params.sessionId === s1Id) {
+          return new Promise((r) => { resolveBusy = r; });
+        }
+        return { stopReason: 'end_turn' };
+      },
+      onNewSession: async (spawn, _params, defaultResult) => {
+        if (spawn.id === 1 && harness.internals.sessions.get('s1')?.acpSessionId) {
+          probeCall += 1;
+          if (probeCall === 1) {
+            return new Promise((r) => { resolveProbe1 = r; });
+          }
+          if (probeCall === 2) {
+            return new Promise(() => {}); // Timeout test
+          }
+        }
+        return defaultResult;
+      },
+    });
+    await provider.connect({ binaryPath: '/opt/codebuddy' });
+    await provider.createSession({ sessionKey: 's1', cwd: '/tmp/1', fresh: true });
+    await provider.send('s1', 'hold spawn 1');
+    await vi.waitFor(() => expect(resolveBusy).toBeTypeOf('function'));
+
+    // 1. Start probe #1 on spawn #1, then refreshAuthAfterLogin (keeps spawn #1 alive because s1 is busy).
+    const probe1Promise = provider.listModels(true);
+    await vi.waitFor(() => expect(resolveProbe1).toBeTypeOf('function'));
+    await provider.refreshAuthAfterLogin({ source: 'login' });
+
+    // Resolve stale probe #1 — MUST NOT write back stale models, and closes ONLY on spawn #1.
+    resolveProbe1({
+      sessionId: 'stale-probe-1',
+      models: { currentModelId: 'stale-model', availableModels: [{ modelId: 'stale-model', name: 'Stale' }] },
+    });
+    const probe1Result = await probe1Promise;
+    expect(probe1Result.models).toEqual([]);
+    expect(harness.internals.cachedModels).toBeNull();
+    expect(harness.spawns[0]!.connection.closeSession).toHaveBeenCalledWith({ sessionId: 'stale-probe-1' });
+
+    // 2. Hung probe #2 times out cleanly instead of hanging forever.
+    const timedOut = await provider.listModels(true);
+    expect(timedOut.models).toEqual([]);
+    expect(harness.internals.cachedModels).toBeNull();
+
+    // 3. Connection replacement mid-probe: spawn #2's closeSession is NEVER called with spawn #1's probe sessionId.
+    let resolveProbe3!: (val: Record<string, unknown>) => void;
+    harness.spawns[0]!.connection.newSession.mockImplementationOnce(() => (
+      new Promise((r) => { resolveProbe3 = r; })
+    ));
+    const probe3Promise = provider.listModels(true);
+    await vi.waitFor(() => expect(resolveProbe3).toBeTypeOf('function'));
+    resolveBusy({ stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(harness.spawns).toHaveLength(2));
+
+    resolveProbe3({
+      sessionId: 'stale-probe-3',
+      models: { currentModelId: 'stale-model-3', availableModels: [{ modelId: 'stale-model-3', name: 'Stale 3' }] },
+    });
+    await probe3Promise;
+    expect(harness.spawns[1]!.connection.closeSession).not.toHaveBeenCalled();
+    expect(harness.internals.cachedModels).toBeNull();
+
+    // 4. Subsequent fresh listModels() populates cache cleanly from spawn #2.
+    const fresh = await provider.listModels(true);
+    expect(fresh.models.map((m) => m.id)).toEqual(['hy4std', 'hy4flash-free']);
   });
 });

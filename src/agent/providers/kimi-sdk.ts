@@ -1144,6 +1144,11 @@ export class KimiSdkProvider implements TransportProvider {
   /** Preserves `'auth_refreshed'` intent across deferred shared recycles so
    *  never-succeeded pre-login `acpSessionId`s are still cleared once drained. */
   private pendingSharedAuthReset = false;
+  /** Set when the active shared ACP connection observes AUTH_FAILED (e.g. from
+   *  an asynchronous model switch) so no new prompt or busy append is dispatched
+   *  onto the poisoned connection before login/retry recycles it. */
+  private sharedAuthFailedError: ProviderError | null = null;
+  private sharedAuthFailedConnection: AcpClientConnection | null = null;
   private sharedExecutableFingerprint: AcpExecutableFingerprint | null = null;
   private sharedSpawnedCwd?: string;
   private sharedHasStartedOnce = false;
@@ -1226,6 +1231,21 @@ export class KimiSdkProvider implements TransportProvider {
 
   private connectionForState(state: KimiSdkSessionState): AcpClientConnection | null {
     return this.usesIsolatedTransport(state) ? (state.isolatedTransport?.connection ?? null) : this.connection;
+  }
+
+  private getActiveAuthFailedError(
+    state: KimiSdkSessionState,
+    connection: AcpClientConnection | null,
+  ): ProviderError | null {
+    if (state.incognito || !connection) return null;
+    if (this.usesIsolatedTransport(state)) {
+      return state.isolatedTransport?.connection === connection
+        ? (state.isolatedTransport.authFailedError ?? null)
+        : null;
+    }
+    return this.sharedAuthFailedConnection === connection
+      ? this.sharedAuthFailedError
+      : null;
   }
 
   private initPromiseForState(state: KimiSdkSessionState): Promise<void> | null {
@@ -1490,6 +1510,8 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedRecycleInFlight = null;
       this.pendingSharedRecycle = false;
       this.pendingSharedAuthReset = false;
+      this.sharedAuthFailedError = null;
+      this.sharedAuthFailedConnection = null;
       this.sharedExecutableFingerprint = null;
       this.sharedSpawnedCwd = undefined;
       this.sharedHasStartedOnce = false;
@@ -1760,6 +1782,7 @@ export class KimiSdkProvider implements TransportProvider {
     }
     this.interruptAndCloseAgyBridges(state.routeId, state);
     this.sessions.delete(state.routeId);
+    this.sharedSessionReadyInFlight.delete(state.routeId);
     const removedSoleAcpRoute = state.acpSessionId
       ? this.releaseAcpRoute(state.acpSessionId, state.routeId)
       : false;
@@ -1791,6 +1814,7 @@ export class KimiSdkProvider implements TransportProvider {
     }
     this.interruptAndCloseAgyBridges(state.routeId, state);
     this.sessions.delete(state.routeId);
+    this.sharedSessionReadyInFlight.delete(state.routeId);
     if (state.acpSessionId) this.releaseAcpRoute(state.acpSessionId, state.routeId);
     this.scheduleDeferredSharedRecycleIfDrained();
   }
@@ -2891,8 +2915,7 @@ export class KimiSdkProvider implements TransportProvider {
         }).catch((err: unknown) => {
           const normalized = this.normalizeError(err, state);
           if (
-            this.profile.perSessionTransport === true
-            && !state.incognito
+            !state.incognito
             && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
           ) {
             if (
@@ -2900,19 +2923,34 @@ export class KimiSdkProvider implements TransportProvider {
               || this.sessions.get(state.routeId) !== state
               || this.connectionForState(state) !== connection
               || state.acpSessionId !== acpSessionId
-              || (transport && state.isolatedTransport !== transport)
+              || (this.profile.perSessionTransport === true && transport && state.isolatedTransport !== transport)
             ) {
               return;
             }
-            if (transport) {
-              transport.authFailedError = normalized;
+            if (this.profile.perSessionTransport === true) {
+              if (transport) {
+                transport.authFailedError = normalized;
+              }
+              if (this.isSessionBusy(state.routeId, state)) {
+                state.pendingAuthRecycle = true;
+              } else {
+                state.pendingAuthRecycle = false;
+                void this.recycleIsolatedSessionForAuth(state).catch((recycleErr) => {
+                  logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} isolated model auth recycle failed`);
+                });
+              }
+              return;
             }
-            if (this.isSessionBusy(state.routeId, state)) {
-              state.pendingAuthRecycle = true;
+            this.sharedAuthFailedError = normalized;
+            this.sharedAuthFailedConnection = connection;
+            if (this.hasActiveSharedSessionWork()) {
+              this.pendingSharedRecycle = true;
+              this.pendingSharedAuthReset = true;
             } else {
-              state.pendingAuthRecycle = false;
-              void this.recycleIsolatedSessionForAuth(state).catch((recycleErr) => {
-                logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} isolated model auth recycle failed`);
+              this.pendingSharedRecycle = false;
+              this.pendingSharedAuthReset = false;
+              void this.recycleSharedAcpServer('auth_refreshed').catch((recycleErr) => {
+                logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} shared model auth recycle failed`);
               });
             }
             return;
@@ -3429,6 +3467,7 @@ export class KimiSdkProvider implements TransportProvider {
         && (opts?.expectedGeneration === undefined || state.turnGeneration === opts.expectedGeneration)
       ) {
         const cleared = this.clearSessionWorkAfterFailure(sessionId);
+        this.scheduleDeferredSharedRecycleIfDrained();
         if ((hadActiveWork || cleared) && !this.isDisconnecting) {
           this.emitError(
             sessionId,
@@ -3462,13 +3501,14 @@ export class KimiSdkProvider implements TransportProvider {
     if (!state) return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
     const existing = state.activePromptAdmissions.get(notification.notificationId);
     if (existing) return existing.promise;
+    const connection = this.connectionForState(state);
     if (!state.promptInFlight
       || state.promptSubmittedGeneration === null
       || state.cancelled
       || !state.loaded
       || !state.acpSessionId
-      || !this.connectionForState(state)
-      || (this.profile.perSessionTransport === true && !state.incognito && Boolean(state.isolatedTransport?.authFailedError))) {
+      || !connection
+      || Boolean(this.getActiveAuthFailedError(state, connection))) {
       return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
     }
 
@@ -3760,7 +3800,13 @@ export class KimiSdkProvider implements TransportProvider {
       const getChild = () => this.child;
       const setChild = (value: ChildProcessWithoutNullStreams | null) => { this.child = value; };
       const getConnection = () => this.connection;
-      const setConnection = (value: AcpClientConnection | null) => { this.connection = value; };
+      const setConnection = (value: AcpClientConnection | null) => {
+        this.connection = value;
+        if (this.sharedAuthFailedConnection !== value) {
+          this.sharedAuthFailedError = null;
+          this.sharedAuthFailedConnection = null;
+        }
+      };
       const getInitPromise = () => this.initPromise;
       const setInitPromise = (value: Promise<void> | null) => { this.initPromise = value; };
       const getSessionListSupported = () => this.sessionListSupported;
@@ -3806,6 +3852,8 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedSpawnedCwd = spawnCwd;
       this.pendingSharedRecycle = false;
       this.pendingSharedAuthReset = false;
+      this.sharedAuthFailedError = null;
+      this.sharedAuthFailedConnection = null;
     } else {
       isolatedFor.transport.executableFingerprint = fingerprint;
       isolatedFor.transport.spawnedCwd = spawnCwd;
@@ -4327,12 +4375,9 @@ export class KimiSdkProvider implements TransportProvider {
       // before returning from send(), then settle asynchronously.
       const connection = this.connectionForState(state);
       this.assertCurrentSession(sessionId, state, connection, generation);
-      if (
-        this.profile.perSessionTransport === true
-        && !state.incognito
-        && state.isolatedTransport?.authFailedError
-      ) {
-        throw state.isolatedTransport.authFailedError;
+      const activeAuthError = this.getActiveAuthFailedError(state, connection);
+      if (activeAuthError) {
+        throw activeAuthError;
       }
       if (this.id === AGY_SDK_PROVIDER_ID) {
         const promptText = promptBlocks.map(b => b.type === 'text' ? b.text : '').join('');
@@ -4681,11 +4726,20 @@ export class KimiSdkProvider implements TransportProvider {
           await this.startPerSessionAcpServer(sessionId, state, assertReadyOwner);
         }
       } else {
-        if (!state.loaded && (this.pendingSharedRecycle || this.hasSharedExecutableChanged())) {
+        const sharedAuthPoisoned = Boolean(this.getActiveAuthFailedError(state, this.connection));
+        if (!state.loaded && (this.pendingSharedRecycle || sharedAuthPoisoned || this.hasSharedExecutableChanged())) {
           if (this.hasActiveSharedSessionWork(sessionId)) {
             this.pendingSharedRecycle = true;
+            if (sharedAuthPoisoned) this.pendingSharedAuthReset = true;
           } else {
-            await this.recycleSharedAcpServer(this.pendingSharedRecycle ? 'deferred_drain' : 'binary_changed', sessionId);
+            await this.recycleSharedAcpServer(
+              sharedAuthPoisoned
+                ? 'auth_refreshed'
+                : this.pendingSharedRecycle
+                  ? 'deferred_drain'
+                  : 'binary_changed',
+              sessionId,
+            );
           }
         }
         if (!this.connection && this.config) {
@@ -4694,7 +4748,10 @@ export class KimiSdkProvider implements TransportProvider {
       }
       const connection = this.connectionForState(state);
       if (!connection) {
-        if (!state.incognito) this.sharedSessionReadyInFlight.delete(sessionId);
+        if (!state.incognito) {
+          this.sharedSessionReadyInFlight.delete(sessionId);
+          this.scheduleDeferredSharedRecycleIfDrained();
+        }
         throw this.makeError(
           PROVIDER_ERROR_CODES.CONNECTION_LOST,
           `${this.profile.displayName} ACP connection not ready`,
@@ -4887,6 +4944,10 @@ export class KimiSdkProvider implements TransportProvider {
                   !state.incognito
                   && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
                 ) {
+                  if (!this.profile.perSessionTransport) {
+                    this.sharedAuthFailedError = normalized;
+                    this.sharedAuthFailedConnection = connection;
+                  }
                   throw normalized;
                 }
                 logger.debug({ provider: this.id, sessionId, ...this.errorLogFields(err, 'err') },
@@ -5017,6 +5078,7 @@ export class KimiSdkProvider implements TransportProvider {
       } finally {
         if (!state.incognito && this.sessions.get(sessionId) === state) {
           this.sharedSessionReadyInFlight.delete(sessionId);
+          this.scheduleDeferredSharedRecycleIfDrained();
         }
         if (this.profile.perSessionTransport && !state.incognito) {
           state.lastActivityAt = Date.now();
@@ -5344,19 +5406,31 @@ export class KimiSdkProvider implements TransportProvider {
           await this.probeModelsInIsolatedTransport();
         }
       } else {
+        const epoch = this.modelCacheEpoch;
         await this.ensureSharedAcpConnected().catch(() => {});
-        if (this.connection) {
-          await this.initPromise;
+        const probeConnection = this.connection;
+        const probeInit = this.initPromise;
+        if (probeConnection && !this.isDisconnecting && epoch === this.modelCacheEpoch) {
           try {
-            const result: NewSessionResponse = await this.connection.newSession({
-              cwd: resolveDefaultAcpCwd(),
-              mcpServers: [],
-            });
-            this.cacheModelsFromSessionResponse(result);
-            // Close the probe session best-effort so it doesn't accumulate
-            const closer = this.connection.closeSession;
-            if (typeof closer === 'function') {
-              void closer.call(this.connection, { sessionId: result.sessionId }).catch(() => {});
+            await probeInit;
+            if (!this.isDisconnecting && epoch === this.modelCacheEpoch && this.connection === probeConnection) {
+              const result: NewSessionResponse = await this.runAcpRpcWithTimeout(
+                `${this.profile.displayName} ACP model probe`,
+                this.resolveSessionRpcTimeoutMs(),
+                ACP_ERROR_PHASE.NEW_SESSION,
+                () => probeConnection.newSession({
+                  cwd: resolveDefaultAcpCwd(),
+                  mcpServers: [],
+                }),
+              );
+              if (!this.isDisconnecting && epoch === this.modelCacheEpoch && this.connection === probeConnection) {
+                this.cacheModelsFromSessionResponse(result);
+              }
+              // Close the probe session strictly on the connection that created it.
+              const closer = probeConnection.closeSession;
+              if (typeof closer === 'function') {
+                void closer.call(probeConnection, { sessionId: result.sessionId }).catch(() => {});
+              }
             }
           } catch (err) {
             logger.debug({
@@ -6238,6 +6312,8 @@ export class KimiSdkProvider implements TransportProvider {
     this.child = null;
     this.connection = null;
     this.initPromise = null;
+    this.sharedAuthFailedError = null;
+    this.sharedAuthFailedConnection = null;
     this.sessionListSupported = false;
     this.systemPromptMetaAppendSupported = false;
     this.sharedSpawnedCwd = undefined;
