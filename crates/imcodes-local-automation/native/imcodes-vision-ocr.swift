@@ -2,21 +2,47 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import Vision
+#if canImport(NaturalLanguage)
+import NaturalLanguage
+#endif
+#if canImport(Translation)
+import Translation
+#endif
+#if canImport(FoundationModels)
+import FoundationModels
+#endif
 
-// Neutral general-purpose local OCR helper for macOS using Apple Vision.
+// Neutral general-purpose local OCR & on-device translation helper for macOS.
 // Reads one JSON request per line from stdin and writes one JSON response per line to stdout.
-// Request:  {"imagePath":"/abs/file.png","roi":[0.0,0.85,1.0,0.15],"fast":true,"languages":["zh-Hans","en-US"]}
-//       or  {"imageBase64":"...","roi":[0.0,0.0,1.0,1.0],"fast":false}
-// Response: {"ok":true,"hits":[{"text":"...","confidence":0.99,"bbox":[x,y,w,h]}],"width":100,"height":100}
-//       or  {"ok":false,"error":"..."}
-// BBox coordinates are normalized to the full image with top-left origin [x, y, w, h] in 0..1.
+//
+// Backward-compatible default OCR protocol (when `action` is omitted or "ocr"):
+//   Request:  {"imagePath":"/abs/file.png","roi":[0.0,0.85,1.0,0.15],"fast":true,"languages":["zh-Hans","en-US"]}
+//         or  {"imageBase64":"...","roi":[0.0,0.0,1.0,1.0],"fast":false}
+//   Response: {"ok":true,"hits":[{"text":"...","confidence":0.99,"bbox":[x,y,w,h]}],"width":100,"height":100}
+//         or  {"ok":false,"error":"..."}
+//   BBox coordinates are normalized to the full image with top-left origin [x, y, w, h] in 0..1.
+//
+// Optional extended actions:
+//   - {"action":"capabilities"}
+//     -> {"ok":true,"ocrAvailable":true,"ocrEngine":"apple_vision","translateAvailable":bool,"availableEngines":[...],"translateEngine":"..."}
+//   - {"action":"translate","text":"...","targetLang":"zh-Hans","sourceLang":"en","preferredEngine":"apple_translation"}
+//     -> {"ok":true,"translatedText":"...","sourceLang":"...","targetLang":"...","engine":"..."}
+//
+// Build with weak linking so older macOS versions still launch cleanly:
+//   swiftc -O imcodes-vision-ocr.swift -o imcodes-vision-ocr \
+//     -Xlinker -weak_framework -Xlinker Translation -Xlinker -weak_framework -Xlinker FoundationModels
 
-struct OcrRequest: Decodable {
+struct WorkerRequest: Decodable {
+    let action: String?
     let imagePath: String?
     let imageBase64: String?
     let roi: [Double]?
     let fast: Bool?
     let languages: [String]?
+    let text: String?
+    let sourceLang: String?
+    let targetLang: String?
+    let preferredEngine: String?
 }
 
 struct OcrHit: Encodable {
@@ -33,7 +59,25 @@ struct OcrResponse: Encodable {
     let error: String?
 }
 
-func loadCGImage(from request: OcrRequest) -> CGImage? {
+struct CapabilitiesResponse: Encodable {
+    let ok: Bool
+    let ocrAvailable: Bool
+    let ocrEngine: String
+    let translateAvailable: Bool
+    let translateEngine: String?
+    let availableEngines: [String]
+}
+
+struct TranslateResponse: Encodable {
+    let ok: Bool
+    let translatedText: String?
+    let sourceLang: String?
+    let targetLang: String?
+    let engine: String?
+    let error: String?
+}
+
+func loadCGImage(from request: WorkerRequest) -> CGImage? {
     let data: Data?
     if let b64 = request.imageBase64, !b64.isEmpty {
         data = Data(base64Encoded: b64)
@@ -54,7 +98,7 @@ func clamp01(_ value: Double) -> Double {
     return min(max(value, 0.0), 1.0)
 }
 
-func recognize(request: OcrRequest) -> OcrResponse {
+func recognize(request: WorkerRequest) -> OcrResponse {
     guard let fullImage = loadCGImage(from: request) else {
         return OcrResponse(ok: false, hits: nil, width: nil, height: nil, error: "failed_to_load_image")
     }
@@ -122,6 +166,171 @@ func recognize(request: OcrRequest) -> OcrResponse {
     return OcrResponse(ok: true, hits: hits, width: imgW, height: imgH, error: nil)
 }
 
+func detectSourceLanguageIdentifier(_ text: String, explicit: String?) -> String? {
+    if let exp = explicit?.trimmingCharacters(in: .whitespacesAndNewlines), !exp.isEmpty, exp.lowercased() != "auto" {
+        return exp
+    }
+    #if canImport(NaturalLanguage)
+    let recognizer = NLLanguageRecognizer()
+    recognizer.processString(text)
+    if let dominant = recognizer.dominantLanguage {
+        return dominant.rawValue
+    }
+    #endif
+    return nil
+}
+
+final class AsyncResultBox<T>: @unchecked Sendable {
+    var value: T?
+}
+
+func runAsyncSync<T>(_ work: @escaping @Sendable () async -> T) -> T {
+    let box = AsyncResultBox<T>()
+    let sem = DispatchSemaphore(value: 0)
+    Task {
+        box.value = await work()
+        sem.signal()
+    }
+    sem.wait()
+    return box.value!
+}
+
+func isAppleTranslationRuntimeAvailable() -> Bool {
+    #if canImport(Translation)
+    if #available(macOS 26.0, *) {
+        return true
+    }
+    #endif
+    return false
+}
+
+func isFoundationModelsAvailable() -> Bool {
+    #if canImport(FoundationModels)
+    if #available(macOS 26.0, *) {
+        return SystemLanguageModel.default.availability == .available
+    }
+    #endif
+    return false
+}
+
+func probeCapabilities() -> CapabilitiesResponse {
+    var engines: [String] = []
+    if isAppleTranslationRuntimeAvailable() {
+        engines.append("apple_translation")
+    }
+    if isFoundationModelsAvailable() {
+        engines.append("apple_foundation_models")
+    }
+    return CapabilitiesResponse(
+        ok: true,
+        ocrAvailable: true,
+        ocrEngine: "apple_vision",
+        translateAvailable: !engines.isEmpty,
+        translateEngine: engines.first,
+        availableEngines: engines
+    )
+}
+
+func tryAppleTranslation(text: String, sourceLang: String?, targetLang: String) -> TranslateResponse? {
+    #if canImport(Translation)
+    if #available(macOS 26.0, *) {
+        let detected = sourceLang ?? detectSourceLanguageIdentifier(text, explicit: nil)
+        guard let srcId = detected else {
+            return TranslateResponse(ok: false, translatedText: nil, sourceLang: nil, targetLang: targetLang, engine: "apple_translation", error: "source_language_undetected")
+        }
+        let source = Locale.Language(identifier: srcId)
+        let target = Locale.Language(identifier: targetLang)
+        let resp: TranslateResponse = runAsyncSync {
+            let availability = LanguageAvailability()
+            let status = await availability.status(from: source, to: target)
+            guard status == .installed else {
+                return TranslateResponse(ok: false, translatedText: nil, sourceLang: srcId, targetLang: targetLang, engine: "apple_translation", error: "translation_language_pack_not_installed")
+            }
+            do {
+                let session = TranslationSession(installedSource: source, target: target)
+                let result = try await session.translate(text)
+                return TranslateResponse(ok: true, translatedText: result.targetText, sourceLang: srcId, targetLang: targetLang, engine: "apple_translation", error: nil)
+            } catch {
+                return TranslateResponse(ok: false, translatedText: nil, sourceLang: srcId, targetLang: targetLang, engine: "apple_translation", error: "apple_translation_failed: \(error.localizedDescription)")
+            }
+        }
+        return resp
+    }
+    #endif
+    return nil
+}
+
+func tryFoundationModelsTranslate(text: String, sourceLang: String?, targetLang: String) -> TranslateResponse? {
+    #if canImport(FoundationModels)
+    if #available(macOS 26.0, *) {
+        guard SystemLanguageModel.default.availability == .available else {
+            return nil
+        }
+        let src = sourceLang ?? detectSourceLanguageIdentifier(text, explicit: nil)
+        let prompt = "Translate the following text into \(targetLang). Output ONLY the translated text without explanations, quotes, or extra commentary:\n\n\(text)"
+        let resp: TranslateResponse = runAsyncSync {
+            do {
+                let session = LanguageModelSession()
+                let output = try await session.respond(to: prompt)
+                let translated = output.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if translated.isEmpty {
+                    return TranslateResponse(ok: false, translatedText: nil, sourceLang: src, targetLang: targetLang, engine: "apple_foundation_models", error: "empty_translation")
+                }
+                return TranslateResponse(ok: true, translatedText: translated, sourceLang: src, targetLang: targetLang, engine: "apple_foundation_models", error: nil)
+            } catch {
+                return TranslateResponse(ok: false, translatedText: nil, sourceLang: src, targetLang: targetLang, engine: "apple_foundation_models", error: "foundation_models_failed: \(error.localizedDescription)")
+            }
+        }
+        return resp
+    }
+    #endif
+    return nil
+}
+
+func translate(request: WorkerRequest) -> TranslateResponse {
+    let text = (request.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let targetLang = (request.targetLang ?? "zh-Hans").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else {
+        return TranslateResponse(ok: false, translatedText: nil, sourceLang: nil, targetLang: targetLang, engine: nil, error: "empty_text")
+    }
+    guard !targetLang.isEmpty else {
+        return TranslateResponse(ok: false, translatedText: nil, sourceLang: nil, targetLang: targetLang, engine: nil, error: "missing_target_lang")
+    }
+
+    let sourceLang = detectSourceLanguageIdentifier(text, explicit: request.sourceLang)
+    let preferred = request.preferredEngine?.trimmingCharacters(in: .whitespacesAndNewlines)
+    var lastErr: TranslateResponse?
+
+    if preferred == "apple_foundation_models" {
+        if let fm = tryFoundationModelsTranslate(text: text, sourceLang: sourceLang, targetLang: targetLang), fm.ok {
+            return fm
+        } else {
+            lastErr = TranslateResponse(ok: false, translatedText: nil, sourceLang: sourceLang, targetLang: targetLang, engine: "apple_foundation_models", error: "foundation_models_unavailable")
+        }
+        if let tr = tryAppleTranslation(text: text, sourceLang: sourceLang, targetLang: targetLang) {
+            return tr
+        }
+        return lastErr!
+    }
+
+    if let tr = tryAppleTranslation(text: text, sourceLang: sourceLang, targetLang: targetLang) {
+        if tr.ok { return tr }
+        lastErr = tr
+    }
+    if let fm = tryFoundationModelsTranslate(text: text, sourceLang: sourceLang, targetLang: targetLang) {
+        if fm.ok { return fm }
+        lastErr = fm
+    }
+    return lastErr ?? TranslateResponse(ok: false, translatedText: nil, sourceLang: sourceLang, targetLang: targetLang, engine: nil, error: "no_macos_translation_engine")
+}
+
+func writeJsonLine<T: Encodable>(_ value: T, encoder: JSONEncoder) {
+    if let out = try? encoder.encode(value), let str = String(data: out, encoding: .utf8) {
+        print(str)
+        fflush(stdout)
+    }
+}
+
 let decoder = JSONDecoder()
 let encoder = JSONEncoder()
 
@@ -129,17 +338,17 @@ while let line = readLine(strippingNewline: true) {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { continue }
     guard let data = trimmed.data(using: .utf8),
-          let req = try? decoder.decode(OcrRequest.self, from: data) else {
-        let errResp = OcrResponse(ok: false, hits: nil, width: nil, height: nil, error: "invalid_request_json")
-        if let out = try? encoder.encode(errResp), let str = String(data: out, encoding: .utf8) {
-            print(str)
-            fflush(stdout)
-        }
+          let req = try? decoder.decode(WorkerRequest.self, from: data) else {
+        writeJsonLine(OcrResponse(ok: false, hits: nil, width: nil, height: nil, error: "invalid_request_json"), encoder: encoder)
         continue
     }
-    let resp = recognize(request: req)
-    if let out = try? encoder.encode(resp), let str = String(data: out, encoding: .utf8) {
-        print(str)
-        fflush(stdout)
+    let action = (req.action ?? "ocr").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch action {
+    case "capabilities":
+        writeJsonLine(probeCapabilities(), encoder: encoder)
+    case "translate":
+        writeJsonLine(translate(request: req), encoder: encoder)
+    default:
+        writeJsonLine(recognize(request: req), encoder: encoder)
     }
 }

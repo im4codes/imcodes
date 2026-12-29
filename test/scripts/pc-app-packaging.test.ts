@@ -1797,6 +1797,10 @@ exit 0
       buildOrder.push('injectLocalAutomation');
       return '';
     });
+    const injectScreenCapSpy = vi.fn(() => {
+      buildOrder.push('injectScreenCapture');
+      return '';
+    });
 
     await runBuildPcApp(
       {
@@ -1830,6 +1834,7 @@ exit 0
         writeBuildConfigFn: writeConfigSpy,
         injectPreloadGlobalVoiceChannelsFn: injectPreloadSpy,
         injectPreloadLocalAutomationChannelsFn: injectLocalAutoSpy,
+        injectPreloadScreenCaptureChannelsFn: injectScreenCapSpy,
         ensureBuiltNodeExeFn: () => macExe,
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
@@ -1868,7 +1873,12 @@ exit 0
       preloadJsPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/preload\.cjs$/),
       jsonPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/shared-local-automation\.json$/),
     });
-    expect(buildOrder).toEqual(['writeBuildConfig', 'tsc', 'injectPreload', 'injectLocalAutomation']);
+    expect(injectScreenCapSpy).toHaveBeenCalledTimes(1);
+    expect(injectScreenCapSpy).toHaveBeenCalledWith({
+      preloadJsPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/preload\.cjs$/),
+      jsonPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/shared-pc-screen-capture\.json$/),
+    });
+    expect(buildOrder).toEqual(['writeBuildConfig', 'tsc', 'injectPreload', 'injectLocalAutomation', 'injectScreenCapture']);
 
     // Optional local automation and vision OCR binaries are only included when explicitly enabled/staged.
     const cfgWithoutOpt = createPcAppElectronBuilderConfig({

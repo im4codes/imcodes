@@ -31,6 +31,11 @@ import {
   type PcAppLocalAutomationController,
   type PcAppLocalAutomationControllerDeps,
 } from './local-automation-ipc.js';
+import {
+  createPcAppScreenCaptureController,
+  type ScreenCaptureController,
+  type ScreenCaptureControllerDeps,
+} from './screen-capture.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from './shared-local-automation.js';
 import { createPcAppMicTestController } from './mic-test.js';
 import {
@@ -401,6 +406,7 @@ export interface PcAppShellDeps {
       'resourcesPath' | 'helperBinaryPath' | 'ocrBinaryPath' | 'edgeBinaryPath' | 'localPanelBaseUrl' | 'fetchImpl' | 'spawnImpl' | 'runElevatedGrant' | 'isRoot' | 'autoStart'
     >
   >;
+  screenCaptureDeps?: Partial<ScreenCaptureControllerDeps>;
   webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
   getTotalMemoryBytes?: () => number;
@@ -418,6 +424,7 @@ export interface PcAppShellInstance {
   tcpTunnel: PcAppTcpTunnelController;
   localNode: PcAppLocalNodeController;
   localAutomation: PcAppLocalAutomationController;
+  screenCapture: ScreenCaptureController;
   relayBridge: PcAppRelayBridge;
   webBundle: PcAppWebBundleController;
   getLocale: () => PcAppLocale;
@@ -461,6 +468,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   let mainWindow: ShellWindowLike | null = null;
   const controller = new TrustedOriginController(store, () => mainWindow);
   let localNodeControllerRef: PcAppLocalNodeController | null = null;
+  let screenCaptureControllerRef: ScreenCaptureController | null = null;
   let deepLinkControllerRef: PcAppDeepLinkController | null = null;
   let relayBridgeRef: PcAppRelayBridge | null = null;
   let activePrimaryAccountUserId: string | null = null;
@@ -1085,6 +1093,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onOpenDocs: () => void openExternalSafely(DOCS_HELP_URL),
       onOpenSettings: deps.onOpenSettings ?? handleOpenSettings,
       onOpenLocalAutomation: handleOpenLocalAutomation,
+      onStartScreenshot: () => void screenCaptureControllerRef?.startScreenshot(),
+      onStartRecording: () => void screenCaptureControllerRef?.startRecording(),
       onCheckForUpdates: deps.onCheckForUpdates,
       settingsEnabled: Boolean(controller.currentTrustedOrigin()),
     });
@@ -1322,6 +1332,21 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     autoStart: true,
     ...(deps.localAutomationDeps ?? {}),
   });
+  const screenCaptureController = createPcAppScreenCaptureController({
+    platform: deps.platform,
+    userDataDir: deps.userDataDir,
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    resourcesPath: deps.voiceDeps?.resourcesPath ?? deps.bindDeps?.resourcesPath ?? null,
+    sendToRenderer: (channel, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
+        mainWindow.webContents.send?.(channel, payload);
+      }
+    },
+    openExternalUrl: (url) => openExternalSafely(url),
+    focusMainWindow: async () => { await focusWindow(); },
+    ...(deps.screenCaptureDeps ?? {}),
+  });
+  screenCaptureControllerRef = screenCaptureController;
   const deepLinkController = createPcAppDeepLinkController({
     isTrustedSender: isTrustedMainWindowTopFrameSender,
     getTrustedOrigins: () => store.trustedOrigins(),
@@ -1619,6 +1644,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
     localAutomationController.registerIpc(deps.ipcMain);
+    screenCaptureController.registerIpc(deps.ipcMain);
     relayBridge.registerIpc(deps.ipcMain);
     webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
     deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
@@ -2385,6 +2411,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         tcpTunnelController.unregisterIpc(deps.ipcMain);
         localNodeController.unregisterIpc(deps.ipcMain);
         localAutomationController.unregisterIpc(deps.ipcMain);
+        screenCaptureController.unregisterIpc(deps.ipcMain);
         relayBridge.unregisterIpc(deps.ipcMain);
         webBundle.unregisterIpc(deps.ipcMain);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
@@ -2398,6 +2425,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       resetMenuShortcutSuppression();
       localAutomationController.stop();
+      screenCaptureController.dispose();
       bind.dispose();
       trustedWindowWebContents.clear();
     })();
@@ -2416,6 +2444,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     tcpTunnel: tcpTunnelController,
     localNode: localNodeController,
     localAutomation: localAutomationController,
+    screenCapture: screenCaptureController,
     relayBridge,
     webBundle,
     getLocale: () => activeLocale,

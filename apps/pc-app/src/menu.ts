@@ -59,6 +59,8 @@ export interface AppMenuOptions {
   onOpenDocs: () => void;
   onOpenSettings?: () => void;
   onOpenLocalAutomation?: () => void;
+  onStartScreenshot?: () => void;
+  onStartRecording?: () => void;
   onCheckForUpdates?: () => void;
   settingsEnabled?: boolean;
 }
@@ -102,6 +104,8 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
     onOpenDocs,
     onOpenSettings,
     onOpenLocalAutomation,
+    onStartScreenshot,
+    onStartRecording,
     onCheckForUpdates,
     settingsEnabled,
   } = options;
@@ -186,12 +190,24 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
         click: () => onRebindLocalNode?.(),
       },
       ...(platform !== 'darwin'
-        ? [{
-            id: 'server:local-automation',
-            label: t('menu.app.localAutomation'),
-            enabled: settingsEnabled ?? Boolean(activeOrigin),
-            click: () => onOpenLocalAutomation?.(),
-          } satisfies MenuItemOptionsLike]
+        ? [
+            {
+              id: 'server:screenshot',
+              label: t('menu.app.screenshot'),
+              click: () => onStartScreenshot?.(),
+            } satisfies MenuItemOptionsLike,
+            {
+              id: 'server:record-screen',
+              label: t('menu.app.recordScreen'),
+              click: () => onStartRecording?.(),
+            } satisfies MenuItemOptionsLike,
+            {
+              id: 'server:local-automation',
+              label: t('menu.app.localAutomation'),
+              enabled: settingsEnabled ?? Boolean(activeOrigin),
+              click: () => onOpenLocalAutomation?.(),
+            } satisfies MenuItemOptionsLike,
+          ]
         : []),
       {
         id: 'server:clear-session',
@@ -227,6 +243,16 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
           label: t('menu.app.localAutomation'),
           enabled: settingsEnabled ?? Boolean(activeOrigin),
           click: () => onOpenLocalAutomation?.(),
+        },
+        {
+          id: 'app:screenshot',
+          label: t('menu.app.screenshot'),
+          click: () => onStartScreenshot?.(),
+        },
+        {
+          id: 'app:record-screen',
+          label: t('menu.app.recordScreen'),
+          click: () => onStartRecording?.(),
         },
         { type: 'separator' },
         { role: 'services', label: t('menu.app.services') },

@@ -6,7 +6,10 @@ import {
   autoUpdater as nativeAutoUpdater,
   BrowserWindow,
   clipboard,
+  ClipboardItem,
+  desktopCapturer,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -35,10 +38,8 @@ import {
 } from './deep-link.js';
 import { createPcAppGlobalVoice, type PcAppGlobalVoiceController } from './global-voice.js';
 import { tPcApp } from './i18n.js';
-import {
-  createPcAppMacosMenuBarTicker,
-  type PcAppMacosMenuBarTickerController,
-} from './macos-menu-bar-ticker.js';
+import { createPcAppMacosMenuBarTicker, type PcAppMacosMenuBarTickerController } from './macos-menu-bar-ticker.js';
+import { createElectronCaptureOverlayController } from './screen-capture-overlay.js';
 import {
   createPcAppMemoryPressureMonitor,
   type MemoryPressureWindowLike,
@@ -359,6 +360,43 @@ export async function startPcApp(): Promise<void> {
     bindDeps: {
       resourcesPath: process.resourcesPath,
     },
+    screenCaptureDeps: {
+      globalShortcut,
+      getScreenPermissionStatus: () => {
+        if (process.platform !== 'darwin') return 'granted';
+        try {
+          const st = systemPreferences.getMediaAccessStatus('screen');
+          if (st === 'granted' || st === 'denied' || st === 'restricted' || st === 'not-determined') return st;
+          return 'unknown';
+        } catch {
+          return 'unknown';
+        }
+      },
+      openExternalUrl: (url) => shell.openExternal(url),
+      copyTextToClipboard: (text) => { void clipboard.writeText(text); },
+      copyPngBufferToClipboard: (buf) => {
+        const img = nativeImage.createFromBuffer(buf);
+        if (!img.isEmpty()) {
+          void clipboard.write([
+            new ClipboardItem({ 'image/png': new Blob([new Uint8Array(buf)], { type: 'image/png' }) }),
+          ]);
+        }
+      },
+      showNotification: (title, body) => {
+        if (Notification.isSupported()) {
+          new Notification({ title, body }).show();
+        }
+      },
+      overlayFactory: (host) =>
+        createElectronCaptureOverlayController(host, {
+          BrowserWindow,
+          desktopCapturer,
+          screen,
+          ipcMain,
+          dialog,
+          preloadPath: join(dirname(fileURLToPath(import.meta.url)), 'capture-overlay-preload.cjs'),
+        }),
+    },
   });
 
   shellInstance = pcShell;
@@ -549,6 +587,7 @@ export async function startPcApp(): Promise<void> {
 
   pcShell.rebuildMenu();
   globalVoice.start();
+  pcShell.screenCapture.start();
   statusTicker?.setLocale(pcShell.getLocale());
   statusTicker?.start();
 

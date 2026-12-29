@@ -57,6 +57,7 @@ import {
 import {
   injectPreloadGlobalVoiceChannels,
   injectPreloadLocalAutomationChannels,
+  injectPreloadScreenCaptureChannels,
   writeLocaleServersIni,
   writePcAppBuildConfig,
   writeWindowsEdgeInstallPs1,
@@ -3549,6 +3550,11 @@ export async function runBuildPcApp(opts, deps = {}) {
     injectLocalAutoFn({
       preloadJsPath: join(PC_APP_DIR, 'dist', 'src', 'preload.cjs'),
       jsonPath: join(PC_APP_DIR, 'dist', 'src', 'shared-local-automation.json'),
+    });
+    const injectScreenCapFn = deps.injectPreloadScreenCaptureChannelsFn ?? injectPreloadScreenCaptureChannels;
+    injectScreenCapFn({
+      preloadJsPath: join(PC_APP_DIR, 'dist', 'src', 'preload.cjs'),
+      jsonPath: join(PC_APP_DIR, 'dist', 'src', 'shared-pc-screen-capture.json'),
     });
   }
 
