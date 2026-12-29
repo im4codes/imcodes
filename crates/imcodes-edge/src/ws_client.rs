@@ -1354,6 +1354,7 @@ pub(crate) struct SharedRuntimeMedia {
     pub(crate) bridge: Arc<dyn RemoteDesktopBridge>,
     pub(crate) kvm_plugin: Arc<KvmPlugin>,
     pub(crate) computer_use: Arc<ComputerUseManager>,
+    pub(crate) edge_ext: Arc<dyn EdgeExtension>,
 }
 
 pub(crate) fn build_shared_runtime_media(
@@ -1364,7 +1365,7 @@ pub(crate) fn build_shared_runtime_media(
     edge_ext: Arc<dyn EdgeExtension>,
 ) -> SharedRuntimeMedia {
     let bridge: Arc<dyn RemoteDesktopBridge> =
-        Arc::new(CompositeRemoteDesktopBridge::new(bridge, edge_ext));
+        Arc::new(CompositeRemoteDesktopBridge::new(bridge, Arc::clone(&edge_ext)));
     let kvm_plugin = Arc::new(KvmPlugin::from_state_dir(Some(cfg.state_dir.clone())));
     let mut cu_mgr = ComputerUseManager::with_provisioning(cfg.state_dir.clone(), cred_shared)
         .with_remote_desktop_bridge(Arc::clone(&bridge))
@@ -1376,6 +1377,7 @@ pub(crate) fn build_shared_runtime_media(
         bridge,
         kvm_plugin,
         computer_use: Arc::new(cu_mgr),
+        edge_ext,
     }
 }
 
@@ -1392,6 +1394,7 @@ pub(crate) async fn run_ws_loop_with_shared_media(
     instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
 ) -> ConnectionExitReason {
     let bridge = Arc::clone(&shared_media.bridge);
+    let edge_ext = Arc::clone(&shared_media.edge_ext);
     run_ws_loop_with_heartbeat_and_a11y(
         cfg,
         cred_shared,
@@ -1404,7 +1407,7 @@ pub(crate) async fn run_ws_loop_with_shared_media(
         HEARTBEAT_INTERVAL_MS,
         instance_lock,
         None,
-        Arc::new(NoopEdgeExtension),
+        edge_ext,
         Some(shared_media),
     )
     .await

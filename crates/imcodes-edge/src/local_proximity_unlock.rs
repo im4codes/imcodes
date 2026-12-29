@@ -4,19 +4,28 @@ use ring::constant_time::verify_slices_are_equal;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
 pub const LOCAL_PROXIMITY_UNLOCK_FILE: &str = "local-proximity-unlock.json";
+pub const LOCAL_PROXIMITY_UNLOCK_GRANT_FILE: &str = "local-proximity-unlock-grant.json";
 pub const LOCAL_PROXIMITY_UNLOCK_CONFIG_VERSION: u32 = 1;
+pub const LOCAL_PROXIMITY_UNLOCK_GRANT_TTL_MS: u64 = 60_000;
 pub const LOCAL_PROXIMITY_UNLOCK_COOLDOWN_MS: u64 = 1_500;
 pub const LOCAL_PROXIMITY_UNLOCK_TIMEOUT_MS: u64 = 30_000;
 pub const LOCAL_PROXIMITY_UNLOCK_PROBE_TIMEOUT_MS: u64 = 5_000;
+pub const LOCAL_PROXIMITY_UNLOCK_REFRESH_INTERVAL_MS: u64 = 15_000;
 const MAX_CONFIG_BYTES: u64 = 4096;
+
+pub type RemoteControlActiveProbe =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +45,13 @@ pub struct LocalProximityUnlockEnableResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct LocalProximityUnlockGrantResult {
+    pub grant: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalProximityUnlockTriggerResult {
     pub status: String,
 }
@@ -47,6 +63,14 @@ struct PersistedProximityUnlockConfig {
     enabled: bool,
     token_hash_sha256: String,
     updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedEnableGrant {
+    version: u32,
+    grant_hash_sha256: String,
+    expires_at_ms: u64,
 }
 
 pub fn is_platform_supported() -> bool {
@@ -65,6 +89,8 @@ pub fn sanitize_proximity_unlock_error(err: &str) -> &'static str {
         "remote_control_locked"
     } else if trimmed == "proximity_unlock_disabled" {
         "proximity_unlock_disabled"
+    } else if trimmed == "proximity_authorization_required" {
+        "proximity_authorization_required"
     } else if trimmed == "invalid_proximity_token" {
         "invalid_proximity_token"
     } else if trimmed == "proximity_unlock_cooldown" {
@@ -104,7 +130,9 @@ pub fn proximity_unlock_error_http_status(code: &str) -> u16 {
         | "screen_locked"
         | "proximity_config_untrusted"
         | "proximity_config_corrupt" => 409,
-        "proximity_unlock_disabled" | "invalid_proximity_token" => 403,
+        "proximity_unlock_disabled"
+        | "proximity_authorization_required"
+        | "invalid_proximity_token" => 403,
         "proximity_unlock_cooldown" | "unlock_locked_out" => 429,
         "auto_unlock_not_configured"
         | "auto_unlock_session_inactive"
@@ -115,25 +143,72 @@ pub fn proximity_unlock_error_http_status(code: &str) -> u16 {
     }
 }
 
+/// Mint a single-use, short-lived authorization grant allowing the desktop user's
+/// trusted elevated/owner settings action to enable or rotate proximity unlock.
+pub fn mint_enable_grant(state_dir: &Path) -> Result<LocalProximityUnlockGrantResult, String> {
+    if !is_platform_supported() {
+        return Err("unsupported_platform".to_string());
+    }
+    mint_enable_grant_unchecked_platform(state_dir, LOCAL_PROXIMITY_UNLOCK_GRANT_TTL_MS)
+}
+
+fn mint_enable_grant_unchecked_platform(
+    state_dir: &Path,
+    ttl_ms: u64,
+) -> Result<LocalProximityUnlockGrantResult, String> {
+    let grant = generate_bearer_token()?;
+    let expires_at_ms = now_unix_ms().saturating_add(ttl_ms);
+    let record = PersistedEnableGrant {
+        version: LOCAL_PROXIMITY_UNLOCK_CONFIG_VERSION,
+        grant_hash_sha256: hex::encode(sha256_bytes(&grant)),
+        expires_at_ms,
+    };
+    write_grant_atomic(state_dir, &record)?;
+    Ok(LocalProximityUnlockGrantResult {
+        grant,
+        expires_at_ms,
+    })
+}
+
 pub struct LocalProximityUnlockService {
     state_dir: PathBuf,
     computer_use: Arc<ComputerUseManager>,
-    cooldown: Mutex<Option<Instant>>,
+    config_mutex: Arc<Mutex<()>>,
+    cooldown: Arc<Mutex<Option<Instant>>>,
     cooldown_duration: Duration,
+    generation: Arc<AtomicU64>,
+    revocation_tx: watch::Sender<u64>,
+    cached_auto_unlock_configured: Arc<AtomicBool>,
+    refresh_in_flight: Arc<AtomicBool>,
+    last_refresh_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    remote_control_probe: Option<RemoteControlActiveProbe>,
     #[cfg(test)]
     support_override: Option<bool>,
 }
 
 impl LocalProximityUnlockService {
     pub fn new(state_dir: PathBuf, computer_use: Arc<ComputerUseManager>) -> Self {
+        let (revocation_tx, _rx) = watch::channel(0u64);
         Self {
             state_dir,
             computer_use,
-            cooldown: Mutex::new(None),
+            config_mutex: Arc::new(Mutex::new(())),
+            cooldown: Arc::new(Mutex::new(None)),
             cooldown_duration: Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_COOLDOWN_MS),
+            generation: Arc::new(AtomicU64::new(0)),
+            revocation_tx,
+            cached_auto_unlock_configured: Arc::new(AtomicBool::new(false)),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            last_refresh_at: Arc::new(std::sync::Mutex::new(None)),
+            remote_control_probe: None,
             #[cfg(test)]
             support_override: None,
         }
+    }
+
+    pub fn with_remote_control_probe(mut self, probe: RemoteControlActiveProbe) -> Self {
+        self.remote_control_probe = Some(probe);
+        self
     }
 
     #[cfg(test)]
@@ -148,12 +223,95 @@ impl LocalProximityUnlockService {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn mint_test_enable_grant(&self, ttl_ms: u64) -> Result<LocalProximityUnlockGrantResult, String> {
+        mint_enable_grant_unchecked_platform(&self.state_dir, ttl_ms)
+    }
+
     fn is_supported(&self) -> bool {
         #[cfg(test)]
         if let Some(supported) = self.support_override {
             return supported;
         }
         is_platform_supported()
+    }
+
+    async fn is_remote_control_active(&self) -> bool {
+        match &self.remote_control_probe {
+            Some(probe) => probe().await,
+            None => false,
+        }
+    }
+
+    fn notify_revocation(&self) {
+        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.revocation_tx.send(next);
+    }
+
+    /// Non-blocking snapshot safe for frequent `GET /api/state` polling.
+    /// Never waits on `ComputerUseManager::unlock_mutex` or external unlock workers;
+    /// triggers a single-flight, rate-limited background refresh when stale.
+    pub fn snapshot(&self) -> LocalProximityUnlockState {
+        if !self.is_supported() {
+            return LocalProximityUnlockState {
+                supported: false,
+                enabled: false,
+                auto_unlock_configured: false,
+            };
+        }
+        let enabled = matches!(read_config(&self.state_dir), Ok(Some(cfg)) if cfg.enabled);
+        self.spawn_background_refresh_if_stale();
+        LocalProximityUnlockState {
+            supported: true,
+            enabled,
+            auto_unlock_configured: self.cached_auto_unlock_configured.load(Ordering::Acquire),
+        }
+    }
+
+    fn spawn_background_refresh_if_stale(&self) {
+        let min_interval = Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_REFRESH_INTERVAL_MS);
+        let now = Instant::now();
+        {
+            let Ok(guard) = self.last_refresh_at.lock() else {
+                return;
+            };
+            if let Some(prev) = *guard {
+                if now.saturating_duration_since(prev) < min_interval {
+                    return;
+                }
+            }
+        }
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.last_refresh_at.lock() {
+            *guard = Some(now);
+        }
+        let computer_use = Arc::clone(&self.computer_use);
+        let cached = Arc::clone(&self.cached_auto_unlock_configured);
+        let in_flight = Arc::clone(&self.refresh_in_flight);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = ResetFlag(in_flight);
+                let deadline =
+                    Instant::now() + Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_PROBE_TIMEOUT_MS);
+                if let Ok(configured) = computer_use.probe_auto_unlock_configured(deadline).await {
+                    cached.store(configured, Ordering::Release);
+                }
+            });
+        } else {
+            self.refresh_in_flight.store(false, Ordering::Release);
+        }
     }
 
     pub async fn state(&self) -> LocalProximityUnlockState {
@@ -167,26 +325,45 @@ impl LocalProximityUnlockService {
         let enabled = matches!(read_config(&self.state_dir), Ok(Some(cfg)) if cfg.enabled);
         let probe_deadline =
             Instant::now() + Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_PROBE_TIMEOUT_MS);
-        let auto_unlock_configured = self
+        let configured = self
             .computer_use
             .probe_auto_unlock_configured(probe_deadline)
             .await
             .unwrap_or(false);
+        self.cached_auto_unlock_configured
+            .store(configured, Ordering::Release);
+        if let Ok(mut guard) = self.last_refresh_at.lock() {
+            *guard = Some(Instant::now());
+        }
         LocalProximityUnlockState {
             supported: true,
             enabled,
-            auto_unlock_configured,
+            auto_unlock_configured: configured,
         }
     }
 
     pub async fn set_enabled(
         &self,
         enabled: bool,
+        authorization_grant: Option<&str>,
     ) -> Result<LocalProximityUnlockEnableResult, String> {
         if !self.is_supported() {
             return Err("unsupported_platform".to_string());
         }
+        if self.is_remote_control_active().await {
+            return Err("remote_control_locked".to_string());
+        }
+
+        // Strict read-before-write validation on BOTH enable and disable paths so
+        // corrupt or untrusted-permission configs are never overwritten.
+        let _ = read_config(&self.state_dir)?;
+
         if !enabled {
+            let _cfg_guard = self.config_mutex.lock().await;
+            if self.is_remote_control_active().await {
+                return Err("remote_control_locked".to_string());
+            }
+            let _ = read_config(&self.state_dir)?;
             let cfg = PersistedProximityUnlockConfig {
                 version: LOCAL_PROXIMITY_UNLOCK_CONFIG_VERSION,
                 enabled: false,
@@ -194,14 +371,17 @@ impl LocalProximityUnlockService {
                 updated_at_ms: now_unix_ms(),
             };
             write_config_atomic(&self.state_dir, &cfg)?;
+            self.notify_revocation();
             return Ok(LocalProximityUnlockEnableResult {
                 enabled: false,
                 token: None,
             });
         }
 
-        // Fail closed before mutating config if the state file/dir is symlinked or untrusted.
-        ensure_target_writable_not_symlink(&self.state_dir)?;
+        // Issuing or rotating a proximity unlock bearer token requires a single-use,
+        // short-lived authorization grant created by the desktop user's trusted setup flow.
+        let expected_gen = self.generation.load(Ordering::Acquire);
+        verify_enable_grant(&self.state_dir, authorization_grant)?;
 
         let probe_deadline =
             Instant::now() + Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_PROBE_TIMEOUT_MS);
@@ -210,6 +390,20 @@ impl LocalProximityUnlockService {
             Ok(true) => return Err("screen_locked".to_string()),
             Err(err) => return Err(sanitize_proximity_unlock_error(&err).to_string()),
         }
+
+        // Serialize commit phase so concurrent disable/enable cannot interleave or resurrect
+        // a disabled config, and re-check live remote control, generation & config integrity.
+        let _cfg_guard = self.config_mutex.lock().await;
+        if self.is_remote_control_active().await {
+            return Err("remote_control_locked".to_string());
+        }
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return Err("authority_revoked".to_string());
+        }
+        let _ = read_config(&self.state_dir)?;
+
+        // Consume the single-use grant right before persisting the new token hash.
+        verify_and_consume_enable_grant(&self.state_dir, authorization_grant)?;
 
         let token = generate_bearer_token()?;
         let token_hash_sha256 = hex::encode(sha256_bytes(&token));
@@ -220,6 +414,7 @@ impl LocalProximityUnlockService {
             updated_at_ms: now_unix_ms(),
         };
         write_config_atomic(&self.state_dir, &cfg)?;
+        self.notify_revocation();
         Ok(LocalProximityUnlockEnableResult {
             enabled: true,
             token: Some(token),
@@ -233,37 +428,90 @@ impl LocalProximityUnlockService {
         if !self.is_supported() {
             return Err("unsupported_platform".to_string());
         }
-        let Some(cfg) = read_config(&self.state_dir)? else {
-            return Err("proximity_unlock_disabled".to_string());
-        };
-        if !cfg.enabled {
-            return Err("proximity_unlock_disabled".to_string());
-        }
-        let expected_hash = decode_expected_hash(&cfg.token_hash_sha256)?;
-        let raw_token = token.unwrap_or("");
-        if raw_token.is_empty() || raw_token.trim() != raw_token {
-            return Err("invalid_proximity_token".to_string());
-        }
-        let actual_hash = sha256_bytes(raw_token);
-        #[allow(deprecated)]
-        if verify_slices_are_equal(&actual_hash, &expected_hash).is_err() {
-            return Err("invalid_proximity_token".to_string());
+        if self.is_remote_control_active().await {
+            return Err("remote_control_locked".to_string());
         }
 
-        if !self.cooldown_duration.is_zero() {
-            let mut last = self.cooldown.lock().await;
-            let now = Instant::now();
-            if let Some(prev) = *last {
-                if now.saturating_duration_since(prev) < self.cooldown_duration {
-                    return Err("proximity_unlock_cooldown".to_string());
+        // Capture generation & subscribe BEFORE initial validation so any disable or
+        // rotation occurring while queued on `unlock_mutex` wakes and invalidates this call.
+        let expected_gen = self.generation.load(Ordering::Acquire);
+        let cancel_rx = self.revocation_tx.subscribe();
+        let raw_token = token.unwrap_or("").to_string();
+        verify_active_token(&self.state_dir, &raw_token)?;
+
+        let state_dir = self.state_dir.clone();
+        let generation = Arc::clone(&self.generation);
+        let cooldown = Arc::clone(&self.cooldown);
+        let cooldown_duration = self.cooldown_duration;
+        let remote_probe = self.remote_control_probe.clone();
+
+        let admit_token = raw_token.clone();
+        let admit_state_dir = state_dir.clone();
+        let admit_gen = Arc::clone(&generation);
+        let admit_remote = remote_probe.clone();
+        let admit_hook: crate::computer_use::UnlockPrePerformHook = Arc::new(move || {
+            let state_dir = admit_state_dir.clone();
+            let token = admit_token.clone();
+            let generation = Arc::clone(&admit_gen);
+            let cooldown = Arc::clone(&cooldown);
+            let remote_probe = admit_remote.clone();
+            Box::pin(async move {
+                if let Some(ref probe) = remote_probe {
+                    if probe().await {
+                        return Err("remote_control_locked");
+                    }
                 }
-            }
-            *last = Some(now);
-        }
+                if generation.load(Ordering::Acquire) != expected_gen {
+                    return Err(classify_revoked_reason(&state_dir, &token));
+                }
+                verify_active_token_static(&state_dir, &token)?;
+                if !cooldown_duration.is_zero() {
+                    let mut last = cooldown.lock().await;
+                    let now = Instant::now();
+                    if let Some(prev) = *last {
+                        if now.saturating_duration_since(prev) < cooldown_duration {
+                            return Err("proximity_unlock_cooldown");
+                        }
+                    }
+                    *last = Some(now);
+                }
+                Ok(())
+            })
+        });
+
+        let pre_perform_token = raw_token.clone();
+        let pre_perform_state_dir = state_dir.clone();
+        let pre_perform_gen = Arc::clone(&generation);
+        let pre_perform_remote = remote_probe;
+        let pre_perform_hook: crate::computer_use::UnlockPrePerformHook = Arc::new(move || {
+            let state_dir = pre_perform_state_dir.clone();
+            let token = pre_perform_token.clone();
+            let generation = Arc::clone(&pre_perform_gen);
+            let remote_probe = pre_perform_remote.clone();
+            Box::pin(async move {
+                if let Some(ref probe) = remote_probe {
+                    if probe().await {
+                        return Err("remote_control_locked");
+                    }
+                }
+                if generation.load(Ordering::Acquire) != expected_gen {
+                    return Err(classify_revoked_reason(&state_dir, &token));
+                }
+                verify_active_token_static(&state_dir, &token)?;
+                Ok(())
+            })
+        });
 
         let deadline = Instant::now() + Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_TIMEOUT_MS);
-        let (_cancel_tx, cancel_rx) = watch::channel(0u64);
-        let payload = self.computer_use.run_unlock_screen(deadline, cancel_rx).await;
+        let payload = self
+            .computer_use
+            .run_unlock_screen_with_admission(
+                deadline,
+                cancel_rx,
+                Some(admit_hook),
+                Some(pre_perform_hook),
+            )
+            .await;
         if payload.ok {
             let status = parse_unlock_success_status(&payload.content);
             Ok(LocalProximityUnlockTriggerResult {
@@ -271,9 +519,47 @@ impl LocalProximityUnlockService {
             })
         } else {
             let raw_err = payload.error.as_deref().unwrap_or("unlock_failed");
+            if raw_err == "authority_revoked" {
+                return Err(classify_revoked_reason(&self.state_dir, &raw_token).to_string());
+            }
             Err(sanitize_proximity_unlock_error(raw_err).to_string())
         }
     }
+}
+
+fn classify_revoked_reason(state_dir: &Path, raw_token: &str) -> &'static str {
+    match verify_active_token_static(state_dir, raw_token) {
+        Ok(()) => "authority_revoked",
+        Err(code) => code,
+    }
+}
+
+fn verify_active_token(state_dir: &Path, raw_token: &str) -> Result<(), String> {
+    verify_active_token_static(state_dir, raw_token).map_err(str::to_string)
+}
+
+fn verify_active_token_static(state_dir: &Path, raw_token: &str) -> Result<(), &'static str> {
+    let Some(cfg) = read_config(state_dir).map_err(sanitize_proximity_unlock_error_owned)? else {
+        return Err("proximity_unlock_disabled");
+    };
+    if !cfg.enabled {
+        return Err("proximity_unlock_disabled");
+    }
+    let expected_hash =
+        decode_expected_hash(&cfg.token_hash_sha256).map_err(|_| "proximity_config_corrupt")?;
+    if raw_token.is_empty() || raw_token.trim() != raw_token {
+        return Err("invalid_proximity_token");
+    }
+    let actual_hash = sha256_bytes(raw_token);
+    #[allow(deprecated)]
+    if verify_slices_are_equal(&actual_hash, &expected_hash).is_err() {
+        return Err("invalid_proximity_token");
+    }
+    Ok(())
+}
+
+fn sanitize_proximity_unlock_error_owned(err: String) -> &'static str {
+    sanitize_proximity_unlock_error(&err)
 }
 
 fn parse_unlock_success_status(content: &[serde_json::Value]) -> &'static str {
@@ -295,6 +581,10 @@ fn parse_unlock_success_status(content: &[serde_json::Value]) -> &'static str {
 
 fn config_path(state_dir: &Path) -> PathBuf {
     state_dir.join(LOCAL_PROXIMITY_UNLOCK_FILE)
+}
+
+fn grant_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE)
 }
 
 fn now_unix_ms() -> u64 {
@@ -352,29 +642,24 @@ fn check_file_not_symlink(path: &Path) -> Result<Option<std::fs::Metadata>, Stri
     }
 }
 
-fn ensure_target_writable_not_symlink(state_dir: &Path) -> Result<(), String> {
-    check_state_dir_not_symlink(state_dir)?;
-    let _ = check_file_not_symlink(&config_path(state_dir))?;
-    Ok(())
-}
-
-fn read_config(state_dir: &Path) -> Result<Option<PersistedProximityUnlockConfig>, String> {
-    check_state_dir_not_symlink(state_dir)?;
-    let path = config_path(state_dir);
-    let Some(meta) = check_file_not_symlink(&path)? else {
+fn read_protected_json_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let Some(meta) = check_file_not_symlink(path)? else {
         return Ok(None);
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if meta.permissions().mode() & 0o022 != 0 {
+            return Err("proximity_config_untrusted".to_string());
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
             return Err("proximity_config_untrusted".to_string());
         }
     }
     if meta.len() > MAX_CONFIG_BYTES {
         return Err("proximity_config_corrupt".to_string());
     }
-
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -383,7 +668,7 @@ fn read_config(state_dir: &Path) -> Result<Option<PersistedProximityUnlockConfig
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts
-        .open(&path)
+        .open(path)
         .map_err(|_| "proximity_config_untrusted".to_string())?;
     let mut buf = Vec::new();
     file.take(MAX_CONFIG_BYTES + 1)
@@ -392,6 +677,14 @@ fn read_config(state_dir: &Path) -> Result<Option<PersistedProximityUnlockConfig
     if buf.len() as u64 > MAX_CONFIG_BYTES {
         return Err("proximity_config_corrupt".to_string());
     }
+    Ok(Some(buf))
+}
+
+fn read_config(state_dir: &Path) -> Result<Option<PersistedProximityUnlockConfig>, String> {
+    check_state_dir_not_symlink(state_dir)?;
+    let Some(buf) = read_protected_json_bytes(&config_path(state_dir))? else {
+        return Ok(None);
+    };
     let cfg: PersistedProximityUnlockConfig =
         serde_json::from_slice(&buf).map_err(|_| "proximity_config_corrupt".to_string())?;
     if cfg.version != LOCAL_PROXIMITY_UNLOCK_CONFIG_VERSION {
@@ -403,25 +696,67 @@ fn read_config(state_dir: &Path) -> Result<Option<PersistedProximityUnlockConfig
     Ok(Some(cfg))
 }
 
-fn write_config_atomic(
+fn read_grant(state_dir: &Path) -> Result<Option<PersistedEnableGrant>, String> {
+    check_state_dir_not_symlink(state_dir)?;
+    let Some(buf) = read_protected_json_bytes(&grant_path(state_dir))? else {
+        return Ok(None);
+    };
+    let grant: PersistedEnableGrant =
+        serde_json::from_slice(&buf).map_err(|_| "proximity_authorization_required".to_string())?;
+    if grant.version != LOCAL_PROXIMITY_UNLOCK_CONFIG_VERSION {
+        return Err("proximity_authorization_required".to_string());
+    }
+    let _ = decode_expected_hash(&grant.grant_hash_sha256)
+        .map_err(|_| "proximity_authorization_required".to_string())?;
+    Ok(Some(grant))
+}
+
+fn verify_enable_grant(state_dir: &Path, provided: Option<&str>) -> Result<(), String> {
+    let raw = provided.unwrap_or("");
+    if raw.is_empty() || raw.trim() != raw {
+        return Err("proximity_authorization_required".to_string());
+    }
+    let Some(stored) = read_grant(state_dir)? else {
+        return Err("proximity_authorization_required".to_string());
+    };
+    if stored.expires_at_ms <= now_unix_ms() {
+        let _ = std::fs::remove_file(grant_path(state_dir));
+        return Err("proximity_authorization_required".to_string());
+    }
+    let expected = decode_expected_hash(&stored.grant_hash_sha256)
+        .map_err(|_| "proximity_authorization_required".to_string())?;
+    let actual = sha256_bytes(raw);
+    #[allow(deprecated)]
+    if verify_slices_are_equal(&actual, &expected).is_err() {
+        return Err("proximity_authorization_required".to_string());
+    }
+    Ok(())
+}
+
+fn verify_and_consume_enable_grant(state_dir: &Path, provided: Option<&str>) -> Result<(), String> {
+    verify_enable_grant(state_dir, provided)?;
+    let path = grant_path(state_dir);
+    let _ = check_file_not_symlink(&path)?;
+    std::fs::remove_file(&path).map_err(|_| "proximity_authorization_required".to_string())?;
+    Ok(())
+}
+
+fn write_protected_json_atomic<T: Serialize>(
     state_dir: &Path,
-    cfg: &PersistedProximityUnlockConfig,
+    filename: &str,
+    value: &T,
 ) -> Result<(), String> {
     use std::io::Write;
-    ensure_target_writable_not_symlink(state_dir)?;
+    check_state_dir_not_symlink(state_dir)?;
     if !state_dir.exists() {
         std::fs::create_dir_all(state_dir).map_err(|_| "unlock_failed".to_string())?;
     }
     check_state_dir_not_symlink(state_dir)?;
-    let path = config_path(state_dir);
+    let path = state_dir.join(filename);
     let _ = check_file_not_symlink(&path)?;
 
-    let bytes = serde_json::to_vec(cfg).map_err(|_| "unlock_failed".to_string())?;
-    let tmp_path = state_dir.join(format!(
-        ".{}.tmp.{}",
-        LOCAL_PROXIMITY_UNLOCK_FILE,
-        Uuid::new_v4().simple()
-    ));
+    let bytes = serde_json::to_vec(value).map_err(|_| "unlock_failed".to_string())?;
+    let tmp_path = state_dir.join(format!(".{}.tmp.{}", filename, Uuid::new_v4().simple()));
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -440,7 +775,6 @@ fn write_config_atomic(
     }
     drop(file);
 
-    // Re-check destination before atomic rename so a racing symlink cannot be clobbered.
     if check_file_not_symlink(&path).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
         return Err("proximity_config_untrusted".to_string());
@@ -450,4 +784,25 @@ fn write_config_atomic(
         return Err("unlock_failed".to_string());
     }
     Ok(())
+}
+
+fn write_config_atomic(
+    state_dir: &Path,
+    cfg: &PersistedProximityUnlockConfig,
+) -> Result<(), String> {
+    // Only create when absent or replace an already-validated config; never overwrite
+    // corrupt or untrusted-permission files.
+    let _ = read_config(state_dir)?;
+    write_protected_json_atomic(state_dir, LOCAL_PROXIMITY_UNLOCK_FILE, cfg)
+}
+
+fn write_grant_atomic(state_dir: &Path, grant: &PersistedEnableGrant) -> Result<(), String> {
+    check_state_dir_not_symlink(state_dir)?;
+    let _ = read_grant(state_dir).or_else(|_| {
+        // An expired/corrupt existing grant may only be replaced if it is a regular,
+        // owner-owned, non-writable file (never a symlink or world-writable file).
+        let _ = read_protected_json_bytes(&grant_path(state_dir))?;
+        Ok::<Option<PersistedEnableGrant>, String>(None)
+    })?;
+    write_protected_json_atomic(state_dir, LOCAL_PROXIMITY_UNLOCK_GRANT_FILE, grant)
 }

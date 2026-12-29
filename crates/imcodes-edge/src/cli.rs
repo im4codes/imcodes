@@ -2012,6 +2012,42 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
         }
         return;
     }
+    if args.first().map(|s| s.as_str()) == Some("proximity-unlock-grant") {
+        let mut state_dir: Option<std::path::PathBuf> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--state-dir" if i + 1 < args.len() => {
+                    state_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--json" => i += 1,
+                other => {
+                    eprintln!("imcodes-edge: unrecognized proximity-unlock-grant option: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let dir = state_dir.unwrap_or_else(crate::config::default_state_dir);
+        match crate::local_proximity_unlock::mint_enable_grant(&dir) {
+            Ok(res) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "grant": res.grant,
+                        "expiresAtMs": res.expires_at_ms
+                    })
+                );
+                return;
+            }
+            Err(err) => {
+                let safe = crate::local_proximity_unlock::sanitize_proximity_unlock_error(&err);
+                println!("{}", serde_json::json!({ "ok": false, "error": safe }));
+                std::process::exit(1);
+            }
+        }
+    }
     #[cfg(windows)]
     if args.first().map(|s| s.as_str()) == Some(remote_desktop::windows_session::CU_SESSION_PROXY_FLAG)
     {

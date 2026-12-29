@@ -233,6 +233,8 @@ pub(crate) use self::macos_helper_install::stage_macos_computer_use_helper_archi
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use self::test_hooks_and_fg::is_macos_aidesk_ocu_binary;
 
+pub(crate) use self::unlock_screen::UnlockPrePerformHook;
+
 #[cfg(test)]
 pub(crate) use self::unlock_screen::{
     TestUnlockBackend, UnlockPerformOutcome, UnlockPlatformState,

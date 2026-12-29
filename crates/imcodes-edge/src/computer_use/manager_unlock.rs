@@ -21,7 +21,18 @@ impl ComputerUseManager {
     pub(crate) async fn run_unlock_screen(
         &self,
         deadline: Instant,
+        cancel_rx: watch::Receiver<u64>,
+    ) -> ComputerUseResultPayload {
+        self.run_unlock_screen_with_admission(deadline, cancel_rx, None, None)
+            .await
+    }
+
+    pub(crate) async fn run_unlock_screen_with_admission(
+        &self,
+        deadline: Instant,
         mut cancel_rx: watch::Receiver<u64>,
+        admit: Option<UnlockPrePerformHook>,
+        pre_perform: Option<UnlockPrePerformHook>,
     ) -> ComputerUseResultPayload {
         let guard = match Self::acquire_owned_mutex_with_deadline(
             &self.unlock_mutex,
@@ -36,6 +47,15 @@ impl ComputerUseManager {
             Err((_, msg)) => return ComputerUseResultPayload::failure(msg, true),
         };
 
+        if let Some(ref admit_fn) = admit {
+            if let Err(code) = admit_fn().await {
+                return ComputerUseResultPayload::failure(code, false);
+            }
+        }
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return ComputerUseResultPayload::failure("authority_revoked", false);
+        }
+
         let Some(ref state_dir) = self.state_dir else {
             return ComputerUseResultPayload::failure("unlock_state_dir_unavailable", false);
         };
@@ -43,7 +63,15 @@ impl ComputerUseManager {
         #[cfg(test)]
         if let Some(ref mock) = self.test_unlock_backend {
             let adapter = TestUnlockBackendAdapter(Arc::clone(mock));
-            return execute_unlock_screen_flow(state_dir, &adapter, deadline, &mut cancel_rx, guard).await;
+            return execute_unlock_screen_flow_with_hook(
+                state_dir,
+                &adapter,
+                deadline,
+                &mut cancel_rx,
+                guard,
+                pre_perform,
+            )
+            .await;
         }
 
         #[cfg(target_os = "windows")]
@@ -53,7 +81,15 @@ impl ComputerUseManager {
                 Err(e) => return ComputerUseResultPayload::failure(e, false),
             };
             let backend = WindowsUnlockBackend { worker_exe };
-            return execute_unlock_screen_flow(state_dir, &backend, deadline, &mut cancel_rx, guard).await;
+            return execute_unlock_screen_flow_with_hook(
+                state_dir,
+                &backend,
+                deadline,
+                &mut cancel_rx,
+                guard,
+                pre_perform,
+            )
+            .await;
         }
 
         #[cfg(target_os = "macos")]
@@ -68,12 +104,20 @@ impl ComputerUseManager {
                 worker_exe,
                 unlock_dir,
             };
-            return execute_unlock_screen_flow(state_dir, &backend, deadline, &mut cancel_rx, guard).await;
+            return execute_unlock_screen_flow_with_hook(
+                state_dir,
+                &backend,
+                deadline,
+                &mut cancel_rx,
+                guard,
+                pre_perform,
+            )
+            .await;
         }
 
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            let _ = (state_dir, guard);
+            let _ = (state_dir, guard, pre_perform);
             ComputerUseResultPayload::failure("unsupported_platform", false)
         }
     }

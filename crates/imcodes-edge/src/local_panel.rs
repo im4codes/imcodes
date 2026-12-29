@@ -220,6 +220,10 @@ pub trait LocalPanelCallbacks: Send + Sync {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
 
+    fn has_active_control(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move { snapshot_has_active_control(&self.status().await) })
+    }
+
     fn local_proximity_unlock_state(
         &self,
     ) -> BoxFuture<'_, Option<crate::local_proximity_unlock::LocalProximityUnlockState>> {
@@ -229,6 +233,7 @@ pub trait LocalPanelCallbacks: Send + Sync {
     fn set_local_proximity_unlock(
         &self,
         _enabled: bool,
+        _authorization_grant: Option<String>,
     ) -> BoxFuture<'_, Result<crate::local_proximity_unlock::LocalProximityUnlockEnableResult, String>>
     {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
@@ -1071,11 +1076,24 @@ impl EdgeLocalPanelCallbacks {
         mut self,
         computer_use: Arc<crate::computer_use::ComputerUseManager>,
     ) -> Self {
+        let bridge = Arc::clone(&self.bridge);
+        let probe: crate::local_proximity_unlock::RemoteControlActiveProbe = Arc::new(move || {
+            let bridge = Arc::clone(&bridge);
+            Box::pin(async move {
+                let snap = bridge.local_status_snapshot().await;
+                snap.connections.iter().any(|c| c.mode == "control")
+                    || snap
+                        .local_password
+                        .as_ref()
+                        .is_some_and(|lp| lp.remote_control_locked)
+            })
+        });
         self.proximity_unlock = Some(Arc::new(
             crate::local_proximity_unlock::LocalProximityUnlockService::new(
                 self.state_dir.clone(),
                 computer_use,
-            ),
+            )
+            .with_remote_control_probe(probe),
         ));
         self
     }
@@ -1173,10 +1191,7 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                     Some(guard.to_public())
                 }
             };
-            let local_proximity_unlock = match proximity_unlock {
-                Some(svc) => Some(svc.state().await),
-                None => None,
-            };
+            let local_proximity_unlock = proximity_unlock.map(|svc| svc.snapshot());
             LocalPanelState {
                 public_node_id,
                 paused: snap.paused,
@@ -1496,21 +1511,29 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
         })
     }
 
+    fn has_active_control(&self) -> BoxFuture<'_, bool> {
+        let bridge = Arc::clone(&self.bridge);
+        Box::pin(async move {
+            let snap = bridge.local_status_snapshot().await;
+            snap.connections.iter().any(|c| c.mode == "control")
+                || snap
+                    .local_password
+                    .as_ref()
+                    .is_some_and(|lp| lp.remote_control_locked)
+        })
+    }
+
     fn local_proximity_unlock_state(
         &self,
     ) -> BoxFuture<'_, Option<crate::local_proximity_unlock::LocalProximityUnlockState>> {
         let svc = self.proximity_unlock.clone();
-        Box::pin(async move {
-            match svc {
-                Some(s) => Some(s.state().await),
-                None => None,
-            }
-        })
+        Box::pin(async move { svc.map(|s| s.snapshot()) })
     }
 
     fn set_local_proximity_unlock(
         &self,
         enabled: bool,
+        authorization_grant: Option<String>,
     ) -> BoxFuture<'_, Result<crate::local_proximity_unlock::LocalProximityUnlockEnableResult, String>>
     {
         let svc = self.proximity_unlock.clone();
@@ -1518,7 +1541,7 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             let Some(s) = svc else {
                 return Err("unsupported_in_edge_build".to_string());
             };
-            s.set_enabled(enabled).await
+            s.set_enabled(enabled, authorization_grant.as_deref()).await
         })
     }
 
@@ -2681,7 +2704,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
     }
     match action {
         "pause" => {
-            if snapshot_has_active_control(&state.callbacks.status().await) {
+            if state.callbacks.has_active_control().await {
                 reply_json(
                     &mut stream,
                     409,
@@ -2789,7 +2812,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
         }
         "local_password_set" => {
-            if snapshot_has_active_control(&state.callbacks.status().await) {
+            if state.callbacks.has_active_control().await {
                 reply_json(
                     &mut stream,
                     409,
@@ -2845,7 +2868,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
         }
         "local_password_clear" => {
-            if snapshot_has_active_control(&state.callbacks.status().await) {
+            if state.callbacks.has_active_control().await {
                 reply_json(
                     &mut stream,
                     409,
@@ -2871,7 +2894,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
         }
         "local_password_reveal" => {
-            if snapshot_has_active_control(&state.callbacks.status().await) {
+            if state.callbacks.has_active_control().await {
                 reply_json(
                     &mut stream,
                     409,
@@ -2925,7 +2948,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
         },
         "open_rebind_portal" => {
-            if snapshot_has_active_control(&state.callbacks.status().await) {
+            if state.callbacks.has_active_control().await {
                 reply_json(
                     &mut stream,
                     409,
@@ -2963,7 +2986,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
         }
         "set_local_proximity_unlock" => {
-            if snapshot_has_active_control(&state.callbacks.status().await) {
+            if state.callbacks.has_active_control().await {
                 reply_json(
                     &mut stream,
                     409,
@@ -2981,7 +3004,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 .await;
                 return;
             };
-            match state.callbacks.set_local_proximity_unlock(enabled).await {
+            let authorization_grant = obj
+                .get("authorizationGrant")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            match state
+                .callbacks
+                .set_local_proximity_unlock(enabled, authorization_grant)
+                .await
+            {
                 Ok(res) => {
                     let mut resp = json!({ "ok": true, "enabled": res.enabled });
                     if let Some(token) = res.token {
@@ -2998,7 +3029,7 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
             }
         }
         "proximity_unlock" => {
-            if snapshot_has_active_control(&state.callbacks.status().await) {
+            if state.callbacks.has_active_control().await {
                 reply_json(
                     &mut stream,
                     409,

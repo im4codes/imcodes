@@ -1243,6 +1243,12 @@ pub(super) fn handoff_unlock_reapers_to_guard(
     }
 }
 
+pub(crate) type UnlockPrePerformHook = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), &'static str>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "macos", test)),
     allow(dead_code)
@@ -1253,6 +1259,21 @@ pub(super) async fn execute_unlock_screen_flow(
     deadline: Instant,
     cancel_rx: &mut watch::Receiver<u64>,
     guard: tokio::sync::OwnedMutexGuard<()>,
+) -> ComputerUseResultPayload {
+    execute_unlock_screen_flow_with_hook(state_dir, backend, deadline, cancel_rx, guard, None).await
+}
+
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(super) async fn execute_unlock_screen_flow_with_hook(
+    state_dir: &Path,
+    backend: &dyn UnlockBackend,
+    deadline: Instant,
+    cancel_rx: &mut watch::Receiver<u64>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    pre_perform: Option<UnlockPrePerformHook>,
 ) -> ComputerUseResultPayload {
     struct UnlockFlowCleanup {
         guard: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -1330,6 +1351,11 @@ pub(super) async fn execute_unlock_screen_flow(
     }
     if backend.now_instant() >= deadline {
         return ComputerUseResultPayload::failure("unlock_timeout", true);
+    }
+    if let Some(ref hook) = pre_perform {
+        if let Err(code) = hook().await {
+            return ComputerUseResultPayload::failure(code, false);
+        }
     }
 
     let receipt = match persist_recorded_unlock_attempt(state_dir, &ledger_cfg, &prev_snap, now_ms) {
