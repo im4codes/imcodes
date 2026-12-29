@@ -190,10 +190,19 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('$2 == "124"');
     expect(nsh).toContain('ClearErrors');
     expect(nsh).toContain('!macro customCheckAppRunning');
-    expect(nsh).toContain('!include "getProcessInfo.nsh"');
+    expect(nsh).not.toContain('!insertmacro _CHECK_APP_RUNNING');
+    expect(nsh).not.toContain("StartsWith('$INSTDIR'");
+    expect(nsh).toContain('IMCODES_NSIS_APP_EXE');
     expect(nsh).toContain('IMCODES_NSIS_INSTDIR');
     expect(nsh).toContain('IMCODES_NSIS_PROFILE');
-    expect(nsh).toContain('nsis-pc-app-upgrade');
+    expect(nsh).toContain('IMCODES_NSIS_LOCK_TOKEN');
+    expect(nsh).toContain('daemon-runtime-upgrade.lock.d');
+    expect(nsh).toContain('[IO.FileMode]::CreateNew');
+    expect(nsh).toContain('LOCK_BUSY=1');
+    expect(nsh).toContain('RESTART_ELIGIBLE=1');
+    expect(nsh).toContain('Function .onInstFailed');
+    expect(nsh).toContain('Function .onGUIEnd');
+    expect(nsh).toContain('Call pcAppReleaseOwnedUpgradeLock');
     expect(nsh).toContain('StartsWith($$rtPrefix');
     expect(nsh).toContain('Equals($$seaExe');
     expect(nsh).toContain('nsExec::ExecToStack /TIMEOUT=10000');
@@ -261,7 +270,6 @@ RequestExecutionLevel user
 !macro IS_POWERSHELL_AVAILABLE
 !macroend
 !macro _CHECK_APP_RUNNING
-  \${GetProcessInfo} 0 \$pid \$1 \$2 \$3 \$4
 !macroend
 !macro _pcAppStubExecShell OUT TARGET VERB ARGS
   StrCpy \${OUT} ""

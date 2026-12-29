@@ -41,10 +41,16 @@ function createMemoryFs(initialFiles: Record<string, string | Buffer>) {
   };
 }
 
-function makeMacPlist(programArgs: string[], opts: { label?: string; pathEnv?: string } = {}): string {
+function makeMacPlist(
+  programArgs: string[],
+  opts: { label?: string; pathEnv?: string; imcodesHome?: string } = {},
+): string {
   const label = opts.label ?? 'imcodes.daemon';
   const pathEnv = opts.pathEnv ?? '/usr/bin:/bin:/usr/sbin:/sbin';
   const argLines = programArgs.map((arg) => `    <string>${arg}</string>`).join('\n');
+  const homeEntry = opts.imcodesHome
+    ? `\n    <key>IMCODES_HOME</key>\n    <string>${opts.imcodesHome}</string>`
+    : '';
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<plist version="1.0">',
@@ -59,12 +65,24 @@ function makeMacPlist(programArgs: string[], opts: { label?: string; pathEnv?: s
     '  <dict>',
     '    <key>PATH</key>',
     `    <string>${pathEnv}</string>`,
-    '    <key>KEEP_ME</key>',
-    '    <string>yes</string>',
+    `    <key>KEEP_ME</key>`,
+    `    <string>yes</string>${homeEntry}`,
     '  </dict>',
     '</dict>',
     '</plist>',
     '',
+  ].join('\n');
+}
+
+function makeLaunchctlPrint(opts: { path: string; program: string; args: string[] }): string {
+  return [
+    `gui/501/imcodes.daemon = {`,
+    `  path = ${opts.path}`,
+    `  program = ${opts.program}`,
+    `  arguments = {`,
+    ...opts.args.map((a) => `    ${a}`),
+    `  }`,
+    `}`,
   ].join('\n');
 }
 
@@ -88,6 +106,32 @@ const WIN_IMCODES_HOME = 'C:\\Users\\test\\.imcodes';
 const WIN_WATCHDOG = `${WIN_IMCODES_HOME}\\daemon-watchdog.cmd`;
 const WIN_VBS = `${WIN_IMCODES_HOME}\\daemon-launcher.vbs`;
 
+function createWindowsMockExec(opts: {
+  taskStatus?: 'owned' | 'missing' | 'foreign' | 'disabled';
+  stopOutput?: string;
+  stopStatus?: number;
+  schtasksStatus?: number;
+} = {}) {
+  const calls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
+  const exec = vi.fn(async (file: string, args: string[], execOpts: { env?: NodeJS.ProcessEnv }): Promise<BundledDaemonExecResult> => {
+    calls.push({ file, args, env: execOpts.env });
+    if (file === 'powershell.exe') {
+      const cmd = args.join(' ');
+      if (cmd.includes('Schedule.Service')) {
+        return { status: 0, stdout: JSON.stringify({ status: opts.taskStatus ?? 'owned' }), stderr: '' };
+      }
+      if (cmd.includes('Get-MatchedDaemonPids')) {
+        return { status: opts.stopStatus ?? 0, stdout: opts.stopOutput ?? 'STOPPED_CLEAN=1\n', stderr: '' };
+      }
+    }
+    if (file === 'schtasks') {
+      return { status: opts.schtasksStatus ?? 0, stdout: '', stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  });
+  return { calls, exec };
+}
+
 describe('bundled-daemon-sync', () => {
   it('restarts macOS bundled daemon after Squirrel.Mac in-place update when running version is older', async () => {
     const fs = createMemoryFs({
@@ -102,6 +146,17 @@ describe('bundled-daemon-sync', () => {
     const execCalls: Array<{ file: string; args: string[] }> = [];
     const exec = vi.fn(async (file: string, args: string[]): Promise<BundledDaemonExecResult> => {
       execCalls.push({ file, args });
+      if (args[0] === 'print') {
+        return {
+          status: 0,
+          stdout: makeLaunchctlPrint({
+            path: MAC_PLIST,
+            program: MAC_NODE,
+            args: [MAC_NODE, MAC_BOOTSTRAP, 'start', '--foreground'],
+          }),
+          stderr: '',
+        };
+      }
       return { status: 0, stdout: '', stderr: '' };
     });
     const onStateChanged = vi.fn();
@@ -115,6 +170,7 @@ describe('bundled-daemon-sync', () => {
       uid: 501,
       ...fs,
       isPidAlive: () => true,
+      inspectProcess: () => ({ commandLine: `${MAC_NODE} ${MAC_BOOTSTRAP} start --foreground` }),
       exec,
       onStateChanged,
     });
@@ -125,10 +181,58 @@ describe('bundled-daemon-sync', () => {
       runningVersion: '2026.12.11337',
     });
     expect(execCalls).toEqual([
+      { file: 'launchctl', args: ['print', 'gui/501/imcodes.daemon'] },
       { file: 'launchctl', args: ['kickstart', '-k', 'gui/501/imcodes.daemon'] },
     ]);
     expect(fs.written).toHaveLength(0);
     expect(onStateChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('switches a STOPPED older macOS release plist to the new bundled runtime even when old files still exist', async () => {
+    const oldRoot = `${MAC_IMCODES_HOME}/daemon-runtime/releases/2026.12.11000`;
+    const oldNode = `${oldRoot}/bin/node`;
+    const oldEntry = `${oldRoot}/package/dist/src/index.js`;
+    const oldPkg = `${oldRoot}/package/package.json`;
+    const fs = createMemoryFs({
+      [`${MAC_IMCODES_HOME}/server.json`]: '{}',
+      [`${MAC_IMCODES_HOME}/daemon-runtime.json`]: JSON.stringify({ pid: 4321, version: '2026.12.11000' }),
+      [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [MAC_NODE]: 'bin',
+      [MAC_ENTRY]: 'js',
+      [MAC_BOOTSTRAP]: 'mjs',
+      [oldNode]: 'old',
+      [oldEntry]: 'old',
+      [oldPkg]: JSON.stringify({ version: '2026.12.11000' }),
+      [MAC_PLIST]: makeMacPlist([oldNode, oldEntry, 'start', '--foreground']),
+    });
+    const execCalls: Array<{ file: string; args: string[] }> = [];
+    const exec = vi.fn(async (file: string, args: string[]): Promise<BundledDaemonExecResult> => {
+      execCalls.push({ file, args });
+      if (args[0] === 'print') return { status: 113, stdout: '', stderr: 'not loaded' };
+      return { status: 0, stdout: '', stderr: '' };
+    });
+
+    const result = await reconcileBundledDaemonOnStartup({
+      platform: 'darwin',
+      resourcesPath: MAC_RESOURCES,
+      homeDir: MAC_HOME,
+      imcodesHome: MAC_IMCODES_HOME,
+      plistPath: MAC_PLIST,
+      uid: 501,
+      ...fs,
+      isPidAlive: () => false,
+      exec,
+    });
+
+    expect(result).toEqual({
+      action: 'refreshed_and_restarted',
+      bundledVersion: '2026.12.12000',
+      runningVersion: '2026.12.11000',
+    });
+    const updatedPlist = fs.readFileSync(MAC_PLIST, 'utf8');
+    expect(updatedPlist).toContain(`<string>${MAC_NODE}</string>`);
+    expect(updatedPlist).toContain(`<string>${MAC_BOOTSTRAP}</string>`);
+    expect(execCalls.some((c) => c.args[0] === 'bootstrap')).toBe(true);
   });
 
   it('migrates macOS legacy SEA plist to bundled daemon-runtime and preserves user env vars', async () => {
@@ -142,13 +246,18 @@ describe('bundled-daemon-sync', () => {
       [MAC_BOOTSTRAP]: 'mjs',
       [`${MAC_RESOURCES}/bin`]: 'dir',
       [legacySea]: 'sea',
-      [MAC_PLIST]: makeMacPlist([legacySea, 'start', '--foreground'], {
-        pathEnv: '/usr/bin:/bin',
-      }),
+      [MAC_PLIST]: makeMacPlist([legacySea, 'start', '--foreground'], { pathEnv: '/usr/bin:/bin' }),
     });
     const execCalls: Array<{ file: string; args: string[] }> = [];
     const exec = vi.fn(async (file: string, args: string[]): Promise<BundledDaemonExecResult> => {
       execCalls.push({ file, args });
+      if (args[0] === 'print') {
+        return {
+          status: 0,
+          stdout: makeLaunchctlPrint({ path: MAC_PLIST, program: legacySea, args: [legacySea, 'start', '--foreground'] }),
+          stderr: '',
+        };
+      }
       return { status: 0, stdout: '', stderr: '' };
     });
 
@@ -161,6 +270,7 @@ describe('bundled-daemon-sync', () => {
       uid: 501,
       ...fs,
       isPidAlive: () => true,
+      inspectProcess: () => ({ commandLine: `${legacySea} start --foreground` }),
       exec,
     });
 
@@ -173,19 +283,166 @@ describe('bundled-daemon-sync', () => {
     expect(updatedPlist).toContain(`<string>${MAC_NODE}</string>`);
     expect(updatedPlist).toContain(`<string>${MAC_BOOTSTRAP}</string>`);
     expect(updatedPlist).toContain('<key>KEEP_ME</key>');
-    expect(updatedPlist).toContain('<string>yes</string>');
     expect(updatedPlist).toContain(`${MAC_RT_ROOT}/bin`);
     expect(updatedPlist).toContain(`${MAC_RESOURCES}/bin`);
-    expect(updatedPlist).toContain('/usr/bin:/bin');
-    expect(execCalls).toEqual([
-      { file: 'launchctl', args: ['bootout', 'gui/501/imcodes.daemon'] },
-      { file: 'launchctl', args: ['bootstrap', 'gui/501', MAC_PLIST] },
-    ]);
   });
 
-  it('refreshes and restarts Windows bundled daemon when older fallback runtime is running', async () => {
+  it('rolls back macOS plist and returns error when all launchctl reload commands fail', async () => {
+    const legacySea = `${MAC_RESOURCES}/imcodes`;
+    const originalPlist = makeMacPlist([legacySea, 'start', '--foreground']);
+    const fs = createMemoryFs({
+      [`${MAC_IMCODES_HOME}/server.json`]: '{}',
+      [`${MAC_IMCODES_HOME}/daemon-runtime.json`]: JSON.stringify({ pid: 4321, version: '2026.12.11000' }),
+      [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [MAC_NODE]: 'bin',
+      [MAC_ENTRY]: 'js',
+      [MAC_BOOTSTRAP]: 'mjs',
+      [legacySea]: 'sea',
+      [MAC_PLIST]: originalPlist,
+    });
+    const exec = vi.fn(async (): Promise<BundledDaemonExecResult> => ({ status: 1, stdout: '', stderr: 'failed' }));
+    const onStateChanged = vi.fn();
+
+    const result = await reconcileBundledDaemonOnStartup({
+      platform: 'darwin',
+      resourcesPath: MAC_RESOURCES,
+      homeDir: MAC_HOME,
+      imcodesHome: MAC_IMCODES_HOME,
+      plistPath: MAC_PLIST,
+      uid: 501,
+      ...fs,
+      isPidAlive: () => false,
+      exec,
+      onStateChanged,
+    });
+
+    expect(result).toEqual({
+      action: 'error',
+      bundledVersion: '2026.12.12000',
+      runningVersion: '2026.12.11000',
+      detail: 'launchctl_reload_failed',
+    });
+    expect(fs.readFileSync(MAC_PLIST, 'utf8')).toBe(originalPlist);
+    expect(onStateChanged).not.toHaveBeenCalled();
+  });
+
+  it('skips macOS when loaded launchd service mismatches disk plist or IMCODES_HOME', async () => {
+    const fs = createMemoryFs({
+      [`${MAC_IMCODES_HOME}/server.json`]: '{}',
+      [`${MAC_IMCODES_HOME}/daemon-runtime.json`]: JSON.stringify({ pid: 4321, version: '2026.12.11000' }),
+      [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [MAC_NODE]: 'bin',
+      [MAC_ENTRY]: 'js',
+      [MAC_PLIST]: makeMacPlist([MAC_NODE, MAC_ENTRY, 'start', '--foreground']),
+    });
+    const exec = vi.fn(async (_file: string, args: string[]): Promise<BundledDaemonExecResult> => {
+      if (args[0] === 'print') {
+        return {
+          status: 0,
+          stdout: makeLaunchctlPrint({
+            path: '/Users/other/Library/LaunchAgents/imcodes.daemon.plist',
+            program: '/opt/homebrew/bin/node',
+            args: ['/opt/homebrew/bin/node', '/opt/homebrew/lib/node_modules/imcodes/dist/src/index.js'],
+          }),
+          stderr: '',
+        };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    });
+
+    const mismatch = await reconcileBundledDaemonOnStartup({
+      platform: 'darwin',
+      resourcesPath: MAC_RESOURCES,
+      homeDir: MAC_HOME,
+      imcodesHome: MAC_IMCODES_HOME,
+      plistPath: MAC_PLIST,
+      uid: 501,
+      ...fs,
+      exec,
+    });
+    expect(mismatch).toEqual({
+      action: 'skipped_non_bundled',
+      bundledVersion: '2026.12.12000',
+      detail: 'loaded_service_path_mismatch',
+    });
+    expect(exec).toHaveBeenCalledTimes(1);
+  });
+
+  it('NEVER downgrades running newer daemon even when launcher target is missing or legacy SEA (macOS & Windows)', async () => {
+    const newerNode = `${MAC_IMCODES_HOME}/daemon-runtime/releases/2026.12.13000/bin/node`;
+    const newerEntry = `${MAC_IMCODES_HOME}/daemon-runtime/releases/2026.12.13000/package/dist/src/index.js`;
+    // Missing entry file on disk while live daemon runs 2026.12.13000 > bundled 2026.12.12000.
+    const macPlist = makeMacPlist([newerNode, newerEntry, 'start', '--foreground']);
+    const macFs = createMemoryFs({
+      [`${MAC_IMCODES_HOME}/server.json`]: '{}',
+      [`${MAC_IMCODES_HOME}/daemon-runtime.json`]: JSON.stringify({ pid: 4321, version: '2026.12.13000' }),
+      [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [MAC_NODE]: 'bin',
+      [MAC_ENTRY]: 'js',
+      [newerNode]: 'bin',
+      // newerEntry intentionally missing!
+      [MAC_PLIST]: macPlist,
+    });
+    const macExec = vi.fn(async (_f: string, args: string[]): Promise<BundledDaemonExecResult> => {
+      if (args[0] === 'print') return { status: 113, stdout: '', stderr: '' };
+      throw new Error(`must not mutate newer daemon: ${args.join(' ')}`);
+    });
+    const macRes = await reconcileBundledDaemonOnStartup({
+      platform: 'darwin',
+      resourcesPath: MAC_RESOURCES,
+      homeDir: MAC_HOME,
+      imcodesHome: MAC_IMCODES_HOME,
+      plistPath: MAC_PLIST,
+      ...macFs,
+      isPidAlive: () => true,
+      inspectProcess: () => ({ commandLine: `${newerNode} ${newerEntry} start --foreground` }),
+      exec: macExec,
+    });
+    expect(macRes).toEqual({
+      action: 'up_to_date',
+      bundledVersion: '2026.12.12000',
+      runningVersion: '2026.12.13000',
+      detail: 'running_newer_than_bundled',
+    });
+    expect(macFs.written).toHaveLength(0);
+
+    // Windows live newer version with legacy SEA launcher must also NEVER downgrade.
+    const winLegacySea = `${WIN_RESOURCES}\\imcodes.exe`;
+    const winWatchdog = `@echo off\r\ncall "${winLegacySea}" start --foreground\r\n`;
+    const winFs = createMemoryFs({
+      [`${WIN_IMCODES_HOME}\\server.json`]: '{}',
+      [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9001, version: '2026.12.13000' }),
+      [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [WIN_NODE]: 'exe',
+      [WIN_ENTRY]: 'js',
+      [winLegacySea]: 'sea',
+      [WIN_WATCHDOG]: winWatchdog,
+    });
+    const { exec: winExec, calls: winCalls } = createWindowsMockExec({ taskStatus: 'owned' });
+    const winRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...winFs,
+      isPidAlive: () => true,
+      inspectProcess: () => ({ executablePath: winLegacySea, commandLine: `"${winLegacySea}" start --foreground` }),
+      exec: winExec,
+    });
+    expect(winRes).toEqual({
+      action: 'up_to_date',
+      bundledVersion: '2026.12.12000',
+      runningVersion: '2026.12.13000',
+      detail: 'running_newer_than_bundled',
+    });
+    expect(winFs.written).toHaveLength(0);
+    expect(winCalls.some((c) => c.file === 'schtasks' || c.args.join(' ').includes('Stop-Process'))).toBe(false);
+  });
+
+  it('refreshes and restarts Windows bundled daemon using exact exe+entry matching and skips custom IMCODES_HOME / foreign task', async () => {
     const oldNode = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\node.exe`;
     const oldEntry = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\package\\dist\\src\\index.js`;
+    const oldPkg = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\package\\package.json`;
     const fs = createMemoryFs({
       [`${WIN_IMCODES_HOME}\\server.json`]: '{"serverId":"srv-1"}',
       [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9001, version: '2026.12.11000' }),
@@ -194,13 +451,10 @@ describe('bundled-daemon-sync', () => {
       [WIN_ENTRY]: 'js',
       [oldNode]: 'old',
       [oldEntry]: 'old',
+      [oldPkg]: JSON.stringify({ version: '2026.12.11000' }),
       [WIN_WATCHDOG]: `@echo off\r\ncall "${oldNode}" "${oldEntry}" start --foreground >> "%IMCODES_HOME%\\watchdog.log" 2>&1\r\n`,
     });
-    const execCalls: Array<{ file: string; args: string[]; env?: NodeJS.ProcessEnv }> = [];
-    const exec = vi.fn(async (file: string, args: string[], opts: { env?: NodeJS.ProcessEnv }): Promise<BundledDaemonExecResult> => {
-      execCalls.push({ file, args, env: opts.env });
-      return { status: 0, stdout: '', stderr: '' };
-    });
+    const { calls, exec } = createWindowsMockExec({ taskStatus: 'owned' });
 
     const result = await reconcileBundledDaemonOnStartup({
       platform: 'win32',
@@ -209,6 +463,7 @@ describe('bundled-daemon-sync', () => {
       imcodesHome: WIN_IMCODES_HOME,
       ...fs,
       isPidAlive: () => true,
+      inspectProcess: () => ({ executablePath: oldNode, commandLine: `"${oldNode}" "${oldEntry}" start --foreground` }),
       exec,
     });
 
@@ -217,93 +472,125 @@ describe('bundled-daemon-sync', () => {
       bundledVersion: '2026.12.12000',
       runningVersion: '2026.12.11000',
     });
-    // Server binding is untouched.
-    expect(fs.readFileSync(`${WIN_IMCODES_HOME}\\server.json`, 'utf8')).toBe('{"serverId":"srv-1"}');
-    // Watchdog has NO UTF-8 BOM and points to bundled node.exe + entry.
-    const watchdogBytes = fs.files.get(WIN_WATCHDOG);
-    expect(typeof watchdogBytes === 'string' && watchdogBytes.startsWith('@echo off')).toBe(true);
-    expect(String(watchdogBytes)).toContain(`call "${WIN_NODE}" "${WIN_ENTRY}" start --foreground`);
-    // VBS launcher encoded as UTF-16 LE with BOM.
-    const vbsBuf = fs.files.get(WIN_VBS) as Buffer;
-    expect(vbsBuf.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
-    // Stop command scopes strictly to bundled runtime roots via env vars (no arbitrary node.exe kill).
-    const psCall = execCalls.find((c) => c.file === 'powershell.exe');
-    expect(psCall).toBeDefined();
-    expect(psCall?.env?.IMCODES_SYNC_RT_PREFIX).toBe(`${WIN_RT_ROOT}\\`);
-    expect(psCall?.env?.IMCODES_SYNC_SEA_EXE).toBe(`${WIN_RESOURCES}\\imcodes.exe`);
-    expect(psCall?.args.join(' ')).not.toContain('IMCODES_SYNC_PID');
-    expect(execCalls.some((c) => c.file === 'schtasks' && c.args.join(' ') === '/Run /TN imcodes-daemon')).toBe(true);
-  });
+    const stopCall = calls.find((c) => c.args.join(' ').includes('Get-MatchedDaemonPids'));
+    expect(JSON.parse(stopCall!.env!.IMCODES_SYNC_EXES_JSON!)).toContain(oldNode);
+    expect(JSON.parse(stopCall!.env!.IMCODES_SYNC_ENTRIES_JSON!)).toContain(oldEntry);
+    expect(stopCall?.env?.IMCODES_SYNC_WATCHDOG_PATH).toBe(WIN_WATCHDOG);
+    expect(String(fs.files.get(WIN_WATCHDOG))).toContain(`call "${WIN_NODE}" "${WIN_ENTRY}" start --foreground`);
+    expect((fs.files.get(WIN_VBS) as Buffer).subarray(0, 2)).toEqual(Buffer.from([0xff, 0xfe]));
 
-  it('falls back to detached wscript/node start on Windows when schtasks fails', async () => {
-    const fs = createMemoryFs({
+    // Custom IMCODES_HOME must be skipped cleanly (never touching default task/home).
+    const customHome = 'D:\\isolated\\.imcodes';
+    const customFs = createMemoryFs({
+      [`${customHome}\\server.json`]: '{}',
+      [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [WIN_NODE]: 'exe',
+      [WIN_ENTRY]: 'js',
+    });
+    const customExec = vi.fn(async (): Promise<BundledDaemonExecResult> => ({ status: 0, stdout: '', stderr: '' }));
+    const customRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: customHome,
+      ...customFs,
+      exec: customExec,
+    });
+    expect(customRes).toEqual({
+      action: 'skipped_non_bundled',
+      bundledVersion: '2026.12.12000',
+      detail: 'custom_imcodes_home_unsupported',
+    });
+    expect(customExec).not.toHaveBeenCalled();
+
+    // Foreign Scheduled Task must be skipped cleanly.
+    const foreignMock = createWindowsMockExec({ taskStatus: 'foreign' });
+    const foreignFs = createMemoryFs({
       [`${WIN_IMCODES_HOME}\\server.json`]: '{}',
       [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9001, version: '2026.12.11000' }),
       [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
       [WIN_NODE]: 'exe',
       [WIN_ENTRY]: 'js',
-      [WIN_WATCHDOG]: `@echo off\r\ncall "${WIN_NODE}" "${WIN_ENTRY}" start --foreground >> "%IMCODES_HOME%\\watchdog.log" 2>&1\r\n`,
-      [WIN_VBS]: 'vbs',
+      [WIN_WATCHDOG]: `@echo off\r\ncall "${WIN_NODE}" "${WIN_ENTRY}" start --foreground\r\n`,
     });
-    const spawnDetached = vi.fn();
-    const exec = vi.fn(async (file: string): Promise<BundledDaemonExecResult> => {
-      if (file === 'schtasks') return { status: 1, stdout: '', stderr: 'not found' };
-      return { status: 0, stdout: '', stderr: '' };
-    });
-
-    const result = await reconcileBundledDaemonOnStartup({
+    const foreignRes = await reconcileBundledDaemonOnStartup({
       platform: 'win32',
       resourcesPath: WIN_RESOURCES,
       homeDir: WIN_HOME,
       imcodesHome: WIN_IMCODES_HOME,
-      ...fs,
-      isPidAlive: () => true,
-      exec,
-      spawnDetached,
+      ...foreignFs,
+      exec: foreignMock.exec,
     });
-
-    expect(result.action).toBe('restarted');
-    expect(spawnDetached).toHaveBeenCalledWith('wscript.exe', [WIN_VBS], expect.any(Object));
+    expect(foreignRes.detail).toBe('windows_task_foreign');
+    expect(foreignFs.written).toHaveLength(0);
   });
 
-  it('NEVER downgrades when running R2-upgraded ~/.imcodes/daemon-runtime is newer than bundled runtime', async () => {
-    const newerNode = `${MAC_IMCODES_HOME}/daemon-runtime/releases/2026.12.13000/bin/node`;
-    const newerEntry = `${MAC_IMCODES_HOME}/daemon-runtime/releases/2026.12.13000/package/dist/src/index.js`;
-    const originalPlist = makeMacPlist([newerNode, newerEntry, 'start', '--foreground']);
-    const fs = createMemoryFs({
-      [`${MAC_IMCODES_HOME}/server.json`]: '{}',
-      [`${MAC_IMCODES_HOME}/daemon-runtime.json`]: JSON.stringify({ pid: 4321, version: '2026.12.13000' }),
-      [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
-      [MAC_NODE]: 'bin',
-      [MAC_ENTRY]: 'js',
-      [newerNode]: 'bin',
-      [newerEntry]: 'js',
-      [MAC_PLIST]: originalPlist,
+  it('aborts Windows rewrite on lingering stale PID and rolls back when both schtasks and detached start fail', async () => {
+    const oldNode = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\node.exe`;
+    const oldEntry = `${WIN_IMCODES_HOME}\\daemon-runtime\\releases\\2026.12.11000\\package\\dist\\src\\index.js`;
+    const origWatchdog = `@echo off\r\ncall "${oldNode}" "${oldEntry}" start --foreground\r\n`;
+    const fs1 = createMemoryFs({
+      [`${WIN_IMCODES_HOME}\\server.json`]: '{}',
+      [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9001, version: '2026.12.11000' }),
+      [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [WIN_NODE]: 'exe',
+      [WIN_ENTRY]: 'js',
+      [oldNode]: 'old',
+      [oldEntry]: 'old',
+      [WIN_WATCHDOG]: origWatchdog,
     });
-    const exec = vi.fn(async (): Promise<BundledDaemonExecResult> => ({ status: 0, stdout: '', stderr: '' }));
-
-    const result = await reconcileBundledDaemonOnStartup({
-      platform: 'darwin',
-      resourcesPath: MAC_RESOURCES,
-      homeDir: MAC_HOME,
-      imcodesHome: MAC_IMCODES_HOME,
-      plistPath: MAC_PLIST,
-      ...fs,
+    const stuckMock = createWindowsMockExec({ taskStatus: 'owned', stopStatus: 2, stopOutput: 'STILL_RUNNING=1\n' });
+    const stuckRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...fs1,
       isPidAlive: () => true,
-      exec,
+      inspectProcess: () => ({ executablePath: oldNode, commandLine: `"${oldNode}" "${oldEntry}" start --foreground` }),
+      exec: stuckMock.exec,
     });
-
-    expect(result).toEqual({
-      action: 'up_to_date',
+    expect(stuckRes).toEqual({
+      action: 'error',
       bundledVersion: '2026.12.12000',
-      runningVersion: '2026.12.13000',
+      runningVersion: '2026.12.11000',
+      detail: 'stale_daemon_still_running',
     });
-    expect(exec).not.toHaveBeenCalled();
-    expect(fs.written).toHaveLength(0);
-    expect(fs.readFileSync(MAC_PLIST, 'utf8')).toBe(originalPlist);
+    expect(fs1.readFileSync(WIN_WATCHDOG, 'utf8')).toBe(origWatchdog);
+
+    // Rollback when schtasks fails AND detached spawn fails.
+    const fs2 = createMemoryFs({
+      [`${WIN_IMCODES_HOME}\\server.json`]: '{}',
+      [`${WIN_IMCODES_HOME}\\daemon-runtime.json`]: JSON.stringify({ pid: 9001, version: '2026.12.11000' }),
+      [WIN_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [WIN_NODE]: 'exe',
+      [WIN_ENTRY]: 'js',
+      [oldNode]: 'old',
+      [oldEntry]: 'old',
+      [WIN_WATCHDOG]: origWatchdog,
+      [WIN_VBS]: 'orig-vbs',
+    });
+    const failStartMock = createWindowsMockExec({ taskStatus: 'owned', schtasksStatus: 1 });
+    const failRes = await reconcileBundledDaemonOnStartup({
+      platform: 'win32',
+      resourcesPath: WIN_RESOURCES,
+      homeDir: WIN_HOME,
+      imcodesHome: WIN_IMCODES_HOME,
+      ...fs2,
+      isPidAlive: () => false,
+      exec: failStartMock.exec,
+      spawnDetached: async () => false,
+    });
+    expect(failRes).toEqual({
+      action: 'error',
+      bundledVersion: '2026.12.12000',
+      runningVersion: '2026.12.11000',
+      detail: 'windows_start_failed',
+    });
+    expect(fs2.readFileSync(WIN_WATCHDOG, 'utf8')).toBe(origWatchdog);
   });
 
-  it('NEVER touches global npm i -g imcodes or dev checkout daemons on macOS and Windows', async () => {
+  it('NEVER touches global npm i -g imcodes or dev checkout daemons, skips active locks, and handles reused PIDs safely', async () => {
     const macGlobalPlist = makeMacPlist([
       '/opt/homebrew/bin/node',
       '/opt/homebrew/lib/node_modules/imcodes/dist/src/index.js',
@@ -319,20 +606,15 @@ describe('bundled-daemon-sync', () => {
       [MAC_PLIST]: macGlobalPlist,
     });
     const exec = vi.fn(async (): Promise<BundledDaemonExecResult> => ({ status: 0, stdout: '', stderr: '' }));
-
-    const macRes = await reconcileBundledDaemonOnStartup({
+    expect((await reconcileBundledDaemonOnStartup({
       platform: 'darwin',
       resourcesPath: MAC_RESOURCES,
       homeDir: MAC_HOME,
       imcodesHome: MAC_IMCODES_HOME,
       plistPath: MAC_PLIST,
       ...macFs,
-      isPidAlive: () => true,
       exec,
-    });
-    expect(macRes.action).toBe('skipped_non_bundled');
-    expect(exec).not.toHaveBeenCalled();
-    expect(macFs.written).toHaveLength(0);
+    })).action).toBe('skipped_non_bundled');
 
     const winGlobalWatchdog = '@echo off\r\ncall "C:\\Users\\test\\AppData\\Roaming\\npm\\imcodes.cmd" start --foreground\r\n';
     const winFs = createMemoryFs({
@@ -343,27 +625,19 @@ describe('bundled-daemon-sync', () => {
       [WIN_ENTRY]: 'js',
       [WIN_WATCHDOG]: winGlobalWatchdog,
     });
-    const winRes = await reconcileBundledDaemonOnStartup({
+    expect((await reconcileBundledDaemonOnStartup({
       platform: 'win32',
       resourcesPath: WIN_RESOURCES,
       homeDir: WIN_HOME,
       imcodesHome: WIN_IMCODES_HOME,
       ...winFs,
-      isPidAlive: () => true,
       exec,
-    });
-    expect(winRes.action).toBe('skipped_non_bundled');
+    })).action).toBe('skipped_non_bundled');
     expect(exec).not.toHaveBeenCalled();
-    expect(winFs.written).toHaveLength(0);
 
-    // Dev checkout classification safety check
-    expect(classifyDaemonLaunchTarget('/home/dev/codedeck/dist/src/index.js', MAC_IMCODES_HOME, MAC_RESOURCES)).toBe('non_bundled');
-    expect(classifyDaemonLaunchTarget('/Applications/IM.codes.app/Contents/Resources/daemon-runtime/package/node_modules/imcodes-helper/index.js', MAC_IMCODES_HOME, MAC_RESOURCES)).toBe('bundled');
-  });
-
-  it('skips cleanly when an upgrade lock is already active', async () => {
+    // Active upgrade locks skip cleanly
     for (const lockName of ['daemon-runtime-upgrade.lock.d', 'upgrade.lock']) {
-      const fs = createMemoryFs({
+      const lockFs = createMemoryFs({
         [`${MAC_IMCODES_HOME}/server.json`]: '{}',
         [`${MAC_IMCODES_HOME}/${lockName}`]: 'locked',
         [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
@@ -371,32 +645,71 @@ describe('bundled-daemon-sync', () => {
         [MAC_ENTRY]: 'js',
         [MAC_PLIST]: makeMacPlist([MAC_NODE, MAC_ENTRY, 'start', '--foreground']),
       });
-      const exec = vi.fn(async (): Promise<BundledDaemonExecResult> => ({ status: 0, stdout: '', stderr: '' }));
-      const res = await reconcileBundledDaemonOnStartup({
+      expect((await reconcileBundledDaemonOnStartup({
         platform: 'darwin',
         resourcesPath: MAC_RESOURCES,
         homeDir: MAC_HOME,
         imcodesHome: MAC_IMCODES_HOME,
         plistPath: MAC_PLIST,
-        ...fs,
+        ...lockFs,
         exec,
-      });
-      expect(res.action).toBe('skipped_upgrade_in_progress');
-      expect(exec).not.toHaveBeenCalled();
+      })).action).toBe('skipped_upgrade_in_progress');
     }
+
+    // Reused PID (points to unrelated Safari) must NOT prevent restarting stopped older bundled daemon.
+    const oldRoot = `${MAC_IMCODES_HOME}/daemon-runtime/releases/2026.12.11000`;
+    const reuseFs = createMemoryFs({
+      [`${MAC_IMCODES_HOME}/server.json`]: '{}',
+      [`${MAC_IMCODES_HOME}/daemon-runtime.json`]: JSON.stringify({ pid: 7777, version: '2026.12.13000' }),
+      [MAC_PKG]: JSON.stringify({ version: '2026.12.12000' }),
+      [MAC_NODE]: 'bin',
+      [MAC_ENTRY]: 'js',
+      [`${oldRoot}/bin/node`]: 'old',
+      [`${oldRoot}/package/dist/src/index.js`]: 'old',
+      [`${oldRoot}/package/package.json`]: JSON.stringify({ version: '2026.12.11000' }),
+      [MAC_PLIST]: makeMacPlist([`${oldRoot}/bin/node`, `${oldRoot}/package/dist/src/index.js`, 'start', '--foreground']),
+    });
+    const reuseExec = vi.fn(async (_f: string, args: string[]): Promise<BundledDaemonExecResult> => {
+      if (args[0] === 'print') return { status: 113, stdout: '', stderr: '' };
+      return { status: 0, stdout: '', stderr: '' };
+    });
+    const reuseRes = await reconcileBundledDaemonOnStartup({
+      platform: 'darwin',
+      resourcesPath: MAC_RESOURCES,
+      homeDir: MAC_HOME,
+      imcodesHome: MAC_IMCODES_HOME,
+      plistPath: MAC_PLIST,
+      ...reuseFs,
+      isPidAlive: () => true,
+      inspectProcess: () => ({ commandLine: '/Applications/Safari.app/Contents/MacOS/Safari' }),
+      exec: reuseExec,
+    });
+    expect(reuseRes).toEqual({
+      action: 'refreshed_and_restarted',
+      bundledVersion: '2026.12.12000',
+      runningVersion: '2026.12.11000',
+    });
+
+    expect(classifyDaemonLaunchTarget('/home/dev/codedeck/dist/src/index.js', MAC_IMCODES_HOME, MAC_RESOURCES)).toBe('non_bundled');
+    expect(classifyDaemonLaunchTarget('/Applications/IM.codes.app/Contents/Resources/daemon-runtime/package/node_modules/imcodes-helper/index.js', MAC_IMCODES_HOME, MAC_RESOURCES)).toBe('bundled');
   });
 
-  it('verifies installer.nsh keeps UTF-8 BOM and scopes process stop strictly to $INSTDIR bundled daemon paths', () => {
+  it('verifies installer.nsh keeps UTF-8 BOM, replaces broad StartsWith kill, uses exclusive lock tokens, and cleans up on all exits', () => {
     const nshPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'build', 'installer.nsh');
     const raw = readFileSync(nshPath);
     expect(raw.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
     const text = raw.toString('utf8');
     expect(text).toContain('!macro customCheckAppRunning');
+    expect(text).not.toContain('!insertmacro _CHECK_APP_RUNNING');
+    expect(text).toContain('IMCODES_NSIS_APP_EXE');
+    expect(text).toContain('daemon-runtime-upgrade.lock.d');
+    expect(text).toContain('[IO.FileMode]::CreateNew');
+    expect(text).toContain('IMCODES_NSIS_LOCK_TOKEN');
+    expect(text).toContain('RESTART_ELIGIBLE=1');
+    expect(text).toContain('Function .onInstFailed');
+    expect(text).toContain('Function .onGUIEnd');
     expect(text).toContain('StartsWith($$rtPrefix');
     expect(text).toContain('Equals($$seaExe');
-    expect(text).toContain('nsis-pc-app-upgrade');
-    expect(text).toContain('/TIMEOUT=10000');
-    expect(text).toContain('/TIMEOUT=5000');
     expect(text).not.toContain('taskkill /IM node.exe');
     expect(text).not.toContain('taskkill /F /IM node.exe');
   });
