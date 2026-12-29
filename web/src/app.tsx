@@ -513,7 +513,6 @@ import {
 import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js';
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
 import { NewUserRolePrompt } from './components/NewUserRolePrompt.js';
-import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
 import { SecurityAlertBanner } from './components/SecurityAlertBanner.js';
@@ -673,14 +672,11 @@ import { getCurrentAuthScopeKey } from './stores/auth-scope.js';
 import { useProgressiveMount } from './hooks/useProgressiveMount.js';
 import {
   DEFAULT_NEW_USER_GUIDE_PREF,
-  DEFAULT_TEAM_DISCUSSION_GUIDE_PREF,
   applyRoleRecommendedSupervisorDefaults,
   shouldMarkNewUserGuidePending,
   shouldShowNewUserGuidePrompt,
-  shouldShowTeamDiscussionGuide,
   type NewUserGuidePref,
   type OnboardingRole,
-  type TeamDiscussionGuidePref,
 } from './onboarding.js';
 import { NON_DEVELOPER_MODE_PREF_VALUES } from '@shared/non-developer-mode.js';
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
@@ -7723,8 +7719,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   });
   const [newUserGuidePref, setNewUserGuidePref] = useSyncedPreference<NewUserGuidePref>('new_user_guide', DEFAULT_NEW_USER_GUIDE_PREF, 0, undefined, { enabled: syncedPrefEnabled });
-  const [teamDiscussionGuidePref, setTeamDiscussionGuidePref] = useSyncedPreference<TeamDiscussionGuidePref>('team_discussion_guide', DEFAULT_TEAM_DISCUSSION_GUIDE_PREF, 0, undefined, { enabled: syncedPrefEnabled });
-  const [featureAnnouncementsPending, setFeatureAnnouncementsPending] = useState(true);
   const [showNewUserGuidePrompt, setShowNewUserGuidePrompt] = useState(false);
   const [showNewUserGuide, setShowNewUserGuide] = useState(false);
   const [guideReplayActive, setGuideReplayActive] = useState(false);
@@ -26390,15 +26384,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [attemptAutoFocusForTarget, autoFocusTarget, cancelServerSwitchFocusGuard, hasBlockingComposerOverlay, subQuickFocusTick]);
 
-  const showTeamDiscussionGuide = shouldShowTeamDiscussionGuide(
-    teamDiscussionGuidePref,
-    sessionsLoaded,
-    sessions.length,
-    featureAnnouncementsPending
-      || featureAnnouncementBlocked
-      || !activeSession,
-  );
-
   function scheduleResubscribe(items: Array<{ name: string; mode?: ViewMode }>) {
     const target: ActiveBoundTargetSnapshot = { ...activeBoundTargetRef.current };
     const ws = getCurrentBoundWs(target.serverId, target);
@@ -30738,12 +30723,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         sessionsLoaded={sessionsLoaded}
         hasActiveSession={!!activeSessionInfo}
         blockedByModal={featureAnnouncementBlocked}
-        onPendingChange={setFeatureAnnouncementsPending}
-      />
-
-      <TeamDiscussionGuide
-        open={showTeamDiscussionGuide}
-        onDismiss={() => setTeamDiscussionGuidePref((prev) => ({ ...prev, dismissed: true }))}
       />
 
       {showNewSession && (
