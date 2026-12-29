@@ -17,6 +17,11 @@ import { isClaudeSyntheticSeedAssistantTextEvent } from '../shared/claude-synthe
 import { preferTimelineEvent } from '../shared/timeline/merge.js';
 import { AGENT_DELEGATION_REPLY_TIMELINE_EVENT } from '../../shared/agent-delegation.js';
 import { PEER_AUDIT_FINDINGS_BYTES, isPeerAuditVerdict } from '../../shared/peer-audit.js';
+import {
+  QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  hasRenderableQuickCollabVotePayload,
+  normalizeQuickCollabVoteRecord,
+} from '../../shared/quick-collab-votes.js';
 
 export const DEFAULT_TIMELINE_HISTORY_MAX_EVENT_BYTES = TIMELINE_PAYLOAD_BUDGET_BYTES.DEFAULT_EVENT;
 export const DEFAULT_TIMELINE_HISTORY_MAX_RESPONSE_BYTES = TIMELINE_PAYLOAD_BUDGET_BYTES.DEFAULT_ENVELOPE;
@@ -298,6 +303,14 @@ function sanitizeTextPayload(
 
 function sanitizePayload(event: TimelineEvent, stats: MutableSanitizeStats, policy = NORMAL_POLICY): Record<string, unknown> {
   const payload = event.payload ?? {};
+  if (event.type === QUICK_COLLAB_VOTE_TIMELINE_EVENT && hasRenderableQuickCollabVotePayload(payload)) {
+    const votePolicy: ValuePolicy = { ...policy, maxDepth: Math.max(policy.maxDepth, 8) };
+    const sanitized = sanitizeValue(payload, votePolicy, stats) as Record<string, unknown>;
+    if (hasRenderableQuickCollabVotePayload(sanitized)) {
+      sanitized.vote = normalizeQuickCollabVoteRecord(sanitized.vote);
+    }
+    return sanitized;
+  }
   if (event.type === AGENT_DELEGATION_REPLY_TIMELINE_EVENT
     && isPeerAuditVerdict(payload.verdict)
     && typeof payload.result === 'string') {

@@ -214,6 +214,108 @@ export function validateQuickCollabVoteReason(raw: unknown):
   return { ok: true, reason: trimmed };
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+export function isValidQuickCollabVoteVoter(value: unknown): value is QuickCollabVoteVoter {
+  if (!isPlainRecord(value)) return false;
+  return typeof value.voterKey === 'string' && typeof value.alias === 'string';
+}
+
+export function isValidQuickCollabVoteBallot(value: unknown): value is QuickCollabVoteBallot {
+  if (!isPlainRecord(value)) return false;
+  return typeof value.voterKey === 'string'
+    && typeof value.alias === 'string'
+    && typeof value.optionIndex === 'number'
+    && Number.isInteger(value.optionIndex)
+    && value.optionIndex >= 0
+    && typeof value.isHuman === 'boolean'
+    && (value.reason === undefined || typeof value.reason === 'string')
+    && isFiniteNumber(value.votedAt);
+}
+
+function normalizeQuickCollabVoteBallot(value: unknown): QuickCollabVoteBallot | null {
+  if (!isPlainRecord(value)) return null;
+  if (
+    typeof value.voterKey !== 'string'
+    || typeof value.alias !== 'string'
+    || typeof value.optionIndex !== 'number'
+    || !Number.isInteger(value.optionIndex)
+    || value.optionIndex < 0
+    || typeof value.isHuman !== 'boolean'
+  ) {
+    return null;
+  }
+  const votedAt = isFiniteNumber(value.votedAt) ? value.votedAt : 0;
+  if (typeof value.reason === 'string') {
+    return {
+      voterKey: value.voterKey,
+      alias: value.alias,
+      optionIndex: value.optionIndex,
+      reason: value.reason,
+      isHuman: value.isHuman,
+      votedAt,
+    };
+  }
+  return {
+    voterKey: value.voterKey,
+    alias: value.alias,
+    optionIndex: value.optionIndex,
+    isHuman: value.isHuman,
+    votedAt,
+  };
+}
+
+export function hasValidQuickCollabVoteTally(tally: unknown): tally is QuickCollabVoteTally {
+  if (!isPlainRecord(tally)) return false;
+  if (
+    !isFiniteNumber(tally.totalVotes)
+    || !isFiniteNumber(tally.eligibleCount)
+    || !isFiniteNumber(tally.eligibleVotedCount)
+    || !(tally.winnerIndex === null || (typeof tally.winnerIndex === 'number' && Number.isInteger(tally.winnerIndex)))
+    || typeof tally.isTie !== 'boolean'
+    || typeof tally.allEligibleVoted !== 'boolean'
+    || !Array.isArray(tally.options)
+  ) {
+    return false;
+  }
+  return tally.options.every((opt) => (
+    isPlainRecord(opt)
+    && isFiniteNumber(opt.index)
+    && isFiniteNumber(opt.count)
+    && isFiniteNumber(opt.percent)
+    && typeof opt.label === 'string'
+    && Array.isArray(opt.ballots)
+    && opt.ballots.every(isValidQuickCollabVoteBallot)
+  ));
+}
+
+export function normalizeQuickCollabVoteRecord(raw: QuickCollabVoteRecord): QuickCollabVoteRecord {
+  const options = Array.isArray(raw.options)
+    ? raw.options.filter((o): o is string => typeof o === 'string')
+    : [];
+  const ballots = Array.isArray(raw.ballots)
+    ? raw.ballots
+      .map(normalizeQuickCollabVoteBallot)
+      .filter((b): b is QuickCollabVoteBallot => b !== null)
+    : [];
+  const eligibleVoters = Array.isArray(raw.eligibleVoters)
+    ? raw.eligibleVoters.filter(isValidQuickCollabVoteVoter)
+    : [];
+  const status = raw.status === QUICK_COLLAB_VOTE_STATUS.CLOSED
+    ? QUICK_COLLAB_VOTE_STATUS.CLOSED
+    : QUICK_COLLAB_VOTE_STATUS.OPEN;
+  const tally = hasValidQuickCollabVoteTally(raw.tally) && raw.tally.options.length === options.length
+    ? raw.tally
+    : computeQuickCollabVoteTally(options, ballots, eligibleVoters, status);
+  return { ...raw, options, ballots, eligibleVoters, status, tally };
+}
+
 function validVersion(vote: QuickCollabVoteRecord): number | null {
   return typeof vote.version === 'number' && Number.isFinite(vote.version) && vote.version > 0
     ? Math.floor(vote.version)
@@ -221,9 +323,10 @@ function validVersion(vote: QuickCollabVoteRecord): number | null {
 }
 
 function maxBallotTimestamp(vote: QuickCollabVoteRecord): number {
+  if (!Array.isArray(vote.ballots)) return 0;
   let max = 0;
-  for (const b of vote.ballots ?? []) {
-    if (typeof b.votedAt === 'number' && Number.isFinite(b.votedAt) && b.votedAt > max) {
+  for (const b of vote.ballots) {
+    if (isPlainRecord(b) && isFiniteNumber(b.votedAt) && b.votedAt > max) {
       max = b.votedAt;
     }
   }
@@ -344,21 +447,22 @@ export function formatQuickCollabVoteSummary(
   vote: QuickCollabVoteRecord,
   options?: { closedByOwner?: boolean },
 ): string {
-  const { tally } = vote;
+  const normalized = normalizeQuickCollabVoteRecord(vote);
+  const { tally } = normalized;
   const header = options?.closedByOwner
-    ? `[Quick-Collab Vote Closed by Owner] ${vote.question}`
-    : `[Quick-Collab Vote Completed] ${vote.question}`;
+    ? `[Quick-Collab Vote Closed by Owner] ${normalized.question}`
+    : `[Quick-Collab Vote Completed] ${normalized.question}`;
   const outcome = tally.totalVotes === 0
     ? 'Outcome: No votes cast.'
     : tally.isTie
       ? 'Outcome: Tie.'
-      : tally.winnerIndex !== null && vote.options[tally.winnerIndex] !== undefined
-        ? `Outcome: Winner is [${tally.winnerIndex}] ${vote.options[tally.winnerIndex]}.`
+      : tally.winnerIndex !== null && normalized.options[tally.winnerIndex] !== undefined
+        ? `Outcome: Winner is [${tally.winnerIndex}] ${normalized.options[tally.winnerIndex]}.`
         : 'Outcome: Closed.';
 
   const lines: string[] = [
     header,
-    `voteId: ${vote.id}`,
+    `voteId: ${normalized.id}`,
     outcome,
     `Total votes: ${tally.totalVotes} (eligible voted: ${tally.eligibleVotedCount}/${tally.eligibleCount})`,
     'Tally:',

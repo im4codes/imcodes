@@ -9,6 +9,8 @@ import {
   QUICK_COLLAB_VOTE_STATUS,
   QUICK_COLLAB_VOTE_WS_MSG,
   computeQuickCollabVoteTally,
+  formatQuickCollabVoteSummary,
+  normalizeQuickCollabVoteRecord,
   quickCollabVoteOwnerKey,
   shouldAcceptQuickCollabVoteSnapshot,
   type QuickCollabVoteRecord,
@@ -257,5 +259,115 @@ describe('QuickCollabVoteCard', () => {
     for (const locale of locales.slice(1)) {
       expect(readKeys(locale), `${locale} key mismatch`).toEqual(expected);
     }
+  });
+
+  it('self-heals legacy daemon depth-truncated tally.options[i].ballots strings without crashing', () => {
+    const base = makeVote({
+      version: 2,
+      ballots: [
+        {
+          voterKey: 'srv_1/deck_w1',
+          alias: 'Alice',
+          optionIndex: 0,
+          reason: 'Lower latency',
+          isHuman: false,
+          votedAt: 1000,
+        },
+        {
+          voterKey: 'owner:u_owner',
+          alias: 'Owner',
+          optionIndex: 1,
+          reason: 'Safer rollout',
+          isHuman: true,
+          votedAt: 1500,
+        },
+      ],
+    });
+    const corruptedLegacyVote = {
+      ...base,
+      tally: {
+        ...base.tally,
+        options: base.tally.options.map((opt) => ({
+          ...opt,
+          ballots: '[history omitted array:1]' as unknown as QuickCollabVoteRecord['ballots'],
+        })),
+      },
+    } as QuickCollabVoteRecord;
+
+    const { getByText, getAllByText } = render(
+      <QuickCollabVoteCard
+        eventId="quick-collab-vote:qcv_test_1"
+        initialVote={corruptedLegacyVote}
+        serverId="srv_1"
+        currentUserId="u_owner"
+      />,
+    );
+
+    expect(getByText('Alice')).toBeTruthy();
+    expect(getByText('Lower latency')).toBeTruthy();
+    expect(getByText('Owner')).toBeTruthy();
+    expect(getByText('Safer rollout')).toBeTruthy();
+    expect(getAllByText('quick_collab_vote.ai_label')).toHaveLength(1);
+    expect(getAllByText('quick_collab_vote.human_label')).toHaveLength(1);
+    expect(getByText('quick_collab_vote.your_vote_tag')).toBeTruthy();
+
+    const summary = formatQuickCollabVoteSummary(corruptedLegacyVote);
+    expect(summary).toContain('Alice (agent) — Lower latency');
+    expect(summary).toContain('Owner (human) — Safer rollout');
+  });
+
+  it('handles TIGHT_POLICY-corrupted vote arrays, empty options, and corrupt ballots safely across card, store, and summary', () => {
+    const tightCorrupted = {
+      ...makeVote({ version: 5 }),
+      ballots: ['[history omitted object]'] as unknown as QuickCollabVoteRecord['ballots'],
+      eligibleVoters: '[history omitted array:2]' as unknown as QuickCollabVoteRecord['eligibleVoters'],
+      tally: {
+        totalVotes: 2,
+        eligibleCount: 2,
+        eligibleVotedCount: 2,
+        options: '[history omitted array:2]',
+        winnerIndex: null,
+        isTie: false,
+        allEligibleVoted: true,
+      } as unknown as QuickCollabVoteRecord['tally'],
+    } as QuickCollabVoteRecord;
+
+    const normalized = normalizeQuickCollabVoteRecord(tightCorrupted);
+    expect(normalized.ballots).toEqual([]);
+    expect(normalized.eligibleVoters).toEqual([]);
+    expect(normalized.tally.options).toHaveLength(2);
+    expect(normalized.tally.options[0]?.ballots).toEqual([]);
+
+    setQuickCollabVoteUpdate(tightCorrupted, { serverId: 'srv_1', relayOrigin: null });
+    const stored = getQuickCollabVoteUpdate('qcv_test_1', { serverId: 'srv_1', relayOrigin: null });
+    expect(stored?.tally.options[0]?.ballots).toEqual([]);
+
+    expect(shouldAcceptQuickCollabVoteSnapshot(
+      { ...makeVote({ version: undefined }), ballots: '[history omitted array:1]' as unknown as QuickCollabVoteRecord['ballots'] },
+      tightCorrupted,
+    )).toBe(true);
+
+    const summary = formatQuickCollabVoteSummary(tightCorrupted);
+    expect(summary).toContain('Outcome: No votes cast.');
+
+    const { getByText } = render(
+      <QuickCollabVoteCard
+        eventId="quick-collab-vote:qcv_test_1"
+        initialVote={tightCorrupted}
+        serverId="srv_1"
+      />,
+    );
+    expect(getByText('Which approach?')).toBeTruthy();
+
+    cleanup();
+    const emptyOptionsVote = makeVote({ id: 'qcv_empty', options: [], ballots: [], status: QUICK_COLLAB_VOTE_STATUS.CLOSED });
+    const renderedEmpty = render(
+      <QuickCollabVoteCard
+        eventId="quick-collab-vote:qcv_empty"
+        initialVote={emptyOptionsVote}
+        serverId="srv_1"
+      />,
+    );
+    expect(renderedEmpty.getByText('quick_collab_vote.outcome_none')).toBeTruthy();
   });
 });

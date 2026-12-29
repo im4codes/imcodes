@@ -3,7 +3,11 @@
  * Keeps real-time WS vote updates out of App() root state and scoped per auth/relay/server.
  */
 import { useEffect, useState } from 'preact/hooks';
-import { shouldAcceptQuickCollabVoteSnapshot, type QuickCollabVoteRecord } from '@shared/quick-collab-votes.js';
+import {
+  normalizeQuickCollabVoteRecord,
+  shouldAcceptQuickCollabVoteSnapshot,
+  type QuickCollabVoteRecord,
+} from '@shared/quick-collab-votes.js';
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './auth-scope.js';
 
 export interface QuickCollabVoteScope {
@@ -39,14 +43,15 @@ export function setQuickCollabVoteUpdate(
 ): void {
   ensureVoteCleanup();
   if (!vote || typeof vote.id !== 'string' || !vote.id.trim()) return;
+  const normalized = normalizeQuickCollabVoteRecord(vote);
   const resolvedScope: QuickCollabVoteScope = {
     ...scope,
-    serverId: scope?.serverId ?? vote.hostServerId,
+    serverId: scope?.serverId ?? normalized.hostServerId,
   };
-  const key = voteStoreKey(vote.id, resolvedScope);
+  const key = voteStoreKey(normalized.id, resolvedScope);
   const existing = voteUpdates.get(key);
-  if (!shouldAcceptQuickCollabVoteSnapshot(existing, vote)) return;
-  voteUpdates.set(key, vote);
+  if (!shouldAcceptQuickCollabVoteSnapshot(existing, normalized)) return;
+  voteUpdates.set(key, normalized);
   const listeners = voteListeners.get(key);
   if (listeners) {
     for (const listener of [...listeners]) listener();

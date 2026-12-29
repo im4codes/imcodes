@@ -1,7 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
-import { sanitizeTimelineHistoryEventsForTransport } from '../../src/daemon/timeline-history-sanitize.js';
+import {
+  sanitizeTimelineHistoryEventForTransport,
+  sanitizeTimelineHistoryEventsForTransport,
+} from '../../src/daemon/timeline-history-sanitize.js';
 import { TIMELINE_PAYLOAD_BUDGET_BYTES } from '../../shared/timeline-payload-budget.js';
+import {
+  QUICK_COLLAB_VOTE_STATUS,
+  QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  computeQuickCollabVoteTally,
+  type QuickCollabVoteRecord,
+} from '../../shared/quick-collab-votes.js';
 import {
   SDK_SUBAGENT_DETAIL_KIND,
   SDK_SUBAGENT_PROVIDERS,
@@ -637,5 +646,104 @@ describe('timeline history transport sanitization', () => {
     expect(result.droppedEvents).toBeGreaterThan(0);
     expect(result.events.some((e) => e.eventId === 'tool-big-79')).toBe(true);
     expect(result.contiguousFloorTs).toBeGreaterThan(1000);
+  });
+
+  it('preserves full quick_collab.vote nesting depth and ballot arrays under normal and tight replay policies', () => {
+    const options = ['Ship now', 'Hold for soak'];
+    const ballots = [
+      {
+        voterKey: 'srv_1/deck_w1',
+        alias: 'Alice',
+        optionIndex: 0,
+        reason: `Reason A ${'r'.repeat(600)}`,
+        isHuman: false,
+        votedAt: 1000,
+      },
+      {
+        voterKey: 'owner:u_1',
+        alias: 'Owner',
+        optionIndex: 1,
+        reason: `Reason B ${'b'.repeat(600)}`,
+        isHuman: true,
+        votedAt: 1500,
+      },
+    ];
+    const eligibleVoters = [
+      { voterKey: 'srv_1/deck_w1', serverId: 'srv_1', sessionKey: 'deck_w1', alias: 'Alice' },
+      { voterKey: 'srv_1/deck_w2', serverId: 'srv_1', sessionKey: 'deck_w2', alias: 'Bob' },
+    ];
+    const vote: QuickCollabVoteRecord = {
+      id: 'qcv_hist_1',
+      threadId: 'qct_hist_1',
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_proj_brain',
+      question: 'Should we ship today?',
+      options,
+      eligibleVoters,
+      ballots,
+      status: QUICK_COLLAB_VOTE_STATUS.OPEN,
+      winnerIndex: null,
+      version: 2,
+      createdAt: 1000,
+      closedAt: null,
+      tally: computeQuickCollabVoteTally(options, ballots, eligibleVoters, QUICK_COLLAB_VOTE_STATUS.OPEN),
+    };
+    const voteEvent = event({
+      eventId: 'quick-collab-vote:qcv_hist_1',
+      type: QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+      ts: 2000,
+      seq: 20,
+      payload: { vote },
+    });
+
+    const normal = sanitizeTimelineHistoryEventForTransport(voteEvent);
+    const normalVote = normal.event.payload.vote as QuickCollabVoteRecord;
+    expect(Array.isArray(normalVote.tally.options[0]?.ballots)).toBe(true);
+    expect(Array.isArray(normalVote.tally.options[1]?.ballots)).toBe(true);
+    expect(normalVote.tally.options[0]?.ballots[0]).toMatchObject({
+      alias: 'Alice',
+      isHuman: false,
+      reason: ballots[0]!.reason,
+    });
+    expect(normalVote.tally.options[1]?.ballots[0]).toMatchObject({
+      alias: 'Owner',
+      isHuman: true,
+      reason: ballots[1]!.reason,
+    });
+    expect(JSON.stringify(normal.event)).not.toContain('history omitted');
+
+    // Tight policy: force pass 2 via maxEventBytes small enough to trigger TIGHT_POLICY while still fitting the vote.
+    const longReasonVote: QuickCollabVoteRecord = {
+      ...vote,
+      question: `Q ${'q'.repeat(280)}`,
+      ballots: ballots.map((b, idx) => ({
+        ...b,
+        reason: `${idx}:${'x'.repeat(2500)}`,
+      })),
+      tally: computeQuickCollabVoteTally(
+        options,
+        ballots.map((b, idx) => ({ ...b, reason: `${idx}:${'x'.repeat(2500)}` })),
+        eligibleVoters,
+        QUICK_COLLAB_VOTE_STATUS.OPEN,
+      ),
+    };
+    const tight = sanitizeTimelineHistoryEventForTransport(event({
+      ...voteEvent,
+      payload: { vote: longReasonVote },
+    }), { maxEventBytes: 8 * 1024 });
+    const tightVote = tight.event.payload.vote as QuickCollabVoteRecord;
+    expect(tight.event.payload.historyPayloadTruncated).not.toBe(true);
+    expect(Array.isArray(tightVote.ballots)).toBe(true);
+    expect(Array.isArray(tightVote.eligibleVoters)).toBe(true);
+    expect(Array.isArray(tightVote.tally.options)).toBe(true);
+    expect(Array.isArray(tightVote.tally.options[0]?.ballots)).toBe(true);
+    expect(Array.isArray(tightVote.tally.options[1]?.ballots)).toBe(true);
+    expect(tightVote.tally.options[0]?.ballots[0]?.alias).toBe('Alice');
+    expect(tightVote.tally.options[0]?.ballots[0]?.isHuman).toBe(false);
+    expect(tightVote.tally.options[1]?.ballots[0]?.alias).toBe('Owner');
+    expect(tightVote.tally.options[1]?.ballots[0]?.isHuman).toBe(true);
+    // String byte caps must still apply under tight policy.
+    expect(tightVote.tally.options[0]?.ballots[0]?.reason).toContain('[history truncated]');
+    expect(JSON.stringify(tight.event)).not.toContain('history omitted');
   });
 });

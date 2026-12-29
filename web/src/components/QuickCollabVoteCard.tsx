@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import {
   QUICK_COLLAB_VOTE_STATUS,
   QUICK_COLLAB_VOTE_WS_MSG,
-  computeQuickCollabVoteTally,
+  normalizeQuickCollabVoteRecord,
   quickCollabVoteOwnerKey,
   shouldAcceptQuickCollabVoteSnapshot,
   type QuickCollabVoteRecord,
@@ -22,19 +22,6 @@ export interface QuickCollabVoteCardProps {
   ts?: number;
 }
 
-function normalizeVote(raw: QuickCollabVoteRecord): QuickCollabVoteRecord {
-  const options = Array.isArray(raw.options) ? raw.options : [];
-  const ballots = Array.isArray(raw.ballots) ? raw.ballots : [];
-  const eligibleVoters = Array.isArray(raw.eligibleVoters) ? raw.eligibleVoters : [];
-  const status = raw.status === QUICK_COLLAB_VOTE_STATUS.CLOSED
-    ? QUICK_COLLAB_VOTE_STATUS.CLOSED
-    : QUICK_COLLAB_VOTE_STATUS.OPEN;
-  const tally = raw.tally && Array.isArray(raw.tally.options)
-    ? raw.tally
-    : computeQuickCollabVoteTally(options, ballots, eligibleVoters, status);
-  return { ...raw, options, ballots, eligibleVoters, status, tally };
-}
-
 export function QuickCollabVoteCard({
   eventId,
   initialVote,
@@ -44,7 +31,7 @@ export function QuickCollabVoteCard({
   currentUserId,
 }: QuickCollabVoteCardProps) {
   const { t } = useTranslation();
-  const [vote, setVote] = useState<QuickCollabVoteRecord>(() => normalizeVote(initialVote));
+  const [vote, setVote] = useState<QuickCollabVoteRecord>(() => normalizeQuickCollabVoteRecord(initialVote));
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const effectiveServerId = serverId ?? initialVote.hostServerId;
@@ -54,7 +41,7 @@ export function QuickCollabVoteCard({
   });
 
   const applySnapshot = (next: QuickCollabVoteRecord, clearError = false) => {
-    const normalized = normalizeVote(next);
+    const normalized = normalizeQuickCollabVoteRecord(next);
     setVote((prev) => {
       if (prev.id !== normalized.id) return normalized;
       return shouldAcceptQuickCollabVoteSnapshot(prev, normalized) ? normalized : prev;
@@ -136,6 +123,8 @@ export function QuickCollabVoteCard({
         total: vote.tally.eligibleCount,
       });
 
+  const maxCount = vote.tally.options.reduce((m, o) => Math.max(m, o.count), 0);
+
   return (
     <section
       class={`chat-event chat-assistant chat-quick-collab-card chat-quick-collab-vote-card${isClosed ? ' is-closed' : ''}`}
@@ -169,8 +158,9 @@ export function QuickCollabVoteCard({
       <div class="chat-quick-collab-vote-options" role="group" aria-label={vote.question}>
         {vote.tally.options.map((opt) => {
           const isWinner = isClosed && vote.tally.winnerIndex === opt.index;
-          const isTieLeader = isClosed && vote.tally.isTie && opt.count > 0 && opt.count === Math.max(...vote.tally.options.map((o) => o.count));
+          const isTieLeader = isClosed && vote.tally.isTie && opt.count > 0 && opt.count === maxCount;
           const isOwnerPick = ownerBallotOption === opt.index;
+          const optBallots = Array.isArray(opt.ballots) ? opt.ballots : [];
           return (
             <div
               key={`${vote.id}-opt-${opt.index}`}
@@ -208,9 +198,9 @@ export function QuickCollabVoteCard({
                 </span>
               </button>
 
-              {opt.ballots.length > 0 && (
+              {optBallots.length > 0 && (
                 <div class="chat-quick-collab-vote-voters">
-                  {opt.ballots.map((ballot) => (
+                  {optBallots.map((ballot) => (
                     <span
                       key={`${vote.id}-b-${ballot.voterKey}`}
                       class={`chat-quick-collab-vote-voter${ballot.isHuman ? ' is-human' : ''}`}
