@@ -51,6 +51,11 @@ import {
 } from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import { ConfirmButton } from './ConfirmButton.js';
+import {
+  computeTimelineItemErrorResetKey,
+  TimelineItemErrorBoundary,
+  TimelineItemRenderSlot,
+} from './TimelineItemErrorBoundary.js';
 import { isAutoLoginCapableAgentType, type AutoLoginCapableAgentType } from '@shared/provider-auth.js';
 import { PROVIDER_ERROR_CODES } from '@shared/provider-error-codes.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
@@ -3987,6 +3992,16 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     // A different conversation: nothing recorded about the previous one applies.
     resetVirtualizerStateForScope(true);
   }
+  const renderIsolatedItem = (item: ViewItem) => (
+    <TimelineItemErrorBoundary
+      key={item.key}
+      itemKey={item.key}
+      resetKey={computeTimelineItemErrorResetKey(item)}
+      eventType={item.event?.type ?? item.type}
+    >
+      <TimelineItemRenderSlot item={item} renderItem={renderItem} />
+    </TimelineItemErrorBoundary>
+  );
   if (!enabled || items.length <= 24 || viewportRef.current <= 0) {
     wasVirtualizedRef.current = false;
     collapsedDuringRoRef.current = false;
@@ -4002,7 +4017,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       // Preview / disabled panes have no top-offset spacer.
       biasRef.current = 0;
       pendingPrependBiasRef.current = false;
-      return <>{items.map(renderItem)}</>;
+      return <>{items.map(renderIsolatedItem)}</>;
     }
     if (viewportRef.current <= 0 || Boolean(isFollowingRef.current?.())) {
       biasRef.current = 0;
@@ -4011,7 +4026,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     const shortTopStyle = topOffsetStyle(biasRef.current);
     return <>
       <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${shortTopStyle.height}px`, marginTop: `${shortTopStyle.marginTop}px`, flexShrink: 0 }} />
-      {items.map(renderItem)}
+      {items.map(renderIsolatedItem)}
     </>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
@@ -4138,7 +4153,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${topStyle.height}px`, marginTop: `${topStyle.marginTop}px`, flexShrink: 0 }} />
     {items.slice(range.start, range.end).map((item) => (
       <div class="chat-virtual-item" data-virtual-key={item.key} key={item.key}>
-        {renderItem(item)}
+        {renderIsolatedItem(item)}
       </div>
     ))}
     <div aria-hidden="true" data-virtual-spacer="true" style={{ height: `${range.bottomSpacer}px`, flexShrink: 0 }} />
@@ -9690,30 +9705,41 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               return (
                 <>
                   {linkedEvents.map((linkedEvent) => (
-                    <ChatEvent
+                    <TimelineItemErrorBoundary
                       key={linkedEvent.eventId}
-                      event={linkedEvent}
-                      visible={visible}
-                      sessionName={sessionId ?? undefined}
-                      sessions={sessions}
-                      onPathClick={pathClickHandler}
-                      onCloudDocClick={cloudDocClickHandler}
-                      onRemoteDesktopClick={remoteDesktopClickHandler}
-                      onRemoteDesktopQuote={remoteDesktopQuoteHandler}
-                      onCollabJump={collabJumpHandler}
-                      onUrlClick={urlClickHandler}
-                      onFileChangeOpen={fileChangeOpenHandler}
-                      onDownload={downloadHandler}
-                      onHtmlPreview={htmlPreviewHandler}
-                      onImagePreview={imagePreviewHandler}
-                      onOpenLocalWebPreview={onOpenLocalWebPreview}
-                      serverId={serverId}
-                      externalRelayOrigin={resolvedExternalRelayOrigin}
-                      onResendFailed={onResendFailed}
-                      isPendingAskQuestion={isInlineTimelineAskPending(linkedEvent)}
-                      answeredText={askAnswerMap.get(linkedEvent.eventId)}
-                      onAskAnswer={handleTimelineAskAnswer}
-                    />
+                      itemKey={linkedEvent.eventId}
+                      resetKey={`${linkedEvent.seq}:${linkedEvent.ts}`}
+                      eventType={linkedEvent.type}
+                    >
+                      <TimelineItemRenderSlot
+                        item={linkedEvent}
+                        renderItem={(le) => (
+                          <ChatEvent
+                            event={le}
+                            visible={visible}
+                            sessionName={sessionId ?? undefined}
+                            sessions={sessions}
+                            onPathClick={pathClickHandler}
+                            onCloudDocClick={cloudDocClickHandler}
+                            onRemoteDesktopClick={remoteDesktopClickHandler}
+                            onRemoteDesktopQuote={remoteDesktopQuoteHandler}
+                            onCollabJump={collabJumpHandler}
+                            onUrlClick={urlClickHandler}
+                            onFileChangeOpen={fileChangeOpenHandler}
+                            onDownload={downloadHandler}
+                            onHtmlPreview={htmlPreviewHandler}
+                            onImagePreview={imagePreviewHandler}
+                            onOpenLocalWebPreview={onOpenLocalWebPreview}
+                            serverId={serverId}
+                            externalRelayOrigin={resolvedExternalRelayOrigin}
+                            onResendFailed={onResendFailed}
+                            isPendingAskQuestion={isInlineTimelineAskPending(le)}
+                            answeredText={askAnswerMap.get(le.eventId)}
+                            onAskAnswer={handleTimelineAskAnswer}
+                          />
+                        )}
+                      />
+                    </TimelineItemErrorBoundary>
                   ))}
                   {!canEmbedInLinkedBubble && linkedCapsuleNode}
                 </>
@@ -9724,20 +9750,31 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           {dockedPendingAskEntries.length > 0 && (
             <div class="chat-pending-ask-dock" data-testid="chat-pending-ask-dock">
               {dockedPendingAskEntries.map((entry) => (
-                <AskQuestionTimelineCard
+                <TimelineItemErrorBoundary
                   key={entry.event.eventId}
-                  event={entry.event}
-                  serverId={serverId}
-                  showTime
-                  isPending
-                  onAskAnswer={handleDockedAskAnswer}
-                  {...(entry.questionsOverride
-                    ? {
-                        questionsOverride: entry.questionsOverride,
-                        toolUseIdOverride: entry.toolUseIdOverride,
-                      }
-                    : {})}
-                />
+                  itemKey={entry.event.eventId}
+                  resetKey={`${entry.event.seq}:${entry.event.ts}`}
+                  eventType={entry.event.type}
+                >
+                  <TimelineItemRenderSlot
+                    item={entry}
+                    renderItem={(askEntry) => (
+                      <AskQuestionTimelineCard
+                        event={askEntry.event}
+                        serverId={serverId}
+                        showTime
+                        isPending
+                        onAskAnswer={handleDockedAskAnswer}
+                        {...(askEntry.questionsOverride
+                          ? {
+                              questionsOverride: askEntry.questionsOverride,
+                              toolUseIdOverride: askEntry.toolUseIdOverride,
+                            }
+                          : {})}
+                      />
+                    )}
+                  />
+                </TimelineItemErrorBoundary>
               ))}
             </div>
           )}

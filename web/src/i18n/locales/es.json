@@ -760,7 +760,8 @@
     "tool_activity_nondev_running": "Ejecutando herramientas ({{count}} llamadas)",
     "tool_activity_nondev_done": "Se usaron {{count}} herramientas",
     "theme_switch_to_dark": "Cambiar a modo oscuro",
-    "theme_switch_to_light": "Cambiar a modo claro"
+    "theme_switch_to_light": "Cambiar a modo claro",
+    "item_render_error": "No se pudo mostrar este mensaje"
   },
   "session": {
     "paste": "Pegar",

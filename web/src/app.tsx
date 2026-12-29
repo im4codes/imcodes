@@ -30402,21 +30402,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           aria-hidden={!showTaskMode && swipeExitClosingSurface === PRIMARY_SURFACES.TASK_MODE ? 'true' : undefined}
           onAnimationEnd={markTaskModeTransitionSettled}
         >
-          <GlobalTaskModeView
-            onExit={() => {
-              clearSwipeExitClosing();
-              openWorkspace();
-              setTaskModeInitialGroupId(null);
-            }}
-            onSwitchToWorkReports={openWorkReports}
-            onJumpToSession={handleJumpToGlobalTaskSession}
-            pinnedServerIds={pinnedServerIds}
-            pinnedSessionNames={scopedPinnedTabs}
-            serverOrder={serverOrder}
-            tabOrder={scopedTabOrder}
-            proUnlocked={nativeProUnlocked}
-            initialGroupId={taskModeInitialGroupId}
-          />
+          <ErrorBoundary key="eb-global-task-mode">
+            <GlobalTaskModeView
+              onExit={() => {
+                clearSwipeExitClosing();
+                openWorkspace();
+                setTaskModeInitialGroupId(null);
+              }}
+              onSwitchToWorkReports={openWorkReports}
+              onJumpToSession={handleJumpToGlobalTaskSession}
+              pinnedServerIds={pinnedServerIds}
+              pinnedSessionNames={scopedPinnedTabs}
+              serverOrder={serverOrder}
+              tabOrder={scopedTabOrder}
+              proUnlocked={nativeProUnlocked}
+              initialGroupId={taskModeInitialGroupId}
+            />
+          </ErrorBoundary>
         </div>
       )}
 
@@ -30429,41 +30431,43 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           aria-hidden={!showWorkReports && swipeExitClosingSurface === PRIMARY_SURFACES.WORK_REPORTS ? 'true' : undefined}
           onAnimationEnd={markWorkReportsTransitionSettled}
         >
-          <WorkReportsView
-            onClose={openWorkspace}
-            onSwitchToTaskMode={openTaskMode}
-            availableSessions={allOnlineWorkPlanSessions}
-            defaultTarget={selectedServerId && activeSession ? (() => {
-              const cur = sessions.find((s) => s.name === activeSession && !s.incognito);
-              if (!cur) return null;
-              return {
-                serverId: selectedServerId,
-                serverName: resolvedSelectedServerName || selectedServerId,
-                sessionName: cur.name,
-                sessionLabel: cur.label || cur.name,
-                projectName: cur.project || null,
-                projectDir: cur.projectDir || null,
-              };
-            })() : null}
-            onJumpToSession={(srvId, sessName, title) => {
-              openWorkspace();
-              handleJumpToGlobalTaskSession(srvId, sessName, title ? { title } : undefined);
-            }}
-            onOpenCloudDoc={(docId) => {
-              openWorkspace();
-              openCloudDocPreview(docId);
-            }}
-            onOpenLocalDeliverable={(item, deliverable) => {
-              if (!item.serverId || !item.targetPath?.trim()) return;
-              openWorkspace();
-              requestDeliverableOpenRemote({
-                serverId: item.serverId,
-                item,
-                deliverable,
-                mode: 'preview',
-              });
-            }}
-          />
+          <ErrorBoundary key="eb-work-reports">
+            <WorkReportsView
+              onClose={openWorkspace}
+              onSwitchToTaskMode={openTaskMode}
+              availableSessions={allOnlineWorkPlanSessions}
+              defaultTarget={selectedServerId && activeSession ? (() => {
+                const cur = sessions.find((s) => s.name === activeSession && !s.incognito);
+                if (!cur) return null;
+                return {
+                  serverId: selectedServerId,
+                  serverName: resolvedSelectedServerName || selectedServerId,
+                  sessionName: cur.name,
+                  sessionLabel: cur.label || cur.name,
+                  projectName: cur.project || null,
+                  projectDir: cur.projectDir || null,
+                };
+              })() : null}
+              onJumpToSession={(srvId, sessName, title) => {
+                openWorkspace();
+                handleJumpToGlobalTaskSession(srvId, sessName, title ? { title } : undefined);
+              }}
+              onOpenCloudDoc={(docId) => {
+                openWorkspace();
+                openCloudDocPreview(docId);
+              }}
+              onOpenLocalDeliverable={(item, deliverable) => {
+                if (!item.serverId || !item.targetPath?.trim()) return;
+                openWorkspace();
+                requestDeliverableOpenRemote({
+                  serverId: item.serverId,
+                  item,
+                  deliverable,
+                  mode: 'preview',
+                });
+              }}
+            />
+          </ErrorBoundary>
         </div>
       )}
 
@@ -30559,7 +30563,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             data-subsession-retained={sub.id}
             style={{ display: windowVisible ? 'contents' : 'none' }}
           >
-            <SubSessionWindow
+            <ErrorBoundary key={`eb-sub-${selectedServerId ?? ''}:${sub.id}`}>
+              <SubSessionWindow
               sub={sub}
               ws={boundRenderWs}
               connected={boundRenderConnected}
@@ -30735,6 +30740,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
               onVersionSensitiveAction={runVersionSensitiveAction}
             />
+            </ErrorBoundary>
           </div>
         );
       })}

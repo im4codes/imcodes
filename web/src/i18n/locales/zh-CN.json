@@ -760,7 +760,8 @@
     "tool_activity_nondev_running": "正在调用工具（已触发 {{count}} 个）",
     "tool_activity_nondev_done": "已调用 {{count}} 个工具",
     "theme_switch_to_dark": "切换到深色模式",
-    "theme_switch_to_light": "切换到浅色模式"
+    "theme_switch_to_light": "切换到浅色模式",
+    "item_render_error": "该条消息渲染异常"
   },
   "session": {
     "paste": "粘贴",

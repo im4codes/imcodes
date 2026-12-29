@@ -760,7 +760,8 @@
     "tool_activity_nondev_running": "Running tools ({{count}} called)",
     "tool_activity_nondev_done": "Used {{count}} tools",
     "theme_switch_to_dark": "Switch to dark mode",
-    "theme_switch_to_light": "Switch to light mode"
+    "theme_switch_to_light": "Switch to light mode",
+    "item_render_error": "Failed to render this message"
   },
   "session": {
     "paste": "Paste",
