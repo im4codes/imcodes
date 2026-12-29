@@ -118,10 +118,10 @@ describe('memory MCP bootstrap catalog', () => {
     const auditor = (contract.inputSchema as { properties?: { auditor?: { description?: string } } }).properties?.auditor;
     const executionPool = (contract.inputSchema as { properties?: { executionPool?: { description?: string } } }).properties?.executionPool;
     expect(contract.description).toContain('short UI title required');
-    expect(auditor?.description).toContain('Mandatory auditor for important/formal docs, PPT, reports, compliance & key financial/stats data');
+    expect(auditor?.description).toContain('Default "none" only for bounded, objective self-verifiable tasks');
+    expect(auditor?.description).toContain('not irreversible/security/wide-regression');
+    expect(auditor?.description).toContain('Mandatory auditor for blind-spot/subjective/high-consequence work');
     expect(auditor?.description).toContain('never split into 2 auditor="none" tasks');
-    expect(auditor?.description).toContain('For non-code work, only routine lightweight internal tasks default to "none".');
-    expect(auditor?.description).not.toContain('"none" only for routine lightweight non-code work');
     expect(executionPool?.description).toContain('economy');
     expect(executionPool?.description).toContain('primary');
     expect(contract.inputSchema.required).toEqual(['title', 'brief']);
