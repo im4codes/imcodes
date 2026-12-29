@@ -4018,7 +4018,7 @@
     },
     {
       "name": "session_create",
-      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).",
+      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only). Prefer sub-sessions (pair_create or session_pin for standing pipeline roles); call this only for a completely unrelated domain needing its own Brain + sub-sessions for complex work, or when the user explicitly asks.",
       "inputSchema": {
         "type": "object",
         "properties": {

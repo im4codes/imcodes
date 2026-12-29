@@ -1269,6 +1269,15 @@ export const TASK_PAIR_SESSION_ISOLATION_AND_POOL_SHORT_RULE: string =
   'No cross-pair reuse; omit executor/auditor/models when pool set.';
 
 /**
+ * Owner rule: prefer sub-sessions over creating new main sessions (unless
+ * completely unrelated and needing a dedicated Brain + sub-sessions for complex
+ * tasks), and clarify that pinning a sub-session excludes it from automatic
+ * Task Pair / execution-pool dispatch while keeping normal chat/pipeline work.
+ */
+export const TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE: string =
+  'Sub-session first & pin exclusion (Brain): When setting up pipelines, specialist roles, or related multi-step work, prefer sub-sessions under the current Brain (`pair_create` for tasks, or dedicated sub-sessions + `session_pin` for standing pipeline roles) instead of calling `session_create`. Call `session_create` ONLY when the work belongs to a completely unrelated project/domain AND needs its own Brain coordinating sub-sessions for complex tasks (or when the user explicitly asks for a new main session). Pinning a sub-session with `session_pin(target, pinned=true)` (or UI 📌) immediately removes it from automatic Task Pair / execution-pool dispatch while keeping normal `send_im_message`/`send_message`, quick-collab, and pipeline messaging intact; `session_pin(target, pinned=false)` returns it to the pool.';
+
+/**
  * Owner rule: non-code / non-development tasks (office work, spreadsheets,
  * documents, summaries, general research, routine ops) default to a single
  * executor (`auditor="none"`) with Brain direct acceptance (`pair_close action=done`)
@@ -3602,6 +3611,7 @@ export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolea
     TASK_PAIR_EAGER_DEPENDS_ON_RULE,
     pairingPolicy,
     TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,
+    TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE,
     poolRecommendationRule,
     TASK_PAIR_BRAIN_MCP_ONLY_RULE,
     TASK_PAIR_USER_FACING_TITLE_RULE,

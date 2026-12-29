@@ -1311,7 +1311,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
-    description: 'Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only).',
+    description: 'Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only). Prefer sub-sessions (pair_create or session_pin for standing pipeline roles); call this only for a completely unrelated domain needing its own Brain + sub-sessions for complex work, or when the user explicitly asks.',
     inputSchema: objectSchema({
       project: stringSchema('Project name (sanitized to deck_<project>_brain).'),
       dir: stringSchema('Absolute working directory.'),
