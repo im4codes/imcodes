@@ -28107,6 +28107,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onUpdateServerRemark={confirmUpdateServerRemark}
                 onLogout={handleLogout}
                 onOpenUsageSummary={() => setShowUsageSummaryPage(true)}
+                onOpenControlledNodes={openControlledNodes}
+                onOpenDownloads={() => setShowDownloadsModal(true)}
+                isMobile={isMobile}
                 onServersLoaded={applyServerInventory}
                 serverInventoryVersion={serverInventoryMeta.version}
                 serverInventoryRequestStartedAt={serverInventoryMeta.requestStartedAt}
@@ -29496,6 +29499,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               )}
               <div class="mobile-sidebar-add-section">
                 {renderMobileAddServerButton('mobile-sidebar-add-api-key')}
+                <button
+                  type="button"
+                  class="server-add-action"
+                  data-testid="mobile-sidebar-controlled-nodes-btn"
+                  title={trans('controlled_nodes.title')}
+                  aria-label={trans('controlled_nodes.title')}
+                  onClick={() => { openControlledNodes(); closeSidebar(); }}
+                >
+                  <span class="server-item-text">{trans('controlled_nodes.title')}</span>
+                </button>
               </div>
               {/* Session tree — collapsible via sidebar toggle */}
               {selectedServerId && !mobileHideTabBar && <SessionTree

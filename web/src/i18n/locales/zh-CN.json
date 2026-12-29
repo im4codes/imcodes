@@ -5006,6 +5006,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "直接打开受控节点",
+      "subtitle": "无需先绑定 CLI 守护进程，即可直接管理受控设备、远程桌面、终端或按 ID 连接。",
+      "cta": "打开受控节点"
+    },
     "install_primary_hint": "新安装的受控设备将绑定至当前主账号（{{account}}）。",
     "verification": {
       "title": "授权验证设备",
@@ -6933,7 +6938,17 @@
     "ios_open_store": "前往 App Store",
     "scan_hint": "手机扫码下载",
     "archive_note_prefix": "需要历史版本？查看",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "复制链接",
+    "copied": "已复制",
+    "copy_failed": "复制失败",
+    "share_link": "分享",
+    "shared": "已分享",
+    "share_title": "IM.codes 桌面客户端",
+    "share_text": "在电脑上安装 IM.codes 桌面客户端，即可用 AI 控制所有设备。",
+    "mobile_install_prompt_title": "在电脑上安装桌面客户端",
+    "mobile_install_prompt_subtitle": "在电脑（macOS / Windows）上安装桌面端即可实现 AI 控制所有设备，支持一键复制或分享链接到微信/隔空投送等应用。",
+    "open_all_downloads": "查看全部下载选项"
   },
   "pc_app_update": {
     "downloading_title": "正在更新 PC App 至 v{{version}}",

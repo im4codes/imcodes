@@ -5006,6 +5006,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "Открыть управляемые узлы",
+      "subtitle": "Подключайтесь к удалённым рабочим столам, терминалам и устройствам по ID без привязки CLI-демона.",
+      "cta": "Открыть AI Desk"
+    },
     "install_primary_hint": "Новые установки привязываются к текущему основному аккаунту ({{account}}).",
     "verification": {
       "title": "Машины проверки",
@@ -6933,7 +6938,17 @@
     "ios_open_store": "Открыть App Store",
     "scan_hint": "Сканируйте телефоном",
     "archive_note_prefix": "Нужна предыдущая версия?",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "Копировать ссылку",
+    "copied": "Скопировано",
+    "copy_failed": "Не удалось скопировать",
+    "share_link": "Поделиться",
+    "shared": "Отправлено",
+    "share_title": "Настольное приложение IM.codes",
+    "share_text": "Установите настольное приложение IM.codes на компьютер, чтобы ИИ мог управлять всеми вашими устройствами.",
+    "mobile_install_prompt_title": "Установите приложение на компьютер",
+    "mobile_install_prompt_subtitle": "Установите IM.codes на macOS или Windows, чтобы ИИ мог управлять всеми вашими устройствами. Скопируйте ссылку или поделитесь ею в другом приложении.",
+    "open_all_downloads": "Все варианты загрузки"
   },
   "pc_app_update": {
     "downloading_title": "Обновление PC App до v{{version}}",

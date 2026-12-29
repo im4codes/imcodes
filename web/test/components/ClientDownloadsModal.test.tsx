@@ -219,4 +219,48 @@ describe('ClientDownloadsModal', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     vi.unstubAllGlobals();
   });
+
+  it('exposes copy and share actions on both PC App cards with exact download URLs and clipboard fallback', async () => {
+    configure('https://app.im.codes');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const share = vi.fn().mockResolvedValue(undefined);
+    const originalClipboard = navigator.clipboard;
+    const originalShare = navigator.share;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    Object.defineProperty(navigator, 'share', { configurable: true, value: share });
+
+    try {
+      const { getByTestId } = render(<ClientDownloadsModal open onClose={() => {}} />);
+      const macUrl = `https://app.im.codes${CLIENT_DOWNLOAD_PATHS.pcAppMac}`;
+      const winUrl = `https://app.im.codes${CLIENT_DOWNLOAD_PATHS.pcAppWin}`;
+
+      fireEvent.click(getByTestId('copy-link-pc-app-mac'));
+      await vi.waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(macUrl);
+        expect(getByTestId('copy-link-pc-app-mac').textContent).toBe('client_downloads.copied');
+      });
+
+      fireEvent.click(getByTestId('share-link-pc-app-win'));
+      await vi.waitFor(() => {
+        expect(share).toHaveBeenCalledWith({
+          title: 'client_downloads.share_title',
+          text: 'client_downloads.share_text',
+          url: winUrl,
+        });
+        expect(getByTestId('share-link-pc-app-win').textContent).toBe('client_downloads.shared');
+      });
+
+      // Fallback when navigator.share is unavailable
+      writeText.mockClear();
+      Object.defineProperty(navigator, 'share', { configurable: true, value: undefined });
+      fireEvent.click(getByTestId('share-link-pc-app-mac'));
+      await vi.waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(macUrl);
+        expect(getByTestId('copy-link-pc-app-mac').textContent).toBe('client_downloads.copied');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: originalClipboard });
+      Object.defineProperty(navigator, 'share', { configurable: true, value: originalShare });
+    }
+  });
 });

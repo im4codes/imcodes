@@ -3,6 +3,10 @@ import { useTranslation } from 'react-i18next';
 import { ApiKeyManager, type ApiKeyInfo } from '../components/ApiKeyManager.js';
 import { ServerList, type ServerCliControlViewState } from '../components/ServerList.js';
 import { GettingStarted } from '../components/GettingStarted.js';
+import {
+  DashboardControlledNodesCard,
+  DashboardMobileDesktopPromptCard,
+} from '../components/DashboardMobileGuides.js';
 import { LanguageSwitcher } from '../components/LanguageSwitcher.js';
 import { VoiceLanguageSwitcher } from '../components/VoiceLanguageSwitcher.js';
 import { PasskeyManager } from '../components/PasskeyManager.js';
@@ -30,6 +34,9 @@ interface Props {
   onUpdateServerRemark?: (server: ServerInfo, remark: string | null) => Promise<void> | void;
   onLogout: () => void;
   onOpenUsageSummary: () => void;
+  onOpenControlledNodes?: () => void;
+  onOpenDownloads?: () => void;
+  isMobile?: boolean;
   onServersLoaded?: (servers: ServerInfo[], options?: { requestStartedAt?: number }) => void;
   serverInventoryVersion?: number;
   serverInventoryRequestStartedAt?: number;
@@ -107,6 +114,9 @@ export function DashboardPage({
   onUpdateServerRemark,
   onLogout,
   onOpenUsageSummary,
+  onOpenControlledNodes,
+  onOpenDownloads,
+  isMobile = false,
   onServersLoaded,
   serverInventoryVersion,
   serverInventoryRequestStartedAt,
@@ -590,6 +600,16 @@ export function DashboardPage({
               }}
             />
           )}
+          {onOpenControlledNodes && (
+            <button
+              type="button"
+              class="btn btn-secondary dashboard-header-btn"
+              data-testid="dashboard-controlled-nodes-btn"
+              onClick={onOpenControlledNodes}
+            >
+              {t('controlled_nodes.title')}
+            </button>
+          )}
           <button type="button" class="btn btn-secondary dashboard-header-btn" onClick={onOpenUsageSummary}>
             {t('usageSummary.title')}
           </button>
@@ -664,6 +684,12 @@ export function DashboardPage({
                     onRefresh={onRefreshSharedEntries}
                     onTogglePrivateDeviceBlock={handleTogglePrivateDeviceBlock}
                   />
+                )}
+                {showGettingStarted && onOpenControlledNodes && (
+                  <DashboardControlledNodesCard onOpenControlledNodes={onOpenControlledNodes} />
+                )}
+                {isMobile && (
+                  <DashboardMobileDesktopPromptCard onOpenDownloads={onOpenDownloads} />
                 )}
                 {showGettingStarted && (
                   <GettingStarted keys={keys} onKeyCreated={loadData} onDeviceAppeared={loadData} />

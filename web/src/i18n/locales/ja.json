@@ -5006,6 +5006,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "管理ノードを直接開く",
+      "subtitle": "CLI デーモンを先に紐付けなくても、リモートデスクトップやターミナル、ID 接続をすぐに利用できます。",
+      "cta": "AI Desk を開く"
+    },
     "install_primary_hint": "新しいインストールは現在のメインアカウント（{{account}}）に紐付けられます。",
     "verification": {
       "title": "検証マシン",
@@ -6933,7 +6938,17 @@
     "ios_open_store": "App Store を開く",
     "scan_hint": "スマホでスキャン",
     "archive_note_prefix": "以前のバージョンは",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "リンクをコピー",
+    "copied": "コピーしました",
+    "copy_failed": "コピー失敗",
+    "share_link": "共有",
+    "shared": "共有しました",
+    "share_title": "IM.codes デスクトップアプリ",
+    "share_text": "パソコンに IM.codes デスクトップアプリをインストールすると、AI ですべてのデバイスを操作できます。",
+    "mobile_install_prompt_title": "パソコンにデスクトップアプリをインストール",
+    "mobile_install_prompt_subtitle": "macOS / Windows にデスクトップ版をインストールすると、AI ですべてのデバイスを操作できます。リンクをコピーまたは他のアプリへ共有できます。",
+    "open_all_downloads": "すべてのダウンロードを表示"
   },
   "pc_app_update": {
     "downloading_title": "PC App を v{{version}} に更新中",

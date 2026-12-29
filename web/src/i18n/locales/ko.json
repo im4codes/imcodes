@@ -5006,6 +5006,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "제어 노드 바로 열기",
+      "subtitle": "CLI 데몬을 먼저 연결하지 않아도 원격 데스크톱, 터미널 및 ID 연결을 바로 사용할 수 있습니다.",
+      "cta": "AI Desk 열기"
+    },
     "install_primary_hint": "새 설치는 현재 기본 계정({{account}})에 연결됩니다.",
     "verification": {
       "title": "검증 머신",
@@ -6933,7 +6938,17 @@
     "ios_open_store": "App Store 열기",
     "scan_hint": "휴대폰으로 스캔",
     "archive_note_prefix": "이전 버전이 필요하신가요?",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "링크 복사",
+    "copied": "복사됨",
+    "copy_failed": "복사 실패",
+    "share_link": "공유",
+    "shared": "공유됨",
+    "share_title": "IM.codes 데스크톱 앱",
+    "share_text": "컴퓨터에 IM.codes 데스크톱 앱을 설치하여 AI로 모든 기기를 제어하세요.",
+    "mobile_install_prompt_title": "컴퓨터에 데스크톱 앱 설치",
+    "mobile_install_prompt_subtitle": "macOS 또는 Windows에 데스크톱 앱을 설치하면 AI로 모든 기기를 제어할 수 있습니다. 링크를 복사하거나 다른 앱으로 공유하세요.",
+    "open_all_downloads": "모든 다운로드 보기"
   },
   "pc_app_update": {
     "downloading_title": "PC App v{{version}} 업데이트 중",

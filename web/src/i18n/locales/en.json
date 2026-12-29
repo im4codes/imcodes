@@ -5006,6 +5006,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "Open Controlled Nodes",
+      "subtitle": "Connect to remote desktops, terminals, and devices by ID without binding a CLI daemon first.",
+      "cta": "Open AI Desk"
+    },
     "install_primary_hint": "New installations bind to the current primary account ({{account}}).",
     "verification": {
       "title": "Verification machines",
@@ -6933,7 +6938,17 @@
     "ios_open_store": "Open App Store",
     "scan_hint": "Scan with your phone",
     "archive_note_prefix": "Need an older version? Browse",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "Copy link",
+    "copied": "Copied",
+    "copy_failed": "Copy failed",
+    "share_link": "Share",
+    "shared": "Shared",
+    "share_title": "IM.codes Desktop App",
+    "share_text": "Install the IM.codes Desktop App on your computer to enable AI control of all your devices.",
+    "mobile_install_prompt_title": "Install Desktop App on your computer",
+    "mobile_install_prompt_subtitle": "Install IM.codes on macOS or Windows to let AI control all your devices. Copy or share the link to your computer or another app.",
+    "open_all_downloads": "View all downloads"
   },
   "pc_app_update": {
     "downloading_title": "Updating PC App to v{{version}}",

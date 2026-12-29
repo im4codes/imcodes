@@ -5006,6 +5006,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "Abrir nodos controlados",
+      "subtitle": "Accede a escritorios remotos, terminales y dispositivos por ID sin vincular primero un daemon CLI.",
+      "cta": "Abrir AI Desk"
+    },
     "install_primary_hint": "Las nuevas instalaciones se vinculan a la cuenta principal actual ({{account}}).",
     "verification": {
       "title": "Máquinas de verificación",
@@ -6933,7 +6938,17 @@
     "ios_open_store": "Abrir App Store",
     "scan_hint": "Escanea con tu móvil",
     "archive_note_prefix": "¿Buscas una versión anterior? Visita",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "Copiar enlace",
+    "copied": "Copiado",
+    "copy_failed": "Error al copiar",
+    "share_link": "Compartir",
+    "shared": "Compartido",
+    "share_title": "App de escritorio IM.codes",
+    "share_text": "Instala la app de escritorio IM.codes en tu ordenador para permitir que la IA controle todos tus dispositivos.",
+    "mobile_install_prompt_title": "Instala la app de escritorio en tu ordenador",
+    "mobile_install_prompt_subtitle": "Instala IM.codes en macOS o Windows para que la IA controle todos tus dispositivos. Copia o comparte el enlace con otra aplicación.",
+    "open_all_downloads": "Ver todas las descargas"
   },
   "pc_app_update": {
     "downloading_title": "Actualizando PC App a v{{version}}",

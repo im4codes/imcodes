@@ -5006,6 +5006,11 @@
   },
   "controlled_nodes": {
     "title": "AI Desk",
+    "empty_dashboard_card": {
+      "title": "直接開啟受控節點",
+      "subtitle": "無需先綁定 CLI 守護行程，即可直接管理受控裝置、遠端桌面、終端機或透過 ID 連線。",
+      "cta": "開啟受控節點"
+    },
     "install_primary_hint": "新安裝的受控裝置將綁定至目前主帳號（{{account}}）。",
     "verification": {
       "title": "授權驗證裝置",
@@ -6933,7 +6938,17 @@
     "ios_open_store": "前往 App Store",
     "scan_hint": "手機掃碼下載",
     "archive_note_prefix": "需要舊版本？查看",
-    "archive_link": "GitHub Releases"
+    "archive_link": "GitHub Releases",
+    "copy_link": "複製連結",
+    "copied": "已複製",
+    "copy_failed": "複製失敗",
+    "share_link": "分享",
+    "shared": "已分享",
+    "share_title": "IM.codes 桌面用戶端",
+    "share_text": "在電腦上安裝 IM.codes 桌面用戶端，即可用 AI 控制所有裝置。",
+    "mobile_install_prompt_title": "在電腦上安裝桌面用戶端",
+    "mobile_install_prompt_subtitle": "在電腦（macOS / Windows）上安裝桌面端即可實現 AI 控制所有裝置，支援一鍵複製或分享連結到其他應用程式。",
+    "open_all_downloads": "查看全部下載選項"
   },
   "pc_app_update": {
     "downloading_title": "正在更新 PC App 至 v{{version}}",
