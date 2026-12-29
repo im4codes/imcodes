@@ -1097,6 +1097,7 @@ export function WorkPlansView({
         dispatching={dispatching}
         dispatchFeedback={dispatchFeedback}
         availableSessions={availableSessions}
+        defaultTarget={defaultTarget}
         pendingRetry={pendingRetry}
         onExecute={handleExecutePlan}
         onRetrySend={handleRetryPendingSend}

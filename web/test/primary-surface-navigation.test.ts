@@ -107,6 +107,7 @@ describe('primary-surface-navigation', () => {
       selectedServerName: 'Alpha (Current)',
       activeSessions: [
         { name: 'deck_app_brain', label: 'Alpha Brain', project: 'app', projectDir: '/srv/app' },
+        { name: 'deck_app_w12', label: 'Legacy Alpha Worker', project: 'app', projectDir: '/srv/app-w12' },
         { name: 'deck_secret_incog', label: 'Incognito', project: 'secret', projectDir: '/secret', incognito: true },
       ],
       servers: [
@@ -154,14 +155,6 @@ describe('primary-surface-navigation', () => {
         sessionLabel: 'Beta Brain',
         projectName: 'beta',
         projectDir: '/beta/repo',
-      },
-      {
-        serverId: 'srv_b',
-        serverName: 'Beta Lab',
-        sessionName: 'deck_b_w1',
-        sessionLabel: 'Beta Worker',
-        projectName: 'beta',
-        projectDir: '/beta/w1',
       },
       {
         serverId: 'srv_c',
