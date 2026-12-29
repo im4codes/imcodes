@@ -84,6 +84,22 @@ describe('ACP safe upstream rejection extraction', () => {
       new RequestError(-32603, 'Internal error', {
         message: 'Unexpected internal error: foo bar baz',
       }),
+      // Free-text suffix / newline / token appended to allowlisted entitlement phrase MUST fail closed
+      new RequestError(-32603, 'Internal error', {
+        message: 'Membership required to use CLI user prompt hello world',
+      }),
+      new RequestError(-32603, 'Internal error', {
+        message: 'Please upgrade your plan to use CLI\nmy secret is hello',
+      }),
+      new RequestError(-32603, 'Internal error', {
+        message: 'Please upgrade your plan to use CLI ghp_FAKEexample123',
+      }),
+      new RequestError(-32603, 'Internal error', {
+        message: '会员可使用 CLI 功能，请升级权益 附加提示词',
+      }),
+      new RequestError(-32603, 'Internal error', {
+        message: '会员可使用 CLI 功能，请升级权益\n秘密内容',
+      }),
     ];
 
     for (const err of sensitiveCases) {
@@ -93,19 +109,38 @@ describe('ACP safe upstream rejection extraction', () => {
     }
   });
 
-  it('does not trigger AUTH_FAILED from login_blocked in pricing URL, while preserving genuine AUTH_FAILED', () => {
+  it('does not trigger AUTH_FAILED from login_blocked in pricing URL (including sensitive or bare URLs), while preserving genuine AUTH_FAILED from record.message and data.message', () => {
     const provider = new TraeCliProvider();
-    const nonAllowlistedWithUrl = new RequestError(
-      -32603,
-      'Internal error (https://www.trae.cn/pricing?utm_content=login_blocked)',
-    );
-    const nonAuth = (provider as any).normalizeErrorCore(nonAllowlistedWithUrl);
-    expect(nonAuth.code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
-    expect(nonAuth.message).toBe('TRAE CLI ACP request failed.');
+    const urlNoiseCases = [
+      new RequestError(
+        -32603,
+        'Internal error (https://www.trae.cn/pricing?utm_content=login_blocked)',
+      ),
+      new RequestError(-32603, 'Internal error', {
+        details: '会员可使用 CLI 功能，请升级权益 (https://www.trae.cn/pricing?utm_content=login_blocked&token=example)',
+      }),
+      new RequestError(-32603, 'Internal error', {
+        details: '会员可使用 CLI 功能，请升级权益 https://www.trae.cn/pricing?utm_content=login_blocked',
+      }),
+      new RequestError(-32603, 'Internal error', {
+        message: 'credential format mismatch',
+      }),
+    ];
+    for (const err of urlNoiseCases) {
+      const normalized = (provider as any).normalizeErrorCore(err);
+      expect(normalized.code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+      expect(normalized.message).toBe('TRAE CLI ACP request failed.');
+    }
 
     for (const authMsg of ['Authentication required', 'Please run login to continue', '401 Unauthorized']) {
       const authErr = new RequestError(-32000, authMsg);
       const normalized = (provider as any).normalizeErrorCore(authErr);
+      expect(normalized.code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
+    }
+
+    for (const dataAuthMsg of ['Authentication required', 'Please run login']) {
+      const dataAuthErr = new RequestError(-32603, 'Internal error', { message: dataAuthMsg });
+      const normalized = (provider as any).normalizeErrorCore(dataAuthErr);
       expect(normalized.code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
     }
   });

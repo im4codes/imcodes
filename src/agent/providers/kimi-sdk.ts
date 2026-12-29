@@ -1,6 +1,7 @@
 import {
+  extractErrorDataMessage,
   extractSafeUpstreamRejectionMessage,
-  stripParenthesizedPublicUrls,
+  stripAllUrlsForClassification,
   UNSAFE_PRIVACY_TEXT_RE,
 } from './acp-safe-error-text.js';
 import { AgyForegroundOwnership, isAgyNativeMessageWakeup } from '../agy-foreground-ownership.js';
@@ -6636,8 +6637,11 @@ export class KimiSdkProvider implements TransportProvider {
           false,
         );
       }
-      const classificationMessage = stripParenthesizedPublicUrls(message);
-      if (/auth|login|credential|unauthorized|forbidden/i.test(classificationMessage)) {
+      const classificationMessage = stripAllUrlsForClassification(message);
+      const dataMessageForAuth = stripAllUrlsForClassification(extractErrorDataMessage(err));
+      const isAuthFailure = /auth|login|credential|unauthorized|forbidden/i.test(classificationMessage)
+        || (Boolean(dataMessageForAuth) && isExplicitCliAuthFailure(null, dataMessageForAuth));
+      if (isAuthFailure) {
         if (
           this.id === AGY_SDK_PROVIDER_ID
           && hasLocalAgyCredentials(this.resolveEffectiveEnv(state), { cwd: this.resolveEffectiveCwd(state) })

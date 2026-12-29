@@ -678,14 +678,15 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
       }
     }
 
-    // refreshAuthAfterLogin clears cached models without dropping existing sessions, and defers recycle when sibling session is active (shared ACP transport)
-    const cb = new TraeCliProvider();
+    // refreshAuthAfterLogin clears cached models without dropping existing sessions, and defers recycle when sibling session is active
+    // Use shared-transport TraeCliProvider (CodeBuddy uses perSessionTransport isolation, covered in codebuddy-per-session-isolation.test.ts).
+    const sharedProvider = new TraeCliProvider();
     let spawnCount = 0;
     spawnHook.impl = () => {
       spawnCount += 1;
       return makeFakeSpawnedAcpChild({ respondInitialize: true });
     };
-    const internal = cb as unknown as {
+    const internal = sharedProvider as unknown as {
       config: Record<string, unknown> | null;
       cachedModels: Array<{ id: string }> | null;
       pendingSharedRecycle: boolean;
@@ -703,7 +704,7 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
       toolCalls: new Map(),
       emittedToolSignatures: new Map(),
     });
-    await cb.refreshAuthAfterLogin();
+    await sharedProvider.refreshAuthAfterLogin();
     expect(internal.cachedModels).toBeNull();
     expect(internal.pendingSharedRecycle).toBe(true);
     expect(internal.sessions.has('s-active')).toBe(true);
@@ -711,10 +712,10 @@ describe('TraeCliProvider & DoubaoCliProvider', () => {
 
     // When idle, refreshAuthAfterLogin recycles cleanly in-place while preserving existing session entries
     internal.sessions.get('s-active')!.promptInFlight = false;
-    await cb.refreshAuthAfterLogin();
+    await sharedProvider.refreshAuthAfterLogin();
     expect(internal.pendingSharedRecycle).toBe(false);
     expect(internal.sessions.has('s-active')).toBe(true);
     expect(spawnCount).toBe(1);
-    await cb.disconnect();
+    await sharedProvider.disconnect();
   });
 });
