@@ -1,0 +1,177 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  DEFAULT_GUIDE_SOURCE_DIR,
+  SUPPORTED_GUIDE_LOCALES,
+  buildGuideDocs,
+  decodeHtmlEntities,
+  extractChaptersFromGuideHtml,
+} from '../../scripts/build-guide-docs.mjs';
+import { UI_LOCALES } from '../../shared/ui-locale.js';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function stripFencedCodeBlocks(markdown: string): string {
+  return markdown.replace(/```[\s\S]*?```/g, '');
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('build-guide-docs.mjs', () => {
+  it('uses the canonical 7 UI locales from shared/ui-locale.ts', () => {
+    expect([...SUPPORTED_GUIDE_LOCALES]).toEqual([...UI_LOCALES]);
+  });
+
+  it('decodes named and numeric HTML entities cleanly without double-unescaping', () => {
+    expect(decodeHtmlEntities('A &amp; B &lt;tag&gt; &quot;hi&quot; &rarr; &#8592; &#x2192;')).toBe(
+      'A & B <tag> "hi" → ← →',
+    );
+    expect(decodeHtmlEntities('&amp;lt;script&amp;gt;')).toBe('&lt;script&gt;');
+  });
+
+  it('extracts all 7 landing/guide/*.html locales into 12 clean Markdown chapters + valid index.json', () => {
+    const outDir = makeTempDir('imcodes-guide-out-');
+    const result = buildGuideDocs({ sourceDir: DEFAULT_GUIDE_SOURCE_DIR, outDir });
+
+    expect(result.skipped).toBe(false);
+    expect(result.locales).toEqual([...UI_LOCALES]);
+    expect(result.chapterCount).toBe(12);
+
+    const indexPath = join(outDir, 'index.json');
+    expect(existsSync(indexPath)).toBe(true);
+    const index = JSON.parse(readFileSync(indexPath, 'utf8')) as {
+      version: string;
+      generatedFrom: string;
+      locales: Record<string, {
+        title: string;
+        version: string;
+        chapters: Array<{
+          number: number;
+          id: string;
+          slug: string;
+          title: string;
+          file: string;
+          headings: string[];
+          byteSize: number;
+        }>;
+      }>;
+    };
+    expect(index.generatedFrom).toBe('landing/guide');
+    expect(index.version).toMatch(/^v\d+\.\d+/);
+
+    const privateRepoNames = ['imcodes-ios-pro', 'imcodes-enterprise', 'cdn-middle'];
+    for (const locale of UI_LOCALES) {
+      const entry = index.locales[locale];
+      expect(entry, locale).toBeDefined();
+      expect(entry!.title.length).toBeGreaterThan(5);
+      expect(entry!.chapters.length).toBe(12);
+
+      for (let i = 0; i < 12; i += 1) {
+        const ch = entry!.chapters[i]!;
+        expect(ch.number).toBe(i + 1);
+        expect(ch.id).toBe(`ch${i + 1}-sec`);
+        expect(ch.slug).toBe(`ch${String(i + 1).padStart(2, '0')}`);
+        expect(ch.file).toBe(`${locale}/${ch.slug}.md`);
+        expect(ch.title.length).toBeGreaterThan(2);
+
+        const absFile = join(outDir, ...ch.file.split('/'));
+        expect(existsSync(absFile)).toBe(true);
+        const markdown = readFileSync(absFile, 'utf8');
+        expect(Buffer.byteLength(markdown, 'utf8')).toBe(ch.byteSize);
+        expect(markdown.startsWith('## ')).toBe(true);
+
+        // No raw HTML tags or garbled entities outside fenced code blocks.
+        const outsideCode = stripFencedCodeBlocks(markdown);
+        expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/<\/?(?:section|div|nav|button|table|thead|tbody|tr|th|td|pre|figure|figcaption|img|a)\b/i);
+        expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/&(?:amp|lt|gt|quot|nbsp|rarr|larr|middot|mdash|ndash|hellip);/i);
+        expect(outsideCode, `${locale}/${ch.slug}`).not.toMatch(/&#x?[0-9a-fA-F]+;/);
+
+        for (const forbidden of privateRepoNames) {
+          expect(markdown.toLowerCase(), `${locale}/${ch.slug}`).not.toContain(forbidden);
+        }
+      }
+    }
+
+    // Verify Markdown tables and fenced code blocks are preserved cleanly.
+    const zhCh1 = readFileSync(join(outDir, 'zh-CN', 'ch01.md'), 'utf8');
+    expect(zhCh1).toContain('| --- |');
+    const zhCh2 = readFileSync(join(outDir, 'zh-CN', 'ch02.md'), 'utf8');
+    expect(zhCh2).toContain('```bash');
+    expect(zhCh2).toContain('curl -fsSL https://im.codes/install.sh | bash');
+
+    // Verify upstream Stage 1 features are present in extracted chapters.
+    const zhAll = Array.from({ length: 12 }, (_, idx) =>
+      readFileSync(join(outDir, 'zh-CN', `ch${String(idx + 1).padStart(2, '0')}.md`), 'utf8'),
+    ).join('\n');
+    for (const keyword of ['添加智能体', '@all', 'BYOK', 'preCheck', 'imcodes rcu', '工作汇报', '工作计划']) {
+      expect(zhAll, `missing keyword: ${keyword}`).toContain(keyword);
+    }
+
+    // Verify build-daemon-runtime copies the entire dist/ tree (including dist/guide/).
+    const runtimeScript = readFileSync(join(process.cwd(), 'scripts', 'build-daemon-runtime.mjs'), 'utf8');
+    expect(runtimeScript).toContain("cpSync(join(repoRoot, 'dist'), join(packageDir, 'dist')");
+  });
+
+  it('skips cleanly when sourceDir does not exist and fails on missing/empty locale files', () => {
+    const missingSrc = join(makeTempDir('imcodes-guide-empty-'), 'nonexistent');
+    const outDir = makeTempDir('imcodes-guide-out-missing-');
+    expect(buildGuideDocs({ sourceDir: missingSrc, outDir }).skipped).toBe(true);
+
+    const brokenSrc = makeTempDir('imcodes-guide-broken-');
+    writeFileSync(join(brokenSrc, 'en.html'), '<html><title>Test</title><section id="ch1-sec"><h2>Ch 1</h2><p>Hi</p></section></html>');
+    expect(() => buildGuideDocs({ sourceDir: brokenSrc, outDir, locales: ['en', 'zh-CN'] })).toThrow(/Missing guide HTML/i);
+
+    writeFileSync(join(brokenSrc, 'zh-CN.html'), '   ');
+    expect(() => buildGuideDocs({ sourceDir: brokenSrc, outDir, locales: ['en', 'zh-CN'] })).toThrow(/empty/i);
+
+    mkdirSync(join(brokenSrc, 'mismatch'), { recursive: true });
+    writeFileSync(join(brokenSrc, 'zh-CN.html'), '<html><title>Test</title><section id="ch2-sec"><h2>Ch 2</h2><p>Hi</p></section></html>');
+    expect(() => buildGuideDocs({ sourceDir: brokenSrc, outDir, locales: ['en', 'zh-CN'] })).toThrow(/mismatch/i);
+  });
+
+  it('renders nested lists, inline code with backticks, tables with pipes, callouts, and strips UI chrome', () => {
+    const html = `
+      <html>
+        <head><title>Sample Guide</title><meta name="description" content="Sample (v2.3)"></head>
+        <body>
+          <section class="chapter" id="ch1-sec">
+            <h2 id="ch1">Chapter 1 &amp; Intro<a class="heading-anchor" href="#ch1">#</a></h2>
+            <h3 id="s1-1">1.1 Basics<a class="heading-anchor" href="#s1-1">#</a></h3>
+            <div class="callout tip"><p><strong>Tip</strong>: Use <code>foo\`bar</code>.</p></div>
+            <ul><li>Outer<ul><li>Inner item</li></ul></li></ul>
+            <table><thead><tr><th>Key</th><th>Note</th></tr></thead><tbody><tr><td><code>a|b</code></td><td><a href="https://im.codes">IM.codes</a></td></tr></tbody></table>
+            <div class="code-block"><div class="code-head"><span>bash</span><button class="copy-btn">Copy</button></div><pre><code class="lang-bash">echo &lt;ok&gt; &amp; done</code></pre></div>
+            <figure><img src="./x.webp" alt="Arch"><figcaption>Architecture Diagram</figcaption></figure>
+            <nav class="chapter-pager"><a href="#ch2">Next</a></nav>
+          </section>
+        </body>
+      </html>
+    `;
+    const extracted = extractChaptersFromGuideHtml(html, 'en');
+    expect(extracted.version).toBe('v2.3');
+    expect(extracted.chapters).toHaveLength(1);
+    const md = extracted.chapters[0]!.markdown;
+    expect(md).toContain('## Chapter 1 & Intro');
+    expect(md).toContain('### 1.1 Basics');
+    expect(md).toContain('> **Tip**: Use ``foo`bar``.');
+    expect(md).toContain('- Outer\n  - Inner item');
+    expect(md).toContain('| `a\\|b` | [IM.codes](https://im.codes) |');
+    expect(md).toContain('```bash\necho <ok> & done\n```');
+    expect(md).toContain('*Architecture Diagram*');
+    expect(md).not.toContain('Copy');
+    expect(md).not.toContain('Next');
+    expect(md).not.toContain('<img');
+  });
+});

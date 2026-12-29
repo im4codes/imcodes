@@ -20,6 +20,7 @@ const criticalDistFiles = [
   'dist/src/daemon/fs-list-pool.js',
   'dist/src/daemon/fs-git-status-pool.js',
   'dist/src/daemon/latency-tracer.js',
+  'dist/guide/index.json',
 ];
 
 function execGit(args, fallback) {

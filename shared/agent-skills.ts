@@ -65,6 +65,7 @@ export const AGENT_SKILL_FILE_NAME = 'SKILL.md' as const;
 export const BUILTIN_SKILL_NAMES = {
   REMOTE_HOST_TOOLS: 'remote-host-tools',
   EGO_BROWSER: 'ego-browser',
+  IMCODES_GUIDE: 'imcodes-guide',
 } as const;
 
 /** Every agent-skills frame type starts with this. */
