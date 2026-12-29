@@ -372,6 +372,7 @@ import { StartSubSessionDialog } from './components/StartSubSessionDialog.js';
 import { CloneSessionGroupDialog } from './components/CloneSessionGroupDialog.js';
 import { SessionSettingsDialog, type PeerAuditSettingsSession } from './components/SessionSettingsDialog.js';
 import { CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY } from './components/chat-starter-prompts.js';
+import { invokeStarterPromptSender } from './stores/starter-sender-store.js';
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
 import { AskQuestionDialog, resolveAskQuestionSource, type AskQuestionDeckItem, type PendingQuestion } from './components/AskQuestionDialog.js';
@@ -26051,20 +26052,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     navAutoFocusEpochRef.current.wasBlockedOnStart = false;
   }, [cancelServerSwitchFocusGuard, hasBlockingComposerOverlay]);
 
-  const starterSendersRef = useRef<Map<string, (prompt: string) => boolean>>(new Map());
-  const registerStarterSender = useStableCallback((paneKey: string, sender: ((prompt: string) => boolean) | null) => {
-    if (!sender) {
-      starterSendersRef.current.delete(paneKey);
-      return undefined;
-    }
-    starterSendersRef.current.set(paneKey, sender);
-    return () => {
-      if (starterSendersRef.current.get(paneKey) === sender) {
-        starterSendersRef.current.delete(paneKey);
-      }
-    };
-  });
-
   const registerComposerInputRef = useStableCallback((sessionName: string, el: HTMLDivElement | null, ownerKey?: string) => {
     if (el) {
       inputRefsMap.current.set(sessionName, el);
@@ -28745,7 +28732,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 }}
                 onDiff={(apply) => registerDiffApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
                 onHistory={(apply) => registerHistoryApplyer(s.name, apply, paneServerId, paneExternalRelayOrigin)}
-                onStarterSender={(fn) => registerStarterSender(paneSessionKey, fn)}
+                starterSenderKey={paneSessionKey}
                 onStopProject={(project) => {
                   if (!isLivePaneTarget()) return;
                   handleStopProject(project);
@@ -31024,8 +31011,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           && !isSubSessionName(settingsTarget.sessionName);
         const settingsPaneKey = isMainSettingsTarget
           ? buildPaneSessionKey(selectedServerId, settingsTarget.sessionName, activeAggregateRelayUrl)
-          : '';
-        const hasStarterSender = Boolean(settingsPaneKey && starterSendersRef.current.has(settingsPaneKey));
+          : null;
         return (
         <SessionSettingsDialog
           surface={settingsTarget.openIntent?.surface === 'supervision' ? 'supervision' : 'session'}
@@ -31053,9 +31039,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             setPoolAddTarget(pool);
             setShowSubDialog(true);
           } : undefined}
-          onGuidedIdentitySetup={hasStarterSender ? () => {
-            const send = starterSendersRef.current.get(settingsPaneKey);
-            if (send) send(trans(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY));
+          guidedSetupPaneKey={settingsPaneKey}
+          onGuidedIdentitySetup={settingsPaneKey ? () => {
+            invokeStarterPromptSender(settingsPaneKey, trans(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY));
           } : undefined}
           openIntent={settingsTarget.openIntent}
           ws={boundRenderWs}

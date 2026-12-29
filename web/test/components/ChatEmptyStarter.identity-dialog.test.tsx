@@ -2,9 +2,15 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { SESSION_IDENTITY_SCOPES } from '@shared/session-identity.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
+import { buildPaneSessionKey } from '../../src/aggregate-ws-pool.js';
+import {
+  __resetStarterPromptSenderStoreForTests,
+  invokeStarterPromptSender,
+  registerStarterPromptSender,
+} from '../../src/stores/starter-sender-store.js';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
@@ -66,6 +72,7 @@ function makeEvent(id: string): TimelineEvent {
 describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettingsDialog, and ChatView', () => {
   beforeEach(() => {
     nonDevMode.enabled = false;
+    __resetStarterPromptSenderStoreForTests();
     fetchIdentityMock.mockReset();
     fetchIdentityMock.mockResolvedValue({ content: '', revision: 0 });
   });
@@ -181,6 +188,72 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
       />,
     );
     await waitFor(() => expect(queryByTestId('identity-guided-setup-btn')).toBeNull());
+  });
+
+  it('syncs SessionSettingsDialog guided button live across disconnect, reconnect, revoke, unmount, and stale-click race per pane key', async () => {
+    const keyA = buildPaneSessionKey('srv_a', 'deck_demo_brain', 'https://relay-a.example');
+    const keyB = buildPaneSessionKey('srv_b', 'deck_demo_brain', 'https://relay-b.example');
+    const sentA = vi.fn(() => true);
+    const sentB = vi.fn(() => true);
+    const order: string[] = [];
+    const onClose = vi.fn(() => order.push('close'));
+    const onGuided = vi.fn(() => {
+      order.push('guided');
+      invokeStarterPromptSender(keyB, 'guided-b');
+    });
+
+    const cleanupA = registerStarterPromptSender(keyA, sentA);
+    let cleanupB = registerStarterPromptSender(keyB, sentB);
+
+    const { getByTestId, queryByTestId } = render(
+      <SessionSettingsDialog
+        surface="session"
+        serverId="srv_b"
+        sessionName="deck_demo_brain"
+        label="Demo B"
+        description=""
+        cwd="/repo"
+        type="claude-code-sdk"
+        parentSession={null}
+        onClose={onClose}
+        onSaved={vi.fn()}
+        guidedSetupPaneKey={keyB}
+        onGuidedIdentitySetup={onGuided}
+      />,
+    );
+
+    // Initially available while connected.
+    await waitFor(() => expect(getByTestId('identity-guided-setup-btn')).toBeTruthy());
+
+    // Disconnect / revoke / unmount on keyB hides button live even while keyA remains online.
+    act(() => { cleanupB(); });
+    await waitFor(() => expect(queryByTestId('identity-guided-setup-btn')).toBeNull());
+
+    // Reconnect on keyB restores button live.
+    act(() => { cleanupB = registerStarterPromptSender(keyB, sentB); });
+    await waitFor(() => expect(getByTestId('identity-guided-setup-btn')).toBeTruthy());
+
+    // Race guard: if keyB unregisters before click handler runs (before re-render),
+    // clicking must NOT close the dialog and must NOT send anything.
+    const staleBtn = getByTestId('identity-guided-setup-btn');
+    registerStarterPromptSender(keyB, null);
+    fireEvent.click(staleBtn);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onGuided).not.toHaveBeenCalled();
+    expect(sentB).not.toHaveBeenCalled();
+    expect(sentA).not.toHaveBeenCalled();
+
+    // Restore keyB, then click succeeds: closes first, then sends ONCE to keyB only.
+    act(() => { cleanupB = registerStarterPromptSender(keyB, sentB); });
+    await waitFor(() => expect(getByTestId('identity-guided-setup-btn')).toBeTruthy());
+    fireEvent.click(getByTestId('identity-guided-setup-btn'));
+    expect(order).toEqual(['close', 'guided']);
+    expect(sentB).toHaveBeenCalledTimes(1);
+    expect(sentB).toHaveBeenCalledWith('guided-b');
+    expect(sentA).not.toHaveBeenCalled();
+
+    cleanupA();
+    cleanupB();
   });
 
   it('gates ChatView empty starter strictly to empty non-preview main sessions and hides identity link in non-developer mode', () => {

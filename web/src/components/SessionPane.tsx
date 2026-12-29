@@ -44,7 +44,8 @@ import type { FileBrowserPreviewRequest, FileBrowserRevealRequest } from './file
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
-import { isShareScopedState } from '../tab-sharing-ui.js';
+import { canSharedActorControlSession, isShareScopedState } from '../tab-sharing-ui.js';
+import { registerStarterPromptSender } from '../stores/starter-sender-store.js';
 import { focusComposerElement } from '../keyboard-shortcuts.js';
 import type { SessionSettingsOpenIntent } from '../session-settings-open-intent.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
@@ -128,8 +129,8 @@ export interface SessionPaneProps {
   onDiff?: (apply: (diff: TerminalDiff) => void) => void | (() => void);
   /** Called with the terminal history applier for this session. */
   onHistory?: (apply: (content: string) => void) => void | (() => void);
-  /** Registers this main pane's gated starter-prompt sender for external triggers (e.g. Settings guided setup). */
-  onStarterSender?: (sender: ((prompt: string) => boolean) | null) => void | (() => void);
+  /** Stable pane key used to register this main pane's gated starter-prompt sender. */
+  starterSenderKey?: string | null;
 
   // ── Action callbacks ────────────────────────────────────────────────────────
   onStopProject?: (project: string) => void;
@@ -233,7 +234,7 @@ export function SessionPane({
   onInputRef,
   onDiff,
   onHistory,
-  onStarterSender,
+  starterSenderKey,
   onStopProject,
   onRestart,
   onRenameSession,
@@ -619,7 +620,8 @@ export function SessionPane({
   const isShareScopedSession = isShareScopedState(session.sharedState);
   const terminalReadOnly = isShareScopedSession
     && session.sharedState?.effectiveRole !== 'participant';
-  const isStarterAllowed = hasChatTimeline && !isShellLike && !terminalReadOnly && !isSubSessionName(sessionName);
+  const canControlStarter = canSharedActorControlSession(session.sharedState);
+  const isStarterAllowed = hasChatTimeline && !isShellLike && !isSubSessionName(sessionName) && canControlStarter;
   const starterSendInFlightRef = useRef(false);
   const starterTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -656,13 +658,20 @@ export function SessionPane({
       }, 600);
     }
   }, [addOptimisticUserMessage, connected, externalRelayOrigin, isStarterAllowed, markOptimisticFailed, scrollToBottom, serverId, sessionName, ws]);
+  const starterSenderImplRef = useRef(handleStarterPrompt);
+  starterSenderImplRef.current = handleStarterPrompt;
+  const stableStarterSender = useCallback((prompt: string): boolean => starterSenderImplRef.current(prompt), []);
+  const hasWs = Boolean(ws);
   useEffect(() => {
-    if (!onStarterSender) return undefined;
-    return onStarterSender(isStarterAllowed && connected && Boolean(ws) ? handleStarterPrompt : null);
-  }, [connected, handleStarterPrompt, isStarterAllowed, onStarterSender, ws]);
+    if (!starterSenderKey) return undefined;
+    return registerStarterPromptSender(
+      starterSenderKey,
+      isStarterAllowed && connected && hasWs ? stableStarterSender : null,
+    );
+  }, [connected, hasWs, isStarterAllowed, stableStarterSender, starterSenderKey]);
   const handleOpenIdentitySettings = useMemo(
-    () => (!nonDeveloperMode && onSettings ? () => onSettings({ surface: 'session' }) : undefined),
-    [nonDeveloperMode, onSettings],
+    () => (!nonDeveloperMode && canControlStarter && onSettings ? () => onSettings({ surface: 'session' }) : undefined),
+    [canControlStarter, nonDeveloperMode, onSettings],
   );
   const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSession, detectedModel, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? legacyCodexModel ?? undefined;

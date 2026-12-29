@@ -128,6 +128,11 @@ vi.mock('../../src/components/ChatView.js', () => ({
 
 import { SessionPane } from '../../src/components/SessionPane.js';
 import { buildPaneSessionKey } from '../../src/aggregate-ws-pool.js';
+import {
+  __resetStarterPromptSenderStoreForTests,
+  hasStarterPromptSender,
+  invokeStarterPromptSender,
+} from '../../src/stores/starter-sender-store.js';
 import type { SessionInfo } from '../../src/types.js';
 import type { WsClient } from '../../src/ws-client.js';
 
@@ -150,6 +155,7 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     markOptimisticFailedMock.mockReset();
     scrollToBottomMock.mockReset();
     requestRefreshMock.mockReset();
+    __resetStarterPromptSenderStoreForTests();
     nonDevModeState.enabled = false;
   });
 
@@ -249,15 +255,9 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
 
   it('gates SessionPane starter sending across disconnected, HTTP error, throw, relay origin, read-only, and shell sessions', () => {
     const ws = { connected: true } as unknown as WsClient;
-    let registeredSender: ((prompt: string) => boolean) | null = null;
-    const onStarterSender = vi.fn((fn: ((prompt: string) => boolean) | null) => {
-      registeredSender = fn;
-      return () => {
-        if (registeredSender === fn) registeredSender = null;
-      };
-    });
+    const keyA = buildPaneSessionKey('srv_a', 'deck_demo_brain', 'https://relay-a.example');
 
-    // 1. Disconnected main session: starter disabled, sender is null, no dispatch or bubble.
+    // 1. Disconnected main session: starter disabled, sender not registered, no dispatch or bubble.
     const { getByTestId, rerender } = render(
       <SessionPane
         serverId="srv_a"
@@ -271,13 +271,14 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
         isActive={true}
         viewMode="chat"
         quickData={{} as never}
-        onStarterSender={onStarterSender}
+        starterSenderKey={keyA}
         onSettings={vi.fn()}
       />,
     );
     expect(getByTestId('mock-chat-view').getAttribute('data-starter-disabled')).toBe('true');
-    expect(registeredSender).toBeNull();
+    expect(hasStarterPromptSender(keyA)).toBe(false);
     fireEvent.click(getByTestId('chat-starter-card-identity'));
+    expect(invokeStarterPromptSender(keyA, 'should not send')).toBe(false);
     expect(dispatchSessionSendMock).not.toHaveBeenCalled();
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
 
@@ -299,12 +300,12 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
         isActive={true}
         viewMode="chat"
         quickData={{} as never}
-        onStarterSender={onStarterSender}
+        starterSenderKey={keyA}
         onSettings={vi.fn()}
       />,
     );
-    expect(registeredSender).not.toBeNull();
-    expect(registeredSender!(mockT(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY))).toBe(true);
+    expect(hasStarterPromptSender(keyA)).toBe(true);
+    expect(invokeStarterPromptSender(keyA, mockT(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY))).toBe(true);
     expect(dispatchSessionSendMock).toHaveBeenCalledTimes(1);
     expect(dispatchSessionSendMock.mock.calls[0]?.[1]).toBe('srv_a');
     expect(dispatchSessionSendMock.mock.calls[0]?.[2]).toMatchObject({
@@ -326,7 +327,7 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
     dispatchSessionSendMock.mockImplementationOnce(() => {
       throw new Error('sync boom');
     });
-    expect(registeredSender!('Retry prompt')).toBe(false);
+    expect(invokeStarterPromptSender(keyA, 'Retry prompt')).toBe(false);
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
 
     // 4. Read-only share viewer hides starter and clears sender registration.
@@ -334,7 +335,8 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
       <SessionPane
         serverId="srv_a"
         serverName="Server A"
-        session={makeSession({ sharedState: { targetKind: 'session', effectiveRole: 'viewer' } as never })}
+        externalRelayOrigin="https://relay-a.example"
+        session={makeSession({ sharedState: { targetKind: 'main', status: 'active', effectiveRole: 'viewer' } as never })}
         sessions={[makeSession()]}
         subSessions={[]}
         ws={ws}
@@ -342,17 +344,18 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
         isActive={true}
         viewMode="chat"
         quickData={{} as never}
-        onStarterSender={onStarterSender}
+        starterSenderKey={keyA}
       />,
     );
     expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('false');
-    expect(registeredSender).toBeNull();
+    expect(hasStarterPromptSender(keyA)).toBe(false);
 
     // 5. Shell session hides starter and clears sender registration.
     rerender(
       <SessionPane
         serverId="srv_a"
         serverName="Server A"
+        externalRelayOrigin="https://relay-a.example"
         session={makeSession({ agentType: 'shell' })}
         sessions={[makeSession()]}
         subSessions={[]}
@@ -361,27 +364,140 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
         isActive={true}
         viewMode="terminal"
         quickData={{} as never}
-        onStarterSender={onStarterSender}
+        starterSenderKey={keyA}
       />,
     );
-    expect(registeredSender).toBeNull();
+    expect(hasStarterPromptSender(keyA)).toBe(false);
+  });
+
+  it('enforces canSharedActorControlSession for revoked, expired, target-unavailable, missing-status, active-participant, owner, and outgoing shares', () => {
+    const ws = { connected: true } as unknown as WsClient;
+    const key = buildPaneSessionKey('srv_share', 'deck_demo_brain', null);
+
+    // Blocked incoming grants — even with effectiveRole='participant'.
+    const blockedStates = [
+      { targetKind: 'main', status: 'revoked', effectiveRole: 'participant' },
+      { targetKind: 'main', status: 'expired', effectiveRole: 'participant' },
+      { targetKind: 'main', status: 'target-unavailable', effectiveRole: 'participant' },
+      { targetKind: 'main', effectiveRole: 'participant' },
+      { targetKind: 'main', status: 'active', effectiveRole: 'viewer' },
+    ];
+
+    const { getByTestId, rerender, unmount } = render(
+      <SessionPane
+        serverId="srv_share"
+        serverName="Shared"
+        session={makeSession({ sharedState: blockedStates[0] as never })}
+        sessions={[makeSession()]}
+        subSessions={[]}
+        ws={ws}
+        connected={true}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as never}
+        starterSenderKey={key}
+        onSettings={vi.fn()}
+      />,
+    );
+
+    for (const sharedState of blockedStates) {
+      rerender(
+        <SessionPane
+          serverId="srv_share"
+          serverName="Shared"
+          session={makeSession({ sharedState: sharedState as never })}
+          sessions={[makeSession()]}
+          subSessions={[]}
+          ws={ws}
+          connected={true}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as never}
+          starterSenderKey={key}
+          onSettings={vi.fn()}
+        />,
+      );
+      expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('false');
+      expect(getByTestId('mock-chat-view').getAttribute('data-has-identity-link')).toBe('false');
+      expect(hasStarterPromptSender(key)).toBe(false);
+      expect(invokeStarterPromptSender(key, 'blocked')).toBe(false);
+      expect(dispatchSessionSendMock).not.toHaveBeenCalled();
+      expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
+    }
+
+    // Active participant IS allowed, then live downgrade active -> revoked immediately locks it down.
+    rerender(
+      <SessionPane
+        serverId="srv_share"
+        serverName="Shared"
+        session={makeSession({ sharedState: { targetKind: 'main', status: 'active', effectiveRole: 'participant' } as never })}
+        sessions={[makeSession()]}
+        subSessions={[]}
+        ws={ws}
+        connected={true}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as never}
+        starterSenderKey={key}
+        onSettings={vi.fn()}
+      />,
+    );
+    expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('true');
+    expect(getByTestId('mock-chat-view').getAttribute('data-has-identity-link')).toBe('true');
+    expect(hasStarterPromptSender(key)).toBe(true);
+
+    rerender(
+      <SessionPane
+        serverId="srv_share"
+        serverName="Shared"
+        session={makeSession({ sharedState: { targetKind: 'main', status: 'revoked', effectiveRole: 'participant' } as never })}
+        sessions={[makeSession()]}
+        subSessions={[]}
+        ws={ws}
+        connected={true}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as never}
+        starterSenderKey={key}
+        onSettings={vi.fn()}
+      />,
+    );
+    expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('false');
+    expect(hasStarterPromptSender(key)).toBe(false);
+    expect(invokeStarterPromptSender(key, 'after revoke')).toBe(false);
+    expect(dispatchSessionSendMock).not.toHaveBeenCalled();
+
+    // Outgoing share (owner sharing their own tab out) stays allowed even if recipient status is revoked/viewer.
+    rerender(
+      <SessionPane
+        serverId="srv_share"
+        serverName="Shared"
+        session={makeSession({ sharedState: { outgoing: true, status: 'revoked', effectiveRole: 'viewer' } as never })}
+        sessions={[makeSession()]}
+        subSessions={[]}
+        ws={ws}
+        connected={true}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as never}
+        starterSenderKey={key}
+        onSettings={vi.fn()}
+      />,
+    );
+    expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('true');
+    expect(getByTestId('mock-chat-view').getAttribute('data-has-identity-link')).toBe('true');
+    expect(hasStarterPromptSender(key)).toBe(true);
+    expect(invokeStarterPromptSender(key, 'owner send')).toBe(true);
+    expect(dispatchSessionSendMock).toHaveBeenCalledTimes(1);
+
+    // Unmount unregisters sender immediately.
+    unmount();
+    expect(hasStarterPromptSender(key)).toBe(false);
   });
 
   it('isolates registered starter senders for same-name main sessions across serverId and externalRelayOrigin', () => {
     const wsA = { connected: true } as unknown as WsClient;
     const wsB = { connected: true } as unknown as WsClient;
-    const senders = new Map<string, (prompt: string) => boolean>();
-    const register = (key: string) => (fn: ((prompt: string) => boolean) | null) => {
-      if (!fn) {
-        senders.delete(key);
-        return undefined;
-      }
-      senders.set(key, fn);
-      return () => {
-        if (senders.get(key) === fn) senders.delete(key);
-      };
-    };
-
     const keyA = buildPaneSessionKey('srv_a', 'deck_demo_brain', 'https://relay-a.example');
     const keyB = buildPaneSessionKey('srv_b', 'deck_demo_brain', 'https://relay-b.example');
     expect(keyA).not.toBe(keyB);
@@ -400,7 +516,7 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
           isActive={true}
           viewMode="chat"
           quickData={{} as never}
-          onStarterSender={register(keyA)}
+          starterSenderKey={keyA}
         />
         <SessionPane
           serverId="srv_b"
@@ -414,15 +530,15 @@ describe('ChatEmptyStarter & IdentityQuickTemplates', () => {
           isActive={true}
           viewMode="chat"
           quickData={{} as never}
-          onStarterSender={register(keyB)}
+          starterSenderKey={keyB}
         />
       </>,
     );
 
-    expect(senders.has(keyA)).toBe(true);
-    expect(senders.has(keyB)).toBe(true);
+    expect(hasStarterPromptSender(keyA)).toBe(true);
+    expect(hasStarterPromptSender(keyB)).toBe(true);
 
-    expect(senders.get(keyB)!('Hello B')).toBe(true);
+    expect(invokeStarterPromptSender(keyB, 'Hello B')).toBe(true);
     expect(dispatchSessionSendMock).toHaveBeenCalledTimes(1);
     expect(dispatchSessionSendMock.mock.calls[0]?.[0]).toBe(wsB);
     expect(dispatchSessionSendMock.mock.calls[0]?.[1]).toBe('srv_b');
