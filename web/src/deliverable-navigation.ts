@@ -25,6 +25,41 @@ export interface DeliverableSourceJumpRequest {
   recordCreatedAt?: number;
 }
 
+export interface DeliverableSessionTarget {
+  serverId: string;
+  sessionName: string;
+  isMainSessionRedirect: boolean;
+  eventId: string | null;
+  eventTs: number | null;
+}
+
+export function resolveDeliverableSessionTarget(
+  rec: Pick<DeliverableRecord, 'serverId' | 'sessionName' | 'mainSessionName' | 'sourceEventId' | 'sourceEventTs'>,
+): DeliverableSessionTarget | null {
+  const serverId = rec.serverId?.trim() || '';
+  const mainName = rec.mainSessionName?.trim() || '';
+  const origName = rec.sessionName?.trim() || '';
+  const sessionName = mainName || origName;
+  if (!serverId || !sessionName) return null;
+  const isMainSessionRedirect = Boolean(mainName && origName && mainName !== origName);
+  const exactSourceMatch = Boolean(origName && origName === sessionName);
+  const eventId = exactSourceMatch && typeof rec.sourceEventId === 'string' && rec.sourceEventId.trim().length > 0
+    ? rec.sourceEventId.trim()
+    : null;
+  const eventTs = exactSourceMatch && typeof rec.sourceEventTs === 'number' && Number.isFinite(rec.sourceEventTs) && rec.sourceEventTs > 0
+    ? rec.sourceEventTs
+    : null;
+  return { serverId, sessionName, isMainSessionRedirect, eventId, eventTs };
+}
+
+export function canOpenDeliverableSession(
+  rec: Pick<DeliverableRecord, 'serverId' | 'sessionName' | 'mainSessionName'>,
+): boolean {
+  const serverId = rec.serverId?.trim() || '';
+  const target = rec.mainSessionName?.trim() || rec.sessionName?.trim() || '';
+  return Boolean(serverId && target);
+}
+
 export function canJumpToDeliverableSource(
   rec: Pick<DeliverableRecord, 'sourceEventId' | 'sourceEventTs' | 'serverId' | 'sessionName'>,
 ): boolean {

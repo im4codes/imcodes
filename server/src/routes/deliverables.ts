@@ -274,13 +274,22 @@ deliverablesRoutes.get(`${DELIVERABLES_SUBPATH}/:id`, requireAuth(), async (c) =
   });
   if (!authority.ok) return daemonScopeFailure(c, authority);
 
-  const record = await getDeliverable(c.env.DB, { id, userId: authority.actorUserId });
+  const isSessionScopedParticipant =
+    authority.kind === 'participant_daemon' && authority.claims.shareTarget.kind !== 'server';
+  const restrictServerId = authority.kind === 'participant_daemon' ? authority.sourceServerId : undefined;
+  const restrictSessionName = isSessionScopedParticipant ? authority.claims.sessionName : undefined;
+  const record = await getDeliverable(c.env.DB, {
+    id,
+    userId: authority.actorUserId,
+    restrictServerId,
+    restrictSessionName,
+  });
   if (!record) return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
   if (authority.kind === 'participant_daemon') {
     if (record.serverId !== authority.sourceServerId) {
       return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
     }
-    if (authority.claims.shareTarget.kind !== 'server' && record.sessionName !== authority.claims.sessionName) {
+    if (isSessionScopedParticipant && record.sessionName !== authority.claims.sessionName) {
       return c.json({ error: DELIVERABLE_ERRORS.FORBIDDEN }, 403);
     }
   }
@@ -469,7 +478,12 @@ deliverablesRoutes.patch(`${DELIVERABLES_SUBPATH}/:id`, requireAuth(), async (c)
   const restrictServerId = authority.kind === 'participant_daemon' ? authority.sourceServerId : undefined;
   const restrictSessionName = isSessionScopedParticipant ? authority.claims.sessionName : undefined;
 
-  const existing = await getDeliverable(c.env.DB, { id, userId: authority.actorUserId });
+  const existing = await getDeliverable(c.env.DB, {
+    id,
+    userId: authority.actorUserId,
+    restrictServerId,
+    restrictSessionName,
+  });
   if (!existing) return c.json({ error: DELIVERABLE_ERRORS.NOT_FOUND }, 404);
   if (authority.kind === 'participant_daemon') {
     if (existing.serverId !== authority.sourceServerId) {

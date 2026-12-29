@@ -5290,6 +5290,17 @@ export class WsBridge {
     return WsBridge.instances.get(serverId);
   }
 
+  /** Fast in-memory check for active remote-desktop sessions owned by `userId`. */
+  static hasActiveRemoteDesktopForUser(userId: string): boolean {
+    if (!userId || userId === ANONYMOUS_USER_ID) return false;
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.daemonOwnerUserId === userId && bridge.hasActiveRemoteDesktopSessions()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static {
     defaultPortForwardRouter.configure({
       lookupBridge: (serverId) => WsBridge.find(serverId),

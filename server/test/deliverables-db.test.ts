@@ -74,10 +74,79 @@ describe('deliverables DB & migration 161 on real PostgreSQL', () => {
       try {
         psqlExec('postgres', ['-c', 'CREATE DATABASE test_deliverables;']);
         psqlExec('test_deliverables', ['-c', `
-          CREATE TABLE users (id TEXT PRIMARY KEY);
-          CREATE TABLE servers (id TEXT PRIMARY KEY, name TEXT);
-          INSERT INTO users (id) VALUES ('user-a'), ('user-b');
-          INSERT INTO servers (id, name) VALUES ('srv-1', 'AlphaBox'), ('srv-2', 'BetaBox');
+          CREATE TABLE users (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'active');
+          CREATE TABLE servers (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), name TEXT);
+          CREATE TABLE teams (id TEXT PRIMARY KEY, owner_id TEXT);
+          CREATE TABLE team_members (team_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (team_id, user_id));
+          CREATE TABLE machine_groups (id TEXT PRIMARY KEY, server_id TEXT NOT NULL, team_id TEXT NOT NULL);
+          CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            server_id TEXT NOT NULL REFERENCES servers(id),
+            name TEXT NOT NULL,
+            project_name TEXT NOT NULL,
+            project_dir TEXT NOT NULL DEFAULT '',
+            label TEXT,
+            role TEXT NOT NULL,
+            agent_type TEXT NOT NULL DEFAULT 'claude-code',
+            state TEXT NOT NULL DEFAULT 'stopped',
+            created_at BIGINT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL DEFAULT 0,
+            UNIQUE (server_id, name)
+          );
+          CREATE TABLE sub_sessions (
+            id TEXT PRIMARY KEY,
+            server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            type TEXT NOT NULL DEFAULT 'claude-code',
+            parent_session TEXT,
+            cwd TEXT,
+            label TEXT,
+            closed_at BIGINT,
+            created_at BIGINT NOT NULL DEFAULT 0,
+            updated_at BIGINT NOT NULL DEFAULT 0,
+            UNIQUE (id, server_id)
+          );
+          CREATE TABLE server_shares (
+            id TEXT PRIMARY KEY,
+            server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+            target_user_id TEXT NOT NULL REFERENCES users(id),
+            role TEXT NOT NULL CHECK (role IN ('viewer', 'participant')),
+            created_by TEXT NOT NULL REFERENCES users(id),
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            expires_at BIGINT,
+            revoked_at BIGINT,
+            UNIQUE (server_id, target_user_id)
+          );
+          CREATE TABLE session_shares (
+            id TEXT PRIMARY KEY,
+            server_id TEXT NOT NULL,
+            session_name TEXT NOT NULL,
+            target_user_id TEXT NOT NULL REFERENCES users(id),
+            role TEXT NOT NULL CHECK (role IN ('viewer', 'participant')),
+            created_by TEXT NOT NULL REFERENCES users(id),
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            expires_at BIGINT,
+            revoked_at BIGINT,
+            FOREIGN KEY (server_id, session_name) REFERENCES sessions(server_id, name) ON DELETE CASCADE,
+            UNIQUE (server_id, session_name, target_user_id)
+          );
+          CREATE TABLE sub_session_shares (
+            id TEXT PRIMARY KEY,
+            server_id TEXT NOT NULL,
+            sub_session_id TEXT NOT NULL,
+            target_user_id TEXT NOT NULL REFERENCES users(id),
+            role TEXT NOT NULL CHECK (role IN ('viewer', 'participant')),
+            created_by TEXT NOT NULL REFERENCES users(id),
+            created_at BIGINT NOT NULL,
+            updated_at BIGINT NOT NULL,
+            expires_at BIGINT,
+            revoked_at BIGINT,
+            FOREIGN KEY (sub_session_id, server_id) REFERENCES sub_sessions(id, server_id) ON DELETE CASCADE,
+            UNIQUE (server_id, sub_session_id, target_user_id)
+          );
+          INSERT INTO users (id, status) VALUES ('user-a', 'active'), ('user-b', 'active');
+          INSERT INTO servers (id, user_id, name) VALUES ('srv-1', 'user-a', 'AlphaBox'), ('srv-2', 'user-b', 'BetaBox');
         `]);
 
         // Run migration twice for idempotency check (including invalid index recovery).

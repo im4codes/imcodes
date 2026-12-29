@@ -7394,7 +7394,10 @@
     "focusNotFound": "Результат не найден",
     "backToList": "Сбросить выбор",
     "saveStatFailed": "Не удалось проверить путь файла или папки",
-    "downloadFailed": "Ошибка загрузки"
+    "downloadFailed": "Ошибка загрузки",
+    "openSession": "Открыть сессию",
+    "openSessionTitle": "Открыть сессию доставки: {{session}}",
+    "ownerMainSession": "Основная: {{session}}"
   },
   "quick_collab": {
     "trigger_title": "Агенты быстрой совместной работы (между проектами и серверами)",

@@ -20,6 +20,7 @@ import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
 import { EXPECTED_USER_ID_HEADER } from '../../../shared/http-header-names.js';
 import { isAccountSessionJwt } from '../security/account-session-jwt.js';
 import { isRequestAccountWebSessionRevoked } from '../services/remote-desktop-account-auth.js';
+import { isRemoteControlActiveForUser } from '../security/remote-control-lock.js';
 import {
   buildDesktopPasskeyCallbackRedirectUrl,
   decodeDesktopPasskeyExchangeToken,
@@ -904,6 +905,9 @@ passkeyRoutes.post('/password/setup', async (c) => {
     return c.json({ error: user.status === 'pending' ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED }, 403);
   }
   if (user.password_hash !== null && user.password_hash !== undefined) return c.json({ error: 'password_already_set' }, 400);
+  if (await isRemoteControlActiveForUser(c.env.DB, userId)) {
+    return c.json({ error: AUTH_ERROR_CODES.REMOTE_CONTROL_ACTIVE }, 409);
+  }
 
   const normalizedUsername = username.trim().toLowerCase();
   if (!/^[a-z0-9](?:[a-z0-9._-]{1,30}[a-z0-9])?$/.test(normalizedUsername)) {
@@ -975,6 +979,9 @@ passkeyRoutes.post('/password/setup', async (c) => {
       );
       if (!lockedUser) throw new Error('user_not_found');
       if (lockedUser.password_hash !== null && lockedUser.password_hash !== undefined) throw new Error('password_already_set');
+      if (await isRemoteControlActiveForUser(tx, userId, { inTransaction: true })) {
+        throw new Error(AUTH_ERROR_CODES.REMOTE_CONTROL_ACTIVE);
+      }
 
       if (hasPasskey && challengeId && verifiedCredId && verifiedCredCounter !== null && verifiedNewCounter !== null) {
         const deleted = await tx.execute(
@@ -1008,6 +1015,9 @@ passkeyRoutes.post('/password/setup', async (c) => {
     }
     if (err instanceof Error && err.message === 'password_already_set') {
       return c.json({ error: 'password_already_set' }, 400);
+    }
+    if (err instanceof Error && err.message === AUTH_ERROR_CODES.REMOTE_CONTROL_ACTIVE) {
+      return c.json({ error: AUTH_ERROR_CODES.REMOTE_CONTROL_ACTIVE }, 409);
     }
     if (err instanceof Error && err.message === 'passkey_verification_required') {
       return c.json({ error: 'passkey_verification_required' }, 400);

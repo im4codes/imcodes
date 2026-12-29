@@ -6,6 +6,7 @@ import { resolveAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
@@ -91,12 +92,49 @@ export type ComputerUseDispatcher = (
   deadlineMs: number,
 ) => Promise<{ online: boolean; result?: ComputerUseResult }>;
 
+export interface ComputerUseDispatchContext {
+  userId: string;
+  actorUserId?: string;
+  isDaemon: boolean;
+  sourceServerId: string;
+}
+
 async function defaultDispatcher(
   db: Database,
+  context: ComputerUseDispatchContext,
   ...[targetServerId, frame, deadlineMs]: Parameters<ComputerUseDispatcher>
 ): ReturnType<ComputerUseDispatcher> {
   const bridge = WsBridge.get(targetServerId);
   if (!bridge.isDaemonConnected()) {
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (typeof plugin?.dispatchExternalComputerUse === 'function') {
+      const ext = await plugin.dispatchExternalComputerUse(
+        db,
+        targetServerId,
+        {
+          tool: frame.tool,
+          ...(frame.arguments !== undefined ? { arguments: frame.arguments } : {}),
+          userId: context.userId,
+          ...(context.actorUserId ? { actorUserId: context.actorUserId } : {}),
+          clientRequestId: frame.correlationId,
+          isDaemon: context.isDaemon,
+          sourceServerId: context.sourceServerId,
+        },
+        deadlineMs,
+      );
+      if (ext.handled) {
+        if (ext.result) {
+          return {
+            online: ext.online,
+            result: {
+              ...ext.result,
+              correlationId: frame.correlationId,
+            } as unknown as ComputerUseResult,
+          };
+        }
+        return { online: ext.online };
+      }
+    }
     daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
     return { online: false };
   }
@@ -618,7 +656,18 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
 
     let dispatch: { online: boolean; result?: ComputerUseResult };
     try {
-      const dispatchToTarget = dispatcher ?? defaultDispatcher.bind(null, c.env.DB);
+      const dispatchToTarget = dispatcher ?? ((tId, frame, deadlineMs) => defaultDispatcher(
+        c.env.DB,
+        {
+          userId: auth.userId,
+          ...(operational.delegatedActorUserId ? { actorUserId: operational.delegatedActorUserId } : {}),
+          isDaemon: true,
+          sourceServerId,
+        },
+        tId,
+        frame,
+        deadlineMs,
+      ));
       dispatch = await dispatchToTarget(targetId, outboundFrame, computerUseRelayDeadlineMs(outboundFrame));
     } catch {
       if (requiresExecuteAudit) {

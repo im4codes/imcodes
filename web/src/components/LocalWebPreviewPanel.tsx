@@ -20,7 +20,6 @@ import {
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
 import { DeferredCrossOriginFrame } from '../util/iframe-teardown.js';
-import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface Props {
   serverId: string;
@@ -177,8 +176,7 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
 
 export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraftChange, offloaded }: Props) {
   const { t } = useTranslation();
-  const panelMinimized = useFloatingPanelMinimized();
-  const isOffloaded = Boolean(offloaded || panelMinimized);
+  const isOffloaded = Boolean(offloaded);
   const tRef = useRef(t);
   tRef.current = t;
   const tunnelSupported = isLocalTcpTunnelSupported();

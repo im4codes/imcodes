@@ -15,7 +15,9 @@ import {
 } from '@shared/deliverables.js';
 import {
   canJumpToDeliverableSource,
+  canOpenDeliverableSession,
   formatDeliverableCountSup,
+  resolveDeliverableSessionTarget,
   subscribeDeliverablesChanged,
 } from '../deliverable-navigation.js';
 import { getDeliverable } from '../api/deliverables.js';
@@ -823,6 +825,20 @@ export function DeliverablesBar({
     const isFocused = isFocusedSection || focusDeliverableId === rec.id;
     const previewChips = isBundle ? rec.items.slice(0, PREVIEW_CHIP_LIMIT) : [];
     const canJump = canJumpToDeliverableSource(rec);
+    const canOpenSession = canOpenDeliverableSession(rec);
+    const sessionTarget = resolveDeliverableSessionTarget(rec);
+    const showExactEventJump = canJump && Boolean(sessionTarget && (sessionTarget.eventId || sessionTarget.eventTs !== null));
+    const ownerMainName = rec.mainSessionName?.trim() || null;
+    const origSessionName = rec.sessionName?.trim() || null;
+    const ownerLabel = rec.mainSessionLabel?.trim()
+      || rec.projectName?.trim()
+      || ownerMainName
+      || origSessionName
+      || null;
+    const isFromSubSession = Boolean(ownerMainName && origSessionName && ownerMainName !== origSessionName);
+    const ownerTooltip = isFromSubSession
+      ? `${ownerMainName} ← ${origSessionName}`
+      : (ownerMainName || origSessionName || undefined);
     const cardQuotable = isDeliverableQuotable(rec);
     const displayServerName = (isPrimaryLocal ? primaryItem?.serverName : rec.serverName)
       || serverInfo?.name
@@ -1052,11 +1068,19 @@ export function DeliverablesBar({
             )}
 
             <div class="deliverables-card-meta">
+              {ownerLabel && (
+                <span
+                  class="deliverables-owner-badge"
+                  data-testid="deliverable-owner-badge"
+                  title={ownerTooltip}
+                >
+                  {t('deliverables.ownerMainSession', { session: ownerLabel })}
+                </span>
+              )}
               <span>
                 {!isBundle && typeof primaryItem?.sizeBytes === 'number'
                   ? `${formatByteSize(primaryItem.sizeBytes)} · `
                   : ''}
-                {rec.sessionName ? `${rec.sessionName} · ` : ''}
                 {new Date(rec.updatedAt).toLocaleString(i18n.resolvedLanguage || i18n.language)}
               </span>
             </div>
@@ -1080,16 +1104,18 @@ export function DeliverablesBar({
                   💬 {t('common.quote')}
                 </button>
               )}
-              {canJump && (
+              {canOpenSession && (
                 <button
                   type="button"
                   class="deliverable-action-btn"
+                  data-testid="deliverable-open-session-btn"
+                  title={t('deliverables.openSessionTitle', { session: ownerLabel || sessionTarget?.sessionName || '' })}
                   onClick={() => {
                     onExpandedChange(false);
                     onJumpToSource(rec);
                   }}
                 >
-                  {t('deliverables.jumpToSource')}
+                  {showExactEventJump ? t('deliverables.jumpToSource') : t('deliverables.openSession')}
                 </button>
               )}
               <button

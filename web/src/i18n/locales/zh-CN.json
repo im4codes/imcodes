@@ -7394,7 +7394,10 @@
     "focusNotFound": "未找到该交付物记录",
     "backToList": "清除选中",
     "saveStatFailed": "无法读取该文件或目录信息",
-    "downloadFailed": "下载失败"
+    "downloadFailed": "下载失败",
+    "openSession": "打开交付会话",
+    "openSessionTitle": "打开交付会话：{{session}}",
+    "ownerMainSession": "主会话：{{session}}"
   },
   "quick_collab": {
     "trigger_title": "快速协作智能体 (跨项目, 跨服务器)",

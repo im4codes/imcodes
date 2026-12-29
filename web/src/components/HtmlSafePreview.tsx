@@ -3,7 +3,6 @@ import { useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
 import { useIframeTeardownRef } from '../util/iframe-teardown.js';
-import { useFloatingPanelMinimized } from './floating-panel-context.js';
 
 interface HtmlSafePreviewProps {
   path: string;
@@ -23,8 +22,7 @@ function contentIdentity(path: string, content: string): string {
 
 export function HtmlSafePreview({ path, content, offloaded }: HtmlSafePreviewProps) {
   const { t } = useTranslation();
-  const panelMinimized = useFloatingPanelMinimized();
-  const isOffloaded = Boolean(offloaded || panelMinimized);
+  const isOffloaded = Boolean(offloaded);
   const result = useMemo(() => createSafeHtmlPreviewDocument(content), [content]);
   const iframeTeardownRef = useIframeTeardownRef();
   const identity = typeof content === 'string' ? contentIdentity(path, content) : null;

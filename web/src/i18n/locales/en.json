@@ -7394,7 +7394,10 @@
     "focusNotFound": "Deliverable could not be found",
     "backToList": "Clear selection",
     "saveStatFailed": "Could not inspect that file or folder path",
-    "downloadFailed": "Download failed"
+    "downloadFailed": "Download failed",
+    "openSession": "Open session",
+    "openSessionTitle": "Open delivering session: {{session}}",
+    "ownerMainSession": "Main: {{session}}"
   },
   "quick_collab": {
     "trigger_title": "Quick-Collab Agents (Cross-Project, Cross-Server)",

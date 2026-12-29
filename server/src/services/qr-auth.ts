@@ -125,7 +125,7 @@ export type InspectQrAuthResult =
     } | null;
     teams: QrAuthInspectTeam[];
   }
-  | { ok: false; status: 400 | 403 | 404 | 409 | 410; error: string };
+  | { ok: false; status: 400 | 403 | 404 | 409 | 410; error: string; sessionMissing?: true };
 
 interface QrSessionRow {
   id: string;
@@ -174,7 +174,10 @@ export async function inspectQrAuthSession(
       WHERE id = $1`,
     [input.sessionId],
   );
-  if (!row || !constantTimeHashMatch(row.secret_hash, input.qrSecret)) {
+  if (!row) {
+    return { ok: false, status: 404, error: 'invalid_qr_session', sessionMissing: true };
+  }
+  if (!constantTimeHashMatch(row.secret_hash, input.qrSecret)) {
     return { ok: false, status: 404, error: 'invalid_qr_session' };
   }
   const expiresAt = Number(row.expires_at);
@@ -263,6 +266,7 @@ class QrConfirmAbortError extends Error {
     readonly status: 400 | 403 | 404 | 409 | 410 | 503,
     readonly code: string,
     readonly reason?: string,
+    readonly sessionMissing = false,
   ) {
     super(code);
   }
@@ -277,7 +281,7 @@ export type ConfirmQrAuthResult =
     teamId: string | null;
     mode: QrAuthMode;
   }
-  | { ok: false; status: 400 | 403 | 404 | 409 | 410 | 503; error: string; reason?: string };
+  | { ok: false; status: 400 | 403 | 404 | 409 | 410 | 503; error: string; reason?: string; sessionMissing?: true };
 
 export async function confirmQrAuthSession(
   db: Database,
@@ -349,7 +353,10 @@ export async function confirmQrAuthSession(
           FOR UPDATE`,
         [input.sessionId],
       );
-      if (!qrRow || !constantTimeHashMatch(qrRow.secret_hash, input.qrSecret)) {
+      if (!qrRow) {
+        throw new QrConfirmAbortError(404, 'invalid_qr_session', undefined, true);
+      }
+      if (!constantTimeHashMatch(qrRow.secret_hash, input.qrSecret)) {
         throw new QrConfirmAbortError(404, 'invalid_qr_session');
       }
       if (qrRow.status === QR_AUTH_STATUS.EXPIRED || (qrRow.status === QR_AUTH_STATUS.PENDING && Number(qrRow.expires_at) <= now)) {
@@ -520,6 +527,7 @@ export async function confirmQrAuthSession(
         status: err.status,
         error: err.code,
         ...(err.reason ? { reason: err.reason } : {}),
+        ...(err.sessionMissing ? { sessionMissing: true as const } : {}),
       };
     }
     const guardErr = isEnterpriseSchemaGuardHttpError(err);

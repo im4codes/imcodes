@@ -7394,7 +7394,10 @@
     "focusNotFound": "No se pudo encontrar el entregable",
     "backToList": "Limpiar selección",
     "saveStatFailed": "No se pudo inspeccionar esa ruta de archivo o carpeta",
-    "downloadFailed": "Error al descargar"
+    "downloadFailed": "Error al descargar",
+    "openSession": "Abrir sesión",
+    "openSessionTitle": "Abrir sesión de entrega: {{session}}",
+    "ownerMainSession": "Principal: {{session}}"
   },
   "quick_collab": {
     "trigger_title": "Agentes de colaboración rápida (Entre proyectos, entre servidores)",

@@ -153,6 +153,8 @@ export interface DeliverableRecord {
   serverId: string | null;
   serverName: string | null;
   sessionName: string | null;
+  mainSessionName?: string | null;
+  mainSessionLabel?: string | null;
   projectName: string | null;
   projectDir: string | null;
   sourceEventId: string | null;
