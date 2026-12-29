@@ -16,6 +16,8 @@ export const PC_APP_LOCAL_AUTOMATION_CHANNELS = Object.freeze({
   deleteRule: 'imcodes:pc-local-automation:delete-rule',
   refreshDevices: 'imcodes:pc-local-automation:refresh-devices',
   setProximityUnlockEnabled: 'imcodes:pc-local-automation:set-proximity-unlock-enabled',
+  getProximityPairQr: 'imcodes:pc-local-automation:get-proximity-pair-qr',
+  clearProximityPairSecret: 'imcodes:pc-local-automation:clear-proximity-pair-secret',
   testAction: 'imcodes:pc-local-automation:test-action',
   changed: 'imcodes:pc-local-automation:changed',
   notifySession: 'imcodes:pc-local-automation:notify-session',
@@ -33,6 +35,9 @@ export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
   btConsecutiveWeakCount: 3,
   btConsecutiveNearCount: 2,
   btCooldownSeconds: 30,
+  deviceUnlockProofTimeoutMs: 4000,
+  minDeviceUnlockProofTimeoutMs: 1000,
+  maxDeviceUnlockProofTimeoutMs: 10_000,
   phoneCheckIntervalSec: 3.0,
   minPhoneCheckIntervalSec: 0.5,
   maxPhoneCheckIntervalSec: 30.0,
@@ -103,6 +108,8 @@ export interface LocalAutomationBluetoothConfig {
   consecutiveNearCount: number;
   cooldownSeconds: number;
   autoUnlockEnabled: boolean;
+  requireDeviceUnlocked: boolean;
+  deviceUnlockProofTimeoutMs: number;
   lockActions: LocalAutomationAction[];
   unlockActions: LocalAutomationAction[];
 }
@@ -190,6 +197,12 @@ export type LocalAutomationProximityErrorCode =
   | 'auto_unlock_not_configured'
   | 'request_failed';
 
+export type LocalAutomationUnlockBlockReason = 'phone_locked' | 'proof_failed';
+
+export type LocalAutomationProximityPairQrResult =
+  | { ok: true; uri: string; pcId: string; pcName: string }
+  | { ok: false; error: string };
+
 export interface LocalAutomationState {
   available: boolean;
   running: boolean;
@@ -202,6 +215,9 @@ export interface LocalAutomationState {
   phoneDevices: ConnectedPhoneDeviceInfo[];
   proximityUnlockEnabled: boolean;
   proximityUnlock: LocalProximityUnlockReadiness;
+  proximityUnlockProofPaired: boolean;
+  lastUnlockBlockReason: LocalAutomationUnlockBlockReason | null;
+  lastUnlockBlockDetail: string | null;
   lastError: string | null;
 }
 
@@ -223,6 +239,8 @@ export function createDefaultBluetoothConfig(): LocalAutomationBluetoothConfig {
     consecutiveNearCount: LOCAL_AUTOMATION_DEFAULTS.btConsecutiveNearCount,
     cooldownSeconds: LOCAL_AUTOMATION_DEFAULTS.btCooldownSeconds,
     autoUnlockEnabled: false,
+    requireDeviceUnlocked: false,
+    deviceUnlockProofTimeoutMs: LOCAL_AUTOMATION_DEFAULTS.deviceUnlockProofTimeoutMs,
     lockActions: [],
     unlockActions: [],
   };

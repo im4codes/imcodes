@@ -7880,6 +7880,35 @@
     "region_x": "X (0–1)",
     "region_y": "Y (0–1)",
     "region_w": "Width (0–1)",
-    "region_h": "Height (0–1)"
+    "region_h": "Height (0–1)",
+    "phone_proof_paired": "Phone proof paired",
+    "phone_proof_unpaired": "Phone proof not paired",
+    "require_device_unlocked_label": "Require phone to be unlocked before unlocking PC",
+    "require_device_unlocked_desc": "Uses offline BLE challenge-response (or USB on Android) so a locked phone near your computer will never unlock it.",
+    "unlock_blocked_phone_locked": "Auto-unlock blocked because the paired phone is currently locked.",
+    "unlock_blocked_proof_failed": "Auto-unlock blocked because unlocked-state verification failed or timed out.",
+    "generate_pair_qr": "Generate phone pairing QR",
+    "hide_pair_qr": "Hide QR",
+    "clear_pair_secret": "Reset phone pairing",
+    "pair_secret_cleared": "Phone pairing secret cleared.",
+    "pair_qr_aria": "Offline phone pairing QR code",
+    "pair_qr_hint": "Scan this QR code in the IM.codes mobile app to pair this computer offline. No secret is sent to any server."
+  },
+  "proximity_presence": {
+    "title": "PC Proximity Unlock Verification",
+    "desc": "Prove your phone is unlocked over offline Bluetooth LE when unlocking a paired computer nearby.",
+    "advertising": "Advertising",
+    "no_pairings": "No paired computers yet. Generate a pairing QR code on your computer and scan it here.",
+    "scan_pair_qr": "Scan PC pairing QR",
+    "paired_toast": "Paired {{name}} for unlocked-state verification.",
+    "pair_failed_toast": "Failed to save PC pairing: {{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth ready",
+      "powered_off": "Bluetooth off",
+      "unauthorized": "Bluetooth permission required",
+      "unsupported": "Bluetooth LE unsupported",
+      "resetting": "Bluetooth resetting",
+      "unknown": "Bluetooth unknown"
+    }
   }
 }

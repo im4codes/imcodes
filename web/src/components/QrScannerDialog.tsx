@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import jsQR from 'jsqr';
 import type { ParsedQrAuthPayload } from '@shared/anonymous-qr-auth.js';
+import type { ParsedProximityPairPayload } from '@shared/proximity-unlock-proof.js';
 import { validateQrAuthScan } from '../util/qr-scan.js';
+import { parseProximityPairScan } from '../util/proximity-pair-qr.js';
 import { isNativeQrScannerAvailable, scanNativeQr } from '../plugins/native-qr-scanner.js';
 
 export interface QrScannerDialogProps {
@@ -10,6 +12,7 @@ export interface QrScannerDialogProps {
   expectedOrigin?: string | null;
   onClose: () => void;
   onScanned: (payload: ParsedQrAuthPayload, raw: string) => void;
+  onProximityPairScanned?: (payload: ParsedProximityPairPayload, raw: string) => void;
 }
 
 interface BarcodeDetectorHit {
@@ -234,6 +237,7 @@ export function QrScannerDialog({
   expectedOrigin,
   onClose,
   onScanned,
+  onProximityPairScanned,
 }: QrScannerDialogProps) {
   const { t } = useTranslation();
   const tRef = useRef(t);
@@ -244,6 +248,8 @@ export function QrScannerDialog({
   onCloseRef.current = onClose;
   const onScannedRef = useRef(onScanned);
   onScannedRef.current = onScanned;
+  const onProximityPairScannedRef = useRef(onProximityPairScanned);
+  onProximityPairScannedRef.current = onProximityPairScanned;
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -315,6 +321,15 @@ export function QrScannerDialog({
   const handleDecodedString = useCallback((raw: string, fromLiveCamera: boolean): boolean => {
     const trimmed = raw.trim();
     if (!trimmed) return false;
+    if (onProximityPairScannedRef.current) {
+      const pairPayload = parseProximityPairScan(trimmed);
+      if (pairPayload) {
+        stopCamera();
+        setError(null);
+        onProximityPairScannedRef.current(pairPayload, trimmed);
+        return true;
+      }
+    }
     const validation = validateQrAuthScan(trimmed, expectedOriginRef.current);
     if (validation.ok) {
       stopCamera();

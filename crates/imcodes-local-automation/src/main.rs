@@ -3,6 +3,7 @@
 use imcodes_local_automation::actions::{
     execute_actions, ActionContext, DefaultActionHost, NotifySessionEvent,
 };
+use imcodes_local_automation::ble_proof_client::BtleplugProofClient;
 use imcodes_local_automation::bluetooth::{
     effective_proximity_actions, list_paired_bluetooth_devices, PairedBluetoothDevice,
     ProximityEvent, ProximityStateMachine,
@@ -20,6 +21,10 @@ use imcodes_local_automation::phone::{
 };
 use imcodes_local_automation::protocol::{RpcCommand, RpcEvent};
 use imcodes_local_automation::screen_lock;
+use imcodes_local_automation::unlock_proof::{
+    parse_secret_base64url, verify_device_unlocked, DefaultUsbUnlockVerifier, UnlockGateResult,
+    UNLOCK_BLOCKED_PHONE_LOCKED, UNLOCK_BLOCKED_PROOF_FAILED,
+};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -38,7 +43,7 @@ fn print_usage() {
          imcodes-local-automation rule upsert --config <path> --stdin\n  \
          imcodes-local-automation rule delete --config <path> --id <ruleId>\n  \
          imcodes-local-automation lock-pc\n  \
-         imcodes-local-automation serve --config <path> [--ocr-bin <path>] [--unlock-token-env <ENV>] [--edge-url <url>]"
+         imcodes-local-automation serve --config <path> [--ocr-bin <path>] [--unlock-token-env <ENV>] [--unlock-proof-secret-env <ENV>] [--edge-url <url>]"
     );
 }
 
@@ -199,6 +204,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     let unlock_token = flag_value(args, "--unlock-token-env")
         .and_then(|env_name| std::env::var(env_name).ok())
         .filter(|v| !v.trim().is_empty());
+    let unlock_proof_secret = flag_value(args, "--unlock-proof-secret-env")
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .and_then(|raw| parse_secret_base64url(&raw).ok());
+    let usb_unlock_verifier = DefaultUsbUnlockVerifier::default();
+    let ble_unlock_verifier = BtleplugProofClient::default();
 
     let mut cfg = load_config(&cfg_path).map_err(|e| e.to_string())?;
     let ocr = default_ocr_engine(ocr_bin.as_deref());
@@ -440,6 +450,54 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         Ok(list) => {
                             bt_devices = list;
                             if let Some(ev) = proximity.evaluate(&cfg.bluetooth, &bt_devices, pc_locked, now) {
+                                if ev == ProximityEvent::Unlock && cfg.bluetooth.require_device_unlocked {
+                                    match verify_device_unlocked(
+                                        &cfg.bluetooth,
+                                        &bt_devices,
+                                        &phone_devices,
+                                        unlock_proof_secret.as_ref(),
+                                        &usb_unlock_verifier,
+                                        &ble_unlock_verifier,
+                                    )
+                                    .await
+                                    {
+                                        UnlockGateResult::Allowed => {}
+                                        UnlockGateResult::BlockedPhoneLocked => {
+                                            emit_event(
+                                                &ev_tx,
+                                                RpcEvent::ProximityUnlockBlocked {
+                                                    reason: "phone_locked".into(),
+                                                    detail: UNLOCK_BLOCKED_PHONE_LOCKED.into(),
+                                                },
+                                            );
+                                            emit_event(
+                                                &ev_tx,
+                                                RpcEvent::Log {
+                                                    level: "info".into(),
+                                                    message: UNLOCK_BLOCKED_PHONE_LOCKED.into(),
+                                                },
+                                            );
+                                            continue;
+                                        }
+                                        UnlockGateResult::BlockedProofFailed(reason) => {
+                                            emit_event(
+                                                &ev_tx,
+                                                RpcEvent::ProximityUnlockBlocked {
+                                                    reason: "proof_failed".into(),
+                                                    detail: format!("{UNLOCK_BLOCKED_PROOF_FAILED}:{reason}"),
+                                                },
+                                            );
+                                            emit_event(
+                                                &ev_tx,
+                                                RpcEvent::Log {
+                                                    level: "warn".into(),
+                                                    message: format!("{UNLOCK_BLOCKED_PROOF_FAILED}:{reason}"),
+                                                },
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let trigger = match ev {
                                     ProximityEvent::Lock => "bluetooth_away",
                                     ProximityEvent::Unlock => "bluetooth_near",

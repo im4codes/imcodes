@@ -224,9 +224,11 @@ describe('PC App local-automation IPC controller', () => {
       PC_APP_LOCAL_AUTOMATION_CHANNELS.deleteRule,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.refreshDevices,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.getProximityPairQr,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
     ];
-    expect(handlers.size).toBe(7);
+    expect(handlers.size).toBe(9);
     for (const ch of channels) {
       await expect(handlers.get(ch)!({ senderFrame: null } as PcAppIpcInvokeEventLike)).rejects.toThrow(
         'untrusted_local_automation_ipc_sender',
@@ -527,5 +529,78 @@ describe('PC App local-automation IPC controller', () => {
     expect(existsSync(out2)).toBe(true);
     // Cached repeat call must avoid re-running ts.createProgram (well under 200ms).
     expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it('generates and stores offline pairing QR secret, keeps it out of snapshots/logs, and forwards blocked events', async () => {
+    const spawns: FakeSpawnRecord[] = [];
+    const changedSnapshots: LocalAutomationState[] = [];
+    const logs: string[] = [];
+
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      edgeBinaryPath: edgeBin,
+      safeStorage: createFakeSafeStorage(),
+      sendToRenderer: (channel, payload) => {
+        if (channel === PC_APP_LOCAL_AUTOMATION_CHANNELS.changed) {
+          changedSnapshots.push(payload as LocalAutomationState);
+        }
+      },
+      log: (_level, msg) => logs.push(msg),
+      spawnImpl: (command, args, options) => {
+        const proc = createFakeChild((cmd, emitEvent) => {
+          if (cmd.cmd === 'update_config') emitEvent({ event: 'ack', id: cmd.id, ok: true });
+        });
+        spawns.push({ command, args, env: options.env, proc });
+        return proc;
+      },
+      autoStart: true,
+    });
+
+    const qrRes = await controller.getProximityPairQr();
+    expect(qrRes.ok).toBe(true);
+    if (!qrRes.ok) throw new Error('expected ok');
+    const parsedUrl = new URL(qrRes.uri);
+    expect(parsedUrl.protocol).toBe('imcodes:');
+    expect(parsedUrl.hostname).toBe('proximity-pair');
+    expect(parsedUrl.searchParams.get('v')).toBe('1');
+    const secret = parsedUrl.searchParams.get('k')!;
+    expect(Buffer.from(secret, 'base64url').length).toBe(32);
+
+    // Helper restarted with env secret (never in CLI args)
+    expect(spawns.length).toBe(2);
+    expect(spawns[1].args).toContain('--unlock-proof-secret-env');
+    expect(spawns[1].args).not.toContain(secret);
+    expect(spawns[1].env.IMCODES_PROXIMITY_PROOF_SECRET).toBe(secret);
+
+    // Secret never leaks into renderer snapshots or logs
+    expect(JSON.stringify(changedSnapshots)).not.toContain(secret);
+    expect(logs.join('\n')).not.toContain(secret);
+
+    // Calling getProximityPairQr again reuses the existing secret without spawning again
+    const qrRes2 = await controller.getProximityPairQr();
+    expect(qrRes2.ok).toBe(true);
+    if (qrRes2.ok) expect(qrRes2.uri).toBe(qrRes.uri);
+    expect(spawns.length).toBe(2);
+
+    // Blocked event surfaces in renderer snapshot
+    spawns[1].proc.emitEvent({
+      event: 'proximity_unlock_blocked',
+      reason: 'phone_locked',
+      detail: 'unlock_blocked_phone_locked',
+    });
+    expect(changedSnapshots.at(-1)?.lastUnlockBlockReason).toBe('phone_locked');
+    expect(changedSnapshots.at(-1)?.proximityUnlockProofPaired).toBe(true);
+
+    // Clearing pairing secret clears state and restarts helper without env var
+    const clearRes = await controller.clearProximityPairSecret();
+    expect(clearRes.ok).toBe(true);
+    expect(clearRes.state?.proximityUnlockProofPaired).toBe(false);
+    expect(clearRes.state?.lastUnlockBlockReason).toBeNull();
+    expect(spawns.length).toBe(3);
+    expect(spawns[2].env.IMCODES_PROXIMITY_PROOF_SECRET).toBeUndefined();
+
+    controller.stop();
   });
 });

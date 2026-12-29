@@ -68,6 +68,8 @@ function makeMockBridge(initialState: LocalAutomationState): PcAppLocalAutomatio
   deleteRule: ReturnType<typeof vi.fn>;
   refreshDevices: ReturnType<typeof vi.fn>;
   setProximityUnlockEnabled: ReturnType<typeof vi.fn>;
+  getProximityPairQr: ReturnType<typeof vi.fn>;
+  clearProximityPairSecret: ReturnType<typeof vi.fn>;
   testAction: ReturnType<typeof vi.fn>;
 } {
   let state = initialState;
@@ -90,6 +92,19 @@ function makeMockBridge(initialState: LocalAutomationState): PcAppLocalAutomatio
     refreshDevices: vi.fn(async () => ({ ok: true, state })),
     setProximityUnlockEnabled: vi.fn(async (enabled) => {
       state = { ...state, proximityUnlockEnabled: enabled };
+      return { ok: true, state };
+    }),
+    getProximityPairQr: vi.fn(async () => {
+      state = { ...state, proximityUnlockProofPaired: true };
+      return {
+        ok: true,
+        uri: 'imcodes://proximity-pair?v=1&pc=pc_demo&k=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&n=Demo+Mac',
+        pcId: 'pc_demo',
+        pcName: 'Demo Mac',
+      };
+    }),
+    clearProximityPairSecret: vi.fn(async () => {
+      state = { ...state, proximityUnlockProofPaired: false, lastUnlockBlockReason: null };
       return { ok: true, state };
     }),
     testAction: vi.fn(async () => ({
@@ -292,5 +307,37 @@ describe('LocalAutomationPanel', () => {
       expect(collectLeafKeys(data.local_automation), `${locale} local_automation key mismatch`).toEqual(enKeys);
       expect(JSON.stringify(data.local_automation), `${locale} forbidden term`).not.toMatch(forbidden);
     }
+  });
+
+  it('wires requireDeviceUnlocked toggle, offline pairing QR generation, and blocked banner', async () => {
+    const bridge = makeMockBridge(makeBaseState({
+      lastUnlockBlockReason: 'phone_locked',
+      lastUnlockBlockDetail: 'unlock_blocked_phone_locked',
+    }));
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('la-require-device-unlocked-toggle')).toBeTruthy();
+    });
+    expect(screen.getByTestId('la-unlock-blocked-banner').textContent).toContain('currently locked');
+
+    fireEvent.click(screen.getByTestId('la-require-device-unlocked-toggle'));
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      expect(bridge.updateConfig).toHaveBeenCalledTimes(1);
+    });
+    expect(bridge.updateConfig.mock.calls[0][0].bluetooth.requireDeviceUnlocked).toBe(true);
+
+    fireEvent.click(screen.getByTestId('la-generate-pair-qr-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('la-pair-qr-box')).toBeTruthy();
+    });
+    expect(bridge.getProximityPairQr).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('la-pair-qr-box').querySelector('svg path')?.getAttribute('d')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('la-clear-pair-secret-btn'));
+    await waitFor(() => {
+      expect(bridge.clearProximityPairSecret).toHaveBeenCalledTimes(1);
+    });
   });
 });

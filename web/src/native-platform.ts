@@ -10,6 +10,7 @@ import type {
   LocalAutomationConfig,
   LocalAutomationNotifySessionEvent,
   LocalAutomationPhoneKeywordRule,
+  LocalAutomationProximityPairQrResult,
   LocalAutomationState,
 } from '@shared/local-automation.js';
 import type {
@@ -222,6 +223,8 @@ export interface PcAppLocalAutomationBridge {
   deleteRule?: (ruleId: string) => Promise<LocalAutomationCommandResult>;
   refreshDevices?: () => Promise<LocalAutomationCommandResult>;
   setProximityUnlockEnabled?: (enabled: boolean) => Promise<LocalAutomationCommandResult>;
+  getProximityPairQr?: () => Promise<LocalAutomationProximityPairQrResult>;
+  clearProximityPairSecret?: () => Promise<LocalAutomationCommandResult>;
   testAction?: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
   onChanged?: (listener: (state: LocalAutomationState) => void) => () => void;
   onNotifySession?: (listener: (payload: LocalAutomationNotifySessionEvent) => void) => () => void;

@@ -216,6 +216,7 @@ import { SidebarQrScanButton } from './components/QrScanButton.js';
 import { MobileServerMenuItem } from './components/MobileServerMenuItem.js';
 import { QrScannerDialog } from './components/QrScannerDialog.js';
 import { QrAuthConfirmModal } from './components/QrAuthConfirmModal.js';
+import { saveProximityPairing } from './plugins/proximity-presence.js';
 import { ProviderAuthModal } from './components/ProviderAuthModal.js';
 import {
   PROVIDER_AUTH_MSG,
@@ -29967,6 +29968,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               setSettingsFocusTarget(null);
             }}
             onReplayNewUserGuide={handleReplayNewUserGuide}
+            onOpenQrScanner={() => setShowQrScanner(true)}
             onDisplayNameChanged={(name) => setUserDisplayName(name)}
             onUserAuthUpdated={(next) => {
               setUsername(next.username);
@@ -31331,6 +31333,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         onScanned={(payload) => {
           setShowQrScanner(false);
           setQrAuthModalTarget({ sessionId: payload.sessionId, qrSecret: payload.qrSecret });
+        }}
+        onProximityPairScanned={(payload) => {
+          setShowQrScanner(false);
+          void saveProximityPairing(payload).then((res) => {
+            if (res.ok) {
+              showSuccessToast(trans('proximity_presence.paired_toast', { name: payload.pcName }));
+            } else {
+              showErrorToast(trans('proximity_presence.pair_failed_toast', { error: res.error }));
+            }
+          });
         }}
       />
 

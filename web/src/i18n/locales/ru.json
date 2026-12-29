@@ -7880,6 +7880,35 @@
     "region_x": "X (0–1)",
     "region_y": "Y (0–1)",
     "region_w": "Ширина (0–1)",
-    "region_h": "Высота (0–1)"
+    "region_h": "Высота (0–1)",
+    "phone_proof_paired": "Телефон привязан",
+    "phone_proof_unpaired": "Телефон не привязан",
+    "require_device_unlocked_label": "Требовать разблокированный телефон для разблокировки ПК",
+    "require_device_unlocked_desc": "Использует офлайн BLE challenge-response (или USB на Android), чтобы заблокированный телефон не мог разблокировать компьютер.",
+    "unlock_blocked_phone_locked": "Авторазблокировка отклонена: привязанный телефон заблокирован.",
+    "unlock_blocked_proof_failed": "Авторазблокировка отклонена: проверка разблокировки не удалась или истекла.",
+    "generate_pair_qr": "Создать QR для привязки",
+    "hide_pair_qr": "Скрыть QR",
+    "clear_pair_secret": "Сбросить привязку",
+    "pair_secret_cleared": "Секрет привязки телефона удалён.",
+    "pair_qr_aria": "QR-код офлайн-привязки телефона",
+    "pair_qr_hint": "Отсканируйте этот QR в мобильном приложении IM.codes для офлайн-привязки. Секрет не передаётся на сервер."
+  },
+  "proximity_presence": {
+    "title": "Проверка разблокировки рядом с ПК",
+    "desc": "Подтверждает по офлайн Bluetooth LE, что телефон разблокирован, при приближении к ПК.",
+    "advertising": "Вещание",
+    "no_pairings": "Нет привязанных ПК. Создайте QR-код на компьютере и отсканируйте его здесь.",
+    "scan_pair_qr": "Сканировать QR ПК",
+    "paired_toast": "ПК {{name}} привязан для проверки разблокировки.",
+    "pair_failed_toast": "Не удалось сохранить привязку: {{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth готов",
+      "powered_off": "Bluetooth выключен",
+      "unauthorized": "Нужно разрешение Bluetooth",
+      "unsupported": "Bluetooth LE не поддерживается",
+      "resetting": "Перезапуск Bluetooth",
+      "unknown": "Статус Bluetooth неизвестен"
+    }
   }
 }

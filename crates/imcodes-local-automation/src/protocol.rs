@@ -85,6 +85,10 @@ pub enum RpcEvent {
     NotifySession {
         payload: NotifySessionEvent,
     },
+    ProximityUnlockBlocked {
+        reason: String,
+        detail: String,
+    },
     Ack {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,

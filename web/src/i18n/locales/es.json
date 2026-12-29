@@ -7880,6 +7880,35 @@
     "region_x": "X (0–1)",
     "region_y": "Y (0–1)",
     "region_w": "Ancho (0–1)",
-    "region_h": "Alto (0–1)"
+    "region_h": "Alto (0–1)",
+    "phone_proof_paired": "Verificación móvil vinculada",
+    "phone_proof_unpaired": "Verificación móvil sin vincular",
+    "require_device_unlocked_label": "Exigir teléfono desbloqueado antes de desbloquear el PC",
+    "require_device_unlocked_desc": "Usa reto-respuesta BLE sin conexión (o USB en Android) para evitar que un teléfono bloqueado desbloquee el equipo.",
+    "unlock_blocked_phone_locked": "Desbloqueo automático bloqueado: el teléfono vinculado está bloqueado.",
+    "unlock_blocked_proof_failed": "Desbloqueo automático bloqueado: la verificación de desbloqueo falló o agotó el tiempo.",
+    "generate_pair_qr": "Generar QR de vinculación",
+    "hide_pair_qr": "Ocultar QR",
+    "clear_pair_secret": "Restablecer vinculación",
+    "pair_secret_cleared": "Clave de vinculación eliminada.",
+    "pair_qr_aria": "Código QR de vinculación sin conexión",
+    "pair_qr_hint": "Escanea este QR en la app móvil de IM.codes para vincular sin conexión. La clave nunca se sube al servidor."
+  },
+  "proximity_presence": {
+    "title": "Verificación de desbloqueo cercano",
+    "desc": "Demuestra por Bluetooth LE sin conexión que el teléfono está desbloqueado al acercarte al PC.",
+    "advertising": "Anunciando",
+    "no_pairings": "Aún no hay equipos vinculados. Genera un QR en tu PC y escanéalo aquí.",
+    "scan_pair_qr": "Escanear QR del PC",
+    "paired_toast": "Se vinculó {{name}} para verificar el estado de desbloqueo.",
+    "pair_failed_toast": "No se pudo guardar la vinculación: {{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth listo",
+      "powered_off": "Bluetooth apagado",
+      "unauthorized": "Permiso de Bluetooth necesario",
+      "unsupported": "Bluetooth LE no compatible",
+      "resetting": "Reiniciando Bluetooth",
+      "unknown": "Bluetooth desconocido"
+    }
   }
 }

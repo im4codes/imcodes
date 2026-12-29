@@ -7880,6 +7880,35 @@
     "region_x": "X (0–1)",
     "region_y": "Y (0–1)",
     "region_w": "幅 (0–1)",
-    "region_h": "高さ (0–1)"
+    "region_h": "高さ (0–1)",
+    "phone_proof_paired": "スマホ検証ペアリング済み",
+    "phone_proof_unpaired": "スマホ検証未ペアリング",
+    "require_device_unlocked_label": "PC のロック解除前にスマホのロック解除を要求する",
+    "require_device_unlocked_desc": "オフライン BLE チャレンジ応答（または Android USB）でロック状態を検証し、ロック中のスマホで誤って解除されないようにします。",
+    "unlock_blocked_phone_locked": "自動ロック解除をブロックしました：ペアリング済みスマホがロック中です。",
+    "unlock_blocked_proof_failed": "自動ロック解除をブロックしました：ロック解除状態の検証に失敗またはタイムアウトしました。",
+    "generate_pair_qr": "スマホペアリング QR を生成",
+    "hide_pair_qr": "QR を隠す",
+    "clear_pair_secret": "ペアリングをリセット",
+    "pair_secret_cleared": "スマホペアリング鍵を削除しました。",
+    "pair_qr_aria": "オフラインスマホペアリング QR コード",
+    "pair_qr_hint": "IM.codes モバイルアプリでこの QR を読み取ってオフラインペアリングします。鍵はサーバーに送信されません。"
+  },
+  "proximity_presence": {
+    "title": "PC 近接ロック解除の安全検証",
+    "desc": "ペアリング済み PC の近くで、オフライン Bluetooth LE によりスマホがロック解除済みであることを証明します。",
+    "advertising": "アドバタイズ中",
+    "no_pairings": "ペアリング済みの PC はまだありません。PC で QR を生成してここでスキャンしてください。",
+    "scan_pair_qr": "PC ペアリング QR をスキャン",
+    "paired_toast": "{{name}} をロック解除検証用にペアリングしました。",
+    "pair_failed_toast": "ペアリングの保存に失敗しました：{{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth 準備完了",
+      "powered_off": "Bluetooth オフ",
+      "unauthorized": "Bluetooth 権限が必要です",
+      "unsupported": "Bluetooth LE 非対応",
+      "resetting": "Bluetooth リセット中",
+      "unknown": "Bluetooth 不明"
+    }
   }
 }

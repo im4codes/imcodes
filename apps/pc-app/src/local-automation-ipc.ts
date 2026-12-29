@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -16,8 +16,10 @@ import {
   type LocalAutomationNotifySessionEvent,
   type LocalAutomationPhoneKeywordRule,
   type LocalAutomationProximityErrorCode,
+  type LocalAutomationProximityPairQrResult,
   type LocalAutomationState,
   type LocalAutomationUnavailableReason,
+  type LocalAutomationUnlockBlockReason,
   type LocalProximityUnlockReadiness,
   type PairedBluetoothDeviceInfo,
 } from './shared-local-automation.js';
@@ -32,9 +34,15 @@ const LOCAL_PANEL_TIMEOUT_MS = 5_000;
 const GRANT_ELEVATION_TIMEOUT_MS = 120_000;
 const RPC_TIMEOUT_MS = 15_000;
 const UNLOCK_TOKEN_ENV_NAME = 'IMCODES_PROXIMITY_UNLOCK_TOKEN';
+const PROOF_SECRET_ENV_NAME = 'IMCODES_PROXIMITY_PROOF_SECRET';
 const CONFIG_FILE_NAME = 'local-automation.json';
 const TOKEN_ENCRYPTED_FILE_NAME = '.proximity-unlock-token.bin';
 const TOKEN_FALLBACK_FILE_NAME = '.proximity-unlock-token.raw';
+const PROOF_SECRET_ENCRYPTED_FILE_NAME = '.proximity-proof-secret.bin';
+const PROOF_SECRET_FALLBACK_FILE_NAME = '.proximity-proof-secret.raw';
+const PROOF_PC_ID_FILE_NAME = '.proximity-pc-id';
+const PROOF_SECRET_BYTE_LEN = 32;
+const PROXIMITY_PAIR_URI_SCHEME = 'imcodes://proximity-pair';
 const RESTART_BACKOFF_MS = [1_000, 2_000, 5_000, 15_000] as const;
 const MAX_CONSECUTIVE_CRASHES = 5;
 const OSASCRIPT = '/usr/bin/osascript';
@@ -99,6 +107,8 @@ export interface PcAppLocalAutomationController {
   deleteRule: (ruleId: string) => Promise<LocalAutomationCommandResult>;
   refreshDevices: () => Promise<LocalAutomationCommandResult>;
   setProximityUnlockEnabled: (enabled: boolean) => Promise<LocalAutomationCommandResult>;
+  getProximityPairQr: () => Promise<LocalAutomationProximityPairQrResult>;
+  clearProximityPairSecret: () => Promise<LocalAutomationCommandResult>;
   testAction: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
   notifyPcLockState: (locked: boolean) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -126,6 +136,8 @@ interface RpcIncomingEvent {
   level?: string;
   message?: string;
   trigger?: string;
+  reason?: string;
+  detail?: string;
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -449,6 +461,9 @@ export function createPcAppLocalAutomationController(
   const configPath = path.join(deps.userDataDir, CONFIG_FILE_NAME);
   const tokenEncPath = path.join(deps.userDataDir, TOKEN_ENCRYPTED_FILE_NAME);
   const tokenRawPath = path.join(deps.userDataDir, TOKEN_FALLBACK_FILE_NAME);
+  const proofSecretEncPath = path.join(deps.userDataDir, PROOF_SECRET_ENCRYPTED_FILE_NAME);
+  const proofSecretRawPath = path.join(deps.userDataDir, PROOF_SECRET_FALLBACK_FILE_NAME);
+  const proofPcIdPath = path.join(deps.userDataDir, PROOF_PC_ID_FILE_NAME);
   const logFn = deps.log ?? (() => {});
 
   let child: LocalAutomationChildProcessLike | null = null;
@@ -465,6 +480,8 @@ export function createPcAppLocalAutomationController(
   let bluetoothDevices: PairedBluetoothDeviceInfo[] = [];
   let phoneDevices: ConnectedPhoneDeviceInfo[] = [];
   let lastError: string | null = null;
+  let lastUnlockBlockReason: LocalAutomationUnlockBlockReason | null = null;
+  let lastUnlockBlockDetail: string | null = null;
   let cachedReadiness: LocalProximityUnlockReadiness = {
     supported: platform === 'darwin' || platform === 'win32',
     enabled: false,
@@ -473,14 +490,14 @@ export function createPcAppLocalAutomationController(
   };
   const pendingRpcs = new Map<string, PendingRpc>();
 
-  const loadStoredToken = (): string | null => {
+  const loadStoredSecretFiles = (encPath: string, rawPath: string): string | null => {
     try {
-      if (existsSync(tokenEncPath) && deps.safeStorage?.isEncryptionAvailable()) {
-        const decrypted = deps.safeStorage.decryptString(readFileSync(tokenEncPath));
+      if (existsSync(encPath) && deps.safeStorage?.isEncryptionAvailable()) {
+        const decrypted = deps.safeStorage.decryptString(readFileSync(encPath));
         return decrypted.trim() || null;
       }
-      if (existsSync(tokenRawPath)) {
-        const raw = readFileSync(tokenRawPath, 'utf8').trim();
+      if (existsSync(rawPath)) {
+        const raw = readFileSync(rawPath, 'utf8').trim();
         return raw || null;
       }
     } catch {
@@ -489,27 +506,50 @@ export function createPcAppLocalAutomationController(
     return null;
   };
 
-  const saveStoredToken = async (token: string): Promise<void> => {
-    mkdirSync(deps.userDataDir, { recursive: true });
-    clearStoredToken();
-    if (deps.safeStorage?.isEncryptionAvailable()) {
-      const encrypted = deps.safeStorage.encryptString(token);
-      writeFileSync(tokenEncPath, encrypted, { mode: 0o600 });
-      if (platform !== 'win32') await chmod(tokenEncPath, 0o600).catch(() => {});
-      return;
-    }
-    writeFileSync(tokenRawPath, token, { encoding: 'utf8', mode: 0o600 });
-    if (platform !== 'win32') await chmod(tokenRawPath, 0o600).catch(() => {});
-  };
-
-  const clearStoredToken = (): void => {
-    for (const p of [tokenEncPath, tokenRawPath]) {
+  const clearSecretFiles = (encPath: string, rawPath: string): void => {
+    for (const p of [encPath, rawPath]) {
       try {
         if (existsSync(p)) unlinkSync(p);
       } catch {
         // Ignore cleanup errors.
       }
     }
+  };
+
+  const saveSecretFiles = async (encPath: string, rawPath: string, value: string): Promise<void> => {
+    mkdirSync(deps.userDataDir, { recursive: true });
+    clearSecretFiles(encPath, rawPath);
+    if (deps.safeStorage?.isEncryptionAvailable()) {
+      const encrypted = deps.safeStorage.encryptString(value);
+      writeFileSync(encPath, encrypted, { mode: 0o600 });
+      if (platform !== 'win32') await chmod(encPath, 0o600).catch(() => {});
+      return;
+    }
+    writeFileSync(rawPath, value, { encoding: 'utf8', mode: 0o600 });
+    if (platform !== 'win32') await chmod(rawPath, 0o600).catch(() => {});
+  };
+
+  const loadStoredToken = (): string | null => loadStoredSecretFiles(tokenEncPath, tokenRawPath);
+  const saveStoredToken = (token: string): Promise<void> => saveSecretFiles(tokenEncPath, tokenRawPath, token);
+  const clearStoredToken = (): void => clearSecretFiles(tokenEncPath, tokenRawPath);
+
+  const loadStoredProofSecret = (): string | null => loadStoredSecretFiles(proofSecretEncPath, proofSecretRawPath);
+  const saveStoredProofSecret = (secret: string): Promise<void> => saveSecretFiles(proofSecretEncPath, proofSecretRawPath, secret);
+  const clearStoredProofSecret = (): void => clearSecretFiles(proofSecretEncPath, proofSecretRawPath);
+
+  const loadOrCreatePcId = (): string => {
+    try {
+      if (existsSync(proofPcIdPath)) {
+        const existing = readFileSync(proofPcIdPath, 'utf8').trim();
+        if (existing && /^[A-Za-z0-9._:-]{1,128}$/.test(existing)) return existing;
+      }
+    } catch {
+      // Regenerate below.
+    }
+    mkdirSync(deps.userDataDir, { recursive: true });
+    const pcId = `pc_${randomUUID().replaceAll('-', '')}`;
+    writeFileSync(proofPcIdPath, pcId, { encoding: 'utf8', mode: 0o600 });
+    return pcId;
   };
 
   const buildSnapshot = (): LocalAutomationState => ({
@@ -524,6 +564,9 @@ export function createPcAppLocalAutomationController(
     phoneDevices,
     proximityUnlockEnabled: cachedReadiness.enabled && Boolean(loadStoredToken()),
     proximityUnlock: { ...cachedReadiness },
+    proximityUnlockProofPaired: Boolean(loadStoredProofSecret()),
+    lastUnlockBlockReason,
+    lastUnlockBlockDetail,
     lastError,
   });
 
@@ -586,6 +629,17 @@ export function createPcAppLocalAutomationController(
       emitChanged();
     } else if (ev.event === 'notify_session' && ev.payload) {
       deps.sendToRenderer?.(PC_APP_LOCAL_AUTOMATION_CHANNELS.notifySession, ev.payload);
+    } else if (ev.event === 'proximity_unlock_blocked') {
+      lastUnlockBlockReason = ev.reason === 'phone_locked' ? 'phone_locked' : 'proof_failed';
+      lastUnlockBlockDetail = typeof ev.detail === 'string' && ev.detail.trim() ? ev.detail.trim() : null;
+      emitChanged();
+    } else if (ev.event === 'action_result' && ev.trigger === 'bluetooth_near') {
+      const unlocked = Array.isArray(ev.results) && ev.results.some((r) => r.actionType === 'unlock_pc' && r.ok);
+      if (unlocked && (lastUnlockBlockReason || lastUnlockBlockDetail)) {
+        lastUnlockBlockReason = null;
+        lastUnlockBlockDetail = null;
+        emitChanged();
+      }
     } else if (ev.event === 'log' && ev.message) {
       const lvl = ev.level === 'error' ? 'error' : ev.level === 'warn' ? 'warn' : 'info';
       logFn(lvl, `[local-automation] ${ev.message}`);
@@ -659,6 +713,13 @@ export function createPcAppLocalAutomationController(
       childEnv[UNLOCK_TOKEN_ENV_NAME] = storedToken;
     } else {
       delete childEnv[UNLOCK_TOKEN_ENV_NAME];
+    }
+    const storedProofSecret = loadStoredProofSecret();
+    if (storedProofSecret) {
+      args.push('--unlock-proof-secret-env', PROOF_SECRET_ENV_NAME);
+      childEnv[PROOF_SECRET_ENV_NAME] = storedProofSecret;
+    } else {
+      delete childEnv[PROOF_SECRET_ENV_NAME];
     }
 
     try {
@@ -862,6 +923,10 @@ export function createPcAppLocalAutomationController(
       const res = await sendRpc({ cmd: 'update_config', config });
       if (res.ok === false) return { ok: false, error: res.error ?? 'update_failed' };
       currentConfig = config;
+      if (!config.bluetooth.requireDeviceUnlocked) {
+        lastUnlockBlockReason = null;
+        lastUnlockBlockDetail = null;
+      }
       lastError = null;
       emitChanged();
       return { ok: true, state: buildSnapshot() };
@@ -1026,6 +1091,41 @@ export function createPcAppLocalAutomationController(
     return { ok: true, state: buildSnapshot() };
   };
 
+  const getProximityPairQr = async (): Promise<LocalAutomationProximityPairQrResult> => {
+    try {
+      let secret = loadStoredProofSecret();
+      let generated = false;
+      if (!secret) {
+        secret = randomBytes(PROOF_SECRET_BYTE_LEN).toString('base64url');
+        await saveStoredProofSecret(secret);
+        generated = true;
+      }
+      const pcId = loadOrCreatePcId();
+      const pcName = (os.hostname() || pcId).trim().slice(0, 128);
+      const params = new URLSearchParams({
+        v: '1',
+        pc: pcId,
+        k: secret,
+        n: pcName,
+      });
+      const uri = `${PROXIMITY_PAIR_URI_SCHEME}?${params.toString()}`;
+      if (generated && running) restartChildWithCurrentToken();
+      else emitChanged();
+      return { ok: true, uri, pcId, pcName };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'pair_qr_failed' };
+    }
+  };
+
+  const clearProximityPairSecret = async (): Promise<LocalAutomationCommandResult> => {
+    clearStoredProofSecret();
+    lastUnlockBlockReason = null;
+    lastUnlockBlockDetail = null;
+    if (running) restartChildWithCurrentToken();
+    else emitChanged();
+    return { ok: true, state: buildSnapshot() };
+  };
+
   const testAction = async (actions: LocalAutomationAction[]): Promise<LocalAutomationCommandResult> => {
     try {
       const res = await sendRpc({ cmd: 'trigger_action_test', actions });
@@ -1059,6 +1159,8 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.deleteRule,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.refreshDevices,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.getProximityPairQr,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
     ]) {
       ipcMain.removeHandler?.(ch);
@@ -1087,6 +1189,14 @@ export function createPcAppLocalAutomationController(
       assertTrusted(event);
       return setProximityUnlockEnabled(Boolean(enabled));
     });
+    ipcMain.handle(PC_APP_LOCAL_AUTOMATION_CHANNELS.getProximityPairQr, async (event) => {
+      assertTrusted(event);
+      return getProximityPairQr();
+    });
+    ipcMain.handle(PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret, async (event) => {
+      assertTrusted(event);
+      return clearProximityPairSecret();
+    });
     ipcMain.handle(PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction, async (event, actions) => {
       assertTrusted(event);
       return testAction(Array.isArray(actions) ? (actions as LocalAutomationAction[]) : []);
@@ -1102,6 +1212,8 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.deleteRule,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.refreshDevices,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.getProximityPairQr,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
     ]) {
       ipcMain.removeHandler?.(ch);
@@ -1132,6 +1244,8 @@ export function createPcAppLocalAutomationController(
     deleteRule,
     refreshDevices,
     setProximityUnlockEnabled,
+    getProximityPairQr,
+    clearProximityPairSecret,
     testAction,
     notifyPcLockState,
     registerIpc,

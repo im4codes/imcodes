@@ -76,6 +76,8 @@
 	<string>IM.codes uses Face ID to protect your account.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>IM.codes needs camera access to take photos for upload.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>IM.codes uses Bluetooth to verify your phone is unlocked before unlocking your paired computer nearby.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>IM.codes needs photo library access to select files for upload.</string>
 	<key>CFBundleLocalizations</key>
@@ -122,6 +124,7 @@
 	<array>
 		<string>remote-notification</string>
 		<string>audio</string>
+		<string>bluetooth-peripheral</string>
 	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>

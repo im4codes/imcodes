@@ -7880,6 +7880,35 @@
     "region_x": "X 坐标 (0–1)",
     "region_y": "Y 坐标 (0–1)",
     "region_w": "宽度 (0–1)",
-    "region_h": "高度 (0–1)"
+    "region_h": "高度 (0–1)",
+    "phone_proof_paired": "手机安全配对已就绪",
+    "phone_proof_unpaired": "未配对手机安全验证",
+    "require_device_unlocked_label": "要求手机处于已解锁状态才解锁电脑",
+    "require_device_unlocked_desc": "通过离线 BLE 挑战响应（或 Android USB）实时验证手机锁屏状态，防止锁屏手机靠近电脑时误解锁。",
+    "unlock_blocked_phone_locked": "已拦截自动解锁：配对手机当前处于锁屏状态。",
+    "unlock_blocked_proof_failed": "已拦截自动解锁：手机解锁状态验证失败或超时。",
+    "generate_pair_qr": "生成手机安全配对二维码",
+    "hide_pair_qr": "收起二维码",
+    "clear_pair_secret": "重置手机配对",
+    "pair_secret_cleared": "已清除本机手机配对密钥。",
+    "pair_qr_aria": "离线手机安全配对二维码",
+    "pair_qr_hint": "使用 IM.codes 手机端扫描此二维码完成离线配对，密钥仅保存在本机与手机安全存储中，不经过服务器。"
+  },
+  "proximity_presence": {
+    "title": "电脑近场解锁安全验证",
+    "desc": "靠近已配对电脑时，通过离线蓝牙证明本手机处于已解锁状态。",
+    "advertising": "广播中",
+    "no_pairings": "尚未配对电脑。请在电脑端生成配对二维码并在此扫码。",
+    "scan_pair_qr": "扫描电脑配对二维码",
+    "paired_toast": "已配对电脑 {{name}}，近场解锁安全验证已开启。",
+    "pair_failed_toast": "保存电脑配对失败：{{error}}",
+    "bt_state": {
+      "powered_on": "蓝牙已就绪",
+      "powered_off": "蓝牙已关闭",
+      "unauthorized": "需要蓝牙权限",
+      "unsupported": "不支持低功耗蓝牙",
+      "resetting": "蓝牙重置中",
+      "unknown": "蓝牙状态未知"
+    }
   }
 }

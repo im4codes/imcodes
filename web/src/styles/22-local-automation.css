@@ -280,6 +280,32 @@
   margin-top: 6px;
 }
 
+.la-pair-qr-box {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.35);
+  flex-wrap: wrap;
+}
+
+.la-pair-qr-svg {
+  width: 168px;
+  height: 168px;
+  border-radius: 8px;
+  flex: 0 0 auto;
+}
+
+.la-pair-qr-copy {
+  flex: 1 1 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
 @media (max-width: 640px) {
   .la-device-row {
     grid-template-columns: 1fr 1fr;

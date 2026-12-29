@@ -1,2 +1,3 @@
 "CFBundleDisplayName" = "IM.codes爱码";
 "CFBundleName" = "IM.codes爱码";
+"NSBluetoothAlwaysUsageDescription" = "IM.codes 使用蓝牙在近场解锁已配对电脑前验证您的手机处于已解锁状态。";

@@ -79,6 +79,8 @@ const LOCAL_AUTOMATION_CHANNELS = {
   deleteRule: '__IMCODES_SHARED_LOCAL_AUTOMATION_DELETE_RULE__',
   refreshDevices: '__IMCODES_SHARED_LOCAL_AUTOMATION_REFRESH_DEVICES__',
   setProximityUnlockEnabled: '__IMCODES_SHARED_LOCAL_AUTOMATION_SET_PROXIMITY_UNLOCK_ENABLED__',
+  getProximityPairQr: '__IMCODES_SHARED_LOCAL_AUTOMATION_GET_PROXIMITY_PAIR_QR__',
+  clearProximityPairSecret: '__IMCODES_SHARED_LOCAL_AUTOMATION_CLEAR_PROXIMITY_PAIR_SECRET__',
   testAction: '__IMCODES_SHARED_LOCAL_AUTOMATION_TEST_ACTION__',
   changed: '__IMCODES_SHARED_LOCAL_AUTOMATION_CHANGED__',
   notifySession: '__IMCODES_SHARED_LOCAL_AUTOMATION_NOTIFY_SESSION__',
@@ -448,6 +450,8 @@ if (isHttpContext) {
     refreshDevices: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.refreshDevices),
     setProximityUnlockEnabled: (enabled: boolean) =>
       ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled, Boolean(enabled)),
+    getProximityPairQr: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.getProximityPairQr),
+    clearProximityPairSecret: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret),
     testAction: (actions: unknown[]) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.testAction, actions),
     onChanged: (listener: (state: unknown) => void) => {
       const wrapped = (_event: unknown, state: unknown) => {

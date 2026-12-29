@@ -19,6 +19,9 @@ pub const DEFAULT_BT_UNLOCK_THRESHOLD_DBM: i32 = -58;
 pub const DEFAULT_BT_CONSECUTIVE_WEAK: u32 = 3;
 pub const DEFAULT_BT_CONSECUTIVE_NEAR: u32 = 2;
 pub const DEFAULT_BT_COOLDOWN_SECONDS: u64 = 30;
+pub const DEFAULT_DEVICE_UNLOCK_PROOF_TIMEOUT_MS: u64 = 4_000;
+pub const MIN_DEVICE_UNLOCK_PROOF_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_DEVICE_UNLOCK_PROOF_TIMEOUT_MS: u64 = 10_000;
 
 pub const DEFAULT_PHONE_CHECK_INTERVAL_SEC: f64 = 3.0;
 pub const MIN_PHONE_CHECK_INTERVAL_SEC: f64 = 0.5;
@@ -55,6 +58,8 @@ pub struct BluetoothProximityConfig {
     pub consecutive_near_count: u32,
     pub cooldown_seconds: u64,
     pub auto_unlock_enabled: bool,
+    pub require_device_unlocked: bool,
+    pub device_unlock_proof_timeout_ms: u64,
     pub lock_actions: Vec<AutomationAction>,
     pub unlock_actions: Vec<AutomationAction>,
 }
@@ -74,6 +79,8 @@ impl Default for BluetoothProximityConfig {
             consecutive_near_count: DEFAULT_BT_CONSECUTIVE_NEAR,
             cooldown_seconds: DEFAULT_BT_COOLDOWN_SECONDS,
             auto_unlock_enabled: false,
+            require_device_unlocked: false,
+            device_unlock_proof_timeout_ms: DEFAULT_DEVICE_UNLOCK_PROOF_TIMEOUT_MS,
             lock_actions: Vec::new(),
             unlock_actions: Vec::new(),
         }
@@ -337,6 +344,10 @@ impl BluetoothProximityConfig {
         self.poll_interval_ms = self
             .poll_interval_ms
             .clamp(MIN_BT_POLL_INTERVAL_MS, MAX_BT_POLL_INTERVAL_MS);
+        self.device_unlock_proof_timeout_ms = self.device_unlock_proof_timeout_ms.clamp(
+            MIN_DEVICE_UNLOCK_PROOF_TIMEOUT_MS,
+            MAX_DEVICE_UNLOCK_PROOF_TIMEOUT_MS,
+        );
         if !(-120..=0).contains(&self.lock_threshold_dbm) {
             return Err(ConfigError(format!(
                 "lockThresholdDbm {} must be within -120..=0",

@@ -7880,6 +7880,35 @@
     "region_x": "X (0–1)",
     "region_y": "Y (0–1)",
     "region_w": "너비 (0–1)",
-    "region_h": "높이 (0–1)"
+    "region_h": "높이 (0–1)",
+    "phone_proof_paired": "휴대폰 검증 페어링됨",
+    "phone_proof_unpaired": "휴대폰 검증 미페어링",
+    "require_device_unlocked_label": "PC 잠금 해제 전 휴대폰 잠금 해제 확인",
+    "require_device_unlocked_desc": "오프라인 BLE 챌린지-응답(또는 Android USB)으로 잠금 상태를 확인하여 잠긴 휴대폰으로는 PC가 해제되지 않도록 합니다.",
+    "unlock_blocked_phone_locked": "자동 잠금 해제가 차단되었습니다: 페어링된 휴대폰이 잠겨 있습니다.",
+    "unlock_blocked_proof_failed": "자동 잠금 해제가 차단되었습니다: 잠금 해제 확인에 실패했거나 시간이 초과되었습니다.",
+    "generate_pair_qr": "휴대폰 페어링 QR 생성",
+    "hide_pair_qr": "QR 숨기기",
+    "clear_pair_secret": "페어링 초기화",
+    "pair_secret_cleared": "휴대폰 페어링 키가 삭제되었습니다.",
+    "pair_qr_aria": "오프라인 휴대폰 페어링 QR 코드",
+    "pair_qr_hint": "IM.codes 모바일 앱에서 이 QR 코드를 스캔해 오프라인으로 페어링하세요. 키는 서버로 전송되지 않습니다."
+  },
+  "proximity_presence": {
+    "title": "PC 근접 잠금 해제 보안 확인",
+    "desc": "페어링된 PC 근처에서 오프라인 Bluetooth LE로 휴대폰이 잠금 해제 상태임을 증명합니다.",
+    "advertising": "광고 중",
+    "no_pairings": "페어링된 PC가 없습니다. PC에서 QR 코드를 생성해 여기에서 스캔하세요.",
+    "scan_pair_qr": "PC 페어링 QR 스캔",
+    "paired_toast": "{{name}}이(가) 잠금 해제 확인용으로 페어링되었습니다.",
+    "pair_failed_toast": "PC 페어링 저장 실패: {{error}}",
+    "bt_state": {
+      "powered_on": "Bluetooth 준비됨",
+      "powered_off": "Bluetooth 꺼짐",
+      "unauthorized": "Bluetooth 권한 필요",
+      "unsupported": "Bluetooth LE 미지원",
+      "resetting": "Bluetooth 재설정 중",
+      "unknown": "Bluetooth 알 수 없음"
+    }
   }
 }

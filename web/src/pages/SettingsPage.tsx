@@ -80,6 +80,7 @@ import { AccountSwitcher } from '../components/AccountSwitcher.js';
 import type { SavedAccountInfo } from '@shared/multi-account.js';
 import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection.js';
 import { LocalAutomationPanel, consumePendingLocalAutomationTab } from '../components/LocalAutomationPanel.js';
+import { ProximityPresenceSettingsCard } from '../components/ProximityPresenceSettingsCard.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { getPcAppBridge } from '../native-platform.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
@@ -180,6 +181,7 @@ interface Props {
   ) => void;
   onBack: () => void;
   onReplayNewUserGuide?: () => void;
+  onOpenQrScanner?: () => void;
   onOpenSidebar?: () => void;
   sidebarOpen?: boolean;
   onDisplayNameChanged: (name: string) => void;
@@ -215,6 +217,7 @@ export function SettingsPage({
   onChangeShortcutOverrides,
   onBack,
   onReplayNewUserGuide,
+  onOpenQrScanner,
   onOpenSidebar,
   sidebarOpen = false,
   onDisplayNameChanged,
@@ -2607,6 +2610,8 @@ export function SettingsPage({
                   onPasskeyStatusChanged?.(hasAny);
                 }}
               />
+
+              <ProximityPresenceSettingsCard onOpenScanner={onOpenQrScanner} />
 
               <UiTreeBlocklistSection />
             </div>

@@ -754,6 +754,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             bridge.registerPluginInstance(LocalTcpTunnelPlugin())
             bridge.registerPluginInstance(NativePasteControlPlugin())
             bridge.registerPluginInstance(NativeQrScannerPlugin())
+            bridge.registerPluginInstance(ProximityPresencePlugin())
             if bridge.plugin(withName: "StreamingSpeech") == nil {
                 bridge.registerPluginInstance(StreamingSpeechPlugin())
             }

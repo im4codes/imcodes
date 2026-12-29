@@ -16,6 +16,7 @@ import {
   type LocalAutomationState,
 } from '@shared/local-automation.js';
 import { getPcAppBridge, type PcAppLocalAutomationBridge } from '../native-platform.js';
+import { buildQrMatrixPath } from '../util/qr-svg.js';
 
 let pendingLocalAutomationTab = false;
 
@@ -378,6 +379,8 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
   const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
+  const [pairQr, setPairQr] = useState<{ uri: string; pcId: string; pcName: string } | null>(null);
+  const [pairBusy, setPairBusy] = useState(false);
   const draftDirtyRef = useRef(false);
   const initialConfigLoadedRef = useRef(false);
 
@@ -510,8 +513,46 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
         const translated = t(key);
         setStatusMsg({ type: 'err', text: translated === key ? res.error : translated });
       }
-    } finally {
+      } finally {
       setTogglingUnlock(false);
+    }
+  };
+
+  const handleGeneratePairQr = async () => {
+    if (!bridge.getProximityPairQr) return;
+    setPairBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await bridge.getProximityPairQr();
+      if (res.ok) {
+        setPairQr({ uri: res.uri, pcId: res.pcId, pcName: res.pcName });
+        if (bridge.getState) {
+          const next = await bridge.getState().catch(() => null);
+          if (next) setState(next);
+        }
+      } else {
+        setStatusMsg({ type: 'err', text: res.error });
+      }
+    } finally {
+      setPairBusy(false);
+    }
+  };
+
+  const handleClearPairSecret = async () => {
+    if (!bridge.clearProximityPairSecret) return;
+    setPairBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await bridge.clearProximityPairSecret();
+      if (res.ok) {
+        setPairQr(null);
+        if (res.state) setState(res.state);
+        setStatusMsg({ type: 'ok', text: t('local_automation.pair_secret_cleared') });
+      } else {
+        setStatusMsg({ type: 'err', text: res.error });
+      }
+    } finally {
+      setPairBusy(false);
     }
   };
 
@@ -804,6 +845,97 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 ? t('local_automation.auto_unlock_ready')
                 : t('local_automation.auto_unlock_not_ready')}
             </span>
+            <span class={`la-pill ${state?.proximityUnlockProofPaired ? 'is-online' : ''}`}>
+              {state?.proximityUnlockProofPaired
+                ? t('local_automation.phone_proof_paired')
+                : t('local_automation.phone_proof_unpaired')}
+            </span>
+          </div>
+
+          <div class="la-subblock">
+            <label class="la-switch-label">
+              <input
+                type="checkbox"
+                data-testid="la-require-device-unlocked-toggle"
+                checked={Boolean(bt.requireDeviceUnlocked)}
+                onChange={(e) => updateDraftConfig({
+                  ...draftConfig,
+                  bluetooth: {
+                    ...bt,
+                    requireDeviceUnlocked: (e.currentTarget as HTMLInputElement).checked,
+                  },
+                })}
+              />
+              <span>{t('local_automation.require_device_unlocked_label')}</span>
+            </label>
+            <p class="la-muted">{t('local_automation.require_device_unlocked_desc')}</p>
+
+            {state?.lastUnlockBlockReason && (
+              <div
+                class="la-status-banner is-err la-mt-sm"
+                role="status"
+                data-testid="la-unlock-blocked-banner"
+              >
+                {state.lastUnlockBlockReason === 'phone_locked'
+                  ? t('local_automation.unlock_blocked_phone_locked')
+                  : t('local_automation.unlock_blocked_proof_failed')}
+              </div>
+            )}
+
+            <div class="la-quick-row la-mt-sm">
+              {bridge.getProximityPairQr && (
+                <button
+                  type="button"
+                  class="settings-btn-secondary"
+                  data-testid="la-generate-pair-qr-btn"
+                  disabled={pairBusy}
+                  onClick={() => void handleGeneratePairQr()}
+                >
+                  {t('local_automation.generate_pair_qr')}
+                </button>
+              )}
+              {pairQr && (
+                <button
+                  type="button"
+                  class="settings-btn-secondary"
+                  onClick={() => setPairQr(null)}
+                >
+                  {t('local_automation.hide_pair_qr')}
+                </button>
+              )}
+              {state?.proximityUnlockProofPaired && bridge.clearProximityPairSecret && (
+                <button
+                  type="button"
+                  class="settings-btn-secondary"
+                  data-testid="la-clear-pair-secret-btn"
+                  disabled={pairBusy}
+                  onClick={() => void handleClearPairSecret()}
+                >
+                  {t('local_automation.clear_pair_secret')}
+                </button>
+              )}
+            </div>
+
+            {pairQr && (() => {
+              const qr = buildQrMatrixPath(pairQr.uri, 3);
+              return (
+                <div class="la-pair-qr-box la-mt-sm" data-testid="la-pair-qr-box">
+                  <svg
+                    class="la-pair-qr-svg"
+                    viewBox={`0 0 ${qr.size} ${qr.size}`}
+                    role="img"
+                    aria-label={t('local_automation.pair_qr_aria')}
+                  >
+                    <rect width={qr.size} height={qr.size} fill="#ffffff" />
+                    <path d={qr.path} fill="#111827" />
+                  </svg>
+                  <div class="la-pair-qr-copy">
+                    <strong>{pairQr.pcName}</strong>
+                    <p class="la-muted">{t('local_automation.pair_qr_hint')}</p>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
 

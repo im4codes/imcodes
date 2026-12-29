@@ -7880,6 +7880,35 @@
     "region_x": "X 座標 (0–1)",
     "region_y": "Y 座標 (0–1)",
     "region_w": "寬度 (0–1)",
-    "region_h": "高度 (0–1)"
+    "region_h": "高度 (0–1)",
+    "phone_proof_paired": "手機安全配對已就緒",
+    "phone_proof_unpaired": "未配對手機安全驗證",
+    "require_device_unlocked_label": "要求手機處於已解鎖狀態才解鎖電腦",
+    "require_device_unlocked_desc": "透過離線 BLE 挑戰回應（或 Android USB）即時驗證手機鎖定狀態，防止鎖定手機靠近電腦時誤解鎖。",
+    "unlock_blocked_phone_locked": "已攔截自動解鎖：配對手機目前處於鎖定狀態。",
+    "unlock_blocked_proof_failed": "已攔截自動解鎖：手機解鎖狀態驗證失敗或逾時。",
+    "generate_pair_qr": "產生手機安全配對 QR 碼",
+    "hide_pair_qr": "收合 QR 碼",
+    "clear_pair_secret": "重設手機配對",
+    "pair_secret_cleared": "已清除本機手機配對金鑰。",
+    "pair_qr_aria": "離線手機安全配對 QR 碼",
+    "pair_qr_hint": "使用 IM.codes 手機端掃描此 QR 碼完成離線配對，金鑰僅儲存在本機與手機安全儲存空間中，不經過伺服器。"
+  },
+  "proximity_presence": {
+    "title": "電腦近場解鎖安全驗證",
+    "desc": "靠近已配對電腦時，透過離線藍牙證明本手機處於已解鎖狀態。",
+    "advertising": "廣播中",
+    "no_pairings": "尚未配對電腦。請在電腦端產生配對 QR 碼並在此掃描。",
+    "scan_pair_qr": "掃描電腦配對 QR 碼",
+    "paired_toast": "已配對電腦 {{name}}，近場解鎖安全驗證已開啟。",
+    "pair_failed_toast": "儲存電腦配對失敗：{{error}}",
+    "bt_state": {
+      "powered_on": "藍牙已就緒",
+      "powered_off": "藍牙已關閉",
+      "unauthorized": "需要藍牙權限",
+      "unsupported": "不支援低功耗藍牙",
+      "resetting": "藍牙重設中",
+      "unknown": "藍牙狀態未知"
+    }
   }
 }
