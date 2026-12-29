@@ -612,7 +612,7 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
 
     const { ipcMain, handlers } = createFakeIpcMain();
     controller.registerIpc(ipcMain);
-    expect(handlers.size).toBe(10);
+    expect(handlers.size).toBe(11);
     for (const [, handler] of handlers) {
       await expect(handler({ senderFrame: null } as PcAppIpcInvokeEventLike)).rejects.toThrow(
         'untrusted_screen_capture_ipc_sender',
@@ -1026,5 +1026,92 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
     expect(onStopRec).toHaveBeenCalledTimes(1);
     expect(onTogglePause).toHaveBeenCalledTimes(1);
     expect(onAbort).toHaveBeenCalledTimes(1);
+  });
+
+  it('readDeliveryFile streams only active pending capture files and rejects unknown or out-of-scope requests', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-sc-read-'));
+    try {
+      const capturesDir = path.join(tmpDir, 'captures');
+      mkdirSync(capturesDir, { recursive: true });
+      const videoPath = path.join(capturesDir, 'sample.mp4');
+      const rawBytes = Buffer.from('0123456789abcdef');
+      writeFileSync(videoPath, rawBytes);
+
+      let activeScope = { origin: 'https://im.codes', accountUserId: 'u1', rendererEpoch: 1 };
+      let dispatchedReq: any = null;
+      let ctrl!: ReturnType<typeof createPcAppScreenCaptureController>;
+      ctrl = createPcAppScreenCaptureController({
+        isTrustedSender: () => true,
+        userDataDir: tmpDir,
+        getActiveScope: () => activeScope,
+        sendToRenderer: (_ch, payload) => {
+          dispatchedReq = payload;
+        },
+      });
+      const { ipcMain, handlers } = createFakeIpcMain();
+      ctrl.registerIpc(ipcMain);
+
+      const target = {
+        serverId: 'srv-1',
+        serverName: 'Mini',
+        sessionName: 'deck_app_brain',
+        label: 'Brain',
+        isSub: false,
+        isActive: true,
+        state: 'idle',
+        accountUserId: 'u1',
+        relayOrigin: null,
+      };
+      ctrl.syncTargetSessions([target]);
+
+      // Unknown requestId fails closed.
+      const readHandler = handlers.get(PC_APP_SCREEN_CAPTURE_CHANNELS.readDeliveryFile)!;
+      expect(await readHandler({} as PcAppIpcInvokeEventLike, { requestId: 'nonexistent' })).toEqual({
+        ok: false,
+        error: 'delivery_not_found',
+      });
+
+      const deliverPromise = ctrl.deliverCapture({
+        kind: 'video',
+        mode: 'send_now',
+        target,
+        fileName: 'sample.mp4',
+        mimeType: 'video/mp4',
+        filePath: videoPath,
+      });
+      expect(dispatchedReq?.requestId).toBeTruthy();
+
+      const firstChunk = await readHandler({} as PcAppIpcInvokeEventLike, {
+        requestId: dispatchedReq.requestId,
+        offset: 0,
+        length: 6,
+      });
+      expect(firstChunk.ok).toBe(true);
+      expect(Buffer.from(firstChunk.data).toString('utf8')).toBe('012345');
+      expect(firstChunk.eof).toBe(false);
+      expect(firstChunk.totalBytes).toBe(16);
+
+      const secondChunk = await readHandler({} as PcAppIpcInvokeEventLike, {
+        requestId: dispatchedReq.requestId,
+        offset: 6,
+        length: 20,
+      });
+      expect(secondChunk.ok).toBe(true);
+      expect(Buffer.from(secondChunk.data).toString('utf8')).toBe('6789abcdef');
+      expect(secondChunk.eof).toBe(true);
+
+      // Scope change rejects further reads.
+      activeScope = { origin: 'https://im.codes', accountUserId: 'u2', rendererEpoch: 2 };
+      expect(await readHandler({} as PcAppIpcInvokeEventLike, { requestId: dispatchedReq.requestId })).toEqual({
+        ok: false,
+        error: 'scope_changed',
+      });
+
+      ctrl.handleDeliveryAck({ requestId: dispatchedReq.requestId, ok: false, error: 'scope_changed' });
+      await deliverPromise;
+      ctrl.unregisterIpc(ipcMain);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

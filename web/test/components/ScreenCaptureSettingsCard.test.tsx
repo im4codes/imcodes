@@ -2,6 +2,12 @@
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import enLocale from '../../src/i18n/locales/en.json';
+import zhCNLocale from '../../src/i18n/locales/zh-CN.json';
+import zhTWLocale from '../../src/i18n/locales/zh-TW.json';
+import esLocale from '../../src/i18n/locales/es.json';
+import ruLocale from '../../src/i18n/locales/ru.json';
+import jaLocale from '../../src/i18n/locales/ja.json';
+import koLocale from '../../src/i18n/locales/ko.json';
 
 function lookupEn(key: string, params?: Record<string, unknown>): string {
   const parts = key.split('.');
@@ -125,7 +131,7 @@ describe('ScreenCaptureSettingsCard', () => {
   it('displays shortcuts, conflict warnings, permission banner, and triggers actions', async () => {
     const state = makeState({
       permissionStatus: 'denied',
-      shortcutErrors: { screenshot: 'already_registered' },
+      shortcutErrors: { screenshot: 'shortcut_conflict', record: 'raw_native_exception_detail' },
     });
     const mock = makeBridge(state);
     const { getByTestId } = render(<ScreenCaptureSettingsCard bridgeOverride={mock.bridge} isMacOverride />);
@@ -134,7 +140,13 @@ describe('ScreenCaptureSettingsCard', () => {
       expect(getByTestId('screen-capture-screenshot-keycaps').textContent).toContain('⌘');
     });
     expect(getByTestId('screen-capture-permission-warning')).toBeTruthy();
-    expect(getByTestId('screen-capture-screenshot-error').textContent).toContain('already_registered');
+    expect(getByTestId('screen-capture-screenshot-error').textContent).toBe(
+      'Shortcut conflicts with another app or system shortcut.',
+    );
+    expect(getByTestId('screen-capture-record-error').textContent).toBe(
+      'Failed to register global shortcut.',
+    );
+    expect(getByTestId('screen-capture-record-error').textContent).not.toContain('raw_native_exception_detail');
 
     fireEvent.click(getByTestId('screen-capture-trigger-screenshot-btn'));
     expect(mock.startScreenshot).toHaveBeenCalledTimes(1);
@@ -243,5 +255,31 @@ describe('ScreenCaptureSettingsCard', () => {
     await waitFor(() => {
       expect(second.getByTestId('screen-capture-capability-badge').textContent).toBe('Local loopback LLM ready');
     });
+  });
+
+  it('localizes native action errors and keeps all 7 locales in parity with zero raw error templates', async () => {
+    const bridgeMock = makeBridge(makeState());
+    bridgeMock.startScreenshot.mockResolvedValueOnce({ ok: false as const, error: 'overlay_unavailable', state: makeState() });
+    const { getByTestId } = render(<ScreenCaptureSettingsCard bridgeOverride={bridgeMock.bridge} />);
+
+    await waitFor(() => {
+      expect((getByTestId('screen-capture-trigger-screenshot-btn') as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(getByTestId('screen-capture-trigger-screenshot-btn'));
+    await waitFor(() => {
+      expect(getByTestId('screen-capture-notice').textContent).toBe('Capture overlay is unavailable right now.');
+    });
+
+    bridgeMock.startScreenshot.mockResolvedValueOnce({ ok: false as const, error: 'raw_unknown_internal_boom', state: makeState() });
+    fireEvent.click(getByTestId('screen-capture-trigger-screenshot-btn'));
+    await waitFor(() => {
+      expect(getByTestId('screen-capture-notice').textContent).toBe('Failed to start capture action.');
+    });
+
+    const expectedKeys = Object.keys(enLocale.screen_capture).sort();
+    for (const loc of [zhCNLocale, zhTWLocale, esLocale, ruLocale, jaLocale, koLocale]) {
+      expect(Object.keys(loc.screen_capture).sort()).toEqual(expectedKeys);
+      expect(JSON.stringify(loc.screen_capture)).not.toContain('{{detail}}');
+    }
   });
 });

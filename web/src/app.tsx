@@ -431,7 +431,12 @@ import { InitialCredentialSetupModal } from './components/InitialCredentialSetup
 import { SettingsPage } from './pages/SettingsPage.js';
 import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel.js';
 import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotifySession.js';
-import { usePcScreenCaptureBridge, type CaptureAggregateTabLike } from './hooks/usePcScreenCaptureBridge.js';
+import { usePcScreenCaptureBridge } from './hooks/usePcScreenCaptureBridge.js';
+import {
+  matchesPendingCaptureTarget,
+  normalizeCaptureRelayOrigin,
+  resolvePendingSharedUploadRoute,
+} from './pc-screen-capture-delivery.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
@@ -24065,6 +24070,65 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       return;
     }
+    if (pendingSharedUpload.requestId) {
+      const targetRelay = normalizeCaptureRelayOrigin(pendingSharedUpload.relayOrigin);
+      const matchingAggTab = targetRelay
+        ? resolvedAggregateTabs.find((t) => (
+            t.isExternalRelay
+            && !t.externalRelayUnsupported
+            && t.serverId === pendingSharedUpload.serverId
+            && t.sessionName === pendingSharedUpload.sessionName
+            && normalizeCaptureRelayOrigin(t.relayUrl) === targetRelay
+          ))
+        : undefined;
+      const decision = resolvePendingSharedUploadRoute({
+        upload: pendingSharedUpload,
+        selectedServerId: selectedServerIdRef.current,
+        selectedAccountUserId: selectedServerAccountUserId,
+        authUserId: auth?.userId ?? null,
+        activeRelayOrigin: activeAggregateRelayUrl ?? null,
+        activeSession,
+        aggregateViewActive,
+        showTaskMode,
+        focusedSubId,
+        openSubIds,
+        subSessions,
+        servers,
+        hasMatchingAggregateTab: Boolean(matchingAggTab),
+      });
+      if (decision.action === 'abort_scope') {
+        pendingSharedUpload.onDeliveryResult?.({ ok: false, error: 'scope_changed' });
+        handlePendingSharedUploadConsumed(pendingSharedUpload.id);
+        return;
+      }
+      if (decision.action === 'switch_aggregate' && matchingAggTab) {
+        if (hasPendingSharedModal || pendingSharedUploadLaunchRef.current === launchKey) return;
+        if (showTaskMode) setShowTaskMode(false);
+        pendingSharedUploadLaunchRef.current = launchKey;
+        selectAggregateTab(matchingAggTab, { preserveAutoFocusState: true });
+        return;
+      }
+      if (decision.action === 'switch_owned_server' && decision.serverId) {
+        if (hasPendingSharedModal) return;
+        if (showTaskMode) setShowTaskMode(false);
+        const serverName = servers.find((s) => s.id === decision.serverId)?.name;
+        void handleSelectServer(decision.serverId, serverName, {
+          targetSessionName: decision.sessionName,
+          preserveAutoFocusState: true,
+        });
+        return;
+      }
+      if (decision.action === 'select_main' && decision.sessionName) {
+        if (hasPendingSharedModal) return;
+        selectMainSessionTab(decision.sessionName, { preserveAutoFocusState: true });
+        return;
+      }
+      if (decision.action === 'open_sub' && decision.subId) {
+        openSubSessionWindow(decision.subId);
+        return;
+      }
+      return;
+    }
     if (
       pendingSharedUpload.serverId !== selectedServerIdRef.current
       || aggregateViewActive
@@ -24102,12 +24166,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       selectMainSessionTab(pendingSharedUpload.sessionName, { preserveAutoFocusState: true });
     }
   }, [
+    activeAggregateRelayUrl,
     activeSession,
     activeSharedUploadId,
     aggregateViewActive,
+    auth?.userId,
     awaitingInitialServerSync,
     clearPendingSharedUploadLaunch,
     focusedSubId,
+    handlePendingSharedUploadConsumed,
     handleSelectServer,
     hasPendingSharedModal,
     isWorkspaceTabPendingDiscoveryOrSync,
@@ -24118,6 +24185,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     resolvedAggregateTabs,
     selectAggregateTab,
     selectMainSessionTab,
+    selectedServerAccountUserId,
     servers,
     showTaskMode,
     subSessions,
@@ -26860,28 +26928,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   }, []);
 
-  const captureAggregateTabs = useMemo<CaptureAggregateTabLike[]>(() => (
-    resolvedAggregateTabs.map((tab) => ({
-      serverId: tab.serverId,
-      serverName: tab.serverName,
-      sessionName: tab.sessionName,
-      label: tab.displayLabel,
-      state: tab.state,
-      isSub: isSubSessionName(tab.sessionName),
-      isExternalRelay: tab.isExternalRelay,
-      externalRelayUnsupported: tab.externalRelayUnsupported,
-      relayOrigin: tab.relayUrl ?? null,
-      accountUserId: tab.isExternalRelay ? null : (auth?.userId ?? null),
-      serverMissing: tab.serverMissing,
-      sessionMissing: tab.sessionMissing,
-    }))
-  ), [auth?.userId, resolvedAggregateTabs]);
-
   usePcScreenCaptureBridge({
     authenticated: Boolean(auth),
     selectedServerId,
     selectedServerName: resolvedSelectedServerName ?? null,
-    accountUserId: activeAggregateRelayUrl ? null : (auth?.userId ?? null),
+    selectedAccountUserId: activeAggregateRelayUrl ? null : (selectedServerAccountUserId ?? auth?.userId ?? null),
+    authUserId: auth?.userId ?? null,
     relayOrigin: activeAggregateRelayUrl ?? null,
     manualDashboard,
     activeSession,
@@ -26890,13 +26942,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessions,
     subSessions,
     servers,
-    aggregateTabs: captureAggregateTabs,
+    resolvedAggregateTabs,
     onFocusSubSession: openSubSessionWindow,
     onEnqueueUpload: (upload) => {
       setPendingSharedUploads((prev) => (
         prev.some((item) => item.id === upload.id) ? prev : [...prev, upload]
       ));
     },
+    onRemoveUpload: handlePendingSharedUploadConsumed,
   });
 
   useEffect(() => {
@@ -28998,10 +29051,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
                 pendingSharedUpload={
                   isCurrentServerPane
-                  && pendingSharedUpload
-                  && !pendingSharedUpload.isSub
-                  && pendingSharedUpload.serverId === paneServerId
-                  && pendingSharedUpload.sessionName === s.name
+                  && matchesPendingCaptureTarget(pendingSharedUpload, {
+                    serverId: paneServerId,
+                    sessionName: s.name,
+                    isSub: false,
+                    relayOrigin: activeAggregateRelayUrl ?? null,
+                    accountUserId: activeAggregateRelayUrl ? null : (selectedServerAccountUserId ?? auth?.userId ?? null),
+                  })
                     ? pendingSharedUpload
                     : null
                 }
@@ -30843,10 +30899,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               accentColor={visibleSubSessionAccentColors.get(sub.id) ?? DEFAULT_SUBSESSION_ACCENT_COLOR}
               pendingPrefillText={pendingPrefills[buildPaneSessionKey(sub.serverId ?? selectedServerId, sub.sessionName, activeAggregateRelayUrl)] ?? null}
               pendingSharedUpload={
-                pendingSharedUpload
-                && pendingSharedUpload.isSub
-                && pendingSharedUpload.serverId === selectedServerId
-                && (pendingSharedUpload.sessionName === sub.sessionName || pendingSharedUpload.subSessionId === sub.id)
+                matchesPendingCaptureTarget(pendingSharedUpload, {
+                  serverId: selectedServerId,
+                  sessionName: sub.sessionName,
+                  subSessionId: sub.id,
+                  isSub: true,
+                  relayOrigin: activeAggregateRelayUrl ?? null,
+                  accountUserId: activeAggregateRelayUrl ? null : (selectedServerAccountUserId ?? auth?.userId ?? null),
+                })
                   ? pendingSharedUpload
                   : null
               }

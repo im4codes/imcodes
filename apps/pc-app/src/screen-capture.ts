@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   statSync,
@@ -25,6 +26,8 @@ import {
   type PcCaptureDeliveryAck,
   type PcCaptureDeliveryRequest,
   type PcCapturePermissionStatus,
+  type PcCaptureReadDeliveryFileRequest,
+  type PcCaptureReadDeliveryFileResult,
   type PcCaptureTargetScope,
   type PcCaptureTargetSession,
   type PcCaptureTranslateCapabilities,
@@ -132,6 +135,7 @@ export interface ScreenCaptureController {
   syncTargetSessions: (sessions: unknown) => PcCaptureTargetSession[];
   getCapabilities: (query?: PcCaptureCapabilitiesQuery) => Promise<PcCaptureTranslateCapabilities>;
   deliverCapture: (req: Omit<PcCaptureDeliveryRequest, 'requestId'>) => Promise<PcCaptureDeliveryAck>;
+  readDeliveryFile: (req: PcCaptureReadDeliveryFileRequest) => PcCaptureReadDeliveryFileResult;
   handleDeliveryAck: (ack: PcCaptureDeliveryAck) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -734,6 +738,65 @@ export function createPcAppScreenCaptureController(
     return ack;
   }
 
+  function readDeliveryFile(req: PcCaptureReadDeliveryFileRequest): PcCaptureReadDeliveryFileResult {
+    const requestId = typeof req?.requestId === 'string' ? req.requestId.trim() : '';
+    if (!requestId) return { ok: false, error: 'invalid_request_id' };
+    const pending = pendingDeliveries.get(requestId);
+    if (!pending) return { ok: false, error: 'delivery_not_found' };
+    if (pending.scopeGen !== scopeGeneration) return { ok: false, error: 'scope_changed' };
+    if (deps.getActiveScope && !scopesEqual(pending.scope, getCurrentScope())) {
+      return { ok: false, error: 'scope_changed' };
+    }
+    if (!pending.videoPath || !isPathInsideCapturesDir(pending.videoPath)) {
+      return { ok: false, error: 'invalid_capture_path' };
+    }
+    const resolved = path.resolve(pending.videoPath);
+    if (!existsSync(resolved)) return { ok: false, error: 'capture_file_missing' };
+    let totalBytes = 0;
+    try {
+      totalBytes = statSync(resolved).size;
+    } catch {
+      return { ok: false, error: 'capture_file_missing' };
+    }
+    if (totalBytes <= 0) return { ok: false, error: 'empty_payload' };
+    if (totalBytes > PC_SCREEN_CAPTURE_LIMITS.maxVideoBytes) {
+      return { ok: false, error: 'video_too_large' };
+    }
+    const rawOffset = typeof req.offset === 'number' && Number.isFinite(req.offset) ? Math.floor(req.offset) : 0;
+    const safeOffset = Math.max(0, Math.min(rawOffset, totalBytes));
+    const maxChunk = PC_SCREEN_CAPTURE_LIMITS.maxDeliveryChunkBytes;
+    const rawLen = typeof req.length === 'number' && Number.isFinite(req.length) ? Math.floor(req.length) : maxChunk;
+    const clampedLen = Math.max(1, Math.min(rawLen, maxChunk));
+    const toRead = Math.min(clampedLen, totalBytes - safeOffset);
+    if (toRead <= 0) {
+      return { ok: true, data: new Uint8Array(0), offset: safeOffset, totalBytes, eof: true };
+    }
+    let fd: number | null = null;
+    try {
+      fd = openSync(resolved, 'r');
+      const buf = Buffer.allocUnsafe(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, safeOffset);
+      const chunk = new Uint8Array(buf.buffer, buf.byteOffset, bytesRead).slice();
+      return {
+        ok: true,
+        data: chunk,
+        offset: safeOffset,
+        totalBytes,
+        eof: safeOffset + bytesRead >= totalBytes,
+      };
+    } catch {
+      return { ok: false, error: 'read_failed' };
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   function handleDeliveryAck(ack: PcCaptureDeliveryAck): void {
     const id = typeof ack?.requestId === 'string' ? ack.requestId : '';
     const pending = pendingDeliveries.get(id);
@@ -885,6 +948,7 @@ export function createPcAppScreenCaptureController(
     PC_APP_SCREEN_CAPTURE_CHANNELS.openPermissionSettings,
     PC_APP_SCREEN_CAPTURE_CHANNELS.syncTargetSessions,
     PC_APP_SCREEN_CAPTURE_CHANNELS.getCapabilities,
+    PC_APP_SCREEN_CAPTURE_CHANNELS.readDeliveryFile,
     PC_APP_SCREEN_CAPTURE_CHANNELS.ackDelivery,
   ] as const;
 
@@ -931,6 +995,10 @@ export function createPcAppScreenCaptureController(
     ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.getCapabilities, async (event, query) => {
       assertTrusted(event);
       return getCapabilities(query as PcCaptureCapabilitiesQuery | undefined);
+    });
+    ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.readDeliveryFile, async (event, req) => {
+      assertTrusted(event);
+      return readDeliveryFile(req as PcCaptureReadDeliveryFileRequest);
     });
     ipcMain.handle(PC_APP_SCREEN_CAPTURE_CHANNELS.ackDelivery, async (event, ack) => {
       assertTrusted(event);
@@ -983,6 +1051,7 @@ export function createPcAppScreenCaptureController(
     syncTargetSessions,
     getCapabilities,
     deliverCapture,
+    readDeliveryFile,
     handleDeliveryAck,
     registerIpc,
     unregisterIpc,

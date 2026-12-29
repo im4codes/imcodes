@@ -1,0 +1,385 @@
+import { useEffect, useRef } from 'preact/hooks';
+import { MSG_COMMAND_ACK, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
+import type { ServerMessage } from '../ws-client.js';
+import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
+export interface PcCaptureAttachmentRecord {
+  path: string;
+  name: string;
+  seq: number;
+  id?: string;
+  serverId?: string;
+}
+import { uploadFileWithDirectFallback } from '../direct-file-transfer.js';
+import { dispatchSessionSend, type SessionSendClient } from '../session-send-transport.js';
+
+export interface PcCaptureSendWsLike extends SessionSendClient {
+  onMessage?: (handler: (msg: ServerMessage) => void) => () => void;
+}
+
+export interface UsePcCaptureUploadConsumerOptions {
+  pendingSharedUpload?: PendingSharedSessionUpload | null;
+  onPendingSharedUploadConsumed?: (id: string) => void;
+  activeSessionName: string | null;
+  serverId: string | null | undefined;
+  externalRelayOrigin: string | null | undefined;
+  uiLocale?: string;
+  composerUploadKey: string;
+  attachmentDraftKey: string | null;
+  hydratedAttachmentDraftKey: string | null;
+  inputDisabled: boolean;
+  isShellLike: boolean;
+  ws: PcCaptureSendWsLike | null | undefined;
+  divRef: { current: HTMLDivElement | null };
+  uploadAttachmentFiles: (
+    files: readonly File[],
+    options?: { preferRelay?: boolean; requireAll?: boolean },
+  ) => Promise<boolean>;
+  appendTextToComposer: (text: string) => void;
+  appendAttachmentsToComposer: (records: readonly PcCaptureAttachmentRecord[]) => void;
+  focusComposer: () => void;
+  closeQuickSuggestions: () => void;
+  makeCommandId: () => string;
+  onSend?: (
+    sessionName: string,
+    text: string,
+    meta?: {
+      commandId: string;
+      attachments?: Array<{ id: string; daemonPath: string; originalName: string }>;
+    },
+  ) => void;
+  onSendFailed?: (commandId: string, error: string) => void;
+  /** Optional upload override for unit tests. */
+  uploadIsolatedFile?: (args: {
+    file: File;
+    signal: AbortSignal;
+    serverId: string;
+    sessionName: string;
+  }) => Promise<{ daemonPath: string; id?: string; serverId?: string }>;
+}
+
+const SEND_RECEIPT_TIMEOUT_MS = 10_000;
+
+function formatIsolatedMessageText(
+  caption: string,
+  attachments: readonly PcCaptureAttachmentRecord[],
+  isShellLike: boolean,
+): string {
+  const trimmed = caption.trim();
+  if (attachments.length === 0) return trimmed;
+  if (isShellLike) {
+    return trimmed || attachments.map((a) => a.path).join(' ');
+  }
+  const refs = attachments.map((a, idx) => `#${idx + 1}:(${a.path})`).join(' ');
+  return trimmed ? `${refs} ${trimmed}` : refs;
+}
+
+export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptions): void {
+  const consumedIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+  const activeUploadKeyRef = useRef(opts.composerUploadKey);
+  activeUploadKeyRef.current = opts.composerUploadKey;
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+  const activeCleanupsRef = useRef<Set<() => void>>(new Set());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const cleanup of [...activeCleanupsRef.current]) {
+        cleanup();
+      }
+      activeCleanupsRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const upload = opts.pendingSharedUpload;
+    if (!upload || !opts.divRef.current) return;
+    if (consumedIdsRef.current.has(upload.id)) return;
+    if (!opts.activeSessionName || opts.activeSessionName !== upload.sessionName) return;
+    if (!opts.serverId || opts.serverId !== upload.serverId) return;
+    if (opts.attachmentDraftKey && opts.hydratedAttachmentDraftKey !== opts.attachmentDraftKey) return;
+
+    consumedIdsRef.current.add(upload.id);
+    opts.onPendingSharedUploadConsumed?.(upload.id);
+
+    const isAborted = () => Boolean(upload.signal?.aborted || upload.isTerminal?.());
+    let settled = false;
+    const reportOnce = (result: { ok: boolean; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      upload.onDeliveryResult?.(result);
+    };
+
+    if (isAborted()) {
+      reportOnce({ ok: false, error: 'delivery_aborted' });
+      return;
+    }
+
+    const sharedText = typeof upload.text === 'string' ? upload.text.trim() : '';
+    const files = upload.files;
+    const startedUploadKey = opts.composerUploadKey;
+    const startedServerId = opts.serverId;
+    const startedSessionName = opts.activeSessionName;
+    const startedRelayOrigin = opts.externalRelayOrigin ?? null;
+
+    // Non-capture standard share upload: retain immediate existing behavior.
+    if (!upload.requestId && !upload.autoSend) {
+      if (sharedText) {
+        opts.closeQuickSuggestions();
+        opts.appendTextToComposer(sharedText);
+      }
+      if (files.length > 0) {
+        opts.closeQuickSuggestions();
+        void opts.uploadAttachmentFiles(files);
+      }
+      opts.focusComposer();
+      return;
+    }
+
+    // PC Capture attach mode: wait for all file uploads to commit before acking ok.
+    if (!upload.autoSend) {
+      if (sharedText) {
+        opts.closeQuickSuggestions();
+        opts.appendTextToComposer(sharedText);
+      }
+      if (files.length === 0) {
+        opts.focusComposer();
+        reportOnce({ ok: true });
+        return;
+      }
+      opts.closeQuickSuggestions();
+      void opts.uploadAttachmentFiles(files, { requireAll: true }).then((allOk) => {
+        if (isAborted()) {
+          reportOnce({ ok: false, error: 'delivery_aborted' });
+          return;
+        }
+        if (!mountedRef.current || activeUploadKeyRef.current !== startedUploadKey) {
+          reportOnce({ ok: false, error: 'session_changed' });
+          return;
+        }
+        if (!allOk) {
+          reportOnce({ ok: false, error: 'upload_failed' });
+          return;
+        }
+        optsRef.current.focusComposer();
+        reportOnce({ ok: true });
+      }).catch(() => {
+        reportOnce({ ok: false, error: 'upload_failed' });
+      });
+      return;
+    }
+
+    // PC Capture send_now mode: 100% isolated from existing composer draft,
+    // attachments, quotes, editingQueuedMessageId, delegation, and P2P routing.
+    if (opts.inputDisabled) {
+      if (sharedText) opts.appendTextToComposer(sharedText);
+      reportOnce({ ok: false, error: 'input_disabled' });
+      return;
+    }
+
+    const abortController = new AbortController();
+    const onParentAbort = () => abortController.abort();
+    upload.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    let unsubWs: (() => void) | null = null;
+    let receiptTimer: ReturnType<typeof setTimeout> | null = null;
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      activeCleanupsRef.current.delete(cleanup);
+      upload.signal?.removeEventListener('abort', onParentAbort);
+      if (receiptTimer !== null) {
+        clearTimeout(receiptTimer);
+        receiptTimer = null;
+      }
+      unsubWs?.();
+      unsubWs = null;
+      if (!settled) {
+        abortController.abort();
+        reportOnce({ ok: false, error: 'unmounted' });
+      }
+    };
+    activeCleanupsRef.current.add(cleanup);
+
+    const preserveFailedCapture = (uploaded: readonly PcCaptureAttachmentRecord[]) => {
+      if (!mountedRef.current || activeUploadKeyRef.current !== startedUploadKey) return;
+      if (uploaded.length > 0) {
+        optsRef.current.appendAttachmentsToComposer(uploaded);
+      }
+      if (sharedText) {
+        optsRef.current.appendTextToComposer(sharedText);
+      }
+    };
+
+    const runIsolatedSend = async () => {
+      const uploadedRecords: PcCaptureAttachmentRecord[] = [];
+      if (files.length > 0) {
+        const ws = optsRef.current.ws;
+        for (let i = 0; i < files.length; i += 1) {
+          if (isAborted() || abortController.signal.aborted) {
+            reportOnce({ ok: false, error: 'delivery_aborted' });
+            cleanup();
+            return;
+          }
+          const file = files[i]!;
+          try {
+            const uploaded = optsRef.current.uploadIsolatedFile
+              ? await optsRef.current.uploadIsolatedFile({
+                  file,
+                  signal: abortController.signal,
+                  serverId: startedServerId,
+                  sessionName: startedSessionName,
+                })
+              : await (async () => {
+                  if (!ws) throw new Error('ws_unavailable');
+                  const res = await uploadFileWithDirectFallback({
+                    ws: ws as Parameters<typeof uploadFileWithDirectFallback>[0]['ws'],
+                    serverId: startedServerId,
+                    sessionName: startedSessionName,
+                    file,
+                    clientUploadId: `pc-cap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                    signal: abortController.signal,
+                  });
+                  const daemonPath = typeof res.attachment?.daemonPath === 'string'
+                    ? res.attachment.daemonPath.trim()
+                    : '';
+                  if (!daemonPath) throw new Error('attachment_path_missing');
+                  return {
+                    daemonPath,
+                    id: res.attachment.id,
+                    serverId: res.attachment.serverId ?? startedServerId,
+                  };
+                })();
+            if (isAborted() || abortController.signal.aborted) {
+              reportOnce({ ok: false, error: 'delivery_aborted' });
+              cleanup();
+              return;
+            }
+            uploadedRecords.push({
+              path: uploaded.daemonPath,
+              name: file.name,
+              seq: i + 1,
+              ...(uploaded.id ? { id: uploaded.id } : {}),
+              serverId: uploaded.serverId ?? startedServerId,
+            });
+          } catch {
+            preserveFailedCapture(uploadedRecords);
+            reportOnce({ ok: false, error: 'upload_failed' });
+            cleanup();
+            return;
+          }
+        }
+      }
+
+      if (isAborted() || abortController.signal.aborted) {
+        preserveFailedCapture(uploadedRecords);
+        reportOnce({ ok: false, error: 'delivery_aborted' });
+        cleanup();
+        return;
+      }
+
+      if (!mountedRef.current || activeUploadKeyRef.current !== startedUploadKey) {
+        reportOnce({ ok: false, error: 'session_changed' });
+        cleanup();
+        return;
+      }
+
+      const finalText = formatIsolatedMessageText(sharedText, uploadedRecords, optsRef.current.isShellLike);
+      if (!finalText && uploadedRecords.length === 0) {
+        reportOnce({ ok: false, error: 'empty_text' });
+        cleanup();
+        return;
+      }
+
+      const commandId = optsRef.current.makeCommandId();
+      const ws = optsRef.current.ws;
+      const payload: Record<string, unknown> = {
+        sessionName: startedSessionName,
+        text: finalText,
+        ...(optsRef.current.uiLocale ? { uiLocale: optsRef.current.uiLocale } : {}),
+        commandId,
+      };
+
+      const failSend = (error: string) => {
+        if (settled) return;
+        optsRef.current.onSendFailed?.(commandId, error);
+        preserveFailedCapture(uploadedRecords);
+        reportOnce({ ok: false, error });
+        cleanup();
+      };
+
+      const succeedSend = () => {
+        if (settled) return;
+        reportOnce({ ok: true });
+        cleanup();
+      };
+
+      receiptTimer = setTimeout(() => {
+        failSend('send_timeout');
+      }, SEND_RECEIPT_TIMEOUT_MS);
+
+      if (ws?.onMessage) {
+        unsubWs = ws.onMessage((msg) => {
+          if (msg.type === MSG_COMMAND_ACK && msg.commandId === commandId) {
+            if (msg.status === 'error' || msg.status === 'conflict') {
+              failSend(msg.error || 'send_rejected');
+            } else {
+              succeedSend();
+            }
+          } else if (msg.type === MSG_COMMAND_FAILED && msg.commandId === commandId) {
+            failSend(msg.reason || 'send_failed');
+          }
+        });
+      }
+
+      let transport: 'ws' | 'http';
+      try {
+        transport = dispatchSessionSend(
+          ws,
+          startedServerId,
+          payload,
+          (httpErr) => {
+            failSend(httpErr instanceof Error ? httpErr.message : 'http_send_failed');
+          },
+          () => {
+            succeedSend();
+          },
+          startedRelayOrigin ? { externalRelayOrigin: startedRelayOrigin } : { externalRelayOrigin: null },
+        );
+      } catch (err) {
+        failSend(err instanceof Error ? err.message : 'send_failed');
+        return;
+      }
+
+      optsRef.current.onSend?.(startedSessionName, finalText, {
+        commandId,
+        ...(uploadedRecords.length > 0
+          ? {
+              attachments: uploadedRecords.map((a) => ({
+                id: a.id ?? a.path,
+                daemonPath: a.path,
+                originalName: a.name,
+              })),
+            }
+          : {}),
+      });
+
+      // If WS has no onMessage hook (synthetic test client), settle on dispatch success.
+      if (transport === 'ws' && !ws?.onMessage) {
+        succeedSend();
+      }
+    };
+
+    void runIsolatedSend();
+  }, [
+    opts.pendingSharedUpload,
+    opts.activeSessionName,
+    opts.serverId,
+    opts.attachmentDraftKey,
+    opts.hydratedAttachmentDraftKey,
+    opts.composerUploadKey,
+  ]);
+}

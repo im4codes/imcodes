@@ -95,8 +95,27 @@ function mapConfigErrorKey(code: string | undefined): string {
     case 'invalid_screenshot_shortcut':
     case 'invalid_record_shortcut': return 'screen_capture.err_invalid_shortcut';
     case 'invalid_local_llm_model': return 'screen_capture.err_invalid_model';
+    case 'invalid_translate_target_lang': return 'screen_capture.err_invalid_target_lang';
+    case 'invalid_config': return 'screen_capture.err_invalid_config';
     default: return 'screen_capture.err_save_failed';
   }
+}
+
+function mapActionErrorKey(code: string | undefined): string {
+  switch (code) {
+    case 'screen_permission_denied': return 'screen_capture.permission_denied';
+    case 'overlay_unavailable': return 'screen_capture.err_overlay_unavailable';
+    case 'recording_already_active': return 'screen_capture.err_recording_already_active';
+    case 'recording_not_active': return 'screen_capture.err_recording_not_active';
+    case 'screenshot_failed': return 'screen_capture.err_screenshot_failed';
+    case 'recording_failed': return 'screen_capture.err_recording_failed';
+    default: return 'screen_capture.err_action_failed';
+  }
+}
+
+function mapShortcutErrorKey(code: string | null | undefined): string {
+  if (code === 'shortcut_conflict') return 'screen_capture.err_shortcut_conflict';
+  return 'screen_capture.err_shortcut_register_failed';
 }
 
 export function ScreenCaptureSettingsCard({
@@ -226,7 +245,7 @@ export function ScreenCaptureSettingsCard({
         setCapabilities(res.state.capabilities);
       }
       if (res && !res.ok) {
-        setNotice({ kind: 'err', text: res.error || t('screen_capture.err_action_failed') });
+        setNotice({ kind: 'err', text: t(mapActionErrorKey(res.error)) });
       }
     } catch {
       setNotice({ kind: 'err', text: t('screen_capture.err_action_failed') });
@@ -283,7 +302,7 @@ export function ScreenCaptureSettingsCard({
             <span class="sc-shortcut-name">{t('screen_capture.shortcut_screenshot')}</span>
             {screenshotErr && (
               <p class="sc-shortcut-error" data-testid="screen-capture-screenshot-error">
-                {t('screen_capture.shortcut_conflict', { detail: screenshotErr })}
+                {t(mapShortcutErrorKey(screenshotErr))}
               </p>
             )}
           </div>
@@ -323,7 +342,7 @@ export function ScreenCaptureSettingsCard({
             <span class="sc-shortcut-name">{t('screen_capture.shortcut_record')}</span>
             {recordErr && (
               <p class="sc-shortcut-error" data-testid="screen-capture-record-error">
-                {t('screen_capture.shortcut_conflict', { detail: recordErr })}
+                {t(mapShortcutErrorKey(recordErr))}
               </p>
             )}
           </div>

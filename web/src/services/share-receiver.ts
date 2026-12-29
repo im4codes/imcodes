@@ -39,6 +39,16 @@ export interface PendingSharedSessionUpload {
   parentSessionName?: string;
   /** True when the target is a sub-session rather than a main session. */
   isSub?: boolean;
+  /** Exact bound account scope (`null` for external relay). */
+  accountUserId?: string | null;
+  /** Exact external relay origin (`null` for primary relay). */
+  relayOrigin?: string | null;
+  /** Native capture request ID when originated by PC App screen capture. */
+  requestId?: string;
+  /** Abort signal cancelled when the capture request times out or is disposed. */
+  signal?: AbortSignal;
+  /** Returns true once the delivery request has already reached a terminal state. */
+  isTerminal?: () => boolean;
   /** Automatically send the message once all files in this upload finish uploading. */
   autoSend?: boolean;
   /** Optional completion callback for callers expecting a delivery receipt (e.g. PC App capture ack). */

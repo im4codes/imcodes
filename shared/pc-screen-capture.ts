@@ -14,6 +14,7 @@ export const PC_APP_SCREEN_CAPTURE_CHANNELS = Object.freeze({
   syncTargetSessions: 'imcodes:pc-screen-capture:sync-target-sessions',
   getCapabilities: 'imcodes:pc-screen-capture:get-capabilities',
   deliverCapture: 'imcodes:pc-screen-capture:deliver-capture',
+  readDeliveryFile: 'imcodes:pc-screen-capture:read-delivery-file',
   ackDelivery: 'imcodes:pc-screen-capture:ack-delivery',
   changed: 'imcodes:pc-screen-capture:changed',
 } as const);
@@ -37,6 +38,7 @@ export const PC_SCREEN_CAPTURE_LIMITS = Object.freeze({
   maxModelNameLen: 128,
   maxEndpointLen: 256,
   maxLlmResponseBytes: 256 * 1024,
+  maxDeliveryChunkBytes: 8 * 1024 * 1024, // 8 MiB IPC chunk when streaming recorded video
   llmProbeTimeoutMs: 1_500,
   llmTranslateTimeoutMs: 30_000,
   deliveryAckTimeoutMs: 15_000,
@@ -128,6 +130,25 @@ export interface PcCaptureDeliveryAck {
   error?: string;
   message?: string;
 }
+
+export interface PcCaptureReadDeliveryFileRequest {
+  requestId: string;
+  offset?: number;
+  length?: number;
+}
+
+export type PcCaptureReadDeliveryFileResult =
+  | {
+      ok: true;
+      data: Uint8Array;
+      offset: number;
+      totalBytes: number;
+      eof: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
 
 export interface PcScreenCaptureState {
   config: PcScreenCaptureConfig;
