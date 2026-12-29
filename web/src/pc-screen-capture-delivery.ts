@@ -1,3 +1,4 @@
+import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
 import {
   PC_SCREEN_CAPTURE_LIMITS,
   getCaptureTargetKey,
@@ -350,10 +351,10 @@ export function decodeBase64ToBytes(
   const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
   const estimatedBytes = Math.floor((clean.length * 3) / 4) - padding;
   if (estimatedBytes <= 0) return { ok: false, error: 'empty_payload' };
-  if (estimatedBytes > maxBytes) return { ok: false, error: 'file_too_large' };
+  if (estimatedBytes > maxBytes) return { ok: false, error: FS_READ_ERROR_CODES.FILE_TOO_LARGE };
   try {
     const binary = atob(clean);
-    if (binary.length > maxBytes) return { ok: false, error: 'file_too_large' };
+    if (binary.length > maxBytes) return { ok: false, error: FS_READ_ERROR_CODES.FILE_TOO_LARGE };
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) {
       bytes[i] = binary.charCodeAt(i);
@@ -426,13 +427,13 @@ export async function readCaptureDeliveryVideoFile(
         return { ok: false, error: 'empty_payload' };
       }
       if (res.totalBytes > maxBytes) {
-        return { ok: false, error: 'file_too_large' };
+        return { ok: false, error: FS_READ_ERROR_CODES.FILE_TOO_LARGE };
       }
       expectedTotal = res.totalBytes;
     }
     totalBytes += res.data.byteLength;
     if (totalBytes > maxBytes) {
-      return { ok: false, error: 'file_too_large' };
+      return { ok: false, error: FS_READ_ERROR_CODES.FILE_TOO_LARGE };
     }
     if (res.data.byteLength > 0) {
       const copy = new ArrayBuffer(res.data.byteLength);

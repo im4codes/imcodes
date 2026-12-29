@@ -24,6 +24,18 @@ import {
   type UsePcScreenCaptureBridgeOptions,
 } from '../src/hooks/usePcScreenCaptureBridge.js';
 
+function readFileBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') {
+    return blob.arrayBuffer().then((buf) => new Uint8Array(buf));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error ?? new Error('read_failed'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
 function makeBridgeMock(opts?: {
   readDeliveryFile?: (req: PcCaptureReadDeliveryFileRequest) => Promise<PcCaptureReadDeliveryFileResult>;
 }) {
@@ -93,7 +105,7 @@ describe('pc-screen-capture-delivery scope, routing & file reading', () => {
     if (res.ok) {
       expect(res.file.type).toBe('video/mp4');
       expect(res.file.name).toBe('clip.mp4');
-      expect(new Uint8Array(await res.file.arrayBuffer())).toEqual(fullBytes);
+      expect(await readFileBytes(res.file)).toEqual(fullBytes);
     }
   });
 
@@ -324,7 +336,14 @@ describe('usePcScreenCaptureBridge lifecycle & cross-server integration', () => 
     expect(uploads[0]!.serverId).toBe('srv-2');
     expect(uploads[0]!.accountUserId).toBe('user-1');
     expect(uploads[0]!.files[0]!.type).toBe('video/mp4');
-    expect(new Uint8Array(await uploads[0]!.files[0]!.arrayBuffer())).toEqual(videoBytes);
+    let fileBytes: Uint8Array;
+    vi.useRealTimers();
+    try {
+      fileBytes = await readFileBytes(uploads[0]!.files[0]!);
+    } finally {
+      vi.useFakeTimers();
+    }
+    expect(fileBytes).toEqual(videoBytes);
     uploads[0]!.onDeliveryResult?.({ ok: true });
     expect(mock.ackDelivery).toHaveBeenCalledWith({ requestId: 'vid-cross-1', ok: true });
 
