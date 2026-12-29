@@ -464,7 +464,7 @@ export function matchesPendingCaptureTarget(
 }
 
 export interface CaptureRouteDecision {
-  action: 'noop' | 'switch_aggregate' | 'switch_owned_server' | 'select_main' | 'open_sub' | 'wait_sub' | 'abort_scope';
+  action: 'noop' | 'switch_aggregate' | 'switch_shared_entry' | 'switch_owned_server' | 'select_main' | 'open_sub' | 'wait_sub' | 'abort_scope';
   serverId?: string;
   sessionName?: string;
   subId?: string;
@@ -484,6 +484,7 @@ export function resolvePendingSharedUploadRoute(params: {
   subSessions: readonly CaptureSubSessionLike[];
   servers: readonly CaptureServerLike[];
   hasMatchingAggregateTab: boolean;
+  hasMatchingSharedEntry?: boolean;
 }): CaptureRouteDecision {
   const { upload } = params;
   if (upload.isTerminal?.()) return { action: 'abort_scope' };
@@ -517,6 +518,13 @@ export function resolvePendingSharedUploadRoute(params: {
     || params.aggregateViewActive
     || params.showTaskMode
   ) {
+    if (params.hasMatchingSharedEntry) {
+      return {
+        action: 'switch_shared_entry',
+        serverId: upload.serverId,
+        sessionName: upload.sessionName,
+      };
+    }
     return {
       action: 'switch_owned_server',
       serverId: upload.serverId,
@@ -545,6 +553,86 @@ export function resolvePendingSharedUploadRoute(params: {
   return { action: 'noop' };
 }
 
+export function executePendingCaptureRoute<TAggTab, TSharedEntry>(params: {
+  upload: PendingSharedSessionUpload;
+  launchKey: string;
+  hasPendingSharedModal: boolean;
+  currentLaunchKey: string | null;
+  setLaunchKey: (key: string) => void;
+  selectedServerId: string | null;
+  selectedAccountUserId: string | null;
+  authUserId: string | null;
+  activeRelayOrigin: string | null;
+  activeSession: string | null;
+  aggregateViewActive: boolean;
+  showTaskMode: boolean;
+  focusedSubId: string | null;
+  openSubIds: ReadonlySet<string>;
+  subSessions: readonly CaptureSubSessionLike[];
+  servers: readonly CaptureServerLike[];
+  matchingAggTab: TAggTab | undefined;
+  matchingSharedEntry: TSharedEntry | undefined;
+  hideTaskMode: () => void;
+  onSelectAggregateTab: (tab: TAggTab) => void;
+  onOpenSharedEntry: (entry: TSharedEntry) => void;
+  onSelectOwnedServer: (serverId: string, serverName: string | undefined, targetSessionName?: string) => void;
+  onSelectMainTab: (sessionName: string) => void;
+  onOpenSubSession: (subId: string) => void;
+  onAbortUpload: (upload: PendingSharedSessionUpload) => void;
+}): CaptureRouteDecision {
+  const decision = resolvePendingSharedUploadRoute({
+    upload: params.upload,
+    selectedServerId: params.selectedServerId,
+    selectedAccountUserId: params.selectedAccountUserId,
+    authUserId: params.authUserId,
+    activeRelayOrigin: params.activeRelayOrigin,
+    activeSession: params.activeSession,
+    aggregateViewActive: params.aggregateViewActive,
+    showTaskMode: params.showTaskMode,
+    focusedSubId: params.focusedSubId,
+    openSubIds: params.openSubIds,
+    subSessions: params.subSessions,
+    servers: params.servers,
+    hasMatchingAggregateTab: Boolean(params.matchingAggTab),
+    hasMatchingSharedEntry: Boolean(params.matchingSharedEntry),
+  });
+  if (decision.action === 'abort_scope') {
+    params.onAbortUpload(params.upload);
+    return decision;
+  }
+  if (decision.action === 'switch_aggregate' && params.matchingAggTab) {
+    if (params.hasPendingSharedModal || params.currentLaunchKey === params.launchKey) return decision;
+    if (params.showTaskMode) params.hideTaskMode();
+    params.setLaunchKey(params.launchKey);
+    params.onSelectAggregateTab(params.matchingAggTab);
+    return decision;
+  }
+  if (decision.action === 'switch_shared_entry' && params.matchingSharedEntry) {
+    if (params.hasPendingSharedModal || params.currentLaunchKey === params.launchKey) return decision;
+    if (params.showTaskMode) params.hideTaskMode();
+    params.setLaunchKey(params.launchKey);
+    params.onOpenSharedEntry(params.matchingSharedEntry);
+    return decision;
+  }
+  if (decision.action === 'switch_owned_server' && decision.serverId) {
+    if (params.hasPendingSharedModal) return decision;
+    if (params.showTaskMode) params.hideTaskMode();
+    const serverName = params.servers.find((s) => s.id === decision.serverId)?.name ?? undefined;
+    params.onSelectOwnedServer(decision.serverId, serverName, decision.sessionName);
+    return decision;
+  }
+  if (decision.action === 'select_main' && decision.sessionName) {
+    if (params.hasPendingSharedModal) return decision;
+    params.onSelectMainTab(decision.sessionName);
+    return decision;
+  }
+  if (decision.action === 'open_sub' && decision.subId) {
+    params.onOpenSubSession(decision.subId);
+    return decision;
+  }
+  return decision;
+}
+
 export interface PcCaptureDeliveryCoordinatorDeps {
   bridge: PcAppScreenCaptureBridge;
   getScope: () => CaptureDeliveryScope;
@@ -561,16 +649,23 @@ interface ActiveDeliveryEntry {
   uploadId: string;
 }
 
+// Module-scoped bounded dedupe survives bridge effect remounts so replayed requestIds
+// cannot re-enqueue after a remount.
+const GLOBAL_SEEN_REQUEST_IDS = new Map<string, 'pending' | 'terminal'>();
+
+export function __resetCaptureSeenRequestIdsForTests(): void {
+  GLOBAL_SEEN_REQUEST_IDS.clear();
+}
+
 export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordinatorDeps) {
-  const seenRequests = new Map<string, 'pending' | 'terminal'>();
   const active = new Map<string, ActiveDeliveryEntry>();
 
   const rememberRequest = (id: string, state: 'pending' | 'terminal') => {
-    if (seenRequests.size >= MAX_SEEN_REQUEST_IDS && !seenRequests.has(id)) {
-      const oldest = seenRequests.keys().next().value;
-      if (oldest !== undefined) seenRequests.delete(oldest);
+    if (GLOBAL_SEEN_REQUEST_IDS.size >= MAX_SEEN_REQUEST_IDS && !GLOBAL_SEEN_REQUEST_IDS.has(id)) {
+      const oldest = GLOBAL_SEEN_REQUEST_IDS.keys().next().value;
+      if (oldest !== undefined) GLOBAL_SEEN_REQUEST_IDS.delete(oldest);
     }
-    seenRequests.set(id, state);
+    GLOBAL_SEEN_REQUEST_IDS.set(id, state);
   };
 
   const sendAckRaw = (requestId: string, ack: Omit<PcCaptureDeliveryAck, 'requestId'>) => {
@@ -583,7 +678,7 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
 
   const settle = (requestId: string, ack: Omit<PcCaptureDeliveryAck, 'requestId'>) => {
     if (!requestId) return;
-    if (seenRequests.get(requestId) === 'terminal') return;
+    if (GLOBAL_SEEN_REQUEST_IDS.get(requestId) === 'terminal') return;
     rememberRequest(requestId, 'terminal');
     const entry = active.get(requestId);
     if (entry) {
@@ -601,7 +696,7 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
     const requestId = typeof req?.requestId === 'string' ? req.requestId.trim() : '';
     if (!requestId) return;
     // Duplicate delivery event for a pending or already-settled requestId: never re-enqueue.
-    if (seenRequests.has(requestId)) return;
+    if (GLOBAL_SEEN_REQUEST_IDS.has(requestId)) return;
 
     const scope = deps.getScope();
     const scopeCheck = validateCaptureDeliveryScope(req, scope);
@@ -627,7 +722,7 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
       const built = (req.kind === 'video' && !req.bytesBase64 && req.filePath)
         ? await readCaptureDeliveryVideoFile(deps.bridge, req, controller.signal)
         : buildCaptureDeliveryFile(req);
-      if (controller.signal.aborted || seenRequests.get(requestId) === 'terminal') {
+      if (controller.signal.aborted || GLOBAL_SEEN_REQUEST_IDS.get(requestId) === 'terminal') {
         return;
       }
       if (!built.ok) {
@@ -669,7 +764,7 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
       relayOrigin: targetRelay,
       accountUserId: targetAccount,
       signal: controller.signal,
-      isTerminal: () => controller.signal.aborted || seenRequests.get(requestId) === 'terminal',
+      isTerminal: () => controller.signal.aborted || GLOBAL_SEEN_REQUEST_IDS.get(requestId) === 'terminal',
       autoSend: req.mode === 'send_now',
       onDeliveryResult: (result) => {
         settle(requestId, result.ok ? { ok: true } : { ok: false, error: result.error ?? 'delivery_failed' });
@@ -693,7 +788,7 @@ export function createPcCaptureDeliveryCoordinator(deps: PcCaptureDeliveryCoordi
     handleDeliver,
     settle,
     dispose,
-    hasSeen: (id: string) => seenRequests.has(id),
-    isTerminal: (id: string) => seenRequests.get(id) === 'terminal',
+    hasSeen: (id: string) => GLOBAL_SEEN_REQUEST_IDS.has(id),
+    isTerminal: (id: string) => GLOBAL_SEEN_REQUEST_IDS.get(id) === 'terminal',
   };
 }

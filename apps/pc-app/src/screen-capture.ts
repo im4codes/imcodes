@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
+  constants,
   copyFileSync,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
   readdirSync,
+  realpathSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -155,6 +158,9 @@ interface TempCaptureEntry {
   preview: boolean;
   clipboardRetained: boolean;
   deliveryRefs: number;
+  recordingCompleted: boolean;
+  dev?: number;
+  ino?: number;
 }
 
 function emptyCapabilities(): PcCaptureTranslateCapabilities {
@@ -224,8 +230,21 @@ export function createPcAppScreenCaptureController(
     scopeGen: number;
     scope: PcCaptureTargetScope | null;
     videoPath?: string;
+    videoFd?: number;
+    videoSize?: number;
     resolve: (ack: PcCaptureDeliveryAck) => void;
   }>();
+
+  function closePendingVideoFd(pending: { videoFd?: number }): void {
+    if (pending.videoFd === undefined) return;
+    const fd = pending.videoFd;
+    pending.videoFd = undefined;
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore
+    }
+  }
 
   function getCurrentScope(): PcCaptureTargetScope | null {
     return deps.getActiveScope ? deps.getActiveScope() : null;
@@ -279,6 +298,7 @@ export function createPcAppScreenCaptureController(
         preview: false,
         clipboardRetained: false,
         deliveryRefs: 0,
+        recordingCompleted: false,
       };
       tempCaptures.set(resolved, entry);
     }
@@ -442,6 +462,7 @@ export function createPcAppScreenCaptureController(
     for (const [id, pending] of pendingDeliveries) {
       clearTimeout(pending.timer);
       pendingDeliveries.delete(id);
+      closePendingVideoFd(pending);
       if (pending.videoPath) {
         const entry = tempCaptures.get(path.resolve(pending.videoPath));
         if (entry) {
@@ -594,6 +615,25 @@ export function createPcAppScreenCaptureController(
         maybeUnlinkTempEntry(stream.filePath);
         return { ok: false, error: 'chunk_write_failed' };
       }
+      try {
+        const ls = lstatSync(stream.filePath);
+        if (!ls.isFile() || ls.isSymbolicLink()) {
+          maybeUnlinkTempEntry(stream.filePath);
+          return { ok: false, error: 'invalid_capture_file' };
+        }
+        const realDir = realpathSync(capturesDir);
+        const realFile = realpathSync(stream.filePath);
+        if (!realFile.startsWith(`${realDir}${path.sep}`)) {
+          maybeUnlinkTempEntry(stream.filePath);
+          return { ok: false, error: 'invalid_capture_path' };
+        }
+        entry.recordingCompleted = true;
+        entry.dev = ls.dev;
+        entry.ino = ls.ino;
+      } catch {
+        maybeUnlinkTempEntry(stream.filePath);
+        return { ok: false, error: 'invalid_capture_file' };
+      }
       entry.preview = true;
       return { ok: true, filePath: stream.filePath, bytesWritten: stream.bytesWritten };
     },
@@ -652,20 +692,57 @@ export function createPcAppScreenCaptureController(
     }
 
     let retainedVideoPath: string | undefined;
+    let pinnedVideoFd: number | undefined;
+    let pinnedVideoSize: number | undefined;
     if (req.kind === 'video' && req.filePath) {
       if (!isPathInsideCapturesDir(req.filePath)) {
         return { requestId: '', ok: false, error: 'invalid_capture_path' };
       }
       const resolved = path.resolve(req.filePath);
+      const entry = tempCaptures.get(resolved);
+      if (!entry || !entry.recordingCompleted || entry.active) {
+        return { requestId: '', ok: false, error: 'invalid_capture_file' };
+      }
       if (!existsSync(resolved)) {
         return { requestId: '', ok: false, error: 'capture_file_missing' };
       }
-      const size = statSync(resolved).size;
-      if (size > PC_SCREEN_CAPTURE_LIMITS.maxVideoBytes) {
-        return { requestId: '', ok: false, error: 'video_too_large' };
+      const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+      let fd: number;
+      try {
+        const realDir = realpathSync(capturesDir);
+        const realFile = realpathSync(resolved);
+        if (!realFile.startsWith(`${realDir}${path.sep}`)) {
+          return { requestId: '', ok: false, error: 'invalid_capture_path' };
+        }
+        fd = openSync(resolved, openFlags);
+      } catch {
+        return { requestId: '', ok: false, error: 'invalid_capture_file' };
+      }
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile() || (entry.dev !== undefined && st.dev !== entry.dev) || (entry.ino !== undefined && st.ino !== entry.ino)) {
+          closeSync(fd);
+          return { requestId: '', ok: false, error: 'invalid_capture_file' };
+        }
+        if (st.size <= 0) {
+          closeSync(fd);
+          return { requestId: '', ok: false, error: 'empty_payload' };
+        }
+        if (st.size > PC_SCREEN_CAPTURE_LIMITS.maxVideoBytes) {
+          closeSync(fd);
+          return { requestId: '', ok: false, error: 'video_too_large' };
+        }
+        pinnedVideoFd = fd;
+        pinnedVideoSize = st.size;
+      } catch {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+        return { requestId: '', ok: false, error: 'invalid_capture_file' };
       }
       retainedVideoPath = resolved;
-      const entry = ensureTempEntry(resolved);
       entry.deliveryRefs += 1;
     }
     if (req.kind === 'image' && req.bytesBase64) {
@@ -689,22 +766,28 @@ export function createPcAppScreenCaptureController(
 
     const ack = await new Promise<PcCaptureDeliveryAck>((resolve) => {
       const timer = setTimeout(() => {
+        const current = pendingDeliveries.get(requestId);
         pendingDeliveries.delete(requestId);
+        if (current) closePendingVideoFd(current);
         resolve({ requestId, ok: false, error: 'delivery_ack_timeout' });
       }, PC_SCREEN_CAPTURE_LIMITS.deliveryAckTimeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
-      pendingDeliveries.set(requestId, {
+      const pendingRecord = {
         timer,
         scopeGen: genAtStart,
         scope: scopeAtStart,
         videoPath: retainedVideoPath,
+        videoFd: pinnedVideoFd,
+        videoSize: pinnedVideoSize,
         resolve,
-      });
+      };
+      pendingDeliveries.set(requestId, pendingRecord);
       if (deps.sendToRenderer) {
         deps.sendToRenderer(PC_APP_SCREEN_CAPTURE_CHANNELS.deliverCapture, payload);
       } else {
         clearTimeout(timer);
         pendingDeliveries.delete(requestId);
+        closePendingVideoFd(pendingRecord);
         resolve({ requestId, ok: false, error: 'renderer_unavailable' });
       }
     });
@@ -747,17 +830,10 @@ export function createPcAppScreenCaptureController(
     if (deps.getActiveScope && !scopesEqual(pending.scope, getCurrentScope())) {
       return { ok: false, error: 'scope_changed' };
     }
-    if (!pending.videoPath || !isPathInsideCapturesDir(pending.videoPath)) {
-      return { ok: false, error: 'invalid_capture_path' };
+    if (pending.videoFd === undefined || pending.videoSize === undefined) {
+      return { ok: false, error: 'invalid_capture_file' };
     }
-    const resolved = path.resolve(pending.videoPath);
-    if (!existsSync(resolved)) return { ok: false, error: 'capture_file_missing' };
-    let totalBytes = 0;
-    try {
-      totalBytes = statSync(resolved).size;
-    } catch {
-      return { ok: false, error: 'capture_file_missing' };
-    }
+    const totalBytes = pending.videoSize;
     if (totalBytes <= 0) return { ok: false, error: 'empty_payload' };
     if (totalBytes > PC_SCREEN_CAPTURE_LIMITS.maxVideoBytes) {
       return { ok: false, error: 'video_too_large' };
@@ -771,11 +847,11 @@ export function createPcAppScreenCaptureController(
     if (toRead <= 0) {
       return { ok: true, data: new Uint8Array(0), offset: safeOffset, totalBytes, eof: true };
     }
-    let fd: number | null = null;
     try {
-      fd = openSync(resolved, 'r');
+      // Read directly from the pinned kernel file descriptor opened during deliverCapture
+      // so path replacement or symlink swaps after start cannot alter delivered bytes.
       const buf = Buffer.allocUnsafe(toRead);
-      const bytesRead = readSync(fd, buf, 0, toRead, safeOffset);
+      const bytesRead = readSync(pending.videoFd, buf, 0, toRead, safeOffset);
       const chunk = new Uint8Array(buf.buffer, buf.byteOffset, bytesRead).slice();
       return {
         ok: true,
@@ -786,14 +862,6 @@ export function createPcAppScreenCaptureController(
       };
     } catch {
       return { ok: false, error: 'read_failed' };
-    } finally {
-      if (fd !== null) {
-        try {
-          closeSync(fd);
-        } catch {
-          // ignore
-        }
-      }
     }
   }
 
@@ -804,17 +872,20 @@ export function createPcAppScreenCaptureController(
     if (pending.scopeGen !== scopeGeneration) {
       pendingDeliveries.delete(id);
       clearTimeout(pending.timer);
+      closePendingVideoFd(pending);
       pending.resolve({ requestId: id, ok: false, error: 'scope_changed' });
       return;
     }
     if (deps.getActiveScope && !scopesEqual(pending.scope, getCurrentScope())) {
       pendingDeliveries.delete(id);
       clearTimeout(pending.timer);
+      closePendingVideoFd(pending);
       pending.resolve({ requestId: id, ok: false, error: 'scope_changed' });
       return;
     }
     pendingDeliveries.delete(id);
     clearTimeout(pending.timer);
+    closePendingVideoFd(pending);
     pending.resolve(ack);
   }
 

@@ -433,9 +433,9 @@ import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel
 import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotifySession.js';
 import { usePcScreenCaptureBridge } from './hooks/usePcScreenCaptureBridge.js';
 import {
+  executePendingCaptureRoute,
   matchesPendingCaptureTarget,
   normalizeCaptureRelayOrigin,
-  resolvePendingSharedUploadRoute,
 } from './pc-screen-capture-delivery.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
@@ -24081,8 +24081,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             && normalizeCaptureRelayOrigin(t.relayUrl) === targetRelay
           ))
         : undefined;
-      const decision = resolvePendingSharedUploadRoute({
+      const matchingSharedEntry = !targetRelay
+        ? sharedEntries.find((entry) => (
+            entry.serverId === pendingSharedUpload.serverId
+            && (
+              pendingSharedUpload.isSub
+                ? (entry.target.kind === 'subsession' && (
+                    `deck_sub_${entry.target.subSessionId}` === pendingSharedUpload.sessionName
+                    || entry.target.subSessionId === pendingSharedUpload.subSessionId
+                  ))
+                : (entry.target.kind === 'main' && entry.target.sessionName === pendingSharedUpload.sessionName)
+            )
+            && (!pendingSharedUpload.accountUserId || entry.accountUserId === pendingSharedUpload.accountUserId)
+          ))
+        : undefined;
+      executePendingCaptureRoute({
         upload: pendingSharedUpload,
+        launchKey,
+        hasPendingSharedModal,
+        currentLaunchKey: pendingSharedUploadLaunchRef.current,
+        setLaunchKey: (k) => { pendingSharedUploadLaunchRef.current = k; },
         selectedServerId: selectedServerIdRef.current,
         selectedAccountUserId: selectedServerAccountUserId,
         authUserId: auth?.userId ?? null,
@@ -24094,39 +24112,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         openSubIds,
         subSessions,
         servers,
-        hasMatchingAggregateTab: Boolean(matchingAggTab),
+        matchingAggTab,
+        matchingSharedEntry,
+        hideTaskMode: () => setShowTaskMode(false),
+        onSelectAggregateTab: (tab) => selectAggregateTab(tab, { preserveAutoFocusState: true }),
+        onOpenSharedEntry: (entry) => { void handleOpenSharedEntry(entry, { source: 'ui' }); },
+        onSelectOwnedServer: (serverId, serverName, targetSessionName) => {
+          void handleSelectServer(serverId, serverName, { targetSessionName, preserveAutoFocusState: true });
+        },
+        onSelectMainTab: (sessionName) => selectMainSessionTab(sessionName, { preserveAutoFocusState: true }),
+        onOpenSubSession: openSubSessionWindow,
+        onAbortUpload: (u) => {
+          u.onDeliveryResult?.({ ok: false, error: 'scope_changed' });
+          handlePendingSharedUploadConsumed(u.id);
+        },
       });
-      if (decision.action === 'abort_scope') {
-        pendingSharedUpload.onDeliveryResult?.({ ok: false, error: 'scope_changed' });
-        handlePendingSharedUploadConsumed(pendingSharedUpload.id);
-        return;
-      }
-      if (decision.action === 'switch_aggregate' && matchingAggTab) {
-        if (hasPendingSharedModal || pendingSharedUploadLaunchRef.current === launchKey) return;
-        if (showTaskMode) setShowTaskMode(false);
-        pendingSharedUploadLaunchRef.current = launchKey;
-        selectAggregateTab(matchingAggTab, { preserveAutoFocusState: true });
-        return;
-      }
-      if (decision.action === 'switch_owned_server' && decision.serverId) {
-        if (hasPendingSharedModal) return;
-        if (showTaskMode) setShowTaskMode(false);
-        const serverName = servers.find((s) => s.id === decision.serverId)?.name;
-        void handleSelectServer(decision.serverId, serverName, {
-          targetSessionName: decision.sessionName,
-          preserveAutoFocusState: true,
-        });
-        return;
-      }
-      if (decision.action === 'select_main' && decision.sessionName) {
-        if (hasPendingSharedModal) return;
-        selectMainSessionTab(decision.sessionName, { preserveAutoFocusState: true });
-        return;
-      }
-      if (decision.action === 'open_sub' && decision.subId) {
-        openSubSessionWindow(decision.subId);
-        return;
-      }
       return;
     }
     if (
@@ -24174,6 +24174,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     awaitingInitialServerSync,
     clearPendingSharedUploadLaunch,
     focusedSubId,
+    handleOpenSharedEntry,
     handlePendingSharedUploadConsumed,
     handleSelectServer,
     hasPendingSharedModal,
@@ -24187,6 +24188,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectMainSessionTab,
     selectedServerAccountUserId,
     servers,
+    sharedEntries,
     showTaskMode,
     subSessions,
     workspaceAggregateHydrated,

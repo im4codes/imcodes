@@ -3,6 +3,7 @@ import { getPcAppScreenCaptureBridge, type PcAppScreenCaptureBridge } from '../n
 import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
 import { globalTaskModeStore } from '../global-task-mode-store.js';
 import { readCachedServerSessions } from '../session-list-cache.js';
+import { fetchServerSessions, listSubSessions } from '../api.js';
 import {
   PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS,
   buildPcCaptureTargetSessions,
@@ -24,6 +25,8 @@ export {
   buildPcCaptureTargetSessions,
   computeCaptureTargetsFingerprint,
 } from '../pc-screen-capture-delivery.js';
+
+const DIRECTORY_REFRESH_TTL_MS = 30_000;
 
 export interface UsePcScreenCaptureBridgeOptions {
   authenticated: boolean;
@@ -47,59 +50,10 @@ export interface UsePcScreenCaptureBridgeOptions {
   onFocusSubSession?: (subId: string) => void;
   bridgeOverride?: PcAppScreenCaptureBridge | null;
   ackTimeoutMs?: number;
-  /** Optional override for reading cached sessions of non-selected servers (tests). */
+  /** Optional overrides for testing non-selected server discovery. */
   readCachedSessions?: (serverId: string, scope: { accountUserId: string | null }) => readonly CaptureSessionLike[];
-}
-
-function collectMultiServerDirectoryEntries(opts: UsePcScreenCaptureBridgeOptions): CaptureDirectoryEntryLike[] {
-  const entries: CaptureDirectoryEntryLike[] = [];
-  const readCache = opts.readCachedSessions
-    ?? ((serverId: string, scope: { accountUserId: string | null }) => (
-      readCachedServerSessions(serverId, undefined, scope)
-    ));
-
-  for (const server of opts.servers) {
-    if (!server?.id || server.id === opts.selectedServerId) continue;
-    const serverAccount = resolvePrimaryServerAccountUserId(server, opts.authUserId, null);
-    const cached = readCache(server.id, { accountUserId: serverAccount });
-    for (const session of cached) {
-      if (!session?.name || isSubSessionName(session.name)) continue;
-      entries.push({
-        serverId: server.id,
-        serverName: server.name ?? server.id,
-        sessionName: session.name,
-        label: session.label ?? session.name,
-        state: session.state ?? 'unknown',
-        isSub: false,
-        relayOrigin: null,
-        accountUserId: serverAccount,
-      });
-    }
-  }
-
-  try {
-    const gState = globalTaskModeStore.getState();
-    for (const brain of gState.brains) {
-      if (!brain?.serverId || !brain.sessionName) continue;
-      if (brain.serverId === opts.selectedServerId) continue;
-      const server = opts.servers.find((s) => s.id === brain.serverId);
-      const serverAccount = resolvePrimaryServerAccountUserId(server, opts.authUserId, null);
-      entries.push({
-        serverId: brain.serverId,
-        serverName: brain.serverName || server?.name || brain.serverId,
-        sessionName: brain.sessionName,
-        label: brain.label || brain.sessionName,
-        state: brain.state || 'unknown',
-        isSub: false,
-        relayOrigin: null,
-        accountUserId: serverAccount,
-      });
-    }
-  } catch {
-    // Store unavailable in isolated unit tests.
-  }
-
-  return entries;
+  fetchRemoteSessions?: (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => Promise<readonly CaptureSessionLike[]>;
+  fetchRemoteSubSessions?: (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => Promise<readonly CaptureSubSessionLike[]>;
 }
 
 function mapAggregateTabsForCapture(
@@ -130,6 +84,17 @@ function mapAggregateTabsForCapture(
   });
 }
 
+function computeLightActiveIdentity(opts: UsePcScreenCaptureBridgeOptions): string {
+  if (!opts.authenticated || opts.manualDashboard || !opts.selectedServerId) return '';
+  const relay = opts.relayOrigin ?? '';
+  const acct = relay ? '' : (opts.selectedAccountUserId ?? opts.authUserId ?? '');
+  if (opts.focusedSubId && opts.openSubIds.has(opts.focusedSubId)) {
+    const sub = opts.subSessions.find((s) => s.id === opts.focusedSubId);
+    return sub ? `${opts.selectedServerId}\u0000${sub.sessionName}\u00001\u0000${relay}\u0000${acct}` : '';
+  }
+  return opts.activeSession ? `${opts.selectedServerId}\u0000${opts.activeSession}\u00000\u0000${relay}\u0000${acct}` : '';
+}
+
 export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOptions): void {
   const bridge = options.bridgeOverride !== undefined
     ? options.bridgeOverride
@@ -144,6 +109,44 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
   const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastTargetsRef = useRef<ReturnType<typeof buildPcCaptureTargetSessions>>([]);
 
+  // Cached directory entries for non-selected servers (avoids re-parsing localStorage on every store tick).
+  const cachedDirEntriesRef = useRef<CaptureDirectoryEntryLike[]>([]);
+  const fetchedDirByServerRef = useRef<Map<string, { fetchedAt: number; scopeKey: string; entries: CaptureDirectoryEntryLike[] }>>(new Map());
+  const inFlightDirRef = useRef<Map<string, AbortController>>(new Map());
+  const cacheScopeRef = useRef<string>('');
+
+  const refreshCachedDirSnapshot = () => {
+    const latest = optionsRef.current;
+    if (!latest.authenticated) {
+      cachedDirEntriesRef.current = [];
+      return;
+    }
+    const readCache = latest.readCachedSessions
+      ?? ((serverId: string, scope: { accountUserId: string | null }) => (
+        readCachedServerSessions(serverId, undefined, scope)
+      ));
+    const entries: CaptureDirectoryEntryLike[] = [];
+    for (const server of latest.servers) {
+      if (!server?.id || server.id === latest.selectedServerId) continue;
+      const serverAccount = resolvePrimaryServerAccountUserId(server, latest.authUserId, null);
+      const cached = readCache(server.id, { accountUserId: serverAccount });
+      for (const session of cached) {
+        if (!session?.name || isSubSessionName(session.name)) continue;
+        entries.push({
+          serverId: server.id,
+          serverName: server.name ?? server.id,
+          sessionName: session.name,
+          label: session.label ?? session.name,
+          state: session.state ?? 'unknown',
+          isSub: false,
+          relayOrigin: null,
+          accountUserId: serverAccount,
+        });
+      }
+    }
+    cachedDirEntriesRef.current = entries;
+  };
+
   const buildCurrentTargets = () => {
     const latest = optionsRef.current;
     const aggregateTabs = mapAggregateTabsForCapture(
@@ -151,7 +154,36 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
       latest.servers,
       latest.authUserId,
     );
-    const directoryEntries = collectMultiServerDirectoryEntries(latest);
+    const directoryEntries: CaptureDirectoryEntryLike[] = [...cachedDirEntriesRef.current];
+    for (const server of latest.servers) {
+      if (!server?.id || server.id === latest.selectedServerId) continue;
+      const fetched = fetchedDirByServerRef.current.get(server.id);
+      if (fetched) {
+        directoryEntries.push(...fetched.entries);
+      }
+    }
+    try {
+      const gState = globalTaskModeStore.getState();
+      for (const brain of gState.brains) {
+        if (!brain?.serverId || !brain.sessionName) continue;
+        if (brain.serverId === latest.selectedServerId) continue;
+        const server = latest.servers.find((s) => s.id === brain.serverId);
+        const serverAccount = resolvePrimaryServerAccountUserId(server, latest.authUserId, null);
+        directoryEntries.push({
+          serverId: brain.serverId,
+          serverName: brain.serverName || server?.name || brain.serverId,
+          sessionName: brain.sessionName,
+          label: brain.label || brain.sessionName,
+          state: brain.state || 'unknown',
+          isSub: false,
+          relayOrigin: null,
+          accountUserId: serverAccount,
+        });
+      }
+    } catch {
+      // Store unavailable in isolated unit tests.
+    }
+
     return buildPcCaptureTargetSessions({
       authenticated: latest.authenticated,
       selectedServerId: latest.selectedServerId,
@@ -170,6 +202,50 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
     });
   };
 
+  const pushNowRef = useRef<() => void>(() => {});
+  pushNowRef.current = () => {
+    if (throttleTimerRef.current !== null) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+    if (!bridge?.syncTargetSessions) return;
+    const list = buildCurrentTargets();
+    lastTargetsRef.current = list;
+    const fingerprint = computeCaptureTargetsFingerprint(list);
+    if (fingerprint === lastFingerprintRef.current) return;
+    lastFingerprintRef.current = fingerprint;
+    lastActiveIdentityRef.current = computeActiveCaptureIdentity(list);
+    lastPushAtRef.current = Date.now();
+    try {
+      void bridge.syncTargetSessions?.(list);
+    } catch {
+      // Ignore transient IPC errors during renderer teardown.
+    }
+  };
+
+  const scheduleSyncRef = useRef<(forceImmediate?: boolean) => void>(() => {});
+  scheduleSyncRef.current = (forceImmediate = false) => {
+    if (!bridge?.syncTargetSessions) return;
+    const lightIdentity = computeLightActiveIdentity(optionsRef.current);
+    const immediate =
+      forceImmediate
+      || lastFingerprintRef.current === null
+      || !optionsRef.current.authenticated
+      || lightIdentity !== lastActiveIdentityRef.current;
+    const elapsed = Date.now() - lastPushAtRef.current;
+
+    if (immediate || elapsed >= PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS) {
+      pushNowRef.current();
+      return;
+    }
+    if (throttleTimerRef.current === null) {
+      const delay = Math.max(16, PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS - elapsed);
+      throttleTimerRef.current = setTimeout(() => {
+        pushNowRef.current();
+      }, delay);
+    }
+  };
+
   // Only subscribe / compute when bridge exists — zero overhead in browser/iOS/Android.
   const active = Boolean(bridge);
   const sessionsLen = active ? options.sessions.length : 0;
@@ -178,49 +254,15 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
   const serversLen = active ? options.servers.length : 0;
   const aggLen = active ? (options.resolvedAggregateTabs?.length ?? 0) : 0;
 
+  // Refresh localStorage cache snapshot only when servers / auth / selected server changes.
   useEffect(() => {
-    if (!bridge?.syncTargetSessions) return undefined;
-
-    const pushNow = () => {
-      if (throttleTimerRef.current !== null) {
-        clearTimeout(throttleTimerRef.current);
-        throttleTimerRef.current = null;
-      }
-      const list = buildCurrentTargets();
-      lastTargetsRef.current = list;
-      const fingerprint = computeCaptureTargetsFingerprint(list);
-      if (fingerprint === lastFingerprintRef.current) return;
-      lastFingerprintRef.current = fingerprint;
-      lastActiveIdentityRef.current = computeActiveCaptureIdentity(list);
-      lastPushAtRef.current = Date.now();
-      try {
-        void bridge.syncTargetSessions?.(list);
-      } catch {
-        // Ignore transient IPC errors during renderer teardown.
-      }
-    };
-
-    const list = buildCurrentTargets();
-    lastTargetsRef.current = list;
-    const fingerprint = computeCaptureTargetsFingerprint(list);
-    if (fingerprint === lastFingerprintRef.current) return undefined;
-    const activeIdentity = computeActiveCaptureIdentity(list);
-    const immediate =
-      lastFingerprintRef.current === null
-      || !optionsRef.current.authenticated
-      || activeIdentity !== lastActiveIdentityRef.current;
-    const elapsed = Date.now() - lastPushAtRef.current;
-
-    if (immediate || elapsed >= PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS) {
-      pushNow();
-      return undefined;
+    if (!bridge?.syncTargetSessions) return;
+    const nextCacheScope = `${options.authenticated ? '1' : '0'}|${options.authUserId ?? ''}|${options.selectedServerId ?? ''}|${options.servers.map((s) => `${s.id}:${s.accountUserId ?? ''}`).join(',')}`;
+    if (nextCacheScope !== cacheScopeRef.current) {
+      cacheScopeRef.current = nextCacheScope;
+      refreshCachedDirSnapshot();
     }
-
-    if (throttleTimerRef.current === null) {
-      const delay = Math.max(16, PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS - elapsed);
-      throttleTimerRef.current = setTimeout(pushNow, delay);
-    }
-    return undefined;
+    scheduleSyncRef.current(false);
   }, [
     bridge,
     options.authenticated,
@@ -244,34 +286,137 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
     aggLen,
   ]);
 
-  useEffect(() => () => {
-    if (throttleTimerRef.current !== null) {
-      clearTimeout(throttleTimerRef.current);
-      throttleTimerRef.current = null;
+  // Bounded background fetch for non-selected primary servers' main + ordinary sub-sessions.
+  useEffect(() => {
+    if (!bridge?.syncTargetSessions || !options.authenticated) return undefined;
+    const validServerIds = new Set(options.servers.map((s) => s.id));
+    for (const [srvId, ctrl] of [...inFlightDirRef.current.entries()]) {
+      if (!validServerIds.has(srvId) || srvId === options.selectedServerId) {
+        ctrl.abort();
+        inFlightDirRef.current.delete(srvId);
+      }
     }
-  }, []);
+    for (const srvId of [...fetchedDirByServerRef.current.keys()]) {
+      if (!validServerIds.has(srvId)) {
+        fetchedDirByServerRef.current.delete(srvId);
+      }
+    }
 
-  // Re-sync when globalTaskModeStore discovers other servers' brains (bridge-only).
+    const fetchSessionsFn = optionsRef.current.fetchRemoteSessions
+      ?? (async (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => {
+        const rows = await fetchServerSessions(serverId, {
+          signal: opts.signal,
+          ...(opts.accountUserId ? { accountUserId: opts.accountUserId } : {}),
+        });
+        return rows.map((r) => ({
+          name: r.name,
+          label: r.label ?? r.name,
+          state: r.state ?? 'unknown',
+        }));
+      });
+    const fetchSubsFn = optionsRef.current.fetchRemoteSubSessions
+      ?? (async (serverId: string, opts: { accountUserId: string | null; signal: AbortSignal }) => {
+        const rows = await listSubSessions(
+          serverId,
+          opts.accountUserId ? { accountUserId: opts.accountUserId } : undefined,
+        );
+        return rows.map((s) => ({
+          id: s.id,
+          sessionName: `deck_sub_${s.id}`,
+          label: s.label ?? s.id,
+          parentSession: s.parentSession ?? null,
+          state: 'unknown',
+          closedAt: s.closedAt ?? null,
+        }));
+      });
+
+    const now = Date.now();
+    for (const server of options.servers) {
+      if (!server?.id || server.id === options.selectedServerId) continue;
+      const serverAccount = resolvePrimaryServerAccountUserId(server, options.authUserId, null);
+      const scopeKey = `${server.id}\0${serverAccount ?? ''}`;
+      const existing = fetchedDirByServerRef.current.get(server.id);
+      if (existing && existing.scopeKey === scopeKey && now - existing.fetchedAt < DIRECTORY_REFRESH_TTL_MS) {
+        continue;
+      }
+      if (inFlightDirRef.current.has(server.id)) continue;
+
+      const ctrl = new AbortController();
+      inFlightDirRef.current.set(server.id, ctrl);
+      const serverName = server.name ?? server.id;
+      void Promise.allSettled([
+        fetchSessionsFn(server.id, { accountUserId: serverAccount, signal: ctrl.signal }),
+        fetchSubsFn(server.id, { accountUserId: serverAccount, signal: ctrl.signal }),
+      ]).then(([mainsRes, subsRes]) => {
+        if (ctrl.signal.aborted) return;
+        inFlightDirRef.current.delete(server.id);
+        const entries: CaptureDirectoryEntryLike[] = [];
+        if (mainsRes.status === 'fulfilled') {
+          for (const s of mainsRes.value) {
+            if (!s?.name || isSubSessionName(s.name)) continue;
+            entries.push({
+              serverId: server.id,
+              serverName,
+              sessionName: s.name,
+              label: s.label ?? s.name,
+              state: s.state ?? 'unknown',
+              isSub: false,
+              relayOrigin: null,
+              accountUserId: serverAccount,
+            });
+          }
+        }
+        if (subsRes.status === 'fulfilled') {
+          for (const sub of subsRes.value) {
+            if (!sub?.sessionName || sub.closedAt) continue;
+            entries.push({
+              serverId: server.id,
+              serverName,
+              sessionName: sub.sessionName,
+              label: sub.label ?? sub.sessionName,
+              state: sub.state ?? 'unknown',
+              isSub: true,
+              parentSessionName: sub.parentSession ?? null,
+              relayOrigin: null,
+              accountUserId: serverAccount,
+            });
+          }
+        }
+        if (mainsRes.status === 'fulfilled' || subsRes.status === 'fulfilled') {
+          fetchedDirByServerRef.current.set(server.id, {
+            fetchedAt: Date.now(),
+            scopeKey,
+            entries,
+          });
+          scheduleSyncRef.current(false);
+        }
+      });
+    }
+
+    return undefined;
+  }, [bridge, options.authenticated, options.authUserId, options.selectedServerId, options.servers, serversLen]);
+
+  // Unified throttled sync for globalTaskModeStore updates (no direct cache re-parse or unthrottled IPC).
   useEffect(() => {
     if (!bridge?.syncTargetSessions) return undefined;
     let prevBrains = globalTaskModeStore.getState().brains;
     return globalTaskModeStore.subscribe((next) => {
       if (next.brains === prevBrains) return;
       prevBrains = next.brains;
-      const list = buildCurrentTargets();
-      lastTargetsRef.current = list;
-      const fp = computeCaptureTargetsFingerprint(list);
-      if (fp === lastFingerprintRef.current) return;
-      lastFingerprintRef.current = fp;
-      lastActiveIdentityRef.current = computeActiveCaptureIdentity(list);
-      lastPushAtRef.current = Date.now();
-      try {
-        void bridge.syncTargetSessions?.(list);
-      } catch {
-        // Ignore transient IPC errors.
-      }
+      scheduleSyncRef.current(false);
     });
   }, [bridge]);
+
+  useEffect(() => () => {
+    if (throttleTimerRef.current !== null) {
+      clearTimeout(throttleTimerRef.current);
+      throttleTimerRef.current = null;
+    }
+    for (const ctrl of inFlightDirRef.current.values()) {
+      ctrl.abort();
+    }
+    inFlightDirRef.current.clear();
+  }, []);
 
   useEffect(() => {
     if (!bridge?.onDeliverCapture) return undefined;

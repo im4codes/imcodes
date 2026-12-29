@@ -2,6 +2,9 @@ import { useEffect, useRef } from 'preact/hooks';
 import { MSG_COMMAND_ACK, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
 import type { ServerMessage } from '../ws-client.js';
 import type { PendingSharedSessionUpload } from '../services/share-receiver.js';
+import { uploadFileWithDirectFallback } from '../direct-file-transfer.js';
+import { dispatchSessionSend, type SessionSendClient } from '../session-send-transport.js';
+
 export interface PcCaptureAttachmentRecord {
   path: string;
   name: string;
@@ -9,8 +12,6 @@ export interface PcCaptureAttachmentRecord {
   id?: string;
   serverId?: string;
 }
-import { uploadFileWithDirectFallback } from '../direct-file-transfer.js';
-import { dispatchSessionSend, type SessionSendClient } from '../session-send-transport.js';
 
 export interface PcCaptureSendWsLike extends SessionSendClient {
   onMessage?: (handler: (msg: ServerMessage) => void) => () => void;
@@ -22,6 +23,7 @@ export interface UsePcCaptureUploadConsumerOptions {
   activeSessionName: string | null;
   serverId: string | null | undefined;
   externalRelayOrigin: string | null | undefined;
+  accountUserId?: string | null;
   uiLocale?: string;
   composerUploadKey: string;
   attachmentDraftKey: string | null;
@@ -32,7 +34,7 @@ export interface UsePcCaptureUploadConsumerOptions {
   divRef: { current: HTMLDivElement | null };
   uploadAttachmentFiles: (
     files: readonly File[],
-    options?: { preferRelay?: boolean; requireAll?: boolean },
+    options?: { preferRelay?: boolean; requireAll?: boolean; signal?: AbortSignal },
   ) => Promise<boolean>;
   appendTextToComposer: (text: string) => void;
   appendAttachmentsToComposer: (records: readonly PcCaptureAttachmentRecord[]) => void;
@@ -54,6 +56,7 @@ export interface UsePcCaptureUploadConsumerOptions {
     signal: AbortSignal;
     serverId: string;
     sessionName: string;
+    accountUserId: string | null;
   }) => Promise<{ daemonPath: string; id?: string; serverId?: string }>;
 }
 
@@ -73,11 +76,20 @@ function formatIsolatedMessageText(
   return trimmed ? `${refs} ${trimmed}` : refs;
 }
 
+function buildScopeKey(
+  relayOrigin: string | null | undefined,
+  accountUserId: string | null | undefined,
+  composerUploadKey: string,
+): string {
+  return `${relayOrigin ?? ''}\0${accountUserId ?? ''}\0${composerUploadKey}`;
+}
+
 export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptions): void {
   const consumedIdsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
-  const activeUploadKeyRef = useRef(opts.composerUploadKey);
-  activeUploadKeyRef.current = opts.composerUploadKey;
+  const currentScopeKey = buildScopeKey(opts.externalRelayOrigin, opts.accountUserId, opts.composerUploadKey);
+  const activeScopeKeyRef = useRef(currentScopeKey);
+  activeScopeKeyRef.current = currentScopeKey;
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const activeCleanupsRef = useRef<Set<() => void>>(new Set());
@@ -119,10 +131,25 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
 
     const sharedText = typeof upload.text === 'string' ? upload.text.trim() : '';
     const files = upload.files;
-    const startedUploadKey = opts.composerUploadKey;
     const startedServerId = opts.serverId;
     const startedSessionName = opts.activeSessionName;
     const startedRelayOrigin = opts.externalRelayOrigin ?? null;
+    // Pin the exact WS instance bound at claim time so switching accounts mid-upload
+    // cannot send under a different account's socket.
+    const startedWs = opts.ws;
+    const companionAccountUserId = startedRelayOrigin
+      ? null
+      : (startedWs
+          ? (startedWs.getExplicitAccountUserId?.()?.trim() || null)
+          : (opts.accountUserId?.trim() || upload.accountUserId?.trim() || null));
+    const startedAccountUserId = startedRelayOrigin
+      ? null
+      : (companionAccountUserId ?? opts.accountUserId ?? null);
+    if (!startedRelayOrigin && upload.accountUserId && startedAccountUserId && upload.accountUserId !== startedAccountUserId) {
+      reportOnce({ ok: false, error: 'account_mismatch' });
+      return;
+    }
+    const startedScopeKey = buildScopeKey(startedRelayOrigin, opts.accountUserId, opts.composerUploadKey);
 
     // Non-capture standard share upload: retain immediate existing behavior.
     if (!upload.requestId && !upload.autoSend) {
@@ -138,7 +165,8 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
       return;
     }
 
-    // PC Capture attach mode: wait for all file uploads to commit before acking ok.
+    // PC Capture attach mode: wait for all file uploads to commit before acking ok,
+    // propagating request AbortSignal so timeouts cancel in-flight uploads cleanly.
     if (!upload.autoSend) {
       if (sharedText) {
         opts.closeQuickSuggestions();
@@ -150,12 +178,12 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
         return;
       }
       opts.closeQuickSuggestions();
-      void opts.uploadAttachmentFiles(files, { requireAll: true }).then((allOk) => {
+      void opts.uploadAttachmentFiles(files, { requireAll: true, signal: upload.signal }).then((allOk) => {
         if (isAborted()) {
           reportOnce({ ok: false, error: 'delivery_aborted' });
           return;
         }
-        if (!mountedRef.current || activeUploadKeyRef.current !== startedUploadKey) {
+        if (!mountedRef.current || activeScopeKeyRef.current !== startedScopeKey) {
           reportOnce({ ok: false, error: 'session_changed' });
           return;
         }
@@ -166,7 +194,7 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
         optsRef.current.focusComposer();
         reportOnce({ ok: true });
       }).catch(() => {
-        reportOnce({ ok: false, error: 'upload_failed' });
+        reportOnce({ ok: false, error: isAborted() ? 'delivery_aborted' : 'upload_failed' });
       });
       return;
     }
@@ -180,12 +208,12 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
     }
 
     const abortController = new AbortController();
-    const onParentAbort = () => abortController.abort();
-    upload.signal?.addEventListener('abort', onParentAbort, { once: true });
-
     let unsubWs: (() => void) | null = null;
     let receiptTimer: ReturnType<typeof setTimeout> | null = null;
     let cleaned = false;
+    let uploadedRecords: PcCaptureAttachmentRecord[] = [];
+    let currentCommandId: string | null = null;
+
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
@@ -202,26 +230,49 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
         reportOnce({ ok: false, error: 'unmounted' });
       }
     };
-    activeCleanupsRef.current.add(cleanup);
 
-    const preserveFailedCapture = (uploaded: readonly PcCaptureAttachmentRecord[]) => {
-      if (!mountedRef.current || activeUploadKeyRef.current !== startedUploadKey) return;
-      if (uploaded.length > 0) {
-        optsRef.current.appendAttachmentsToComposer(uploaded);
+    const preserveFailedCapture = (records: readonly PcCaptureAttachmentRecord[]) => {
+      if (!mountedRef.current || activeScopeKeyRef.current !== startedScopeKey) return;
+      if (records.length > 0) {
+        optsRef.current.appendAttachmentsToComposer(records);
       }
       if (sharedText) {
         optsRef.current.appendTextToComposer(sharedText);
       }
     };
 
+    const failSend = (error: string) => {
+      if (settled) return;
+      if (currentCommandId) {
+        optsRef.current.onSendFailed?.(currentCommandId, error);
+      }
+      preserveFailedCapture(uploadedRecords);
+      reportOnce({ ok: false, error });
+      cleanup();
+    };
+
+    const succeedSend = () => {
+      if (settled) return;
+      reportOnce({ ok: true });
+      cleanup();
+    };
+
+    const onParentAbort = () => {
+      abortController.abort();
+      if (!settled) {
+        failSend('delivery_aborted');
+      } else {
+        cleanup();
+      }
+    };
+    upload.signal?.addEventListener('abort', onParentAbort, { once: true });
+    activeCleanupsRef.current.add(cleanup);
+
     const runIsolatedSend = async () => {
-      const uploadedRecords: PcCaptureAttachmentRecord[] = [];
       if (files.length > 0) {
-        const ws = optsRef.current.ws;
         for (let i = 0; i < files.length; i += 1) {
           if (isAborted() || abortController.signal.aborted) {
-            reportOnce({ ok: false, error: 'delivery_aborted' });
-            cleanup();
+            failSend('delivery_aborted');
             return;
           }
           const file = files[i]!;
@@ -232,12 +283,13 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
                   signal: abortController.signal,
                   serverId: startedServerId,
                   sessionName: startedSessionName,
+                  accountUserId: startedAccountUserId,
                 })
               : await (async () => {
-                  if (!ws) throw new Error('ws_unavailable');
                   const res = await uploadFileWithDirectFallback({
-                    ws: ws as Parameters<typeof uploadFileWithDirectFallback>[0]['ws'],
+                    ws: startedWs as Parameters<typeof uploadFileWithDirectFallback>[0]['ws'],
                     serverId: startedServerId,
+                    ...(companionAccountUserId ? { accountUserId: companionAccountUserId } : {}),
                     sessionName: startedSessionName,
                     file,
                     clientUploadId: `pc-cap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -254,8 +306,7 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
                   };
                 })();
             if (isAborted() || abortController.signal.aborted) {
-              reportOnce({ ok: false, error: 'delivery_aborted' });
-              cleanup();
+              failSend('delivery_aborted');
               return;
             }
             uploadedRecords.push({
@@ -265,23 +316,22 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
               ...(uploaded.id ? { id: uploaded.id } : {}),
               serverId: uploaded.serverId ?? startedServerId,
             });
-          } catch {
-            preserveFailedCapture(uploadedRecords);
-            reportOnce({ ok: false, error: 'upload_failed' });
-            cleanup();
+          } catch (err) {
+            const errMsg = err instanceof Error && err.message.includes('account_scope_relay_unavailable')
+              ? 'account_scope_relay_unavailable'
+              : (isAborted() || abortController.signal.aborted ? 'delivery_aborted' : 'upload_failed');
+            failSend(errMsg);
             return;
           }
         }
       }
 
       if (isAborted() || abortController.signal.aborted) {
-        preserveFailedCapture(uploadedRecords);
-        reportOnce({ ok: false, error: 'delivery_aborted' });
-        cleanup();
+        failSend('delivery_aborted');
         return;
       }
 
-      if (!mountedRef.current || activeUploadKeyRef.current !== startedUploadKey) {
+      if (!mountedRef.current || activeScopeKeyRef.current !== startedScopeKey) {
         reportOnce({ ok: false, error: 'session_changed' });
         cleanup();
         return;
@@ -289,13 +339,12 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
 
       const finalText = formatIsolatedMessageText(sharedText, uploadedRecords, optsRef.current.isShellLike);
       if (!finalText && uploadedRecords.length === 0) {
-        reportOnce({ ok: false, error: 'empty_text' });
-        cleanup();
+        failSend('empty_text');
         return;
       }
 
       const commandId = optsRef.current.makeCommandId();
-      const ws = optsRef.current.ws;
+      currentCommandId = commandId;
       const payload: Record<string, unknown> = {
         sessionName: startedSessionName,
         text: finalText,
@@ -303,26 +352,13 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
         commandId,
       };
 
-      const failSend = (error: string) => {
-        if (settled) return;
-        optsRef.current.onSendFailed?.(commandId, error);
-        preserveFailedCapture(uploadedRecords);
-        reportOnce({ ok: false, error });
-        cleanup();
-      };
-
-      const succeedSend = () => {
-        if (settled) return;
-        reportOnce({ ok: true });
-        cleanup();
-      };
-
       receiptTimer = setTimeout(() => {
-        failSend('send_timeout');
+        failSend('send_unconfirmed');
       }, SEND_RECEIPT_TIMEOUT_MS);
 
-      if (ws?.onMessage) {
-        unsubWs = ws.onMessage((msg) => {
+      const canObserveWsAck = Boolean(startedWs?.onMessage);
+      if (startedWs?.onMessage) {
+        unsubWs = startedWs.onMessage((msg) => {
           if (msg.type === MSG_COMMAND_ACK && msg.commandId === commandId) {
             if (msg.status === 'error' || msg.status === 'conflict') {
               failSend(msg.error || 'send_rejected');
@@ -338,16 +374,24 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
       let transport: 'ws' | 'http';
       try {
         transport = dispatchSessionSend(
-          ws,
+          startedWs,
           startedServerId,
           payload,
           (httpErr) => {
             failSend(httpErr instanceof Error ? httpErr.message : 'http_send_failed');
           },
           () => {
-            succeedSend();
+            // HTTP POST /send only relays to daemon without waiting for command.ack.
+            // Only confirm success if a daemon command.ack arrives via WS; otherwise
+            // fail as unconfirmed and preserve capture draft instead of faking ok: true.
+            if (!canObserveWsAck) {
+              failSend('send_unconfirmed');
+            }
           },
-          startedRelayOrigin ? { externalRelayOrigin: startedRelayOrigin } : { externalRelayOrigin: null },
+          {
+            externalRelayOrigin: startedRelayOrigin,
+            ...(companionAccountUserId ? { accountUserId: companionAccountUserId } : {}),
+          },
         );
       } catch (err) {
         failSend(err instanceof Error ? err.message : 'send_failed');
@@ -367,9 +411,8 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
           : {}),
       });
 
-      // If WS has no onMessage hook (synthetic test client), settle on dispatch success.
-      if (transport === 'ws' && !ws?.onMessage) {
-        succeedSend();
+      if (transport === 'ws' && !canObserveWsAck) {
+        failSend('send_unconfirmed');
       }
     };
 
@@ -378,6 +421,8 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
     opts.pendingSharedUpload,
     opts.activeSessionName,
     opts.serverId,
+    opts.externalRelayOrigin,
+    opts.accountUserId,
     opts.attachmentDraftKey,
     opts.hydratedAttachmentDraftKey,
     opts.composerUploadKey,

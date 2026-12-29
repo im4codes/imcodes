@@ -14525,7 +14525,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       preferRelay?: boolean;
     }>,
     replaceIds: readonly string[] = [],
-    options?: { requireAll?: boolean },
+    options?: { requireAll?: boolean; signal?: AbortSignal },
   ): Promise<boolean> => {
     if (entries.length === 0 || !serverId) return false;
     setBackgroundTransferKeepAliveLabels({
@@ -14599,6 +14599,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       };
       const attemptStartEpoch = getComposerUploadWakeEpoch();
       const abortController = new AbortController();
+      const onExternalAbort = () => abortController.abort();
+      if (options?.signal) {
+        if (options.signal.aborted) abortController.abort();
+        else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
       const persistAbortController = new AbortController();
       const onUploadAbortForPersist = () => persistAbortController.abort();
       abortController.signal.addEventListener('abort', onUploadAbortForPersist, { once: true });
@@ -14788,6 +14793,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
         return null;
       } finally {
+        options?.signal?.removeEventListener('abort', onExternalAbort);
         abortController.signal.removeEventListener('abort', onUploadAbortForPersist);
         composerUploadAbortControllers.delete(uploadItem.id);
         recoveredPendingUploadIds.delete(clientUploadId);
@@ -14810,12 +14816,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],
-    options?: { preferRelay?: boolean; requireAll?: boolean },
+    options?: { preferRelay?: boolean; requireAll?: boolean; signal?: AbortSignal },
   ): Promise<boolean> => (
     startComposerUploads(
       files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })),
       [],
-      options?.requireAll ? { requireAll: true } : undefined,
+      (options?.requireAll || options?.signal)
+        ? { ...(options.requireAll ? { requireAll: true } : {}), ...(options.signal ? { signal: options.signal } : {}) }
+        : undefined,
     )
   ), [startComposerUploads]);
   const uploadAttachmentFilesRef = useRef(uploadAttachmentFiles);
@@ -15259,6 +15267,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     activeSessionName: activeSession?.name ?? null,
     serverId,
     externalRelayOrigin: matchedExternalRelayOrigin,
+    accountUserId: matchedExternalRelayOrigin ? null : (ws?.getExplicitAccountUserId?.() ?? null),
     uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
     composerUploadKey,
     attachmentDraftKey: attachmentDraftKey ?? null,

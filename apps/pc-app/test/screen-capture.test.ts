@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -1028,26 +1028,41 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
     expect(onAbort).toHaveBeenCalledTimes(1);
   });
 
-  it('readDeliveryFile streams only active pending capture files and rejects unknown or out-of-scope requests', async () => {
+  it('readDeliveryFile accepts only completed regular recordings via pinned fd and rejects arbitrary, active, or symlinked files', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-sc-read-'));
     try {
       const capturesDir = path.join(tmpDir, 'captures');
       mkdirSync(capturesDir, { recursive: true });
-      const videoPath = path.join(capturesDir, 'sample.mp4');
-      const rawBytes = Buffer.from('0123456789abcdef');
-      writeFileSync(videoPath, rawBytes);
+      const outsidePath = path.join(tmpDir, 'secret.txt');
+      writeFileSync(outsidePath, 'TOP_SECRET');
+      const fakeInsidePath = path.join(capturesDir, 'not-a-recording.mp4');
+      writeFileSync(fakeInsidePath, 'FAKE_DATA');
+      const symlinkPath = path.join(capturesDir, 'link.mp4');
+      symlinkSync(outsidePath, symlinkPath);
 
       let activeScope = { origin: 'https://im.codes', accountUserId: 'u1', rendererEpoch: 1 };
       let dispatchedReq: any = null;
-      let ctrl!: ReturnType<typeof createPcAppScreenCaptureController>;
-      ctrl = createPcAppScreenCaptureController({
+      let hostApi!: CaptureOverlayHostApi;
+      const ctrl = createPcAppScreenCaptureController({
         isTrustedSender: () => true,
         userDataDir: tmpDir,
         getActiveScope: () => activeScope,
         sendToRenderer: (_ch, payload) => {
           dispatchedReq = payload;
         },
+        overlayFactory: (host) => {
+          hostApi = host;
+          return {
+            openScreenshotOverlay: async () => {},
+            openRecordingOverlay: async () => {},
+            stopActiveRecording: () => false,
+            isRecordingActive: () => false,
+            isOverlayOpen: () => false,
+            close: () => {},
+          };
+        },
       });
+      await ctrl.startScreenshot();
       const { ipcMain, handlers } = createFakeIpcMain();
       ctrl.registerIpc(ipcMain);
 
@@ -1064,7 +1079,26 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
       };
       ctrl.syncTargetSessions([target]);
 
-      // Unknown requestId fails closed.
+      // Arbitrary non-recording file & symlink inside capturesDir are rejected before delivery.
+      expect(await ctrl.deliverCapture({
+        kind: 'video', mode: 'send_now', target, fileName: 'fake.mp4', mimeType: 'video/mp4', filePath: fakeInsidePath,
+      })).toMatchObject({ ok: false, error: 'invalid_capture_file' });
+      expect(await ctrl.deliverCapture({
+        kind: 'video', mode: 'send_now', target, fileName: 'link.mp4', mimeType: 'video/mp4', filePath: symlinkPath,
+      })).toMatchObject({ ok: false, error: 'invalid_capture_file' });
+
+      // Active unfinished recording is rejected.
+      const started = hostApi.openRecordingStream('mp4');
+      expect(started.ok).toBe(true);
+      if (!started.ok) throw new Error('expected stream');
+      expect(hostApi.appendRecordingChunk(started.streamId, Buffer.from('0123456789abcdef')).ok).toBe(true);
+      expect(await ctrl.deliverCapture({
+        kind: 'video', mode: 'send_now', target, fileName: 'active.mp4', mimeType: 'video/mp4', filePath: started.filePath,
+      })).toMatchObject({ ok: false, error: 'invalid_capture_file' });
+
+      // Complete recording cleanly, then deliver.
+      const finished = hostApi.finishRecordingStream(started.streamId);
+      expect(finished.ok).toBe(true);
       const readHandler = handlers.get(PC_APP_SCREEN_CAPTURE_CHANNELS.readDeliveryFile)!;
       expect(await readHandler({} as PcAppIpcInvokeEventLike, { requestId: 'nonexistent' })).toEqual({
         ok: false,
@@ -1077,9 +1111,13 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
         target,
         fileName: 'sample.mp4',
         mimeType: 'video/mp4',
-        filePath: videoPath,
+        filePath: started.filePath,
       });
       expect(dispatchedReq?.requestId).toBeTruthy();
+
+      // Replace file on disk AFTER deliverCapture opened the pinned fd: reads MUST still return original bytes.
+      unlinkSync(started.filePath);
+      writeFileSync(started.filePath, 'REPLACED_MALICIOUS_BYTES');
 
       const firstChunk = await readHandler({} as PcAppIpcInvokeEventLike, {
         requestId: dispatchedReq.requestId,
