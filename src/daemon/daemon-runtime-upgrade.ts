@@ -1201,8 +1201,56 @@ function loadAndVerifyFromLocalDir(input: {
 }
 
 function normalizeExecutableCompare(filePath: string, platform: DaemonRuntimePlatform): string {
-  const norm = filePath.replace(/\\/gu, '/').replace(/\/+$/u, '');
+  const unquoted = filePath.trim().replace(/^"(.*)"$/u, '$1');
+  const norm = unquoted.replace(/\\/gu, '/').replace(/\/+$/u, '');
   return platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function splitWindowsArgs(rawArgs: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let hasToken = false;
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const ch = rawArgs[i]!;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      hasToken = true;
+      continue;
+    }
+    if (!inQuotes && /\s/u.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function isWscriptExecutableCommand(normalizedCmd: string): boolean {
+  return (
+    normalizedCmd === 'wscript.exe'
+    || normalizedCmd.endsWith('/system32/wscript.exe')
+    || normalizedCmd.endsWith('/syswow64/wscript.exe')
+    || normalizedCmd === 'system32/wscript.exe'
+    || normalizedCmd === 'syswow64/wscript.exe'
+  );
+}
+
+function extractWscriptTargetScript(tokens: readonly string[]): string | null {
+  for (const token of tokens) {
+    if (token.startsWith('//')) continue;
+    return token;
+  }
+  return null;
 }
 
 function defaultWindowsTaskInspector(
@@ -1239,6 +1287,7 @@ function buildServiceLaunchConfig(input: {
   env: NodeJS.ProcessEnv;
   legacyMigration?: boolean;
   expectedLegacyExecutable?: string;
+  expectedLegacyEntryScript?: string;
   launchAgentRegistered?: (label: string, path: string) => boolean;
   windowsTaskInspector?: (taskName: string) => { exists: boolean; xml?: string; error?: string };
   windowsTaskSchtasksExe?: string;
@@ -1287,6 +1336,14 @@ function buildServiceLaunchConfig(input: {
             const unitProgReal = parsedExec ? safeRealpath(parsedExec.program) : '';
             if (!parsedExec || unitProgReal !== expectedReal) {
               alignmentBlockedReason = `Existing systemd unit ${systemdUnitPath} targets ${parsedExec?.program ?? 'unknown'}, not the running executable ${input.expectedLegacyExecutable}`;
+            } else if (input.expectedLegacyEntryScript) {
+              const expectedEntryReal = safeRealpath(input.expectedLegacyEntryScript);
+              const unitScriptReal = parsedExec.script ? safeRealpath(parsedExec.script) : '';
+              if (!parsedExec.script || unitScriptReal !== expectedEntryReal) {
+                alignmentBlockedReason = `Existing systemd unit ${systemdUnitPath} runs script ${parsedExec.script ?? '(none)'}, not the running entry ${input.expectedLegacyEntryScript}`;
+              }
+            } else if (parsedExec.script) {
+              alignmentBlockedReason = `Existing systemd unit ${systemdUnitPath} runs script ${parsedExec.script}, not standalone executable ${input.expectedLegacyExecutable}`;
             }
           }
         }
@@ -1322,6 +1379,7 @@ function buildServiceLaunchConfig(input: {
       home: input.homeDir,
       stateDir: input.stateDir,
       expectedExecutable: input.expectedLegacyExecutable,
+      expectedEntryScript: input.expectedLegacyEntryScript,
       registered: input.launchAgentRegistered,
     });
     const alignmentBlockedReason = input.legacyMigration && launchAgentIsolationPath && !launchAgentPath
@@ -1375,15 +1433,17 @@ function buildServiceLaunchConfig(input: {
         ? normalizeExecutableCompare(input.expectedLegacyExecutable, 'win32')
         : '';
       const taskCmdNorm = parsedExec ? normalizeExecutableCompare(parsedExec.command, 'win32') : '';
-      const argsStr = parsedExec?.arguments ?? '';
-      const argsNorm = argsStr.replace(/\\/gu, '/').toLowerCase();
+      const argsTokens = parsedExec ? splitWindowsArgs(parsedExec.arguments ?? '') : [];
       const vbsNorm = normalizeExecutableCompare(vbsPath, 'win32');
       const watchdogNorm = normalizeExecutableCompare(watchdogPath, 'win32');
+      const wscriptTarget = isWscriptExecutableCommand(taskCmdNorm)
+        ? extractWscriptTargetScript(argsTokens)
+        : null;
       const matchesWatchdogWrapper = Boolean(
         parsedExec
         && existsSync(watchdogPath)
-        && ((taskCmdNorm.endsWith('/wscript.exe') && argsNorm.includes(vbsNorm))
-          || taskCmdNorm === watchdogNorm),
+        && ((wscriptTarget !== null && normalizeExecutableCompare(wscriptTarget, 'win32') === vbsNorm)
+          || (taskCmdNorm === watchdogNorm && argsTokens.length === 0)),
       );
       if (matchesWatchdogWrapper) {
         return {
@@ -1398,21 +1458,30 @@ function buildServiceLaunchConfig(input: {
           },
         };
       }
-      const matchesStandalone = Boolean(
-        parsedExec
-        && expectedNorm
-        && taskCmdNorm === expectedNorm
-        && /\bstart\b/iu.test(argsStr)
-        && /--foreground\b/iu.test(argsStr),
-      );
-      if (!matchesStandalone) {
+      const matchesDirectTask = (() => {
+        if (!parsedExec || !expectedNorm || taskCmdNorm !== expectedNorm) return false;
+        if (input.expectedLegacyEntryScript) {
+          const expectedEntryNorm = normalizeExecutableCompare(input.expectedLegacyEntryScript, 'win32');
+          const arg0Norm = argsTokens[0] ? normalizeExecutableCompare(argsTokens[0], 'win32') : '';
+          return (
+            arg0Norm === expectedEntryNorm
+            && argsTokens[1]?.toLowerCase() === 'start'
+            && argsTokens.some((t) => t.toLowerCase() === '--foreground')
+          );
+        }
+        return (
+          argsTokens[0]?.toLowerCase() === 'start'
+          && argsTokens.some((t) => t.toLowerCase() === '--foreground')
+        );
+      })();
+      if (!matchesDirectTask) {
         return {
           targetNodePath,
           targetEntryPath,
           windowsTask,
           vbsPath,
           launchTargetSpec: { kind: 'none' },
-          alignmentBlockedReason: `Existing Windows scheduled task ${windowsTask} action (${parsedExec?.command ?? 'unknown'}) does not match the running legacy executable`,
+          alignmentBlockedReason: `Existing Windows scheduled task ${windowsTask} action (${parsedExec?.command ?? 'unknown'} ${parsedExec?.arguments ?? ''}) does not match the running legacy executable`,
         };
       }
       const resolvedSchtasks = input.windowsTaskSchtasksExe?.trim()
@@ -1832,6 +1901,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
   };
   legacyMigration?: boolean;
   expectedLegacyExecutable?: string;
+  expectedLegacyEntryScript?: string;
   launchAgentRegistered?: (label: string, path: string) => boolean;
   windowsTaskInspector?: (taskName: string) => { exists: boolean; xml?: string; error?: string };
   windowsTaskSchtasksExe?: string;
@@ -1889,6 +1959,7 @@ export async function launchDetachedDaemonRuntimeSwitchRunner(input: {
     env,
     legacyMigration: input.legacyMigration,
     expectedLegacyExecutable: input.expectedLegacyExecutable,
+    expectedLegacyEntryScript: input.expectedLegacyEntryScript,
     launchAgentRegistered: input.launchAgentRegistered,
     windowsTaskInspector: input.windowsTaskInspector,
     windowsTaskSchtasksExe: input.windowsTaskSchtasksExe,
@@ -2726,6 +2797,7 @@ export async function upgradeBundledDaemonRuntime(
       }
     };
 
+    const expectedLegacyEntryScript = isLegacyMigration && hasSeparateJsEntry ? resolvedLegacyEntry : undefined;
     const launchCheckCfg = buildServiceLaunchConfig({
       platform,
       runtimeRoot: writableResolution.targetRoot,
@@ -2735,6 +2807,7 @@ export async function upgradeBundledDaemonRuntime(
       env,
       legacyMigration: isLegacyMigration,
       expectedLegacyExecutable: isLegacyMigration ? effectiveExecPath : undefined,
+      expectedLegacyEntryScript,
       launchAgentRegistered: options.launchAgentRegistered,
       windowsTaskInspector: options.windowsTaskInspector,
       windowsTaskSchtasksExe: options.windowsTaskSchtasksExe,
@@ -2842,6 +2915,7 @@ export async function upgradeBundledDaemonRuntime(
           helperSourcePaths: migrationHelperPaths,
           legacyMigration: isLegacyMigration,
           expectedLegacyExecutable: isLegacyMigration ? effectiveExecPath : undefined,
+          expectedLegacyEntryScript,
           launchAgentRegistered: options.launchAgentRegistered,
           windowsTaskInspector: options.windowsTaskInspector,
           windowsTaskSchtasksExe: options.windowsTaskSchtasksExe,

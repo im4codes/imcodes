@@ -40,6 +40,7 @@ import {
 } from '../../src/daemon/daemon-runtime-switch-helper.mjs';
 import { selectManagedMacosLaunchAgent } from '../../src/util/macos-launch-agent.js';
 import { resolvePosixDaemonServicePaths } from '../../src/util/posix-daemon-service.js';
+import { windowsDaemonScheduledTaskXml } from '../../src/util/windows-launch-artifacts.js';
 import { daemonRuntimeManifestFilename } from '../../shared/desktop-release-manifest.js';
 
 const tempDirs: string[] = [];
@@ -657,6 +658,262 @@ exit 0
       },
     })).rejects.toThrow(DaemonRuntimeHandoffDeferredError);
     expect(queried).toBe(true);
+  });
+
+  it('[Round 4 P0-1] matches real windowsDaemonScheduledTaskXml wscript.exe launcher and rejects prefix/other/rogue-wscript mismatches', async () => {
+    const base = makeTempDir('imcodes win task space ');
+    const winHome = join(base, 'home dir');
+    const winState = join(winHome, '.imcodes');
+    mkdirSync(winState, { recursive: true });
+    const watchdogPath = join(winState, 'daemon-watchdog.cmd');
+    const vbsPath = join(winState, 'daemon-launcher.vbs');
+    const logPath = join(winState, 'watchdog.log');
+    writeFileSync(watchdogPath, '@echo watchdog\r\n', 'utf8');
+    writeFileSync(vbsPath, "' launcher\r\n", 'utf8');
+    const env = { ...makeScopedEnv(winHome, winState), USERPROFILE: winHome };
+
+    const generatedXml = windowsDaemonScheduledTaskXml(
+      {
+        nodeExe: 'C:\\Legacy\\node.exe',
+        imcodesScript: 'C:\\Legacy\\index.js',
+        watchdogPath,
+        vbsPath,
+        logPath,
+      },
+      'TESTHOST\\tester',
+    );
+    const makeWrapXml = (command: string, args: string) => `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2"><Actions><Exec>
+  <Command>${command}</Command>
+  <Arguments>${args}</Arguments>
+</Exec></Actions></Task>`;
+
+    const runCase = async (xml: string, expectedLegacyExecutable = 'C:\\Legacy\\imcodes.exe') => {
+      const scriptDir = makeTempDir('imcodes-win-case-script-');
+      await launchDetachedDaemonRuntimeSwitchRunner({
+        scriptDir,
+        platform: 'win32',
+        runtimeRoot: join(winState, 'daemon-runtime'),
+        stagedReleaseDir: join(winState, 'daemon-runtime', 'releases', '2.5.0'),
+        targetVersion: '2.5.0',
+        stateDir: winState,
+        homeDir: winHome,
+        env,
+        keepTargets: [],
+        nodeExe: process.execPath,
+        helperSourcePaths: { switchHelper: SWITCH_HELPER_SRC, lockIdentity: LOCK_IDENTITY_SRC },
+        legacyMigration: true,
+        expectedLegacyExecutable,
+        windowsTaskInspector: () => ({ exists: true, xml }),
+        spawnRunner: () => {},
+      });
+      return JSON.parse(readFileSync(join(scriptDir, 'runtime-upgrade.json'), 'utf8')) as {
+        launchTargetSpec: { kind: string };
+      };
+    };
+
+    const expectRejected = async (xml: string) => {
+      const scriptDir = makeTempDir('imcodes-win-rej-script-');
+      await expect(launchDetachedDaemonRuntimeSwitchRunner({
+        scriptDir,
+        platform: 'win32',
+        runtimeRoot: join(winState, 'daemon-runtime'),
+        stagedReleaseDir: join(winState, 'daemon-runtime', 'releases', '2.5.0'),
+        targetVersion: '2.5.0',
+        stateDir: winState,
+        homeDir: winHome,
+        env,
+        keepTargets: [],
+        nodeExe: process.execPath,
+        helperSourcePaths: { switchHelper: SWITCH_HELPER_SRC, lockIdentity: LOCK_IDENTITY_SRC },
+        legacyMigration: true,
+        expectedLegacyExecutable: 'C:\\Legacy\\imcodes.exe',
+        windowsTaskInspector: () => ({ exists: true, xml }),
+        spawnRunner: () => {},
+      })).rejects.toThrow(DaemonRuntimeHandoffDeferredError);
+      expect(existsSync(join(scriptDir, 'runtime-upgrade.json'))).toBe(false);
+    };
+
+    // Real generated XML (bare wscript.exe + &quot;<vbsPath with spaces>&quot;)
+    expect((await runCase(generatedXml)).launchTargetSpec.kind).toBe('windows_watchdog');
+    // Full system paths with flags and quoted path containing spaces
+    expect((await runCase(makeWrapXml('C:\\Windows\\System32\\wscript.exe', `//B //Nologo &quot;${vbsPath}&quot;`))).launchTargetSpec.kind).toBe('windows_watchdog');
+    expect((await runCase(makeWrapXml('C:\\Windows\\SysWOW64\\wscript.exe', `&quot;${vbsPath}&quot;`))).launchTargetSpec.kind).toBe('windows_watchdog');
+    // Direct watchdogPath without args is accepted; with extra args is rejected
+    expect((await runCase(makeWrapXml(watchdogPath, ''))).launchTargetSpec.kind).toBe('windows_watchdog');
+    await expectRejected(makeWrapXml(watchdogPath, '--extra'));
+    // Prefix collision (.vbs.old), different directory, and rogue non-system wscript.exe are rejected
+    await expectRejected(makeWrapXml('wscript.exe', `&quot;${vbsPath}.old&quot;`));
+    await expectRejected(makeWrapXml('wscript.exe', '&quot;C:\\Other\\daemon-launcher.vbs&quot;'));
+    await expectRejected(makeWrapXml('C:\\Other\\wscript.exe', `&quot;${vbsPath}&quot;`));
+    // Residual daemon-watchdog.cmd + direct task matching legacy binary selects windows_task_xml (NOT windows_watchdog)
+    expect((await runCase(makeWrapXml('C:\\Legacy\\imcodes.exe', 'start --foreground'))).launchTargetSpec.kind).toBe('windows_task_xml');
+  });
+
+  it('[Round 4 P0-2] isolates installs sharing the same Node interpreter across macOS, Linux, and Windows', async () => {
+    const base = makeTempDir('imcodes-mig-shared-node-');
+    const dirA = join(base, 'install-a', 'imcodes', 'dist', 'src');
+    const dirB = join(base, 'install-b', 'imcodes', 'dist', 'src');
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    const entryA = join(dirA, 'index.js');
+    const entryB = join(dirB, 'index.js');
+    writeFileSync(entryA, '// install A\n');
+    writeFileSync(entryB, '// install B\n');
+    const symlinkDirA = join(base, 'symlink-a');
+    symlinkSync(join(base, 'install-a', 'imcodes'), symlinkDirA);
+    const symlinkEntryA = join(symlinkDirA, 'dist', 'src', 'index.js');
+
+    // macOS LaunchAgent: A->A and symlink->A allowed; A->B and standalone(no entryScript)->Node+script rejected
+    const macHome = join(base, 'mac-home');
+    const macState = join(macHome, '.imcodes');
+    const macLaDir = join(macHome, 'Library', 'LaunchAgents');
+    mkdirSync(macLaDir, { recursive: true });
+    mkdirSync(macState, { recursive: true });
+    const macPlist = join(macLaDir, 'imcodes.daemon.plist');
+    const writePlist = (scriptPath: string) => {
+      writeFileSync(
+        macPlist,
+        `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>imcodes.daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>${process.execPath}</string>
+    <string>${scriptPath}</string>
+    <string>start</string>
+    <string>--foreground</string>
+  </array>
+</dict></plist>`,
+        'utf8',
+      );
+    };
+    writePlist(entryA);
+    expect(selectManagedMacosLaunchAgent({
+      home: macHome,
+      stateDir: macState,
+      expectedExecutable: process.execPath,
+      expectedEntryScript: entryA,
+      registered: () => true,
+    })).toBe(macPlist);
+    expect(selectManagedMacosLaunchAgent({
+      home: macHome,
+      stateDir: macState,
+      expectedExecutable: process.execPath,
+      registered: () => true,
+    })).toBeUndefined();
+    writePlist(symlinkEntryA);
+    expect(selectManagedMacosLaunchAgent({
+      home: macHome,
+      stateDir: macState,
+      expectedExecutable: process.execPath,
+      expectedEntryScript: entryA,
+      registered: () => true,
+    })).toBe(macPlist);
+    writePlist(entryB);
+    expect(selectManagedMacosLaunchAgent({
+      home: macHome,
+      stateDir: macState,
+      expectedExecutable: process.execPath,
+      expectedEntryScript: entryA,
+      registered: () => true,
+    })).toBeUndefined();
+
+    // Linux systemd: A->A and symlink->A allowed; A->B and standalone->Node+script blocked without mutating unit or current
+    const { feedDir } = await buildLocalRuntimeFeed('2.5.0', 'linux');
+    for (const tc of [
+      { label: 'exact A', unitScript: entryA, migEntry: entryA, expectStatus: 'upgraded' },
+      { label: 'symlink A', unitScript: symlinkEntryA, migEntry: entryA, expectStatus: 'upgraded' },
+      { label: 'other B', unitScript: entryB, migEntry: entryA, expectStatus: 'blocked' },
+      { label: 'standalone vs Node+script', unitScript: entryA, migEntry: process.execPath, expectStatus: 'blocked' },
+    ]) {
+      const h = join(base, `linux-${tc.label.replace(/\W+/gu, '-')}`);
+      const s = join(h, '.imcodes');
+      const e = makeScopedEnv(h, s);
+      const unit = writeLegacySystemdUnit(h, e, `${process.execPath} ${tc.unitScript} start --foreground`);
+      const res = await upgradeBundledDaemonRuntime({
+        platform: 'linux',
+        currentVersion: '2.4.0',
+        targetVersion: '2.5.0',
+        execPath: process.execPath,
+        entryScriptPath: tc.migEntry,
+        env: e,
+        userHome: h,
+        source: { kind: 'local', dir: feedDir },
+        allowLegacyCliFallback: true,
+        allowLegacyMigrationToUserRuntime: true,
+        restartService: async () => {},
+        healthCheck: async () => {},
+      });
+      expect(res.status, tc.label).toBe(tc.expectStatus);
+      if (tc.expectStatus === 'blocked') {
+        expect(res).toMatchObject({ status: 'blocked', reason: 'launcher_alignment_unavailable' });
+        expect(readFileSync(unit.unitPath, 'utf8')).toBe(unit.originalContent);
+        expect(existsSync(join(s, 'daemon-runtime', 'current'))).toBe(false);
+      }
+    }
+
+    // Windows direct task XML: nodeExe + A allowed; nodeExe + B and standalone(no entryScript) -> nodeExe + A rejected
+    const winHome = join(base, 'win-shared-home');
+    const winState = join(winHome, '.imcodes');
+    mkdirSync(winState, { recursive: true });
+    const winEnv = { ...makeScopedEnv(winHome, winState), USERPROFILE: winHome };
+    const winNode = 'C:\\Program Files\\nodejs\\node.exe';
+    const winEntryA = 'C:\\InstallA\\node_modules\\imcodes\\dist\\src\\index.js';
+    const winEntryB = 'C:\\InstallB\\node_modules\\imcodes\\dist\\src\\index.js';
+    const directXml = (entry: string) => `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2"><Actions><Exec>
+  <Command>${winNode}</Command>
+  <Arguments>&quot;${entry}&quot; start --foreground</Arguments>
+</Exec></Actions></Task>`;
+
+    const okWinScript = makeTempDir('imcodes-win-shared-ok-');
+    await launchDetachedDaemonRuntimeSwitchRunner({
+      scriptDir: okWinScript,
+      platform: 'win32',
+      runtimeRoot: join(winState, 'daemon-runtime'),
+      stagedReleaseDir: join(winState, 'daemon-runtime', 'releases', '2.5.0'),
+      targetVersion: '2.5.0',
+      stateDir: winState,
+      homeDir: winHome,
+      env: winEnv,
+      keepTargets: [],
+      nodeExe: process.execPath,
+      helperSourcePaths: { switchHelper: SWITCH_HELPER_SRC, lockIdentity: LOCK_IDENTITY_SRC },
+      legacyMigration: true,
+      expectedLegacyExecutable: winNode,
+      expectedLegacyEntryScript: winEntryA,
+      windowsTaskInspector: () => ({ exists: true, xml: directXml(winEntryA) }),
+      spawnRunner: () => {},
+    });
+    expect(JSON.parse(readFileSync(join(okWinScript, 'runtime-upgrade.json'), 'utf8'))).toMatchObject({
+      launchTargetSpec: { kind: 'windows_task_xml' },
+    });
+
+    for (const bad of [
+      { label: 'B task while migrating A', xml: directXml(winEntryB), expectedEntry: winEntryA },
+      { label: 'Node+script task in standalone mode', xml: directXml(winEntryA), expectedEntry: undefined },
+    ]) {
+      const badScript = makeTempDir('imcodes-win-shared-bad-');
+      await expect(launchDetachedDaemonRuntimeSwitchRunner({
+        scriptDir: badScript,
+        platform: 'win32',
+        runtimeRoot: join(winState, 'daemon-runtime'),
+        stagedReleaseDir: join(winState, 'daemon-runtime', 'releases', '2.5.0'),
+        targetVersion: '2.5.0',
+        stateDir: winState,
+        homeDir: winHome,
+        env: winEnv,
+        keepTargets: [],
+        nodeExe: process.execPath,
+        helperSourcePaths: { switchHelper: SWITCH_HELPER_SRC, lockIdentity: LOCK_IDENTITY_SRC },
+        legacyMigration: true,
+        expectedLegacyExecutable: winNode,
+        expectedLegacyEntryScript: bad.expectedEntry,
+        windowsTaskInspector: () => ({ exists: true, xml: bad.xml }),
+        spawnRunner: () => {},
+      }), bad.label).rejects.toThrow(DaemonRuntimeHandoffDeferredError);
+      expect(existsSync(join(badScript, 'runtime-upgrade.json'))).toBe(false);
+    }
   });
 
   it('[P0-1/P0-2] migrates Linux systemd unit matching running executable and restores verbatim on rollback; blocks other installation', async () => {

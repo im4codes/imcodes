@@ -102,6 +102,7 @@ function isManagedMacosLaunchAgentXml(
   xml: string,
   expectedLabel?: string,
   expectedExecutable?: string,
+  expectedEntryScript?: string,
 ): boolean {
   const uncommented = stripXmlComments(xml);
   const rootDict = inspectRootPlistDict(uncommented);
@@ -121,21 +122,23 @@ function isManagedMacosLaunchAgentXml(
   if (configuredProgram && configuredProgram !== args[0]) return false;
 
   if (expectedExecutable) {
-    // Migration mode: strictly match the currently running executable (standalone binary or Node).
-    // Never accept another installation's plist when migrating a specific executable.
+    // Migration mode: strictly match BOTH the currently running executable AND
+    // (for Node installs) the exact running entry script realpath. Sharing a Node
+    // binary with another installation MUST NEVER allow hijacking its LaunchAgent.
     const expectedReal = realOrSelf(expectedExecutable);
     const arg0Real = realOrSelf(args[0]!);
     if (arg0Real !== expectedReal) return false;
+    if (expectedEntryScript) {
+      if (args.length < 3) return false;
+      const expectedEntryReal = realOrSelf(expectedEntryScript);
+      const arg1Real = realOrSelf(args[1]!);
+      if (arg1Real !== expectedEntryReal) return false;
+      return args[2] === 'start' && args.includes('--foreground');
+    }
     if (isAbsolute(args[0]!) && /^imcodes$/u.test(basename(args[0]!))) {
       return args[1] === 'start' && args.includes('--foreground');
     }
-    if (args.length < 3) return false;
-    const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
-    const target = realOrSelf(args[1]!);
-    if (!node || !/\/(?:imcodes|daemon-runtime\/(?:current|releases\/[^/]+)\/package)\/(?:dist\/src\/index\.js|bin\/imcodes-launch\.(?:mjs|sh))$/.test(target)) {
-      return false;
-    }
-    return args[2] === 'start' && args.includes('--foreground');
+    return false;
   }
 
   // Non-migration callers keep exact original recognition scope (no standalone binary branch).
@@ -157,6 +160,7 @@ export function selectManagedMacosLaunchAgent(input: {
   stateDir: string;
   labels?: readonly string[];
   expectedExecutable?: string;
+  expectedEntryScript?: string;
   registered?: (label: string, path: string) => boolean;
 }): string | undefined {
   const { home, stateDir } = input;
@@ -181,7 +185,7 @@ export function selectManagedMacosLaunchAgent(input: {
     const path = join(dir, label + '.plist');
     let xml: string;
     try { if (!lstatSync(path).isFile()) continue; xml = readLaunchAgentXml(path); } catch { continue; }
-    if (!isManagedMacosLaunchAgentXml(xml, label, input.expectedExecutable)) continue;
+    if (!isManagedMacosLaunchAgentXml(xml, label, input.expectedExecutable, input.expectedEntryScript)) continue;
     const configuredHome = extractPlistStringValue(xml, 'HOME');
     if (configuredHome && realOrSelf(resolve(configuredHome)) !== realOrSelf(resolve(home))) continue;
     const configuredState = extractPlistStringValue(xml, 'IMCODES_HOME');
