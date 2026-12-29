@@ -1480,6 +1480,69 @@ export class KimiSdkProvider implements TransportProvider {
     }
   }
 
+  private async recycleUnsucceededIncognitoTransport(state: KimiSdkSessionState): Promise<void> {
+    if (!state.incognito || state.hasSuccessfulTurn || state.disposed) return;
+    const transport = state.isolatedTransport;
+    if (state.acpSessionId) {
+      this.releaseAcpRoute(state.acpSessionId, state.routeId);
+      state.acpSessionId = undefined;
+    }
+    state.loaded = false;
+    state.sessionModelCatalogLoaded = false;
+    state.lastCatalogLoadInfo = undefined;
+    state.modeApplied = false;
+    state.confirmedModel = undefined;
+    state.modelApplyRequest = undefined;
+    state.sessionSystemTextInjected = undefined;
+    state.sessionSystemTextMetaDelivered = undefined;
+    state.agySlotBIdentityOverride = undefined;
+    state.agyContextUsageMetaSeeded = undefined;
+    if (!transport) return;
+    state.isolatedTransport = {
+      child: null,
+      connection: null,
+      initPromise: null,
+      sessionListSupported: false,
+      systemPromptMetaAppendSupported: false,
+      stderrTail: '',
+      stderrTruncated: false,
+      sourceHome: transport.sourceHome,
+    };
+    await this.teardownIsolatedTransportSlot(transport);
+  }
+
+  private async recycleIsolatedSessionForAuth(state: KimiSdkSessionState): Promise<void> {
+    if (state.incognito) {
+      // Established incognito sessions cannot resume history across isolated
+      // environments; keep their live process untouched. Only never-succeeded
+      // pre-login incognito sessions recycle their transport slot without
+      // setting `disposed = true` so the route remains usable.
+      if (state.hasSuccessfulTurn) return;
+      await this.recycleUnsucceededIncognitoTransport(state);
+      return;
+    }
+    await this.disposeIsolatedSession(state, {
+      preserveResumeId: Boolean(state.hasSuccessfulTurn),
+      removeSession: false,
+    });
+  }
+
+  private maybeDrainPendingAuthRecycle(routeId: string, state: KimiSdkSessionState): void {
+    if (
+      !this.profile.perSessionTransport
+      || !state.pendingAuthRecycle
+      || this.isDisconnecting
+      || this.sessions.get(routeId) !== state
+      || this.isSessionBusy(routeId, state)
+    ) {
+      return;
+    }
+    state.pendingAuthRecycle = false;
+    void this.recycleIsolatedSessionForAuth(state).catch((err) => {
+      logger.warn({ provider: this.id, routeId, ...this.errorLogFields(err) }, `${this.profile.displayName} deferred isolated auth recycle failed`);
+    });
+  }
+
   async refreshAuthAfterLogin(): Promise<void> {
     this.cachedModels = null;
     this.cachedDefaultModel = null;
@@ -1491,33 +1554,35 @@ export class KimiSdkProvider implements TransportProvider {
         this.scheduleDeferredSharedRecycleIfDrained();
         return;
       }
-      await this.recycleSharedAcpServer('auth_refreshed').catch((err) => {
-        logger.warn({ provider: this.id, ...this.errorLogFields(err) }, `${this.profile.displayName} auth refresh recycle failed`);
-      });
+      await this.recycleSharedAcpServer('auth_refreshed');
       return;
     }
     const idleResets: Array<Promise<void>> = [];
-    for (const state of this.sessions.values()) {
-      if (state.promptInFlight || state.replaying) {
-        state.pendingAuthRecycle = true;
+    for (const [routeId, state] of this.sessions.entries()) {
+      if (this.isSessionBusy(routeId, state)) {
+        // Never interrupt active turns, background tasks, reactive wakes,
+        // pending approvals, or open tool calls.
+        if (!state.incognito || !state.hasSuccessfulTurn) {
+          state.pendingAuthRecycle = true;
+        }
         continue;
       }
       state.pendingAuthRecycle = false;
+      if (state.incognito && state.hasSuccessfulTurn) {
+        continue;
+      }
       const hasLiveOrStaleState = state.loaded
         || Boolean(state.isolatedTransport?.connection)
         || Boolean(state.isolatedTransport?.child)
         || Boolean(state.acpSessionId && !state.hasSuccessfulTurn);
       if (hasLiveOrStaleState) {
-        idleResets.push(
-          this.disposeIsolatedSession(state, {
-            preserveResumeId: !state.incognito && Boolean(state.hasSuccessfulTurn),
-            removeSession: false,
-          }).catch(() => {}),
-        );
+        idleResets.push(this.recycleIsolatedSessionForAuth(state));
       }
     }
     if (idleResets.length > 0) {
-      await Promise.all(idleResets);
+      const results = await Promise.allSettled(idleResets);
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (firstRejected) throw firstRejected.reason;
     }
   }
 
@@ -2580,6 +2645,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (claimedByForeground || row.type !== 'PLANNER_RESPONSE' || row.tool_calls?.length || !state.agyReactive) {
       if ((wasReactive || wasPendingNativeQuestion) && !state.agyReactive && !state.agyPendingNativeQuestion && !state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
+        this.maybeDrainPendingAuthRecycle(state.routeId, state);
       }
       return;
     }
@@ -4389,20 +4455,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (options?.emitError !== false && !this.supportsSystemPromptMetaForState(state)) {
       state.sessionSystemTextInjected = undefined;
     }
-    if (
-      this.profile.perSessionTransport
-      && state.pendingAuthRecycle
-      && !state.promptInFlight
-      && !state.replaying
-      && !this.isDisconnecting
-      && this.sessions.get(state.routeId) === state
-    ) {
-      state.pendingAuthRecycle = false;
-      void this.disposeIsolatedSession(state, {
-        preserveResumeId: !state.incognito && Boolean(state.hasSuccessfulTurn),
-        removeSession: false,
-      }).catch(() => {});
-    }
+    this.maybeDrainPendingAuthRecycle(state.routeId, state);
     this.cancelPendingApprovals(sessionId);
     state.lastStatusSignature = null;
     this.clearStatus(sessionId, state);
@@ -5422,20 +5475,7 @@ export class KimiSdkProvider implements TransportProvider {
       state.hibernatedByImcodes = undefined;
       this.refreshIdleHibernateTimer();
       this.scheduleDeferredSharedRecycleIfDrained();
-      if (
-        this.profile.perSessionTransport
-        && state.pendingAuthRecycle
-        && !state.promptInFlight
-        && !state.replaying
-        && !this.isDisconnecting
-        && this.sessions.get(state.routeId) === state
-      ) {
-        state.pendingAuthRecycle = false;
-        void this.disposeIsolatedSession(state, {
-          preserveResumeId: !state.incognito && Boolean(state.hasSuccessfulTurn),
-          removeSession: false,
-        }).catch(() => {});
-      }
+      this.maybeDrainPendingAuthRecycle(state.routeId, state);
     }
   }
 

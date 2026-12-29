@@ -527,13 +527,19 @@ describe('ProviderAuthManager', () => {
     const done0 = await manager.waitForFlow(first!.flowId);
     expect(done0?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
 
-    // 20s after login (exceeds old 15s auto cooldown, inside 60s post-success window) -> auto MUST be suppressed!
+    // 20s after login (exceeds old 15s auto cooldown, inside 60s post-success window) ->
+    // BOTH maybeStartAutoAuth AND direct startAuth(trigger: 'auto') MUST be suppressed!
     clock += 20_000;
     expect(manager.maybeStartAutoAuth(
       CODEBUDDY_PROVIDER_IDS.CHINA,
       { code: PROVIDER_ERROR_CODES.AUTH_FAILED },
       'deck_cb_1',
     )).toBeNull();
+    expect(manager.startAuth({
+      type: PROVIDER_AUTH_MSG.START,
+      agentId: CODEBUDDY_PROVIDER_IDS.CHINA,
+      trigger: 'auto',
+    })).toBeNull();
     expect(children).toHaveLength(1);
 
     // Explicit manual start STILL works inside the 60s window!
@@ -542,14 +548,14 @@ describe('ProviderAuthManager', () => {
       agentId: CODEBUDDY_PROVIDER_IDS.CHINA,
       trigger: 'manual',
     });
-    expect(manual.status).toBe(PROVIDER_AUTH_STATUS.STARTING);
+    expect(manual?.status).toBe(PROVIDER_AUTH_STATUS.STARTING);
     expect(children).toHaveLength(2);
     const child1 = children[1]!;
     await vi.waitFor(() => expect(child1.stdinChunks.length).toBeGreaterThanOrEqual(1));
     child1.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { authMethods: [{ id: 'internal' }] } })}\n`);
     await vi.waitFor(() => expect(child1.stdinChunks.length).toBeGreaterThanOrEqual(2));
     child1.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, result: {} })}\n`);
-    await manager.waitForFlow(manual.flowId);
+    await manager.waitForFlow(manual!.flowId);
 
     // After 60s post-success window, auto-trigger works again.
     clock += 60_000;
@@ -594,7 +600,7 @@ describe('ProviderAuthManager', () => {
       result: { authenticated: true, authMethods: [{ id: 'internal' }] },
     })}\n`);
 
-    const finalState = await manager.waitForFlow(autoFlow.flowId);
+    const finalState = await manager.waitForFlow(autoFlow!.flowId);
     expect(finalState?.status).toBe(PROVIDER_AUTH_STATUS.SUCCEEDED);
     // Must NEVER send `authenticate` RPC (which would log out the valid session on CodeBuddy).
     expect(child.stdinChunks).toHaveLength(1);

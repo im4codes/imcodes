@@ -183,6 +183,8 @@ interface PiSessionState {
   compacting?: boolean;
   disposed: boolean;
   incognito?: boolean;
+  /** Deferred child recycle after login when this session was busy. */
+  pendingAuthRecycle?: boolean;
   hasStartedChild?: boolean;
   memoryMcp?: { command: string; args: readonly string[]; env: Record<string, string> };
 }
@@ -339,6 +341,27 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
   async connect(config: ProviderConfig): Promise<void> {
     this.config = config;
     logger.info({ provider: this.id, binary: resolvePiBinary() }, 'Pi provider connected');
+  }
+
+  async refreshAuthAfterLogin(): Promise<void> {
+    this.modelCache = null;
+    const resets: Array<Promise<void>> = [];
+    for (const state of this.sessions.values()) {
+      if (state.incognito) continue;
+      if (state.turnActive) {
+        state.pendingAuthRecycle = true;
+        continue;
+      }
+      state.pendingAuthRecycle = false;
+      if (state.child) {
+        resets.push(this.stopChild(state));
+      }
+    }
+    if (resets.length > 0) {
+      const results = await Promise.allSettled(resets);
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (firstRejected) throw firstRejected.reason;
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -1403,12 +1426,19 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     if (state.terminalError || state.terminalAborted || state.cancelled) {
       const cancelled = state.terminalAborted || state.cancelled;
       const message = state.terminalError || (cancelled ? 'Turn cancelled' : 'Pi turn failed');
+      const isAuthFailure = !cancelled && /\b(?:401\s+unauthorized|unauthorized|authentication\s+failed|invalid\s+api\s+key|not\s+authenticated|login\s+required|expired\s+token)\b/i.test(message);
       this.resetTurn(state);
       this.emitError(state.routeId, this.makeError(
-        cancelled ? PROVIDER_ERROR_CODES.CANCELLED : PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        cancelled
+          ? PROVIDER_ERROR_CODES.CANCELLED
+          : (isAuthFailure ? PROVIDER_ERROR_CODES.AUTH_FAILED : PROVIDER_ERROR_CODES.PROVIDER_ERROR),
         message,
-        true,
+        !isAuthFailure,
       ));
+      if (state.pendingAuthRecycle && !state.incognito && state.child) {
+        state.pendingAuthRecycle = false;
+        void this.stopChild(state).catch(() => {});
+      }
       return;
     }
     if (state.pendingSessionSystemText) state.sessionSystemTextInjected = state.pendingSessionSystemText;
@@ -1428,6 +1458,10 @@ export class PiProvider implements TransportProvider, InteractiveQuestionAnswere
     };
     this.resetTurn(state);
     for (const cb of this.completeCallbacks) cb(state.routeId, completion);
+    if (state.pendingAuthRecycle && !state.incognito && state.child) {
+      state.pendingAuthRecycle = false;
+      void this.stopChild(state).catch(() => {});
+    }
   }
 
   private setSessionModelContextWindow(

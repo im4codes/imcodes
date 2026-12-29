@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CODEBUDDY_CN_PROFILE } from '../../src/agent/providers/codebuddy.js';
 import { KimiSdkProvider } from '../../src/agent/providers/kimi-sdk.js';
+import { KimiV2Provider } from '../../src/agent/providers/kimi-v2.js';
 import { ClaudeCodeSdkProvider } from '../../src/agent/providers/claude-code-sdk.js';
 import { ClaudeCodeCliSdkProvider } from '../../src/agent/providers/claude-code-cli-sdk.js';
 import { CodexSdkProvider } from '../../src/agent/providers/codex-sdk.js';
@@ -10,6 +11,13 @@ import { CursorHeadlessProvider } from '../../src/agent/providers/cursor-headles
 import { OpenCodeSdkProvider } from '../../src/agent/providers/opencode-sdk.js';
 import { OpenCodeV1CliProvider } from '../../src/agent/providers/opencode-v1-compat.js';
 import { QoderSdkProvider } from '../../src/agent/providers/qoder-sdk.js';
+import { MuseCodeSdkProvider } from '../../src/agent/providers/muse-code-sdk.js';
+import { PiProvider } from '../../src/agent/providers/pi.js';
+import { DeepseekHarnessProvider } from '../../src/agent/providers/deepseek-harness.js';
+import { OpenClawProvider } from '../../src/agent/providers/openclaw.js';
+import { defaultOnAuthSucceeded } from '../../src/daemon/provider-auth-manager.js';
+import * as providerRegistry from '../../src/agent/provider-registry.js';
+import * as sessionManager from '../../src/agent/session-manager.js';
 import {
   CONNECTION_MODES,
   PROVIDER_ERROR_CODES,
@@ -231,6 +239,7 @@ describe('post-login auth recovery', () => {
       hasSuccessfulTurn: false,
       incognito: false,
       acpSessionId: 'pre-login-acp-id',
+      toolCalls: new Map(),
       isolatedTransport: { connection: {}, child: {} },
     };
     const busySession = {
@@ -241,6 +250,7 @@ describe('post-login auth recovery', () => {
       hasSuccessfulTurn: true,
       incognito: false,
       acpSessionId: 'busy-acp-id',
+      toolCalls: new Map(),
       isolatedTransport: { connection: {}, child: {} },
     };
     const resumedIdle = {
@@ -251,6 +261,7 @@ describe('post-login auth recovery', () => {
       hasSuccessfulTurn: true,
       incognito: false,
       acpSessionId: 'resumed-acp-id',
+      toolCalls: new Map(),
       isolatedTransport: { connection: {}, child: {} },
     };
     internals.sessions.set('s-idle-loaded', loadedIdleUnauth);
@@ -402,11 +413,13 @@ describe('post-login auth recovery', () => {
     const copilotInternals = copilot as unknown as {
       config: Record<string, unknown> | null;
       sdk: Record<string, unknown> | null;
+      client: Record<string, unknown> | null;
       pendingAuthRefresh: boolean;
       sessions: Map<string, Record<string, unknown>>;
     };
     copilotInternals.config = {};
     copilotInternals.sdk = {};
+    copilotInternals.client = {};
     copilotInternals.sessions.set('cp1', { busy: true, pendingApprovals: new Map(), rotationInProgress: false });
     await copilot.refreshAuthAfterLogin();
     expect(copilotInternals.pendingAuthRefresh).toBe(true);
@@ -439,5 +452,349 @@ describe('post-login auth recovery', () => {
     await qoder.refreshAuthAfterLogin({ source: 'retry' });
     expect(isQoderCliAuthConfirmedInProcess()).toBe(false);
     markQoderCliAuthConfirmed(false);
+  });
+
+  it('defaultOnAuthSucceeded only passes providerAuthRefreshed: true when refreshAuthAfterLogin succeeds and KimiSdkProvider propagates recycle failure', async () => {
+    const clearSpy = vi.spyOn(sessionManager, 'clearAuthFailedTransportRuntimes').mockReturnValue(1);
+    const getProviderSpy = vi.spyOn(providerRegistry, 'getProvider');
+
+    getProviderSpy.mockReturnValue({
+      id: 'codebuddy-cn',
+      refreshAuthAfterLogin: vi.fn(async () => {}),
+    } as never);
+    await defaultOnAuthSucceeded('codebuddy-cn');
+    expect(clearSpy).toHaveBeenLastCalledWith('codebuddy-cn', { providerAuthRefreshed: true });
+
+    // Refresh rejects -> clears stale UI error BUT keeps providerAuthRefreshed: false so next send retries!
+    getProviderSpy.mockReturnValue({
+      id: 'codebuddy-cn',
+      refreshAuthAfterLogin: vi.fn(async () => { throw new Error('recycle failed'); }),
+    } as never);
+    await defaultOnAuthSucceeded('codebuddy-cn');
+    expect(clearSpy).toHaveBeenLastCalledWith('codebuddy-cn', { providerAuthRefreshed: false });
+
+    // KimiSdkProvider must propagate recycle failure instead of swallowing it.
+    const kimi = new KimiSdkProvider(CODEBUDDY_CN_PROFILE);
+    const kimiInternals = kimi as unknown as {
+      config: Record<string, unknown> | null;
+      recycleSharedAcpServer: () => Promise<void>;
+    };
+    kimiInternals.config = { cwd: '/tmp' };
+    vi.spyOn(kimiInternals, 'recycleSharedAcpServer').mockRejectedValue(new Error('spawn failed'));
+    await expect(kimi.refreshAuthAfterLogin()).rejects.toThrow('spawn failed');
+
+    clearSpy.mockRestore();
+    getProviderSpy.mockRestore();
+  });
+
+  it('KimiV2Provider (actual registered kimi-sdk) recycles only auth-failed/default entries, defers busy entries, and preserves resumed session IDs', async () => {
+    const provider = new KimiV2Provider();
+    const internals = provider as unknown as {
+      connections: Map<string, Record<string, unknown>>;
+      sessions: Map<string, Record<string, unknown>>;
+      acpToRoute: Map<string, string>;
+      teardownConnectionEntry: (entry: Record<string, unknown>) => Promise<void>;
+    };
+    const teardownSpy = vi.spyOn(internals, 'teardownConnectionEntry').mockResolvedValue(undefined);
+
+    const authFailedEntry = {
+      routeKey: 'default-route',
+      generation: 1,
+      inFlightOps: 0,
+      connectingWaiters: 0,
+      connectingPromise: null,
+      lastErrorCode: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      activePresetShareDir: null,
+      pendingAuthRecycle: false,
+      cachedModels: { models: [] },
+      cachedModelsAt: 123,
+    };
+    const healthyPresetEntry = {
+      routeKey: 'preset-route',
+      generation: 1,
+      inFlightOps: 0,
+      connectingWaiters: 0,
+      connectingPromise: null,
+      lastErrorCode: null,
+      activePresetShareDir: '/tmp/preset',
+      pendingAuthRecycle: false,
+      cachedModels: { models: [] },
+      cachedModelsAt: 123,
+    };
+    const busyAuthFailedEntry = {
+      routeKey: 'busy-route',
+      generation: 2,
+      inFlightOps: 1,
+      connectingWaiters: 0,
+      connectingPromise: null,
+      lastErrorCode: PROVIDER_ERROR_CODES.AUTH_FAILED,
+      activePresetShareDir: null,
+      pendingAuthRecycle: false,
+      cachedModels: { models: [] },
+      cachedModelsAt: 123,
+    };
+    internals.connections.set('default-route', authFailedEntry);
+    internals.connections.set('preset-route', healthyPresetEntry);
+    internals.connections.set('busy-route', busyAuthFailedEntry);
+
+    const freshSession = {
+      sessionKey: 'k-fresh',
+      boundEnvKey: 'default-route',
+      boundConnectionGeneration: 1,
+      providerSessionId: 'pre-login-k-id',
+      reportedResumeId: 'pre-login-k-id',
+      hasSuccessfulTurn: false,
+      promptInFlight: false,
+      systemTextInjected: true,
+    };
+    const resumedSession = {
+      sessionKey: 'k-resumed',
+      boundEnvKey: 'default-route',
+      boundConnectionGeneration: 1,
+      providerSessionId: 'hist-k-id',
+      reportedResumeId: 'hist-k-id',
+      hasSuccessfulTurn: true,
+      promptInFlight: false,
+      systemTextInjected: true,
+    };
+    internals.sessions.set('k-fresh', freshSession);
+    internals.sessions.set('k-resumed', resumedSession);
+    internals.acpToRoute.set('pre-login-k-id', 'k-fresh');
+    internals.acpToRoute.set('hist-k-id', 'k-resumed');
+
+    await provider.refreshAuthAfterLogin();
+
+    expect(teardownSpy).toHaveBeenCalledTimes(1);
+    expect(teardownSpy).toHaveBeenCalledWith(authFailedEntry);
+    expect(freshSession.providerSessionId).toBe('');
+    expect(freshSession.boundConnectionGeneration).toBe(0);
+    expect(internals.acpToRoute.has('pre-login-k-id')).toBe(false);
+    expect(resumedSession.providerSessionId).toBe('hist-k-id');
+    expect(resumedSession.boundConnectionGeneration).toBe(0);
+    expect(busyAuthFailedEntry.pendingAuthRecycle).toBe(true);
+    expect(healthyPresetEntry.pendingAuthRecycle).toBe(false);
+  });
+
+  it('KimiSdkProvider (AGY) protects healthy incognito sessions, recycles unsucceeded incognito transport without disposing, and defers sessions with background tasks', async () => {
+    const provider = new KimiSdkProvider({
+      id: AGY_SDK_PROVIDER_ID,
+      displayName: 'AGY Test',
+      binaryName: 'agy',
+      acpArgs: ['--acp'],
+      perSessionTransport: true,
+    } as never);
+    const internals = provider as unknown as {
+      config: Record<string, unknown> | null;
+      sessions: Map<string, Record<string, unknown>>;
+      teardownIsolatedTransportSlot: (transport: Record<string, unknown>) => Promise<void>;
+    };
+    internals.config = { cwd: '/tmp' };
+    const slotTeardownSpy = vi.spyOn(internals, 'teardownIsolatedTransportSlot').mockResolvedValue(undefined);
+
+    const healthyIncognito = {
+      routeId: 'agy-incog-ok',
+      incognito: true,
+      disposed: false,
+      loaded: true,
+      promptInFlight: false,
+      replaying: false,
+      hasSuccessfulTurn: true,
+      acpSessionId: 'incog-live-id',
+      toolCalls: new Map(),
+      isolatedTransport: { connection: {}, child: {}, sourceHome: '/tmp/home' },
+    };
+    const unsucceededIncognito = {
+      routeId: 'agy-incog-new',
+      incognito: true,
+      disposed: false,
+      loaded: true,
+      promptInFlight: false,
+      replaying: false,
+      hasSuccessfulTurn: false,
+      acpSessionId: 'incog-pre-login-id',
+      toolCalls: new Map(),
+      isolatedTransport: { connection: {}, child: {}, sourceHome: '/tmp/home' },
+    };
+    const bgTaskSession = {
+      routeId: 'agy-bg',
+      incognito: false,
+      disposed: false,
+      loaded: true,
+      promptInFlight: false,
+      replaying: false,
+      hasSuccessfulTurn: true,
+      acpSessionId: 'bg-id',
+      toolCalls: new Map(),
+      agyBackgroundTasks: new Map([['bg1', { status: 'running' }]]),
+      isolatedTransport: { connection: {}, child: {} },
+    };
+    internals.sessions.set('agy-incog-ok', healthyIncognito);
+    internals.sessions.set('agy-incog-new', unsucceededIncognito);
+    internals.sessions.set('agy-bg', bgTaskSession);
+
+    await provider.refreshAuthAfterLogin();
+
+    // Healthy incognito stays alive & NOT disposed!
+    expect(healthyIncognito.disposed).toBe(false);
+    expect(healthyIncognito.acpSessionId).toBe('incog-live-id');
+    // Unsucceeded incognito recycles transport slot WITHOUT setting disposed = true!
+    expect(unsucceededIncognito.disposed).toBe(false);
+    expect(unsucceededIncognito.acpSessionId).toBeUndefined();
+    expect(slotTeardownSpy).toHaveBeenCalledTimes(1);
+    // Active background task defers recycle via pendingAuthRecycle!
+    expect(bgTaskSession).toMatchObject({ pendingAuthRecycle: true });
+  });
+
+  it('CopilotSdkProvider aborts swap if sibling becomes busy during nextClient.start(), keeps needsRebindAfterAuthRefresh on rebind failure, and classifies auth errors as AUTH_FAILED', async () => {
+    const provider = new CopilotSdkProvider();
+    let resolveNextStart!: () => void;
+    const oldStop = vi.fn(async () => {});
+    const nextStop = vi.fn(async () => {});
+    const unsub = vi.fn();
+    const internals = provider as unknown as {
+      config: Record<string, unknown> | null;
+      client: Record<string, unknown> | null;
+      clientGeneration: number;
+      pendingAuthRefresh: boolean;
+      sdk: { CopilotClient: new () => Record<string, unknown> } | null;
+      sessions: Map<string, Record<string, unknown>>;
+      replaceSession: (...args: unknown[]) => Promise<number>;
+      handleSessionEvent: (state: Record<string, unknown>, generation: number, event: Record<string, unknown>) => void;
+      errorCallbacks: Array<(sessionId: string, err: ProviderError) => void>;
+    };
+    internals.config = {};
+    internals.client = { stop: oldStop };
+    internals.clientGeneration = 1;
+    internals.sdk = {
+      CopilotClient: class {
+        start = () => new Promise<void>((res) => { resolveNextStart = res; });
+        getAuthStatus = async () => ({ isAuthenticated: true });
+        listModels = async () => [];
+        stop = nextStop;
+      },
+    };
+    const sibling = {
+      routeId: 'cp-sib',
+      sessionId: 'cp-sid',
+      generation: 1,
+      busy: false,
+      operation: 'idle',
+      pendingApprovals: new Map(),
+      rotationInProgress: false,
+      unsubscribes: [unsub],
+      activeNotificationAdmissions: new Map(),
+      session: { send: vi.fn(async () => {}) },
+    };
+    internals.sessions.set('cp-sib', sibling);
+
+    // Concurrent sibling becomes busy while nextClient.start() is pending -> must NOT stop oldClient or unsub!
+    const refreshP = provider.refreshAuthAfterLogin();
+    sibling.busy = true;
+    resolveNextStart();
+    await refreshP;
+    expect(oldStop).not.toHaveBeenCalled();
+    expect(unsub).not.toHaveBeenCalled();
+    expect(nextStop).toHaveBeenCalledTimes(1);
+    expect(internals.pendingAuthRefresh).toBe(true);
+
+    // Now idle, commit swap with failing replaceSession -> marks needsRebindAfterAuthRefresh = true!
+    sibling.busy = false;
+    internals.sdk = {
+      CopilotClient: class {
+        start = async () => {};
+        getAuthStatus = async () => ({ isAuthenticated: true });
+        listModels = async () => [];
+        stop = async () => {};
+      },
+    };
+    vi.spyOn(internals, 'replaceSession').mockRejectedValueOnce(new Error('temporary rebind error'));
+    await expect(provider.refreshAuthAfterLogin()).rejects.toThrow('temporary rebind error');
+    expect(oldStop).toHaveBeenCalledTimes(1);
+    expect(sibling).toMatchObject({ needsRebindAfterAuthRefresh: true });
+
+    // session.error emits AUTH_FAILED for explicit auth error and PROVIDER_ERROR for normal error.
+    const errors: ProviderError[] = [];
+    internals.errorCallbacks.push((_sid, err) => errors.push(err));
+    internals.handleSessionEvent(sibling, 1, { type: 'session.error', data: { message: 'User is not authenticated' } });
+    internals.handleSessionEvent(sibling, 1, { type: 'session.error', data: { message: 'model hiccup' } });
+    expect(errors.map((e) => e.code)).toEqual([PROVIDER_ERROR_CODES.AUTH_FAILED, PROVIDER_ERROR_CODES.PROVIDER_ERROR]);
+  });
+
+  it('ClaudeCodeSdkProvider classifies explicit API Error: 401 as AUTH_FAILED and ordinary prose mentioning 401 as PROVIDER_ERROR', () => {
+    const claude = new ClaudeCodeSdkProvider();
+    const normalize = (claude as unknown as { normalizeError: (err: unknown) => ProviderError }).normalizeError.bind(claude);
+    expect(normalize(new Error('API Error: 401 invalid credentials')).code).toBe(PROVIDER_ERROR_CODES.AUTH_FAILED);
+    expect(normalize(new Error('Discussed HTTP 401 handling in docs')).code).toBe(PROVIDER_ERROR_CODES.PROVIDER_ERROR);
+  });
+
+  it('MuseCodeSdkProvider, PiProvider, DeepseekHarnessProvider, and OpenClawProvider expose refreshAuthAfterLogin and defer when busy', async () => {
+    const muse = new MuseCodeSdkProvider();
+    const pi = new PiProvider();
+    const dsh = new DeepseekHarnessProvider();
+    const openclaw = new OpenClawProvider();
+    for (const p of [muse, pi, dsh, openclaw]) {
+      expect(typeof p.refreshAuthAfterLogin).toBe('function');
+    }
+
+    // Pi protects healthy incognito and defers busy sessions.
+    const piInternals = pi as unknown as {
+      sessions: Map<string, Record<string, unknown>>;
+      stopChild: (state: Record<string, unknown>) => Promise<void>;
+    };
+    const piStop = vi.spyOn(piInternals, 'stopChild').mockResolvedValue(undefined);
+    const piIncog = { incognito: true, turnActive: false, child: {} };
+    const piBusy = { incognito: false, turnActive: true, child: {} };
+    const piIdle = { incognito: false, turnActive: false, child: {} };
+    piInternals.sessions.set('pi-incog', piIncog);
+    piInternals.sessions.set('pi-busy', piBusy);
+    piInternals.sessions.set('pi-idle', piIdle);
+    await pi.refreshAuthAfterLogin();
+    expect(piStop).toHaveBeenCalledTimes(1);
+    expect(piStop).toHaveBeenCalledWith(piIdle);
+    expect(piBusy).toMatchObject({ pendingAuthRecycle: true });
+
+    // DeepseekHarness defers busy sessions and stops idle children.
+    const dshInternals = dsh as unknown as {
+      sessions: Map<string, Record<string, unknown>>;
+      stopChild: (state: Record<string, unknown>) => Promise<void>;
+    };
+    const dshStop = vi.spyOn(dshInternals, 'stopChild').mockResolvedValue(undefined);
+    const dshBusy = { turnActive: true, child: {} };
+    const dshIdle = { turnActive: false, child: {} };
+    dshInternals.sessions.set('dsh-busy', dshBusy);
+    dshInternals.sessions.set('dsh-idle', dshIdle);
+    await dsh.refreshAuthAfterLogin();
+    expect(dshStop).toHaveBeenCalledTimes(1);
+    expect(dshStop).toHaveBeenCalledWith(dshIdle);
+    expect(dshBusy).toMatchObject({ pendingAuthRecycle: true });
+
+    // OpenClaw defers reconnect while runs are active and drains when idle.
+    const ocInternals = openclaw as unknown as {
+      config: Record<string, unknown> | null;
+      intentionalDisconnect: boolean;
+      pendingAuthRefresh: boolean;
+      runAccumulator: Map<string, unknown>;
+      maybeDrainPendingAuthRefresh: () => void;
+    };
+    ocInternals.config = { url: 'ws://127.0.0.1:1' };
+    ocInternals.intentionalDisconnect = false;
+    ocInternals.runAccumulator.set('run-1', {});
+    await openclaw.refreshAuthAfterLogin();
+    expect(ocInternals.pendingAuthRefresh).toBe(true);
+    const ocReconnectSpy = vi.spyOn(openclaw, 'refreshAuthAfterLogin').mockResolvedValue(undefined);
+    ocInternals.runAccumulator.delete('run-1');
+    ocInternals.maybeDrainPendingAuthRefresh();
+    expect(ocReconnectSpy).toHaveBeenCalledTimes(1);
+
+    // Muse defers reconnect while a session is in flight.
+    const museInternals = muse as unknown as {
+      config: Record<string, unknown> | null;
+      pendingAuthRefresh: boolean;
+      sessions: Map<string, Record<string, unknown>>;
+    };
+    museInternals.config = {};
+    museInternals.sessions.set('m1', { inFlight: true });
+    await muse.refreshAuthAfterLogin();
+    expect(museInternals.pendingAuthRefresh).toBe(true);
   });
 });

@@ -253,20 +253,24 @@ export function registerProviderAuthModelCacheInvalidator(fn: (reason: string) =
   modelCacheInvalidator = fn;
 }
 
-async function defaultOnAuthSucceeded(agentId: AutoLoginCapableAgentType): Promise<void> {
+export async function defaultOnAuthSucceeded(agentId: AutoLoginCapableAgentType): Promise<void> {
   if (agentId === QODER_CLI_AUTH_PROVIDER_ID) {
     markQoderCliAuthConfirmed(true);
   }
   const { getProvider } = await import('../agent/provider-registry.js');
   const existingProvider = getProvider(agentId);
+  let refreshSucceeded = false;
   if (existingProvider && typeof existingProvider.refreshAuthAfterLogin === 'function') {
-    await existingProvider.refreshAuthAfterLogin({ source: 'login' }).catch((err) => {
+    try {
+      await existingProvider.refreshAuthAfterLogin({ source: 'login' });
+      refreshSucceeded = true;
+    } catch (err) {
       logger.warn({ err, agentId }, 'provider-auth: in-place auth refresh failed');
-    });
+    }
   }
   try {
     const { clearAuthFailedTransportRuntimes } = await import('../agent/session-manager.js');
-    clearAuthFailedTransportRuntimes(agentId, { providerAuthRefreshed: true });
+    clearAuthFailedTransportRuntimes(agentId, { providerAuthRefreshed: refreshSucceeded });
   } catch (err) {
     logger.debug({ err, agentId }, 'provider-auth: failed clearing stale AUTH_FAILED runtimes');
   }
@@ -345,6 +349,19 @@ export class ProviderAuthManager {
     return this.activeFlows.get(agentId)?.state ?? null;
   }
 
+  private canStartAutoFlow(agentId: AutoLoginCapableAgentType): boolean {
+    const now = this.now();
+    const lastSuccess = this.lastAuthSucceededAt.get(agentId) ?? 0;
+    if (lastSuccess > 0 && now - lastSuccess < this.postSuccessAutoCooldownMs) {
+      return false;
+    }
+    const last = this.lastAutoTriggerAt.get(agentId) ?? 0;
+    if (last > 0 && now - last < this.autoCooldownMs) {
+      return false;
+    }
+    return true;
+  }
+
   maybeStartAutoAuth(
     agentId: string,
     error: { code?: string },
@@ -352,18 +369,6 @@ export class ProviderAuthManager {
   ): ProviderAuthStateMessage | null {
     if (error.code !== PROVIDER_ERROR_CODES.AUTH_FAILED) return null;
     if (!isAutoLoginCapableAgentType(agentId)) return null;
-    if (this.activeFlows.has(agentId)) {
-      return this.activeFlows.get(agentId)!.state;
-    }
-    const lastSuccess = this.lastAuthSucceededAt.get(agentId) ?? 0;
-    if (lastSuccess > 0 && this.now() - lastSuccess < this.postSuccessAutoCooldownMs) {
-      return null;
-    }
-    const last = this.lastAutoTriggerAt.get(agentId) ?? 0;
-    if (last > 0 && this.now() - last < this.autoCooldownMs) {
-      return null;
-    }
-    this.lastAutoTriggerAt.set(agentId, this.now());
     return this.startAuth({
       type: PROVIDER_AUTH_MSG.START,
       agentId,
@@ -372,7 +377,7 @@ export class ProviderAuthManager {
     });
   }
 
-  startAuth(msg: ProviderAuthStartMessage): ProviderAuthStateMessage {
+  startAuth(msg: ProviderAuthStartMessage): ProviderAuthStateMessage | null {
     const existing = this.activeFlows.get(msg.agentId);
     if (existing) {
       if (msg.trigger !== 'auto') {
@@ -387,6 +392,9 @@ export class ProviderAuthManager {
         this.sendState(existing.state);
       }
       return existing.state;
+    }
+    if (msg.trigger === 'auto' && !this.canStartAutoFlow(msg.agentId)) {
+      return null;
     }
 
     const flowId = `pauth_${randomUUID().replace(/-/g, '').slice(0, 16)}`;

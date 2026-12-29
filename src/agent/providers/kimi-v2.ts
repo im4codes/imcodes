@@ -209,6 +209,8 @@ interface KimiSessionState {
   env?: Record<string, string>;
   kimiLlm?: KimiLlmConfig;
   dangerouslySkipPermissions?: boolean;
+  /** True once initialized from an established `config.resumeId` or completed a turn cleanly. */
+  hasSuccessfulTurn?: boolean;
 }
 
 interface ExtractedModelCatalog {
@@ -242,6 +244,7 @@ interface KimiConnectionEntry {
   connectingWaiters: number;
   inFlightOps: number;
   teardownWhenIdle: boolean;
+  pendingAuthRecycle?: boolean;
   caps: ConnectionCapabilities;
   stderrTail: string[];
   lastErrorCode: string | null;
@@ -842,6 +845,7 @@ export class KimiV2Provider implements TransportProvider {
       connectingWaiters: 0,
       inFlightOps: 0,
       teardownWhenIdle: false,
+      pendingAuthRecycle: false,
       caps: defaultConnectionCapabilities(),
       stderrTail: [],
       lastErrorCode: null,
@@ -896,8 +900,70 @@ export class KimiV2Provider implements TransportProvider {
     }
   }
 
+  private async recycleEntryForAuth(entry: KimiConnectionEntry): Promise<void> {
+    entry.cachedModels = null;
+    entry.cachedModelsAt = 0;
+    const isBusy = entry.inFlightOps > 0
+      || entry.connectingWaiters > 0
+      || Boolean(entry.connectingPromise)
+      || this.hasActiveTurnsOnEntry(entry.routeKey, entry.generation);
+    if (isBusy) {
+      entry.pendingAuthRecycle = true;
+      return;
+    }
+    entry.pendingAuthRecycle = false;
+    entry.lastErrorCode = null;
+    for (const state of this.sessions.values()) {
+      if (state.boundEnvKey !== entry.routeKey) continue;
+      state.boundConnectionGeneration = 0;
+      state.systemTextInjected = false;
+      state.lastInjectedSessionSystemKey = undefined;
+      if (!state.hasSuccessfulTurn && state.providerSessionId) {
+        if (this.acpToRoute.get(state.providerSessionId) === state.sessionKey) {
+          this.acpToRoute.delete(state.providerSessionId);
+        }
+        state.providerSessionId = '';
+        state.reportedResumeId = undefined;
+      }
+    }
+    await this.teardownConnectionEntry(entry);
+  }
+
+  private maybeDrainPendingAuthRecycleOnEntry(entry: KimiConnectionEntry | undefined): void {
+    if (!entry || !entry.pendingAuthRecycle) return;
+    if (
+      entry.inFlightOps > 0
+      || entry.connectingWaiters > 0
+      || entry.connectingPromise
+      || this.hasActiveTurnsOnEntry(entry.routeKey, entry.generation)
+    ) {
+      return;
+    }
+    void this.recycleEntryForAuth(entry).catch((err) => {
+      logger.warn({ provider: this.id, routeKey: entry.routeKey, err }, 'KimiV2 deferred auth recycle failed');
+    });
+  }
+
+  async refreshAuthAfterLogin(): Promise<void> {
+    const entries = Array.from(this.connections.values());
+    const authFailedEntries = entries.filter(
+      (entry) => entry.lastErrorCode === PROVIDER_ERROR_CODES.AUTH_FAILED || entry.pendingAuthRecycle,
+    );
+    const targets = authFailedEntries.length > 0
+      ? authFailedEntries
+      : entries.filter((entry) => !entry.activePresetShareDir);
+    if (targets.length === 0) return;
+    const results = await Promise.allSettled(targets.map((entry) => this.recycleEntryForAuth(entry)));
+    const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (firstRejected) throw firstRejected.reason;
+  }
+
   private async releaseConnectionUse(entry: KimiConnectionEntry): Promise<void> {
     entry.inFlightOps = Math.max(0, entry.inFlightOps - 1);
+    if (entry.pendingAuthRecycle) {
+      this.maybeDrainPendingAuthRecycleOnEntry(entry);
+      return;
+    }
     await this.flushIdleTeardownIfReady(entry);
   }
 
@@ -1166,6 +1232,7 @@ export class KimiV2Provider implements TransportProvider {
     entry.connectingPromise = null;
     entry.fingerprint = null;
     entry.teardownWhenIdle = false;
+    entry.pendingAuthRecycle = false;
     entry.caps = defaultConnectionCapabilities();
     entry.activePresetShareDir = null;
     entry.activePresetWorkDirs.clear();
@@ -1927,6 +1994,7 @@ export class KimiV2Provider implements TransportProvider {
           const skip = (config as { dangerouslySkipPermissions?: unknown }).dangerouslySkipPermissions;
           return typeof skip === 'boolean' ? skip : existing?.dangerouslySkipPermissions;
         })(),
+        hasSuccessfulTurn: Boolean(config.resumeId || existing?.hasSuccessfulTurn),
       };
       this.sessions.set(routeId, state);
 
@@ -2538,7 +2606,9 @@ export class KimiV2Provider implements TransportProvider {
   ): void {
     if (turn.settled) return;
     turn.settled = true;
+    state.hasSuccessfulTurn = true;
     this.clearTurnTimersAndState(state, turn);
+    this.maybeDrainPendingAuthRecycleOnEntry(this.getSessionConnectionEntry(state));
     this.clearActiveTools(state);
     this.retireActiveCompactionsForTurn(state);
     const didCompact = Boolean(turn.compactedInTurn || (turn.isCompact && !turn.sawCompactionEvent && stopReason === 'end_turn'));
@@ -2594,6 +2664,7 @@ export class KimiV2Provider implements TransportProvider {
       message: err.message,
       recoverable,
     });
+    this.maybeDrainPendingAuthRecycleOnEntry(entry ?? this.getSessionConnectionEntry(state));
   }
 
   private clearTurnTimersAndState(state: KimiSessionState, turn: PendingTurn): void {

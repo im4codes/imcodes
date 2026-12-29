@@ -179,6 +179,8 @@ interface DeepseekHarnessSessionState {
   childNativeAgentFence?: NativeAgentFence;
   /** The fence of a child spawn in flight (overlay written, no child yet). */
   pendingChildNativeAgentFence?: NativeAgentFence;
+  /** Deferred child recycle after login when this session was busy. */
+  pendingAuthRecycle?: boolean;
   /** IM.codes memory MCP server mounted into this harness session. */
   memoryMcp?: { command: string; args: readonly string[]; env: Record<string, string> };
 }
@@ -242,6 +244,25 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // same way a broken CLI install behaves for other local-SDK providers.
     this.config = config;
     logger.info({ provider: this.id, binary: resolveDshBinary() }, 'DeepSeek Harness provider connected');
+  }
+
+  async refreshAuthAfterLogin(): Promise<void> {
+    const resets: Array<Promise<void>> = [];
+    for (const state of this.sessions.values()) {
+      if (state.turnActive) {
+        state.pendingAuthRecycle = true;
+        continue;
+      }
+      state.pendingAuthRecycle = false;
+      if (state.child) {
+        resets.push(this.stopChild(state));
+      }
+    }
+    if (resets.length > 0) {
+      const results = await Promise.allSettled(resets);
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (firstRejected) throw firstRejected.reason;
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -1052,13 +1073,21 @@ export class DeepseekHarnessProvider implements TransportProvider {
     this.clearStatus(sessionId, state);
 
     if (reason === DSH_BRIDGE_TURN_REASON.ERROR) {
+      const errMessage = message || 'DeepSeek Harness turn failed';
+      const isAuthCode = Boolean(code && /\b(?:auth|unauthorized|401)\b/i.test(code));
+      const isAuthMessage = /\b(?:401\s+unauthorized|unauthorized|authentication\s+failed|invalid\s+api\s+key|not\s+authenticated|login\s+required)\b/i.test(errMessage);
+      const isAuthFailure = isAuthCode || isAuthMessage;
       this.resetTurn(state);
       this.emitError(sessionId, {
-        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-        message: message || 'DeepSeek Harness turn failed',
-        recoverable: true,
+        code: isAuthFailure ? PROVIDER_ERROR_CODES.AUTH_FAILED : PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        message: errMessage,
+        recoverable: !isAuthFailure,
         ...(code ? { details: { code } } : {}),
       });
+      if (state.pendingAuthRecycle && state.child) {
+        state.pendingAuthRecycle = false;
+        void this.stopChild(state).catch(() => {});
+      }
       return;
     }
     if (reason === DSH_BRIDGE_TURN_REASON.CANCELLED) {
@@ -1069,6 +1098,10 @@ export class DeepseekHarnessProvider implements TransportProvider {
         message: 'Turn cancelled',
         recoverable: true,
       });
+      if (state.pendingAuthRecycle && state.child) {
+        state.pendingAuthRecycle = false;
+        void this.stopChild(state).catch(() => {});
+      }
       return;
     }
 
@@ -1102,6 +1135,10 @@ export class DeepseekHarnessProvider implements TransportProvider {
     };
     this.resetTurn(state);
     for (const cb of this.completeCallbacks) cb(sessionId, completion);
+    if (state.pendingAuthRecycle && state.child) {
+      state.pendingAuthRecycle = false;
+      void this.stopChild(state).catch(() => {});
+    }
   }
 
   /** Drop per-turn accumulators so the next turn cannot inherit them. */

@@ -421,6 +421,7 @@ export class MuseCodeSdkProvider implements TransportProvider {
   };
 
   private config: ProviderConfig | null = null;
+  private pendingAuthRefresh = false;
   private client: MuseClient | null = null;
   private sessionMcpScope: ReturnType<typeof createMuseSessionMcpScope> | null = null;
   private spawned: SpawnedMspConnection | null = null;
@@ -551,7 +552,50 @@ export class MuseCodeSdkProvider implements TransportProvider {
     }
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (!this.config) return;
+    if ([...this.sessions.values()].some((s) => s.inFlight)) {
+      this.pendingAuthRefresh = true;
+      return;
+    }
+    this.pendingAuthRefresh = false;
+    const savedConfig = this.config;
+    const savedSessions = [...this.sessions.entries()].map(([routeId, state]) => ({
+      routeId,
+      museSessionId: state.museSessionId,
+    }));
+    const prevClient = this.client;
+    if (prevClient) {
+      try {
+        await prevClient.close();
+      } catch (err) {
+        logger.debug({ err, provider: this.id }, 'Error closing Muse client during auth refresh');
+      }
+      this.client = null;
+    }
+    this.unregisterUsageReader?.();
+    this.unregisterUsageReader = null;
+    this.spawned = null;
+    this.sessionMcpScope = null;
+    await this.connect(savedConfig);
+    if (!this.client) return;
+    for (const saved of savedSessions) {
+      const state = this.sessions.get(saved.routeId);
+      if (!state || state.inFlight || !saved.museSessionId) continue;
+      try {
+        const resumed = await this.client.resumeSession({
+          sessionId: saved.museSessionId,
+        });
+        state.session = resumed;
+      } catch (err) {
+        logger.warn({ err, provider: this.id, routeId: saved.routeId }, 'Muse session rebind after auth refresh failed');
+        state.session = undefined;
+      }
+    }
+  }
+
   async disconnect(): Promise<void> {
+    this.pendingAuthRefresh = false;
     const activeStates = [...this.sessions.values()];
     for (const state of activeStates) {
       if (state.inFlight) {
@@ -741,19 +785,26 @@ export class MuseCodeSdkProvider implements TransportProvider {
         recoverable: false,
       } satisfies ProviderError;
     }
-    if (!state.session) {
-      throw {
-        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-        message: `Session ${sessionId} has no active Muse session`,
-        recoverable: false,
-      } satisfies ProviderError;
-    }
-
     if (state.inFlight) {
       throw {
         code: PROVIDER_ERROR_CODES.RATE_LIMITED,
         message: `Session ${sessionId} is currently executing a turn`,
         recoverable: true,
+      } satisfies ProviderError;
+    }
+    if (this.pendingAuthRefresh && [...this.sessions.values()].every((s) => !s.inFlight)) {
+      await this.refreshAuthAfterLogin().catch((err) => {
+        logger.debug({ err, provider: this.id }, 'Muse deferred auth refresh failed before send');
+      });
+    }
+    if (!state.session && state.museSessionId && this.client) {
+      state.session = await this.client.resumeSession({ sessionId: state.museSessionId });
+    }
+    if (!state.session) {
+      throw {
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        message: `Session ${sessionId} has no active Muse session`,
+        recoverable: false,
       } satisfies ProviderError;
     }
 
@@ -1060,9 +1111,9 @@ export class MuseCodeSdkProvider implements TransportProvider {
             ? `${rawMessage} (Run \`muse login\` in terminal to authenticate your Meta account)`
             : rawMessage;
           this.emitError(sessionId, {
-            code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            code: isAuthError ? PROVIDER_ERROR_CODES.AUTH_FAILED : PROVIDER_ERROR_CODES.PROVIDER_ERROR,
             message,
-            recoverable: err?.retryable ?? true,
+            recoverable: isAuthError ? false : (err?.retryable ?? true),
           });
           return;
         }

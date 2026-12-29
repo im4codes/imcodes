@@ -2084,7 +2084,10 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
             : (sdkDetails || precedingAssistantText || 'Claude execution failed');
         const details = appendClaudeAuthRecoveryGuidance(rawDetails);
         const connectionClosed = this.isConnectionClosedMidResponseError(details);
-        state.pendingError = this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, details, connectionClosed, msg);
+        const errorCode = isClaudeAuthFailureMessage(rawDetails)
+          ? PROVIDER_ERROR_CODES.AUTH_FAILED
+          : PROVIDER_ERROR_CODES.PROVIDER_ERROR;
+        state.pendingError = this.makeError(errorCode, details, connectionClosed, msg);
         if (connectionClosed) {
           // Claude Code can emit a terminal error result while leaving the SDK
           // Query iterator open forever. Interrupt + close the failed query so
@@ -3534,15 +3537,19 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
   }
 
   private normalizeError(err: unknown): ProviderError {
-    const message = appendClaudeAuthRecoveryGuidance(err instanceof Error ? err.message : String(err));
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = appendClaudeAuthRecoveryGuidance(rawMessage);
     if (/ENOENT|not found|spawn .*claude/i.test(message)) {
       return this.makeError(PROVIDER_ERROR_CODES.PROVIDER_NOT_FOUND, `Claude binary not found: ${message}`, false, err);
     }
     if (/resume|session/i.test(message) && /not found|invalid|unknown/i.test(message)) {
       return this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, message, true, err);
     }
+    const errorCode = isClaudeAuthFailureMessage(rawMessage)
+      ? PROVIDER_ERROR_CODES.AUTH_FAILED
+      : PROVIDER_ERROR_CODES.PROVIDER_ERROR;
     return this.makeError(
-      PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      errorCode,
       message,
       this.isConnectionClosedMidResponseError(message),
       err,

@@ -149,6 +149,7 @@ export class OpenClawProvider implements TransportProvider {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = BACKOFF_INITIAL_MS;
   private intentionalDisconnect = false;
+  private pendingAuthRefresh = false;
 
   /** Tick / heartbeat state. */
   private lastTickAt = 0;
@@ -169,8 +170,28 @@ export class OpenClawProvider implements TransportProvider {
     await this.openSocket();
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (!this.config || this.intentionalDisconnect) return;
+    if (this.runAccumulator.size > 0) {
+      this.pendingAuthRefresh = true;
+      return;
+    }
+    this.pendingAuthRefresh = false;
+    const savedConfig = this.config;
+    this.clearTimers();
+    this.rejectAllPending('OpenClaw auth refresh reconnect');
+    if (this.ws) {
+      this.ws.removeAllListeners();
+      this.ws.close();
+      this.ws = null;
+    }
+    this.connected = false;
+    await this.connect(savedConfig);
+  }
+
   async disconnect(): Promise<void> {
     this.intentionalDisconnect = true;
+    this.pendingAuthRefresh = false;
     this.clearTimers();
     this.rejectAllPending('Provider disconnected');
     if (this.ws) {
@@ -185,7 +206,21 @@ export class OpenClawProvider implements TransportProvider {
     logger.info({ provider: this.id }, 'Disconnected from OpenClaw gateway');
   }
 
+  private maybeDrainPendingAuthRefresh(): void {
+    if (!this.pendingAuthRefresh || this.intentionalDisconnect || this.runAccumulator.size > 0) {
+      return;
+    }
+    void this.refreshAuthAfterLogin().catch((err) => {
+      logger.warn({ provider: this.id, err }, 'OpenClaw deferred auth refresh failed');
+    });
+  }
+
   async send(sessionId: string, payloadOrMessage: string | ProviderContextPayload, _attachments?: TransportAttachment[], extraSystemPrompt?: string): Promise<void> {
+    if (this.pendingAuthRefresh && this.runAccumulator.size === 0) {
+      await this.refreshAuthAfterLogin().catch((err) => {
+        logger.debug({ provider: this.id, err }, 'OpenClaw deferred auth refresh failed before send');
+      });
+    }
     const rawPayload = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
     const ocKey = unsanitizeKey(sessionId);
     const thinking = this.sessionThinking.get(sessionId) ?? 'off';
@@ -437,7 +472,14 @@ export class OpenClawProvider implements TransportProvider {
           try {
             ws.close();
           } catch { /* ignore already closed */ }
-          reject(this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, String(err), false, err));
+          const message = String(err);
+          const isGatewayAuthFailure = /\b(?:401|unauthorized|invalid\s+token|auth(?:entication)?\s+failed|bad\s+token|token\s+expired|forbidden)\b/i.test(message);
+          reject(this.makeError(
+            isGatewayAuthFailure ? PROVIDER_ERROR_CODES.AUTH_FAILED : PROVIDER_ERROR_CODES.CONNECTION_LOST,
+            message,
+            false,
+            err,
+          ));
         }
       };
 
@@ -622,6 +664,7 @@ export class OpenClawProvider implements TransportProvider {
           };
           this.completeCallbacks.forEach((cb) => cb(acc.sessionId, message));
           logger.debug({ provider: this.id, runId, sessionId: acc.sessionId }, 'Agent run complete');
+          this.maybeDrainPendingAuthRefresh();
         }
         return;
       }
@@ -643,6 +686,7 @@ export class OpenClawProvider implements TransportProvider {
           data,
         );
         this.errorCallbacks.forEach((cb) => cb(sessionId, err));
+        this.maybeDrainPendingAuthRefresh();
         return;
       }
     }
