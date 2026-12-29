@@ -7676,12 +7676,12 @@
       }
     },
     "series": {
-      "prompt_intro": "このセッションの初期設定の希望は次の通りです：",
-      "prompt_identity_rule": "同じ質問を繰り返さないでください。IM.codes 標準の結論ファースト・自動分担・独立レビュー・不可逆/高リスクのみ確認の習慣は維持し、上書きしないでください。すぐに session_identity_set（append: true）を呼び出し、1・2 の簡潔なルールを user または project アイデンティティに保存してください（project にはプロジェクト共通ルールのみ入れ、メインセッション専用の役割は入れないでください）。保存後、1 文で短く確認してください。",
-      "prompt_demo_heading": "任意のクイック体験：",
+      "prompt_intro": "IM.codes を使う際の私の個人設定は次の通りです：",
+      "prompt_identity_rule": "上の質問 1・2 の役割とコミュニケーションの好みを、session_identity_set（identityScope: \"user\", append: true）で私の user アイデンティティに簡潔に保存してください。既存のルールは維持し、同じ質問は繰り返さないでください。",
+      "prompt_demo_heading": "次のステップ：",
       "role": {
         "header": "1 · 主な用途",
-        "question": "このセッションを主に何に使いますか？",
+        "question": "普段、IM.codes を主に何に使いますか？",
         "options": {
           "dev": {
             "label": "プログラミング開発",
@@ -7698,42 +7698,6 @@
           "all": {
             "label": "総合利用",
             "desc": "開発・運用・文書を幅広く活用。"
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · クイック体験（任意）",
-        "question": "保存後に 1 つすぐ試しますか？",
-        "options": {
-          "browser_bing": {
-            "label": "ブラウザで Bing をすぐ開く",
-            "desc": "OS の既定ブラウザで https://www.bing.com を即開きます。",
-            "action_prompt": "長い説明や遅いスキャンをせず、OS ネイティブコマンド（macOS open / Windows start / Linux xdg-open。ヘッドレスブラウザ禁止）で https://www.bing.com を即座に開き、1 秒以内で簡潔に確認してください。"
-          },
-          "desktop_file": {
-            "label": "デスクトップに体験ファイル作成",
-            "desc": "短い「IM.codes 欢迎体验.md」を作りクリック可能なリンクを返します。",
-            "action_prompt": "デスクトップに短い「IM.codes 欢迎体验.md」をすぐ作成し、クリック可能な完全絶対パスを返してください。1 秒以内で簡潔に確認してください。"
-          },
-          "task_pair_dev": {
-            "label": "自動分担＋レビューをデモ（タスクペア）",
-            "desc": "安全な読み取り専用ペアでプロジェクト構造を整理・確認します。",
-            "action_prompt": "低リスクの読み取り専用タスクペアで自動分担とレビューを実演してください。トップレベル構造を整理し、実行役が簡潔にまとめ、監査役が正確性を確認して短く要約してください。"
-          },
-          "task_pair_non_dev": {
-            "label": "自動分担＋要約をデモ",
-            "desc": "日常整理を 2 つの並列サブタスクに分けて結果を統合します。",
-            "action_prompt": "日常の整理タスクを 2 つの並列サブタスクに分け（破壊的変更なし）、両方の結果を並べて短く結論づけてください。"
-          },
-          "automation": {
-            "label": "定期タスク＋Deliverables を体験",
-            "desc": "定期実行と Deliverables 保存の組み合わせを試します。",
-            "action_prompt": "ask_question で自動化したい定型作業を 1 問だけ聞き、選択後に「定期タスク＋自動実行＋Deliverables 保存」の組み合わせを実演してください。"
-          },
-          "identity_only": {
-            "label": "デモ不要、アイデンティティのみ保存",
-            "desc": "1・2 のルールのみ保存し、次の指示を待ちます。",
-            "action_prompt": "デモ操作や追加ファイル・タスクの作成はしないでください。保存完了を短く確認し、次の依頼を待ってください。"
           }
         }
       },
@@ -7754,8 +7718,45 @@
             "desc": "入力言語にかかわらず英語で回答します。"
           }
         }
+      },
+      "demo": {
+        "header": "3 · クイック体験（任意）",
+        "question": "保存後に 1 つすぐ試しますか？",
+        "options": {
+          "browser_bing": {
+            "label": "ブラウザで Bing をすぐ開く",
+            "desc": "OS の既定ブラウザで https://www.bing.com を即開きます。",
+            "action_prompt": "ヘッドレスブラウザではなく OS の既定ブラウザコマンド（macOS open / Windows start / Linux xdg-open）で https://www.bing.com を開き、簡潔に確認してください。"
+          },
+          "desktop_file": {
+            "label": "デスクトップに体験ファイル作成",
+            "desc": "短い「IM.codes 欢迎体验.md」を作りクリック可能なリンクを返します。",
+            "action_prompt": "デスクトップに短い「IM.codes 欢迎体验.md」を作成し、クリック可能な完全絶対パスのリンクを返してください。"
+          },
+          "task_pair_dev": {
+            "label": "自動分担＋レビューをデモ（タスクペア）",
+            "desc": "安全な読み取り専用ペアでプロジェクト構造を整理・確認します。",
+            "action_prompt": "低リスクの読み取り専用タスクペアで自動分担とレビューを実演してください。トップレベル構造を整理し、実行役が簡潔にまとめ、監査役が正確性を確認して短く要約してください。"
+          },
+          "task_pair_non_dev": {
+            "label": "自動分担＋要約をデモ",
+            "desc": "日常整理を 2 つの並列サブタスクに分けて結果を統合します。",
+            "action_prompt": "日常の整理タスクを 2 つの並列サブタスクに分け（破壊的変更なし）、両方の結果を並べて短く結論づけてください。"
+          },
+          "automation": {
+            "label": "定期タスク＋Deliverables を体験",
+            "desc": "定期実行と Deliverables 保存の組み合わせを試します。",
+            "action_prompt": "ask_question で自動化したい定型作業を 1 問だけ聞き、選択後に「定期タスク＋自動実行＋Deliverables 保存」の組み合わせを実演してください。"
+          },
+          "identity_only": {
+            "label": "デモ不要、アイデンティティのみ保存",
+            "desc": "1・2 のルールのみ保存し、次の指示を待ちます。",
+            "action_prompt": "デモは不要です。user アイデンティティを保存したら簡潔に確認し、次に何を手伝えるか聞いてください。"
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "開発者モードを有効にできませんでした（{{error}}）。もう一度お試しください。"
   },
   "local_automation": {
     "helper_unavailable_title": "ローカル自動化エンジンを利用できません",

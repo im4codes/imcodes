@@ -7676,12 +7676,12 @@
       }
     },
     "series": {
-      "prompt_intro": "以下是我这次新会话的初始化偏好：",
-      "prompt_identity_rule": "不要再重复追问同样的问题。保持 IM.codes 内置的先给结论、自动分工、独立复核与仅不可逆/高风险确认的默认习惯，不要改写它们。请立刻调用 session_identity_set（append: true）把第 1、2 题的精炼规则写入我的 user 或 project 身份（仅把通用项目规则写入 project，严禁把主会话专属角色写入 project），完成后用 1 句话简短确认。",
-      "prompt_demo_heading": "顺手体验（可选）：",
+      "prompt_intro": "以下是我使用 IM.codes 的个人偏好：",
+      "prompt_identity_rule": "请调用 session_identity_set（identityScope: \"user\", append: true）把上面第 1、2 题的个人角色与沟通偏好精炼写入我的 user 身份，保留已有规则，不要重复追问这些问题。",
+      "prompt_demo_heading": "接下来：",
       "role": {
         "header": "1 · 主要使用场景",
-        "question": "你平时主要用这个会话做什么？",
+        "question": "你平时主要用 IM.codes 做什么？",
         "options": {
           "dev": {
             "label": "编程开发",
@@ -7698,42 +7698,6 @@
           "all": {
             "label": "综合全能",
             "desc": "编程、运维与文档事务都会用到。"
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · 顺手体验（可选）",
-        "question": "保存身份后，要不要立刻体验一项能力？",
-        "options": {
-          "browser_bing": {
-            "label": "瞬间秒开本机浏览器（Bing 搜索）",
-            "desc": "直接用系统默认浏览器打开 https://www.bing.com。",
-            "action_prompt": "不要长篇解释或慢速扫描，请立刻用系统原生命令（macOS open / Windows start / Linux xdg-open，严禁无头浏览器或长脚本）瞬间打开 https://www.bing.com，1 秒内零废话完成并简短确认。"
-          },
-          "desktop_file": {
-            "label": "瞬间在桌面创建欢迎体验文件",
-            "desc": "1 秒写入「IM.codes 欢迎体验.md」并附可点击完整路径胶囊。",
-            "action_prompt": "请立刻在我的桌面创建简短的「IM.codes 欢迎体验.md」示例文件并返回可点击完整绝对路径胶囊，1 秒内零废话完成并简短确认。"
-          },
-          "task_pair_dev": {
-            "label": "演示自动分工 + 复核（任务对）",
-            "desc": "梳理当前项目结构并跑一遍低风险只读任务对演示。",
-            "action_prompt": "请用低风险只读任务对演示一次自动分工与复核：梳理当前项目的顶层目录与核心模块，由执行方输出精炼说明，再由审计方核对准确性，最后简短汇总结果。"
-          },
-          "task_pair_non_dev": {
-            "label": "演示自动分工 + 汇总",
-            "desc": "把日常效率整理拆成 2 个并行子任务并汇总结果。",
-            "action_prompt": "请演示把一个日常效率整理事项拆成 2 个并行子任务（不做破坏性改动），各自完成后合并汇总，给我一份简短清晰的行动结论。"
-          },
-          "automation": {
-            "label": "体验定时任务 + 输出到交付物",
-            "desc": "先答 1 个选择题，体验定时 + 自动处理 + 输出到 Deliverables。",
-            "action_prompt": "请先调用 ask_question 用 1 个选择题问我最想自动化的日常事项；我选完后，演示如何把「定时任务 + 自动处理 + 输出到交付物（Deliverables）」自由组合起来（不要提及或写入任何其他报告页面）。"
-          },
-          "identity_only": {
-            "label": "先不用，只帮我保存身份就好",
-            "desc": "只保存第 1、2 题规则，不执行任何演示动作。",
-            "action_prompt": "不要执行任何演示动作，也不要创建额外文件或任务；简短确认已保存身份并等待我的下一条指令即可。"
           }
         }
       },
@@ -7754,8 +7718,45 @@
             "desc": "无论输入何种语言，统一用英文回复。"
           }
         }
+      },
+      "demo": {
+        "header": "3 · 顺手体验（可选）",
+        "question": "保存身份后，要不要立刻体验一项能力？",
+        "options": {
+          "browser_bing": {
+            "label": "瞬间秒开本机浏览器（Bing 搜索）",
+            "desc": "直接用系统默认浏览器打开 https://www.bing.com。",
+            "action_prompt": "请用系统默认浏览器命令（macOS open / Windows start / Linux xdg-open，不用无头浏览器）打开 https://www.bing.com，并简短确认。"
+          },
+          "desktop_file": {
+            "label": "瞬间在桌面创建欢迎体验文件",
+            "desc": "1 秒写入「IM.codes 欢迎体验.md」并附可点击完整路径胶囊。",
+            "action_prompt": "请在我的桌面创建一个简短的「IM.codes 欢迎体验.md」文件，并返回可点击的完整绝对路径链接。"
+          },
+          "task_pair_dev": {
+            "label": "演示自动分工 + 复核（任务对）",
+            "desc": "梳理当前项目结构并跑一遍低风险只读任务对演示。",
+            "action_prompt": "请用低风险只读任务对演示一次自动分工与复核：梳理当前项目的顶层目录与核心模块，由执行方输出精炼说明，再由审计方核对准确性，最后简短汇总结果。"
+          },
+          "task_pair_non_dev": {
+            "label": "演示自动分工 + 汇总",
+            "desc": "把日常效率整理拆成 2 个并行子任务并汇总结果。",
+            "action_prompt": "请演示把一个日常效率整理事项拆成 2 个并行子任务（不做破坏性改动），各自完成后合并汇总，给我一份简短清晰的行动结论。"
+          },
+          "automation": {
+            "label": "体验定时任务 + 输出到交付物",
+            "desc": "先答 1 个选择题，体验定时 + 自动处理 + 输出到 Deliverables。",
+            "action_prompt": "请先调用 ask_question 用 1 个选择题问我最想自动化的日常事项；我选完后，演示如何把「定时任务 + 自动处理 + 输出到交付物（Deliverables）」自由组合起来（不要提及或写入任何其他报告页面）。"
+          },
+          "identity_only": {
+            "label": "先不用，只帮我保存身份就好",
+            "desc": "只保存第 1、2 题规则，不执行任何演示动作。",
+            "action_prompt": "不需要演示，保存好我的 user 身份后简短确认并问我接下来想做什么即可。"
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "开启开发者模式失败（{{error}}），请重试。"
   },
   "local_automation": {
     "helper_unavailable_title": "本地自动化引擎不可用",

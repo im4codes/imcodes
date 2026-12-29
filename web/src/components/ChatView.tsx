@@ -326,6 +326,7 @@ import {
   readAgentDelegationSupervisionTaskProjection,
 } from '@shared/agent-delegation.js';
 import { mayContainInlineReferenceToken } from '../util/inline-reference-tokens.js';
+import { stripHiddenPromptDirectives } from '@shared/hidden-prompt-directives.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
 import { isTaskPairAggregateId, TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND, TASK_PAIR_TIMELINE_EVENT } from '@shared/task-pair.js';
 import { TaskPairStatusPanelHost } from './TaskPairStatusPanel.js';
@@ -2325,10 +2326,15 @@ function messagePinSourceText(event: TimelineEvent, viewItems: ViewItem[]): stri
       item.type === 'assistant-block'
       && (item.key === event.eventId || item.eventIds?.includes(event.eventId))
     ));
-    if (typeof block?.text === 'string' && block.text.trim()) return block.text;
+    if (typeof block?.text === 'string' && block.text.trim()) {
+      const cleaned = stripHiddenPromptDirectives(block.text);
+      return cleaned.trim() ? cleaned : null;
+    }
   }
   const text = event.payload.text;
-  return typeof text === 'string' && text.trim() ? text : null;
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const cleaned = stripHiddenPromptDirectives(text);
+  return cleaned.trim() ? cleaned : null;
 }
 
 function hashRevStr(hash: number, value: string): number {
@@ -5714,7 +5720,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   //   value === true  → developer view, show tool/file/thinking rows
   //   value === false → simple chat, summarize tools and hide other details
   //   value === null  → unset; defaults OFF with no chooser banner.
-  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
+  const { enabled: nonDeveloperMode, setEnabled: setNonDeveloperMode } = useNonDeveloperMode();
   const showToolCallsPref = usePref<boolean>(PREF_KEY_SHOW_TOOL_CALLS, { parse: parseBooleanish });
   const showToolCalls = showToolCallsPref.value === true;
   const effectiveShowToolCalls = nonDeveloperMode ? false : showToolCalls;
@@ -6699,7 +6705,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const resolvePinnedMessageText = useCallback((pin: MessagePin): string => {
     if (pin.sessionName !== sessionId) return pin.text;
     const sourceEvent = timelineEventsRef.current.find((event) => event.eventId === pin.eventId);
-    return sourceEvent ? (messagePinSourceText(sourceEvent, viewItemsRef.current) ?? pin.text) : pin.text;
+    return sourceEvent
+      ? (messagePinSourceText(sourceEvent, viewItemsRef.current) ?? stripHiddenPromptDirectives(pin.text))
+      : stripHiddenPromptDirectives(pin.text);
   }, [sessionId]);
 
   /**
@@ -9831,6 +9839,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                     nonDeveloperMode={nonDeveloperMode}
                     disabled={starterDisabled}
                     onSelectPrompt={onStarterPrompt!}
+                    onSetNonDeveloperMode={setNonDeveloperMode}
                     onSkip={handleSkipStarter}
                   />
                 )
@@ -10168,6 +10177,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               nonDeveloperMode={nonDeveloperMode}
               disabled={starterDisabled}
               onSelectPrompt={onStarterPrompt!}
+              onSetNonDeveloperMode={setNonDeveloperMode}
               onSkip={handleSkipStarter}
             />
           )}
@@ -13413,6 +13423,8 @@ function UserMessageText({
     } else {
       displayProse = parseTimelineDisplayText(prose);
     }
+  } else {
+    displayProse = parseTimelineDisplayText(prose);
   }
   const quoteSummary = quotes.length > 0 ? extractQuoteSummaryLine(quotes) : '';
   const sharedRichOptions = {

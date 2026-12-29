@@ -41,7 +41,10 @@ export function useNonDeveloperMode() {
   const enabled = pref.value === NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER;
   const setEnabled = useCallback((next: boolean): Promise<void> => {
     return Promise.resolve(
-      pref.save(next ? NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER : NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER),
+      pref.save(
+        next ? NON_DEVELOPER_MODE_PREF_VALUES.NON_DEVELOPER : NON_DEVELOPER_MODE_PREF_VALUES.DEVELOPER,
+        { rollbackOnError: true },
+      ),
     );
   }, [pref]);
   const toggle = useCallback(() => {

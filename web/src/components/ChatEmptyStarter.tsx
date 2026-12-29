@@ -2,6 +2,11 @@
  * ChatEmptyStarter — skippable 3-question onboarding series rendered directly
  * with the existing multi-question AskQuestion timeline card primitives and
  * styles (zero custom CSS).
+ *
+ * Submitting sends a single message whose visible portion shows only the user's
+ * clean natural answers while hidden directives ask the LLM to save Q1+Q2 into
+ * `user` identity via MCP `session_identity_set` (`identityScope: "user"`,
+ * `append: true`). Selecting Q1=`dev` also turns Developer Mode ON.
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
@@ -15,6 +20,7 @@ import {
 import {
   buildStarterSeriesPrompt,
   getChatStarterSeriesQuestions,
+  hasStarterDevScenarioSelected,
 } from './chat-starter-prompts.js';
 
 export interface ChatEmptyStarterProps {
@@ -22,6 +28,7 @@ export interface ChatEmptyStarterProps {
   nonDeveloperMode: boolean;
   disabled?: boolean;
   onSelectPrompt: (prompt: string) => void | boolean | Promise<void | boolean>;
+  onSetNonDeveloperMode?: (enabled: boolean) => void | Promise<void>;
   onSkip?: () => void;
 }
 
@@ -32,21 +39,42 @@ export function ChatEmptyStarter({
   nonDeveloperMode,
   disabled = false,
   onSelectPrompt,
+  onSetNonDeveloperMode,
   onSkip,
 }: ChatEmptyStarterProps) {
   const { t } = useTranslation();
   const rawInstanceId = useId();
   const radioPrefix = `chat-starter-${rawInstanceId.replace(/[^A-Za-z0-9_-]/gu, '')}`;
   const [locked, setLocked] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const inFlightRef = useRef(false);
+  const submitAttemptRef = useRef(0);
   const composingRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const disabledRef = useRef(disabled);
+  const onSelectPromptRef = useRef(onSelectPrompt);
+  const onSetNonDeveloperModeRef = useRef(onSetNonDeveloperMode);
+
+  disabledRef.current = disabled;
+  onSelectPromptRef.current = onSelectPrompt;
+  onSetNonDeveloperModeRef.current = onSetNonDeveloperMode;
+
+  const invalidatePendingSubmit = () => {
+    submitAttemptRef.current += 1;
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    inFlightRef.current = false;
+    if (mountedRef.current) setLocked(false);
+  };
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      submitAttemptRef.current += 1;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -54,12 +82,46 @@ export function ChatEmptyStarter({
     };
   }, []);
 
+  // Anchor the mode used for this starter session once onboarding itself
+  // triggers a switch to Developer Mode. `usePref.save` mutates
+  // `nonDeveloperMode` synchronously before the PUT settles (and stays false
+  // if no confirmed value exists to roll back), so without anchoring,
+  // `resetKey` would flip `non-dev -> dev`, wipe the user's Q1/Q2/Q3 answers
+  // to dev defaults (`technical` + `browser_bing`), and skip retrying the
+  // failed preference write.
+  const pendingDevModeRef = useRef<{
+    sessionId: string | null | undefined;
+    baseNonDeveloperMode: boolean;
+    confirmed: boolean;
+    attemptId: number;
+  } | null>(null);
+  const anchoredDevMode = pendingDevModeRef.current?.sessionId === sessionId
+    ? pendingDevModeRef.current
+    : null;
+  const effectiveNonDeveloperMode = anchoredDevMode
+    ? anchoredDevMode.baseNonDeveloperMode
+    : nonDeveloperMode;
+
   const questionDefs = useMemo(
-    () => getChatStarterSeriesQuestions(nonDeveloperMode),
-    [nonDeveloperMode],
+    () => getChatStarterSeriesQuestions(effectiveNonDeveloperMode),
+    [effectiveNonDeveloperMode],
   );
   const questionKeys = useMemo(() => questionDefs.map((q) => q.id), [questionDefs]);
-  const resetKey = `${sessionId ?? ''}:${nonDeveloperMode ? 'non-dev' : 'dev'}`;
+  const resetKey = `${sessionId ?? ''}:${effectiveNonDeveloperMode ? 'non-dev' : 'dev'}`;
+
+  useEffect(() => {
+    return () => {
+      pendingDevModeRef.current = null;
+      invalidatePendingSubmit();
+      if (mountedRef.current) setSaveError('');
+    };
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (disabled) {
+      invalidatePendingSubmit();
+    }
+  }, [disabled]);
 
   const displayQuestions = useMemo<AskQuestionItem[]>(
     () => questionDefs.map((qDef) => ({
@@ -87,7 +149,14 @@ export function ChatEmptyStarter({
   );
   const isDisabled = disabled || locked;
 
-  const unlockNow = () => {
+  const isAttemptCurrent = (attemptId: number): boolean => (
+    submitAttemptRef.current === attemptId
+    && mountedRef.current
+    && !disabledRef.current
+  );
+
+  const unlockNow = (attemptId?: number) => {
+    if (attemptId !== undefined && submitAttemptRef.current !== attemptId) return;
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -96,17 +165,61 @@ export function ChatEmptyStarter({
     if (mountedRef.current) setLocked(false);
   };
 
-  const scheduleUnlock = () => {
+  const scheduleUnlock = (attemptId: number) => {
+    if (submitAttemptRef.current !== attemptId) return;
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => {
+      if (submitAttemptRef.current !== attemptId) return;
       timerRef.current = null;
       inFlightRef.current = false;
       if (mountedRef.current) setLocked(false);
     }, CLICK_LOCK_MS);
   };
 
+  const dispatchPrompt = (attemptId: number, prompt: string) => {
+    if (!isAttemptCurrent(attemptId) || !prompt.trim()) {
+      unlockNow(attemptId);
+      return;
+    }
+    try {
+      const result = onSelectPromptRef.current(prompt);
+      if (result === false) {
+        unlockNow(attemptId);
+        return;
+      }
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(result).then(
+          (resolved) => {
+            if (!isAttemptCurrent(attemptId)) {
+              unlockNow(attemptId);
+              return;
+            }
+            if (resolved === false) {
+              unlockNow(attemptId);
+            } else {
+              scheduleUnlock(attemptId);
+            }
+          },
+          () => {
+            unlockNow(attemptId);
+          },
+        );
+        return;
+      }
+      scheduleUnlock(attemptId);
+    } catch {
+      unlockNow(attemptId);
+    }
+  };
+
+  const handleSkip = () => {
+    pendingDevModeRef.current = null;
+    invalidatePendingSubmit();
+    onSkip?.();
+  };
+
   const handleSubmit = () => {
-    if (disabled || inFlightRef.current || !hasAnyAnswer) return;
+    if (disabledRef.current || inFlightRef.current || !hasAnyAnswer) return;
     const prompt = buildStarterSeriesPrompt({
       questions: questionDefs,
       selections,
@@ -114,30 +227,77 @@ export function ChatEmptyStarter({
       t,
     });
     if (!prompt.trim()) return;
+
+    const currentAnchor = pendingDevModeRef.current?.sessionId === sessionId
+      ? pendingDevModeRef.current
+      : null;
+    const devModeConfirmed = currentAnchor?.confirmed === true;
+    const shouldEnableDevMode = effectiveNonDeveloperMode
+      && !devModeConfirmed
+      && hasStarterDevScenarioSelected(questionDefs, selections);
+    const attemptId = ++submitAttemptRef.current;
+
     inFlightRef.current = true;
     setLocked(true);
-    try {
-      const result = onSelectPrompt(prompt);
-      if (result === false) {
-        unlockNow();
-        return;
-      }
-      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-        void Promise.resolve(result).then(
-          (resolved) => {
-            if (resolved === false) unlockNow();
-            else scheduleUnlock();
-          },
-          () => {
-            unlockNow();
-          },
-        );
-        return;
-      }
-      scheduleUnlock();
-    } catch {
-      unlockNow();
+    if (saveError) setSaveError('');
+
+    if (!shouldEnableDevMode || !onSetNonDeveloperModeRef.current) {
+      dispatchPrompt(attemptId, prompt);
+      return;
     }
+
+    pendingDevModeRef.current = {
+      sessionId,
+      baseNonDeveloperMode: effectiveNonDeveloperMode,
+      confirmed: false,
+      attemptId,
+    };
+
+    const markDevModeConfirmed = (confirmedAttemptId: number) => {
+      const active = pendingDevModeRef.current;
+      if (active && active.sessionId === sessionId && active.attemptId === confirmedAttemptId) {
+        pendingDevModeRef.current = {
+          ...active,
+          confirmed: true,
+        };
+      }
+    };
+
+    let syncResult: void | Promise<void>;
+    try {
+      syncResult = onSetNonDeveloperModeRef.current(false);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (isAttemptCurrent(attemptId)) {
+        setSaveError(t('chat_starter.dev_mode_save_failed', { error: detail }));
+      }
+      unlockNow(attemptId);
+      return;
+    }
+
+    if (syncResult && typeof (syncResult as PromiseLike<unknown>).then === 'function') {
+      void Promise.resolve(syncResult).then(
+        () => {
+          if (!isAttemptCurrent(attemptId)) {
+            unlockNow(attemptId);
+            return;
+          }
+          markDevModeConfirmed(attemptId);
+          dispatchPrompt(attemptId, prompt);
+        },
+        (err: unknown) => {
+          const detail = err instanceof Error ? err.message : String(err);
+          if (isAttemptCurrent(attemptId)) {
+            setSaveError(t('chat_starter.dev_mode_save_failed', { error: detail }));
+          }
+          unlockNow(attemptId);
+        },
+      );
+      return;
+    }
+
+    markDevModeConfirmed(attemptId);
+    dispatchPrompt(attemptId, prompt);
   };
 
   return (
@@ -228,17 +388,22 @@ export function ChatEmptyStarter({
         })}
       </div>
       {disabled && (
-        <div class="ask-status ask-status-retained" role="status" data-testid="chat-starter-disconnected">
+        <div key="disconnected" class="ask-status ask-status-retained" role="status" data-testid="chat-starter-disconnected">
           {t('chat_starter.disconnected_hint')}
         </div>
       )}
-      <div class="ask-actions ask-question-timeline-actions">
+      {saveError && (
+        <div key="error" class="ask-status ask-status-retained" role="alert" data-testid="chat-starter-error">
+          {saveError}
+        </div>
+      )}
+      <div key="actions" class="ask-actions ask-question-timeline-actions">
         {onSkip && (
           <button
             type="button"
             class="ask-btn-cancel"
             data-testid="chat-starter-skip"
-            onClick={onSkip}
+            onClick={handleSkip}
           >
             {t('chat_starter.skip')}
           </button>

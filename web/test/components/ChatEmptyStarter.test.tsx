@@ -9,6 +9,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/preact';
 import { ChatEmptyStarter } from '../../src/components/ChatEmptyStarter.js';
 import {
   __resetChatStarterSkippedForTests,
+  buildGuidedIdentityPrompt,
   buildStarterSeriesPrompt,
   CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY,
   CHAT_STARTER_SKIP_STORAGE_KEY,
@@ -16,6 +17,11 @@ import {
   isChatStarterSkipped,
   markChatStarterSkipped,
 } from '../../src/components/chat-starter-prompts.js';
+import {
+  HIDDEN_PROMPT_DIRECTIVES_END,
+  HIDDEN_PROMPT_DIRECTIVES_START,
+} from '@shared/hidden-prompt-directives.js';
+import { parseTimelineDisplayText } from '../../src/timeline-display-text.js';
 
 const mockT = (key: string, opts?: Record<string, unknown>) =>
   opts ? `${key}:${JSON.stringify(opts)}` : key;
@@ -246,9 +252,20 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(firstPrompt).toContain('Kubernetes clusters');
     expect(firstPrompt).toContain('chat_starter.series.tone.options.english.label');
     expect(firstPrompt).toContain('Call me Boss; no emojis');
-    expect(firstPrompt).toContain('chat_starter.series.demo.options.desktop_file.action_prompt');
+    expect(firstPrompt).toContain('chat_starter.series.demo.options.desktop_file.label');
     expect(firstPrompt).toContain('add timestamp');
+    expect(firstPrompt).toContain(HIDDEN_PROMPT_DIRECTIVES_START);
     expect(firstPrompt).toContain('chat_starter.series.prompt_identity_rule');
+    expect(firstPrompt).toContain('chat_starter.series.prompt_demo_heading');
+    expect(firstPrompt).toContain('chat_starter.series.demo.options.desktop_file.action_prompt');
+    const visibleFirst = parseTimelineDisplayText(firstPrompt);
+    expect(visibleFirst).toContain('chat_starter.series.prompt_intro');
+    expect(visibleFirst).toContain('chat_starter.series.demo.options.desktop_file.label');
+    expect(visibleFirst).toContain('add timestamp');
+    expect(visibleFirst).not.toContain('prompt_identity_rule');
+    expect(visibleFirst).not.toContain('prompt_demo_heading');
+    expect(visibleFirst).not.toContain('desktop_file.action_prompt');
+    expect(visibleFirst).not.toContain(HIDDEN_PROMPT_DIRECTIVES_START);
 
     act(() => {
       vi.advanceTimersByTime(650);
@@ -272,21 +289,312 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(ndQ2Radios[1]!.checked).toBe(false);
     expect(nonDevItems[2]!.textContent).toContain('task_pair_non_dev.label');
 
-    // Selecting identity_only sends identity-only instruction with no demo action.
+    // Selecting identity_only STILL sends to AI so the LLM saves user identity via MCP session_identity_set.
     fireEvent.click(ndQ3Radios[4]!);
     fireEvent.click(submitBtn);
-    const identityOnlyPrompt = onSelect.mock.calls[1]![0] as string;
-    expect(identityOnlyPrompt).toContain('chat_starter.series.role.options.office.label');
-    expect(identityOnlyPrompt).toContain('chat_starter.series.tone.options.plain.label');
-    expect(identityOnlyPrompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
-    expect(identityOnlyPrompt).not.toContain('browser_bing.action_prompt');
-    expect(identityOnlyPrompt).not.toContain('desktop_file.action_prompt');
+    expect(onSelect).toHaveBeenCalledTimes(2);
+    const secondPrompt = onSelect.mock.calls[1]![0] as string;
+    expect(secondPrompt).toContain('chat_starter.series.prompt_identity_rule');
+    expect(secondPrompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
+    const visibleSecond = parseTimelineDisplayText(secondPrompt);
+    expect(visibleSecond).toContain('chat_starter.series.role.options.office.label');
+    expect(visibleSecond).toContain('chat_starter.series.demo.options.identity_only.label');
+    expect(visibleSecond).not.toContain('prompt_identity_rule');
+    expect(visibleSecond).not.toContain('identity_only.action_prompt');
+    expect(visibleSecond).not.toContain(HIDDEN_PROMPT_DIRECTIVES_START);
 
     // Skip button uses ask-btn-cancel and calls onSkip.
     const skipBtn = getByTestId('chat-starter-skip') as HTMLButtonElement;
     expect(skipBtn.className).toContain('ask-btn-cancel');
     fireEvent.click(skipBtn);
     expect(onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('enables Developer Mode when Q1 selects dev in non-developer mode, handles async failure with retry, and cancels stale callbacks on skip/disconnect/unmount', async () => {
+    const onSelect = vi.fn(() => true);
+    const onSkip = vi.fn();
+    let rejectDevMode!: (err: unknown) => void;
+    const failingSetNonDev = vi.fn(() => new Promise<void>((_resolve, reject) => {
+      rejectDevMode = reject;
+    }));
+
+    const { getByTestId, queryByTestId, rerender, unmount } = render(
+      <ChatEmptyStarter
+        sessionId="srv-dev:deck_demo_brain"
+        nonDeveloperMode={true}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={failingSetNonDev}
+        onSkip={onSkip}
+      />,
+    );
+
+    const q1Radios = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
+    // Default office does NOT call setNonDeveloperMode(false).
+    fireEvent.click(submitBtn);
+    expect(failingSetNonDev).not.toHaveBeenCalled();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(650);
+    });
+
+    // Selecting Q1=dev triggers onSetNonDeveloperMode(false); rejection shows alert and unlocks for retry without dispatching prompt.
+    fireEvent.click(q1Radios[0]!);
+    fireEvent.click(submitBtn);
+    expect(failingSetNonDev).toHaveBeenCalledWith(false);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      rejectDevMode(new Error('pref write 500'));
+    });
+    expect(getByTestId('chat-starter-error').textContent).toContain('dev_mode_save_failed');
+    expect(getByTestId('chat-starter-error').textContent).toContain('pref write 500');
+    expect(submitBtn.disabled).toBe(false);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // Retry while pending -> Skip cancels stale callback.
+    let resolveSkipped!: () => void;
+    const pendingSetNonDev1 = vi.fn(() => new Promise<void>((resolve) => { resolveSkipped = resolve; }));
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-dev:deck_demo_brain"
+        nonDeveloperMode={true}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={pendingSetNonDev1}
+        onSkip={onSkip}
+      />,
+    );
+    fireEvent.click(q1Radios[0]!);
+    fireEvent.click(submitBtn);
+    expect(pendingSetNonDev1).toHaveBeenCalledTimes(1);
+    fireEvent.click(getByTestId('chat-starter-skip'));
+    expect(onSkip).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveSkipped();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // Pending -> disconnect cancels stale callback even after reconnect.
+    let resolveDisconnected!: () => void;
+    const pendingSetNonDev2 = vi.fn(() => new Promise<void>((resolve) => { resolveDisconnected = resolve; }));
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-dev:deck_demo_brain"
+        nonDeveloperMode={true}
+        disabled={false}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={pendingSetNonDev2}
+        onSkip={onSkip}
+      />,
+    );
+    fireEvent.click(q1Radios[0]!);
+    fireEvent.click(submitBtn);
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-dev:deck_demo_brain"
+        nonDeveloperMode={true}
+        disabled={true}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={pendingSetNonDev2}
+        onSkip={onSkip}
+      />,
+    );
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-dev:deck_demo_brain"
+        nonDeveloperMode={true}
+        disabled={false}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={pendingSetNonDev2}
+        onSkip={onSkip}
+      />,
+    );
+    await act(async () => {
+      resolveDisconnected();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // Pending -> unmount cancels stale callback.
+    let resolveUnmounted!: () => void;
+    const pendingSetNonDev3 = vi.fn(() => new Promise<void>((resolve) => { resolveUnmounted = resolve; }));
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-dev:deck_demo_brain"
+        nonDeveloperMode={true}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={pendingSetNonDev3}
+        onSkip={onSkip}
+      />,
+    );
+    fireEvent.click(q1Radios[0]!);
+    fireEvent.click(submitBtn);
+    unmount();
+    await act(async () => {
+      resolveUnmounted();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    // Success path calls onSetNonDeveloperMode(false) and dispatches prompt.
+    let resolveOk!: () => void;
+    const okSetNonDev = vi.fn(() => new Promise<void>((resolve) => { resolveOk = resolve; }));
+    const view2 = render(
+      <ChatEmptyStarter
+        sessionId="srv-dev-ok:deck_demo_brain"
+        nonDeveloperMode={true}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={okSetNonDev}
+      />,
+    );
+    const q1RadiosOk = Array.from(view2.container.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    fireEvent.click(q1RadiosOk[0]!);
+    fireEvent.click(view2.getByTestId('chat-starter-submit'));
+    expect(okSetNonDev).toHaveBeenCalledWith(false);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveOk();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves Q1/Q2/Q3 answers and retries dev-mode save across synchronous optimistic nonDeveloperMode true -> false re-render', async () => {
+    const onSelect = vi.fn(() => true);
+    let rejectAttempt1!: (err: unknown) => void;
+    let resolveAttempt2!: () => void;
+    let callCount = 0;
+    const setNonDevMock = vi.fn(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectAttempt1 = reject;
+        });
+      }
+      return new Promise<void>((resolve) => {
+        resolveAttempt2 = resolve;
+      });
+    });
+
+    const { getByTestId, rerender } = render(
+      <ChatEmptyStarter
+        sessionId="srv-opt:deck_demo_brain"
+        nonDeveloperMode={true}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={setNonDevMock}
+      />,
+    );
+
+    const q1Radios = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    const q2Radios = Array.from(document.querySelectorAll('[data-starter-question="tone"] input[type="radio"]')) as HTMLInputElement[];
+    const q3Radios = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
+    const toneInput = getByTestId('chat-starter-input-tone') as HTMLInputElement;
+
+    // Choose dev + plain + custom name + identity_only.
+    fireEvent.click(q1Radios[0]!); // dev
+    fireEvent.click(q2Radios[0]!); // plain
+    fireEvent.input(toneInput, { target: { value: 'Call me Alice' } });
+    fireEvent.click(q3Radios[4]!); // identity_only
+
+    // Submit 1 -> simulate real usePref optimistic mutate flipping nonDeveloperMode true -> false immediately.
+    fireEvent.click(getByTestId('chat-starter-submit'));
+    expect(setNonDevMock).toHaveBeenCalledTimes(1);
+    expect(setNonDevMock).toHaveBeenCalledWith(false);
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-opt:deck_demo_brain"
+        nonDeveloperMode={false}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={setNonDevMock}
+      />,
+    );
+
+    // Reject attempt 1 while prop stays optimistically false (no confirmed rollback value case).
+    await act(async () => {
+      rejectAttempt1(new Error('pref write 500'));
+    });
+    expect(getByTestId('chat-starter-error').textContent).toContain('dev_mode_save_failed');
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // User's original answers must still be intact (not wiped to technical + browser_bing).
+    const afterQ1 = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    const afterQ2 = Array.from(document.querySelectorAll('[data-starter-question="tone"] input[type="radio"]')) as HTMLInputElement[];
+    const afterQ3 = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
+    expect(afterQ1[0]!.checked).toBe(true);
+    expect(afterQ2[0]!.checked).toBe(true);
+    expect(afterQ3[4]!.checked).toBe(true);
+    expect((getByTestId('chat-starter-input-tone') as HTMLInputElement).value).toBe('Call me Alice');
+
+    // Retry submit while prop is still optimistically false -> MUST retry onSetNonDeveloperMode(false) and send 0 prompts before success.
+    fireEvent.click(getByTestId('chat-starter-submit'));
+    expect(setNonDevMock).toHaveBeenCalledTimes(2);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // Resolve retry -> sends exactly 1 message with original dev + plain + custom name + identity_only (NO browser_bing).
+    await act(async () => {
+      resolveAttempt2();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    const sentPrompt = onSelect.mock.calls[0]![0] as string;
+    expect(sentPrompt).toContain('chat_starter.series.role.options.dev.label');
+    expect(sentPrompt).toContain('chat_starter.series.tone.options.plain.label');
+    expect(sentPrompt).toContain('Call me Alice');
+    expect(sentPrompt).toContain('chat_starter.series.demo.options.identity_only.label');
+    expect(sentPrompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
+    expect(sentPrompt).not.toContain('browser_bing');
+    expect(sentPrompt).not.toContain('technical');
+    expect(parseTimelineDisplayText(sentPrompt)).not.toContain('prompt_identity_rule');
+
+    // Switching sessionId clears the anchor and resets to fresh real nonDeveloperMode.
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-opt:deck_other_brain"
+        nonDeveloperMode={false}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={setNonDevMock}
+      />,
+    );
+    const otherQ2 = Array.from(document.querySelectorAll('[data-starter-question="tone"] input[type="radio"]')) as HTMLInputElement[];
+    expect(otherQ2[1]!.checked).toBe(true); // dev default technical
+  });
+
+  it('does not redundantly re-save dev mode when onSelectPrompt returns false after dev-mode save already succeeded', async () => {
+    const onSelect = vi.fn()
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    let resolveDev!: () => void;
+    const setNonDevMock = vi.fn(() => new Promise<void>((resolve) => { resolveDev = resolve; }));
+
+    const { getByTestId, rerender } = render(
+      <ChatEmptyStarter
+        sessionId="srv-send-retry:deck_demo_brain"
+        nonDeveloperMode={true}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={setNonDevMock}
+      />,
+    );
+
+    const q1Radios = Array.from(document.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    const q3Radios = Array.from(document.querySelectorAll('[data-starter-question="demo"] input[type="radio"]')) as HTMLInputElement[];
+    fireEvent.click(q1Radios[0]!); // dev
+    fireEvent.click(q3Radios[4]!); // identity_only
+    fireEvent.click(getByTestId('chat-starter-submit'));
+    rerender(
+      <ChatEmptyStarter
+        sessionId="srv-send-retry:deck_demo_brain"
+        nonDeveloperMode={false}
+        onSelectPrompt={onSelect}
+        onSetNonDeveloperMode={setNonDevMock}
+      />,
+    );
+    await act(async () => { resolveDev(); });
+    expect(setNonDevMock).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    // Answers remain intact and retrying the failed send does NOT re-call onSetNonDeveloperMode.
+    fireEvent.click(getByTestId('chat-starter-submit'));
+    expect(setNonDevMock).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledTimes(2);
+    expect(onSelect.mock.calls[1]![0]).toContain('identity_only.action_prompt');
+    expect(onSelect.mock.calls[1]![0]).not.toContain('browser_bing');
   });
 
   it('isolates radio group names across multiple resident empty ChatEmptyStarter instances and guards IME/button Enter', () => {
@@ -430,17 +738,62 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(isChatStarterSkipped(keyRelay)).toBe(false);
   });
 
-  it('includes Q2-only custom text in buildStarterSeriesPrompt even when all radio selections are empty', () => {
+  it('includes hidden identity_rule for identity_only when Q1/Q2 answered and omits it when Q1/Q2 are empty', () => {
     const questions = getChatStarterSeriesQuestions(false);
-    const prompt = buildStarterSeriesPrompt({
+    const identityOnly = buildStarterSeriesPrompt({
       questions,
-      selections: [new Set(), new Set(), new Set()],
+      selections: [new Set([0]), new Set([1]), new Set([4])],
       texts: ['', 'Call me Alice; avoid emojis', ''],
       t: mockT,
     });
-    expect(prompt).toContain('chat_starter.series.tone.header: Call me Alice; avoid emojis');
-    expect(prompt).toContain('chat_starter.series.prompt_identity_rule');
-    expect(prompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
+    expect(identityOnly).toContain('chat_starter.series.prompt_identity_rule');
+    expect(identityOnly).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
+    const identityOnlyVisible = parseTimelineDisplayText(identityOnly);
+    expect(identityOnlyVisible).toContain('chat_starter.series.prompt_intro');
+    expect(identityOnlyVisible).toContain('Call me Alice; avoid emojis');
+    expect(identityOnlyVisible).not.toContain('prompt_identity_rule');
+    expect(identityOnlyVisible).not.toContain('identity_only.action_prompt');
+
+    const customQ3Only = buildStarterSeriesPrompt({
+      questions,
+      selections: [new Set(), new Set(), new Set()],
+      texts: ['', '', 'Show me a quick shortcut'],
+      t: mockT,
+    });
+    expect(customQ3Only).toContain('Show me a quick shortcut');
+    expect(customQ3Only).not.toContain('prompt_identity_rule');
+
+    const demoOnlyNoIdentity = buildStarterSeriesPrompt({
+      questions,
+      selections: [new Set(), new Set(), new Set([0])],
+      texts: ['', '', ''],
+      t: mockT,
+    });
+    expect(demoOnlyNoIdentity).not.toContain('prompt_identity_rule');
+    expect(demoOnlyNoIdentity).toContain('chat_starter.series.demo.options.browser_bing.action_prompt');
+  });
+
+  it('wraps buildGuidedIdentityPrompt directives and hides internal instructions even when custom Q3 text has an unclosed backtick', () => {
+    const questions = getChatStarterSeriesQuestions(false);
+    const starterPrompt = buildStarterSeriesPrompt({
+      questions,
+      selections: [new Set([0]), new Set([1]), new Set([0])],
+      texts: ['', '', 'repo uses `foo'],
+      t: mockT,
+    });
+    expect(starterPrompt).toContain('chat_starter.series.prompt_identity_rule');
+    expect(starterPrompt).toContain('chat_starter.series.demo.options.browser_bing.action_prompt');
+    const starterVisible = parseTimelineDisplayText(starterPrompt);
+    expect(starterVisible).toContain('repo uses `foo');
+    expect(starterVisible).not.toContain(HIDDEN_PROMPT_DIRECTIVES_START);
+    expect(starterVisible).not.toContain('prompt_identity_rule');
+    expect(starterVisible).not.toContain('browser_bing.action_prompt');
+
+    const guidedPrompt = buildGuidedIdentityPrompt(mockT);
+    expect(guidedPrompt).toContain('chat_starter.identity_guided_button');
+    expect(guidedPrompt).toContain(HIDDEN_PROMPT_DIRECTIVES_START);
+    expect(guidedPrompt).toContain(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY);
+    expect(parseTimelineDisplayText(guidedPrompt)).toBe('chat_starter.identity_guided_button');
   });
 
   it('gates SessionPane starter sending across disconnected, HTTP error, immediate unlock on sync throw, relay origin, read-only, and shell sessions', () => {
@@ -889,6 +1242,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       'skip',
       'submit',
       'identity_guided_button',
+      'dev_mode_save_failed',
       'cards.identity.prompt',
       'series.prompt_intro',
       'series.prompt_identity_rule',
@@ -934,9 +1288,48 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
 
       const demoOpts = json.chat_starter!.series.demo.options;
       expect(demoOpts.browser_bing.action_prompt).toContain('https://www.bing.com');
+      expect(demoOpts.browser_bing.action_prompt).toContain('xdg-open');
       expect(demoOpts.desktop_file.action_prompt).toContain('IM.codes 欢迎体验.md');
       expect(demoOpts.automation.action_prompt).toContain('Deliverables');
-      expect(json.chat_starter!.series.prompt_identity_rule).toContain('session_identity_set');
+      expect(demoOpts.identity_only.action_prompt).toBeTruthy();
+
+      const identityRule = String(json.chat_starter!.series.prompt_identity_rule ?? '');
+      expect(identityRule, `${locale} prompt_identity_rule must call session_identity_set`).toContain('session_identity_set');
+      expect(identityRule, `${locale} prompt_identity_rule must specify identityScope: "user"`).toContain('identityScope: "user"');
+      expect(identityRule, `${locale} prompt_identity_rule must specify append: true`).toContain('append: true');
+      expect(/\bsession\b|\bproject\b|工作階段|会话|專案|项目/i.test(identityRule.replace(/session_identity_set/g, '')), `${locale} prompt_identity_rule must target user only`).toBe(false);
+
+      const promptIntro = String(json.chat_starter!.series.prompt_intro ?? '');
+      const roleQuestion = String(json.chat_starter!.series.role.question ?? '');
+      expect(/this session|这次新会话|這個工作階段|esta sesión|эту сессию|このセッション|이 세션/i.test(`${promptIntro} ${roleQuestion}`), `${locale} Q1/intro must refer to personal IM.codes use, not this session`).toBe(false);
+
+      expect(json.chat_starter!.dev_mode_save_failed).toContain('{{error}}');
+      expect(json.chat_starter!.profile_heading).toBeUndefined();
+      expect(json.chat_starter!.saved_identity_notice).toBeUndefined();
+      expect(json.chat_starter!.saved_identity_dev_notice).toBeUndefined();
+      expect(json.chat_starter!.identity_save_failed).toBeUndefined();
+
+      // Real-locale leak check: parsed visible prompt must never expose directives.
+      const realT = (key: string) => {
+        const parts = key.split('.');
+        let cur: unknown = json;
+        for (const p of parts) {
+          cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[p] : undefined;
+        }
+        return typeof cur === 'string' ? cur : key;
+      };
+      const realFull = buildStarterSeriesPrompt({
+        questions: getChatStarterSeriesQuestions(false),
+        selections: [new Set([0]), new Set([1]), new Set([0])],
+        texts: ['', '', ''],
+        t: realT,
+      });
+      const realVisible = parseTimelineDisplayText(realFull);
+      expect(realFull, `${locale} raw prompt`).toContain('session_identity_set');
+      expect(realFull, `${locale} raw prompt`).toContain('xdg-open');
+      for (const leaked of ['session_identity_set', 'HIDDEN_DIRECTIVES', 'xdg-open', 'append: true', 'identityScope']) {
+        expect(realVisible, `${locale} leaked ${leaked}`).not.toContain(leaked);
+      }
     }
   });
 });

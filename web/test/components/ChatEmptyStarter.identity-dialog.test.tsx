@@ -14,9 +14,15 @@ import {
 import { DAEMON_USER_NOTICE_CODE, attachDaemonUserNotice, formatDaemonUserNoticeEnglish } from '@shared/daemon-user-notices.js';
 import {
   __resetChatStarterSkippedForTests,
+  buildStarterSeriesPrompt,
   CHAT_STARTER_SKIP_STORAGE_KEY,
+  getChatStarterSeriesQuestions,
   isViewItemsEligibleForChatStarter,
 } from '../../src/components/chat-starter-prompts.js';
+import {
+  HIDDEN_PROMPT_DIRECTIVES_START,
+  wrapHiddenPromptDirectives,
+} from '@shared/hidden-prompt-directives.js';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
@@ -60,6 +66,7 @@ vi.mock('../../src/session-identity-direct.js', () => ({
 import { SessionIdentityTabs } from '../../src/components/SessionIdentityTabs.js';
 import { SessionSettingsDialog } from '../../src/components/SessionSettingsDialog.js';
 import { __buildViewItemsForTests, ChatView } from '../../src/components/ChatView.js';
+import { MessagePinsBar } from '../../src/components/MessagePinsBar.js';
 
 function makeEvent(id: string): TimelineEvent {
   return {
@@ -809,5 +816,139 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
     fireEvent.click(getByTestId('chat-starter-skip'));
     expect(queryByTestId('chat-empty-starter')).toBeNull();
     expect(container.querySelector('[data-event-id="wn-live"]')).toBeTruthy();
+  });
+
+  it('renders SessionIdentityTabs and guided setup in SessionSettingsDialog for BOTH non-developer and developer modes', async () => {
+    const onGuided = vi.fn();
+    nonDevMode.enabled = true;
+    const { getByTestId, rerender } = render(
+      <SessionSettingsDialog
+        surface="session"
+        serverId="srv_1"
+        sessionName="deck_demo_brain"
+        label="Demo"
+        description=""
+        cwd="/repo"
+        type="claude-code-sdk"
+        parentSession={null}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onGuidedIdentitySetup={onGuided}
+      />,
+    );
+    await waitFor(() => {
+      expect(getByTestId('identity-guided-setup-btn')).toBeTruthy();
+    });
+
+    nonDevMode.enabled = false;
+    rerender(
+      <SessionSettingsDialog
+        surface="session"
+        serverId="srv_1"
+        sessionName="deck_demo_brain"
+        label="Demo"
+        description=""
+        cwd="/repo"
+        type="claude-code-sdk"
+        parentSession={null}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onGuidedIdentitySetup={onGuided}
+      />,
+    );
+    await waitFor(() => {
+      expect(getByTestId('identity-guided-setup-btn')).toBeTruthy();
+    });
+  });
+
+  it('hides starter internal directives in rendered ChatView user bubble while keeping full rawUserText on resend retry', () => {
+    const t = (key: string) => key;
+    const fullPrompt = buildStarterSeriesPrompt({
+      questions: getChatStarterSeriesQuestions(false),
+      selections: [new Set([0]), new Set([1]), new Set([0])],
+      texts: ['', '', 'notes with `unclosed backtick'],
+      t,
+    });
+    const onResendFailed = vi.fn();
+    const { container } = render(
+      <ChatView
+        events={[{
+          eventId: 'starter-msg-1',
+          sessionId: 'deck_demo_brain',
+          ts: 1000,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: {
+            text: fullPrompt,
+            origin: 'user',
+            failed: true,
+            commandId: 'cmd-starter-1',
+          },
+        } as unknown as TimelineEvent]}
+        loading={false}
+        sessionId="deck_demo_brain"
+        onResendFailed={onResendFailed}
+      />,
+    );
+
+    const bubble = container.querySelector('[data-event-id="starter-msg-1"]');
+    expect(bubble).toBeTruthy();
+    expect(bubble!.textContent).toContain('chat_starter.series.prompt_intro');
+    expect(bubble!.textContent).toContain('chat_starter.series.demo.options.browser_bing.label');
+    expect(bubble!.textContent).toContain('notes with `unclosed backtick');
+    expect(bubble!.textContent).not.toContain(HIDDEN_PROMPT_DIRECTIVES_START);
+    expect(bubble!.textContent).not.toContain('prompt_identity_rule');
+    expect(bubble!.textContent).not.toContain('prompt_demo_heading');
+    expect(bubble!.textContent).not.toContain('browser_bing.action_prompt');
+
+    const retryBtn = bubble!.querySelector('button.chat-user-retry-btn') as HTMLButtonElement | null;
+    expect(retryBtn).toBeTruthy();
+    fireEvent.click(retryBtn!);
+    expect(onResendFailed).toHaveBeenCalledWith('cmd-starter-1', fullPrompt);
+  });
+
+  it('strips hidden directives from legacy MessagePinsBar pin.text in row display, search, and preview', () => {
+    const rawLegacyPin = wrapHiddenPromptDirectives('Visible pin text', 'SECRET_HIDDEN_PIN_RULE');
+    const { getByTestId, getByPlaceholderText, container } = render(
+      <MessagePinsBar
+        pins={[{
+          id: 'pin-1',
+          serverId: 'srv_1',
+          sessionName: 'deck_demo_brain',
+          eventId: 'ev-1',
+          eventTs: 1000,
+          eventType: 'user.message',
+          text: rawLegacyPin,
+          createdAt: 1000,
+        }]}
+        currentSessionName="deck_demo_brain"
+        loading={false}
+        mutating={false}
+        error={null}
+        locateError={null}
+        onLocate={vi.fn()}
+        onUnpin={vi.fn()}
+        onDismissError={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(getByTestId('message-pins-trigger'));
+    expect(container.textContent).toContain('Visible pin text');
+    expect(container.textContent).not.toContain('SECRET_HIDDEN_PIN_RULE');
+    expect(container.textContent).not.toContain(HIDDEN_PROMPT_DIRECTIVES_START);
+
+    // Searching by hidden directive text must NOT match.
+    const search = getByPlaceholderText('messagePins.searchPlaceholder');
+    fireEvent.input(search, { target: { value: 'SECRET_HIDDEN_PIN_RULE' } });
+    expect(container.textContent).toContain('messagePins.noMatches');
+
+    fireEvent.input(search, { target: { value: 'Visible pin' } });
+    const openBtn = container.querySelector('.message-pin-open') as HTMLButtonElement;
+    fireEvent.click(openBtn);
+    expect(document.body.textContent).toContain('Visible pin text');
+    expect(document.body.textContent).not.toContain('SECRET_HIDDEN_PIN_RULE');
   });
 });

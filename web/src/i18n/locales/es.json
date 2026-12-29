@@ -7676,12 +7676,12 @@
       }
     },
     "series": {
-      "prompt_intro": "Estas son mis preferencias iniciales para esta sesión:",
-      "prompt_identity_rule": "No vuelvas a hacer estas preguntas. Mantén los valores integrados de IM.codes (conclusión primero, división automática, revisión independiente y confirmar solo acciones irreversibles o de alto riesgo); no los sobrescribas. Llama de inmediato a session_identity_set (append: true) para guardar las reglas concisas de las preguntas 1 y 2 en mi identidad user o project (guarda en project solo reglas generales del proyecto, nunca roles exclusivos de la sesión principal) y confirma en 1 frase breve.",
-      "prompt_demo_heading": "Primera demostración opcional:",
+      "prompt_intro": "Estas son mis preferencias personales al usar IM.codes:",
+      "prompt_identity_rule": "Guarda un resumen breve de mi rol y preferencias de comunicación (preguntas 1 y 2) en mi identidad user llamando a session_identity_set con identityScope: \"user\" y append: true, conservando mis reglas actuales y sin volver a hacer estas preguntas.",
+      "prompt_demo_heading": "Siguiente paso:",
       "role": {
         "header": "1 · Escenario principal",
-        "question": "¿Para qué usarás principalmente esta sesión?",
+        "question": "¿Para qué sueles usar principalmente IM.codes?",
         "options": {
           "dev": {
             "label": "Programación e ingeniería",
@@ -7698,42 +7698,6 @@
           "all": {
             "label": "Uso mixto general",
             "desc": "Un poco de todo entre código, equipos y documentos."
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · Prueba rápida (opcional)",
-        "question": "¿Quieres probar una función justo después de guardar?",
-        "options": {
-          "browser_bing": {
-            "label": "Abrir Bing en el navegador local",
-            "desc": "Abre https://www.bing.com al instante con el navegador del sistema.",
-            "action_prompt": "Abre de inmediato https://www.bing.com con el comando nativo del sistema (macOS open / Windows start / Linux xdg-open; nunca un navegador headless lento ni scripts largos). Hazlo en menos de 1 segundo sin rodeos y confirma brevemente."
-          },
-          "desktop_file": {
-            "label": "Crear archivo de bienvenida en Escritorio",
-            "desc": "Crea un breve \"IM.codes 欢迎体验.md\" y devuelve su enlace clicable.",
-            "action_prompt": "Crea de inmediato un breve archivo \"IM.codes 欢迎体验.md\" en mi Escritorio y devuelve una cápsula clicable con la ruta absoluta completa. Hazlo en menos de 1 segundo y confirma brevemente."
-          },
-          "task_pair_dev": {
-            "label": "Demostrar división + revisión (par)",
-            "desc": "Mapea la estructura del proyecto con una demo de solo lectura.",
-            "action_prompt": "Demuestra división y revisión automática con un par de tareas de solo lectura de bajo riesgo: mapea la estructura superior del proyecto, redacta un resumen breve, revísalo y sintetiza el resultado."
-          },
-          "task_pair_non_dev": {
-            "label": "Demostrar división + resumen",
-            "desc": "Divide una tarea diaria en 2 subtareas paralelas y une el resultado.",
-            "action_prompt": "Demuestra dividir una tarea diaria de organización en 2 subtareas paralelas (sin cambios destructivos), resume ambos resultados lado a lado y dame una conclusión práctica breve."
-          },
-          "automation": {
-            "label": "Probar horarios y Deliverables",
-            "desc": "Configura una tarea programada que guarde directo en Deliverables.",
-            "action_prompt": "Llama a ask_question con 1 pregunta breve preguntando qué tarea rutinaria quiero automatizar. Al elegir, demuestra cómo combinar tarea programada + ejecución automática + guardado en Deliverables."
-          },
-          "identity_only": {
-            "label": "Omitir demo, solo guardar identidad",
-            "desc": "Guarda solo las preguntas 1 y 2 sin ejecutar demostraciones.",
-            "action_prompt": "No ejecutes ninguna demostración ni crees archivos o tareas extra. Confirma brevemente mi identidad guardada y espera mi siguiente mensaje."
           }
         }
       },
@@ -7754,8 +7718,45 @@
             "desc": "Responder siempre en inglés sin importar el idioma de entrada."
           }
         }
+      },
+      "demo": {
+        "header": "3 · Prueba rápida (opcional)",
+        "question": "¿Quieres probar una función justo después de guardar?",
+        "options": {
+          "browser_bing": {
+            "label": "Abrir Bing en el navegador local",
+            "desc": "Abre https://www.bing.com al instante con el navegador del sistema.",
+            "action_prompt": "Abre https://www.bing.com con el comando nativo del navegador del sistema (macOS open / Windows start / Linux xdg-open) en lugar de un navegador headless, y confirma brevemente."
+          },
+          "desktop_file": {
+            "label": "Crear archivo de bienvenida en Escritorio",
+            "desc": "Crea un breve \"IM.codes 欢迎体验.md\" y devuelve su enlace clicable.",
+            "action_prompt": "Crea un breve archivo \"IM.codes 欢迎体验.md\" en mi Escritorio y comparte un enlace clicable con la ruta absoluta completa."
+          },
+          "task_pair_dev": {
+            "label": "Demostrar división + revisión (par)",
+            "desc": "Mapea la estructura del proyecto con una demo de solo lectura.",
+            "action_prompt": "Demuestra división y revisión automática con un par de tareas de solo lectura de bajo riesgo: mapea la estructura superior del proyecto, redacta un resumen breve, revísalo y sintetiza el resultado."
+          },
+          "task_pair_non_dev": {
+            "label": "Demostrar división + resumen",
+            "desc": "Divide una tarea diaria en 2 subtareas paralelas y une el resultado.",
+            "action_prompt": "Demuestra dividir una tarea diaria de organización en 2 subtareas paralelas (sin cambios destructivos), resume ambos resultados lado a lado y dame una conclusión práctica breve."
+          },
+          "automation": {
+            "label": "Probar horarios y Deliverables",
+            "desc": "Configura una tarea programada que guarde directo en Deliverables.",
+            "action_prompt": "Llama a ask_question con 1 pregunta breve preguntando qué tarea rutinaria quiero automatizar. Al elegir, demuestra cómo combinar tarea programada + ejecución automática + guardado en Deliverables."
+          },
+          "identity_only": {
+            "label": "Omitir demo, solo guardar identidad",
+            "desc": "Guarda solo las preguntas 1 y 2 sin ejecutar demostraciones.",
+            "action_prompt": "No hace falta demostración: tras guardar mi identidad user, confirma brevemente y pregunta en qué puedes ayudar."
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "No se pudo activar el modo desarrollador ({{error}}). Inténtalo de nuevo."
   },
   "local_automation": {
     "helper_unavailable_title": "Motor de automatización local no disponible",

@@ -7676,12 +7676,12 @@
       }
     },
     "series": {
-      "prompt_intro": "Here are my onboarding preferences for this session:",
-      "prompt_identity_rule": "Do not re-ask these questions. Keep IM.codes built-in defaults (conclusion first, auto-splitting, independent review, confirm only irreversible/high-risk actions) intact — do not override them. Immediately call session_identity_set (append: true) to save the concise rules from Q1 and Q2 into my user or project identity (keep only general project rules in project identity — never put main-session-only roles in project identity), then confirm in 1 short sentence.",
-      "prompt_demo_heading": "Optional first demo:",
+      "prompt_intro": "Here are my personal preferences for using IM.codes:",
+      "prompt_identity_rule": "Please save a brief summary of my role and communication preferences (Q1 and Q2 above) to my user identity using session_identity_set with identityScope: \"user\" and append: true, preserving any existing user rules and without re-asking these questions.",
+      "prompt_demo_heading": "Next step:",
       "role": {
         "header": "1 · Main scenario",
-        "question": "What will you mostly use this session for?",
+        "question": "What do you mainly use IM.codes for?",
         "options": {
           "dev": {
             "label": "Coding & engineering",
@@ -7698,42 +7698,6 @@
           "all": {
             "label": "General mix",
             "desc": "A bit of everything across work and devices."
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · Quick try (optional)",
-        "question": "Want to try one capability right after saving?",
-        "options": {
-          "browser_bing": {
-            "label": "Open Bing in local browser",
-            "desc": "Launch https://www.bing.com instantly with your OS default browser.",
-            "action_prompt": "Immediately open https://www.bing.com using the native OS open command (macOS open / Windows start / Linux xdg-open — never a slow headless browser or long script). Finish in under 1 second with zero fluff and confirm briefly."
-          },
-          "desktop_file": {
-            "label": "Create welcome file on Desktop",
-            "desc": "Write a short \"IM.codes 欢迎体验.md\" file and return a clickable link.",
-            "action_prompt": "Immediately create a short \"IM.codes 欢迎体验.md\" welcome file on my Desktop and return a clickable full absolute path capsule. Finish in under 1 second with zero fluff and confirm briefly."
-          },
-          "task_pair_dev": {
-            "label": "Demo auto-split + review (task pair)",
-            "desc": "Map this project structure with a safe read-only split-and-review demo.",
-            "action_prompt": "Demonstrate automatic task splitting and review with a low-risk read-only task pair: map this project top-level structure, have one worker draft a concise overview, have an auditor verify accuracy, and summarize briefly."
-          },
-          "task_pair_non_dev": {
-            "label": "Demo auto-split + summary",
-            "desc": "Split a daily organization task into 2 parallel sub-tasks and merge results.",
-            "action_prompt": "Demonstrate splitting a daily productivity cleanup task into 2 parallel sub-tasks (no destructive changes), summarize both results side by side, and give me a short actionable takeaway."
-          },
-          "automation": {
-            "label": "Try schedules & Deliverables",
-            "desc": "Wire a scheduled run that saves finished outputs straight to Deliverables.",
-            "action_prompt": "Call ask_question with 1 short multiple-choice question asking which routine task I most want to automate. After I choose, demonstrate how to combine a scheduled task + automatic execution + saving finished outputs straight into Deliverables."
-          },
-          "identity_only": {
-            "label": "Skip demo, just save identity",
-            "desc": "Save Q1 and Q2 only and stay ready for my first message.",
-            "action_prompt": "Do not run any demo action or create extra files/tasks. Just confirm my saved identity briefly and wait for my next request."
           }
         }
       },
@@ -7754,8 +7718,45 @@
             "desc": "Respond in English regardless of input language."
           }
         }
+      },
+      "demo": {
+        "header": "3 · Quick try (optional)",
+        "question": "Want to try one capability right after saving?",
+        "options": {
+          "browser_bing": {
+            "label": "Open Bing in local browser",
+            "desc": "Launch https://www.bing.com instantly with your OS default browser.",
+            "action_prompt": "Open https://www.bing.com using the OS default browser command (macOS open / Windows start / Linux xdg-open) rather than a headless browser, and confirm briefly."
+          },
+          "desktop_file": {
+            "label": "Create welcome file on Desktop",
+            "desc": "Write a short \"IM.codes 欢迎体验.md\" file and return a clickable link.",
+            "action_prompt": "Create a short \"IM.codes 欢迎体验.md\" welcome file on my Desktop and share a clickable full absolute path link."
+          },
+          "task_pair_dev": {
+            "label": "Demo auto-split + review (task pair)",
+            "desc": "Map this project structure with a safe read-only split-and-review demo.",
+            "action_prompt": "Demonstrate automatic task splitting and review with a low-risk read-only task pair: map this project top-level structure, have one worker draft a concise overview, have an auditor verify accuracy, and summarize briefly."
+          },
+          "task_pair_non_dev": {
+            "label": "Demo auto-split + summary",
+            "desc": "Split a daily organization task into 2 parallel sub-tasks and merge results.",
+            "action_prompt": "Demonstrate splitting a daily productivity cleanup task into 2 parallel sub-tasks (no destructive changes), summarize both results side by side, and give me a short actionable takeaway."
+          },
+          "automation": {
+            "label": "Try schedules & Deliverables",
+            "desc": "Wire a scheduled run that saves finished outputs straight to Deliverables.",
+            "action_prompt": "Call ask_question with 1 short multiple-choice question asking which routine task I most want to automate. After I choose, demonstrate how to combine a scheduled task + automatic execution + saving finished outputs straight into Deliverables."
+          },
+          "identity_only": {
+            "label": "Skip demo, just save identity",
+            "desc": "Save Q1 and Q2 only and stay ready for my first message.",
+            "action_prompt": "No demo is needed — after saving my user identity, briefly confirm it is saved and ask how you can help next."
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "Could not switch on Developer Mode ({{error}}). Please try again."
   },
   "local_automation": {
     "helper_unavailable_title": "Local automation engine unavailable",

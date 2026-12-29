@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { ComponentChildren } from 'preact';
+import { stripHiddenPromptDirectives } from '@shared/hidden-prompt-directives.js';
 import { MESSAGE_PIN_EVENT_TYPES, type MessagePin, type MessagePinEventType } from '@shared/message-pins.js';
 import { ZoomedTextDialog } from './ZoomedTextDialog.js';
 
@@ -59,20 +60,20 @@ export function MessagePinsBar({
     () => pins.filter((pin) => pin.sessionName === currentSessionName),
     [currentSessionName, pins],
   );
+  const pinDisplayText = (pin: MessagePin) =>
+    stripHiddenPromptDirectives(resolvePinText?.(pin) || pin.text);
   const scopePins = tab === 'current' ? currentPins : pins;
   const visiblePins = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
     return scopePins.filter((pin) => (
       (eventType === 'all' || pin.eventType === eventType)
       && (!needle
-        || (resolvePinText?.(pin) || pin.text).toLocaleLowerCase().includes(needle)
+        || stripHiddenPromptDirectives(resolvePinText?.(pin) || pin.text).toLocaleLowerCase().includes(needle)
         || pin.sessionName.toLocaleLowerCase().includes(needle))
     ));
   }, [eventType, query, resolvePinText, scopePins]);
   const filtersActive = query.trim().length > 0 || eventType !== 'all';
-  const previewText = previewPin
-    ? (resolvePinText?.(previewPin) || previewPin.text)
-    : '';
+  const previewText = previewPin ? pinDisplayText(previewPin) : '';
 
   useLayoutEffect(() => {
     if (!expanded) return;
@@ -145,7 +146,7 @@ export function MessagePinsBar({
                     setPreviewPin(pin);
                   }}>
                     {tab === 'all' && <span class="message-pin-session">{pin.sessionName}</span>}
-                    <span class="message-pin-text">{resolvePinText?.(pin) || pin.text}</span>
+                    <span class="message-pin-text">{pinDisplayText(pin)}</span>
                     <span class="message-pin-meta">
                       {pin.eventType === 'user.message' ? t('messagePins.userMessage') : t('messagePins.assistantMessage')}
                       {' · '}

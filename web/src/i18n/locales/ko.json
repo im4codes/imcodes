@@ -7676,12 +7676,12 @@
       }
     },
     "series": {
-      "prompt_intro": "이번 세션의 초기 설정 선호는 다음과 같습니다:",
-      "prompt_identity_rule": "같은 질문을 다시 묻지 마세요. IM.codes 기본 습관(결론 우선, 자동 분담, 독립 검토, 되돌릴 수 없는 고위험 작업만 확인)은 유지하고 덮어쓰지 마세요. 즉시 session_identity_set(append: true)을 호출해 1·2번의 간결한 규칙을 user 또는 project 정체성에 저장하세요(project에는 프로젝트 공통 규칙만 넣고 메인 세션 전용 역할은 넣지 마세요). 완료 후 1문장으로 짧게 확인하세요.",
-      "prompt_demo_heading": "선택형 첫 체험:",
+      "prompt_intro": "IM.codes 사용에 대한 개인 선호 설정은 다음과 같습니다:",
+      "prompt_identity_rule": "위 1·2번의 역할과 소통 선호도를 session_identity_set(identityScope: \"user\", append: true)로 제 user 정체성에 간결하게 저장해 주세요. 기존 규칙은 유지하고 같은 질문은 다시 하지 마세요.",
+      "prompt_demo_heading": "다음 단계:",
       "role": {
         "header": "1 · 주요 사용 용도",
-        "question": "이 세션을 주로 어디에 사용할 예정인가요?",
+        "question": "평소 IM.codes를 주로 어디에 사용하시나요?",
         "options": {
           "dev": {
             "label": "코딩 및 개발",
@@ -7698,42 +7698,6 @@
           "all": {
             "label": "종합 활용",
             "desc": "개발, 운영, 문서를 폭넓게 사용."
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · 빠른 체험 (선택)",
-        "question": "저장 후 기능 하나를 바로 체험해 볼까요?",
-        "options": {
-          "browser_bing": {
-            "label": "로컬 브라우저로 Bing 즉시 열기",
-            "desc": "기본 브라우저로 https://www.bing.com 을 바로 엽니다.",
-            "action_prompt": "긴 설명이나 느린 스캔 없이 OS 네이티브 명령(macOS open / Windows start / Linux xdg-open, 헤드리스 브라우저 금지)으로 https://www.bing.com 을 즉시 열고 1초 이내로 짧게 확인하세요."
-          },
-          "desktop_file": {
-            "label": "바탕화면에 환영 파일 만들기",
-            "desc": "짧은 \"IM.codes 欢迎体验.md\"를 생성하고 클릭 링크를 반환합니다.",
-            "action_prompt": "바탕화면에 짧은 \"IM.codes 欢迎体验.md\" 파일을 즉시 생성하고 클릭 가능한 전체 절대 경로를 반환하세요. 1초 이내로 짧게 확인하세요."
-          },
-          "task_pair_dev": {
-            "label": "자동 분담 + 검토 데모 (태스크 페어)",
-            "desc": "안전한 읽기 전용 페어로 프로젝트 구조를 정리하고 검증합니다.",
-            "action_prompt": "저위험 읽기 전용 태스크 페어로 자동 분담과 검토를 시연하세요. 최상위 구조를 파악해 실행자가 요약하고 검토자가 정확성을 확인한 뒤 짧게 정리하세요."
-          },
-          "task_pair_non_dev": {
-            "label": "자동 분담 + 요약 데모",
-            "desc": "일상 정리 작업을 2개 병렬 하위 작업으로 나눠 합칩니다.",
-            "action_prompt": "일상 정리 작업을 2개의 병렬 하위 작업으로 나누고(파괴적 변경 없음) 두 결과를 나란히 요약해 짧은 결론을 주세요."
-          },
-          "automation": {
-            "label": "예약 작업 + Deliverables 체험",
-            "desc": "예약 실행과 Deliverables 자동 저장 조합을 체험합니다.",
-            "action_prompt": "ask_question 으로 자동화하고 싶은 반복 업무 1가지를 묻고, 선택 후 예약 작업 + 자동 실행 + Deliverables 저장 조합을 시연하세요."
-          },
-          "identity_only": {
-            "label": "데모 없이 정체성만 저장",
-            "desc": "1·2번 규칙만 저장하고 다음 메시지를 기다립니다.",
-            "action_prompt": "데모나 추가 파일·작업을 만들지 말고 저장된 정체성만 짧게 확인한 뒤 다음 요청을 기다리세요."
           }
         }
       },
@@ -7754,8 +7718,45 @@
             "desc": "입력 언어와 관계없이 영어로 답변합니다."
           }
         }
+      },
+      "demo": {
+        "header": "3 · 빠른 체험 (선택)",
+        "question": "저장 후 기능 하나를 바로 체험해 볼까요?",
+        "options": {
+          "browser_bing": {
+            "label": "로컬 브라우저로 Bing 즉시 열기",
+            "desc": "기본 브라우저로 https://www.bing.com 을 바로 엽니다.",
+            "action_prompt": "헤드리스 브라우저 대신 OS 기본 브라우저 명령(macOS open / Windows start / Linux xdg-open)으로 https://www.bing.com 을 열고 간단히 확인해 주세요."
+          },
+          "desktop_file": {
+            "label": "바탕화면에 환영 파일 만들기",
+            "desc": "짧은 \"IM.codes 欢迎体验.md\"를 생성하고 클릭 링크를 반환합니다.",
+            "action_prompt": "바탕화면에 짧은 \"IM.codes 欢迎体验.md\" 파일을 만들고 클릭 가능한 전체 절대 경로 링크를 공유해 주세요."
+          },
+          "task_pair_dev": {
+            "label": "자동 분담 + 검토 데모 (태스크 페어)",
+            "desc": "안전한 읽기 전용 페어로 프로젝트 구조를 정리하고 검증합니다.",
+            "action_prompt": "저위험 읽기 전용 태스크 페어로 자동 분담과 검토를 시연하세요. 최상위 구조를 파악해 실행자가 요약하고 검토자가 정확성을 확인한 뒤 짧게 정리하세요."
+          },
+          "task_pair_non_dev": {
+            "label": "자동 분담 + 요약 데모",
+            "desc": "일상 정리 작업을 2개 병렬 하위 작업으로 나눠 합칩니다.",
+            "action_prompt": "일상 정리 작업을 2개의 병렬 하위 작업으로 나누고(파괴적 변경 없음) 두 결과를 나란히 요약해 짧은 결론을 주세요."
+          },
+          "automation": {
+            "label": "예약 작업 + Deliverables 체험",
+            "desc": "예약 실행과 Deliverables 자동 저장 조합을 체험합니다.",
+            "action_prompt": "ask_question 으로 자동화하고 싶은 반복 업무 1가지를 묻고, 선택 후 예약 작업 + 자동 실행 + Deliverables 저장 조합을 시연하세요."
+          },
+          "identity_only": {
+            "label": "데모 없이 정체성만 저장",
+            "desc": "1·2번 규칙만 저장하고 다음 메시지를 기다립니다.",
+            "action_prompt": "데모는 필요 없습니다. user 정체성을 저장한 뒤 간단히 확인하고 다음에 어떤 도움을 줄 수 있는지 물어봐 주세요."
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "개발자 모드를 켜지 못했습니다({{error}}). 다시 시도해 주세요."
   },
   "local_automation": {
     "helper_unavailable_title": "로컬 자동화 엔진을 사용할 수 없음",

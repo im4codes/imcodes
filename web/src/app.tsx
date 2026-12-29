@@ -373,7 +373,7 @@ import {
 import { StartSubSessionDialog } from './components/StartSubSessionDialog.js';
 import { CloneSessionGroupDialog } from './components/CloneSessionGroupDialog.js';
 import { SessionSettingsDialog, type PeerAuditSettingsSession } from './components/SessionSettingsDialog.js';
-import { CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY } from './components/chat-starter-prompts.js';
+import { buildGuidedIdentityPrompt } from './components/chat-starter-prompts.js';
 import { invokeStarterPromptSender } from './stores/starter-sender-store.js';
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
@@ -31218,7 +31218,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           } : undefined}
           guidedSetupPaneKey={settingsPaneKey}
           onGuidedIdentitySetup={settingsPaneKey ? () => {
-            invokeStarterPromptSender(settingsPaneKey, trans(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY));
+            invokeStarterPromptSender(settingsPaneKey, buildGuidedIdentityPrompt(trans));
           } : undefined}
           openIntent={settingsTarget.openIntent}
           ws={boundRenderWs}

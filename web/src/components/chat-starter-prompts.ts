@@ -2,6 +2,7 @@ import {
   DAEMON_USER_NOTICE_CODE,
   type DaemonUserNoticeCode,
 } from '@shared/daemon-user-notices.js';
+import { wrapHiddenPromptDirectives } from '@shared/hidden-prompt-directives.js';
 import type { TimelineEvent } from '../../../src/shared/timeline/types.js';
 import { readAuthenticatedDaemonNoticeCode } from '../daemon-user-notice-i18n.js';
 
@@ -149,6 +150,21 @@ export function getChatStarterSeriesQuestions(
   ];
 }
 
+export function hasStarterDevScenarioSelected(
+  questions: readonly StarterSeriesQuestionDef[],
+  selections: readonly ReadonlySet<number>[],
+): boolean {
+  const roleIdx = questions.findIndex((q) => q.id === 'role');
+  if (roleIdx === -1) return false;
+  const selected = selections[roleIdx];
+  if (!selected || selected.size === 0) return false;
+  const roleDef = questions[roleIdx]!;
+  for (const oi of selected) {
+    if (roleDef.options[oi]?.id === 'dev') return true;
+  }
+  return false;
+}
+
 export interface BuildStarterSeriesPromptInput {
   questions: readonly StarterSeriesQuestionDef[];
   selections: readonly ReadonlySet<number>[];
@@ -156,10 +172,45 @@ export interface BuildStarterSeriesPromptInput {
   t: (key: string) => string;
 }
 
+export interface ResolvedStarterDemoSelection {
+  isIdentityOnly: boolean;
+  selectedDemoOpt: StarterSeriesOptionDef | null;
+  customDemoText: string;
+}
+
+export function resolveStarterDemoSelection(input: {
+  questions: readonly StarterSeriesQuestionDef[];
+  selections: readonly ReadonlySet<number>[];
+  texts: readonly string[];
+}): ResolvedStarterDemoSelection {
+  const demoIdx = input.questions.findIndex((q) => q.id === 'demo');
+  if (demoIdx === -1) {
+    return { isIdentityOnly: true, selectedDemoOpt: null, customDemoText: '' };
+  }
+  const demoDef = input.questions[demoIdx]!;
+  const selectedSet = input.selections[demoIdx];
+  let selectedDemoOpt: StarterSeriesOptionDef | null = null;
+  if (selectedSet && selectedSet.size > 0) {
+    const sorted = [...selectedSet].sort((a, b) => a - b);
+    const first = sorted[0];
+    if (first !== undefined && demoDef.options[first]) {
+      selectedDemoOpt = demoDef.options[first]!;
+    }
+  }
+  const customDemoText = input.texts[demoIdx]?.trim() ?? '';
+  const isIdentityOnly = !customDemoText
+    && (!selectedDemoOpt || selectedDemoOpt.id === 'identity_only');
+  return { isIdentityOnly, selectedDemoOpt, customDemoText };
+}
+
 /**
- * Build one structured, localized prompt containing all 3 series answers so the
- * main AI saves identity immediately without re-asking the same questions and
- * optionally runs the selected instant demo.
+ * Build the onboarding message sent to the AI provider:
+ * - Visible portion (shown in the user chat bubble, quotes, pins, copy, TTS):
+ *   only the user's clean natural summary of their selected/typed answers.
+ * - Hidden portion (wrapped in canonical hidden-directive markers): clean,
+ *   natural instructions asking the LLM to save Q1+Q2 into `user` identity via
+ *   MCP `session_identity_set` (`identityScope: "user"`, `append: true`) when
+ *   either Q1 or Q2 was answered, plus the selected Q3 follow-up hint.
  */
 export function buildStarterSeriesPrompt({
   questions,
@@ -167,8 +218,8 @@ export function buildStarterSeriesPrompt({
   texts,
   t,
 }: BuildStarterSeriesPromptInput): string {
-  const lines: string[] = [t('chat_starter.series.prompt_intro')];
-  let selectedDemoActionKey: string | null = null;
+  const visibleLines: string[] = [];
+  let hasIdentityAnswers = false;
 
   for (let qi = 0; qi < questions.length; qi += 1) {
     const qDef = questions[qi]!;
@@ -178,28 +229,57 @@ export function buildStarterSeriesPrompt({
       const sorted = [...selectedSet].sort((a, b) => a - b);
       for (const oi of sorted) {
         const opt = qDef.options[oi];
-        if (!opt) continue;
-        parts.push(t(opt.labelKey));
-        if (qDef.id === 'demo' && opt.actionPromptKey) {
-          selectedDemoActionKey = opt.actionPromptKey;
-        }
+        if (opt) parts.push(t(opt.labelKey));
       }
     }
     const custom = texts[qi]?.trim() ?? '';
     if (custom) parts.push(custom);
     if (parts.length > 0) {
-      lines.push(`- ${t(qDef.headerKey)}: ${parts.join(' / ')}`);
+      visibleLines.push(`- ${t(qDef.headerKey)}: ${parts.join(' / ')}`);
+      if (qDef.id === 'role' || qDef.id === 'tone') {
+        hasIdentityAnswers = true;
+      }
     }
   }
 
-  lines.push('');
-  lines.push(t('chat_starter.series.prompt_identity_rule'));
-  lines.push('');
-  lines.push(t('chat_starter.series.prompt_demo_heading'));
-  lines.push(
-    t(selectedDemoActionKey ?? 'chat_starter.series.demo.options.identity_only.action_prompt'),
+  if (visibleLines.length === 0) return '';
+
+  const visibleText = `${t('chat_starter.series.prompt_intro')}\n${visibleLines.join('\n')}`;
+  const hiddenParts: string[] = [];
+
+  if (hasIdentityAnswers) {
+    hiddenParts.push(t('chat_starter.series.prompt_identity_rule'));
+  }
+
+  const { selectedDemoOpt, customDemoText } = resolveStarterDemoSelection({
+    questions,
+    selections,
+    texts,
+  });
+  if (selectedDemoOpt?.actionPromptKey) {
+    const isSkipDemoOnlyWithoutIdentity = selectedDemoOpt.id === 'identity_only'
+      && !customDemoText
+      && !hasIdentityAnswers;
+    if (!isSkipDemoOnlyWithoutIdentity) {
+      hiddenParts.push(`${t('chat_starter.series.prompt_demo_heading')} ${t(selectedDemoOpt.actionPromptKey)}`);
+    }
+  }
+
+  return hiddenParts.length > 0
+    ? wrapHiddenPromptDirectives(visibleText, hiddenParts.join('\n\n'))
+    : visibleText;
+}
+
+/**
+ * Build the guided identity setup prompt triggered from SessionIdentityTabs /
+ * SessionSettingsDialog so the chat bubble displays a concise label while the
+ * AI receives the full setup instructions.
+ */
+export function buildGuidedIdentityPrompt(t: (key: string) => string): string {
+  return wrapHiddenPromptDirectives(
+    t('chat_starter.identity_guided_button'),
+    t(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY),
   );
-  return lines.join('\n');
 }
 
 const memorySkippedStarterKeys = new Set<string>();
