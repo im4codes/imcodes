@@ -3519,7 +3519,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       // consuming the throttle timestamp until setResumeGeneration actually commits.
       const root = scrollRef.current;
       const effectiveTopOffset = topSpacerBaseRef.current + biasRef.current;
-      const followCanPin = readEffectiveFollowing() && (canPassivePinRef.current?.() ?? true);
+      const followCanPin = (
+        readEffectiveFollowing()
+        && (canPassivePinRef.current?.() ?? true)
+        && !touchingRef.current
+        && !touchMomentumRef.current
+        && !isTouchInteractingRef.current?.()
+        && !isTouchMomentumActiveRef.current?.()
+        && !isLocateSmoothActiveRef.current?.()
+      );
       const viewportInTopSpacer = Boolean(
         root
         && root.clientHeight > 0
@@ -3891,6 +3899,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         hasMountedRows: false,
       })) {
         return true;
+      }
+      if (
+        topSpacerBaseRef.current === 0
+        && root.scrollTop <= 1
+        && offset >= 0
+        && offset < clientHeight
+        && Math.abs(root.scrollTop - scrollTopRef.current) <= 1
+      ) {
+        return false;
       }
       if (root.scrollTop >= offset - 1 && Math.abs(root.scrollTop - scrollTopRef.current) <= 1) {
         return false;
@@ -7995,7 +8012,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     if (becameVisible && !hasPendingVisibleScroll && !pendingPinnedLocateIdRef.current) {
       if (preserveScrollOnReveal && (hasInitialScrolledRef.current || hasInitialPinCompletedRef.current || !autoScrollRef.current)) {
         const el = scrollRef.current;
-        if (autoScrollRef.current && canPassiveBottomFollow()) {
+        if (autoScrollRef.current && canPassiveBottomFollow() && !touchMomentumActiveRef.current && !hasActiveLocateSmooth()) {
           if (el && el.scrollHeight > el.clientHeight && el.scrollTop < Math.max(0, el.scrollHeight - el.clientHeight) - 1) {
             pinScrollToBottomNow(el, true);
           }
@@ -8003,7 +8020,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           hasInitialScrolledRef.current = true;
           hasInitialPinCompletedRef.current = true;
           if (el) {
-            if (el.scrollTop <= 1 && lastScrollTopRef.current > 1 && el.scrollHeight > el.clientHeight) {
+            const canRestoreReaderPos = !isTouchOrMomentumActive() && !hasActiveScrollAnchorLock() && !hasActiveLocateSmooth();
+            if (canRestoreReaderPos && el.scrollTop <= 1 && lastScrollTopRef.current > 1 && el.scrollHeight > el.clientHeight) {
               el.scrollTop = Math.min(lastScrollTopRef.current, Math.max(0, el.scrollHeight - el.clientHeight));
               syncVirtualScrollPositionRef.current?.();
             } else {
