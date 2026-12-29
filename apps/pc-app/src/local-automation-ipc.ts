@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,6 +78,7 @@ export interface PcAppLocalAutomationControllerDeps {
   helperBinaryPath?: string | null;
   ocrBinaryPath?: string | null;
   edgeBinaryPath?: string | null;
+  edgeStateDir?: string | null;
   localPanelBaseUrl?: string;
   fetchImpl?: typeof fetch;
   spawnImpl?: LocalAutomationSpawnFn;
@@ -237,33 +238,91 @@ export function resolveEdgeBinaryPath({
   explicitPath,
   env = process.env,
   platform = process.platform,
+  existsFn = existsSync,
 }: {
   explicitPath?: string | null;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  existsFn?: (p: string) => boolean;
 } = {}): string | null {
   const candidates: string[] = [];
   if (explicitPath?.trim()) candidates.push(explicitPath.trim());
   if (env.IMCODES_EDGE_BIN?.trim()) candidates.push(env.IMCODES_EDGE_BIN.trim());
   if (platform === 'darwin') {
     candidates.push(
+      '/Library/Application Support/imcodes-node/IM.codes Node.app/Contents/MacOS/imcodes-node-macos',
+      '/Library/Application Support/imcodes-node/imcodes-node-macos',
       '/Library/Application Support/imcodes-node/imcodes-edge',
+      '/usr/local/bin/imcodes-node-macos',
       '/usr/local/bin/imcodes-edge',
+      '/opt/homebrew/bin/imcodes-edge',
     );
   } else if (platform === 'win32') {
     const programFiles = env.ProgramFiles?.trim() || 'C:\\Program Files';
     const programData = env.ProgramData?.trim() || 'C:\\ProgramData';
     candidates.push(
       path.join(programFiles, 'IM.codes', 'node', 'imcodes-edge.exe'),
+      path.join(programFiles, 'IM.codes', 'node', 'imcodes-node.exe'),
       path.join(programData, 'IM.codes', 'node', 'imcodes-edge.exe'),
+      path.join(programData, 'imcodes-node', 'imcodes-node.exe'),
+      path.join(programData, 'IM.codes', 'imcodes-edge.exe'),
     );
   } else if (platform === 'linux') {
     candidates.push(
       '/usr/local/bin/imcodes-edge',
       '/opt/imcodes-node/imcodes-edge',
+      '/var/lib/imcodes-node/imcodes-node',
     );
   }
-  return candidates.find((c) => existsSync(c)) ?? null;
+  return candidates.find((c) => existsFn(c)) ?? null;
+}
+
+export function resolveEdgeStateDir({
+  explicitStateDir,
+  env = process.env,
+  platform = process.platform,
+  isRoot = typeof process.getuid === 'function' && process.getuid() === 0,
+  existsFn = existsSync,
+}: {
+  explicitStateDir?: string | null;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  isRoot?: boolean;
+  existsFn?: (p: string) => boolean;
+} = {}): string | null {
+  if (explicitStateDir?.trim()) return explicitStateDir.trim();
+  if (env.IMCODES_EDGE_STATE_DIR?.trim()) return env.IMCODES_EDGE_STATE_DIR.trim();
+
+  const hasMarker = (dir: string): boolean => (
+    existsFn(path.join(dir, 'credential.json'))
+    || existsFn(path.join(dir, 'public-identity.json'))
+  );
+
+  if (platform === 'win32') {
+    const programData = env.ProgramData?.trim() || 'C:\\ProgramData';
+    const rustDefault = path.join(programData, 'IM.codes', 'node');
+    const legacyDir = path.join(programData, 'imcodes-node');
+    if (hasMarker(rustDefault)) return rustDefault;
+    if (hasMarker(legacyDir)) return legacyDir;
+    return null;
+  }
+
+  const rootDefault = '/etc/imcodes/node';
+  const legacyDir = platform === 'darwin'
+    ? '/Library/Application Support/imcodes-node'
+    : '/var/lib/imcodes-node';
+  const candidates: string[] = [];
+  if (isRoot) {
+    candidates.push(rootDefault);
+  } else {
+    candidates.push(rootDefault);
+    if (env.HOME?.trim()) {
+      candidates.push(path.join(env.HOME.trim(), '.imcodes', 'node'));
+    }
+  }
+  candidates.push(legacyDir);
+
+  return candidates.find((dir) => hasMarker(dir)) ?? null;
 }
 
 function execFileAsync(file: string, args: readonly string[], timeoutMs: number): Promise<string> {
@@ -858,6 +917,50 @@ export function createPcAppLocalAutomationController(
     }
   };
 
+  const writeConfigAtomic = (cfg: LocalAutomationConfig): void => {
+    mkdirSync(deps.userDataDir, { recursive: true });
+    const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmpPath, `${JSON.stringify(cfg, null, 2)}\n`, 'utf8');
+    renameSync(tmpPath, configPath);
+  };
+
+  const persistAutoUnlockEnabled = async (enabled: boolean): Promise<void> => {
+    let baseCfg = currentConfig;
+    if (!running && existsSync(configPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as Partial<LocalAutomationConfig>;
+        if (parsed && typeof parsed === 'object' && parsed.bluetooth && typeof parsed.bluetooth === 'object') {
+          baseCfg = {
+            ...currentConfig,
+            ...parsed,
+            bluetooth: { ...currentConfig.bluetooth, ...parsed.bluetooth },
+          };
+        }
+      } catch {
+        // Fall back to in-memory currentConfig when disk file is unreadable/corrupt.
+      }
+    }
+    const nextCfg: LocalAutomationConfig = {
+      ...baseCfg,
+      bluetooth: {
+        ...baseCfg.bluetooth,
+        autoUnlockEnabled: enabled,
+      },
+    };
+    currentConfig = nextCfg;
+    if (running) {
+      const rpcRes = await sendRpc({ cmd: 'update_config', config: nextCfg }).catch(() => null);
+      if (rpcRes && rpcRes.ok !== false) {
+        return;
+      }
+    }
+    try {
+      writeConfigAtomic(nextCfg);
+    } catch {
+      // Ignore write failures; snapshot still reflects updated in-memory flag.
+    }
+  };
+
   const setProximityUnlockEnabled = async (enabled: boolean): Promise<LocalAutomationCommandResult> => {
     if (!enabled) {
       const actionRes = await postLocalPanelAction({
@@ -866,6 +969,7 @@ export function createPcAppLocalAutomationController(
       });
       clearStoredToken();
       await refreshProximityReadiness();
+      await persistAutoUnlockEnabled(false);
       if (running) restartChildWithCurrentToken();
       else emitChanged();
       if (!actionRes.ok) {
@@ -878,7 +982,16 @@ export function createPcAppLocalAutomationController(
     if (!edgeBin) {
       return { ok: false, error: 'edge_binary_missing' };
     }
-    const grantRes = await runGrant(edgeBin, ['proximity-unlock-grant', '--json'], GRANT_ELEVATION_TIMEOUT_MS);
+    const edgeStateDir = resolveEdgeStateDir({
+      explicitStateDir: deps.edgeStateDir,
+      env,
+      platform,
+      isRoot: checkIsRoot(),
+    });
+    const grantArgs = edgeStateDir
+      ? ['proximity-unlock-grant', '--state-dir', edgeStateDir, '--json']
+      : ['proximity-unlock-grant', '--json'];
+    const grantRes = await runGrant(edgeBin, grantArgs, GRANT_ELEVATION_TIMEOUT_MS);
     if (!grantRes.ok) {
       return { ok: false, error: grantRes.error };
     }
@@ -907,6 +1020,7 @@ export function createPcAppLocalAutomationController(
     }
     await saveStoredToken(token);
     await refreshProximityReadiness();
+    await persistAutoUnlockEnabled(true);
     if (running) restartChildWithCurrentToken();
     else emitChanged();
     return { ok: true, state: buildSnapshot() };

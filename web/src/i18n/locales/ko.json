@@ -7876,6 +7876,10 @@
       "unsupported_platform": "이 플랫폼에서는 지원되지 않습니다.",
       "auto_unlock_not_configured": "먼저 제어 노드에서 원격 데스크톱 자동 잠금 해제를 설정하세요.",
       "request_failed": "로컬 근접 잠금 해제 상태를 업데이트하지 못했습니다."
-    }
+    },
+    "region_x": "X (0–1)",
+    "region_y": "Y (0–1)",
+    "region_w": "너비 (0–1)",
+    "region_h": "높이 (0–1)"
   }
 }

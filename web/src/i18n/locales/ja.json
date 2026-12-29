@@ -7876,6 +7876,10 @@
       "unsupported_platform": "このプラットフォームではサポートされていません。",
       "auto_unlock_not_configured": "先に管理ノードでリモートデスクトップ自動解除を設定してください。",
       "request_failed": "ローカル近接解除状態の更新に失敗しました。"
-    }
+    },
+    "region_x": "X (0–1)",
+    "region_y": "Y (0–1)",
+    "region_w": "幅 (0–1)",
+    "region_h": "高さ (0–1)"
   }
 }

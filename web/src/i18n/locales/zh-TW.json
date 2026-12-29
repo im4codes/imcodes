@@ -7876,6 +7876,10 @@
       "unsupported_platform": "目前平台暫不支援本地近場解鎖。",
       "auto_unlock_not_configured": "請先在受控節點設定遠端桌面自動解鎖。",
       "request_failed": "更新本地近場解鎖狀態失敗。"
-    }
+    },
+    "region_x": "X 座標 (0–1)",
+    "region_y": "Y 座標 (0–1)",
+    "region_w": "寬度 (0–1)",
+    "region_h": "高度 (0–1)"
   }
 }

@@ -428,6 +428,7 @@ import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { InitialCredentialSetupModal } from './components/InitialCredentialSetupModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel.js';
+import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotifySession.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
@@ -11175,6 +11176,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : null;
   });
   getCurrentBoundWsRef.current = getCurrentBoundWs;
+  useLocalAutomationNotifySession({
+    getWsClient: (targetServerId) => getCurrentBoundWsRef.current(targetServerId),
+    getActiveServerId: () => selectedServerIdRef.current,
+    getActiveSession: () => activeSessionRef.current,
+  });
 
   // ── Classic discussion startup feedback (optimistic launch + failure UX) ──
   // requestIds this tab dispatched — gates initiator-only failure toasts.

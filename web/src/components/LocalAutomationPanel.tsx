@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   LOCAL_AUTOMATION_DEFAULTS,
@@ -378,10 +378,22 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
   const [testing, setTesting] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
+  const draftDirtyRef = useRef(false);
+  const initialConfigLoadedRef = useRef(false);
 
-  const applyIncomingState = useCallback((next: LocalAutomationState) => {
+  const updateDraftConfig = useCallback((next: LocalAutomationConfig) => {
+    draftDirtyRef.current = true;
+    setDraftConfig(next);
+  }, []);
+
+  const applyIncomingState = useCallback((next: LocalAutomationState, opts?: { forceConfig?: boolean }) => {
     setState(next);
-    setDraftConfig(next.config);
+    const shouldReplaceConfig = opts?.forceConfig || !initialConfigLoadedRef.current || !draftDirtyRef.current;
+    if (shouldReplaceConfig) {
+      setDraftConfig(next.config);
+      draftDirtyRef.current = false;
+    }
+    initialConfigLoadedRef.current = true;
   }, []);
 
   useEffect(() => {
@@ -427,7 +439,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
     const nextIds = current.includes(deviceId)
       ? current.filter((id) => id !== deviceId)
       : [...current, deviceId];
-    setDraftConfig({
+    updateDraftConfig({
       ...draftConfig,
       bluetooth: { ...bt, [field]: nextIds },
     });
@@ -442,9 +454,19 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
     setSaving(true);
     setStatusMsg(null);
     try {
-      const res = await bridge.updateConfig(draftConfig);
+      const configToSave: LocalAutomationConfig = state
+        ? {
+            ...draftConfig,
+            bluetooth: {
+              ...draftConfig.bluetooth,
+              autoUnlockEnabled: state.proximityUnlockEnabled,
+            },
+          }
+        : draftConfig;
+      const res = await bridge.updateConfig(configToSave);
       if (res.ok) {
-        if (res.state) applyIncomingState(res.state);
+        if (res.state) applyIncomingState(res.state, { forceConfig: true });
+        else draftDirtyRef.current = false;
         setStatusMsg({ type: 'ok', text: t('local_automation.saved') });
       } else {
         setStatusMsg({ type: 'err', text: res.error });
@@ -461,7 +483,22 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
     try {
       const res = await bridge.setProximityUnlockEnabled(nextEnabled);
       if (res.ok) {
-        if (res.state) applyIncomingState(res.state);
+        if (res.state) {
+          if (draftDirtyRef.current) {
+            setState(res.state);
+            setDraftConfig((prev) => ({
+              ...prev,
+              bluetooth: { ...prev.bluetooth, autoUnlockEnabled: nextEnabled },
+            }));
+          } else {
+            applyIncomingState(res.state, { forceConfig: true });
+          }
+        } else {
+          setDraftConfig((prev) => ({
+            ...prev,
+            bluetooth: { ...prev.bluetooth, autoUnlockEnabled: nextEnabled },
+          }));
+        }
         setStatusMsg({
           type: 'ok',
           text: nextEnabled
@@ -614,7 +651,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
               <input
                 type="checkbox"
                 checked={bt.enabled}
-                onChange={(e) => setDraftConfig({
+                onChange={(e) => updateDraftConfig({
                   ...draftConfig,
                   bluetooth: { ...bt, enabled: (e.currentTarget as HTMLInputElement).checked },
                 })}
@@ -686,7 +723,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
               min="-120"
               max="0"
               value={bt.lockThresholdDbm}
-              onInput={(e) => setDraftConfig({
+              onInput={(e) => updateDraftConfig({
                 ...draftConfig,
                 bluetooth: { ...bt, lockThresholdDbm: Number((e.currentTarget as HTMLInputElement).value) },
               })}
@@ -701,7 +738,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
               min="-120"
               max="0"
               value={bt.unlockThresholdDbm}
-              onInput={(e) => setDraftConfig({
+              onInput={(e) => updateDraftConfig({
                 ...draftConfig,
                 bluetooth: { ...bt, unlockThresholdDbm: Number((e.currentTarget as HTMLInputElement).value) },
               })}
@@ -712,7 +749,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
             <select
               class="settings-input"
               value={bt.lockMode}
-              onChange={(e) => setDraftConfig({
+              onChange={(e) => updateDraftConfig({
                 ...draftConfig,
                 bluetooth: { ...bt, lockMode: (e.currentTarget as HTMLSelectElement).value as LocalAutomationBtLockMode },
               })}
@@ -728,7 +765,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
               class="settings-input"
               min="0"
               value={bt.cooldownSeconds}
-              onInput={(e) => setDraftConfig({
+              onInput={(e) => updateDraftConfig({
                 ...draftConfig,
                 bluetooth: { ...bt, cooldownSeconds: Number((e.currentTarget as HTMLInputElement).value) },
               })}
@@ -776,7 +813,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
             <h3>{t('local_automation.actions_bt_away')}</h3>
             <ActionListEditor
               actions={bt.lockActions}
-              onChange={(next) => setDraftConfig({ ...draftConfig, bluetooth: { ...bt, lockActions: next } })}
+              onChange={(next) => updateDraftConfig({ ...draftConfig, bluetooth: { ...bt, lockActions: next } })}
               defaultPlatform={defaultPhonePlatform}
               defaultDeviceId={defaultPhoneId}
               t={t}
@@ -786,7 +823,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
             <h3>{t('local_automation.actions_bt_near')}</h3>
             <ActionListEditor
               actions={bt.unlockActions}
-              onChange={(next) => setDraftConfig({ ...draftConfig, bluetooth: { ...bt, unlockActions: next } })}
+              onChange={(next) => updateDraftConfig({ ...draftConfig, bluetooth: { ...bt, unlockActions: next } })}
               defaultPlatform={defaultPhonePlatform}
               defaultDeviceId={defaultPhoneId}
               t={t}
@@ -796,7 +833,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
             <h3>{t('local_automation.actions_pc_locked')}</h3>
             <ActionListEditor
               actions={draftConfig.pcLockActions}
-              onChange={(next) => setDraftConfig({ ...draftConfig, pcLockActions: next })}
+              onChange={(next) => updateDraftConfig({ ...draftConfig, pcLockActions: next })}
               defaultPlatform={defaultPhonePlatform}
               defaultDeviceId={defaultPhoneId}
               t={t}
@@ -806,7 +843,7 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
             <h3>{t('local_automation.actions_pc_unlocked')}</h3>
             <ActionListEditor
               actions={draftConfig.pcUnlockActions}
-              onChange={(next) => setDraftConfig({ ...draftConfig, pcUnlockActions: next })}
+              onChange={(next) => updateDraftConfig({ ...draftConfig, pcUnlockActions: next })}
               defaultPlatform={defaultPhonePlatform}
               defaultDeviceId={defaultPhoneId}
               t={t}
@@ -1028,6 +1065,85 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 />
               </label>
             )}
+
+            {editingRule.scanRegion.kind === 'rect' && (() => {
+              const rect = editingRule.scanRegion;
+              const clampRect = (next: { x: number; y: number; w: number; h: number }) => {
+                const x = Math.max(0, Math.min(0.99, Number.isFinite(next.x) ? next.x : 0));
+                const y = Math.max(0, Math.min(0.99, Number.isFinite(next.y) ? next.y : 0));
+                const w = Math.max(0.01, Math.min(1 - x, Number.isFinite(next.w) ? next.w : 1 - x));
+                const h = Math.max(0.01, Math.min(1 - y, Number.isFinite(next.h) ? next.h : 1 - y));
+                return { kind: 'rect' as const, x: Number(x.toFixed(4)), y: Number(y.toFixed(4)), w: Number(w.toFixed(4)), h: Number(h.toFixed(4)) };
+              };
+              return (
+                <div class="la-field-grid la-mt-sm" data-testid="la-rect-inputs">
+                  <label class="la-field">
+                    <span>{t('local_automation.region_x')}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="0.99"
+                      step="0.01"
+                      class="settings-input"
+                      data-testid="la-rect-x"
+                      value={rect.x}
+                      onInput={(e) => setEditingRule({
+                        ...editingRule,
+                        scanRegion: clampRect({ ...rect, x: Number((e.currentTarget as HTMLInputElement).value) }),
+                      })}
+                    />
+                  </label>
+                  <label class="la-field">
+                    <span>{t('local_automation.region_y')}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="0.99"
+                      step="0.01"
+                      class="settings-input"
+                      data-testid="la-rect-y"
+                      value={rect.y}
+                      onInput={(e) => setEditingRule({
+                        ...editingRule,
+                        scanRegion: clampRect({ ...rect, y: Number((e.currentTarget as HTMLInputElement).value) }),
+                      })}
+                    />
+                  </label>
+                  <label class="la-field">
+                    <span>{t('local_automation.region_w')}</span>
+                    <input
+                      type="number"
+                      min="0.01"
+                      max="1"
+                      step="0.01"
+                      class="settings-input"
+                      data-testid="la-rect-w"
+                      value={rect.w}
+                      onInput={(e) => setEditingRule({
+                        ...editingRule,
+                        scanRegion: clampRect({ ...rect, w: Number((e.currentTarget as HTMLInputElement).value) }),
+                      })}
+                    />
+                  </label>
+                  <label class="la-field">
+                    <span>{t('local_automation.region_h')}</span>
+                    <input
+                      type="number"
+                      min="0.01"
+                      max="1"
+                      step="0.01"
+                      class="settings-input"
+                      data-testid="la-rect-h"
+                      value={rect.h}
+                      onInput={(e) => setEditingRule({
+                        ...editingRule,
+                        scanRegion: clampRect({ ...rect, h: Number((e.currentTarget as HTMLInputElement).value) }),
+                      })}
+                    />
+                  </label>
+                </div>
+              );
+            })()}
 
             <div class="la-field-grid la-mt-sm">
               <label class="la-field">

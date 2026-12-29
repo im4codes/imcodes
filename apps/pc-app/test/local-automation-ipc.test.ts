@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createPcAppLocalAutomationController,
   PC_APP_LOCAL_AUTOMATION_CHANNELS,
+  resolveEdgeBinaryPath,
+  resolveEdgeStateDir,
   type LocalAutomationChildProcessLike,
   type SafeStorageLike,
 } from '../src/local-automation-ipc.js';
@@ -365,6 +367,8 @@ describe('PC App local-automation IPC controller', () => {
               bluetoothDevices: [],
               phoneDevices: [],
             });
+          } else if (cmd.cmd === 'update_config') {
+            emitEvent({ event: 'ack', id: cmd.id, ok: true });
           }
         });
         spawns.push({ command, args, env: options.env, proc });
@@ -378,7 +382,11 @@ describe('PC App local-automation IPC controller', () => {
 
     const enableRes = await controller.setProximityUnlockEnabled(true);
     expect(enableRes.ok).toBe(true);
+    expect(enableRes.state?.config.bluetooth.autoUnlockEnabled).toBe(true);
     expect(runElevatedGrant).toHaveBeenCalledTimes(1);
+    expect(spawns[0].proc.sentLines.some(
+      (c) => c.cmd === 'update_config' && (c.config as LocalAutomationConfig)?.bluetooth?.autoUnlockEnabled === true,
+    )).toBe(true);
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({
       action: 'set_local_proximity_unlock',
@@ -401,9 +409,13 @@ describe('PC App local-automation IPC controller', () => {
     expect(leakedCheck).not.toContain(secretToken);
     expect(leakedCheck).not.toContain('one-shot-grant-abc');
 
-    // Disabling does NOT invoke elevation and clears token + restarts helper without token
+    // Disabling does NOT invoke elevation and clears token + autoUnlockEnabled + restarts helper without token
     const disableRes = await controller.setProximityUnlockEnabled(false);
     expect(disableRes.ok).toBe(true);
+    expect(disableRes.state?.config.bluetooth.autoUnlockEnabled).toBe(false);
+    expect(spawns[1].proc.sentLines.some(
+      (c) => c.cmd === 'update_config' && (c.config as LocalAutomationConfig)?.bluetooth?.autoUnlockEnabled === false,
+    )).toBe(true);
     expect(runElevatedGrant).toHaveBeenCalledTimes(1);
     expect(existsSync(encFile)).toBe(false);
     expect(spawns.length).toBe(3);
@@ -428,6 +440,77 @@ describe('PC App local-automation IPC controller', () => {
     const res = await controller.setProximityUnlockEnabled(true);
     expect(res).toEqual({ ok: false, error: 'elevation_declined' });
     expect(actions).toHaveLength(0);
+    controller.stop();
+  });
+
+  it('resolves macOS/Windows/Linux installed edge binaries and passes legacy --state-dir to proximity-unlock-grant', async () => {
+    const macAppBin = '/Library/Application Support/imcodes-node/IM.codes Node.app/Contents/MacOS/imcodes-node-macos';
+    expect(resolveEdgeBinaryPath({
+      platform: 'darwin',
+      env: {},
+      existsFn: (p) => p === macAppBin,
+    })).toBe(macAppBin);
+
+    const winLegacyBin = path.join('C:\\ProgramData', 'imcodes-node', 'imcodes-node.exe');
+    expect(resolveEdgeBinaryPath({
+      platform: 'win32',
+      env: { ProgramFiles: 'C:\\Program Files', ProgramData: 'C:\\ProgramData' },
+      existsFn: (p) => p === winLegacyBin,
+    })).toBe(winLegacyBin);
+
+    expect(resolveEdgeBinaryPath({
+      platform: 'linux',
+      env: {},
+      existsFn: (p) => p === '/var/lib/imcodes-node/imcodes-node',
+    })).toBe('/var/lib/imcodes-node/imcodes-node');
+
+    // Legacy macOS state dir detected via public-identity.json when /etc/imcodes/node has no markers
+    expect(resolveEdgeStateDir({
+      platform: 'darwin',
+      isRoot: false,
+      env: { HOME: '/Users/alice' },
+      existsFn: (p) => p === '/Library/Application Support/imcodes-node/public-identity.json',
+    })).toBe('/Library/Application Support/imcodes-node');
+
+    // Rust default takes precedence over legacy when both exist
+    expect(resolveEdgeStateDir({
+      platform: 'darwin',
+      isRoot: true,
+      env: {},
+      existsFn: (p) => (
+        p === '/etc/imcodes/node/credential.json'
+        || p === '/Library/Application Support/imcodes-node/credential.json'
+      ),
+    })).toBe('/etc/imcodes/node');
+
+    // When helper is not running, setProximityUnlockEnabled passes --state-dir and persists autoUnlockEnabled atomically
+    const { fetchImpl } = createMockLocalPanelFetch();
+    const runElevatedGrant = vi.fn(async () => ({
+      ok: true as const,
+      stdout: JSON.stringify({ ok: true, grant: 'grant-legacy-1' }),
+    }));
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: path.join(tempDir, 'missing-helper'),
+      edgeBinaryPath: edgeBin,
+      edgeStateDir: '/Library/Application Support/imcodes-node',
+      fetchImpl,
+      safeStorage: createFakeSafeStorage(),
+      runElevatedGrant,
+      isRoot: () => false,
+      autoStart: false,
+    });
+
+    const enableRes = await controller.setProximityUnlockEnabled(true);
+    expect(enableRes.ok).toBe(true);
+    expect(runElevatedGrant).toHaveBeenCalledWith(
+      edgeBin,
+      ['proximity-unlock-grant', '--state-dir', '/Library/Application Support/imcodes-node', '--json'],
+      expect.any(Number),
+    );
+    const savedDisk = JSON.parse(readFileSync(path.join(tempDir, 'local-automation.json'), 'utf8')) as LocalAutomationConfig;
+    expect(savedDisk.bluetooth.autoUnlockEnabled).toBe(true);
     controller.stop();
   });
 });

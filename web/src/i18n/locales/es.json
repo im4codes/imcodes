@@ -7876,6 +7876,10 @@
       "unsupported_platform": "El desbloqueo local por proximidad no es compatible con esta plataforma.",
       "auto_unlock_not_configured": "Configura primero el desbloqueo automático de escritorio remoto en el nodo controlado.",
       "request_failed": "No se pudo actualizar el estado de desbloqueo por proximidad."
-    }
+    },
+    "region_x": "X (0–1)",
+    "region_y": "Y (0–1)",
+    "region_w": "Ancho (0–1)",
+    "region_h": "Alto (0–1)"
   }
 }

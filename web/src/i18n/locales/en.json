@@ -7876,6 +7876,10 @@
       "unsupported_platform": "Local proximity unlock is not supported on this platform.",
       "auto_unlock_not_configured": "Configure Remote Desktop auto-unlock on the controlled node first.",
       "request_failed": "Failed to update local proximity unlock state."
-    }
+    },
+    "region_x": "X (0–1)",
+    "region_y": "Y (0–1)",
+    "region_w": "Width (0–1)",
+    "region_h": "Height (0–1)"
   }
 }

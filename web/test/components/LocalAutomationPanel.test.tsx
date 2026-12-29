@@ -209,6 +209,76 @@ describe('LocalAutomationPanel', () => {
     expect(screen.getByText(/imcodes-local-automation config get --config/)).toBeTruthy();
   });
 
+  it('renders custom rect x/y/w/h inputs and clamps values cleanly', async () => {
+    const bridge = makeMockBridge(makeBaseState());
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('la-add-rule-btn')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('la-add-rule-btn'));
+    fireEvent.input(screen.getByTestId('la-rule-keywords'), { target: { value: 'Next' } });
+
+    const editor = within(screen.getByTestId('la-rule-editor'));
+    const regionSelect = editor.getByLabelText('Scan region') as HTMLSelectElement;
+    fireEvent.change(regionSelect, { target: { value: 'rect' } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('la-rect-inputs')).toBeTruthy();
+    });
+    fireEvent.input(screen.getByTestId('la-rect-x'), { target: { value: '0.25' } });
+    fireEvent.input(screen.getByTestId('la-rect-y'), { target: { value: '0.5' } });
+    fireEvent.input(screen.getByTestId('la-rect-w'), { target: { value: '0.9' } }); // clamped to 0.75
+    fireEvent.input(screen.getByTestId('la-rect-h'), { target: { value: '0.4' } });
+    fireEvent.click(screen.getByTestId('la-save-rule-btn'));
+
+    await waitFor(() => {
+      expect(bridge.upsertRule).toHaveBeenCalledTimes(1);
+    });
+    expect(bridge.upsertRule.mock.calls[0][0].scanRegion).toEqual({
+      kind: 'rect',
+      x: 0.25,
+      y: 0.5,
+      w: 0.75,
+      h: 0.4,
+    });
+  });
+
+  it('preserves unsaved draftConfig on background refresh/onChanged and syncs autoUnlockEnabled on save', async () => {
+    let onChangedCb: ((s: LocalAutomationState) => void) | null = null;
+    const bridge = makeMockBridge(makeBaseState({ proximityUnlockEnabled: true }));
+    bridge.onChanged = vi.fn((cb) => {
+      onChangedCb = cb;
+      return () => {};
+    });
+
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+    await waitFor(() => {
+      expect(screen.getByTestId('la-lock-threshold')).toBeTruthy();
+    });
+
+    // User edits lockThresholdDbm locally without saving yet
+    fireEvent.input(screen.getByTestId('la-lock-threshold'), { target: { value: '-82' } });
+    // Incoming device telemetry update arrives with old config (-75)
+    onChangedCb?.(makeBaseState({
+      proximityUnlockEnabled: true,
+      bluetoothDevices: [{ id: 'bt-paired-1', name: 'Pixel Watch', paired: true, connected: true, rssi: -61 }],
+    }));
+
+    await waitFor(() => {
+      expect(screen.getByText('-61 dBm')).toBeTruthy();
+    });
+    expect((screen.getByTestId('la-lock-threshold') as HTMLInputElement).value).toBe('-82');
+
+    // Saving preserves proximityUnlockEnabled -> bluetooth.autoUnlockEnabled: true
+    fireEvent.click(screen.getByText('Save settings'));
+    await waitFor(() => {
+      expect(bridge.updateConfig).toHaveBeenCalledTimes(1);
+    });
+    expect(bridge.updateConfig.mock.calls[0][0].bluetooth.lockThresholdDbm).toBe(-82);
+    expect(bridge.updateConfig.mock.calls[0][0].bluetooth.autoUnlockEnabled).toBe(true);
+  });
+
   it('maintains 7-locale parity and zero forbidden terminology', () => {
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
     const localesDir = path.resolve(__dirname, '../../src/i18n/locales');
