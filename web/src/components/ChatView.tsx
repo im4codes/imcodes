@@ -7441,7 +7441,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       restoreReaderAnchor();
       return;
     }
-    if (isTouchInteracting() || hasActiveUserScrollIntent() || hasActiveScrollAnchorLock()) {
+    if (isTouchOrMomentumActive() || hasActiveUserScrollIntent() || hasActiveScrollAnchorLock() || hasActiveLocateSmooth()) {
       return;
     }
     if (!hasInitialPinCompletedRef.current) {
@@ -8543,6 +8543,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const wasAutoFollowing = autoScrollRef.current;
     const hasExplicitUserScrollUp = hasActiveUserScrollIntent();
     const touchBusy = isTouchInteracting();
+    const touchOrMomentumBusy = isTouchOrMomentumActive();
+    const locateSmoothBusy = hasActiveLocateSmooth();
     const distance = scrollHeight - scrollTop - clientHeight;
     if (activeLocateSmoothRef.current) {
       if (Date.now() >= activeLocateSmoothRef.current.until) {
@@ -8574,7 +8576,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       || pendingScrollFrameRef.current !== null;
     const spuriousTopReset = wasAutoFollowing
       && !hasExplicitUserScrollUp
-      && !touchBusy
+      && !touchOrMomentumBusy
+      && !locateSmoothBusy
       && !anchorLocked
       && scrollHeight > clientHeight
       && (
@@ -8586,7 +8589,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         wasAutoFollowing
         && scrollTop < 100
         && !hasExplicitUserScrollUp
-        && !touchBusy
+        && !touchOrMomentumBusy
+        && !locateSmoothBusy
         && !anchorLocked
         && awaitingInitialPin
       );
@@ -8603,12 +8607,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const hydrationGrowthLag = !preview
       && wasAutoFollowing
       && !hasExplicitUserScrollUp
-      && !touchBusy
+      && !touchOrMomentumBusy
+      && !locateSmoothBusy
       && !anchorLocked
       && distance > 1
       && passiveLayoutShift;
     if (transientTopJump || hydrationGrowthLag) {
-      if (spuriousTopReset && canPassiveBottomFollow()) {
+      if (spuriousTopReset && canPassiveBottomFollow() && !touchMomentumActiveRef.current && !hasActiveLocateSmooth()) {
         // Synchronously pin before paint so a browser top-reset never flashes a blank topSpacer frame.
         pinScrollToBottomNow(el, true);
       }
@@ -8618,7 +8623,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       setShowScrollBtn(false);
       pendingGrowthRepinRef.current = true;
       scheduleFollowFrame(() => {
-        if (!canPassiveBottomFollow()) {
+        if (!canPassiveBottomFollow() || touchMomentumActiveRef.current || hasActiveLocateSmooth()) {
           pendingGrowthRepinRef.current = false;
           return;
         }

@@ -712,12 +712,64 @@ describe('ChatView blank-screen recovery', () => {
     fireEvent.scroll(scrollEl);
     rafCallbacks.length = 0;
 
-    // Sudden browser top reset while following.
+    // Sudden browser top reset while following with no user gesture.
     geom.scrollTop = 0;
     fireEvent.scroll(scrollEl);
 
     // Must already be pinned back to bottom synchronously before any rAF runs.
     expect(geom.scrollTop).toBe(3400);
+  });
+
+  it('does not pin back to bottom on 0px scroll during active post-touchend momentum before scrollend', () => {
+    const events = makeEvents(40);
+    const rafCallbacks: FrameRequestCallback[] = [];
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = vi.fn();
+
+    const view = render(
+      <ChatView
+        events={events}
+        loading={false}
+        sessionId={`${SESSION}_momentum`}
+        visible={true}
+      />,
+    );
+    const scrollEl = view.container.querySelector('.chat-view') as HTMLElement;
+    const geom = { scrollTop: 3400, scrollHeight: 4000, clientHeight: 600 };
+    let scrollWrites: number[] = [];
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => geom.scrollTop,
+      set: (v: number) => {
+        scrollWrites.push(v);
+        geom.scrollTop = Math.max(0, Math.min(Math.max(0, geom.scrollHeight - geom.clientHeight), v));
+      },
+    });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => geom.scrollHeight });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => geom.clientHeight });
+    Object.defineProperty(scrollEl, 'clientWidth', { configurable: true, get: () => 400 });
+
+    // Seed lastScrollTopRef = 3400 in follow mode.
+    fireEvent.scroll(scrollEl);
+    rafCallbacks.length = 0;
+    scrollWrites = [];
+
+    // Tail-ward touch gesture: finger lifts (touchend) while momentum is still active (no scrollend yet).
+    fireEvent.touchStart(scrollEl, { touches: [{ clientX: 100, clientY: 300 }] });
+    fireEvent.touchMove(scrollEl, { touches: [{ clientX: 100, clientY: 260 }] });
+    fireEvent.touchEnd(scrollEl, { touches: [], changedTouches: [{ clientX: 100, clientY: 260 }] });
+
+    // Scroll drops to 0 during post-touchend momentum before scrollend fires.
+    geom.scrollTop = 0;
+    fireEvent.scroll(scrollEl);
+
+    // Momentum owns scroll control: must stay at 0 with zero writes to scrollTop before any rAF runs.
+    expect(geom.scrollTop).toBe(0);
+    expect(scrollWrites).toEqual([]);
+    expect(rafCallbacks.length).toBe(0);
   });
 
   it('collapses full-viewport blank positive top bias on reconcileIdle while preserving small gaps', async () => {
