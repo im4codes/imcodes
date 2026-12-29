@@ -47,6 +47,7 @@ describe('imcodes guide CLI', () => {
     expect(bare.stdout).toContain('9.5');
     expect(bare.stdout).toContain('13.1');
     expect(bare.stdout).toContain('13.4');
+    expect(bare.stdout).toContain('13.5');
     expect(bare.stdout).not.toMatch(/\(\+\d+\)/);
     expect(bare.stdout).toContain('imcodes guide <1-13> --lang zh-CN');
 

@@ -97,7 +97,8 @@
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch13" data-target="ch13">第 13 章 · 實戰落地案例</a></div><div class="toc-sub"><a class="toc-h3" href="#s13-1" data-target="s13-1">13.1 LINE 官方帳號 / Slack / Microsoft Teams / 企業微信官方 API 接入與多群隔離</a>
 <a class="toc-h3" href="#s13-2" data-target="s13-2">13.2 跨地域多機 7×24 零 Token 巡檢、批次維運與硬體兜底</a>
 <a class="toc-h3" href="#s13-3" data-target="s13-3">13.3 一人公司與個人工作台：一支手機 + 一台電腦掌控全局</a>
-<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 多文件彙總核查與 GitHub / Webhook 研發自動化</a></div></div>
+<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 多文件彙總核查與 GitHub / Webhook 研發自動化</a>
+<a class="toc-h3" href="#s13-5" data-target="s13-5">13.5 軟體開發推薦工作流與真實自舉案例</a></div></div>
   </aside>
 
   <main class="main">
@@ -379,6 +380,9 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <ul><li><strong>24×7 中立自架設底座</strong>：在閒置小電腦、樹莓派或廉價 VPS 自架設 IM.codes（原始碼公開、個人完全免費），四級身分、記憶、技能與任務資產完全自主。</li><li><strong>零鎖定秒切模型</strong>：支援 18 種原生 SDK / ACP 執行期、BYOK 與執行池，遇限流或新模型隨時秒切無縫接續。</li><li><strong>任務對推進 + 行動端拍板</strong>：長任務交給任務對（執行 + 跨廠商獨立稽核），外出於手機、iPad 或 Apple Watch 鎖屏輕點 <strong><code>ask_question</code></strong> 即可拍板；需要直接操作畫面時一鍵開啟免費 4K 原生遠端桌面（AIDesk），搭配本機自動化與近場解鎖。</li></ul>
 <h3 id="s13-4">13.4 多文件彙總核查與 GitHub / Webhook 研發自動化<a class="heading-anchor" href="#s13-4" aria-label="Link">#</a></h3>
 <ul><li><strong>多文件交叉核對與雙審複核</strong>：彙整格式不一的 Word / Excel / PDF 並輸出共享雲文件；長合約或重要方案由兩個獨立模型交叉複核並標出風險頁碼。</li><li><strong>GitHub / Webhook 事件驅動</strong>：GitHub PR / Issue、CI 告警與工單透過入站 Webhook（<code>/webhook/automation</code>）或 <code>imcodes send</code> 直入專屬身分視窗。</li><li><strong>多模型會診與交付閉環</strong>：透過 <strong>Quick-Collab</strong> 群聊會診與結構化投票（<code>quick_collab_vote</code>）拍板難題，成品自動彙整至頂部<strong>交付物欄（Deliverables）</strong>一鍵跳轉、預覽與下載。</li></ul>
+<h3 id="s13-5">13.5 軟體開發推薦工作流與真實自舉案例<a class="heading-anchor" href="#s13-5" aria-label="Link">#</a></h3>
+<p>如果你主要用 IM.codes 寫程式，推薦直接採用下面這套經長期高併發驗證的工程工作流：</p>
+<ul><li><strong>「一專案一主對話（Brain）」+ 隔離 <code>git worktree</code> 並行推進</strong>：每個倉庫固定 1 個主會話（Brain，推薦高推理旗艦模型，專注讀程式碼、定方案、拆任務與合入）；互不衝突的功能或 Bug 自動派發多組獨立任務對，各自在隔離 <code>git worktree</code> 並行開發（不互相踩檔、不污染主檢出）；有強前後依賴的改動以 <code>dependsOn</code> 串聯，上游合入後自動基於最新提交拉起下游。</li><li><strong>執行池分層與跨廠商獨立互審</strong>：在<strong>執行池（Execution Pool）</strong>將開發池設為跨廠商模型組合（執行者與稽核者分屬不同廠商或模型），複雜或跨檔改動自動走「實作 → 跨廠商獨立稽核 → 自動返工 → PASS 後合入」；文案、單測補丁、日誌排查等機械活路由至<strong>經濟池</strong>省額度；客觀可自證的小改按準則免審提速。</li><li><strong>跨平台真機實測閉環（開發機 ≠ 測試機）</strong>：在 Linux 或任意主控機編寫跨平台桌面端、CLI 或行動端程式碼時，直接透過受控節點（<code>exec_remote</code> / <code>imcodes rcu</code>）將隔離建置同步至 Windows / macOS 測試機或虛擬機跑真實編譯、UI 實作與 Playwright 瀏覽器測試，真機暴露的缺陷當場修完再進稽核。</li><li><strong>規範沉澱與長會話防腐化</strong>：把架構紅線、測試命令與程式碼風格寫入跨機自動同步的<strong>專案身分（Project Identity）</strong>與<strong>使用者身分</strong>，開新對話無須重複交代；上下文快滿時發 <code>/handoff</code> 秒開乾淨新視窗無縫接續；大型需求先用 <strong>OpenSpec</strong> 定規格再動工，遇架構分歧拉 <strong>Quick-Collab</strong> 多模型會診投票；多台開發機依 <strong>7 天額度（7d quota）</strong>自動均衡分流重型並行任務。</li><li><strong>真實自舉案例</strong>：IM.codes 本身（Node.js Daemon + Hono 服務端 + Preact Web/iOS/Android + Rust 受控節點 + Electron 桌面端）即 <strong>100% 由這套工作流自舉開發與持續迭代</strong>——隨時在手機或電腦上提需求，多組任務對跨機並行實作、跨廠商互審、真機驗證後統一跑預推門禁合入發版。</li></ul>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch12"><span class="pager-label">&larr; 上一章</span><span class="pager-title">第 12 章 · 排障速查、安全架構與授權條款</span></a><div></div></nav></section>
       <footer class="guide-footer">
         <span>原始碼公開 · 個人完全免費 · 100% 自舉開發</span>

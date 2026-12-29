@@ -97,7 +97,8 @@
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch13" data-target="ch13">第 13 章 · 実践ユースケース</a></div><div class="toc-sub"><a class="toc-h3" href="#s13-1" data-target="s13-1">13.1 Slack / LINE WORKS / Chatwork / Microsoft Teams 公式 API 連携とグループ分離</a>
 <a class="toc-h3" href="#s13-2" data-target="s13-2">13.2 24/7 ゼロトークン監視・一括運用・ハードウェア復旧</a>
 <a class="toc-h3" href="#s13-3" data-target="s13-3">13.3 個人・スモールチーム向け：スマホ 1 台＋PC 1 台の統合環境</a>
-<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 複数文書チェックと GitHub / Webhook 開発自動化</a></div></div>
+<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 複数文書チェックと GitHub / Webhook 開発自動化</a>
+<a class="toc-h3" href="#s13-5" data-target="s13-5">13.5 ソフトウェア開発の推奨ワークフローと実例（セルフビルド）</a></div></div>
   </aside>
 
   <main class="main">
@@ -370,6 +371,9 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <ul><li><strong>24/7 中立セルフホスト基盤</strong>：余っているミニ PC や安価な VPS で運用（ソース公開・個人無料）。4 層アイデンティティ・記憶・スキル・履歴をすべて自分の手元に保持できます。</li><li><strong>ベンダーロックイン回避</strong>：18 種のネイティブ SDK / ACP、BYOK、実行プールを制限や新モデル登場に合わせて即座に切替可能。</li><li><strong>自律タスクペア＋モバイル承認</strong>：長タスクは実行＋異ベンダー監査のペアに任せ、外出先からスマホ・iPad・Apple Watch の <strong><code>ask_question</code></strong> で承認。必要なときは無料の 4K リモートデスクトップ（AIDesk）と近接ロック解除で直接操作できます。</li></ul>
 <h3 id="s13-4">13.4 複数文書チェックと GitHub / Webhook 開発自動化<a class="heading-anchor" href="#s13-4" aria-label="Link">#</a></h3>
 <ul><li><strong>複数文書の突合とダブルチェック</strong>：形式の異なる Word / Excel / PDF を横断比較してクラウド文書に統合。契約書や重要提案書は独立した 2 モデルで精査しリスク箇所・ページ番号を特定します。</li><li><strong>GitHub / Webhook イベント駆動</strong>：PR / Issue、CI アラート、チケットを <code>/webhook/automation</code> や <code>imcodes send</code> で専用アイデンティティ窓口へ直送。</li><li><strong>合議・投票と成果物管理</strong>：<strong>Quick-Collab</strong> で複数モデルの検討と投票（<code>quick_collab_vote</code>）を行い、成果物は上部の <strong>Deliverables</strong> バーでワンクリック確認・ダウンロードできます。</li></ul>
+<h3 id="s13-5">13.5 ソフトウェア開発の推奨ワークフローと実例（セルフビルド）<a class="heading-anchor" href="#s13-5" aria-label="Link">#</a></h3>
+<p>コード開発で IM.codes を使う場合は、高並列運用で検証済みの以下ワークフローをおすすめします：</p>
+<ul><li><strong>「1 プロジェクト 1 Brain」＋隔離 <code>git worktree</code> 並列開発</strong>：リポジトリごとにメインの Brain セッション（推論力重視のフラッグシップ推奨）を固定し、調査・設計・分割・マージを担当させます。独立した機能やバグ修正は隔離 <code>git worktree</code> の複数タスクペアで並列実行し（競合ゼロ・メイン作業ツリー非汚染）、依存関係がある作業は <code>dependsOn</code> で自動連結します。</li><li><strong>実行プール階層化とクロスベンダー相互監査</strong>：<strong>実行プール（Execution Pool）</strong>で実装側と監査側を別ベンダー/別モデルに設定し、複雑な変更は「実装 → 異ベンダー監査 → 自動差し戻し → PASS 後マージ」を自動循環。文言修正・テスト補助・ログ調査などの定型作業は<strong>エコノミープール</strong>でコストを抑え、客観的に自己検証できる小修正は監査を省略して高速化します。</li><li><strong>クロスプラットフォーム実機テスト閉ループ（開発機 ≠ テスト機）</strong>：Linux や任意ホストからデスクトップ・CLI・モバイル開発を行う際、制御ノード（<code>exec_remote</code> / <code>imcodes rcu</code>）経由で隔離ビルドを Windows / macOS 実機や VM へ同期し、ビルド・GUI 操作・Playwright テストを実施して不具合をその場で修正します。</li><li><strong>規約の定着と長会話のリフレッシュ</strong>：設計ルール・テスト手順・規約はマシン間自動同期の<strong>プロジェクトアイデンティティ</strong>と<strong>ユーザーアイデンティティ</strong>に保存。コンテキストが肥大化したら <code>/handoff</code> でクリーンな新ウィンドウへ即引き継ぎ、大型案件は <strong>OpenSpec</strong> で仕様合意後に着手、設計上の分岐は <strong>Quick-Collab</strong> 投票で決定し、複数開発機間は <strong>7 日クオータ（7d quota）</strong>で負荷分散します。</li><li><strong>実例（100% セルフビルド）</strong>：IM.codes 本体（Node.js Daemon + Hono サーバー + Preact Web/iOS/Android + Rust 制御ノード + Electron デスクトップ）自体が <strong>このワークフローで 100% 自給開発・継続運用</strong>されています。</li></ul>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch12"><span class="pager-label">&larr; 前の章</span><span class="pager-title">第 12 章 · トラブルシューティング・セキュリティ・ライセンス</span></a><div></div></nav></section>
       <footer class="guide-footer">
         <span>ソース公開 · 個人利用無料 · 100% セルフブートストラップ</span>

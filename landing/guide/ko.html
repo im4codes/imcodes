@@ -97,7 +97,8 @@
 <div class="toc-group"><div class="toc-row"><button type="button" class="toc-toggle" aria-label="toggle">&#9654;</button><a class="toc-h2" href="#ch13" data-target="ch13">13장 · 실전 활용 사례</a></div><div class="toc-sub"><a class="toc-h3" href="#s13-1" data-target="s13-1">13.1 Slack / KakaoWork / LINE WORKS / Microsoft Teams 공식 API 연동 및 그룹 격리</a>
 <a class="toc-h3" href="#s13-2" data-target="s13-2">13.2 24/7 제로 토큰 다중 서버 점검, 일괄 운영 및 하드웨어 복구</a>
 <a class="toc-h3" href="#s13-3" data-target="s13-3">13.3 1인 워크벤치: 스마트폰 1대 + PC 1대로 전체 제어</a>
-<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 다중 문서 대조 및 GitHub / Webhook 개발 자동화</a></div></div>
+<a class="toc-h3" href="#s13-4" data-target="s13-4">13.4 다중 문서 대조 및 GitHub / Webhook 개발 자동화</a>
+<a class="toc-h3" href="#s13-5" data-target="s13-5">13.5 소프트웨어 개발 권장 워크플로 및 실제 자체 개발 사례</a></div></div>
   </aside>
 
   <main class="main">
@@ -374,6 +375,9 @@ imcodes rcu &lt;machine&gt; shell_session1 [--timeout &lt;ms&gt;] [--json] (--st
 <ul><li><strong>24/7 중립 셀프호스팅 기반:</strong> 남는 미니 PC, 라즈베리 파이 또는 저렴한 VPS에 직접 호스팅(소스 공개, 개인 무료)해 4계층 정체성·기억·스킬 자산을 직접 소유합니다.</li><li><strong>단일 벤더 종속 탈피:</strong> 18종 네이티브 SDK/ACP, BYOK, 실행 풀을 통해 한도 도달이나 신규 모델 출시 시 즉시 전환합니다.</li><li><strong>자율 작업 쌍 + 모바일 승인:</strong> 긴 작업은 실행+교차 벤더 감사 쌍에게 맡기고, 외출 중에는 스마트폰·iPad·Apple Watch의 <strong><code>ask_question</code></strong>으로 승인합니다. 필요 시 무료 4K 원격 데스크톱(AIDesk)과 근접 잠금 해제로 직접 조작할 수 있습니다.</li></ul>
 <h3 id="s13-4">13.4 다중 문서 대조 및 GitHub / Webhook 개발 자동화<a class="heading-anchor" href="#s13-4" aria-label="Link">#</a></h3>
 <ul><li><strong>다중 문서 교차 검증:</strong> 형식이 다른 Word·Excel·PDF를 비교·통합해 공유 클라우드 문서로 정리하고, 계약서·중요 제안서는 독립된 두 모델이 교차 검토해 위험 페이지와 조항을 짚어줍니다.</li><li><strong>GitHub / Webhook 이벤트 자동화:</strong> PR·Issue·CI 알림·티켓을 <code>/webhook/automation</code> 또는 <code>imcodes send</code>로 전용 정체성 창에 직접 라우팅합니다.</li><li><strong>다중 모델 회의 및 결과물 관리:</strong> <strong>Quick-Collab</strong> 그룹 토론과 투표(<code>quick_collab_vote</code>)로 결론을 내리고, 결과물은 상단 <strong>Deliverables</strong> 바에서 원클릭 확인·다운로드합니다.</li></ul>
+<h3 id="s13-5">13.5 소프트웨어 개발 권장 워크플로 및 실제 자체 개발 사례<a class="heading-anchor" href="#s13-5" aria-label="Link">#</a></h3>
+<p>IM.codes로 주로 개발한다면, 실제 고병렬 환경에서 검증된 아래 워크플로를 그대로 권장합니다:</p>
+<ul><li><strong>프로젝트당 1 Brain + 격리 <code>git worktree</code> 병렬 추진</strong>: 저장소마다 메인 세션(Brain, 플래그십 추론 모델 권장)을 하나 고정해 코드 분석·설계·작업 분할·병합을 맡기고, 충돌 없는 기능·버그는 격리 <code>git worktree</code> 작업 쌍 여러 개로 병렬 진행합니다. 선후 의존성이 있는 작업은 <code>dependsOn</code>으로 연결해 상위 병합 후 최신 커밋 기준으로 자동 이어집니다.</li><li><strong>실행 풀 계층화 및 교차 벤더 독립 감사</strong>: <strong>실행 풀(Execution Pool)</strong>에서 실행자와 감사자를 서로 다른 벤더/모델로 구성해 복잡하거나 여러 파일을 건드리는 변경을 「구현 → 교차 감사 → 자동 재작업 → PASS 후 병합」으로 자동 처리합니다. 문구 수정·테스트 픽스처·로그 점검 같은 정형 작업은 <strong>이코노미 풀</strong>로 보내 쿼터를 아끼고, 객관적으로 자체 검증되는 소규모 수정은 감사를 생략해 속도를 높입니다.</li><li><strong>크로스 플랫폼 실기기 검증 루프 (개발기 ≠ 테스트기)</strong>: Linux 등 주 작업기에서 데스크톱·CLI·모바일 코드를 개발할 때 제어 노드(<code>exec_remote</code> / <code>imcodes rcu</code>)로 격리 빌드를 Windows / macOS 테스트기나 VM에 동기화해 실제 컴파일·GUI 동작·Playwright 테스트를 실행하고 결함을 즉시 수정한 뒤 감사로 넘깁니다.</li><li><strong>규칙 영속화 및 긴 세션 관리</strong>: 아키텍처 규칙·테스트 명령·코딩 스타일은 기기 간 자동 동기화되는 <strong>프로젝트 정체성</strong>과 <strong>사용자 정체성</strong>에 저장합니다. 컨텍스트가 길어지면 <code>/handoff</code>로 깔끔한 새 창에서 끊김 없이 이어가고, 대형 기능은 <strong>OpenSpec</strong>으로 명세를 먼저 맞추며, 설계 이견은 <strong>Quick-Collab</strong> 투표로 결정하고, 여러 개발 머신은 <strong>7일 쿼터(7d quota)</strong> 기준으로 자동 분산합니다.</li><li><strong>실제 자체 개발 사례</strong>: IM.codes 자체(Node.js Daemon + Hono 서버 + Preact Web/iOS/Android + Rust 제어 노드 + Electron 데스크톱)가 <strong>100% 이 워크플로로 개발·반복 운영</strong>되고 있습니다.</li></ul>
 <nav class="chapter-pager" aria-label="Chapter navigation"><a class="pager-card prev" href="#ch12"><span class="pager-label">&larr; 이전 장</span><span class="pager-title">12장 · 문제 해결, 보안 및 라이선스</span></a><div></div></nav></section>
       <footer class="guide-footer">
         <span>소스 공개 · 개인 무료 · 100% 셀프 부트스트랩</span>

@@ -123,6 +123,10 @@ describe('build-guide-docs.mjs', () => {
       expect(ch13Md, `${locale}/ch13`).toContain('submit_work_report');
       expect(ch13Md, `${locale}/ch13`).toContain('ask_question');
       expect(ch13Md, `${locale}/ch13`).toMatch(/Mac.*(?:SMS|短信|簡訊)/i);
+      expect(entry!.chapters[12]!.headings.length, `${locale}/ch13 headings count`).toBe(5);
+      expect(ch13Md, `${locale}/ch13 missing 13.5`).toContain('13.5');
+      expect(ch13Md, `${locale}/ch13 missing git worktree`).toContain('git worktree');
+      expect(ch13Md, `${locale}/ch13 missing /handoff`).toContain('/handoff');
     }
 
     // Verify §6.9 no longer claims task pairs auto-ingest into Work Reports.
