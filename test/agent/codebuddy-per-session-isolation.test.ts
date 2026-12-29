@@ -677,4 +677,57 @@ describe('CodeBuddy per-session ACP isolation', () => {
     await vi.waitFor(() => expect(tornDown).toContain(slots[2]));
     await provider.disconnect();
   });
+
+  it('R3-P0-2: blocks connection.prompt() when immediate setSessionAgentId AUTH_FAILED lands during send() preparation, recycles the poisoned transport, and recovers history on a fresh child', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    const { slots, tornDown, internals } = installFakePerSessionSpawner(provider);
+    const errors: Array<{ sessionId: string; code: string }> = [];
+    provider.onError((sid, err) => errors.push({ sessionId: sid, code: err.code }));
+
+    await provider.connect({ binaryPath: '/opt/codebuddy-cn' });
+    const sA = await provider.createSession({ sessionKey: 'cb-prep-race', cwd: '/tmp' });
+    await provider.send(sA, 'turn 1 succeeds');
+    expect(slots).toHaveLength(1);
+    const resumeId = internals.sessions.get(sA)?.acpSessionId;
+    expect(resumeId).toBe('cb-sess-1');
+
+    // Exact audit reproducer:
+    // - call #2 (immediate setSessionAgentId) rejects 401 Authentication required
+    // - call #3 (pre-send unstable_setSessionModel inside send()) succeeds
+    // - call setSessionAgentId("hy4.1-flash") and send() back-to-back with NO await between them!
+    let modelCallCount = 0;
+    slots[0]!.connection.unstable_setSessionModel.mockImplementation(async () => {
+      modelCallCount += 1;
+      if (modelCallCount === 1) {
+        throw { code: -32000, message: '401 Authentication required' };
+      }
+      return {};
+    });
+
+    provider.setSessionAgentId(sA, 'hy4.1-flash');
+    await expect(provider.send(sA, 'turn 2 MUST NOT hit poisoned connection')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+    });
+
+    // Poisoned connection MUST NOT receive a second prompt, MUST be disposed, and MUST emit AUTH_FAILED.
+    expect(slots[0]!.connection.prompt).toHaveBeenCalledTimes(1);
+    expect(tornDown).toContain(slots[0]);
+    expect(errors.some((e) => e.sessionId === sA && e.code === PROVIDER_ERROR_CODES.AUTH_FAILED)).toBe(true);
+    expect(internals.sessions.get(sA)?.acpSessionId).toBe(resumeId);
+    expect(internals.sessions.get(sA)?.promptInFlight).toBe(false);
+
+    // Next turn spawns a brand-new healthy isolated child (slot 2) and resumes history with hy4.1-flash.
+    await provider.send(sA, 'turn 3 recovers on fresh child');
+    expect(slots).toHaveLength(2);
+    expect(slots[1]!.connection.loadSession).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: resumeId,
+    }));
+    expect(slots[1]!.connection.unstable_setSessionModel).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: resumeId,
+      modelId: 'hy4.1-flash',
+    }));
+    expect(slots[1]!.connection.prompt).toHaveBeenCalledTimes(1);
+
+    await provider.disconnect();
+  });
 });

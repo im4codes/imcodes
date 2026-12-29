@@ -507,6 +507,10 @@ interface IsolatedAcpTransport extends AcpTransportSlot {
   sourceHome?: string;
   executableFingerprint?: AcpExecutableFingerprint | null;
   spawnedCwd?: string;
+  /** Set when an isolated transport observes AUTH_FAILED (e.g. from an
+   *  asynchronous model switch) so no new prompt is dispatched onto the
+   *  poisoned connection before teardown completes. */
+  authFailedError?: ProviderError;
 }
 
 function isExistingDirectory(dir?: string): dir is string {
@@ -2851,6 +2855,7 @@ export class KimiSdkProvider implements TransportProvider {
     // not the requested one.
     const connection = this.connectionForState(state);
     const acpSessionId = state.acpSessionId;
+    const transport = state.isolatedTransport;
     if (acpSessionId && state.loaded && connection) {
       const setter = connection.unstable_setSessionModel;
       if (typeof setter === 'function') {
@@ -2869,8 +2874,12 @@ export class KimiSdkProvider implements TransportProvider {
               || this.sessions.get(state.routeId) !== state
               || this.connectionForState(state) !== connection
               || state.acpSessionId !== acpSessionId
+              || (transport && state.isolatedTransport !== transport)
             ) {
               return;
+            }
+            if (transport) {
+              transport.authFailedError = normalized;
             }
             if (this.isSessionBusy(state.routeId, state)) {
               state.pendingAuthRecycle = true;
@@ -3431,7 +3440,8 @@ export class KimiSdkProvider implements TransportProvider {
       || state.cancelled
       || !state.loaded
       || !state.acpSessionId
-      || !this.connectionForState(state)) {
+      || !this.connectionForState(state)
+      || (this.profile.perSessionTransport === true && !state.incognito && Boolean(state.isolatedTransport?.authFailedError))) {
       return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
     }
 
@@ -4290,6 +4300,13 @@ export class KimiSdkProvider implements TransportProvider {
       // before returning from send(), then settle asynchronously.
       const connection = this.connectionForState(state);
       this.assertCurrentSession(sessionId, state, connection, generation);
+      if (
+        this.profile.perSessionTransport === true
+        && !state.incognito
+        && state.isolatedTransport?.authFailedError
+      ) {
+        throw state.isolatedTransport.authFailedError;
+      }
       if (this.id === AGY_SDK_PROVIDER_ID) {
         const promptText = promptBlocks.map(b => b.type === 'text' ? b.text : '').join('');
         const rawAlias = payload.assembledMessage.trim();
