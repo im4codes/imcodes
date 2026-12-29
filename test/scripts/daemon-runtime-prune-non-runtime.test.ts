@@ -7,6 +7,8 @@ import {
   parseDaemonRuntimeTarget,
   pruneStagedNodeModulesForTarget,
 } from '../../scripts/daemon-runtime-artifacts.mjs';
+// @ts-expect-error Plain ESM helper under scripts/
+import { stageProductionNodeModules } from '../../scripts/build-daemon-runtime.mjs';
 
 const tempDirs: string[] = [];
 
@@ -76,7 +78,13 @@ describe('pruneStagedNodeModulesForTarget non-runtime file stripping', () => {
       ['foo/src/helper.cts', 'export const cts = 1;\n'],
       ['foo/LICENSE', 'MIT'],
       ['foo/LICENSE.md', 'MIT License'],
+      ['foo/LICENSE.map', 'MIT license text overlapping .map suffix'],
+      ['foo/license.d.mts', 'lowercase license overlapping .d.mts suffix'],
+      ['foo/LICENSE-MIT.tsbuildinfo', 'license variant overlapping .tsbuildinfo'],
       ['foo/NOTICE', 'Notice text'],
+      ['foo/NOTICE.d.ts', 'Notice text overlapping .d.ts suffix'],
+      ['foo/notice.js.map', 'lowercase notice overlapping .js.map suffix'],
+      ['onnxruntime-web/dist/LICENSE.map', 'ort license text overlapping .map suffix'],
       ['foo/d.ts', 'literal filename without leading dot'],
       ['foo/my.d.ts.js', 'export const ok = true;\n'],
       ['foo/map.json', '{"ok":true}'],
@@ -134,5 +142,125 @@ describe('pruneStagedNodeModulesForTarget non-runtime file stripping', () => {
     expect(existsSync(externalMap)).toBe(true);
     expect(readFileSync(externalDts, 'utf8')).toBe('export declare const keep: true;\n');
     expect(readFileSync(externalMap, 'utf8')).toBe('{"keep":true}');
+  });
+
+  it('prunes matching files directly under node_modules roots and @scope dirs while protecting LICENSE*/NOTICE* and symlinks', () => {
+    const work = tempDir('imcodes-dr-prune-direct-');
+    const outside = join(work, 'outside');
+    const nm = join(work, 'node_modules');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(nm, { recursive: true });
+
+    const write = (rel: string, content: string) => {
+      const abs = join(nm, ...rel.split('/'));
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+      return abs;
+    };
+
+    const removedSpecs: Array<[string, string]> = [
+      ['root.d.ts', 'export declare const r: 1;\n'],
+      ['root.tsbuildinfo', '{"root":true}'],
+      ['root.js.map', '{"v":3}'],
+      ['@scope/root.d.ts', 'export declare const s: 1;\n'],
+      ['@scope/root.js.map', '{"v":3,"s":1}'],
+      ['pkg/node_modules/nested-root.d.ts', 'export declare const nr: 1;\n'],
+      ['pkg/node_modules/nested-root.tsbuildinfo', '{"nr":true}'],
+      ['pkg/node_modules/@nested/scope-root.js.map', '{"v":3,"ns":1}'],
+      ['pkg/node_modules/@nested/dep/index.d.ts', 'export declare const dep: 1;\n'],
+    ];
+
+    let expectedRemovedBytes = 0;
+    const removedPaths: string[] = [];
+    for (const [rel, content] of removedSpecs) {
+      removedPaths.push(write(rel, content));
+      expectedRemovedBytes += Buffer.byteLength(content);
+    }
+
+    const keptSpecs: Array<[string, string]> = [
+      ['LICENSE.map', 'root license'],
+      ['NOTICE.d.ts', 'root notice'],
+      ['@scope/LICENSE.map', 'scope license'],
+      ['pkg/node_modules/NOTICE.d.ts', 'nested root notice'],
+      ['pkg/node_modules/@nested/LICENSE.d.ts', 'nested scope license'],
+      ['pkg/index.js', 'export const ok = 1;\n'],
+      ['pkg/node_modules/@nested/dep/index.js', 'export const dep = 1;\n'],
+    ];
+    const keptPaths = keptSpecs.map(([rel, content]) => write(rel, content));
+
+    // Symlinked files at root and @scope level pointing outside must never be followed or deleted.
+    const extRootDts = join(outside, 'ext-root.d.ts');
+    const extScopeMap = join(outside, 'ext-scope.js.map');
+    writeFileSync(extRootDts, 'external root dts');
+    writeFileSync(extScopeMap, 'external scope map');
+    symlinkSync(extRootDts, join(nm, 'linked-root.d.ts'));
+    symlinkSync(extScopeMap, join(nm, '@scope', 'linked-scope.js.map'));
+
+    const res = pruneStagedNodeModulesForTarget(nm, parseDaemonRuntimeTarget('win32-x64'), {
+      hostOs: 'linux',
+      hostArch: 'x64',
+    });
+
+    expect(res.bytesRemoved).toBe(expectedRemovedBytes);
+    for (const p of removedPaths) expect(existsSync(p), p).toBe(false);
+    for (const p of keptPaths) expect(existsSync(p), p).toBe(true);
+    expect(readFileSync(extRootDts, 'utf8')).toBe('external root dts');
+    expect(readFileSync(extScopeMap, 'utf8')).toBe('external scope map');
+  });
+
+  it('matches stageProductionNodeModules behavior: keeps LICENSE.map and NOTICE.d.ts while stripping nested root/@scope junk', () => {
+    const work = tempDir('imcodes-dr-stage-prune-');
+    const sourceNm = join(work, 'source-nm');
+    const destNm = join(work, 'dest-nm');
+    mkdirSync(destNm, { recursive: true });
+
+    const writeSrc = (rel: string, content: string) => {
+      const abs = join(sourceNm, ...rel.split('/'));
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content);
+      return abs;
+    };
+
+    const srcLicenseMap = writeSrc('pkg/LICENSE.map', 'Apache-2.0 License');
+    const srcNoticeDts = writeSrc('pkg/NOTICE.d.ts', 'Third-party notices');
+    const srcPkgIndex = writeSrc('pkg/index.js', 'export const ok = true;\n');
+    const srcPkgDts = writeSrc('pkg/index.d.ts', 'export declare const ok: boolean;\n');
+    const srcNestedRootDts = writeSrc('pkg/node_modules/root.d.ts', 'export declare const r: number;\n');
+    const srcNestedScopeMap = writeSrc('pkg/node_modules/@scope/root.js.map', '{"version":3}');
+    const srcNestedDepDts = writeSrc('pkg/node_modules/@scope/dep/index.d.ts', 'export type D = 1;\n');
+    const srcNestedDepJs = writeSrc('pkg/node_modules/@scope/dep/index.js', 'export const d = 1;\n');
+
+    stageProductionNodeModules(
+      sourceNm,
+      destNm,
+      { packages: { 'node_modules/pkg': { version: '1.0.0' } } },
+      parseDaemonRuntimeTarget('win32-x64'),
+    );
+
+    // Destination preserves LICENSE.map, NOTICE.d.ts, and JS runtime files.
+    expect(readFileSync(join(destNm, 'pkg/LICENSE.map'), 'utf8')).toBe('Apache-2.0 License');
+    expect(readFileSync(join(destNm, 'pkg/NOTICE.d.ts'), 'utf8')).toBe('Third-party notices');
+    expect(existsSync(join(destNm, 'pkg/index.js'))).toBe(true);
+    expect(existsSync(join(destNm, 'pkg/node_modules/@scope/dep/index.js'))).toBe(true);
+
+    // Destination removes all non-runtime declaration/map files including nested root and @scope direct files.
+    expect(existsSync(join(destNm, 'pkg/index.d.ts'))).toBe(false);
+    expect(existsSync(join(destNm, 'pkg/node_modules/root.d.ts'))).toBe(false);
+    expect(existsSync(join(destNm, 'pkg/node_modules/@scope/root.js.map'))).toBe(false);
+    expect(existsSync(join(destNm, 'pkg/node_modules/@scope/dep/index.d.ts'))).toBe(false);
+
+    // Source node_modules remains completely untouched.
+    for (const src of [
+      srcLicenseMap,
+      srcNoticeDts,
+      srcPkgIndex,
+      srcPkgDts,
+      srcNestedRootDts,
+      srcNestedScopeMap,
+      srcNestedDepDts,
+      srcNestedDepJs,
+    ]) {
+      expect(existsSync(src), src).toBe(true);
+    }
   });
 });

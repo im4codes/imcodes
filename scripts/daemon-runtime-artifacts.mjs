@@ -52,7 +52,13 @@ const NODE_VERSION_RE = /^v\d+\.\d+\.\d+$/;
 const ARCHIVE_FORMATS = new Set(['tar.gz', 'zip']);
 const PERMISSION_RETRY_ERRORS = new Set(['EACCES', 'EPERM', 'ENOTEMPTY']);
 const PRUNED_NON_RUNTIME_FILE_RE = /\.(?:d\.(?:[mc]?ts)|map|tsbuildinfo)$/i;
+const PROTECTED_LICENSE_FILE_RE = /^(?:license|notice)/i;
 export const ARCHIVE_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
+
+function shouldPruneNonRuntimeNodeModulesFile(fileName) {
+  if (PROTECTED_LICENSE_FILE_RE.test(fileName)) return false;
+  return PRUNED_NON_RUNTIME_FILE_RE.test(fileName);
+}
 
 /**
  * Force-remove a directory tree even if Windows `.zip` extraction or tool caches
@@ -606,7 +612,7 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     for (const fileName of readdirSync(ortWebDist)) {
       if (
         fileName.endsWith('.wasm')
-        || fileName.endsWith('.map')
+        || shouldPruneNonRuntimeNodeModulesFile(fileName)
         || fileName.startsWith('ort.all.')
         || fileName.startsWith('ort.webgl.')
       ) {
@@ -659,6 +665,12 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     }
   };
 
+  const pruneNonRuntimeFileIfEligible = (filePath, fileName) => {
+    if (shouldPruneNonRuntimeNodeModulesFile(fileName) && isContainedRealFile(filePath)) {
+      measureAndRemove(filePath);
+    }
+  };
+
   const pruneNonRuntimeFilesInPackage = (pkgDir) => {
     if (!isContainedRealDir(pkgDir)) return;
     const stack = [pkgDir];
@@ -680,8 +692,8 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
           if (isContainedRealDir(childPath)) stack.push(childPath);
           continue;
         }
-        if (lst.isFile() && PRUNED_NON_RUNTIME_FILE_RE.test(name) && isContainedRealFile(childPath)) {
-          measureAndRemove(childPath);
+        if (lst.isFile()) {
+          pruneNonRuntimeFileIfEligible(childPath, name);
         }
       }
     }
@@ -709,10 +721,35 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     for (const entry of readdirSync(nmDir)) {
       if (entry === '.bin' || entry === '.cache') continue;
       const entryPath = join(nmDir, entry);
-      if (!isContainedRealDir(entryPath)) continue;
+      let entryLst;
+      try {
+        entryLst = lstatSync(entryPath);
+      } catch {
+        continue;
+      }
+      if (entryLst.isSymbolicLink()) continue;
+      if (entryLst.isFile()) {
+        pruneNonRuntimeFileIfEligible(entryPath, entry);
+        continue;
+      }
+      if (!entryLst.isDirectory() || !isContainedRealDir(entryPath)) continue;
       if (entry.startsWith('@')) {
         for (const subEntry of readdirSync(entryPath)) {
-          visitPackageDir(`${entry}/${subEntry}`, join(entryPath, subEntry));
+          const subPath = join(entryPath, subEntry);
+          let subLst;
+          try {
+            subLst = lstatSync(subPath);
+          } catch {
+            continue;
+          }
+          if (subLst.isSymbolicLink()) continue;
+          if (subLst.isFile()) {
+            pruneNonRuntimeFileIfEligible(subPath, subEntry);
+            continue;
+          }
+          if (subLst.isDirectory()) {
+            visitPackageDir(`${entry}/${subEntry}`, subPath);
+          }
         }
       } else {
         visitPackageDir(entry, entryPath);
