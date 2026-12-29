@@ -954,7 +954,7 @@ describe('post-login auth recovery', () => {
       sessionMcpScope: { run: (cfg: unknown, name: string, op: () => Promise<unknown>) => Promise<unknown> } | null;
       pendingAuthRefresh: boolean;
       sessions: Map<string, Record<string, unknown>>;
-      connect: (cfg: Record<string, unknown>) => Promise<void>;
+      connectWithGeneration: (cfg: Record<string, unknown>, gen: number) => Promise<void>;
     };
     const oldSendUserTurn = vi.fn(async () => ({ turnId: 't1' }));
     let resolveClose!: () => void;
@@ -985,7 +985,7 @@ describe('post-login auth recovery', () => {
     internals.sessions.set('m-route', state);
 
     // Connect fails -> old handle MUST be invalidated before close() and stay undefined after failure.
-    const connectSpy = vi.spyOn(internals, 'connect').mockRejectedValueOnce(new Error('connect failed'));
+    const connectSpy = vi.spyOn(internals, 'connectWithGeneration').mockRejectedValueOnce(new Error('connect failed'));
     const failRefreshP = muse.refreshAuthAfterLogin();
     // Concurrent send while prevClient.close() is pending MUST NOT call oldSendUserTurn!
     const concurrentSendP = muse.send('m-route', 'hi');
@@ -1014,6 +1014,57 @@ describe('post-login auth recovery', () => {
     await expect(muse.send('m-route', 'x')).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.PROVIDER_ERROR });
     resumedSession.sendUserTurn.mockRejectedValueOnce(new Error('not logged in'));
     await expect(muse.send('m-route', 'y')).rejects.toMatchObject({ code: PROVIDER_ERROR_CODES.AUTH_FAILED });
+  });
+
+  it('MuseCodeSdkProvider does not reconnect or overwrite a new instance when disconnected during refresh close() or connectWithGeneration()', async () => {
+    const muse = new MuseCodeSdkProvider();
+    const internals = muse as unknown as {
+      config: Record<string, unknown> | null;
+      client: Record<string, unknown> | null;
+      spawned: Record<string, unknown> | null;
+      connectionGeneration: number;
+      pendingAuthRefresh: boolean;
+      connectWithGeneration: (cfg: Record<string, unknown>, gen: number) => Promise<void>;
+    };
+
+    // Case 1: disconnect() called while prevClient.close() is pending -> zero reconnects, state stays cleared.
+    let resolveClose!: () => void;
+    const closeMock = vi.fn(() => new Promise<void>((res) => { resolveClose = res; }));
+    const connectSpy = vi.spyOn(internals, 'connectWithGeneration').mockResolvedValue(undefined);
+    internals.config = { cliPath: '/nonexistent-muse' };
+    internals.client = { close: closeMock };
+
+    const refreshP = muse.refreshAuthAfterLogin();
+    await muse.disconnect();
+    resolveClose();
+    await refreshP;
+
+    expect(connectSpy).not.toHaveBeenCalled();
+    expect(internals.client).toBeNull();
+    expect(internals.config).toBeNull();
+    expect(internals.pendingAuthRefresh).toBe(false);
+
+    // Case 2: disconnect() runs during in-flight connectWithGeneration() -> stale failure does NOT set pendingAuthRefresh.
+    connectSpy.mockRestore();
+    let rejectStaleConnect!: (err: Error) => void;
+    const staleRefreshSpy = vi.spyOn(internals, 'connectWithGeneration').mockImplementationOnce(
+      () => new Promise<void>((_res, rej) => { rejectStaleConnect = rej; }),
+    );
+    const newClient = { close: vi.fn(async () => {}) };
+    internals.config = { cliPath: '/nonexistent-muse' };
+    internals.client = { close: vi.fn(async () => {}) };
+    const refresh2P = muse.refreshAuthAfterLogin();
+    await vi.waitFor(() => expect(staleRefreshSpy).toHaveBeenCalledTimes(1));
+    await muse.disconnect();
+    // Simulate a brand-new connection installed right after disconnect.
+    internals.client = newClient;
+    internals.config = { cliPath: '/new-muse' };
+    rejectStaleConnect(new Error('late stale connect failure'));
+    await refresh2P;
+
+    expect(internals.client).toBe(newClient);
+    expect(internals.pendingAuthRefresh).toBe(false);
+    staleRefreshSpy.mockRestore();
   });
 
   it('DeepseekHarnessProvider and PiProvider defer refresh during ensureChild and DeepSeek detachChild rejects readyPromise', async () => {
