@@ -1,0 +1,304 @@
+/* Unified chat inline reference capsule system (dark theme base).
+ * Covers: local files/dirs, Cloud Docs, Remote Desktop hosts, skills,
+ * servers, aliases, and quick-collab `@` mentions.
+ */
+
+.chat-ref-capsule-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  max-width: 100%;
+  margin: 1px 2px;
+  vertical-align: middle;
+  --chat-ref-btn-bg: rgba(15, 23, 42, 0.44);
+  --chat-ref-btn-border: rgba(148, 163, 184, 0.34);
+  --chat-ref-btn-color: #cbd5e1;
+  --chat-ref-btn-hover-bg: rgba(148, 163, 184, 0.22);
+  --chat-ref-btn-hover-border: rgba(148, 163, 184, 0.68);
+  --chat-ref-btn-hover-color: #f8fafc;
+  --chat-ref-btn-focus: #94a3b8;
+}
+
+.chat-ref-capsule-wrap.is-file {
+  --chat-ref-btn-border: rgba(129, 140, 248, 0.38);
+  --chat-ref-btn-color: #c7d2fe;
+  --chat-ref-btn-hover-bg: rgba(99, 102, 241, 0.24);
+  --chat-ref-btn-hover-border: rgba(165, 180, 252, 0.72);
+  --chat-ref-btn-hover-color: #eef2ff;
+  --chat-ref-btn-focus: #a5b4fc;
+}
+
+.chat-ref-capsule-wrap.is-cloud-doc,
+.chat-ref-capsule-wrap.is-server {
+  --chat-ref-btn-border: rgba(56, 189, 248, 0.38);
+  --chat-ref-btn-color: #bae6fd;
+  --chat-ref-btn-hover-bg: rgba(14, 165, 233, 0.24);
+  --chat-ref-btn-hover-border: rgba(125, 211, 252, 0.72);
+  --chat-ref-btn-hover-color: #f0f9ff;
+  --chat-ref-btn-focus: #7dd3fc;
+}
+
+.chat-ref-capsule-wrap.is-remote-desktop.is-online {
+  --chat-ref-btn-border: rgba(52, 211, 153, 0.36);
+  --chat-ref-btn-color: #a7f3d0;
+  --chat-ref-btn-hover-bg: rgba(16, 185, 129, 0.24);
+  --chat-ref-btn-hover-border: rgba(52, 211, 153, 0.72);
+  --chat-ref-btn-hover-color: #ecfdf5;
+  --chat-ref-btn-focus: #6ee7b7;
+}
+
+.chat-ref-capsule-wrap.is-remote-desktop:is(.is-offline, .is-unknown) {
+  --chat-ref-btn-border: rgba(148, 163, 184, 0.34);
+  --chat-ref-btn-color: var(--text-secondary, #94a3b8);
+  --chat-ref-btn-hover-bg: rgba(148, 163, 184, 0.22);
+  --chat-ref-btn-hover-border: rgba(148, 163, 184, 0.68);
+  --chat-ref-btn-hover-color: #e2e8f0;
+  --chat-ref-btn-focus: #94a3b8;
+}
+
+.chat-ref-capsule-wrap.is-skill,
+.chat-ref-capsule-wrap.is-quick-collab {
+  --chat-ref-btn-border: rgba(167, 139, 250, 0.38);
+  --chat-ref-btn-color: #ddd6fe;
+  --chat-ref-btn-hover-bg: rgba(139, 92, 246, 0.24);
+  --chat-ref-btn-hover-border: rgba(196, 181, 253, 0.72);
+  --chat-ref-btn-hover-color: #f5f3ff;
+  --chat-ref-btn-focus: #c4b5fd;
+}
+
+.chat-ref-capsule-wrap.is-alias {
+  --chat-ref-btn-border: rgba(251, 191, 36, 0.38);
+  --chat-ref-btn-color: #fde68a;
+  --chat-ref-btn-hover-bg: rgba(245, 158, 11, 0.22);
+  --chat-ref-btn-hover-border: rgba(252, 211, 77, 0.72);
+  --chat-ref-btn-hover-color: #fffbeb;
+  --chat-ref-btn-focus: #fcd34d;
+}
+
+/* Shared capsule geometry across all 7 inline reference families */
+.chat-ref-capsule-wrap > :is(
+  .chat-file-chip,
+  .chat-cloud-doc-chip,
+  .chat-cloud-doc-link,
+  .chat-remote-desktop-chip,
+  .chat-skill-chip,
+  .chat-server-ref-chip,
+  .chat-alias-ref-chip,
+  .chat-quick-collab-chip
+) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  max-width: 100%;
+  padding: 2px 8px;
+  margin: 0;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 0.9em;
+  line-height: 1.35;
+  vertical-align: middle;
+  text-decoration: none;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.chat-ref-capsule-wrap > .chat-quick-collab-chip {
+  border-radius: 999px;
+}
+
+/* Local file / directory capsule */
+.chat-file-chip {
+  border: 1px solid rgba(129, 140, 248, 0.42);
+  background: rgba(99, 102, 241, 0.14);
+  color: #e0e7ff;
+  cursor: pointer;
+  text-align: left;
+}
+.chat-file-chip:hover {
+  background: rgba(99, 102, 241, 0.24);
+  border-color: rgba(165, 180, 252, 0.72);
+  color: #f5f3ff;
+}
+.chat-file-chip.chat-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+  background: rgba(99, 102, 241, 0.16);
+  border-color: rgba(129, 140, 248, 0.45);
+  color: #e0e7ff;
+}
+.chat-file-chip-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+  line-height: 0;
+}
+.chat-file-chip-icon svg {
+  display: block;
+}
+.chat-file-chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Unified Cloud Doc chip variant for bare cdoc_ / paired_file / link refs */
+.chat-ref-capsule-wrap.is-cloud-doc > .chat-cloud-doc-link {
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(14, 165, 233, 0.14);
+  color: #e0f2fe;
+  cursor: pointer;
+  text-align: left;
+  text-decoration: none;
+}
+.chat-ref-capsule-wrap.is-cloud-doc > .chat-cloud-doc-link.chat-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+}
+.chat-ref-capsule-wrap.is-cloud-doc > .chat-cloud-doc-link:hover:not(:disabled) {
+  background: rgba(14, 165, 233, 0.24);
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #f0f9ff;
+}
+.chat-ref-capsule-wrap.is-cloud-doc > .chat-cloud-doc-link:disabled {
+  cursor: default;
+  opacity: 0.85;
+}
+
+/* Unified 22×22 trailing action buttons inheriting semantic capsule palette */
+.chat-ref-capsule-wrap .chat-ref-action-btn,
+.chat-ref-capsule-wrap .chat-remote-desktop-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border-radius: 6px;
+  border: 1px solid var(--chat-ref-btn-border);
+  background: var(--chat-ref-btn-bg);
+  color: var(--chat-ref-btn-color);
+  cursor: pointer;
+  line-height: 0;
+  font-size: 11px;
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.chat-ref-capsule-wrap .chat-ref-action-btn:hover:not(:disabled),
+.chat-ref-capsule-wrap .chat-remote-desktop-action-btn:hover:not(:disabled) {
+  background: var(--chat-ref-btn-hover-bg);
+  border-color: var(--chat-ref-btn-hover-border);
+  color: var(--chat-ref-btn-hover-color);
+}
+.chat-ref-capsule-wrap .chat-ref-action-btn:focus-visible,
+.chat-ref-capsule-wrap .chat-remote-desktop-action-btn:focus-visible {
+  outline: 1px solid var(--chat-ref-btn-focus);
+  outline-offset: 1px;
+}
+.chat-ref-capsule-wrap .chat-ref-action-btn svg,
+.chat-ref-capsule-wrap .chat-remote-desktop-action-btn svg {
+  display: block;
+}
+.chat-ref-capsule-wrap .chat-remote-desktop-action-btn.is-copied {
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.56);
+}
+.chat-ref-capsule-wrap .chat-deliverable-save-btn.is-saved {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.56);
+  background: rgba(245, 158, 11, 0.16);
+}
+.chat-ref-capsule-wrap .chat-dl-btn.is-error {
+  color: #f87171;
+  border-color: rgba(248, 113, 113, 0.56);
+}
+
+/* Compact copy button on non-folded attachment badges */
+.chat-path-actions-badge .chat-ref-action-btn.is-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  margin-left: 2px;
+  border-radius: 5px;
+  border: 1px solid rgba(129, 140, 248, 0.34);
+  background: rgba(15, 23, 42, 0.35);
+  color: #c7d2fe;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.chat-path-actions-badge .chat-ref-action-btn.is-copy.is-copied {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.56);
+  background: rgba(16, 185, 129, 0.16);
+}
+
+/* High contrast inside user blue bubble */
+.chat-user.chat-user-origin-user .chat-ref-capsule-wrap.is-file > .chat-file-chip {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.38);
+  color: #ffffff;
+}
+.chat-user.chat-user-origin-user .chat-ref-capsule-wrap.is-file > .chat-file-chip:hover {
+  background: rgba(255, 255, 255, 0.28);
+  border-color: rgba(255, 255, 255, 0.62);
+}
+.chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-ref-action-btn,
+.chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-remote-desktop-action-btn {
+  background: rgba(15, 23, 42, 0.28);
+  border-color: rgba(255, 255, 255, 0.34);
+  color: #f8fafc;
+}
+.chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-ref-action-btn:hover:not(:disabled),
+.chat-user.chat-user-origin-user .chat-ref-capsule-wrap .chat-remote-desktop-action-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.62);
+}
+
+/* Compact inline geometry inside code blocks */
+.chat-code-block .chat-ref-capsule-wrap {
+  gap: 2px;
+  margin: 0 2px;
+  vertical-align: baseline;
+}
+.chat-code-block .chat-ref-capsule-wrap > :is(
+  .chat-file-chip,
+  .chat-cloud-doc-chip,
+  .chat-cloud-doc-link,
+  .chat-remote-desktop-chip,
+  .chat-skill-chip,
+  .chat-server-ref-chip,
+  .chat-alias-ref-chip,
+  .chat-quick-collab-chip
+) {
+  min-height: 19px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 0.94em;
+  line-height: 1.25;
+}
+.chat-code-block .chat-ref-capsule-wrap .chat-ref-action-btn,
+.chat-code-block .chat-ref-capsule-wrap .chat-remote-desktop-action-btn {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+}
+.chat-code-block .chat-ref-capsule-wrap .chat-ref-action-btn svg,
+.chat-code-block .chat-ref-capsule-wrap .chat-remote-desktop-action-btn svg {
+  width: 10px;
+  height: 10px;
+}

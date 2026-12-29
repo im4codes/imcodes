@@ -43,6 +43,7 @@
 @import "./styles/19-global-inline-voice.css";
 @import "./styles/20-quick-collab-votes.css";
 @import "./styles/21-timeline-error-boundary.css";
+@import "./styles/21-chat-ref-capsules.css";
 /* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";
 @import "./styles/15-node-terminal-mobile-part2.css";
