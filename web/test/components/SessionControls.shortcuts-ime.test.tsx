@@ -687,6 +687,32 @@ describe('SessionControls (shortcuts, IME & pickers)', () => {
         economyTaskPool: { configs: [], controls: {} },
       },
     });
+    const defaultView = render(
+      <SessionControls
+        ws={ws as any}
+        serverId="srv1"
+        activeSession={makeTransportSession({
+          name: 'codex-sdk-session',
+          role: 'brain',
+          state: 'idle',
+        })}
+        onSettings={vi.fn()}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const defaultAuditBtn = screen.getByRole('button', { name: /^Auto$/ });
+    expect(defaultAuditBtn.textContent).toContain('Audit');
+    expect(defaultAuditBtn.textContent).not.toContain('Supervised');
+    expect(defaultAuditBtn.classList.contains('shortcut-btn-auto-active')).toBe(true);
+    expect(defaultAuditBtn.classList.contains('shortcut-btn-auto-off')).toBe(false);
+    fireEvent.click(defaultAuditBtn);
+    expect(document.querySelector('.menu-dropdown-auto')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /(^|\s)supervised$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /supervised_audit$/i })).toBeTruthy();
+
+    defaultView.unmount();
+
     render(
       <SessionControls
         ws={ws as any}
@@ -695,6 +721,7 @@ describe('SessionControls (shortcuts, IME & pickers)', () => {
           name: 'codex-sdk-session',
           role: 'brain',
           state: 'idle',
+          transportConfig: { supervision: { mode: 'off' } },
         })}
         onSettings={vi.fn()}
         quickData={makeQuickData() as any}
