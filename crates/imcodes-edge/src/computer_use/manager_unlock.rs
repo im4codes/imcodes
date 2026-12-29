@@ -134,7 +134,15 @@ impl ComputerUseManager {
     }
 
     pub(crate) async fn probe_screen_locked(&self, deadline: Instant) -> Result<bool, String> {
-        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let (_cancel_tx, cancel_rx) = watch::channel(0u64);
+        self.probe_screen_locked_with_cancel(deadline, cancel_rx).await
+    }
+
+    pub(crate) async fn probe_screen_locked_with_cancel(
+        &self,
+        deadline: Instant,
+        mut cancel_rx: watch::Receiver<u64>,
+    ) -> Result<bool, String> {
         let guard = match Self::acquire_owned_mutex_with_deadline(
             &self.unlock_mutex,
             deadline,
@@ -146,6 +154,9 @@ impl ComputerUseManager {
             Ok(g) => g,
             Err((_, msg)) => return Err(msg),
         };
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return Err("authority_revoked".to_string());
+        }
         let Some(ref state_dir) = self.state_dir else {
             return Err("unlock_state_dir_unavailable".to_string());
         };
@@ -166,6 +177,9 @@ impl ComputerUseManager {
         };
         if let Some(reaper) = probe_res.reaper {
             handoff_unlock_reapers_to_guard(Some(guard), vec![reaper]);
+        }
+        if cancel_rx.has_changed().unwrap_or(false) {
+            return Err("authority_revoked".to_string());
         }
         match probe_res.state {
             UnlockPlatformState::Unlocked => Ok(false),

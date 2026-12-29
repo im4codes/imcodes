@@ -143,13 +143,49 @@ pub fn proximity_unlock_error_http_status(code: &str) -> u16 {
     }
 }
 
+/// Evaluates whether a Windows Security Descriptor satisfies the proximity unlock
+/// trusted-state contract (protected non-inherited DACL, owner in `{SYSTEM, Administrators}`,
+/// zero deny ACEs, zero unexpected principals, privileged FullControl + `OI|CI` for directories).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn evaluate_windows_state_acl(
+    owner_sid: Option<&str>,
+    dacl_present: bool,
+    dacl_protected: bool,
+    aces: &[crate::windows_file_transfer::WindowsAclAce],
+    is_directory: bool,
+) -> Result<(), &'static str> {
+    crate::windows_file_transfer::evaluate_windows_acl_report(
+        owner_sid,
+        dacl_present,
+        dacl_protected,
+        aces,
+        None,
+        is_directory,
+    )
+}
+
 /// Mint a single-use, short-lived authorization grant allowing the desktop user's
 /// trusted elevated/owner settings action to enable or rotate proximity unlock.
 pub fn mint_enable_grant(state_dir: &Path) -> Result<LocalProximityUnlockGrantResult, String> {
     if !is_platform_supported() {
         return Err("unsupported_platform".to_string());
     }
-    mint_enable_grant_unchecked_platform(state_dir, LOCAL_PROXIMITY_UNLOCK_GRANT_TTL_MS)
+    mint_enable_grant_with_elevation(
+        state_dir,
+        crate::install_report::is_process_elevated(),
+        LOCAL_PROXIMITY_UNLOCK_GRANT_TTL_MS,
+    )
+}
+
+pub(crate) fn mint_enable_grant_with_elevation(
+    state_dir: &Path,
+    caller_elevated: bool,
+    ttl_ms: u64,
+) -> Result<LocalProximityUnlockGrantResult, String> {
+    if !caller_elevated {
+        return Err("proximity_authorization_required".to_string());
+    }
+    mint_enable_grant_unchecked_platform(state_dir, ttl_ms)
 }
 
 fn mint_enable_grant_unchecked_platform(
@@ -359,6 +395,8 @@ impl LocalProximityUnlockService {
         let _ = read_config(&self.state_dir)?;
 
         if !enabled {
+            // Wake & cancel any in-flight unlock or enable commit probe immediately.
+            self.notify_revocation();
             let _cfg_guard = self.config_mutex.lock().await;
             if self.is_remote_control_active().await {
                 return Err("remote_control_locked".to_string());
@@ -379,24 +417,50 @@ impl LocalProximityUnlockService {
         }
 
         // Issuing or rotating a proximity unlock bearer token requires a single-use,
-        // short-lived authorization grant created by the desktop user's trusted setup flow.
+        // short-lived authorization grant created by the desktop user's trusted elevated flow.
         let expected_gen = self.generation.load(Ordering::Acquire);
         verify_enable_grant(&self.state_dir, authorization_grant)?;
 
         let probe_deadline =
             Instant::now() + Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_PROBE_TIMEOUT_MS);
-        match self.computer_use.probe_screen_locked(probe_deadline).await {
+        let initial_cancel_rx = self.revocation_tx.subscribe();
+        match self
+            .computer_use
+            .probe_screen_locked_with_cancel(probe_deadline, initial_cancel_rx)
+            .await
+        {
             Ok(false) => {}
             Ok(true) => return Err("screen_locked".to_string()),
             Err(err) => return Err(sanitize_proximity_unlock_error(&err).to_string()),
         }
 
         // Serialize commit phase so concurrent disable/enable cannot interleave or resurrect
-        // a disabled config, and re-check live remote control, generation & config integrity.
+        // a disabled config, and re-check live remote control, generation, config, grant,
+        // AND final screen-lock state immediately before consuming the grant and writing config.
         let _cfg_guard = self.config_mutex.lock().await;
         if self.is_remote_control_active().await {
             return Err("remote_control_locked".to_string());
         }
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return Err("authority_revoked".to_string());
+        }
+        let _ = read_config(&self.state_dir)?;
+        verify_enable_grant(&self.state_dir, authorization_grant)?;
+
+        let commit_probe_deadline =
+            Instant::now() + Duration::from_millis(LOCAL_PROXIMITY_UNLOCK_PROBE_TIMEOUT_MS);
+        let commit_cancel_rx = self.revocation_tx.subscribe();
+        match self
+            .computer_use
+            .probe_screen_locked_with_cancel(commit_probe_deadline, commit_cancel_rx)
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => return Err("screen_locked".to_string()),
+            Err(err) => return Err(sanitize_proximity_unlock_error(&err).to_string()),
+        }
+
+        // Synchronous final guards right after the last awaitable check.
         if self.generation.load(Ordering::Acquire) != expected_gen {
             return Err("authority_revoked".to_string());
         }
@@ -579,12 +643,26 @@ fn parse_unlock_success_status(content: &[serde_json::Value]) -> &'static str {
     "unlocked"
 }
 
+/// On Windows, store proximity unlock config & grant in a dedicated protected
+/// subdirectory (`<state_dir>\proximity-unlock`) with a `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`
+/// DACL so existing `ProgramData\IM.codes\node` installs are never mutated or weakened.
+fn protected_storage_dir(state_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        return state_dir.join("proximity-unlock");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        state_dir.to_path_buf()
+    }
+}
+
 fn config_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(LOCAL_PROXIMITY_UNLOCK_FILE)
+    protected_storage_dir(state_dir).join(LOCAL_PROXIMITY_UNLOCK_FILE)
 }
 
 fn grant_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE)
+    protected_storage_dir(state_dir).join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE)
 }
 
 fn now_unix_ms() -> u64 {
@@ -616,20 +694,93 @@ fn decode_expected_hash(hex_str: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-fn check_state_dir_not_symlink(state_dir: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(state_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err("proximity_config_untrusted".to_string());
-            }
-            Ok(())
+fn check_state_dir_trusted(state_dir: &Path) -> Result<(), String> {
+    let target = protected_storage_dir(state_dir);
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_file_transfer::win32::assert_no_reparse_points_from_root_win(&target, false)
+            .map_err(|_| "proximity_config_untrusted".to_string())?;
+        if !target.exists() {
+            return Ok(());
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("proximity_config_untrusted".to_string()),
+        crate::windows_file_transfer::win32::verify_protected_dir_acl_win(&target)
+            .map_err(|_| "proximity_config_untrusted".to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err("proximity_config_untrusted".to_string());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if meta.permissions().mode() & 0o022 != 0 {
+                        return Err("proximity_config_untrusted".to_string());
+                    }
+                    let euid = unsafe { libc::geteuid() };
+                    if meta.uid() != euid && meta.uid() != 0 {
+                        return Err("proximity_config_untrusted".to_string());
+                    }
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("proximity_config_untrusted".to_string()),
+        }
+    }
+}
+
+fn ensure_protected_storage_dir(state_dir: &Path) -> Result<PathBuf, String> {
+    let target = protected_storage_dir(state_dir);
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_file_transfer::win32::assert_no_reparse_points_from_root_win(
+            state_dir, false,
+        )
+        .map_err(|_| "proximity_config_untrusted".to_string())?;
+        if !state_dir.exists() {
+            std::fs::create_dir_all(state_dir).map_err(|_| "unlock_failed".to_string())?;
+        }
+        crate::windows_file_transfer::win32::assert_no_reparse_points_from_root_win(
+            state_dir, true,
+        )
+        .map_err(|_| "proximity_config_untrusted".to_string())?;
+        let sddl = crate::windows_file_transfer::build_windows_privileged_only_dir_sddl();
+        crate::windows_file_transfer::win32::ensure_secured_directory_win(&target, sddl, None)
+            .map_err(|code| {
+                if code == "mkdir_failed" {
+                    "unlock_failed".to_string()
+                } else {
+                    "proximity_config_untrusted".to_string()
+                }
+            })?;
+        return Ok(target);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        check_state_dir_trusted(state_dir)?;
+        if !target.exists() {
+            std::fs::create_dir_all(&target).map_err(|_| "unlock_failed".to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        check_state_dir_trusted(state_dir)?;
+        Ok(target)
     }
 }
 
 fn check_file_not_symlink(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_file_transfer::win32::assert_no_reparse_points_from_root_win(path, false)
+            .map_err(|_| "proximity_config_untrusted".to_string())?;
+    }
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -643,45 +794,72 @@ fn check_file_not_symlink(path: &Path) -> Result<Option<std::fs::Metadata>, Stri
 }
 
 fn read_protected_json_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let Some(meta) = check_file_not_symlink(path)? else {
-        return Ok(None);
-    };
-    #[cfg(unix)]
+    #[cfg(target_os = "windows")]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.permissions().mode() & 0o022 != 0 {
-            return Err("proximity_config_untrusted".to_string());
+        let file = match crate::windows_file_transfer::win32::open_and_verify_protected_file_win(
+            path,
+        ) {
+            Ok(f) => f,
+            Err("not_found") => return Ok(None),
+            Err(_) => return Err("proximity_config_untrusted".to_string()),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|_| "proximity_config_untrusted".to_string())?;
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err("proximity_config_corrupt".to_string());
         }
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
-            return Err("proximity_config_untrusted".to_string());
+        let mut buf = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "proximity_config_corrupt".to_string())?;
+        if buf.len() as u64 > MAX_CONFIG_BYTES {
+            return Err("proximity_config_corrupt".to_string());
         }
+        return Ok(Some(buf));
     }
-    if meta.len() > MAX_CONFIG_BYTES {
-        return Err("proximity_config_corrupt".to_string());
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
+    #[cfg(not(target_os = "windows"))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        let Some(meta) = check_file_not_symlink(path)? else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if meta.permissions().mode() & 0o022 != 0 {
+                return Err("proximity_config_untrusted".to_string());
+            }
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err("proximity_config_untrusted".to_string());
+            }
+        }
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err("proximity_config_corrupt".to_string());
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts
+            .open(path)
+            .map_err(|_| "proximity_config_untrusted".to_string())?;
+        let mut buf = Vec::new();
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "proximity_config_corrupt".to_string())?;
+        if buf.len() as u64 > MAX_CONFIG_BYTES {
+            return Err("proximity_config_corrupt".to_string());
+        }
+        Ok(Some(buf))
     }
-    let file = opts
-        .open(path)
-        .map_err(|_| "proximity_config_untrusted".to_string())?;
-    let mut buf = Vec::new();
-    file.take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| "proximity_config_corrupt".to_string())?;
-    if buf.len() as u64 > MAX_CONFIG_BYTES {
-        return Err("proximity_config_corrupt".to_string());
-    }
-    Ok(Some(buf))
 }
 
 fn read_config(state_dir: &Path) -> Result<Option<PersistedProximityUnlockConfig>, String> {
-    check_state_dir_not_symlink(state_dir)?;
+    check_state_dir_trusted(state_dir)?;
     let Some(buf) = read_protected_json_bytes(&config_path(state_dir))? else {
         return Ok(None);
     };
@@ -697,7 +875,7 @@ fn read_config(state_dir: &Path) -> Result<Option<PersistedProximityUnlockConfig
 }
 
 fn read_grant(state_dir: &Path) -> Result<Option<PersistedEnableGrant>, String> {
-    check_state_dir_not_symlink(state_dir)?;
+    check_state_dir_trusted(state_dir)?;
     let Some(buf) = read_protected_json_bytes(&grant_path(state_dir))? else {
         return Ok(None);
     };
@@ -747,27 +925,35 @@ fn write_protected_json_atomic<T: Serialize>(
     value: &T,
 ) -> Result<(), String> {
     use std::io::Write;
-    check_state_dir_not_symlink(state_dir)?;
-    if !state_dir.exists() {
-        std::fs::create_dir_all(state_dir).map_err(|_| "unlock_failed".to_string())?;
-    }
-    check_state_dir_not_symlink(state_dir)?;
-    let path = state_dir.join(filename);
+    let dir = ensure_protected_storage_dir(state_dir)?;
+    let path = dir.join(filename);
     let _ = check_file_not_symlink(&path)?;
 
     let bytes = serde_json::to_vec(value).map_err(|_| "unlock_failed".to_string())?;
-    let tmp_path = state_dir.join(format!(".{}.tmp.{}", filename, Uuid::new_v4().simple()));
+    let tmp_path = dir.join(format!(".{}.tmp.{}", filename, Uuid::new_v4().simple()));
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|_| "unlock_failed".to_string())?;
+    #[cfg(target_os = "windows")]
+    let mut file = crate::windows_file_transfer::win32::create_protected_temp_file_win(&tmp_path)
+        .map_err(|code| {
+            if code == "create_failed" {
+                "unlock_failed".to_string()
+            } else {
+                "proximity_config_untrusted".to_string()
+            }
+        })?;
+    #[cfg(not(target_os = "windows"))]
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&tmp_path)
+            .map_err(|_| "unlock_failed".to_string())?
+    };
+
     if file.write_all(&bytes).is_err() || file.sync_all().is_err() {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
@@ -797,10 +983,13 @@ fn write_config_atomic(
 }
 
 fn write_grant_atomic(state_dir: &Path, grant: &PersistedEnableGrant) -> Result<(), String> {
-    check_state_dir_not_symlink(state_dir)?;
-    let _ = read_grant(state_dir).or_else(|_| {
+    check_state_dir_trusted(state_dir)?;
+    let _ = read_grant(state_dir).or_else(|err| {
+        if err == "proximity_config_untrusted" {
+            return Err(err);
+        }
         // An expired/corrupt existing grant may only be replaced if it is a regular,
-        // owner-owned, non-writable file (never a symlink or world-writable file).
+        // owner-owned, protected file (never a symlink/reparse point or writable by others).
         let _ = read_protected_json_bytes(&grant_path(state_dir))?;
         Ok::<Option<PersistedEnableGrant>, String>(None)
     })?;

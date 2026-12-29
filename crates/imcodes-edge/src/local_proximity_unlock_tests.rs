@@ -12,8 +12,12 @@ use crate::local_panel::{
     LOCAL_PANEL_CSRF_HEADER, LOCAL_PANEL_STATE_PATH,
 };
 use crate::local_proximity_unlock::{
-    LocalProximityUnlockService, RemoteControlActiveProbe, LOCAL_PROXIMITY_UNLOCK_FILE,
-    LOCAL_PROXIMITY_UNLOCK_GRANT_FILE,
+    evaluate_windows_state_acl, mint_enable_grant_with_elevation, LocalProximityUnlockService,
+    RemoteControlActiveProbe, LOCAL_PROXIMITY_UNLOCK_FILE, LOCAL_PROXIMITY_UNLOCK_GRANT_FILE,
+};
+use crate::windows_file_transfer::{
+    WindowsAclAce, ACE_FLAG_CONTAINER_INHERIT, ACE_FLAG_INHERITED, ACE_FLAG_OBJECT_INHERIT,
+    WINDOWS_ADMINISTRATORS_SID, WINDOWS_REQUIRED_FULL_CONTROL, WINDOWS_SYSTEM_SID,
 };
 use crate::remote_desktop::LocalPanelConnection;
 use crate::ws_client::build_shared_runtime_media;
@@ -38,6 +42,9 @@ struct MockUnlockState {
     probe_entered: Arc<Notify>,
     probe_release: Arc<Notify>,
     gate_probe: AtomicBool,
+    gate_probe_on_call: AtomicUsize,
+    probe_calls: AtomicUsize,
+    lock_after_probe_call: AtomicUsize,
 }
 
 impl MockUnlockState {
@@ -51,6 +58,9 @@ impl MockUnlockState {
             probe_entered: Arc::new(Notify::new()),
             probe_release: Arc::new(Notify::new()),
             gate_probe: AtomicBool::new(false),
+            gate_probe_on_call: AtomicUsize::new(0),
+            probe_calls: AtomicUsize::new(0),
+            lock_after_probe_call: AtomicUsize::new(0),
         })
     }
 }
@@ -61,15 +71,28 @@ impl TestUnlockBackend for MockUnlockBackend {
     fn probe_state<'a>(
         &'a self,
         _deadline: Instant,
-        _cancel_rx: &'a mut watch::Receiver<u64>,
+        cancel_rx: &'a mut watch::Receiver<u64>,
     ) -> Pin<Box<dyn Future<Output = UnlockPlatformState> + Send + 'a>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            if state.gate_probe.load(Ordering::SeqCst) {
+            let call_num = state.probe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let gate_on = state.gate_probe_on_call.load(Ordering::SeqCst);
+            let should_gate = state.gate_probe.load(Ordering::SeqCst)
+                && (gate_on == 0 || gate_on == call_num);
+            if should_gate {
                 state.probe_entered.notify_waiters();
-                state.probe_release.notified().await;
+                tokio::select! {
+                    _ = state.probe_release.notified() => {}
+                    _ = cancel_rx.changed() => {
+                        return UnlockPlatformState::Unavailable("authority_revoked".to_string());
+                    }
+                }
             }
-            if state.screen_locked.load(Ordering::SeqCst) {
+            let locked = state.screen_locked.load(Ordering::SeqCst);
+            if state.lock_after_probe_call.load(Ordering::SeqCst) == call_num {
+                state.screen_locked.store(true, Ordering::SeqCst);
+            }
+            if locked {
                 UnlockPlatformState::Locked
             } else {
                 UnlockPlatformState::Unlocked
@@ -1177,4 +1200,261 @@ async fn build_shared_runtime_media_preserves_edge_extension() {
     assert_eq!(ext.authenticated_calls.load(Ordering::SeqCst), 1);
     assert_eq!(ext.dispatched_calls.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn mint_enable_grant_requires_elevated_caller() {
+    let dir = make_temp_state_dir();
+    assert_eq!(
+        mint_enable_grant_with_elevation(&dir, false, 60_000).unwrap_err(),
+        "proximity_authorization_required"
+    );
+    assert!(!dir.join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE).exists());
+
+    let ok = mint_enable_grant_with_elevation(&dir, true, 60_000).unwrap();
+    assert_eq!(ok.grant.len(), 64);
+    assert!(dir.join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_writable_state_dir_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = make_temp_state_dir();
+    let mock = MockUnlockState::new(false, true);
+    let cu = make_cu(&dir, Arc::clone(&mock));
+    let svc = LocalProximityUnlockService::new(dir.clone(), cu).with_support_override(true);
+    let grant = svc.mint_test_enable_grant(60_000).unwrap().grant;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    assert_eq!(
+        svc.trigger_unlock(Some("abc")).await.unwrap_err(),
+        "proximity_config_untrusted"
+    );
+    assert_eq!(
+        svc.set_enabled(true, Some(&grant)).await.unwrap_err(),
+        "proximity_config_untrusted"
+    );
+    assert_eq!(
+        svc.set_enabled(false, None).await.unwrap_err(),
+        "proximity_config_untrusted"
+    );
+    assert_eq!(
+        svc.mint_test_enable_grant(60_000).unwrap_err(),
+        "proximity_config_untrusted"
+    );
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o777
+    );
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn windows_state_acl_policy_rejects_untrusted_principals_and_inheritance() {
+    let dir_flags = ACE_FLAG_OBJECT_INHERIT | ACE_FLAG_CONTAINER_INHERIT;
+    let valid_dir_aces = vec![
+        WindowsAclAce {
+            sid: WINDOWS_SYSTEM_SID.to_string(),
+            is_deny: false,
+            access_mask: WINDOWS_REQUIRED_FULL_CONTROL,
+            flags: dir_flags,
+        },
+        WindowsAclAce {
+            sid: WINDOWS_ADMINISTRATORS_SID.to_string(),
+            is_deny: false,
+            access_mask: WINDOWS_REQUIRED_FULL_CONTROL,
+            flags: dir_flags,
+        },
+    ];
+    let valid_file_aces = vec![
+        WindowsAclAce {
+            sid: WINDOWS_SYSTEM_SID.to_string(),
+            is_deny: false,
+            access_mask: WINDOWS_REQUIRED_FULL_CONTROL,
+            flags: 0,
+        },
+        WindowsAclAce {
+            sid: WINDOWS_ADMINISTRATORS_SID.to_string(),
+            is_deny: false,
+            access_mask: WINDOWS_REQUIRED_FULL_CONTROL,
+            flags: 0,
+        },
+    ];
+
+    // Valid SYSTEM / Administrators protected DACLs pass for both dirs and files.
+    assert_eq!(
+        evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), true, true, &valid_dir_aces, true),
+        Ok(())
+    );
+    assert_eq!(
+        evaluate_windows_state_acl(
+            Some(WINDOWS_ADMINISTRATORS_SID),
+            true,
+            true,
+            &valid_file_aces,
+            false
+        ),
+        Ok(())
+    );
+
+    // Standard user, Users, Authenticated Users, and Everyone ACEs fail closed.
+    for extra_sid in ["S-1-5-21-100-200-300-1001", "S-1-5-32-545", "S-1-5-11", "S-1-1-0"] {
+        let mut aces = valid_dir_aces.clone();
+        aces.push(WindowsAclAce {
+            sid: extra_sid.to_string(),
+            is_deny: false,
+            access_mask: WINDOWS_REQUIRED_FULL_CONTROL,
+            flags: dir_flags,
+        });
+        assert_eq!(
+            evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), true, true, &aces, true),
+            Err("unexpected_principal"),
+            "principal {extra_sid} must be rejected"
+        );
+    }
+
+    // Standard-user owner fails closed.
+    assert_eq!(
+        evaluate_windows_state_acl(
+            Some("S-1-5-21-100-200-300-1001"),
+            true,
+            true,
+            &valid_dir_aces,
+            true
+        ),
+        Err("unauthorized_owner")
+    );
+
+    // Missing or unprotected (inherited) DACL fails closed.
+    assert_eq!(
+        evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), false, true, &valid_dir_aces, true),
+        Err("dacl_inheritance_enabled")
+    );
+    assert_eq!(
+        evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), true, false, &valid_dir_aces, true),
+        Err("dacl_inheritance_enabled")
+    );
+
+    // Inherited ACE flag fails closed.
+    let mut inherited = valid_file_aces.clone();
+    inherited[0].flags |= ACE_FLAG_INHERITED;
+    assert_eq!(
+        evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), true, true, &inherited, false),
+        Err("inherited_ace_present")
+    );
+
+    // Deny ACE fails closed.
+    let mut with_deny = valid_file_aces.clone();
+    with_deny.push(WindowsAclAce {
+        sid: WINDOWS_ADMINISTRATORS_SID.to_string(),
+        is_deny: true,
+        access_mask: 0x0002,
+        flags: 0,
+    });
+    assert_eq!(
+        evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), true, true, &with_deny, false),
+        Err("deny_ace_present")
+    );
+
+    // Missing privileged FullControl fails closed.
+    let mut missing_admin = valid_file_aces.clone();
+    missing_admin.pop();
+    assert_eq!(
+        evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), true, true, &missing_admin, false),
+        Err("missing_privileged_full_control")
+    );
+
+    // Directory missing OI|CI inheritance flags fails closed.
+    let no_inherit = valid_file_aces.clone();
+    assert_eq!(
+        evaluate_windows_state_acl(Some(WINDOWS_SYSTEM_SID), true, true, &no_inherit, true),
+        Err("missing_inheritance_flags")
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_default_temp_dir_fails_protected_acl_check() {
+    let dir = make_temp_state_dir();
+    assert!(
+        crate::windows_file_transfer::win32::verify_protected_dir_acl_win(&dir).is_err(),
+        "default user-writable temp dir must not satisfy protected privileged-only ACL"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn set_enabled_rejects_when_screen_locks_before_commit_probe() {
+    let dir = make_temp_state_dir();
+    let mock = MockUnlockState::new(false, true);
+    let cu = make_cu(&dir, Arc::clone(&mock));
+    let svc = Arc::new(
+        LocalProximityUnlockService::new(dir.clone(), Arc::clone(&cu))
+            .with_support_override(true)
+            .with_cooldown(Duration::from_millis(0)),
+    );
+
+    // Enable token_v1 while unlocked.
+    let g1 = svc.mint_test_enable_grant(60_000).unwrap().grant;
+    let tok_v1 = svc.set_enabled(true, Some(&g1)).await.unwrap().token.unwrap();
+
+    // Prepare rotation with grant_v2. First probe sees Unlocked and then locks the screen
+    // right before the commit-stage probe runs inside config_mutex.
+    let g2 = svc.mint_test_enable_grant(60_000).unwrap().grant;
+    let calls_before = mock.probe_calls.load(Ordering::SeqCst);
+    mock.screen_locked.store(false, Ordering::SeqCst);
+    mock.lock_after_probe_call.store(calls_before + 1, Ordering::SeqCst);
+
+    let err = svc.set_enabled(true, Some(&g2)).await.unwrap_err();
+    assert_eq!(err, "screen_locked");
+    assert_eq!(
+        mock.probe_calls.load(Ordering::SeqCst),
+        calls_before + 2,
+        "set_enabled must re-probe screen lock state inside commit phase"
+    );
+    // Grant must NOT be consumed and token_v1 must remain active (no rotation).
+    assert!(dir.join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE).exists());
+    assert_eq!(
+        svc.trigger_unlock(Some(&tok_v1)).await.unwrap().status,
+        "unlocked"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn set_enabled_cancels_commit_probe_on_concurrent_disable() {
+    let dir = make_temp_state_dir();
+    let mock = MockUnlockState::new(false, true);
+    let cu = make_cu(&dir, Arc::clone(&mock));
+    let svc = Arc::new(
+        LocalProximityUnlockService::new(dir.clone(), Arc::clone(&cu))
+            .with_support_override(true)
+            .with_cooldown(Duration::from_millis(0)),
+    );
+    let g1 = svc.mint_test_enable_grant(60_000).unwrap().grant;
+
+    // Gate only the 2nd (commit-stage) probe inside config_mutex.
+    mock.gate_probe_on_call.store(2, Ordering::SeqCst);
+    mock.gate_probe.store(true, Ordering::SeqCst);
+
+    let svc_enable = Arc::clone(&svc);
+    let g_task = g1.clone();
+    let enable_handle =
+        tokio::spawn(async move { svc_enable.set_enabled(true, Some(&g_task)).await });
+    mock.probe_entered.notified().await;
+
+    // Concurrent disable cancels the commit-stage probe immediately via revocation_tx.
+    svc.set_enabled(false, None).await.unwrap();
+    assert_eq!(enable_handle.await.unwrap().unwrap_err(), "authority_revoked");
+    let cfg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join(LOCAL_PROXIMITY_UNLOCK_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg_json["enabled"], false);
+    assert_eq!(cfg_json["tokenHashSha256"], "");
+    assert!(dir.join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE).exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
