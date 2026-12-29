@@ -1345,6 +1345,67 @@ pub async fn run_ws_loop_with_state_lock_warning_a11y_and_extension(
         instance_lock,
         linux_a11y_coord,
         edge_ext,
+        None,
+    )
+    .await
+}
+
+pub(crate) struct SharedRuntimeMedia {
+    pub(crate) bridge: Arc<dyn RemoteDesktopBridge>,
+    pub(crate) kvm_plugin: Arc<KvmPlugin>,
+    pub(crate) computer_use: Arc<ComputerUseManager>,
+}
+
+pub(crate) fn build_shared_runtime_media(
+    cfg: &EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    linux_a11y_coord: Option<Arc<crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination>>,
+    edge_ext: Arc<dyn EdgeExtension>,
+) -> SharedRuntimeMedia {
+    let bridge: Arc<dyn RemoteDesktopBridge> =
+        Arc::new(CompositeRemoteDesktopBridge::new(bridge, edge_ext));
+    let kvm_plugin = Arc::new(KvmPlugin::from_state_dir(Some(cfg.state_dir.clone())));
+    let mut cu_mgr = ComputerUseManager::with_provisioning(cfg.state_dir.clone(), cred_shared)
+        .with_remote_desktop_bridge(Arc::clone(&bridge))
+        .with_kvm_plugin(Arc::clone(&kvm_plugin));
+    if let Some(coord) = linux_a11y_coord {
+        cu_mgr = cu_mgr.with_linux_a11y_coordination(coord);
+    }
+    SharedRuntimeMedia {
+        bridge,
+        kvm_plugin,
+        computer_use: Arc::new(cu_mgr),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_ws_loop_with_shared_media(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    shared_media: SharedRuntimeMedia,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
+    server_conn_tx: Option<watch::Sender<Option<ServerConnectionWarning>>>,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
+) -> ConnectionExitReason {
+    let bridge = Arc::clone(&shared_media.bridge);
+    run_ws_loop_with_heartbeat_and_a11y(
+        cfg,
+        cred_shared,
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        cred_watch_tx,
+        ws_state_tx,
+        server_conn_tx,
+        HEARTBEAT_INTERVAL_MS,
+        instance_lock,
+        None,
+        Arc::new(NoopEdgeExtension),
+        Some(shared_media),
     )
     .await
 }
@@ -1942,6 +2003,7 @@ async fn run_ws_loop_with_heartbeat(
         instance_lock,
         None,
         Arc::new(NoopEdgeExtension),
+        None,
     )
     .await
 }
@@ -1960,26 +2022,28 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
     instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
     linux_a11y_coord: Option<Arc<crate::remote_desktop::linux_desktop::LinuxDesktopA11yCoordination>>,
     edge_ext: Arc<dyn EdgeExtension>,
+    shared_media: Option<SharedRuntimeMedia>,
 ) -> ConnectionExitReason {
     #[allow(deprecated)] // ring avoids aws-lc-rs CMake/NASM build requirements across musl/Windows targets
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let bridge: Arc<dyn RemoteDesktopBridge> =
-        Arc::new(CompositeRemoteDesktopBridge::new(bridge, Arc::clone(&edge_ext)));
+    let media = shared_media.unwrap_or_else(|| {
+        build_shared_runtime_media(
+            &cfg,
+            Arc::clone(&cred_shared),
+            bridge,
+            linux_a11y_coord,
+            Arc::clone(&edge_ext),
+        )
+    });
+    let bridge = media.bridge;
+    let kvm_plugin = media.kvm_plugin;
+    let computer_use = media.computer_use;
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::with_bound_user(initial_cred.bound_user.clone());
-    let kvm_plugin = Arc::new(KvmPlugin::from_state_dir(Some(cfg.state_dir.clone())));
     kvm_plugin.probe_if_explicitly_configured().await;
     bridge.attach_kvm_plugin(Arc::clone(&kvm_plugin));
-    let mut cu_mgr =
-        ComputerUseManager::with_provisioning(cfg.state_dir.clone(), cred_shared.clone())
-            .with_remote_desktop_bridge(Arc::clone(&bridge))
-            .with_kvm_plugin(Arc::clone(&kvm_plugin));
-    if let Some(coord) = linux_a11y_coord {
-        cu_mgr = cu_mgr.with_linux_a11y_coordination(coord);
-    }
-    let computer_use = Arc::new(cu_mgr);
     let external_mcp = Arc::new(ExternalMcpManager::new());
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),

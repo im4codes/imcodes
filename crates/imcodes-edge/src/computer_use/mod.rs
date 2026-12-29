@@ -234,4 +234,9 @@ pub(crate) use self::macos_helper_install::stage_macos_computer_use_helper_archi
 pub(crate) use self::test_hooks_and_fg::is_macos_aidesk_ocu_binary;
 
 #[cfg(test)]
+pub(crate) use self::unlock_screen::{
+    TestUnlockBackend, UnlockPerformOutcome, UnlockPlatformState,
+};
+
+#[cfg(test)]
 pub(crate) mod tests;

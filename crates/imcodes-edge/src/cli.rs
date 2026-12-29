@@ -33,7 +33,7 @@ use crate::port_forward::crypto::{
 };
 use crate::service::install_service_definition;
 use crate::ws_client::{
-    run_ws_loop_with_state_lock_warning_a11y_and_extension, ConnectionExitReason,
+    ConnectionExitReason,
 };
 use std::future::Future;
 use std::io::{IsTerminal, Read};
@@ -2644,14 +2644,25 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
         Arc::clone(&cred_shared),
     ));
     let dyn_bridge: Arc<dyn RemoteDesktopBridge> = bridge.clone();
+    let linux_a11y_coord = Arc::new(
+        remote_desktop::linux_desktop::LinuxDesktopA11yCoordination::from_state_dir(&cfg.state_dir),
+    );
+    let shared_media = crate::ws_client::build_shared_runtime_media(
+        &cfg,
+        Arc::clone(&cred_shared),
+        Arc::clone(&dyn_bridge),
+        Some(Arc::clone(&linux_a11y_coord)),
+        Arc::clone(&ext),
+    );
     let panel_callbacks: Arc<dyn local_panel::LocalPanelCallbacks> = Arc::new(
         local_panel::EdgeLocalPanelCallbacks::new(
             cfg.state_dir.clone(),
             cred_watch_rx.clone(),
-            dyn_bridge.clone(),
+            Arc::clone(&shared_media.bridge),
             ws_state_rx,
         )
         .with_server_connection_rx(server_conn_rx)
+        .with_computer_use(Arc::clone(&shared_media.computer_use))
         .with_cred_sync(
             cfg.clone(),
             Arc::clone(&cred_shared),
@@ -2681,9 +2692,6 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
         current_exe.clone(),
         Some(cfg.state_dir.clone()),
         shutdown_rx.clone(),
-    );
-    let linux_a11y_coord = Arc::new(
-        remote_desktop::linux_desktop::LinuxDesktopA11yCoordination::from_state_dir(&cfg.state_dir),
     );
     let macos_refresh_task = macos_aidesk_refresh::spawn_macos_aidesk_app_refresh_task(
         cfg.clone(),
@@ -2761,19 +2769,17 @@ pub async fn async_main_with_extension(args: Vec<String>, ext: Arc<dyn EdgeExten
         server.shutdown().await;
     });
     let shutdown_tx_cleanup = shutdown_tx.clone();
-    let bridge_cleanup = Arc::clone(&dyn_bridge);
-    match run_ws_loop_with_state_lock_warning_a11y_and_extension(
+    let bridge_cleanup = Arc::clone(&shared_media.bridge);
+    match crate::ws_client::run_ws_loop_with_shared_media(
         cfg,
         cred_shared,
-        dyn_bridge,
+        shared_media,
         shutdown_rx,
         shutdown_tx,
         Some(cred_watch_tx),
         Some(ws_state_tx),
         Some(server_conn_tx),
         instance_lock.clone(),
-        Some(linux_a11y_coord),
-        ext,
     )
     .await
     {

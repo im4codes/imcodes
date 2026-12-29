@@ -7198,6 +7198,7 @@ mod tests {
                         server_url: None,
                         manage_url: None,
                         share_url: None,
+                        local_proximity_unlock: None,
                     }
                 })
             }

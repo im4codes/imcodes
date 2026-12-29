@@ -18,7 +18,7 @@ impl ComputerUseManager {
         }
     }
 
-    pub(super) async fn run_unlock_screen(
+    pub(crate) async fn run_unlock_screen(
         &self,
         deadline: Instant,
         mut cancel_rx: watch::Receiver<u64>,
@@ -75,6 +75,157 @@ impl ComputerUseManager {
         {
             let _ = (state_dir, guard);
             ComputerUseResultPayload::failure("unsupported_platform", false)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_unlock_backend(mut self, backend: Arc<dyn TestUnlockBackend>) -> Self {
+        self.test_unlock_backend = Some(backend);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unlock_mutex(&self) -> &Arc<Mutex<()>> {
+        &self.unlock_mutex
+    }
+
+    pub(crate) async fn probe_screen_locked(&self, deadline: Instant) -> Result<bool, String> {
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let guard = match Self::acquire_owned_mutex_with_deadline(
+            &self.unlock_mutex,
+            deadline,
+            &mut cancel_rx,
+            "unlock_timeout",
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err((_, msg)) => return Err(msg),
+        };
+        let Some(ref state_dir) = self.state_dir else {
+            return Err("unlock_state_dir_unavailable".to_string());
+        };
+        let probe_res = {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_unlock_backend {
+                let adapter = TestUnlockBackendAdapter(Arc::clone(mock));
+                adapter.probe_state_tracked(deadline, &mut cancel_rx).await
+            } else {
+                self.probe_platform_unlock_state(state_dir, deadline, &mut cancel_rx)
+                    .await?
+            }
+            #[cfg(not(test))]
+            {
+                self.probe_platform_unlock_state(state_dir, deadline, &mut cancel_rx)
+                    .await?
+            }
+        };
+        if let Some(reaper) = probe_res.reaper {
+            handoff_unlock_reapers_to_guard(Some(guard), vec![reaper]);
+        }
+        match probe_res.state {
+            UnlockPlatformState::Unlocked => Ok(false),
+            UnlockPlatformState::Locked => Ok(true),
+            UnlockPlatformState::Inactive => Err("auto_unlock_session_inactive".to_string()),
+            UnlockPlatformState::Unavailable(err) => Err(err),
+        }
+    }
+
+    async fn probe_platform_unlock_state(
+        &self,
+        state_dir: &Path,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<UnlockProbeResult, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let worker_exe = resolve_verified_rd_worker_exe(state_dir)?;
+            let backend = WindowsUnlockBackend { worker_exe };
+            return Ok(backend.probe_state_tracked(deadline, cancel_rx).await);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let worker_exe = resolve_verified_rd_worker_exe(state_dir)?;
+            let unlock_dir = state_dir.join(crate::remote_desktop::ipc::MACOS_UNLOCK_SECRET_DIR);
+            let backend = MacosUnlockBackend {
+                worker_exe,
+                unlock_dir,
+            };
+            return Ok(backend.probe_state_tracked(deadline, cancel_rx).await);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (state_dir, deadline, cancel_rx);
+            Err("unsupported_platform".to_string())
+        }
+    }
+
+    pub(crate) async fn probe_auto_unlock_configured(
+        &self,
+        deadline: Instant,
+    ) -> Result<bool, String> {
+        let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
+        let guard = match Self::acquire_owned_mutex_with_deadline(
+            &self.unlock_mutex,
+            deadline,
+            &mut cancel_rx,
+            "unlock_timeout",
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err((_, msg)) => return Err(msg),
+        };
+        let Some(ref state_dir) = self.state_dir else {
+            return Err("unlock_state_dir_unavailable".to_string());
+        };
+        let cfg_res = {
+            #[cfg(test)]
+            if let Some(ref mock) = self.test_unlock_backend {
+                let adapter = TestUnlockBackendAdapter(Arc::clone(mock));
+                adapter.is_configured_tracked(deadline, &mut cancel_rx).await
+            } else {
+                self.probe_platform_unlock_configured(state_dir, deadline, &mut cancel_rx)
+                    .await?
+            }
+            #[cfg(not(test))]
+            {
+                self.probe_platform_unlock_configured(state_dir, deadline, &mut cancel_rx)
+                    .await?
+            }
+        };
+        if let Some(reaper) = cfg_res.reaper {
+            handoff_unlock_reapers_to_guard(Some(guard), vec![reaper]);
+        }
+        cfg_res.configured
+    }
+
+    async fn probe_platform_unlock_configured(
+        &self,
+        state_dir: &Path,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<UnlockConfigResult, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let worker_exe = resolve_verified_rd_worker_exe(state_dir)?;
+            let backend = WindowsUnlockBackend { worker_exe };
+            return Ok(backend.is_configured_tracked(deadline, cancel_rx).await);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let worker_exe = resolve_verified_rd_worker_exe(state_dir)?;
+            let unlock_dir = state_dir.join(crate::remote_desktop::ipc::MACOS_UNLOCK_SECRET_DIR);
+            let backend = MacosUnlockBackend {
+                worker_exe,
+                unlock_dir,
+            };
+            return Ok(backend.is_configured_tracked(deadline, cancel_rx).await);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = (state_dir, deadline, cancel_rx);
+            Err("unsupported_platform".to_string())
         }
     }
 }

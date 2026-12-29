@@ -12,6 +12,9 @@ pub mod instance_lock;
 pub mod kvm;
 pub mod local_panel;
 pub mod local_panel_window;
+pub mod local_proximity_unlock;
+#[cfg(test)]
+mod local_proximity_unlock_tests;
 pub mod macos_aidesk_refresh;
 pub mod macos_fs_delegate;
 pub mod macos_privacy;

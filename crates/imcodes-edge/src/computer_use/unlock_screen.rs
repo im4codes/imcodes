@@ -5,7 +5,7 @@ use super::*;
     not(any(target_os = "windows", target_os = "macos", test)),
     allow(dead_code)
 )]
-pub(super) enum UnlockPlatformState {
+pub(crate) enum UnlockPlatformState {
     Unlocked,
     Locked,
     Inactive,
@@ -17,7 +17,7 @@ pub(super) enum UnlockPlatformState {
     not(any(target_os = "windows", target_os = "macos", test)),
     allow(dead_code)
 )]
-pub(super) enum UnlockPerformOutcome {
+pub(crate) enum UnlockPerformOutcome {
     Dispatched,
     AlreadyUnlocked,
     NotConfigured,
@@ -766,7 +766,7 @@ pub(super) struct UnlockPerformResult {
 }
 
 #[cfg(test)]
-pub(super) trait TestUnlockBackend: Send + Sync {
+pub(crate) trait TestUnlockBackend: Send + Sync {
     fn probe_state<'a>(
         &'a self,
         deadline: Instant,
