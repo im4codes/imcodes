@@ -361,6 +361,72 @@ describe('global-keyboard-avoidance', () => {
     expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('');
   });
 
+  it('clears --vvh and --imcodes-mac-bottom-inset on Mac standalone visualViewport-only close and on input detach', async () => {
+    const runtimeWin = window as Window & {
+      Capacitor?: { isNativePlatform: () => boolean; getPlatform: () => string };
+      __IMCODES_NATIVE_HOST__?: { isMacDesktop: boolean; scaleMode: string };
+      __IMCODES_MAC_BOTTOM_INSET__?: unknown;
+    };
+    const origCapacitor = runtimeWin.Capacitor;
+    const origNativeHost = runtimeWin.__IMCODES_NATIVE_HOST__;
+    runtimeWin.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'ios' };
+    runtimeWin.__IMCODES_NATIVE_HOST__ = { isMacDesktop: true, scaleMode: 'native-1x' };
+    restoreUa = installUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15');
+    const vv = createFakeVisualViewport(800, 0);
+    restoreViewport = installViewportOnWindow(800, vv);
+
+    try {
+      const scroller = document.createElement('div');
+      scroller.style.overflowY = 'auto';
+      scroller.style.paddingBottom = '10px';
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 800 });
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 800 });
+      const input = document.createElement('input');
+      scroller.appendChild(input);
+      document.body.appendChild(scroller);
+      scroller.getBoundingClientRect = () => makeRect(0, 800);
+      input.getBoundingClientRect = () => makeRect(730 - scroller.scrollTop, 40);
+
+      disposeController = installGlobalKeyboardAvoidance({ publishViewportCssVars: true });
+      input.focus();
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      vi.runAllTimers();
+
+      // 1) Mac standalone visualViewport-only open/close (800 -> 720 -> 800) must not self-echo stale --vvh.
+      vv.height = 720;
+      vv.dispatch('resize');
+      vi.runAllTimers();
+      expect(document.documentElement.style.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR)).toBe('80px');
+      expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('720px');
+
+      vv.height = 800;
+      vv.dispatch('resize');
+      vi.runAllTimers();
+      expect(document.documentElement.style.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR)).toBe('');
+      expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('');
+
+      // 2) Removing focused input under native 100px inset with NO follow-up blur/resize restores styles and clears both vars.
+      scroller.scrollTop = 0;
+      window.dispatchEvent(new CustomEvent(MAC_BOTTOM_INSET_EVENT, { detail: { inset: 100 } }));
+      vi.runAllTimers();
+      expect(document.documentElement.style.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR)).toBe('100px');
+      expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('700px');
+      expect(scroller.style.paddingBottom).toBe('92px');
+
+      input.remove();
+      await Promise.resolve();
+      expect(scroller.style.paddingBottom).toBe('10px');
+      expect(document.documentElement.style.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR)).toBe('');
+      expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('');
+      expect(runtimeWin.__IMCODES_MAC_BOTTOM_INSET__).toBe(0);
+    } finally {
+      if (origCapacitor === undefined) delete runtimeWin.Capacitor;
+      else runtimeWin.Capacitor = origCapacitor;
+      if (origNativeHost === undefined) delete runtimeWin.__IMCODES_NATIVE_HOST__;
+      else runtimeWin.__IMCODES_NATIVE_HOST__ = origNativeHost;
+    }
+  });
+
   it('computes identical scrollTop delta under CSS zoom 1.25 for both WebKit and Chromium rect conventions', () => {
     const runWithConvention = (rectScale: number): number => {
       document.body.innerHTML = '';

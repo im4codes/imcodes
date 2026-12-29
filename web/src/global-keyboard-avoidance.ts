@@ -210,6 +210,12 @@ export function computeVisibleVerticalBounds(params: {
   baselineHeight: number;
   hadKeyboardOpen: boolean;
   nativeInsetPx?: number;
+  /**
+   * Whether to read `--imcodes-mac-bottom-inset` from `document.documentElement.style`.
+   * Keep `true` when `<App />` owns the CSS variable; pass `false` in standalone mode
+   * where this controller itself publishes the variable, avoiding self-echo on close.
+   */
+  readDomMacInsetCssVar?: boolean;
 }): VisibleVerticalBounds {
   const { win, doc, inputFocused, baselineHeight, hadKeyboardOpen } = params;
   const runtimeWin = win as RuntimeWindow;
@@ -252,7 +258,9 @@ export function computeVisibleVerticalBounds(params: {
     visualViewportInsetPx: 0,
     cssZoom: safeZoom,
   });
-  const domMacInsetCssPx = parsePx(root?.style?.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR));
+  const domMacInsetCssPx = params.readDomMacInsetCssVar === false
+    ? 0
+    : parsePx(root?.style?.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR));
   const macInsetCssPx = Math.max(domMacInsetCssPx, nativeInsetCssPx);
 
   const kbClassOpen = Boolean(root?.classList?.contains('kb-open'));
@@ -375,6 +383,20 @@ export function installGlobalKeyboardAvoidance(
   let lastVvHeight = win.visualViewport?.height ?? win.innerHeight;
   let lastVvOffsetTop = win.visualViewport?.offsetTop ?? 0;
 
+  const computeBounds = (inputFocused: boolean, prevHadKeyboardOpen = hadKeyboardOpen): VisibleVerticalBounds => (
+    computeVisibleVerticalBounds({
+      win,
+      doc,
+      inputFocused,
+      baselineHeight,
+      hadKeyboardOpen: prevHadKeyboardOpen,
+      nativeInsetPx,
+      // Standalone mode owns `--imcodes-mac-bottom-inset`, so compute strictly from live
+      // native + visualViewport signals to prevent stale self-echo when closing IME.
+      readDomMacInsetCssVar: !publishViewportCssVars,
+    })
+  );
+
   const clearPublishedViewportVars = () => {
     if (!publishViewportCssVars || !root) return;
     root.style.removeProperty('--vvh');
@@ -453,6 +475,20 @@ export function installGlobalKeyboardAvoidance(
     savedStyles.clear();
   };
 
+  const releaseActiveTarget = (clearInset: boolean) => {
+    activeTarget = null;
+    hadKeyboardOpen = false;
+    cancelPending();
+    restoreAll();
+    syncDetachObserver();
+    if (clearInset) {
+      clearNativeInset();
+    }
+    const idleBounds = computeBounds(false, false);
+    baselineHeight = idleBounds.baselineHeight;
+    syncPublishedViewportVars(idleBounds);
+  };
+
   const syncDetachObserver = () => {
     const needsObserver = activeTarget !== null || savedStyles.size > 0;
     if (!needsObserver) {
@@ -465,11 +501,7 @@ export function installGlobalKeyboardAvoidance(
     if (typeof ObserverCtor !== 'function' || !observeRoot) return;
     detachObserver = new ObserverCtor(() => {
       if (activeTarget && !activeTarget.isConnected) {
-        activeTarget = null;
-        hadKeyboardOpen = false;
-        cancelPending();
-        restoreAll();
-        disconnectDetachObserver();
+        releaseActiveTarget(true);
         return;
       }
       let removedAny = false;
@@ -591,33 +623,11 @@ export function installGlobalKeyboardAvoidance(
 
   const ensureVisible = (target: HTMLElement | null): void => {
     if (!target || !target.isConnected) {
-      if (activeTarget && !activeTarget.isConnected) {
-        activeTarget = null;
-        hadKeyboardOpen = false;
-      }
-      restoreAll();
-      syncDetachObserver();
-      const idleBounds = computeVisibleVerticalBounds({
-        win,
-        doc,
-        inputFocused: false,
-        baselineHeight,
-        hadKeyboardOpen: false,
-        nativeInsetPx,
-      });
-      baselineHeight = idleBounds.baselineHeight;
-      syncPublishedViewportVars(idleBounds);
+      releaseActiveTarget(true);
       return;
     }
 
-    const bounds = computeVisibleVerticalBounds({
-      win,
-      doc,
-      inputFocused: true,
-      baselineHeight,
-      hadKeyboardOpen,
-      nativeInsetPx,
-    });
+    const bounds = computeBounds(true);
     baselineHeight = bounds.baselineHeight;
     hadKeyboardOpen = bounds.hadKeyboardOpen;
     syncPublishedViewportVars(bounds);
@@ -675,12 +685,8 @@ export function installGlobalKeyboardAvoidance(
     }
     const next = resolveKeyboardAvoidanceTarget((event.target as Element | null) ?? doc.activeElement);
     if (!next) {
-      if (activeTarget || savedStyles.size > 0) {
-        activeTarget = null;
-        hadKeyboardOpen = false;
-        cancelPending();
-        restoreAll();
-        syncDetachObserver();
+      if (activeTarget || savedStyles.size > 0 || nativeInsetPx > 0) {
+        releaseActiveTarget(true);
       }
       return;
     }
@@ -701,22 +707,7 @@ export function installGlobalKeyboardAvoidance(
       blurTimer = null;
       const current = resolveKeyboardAvoidanceTarget(doc.activeElement);
       if (!current) {
-        activeTarget = null;
-        hadKeyboardOpen = false;
-        cancelPending();
-        restoreAll();
-        syncDetachObserver();
-        clearNativeInset();
-        const bounds = computeVisibleVerticalBounds({
-          win,
-          doc,
-          inputFocused: false,
-          baselineHeight,
-          hadKeyboardOpen: false,
-          nativeInsetPx,
-        });
-        baselineHeight = bounds.baselineHeight;
-        syncPublishedViewportVars(bounds);
+        releaseActiveTarget(true);
       } else if (current !== activeTarget) {
         cancelPending();
         restoreAll();
@@ -751,14 +742,7 @@ export function installGlobalKeyboardAvoidance(
       }
     }
     if (!activeTarget) {
-      const bounds = computeVisibleVerticalBounds({
-        win,
-        doc,
-        inputFocused: false,
-        baselineHeight,
-        hadKeyboardOpen: false,
-        nativeInsetPx,
-      });
+      const bounds = computeBounds(false, false);
       baselineHeight = bounds.baselineHeight;
       syncPublishedViewportVars(bounds);
       if (!bounds.kbActive) {
@@ -781,14 +765,7 @@ export function installGlobalKeyboardAvoidance(
       nativeInsetPx = readNativeMacBottomInsetPx(win);
     }
     if (publishViewportCssVars) {
-      const bounds = computeVisibleVerticalBounds({
-        win,
-        doc,
-        inputFocused: activeTarget !== null,
-        baselineHeight,
-        hadKeyboardOpen,
-        nativeInsetPx,
-      });
+      const bounds = computeBounds(activeTarget !== null);
       baselineHeight = bounds.baselineHeight;
       hadKeyboardOpen = bounds.hadKeyboardOpen;
       syncPublishedViewportVars(bounds);
@@ -809,21 +786,7 @@ export function installGlobalKeyboardAvoidance(
     if (doc.visibilityState !== 'visible') {
       cancelPending();
       if (!resolveKeyboardAvoidanceTarget(doc.activeElement)) {
-        activeTarget = null;
-        hadKeyboardOpen = false;
-        restoreAll();
-        syncDetachObserver();
-        clearNativeInset();
-        const bounds = computeVisibleVerticalBounds({
-          win,
-          doc,
-          inputFocused: false,
-          baselineHeight,
-          hadKeyboardOpen: false,
-          nativeInsetPx,
-        });
-        baselineHeight = bounds.baselineHeight;
-        syncPublishedViewportVars(bounds);
+        releaseActiveTarget(true);
       }
       return;
     }
