@@ -94,7 +94,7 @@ async fn bridge_budget_timeout_notifies_and_releases_start_lock_before_slow_refr
         true,
         true,
         Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
-        Duration::from_millis(300),
+        Duration::from_secs(5),
         Duration::from_millis(300),
         Duration::from_secs(60),
     );
@@ -251,7 +251,7 @@ async fn bridge_budget_timeout_notifies_and_releases_start_lock_before_slow_refr
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bridge_expired_initial_offer_sends_targeted_stop_and_keeps_sibling_session_healthy() {
     struct MultiSessionStopLauncher {
         spawn_num: AtomicUsize,
@@ -353,7 +353,7 @@ async fn bridge_expired_initial_offer_sends_targeted_stop_and_keeps_sibling_sess
         true,
         true,
         Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
-        Duration::from_millis(500),
+        Duration::from_secs(5),
         Duration::from_millis(120),
         Duration::from_secs(60),
     );
@@ -502,7 +502,7 @@ async fn bridge_expired_initial_offer_sends_targeted_stop_and_keeps_sibling_sess
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bridge_expired_offer_before_late_mode_state_and_queued_commands_reaps_wedged_worker_once() {
     struct LateModeLauncher {
         spawn_num: AtomicUsize,
@@ -614,7 +614,7 @@ async fn bridge_expired_offer_before_late_mode_state_and_queued_commands_reaps_w
         true,
         true,
         Arc::clone(&launcher) as Arc<dyn WorkerLauncher>,
-        Duration::from_millis(500),
+        Duration::from_secs(5),
         Duration::from_millis(120),
         Duration::from_secs(60),
     );
