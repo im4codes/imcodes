@@ -3,6 +3,7 @@
  * after keyboard tab/server navigation until the user actually moves the
  * pointer to a new viewport coordinate.
  */
+import { registerTestCacheReset } from './test-cache-reset-registry.js';
 
 interface PointerPosition {
   x: number;
@@ -69,5 +70,7 @@ export function resetHoverPreviewGateForTests(): void {
   lastPointerPos = null;
   subscribers.clear();
 }
+
+registerTestCacheReset('hover-preview-gate', resetHoverPreviewGateForTests);
 
 ensureListenersInstalled();

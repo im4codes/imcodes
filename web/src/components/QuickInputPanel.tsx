@@ -12,6 +12,7 @@ import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import * as apiModule from '../api.js';
 import { createSharedResource, type SharedResource } from '../stores/shared-resource.js';
+import { registerTestCacheReset } from '../test-cache-reset-registry.js';
 import {
   notifyQuickDataReconnect,
   notifyQuickDataUpdatedFromServer,
@@ -2479,6 +2480,8 @@ export function __resetQuickDataForTests(): void {
   clearAllPendingSnapshotsForTests();
   __simulateReloadForTests();
 }
+
+registerTestCacheReset('quick-input-panel', __resetQuickDataForTests);
 
 // ── Panel component ───────────────────────────────────────────────────────
 

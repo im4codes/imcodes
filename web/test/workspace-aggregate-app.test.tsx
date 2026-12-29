@@ -10,6 +10,7 @@ import { resetSessionTabsTransientStateForTests } from '../src/components/Sessio
 import { captureSessionSwitchBaseline } from '../src/session-state-updates.js';
 import { resetAggregateWsPoolForTests } from '../src/aggregate-ws-pool.js';
 import { recordNavDebug, resetNavDebugForTests } from '../src/nav-debug.js';
+import { runRegisteredTestCacheResets } from '../src/test-cache-reset-registry.js';
 import { peekPendingWebDeepLink, persistPendingWebDeepLink } from '../src/native-deep-link.js';
 import type { SessionInfo } from '../src/types.js';
 
@@ -330,7 +331,11 @@ vi.mock('../src/watch-projection.js', () => ({
     setServers: vi.fn(), setSnapshotStatus: vi.fn(), updateFromSessionListWithSubs: vi.fn(), updateSessionState: vi.fn(),
   },
 }));
-vi.mock('../src/components/ErrorBoundary.js', () => ({ ErrorBoundary: ({ children }: any) => children }));
+vi.mock('../src/components/ErrorBoundary.js', () => ({
+  ErrorBoundary: ({ children }: any) => children,
+  recordErrorBoundaryCrash: vi.fn(),
+  safeBoundaryT: (_key: string, fallback?: string) => fallback ?? _key,
+}));
 vi.mock('../src/components/LanguageSwitcher.js', () => ({ LanguageSwitcher: () => null }));
 vi.mock('../src/components/VoiceLanguageSwitcher.js', () => ({ VoiceLanguageSwitcher: () => null }));
 vi.mock('../src/components/R2RelayToggle.js', () => ({ R2RelayToggle: () => null }));
@@ -510,6 +515,34 @@ vi.mock('../src/components/CloudDocsPanel.js', () => ({
 vi.mock('../src/components/AskQuestionDialog.js', () => ({ AskQuestionDialog: () => null }));
 vi.mock('../src/components/ServerLatencyIndicator.js', () => ({ ServerLatencyIndicator: () => null }));
 vi.mock('../src/components/ServerSwitchWatermark.js', () => ({ ServerSwitchWatermark: () => null }));
+// Conditionally mounted heavy overlays/dialogs/pages with empirically verified 0 renders across all 95 tests
+vi.mock('../src/components/WorkReportsView.js', () => ({ WorkReportsView: () => null }));
+vi.mock('../src/components/CcPresetManager.js', () => ({ CcPresetManagerDialog: () => null }));
+vi.mock('../src/components/ShareSessionDialog.js', () => ({ ShareSessionDialog: () => null }));
+vi.mock('../src/components/DocShareDialog.js', () => ({ ExternalDocShareSpace: () => null }));
+vi.mock('../src/components/ProviderAuthModal.js', () => ({ ProviderAuthModal: () => null }));
+vi.mock('../src/components/QrAuthConfirmModal.js', () => ({ QrAuthConfirmModal: () => null }));
+vi.mock('../src/pages/SettingsPage.js', () => ({ SettingsPage: () => null }));
+vi.mock('../src/pages/AdminPage.js', () => ({ AdminPage: () => null }));
+vi.mock('../src/pages/CronManager.js', () => ({ CronManager: () => null }));
+vi.mock('../src/pages/RepoPage.js', () => ({ RepoPage: () => null }));
+vi.mock('../src/components/ControlledNodesPanel.js', () => ({ ControlledNodesPanel: () => null }));
+vi.mock('../src/components/RemoteDesktopWall.js', () => ({ RemoteDesktopWall: () => null, REMOTE_DESKTOP_WALL_WINDOW_ID: 'remote-desktop-wall' }));
+vi.mock('../src/components/SharedContextManagementPanel.js', () => ({ SharedContextManagementPanel: () => null }));
+vi.mock('../src/components/ContextDiagnosticsPanel.js', () => ({ ContextDiagnosticsPanel: () => null }));
+vi.mock('../src/components/ClientDownloadsModal.js', () => ({ ClientDownloadsModal: () => null }));
+vi.mock('../src/components/LocalWebPreviewPanel.js', () => ({ LocalWebPreviewPanel: () => null }));
+vi.mock('../src/components/NewSessionDialog.js', () => ({ NewSessionDialog: () => null }));
+vi.mock('../src/components/StartSubSessionDialog.js', () => ({ StartSubSessionDialog: () => null }));
+vi.mock('../src/components/CloneSessionGroupDialog.js', () => ({ CloneSessionGroupDialog: () => null }));
+vi.mock('../src/components/SessionSettingsDialog.js', () => ({ SessionSettingsDialog: () => null }));
+vi.mock('../src/components/StartDiscussionDialog.js', () => ({ StartDiscussionDialog: () => null }));
+vi.mock('../src/components/ShareTargetModal.js', () => ({ ShareTargetModal: () => null }));
+vi.mock('../src/components/AskAnswerFailedDialog.js', () => ({ AskAnswerFailedDialog: () => null }));
+vi.mock('../src/pages/DesktopAuthBridge.js', () => ({ DesktopAuthBridge: () => null }));
+vi.mock('../src/pages/ServerSetupPage.js', () => ({ ServerSetupPage: () => null }));
+vi.mock('../src/pages/NativeAuthBridge.js', () => ({ NativeAuthBridge: () => null }));
+vi.mock('../src/components/remote-desktop-guest-lazy.js', () => ({ RemoteDesktopGuestAccess: () => null }));
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -518,16 +551,107 @@ function makeJsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+interface CachedAppEpoch {
+  appModule: typeof import('../src/app.js');
+  resetSessionTabs: () => void;
+  resetWsPool: () => void;
+  resetNavDebug: () => void;
+  resetDeliverableNav: () => void;
+  resetDeepLink: () => void;
+  resetRemotePrefRevisions: () => void;
+  resetTimelineCache: () => void;
+  clearSelectedServerScope: () => void;
+  clearApiIdentity: () => void;
+}
+
+let cachedEpoch: CachedAppEpoch | null = null;
+
+async function ensureAppEpoch(): Promise<CachedAppEpoch> {
+  if (!cachedEpoch) {
+    const [
+      appModule,
+      sessionTabs,
+      wsPool,
+      navDebug,
+      deliverableNav,
+      deepLink,
+      api,
+      timeline,
+    ] = await Promise.all([
+      import('../src/app.js'),
+      import('../src/components/SessionTabs.js'),
+      import('../src/aggregate-ws-pool.js'),
+      import('../src/nav-debug.js'),
+      import('../src/deliverable-navigation.js'),
+      import('../src/native-deep-link.js'),
+      import('../src/api.js'),
+      import('../src/hooks/useTimeline.js'),
+    ]);
+    cachedEpoch = {
+      appModule,
+      resetSessionTabs: sessionTabs.resetSessionTabsTransientStateForTests,
+      resetWsPool: wsPool.resetAggregateWsPoolForTests,
+      resetNavDebug: navDebug.resetNavDebugForTests,
+      resetDeliverableNav: deliverableNav.__resetDeliverableNavigationForTests,
+      resetDeepLink: deepLink.__resetExternalDeepLinkStateForTests,
+      resetRemotePrefRevisions: api.__resetRemotePrefRevisionsForTests,
+      resetTimelineCache: timeline.__resetTimelineCacheForTests,
+      clearSelectedServerScope: () => api.setSelectedServerAccountScope(null),
+      clearApiIdentity: () => {
+        api.configureExpectedUserId(null);
+        api.clearApiKey();
+        api.resetRefreshStateForTesting();
+      },
+    };
+  }
+  return cachedEpoch;
+}
+
+async function loadApp(): Promise<typeof import('../src/app.js')> {
+  return (await ensureAppEpoch()).appModule;
+}
+
+function resetMemoryCachesForSimulatedReload(): void {
+  runRegisteredTestCacheResets();
+  if (cachedEpoch) {
+    cachedEpoch.resetSessionTabs();
+    cachedEpoch.resetWsPool();
+    cachedEpoch.resetNavDebug();
+    cachedEpoch.resetDeliverableNav();
+    cachedEpoch.resetDeepLink();
+    cachedEpoch.resetRemotePrefRevisions();
+    cachedEpoch.resetTimelineCache();
+    cachedEpoch.clearSelectedServerScope();
+  } else {
+    resetSessionTabsTransientStateForTests();
+    resetAggregateWsPoolForTests();
+    resetNavDebugForTests();
+  }
+}
+
+function resetAllAppSingletonsForTests(): void {
+  cachedEpoch?.clearApiIdentity();
+  resetMemoryCachesForSimulatedReload();
+}
+
+/**
+ * Isolated cold-module reload reserved ONLY for tests sensitive to Preact's
+ * resolved `lazy(DashboardPage)` chunk cache across logout/re-login.
+ */
+async function loadFreshColdApp(): Promise<typeof import('../src/app.js')> {
+  resetMemoryCachesForSimulatedReload();
+  cachedEpoch = null;
+  vi.resetModules();
+  return (await ensureAppEpoch()).appModule;
+}
+
 describe('App Workspace Aggregate integration', () => {
   beforeEach(() => {
-    vi.resetModules();
+    resetAllAppSingletonsForTests();
     vi.clearAllMocks();
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
     localStorage.clear();
     sessionStorage.clear();
-    resetSessionTabsTransientStateForTests();
-    resetAggregateWsPoolForTests();
-    resetNavDebugForTests();
     wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
     useRealUsePref.enabled = false;
@@ -689,7 +813,7 @@ describe('App Workspace Aggregate integration', () => {
   });
 
   it('pins Workspace entry across desktop/mobile switchers, stays in Workspace on cross-server tab click, and avoids focus stealing', async () => {
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const { container } = render(<App />);
 
     // Initial load lands on srv-1 deck_alpha_brain
@@ -759,7 +883,7 @@ describe('App Workspace Aggregate integration', () => {
   }, 15_000);
 
   it('reorders via touch handle in App, immediately switches off current session when unchecked in Picker, and empties cleanly', async () => {
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const { container } = render(<App />);
 
     await waitFor(() => {
@@ -858,7 +982,7 @@ describe('App Workspace Aggregate integration', () => {
       label: 'Decoy',
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -881,7 +1005,7 @@ describe('App Workspace Aggregate integration', () => {
     const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
     const acquireSpy = vi.spyOn(globalTaskModeStore, 'acquire');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -963,7 +1087,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1002,7 +1126,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_server', 'srv-2');
     localStorage.setItem('rcc_session', 'deck_decoy_brain');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1053,7 +1177,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1120,7 +1244,7 @@ describe('App Workspace Aggregate integration', () => {
       });
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     // While open is in-flight and original session isn't listed, localized connecting/waiting copy is shown (no hardcoded English)
@@ -1185,7 +1309,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1266,7 +1390,7 @@ describe('App Workspace Aggregate integration', () => {
       });
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     // Shared B is in flight showing localized waiting copy; remove the unrelated deleted-server tab mid-flight!
@@ -1353,7 +1477,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1451,7 +1575,7 @@ describe('App Workspace Aggregate integration', () => {
       });
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1503,7 +1627,7 @@ describe('App Workspace Aggregate integration', () => {
   it('does not let removing currently active Alpha preempt in-flight Shared B toward Shared A (both 403 and 200)', async () => {
     const runScenario = async (mode: 'fail403' | 'succeed200') => {
       cleanup();
-      vi.resetModules();
+      resetAllAppSingletonsForTests();
       vi.clearAllMocks();
       localStorage.clear();
       sessionStorage.clear();
@@ -1574,7 +1698,7 @@ describe('App Workspace Aggregate integration', () => {
         t: now,
       }));
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -1683,7 +1807,7 @@ describe('App Workspace Aggregate integration', () => {
       });
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     // Server grant 403 automatically falls back to main grant B (`mainAttempt === 1`)
@@ -1766,7 +1890,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1819,7 +1943,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -1932,7 +2056,7 @@ describe('App Workspace Aggregate integration', () => {
       return origFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2005,7 +2129,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2090,7 +2214,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2162,7 +2286,7 @@ describe('App Workspace Aggregate integration', () => {
       return origFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2196,7 +2320,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
     localStorage.setItem('rcc_session_srv-2', 'deck_decoy_brain');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const { container } = render(<App />);
 
     await waitFor(() => {
@@ -2273,7 +2397,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2332,7 +2456,7 @@ describe('App Workspace Aggregate integration', () => {
     );
     sharedOpenOverrides.set('deck_shared_b', async () => makeJsonResponse({ error: 'share_revoked' }, 403));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2406,7 +2530,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2458,7 +2582,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session', 'deck_alpha_other');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2624,7 +2748,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session', 'deck_alpha_other');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2704,7 +2828,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session', 'deck_alpha_other');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2767,7 +2891,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -2831,7 +2955,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_alpha_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -2952,7 +3076,7 @@ describe('App Workspace Aggregate integration', () => {
       shareOpenResolvers.push(resolve);
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -3086,7 +3210,7 @@ describe('App Workspace Aggregate integration', () => {
     );
 
     const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -3260,7 +3384,7 @@ describe('App Workspace Aggregate integration', () => {
       },
     ]);
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -3390,7 +3514,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -3439,7 +3563,7 @@ describe('App Workspace Aggregate integration', () => {
       return baseFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const { container } = render(<App />);
 
     // Initially lands on Dashboard devices tab with GettingStarted bind-server guide.
@@ -3515,7 +3639,7 @@ describe('App Workspace Aggregate integration', () => {
       return baseFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const { container } = render(<App />);
 
     await waitFor(() => {
@@ -3570,7 +3694,7 @@ describe('App Workspace Aggregate integration', () => {
       return baseFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const firstRender = render(<App />);
 
     // Enter Workspace -> auto-opens denied share -> 403 puts entry-denied into deniedSharedEntryIds
@@ -3592,7 +3716,7 @@ describe('App Workspace Aggregate integration', () => {
 
     // Case A2: Only shared whole-server entry returns 403 -> denied shared server remains listed in unifiedServers/ServerIconBar,
     // yet Workspace add still redirects to Dashboard devices tab with GettingStarted visible.
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
     wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
     useRealUsePref.enabled = false;
@@ -3621,7 +3745,7 @@ describe('App Workspace Aggregate integration', () => {
       },
       t: now,
     }));
-    const { App: AppSrvDenied } = await import('../src/app.js');
+    const { App: AppSrvDenied } = await loadApp();
     const srvDeniedRender = render(<AppSrvDenied />);
     fireEvent.click(await screen.findByTestId('server-icon-workspace'));
     await waitFor(() => {
@@ -3641,7 +3765,7 @@ describe('App Workspace Aggregate integration', () => {
 
     // Case B: While /api/shares is still pending (sharedEntriesLoaded=false), clicking add does not jump prematurely;
     // once /api/shares resolves empty, the empty picker closes and redirects to bind-server page.
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
     wsInstances.length = 0;
     cloudDocsMainChatSnapshots.length = 0;
     useRealUsePref.enabled = false;
@@ -3664,7 +3788,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App: App2 } = await import('../src/app.js');
+    const { App: App2 } = await loadApp();
     const secondRender = render(<App2 />);
     await waitFor(() => {
       expect(secondRender.container.querySelector('#dashboard-tab-devices')).toBeTruthy();
@@ -3724,7 +3848,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
 
     const { readWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
-    const { App: App1 } = await import('../src/app.js');
+    const { App: App1 } = await loadApp();
     const first = render(<App1 />);
 
     fireEvent.click(await screen.findByTestId('server-icon-workspace'));
@@ -3756,9 +3880,9 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App2 } = await import('../src/app.js');
+    const { App: App2 } = await loadApp();
     const second = render(<App2 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -3791,9 +3915,9 @@ describe('App Workspace Aggregate integration', () => {
       }
       return prevFetch(input, init);
     });
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App3 } = await import('../src/app.js');
+    const { App: App3 } = await loadApp();
     const third = render(<App3 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -3842,9 +3966,9 @@ describe('App Workspace Aggregate integration', () => {
       }
       return prevFetch(input, init);
     });
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App4 } = await import('../src/app.js');
+    const { App: App4 } = await loadApp();
     const fourth = render(<App4 />);
 
     // While /api/shares has NOT settled yet, serversLoaded=true is already here -> must wait, NEVER jump to deck_alpha_brain!
@@ -3888,9 +4012,9 @@ describe('App Workspace Aggregate integration', () => {
     cleanup();
     sessionStorage.clear();
     window.history.replaceState(null, '', '/');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App5 } = await import('../src/app.js');
+    const { App: App5 } = await loadApp();
     const fifth = render(<App5 />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -3904,9 +4028,9 @@ describe('App Workspace Aggregate integration', () => {
       { name: 'deck_alpha_outside', project_name: 'alpha-outside', role: 'brain', agent_type: 'claude-code', state: 'idle', label: 'Alpha Outside' },
     );
     window.history.replaceState(null, '', '/#/srv-1/deck_alpha_outside');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App6 } = await import('../src/app.js');
+    const { App: App6 } = await loadApp();
     const sixth = render(<App6 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('false');
@@ -3957,9 +4081,9 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
     window.history.replaceState(null, '', '/#/srv-shared/deck_shared_b?shared=entry-b');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App1 } = await import('../src/app.js');
+    const { App: App1 } = await loadApp();
     const first = render(<App1 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -3980,9 +4104,9 @@ describe('App Workspace Aggregate integration', () => {
     cleanup();
     sessionStorage.clear();
     window.history.replaceState(null, '', '/');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App2 } = await import('../src/app.js');
+    const { App: App2 } = await loadApp();
     const second = render(<App2 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -4010,9 +4134,9 @@ describe('App Workspace Aggregate integration', () => {
       }
       return prevFetch(input, init);
     });
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App3 } = await import('../src/app.js');
+    const { App: App3 } = await loadApp();
     const third = render(<App3 />);
     await waitFor(() => {
       expect(resolveDelayedPref).toBeTypeOf('function');
@@ -4055,9 +4179,9 @@ describe('App Workspace Aggregate integration', () => {
     writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-1', sessionName: 'deck_alpha_brain' });
     window.history.replaceState(null, '', '/');
     fetchMock.mockImplementation(prevFetch);
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App4 } = await import('../src/app.js');
+    const { App: App4 } = await loadApp();
     const fourth = render(<App4 />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -4147,9 +4271,9 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App1 } = await import('../src/app.js');
+    const { App: App1 } = await loadApp();
     const first = render(<App1 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -4177,9 +4301,9 @@ describe('App Workspace Aggregate integration', () => {
     cleanup();
     sessionStorage.clear();
     window.history.replaceState(null, '', '/');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App2 } = await import('../src/app.js');
+    const { App: App2 } = await loadApp();
     const second = render(<App2 />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
@@ -4206,9 +4330,9 @@ describe('App Workspace Aggregate integration', () => {
     cleanup();
     sessionStorage.clear();
     window.history.replaceState(null, '', '/');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App3 } = await import('../src/app.js');
+    const { App: App3 } = await loadApp();
     const third = render(<App3 />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_shared_b').getAttribute('data-active')).toBe('true');
@@ -4281,9 +4405,9 @@ describe('App Workspace Aggregate integration', () => {
       }
       return prevFetch(input, init);
     });
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     // First /api/shares fails -> sharedEntriesLoaded=true AND sharedDiscoveryRetryPending=true (1500ms retry pending).
@@ -4354,9 +4478,9 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_other');
     rememberSharedTab(sharedEntriesState[0]!);
     window.history.replaceState(null, '', '/#/srv-2/deck_beta_brain');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App1 } = await import('../src/app.js');
+    const { App: App1 } = await loadApp();
     const first = render(<App1 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -4377,9 +4501,9 @@ describe('App Workspace Aggregate integration', () => {
     cleanup();
     sessionStorage.clear();
     window.history.replaceState(null, '', '/');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App2 } = await import('../src/app.js');
+    const { App: App2 } = await loadApp();
     const second = render(<App2 />);
     await waitFor(() => {
       expect(screen.getByTestId('server-icon-workspace').getAttribute('aria-pressed')).toBe('true');
@@ -4437,9 +4561,9 @@ describe('App Workspace Aggregate integration', () => {
       }
       return baseFetch(input, init);
     });
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App1 } = await import('../src/app.js');
+    const { App: App1 } = await loadApp();
     const first = render(<App1 />);
     await waitFor(() => {
       expect(resolveDelayedShares).toBeTypeOf('function');
@@ -4480,9 +4604,9 @@ describe('App Workspace Aggregate integration', () => {
     });
     writeWorkspaceAggregateViewActive('user-ws-1', false);
     writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-shared', sessionName: 'deck_shared_b' });
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: App2 } = await import('../src/app.js');
+    const { App: App2 } = await loadApp();
     const second = render(<App2 />);
     await waitFor(() => {
       expect(shareCalls).toBe(1);
@@ -4534,9 +4658,9 @@ describe('App Workspace Aggregate integration', () => {
       }
       return baseFetch(input, init);
     });
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: AppCold } = await import('../src/app.js');
+    const { App: AppCold } = await loadApp();
     const coldView = render(<AppCold />);
     await waitFor(() => {
       expect(serverCalls).toBe(1);
@@ -4562,9 +4686,9 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_session');
     serverCalls = 0;
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: AppReopen } = await import('../src/app.js');
+    const { App: AppReopen } = await loadApp();
     const reopenView = render(<AppReopen />);
     await waitFor(() => {
       expect(serverCalls).toBe(1);
@@ -4590,9 +4714,9 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.removeItem('rcc_server');
     localStorage.removeItem('rcc_session');
     serverCalls = 0;
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: AppCancel } = await import('../src/app.js');
+    const { App: AppCancel } = await loadApp();
     const cancelView = render(<AppCancel />);
     await waitFor(() => {
       expect(serverCalls).toBe(1);
@@ -4640,9 +4764,9 @@ describe('App Workspace Aggregate integration', () => {
     writeWorkspaceAggregateLastTarget('user-ws-1', { serverId: 'srv-deleted', sessionName: 'deck_deleted_brain' });
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_unlisted_origin');
-    vi.resetModules();
+    resetMemoryCachesForSimulatedReload();
 
-    const { App: AppDeleted } = await import('../src/app.js');
+    const { App: AppDeleted } = await loadApp();
     const deletedView = render(<AppDeleted />);
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith('/api/shares'))).toBe(true);
@@ -4673,9 +4797,9 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch(input, init);
       });
       writeWorkspaceAggregateViewActive('user-ws-1', true);
-      vi.resetModules();
+      resetMemoryCachesForSimulatedReload();
 
-      const { App: AppExhausted } = await import('../src/app.js');
+      const { App: AppExhausted } = await loadApp();
       const exhaustedView = render(<AppExhausted />);
       await waitFor(() => {
         expect(failedServerCalls).toBe(1);
@@ -4721,9 +4845,9 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch(input, init);
       });
       writeWorkspaceAggregateViewActive('user-ws-1', true);
-      vi.resetModules();
+      resetMemoryCachesForSimulatedReload();
 
-      const { App: AppLogout } = await import('../src/app.js');
+      const { App: AppLogout } = await loadApp();
       const logoutView = render(<AppLogout />);
       await waitFor(() => {
         expect(logoutServerCalls).toBe(1);
@@ -4807,9 +4931,7 @@ describe('App Workspace Aggregate integration', () => {
       }
       return baseFetch(input, init);
     });
-    vi.resetModules();
-
-    const { App: AppA } = await import('../src/app.js');
+    const { App: AppA } = await loadFreshColdApp();
     const viewA = render(<AppA />);
     await waitFor(() => {
       expect(resolveStaleServer1).toBeTypeOf('function');
@@ -4880,9 +5002,7 @@ describe('App Workspace Aggregate integration', () => {
       }
       return baseFetch(input, init);
     });
-    vi.resetModules();
-
-    const { App: AppB } = await import('../src/app.js');
+    const { App: AppB } = await loadFreshColdApp();
     const viewB = render(<AppB />);
     await waitFor(() => {
       expect(rejectStaleServer1).toBeTypeOf('function');
@@ -4925,7 +5045,7 @@ describe('App Workspace Aggregate integration', () => {
     it('restores cross-server Workspace tab A after switching to single server B (also in Workspace) and preserves both memories', async () => {
       const { readWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
       const { readServerSession } = await import('../src/server-tab-state.js');
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -4986,7 +5106,7 @@ describe('App Workspace Aggregate integration', () => {
       }));
       const { readWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
       const { readServerSession } = await import('../src/server-tab-state.js');
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -5027,7 +5147,7 @@ describe('App Workspace Aggregate integration', () => {
     it('restores Workspace tab A after visiting an unlisted tab on single server and keeps single-server memory intact', async () => {
       const { readWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
       const { readServerSession } = await import('../src/server-tab-state.js');
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -5078,7 +5198,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-2');
       localStorage.setItem('rcc_session', 'deck_beta_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
@@ -5117,7 +5237,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-2');
       localStorage.setItem('rcc_session', 'deck_beta_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
@@ -5167,7 +5287,7 @@ describe('App Workspace Aggregate integration', () => {
         t: now,
       }));
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
@@ -5245,7 +5365,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-2');
       localStorage.setItem('rcc_session', 'deck_beta_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-active')).toBe('true');
@@ -5358,7 +5478,7 @@ describe('App Workspace Aggregate integration', () => {
           { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
         ],
       });
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
 
@@ -5413,7 +5533,7 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
       });
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
 
@@ -5458,7 +5578,7 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
       });
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
       const tap = (key: string) => fireEvent.click(screen.getByTestId(`workspace-tab-server-${key}`).closest('[role="tab"]')!);
@@ -5506,7 +5626,7 @@ describe('App Workspace Aggregate integration', () => {
           { name: 'deck_imcodes_brain', project: 'imcodes', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'imcodes' },
         ],
       });
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       const { writeWorkspaceAggregateLastTarget } = await import('../src/workspace-aggregate.js');
       render(<App />);
       await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
@@ -5564,7 +5684,7 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
       });
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain'));
 
@@ -5619,7 +5739,7 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
       });
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
@@ -5697,7 +5817,7 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
       });
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
@@ -5758,7 +5878,7 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch ? baseFetch(input, init) : new Response('{}', { status: 200 });
       });
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => expect(getActiveTabKey()).toBe('srv-2::deck_imcodes_brain'));
       // While srv-2 REST is suspended, the persisted web deep link is still buffered in sessionStorage.
@@ -5821,7 +5941,7 @@ describe('App Workspace Aggregate integration', () => {
       const { App: NativeApp } = await import('@capacitor/app');
       vi.mocked(NativeApp.getLaunchUrl).mockReturnValueOnce(launchPromise as Promise<{ url: string }>);
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
@@ -5902,7 +6022,7 @@ describe('App Workspace Aggregate integration', () => {
       const { App: NativeApp } = await import('@capacitor/app');
       vi.mocked(NativeApp.getLaunchUrl).mockReturnValueOnce(launchPromise as Promise<{ url: string }>);
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
@@ -5969,7 +6089,7 @@ describe('App Workspace Aggregate integration', () => {
       const { App: NativeApp } = await import('@capacitor/app');
       vi.mocked(NativeApp.getLaunchUrl).mockReturnValueOnce(launchPromise as Promise<{ url: string }>);
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
@@ -6001,7 +6121,7 @@ describe('App Workspace Aggregate integration', () => {
           { name: 'deck_jdzs_brain', project: 'jdzs', role: 'brain', agentType: 'claude-code', state: 'idle', label: 'jdzs' },
         ],
       });
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(screen.getByTestId('workspace-tab-server-srv-shared::deck_shared_a')).toBeTruthy();
@@ -6112,7 +6232,7 @@ describe('App Workspace Aggregate integration', () => {
         return queuedRafs.length;
       });
       try {
-        const { App } = await import('../src/app.js');
+        const { App } = await loadApp();
         const { container } = render(<App />);
         await waitFor(() => {
           expect(getActiveTabKey()).toBe('srv-1::deck_materials_brain');
@@ -6250,7 +6370,7 @@ describe('App Workspace Aggregate integration', () => {
         return baseFetch ? baseFetch(input, init) : makeJsonResponse({});
       });
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
       await waitFor(() => {
         expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -6293,7 +6413,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
 
     await waitFor(() => {
@@ -6425,7 +6545,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_session', 'deck_alpha_brain');
     localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
     await waitFor(() => {
       expect(resolveDelayedPref).toBeTypeOf('function');
@@ -6570,7 +6690,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -6732,7 +6852,7 @@ describe('App Workspace Aggregate integration', () => {
       return origFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -6864,7 +6984,7 @@ describe('App Workspace Aggregate integration', () => {
       return origFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -6981,7 +7101,7 @@ describe('App Workspace Aggregate integration', () => {
       return origFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -7131,7 +7251,7 @@ describe('App Workspace Aggregate integration', () => {
       return origFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -7254,7 +7374,7 @@ describe('App Workspace Aggregate integration', () => {
       return origFetch(input, init);
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     render(<App />);
     await waitFor(() => {
       expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-active')).toBe('true');
@@ -7355,7 +7475,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     // Enter Workspace Aggregate mode explicitly
@@ -7506,7 +7626,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => {
@@ -7611,7 +7731,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -7698,7 +7818,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -7786,7 +7906,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -7948,7 +8068,7 @@ describe('App Workspace Aggregate integration', () => {
       return baseFetch ? baseFetch(input, init) : makeJsonResponse({});
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -8046,7 +8166,7 @@ describe('App Workspace Aggregate integration', () => {
       t: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -8232,7 +8352,7 @@ describe('App Workspace Aggregate integration', () => {
       return baseFetch ? baseFetch(input, init) : makeJsonResponse({});
     });
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -8309,7 +8429,7 @@ describe('App Workspace Aggregate integration', () => {
     localStorage.setItem('rcc_server', 'srv-1');
     localStorage.setItem('rcc_session', 'deck_cd_brain');
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => {
@@ -8375,7 +8495,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_cd_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -8539,7 +8659,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_cd_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -8680,7 +8800,7 @@ describe('App Workspace Aggregate integration', () => {
       updatedAt: now,
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
 
     await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -8910,7 +9030,7 @@ describe('App Workspace Aggregate integration', () => {
     }));
 
     try {
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       const view = render(<App />);
 
       await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -9159,7 +9279,7 @@ describe('App Workspace Aggregate integration', () => {
     });
 
     try {
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       const view = render(<App />);
 
       await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -9358,7 +9478,7 @@ describe('App Workspace Aggregate integration', () => {
         t: now,
       }));
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       const view = render(<App />);
 
       await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -9561,7 +9681,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_cd_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => {
@@ -9768,7 +9888,7 @@ describe('App Workspace Aggregate integration', () => {
       localStorage.setItem('rcc_server', 'srv-1');
       localStorage.setItem('rcc_session', 'deck_cd_brain');
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       render(<App />);
 
       await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -9955,7 +10075,7 @@ describe('App Workspace Aggregate integration', () => {
         t: now,
       }));
 
-      const { App } = await import('../src/app.js');
+      const { App } = await loadApp();
       const view = render(<App />);
 
       await waitFor(() => expect(screen.getByTestId('server-icon-workspace')).toBeTruthy());
@@ -10298,7 +10418,7 @@ describe('App Workspace Aggregate integration', () => {
       t: Date.now(),
     }));
 
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
     const countSrv1Panes = () => view.container.querySelectorAll('[data-server-id="srv-1"][data-testid^="session-pane-deck_lru_"]').length;
 
@@ -10346,7 +10466,7 @@ describe('App Workspace Aggregate integration', () => {
   }, 20_000);
 
   it('invalidates in-flight aggregate prewarm on imcodes:memory-warning so late ready callbacks and catalog updates never remount cross-server panes until explicit navigation', async () => {
-    const { App } = await import('../src/app.js');
+    const { App } = await loadApp();
     const view = render(<App />);
     await waitFor(() => {
       expect(view.container.querySelector('[data-testid="session-pane-deck_alpha_brain"][data-server-id="srv-1"]')?.getAttribute('data-active')).toBe('true');
