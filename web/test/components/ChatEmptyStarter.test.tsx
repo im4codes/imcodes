@@ -8,8 +8,12 @@ import { render as preactRender } from 'preact';
 import { act, cleanup, fireEvent, render } from '@testing-library/preact';
 import { ChatEmptyStarter } from '../../src/components/ChatEmptyStarter.js';
 import {
+  __resetChatStarterSkippedForTests,
   CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY,
-  getChatStarterCards,
+  CHAT_STARTER_SKIP_STORAGE_KEY,
+  getChatStarterSeriesQuestions,
+  isChatStarterSkipped,
+  markChatStarterSkipped,
 } from '../../src/components/chat-starter-prompts.js';
 
 const mockT = (key: string, opts?: Record<string, unknown>) =>
@@ -114,6 +118,7 @@ vi.mock('../../src/components/ChatView.js', () => ({
     >
       {props.onStarterPrompt && (
         <ChatEmptyStarter
+          sessionId={props.sessionId}
           nonDeveloperMode={nonDevModeState.enabled}
           disabled={props.starterDisabled}
           onSelectPrompt={props.onStarterPrompt}
@@ -145,7 +150,7 @@ function makeSession(overrides?: Partial<SessionInfo>): SessionInfo {
   } as SessionInfo;
 }
 
-describe('ChatEmptyStarter (AskQuestion reuse)', () => {
+describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     dispatchSessionSendMock.mockReset();
@@ -154,21 +159,26 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     scrollToBottomMock.mockReset();
     requestRefreshMock.mockReset();
     __resetStarterPromptSenderStoreForTests();
+    __resetChatStarterSkippedForTests();
     nonDevModeState.enabled = false;
   });
 
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
-  it('reuses AskQuestion timeline card markup, pre-selects recommended card 0, sends selected prompt, and switches card 3 for dev vs non-dev', () => {
+  it('renders 3-question AskQuestion multi-question series with pager, custom inputs, dev/non-dev defaults, and structured prompt submission', () => {
     const onSelect = vi.fn(() => true);
+    const onSkip = vi.fn();
 
     const { getByTestId, container, rerender } = render(
       <ChatEmptyStarter
+        sessionId="srv-1:deck_demo_brain"
         nonDeveloperMode={false}
         onSelectPrompt={onSelect}
+        onSkip={onSkip}
       />,
     );
 
@@ -177,87 +187,143 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     expect(card.className).toContain('chat-event');
     expect(card.className).toContain('ask-question-timeline-card');
     expect(card.className).toContain('ask-question-timeline-card-interactive');
+    expect(card.className).toContain('is-multi-questions');
     expect(card.getAttribute('data-chat-empty')).toBe('true');
 
-    const options = Array.from(container.querySelectorAll('.ask-question-timeline-option'));
-    expect(options).toHaveLength(4);
-    const radios = Array.from(container.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
-    expect(radios).toHaveLength(4);
-    expect(radios[0]!.checked).toBe(true);
-    expect(radios[1]!.checked).toBe(false);
-    expect(options[0]!.className).toContain('ask-option-selected');
-    expect(options[2]!.textContent).toContain('task_pair_dev.title');
+    const grid = container.querySelector('.ask-question-timeline-list.ask-questions-grid.is-multi');
+    expect(grid).toBeTruthy();
+    const counter = container.querySelector('.ask-pager-counter');
+    expect(counter?.textContent).toContain('"current":1');
+    expect(counter?.textContent).toContain('"total":3');
 
-    // Default submit sends card 0 (recommended identity setup).
+    const items = Array.from(container.querySelectorAll('.ask-question-timeline-item'));
+    expect(items).toHaveLength(3);
+
+    const q1Radios = Array.from(items[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    const q2Radios = Array.from(items[1]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    const q3Radios = Array.from(items[2]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(q1Radios).toHaveLength(4);
+    expect(q2Radios).toHaveLength(3);
+    expect(q3Radios).toHaveLength(5);
+
+    // Dev defaults: Q1=dev (0), Q2=balanced (0), Q3=browser_bing (0).
+    expect(q1Radios[0]!.checked).toBe(true);
+    expect(q2Radios[0]!.checked).toBe(true);
+    expect(q3Radios[0]!.checked).toBe(true);
+    expect(items[2]!.textContent).toContain('task_pair_dev.label');
+
+    // Distinct radio group names across all 3 questions.
+    expect(q1Radios[0]!.name).not.toBe(q2Radios[0]!.name);
+    expect(q2Radios[0]!.name).not.toBe(q3Radios[0]!.name);
+    expect(q1Radios[0]!.name).not.toBe(q3Radios[0]!.name);
+
+    // Customize selections + custom inputs and submit once.
+    fireEvent.click(q1Radios[1]!); // ops
+    fireEvent.click(q2Radios[2]!); // careful
+    fireEvent.click(q3Radios[1]!); // desktop_file
+    const q1Input = getByTestId('chat-starter-input-role') as HTMLInputElement;
+    const q3Input = getByTestId('chat-starter-input-demo') as HTMLInputElement;
+    fireEvent.input(q1Input, { target: { value: 'Kubernetes clusters' } });
+    fireEvent.input(q3Input, { target: { value: 'add timestamp' } });
+
     const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
     expect(submitBtn.className).toContain('ask-btn-submit');
     fireEvent.click(submitBtn);
     expect(onSelect).toHaveBeenCalledTimes(1);
-    expect(onSelect).toHaveBeenCalledWith(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY);
+    const firstPrompt = onSelect.mock.calls[0]![0] as string;
+    expect(firstPrompt).toContain('chat_starter.series.prompt_intro');
+    expect(firstPrompt).toContain('chat_starter.series.role.options.ops.label');
+    expect(firstPrompt).toContain('Kubernetes clusters');
+    expect(firstPrompt).toContain('chat_starter.series.style.options.careful.label');
+    expect(firstPrompt).toContain('chat_starter.series.demo.options.desktop_file.action_prompt');
+    expect(firstPrompt).toContain('add timestamp');
+    expect(firstPrompt).toContain('chat_starter.series.prompt_identity_rule');
 
     act(() => {
       vi.advanceTimersByTime(650);
     });
 
-    // Switch to option 1 (instant local computer action) and submit.
-    fireEvent.click(radios[1]!);
-    expect(radios[1]!.checked).toBe(true);
-    expect(radios[0]!.checked).toBe(false);
-    fireEvent.click(submitBtn);
-    expect(onSelect).toHaveBeenLastCalledWith('chat_starter.cards.computer.prompt');
-
-    act(() => {
-      vi.advanceTimersByTime(650);
-    });
-
-    // Switch to non-developer mode -> card 3 updates and preserves selected option.
+    // Switch to non-developer mode: Q1 defaults to office (2), Q3 task_pair uses non-dev variant.
     rerender(
       <ChatEmptyStarter
+        sessionId="srv-1:deck_demo_brain"
         nonDeveloperMode={true}
         onSelectPrompt={onSelect}
+        onSkip={onSkip}
       />,
     );
-    const nonDevOptions = Array.from(container.querySelectorAll('.ask-question-timeline-option'));
-    expect(nonDevOptions[2]!.textContent).toContain('task_pair_non_dev.title');
-    fireEvent.click(container.querySelectorAll('input[type="radio"]')[2]!);
-    fireEvent.keyDown(card, { key: 'Enter' });
-    expect(onSelect).toHaveBeenLastCalledWith('chat_starter.cards.task_pair_non_dev.prompt');
+    const nonDevItems = Array.from(container.querySelectorAll('.ask-question-timeline-item'));
+    const ndQ1Radios = Array.from(nonDevItems[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    const ndQ3Radios = Array.from(nonDevItems[2]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    expect(ndQ1Radios[2]!.checked).toBe(true);
+    expect(nonDevItems[2]!.textContent).toContain('task_pair_non_dev.label');
+
+    // Selecting identity_only sends identity-only instruction with no demo action.
+    fireEvent.click(ndQ3Radios[4]!);
+    fireEvent.click(submitBtn);
+    const identityOnlyPrompt = onSelect.mock.calls[1]![0] as string;
+    expect(identityOnlyPrompt).toContain('chat_starter.series.role.options.office.label');
+    expect(identityOnlyPrompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
+    expect(identityOnlyPrompt).not.toContain('browser_bing.action_prompt');
+    expect(identityOnlyPrompt).not.toContain('desktop_file.action_prompt');
+
+    // Skip button uses ask-btn-cancel and calls onSkip.
+    const skipBtn = getByTestId('chat-starter-skip') as HTMLButtonElement;
+    expect(skipBtn.className).toContain('ask-btn-cancel');
+    fireEvent.click(skipBtn);
+    expect(onSkip).toHaveBeenCalledTimes(1);
   });
 
-  it('isolates radio group names across multiple resident empty ChatEmptyStarter instances in the same document', () => {
+  it('isolates radio group names across multiple resident empty ChatEmptyStarter instances and guards IME/button Enter', () => {
     const onSelectA = vi.fn(() => true);
     const onSelectB = vi.fn(() => true);
+    const onSkipA = vi.fn();
 
     const { getAllByTestId } = render(
       <>
-        <ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={onSelectA} />
-        <ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={onSelectB} />
+        <ChatEmptyStarter sessionId="a" nonDeveloperMode={false} onSelectPrompt={onSelectA} onSkip={onSkipA} />
+        <ChatEmptyStarter sessionId="b" nonDeveloperMode={false} onSelectPrompt={onSelectB} />
       </>,
     );
 
     const cards = getAllByTestId('chat-empty-starter');
-    const radiosA = Array.from(cards[0]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
-    const radiosB = Array.from(cards[1]!.querySelectorAll('input[type="radio"]')) as HTMLInputElement[];
+    const q1A = Array.from(cards[0]!.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    const q1B = Array.from(cards[1]!.querySelectorAll('[data-starter-question="role"] input[type="radio"]')) as HTMLInputElement[];
+    expect(q1A[0]!.name).not.toBe(q1B[0]!.name);
 
-    expect(radiosA[0]!.name).toBeTruthy();
-    expect(radiosB[0]!.name).toBeTruthy();
-    expect(radiosA[0]!.name).not.toBe(radiosB[0]!.name);
+    fireEvent.click(q1A[1]!);
+    fireEvent.click(q1B[3]!);
+    expect(q1A[1]!.checked).toBe(true);
+    expect(q1B[3]!.checked).toBe(true);
 
-    fireEvent.click(radiosA[1]!);
-    fireEvent.click(radiosB[3]!);
-    expect(radiosA[1]!.checked).toBe(true);
-    expect(radiosB[3]!.checked).toBe(true);
+    // IME composition Enter inside input must NOT submit.
+    const inputA = cards[0]!.querySelector('[data-testid="chat-starter-input-role"]') as HTMLInputElement;
+    fireEvent.keyDown(inputA, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(inputA, { key: 'Enter', keyCode: 229 });
+    fireEvent.compositionStart(inputA);
+    fireEvent.keyDown(inputA, { key: 'Enter' });
+    fireEvent.submit(cards[0]!);
+    expect(onSelectA).not.toHaveBeenCalled();
 
-    fireEvent.click(cards[0]!.querySelector('[data-testid="chat-starter-submit"]')!);
-    fireEvent.click(cards[1]!.querySelector('[data-testid="chat-starter-submit"]')!);
-    expect(onSelectA).toHaveBeenCalledWith('chat_starter.cards.computer.prompt');
-    expect(onSelectB).toHaveBeenCalledWith('chat_starter.cards.automation.prompt');
+    // Enter on pager button or skip button must NOT submit.
+    const nextBtn = cards[0]!.querySelector('.ask-pager-btn.is-next') as HTMLButtonElement;
+    const skipBtn = cards[0]!.querySelector('[data-testid="chat-starter-skip"]') as HTMLButtonElement;
+    fireEvent.keyDown(nextBtn, { key: 'Enter' });
+    fireEvent.keyDown(skipBtn, { key: 'Enter' });
+    expect(onSelectA).not.toHaveBeenCalled();
+
+    // After composition ends, normal Enter in input submits.
+    fireEvent.compositionEnd(inputA);
+    fireEvent.keyDown(inputA, { key: 'Enter' });
+    expect(onSelectA).toHaveBeenCalledTimes(1);
+    expect(onSelectB).not.toHaveBeenCalled();
   });
 
-  it('prevents double-click duplicate sends, unlocks immediately on false/throw/rejected-promise/false-promise, and respects disconnected state', async () => {
+  it('prevents double-click duplicate sends, unlocks immediately on false/throw/rejected-promise/false-promise, and keeps Skip enabled while disconnected', async () => {
     const onSelect = vi.fn(() => true);
+    const onSkip = vi.fn();
     const { getByTestId, rerender } = render(
-      <ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={onSelect} />,
+      <ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} onSelectPrompt={onSelect} onSkip={onSkip} />,
     );
 
     const submitBtn = getByTestId('chat-starter-submit') as HTMLButtonElement;
@@ -271,28 +337,25 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     });
     expect(submitBtn.disabled).toBe(false);
 
-    // Synchronous false unlocks immediately.
     const returningFalse = vi.fn(() => false);
-    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={returningFalse} />);
+    rerender(<ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} onSelectPrompt={returningFalse} onSkip={onSkip} />);
     fireEvent.click(submitBtn);
     expect(returningFalse).toHaveBeenCalledTimes(1);
     expect(submitBtn.disabled).toBe(false);
 
-    // Synchronous throw unlocks immediately.
     const throwingSelect = vi.fn(() => {
       throw new Error('sync boom');
     });
-    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={throwingSelect} />);
+    rerender(<ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} onSelectPrompt={throwingSelect} onSkip={onSkip} />);
     fireEvent.click(submitBtn);
     expect(throwingSelect).toHaveBeenCalledTimes(1);
     expect(submitBtn.disabled).toBe(false);
 
-    // Promise resolving to false unlocks immediately without waiting 600ms.
     let resolveFalse!: (val: boolean) => void;
     const asyncFalse = vi.fn(() => new Promise<boolean>((resolve) => {
       resolveFalse = resolve;
     }));
-    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={asyncFalse} />);
+    rerender(<ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} onSelectPrompt={asyncFalse} onSkip={onSkip} />);
     fireEvent.click(submitBtn);
     expect(submitBtn.disabled).toBe(true);
     await act(async () => {
@@ -300,12 +363,11 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     });
     expect(submitBtn.disabled).toBe(false);
 
-    // Rejected Promise unlocks immediately without waiting 600ms.
     let rejectPromise!: (err: unknown) => void;
     const asyncReject = vi.fn(() => new Promise<boolean>((_resolve, reject) => {
       rejectPromise = reject;
     }));
-    rerender(<ChatEmptyStarter nonDeveloperMode={false} onSelectPrompt={asyncReject} />);
+    rerender(<ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} onSelectPrompt={asyncReject} onSkip={onSkip} />);
     fireEvent.click(submitBtn);
     expect(submitBtn.disabled).toBe(true);
     await act(async () => {
@@ -313,23 +375,50 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     });
     expect(submitBtn.disabled).toBe(false);
 
-    // Disconnected state disables submit and shows existing .ask-status hint.
+    // Disconnected disables submit, shows hint, AND still allows skipping.
     const disconnectedSelect = vi.fn();
     rerender(
-      <ChatEmptyStarter nonDeveloperMode={false} disabled={true} onSelectPrompt={disconnectedSelect} />,
+      <ChatEmptyStarter sessionId="s1" nonDeveloperMode={false} disabled={true} onSelectPrompt={disconnectedSelect} onSkip={onSkip} />,
     );
     expect(submitBtn.disabled).toBe(true);
     fireEvent.submit(getByTestId('chat-empty-starter'));
     expect(disconnectedSelect).not.toHaveBeenCalled();
-    const hint = getByTestId('chat-starter-disconnected');
-    expect(hint.className).toContain('ask-status');
+    expect(getByTestId('chat-starter-disconnected').className).toContain('ask-status');
+
+    const skipBtn = getByTestId('chat-starter-skip') as HTMLButtonElement;
+    expect(skipBtn.disabled).toBe(false);
+    fireEvent.click(skipBtn);
+    expect(onSkip).toHaveBeenCalledTimes(1);
+  });
+
+  it('scopes skip persistence with buildPaneSessionKey across servers/relays and falls back gracefully when sessionStorage throws', () => {
+    const keyA = buildPaneSessionKey('srv_a', 'deck_cd_brain', null);
+    const keyB = buildPaneSessionKey('srv_b', 'deck_cd_brain', null);
+    const keyRelay = buildPaneSessionKey('srv_a', 'deck_cd_brain', 'https://relay-a.example');
+
+    expect(isChatStarterSkipped(keyA)).toBe(false);
+    markChatStarterSkipped(keyA);
+    expect(isChatStarterSkipped(keyA)).toBe(true);
+    expect(isChatStarterSkipped(keyB)).toBe(false);
+    expect(isChatStarterSkipped(keyRelay)).toBe(false);
+    expect(JSON.parse(sessionStorage.getItem(CHAT_STARTER_SKIP_STORAGE_KEY) ?? '[]')).toContain(keyA);
+
+    // Storage throwing falls back cleanly to memory.
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage blocked');
+    });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage blocked');
+    });
+    expect(() => markChatStarterSkipped(keyB)).not.toThrow();
+    expect(isChatStarterSkipped(keyB)).toBe(true);
+    expect(isChatStarterSkipped(keyRelay)).toBe(false);
   });
 
   it('gates SessionPane starter sending across disconnected, HTTP error, immediate unlock on sync throw, relay origin, read-only, and shell sessions', () => {
     const ws = { connected: true } as unknown as WsClient;
     const keyA = buildPaneSessionKey('srv_a', 'deck_demo_brain', 'https://relay-a.example');
 
-    // 1. Disconnected main session: starter disabled, sender not registered, no dispatch or bubble.
     const { getByTestId, rerender } = render(
       <SessionPane
         serverId="srv_a"
@@ -354,7 +443,6 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     expect(dispatchSessionSendMock).not.toHaveBeenCalled();
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
 
-    // 2. Connected main session with externalRelayOrigin: forwards relay origin and marks async HTTP failure.
     let capturedOnError: ((err: unknown) => void) | undefined;
     dispatchSessionSendMock.mockImplementationOnce((_ws, _srv, _payload, onError) => {
       capturedOnError = onError as (err: unknown) => void;
@@ -390,7 +478,6 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     capturedOnError?.(new Error('HTTP 503'));
     expect(markOptimisticFailedMock).toHaveBeenCalledWith(expect.any(String), 'HTTP 503');
 
-    // 3. Synchronous throw adds zero dangling optimistic bubble AND unlocks immediately (no 600ms lock).
     act(() => {
       vi.advanceTimersByTime(650);
     });
@@ -402,12 +489,10 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     expect(invokeStarterPromptSender(keyA, 'Retry prompt')).toBe(false);
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
 
-    // Immediate retry without advancing timers succeeds right away!
     expect(invokeStarterPromptSender(keyA, 'Immediate retry after throw')).toBe(true);
     expect(dispatchSessionSendMock).toHaveBeenCalledTimes(2);
     expect(addOptimisticUserMessageMock).toHaveBeenCalledTimes(1);
 
-    // 4. Read-only share viewer hides starter and clears sender registration.
     rerender(
       <SessionPane
         serverId="srv_a"
@@ -427,7 +512,6 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     expect(getByTestId('mock-chat-view').getAttribute('data-has-starter')).toBe('false');
     expect(hasStarterPromptSender(keyA)).toBe(false);
 
-    // 5. Shell session hides starter and clears sender registration.
     rerender(
       <SessionPane
         serverId="srv_a"
@@ -451,7 +535,6 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     const ws = { connected: true } as unknown as WsClient;
     const key = buildPaneSessionKey('srv_share', 'deck_demo_brain', null);
 
-    // Blocked incoming grants — even with effectiveRole='participant'.
     const blockedStates = [
       { targetKind: 'main', status: 'revoked', effectiveRole: 'participant' },
       { targetKind: 'main', status: 'expired', effectiveRole: 'participant' },
@@ -501,7 +584,6 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
       expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
     }
 
-    // Active participant IS allowed, then live downgrade active -> revoked immediately locks it down.
     rerender(
       <SessionPane
         serverId="srv_share"
@@ -542,7 +624,6 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     expect(invokeStarterPromptSender(key, 'after revoke')).toBe(false);
     expect(dispatchSessionSendMock).not.toHaveBeenCalled();
 
-    // Outgoing share (owner sharing their own tab out) stays allowed even if recipient status is revoked/viewer.
     rerender(
       <SessionPane
         serverId="srv_share"
@@ -564,7 +645,6 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     expect(invokeStarterPromptSender(key, 'owner send')).toBe(true);
     expect(dispatchSessionSendMock).toHaveBeenCalledTimes(1);
 
-    // Unmount unregisters sender immediately.
     unmount();
     expect(hasStarterPromptSender(key)).toBe(false);
   });
@@ -760,7 +840,7 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     }
   });
 
-  it('maintains exact chat_starter key parity across all 7 locales with pruned obsolete keys and intact prompts', () => {
+  it('maintains exact chat_starter key parity across all 7 locales with pruned legacy card keys and complete 3-question series prompts', () => {
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
     const flattenKeys = (obj: Record<string, unknown>, prefix = ''): string[] => {
       const out: string[] = [];
@@ -779,29 +859,31 @@ describe('ChatEmptyStarter (AskQuestion reuse)', () => {
     for (const locale of locales) {
       const json = JSON.parse(
         readFileSync(resolve(import.meta.dirname, `../../src/i18n/locales/${locale}.json`), 'utf8'),
-      ) as { chat_starter?: Record<string, unknown> };
+      ) as { chat_starter?: Record<string, any> };
       expect(json.chat_starter, `${locale} missing chat_starter`).toBeTruthy();
       const keys = flattenKeys(json.chat_starter!);
       if (enKeys === null) enKeys = keys;
       expect(keys, `${locale} key mismatch`).toEqual(enKeys);
 
+      expect(json.chat_starter!.skip, `${locale} missing skip`).toBeTruthy();
+      expect(json.chat_starter!.submit, `${locale} missing submit`).toBeTruthy();
       expect(json.chat_starter!.identity_guided_button, `${locale} missing identity_guided_button`).toBeTruthy();
-      expect(json.chat_starter!.identity_templates, `${locale} still has obsolete identity_templates`).toBeUndefined();
-      expect(json.chat_starter!.open_identity_settings, `${locale} still has obsolete open_identity_settings`).toBeUndefined();
-      expect(json.chat_starter!.recommended_badge, `${locale} still has obsolete recommended_badge`).toBeUndefined();
+      expect(json.chat_starter!.cards?.identity?.prompt, `${locale} missing cards.identity.prompt`).toContain('session_identity_set');
+      expect(json.chat_starter!.cards?.computer, `${locale} still has legacy cards.computer`).toBeUndefined();
+      expect(json.chat_starter!.cards?.task_pair_dev, `${locale} still has legacy cards.task_pair_dev`).toBeUndefined();
+      expect(json.chat_starter!.cards?.task_pair_non_dev, `${locale} still has legacy cards.task_pair_non_dev`).toBeUndefined();
+      expect(json.chat_starter!.cards?.automation, `${locale} still has legacy cards.automation`).toBeUndefined();
 
       const serialized = JSON.stringify(json.chat_starter);
       expect(forbidden.test(serialized), `${locale} contains forbidden work-report term`).toBe(false);
 
-      const cards = json.chat_starter!.cards as Record<string, { prompt: string }>;
-      expect(cards.computer.prompt).toContain('ask_question');
-      expect(cards.computer.prompt).toContain('https://www.bing.com');
-      expect(cards.computer.prompt).toContain('IM.codes 欢迎体验.md');
-      expect(cards.identity.prompt).toContain('ask_question');
-      expect(cards.identity.prompt).toContain('session_identity_set');
-      expect(cards.automation.prompt).toContain('ask_question');
-      expect(cards.automation.prompt).toContain('Deliverables');
-      expect(getChatStarterCards(false)).toHaveLength(4);
+      const demoOpts = json.chat_starter!.series.demo.options;
+      expect(demoOpts.browser_bing.action_prompt).toContain('https://www.bing.com');
+      expect(demoOpts.desktop_file.action_prompt).toContain('IM.codes 欢迎体验.md');
+      expect(demoOpts.automation.action_prompt).toContain('Deliverables');
+      expect(json.chat_starter!.series.prompt_identity_rule).toContain('session_identity_set');
+      expect(getChatStarterSeriesQuestions(false)).toHaveLength(3);
+      expect(getChatStarterSeriesQuestions(true)).toHaveLength(3);
     }
   });
 });

@@ -11,6 +11,7 @@ import {
   invokeStarterPromptSender,
   registerStarterPromptSender,
 } from '../../src/stores/starter-sender-store.js';
+import { __resetChatStarterSkippedForTests } from '../../src/components/chat-starter-prompts.js';
 
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
@@ -73,12 +74,14 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
   beforeEach(() => {
     nonDevMode.enabled = false;
     __resetStarterPromptSenderStoreForTests();
+    __resetChatStarterSkippedForTests();
     fetchIdentityMock.mockReset();
     fetchIdentityMock.mockResolvedValue({ content: '', revision: 0 });
   });
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it('renders only a single plain secondary guided-setup button in SessionIdentityTabs footer without template chips or draft mutations', async () => {
@@ -329,6 +332,116 @@ describe('ChatEmptyStarter integration across SessionIdentityTabs, SessionSettin
         events={[]}
         loading={false}
         sessionId="deck_demo_brain"
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+  });
+
+  it('skips starter per server/relay/session via buildPaneSessionKey across A -> B -> A and survives unmount+remount when sessionStorage throws', () => {
+    const onStarter = vi.fn();
+
+    const { getByTestId, queryByTestId, rerender, unmount } = render(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv_a"
+        sessionId="deck_cd_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(getByTestId('chat-empty-starter').className).toContain('is-multi-questions');
+
+    // Skip srv_a / deck_cd_brain -> falls back immediately to quiet empty placeholder.
+    fireEvent.click(getByTestId('chat-starter-skip'));
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    // Switch to same-name session on srv_b -> still shows starter!
+    rerender(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv_b"
+        sessionId="deck_cd_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(getByTestId('chat-empty-starter')).toBeTruthy();
+
+    // Switch to same-name session on external relay -> still shows starter!
+    rerender(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv_a"
+        externalRelayOrigin="https://relay-a.example"
+        sessionId="deck_cd_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(getByTestId('chat-empty-starter')).toBeTruthy();
+
+    // Switch back to srv_a / deck_cd_brain -> stays skipped (A -> B -> A).
+    rerender(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv_a"
+        sessionId="deck_cd_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+
+    // Even if sessionStorage throws, skipping srv_b survives unmount + remount via memory fallback.
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('blocked'); });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('blocked'); });
+    rerender(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv_b"
+        sessionId="deck_cd_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(getByTestId('chat-empty-starter')).toBeTruthy();
+    fireEvent.click(getByTestId('chat-starter-skip'));
+    expect(queryByTestId('chat-empty-starter')).toBeNull();
+    unmount();
+
+    const remounted = render(
+      <ChatView
+        events={[]}
+        loading={false}
+        serverId="srv_b"
+        sessionId="deck_cd_brain"
+        onStarterPrompt={onStarter}
+      />,
+    );
+    expect(remounted.queryByTestId('chat-empty-starter')).toBeNull();
+  });
+
+  it('hides ChatEmptyStarter when a real pending ask.question is docked on an otherwise empty timeline', () => {
+    const onStarter = vi.fn();
+    const { queryByTestId } = render(
+      <ChatView
+        events={[{
+          eventId: 'ask-pending-1',
+          sessionId: 'deck_demo_brain',
+          ts: 1000,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tu-1',
+            questions: [{ header: 'Q', question: 'Real question?', options: [{ label: 'Yes' }] }],
+          },
+        } as unknown as TimelineEvent]}
+        loading={false}
+        sessionId="deck_demo_brain"
+        onStarterPrompt={onStarter}
       />,
     );
     expect(queryByTestId('chat-empty-starter')).toBeNull();
