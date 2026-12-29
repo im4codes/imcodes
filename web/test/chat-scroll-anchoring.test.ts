@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   advanceReaderRetentionState,
+  computeBlankTopGapRecovery,
   computeBoundedReaderRenderLimit,
   computeHeadTrimHeightDelta,
   computeMeasuredScrollCorrection,
   computeReaderAnchorDelta,
   computeVisualViewportReaderTargetTop,
+  isVirtualSliceCompletelyOffscreen,
   pickReaderAnchor,
   READER_WINDOW_EXTRA_LIMIT_CAP,
   reconcileTopOffset,
@@ -249,5 +251,88 @@ describe('chat scroll anchoring', () => {
       findIndexByKey: (k) => big.indexOf(k),
       length: big.length,
     })).toEqual({ extra: 0, lastTailKey: 'e399' });
+  });
+
+  it('detects completely offscreen virtual slices including fractional scrollTop and full-spacer coverage', () => {
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 0,
+      scrollTop: 0,
+      effectiveTopOffset: 5_000,
+      firstRowTop: 5_000,
+      lastRowBottom: 6_000,
+      hasMountedRows: true,
+    })).toBe(false);
+    // Fractional Retina offset at top with non-zero spacer
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 0.5,
+      effectiveTopOffset: 5_000,
+      firstRowTop: 4_999.5,
+      lastRowBottom: 6_000,
+      hasMountedRows: true,
+    })).toBe(true);
+    // Small non-zero scrollTop where topSpacer covers entire viewport
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 8,
+      effectiveTopOffset: 5_000,
+      firstRowTop: 0,
+      lastRowBottom: 0,
+      hasMountedRows: false,
+    })).toBe(true);
+    // Mounted rows pushed completely below or above viewport
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 500,
+      effectiveTopOffset: 400,
+      firstRowTop: 620,
+      lastRowBottom: 1_200,
+      hasMountedRows: true,
+    })).toBe(true);
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 500,
+      effectiveTopOffset: 400,
+      firstRowTop: -800,
+      lastRowBottom: -10,
+      hasMountedRows: true,
+    })).toBe(true);
+    // Normal visible slice or parked at true top with no spacer
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 500,
+      effectiveTopOffset: 400,
+      firstRowTop: -100,
+      lastRowBottom: 700,
+      hasMountedRows: true,
+    })).toBe(false);
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 0.5,
+      effectiveTopOffset: 0,
+      firstRowTop: -0.5,
+      lastRowBottom: 800,
+      hasMountedRows: true,
+    })).toBe(false);
+    // Small positive reader gap at top (< clientHeight) keeps rows visible on screen -> false
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 0,
+      effectiveTopOffset: 15,
+      firstRowTop: 15,
+      lastRowBottom: 800,
+      hasMountedRows: true,
+    })).toBe(false);
+  });
+
+  it('collapses only full-viewport blank top gaps while leaving small reader gaps intact', () => {
+    expect(reconcileTopOffset(15, true, 0)).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 15, atTop: true, scrollTop: 0, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 599, atTop: true, scrollTop: 0, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 600, atTop: true, scrollTop: 0, clientHeight: 600 })).toEqual({ x: 0, scrollTopDelta: 0 });
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 0.5, clientHeight: 600 })).toEqual({ x: 0, scrollTopDelta: 0 });
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 5, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: false, scrollTop: 0, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 0, clientHeight: 0 })).toBeNull();
   });
 });

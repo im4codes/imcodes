@@ -101,6 +101,55 @@ export function reconcileTopOffset(x: number, atTop: boolean, scrollTop: number)
   return null;
 }
 
+/**
+ * Detect a completely blank virtual viewport where no mounted row intersects the
+ * visible scroll viewport (or where the top spacer covers the entire viewport
+ * at the scroll origin, including fractional Retina offsets like `0.5px`).
+ */
+export function isVirtualSliceCompletelyOffscreen({
+  clientHeight,
+  scrollTop,
+  effectiveTopOffset,
+  firstRowTop,
+  lastRowBottom,
+  hasMountedRows,
+}: {
+  clientHeight: number;
+  scrollTop: number;
+  effectiveTopOffset: number;
+  firstRowTop: number;
+  lastRowBottom: number;
+  hasMountedRows: boolean;
+}): boolean {
+  if (clientHeight <= 0) return false;
+  if (effectiveTopOffset >= scrollTop + clientHeight) return true;
+  if (hasMountedRows && (firstRowTop >= clientHeight || lastRowBottom <= 0)) return true;
+  return false;
+}
+
+/**
+ * Emergency recovery for `reconcileTopOffset`: small top gaps (`x < clientHeight`)
+ * remain untouched when parked at `scrollTop <= 1` so a reader's line stays put,
+ * while a full-viewport gap (`x >= clientHeight`) pushes the first message below
+ * the screen (pure blank viewport) and must be collapsed back to `0`.
+ */
+export function computeBlankTopGapRecovery({
+  x,
+  atTop,
+  scrollTop,
+  clientHeight,
+}: {
+  x: number;
+  atTop: boolean;
+  scrollTop: number;
+  clientHeight: number;
+}): { x: number; scrollTopDelta: number } | null {
+  if (!atTop || clientHeight <= 0 || scrollTop > 1 || x < clientHeight) {
+    return null;
+  }
+  return { x: 0, scrollTopDelta: 0 };
+}
+
 /** Maximum extra items retained while scrolled up reading so tail streaming cannot evict the reader's head window unboundedly. */
 export const READER_WINDOW_EXTRA_LIMIT_CAP = 250;
 
