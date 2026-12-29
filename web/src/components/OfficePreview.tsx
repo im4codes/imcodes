@@ -275,7 +275,7 @@ export function isLocallyPreviewableFormat(filePath: string, mimeType = ''): boo
   }
   if (
     safeMime.startsWith('text/')
-    || lowerPath.endsWith('.md') || lowerPath.endsWith('.markdown')
+    || lowerPath.endsWith('.md')
     || lowerPath.endsWith('.txt')
     || lowerPath.endsWith('.rtf')
   ) {
@@ -4109,7 +4109,7 @@ function OfficePreviewDocument({
     renderedPreview = <XlsxPreview data={data} />;
   } else if (
     mimeType.startsWith('text/')
-    || lowerPath.endsWith('.md') || lowerPath.endsWith('.markdown')
+    || lowerPath.endsWith('.md')
     || lowerPath.endsWith('.txt')
     || lowerPath.endsWith('.rtf')
   ) {

@@ -780,8 +780,10 @@ describe('FileBrowser — Markdown default built-in preview & Cloud Doc switch',
         }
       });
 
-      // Must stay in Cloud Doc Preview (office), NEVER revert to FilePreviewPane!
+      // Must stay in Cloud Doc Preview (office) rendering local fallback via text/markdown MIME, NEVER revert to FilePreviewPane!
+      vi.useRealTimers();
       expect(view.queryByTestId('mock-file-preview')).toBeNull();
+      expect((await view.findByTestId('office-preview-text-fallback')).textContent).toBe('# Race Initial');
       expect(view.getByTestId('fb-switch-native-editor-btn').textContent).toBe('file_browser.builtin_preview');
 
       // Switching back starts a fresh read cycle and lands on Built-in Preview
