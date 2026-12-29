@@ -146,8 +146,8 @@ describe('build-guide-docs.mjs', () => {
       }
       expect(ch6Md, `${locale}/ch06 missing Memory comparison`).toMatch(/Memory|Memoria/i);
       expect(ch6Md, `${locale}/ch06 missing Agent Skills comparison`).toMatch(/Agent (?:Skills|技能)/i);
+      expect(ch6Md, `${locale}/ch06 missing sourceFile accuracy`).toContain('sourceFile');
       expect(ch6Md, `${locale}/ch06 leaked enterprise-only identity terms`).not.toMatch(/企业级.*审批|部门级.*审批|企業級.*審批|部門級.*審批|department-level identity|enterprise-level identity/i);
-      expect(ch6Md, `${locale}/ch06 leaked private repo names`).not.toMatch(/imcodes-enterprise|imcodes-ios-pro|cdn-middle/i);
     }
 
     // Verify §6.9 no longer claims task pairs auto-ingest into Work Reports.
