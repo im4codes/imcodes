@@ -127,8 +127,8 @@ async function defaultDispatcher(
           return {
             online: ext.online,
             result: {
-              correlationId: frame.correlationId,
               ...ext.result,
+              correlationId: frame.correlationId,
             } as unknown as ComputerUseResult,
           };
         }

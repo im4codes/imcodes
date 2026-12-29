@@ -117,8 +117,8 @@ describe('Neutral optional plugin fallback hooks', () => {
         },
       },
     });
-    mockInspectQr.mockResolvedValue({ ok: false, status: 404, error: 'qr_session_not_found' });
-    mockConfirmQr.mockResolvedValue({ ok: false, status: 404, error: 'qr_session_not_found' });
+    mockInspectQr.mockResolvedValue({ ok: false, status: 404, error: 'invalid_qr_session', sessionMissing: true });
+    mockConfirmQr.mockResolvedValue({ ok: false, status: 404, error: 'invalid_qr_session', sessionMissing: true });
   });
 
   afterEach(() => {
@@ -203,6 +203,37 @@ describe('Neutral optional plugin fallback hooks', () => {
     const rBad = await (await post()).json() as Record<string, unknown>;
     expect(rBad.outcome).toBe('dispatched_no_result');
     expect(rBad.reason).toBe(COMPUTER_USE_HTTP_REASON.INVALID_RESULT);
+
+    // 6. Plugin returning its own legal correlationId CANNOT override server-generated correlationId.
+    mockRequestDaemonRebalance.mockReset();
+    let seenClientRequestId: string | undefined;
+    __setLoadedEnterpriseServerPluginForTests(makePlugin({
+      dispatchExternalComputerUse: vi.fn(async (_db, _target, frame) => {
+        seenClientRequestId = frame.clientRequestId;
+        return {
+          handled: true,
+          online: true,
+          result: {
+            correlationId: 'external-1234',
+            ok: true,
+            tool: 'screenshot',
+            content: [{ type: 'text' as const, text: 'ok' }],
+            durationMs: 7,
+          } as unknown as {
+            ok: boolean;
+            tool: string;
+            content: Array<{ type: 'text' | 'image'; text?: string; data?: string; mimeType?: string }>;
+            durationMs: number;
+          },
+        };
+      }),
+    }));
+    const rSpoof = await (await post()).json() as { outcome: string; result?: { correlationId?: string } };
+    expect(rSpoof.outcome).toBe('completed');
+    expect(seenClientRequestId).toBeTruthy();
+    expect(rSpoof.result?.correlationId).toBe(seenClientRequestId);
+    expect(rSpoof.result?.correlationId).not.toBe('external-1234');
+    expect(mockRequestDaemonRebalance).not.toHaveBeenCalled();
   });
 
   it('inspectExternalQrClaim and confirmExternalQrClaim fall back on 404 with exact wire shapes', async () => {
@@ -232,11 +263,53 @@ describe('Neutral optional plugin fallback hooks', () => {
     expect(nativeRes.status).toBe(200);
     expect(inspectSpy).not.toHaveBeenCalled();
 
-    // 2. Native 404 + handled: false -> original 404.
+    // 2. Native session exists but wrong secret or revoked target -> MUST NOT invoke plugin.
+    mockInspectQr.mockResolvedValueOnce({ ok: false, status: 404, error: 'invalid_qr_session' });
+    const wrongSecretInspect = await app.request(`/api/qr-auth/inspect?s=${sessionId}&t=${qrSecret}`, {}, env);
+    expect(wrongSecretInspect.status).toBe(404);
+    expect(await wrongSecretInspect.json()).toEqual({ error: 'invalid_qr_session' });
+    expect(inspectSpy).not.toHaveBeenCalled();
+
+    mockInspectQr.mockResolvedValueOnce({ ok: false, status: 404, error: 'target_device_not_found' });
+    const revokedInspect = await app.request(`/api/qr-auth/inspect?s=${sessionId}&t=${qrSecret}`, {}, env);
+    expect(revokedInspect.status).toBe(404);
+    expect(await revokedInspect.json()).toEqual({ error: 'target_device_not_found' });
+    expect(inspectSpy).not.toHaveBeenCalled();
+
+    mockConfirmQr.mockResolvedValueOnce({ ok: false, status: 404, error: 'invalid_qr_session' });
+    const wrongSecretConfirm = await app.request('/api/qr-auth/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, qrSecret }),
+    }, env);
+    expect(wrongSecretConfirm.status).toBe(404);
+    expect(await wrongSecretConfirm.json()).toEqual({ error: 'invalid_qr_session' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    mockConfirmQr.mockResolvedValueOnce({ ok: false, status: 404, error: 'target_device_not_found' });
+    const revokedConfirm = await app.request('/api/qr-auth/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, qrSecret }),
+    }, env);
+    expect(revokedConfirm.status).toBe(404);
+    expect(await revokedConfirm.json()).toEqual({ error: 'target_device_not_found' });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // 2b. True missing row + handled: false -> original 404 without leaking internal sessionMissing flag.
     inspectSpy.mockResolvedValueOnce({ handled: false });
     const missRes = await app.request(`/api/qr-auth/inspect?s=${sessionId}&t=${qrSecret}`, {}, env);
     expect(missRes.status).toBe(404);
-    expect(await missRes.json()).toEqual({ error: 'qr_session_not_found' });
+    expect(await missRes.json()).toEqual({ error: 'invalid_qr_session' });
+
+    confirmSpy.mockResolvedValueOnce({ handled: false });
+    const missConfirm = await app.request('/api/qr-auth/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, qrSecret }),
+    }, env);
+    expect(missConfirm.status).toBe(404);
+    expect(await missConfirm.json()).toEqual({ error: 'invalid_qr_session' });
 
     // 3. Native 404 + valid pending claim -> exact QrAuthInspectResponse shape.
     inspectSpy.mockResolvedValueOnce({
@@ -317,7 +390,7 @@ describe('Neutral optional plugin fallback hooks', () => {
     expect(failConfirm.status).toBe(409);
     expect(await failConfirm.json()).toEqual({ error: 'claim_failed' });
 
-    // 7. Thrown HTTP status/error or status/code errors propagate cleanly.
+    // 7. Thrown HTTP status/error or status/code errors preserve exact 400–599 integer statuses (incl. 422 and 504).
     inspectSpy.mockRejectedValueOnce(Object.assign(new Error('nope'), { status: 403, error: 'claim_forbidden' }));
     const errInspect = await app.request(`/api/qr-auth/inspect?s=${sessionId}&t=${qrSecret}`, {}, env);
     expect(errInspect.status).toBe(403);
@@ -331,5 +404,107 @@ describe('Neutral optional plugin fallback hooks', () => {
     }, env);
     expect(errConfirm.status).toBe(409);
     expect(await errConfirm.json()).toEqual({ error: 'already_claimed' });
+
+    inspectSpy.mockRejectedValueOnce(Object.assign(new Error('bad'), { status: 422, code: 'invalid_claim' }));
+    const err422Inspect = await app.request(`/api/qr-auth/inspect?s=${sessionId}&t=${qrSecret}`, {}, env);
+    expect(err422Inspect.status).toBe(422);
+    expect(await err422Inspect.json()).toEqual({ error: 'invalid_claim' });
+
+    confirmSpy.mockRejectedValueOnce(Object.assign(new Error('timeout'), { status: 504, error: 'deadline' }));
+    const err504Confirm = await app.request('/api/qr-auth/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, qrSecret }),
+    }, env);
+    expect(err504Confirm.status).toBe(504);
+    expect(await err504Confirm.json()).toEqual({ error: 'deadline' });
+
+    // Non-4xx/5xx or non-integer statuses fall through to unhandled 500 without leaking raw message.
+    inspectSpy.mockRejectedValueOnce(Object.assign(new Error('secret stack'), { status: 302, error: 'redirect' }));
+    const err302 = await app.request(`/api/qr-auth/inspect?s=${sessionId}&t=${qrSecret}`, {}, env);
+    expect(err302.status).toBe(500);
+    expect(await err302.text()).not.toContain('secret stack');
+
+    confirmSpy.mockRejectedValueOnce(Object.assign(new Error('secret stack'), { status: 422.5, code: 'bad_float' }));
+    const errFloat = await app.request('/api/qr-auth/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId, qrSecret }),
+    }, env);
+    expect(errFloat.status).toBe(500);
+    expect(await errFloat.text()).not.toContain('secret stack');
+  });
+
+  it('real inspectQrAuthSession/confirmQrAuthSession set sessionMissing only when the row does not exist', async () => {
+    const actual = await vi.importActual<typeof import('../src/services/qr-auth.js')>('../src/services/qr-auth.js');
+    const { sha256Hex } = await import('../src/security/crypto.js');
+    const sessionId = '0123456789abcdef0123456789abcdef';
+    const goodSecret = 'real_secret_0123456789abcdef012345';
+    const badSecret = 'wrong_secret_0123456789abcdef01234';
+    let sessionRow: Record<string, unknown> | null = null;
+    let serverRow: Record<string, unknown> | null = null;
+
+    const realDb = {
+      queryOne: async (sql: string) => {
+        const s = sql.toLowerCase();
+        if (s.includes('from qr_auth_sessions')) return sessionRow;
+        if (s.includes('from servers')) return serverRow;
+        if (s.includes('from users')) return { status: 'active', sessions_valid_after: 0 };
+        return null;
+      },
+      query: async () => [],
+      execute: async () => ({ changes: 0 }),
+      transaction: async <T>(fn: (tx: Database) => Promise<T>) => fn(realDb),
+    } as unknown as Database;
+
+    // 1. Missing row -> sessionMissing: true
+    const missInspect = await actual.inspectQrAuthSession(realDb, { sessionId, qrSecret: goodSecret, userId: 'u1' });
+    expect(missInspect).toEqual({ ok: false, status: 404, error: 'invalid_qr_session', sessionMissing: true });
+    const missConfirm = await actual.confirmQrAuthSession(realDb, { sessionId, qrSecret: goodSecret, userId: 'u1', ip: '127.0.0.1' });
+    expect(missConfirm).toEqual({ ok: false, status: 404, error: 'invalid_qr_session', sessionMissing: true });
+
+    // 2. Existing row + wrong secret -> NO sessionMissing
+    sessionRow = {
+      id: sessionId,
+      secret_hash: sha256Hex(goodSecret),
+      poll_secret_hash: sha256Hex('poll'),
+      mode: QR_AUTH_MODE.CLAIM_ONLY,
+      target_server_id: 'srv_revoked',
+      expected_claim_state: SERVER_CLAIM_STATE.UNCLAIMED,
+      status: QR_AUTH_STATUS.PENDING,
+      claimed_by_user_id: null,
+      claimed_team_id: null,
+      device_label: null,
+      login_exchange_hash: null,
+      expires_at: Date.now() + 60_000,
+      confirmed_at: null,
+      consumed_at: null,
+      exchanged_at: null,
+    };
+    const badInspect = await actual.inspectQrAuthSession(realDb, { sessionId, qrSecret: badSecret, userId: 'u1' });
+    expect(badInspect).toEqual({ ok: false, status: 404, error: 'invalid_qr_session' });
+    expect('sessionMissing' in badInspect).toBe(false);
+    const badConfirm = await actual.confirmQrAuthSession(realDb, { sessionId, qrSecret: badSecret, userId: 'u1', ip: '127.0.0.1' });
+    expect(badConfirm).toEqual({ ok: false, status: 404, error: 'invalid_qr_session' });
+    expect('sessionMissing' in badConfirm).toBe(false);
+
+    // 3. Existing row + valid secret + revoked target server -> target_device_not_found, NO sessionMissing
+    serverRow = {
+      id: 'srv_revoked',
+      user_id: 'u1',
+      team_id: null,
+      name: 'Old',
+      display_name: null,
+      node_role: NODE_ROLE.CONTROLLED,
+      node_id: null,
+      claim_state: SERVER_CLAIM_STATE.UNCLAIMED,
+      revoked_at: Date.now() - 1000,
+    };
+    const revInspect = await actual.inspectQrAuthSession(realDb, { sessionId, qrSecret: goodSecret, userId: 'u1' });
+    expect(revInspect).toEqual({ ok: false, status: 404, error: 'target_device_not_found' });
+    expect('sessionMissing' in revInspect).toBe(false);
+    const revConfirm = await actual.confirmQrAuthSession(realDb, { sessionId, qrSecret: goodSecret, userId: 'u1', ip: '127.0.0.1' });
+    expect(revConfirm).toEqual({ ok: false, status: 404, error: 'target_device_not_found' });
+    expect('sessionMissing' in revConfirm).toBe(false);
   });
 });

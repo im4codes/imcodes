@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
@@ -56,7 +57,7 @@ function resolveQrOrigin(c: { req: { url: string }; env: Env }): string | null {
   return resolveCanonicalServerUrl(c);
 }
 
-function extractPluginHttpError(err: unknown): { status: 400 | 401 | 403 | 404 | 409 | 410 | 429 | 500 | 502 | 503; error: string } | null {
+function extractPluginHttpError(err: unknown): { status: ContentfulStatusCode; error: string } | null {
   if (!err || typeof err !== 'object') return null;
   const rec = err as { status?: unknown; error?: unknown; code?: unknown };
   if (typeof rec.status !== 'number' || !Number.isInteger(rec.status) || rec.status < 400 || rec.status > 599) {
@@ -68,14 +69,7 @@ function extractPluginHttpError(err: unknown): { status: 400 | 401 | 403 | 404 |
       ? rec.code.trim()
       : null;
   if (!errorStr) return null;
-  const status = (
-    rec.status === 400 || rec.status === 401 || rec.status === 403 || rec.status === 404
-    || rec.status === 409 || rec.status === 410 || rec.status === 429
-    || rec.status === 500 || rec.status === 502 || rec.status === 503
-  )
-    ? rec.status
-    : (rec.status >= 500 ? 500 : 400);
-  return { status, error: errorStr };
+  return { status: rec.status as ContentfulStatusCode, error: errorStr };
 }
 
 // POST /api/qr-auth/create — initiated by daemon/node (`X-Server-Id` + `Bearer`) or desktop UI (`login_and_claim`)
@@ -164,7 +158,7 @@ qrAuthRoutes.get('/inspect', requireAuth({ refuseDaemonCredential: true, refuseC
 
   const res = await inspectQrAuthSession(c.env.DB, { sessionId, qrSecret, userId });
   if (!res.ok) {
-    if (res.status === 404) {
+    if (res.status === 404 && res.sessionMissing === true) {
       const plugin = getLoadedEnterpriseServerPlugin();
       if (typeof plugin?.inspectExternalQrClaim === 'function') {
         let ext: Awaited<ReturnType<NonNullable<typeof plugin.inspectExternalQrClaim>>>;
@@ -224,7 +218,7 @@ qrAuthRoutes.post('/confirm', requireAuth({ refuseDaemonCredential: true, refuse
     ip,
   });
   if (!res.ok) {
-    if (res.status === 404) {
+    if (res.status === 404 && res.sessionMissing === true) {
       const plugin = getLoadedEnterpriseServerPlugin();
       if (typeof plugin?.confirmExternalQrClaim === 'function') {
         let ext: Awaited<ReturnType<NonNullable<typeof plugin.confirmExternalQrClaim>>>;

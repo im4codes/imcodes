@@ -87,12 +87,15 @@ export async function isRemoteControlActiveForUser(
   if (hasGuestSession) return true;
 
   // 2. Live or admitting host routes on non-revoked hosts/endpoints owned by userId.
+  //    Distinguish independent account routes from guest routes so a paired expired
+  //    or closed guest session cannot re-lock the owner while async cleanup lags.
   const hasHostRoute = await queryOptionalExists(
     db,
     `SELECT 1 AS hit
        FROM remote_desktop_host_routes hr
        JOIN remote_desktop_hosts h ON h.id = hr.host_id
   LEFT JOIN servers s ON s.id = hr.execution_server_id
+  LEFT JOIN remote_desktop_guest_sessions gs ON gs.id = hr.guest_session_id
       WHERE h.owner_user_id = $1
         AND hr.state IN ('admitting', 'active')
         AND hr.closed_at IS NULL
@@ -110,8 +113,19 @@ export async function isRemoteControlActiveForUser(
             )
           )
         )
+        AND (
+          (hr.actor_source = 'account' AND hr.guest_session_id IS NULL)
+          OR (
+            hr.guest_session_id IS NOT NULL
+            AND gs.id IS NOT NULL
+            AND gs.host_id = hr.host_id
+            AND gs.state IN ('admitting', 'active')
+            AND gs.closed_at IS NULL
+            AND (gs.absolute_expires_at IS NULL OR gs.absolute_expires_at > $2)
+          )
+        )
       LIMIT 1`,
-    [userId],
+    [userId, now],
     'sp_rc_lock_route',
     inTx,
   );
