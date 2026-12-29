@@ -7644,5 +7644,49 @@
     "human_label": "人类",
     "ai_label": "AI",
     "action_failed": "投票操作失败"
+  },
+  "chat_starter": {
+    "title": "选一个场景，立刻上手",
+    "subtitle": "小事直接办，长任务自动分工、复杂活自动复核；一句话自由组合身份规矩、控本机、定时任务与交付物。",
+    "recommended_badge": "推荐",
+    "open_identity_settings": "直接打开身份配置",
+    "disconnected_hint": "当前未连接服务器，连接后即可点击体验。",
+    "cards": {
+      "identity": {
+        "title": "30 秒让 AI 帮我立好专属规矩",
+        "desc": "用 3 个简单选择题自动生成并写入个人/项目身份。",
+        "prompt": "请立刻调用 ask_question 交互式提问卡，用 3 个简单选择题问我：1. 主要使用场景；2. 汇报与审计把关偏好；3. 常用流程或习惯。我选完后请自动调用 session_identity_set（append: true）把精炼规则写入我的 user 或 project 身份，并简短确认。"
+      },
+      "computer": {
+        "title": "瞬间演示 AI 操作本机",
+        "desc": "二选一，选完 1 秒内直接在本机弹出效果。",
+        "prompt": "不要先长篇解释或做慢速扫描，请立刻调用 ask_question 交互式提问卡，让我单选 1 个瞬间完成的单机演示动作：(1) 瞬间用系统默认浏览器打开 https://www.bing.com 搜索（直接执行系统秒开命令 macOS open / Windows start / Linux xdg-open，严禁走慢速无头浏览器或长脚本）；(2) 瞬间在我的桌面创建简短的「IM.codes 欢迎体验.md」示例文件并附可点击完整绝对路径胶囊。我选完后零废话 1 秒内执行完毕并简短反馈。"
+      },
+      "task_pair_dev": {
+        "title": "演示自动分工 + 复核（任务对）",
+        "desc": "梳理当前项目结构并跑一遍低风险只读任务对演示。",
+        "prompt": "请用低风险只读任务对演示一次自动分工与复核：梳理当前项目的顶层目录与核心模块，由执行方输出精炼说明，再由审计方核对准确性，最后简短汇总结果。"
+      },
+      "task_pair_non_dev": {
+        "title": "演示自动分工 + 汇总",
+        "desc": "把日常效率整理拆成 2 个并行子任务并汇总结果。",
+        "prompt": "请演示把一个日常效率整理事项拆成 2 个并行子任务（不做破坏性改动），各自完成后合并汇总，给我一份简短清晰的行动结论。"
+      },
+      "automation": {
+        "title": "一句话自由组合定时任务与交付物",
+        "desc": "先答 1 个选择题，体验定时 + 自动处理 + 输出到交付物。",
+        "prompt": "请先调用 ask_question 用 1 个选择题问我最想自动化的日常事项；我选完后，演示如何把「定时任务 + 自动处理 + 输出到交付物（Deliverables）」自由组合起来（不要提及或写入任何其他报告页面）。"
+      }
+    },
+    "identity_templates": {
+      "heading": "空白态快速模板",
+      "guided_button": "✨ 让 AI 问我 3 个问题自动生成",
+      "concise_label": "简洁先给结论",
+      "concise_text": "回复始终先用 1-2 句话直接给结论，再列出关键依据与下一步。",
+      "split_audit_label": "长任务自动拆分且复杂改动需复核",
+      "split_audit_text": "小事直接完成；多步骤长任务自动拆分分工，复杂或高风险改动必须经过独立复核。",
+      "deliverables_label": "重要成品整理进交付物",
+      "deliverables_text": "凡是需要我保留查看的最终文档、表格、摘要或媒体成品，统一整理进交付物（Deliverables）并附上可点击链接。"
+    }
   }
 }

@@ -27,6 +27,7 @@ import {
   SessionIdentityRefreshError,
 } from '../session-identity-refresh.js';
 import { FileBrowser, type FileBrowserPreviewState } from './file-browser-lazy.js';
+import { IdentityQuickTemplates } from './IdentityQuickTemplates.js';
 
 type Draft = { content: string; initial: string; revision: number; sourceFile: string; loaded: boolean };
 type IdentitySlot = SessionSettingIdentityScope | 'project_local';
@@ -55,6 +56,7 @@ export function SessionIdentityTabs({
   scopes,
   pendingSessionIdentity,
   onPendingSessionIdentityChange,
+  onGuidedSetup,
   disabled = false,
 }: {
   serverId: string;
@@ -66,6 +68,7 @@ export function SessionIdentityTabs({
   scopes?: readonly SessionSettingIdentityScope[];
   pendingSessionIdentity?: string;
   onPendingSessionIdentityChange?: (content: string, sourceFile: string) => void;
+  onGuidedSetup?: () => void;
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
@@ -826,6 +829,15 @@ export function SessionIdentityTabs({
             {t('session.identityRemoteRefreshAction')}
           </button>
         </div>
+      )}
+      {draft.loaded && !draft.content.trim() && !disabled && !saving && activeScope !== SESSION_IDENTITY_SCOPES.PAIR && (
+        <IdentityQuickTemplates
+          onInsertTemplate={(templateText) => {
+            if (draft.content.trim()) return;
+            updateDraft({ content: templateText, sourceFile: '' });
+          }}
+          onGuidedSetup={onGuidedSetup}
+        />
       )}
       <textarea
         class="input"

@@ -7644,5 +7644,49 @@
     "human_label": "Owner",
     "ai_label": "AI",
     "action_failed": "Vote action failed"
+  },
+  "chat_starter": {
+    "title": "Start with one click",
+    "subtitle": "Small tasks run directly, long jobs split automatically, and complex work gets reviewed — freely combine your identity rules, local computer actions, schedules, and Deliverables in one sentence.",
+    "recommended_badge": "Recommended",
+    "open_identity_settings": "Open identity settings directly",
+    "disconnected_hint": "Connect to the server to run starter actions.",
+    "cards": {
+      "identity": {
+        "title": "Set up my rules with AI in 30s",
+        "desc": "Answer 3 quick multiple-choice questions and AI saves your personal or project identity automatically.",
+        "prompt": "Use ask_question right away to ask me 3 quick multiple-choice questions (1. my main use cases, 2. my update/review style preference, 3. my frequent workflows or habits). As soon as I answer, automatically call session_identity_set (append: true) to save the concise rules to my user or project identity and confirm briefly."
+      },
+      "computer": {
+        "title": "Try an instant local action",
+        "desc": "Pick 1 action and watch AI run it immediately on this machine.",
+        "prompt": "Do not explain at length or run slow scans first. Immediately call ask_question so I can pick 1 instant single-machine demo action: (1) open the system default browser to https://www.bing.com right away using the native OS open command (macOS open / Windows start / Linux xdg-open — never a slow headless browser or long script), or (2) instantly create a short \"IM.codes 欢迎体验.md\" welcome file on my Desktop and return a clickable full absolute path capsule. After I choose, execute it in under 1 second with zero fluff and reply with a short confirmation."
+      },
+      "task_pair_dev": {
+        "title": "Demo auto-split + review (task pair)",
+        "desc": "Map this project structure and run a safe read-only split-and-review demo.",
+        "prompt": "Demonstrate automatic task splitting and review with a low-risk read-only task pair: map this project's top-level structure, have one worker draft a concise overview, have an auditor check it for accuracy, and summarize the result briefly."
+      },
+      "task_pair_non_dev": {
+        "title": "Demo auto-split + summary",
+        "desc": "Split a daily organization task into 2 parallel sub-tasks and merge the takeaway.",
+        "prompt": "Demonstrate splitting a daily productivity cleanup task into 2 parallel sub-tasks (no destructive changes), summarize both results side by side, and give me a short actionable takeaway."
+      },
+      "automation": {
+        "title": "Combine schedules & Deliverables",
+        "desc": "Answer 1 quick question to wire a scheduled task that saves straight to Deliverables.",
+        "prompt": "Call ask_question with 1 short multiple-choice question asking which routine task I most want to automate. After I choose, demonstrate how to combine a scheduled task + automatic execution + saving finished outputs straight into Deliverables."
+      }
+    },
+    "identity_templates": {
+      "heading": "Quick start templates",
+      "guided_button": "✨ Let AI ask me 3 questions to generate",
+      "concise_label": "Concise, conclusion first",
+      "concise_text": "Always lead with the conclusion in 1-2 short sentences, then list only the key facts and next actions.",
+      "split_audit_label": "Auto-split & review complex work",
+      "split_audit_text": "Handle small requests directly. Automatically split multi-step work into focused tasks and require review for complex or high-risk changes.",
+      "deliverables_label": "Save outputs to Deliverables",
+      "deliverables_text": "Whenever you produce final documents, summaries, tables, or media for me to keep, record them in Deliverables with clickable links."
+    }
   }
 }

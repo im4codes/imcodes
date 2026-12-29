@@ -7644,5 +7644,49 @@
     "human_label": "人類",
     "ai_label": "AI",
     "action_failed": "投票操作失敗"
+  },
+  "chat_starter": {
+    "title": "選一個情境，立即上手",
+    "subtitle": "小事直接辦，長任務自動分工、複雜工作自動複核；一句話自由組合身份規矩、控本機、排程任務與交付物。",
+    "recommended_badge": "推薦",
+    "open_identity_settings": "直接開啟身份設定",
+    "disconnected_hint": "目前未連線伺服器，連線後即可點擊體驗。",
+    "cards": {
+      "identity": {
+        "title": "30 秒讓 AI 幫我立好專屬規矩",
+        "desc": "回答 3 個簡單選擇題，自動產生並寫入個人／專案身份。",
+        "prompt": "請立刻呼叫 ask_question 互動提問卡，用 3 個簡單選擇題問我：1. 主要使用情境；2. 說明與稽核把關偏好；3. 常用流程或習慣。我選完後請自動呼叫 session_identity_set（append: true）將精簡規則寫入我的 user 或 project 身份，並簡短確認。"
+      },
+      "computer": {
+        "title": "瞬間示範 AI 操作本機",
+        "desc": "二選一，選完 1 秒內直接在本機呈現效果。",
+        "prompt": "不要先長篇解釋或做慢速掃描，請立刻呼叫 ask_question 互動提問卡，讓我單選 1 個瞬間完成的單機示範動作：(1) 瞬間用系統預設瀏覽器開啟 https://www.bing.com 搜尋（直接執行系統秒開指令 macOS open / Windows start / Linux xdg-open，切勿使用慢速無頭瀏覽器或長腳本）；(2) 瞬間在我的桌面建立簡短的「IM.codes 欢迎体验.md」範例檔案並附可點擊完整絕對路徑膠囊。我選完後零廢話 1 秒內執行完畢並簡短回饋。"
+      },
+      "task_pair_dev": {
+        "title": "示範自動分工 + 複核（任務對）",
+        "desc": "梳理目前專案結構並跑一次低風險唯讀任務對示範。",
+        "prompt": "請用低風險唯讀任務對示範一次自動分工與複核：梳理目前專案的頂層目錄與核心模組，由執行方輸出精簡說明，再由稽核方核對準確性，最後簡短彙整結果。"
+      },
+      "task_pair_non_dev": {
+        "title": "示範自動分工 + 彙整",
+        "desc": "把日常效率整理拆成 2 個平行子任務並彙整重點。",
+        "prompt": "請示範把一個日常效率整理事項拆成 2 個平行子任務（不做破壞性變動），完成後合併彙整，給我一份簡短清晰的行動結論。"
+      },
+      "automation": {
+        "title": "一句話自由組合排程任務與交付物",
+        "desc": "先答 1 個選擇題，體驗排程 + 自動處理 + 輸出到交付物。",
+        "prompt": "請先呼叫 ask_question 用 1 個選擇題問我最想自動化的日常事項；我選完後，示範如何把「排程任務 + 自動處理 + 輸出到交付物（Deliverables）」自由組合起來。"
+      }
+    },
+    "identity_templates": {
+      "heading": "空白狀態快速範本",
+      "guided_button": "✨ 讓 AI 問我 3 個問題自動產生",
+      "concise_label": "簡潔先給結論",
+      "concise_text": "回覆一律先用 1-2 句話直接給出結論，再列出關鍵依據與下一步。",
+      "split_audit_label": "長任務自動拆分且複雜改動需複核",
+      "split_audit_text": "小事直接完成；多步驟長任務自動拆分分工，複雜或高風險改動必須經過獨立複核。",
+      "deliverables_label": "重要成品整理進交付物",
+      "deliverables_text": "凡是需要我保留查看的最終文件、表格、摘要或媒體成品，統一整理進交付物（Deliverables）並附上可點擊連結。"
+    }
   }
 }

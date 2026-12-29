@@ -134,6 +134,8 @@ interface Props {
   /** Lowers this overlay only while the reused child launcher is open. */
   poolSessionDialogOpen?: boolean;
   openIntent?: SessionSettingsOpenIntent;
+  /** Sends the guided identity setup prompt to the target main session after closing this dialog. */
+  onGuidedIdentitySetup?: () => void;
   /** Production callers must select one independent settings surface. */
   surface: 'session' | 'supervision';
   /**
@@ -1187,6 +1189,7 @@ export function SessionSettingsDialog({
   parentSession,
   canControlAutomaticSupervision = false,
   openIntent,
+  onGuidedIdentitySetup,
   surface,
   ws,
   onClose,
@@ -2621,6 +2624,7 @@ export function SessionSettingsDialog({
               pairTaskId={pairTaskId}
               ws={ws}
               disabled={saving}
+              onGuidedSetup={isMainSession && onGuidedIdentitySetup ? () => { onClose(); onGuidedIdentitySetup(); } : undefined}
             />
           )}
 

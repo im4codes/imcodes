@@ -279,6 +279,8 @@ import { subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { SessionRepoBranchSummary } from './SessionRepoBranchSummary.js';
 import { usePref, parseBooleanish } from '../hooks/usePref.js';
 import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
+import { isSubSessionName } from '@shared/session-scope.js';
+import { ChatEmptyStarter } from './ChatEmptyStarter.js';
 import { PREF_KEY_MESSAGE_PIN_PREVIEW_MODE, PREF_KEY_SHOW_TOOL_CALLS } from '../constants/prefs.js';
 import type { TimelineHistoryStatus, TimelineHistoryStepKey } from '../hooks/useTimeline.js';
 import { positionChatActionMenu } from '../chat-action-menu-position.js';
@@ -414,6 +416,12 @@ interface Props {
   canManageFileShares?: boolean;
   /** Retry a failed optimistic send — called with the original commandId and text. */
   onResendFailed?: (commandId: string, text: string) => void;
+  /** Send a one-click starter prompt from the empty main-session welcome screen. */
+  onStarterPrompt?: (prompt: string) => void | boolean | Promise<void | boolean>;
+  /** Open session settings to configure identity profiles directly (hidden in non-developer mode). */
+  onOpenIdentitySettings?: () => void;
+  /** Disable starter action cards (e.g. while disconnected). */
+  starterDisabled?: boolean;
   /** Load the bounded timeline window around an old PostgreSQL-backed pin. */
   onLoadMessageContext?: (
     eventId: string | null,
@@ -4177,7 +4185,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenQuickCollabManager, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenQuickCollabManager, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onStarterPrompt, onOpenIdentitySettings, starterDisabled = false, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
@@ -9420,11 +9428,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             // overlay. Defer the placeholder until the overlay has cleared.
             isBootstrapInFlight
               ? null
-              : (
-                <div class="chat-loading" data-chat-empty="true">
-                  {sessionState ? t('chat.session_state', { state: sessionState }) : t('chat.no_events')}
-                </div>
-              )
+              : !preview && Boolean(sessionId) && !isSubSessionName(sessionId!) && Boolean(onStarterPrompt)
+                ? (
+                  <ChatEmptyStarter
+                    nonDeveloperMode={nonDeveloperMode}
+                    disabled={starterDisabled}
+                    onSelectPrompt={onStarterPrompt!}
+                    onOpenIdentitySettings={!nonDeveloperMode ? onOpenIdentitySettings : undefined}
+                  />
+                )
+                : (
+                  <div class="chat-loading" data-chat-empty="true">
+                    {sessionState ? t('chat.session_state', { state: sessionState }) : t('chat.no_events')}
+                  </div>
+                )
           ) : null}
           {/* The hole lies above everything rendered: the same marker as the inline one, as a plain row at the top
               (outside the virtualized list, so it is always in the DOM while the hole is open). */}

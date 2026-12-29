@@ -12,6 +12,8 @@ import { useTranslation } from 'react-i18next';
 import { TerminalView } from './TerminalView.js';
 import { createWsTerminalTransport } from '../ws-terminal-transport.js';
 import { isIncognitoSession } from '@shared/session-incognito-types.js';
+import { isSubSessionName } from '@shared/session-scope.js';
+import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
 import { ChatView } from './ChatView.js';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
@@ -126,6 +128,8 @@ export interface SessionPaneProps {
   onDiff?: (apply: (diff: TerminalDiff) => void) => void | (() => void);
   /** Called with the terminal history applier for this session. */
   onHistory?: (apply: (content: string) => void) => void | (() => void);
+  /** Registers this main pane's gated starter-prompt sender for external triggers (e.g. Settings guided setup). */
+  onStarterSender?: (sender: ((prompt: string) => boolean) | null) => void | (() => void);
 
   // ── Action callbacks ────────────────────────────────────────────────────────
   onStopProject?: (project: string) => void;
@@ -229,6 +233,7 @@ export function SessionPane({
   onInputRef,
   onDiff,
   onHistory,
+  onStarterSender,
   onStopProject,
   onRestart,
   onRenameSession,
@@ -273,6 +278,7 @@ export function SessionPane({
   recordPerfRender(isActive ? 'SessionPane:active' : 'SessionPane:hidden');
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(session.sharedState);
   const { t } = useTranslation();
+  const { enabled: nonDeveloperMode } = useNonDeveloperMode();
   const sessionName = session.name;
   const hasChatTimeline = session.agentType !== 'shell' && session.agentType !== 'script';
   const [composerText, setComposerText] = useState('');
@@ -613,6 +619,51 @@ export function SessionPane({
   const isShareScopedSession = isShareScopedState(session.sharedState);
   const terminalReadOnly = isShareScopedSession
     && session.sharedState?.effectiveRole !== 'participant';
+  const isStarterAllowed = hasChatTimeline && !isShellLike && !terminalReadOnly && !isSubSessionName(sessionName);
+  const starterSendInFlightRef = useRef(false);
+  const starterTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (starterTimerRef.current !== null) {
+      window.clearTimeout(starterTimerRef.current);
+      starterTimerRef.current = null;
+    }
+  }, []);
+  const handleStarterPrompt = useCallback((prompt: string): boolean => {
+    const trimmed = prompt.trim();
+    if (!trimmed || !isStarterAllowed || !connected || !ws || starterSendInFlightRef.current) return false;
+    starterSendInFlightRef.current = true;
+    const commandId = globalThis.crypto?.randomUUID?.()
+      ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      dispatchSessionSend(ws, serverId, {
+        sessionName,
+        text: trimmed,
+        commandId,
+      }, (err) => {
+        markOptimisticFailed(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
+      }, undefined, externalRelayOrigin !== undefined ? { externalRelayOrigin } : undefined);
+      addOptimisticUserMessage(trimmed, commandId);
+      requestActiveTimelineRefreshAfterUserAction();
+      scrollToBottom();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (starterTimerRef.current !== null) window.clearTimeout(starterTimerRef.current);
+      starterTimerRef.current = window.setTimeout(() => {
+        starterTimerRef.current = null;
+        starterSendInFlightRef.current = false;
+      }, 600);
+    }
+  }, [addOptimisticUserMessage, connected, externalRelayOrigin, isStarterAllowed, markOptimisticFailed, scrollToBottom, serverId, sessionName, ws]);
+  useEffect(() => {
+    if (!onStarterSender) return undefined;
+    return onStarterSender(isStarterAllowed && connected && Boolean(ws) ? handleStarterPrompt : null);
+  }, [connected, handleStarterPrompt, isStarterAllowed, onStarterSender, ws]);
+  const handleOpenIdentitySettings = useMemo(
+    () => (!nonDeveloperMode && onSettings ? () => onSettings({ surface: 'session' }) : undefined),
+    [nonDeveloperMode, onSettings],
+  );
   const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSession, detectedModel, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? legacyCodexModel ?? undefined;
 
@@ -699,6 +750,9 @@ export function SessionPane({
           onQuote={addQuote}
           agentType={session.agentType}
           onResendFailed={handleResendFailed}
+          onStarterPrompt={isStarterAllowed ? handleStarterPrompt : undefined}
+          onOpenIdentitySettings={handleOpenIdentitySettings}
+          starterDisabled={!connected || !ws}
           onAskAnswer={onAskAnswer}
           messagePinsEnabled
           pendingCollapseOverlay={pendingCollapseOverlay}

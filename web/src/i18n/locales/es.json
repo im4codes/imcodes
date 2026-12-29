@@ -7644,5 +7644,49 @@
     "human_label": "Propietario",
     "ai_label": "IA",
     "action_failed": "No se pudo completar la votación"
+  },
+  "chat_starter": {
+    "title": "Empieza con un clic",
+    "subtitle": "Las tareas pequeñas se hacen al instante, los trabajos largos se dividen solos y lo complejo se revisa — combina tus reglas de identidad, control local, programación y Entregables en una frase.",
+    "recommended_badge": "Recomendado",
+    "open_identity_settings": "Abrir configuración de identidad directamente",
+    "disconnected_hint": "Conéctate al servidor para probar estas acciones.",
+    "cards": {
+      "identity": {
+        "title": "Configura mis reglas con IA en 30 s",
+        "desc": "Responde 3 preguntas rápidas de opción múltiple y guarda tu identidad automáticamente.",
+        "prompt": "Llama inmediatamente a ask_question para hacerme 3 preguntas rápidas de opción múltiple (1. mis escenarios principales, 2. mi preferencia de estilo y revisión, 3. mis flujos o hábitos frecuentes). Al responder, llama automáticamente a session_identity_set (append: true) para guardar reglas concisas en mi identidad de usuario o proyecto y confirma brevemente."
+      },
+      "computer": {
+        "title": "Prueba una acción local al instante",
+        "desc": "Elige 1 acción y mírala ejecutarse en segundos en este equipo.",
+        "prompt": "No expliques largo ni hagas escaneos lentos primero. Llama inmediatamente a ask_question para elegir 1 acción local instantánea: (1) abrir el navegador predeterminado en https://www.bing.com con el comando nativo del sistema (macOS open / Windows start / Linux xdg-open; nunca un navegador headless lento ni scripts largos), o (2) crear al instante un archivo breve \"IM.codes 欢迎体验.md\" en mi Escritorio con una cápsula clicable de ruta absoluta. Tras elegir, ejecútala en menos de 1 segundo sin relleno y confirma brevemente."
+      },
+      "task_pair_dev": {
+        "title": "Demo de división automática + revisión",
+        "desc": "Mapea este proyecto con un par de tareas de solo lectura y bajo riesgo.",
+        "prompt": "Demuestra la división y revisión automática con un par de tareas de solo lectura y bajo riesgo: mapea la estructura principal del proyecto, haz que un ejecutor redacte un resumen breve, un auditor verifique su exactitud y resume el resultado."
+      },
+      "task_pair_non_dev": {
+        "title": "Demo de división automática + resumen",
+        "desc": "Divide una tarea diaria de organización en 2 subtareas en paralelo y resume.",
+        "prompt": "Demuestra cómo dividir una tarea diaria de organización en 2 subtareas en paralelo (sin cambios destructivos), integra ambos resultados y dame una conclusión breve y práctica."
+      },
+      "automation": {
+        "title": "Combina horarios y Entregables",
+        "desc": "Responde 1 pregunta rápida para combinar una tarea programada con Entregables.",
+        "prompt": "Llama a ask_question con 1 pregunta breve de opción múltiple sobre qué rutina quiero automatizar primero. Después, demuestra cómo combinar una tarea programada + ejecución automática + guardar el resultado directamente en Entregables (Deliverables)."
+      }
+    },
+    "identity_templates": {
+      "heading": "Plantillas rápidas",
+      "guided_button": "✨ Dejar que la IA me haga 3 preguntas",
+      "concise_label": "Conciso, conclusión primero",
+      "concise_text": "Empieza siempre con la conclusión en 1-2 frases cortas y luego enumera solo los datos clave y próximos pasos.",
+      "split_audit_label": "Dividir y revisar lo complejo",
+      "split_audit_text": "Resuelve lo pequeño directamente. Divide tareas largas en subtareas enfocadas y exige revisión en cambios complejos o de riesgo.",
+      "deliverables_label": "Guardar resultados en Entregables",
+      "deliverables_text": "Cuando generes documentos, resúmenes, tablas o medios finales para conservar, regístralos en Entregables (Deliverables) con enlaces clicables."
+    }
   }
 }

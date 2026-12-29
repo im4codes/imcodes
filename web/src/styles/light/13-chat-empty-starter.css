@@ -1,0 +1,86 @@
+/* Light theme overrides for empty main-session starter cards & identity quick templates. */
+
+html[data-theme="light"] .chat-empty-starter-title {
+  color: var(--light-text, #0f172a);
+}
+
+html[data-theme="light"] .chat-empty-starter-subtitle,
+html[data-theme="light"] .chat-empty-starter-card-desc {
+  color: var(--light-text-muted, #475569);
+}
+
+html[data-theme="light"] .chat-empty-starter-card {
+  border-color: var(--light-border, rgba(15, 23, 42, 0.13));
+  background: var(--light-bg-elevated, #ffffff);
+  color: var(--light-text-secondary, #334155);
+  box-shadow: var(--light-shadow-sm);
+}
+
+html[data-theme="light"] .chat-empty-starter-card:hover:not(:disabled) {
+  border-color: var(--chrome-accent, #0284c7);
+  background: var(--light-bg-subtle, #f8fafc);
+  box-shadow: var(--light-shadow-md);
+}
+
+html[data-theme="light"] .chat-empty-starter-card.is-featured {
+  border-color: var(--status-active-border, rgba(2, 132, 199, 0.34));
+  background: linear-gradient(155deg, rgba(224, 242, 254, 0.92), rgba(255, 255, 255, 0.98));
+}
+
+html[data-theme="light"] .chat-empty-starter-card.is-featured:hover:not(:disabled) {
+  border-color: var(--chrome-accent, #0284c7);
+  background: linear-gradient(155deg, rgba(186, 230, 253, 0.92), rgba(248, 250, 252, 0.98));
+}
+
+html[data-theme="light"] .chat-empty-starter-card-title {
+  color: var(--light-text, #0f172a);
+}
+
+html[data-theme="light"] .chat-empty-starter-badge {
+  border-color: var(--status-active-border, rgba(2, 132, 199, 0.34));
+  background: var(--status-active-bg, #e0f2fe);
+  color: var(--status-active-text, #0369a1);
+}
+
+html[data-theme="light"] .chat-empty-starter-hint {
+  color: var(--light-warn, #92400e);
+}
+
+html[data-theme="light"] .chat-empty-starter-link {
+  color: var(--status-active-text, #0369a1);
+}
+
+html[data-theme="light"] .chat-empty-starter-link:hover {
+  border-color: var(--status-active-border, rgba(2, 132, 199, 0.34));
+  background: var(--status-active-bg, #e0f2fe);
+}
+
+html[data-theme="light"] .identity-quick-templates {
+  border-color: var(--light-border-soft, rgba(15, 23, 42, 0.08));
+  background: var(--light-bg-subtle, #f8fafc);
+}
+
+html[data-theme="light"] .identity-quick-templates-label {
+  color: var(--light-text-secondary, #334155);
+}
+
+html[data-theme="light"] .identity-quick-templates-guided {
+  border-color: var(--status-active-border, rgba(2, 132, 199, 0.34));
+  background: var(--status-active-bg, #e0f2fe);
+  color: var(--status-active-text, #0369a1);
+}
+
+html[data-theme="light"] .identity-quick-templates-guided:hover {
+  border-color: var(--chrome-accent, #0284c7);
+}
+
+html[data-theme="light"] .identity-quick-templates-chip {
+  border-color: var(--light-border, rgba(15, 23, 42, 0.13));
+  background: var(--light-bg-elevated, #ffffff);
+  color: var(--light-text, #0f172a);
+}
+
+html[data-theme="light"] .identity-quick-templates-chip:hover {
+  border-color: var(--chrome-accent, #0284c7);
+  background: var(--light-bg-active, #e0f2fe);
+}
