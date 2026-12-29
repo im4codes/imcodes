@@ -127,6 +127,27 @@ describe('build-guide-docs.mjs', () => {
       expect(ch13Md, `${locale}/ch13 missing 13.5`).toContain('13.5');
       expect(ch13Md, `${locale}/ch13 missing git worktree`).toContain('git worktree');
       expect(ch13Md, `${locale}/ch13 missing /handoff`).toContain('/handoff');
+
+      // Verify §6.4 Four-Tier Identity depth & accuracy across all 7 locales.
+      const ch6Md = readFileSync(join(outDir, locale, 'ch06.md'), 'utf8');
+      expect(ch6Md, `${locale}/ch06 missing 6.4`).toContain('6.4');
+      expect(ch6Md, `${locale}/ch06 missing injection order`).toContain('`user` → `project` → `pair` → `session`');
+      expect(ch6Md, `${locale}/ch06 missing precedence chain`).toMatch(/User\s*\)?\s*<[^<\n]+Project\s*\)?\s*<[^<\n]+Pair\s*\)?\s*<[^<\n]+Session\s*\)?\s*</i);
+      expect(ch6Md, `${locale}/ch06 missing append: true`).toContain('append: true');
+      expect(ch6Md, `${locale}/ch06 missing 100k limit`).toMatch(/100[, ]000/);
+      expect(ch6Md, `${locale}/ch06 missing Prompt Cache`).toContain('Prompt Cache');
+      for (const tool of [
+        'session_identity_get',
+        'session_identity_set',
+        'session_identity_clear',
+        'session_identity_refresh',
+      ]) {
+        expect(ch6Md, `${locale}/ch06 missing ${tool}`).toContain(tool);
+      }
+      expect(ch6Md, `${locale}/ch06 missing Memory comparison`).toMatch(/Memory|Memoria/i);
+      expect(ch6Md, `${locale}/ch06 missing Agent Skills comparison`).toMatch(/Agent (?:Skills|技能)/i);
+      expect(ch6Md, `${locale}/ch06 leaked enterprise-only identity terms`).not.toMatch(/企业级.*审批|部门级.*审批|企業級.*審批|部門級.*審批|department-level identity|enterprise-level identity/i);
+      expect(ch6Md, `${locale}/ch06 leaked private repo names`).not.toMatch(/imcodes-enterprise|imcodes-ios-pro|cdn-middle/i);
     }
 
     // Verify §6.9 no longer claims task pairs auto-ingest into Work Reports.
