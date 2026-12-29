@@ -254,7 +254,7 @@
 
 .peer-audit-modal {
   width: min(560px, 100%);
-  max-height: min(720px, calc(var(--imcodes-ui-dvh) - 40px));
+  max-height: min(720px, calc(var(--vvh, var(--imcodes-ui-dvh)) - 40px));
   overflow: auto;
   padding: 20px;
   border: 1px solid rgba(255, 255, 255, 0.16);
@@ -485,7 +485,7 @@ button.quick-agent-delegation-preset.active {
   }
 
   .peer-audit-modal {
-    max-height: min(calc(var(--imcodes-ui-dvh) * 0.78), 680px);
+    max-height: min(calc(var(--vvh, var(--imcodes-ui-dvh)) * 0.78), 680px);
     padding: 16px;
     border-radius: 16px;
   }

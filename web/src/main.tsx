@@ -55,7 +55,6 @@ initAppTheme();
 initGlobalFontScale();
 initUiScale();
 installGlobalZoomedInputCaretFix();
-installGlobalKeyboardAvoidance();
 installBrowserMemoryWatchdog();
 window.addEventListener(NATIVE_HOST_EVENT, () => {
   applyNativePlatformClasses();
@@ -75,6 +74,13 @@ const remoteDesktopGuestEntry = window.__IMCODES_REMOTE_DESKTOP_INVITE_REQUESTED
   || window.location.pathname === '/remote-desktop/access';
 const cloudDocsStandaloneEntry = isCloudDocsStandaloneWindow();
 const machineTerminalParams = readMachineTerminalWindowParams();
+const isStandaloneEntry = remoteDesktopNativeStepUpEntry
+  || remoteDesktopGuestEntry
+  || Boolean(remoteDesktopServerId)
+  || remoteDesktopWallEntry
+  || cloudDocsStandaloneEntry
+  || Boolean(machineTerminalParams);
+installGlobalKeyboardAvoidance({ publishViewportCssVars: isStandaloneEntry });
 async function mountApp(): Promise<void> {
   await initialLocaleReady;
   if (remoteDesktopNativeStepUpEntry) {
@@ -139,7 +145,7 @@ async function mountApp(): Promise<void> {
     );
   }
 
-  if (remoteDesktopNativeStepUpEntry || remoteDesktopGuestEntry || remoteDesktopServerId || remoteDesktopWallEntry || cloudDocsStandaloneEntry || machineTerminalParams) {
+  if (isStandaloneEntry) {
     dismissHtmlSplashForDirectEntry();
   }
 }

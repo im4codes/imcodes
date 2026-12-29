@@ -359,7 +359,7 @@
   align-items: stretch;
   gap: 9px;
   width: min(calc(var(--imcodes-ui-vw, 100vw) * 0.94), 384px);
-  max-height: calc(var(--imcodes-ui-dvh) - 24px);
+  max-height: calc(var(--vvh, var(--imcodes-ui-dvh)) - 24px);
   padding: 12px 13px;
   border-radius: 16px;
   background:

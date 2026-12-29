@@ -1034,7 +1034,7 @@ describe('styles.css regression contracts', () => {
 
     const panelRule = css.match(/\.daemon-details-panel\s*\{[^}]*\}/);
     expect(panelRule).not.toBeNull();
-    expect(panelRule![0]).toMatch(/max-height:\s*min\(calc\(var\(--imcodes-ui-dvh\) \* 0\.82\),\s*680px\)/);
+    expect(panelRule![0]).toMatch(/max-height:\s*min\(calc\(var\(--vvh,\s*var\(--imcodes-ui-dvh\)\) \* 0\.82\),\s*680px\)/);
     expect(panelRule![0]).toMatch(/overflow:\s*auto/);
 
     const triggerRule = css.match(/\.daemon-stats-trigger\s*\{[^}]*\}/);

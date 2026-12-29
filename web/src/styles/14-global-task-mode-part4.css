@@ -652,7 +652,7 @@
 @media (max-width: 640px) {
   .cc-preset-manager-dialog {
     width: calc(100vw - 16px);
-    max-height: 92vh;
+    max-height: calc(var(--vvh, var(--imcodes-ui-dvh, 100vh)) * 0.92);
     border-radius: 14px;
   }
   .cc-preset-manager-header,

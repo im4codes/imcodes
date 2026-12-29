@@ -7,7 +7,7 @@ import {
   installGlobalKeyboardAvoidance,
   isKeyboardAvoidanceTarget,
 } from '../src/global-keyboard-avoidance.js';
-import { MAC_BOTTOM_INSET_CSS_VAR } from '../src/mac-input-inset.js';
+import { MAC_BOTTOM_INSET_CSS_VAR, MAC_BOTTOM_INSET_EVENT } from '../src/mac-input-inset.js';
 import { applyUiScale } from '../src/ui-scale.js';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
@@ -74,8 +74,18 @@ function installViewportOnWindow(innerHeight: number, vv: FakeVisualViewport) {
   };
 }
 
+function installUserAgent(userAgent: string) {
+  const orig = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent');
+  Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: userAgent });
+  return () => {
+    if (orig) Object.defineProperty(window.navigator, 'userAgent', orig);
+    else delete (window.navigator as { userAgent?: string }).userAgent;
+  };
+}
+
 describe('global-keyboard-avoidance', () => {
   let restoreViewport: (() => void) | null = null;
+  let restoreUa: (() => void) | null = null;
   let disposeController: (() => void) | null = null;
 
   beforeEach(() => {
@@ -83,6 +93,7 @@ describe('global-keyboard-avoidance', () => {
     document.body.innerHTML = '';
     document.documentElement.className = '';
     document.documentElement.style.cssText = '';
+    delete (window as { __IMCODES_MAC_BOTTOM_INSET__?: unknown }).__IMCODES_MAC_BOTTOM_INSET__;
     applyUiScale(100);
   });
 
@@ -91,6 +102,9 @@ describe('global-keyboard-avoidance', () => {
     disposeController = null;
     restoreViewport?.();
     restoreViewport = null;
+    restoreUa?.();
+    restoreUa = null;
+    delete (window as { __IMCODES_MAC_BOTTOM_INSET__?: unknown }).__IMCODES_MAC_BOTTOM_INSET__;
     vi.restoreAllMocks();
     vi.useRealTimers();
     document.body.innerHTML = '';
@@ -99,7 +113,7 @@ describe('global-keyboard-avoidance', () => {
     applyUiScale(100);
   });
 
-  it('matches eligible text controls and excludes non-text, disabled/readonly, and exempt areas', () => {
+  it('matches eligible text controls and excludes non-text, disabled/readonly, disabled fieldsets, contenteditable="false" islands, and exempt areas', () => {
     document.body.innerHTML = `
       <input id="ok-text" type="text" />
       <input id="ok-search" type="search" />
@@ -110,12 +124,15 @@ describe('global-keyboard-avoidance', () => {
       <textarea id="ok-ta"></textarea>
       <div id="ok-ce" contenteditable="true"></div>
       <div id="ok-ce-plain" contenteditable="plaintext-only"></div>
+      <div contenteditable="false"><div id="ok-ce-nested" contenteditable="true"><span id="ok-ce-nested-child"></span></div></div>
       <input id="no-check" type="checkbox" />
       <input id="no-btn" type="button" />
       <input id="no-file" type="file" />
       <input id="no-disabled" type="text" disabled />
       <input id="no-readonly" type="text" readonly />
       <textarea id="no-ta-ro" readonly></textarea>
+      <fieldset disabled><input id="no-fs-input" type="text" /><textarea id="no-fs-ta"></textarea></fieldset>
+      <div contenteditable="true"><div id="no-ce-island" contenteditable="false"><span id="no-ce-island-child"></span></div></div>
       <textarea class="xterm-helper-textarea" id="no-xterm"></textarea>
       <div class="controls"><textarea id="no-main-composer"></textarea></div>
       <div class="subcard-bar"><input id="no-subcard" type="text" /></div>
@@ -123,10 +140,10 @@ describe('global-keyboard-avoidance', () => {
       <div data-keyboard-avoidance="ignore"><input id="no-ignore" type="text" /></div>
     `;
 
-    for (const id of ['ok-text', 'ok-search', 'ok-email', 'ok-pw', 'ok-num', 'ok-date', 'ok-ta', 'ok-ce', 'ok-ce-plain']) {
+    for (const id of ['ok-text', 'ok-search', 'ok-email', 'ok-pw', 'ok-num', 'ok-date', 'ok-ta', 'ok-ce', 'ok-ce-plain', 'ok-ce-nested', 'ok-ce-nested-child']) {
       expect(isKeyboardAvoidanceTarget(document.getElementById(id)), id).toBe(true);
     }
-    for (const id of ['no-check', 'no-btn', 'no-file', 'no-disabled', 'no-readonly', 'no-ta-ro', 'no-xterm', 'no-main-composer', 'no-subcard', 'no-voice', 'no-ignore']) {
+    for (const id of ['no-check', 'no-btn', 'no-file', 'no-disabled', 'no-readonly', 'no-ta-ro', 'no-fs-input', 'no-fs-ta', 'no-ce-island', 'no-ce-island-child', 'no-xterm', 'no-main-composer', 'no-subcard', 'no-voice', 'no-ignore']) {
       expect(isKeyboardAvoidanceTarget(document.getElementById(id)), id).toBe(false);
     }
   });
@@ -230,7 +247,39 @@ describe('global-keyboard-avoidance', () => {
     expect(fixedBackdrop.style.maxHeight).toBe('900px');
   });
 
+  it('does not treat synchronous desktop window resize as Android keyboard shrink', () => {
+    restoreUa = installUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36');
+    const vv = createFakeVisualViewport(800, 0);
+    restoreViewport = installViewportOnWindow(800, vv);
+
+    const scroller = document.createElement('div');
+    scroller.style.overflowY = 'auto';
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 500 });
+    const input = document.createElement('input');
+    scroller.appendChild(input);
+    document.body.appendChild(scroller);
+    scroller.getBoundingClientRect = () => makeRect(0, 500);
+    input.getBoundingClientRect = () => makeRect(680, 48);
+
+    disposeController = installGlobalKeyboardAvoidance();
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    vi.runAllTimers();
+
+    // Synchronous desktop window resize (innerHeight & vv.height both drop 800 -> 500).
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 500 });
+    vv.height = 500;
+    window.dispatchEvent(new Event('resize'));
+    vv.dispatch('resize');
+    vi.runAllTimers();
+
+    expect(scroller.scrollTop).toBe(0);
+    expect(scroller.style.paddingBottom).toBe('');
+  });
+
   it('detects Android adjustResize and Mac bottom inset accurately without double-counting', () => {
+    restoreUa = installUserAgent('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36');
     const vv = createFakeVisualViewport(844, 0);
     restoreViewport = installViewportOnWindow(844, vv);
     const input = document.createElement('input');
@@ -263,6 +312,53 @@ describe('global-keyboard-avoidance', () => {
     expect(macBounds.kbActive).toBe(true);
     expect(macBounds.layoutViewportBottom).toBe(764);
     expect(macBounds.visibleBottom).toBe(752);
+  });
+
+  it('publishes --vvh and native Mac bottom inset in standalone mode and clears them on dismissal', () => {
+    restoreUa = installUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Safari/605.1.15');
+    const vv = createFakeVisualViewport(844, 0);
+    restoreViewport = installViewportOnWindow(844, vv);
+
+    const scroller = document.createElement('div');
+    scroller.style.overflowY = 'auto';
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 844 });
+    const input = document.createElement('input');
+    scroller.appendChild(input);
+    document.body.appendChild(scroller);
+    scroller.getBoundingClientRect = () => makeRect(0, 844);
+    input.getBoundingClientRect = () => makeRect(770 - scroller.scrollTop, 40);
+
+    disposeController = installGlobalKeyboardAvoidance({ publishViewportCssVars: true });
+    input.focus();
+    input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    vi.runAllTimers();
+    expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('');
+
+    // Native Mac inset event with unchanged visualViewport (vv.height === 844).
+    window.dispatchEvent(new CustomEvent(MAC_BOTTOM_INSET_EVENT, { detail: { inset: 80 } }));
+    vi.runAllTimers();
+    expect(document.documentElement.style.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR)).toBe('80px');
+    expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('764px');
+    // input bottom=810 vs visibleBottom=752 -> scrolls 58px.
+    expect(scroller.scrollTop).toBe(58);
+
+    // Inset clears -> removes both CSS vars cleanly.
+    window.dispatchEvent(new CustomEvent(MAC_BOTTOM_INSET_EVENT, { detail: { inset: 0 } }));
+    vi.runAllTimers();
+    expect(document.documentElement.style.getPropertyValue(MAC_BOTTOM_INSET_CSS_VAR)).toBe('');
+    expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('');
+
+    // iOS visualViewport shrink in standalone mode publishes --vvh and clears on dismiss.
+    vv.height = 460;
+    vv.dispatch('resize');
+    vi.runAllTimers();
+    expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('460px');
+
+    vv.height = 844;
+    vv.dispatch('resize');
+    vi.runAllTimers();
+    expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('');
   });
 
   it('computes identical scrollTop delta under CSS zoom 1.25 for both WebKit and Chromium rect conventions', () => {
@@ -360,17 +456,78 @@ describe('global-keyboard-avoidance', () => {
     expect(scrollerB.style.paddingBottom).toBe('');
   });
 
+  it('restores temporary padding on same-container focus switch and on post-settle DOM detach without follow-up events', async () => {
+    const vv = createFakeVisualViewport(450, 0);
+    restoreViewport = installViewportOnWindow(844, vv);
+
+    const scroller = document.createElement('div');
+    scroller.style.overflowY = 'auto';
+    scroller.style.paddingBottom = '8px';
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 450 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 450 });
+    const bottomInput = document.createElement('input');
+    const topInput = document.createElement('input');
+    scroller.appendChild(topInput);
+    scroller.appendChild(bottomInput);
+    document.body.appendChild(scroller);
+
+    scroller.getBoundingClientRect = () => makeRect(0, 600);
+    bottomInput.getBoundingClientRect = () => makeRect(640 - scroller.scrollTop, 40); // occluded
+    topInput.getBoundingClientRect = () => makeRect(120, 40); // already visible
+
+    disposeController = installGlobalKeyboardAvoidance();
+    bottomInput.focus();
+    bottomInput.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    vi.runAllTimers();
+    expect(scroller.style.paddingBottom).toBe('250px');
+
+    // Same-container switch to visible input restores original 8px immediately.
+    topInput.focus();
+    topInput.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    vi.runAllTimers();
+    expect(scroller.style.paddingBottom).toBe('8px');
+    // Real browsers clamp scrollTop back to 0 once restoring padding collapses overflow.
+    scroller.scrollTop = 0;
+
+    // Focus bottom input again, wait past settle timers, then detach with NO blur/resize event.
+    bottomInput.focus();
+    bottomInput.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    vi.runAllTimers();
+    expect(scroller.style.paddingBottom).toBe('250px');
+
+    bottomInput.remove();
+    await Promise.resolve();
+    expect(scroller.style.paddingBottom).toBe('8px');
+  });
+
   it('wires installGlobalKeyboardAvoidance in main.tsx and binds --vvh on all targeted overlays and dialogs', () => {
     const mainTsx = readFileSync(resolve(WEB_DIR, 'src/main.tsx'), 'utf8');
-    expect(mainTsx).toContain('installGlobalKeyboardAvoidance()');
+    expect(mainTsx).toContain('installGlobalKeyboardAvoidance({ publishViewportCssVars: isStandaloneEntry })');
 
     const checkSelectorHas = (relPath: string, selector: string, needles: string[]) => {
       const css = readFileSync(resolve(WEB_DIR, relPath), 'utf8');
       const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const match = css.match(new RegExp(`${esc}\\s*\\{[^}]*\\}`));
-      expect(match?.[0], `${relPath}: ${selector}`).toBeTruthy();
+      const matches = [...css.matchAll(new RegExp(`${esc}\\s*\\{[^}]*\\}`, 'g'))].map((m) => m[0]);
+      expect(matches.length, `${relPath}: ${selector}`).toBeGreaterThan(0);
+      const combined = matches.join('\n');
       for (const needle of needles) {
-        expect(match![0], `${relPath}: ${selector} missing ${needle}`).toContain(needle);
+        expect(combined, `${relPath}: ${selector} missing ${needle}`).toContain(needle);
+      }
+    };
+
+    const checkEveryRuleForSelectorHas = (relPath: string, selector: string, needles: string[]) => {
+      const css = readFileSync(resolve(WEB_DIR, relPath), 'utf8');
+      const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const matches = [...css.matchAll(new RegExp(`(?<!\\.)\\b${esc.replace(/^\\./, '')}\\s*\\{[^}]*\\}`, 'g'))];
+      // Fall back to direct regex matching `.selector {` blocks.
+      const blocks = [...css.matchAll(new RegExp(`${esc}\\s*\\{[^}]*\\}`, 'g'))].map((m) => m[0]);
+      expect(matches.length + blocks.length, `${relPath}: ${selector}`).toBeGreaterThan(0);
+      for (const block of blocks) {
+        if (block.includes('max-height:')) {
+          for (const needle of needles) {
+            expect(block, `${relPath}: ${selector} missing ${needle} in:\n${block}`).toContain(needle);
+          }
+        }
       }
     };
 
@@ -385,14 +542,23 @@ describe('global-keyboard-avoidance', () => {
     checkSelectorHas('src/styles/14-global-task-mode-part2.css', '.global-task-modal-backdrop', ['--vvh']);
     checkSelectorHas('src/styles/14-global-task-mode-part2.css', '.global-task-composer-dialog', ['max-height: 100%', 'overflow-y: auto']);
     checkSelectorHas('src/components/global-task-mode-brief.css', '.global-task-brief-hud-backdrop', ['--vvh']);
-    checkSelectorHas('src/components/global-task-mode-brief.css', '.global-task-brief-hud', ['--vvh']);
+    checkEveryRuleForSelectorHas('src/components/global-task-mode-brief.css', '.global-task-brief-hud', ['--vvh']);
     checkSelectorHas('src/components/remote-desktop-workspace.css', '.remote-desktop-wall-standalone', ['--vvh']);
     checkSelectorHas('src/components/remote-desktop-workspace.css', '.remote-desktop-workspace-standalone', ['--vvh']);
-    checkSelectorHas('src/styles/14-global-task-mode-part4.css', '.cc-preset-manager-dialog', ['--vvh']);
+    checkEveryRuleForSelectorHas('src/styles/14-global-task-mode-part4.css', '.cc-preset-manager-dialog', ['--vvh']);
     checkSelectorHas('src/styles/15-node-terminal-mobile-part1.css', '.provider-auth-dialog', ['--vvh']);
+    checkSelectorHas('src/styles/15-node-terminal-mobile-part1.css', '.machine-terminal-standalone', ['--vvh']);
     checkSelectorHas('src/styles/11-downloads-supervision-pairs-part1.css', '.capability-confirm-dialog', ['--vvh']);
+    checkEveryRuleForSelectorHas('src/styles/11-downloads-supervision-pairs-part1.css', '.capability-global-operation', ['--vvh']);
     checkSelectorHas('src/styles/03-composer-controls-part1.css', '.openspec-folder-modal', ['--vvh']);
     checkSelectorHas('src/styles/06-chat-deliverables-part1.css', '.chat-tts-settings-popover', ['--vvh']);
+    checkSelectorHas('src/styles/06-chat-deliverables-part3.css', '.daemon-details-panel', ['--vvh']);
+    checkEveryRuleForSelectorHas('src/styles/07-subsessions-usage-part2.css', '.session-settings-dialog', ['--vvh']);
+    checkEveryRuleForSelectorHas('src/styles/09-repo-page-p2p-part2.css', '.peer-audit-modal', ['--vvh']);
+    checkSelectorHas('src/styles/12-guide-mini-chat-part2.css', '.cloud-docs-share-panel', ['--vvh']);
+    checkSelectorHas('src/styles/12-guide-mini-chat-part2.css', '.cloud-docs-context-menu', ['--vvh']);
+    checkSelectorHas('src/styles/13-server-switch-cloud-docs-part1.css', '.mobile-swipe-hud-card', ['--vvh']);
+    checkSelectorHas('src/styles/10-remote-desktop-part1.css', '.remote-desktop-quality-popover', ['--vvh']);
     checkSelectorHas('src/styles/17-work-reports.css', 'html.kb-open .work-report-drawer-panel', ['padding-bottom: 0']);
     checkSelectorHas('src/styles/07-subsessions-usage-part1.css', 'html.kb-open .dialog-overlay', ['padding-bottom: 12px']);
   });

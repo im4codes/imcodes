@@ -12,7 +12,7 @@
   isolation: isolate;
   width: min(720px, calc(var(--imcodes-ui-vw, 100vw) - 48px));
   max-width: 720px;
-  max-height: min(calc(var(--imcodes-ui-dvh) * 0.92), 900px);
+  max-height: min(calc(var(--vvh, var(--imcodes-ui-dvh)) * 0.92), 900px);
   color-scheme: dark;
   color: #f1f5f9;
   background:
@@ -478,7 +478,7 @@
   .session-settings-dialog {
     width: 100%;
     max-width: none;
-    max-height: calc(var(--imcodes-ui-dvh) - max(var(--sat, 0px), 8px));
+    max-height: calc(var(--vvh, var(--imcodes-ui-dvh)) - max(var(--sat, 0px), 8px));
     border-right-color: rgba(255, 255, 255, 0.14);
     border-bottom: 0;
     border-left-color: rgba(255, 255, 255, 0.14);

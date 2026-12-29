@@ -464,7 +464,7 @@
     right: 8px;
     width: auto;
     max-width: none;
-    max-height: calc(100vh - 24px);
+    max-height: calc(var(--vvh, var(--imcodes-ui-vh, 100vh)) - 24px);
     overflow-y: auto;
     padding: 12px;
     gap: 12px;

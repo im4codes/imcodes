@@ -1069,7 +1069,7 @@ html.mobile-nav-gesture-active .chat-view {
 .daemon-details-panel {
   position: relative;
   width: min(100%, 430px);
-  max-height: min(calc(var(--imcodes-ui-dvh) * 0.82), 680px);
+  max-height: min(calc(var(--vvh, var(--imcodes-ui-dvh)) * 0.82), 680px);
   overflow: auto;
   padding: 17px;
   border: 1px solid rgba(255,255,255,0.18);

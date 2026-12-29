@@ -872,7 +872,7 @@
   right: max(16px, env(safe-area-inset-right));
   bottom: max(16px, env(safe-area-inset-bottom));
   width: min(440px, calc(var(--imcodes-ui-vw, 100vw) - 32px));
-  max-height: min(720px, calc(var(--imcodes-ui-vh, 100vh) - 32px));
+  max-height: min(720px, calc(var(--vvh, var(--imcodes-ui-vh, 100vh)) - 32px));
   overflow-y: auto;
   border-radius: 15px;
   box-shadow: 0 24px 80px rgba(0, 0, 0, .58);
@@ -893,7 +893,7 @@
     right: max(8px, env(safe-area-inset-right));
     bottom: max(72px, calc(env(safe-area-inset-bottom) + 64px));
     width: calc(var(--imcodes-ui-vw, 100vw) - max(16px, env(safe-area-inset-left) + env(safe-area-inset-right)));
-    max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.68), 620px);
+    max-height: min(calc(var(--vvh, var(--imcodes-ui-vh, 100vh)) * 0.68), 620px);
   }
 
   .capabilities-panel {

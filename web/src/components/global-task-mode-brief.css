@@ -916,7 +916,7 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 
 @media (max-width: 600px) {
   .global-task-brief-hud {
-    max-height: min(88vh, calc(var(--imcodes-ui-dvh, 100vh) - 20px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)));
+    max-height: min(calc(var(--vvh, var(--imcodes-ui-dvh, 100vh)) * 0.88), calc(var(--vvh, var(--imcodes-ui-dvh, 100vh)) - 20px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)));
     border-radius: 14px;
   }
   .global-task-brief-hud-item {

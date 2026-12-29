@@ -616,7 +616,7 @@
   position: fixed;
   z-index: 10050;
   width: 280px;
-  max-height: calc(var(--imcodes-ui-vh, 100vh) - 16px);
+  max-height: calc(var(--vvh, var(--imcodes-ui-vh, 100vh)) - 16px);
   overflow-y: auto;
   display: grid;
   gap: 10px;
