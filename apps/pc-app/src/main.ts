@@ -666,6 +666,11 @@ export async function startPcApp(): Promise<void> {
     console.error('[pc-app startup] window initialization failed:', err);
   }
   await pcShell.checkLaunchAgent();
+  // Non-blocking background sync: upgrades/restarts any older PC App-managed bundled daemon
+  // without ever delaying startup or disturbing global npm/dev daemons.
+  void pcShell.reconcileBundledDaemon().catch((err) => {
+    console.warn('[pc-app startup] bundled daemon sync failed:', err);
+  });
   autoUpdaterController.start();
 
   app.on('before-quit', () => {

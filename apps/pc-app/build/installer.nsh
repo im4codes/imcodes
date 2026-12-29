@@ -159,6 +159,12 @@ FunctionEnd
 ; and declares $appExe, $launchLink, $oldDesktopLink, $oldStartMenuLink, and link vars.
 !macro customHeader
   !ifndef BUILD_UNINSTALLER
+    !ifndef GETPROCESSINFO_INCLUDED
+      !include "getProcessInfo.nsh"
+    !endif
+    Var /GLOBAL pid
+    Var /GLOBAL pcAppBundledDaemonLockCreated
+    Var /GLOBAL pcAppBundledDaemonStopped
     !insertmacro _pcAppDefReadShortcutTarget ""
     !insertmacro _pcAppDefCheckOwnedShortcut ""
     !insertmacro _pcAppDefTryMigrateShortcut
@@ -169,6 +175,117 @@ FunctionEnd
 !macroend
 
 !ifndef BUILD_UNINSTALLER
+
+; Pause watchdog and stop ONLY bundled daemon processes residing under
+; $INSTDIR\resources\daemon-runtime\ or $INSTDIR\resources\imcodes.exe BEFORE
+; NSIS extracts files. Global npm/dev node.exe processes are never touched.
+!macro customCheckAppRunning
+  !insertmacro IS_POWERSHELL_AVAILABLE
+  !insertmacro _CHECK_APP_RUNNING
+
+  StrCpy $pcAppBundledDaemonLockCreated "0"
+  StrCpy $pcAppBundledDaemonStopped "0"
+
+  ${If} ${FileExists} "$INSTDIR\resources\daemon-runtime\*.*"
+  ${OrIf} ${FileExists} "$INSTDIR\resources\imcodes.exe"
+    Push $0
+    Push $1
+    Push $2
+    Push $3
+    Push $R9
+
+    InitPluginsDir
+    StrCpy $R9 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+    ${IfNot} ${FileExists} "$R9"
+      StrCpy $R9 "powershell.exe"
+    ${EndIf}
+
+    StrCpy $0 "$PLUGINSDIR\pc-app-stop-bundled-daemon.ps1"
+    ClearErrors
+    FileOpen $1 "$0" w
+    ${IfNot} ${Errors}
+      FileWrite $1 '$$ErrorActionPreference = "SilentlyContinue"$\r$\n'
+      FileWrite $1 '$$inst = [IO.Path]::GetFullPath($$env:IMCODES_NSIS_INSTDIR).TrimEnd("\")$\r$\n'
+      FileWrite $1 '$$rtPrefix = "$$inst\resources\daemon-runtime\"$\r$\n'
+      FileWrite $1 '$$seaExe = "$$inst\resources\imcodes.exe"$\r$\n'
+      FileWrite $1 '$$profileDir = $$env:IMCODES_NSIS_PROFILE$\r$\n'
+      FileWrite $1 'if ($$profileDir) {$\r$\n'
+      FileWrite $1 '  $$wd = Join-Path $$profileDir ".imcodes\daemon-watchdog.cmd"$\r$\n'
+      FileWrite $1 '  $$lk = Join-Path $$profileDir ".imcodes\upgrade.lock"$\r$\n'
+      FileWrite $1 '  if ((Test-Path -LiteralPath $$wd) -and (-not (Test-Path -LiteralPath $$lk))) {$\r$\n'
+      FileWrite $1 '    $$wdText = Get-Content -LiteralPath $$wd -Raw -ErrorAction SilentlyContinue$\r$\n'
+      FileWrite $1 '    if ($$wdText -and ($$wdText.IndexOf($$rtPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $$wdText.IndexOf($$seaExe, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {$\r$\n'
+      FileWrite $1 '      Set-Content -LiteralPath $$lk -Value "nsis-pc-app-upgrade" -NoNewline -Encoding Ascii -ErrorAction SilentlyContinue$\r$\n'
+      FileWrite $1 '      if (Test-Path -LiteralPath $$lk) { Write-Output "LOCK_CREATED=1" }$\r$\n'
+      FileWrite $1 '    }$\r$\n'
+      FileWrite $1 '  }$\r$\n'
+      FileWrite $1 '}$\r$\n'
+      FileWrite $1 '$$matched = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.StartsWith($$rtPrefix, [StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.Equals($$seaExe, [StringComparison]::OrdinalIgnoreCase)) })$\r$\n'
+      FileWrite $1 'if ($$matched.Count -gt 0) {$\r$\n'
+      FileWrite $1 '  Write-Output "STOPPED=1"$\r$\n'
+      FileWrite $1 '  foreach ($$proc in $$matched) { Stop-Process -Id $$proc.ProcessId -Force -ErrorAction SilentlyContinue }$\r$\n'
+      FileWrite $1 '  for ($$i = 0; $$i -lt 10; $$i++) {$\r$\n'
+      FileWrite $1 '    Start-Sleep -Milliseconds 200$\r$\n'
+      FileWrite $1 '    $$left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.StartsWith($$rtPrefix, [StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.Equals($$seaExe, [StringComparison]::OrdinalIgnoreCase)) })$\r$\n'
+      FileWrite $1 '    if ($$left.Count -eq 0) { break }$\r$\n'
+      FileWrite $1 '  }$\r$\n'
+      FileWrite $1 '}$\r$\n'
+      FileClose $1
+
+      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_INSTDIR", t "$INSTDIR")'
+      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_PROFILE", t "$PROFILE")'
+      nsExec::ExecToStack /TIMEOUT=10000 '"$R9" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$0"'
+      Pop $2 ; exit code (or "timeout")
+      Pop $3 ; stdout
+      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_INSTDIR", i 0)'
+      System::Call 'kernel32::SetEnvironmentVariable(t "IMCODES_NSIS_PROFILE", i 0)'
+      Delete "$0"
+
+      ${If} $2 == "0"
+        DetailPrint "Bundled daemon pre-install check completed."
+      ${ElseIf} $2 == "timeout"
+        DetailPrint "Bundled daemon pre-install check timed out after 10s; continuing installation."
+      ${Else}
+        DetailPrint "Bundled daemon pre-install check skipped (exit=$2); continuing installation."
+      ${EndIf}
+
+      StrLen $1 "$3"
+      ${If} $1 > 0
+        StrCpy $2 0
+        ${Do}
+          StrCpy $1 $3 14 $2
+          ${If} $1 == "LOCK_CREATED=1"
+            StrCpy $pcAppBundledDaemonLockCreated "1"
+            ${Break}
+          ${EndIf}
+          ${If} $1 == ""
+            ${Break}
+          ${EndIf}
+          IntOp $2 $2 + 1
+        ${Loop}
+
+        StrCpy $2 0
+        ${Do}
+          StrCpy $1 $3 9 $2
+          ${If} $1 == "STOPPED=1"
+            StrCpy $pcAppBundledDaemonStopped "1"
+            ${Break}
+          ${EndIf}
+          ${If} $1 == ""
+            ${Break}
+          ${EndIf}
+          IntOp $2 $2 + 1
+        ${Loop}
+      ${EndIf}
+    ${EndIf}
+
+    Pop $R9
+    Pop $3
+    Pop $2
+    Pop $1
+    Pop $0
+  ${EndIf}
+!macroend
 
 !macro customInstall
   Push $0
@@ -505,6 +622,29 @@ FunctionEnd
     SetRegView lastused
     ClearErrors
     Pop $4
+  ${EndIf}
+
+  ; Release our upgrade.lock sentinel ONLY if we created it and its content still matches.
+  ${If} $pcAppBundledDaemonLockCreated == "1"
+    ${If} ${FileExists} "$PROFILE\.imcodes\upgrade.lock"
+      ClearErrors
+      FileOpen $0 "$PROFILE\.imcodes\upgrade.lock" r
+      ${IfNot} ${Errors}
+        FileRead $0 $1
+        FileClose $0
+        ${If} $1 == "nsis-pc-app-upgrade"
+          Delete "$PROFILE\.imcodes\upgrade.lock"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    StrCpy $pcAppBundledDaemonLockCreated "0"
+  ${EndIf}
+
+  ; If we stopped an active bundled daemon owned by $INSTDIR, request a bounded non-blocking restart.
+  ${If} $pcAppBundledDaemonStopped == "1"
+    nsExec::ExecToLog /TIMEOUT=5000 '"$SYSDIR\schtasks.exe" /Run /TN imcodes-daemon'
+    Pop $0
+    StrCpy $pcAppBundledDaemonStopped "0"
   ${EndIf}
 
   Pop $R9

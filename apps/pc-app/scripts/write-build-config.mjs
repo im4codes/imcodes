@@ -14,6 +14,8 @@ import { writePcAppSharedUpdaterJson } from '../src/shared-pc-app-updater.ts';
 import { writePcAppSharedGlobalVoiceJson } from '../src/shared-pc-voice-global.ts';
 import { writePcAppSharedLocalAutomationJson } from '../src/shared-local-automation.ts';
 import { writePcAppSharedScreenCaptureJson } from '../src/shared-pc-screen-capture.ts';
+import { writePcAppSharedImcodesVersionCjs } from '../src/shared-imcodes-version.ts';
+import { writePcAppSharedMacosDaemonLaunchCjs } from '../src/shared-macos-daemon-launch.ts';
 
 const GLOBAL_VOICE_PRELOAD_PLACEHOLDERS = Object.freeze({
   setEnginePreference: '__IMCODES_SHARED_GLOBAL_VOICE_SET_ENGINE_PREFERENCE__',
@@ -468,6 +470,12 @@ export function writePcAppBuildConfig({
   });
   writePcAppSharedScreenCaptureJson({
     outFile: join(dirname(outFile), 'src', 'shared-pc-screen-capture.json'),
+  });
+  writePcAppSharedImcodesVersionCjs({
+    outFile: join(dirname(outFile), 'src', 'shared-imcodes-version.cjs'),
+  });
+  writePcAppSharedMacosDaemonLaunchCjs({
+    outFile: join(dirname(outFile), 'src', 'shared-macos-daemon-launch.cjs'),
   });
   return payload;
 }

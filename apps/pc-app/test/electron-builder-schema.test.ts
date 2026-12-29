@@ -189,6 +189,16 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('-TimeoutMs 30000');
     expect(nsh).toContain('$2 == "124"');
     expect(nsh).toContain('ClearErrors');
+    expect(nsh).toContain('!macro customCheckAppRunning');
+    expect(nsh).toContain('!include "getProcessInfo.nsh"');
+    expect(nsh).toContain('IMCODES_NSIS_INSTDIR');
+    expect(nsh).toContain('IMCODES_NSIS_PROFILE');
+    expect(nsh).toContain('nsis-pc-app-upgrade');
+    expect(nsh).toContain('StartsWith($$rtPrefix');
+    expect(nsh).toContain('Equals($$seaExe');
+    expect(nsh).toContain('nsExec::ExecToStack /TIMEOUT=10000');
+    expect(nsh).toContain('nsExec::ExecToLog /TIMEOUT=5000');
+    expect(nsh).toContain('schtasks.exe');
     expect(nsh).not.toContain('aiDesk.to');
 
     const enStrings = readFileSync(resolve(PC_APP_MAC_LPROJ_DIR, 'en.lproj', 'InfoPlist.strings'), 'utf8');
@@ -224,11 +234,13 @@ describe('PC App electron-builder schema validation', () => {
       const stubIncludePath = join(workDir, 'installer-stub.nsh');
       writeFileSync(stubIncludePath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(stubbedNsh, 'utf8')]));
 
+      const nsisIncludeDir = join(pcAppDir, 'node_modules', 'app-builder-lib', 'templates', 'nsis', 'include');
       const harness = (mode: 'install' | 'install-menu' | 'uninstall') => `
 Unicode true
 Name "IM.codes Test"
 OutFile "${join(workDir, `test-${mode}.exe`)}"
 RequestExecutionLevel user
+!addincludedir "${nsisIncludeDir}"
 !define SHORTCUT_NAME "IM.codes"
 !define APP_EXECUTABLE_FILENAME "IM.codes.exe"
 !define APP_ID "app.imcodes.pc"
@@ -245,6 +257,11 @@ RequestExecutionLevel user
 !macro quitSuccess
   SetErrorLevel 0
   Quit
+!macroend
+!macro IS_POWERSHELL_AVAILABLE
+!macroend
+!macro _CHECK_APP_RUNNING
+  \${GetProcessInfo} 0 \$pid \$1 \$2 \$3 \$4
 !macroend
 !macro _pcAppStubExecShell OUT TARGET VERB ARGS
   StrCpy \${OUT} ""
@@ -280,6 +297,7 @@ Section "Main"
     StrCpy $appExe "$INSTDIR\\\\IM.codes.exe"
     StrCpy $newStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
     StrCpy $newDesktopLink "$DESKTOP\\\\IM.codes.lnk"
+    !insertmacro customCheckAppRunning
     !insertmacro customInstall
   !else
     WriteUninstaller "${join(workDir, 'uninst.exe')}"

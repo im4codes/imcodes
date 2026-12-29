@@ -2,6 +2,10 @@ import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  reconcileBundledDaemonOnStartup,
+  type BundledDaemonSyncResult,
+} from './bundled-daemon-sync.js';
+import {
   BindCoordinator,
   COOKIE_CSRF,
   COOKIE_SESSION,
@@ -450,6 +454,7 @@ export interface PcAppShellInstance {
   removeServer: (origin: string) => Promise<boolean>;
   rebuildMenu: () => void;
   checkLaunchAgent: () => Promise<LaunchAgentIssue>;
+  reconcileBundledDaemon: () => Promise<BundledDaemonSyncResult>;
   recoverMainWindowIfNeeded: (trigger: PcAppRecoveryTrigger, reason?: string) => Promise<void>;
   dispose: () => Promise<void>;
 }
@@ -2515,6 +2520,16 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
     rebuildMenu,
     checkLaunchAgent: () => bind.checkLaunchAgentOnStartup(),
+    reconcileBundledDaemon: () => reconcileBundledDaemonOnStartup({
+      platform: deps.platform,
+      resourcesPath: deps.bindDeps?.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+      imcodesHome: deps.bindDeps?.imcodesHome,
+      plistPath: deps.bindDeps?.plistPath,
+      env: deps.bindDeps?.env,
+      onStateChanged: () => {
+        localNodeControllerRef?.notifyChanged();
+      },
+    }),
     recoverMainWindowIfNeeded: (trigger, reason) => windowRecovery.recoverMainWindowIfNeeded(trigger, reason),
     dispose,
   };
