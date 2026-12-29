@@ -1294,7 +1294,7 @@ export const TASK_PAIR_NON_CODE_NO_AUDIT_RULE: string =
 
 /** Short form for MCP tool schema descriptions with a tight byte budget. */
 export const TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE: string =
-  'Important/formal docs, decks, reports, public copy, compliance/contract files & key financial/business/stats data MUST use one executor+auditor pair (never split into two auditor="none" tasks); only routine lightweight internal non-code work defaults to auditor="none".';
+  'Important/formal docs, decks, reports, public copy, compliance/contract files & key financial/business/stats data MUST use one executor+auditor pair (never split into two auditor="none" tasks); for non-code work, only routine lightweight internal tasks default to auditor="none".';
 
 /**
  * Routing rule: when an economy pool is configured (executionPoolsState="configured"),

@@ -437,7 +437,7 @@ describe('task-pair marker grammar', () => {
 
     expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('MUST use one executor+auditor pair');
     expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('never split into two auditor="none" tasks');
-    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('only routine lightweight internal non-code work defaults to auditor="none"');
+    expect(TASK_PAIR_NON_CODE_NO_AUDIT_SHORT_RULE).toContain('for non-code work, only routine lightweight internal tasks default to auditor="none".');
 
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('Important or formal deliverables MUST use one independent executor + auditor pair');
     expect(TASK_PAIR_NON_DEVELOPER_AUTOMATIC_PAIRING_POLICY).toContain('PPT decks');

@@ -120,7 +120,8 @@ describe('memory MCP bootstrap catalog', () => {
     expect(contract.description).toContain('short UI title required');
     expect(auditor?.description).toContain('Mandatory auditor for important/formal docs, PPT, reports, compliance & key financial/stats data');
     expect(auditor?.description).toContain('never split into 2 auditor="none" tasks');
-    expect(auditor?.description).toContain('"none" only for routine lightweight non-code work');
+    expect(auditor?.description).toContain('For non-code work, only routine lightweight internal tasks default to "none".');
+    expect(auditor?.description).not.toContain('"none" only for routine lightweight non-code work');
     expect(executionPool?.description).toContain('economy');
     expect(executionPool?.description).toContain('primary');
     expect(contract.inputSchema.required).toEqual(['title', 'brief']);

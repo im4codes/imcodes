@@ -1115,7 +1115,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       pairIdentity: stringSchema('Optional shared pair constraints.'),
       dependsOn: { type: 'array', maxItems: TASK_PAIR_MAX_DEPENDENCIES, items: { type: 'string', minLength: 1 }, description: 'Same-project tasks to await accepted done.' },
       executor: stringSchema('Exact executor.'),
-      auditor: stringSchema('Exact auditor or "none". Mandatory auditor for important/formal docs, PPT, reports, compliance & key financial/stats data (never split into 2 auditor="none" tasks); "none" only for routine lightweight non-code work.'),
+      auditor: stringSchema('Exact auditor or "none". Mandatory auditor for important/formal docs, PPT, reports, compliance & key financial/stats data (never split into 2 auditor="none" tasks). For non-code work, only routine lightweight internal tasks default to "none".'),
       executorModel: stringSchema('Explicit executor model.'),
       auditorModel: stringSchema('Explicit auditor model.'),
       createExecutor: objectSchema({ providerFamily: stringSchema('Provider family (default Brain).'), model: stringSchema('Model (default family secondary).') }),
