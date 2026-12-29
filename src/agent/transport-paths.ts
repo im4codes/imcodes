@@ -555,7 +555,9 @@ export interface ResolveClaudeCodePathOptions extends BundledClaudeCandidateOpti
  *
  *  Windows: preserves explicit paths, resolves bundled native `claude.exe` for
  *  the default `'claude'` binary name, then falls back to common install dirs /
- *  PATH and unwraps npm `.cmd`/`.bat` shims to their `.js` entrypoints.
+ *  PATH and unwraps npm `.cmd`/`.bat` shims to their `.js`/`.mjs`/`.cjs`
+ *  entrypoints or direct native `.exe` targets (zero extra args, within the
+ *  wrapper boundary).
  *
  *  macOS/Linux: a daemon launched by systemd/launchd has a sparse PATH that
  *  usually lacks `claude`, so for default `'claude'` we resolve the bundled
@@ -571,14 +573,14 @@ export function resolveClaudeCodePathForSdk(
 
   if (platform === 'win32') {
     if (isAbsoluteSmart(name) || hasPathSeparator(name)) {
-      return unwrapNpmCmdShimToJsPath(name);
+      return unwrapWindowsCmdShimForSdkPath(name, checkFile);
     }
     if (isDefaultClaude) {
       const bundled = resolveBundledClaudeBinary({ ...opts, platform, isBinaryFile: checkFile });
       if (bundled) return bundled;
     }
     const resolved = resolveBinaryWithWindowsFallbacks(name, getWindowsClaudeInstallCandidates(name));
-    return unwrapNpmCmdShimToJsPath(resolved);
+    return unwrapWindowsCmdShimForSdkPath(resolved, checkFile);
   }
   if (!isDefaultClaude) return name;
   const bundled = resolveBundledClaudeBinary({ ...opts, platform, isBinaryFile: checkFile });
@@ -1668,6 +1670,12 @@ function hasDosPeMagicSync(filePath: string): boolean {
 }
 
 const JS_ENTRYPOINT_EXT_RE = /\.(?:js|mjs|cjs)$/i;
+const EXCLUDED_DIRECT_EXE_TARGETS = new Set([
+  'node.exe',
+  'cmd.exe',
+  'powershell.exe',
+  'pwsh.exe',
+]);
 
 /**
  * Preserve `.cmd`/`.bat` paths in string-returning path APIs unless the shim points to a
@@ -1678,6 +1686,36 @@ function unwrapNpmCmdShimToJsPath(cmdPath: string): string {
   if (!/\.(cmd|bat)$/i.test(cmdPath)) return cmdPath;
   const target = parseNpmCmdShim(cmdPath);
   return target && JS_ENTRYPOINT_EXT_RE.test(target) ? target : cmdPath;
+}
+
+/**
+ * Unwrap Windows `.cmd`/`.bat` shims in string-returning Claude SDK path APIs when
+ * they resolve cleanly to either:
+ * - a `.js`/`.mjs`/`.cjs` npm entrypoint, or
+ * - a direct native `.exe` target with zero fixed extra args inside the wrapper
+ *   boundary (excluding `node.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`).
+ * Extensionless npm bins, fixed-arg wrappers, and escaping/rejected shims stay
+ * as `.cmd` until `resolveExecutableForSpawn()` / `prepareSpawnCommand()` handle them.
+ */
+function unwrapWindowsCmdShimForSdkPath(
+  cmdPath: string,
+  checkFile: (filePath: string) => boolean = isRegularFileSync,
+): string {
+  if (!/\.(cmd|bat)$/i.test(cmdPath)) return cmdPath;
+  const jsTarget = unwrapNpmCmdShimToJsPath(cmdPath);
+  if (jsTarget !== cmdPath) return jsTarget;
+  const wrapped = resolveWindowsCmdWrapper(cmdPath);
+  if (
+    wrapped
+    && wrapped.prependArgs.length === 0
+    && /\.exe$/i.test(wrapped.executable)
+    && !EXCLUDED_DIRECT_EXE_TARGETS.has(baseNameSmart(wrapped.executable).toLowerCase())
+    && isRegularFileSync(wrapped.executable)
+    && checkFile(wrapped.executable)
+  ) {
+    return wrapped.executable;
+  }
+  return cmdPath;
 }
 
 function isWithinNormalizedDir(baseDir: string, targetPath: string): boolean {
