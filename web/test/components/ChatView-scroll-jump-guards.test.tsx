@@ -904,6 +904,106 @@ describe('ChatView virtual scroll jump guards', () => {
     root.remove();
   });
 
+  it('5a-locate-offscreen. offscreen recovery during or before locate smooth-scroll never writes back a stale mid-animation scrollTop', () => {
+    const items = makeItems(0, 60);
+    activeKeyList = items.map((i) => i.key);
+    const geom = { scrollTop: 2_000, scrollHeight: 4_320, clientHeight: 400 };
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    installScrollerGeometry(root, geom);
+    const scrollRef = { current: root };
+    const absorbRef: { current: ((delta: number) => number) | null } = { current: null };
+    let locateActive = false;
+    let simulateLocateTakeoverAfterStage = false;
+    let sawIdleOffscreenStage = false;
+    let sawLocateTakeoverConsume = false;
+    const programmaticTops: number[] = [];
+
+    const renderView = (rev = 0) => (
+      <__VirtualizedViewItemsForTests
+        items={items as never}
+        contentRevision={rev}
+        scrollRef={scrollRef}
+        enabled
+        isFollowing={() => false}
+        isLocateSmoothActive={() => {
+          if (simulateLocateTakeoverAfterStage) {
+            if (!sawIdleOffscreenStage) {
+              // First check happens inside resetOffscreenSlice() while idle -> stages targetTop.
+              sawIdleOffscreenStage = true;
+              return false;
+            }
+            if (!sawLocateTakeoverConsume) {
+              // Next check happens on the follow-up spacer commit after locate takes ownership.
+              sawLocateTakeoverConsume = true;
+              locateActive = true;
+              return true;
+            }
+          }
+          return locateActive;
+        }}
+        onProgrammaticScroll={(_k, target) => { if (typeof target === 'number') programmaticTops.push(target); }}
+        absorbTopShiftRef={absorbRef}
+        resetKey="s5a_locate_offscreen"
+        renderItem={(item) => <div data-event-id={item.event?.eventId}>{item.key}</div>}
+      />
+    );
+
+    const { rerender } = render(renderView(0), { container: root });
+
+    // Case 1: locate is already active when offscreen recovery runs with non-zero reading bias (+200).
+    // Bias must be preserved, zero scrollTop writes occur, and after locate completes at 1200,
+    // a subsequent same-key contentRevision commit must NOT pull viewport back to 2400/2200.
+    act(() => { expect(absorbRef.current?.(-200)).toBe(0); });
+    const topWithBias = readTopOffset(root).total;
+    locateActive = true;
+    forceOffscreenSlice = true;
+    geom.scrollTop = 2_400;
+    act(() => { expect(absorbRef.current?.(0)).toBe(0); });
+    expect(geom.scrollTop).toBe(2_400);
+    expect(programmaticTops).toEqual([]);
+    expect(readTopOffset(root).total).toBeGreaterThanOrEqual(topWithBias);
+
+    // Finish locate at DOM scrollTop 1200 (while preserved +200 reading bias still sits in top spacer,
+    // so the target message's logical position is 1200 - 200 = 1000). On the next same-key commit,
+    // clearing bias converts (1200, +200) -> (1000, 0) to keep the target message visually stationary,
+    // and MUST NEVER pull back to the mid-animation coordinate (2400 / 2200).
+    locateActive = false;
+    forceOffscreenSlice = false;
+    geom.scrollTop = 1_200;
+    act(() => { rerender(renderView(1)); });
+    expect(geom.scrollTop).toBe(1_000);
+    expect(programmaticTops).toEqual([1_000]);
+    programmaticTops.length = 0;
+    act(() => { rerender(renderView(2)); });
+    expect(geom.scrollTop).toBe(1_000);
+    expect(programmaticTops).toEqual([]);
+
+    // Case 2: offscreen recovery starts while idle with non-zero bias (+200) and stages targetTop,
+    // then locate takes ownership before the follow-up spacer commit runs. The staged targetTop
+    // must be cancelled immediately on locate takeover so finishing locate at 900 + committing
+    // same-key updates never restores the old 2600/2400 coordinate.
+    geom.scrollTop = 2_000;
+    act(() => { rerender(renderView(3)); });
+    act(() => { expect(absorbRef.current?.(-200)).toBe(0); });
+    forceOffscreenSlice = true;
+    geom.scrollTop = 2_600;
+    simulateLocateTakeoverAfterStage = true;
+    act(() => { expect(absorbRef.current?.(0)).toBe(0); });
+    expect(sawIdleOffscreenStage).toBe(true);
+    expect(sawLocateTakeoverConsume).toBe(true);
+    expect(programmaticTops).toEqual([]);
+
+    simulateLocateTakeoverAfterStage = false;
+    locateActive = false;
+    forceOffscreenSlice = false;
+    geom.scrollTop = 900;
+    act(() => { rerender(renderView(4)); });
+    expect(geom.scrollTop).toBe(900);
+    expect(programmaticTops).toEqual([]);
+    root.remove();
+  });
+
   it('5b. MAX_VIRTUAL_ABSORB_PASSES returns remaining delta to caller in non-touch mode instead of silently returning 0', () => {
     const items = makeItems(0, 60);
     activeKeyList = items.map((i) => i.key);

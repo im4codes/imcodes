@@ -3873,12 +3873,15 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         || Boolean(isTouchInteractingRef.current?.())
         || Boolean(isTouchMomentumActiveRef.current?.())
       );
-      if (touchActive) {
-        // During active touch or momentum, keep bias intact and never write scrollTop;
-        // re-slice around the current logical position and reconcile once idle.
+      const locateActive = Boolean(isLocateSmoothActiveRef.current?.());
+      const shouldScheduleReslice = syncLayoutPassCountRef.current < MAX_VIRTUAL_SYNC_LAYOUT_PASSES;
+      if (touchActive || locateActive) {
+        // During active touch, momentum, or locate smooth-scroll, keep bias intact and never
+        // write scrollTop or stage a stale target; re-slice around the live position only.
+        pendingBiasTargetTopRef.current = null;
         scrollTopRef.current = root.scrollTop;
         viewportAnchorRef.current = null;
-        if (syncLayoutPassCountRef.current < MAX_VIRTUAL_SYNC_LAYOUT_PASSES) {
+        if (shouldScheduleReslice) {
           syncLayoutPassCountRef.current += 1;
           setLayoutVersion((v) => v + 1);
         }
@@ -3886,20 +3889,26 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       }
       biasRef.current = 0;
       const targetTop = Math.max(0, root.scrollTop - prevBias);
-      if (root.scrollTop > 0 && !isFollowingRef.current?.() && prevBias !== 0) {
-        // Store the absolute pre-conversion logical scrollTop so positive-bias shrink
-        // clamping cannot double-subtract prevBias and negative-bias expansion is never clipped.
+      if (shouldScheduleReslice && root.scrollTop > 0 && !isFollowingRef.current?.() && prevBias !== 0) {
+        // Store the absolute pre-conversion logical scrollTop strictly for the next
+        // spacer commit so positive-bias shrink clamping cannot double-subtract prevBias
+        // and negative-bias expansion is never clipped.
         pendingBiasTargetTopRef.current = targetTop;
+      } else {
+        pendingBiasTargetTopRef.current = null;
       }
       scrollTopRef.current = targetTop;
       viewportAnchorRef.current = null;
-      if (syncLayoutPassCountRef.current < MAX_VIRTUAL_SYNC_LAYOUT_PASSES) {
+      if (shouldScheduleReslice) {
         syncLayoutPassCountRef.current += 1;
         setLayoutVersion((v) => v + 1);
       }
     };
     if (pendingBiasTargetTopRef.current !== null) {
       const targetTop = pendingBiasTargetTopRef.current;
+      // Strictly one-shot: consume on the next layout commit so a staged target can
+      // never leak across locate, touch, or follow ownership takeovers.
+      pendingBiasTargetTopRef.current = null;
       const touchActive = (
         touchingRef.current
         || touchMomentumRef.current
@@ -3907,7 +3916,6 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         || Boolean(isTouchMomentumActiveRef.current?.())
       );
       if (!touchActive && !isFollowingRef.current?.() && !isLocateSmoothActiveRef.current?.()) {
-        pendingBiasTargetTopRef.current = null;
         const maxTopNow = Math.max(0, root.scrollHeight - clientHeight);
         const nextTop = Math.min(maxTopNow, Math.max(0, targetTop));
         if (Math.abs(nextTop - root.scrollTop) > 0.5) {
@@ -3915,8 +3923,6 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
           root.scrollTop = nextTop;
         }
         scrollTopRef.current = root.scrollTop;
-      } else if (isFollowingRef.current?.()) {
-        pendingBiasTargetTopRef.current = null;
       }
     }
     if (hasOffscreenMountedMismatch && !needsFollowTopPinRecovery && !layoutMayHaveChanged && !domShrankWhileFollowing) {
