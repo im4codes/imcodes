@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { WINDOWS_CRT_DLL_FILENAMES, WINDOWS_CRT_SUBDIR } from '../../shared/windows-crt-dlls.js';
 import { getWindowsEnvValue } from '../agent/transport-paths.js';
@@ -7,6 +7,9 @@ import { imcodesStateDir } from './imcodes-state-dir.js';
 
 const BUNDLE_FILES_MARKER = 'daemon-runtime.files.json';
 const PRIMARY_CRT_DLL = WINDOWS_CRT_DLL_FILENAMES[0];
+const ALLOWED_CRT_DLLS_LOWER = new Set<string>(
+  WINDOWS_CRT_DLL_FILENAMES.map((name) => name.toLowerCase()),
+);
 
 export interface WindowsCrtFallbackOptions {
   platform?: NodeJS.Platform;
@@ -79,31 +82,90 @@ function resolveBundledRuntimeDirFromNode(opts: WindowsCrtFallbackOptions, env: 
   return '';
 }
 
-function materializeAllowlistedCrtDir(sourceDir: string, targetDir: string, pathMod: typeof path.win32 | typeof path.posix): string {
+/**
+ * Verify that `dirPath` is a non-symlink directory containing at least the
+ * primary CRT DLL and ONLY case-insensitively allowlisted, non-empty,
+ * non-symlink regular CRT DLL files (no extra executables, DLLs, subdirs, or links).
+ * Stops immediately on the first disallowed entry and never deletes unknown files.
+ */
+function isIsolatedCrtDirectory(
+  dirPath: string,
+  pathMod: typeof path.win32 | typeof path.posix,
+): boolean {
+  if (!isNonSymlinkDirectory(dirPath)) return false;
+  let entries: string[];
+  try {
+    entries = readdirSync(dirPath);
+  } catch {
+    return false;
+  }
+  let hasPrimary = false;
+  for (const entry of entries) {
+    const lower = entry.toLowerCase();
+    if (!ALLOWED_CRT_DLLS_LOWER.has(lower)) {
+      return false;
+    }
+    if (!inspectNonSymlinkRegularFile(pathMod.join(dirPath, entry)).ok) {
+      return false;
+    }
+    if (lower === PRIMARY_CRT_DLL.toLowerCase()) {
+      hasPrimary = true;
+    }
+  }
+  return hasPrimary;
+}
+
+function hasOnlyAllowlistedEntriesIfExists(dirPath: string): boolean {
+  let exists = false;
+  try {
+    lstatSync(dirPath);
+    exists = true;
+  } catch {
+    return true;
+  }
+  if (!exists) return true;
+  if (!isNonSymlinkDirectory(dirPath)) return false;
+  try {
+    for (const entry of readdirSync(dirPath)) {
+      if (!ALLOWED_CRT_DLLS_LOWER.has(entry.toLowerCase())) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function materializeAllowlistedCrtDir(
+  sourceDir: string,
+  targetDir: string,
+  sourcePathMod: typeof path.win32 | typeof path.posix,
+  targetPathMod: typeof path.win32 | typeof path.posix,
+): string {
   if (!isNonSymlinkDirectory(sourceDir)) return '';
-  const primarySrc = pathMod.join(sourceDir, PRIMARY_CRT_DLL);
+  const primarySrc = sourcePathMod.join(sourceDir, PRIMARY_CRT_DLL);
   if (!inspectNonSymlinkRegularFile(primarySrc).ok) return '';
+  // Never modify or mount a target directory already contaminated with unknown entries.
+  if (!hasOnlyAllowlistedEntriesIfExists(targetDir)) return '';
 
   try {
     mkdirSync(targetDir, { recursive: true });
     if (!isNonSymlinkDirectory(targetDir)) return '';
 
-    let copiedPrimary = false;
     for (const dllName of WINDOWS_CRT_DLL_FILENAMES) {
-      const srcPath = pathMod.join(sourceDir, dllName);
+      const srcPath = sourcePathMod.join(sourceDir, dllName);
       const srcInfo = inspectNonSymlinkRegularFile(srcPath);
       if (!srcInfo.ok) continue;
-      const destPath = pathMod.join(targetDir, dllName);
+      const destPath = targetPathMod.join(targetDir, dllName);
       const destInfo = inspectNonSymlinkRegularFile(destPath);
       if (destInfo.ok && destInfo.size === srcInfo.size) {
-        if (dllName === PRIMARY_CRT_DLL) copiedPrimary = true;
         continue;
       }
-      const tmpPath = pathMod.join(targetDir, `.${dllName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+      const tmpPath = targetPathMod.join(targetDir, `.${dllName}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
       try {
         copyFileSync(srcPath, tmpPath);
         renameSync(tmpPath, destPath);
-        if (dllName === PRIMARY_CRT_DLL) copiedPrimary = true;
       } catch {
         try {
           rmSync(tmpPath, { force: true });
@@ -112,9 +174,7 @@ function materializeAllowlistedCrtDir(sourceDir: string, targetDir: string, path
         }
       }
     }
-    return copiedPrimary || inspectNonSymlinkRegularFile(pathMod.join(targetDir, PRIMARY_CRT_DLL)).ok
-      ? targetDir
-      : '';
+    return isIsolatedCrtDirectory(targetDir, targetPathMod) ? targetDir : '';
   } catch {
     // Read-only / unwritable state dir must never break daemon startup.
     return '';
@@ -159,10 +219,7 @@ export function resolveWindowsCrtFallbackDir(opts: WindowsCrtFallbackOptions = {
   if (runtimeDir) {
     const rtPathMod = pathModuleFor(runtimeDir, platform);
     const bundledCrtDir = rtPathMod.join(runtimeDir, WINDOWS_CRT_SUBDIR);
-    if (
-      isNonSymlinkDirectory(bundledCrtDir)
-      && inspectNonSymlinkRegularFile(rtPathMod.join(bundledCrtDir, PRIMARY_CRT_DLL)).ok
-    ) {
+    if (isIsolatedCrtDirectory(bundledCrtDir, rtPathMod)) {
       return bundledCrtDir;
     }
   }
@@ -181,14 +238,16 @@ export function resolveWindowsCrtFallbackDir(opts: WindowsCrtFallbackOptions = {
 
   if (siblingResourcesDir) {
     const resPathMod = pathModuleFor(siblingResourcesDir, platform);
-    const materialized = materializeAllowlistedCrtDir(siblingResourcesDir, isolatedTargetDir, resPathMod);
+    const materialized = materializeAllowlistedCrtDir(
+      siblingResourcesDir,
+      isolatedTargetDir,
+      resPathMod,
+      statePathMod,
+    );
     if (materialized) return materialized;
   }
 
-  if (
-    isNonSymlinkDirectory(isolatedTargetDir)
-    && inspectNonSymlinkRegularFile(statePathMod.join(isolatedTargetDir, PRIMARY_CRT_DLL)).ok
-  ) {
+  if (isIsolatedCrtDirectory(isolatedTargetDir, statePathMod)) {
     return isolatedTargetDir;
   }
 
@@ -197,6 +256,28 @@ export function resolveWindowsCrtFallbackDir(opts: WindowsCrtFallbackOptions = {
 
 function normalizeWinPathEntry(entry: string): string {
   return entry.trim().replace(/[\\/]+$/, '').toLowerCase();
+}
+
+/**
+ * Remove every case-insensitive / trailing-slash equivalent occurrence of
+ * `fallbackDir` from `entries` and append `fallbackDir` once strictly at the END.
+ */
+export function appendWindowsCrtFallbackLast(
+  entries: readonly string[],
+  fallbackDir: string,
+): string[] {
+  const trimmedFallback = fallbackDir.trim();
+  if (!trimmedFallback) return [...entries];
+  const fallbackNorm = normalizeWinPathEntry(trimmedFallback);
+  const next: string[] = [];
+  for (const entry of entries) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    if (normalizeWinPathEntry(trimmed) === fallbackNorm) continue;
+    next.push(trimmed);
+  }
+  next.push(trimmedFallback);
+  return next;
 }
 
 /**
@@ -235,10 +316,6 @@ export function augmentEnvWithWindowsCrtFallback(
       delete result[key];
     }
   }
-  const fallbackNorm = normalizeWinPathEntry(fallbackDir);
-  if (!seen.has(fallbackNorm)) {
-    entries.push(fallbackDir);
-  }
-  result[canonicalKey] = entries.join(';');
+  result[canonicalKey] = appendWindowsCrtFallbackLast(entries, fallbackDir).join(';');
   return result;
 }

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { IMCODES_HOME_ENV } from '../../shared/imcodes-home-env.js';
 import { TENCENT_NPM_MIRROR_REGISTRY } from '../../shared/npm-registry.js';
+import { WINDOWS_CRT_DLL_FILENAMES } from '../../shared/windows-crt-dlls.js';
 import {
   augmentEnvWithBundledNodeToolchain,
   buildBundledNodeToolchainEnvOverrides,
@@ -319,7 +320,7 @@ describe('bundled npm/npx runtime resolution and env augmentation', () => {
     writeFileSync(join(rtDir, 'daemon-runtime.files.json'), '{}');
     writeFileSync(join(npmBinDir, 'npm-cli.js'), '// npm');
     writeFileSync(join(npmBinDir, 'npx-cli.js'), '// npx');
-    for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+    for (const dll of WINDOWS_CRT_DLL_FILENAMES) {
       writeFileSync(join(crtDir, dll), `bundled:${dll}`);
     }
 
@@ -330,8 +331,27 @@ describe('bundled npm/npx runtime resolution and env augmentation', () => {
     );
     expect(missingEnv.Path).toBe(`C:\\Tools;C:\\Windows\\System32;${rtDir};${crtDir}`);
 
+    // Re-augmenting first output AND building sparse overrides MUST keep vc-crt strictly last (single entry).
+    const reaugmented = augmentEnvWithBundledNodeToolchain(
+      missingEnv,
+      { nodeExecPath: winNode, platform: 'win32', configRegistry: null, systemRoot: winRoot },
+    );
+    expect(reaugmented.Path).toBe(`C:\\Tools;C:\\Windows\\System32;${rtDir};${crtDir}`);
+
+    const sparseOverrides = buildBundledNodeToolchainEnvOverrides(
+      { EXTRA_FLAG: '1' },
+      {
+        baseEnv: { ...missingEnv, Path: `${crtDir}/;C:\\Tools;C:\\Windows\\System32;${rtDir}` },
+        nodeExecPath: winNode,
+        platform: 'win32',
+        configRegistry: null,
+        systemRoot: winRoot,
+      },
+    );
+    expect(sparseOverrides.Path).toBe(`C:\\Tools;C:\\Windows\\System32;${rtDir};${crtDir}`);
+
     // Complete System32 CRT DLLs -> no vc-crt appended.
-    for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+    for (const dll of WINDOWS_CRT_DLL_FILENAMES) {
       writeFileSync(join(sys32, dll), `sys32:${dll}`);
     }
     const completeEnv = augmentEnvWithBundledNodeToolchain(

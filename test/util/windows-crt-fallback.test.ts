@@ -254,12 +254,101 @@ describe('windows-crt-fallback', () => {
       {
         SystemRoot: winRoot,
         Path: `C:\\Windows\\System32;${bundledCrtDir}/`,
-        PATH: 'C:\\Tools;c:\\windows\\system32\\',
+        PATH: `C:\\Tools;c:\\windows\\system32\\;${bundledCrtDir.toUpperCase()}`,
       },
       { platform: 'win32', nodeExecPath: nodeExe },
     );
     const pathKeys = Object.keys(deduped).filter((k) => k.toUpperCase() === 'PATH');
     expect(pathKeys).toHaveLength(1);
-    expect(deduped[pathKeys[0]!]).toBe(`C:\\Windows\\System32;${bundledCrtDir}/;C:\\Tools`);
+    expect(deduped[pathKeys[0]!]).toBe(`C:\\Windows\\System32;C:\\Tools;${bundledCrtDir}`);
+  });
+
+  it('rejects contaminated vc-crt dirs across direct, materialized-target, and cached-state paths without deleting unknown files', () => {
+    const root = makeTempDir();
+    const winRoot = join(root, 'Windows');
+    mkdirSync(join(winRoot, 'System32'), { recursive: true });
+    const outsideTarget = join(root, 'outside.dll');
+    writeFileSync(outsideTarget, 'outside-target');
+
+    // 1. Direct <runtime>/vc-crt containing imcodes.exe -> rejected; falls through to clean sibling resources/ -> state/vc-crt.
+    const resourcesDir = join(root, 'resources');
+    const runtimeDir = join(resourcesDir, 'daemon-runtime');
+    const cleanStateDir = join(root, 'clean-state');
+    const nodeExe = writeFakeRuntimeMarker(runtimeDir);
+    const directCrtDir = join(runtimeDir, WINDOWS_CRT_SUBDIR);
+    writeAllCrtDlls(directCrtDir, 'direct');
+    writeFileSync(join(directCrtDir, 'imcodes.exe'), 'unexpected-exe');
+    writeAllCrtDlls(resourcesDir, 'res');
+
+    const fallbackFromCleanRes = resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      nodeExecPath: nodeExe,
+      stateDir: cleanStateDir,
+    });
+    expect(fallbackFromCleanRes).toBe(join(cleanStateDir, WINDOWS_CRT_SUBDIR));
+    expect(existsSync(join(directCrtDir, 'imcodes.exe'))).toBe(true);
+
+    // Direct <runtime>/vc-crt containing a symlinked secondary DLL -> rejected.
+    const symDirectRoot = join(root, 'sym-direct-rt');
+    const symDirectNode = writeFakeRuntimeMarker(symDirectRoot);
+    const symDirectCrt = join(symDirectRoot, WINDOWS_CRT_SUBDIR);
+    mkdirSync(symDirectCrt, { recursive: true });
+    writeFileSync(join(symDirectCrt, 'vcruntime140.dll'), 'valid-primary');
+    symlinkSync(outsideTarget, join(symDirectCrt, 'msvcp140.dll'));
+    expect(resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      nodeExecPath: symDirectNode,
+      stateDir: join(root, 'empty-state-1'),
+    })).toBe('');
+
+    // 2. Pre-existing state/vc-crt containing valid primary + onnxruntime.dll + symlink secondary DLL:
+    //    rejected for BOTH materialization from resources/ AND pure cached reuse, leaving unknown files intact.
+    const dirtyStateDir = join(root, 'dirty-state');
+    const dirtyCrtDir = join(dirtyStateDir, WINDOWS_CRT_SUBDIR);
+    mkdirSync(dirtyCrtDir, { recursive: true });
+    writeFileSync(join(dirtyCrtDir, 'vcruntime140.dll'), 'valid-primary');
+    writeFileSync(join(dirtyCrtDir, 'onnxruntime.dll'), 'contaminant-ort');
+    symlinkSync(outsideTarget, join(dirtyCrtDir, 'msvcp140.dll'));
+
+    expect(resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      pcAppResourcesDir: resourcesDir,
+      stateDir: dirtyStateDir,
+    })).toBe('');
+    expect(resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      nodeExecPath: join(root, 'plain', 'node.exe'),
+      stateDir: dirtyStateDir,
+    })).toBe('');
+    expect(existsSync(join(dirtyCrtDir, 'onnxruntime.dll'))).toBe(true);
+    expect(lstatSync(join(dirtyCrtDir, 'msvcp140.dll')).isSymbolicLink()).toBe(true);
+
+    // 3. Cached state/vc-crt containing ONLY allowlisted names, where secondary DLL is a symlink
+    //    and source has NO secondary DLL to replace it -> rejected.
+    const symCachedStateDir = join(root, 'sym-cached-state');
+    const symCachedCrtDir = join(symCachedStateDir, WINDOWS_CRT_SUBDIR);
+    const primaryOnlyRes = join(root, 'primary-only-res');
+    mkdirSync(symCachedCrtDir, { recursive: true });
+    mkdirSync(primaryOnlyRes, { recursive: true });
+    writeFileSync(join(symCachedCrtDir, 'vcruntime140.dll'), 'valid-primary');
+    symlinkSync(outsideTarget, join(symCachedCrtDir, 'msvcp140.dll'));
+    writeFileSync(join(primaryOnlyRes, 'vcruntime140.dll'), 'valid-primary');
+
+    expect(resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      pcAppResourcesDir: primaryOnlyRes,
+      stateDir: symCachedStateDir,
+    })).toBe('');
+    expect(resolveWindowsCrtFallbackDir({
+      platform: 'win32',
+      systemRoot: winRoot,
+      nodeExecPath: join(root, 'plain', 'node.exe'),
+      stateDir: symCachedStateDir,
+    })).toBe('');
   });
 });

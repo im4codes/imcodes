@@ -9,7 +9,7 @@ import {
 import { getWindowsEnvValue } from '../agent/transport-paths.js';
 import { imcodesStateDir } from './imcodes-state-dir.js';
 import { resolveNpmCliJs, resolveNpxCliJs } from './npm-cli-paths.mjs';
-import { resolveWindowsCrtFallbackDir } from './windows-crt-fallback.js';
+import { appendWindowsCrtFallbackLast, resolveWindowsCrtFallbackDir } from './windows-crt-fallback.js';
 
 const BUNDLE_FILES_MARKER = 'daemon-runtime.files.json';
 
@@ -281,6 +281,7 @@ export function augmentEnvWithBundledNodeToolchain(
     platform,
     options.forceAppendBundledLast,
   );
+  let finalEntries = orderedEntries;
   if (isWindows) {
     const crtFallbackDir = resolveWindowsCrtFallbackDir({
       platform,
@@ -291,14 +292,11 @@ export function augmentEnvWithBundledNodeToolchain(
       stateDir: options.stateDir,
     });
     if (crtFallbackDir) {
-      const crtNorm = normalizePathEntryForCompare(crtFallbackDir, true);
-      if (!orderedEntries.some((entry) => normalizePathEntryForCompare(entry, true) === crtNorm)) {
-        orderedEntries.push(crtFallbackDir);
-      }
+      finalEntries = appendWindowsCrtFallbackLast(orderedEntries, crtFallbackDir);
     }
   }
-  if (orderedEntries.length > 0 || pathKey in result) {
-    result[pathKey] = orderedEntries.join(delimiter);
+  if (finalEntries.length > 0 || pathKey in result) {
+    result[pathKey] = finalEntries.join(delimiter);
   }
 
   const configRegistry = options.configRegistry !== undefined

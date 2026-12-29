@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
 import { deflateRawSync, gzipSync } from 'node:zlib';
+import { WINDOWS_CRT_DLL_FILENAMES } from '../../shared/windows-crt-dlls.js';
 
 const { spawnHook } = vi.hoisted(() => ({
   spawnHook: { impl: null as ((command: string, args: readonly string[], options?: Record<string, unknown>) => unknown) | null },
@@ -1120,7 +1121,7 @@ describe('agent-cli-installer', () => {
       const nodeExe = path.join(rtDir, 'node.exe');
       await writeFile(nodeExe, 'node');
       await writeFile(path.join(rtDir, 'daemon-runtime.files.json'), '{}');
-      for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+      for (const dll of WINDOWS_CRT_DLL_FILENAMES) {
         await writeFile(path.join(crtDir, dll), `crt:${dll}`);
       }
 
@@ -1148,7 +1149,30 @@ describe('agent-cli-installer', () => {
       expect(resMissing.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
       expect(observedPaths[0]).toBe(`C:\\Tools;C:\\Windows\\System32;${crtDir}`);
 
-      for (const dll of ['vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll']) {
+      // Pre-existing vc-crt before tools across mixed Path/PATH MUST move strictly to END once.
+      const resReordered = await installAgentCli('trae-cli', {
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: {
+            SystemRoot: winRoot,
+            IMCODES_NODE_BIN: nodeExe,
+            Path: `${crtDir}/;C:\\Windows\\System32`,
+            PATH: `C:\\Tools;${crtDir.toUpperCase()}`,
+          },
+          fetchImpl: async () => new Response('Write-Host ok', { status: 200 }),
+          runCommand: async (_cmd, _args, opts) => {
+            observedPaths.push(String(opts.env.PATH ?? opts.env.Path ?? ''));
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(resReordered.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(observedPaths[1]).toBe(`C:\\Windows\\System32;C:\\Tools;${crtDir}`);
+
+      for (const dll of WINDOWS_CRT_DLL_FILENAMES) {
         await writeFile(path.join(sys32, dll), `sys32:${dll}`);
       }
       const resComplete = await installAgentCli('trae-cli', {
@@ -1166,7 +1190,7 @@ describe('agent-cli-installer', () => {
         },
       });
       expect(resComplete.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
-      expect(observedPaths[1]).toBe('C:\\Tools;C:\\Windows\\System32');
+      expect(observedPaths[2]).toBe('C:\\Tools;C:\\Windows\\System32');
     } finally {
       await rm(winTempRoot, { recursive: true, force: true });
     }
