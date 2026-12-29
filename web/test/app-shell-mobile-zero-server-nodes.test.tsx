@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 
 vi.mock('@enterprise', async () => (await import('./helpers/app-shell-harness.js')).mockFactory_0());
 vi.mock('react-i18next', async () => (await import('./helpers/app-shell-harness.js')).mockFactory_1());
@@ -110,6 +110,8 @@ describe('App mobile zero-server Controlled Nodes entry', () => {
         return btn!;
       }, { timeout: 10000 });
 
+      // Before opening the drawer, the closed-drawer button must not be mounted (prevents duplicate accessible matches).
+      expect(screen.queryByTestId('mobile-sidebar-controlled-nodes-btn')).toBeNull();
       expect(screen.queryByTestId('controlled-nodes-mock')).toBeNull();
       fireEvent.click(menuBtn);
 
@@ -126,6 +128,7 @@ describe('App mobile zero-server Controlled Nodes entry', () => {
       await waitFor(() => {
         expect(screen.getByTestId('controlled-nodes-mock')).toBeTruthy();
         expect(overlay.classList.contains('open')).toBe(false);
+        expect(screen.queryByTestId('mobile-sidebar-controlled-nodes-btn')).toBeNull();
       });
 
       // Ensure ControlledNodesPanel floats cleanly above mobile-dashboard-menu-button (z-index: 2).
@@ -165,14 +168,29 @@ describe('App mobile zero-server Controlled Nodes entry', () => {
         expect(screen.getByTestId('controlled-nodes-mock')).toBeTruthy();
       });
 
-      // Zero-daemon full control flows: Connect by ID (should not crash or require selectedServerId)
+      // Zero-daemon full control flows: Connect by ID (must open guest overlay above panel and exit cleanly)
+      const cnBeforeGuestZ = Number(screen.getByTestId('floating-panel-controlled-nodes').style.zIndex || 0);
       fireEvent.click(screen.getByText('controlled-nodes-connect-by-id'));
+      const guestOverlay = await waitFor(() => {
+        const element = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement | null;
+        expect(element).not.toBeNull();
+        return element!;
+      });
+      expect(Number(guestOverlay.style.zIndex || 0)).toBeGreaterThan(cnBeforeGuestZ);
+      fireEvent.click(guestOverlay.querySelector('.remote-desktop-guest-exit') as HTMLButtonElement);
       await waitFor(() => {
-        expect(document.querySelector('[data-testid="controlled-nodes-mock"]')).toBeTruthy();
+        expect(view.container.querySelector('.remote-desktop-guest-overlay')).toBeNull();
+        expect(screen.getByTestId('controlled-nodes-mock')).toBeTruthy();
       });
 
-      // Closing ControlledNodesPanel returns cleanly to DashboardPage without dead state.
-      fireEvent.click(screen.getByTestId('floating-panel-controlled-nodes'));
+      // Closing ControlledNodesPanel via its close button returns cleanly to DashboardPage without dead state.
+      const controlledNodesPanel = screen.getByTestId('floating-panel-controlled-nodes');
+      fireEvent.click(within(controlledNodesPanel).getByText('floating-close'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
+        expect(screen.queryByTestId('controlled-nodes-mock')).toBeNull();
+        expect(view.container.querySelector('.mobile-dashboard-menu-button')).toBeTruthy();
+      });
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }
