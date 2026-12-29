@@ -13,6 +13,7 @@ import {
   isLikelyDomainPath,
   isLocalChatPath,
 } from '@shared/chat-local-path.js';
+import { formatCloudDocCitation } from '@shared/cloud-docs.js';
 import {
   splitPlainTextByCloudDocIds,
   splitTextByCloudDocQuoteTags,
@@ -112,10 +113,8 @@ export function renderCloudDocAction({
   onQuote,
   labels,
 }: ChatCloudDocActionOptions): h.JSX.Element {
-  const labelText = copyLabel?.trim() || (typeof content === 'string' ? content : docId);
-  const copyText = kind === 'quote' || (labelText && labelText !== docId)
-    ? `[CloudDoc: ${labelText} | id=${docId}]`
-    : docId;
+  const labelText = copyLabel?.trim() || (typeof content === 'string' ? content.trim() : '');
+  const copyText = formatCloudDocCitation(labelText || docId, docId);
   const title = copyText;
   const handleActivate = (e: Event) => {
     if (!onCloudDocClick) return;
@@ -158,7 +157,7 @@ export function renderCloudDocAction({
         </svg>
         <span class="chat-cloud-doc-label">{content}</span>
       </button>
-      <CloudDocSaveBookmarkButton docId={docId} name={labelText} />
+      <CloudDocSaveBookmarkButton docId={docId} name={labelText || docId} />
       <ChatInlineRefTrailingActions
         copyText={copyText}
         onQuote={onQuote}

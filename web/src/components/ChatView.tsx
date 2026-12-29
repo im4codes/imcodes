@@ -13364,7 +13364,9 @@ function splitPathsAndUrlsCore(
       badgePrefix,
       hideInlineImagePreview: shouldHoist,
       labels: { download: downloadLabel, htmlPreview: htmlPreviewLabel },
+      actionLabels: remoteDesktopLabels,
       handlers: { onPathClick, onDownload, onHtmlPreview, onImagePreview },
+      onQuote: onRemoteDesktopQuote,
     });
     if (shouldHoist && onImagePreview) {
       imagePreviews.push(

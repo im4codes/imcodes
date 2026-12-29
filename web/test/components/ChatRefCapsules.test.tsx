@@ -5,6 +5,7 @@ import { h } from 'preact';
 import { fireEvent, render } from '@testing-library/preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatMarkdown } from '../../src/components/ChatMarkdown.js';
+import { __ChatEventForTests } from '../../src/components/ChatView.js';
 import {
   ChatDeliverableBookmarkContext,
   renderAgentSkillAction,
@@ -13,6 +14,7 @@ import {
   renderRemoteDesktopAction,
   renderServerRefAction,
 } from '../../src/chat-path-actions.js';
+import { splitTextByCloudDocQuoteTags } from '../../src/cloud-docs-reference.js';
 import { domNodeToPlainText } from '../../src/util/dom-to-text.js';
 
 vi.mock('react-i18next', () => ({
@@ -51,6 +53,8 @@ describe('Unified chat reference capsules', () => {
             '`/repo/src/index.ts`',
             '/repo/src/app.ts',
             '[components](/repo/src/components/)',
+            '[src](/repo/src)',
+            '[Dockerfile](/repo/Dockerfile)',
           ].join(' ')}
           onPathClick={onPathClick}
           onDownload={onDownload}
@@ -61,7 +65,7 @@ describe('Unified chat reference capsules', () => {
     );
 
     const wraps = container.querySelectorAll('.chat-path-actions.chat-ref-capsule-wrap.is-file');
-    expect(wraps).toHaveLength(4);
+    expect(wraps).toHaveLength(6);
 
     // Pure filename textContent (SVG glyph has zero <text> nodes)
     const links = Array.from(container.querySelectorAll('.chat-path-link.chat-file-chip'));
@@ -70,6 +74,8 @@ describe('Unified chat reference capsules', () => {
       '/repo/src/index.ts',
       '/repo/src/app.ts',
       'components',
+      'src',
+      'Dockerfile',
     ]);
 
     // First capsule (HTML file) has download, HTML preview, star, copy, and quote buttons
@@ -98,11 +104,22 @@ describe('Unified chat reference capsules', () => {
     fireEvent.click(links[0]!);
     expect(onPathClick).toHaveBeenCalledWith(spacedPath);
 
-    // Directory capsule has no download button but still has copy & quote
-    const dirWrap = wraps[3]!;
-    expect(dirWrap.querySelector('.chat-dl-btn:not([data-testid="chat-save-deliverable-btn"])')).toBeNull();
-    expect(dirWrap.querySelector('[data-testid="chat-file-copy-btn"]')).not.toBeNull();
-    expect(dirWrap.querySelector('[data-testid="chat-file-quote-btn"]')).not.toBeNull();
+    // Directory capsule (trailing slash AND no trailing slash) shows folder icon, hides download, keeps copy & quote
+    const trailingDirWrap = wraps[3]!;
+    expect(trailingDirWrap.querySelector('[data-file-icon="folder-closed"]')).not.toBeNull();
+    expect(trailingDirWrap.querySelector('.chat-dl-btn:not([data-testid="chat-save-deliverable-btn"])')).toBeNull();
+    expect(trailingDirWrap.querySelector('[data-testid="chat-file-copy-btn"]')).not.toBeNull();
+    expect(trailingDirWrap.querySelector('[data-testid="chat-file-quote-btn"]')).not.toBeNull();
+
+    const bareDirWrap = wraps[4]!;
+    expect(bareDirWrap.querySelector('[data-file-icon="folder-closed"]')).not.toBeNull();
+    expect(bareDirWrap.querySelector('.chat-dl-btn:not([data-testid="chat-save-deliverable-btn"])')).toBeNull();
+    expect(bareDirWrap.querySelector('[data-testid="chat-file-copy-btn"]')).not.toBeNull();
+    expect(bareDirWrap.querySelector('[data-testid="chat-file-quote-btn"]')).not.toBeNull();
+
+    // Recognized extensionless special file keeps its specific icon (not folder)
+    const dockerWrap = wraps[5]!;
+    expect(dockerWrap.querySelector('[data-file-icon="docker"]')).not.toBeNull();
 
     // Copy-selection text ignores all icons and trailing action buttons
     const selectionText = domNodeToPlainText(firstWrap);
@@ -111,7 +128,7 @@ describe('Unified chat reference capsules', () => {
     expect(selectionText).toContain(spacedPath);
   });
 
-  it('renders bare cdoc_ and markdown cdoc_ links as unified capsules with copy & quote buttons', () => {
+  it('renders bare cdoc_ and markdown cdoc_ links as canonical citations across copy, quote, and selection copy', () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText },
@@ -122,7 +139,7 @@ describe('Unified chat reference capsules', () => {
 
     const { container } = render(
       <ChatMarkdown
-        text="See cdoc_abc12345 and [Roadmap](cdoc_def67890) and [CloudDoc: Spec | id=cdoc_99999999]"
+        text={'See cdoc_abc12345 and [Roadmap | Q1\\] Draft](cdoc_def67890) and [CloudDoc: Spec | id=cdoc_99999999]'}
         onCloudDocClick={onCloudDocClick}
         onRemoteDesktopQuote={onQuote}
       />,
@@ -130,17 +147,61 @@ describe('Unified chat reference capsules', () => {
 
     const wraps = container.querySelectorAll('.chat-ref-capsule-wrap.is-cloud-doc');
     expect(wraps).toHaveLength(3);
+    const links = container.querySelectorAll('[data-testid="chat-cloud-doc-link"]');
     const copyBtns = container.querySelectorAll('[data-testid="chat-cloud-doc-copy-btn"]');
     const quoteBtns = container.querySelectorAll('[data-testid="chat-cloud-doc-quote-btn"]');
     expect(copyBtns).toHaveLength(3);
     expect(quoteBtns).toHaveLength(3);
 
-    fireEvent.click(copyBtns[0]!);
-    expect(writeText).toHaveBeenCalledWith('cdoc_abc12345');
-    fireEvent.click(copyBtns[1]!);
-    expect(writeText).toHaveBeenCalledWith('[CloudDoc: Roadmap | id=cdoc_def67890]');
-    fireEvent.click(quoteBtns[2]!);
-    expect(onQuote).toHaveBeenCalledWith('[CloudDoc: Spec | id=cdoc_99999999]');
+    const expected = [
+      { id: 'cdoc_abc12345', citation: '[CloudDoc: cdoc_abc12345 | id=cdoc_abc12345]' },
+      { id: 'cdoc_def67890', citation: '[CloudDoc: Roadmap Q1 Draft | id=cdoc_def67890]' },
+      { id: 'cdoc_99999999', citation: '[CloudDoc: Spec | id=cdoc_99999999]' },
+    ];
+    for (let i = 0; i < expected.length; i += 1) {
+      expect(links[i]!.getAttribute('data-copy-text')).toBe(expected[i]!.citation);
+      fireEvent.click(copyBtns[i]!);
+      expect(writeText).toHaveBeenLastCalledWith(expected[i]!.citation);
+      fireEvent.click(quoteBtns[i]!);
+      expect(onQuote).toHaveBeenLastCalledWith(expected[i]!.citation);
+      const parsed = splitTextByCloudDocQuoteTags(expected[i]!.citation);
+      expect(parsed).toHaveLength(1);
+      expect(parsed[0]).toMatchObject({ type: 'cloud_doc', docId: expected[i]!.id });
+    }
+  });
+
+  it('forwards quote callback and labels on tool result inline file path capsules in ChatView', () => {
+    const onQuote = vi.fn();
+    const { container } = render(
+      <__ChatEventForTests
+        event={{
+          eventId: 'ev-tool-result-1',
+          sessionId: 'deck_app_main',
+          ts: 1700000000000,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'authoritative',
+          type: 'tool.result',
+          payload: {
+            output: 'Wrote /repo/src/output.ts successfully',
+          },
+        } as any}
+        visible
+        onPathClick={vi.fn()}
+        onRemoteDesktopQuote={onQuote}
+      />,
+    );
+
+    const wrap = container.querySelector('.chat-path-actions.chat-ref-capsule-wrap.is-file');
+    expect(wrap).not.toBeNull();
+    const copyBtn = wrap!.querySelector('[data-testid="chat-file-copy-btn"]');
+    const quoteBtn = wrap!.querySelector('[data-testid="chat-file-quote-btn"]');
+    expect(copyBtn).not.toBeNull();
+    expect(quoteBtn).not.toBeNull();
+    fireEvent.click(quoteBtn!);
+    expect(onQuote).toHaveBeenCalledTimes(1);
+    expect(onQuote.mock.calls[0]![0]).toContain('/repo/src/output.ts');
   });
 
   it('keeps copy button visible on quick-collab @ capsules even when onQuote is omitted', () => {

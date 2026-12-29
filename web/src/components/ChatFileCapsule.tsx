@@ -411,7 +411,9 @@ export function ChatFileCapsule({
         : (shouldRenderCode ? 'chat-inline-code chat-path-link chat-file-chip' : 'chat-path-link chat-file-chip'));
   const useBadgeContentGroup = Boolean(compactPathBadge && badgePrefix);
   const pathCopyProps = useBadgeContentGroup ? {} : { 'data-copy-text': copyText };
-  const isDir = !chatPathHasFileExtension(path) && /[\\/]$/.test(path);
+  const baseName = chatPathBasename(path);
+  const hasKnownSpecialSpec = resolveFileIconSpec(baseName, false, false).kind !== 'file';
+  const isDir = /[\\/]$/.test(path) || (!chatPathHasFileExtension(path) && !hasKnownSpecialSpec);
   const innerContent = compactPathBadge
     ? nodeContent
     : (

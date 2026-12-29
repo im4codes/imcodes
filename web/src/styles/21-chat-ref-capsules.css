@@ -273,7 +273,10 @@
 .chat-code-block .chat-ref-capsule-wrap {
   gap: 2px;
   margin: 0 2px;
-  vertical-align: baseline;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  overflow: hidden;
+  vertical-align: middle;
 }
 .chat-code-block .chat-ref-capsule-wrap > :is(
   .chat-file-chip,
@@ -285,14 +288,42 @@
   .chat-alias-ref-chip,
   .chat-quick-collab-chip
 ) {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   min-height: 19px;
   padding: 0 5px;
   border-radius: 5px;
   font-size: 0.94em;
   line-height: 1.25;
+  overflow: hidden;
+  overflow-wrap: normal;
+  word-break: normal;
+  white-space: nowrap;
+}
+.chat-code-block .chat-ref-capsule-wrap :is(
+  .chat-file-chip-label,
+  .chat-cloud-doc-label,
+  .chat-remote-desktop-label,
+  .chat-skill-chip-label,
+  .chat-server-ref-chip-label,
+  .chat-alias-ref-chip-label,
+  .chat-quick-collab-chip-label
+) {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.chat-code-block .chat-ref-capsule-wrap .chat-remote-desktop-actions {
+  flex-shrink: 0;
 }
 .chat-code-block .chat-ref-capsule-wrap .chat-ref-action-btn,
 .chat-code-block .chat-ref-capsule-wrap .chat-remote-desktop-action-btn {
+  flex-shrink: 0;
   width: 18px;
   height: 18px;
   border-radius: 4px;
