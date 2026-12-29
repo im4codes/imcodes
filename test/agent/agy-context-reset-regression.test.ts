@@ -101,20 +101,35 @@ describe('AGY context reset and cumulative billing regressions', () => {
     expect(state.agyCompactedInTurn).toBe(true);
     expect(state.agyLatestStepUsage).toBeUndefined();
 
-    // 2. Overlapping reactive PLANNER_RESPONSE climbs to 224,331 while belongsToCurrentTurn is false
-    (provider as any).handleAgyTranscriptRow(sessionId, state, nativeId, {
-      step_index: 430,
-      type: 'PLANNER_RESPONSE',
-      source: 'MODEL',
-      status: 'DONE',
-      content: 'working...',
-      tool_calls: [{ name: 'read_file', args: {} }],
-      input_tokens: 4_331,
-      cache_read_tokens: 220_000,
-      output_tokens: 900,
+    // 2. Two consecutive overlapping reactive PLANNER_RESPONSE steps climb 115,000 -> 224,331
+    //    while belongsToCurrentTurn is false
+    const emitReactiveStep = (stepIndex: number, inputTokens: number, cacheTokens: number, outputTokens: number) => {
+      (provider as any).handleAgyTranscriptRow(sessionId, state, nativeId, {
+        step_index: stepIndex,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        content: 'working...',
+        tool_calls: [{ name: 'read_file', args: {} }],
+        input_tokens: inputTokens,
+        cache_read_tokens: cacheTokens,
+        output_tokens: outputTokens,
+      });
+    };
+
+    emitReactiveStep(430, 5_000, 110_000, 400);
+    expect(state.agyCompactedInTurn).toBe(false);
+    expect(state.agyLatestStepUsage).toEqual({
+      input_tokens: 5_000,
+      cache_read_tokens: 110_000,
+    });
+    expect(usageUpdates[usageUpdates.length - 1]!.usage).toMatchObject({
+      input_tokens: 5_000,
+      cache_read_input_tokens: 110_000,
+      model_context_window: 1_048_576,
     });
 
-    expect(state.agyCompactedInTurn).toBe(false);
+    emitReactiveStep(432, 4_331, 220_000, 900);
     expect(state.agyLatestStepUsage).toEqual({
       input_tokens: 4_331,
       cache_read_tokens: 220_000,
@@ -128,6 +143,14 @@ describe('AGY context reset and cumulative billing regressions', () => {
     expect(lastUsage.cache_read_input_tokens).toBe(220_000);
     expect(lastUsage.context_usage_estimated).toBeUndefined();
     expect(lastUsage.model_context_window).toBe(1_048_576);
+
+    // 3. Successor foreground turn (new turnGeneration) must stay isolated from late reactive usage
+    state.turnGeneration = 2;
+    state.agyLatestStepUsage = { input_tokens: 700, cache_read_tokens: 0 };
+    const countBeforeLate = usageUpdates.length;
+    emitReactiveStep(434, 120, 0, 3);
+    expect(state.agyLatestStepUsage).toEqual({ input_tokens: 700, cache_read_tokens: 0 });
+    expect(usageUpdates).toHaveLength(countBeforeLate);
   });
 
   it('settleTurn prefers single-step agyLatestStepUsage over cumulative PromptResponse.usage even when agyNativeUsedInTurn is true, and emits the resolved messageId', () => {

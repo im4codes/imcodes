@@ -177,6 +177,69 @@ describe('timeline usage.update timestamp and tail history preservation', () => 
     expect(sanitized.contiguousFloorTs).toBeGreaterThanOrEqual(100_000);
   });
 
+  it('retains latest usage.update under tight 64KiB/256KiB text budgets and full 200-event windows with in-window usage', async () => {
+    // 1. Old usage + 30x50KB assistant.text + 300 tool.call under 64KiB and 256KiB
+    const oldUsage = makeEvent('s-budget', 1, 'usage.update', { inputTokens: 180_000, contextWindow: 1_048_576 }, 1_000);
+    const largeText = 'x'.repeat(50_000);
+    const texts = Array.from({ length: 30 }, (_, i) =>
+      makeEvent('s-budget', 2 + i, 'assistant.text', { text: largeText, streaming: false }, 20_000 + i),
+    );
+    const toolBurst = Array.from({ length: 300 }, (_, i) =>
+      makeEvent('s-budget', 40 + i, 'tool.call', { tool: 'bash', input: `cmd-${i}` }, 30_000 + i),
+    );
+    const allEvents = [oldUsage, ...texts, ...toolBurst];
+
+    const res64 = sanitizeTimelineHistoryEventsForTransport(allEvents, {
+      maxResponseBytes: 64 * 1024,
+      minTextFloor: 12,
+      preserveLatestUsage: true,
+    });
+    expect(res64.events.some((e) => e.eventId === oldUsage.eventId)).toBe(true);
+    expect(res64.events.filter((e) => e.type === 'assistant.text')).toHaveLength(1);
+    expect(res64.payloadBytes).toBeLessThanOrEqual(64 * 1024);
+    expect(res64.contiguousFloorTs).toBeGreaterThanOrEqual(20_000);
+
+    const res256 = sanitizeTimelineHistoryEventsForTransport(allEvents, {
+      maxResponseBytes: 256 * 1024,
+      minTextFloor: 12,
+      preserveLatestUsage: true,
+    });
+    expect(res256.events.some((e) => e.eventId === oldUsage.eventId)).toBe(true);
+    expect(res256.events.filter((e) => e.type === 'assistant.text')).toHaveLength(5);
+    expect(res256.payloadBytes).toBeLessThanOrEqual(256 * 1024);
+    expect(res256.contiguousFloorTs).toBeGreaterThanOrEqual(20_000);
+
+    // 2. Full 200 content events + in-window usage.update must NOT drop usage or run extra fallback query
+    const inWindowUsage = makeEvent('s-full200', 50, 'usage.update', { inputTokens: 99_000, contextWindow: 1_048_576 }, 100_050);
+    const content200 = Array.from({ length: 200 }, (_, i) =>
+      makeEvent('s-full200', 1 + i, 'tool.call', { tool: 'read_file', summary: `item-${i}` }, 100_000 + i),
+    );
+    const fetchSpy = vi.fn(() => []);
+    const resolved = await resolveLatestUsageFallbackEvent({
+      preserveTextFloor: true,
+      afterTs: undefined,
+      beforeTs: undefined,
+      stateTypes: ['session.state', 'usage.update'],
+      stateEvents: [inWindowUsage],
+      stateCutoffTs: 100_000,
+      fetchLatestUsage: fetchSpy,
+    });
+    expect(resolved.event?.eventId).toBe(inWindowUsage.eventId);
+    expect(resolved.readCount).toBe(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const merged200 = mergeSubstantiveAndStateEvents({
+      substantive: content200,
+      stateEvents: [inWindowUsage],
+      pinnedStateEvents: resolved.event ? [resolved.event] : [],
+      contentTypes: ['tool.call'],
+      stateCutoffTs: 100_000,
+      maxTotalEvents: 200,
+    });
+    expect(merged200.events.some((e) => e.eventId === inWindowUsage.eventId)).toBe(true);
+    expect(merged200.events.filter((e) => e.type === 'tool.call')).toHaveLength(200);
+  });
+
   it('worker preserves latest usage.update on 320 tool-call tail read without dragging cursorFloorTs back, and skips fallback for filtered/paged/incremental reads', async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'imcodes-timeline-usage-worker-'));
     const dbPath = join(tempDir, 'timeline.sqlite');

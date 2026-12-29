@@ -434,6 +434,7 @@ interface KimiSdkSessionState {
   agyTurnOutputComplete?: boolean;
   agyNativeUsedInTurn?: boolean;
   agyCompactedInTurn?: boolean;
+  agyCompactedOverlapGeneration?: number;
   agyContextUsage?: AgyContextUsage;
   agyCompactionWatermark?: AgyCompactionWatermark;
   agySubagents?: AgySubagentTracker;
@@ -2609,6 +2610,7 @@ export class KimiSdkProvider implements TransportProvider {
       state.agyLatestStepUsage = undefined;
       state.agyNativeUsedInTurn = undefined;
       state.agyCompactedInTurn = true;
+      state.agyCompactedOverlapGeneration = state.promptInFlight ? state.turnGeneration : undefined;
       (state.agyContextUsage ??= new AgyContextUsage()).resetToSummary(countTokensFallback(row.content ?? ''));
       if (state.promptInFlight || state.agyReactive) {
         const now = Date.now();
@@ -2621,10 +2623,22 @@ export class KimiSdkProvider implements TransportProvider {
       state.lastActivityAt = now;
       if (state.agyReactive) state.agyReactiveLastActivityAt = now;
       const belongsToCurrentTurn = claimedByForeground || !state.agyReactive || !state.promptInFlight;
+      const recoverCompactedOverlap = (
+        !belongsToCurrentTurn
+        && (Boolean(state.agyCompactedInTurn) || (
+          state.agyCompactedOverlapGeneration !== undefined
+          && state.agyCompactedOverlapGeneration === state.turnGeneration
+        ))
+      );
       if (row.type === 'PLANNER_RESPONSE') {
         const hasInput = typeof row.input_tokens === 'number' && Number.isFinite(row.input_tokens) && row.input_tokens >= 0;
         const hasCache = typeof row.cache_read_tokens === 'number' && Number.isFinite(row.cache_read_tokens) && row.cache_read_tokens >= 0;
         const hasOutput = typeof row.output_tokens === 'number' && Number.isFinite(row.output_tokens) && row.output_tokens >= 0;
+        const buildStepUsage = (includeOutput: boolean): Record<string, unknown> => ({
+          ...(hasInput ? { input_tokens: row.input_tokens } : {}),
+          ...(hasCache ? { cache_read_tokens: row.cache_read_tokens } : {}),
+          ...(includeOutput && hasOutput ? { output_tokens: row.output_tokens } : {}),
+        });
         if (belongsToCurrentTurn) {
           if (hasOutput) {
             state.agyTurnOutputTokens = (state.agyTurnOutputTokens ?? 0) + row.output_tokens!;
@@ -2633,24 +2647,18 @@ export class KimiSdkProvider implements TransportProvider {
             state.agyTurnOutputComplete = false;
           }
           if (hasInput || hasCache) {
-            const stepUsage: Record<string, unknown> = {
-              ...(hasInput ? { input_tokens: row.input_tokens } : {}),
-              ...(hasCache ? { cache_read_tokens: row.cache_read_tokens } : {}),
-              ...(hasOutput ? { output_tokens: row.output_tokens } : {}),
-            };
+            const stepUsage = buildStepUsage(true);
             state.agyLatestStepUsage = stepUsage;
             state.agyCompactedInTurn = false;
+            state.agyCompactedOverlapGeneration = undefined;
             this.emitAgyUsage(sessionId, state, stepUsage);
           } else {
             this.emitAgyUsage(sessionId, state);
           }
-        } else if (state.agyCompactedInTurn && (hasInput || hasCache)) {
-          // Recover context occupancy after a reactive-overlap CHECKPOINT reset
-          // without clobbering an active foreground turn's output billing or usage.
-          const stepUsage: Record<string, unknown> = {
-            ...(hasInput ? { input_tokens: row.input_tokens } : {}),
-            ...(hasCache ? { cache_read_tokens: row.cache_read_tokens } : {}),
-          };
+        } else if (recoverCompactedOverlap && (hasInput || hasCache)) {
+          // Keep updating context occupancy across consecutive steps after a reactive-overlap
+          // CHECKPOINT within the same turnGeneration without polluting output billing or later turns.
+          const stepUsage = buildStepUsage(false);
           state.agyLatestStepUsage = stepUsage;
           state.agyCompactedInTurn = false;
           this.emitAgyUsage(sessionId, state, stepUsage);
@@ -3170,6 +3178,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
+    state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
@@ -5579,6 +5588,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
+    state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
@@ -5952,6 +5962,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
+    state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;

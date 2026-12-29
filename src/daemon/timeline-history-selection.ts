@@ -112,8 +112,10 @@ export async function selectSubstantiveWithTextFloor(options: {
 }
 
 /**
- * Return the single latest `usage.update` event for unfiltered tail reads when
- * the bounded state window contains no visible `usage.update` row.
+ * Return the single latest `usage.update` event to pin on unfiltered tail reads.
+ * Reuses the newest row already present in `stateEvents` (even when visible) so
+ * full `maxTotalEvents` windows never trim it, and only runs the `LIMIT 1`
+ * fallback query when `stateEvents` contains no `usage.update` row.
  */
 export async function resolveLatestUsageFallbackEvent(options: {
   preserveTextFloor: boolean;
@@ -130,19 +132,12 @@ export async function resolveLatestUsageFallbackEvent(options: {
     beforeTs,
     stateTypes,
     stateEvents,
-    stateCutoffTs,
     fetchLatestUsage,
   } = options;
   if (!preserveTextFloor || afterTs !== undefined || beforeTs !== undefined) {
     return { event: undefined, readCount: 0 };
   }
   if (!stateTypes.includes('usage.update')) {
-    return { event: undefined, readCount: 0 };
-  }
-  const hasVisibleUsage = stateEvents.some(
-    (event) => event.type === 'usage.update' && (stateCutoffTs === undefined || event.ts >= stateCutoffTs),
-  );
-  if (hasVisibleUsage) {
     return { event: undefined, readCount: 0 };
   }
   let latestInWindow: TimelineEvent | undefined;
