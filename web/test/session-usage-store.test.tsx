@@ -963,4 +963,133 @@ describe('session-usage-store & full-mode live context bar', () => {
     const trimmedProvider = mergeTimelineEventsWithTextPriority([valid], [...tools, providerTail], 300, 300, 300);
     expect(extractLatestUsage(trimmedProvider)?.inputTokens).toBe(1_200_000);
   });
+
+  it('counterexample (R4 P0): partial target identity never treats event-supplied conflicting dimension as confirmed switch', () => {
+    const seedLive = (scope: { sessionName: string; serverId: string }) => {
+      ingestSessionUsageEvent(
+        scope,
+        makeUsageEvent({
+          eventId: 'live-subA-ep2',
+          sessionId: scope.sessionName,
+          ts: 1_000,
+          seq: 10,
+          sessionInstanceId: 'sub-A',
+          runtimeEpoch: '2',
+          payload: { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+        }),
+        { sessionInstanceId: 'sub-A', runtimeEpoch: '2' },
+      );
+    };
+
+    const cases: Array<{
+      name: string;
+      target: { sessionInstanceId?: string | null; runtimeEpoch?: string | number | null } | null;
+      staleEvent: { sessionInstanceId: string; runtimeEpoch: string };
+    }> = [
+      { name: 'untargeted history', target: null, staleEvent: { sessionInstanceId: 'sub-A', runtimeEpoch: '1' } },
+      { name: 'partial sessionInstanceId only (stale epoch)', target: { sessionInstanceId: 'sub-A' }, staleEvent: { sessionInstanceId: 'sub-A', runtimeEpoch: '1' } },
+      { name: 'partial runtimeEpoch only (stale sessionInstanceId)', target: { runtimeEpoch: '2' }, staleEvent: { sessionInstanceId: 'sub-OLD', runtimeEpoch: '2' } },
+      { name: 'full matching target', target: { sessionInstanceId: 'sub-A', runtimeEpoch: '2' }, staleEvent: { sessionInstanceId: 'sub-A', runtimeEpoch: '1' } },
+    ];
+
+    for (const c of cases) {
+      const scope = { sessionName: `deck_partial_${c.name.replace(/\W+/g, '_')}`, serverId: 'srv-1' };
+      seedLive(scope);
+
+      // Stale history replay must leave sub-A/epoch2 untouched.
+      seedSessionUsageFromEvents(
+        scope,
+        [
+          makeUsageEvent({
+            eventId: `hist-stale-${scope.sessionName}`,
+            sessionId: scope.sessionName,
+            ts: 500,
+            seq: 1,
+            sessionInstanceId: c.staleEvent.sessionInstanceId,
+            runtimeEpoch: c.staleEvent.runtimeEpoch,
+            payload: { inputTokens: 12_000, cacheTokens: 0, contextWindow: 1_000_000 },
+          }),
+        ],
+        c.target,
+      );
+      expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'sub-A', runtimeEpoch: '2' })?.usage.inputTokens, c.name).toBe(160_000);
+      expect(getSessionUsageSnapshot(scope, c.staleEvent), c.name).toBeNull();
+
+      // Delayed live frame with undeclared conflicting dimension must also not roll back.
+      ingestSessionUsageEvent(
+        scope,
+        makeUsageEvent({
+          eventId: `live-stale-${scope.sessionName}`,
+          sessionId: scope.sessionName,
+          ts: 700,
+          seq: 2,
+          sessionInstanceId: c.staleEvent.sessionInstanceId,
+          runtimeEpoch: c.staleEvent.runtimeEpoch,
+          payload: { inputTokens: 15_000, cacheTokens: 0, contextWindow: 1_000_000 },
+        }),
+        c.target,
+      );
+      expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'sub-A', runtimeEpoch: '2' })?.usage.inputTokens, c.name).toBe(160_000);
+    }
+
+    // Newer live frame with undeclared dimension (sub-A/epoch3 at ts=1500) DOES advance cleanly.
+    const advanceScope = { sessionName: 'deck_partial_advance', serverId: 'srv-1' };
+    seedLive(advanceScope);
+    ingestSessionUsageEvent(
+      advanceScope,
+      makeUsageEvent({
+        eventId: 'live-subA-ep3',
+        sessionId: 'deck_partial_advance',
+        ts: 1_500,
+        seq: 20,
+        sessionInstanceId: 'sub-A',
+        runtimeEpoch: '3',
+        payload: { inputTokens: 45_000, cacheTokens: 5_000, contextWindow: 1_000_000 },
+      }),
+      { sessionInstanceId: 'sub-A' },
+    );
+    expect(getSessionUsageSnapshot(advanceScope, { sessionInstanceId: 'sub-A', runtimeEpoch: '3' })?.usage.inputTokens).toBe(45_000);
+    expect(getSessionUsageSnapshot(advanceScope, { sessionInstanceId: 'sub-A', runtimeEpoch: '2' })).toBeNull();
+
+    // Empty scope with partial target filters mixed batch to newest compatible epoch.
+    const emptyScope = { sessionName: 'deck_partial_empty_batch', serverId: 'srv-1' };
+    seedSessionUsageFromEvents(
+      emptyScope,
+      [
+        makeUsageEvent({
+          eventId: 'empty-ep1',
+          sessionId: 'deck_partial_empty_batch',
+          ts: 500,
+          seq: 1,
+          sessionInstanceId: 'sub-A',
+          runtimeEpoch: '1',
+          payload: { inputTokens: 12_000, cacheTokens: 0, contextWindow: 1_000_000 },
+        }),
+        makeUsageEvent({
+          eventId: 'empty-ep2',
+          sessionId: 'deck_partial_empty_batch',
+          ts: 1_000,
+          seq: 5,
+          sessionInstanceId: 'sub-A',
+          runtimeEpoch: '2',
+          payload: { inputTokens: 88_000, cacheTokens: 0, contextWindow: 1_000_000 },
+        }),
+      ],
+      { sessionInstanceId: 'sub-A' },
+    );
+    expect(getSessionUsageSnapshot(emptyScope, { sessionInstanceId: 'sub-A', runtimeEpoch: '2' })?.usage.inputTokens).toBe(88_000);
+
+    // Explicit target switches on ANY declared dimension reset sub-A/epoch2 immediately.
+    const switches: Array<{ sessionInstanceId?: string | null; runtimeEpoch?: string | number | null }> = [
+      { sessionInstanceId: 'sub-B' },
+      { runtimeEpoch: '3' },
+      { sessionInstanceId: 'sub-A', runtimeEpoch: '3' },
+    ];
+    for (let i = 0; i < switches.length; i += 1) {
+      const switchScope = { sessionName: `deck_partial_switch_${i}`, serverId: 'srv-1' };
+      seedLive(switchScope);
+      seedSessionUsageFromEvents(switchScope, [], switches[i]!);
+      expect(getSessionUsageSnapshot(switchScope, { sessionInstanceId: 'sub-A', runtimeEpoch: '2' })).toBeNull();
+    }
+  });
 });

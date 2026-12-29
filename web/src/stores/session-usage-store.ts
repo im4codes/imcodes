@@ -435,22 +435,20 @@ function applyUsageFrame(
 
   const key = buildSessionUsageKey(scope);
   const targetIdentity = normalizeIdentity(sessionTarget);
-  const hasExplicitTarget = hasExplicitIdentity(targetIdentity);
   const incomingIdentity = extractEventIdentity(event, sessionTarget);
   const order = makeOrderCursor(event, source, source === 'live' ? Date.now() : 0);
   const existing = entriesByKey.get(key);
-  let instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
+  const targetConflictsExisting = Boolean(existing && hasInstanceConflict(existing, targetIdentity));
+  const instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
   if (instanceReset && existing) {
-    // Untargeted history replay (e.g. secondary window/card without explicit
-    // sessionInstanceId/runtimeEpoch) must never evict or roll back an existing
-    // explicit instance snapshot.
-    if (source === 'history' && !hasExplicitTarget) {
-      return;
-    }
-    // Untargeted delayed live frames from an older instance must not roll back
-    // a newer explicit instance snapshot.
-    if (source === 'live' && !hasExplicitTarget && order.ts < existing.lastEventTs) {
-      return;
+    if (!targetConflictsExisting) {
+      // Only a dimension explicitly declared by `sessionTarget` can confirm a
+      // target switch. When the conflict comes solely from an event-supplied
+      // dimension (untargeted or partial-identity observer), history replay must
+      // never reset an existing instance and delayed live frames must not roll
+      // it back.
+      if (source === 'history') return;
+      if (source === 'live' && order.ts < existing.lastEventTs) return;
     }
     cancelEntryTimer(existing);
     entriesByKey.delete(key);
@@ -559,9 +557,10 @@ export function seedSessionUsageFromEvents(
   if (!scope.sessionName) return;
   const key = buildSessionUsageKey(scope);
   const incomingIdentity = normalizeIdentity(instanceIdentity);
-  const hasExplicitTarget = hasExplicitIdentity(incomingIdentity);
   const existing = entriesByKey.get(key);
-  const instanceReset = Boolean(hasExplicitTarget && existing && hasInstanceConflict(existing, incomingIdentity));
+  // Only a dimension explicitly declared by `instanceIdentity` can confirm a
+  // target switch; partial or empty identities must preserve existing fields.
+  const instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
   if (instanceReset && existing) {
     cancelEntryTimer(existing);
     entriesByKey.delete(key);
@@ -569,31 +568,30 @@ export function seedSessionUsageFromEvents(
 
   const activeExisting = instanceReset ? undefined : existing;
   let filterIdentity: { sessionInstanceId: string | null; runtimeEpoch: string | null } | null = null;
-  if (hasExplicitTarget) {
-    filterIdentity = incomingIdentity;
-  } else if (activeExisting && hasExplicitIdentity(activeExisting)) {
-    // Untargeted replay must only consider events compatible with the active
-    // explicit instance so stale mixed batches cannot wipe live tokens.
+  if (activeExisting && hasExplicitIdentity(activeExisting)) {
+    // Merge caller's declared dimensions with the active instance so missing
+    // dimensions on a partial/empty target cannot admit stale conflicting rows.
     filterIdentity = {
-      sessionInstanceId: activeExisting.sessionInstanceId,
-      runtimeEpoch: activeExisting.runtimeEpoch,
+      sessionInstanceId: incomingIdentity.sessionInstanceId ?? activeExisting.sessionInstanceId,
+      runtimeEpoch: incomingIdentity.runtimeEpoch ?? activeExisting.runtimeEpoch,
     };
   } else {
-    // No explicit target and no active explicit instance: pick the newest
-    // explicit instance identity in the batch (if any) so older rows in a
-    // mixed history batch cannot seed or overwrite a newer instance.
+    // No active explicit instance: start from caller's declared identity (if any)
+    // and fill missing dimensions from the newest compatible explicit event in
+    // the batch so mixed histories never flicker through or seed older rows.
+    let batchId: { sessionInstanceId: string | null; runtimeEpoch: string | null } | null = null;
     for (let i = events.length - 1; i >= 0; i -= 1) {
       const ev = events[i]!;
       if (ev.type !== 'usage.update') continue;
       const evId = getEventInstanceIdentity(ev);
-      if (hasExplicitIdentity(evId)) {
-        filterIdentity = {
-          sessionInstanceId: evId.sessionInstanceId,
-          runtimeEpoch: evId.runtimeEpoch,
-        };
-        break;
-      }
+      if (!hasExplicitIdentity(evId) || hasInstanceConflict(incomingIdentity, evId)) continue;
+      batchId = {
+        sessionInstanceId: incomingIdentity.sessionInstanceId ?? evId.sessionInstanceId,
+        runtimeEpoch: incomingIdentity.runtimeEpoch ?? evId.runtimeEpoch,
+      };
+      break;
     }
+    filterIdentity = batchId ?? (hasExplicitIdentity(incomingIdentity) ? incomingIdentity : null);
   }
 
   let matchedAny = false;
