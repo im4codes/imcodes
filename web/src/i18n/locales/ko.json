@@ -7682,6 +7682,7 @@
       "prompt_intro": "IM.codes 사용에 대한 개인 선호 설정은 다음과 같습니다:",
       "prompt_identity_rule": "위 1·2번의 역할과 소통 선호도를 session_identity_set(identityScope: \"user\", append: true)로 제 user 정체성에 간결하게 저장해 주세요. 기존 규칙은 유지하고 같은 질문은 다시 하지 마세요.",
       "prompt_demo_heading": "다음 단계:",
+      "prompt_features_followup": "위 초기화(정체성 저장 및 3번 질문 완료 또는 건너뛰기 — 3번에 대화형 질문이 있다면 완료 후)를 마친 뒤, 먼저 공식 내장 매뉴얼 총목차를 확인해 주세요: `imcodes guide list --lang ko` 실행 (또는 내장 `imcodes-guide` 스킬 총목차 읽기. 기억에 의존해 기능을 지어내지 말고 문서 총목차를 엄격히 따를 것). 총목차를 바탕으로 1·2번에서 고른 역할과 소통 스타일에 맞춰 IM.codes의 핵심 기본 기능을 간결하게 나열해 주세요. 이어서 어떤 항목을 먼저 알아보고 싶거나 체험하고 싶은지 물어봐 주세요 (가능하면 총목차 기반 다중 선택 `ask_question`, 불가하면 간결한 일반 텍스트로 질문). 주제를 고르면 `imcodes guide <챕터> --lang ko`로 해당 장을 불러와 정확히 설명해 주세요.",
       "role": {
         "header": "1 · 주요 사용 용도",
         "question": "평소 IM.codes를 주로 어디에 사용하시나요?",
@@ -7754,7 +7755,7 @@
           "identity_only": {
             "label": "데모 없이 정체성만 저장",
             "desc": "1·2번 규칙만 저장하고 다음 메시지를 기다립니다.",
-            "action_prompt": "데모는 필요 없습니다. user 정체성을 저장한 뒤 간단히 확인하고 다음에 어떤 도움을 줄 수 있는지 물어봐 주세요."
+            "action_prompt": "데모는 필요 없습니다. user 정체성을 저장한 뒤 간단히 확인해 주세요."
           }
         }
       }

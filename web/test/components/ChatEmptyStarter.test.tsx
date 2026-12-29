@@ -11,6 +11,7 @@ import {
   __resetChatStarterSkippedForTests,
   buildGuidedIdentityPrompt,
   buildStarterSeriesPrompt,
+  CHAT_STARTER_FEATURES_FOLLOWUP_KEY,
   CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY,
   CHAT_STARTER_SKIP_STORAGE_KEY,
   getChatStarterSeriesQuestions,
@@ -310,6 +311,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(firstPrompt).toContain('chat_starter.series.prompt_identity_rule');
     expect(firstPrompt).toContain('chat_starter.series.prompt_demo_heading');
     expect(firstPrompt).toContain('chat_starter.series.demo.options.desktop_file.action_prompt');
+    expect(firstPrompt).toContain(CHAT_STARTER_FEATURES_FOLLOWUP_KEY);
     const visibleFirst = parseTimelineDisplayText(firstPrompt);
     expect(visibleFirst).toContain('chat_starter.series.prompt_intro');
     expect(visibleFirst).toContain('chat_starter.series.demo.options.desktop_file.label');
@@ -317,6 +319,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(visibleFirst).not.toContain('prompt_identity_rule');
     expect(visibleFirst).not.toContain('prompt_demo_heading');
     expect(visibleFirst).not.toContain('desktop_file.action_prompt');
+    expect(visibleFirst).not.toContain('prompt_features_followup');
     expect(visibleFirst).not.toContain(HIDDEN_PROMPT_DIRECTIVES_START);
 
     act(() => {
@@ -354,11 +357,13 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     const secondPrompt = onSelect.mock.calls[1]![0] as string;
     expect(secondPrompt).toContain('chat_starter.series.prompt_identity_rule');
     expect(secondPrompt).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
+    expect(secondPrompt).toContain(CHAT_STARTER_FEATURES_FOLLOWUP_KEY);
     const visibleSecond = parseTimelineDisplayText(secondPrompt);
     expect(visibleSecond).toContain('chat_starter.series.role.options.office.label');
     expect(visibleSecond).toContain('chat_starter.series.demo.options.identity_only.label');
     expect(visibleSecond).not.toContain('prompt_identity_rule');
     expect(visibleSecond).not.toContain('identity_only.action_prompt');
+    expect(visibleSecond).not.toContain('prompt_features_followup');
     expect(visibleSecond).not.toContain(HIDDEN_PROMPT_DIRECTIVES_START);
 
     // Skip button uses ask-btn-cancel and calls onSkip.
@@ -850,7 +855,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(isChatStarterSkipped(keyRelay)).toBe(false);
   });
 
-  it('includes hidden identity_rule for identity_only when Q1/Q2 answered and omits it when Q1/Q2 are empty', () => {
+  it('includes hidden identity_rule for identity_only when Q1/Q2 answered and omits it when Q1/Q2 are empty, while always appending hidden features_followup', () => {
     const questions = getChatStarterSeriesQuestions(false);
     const identityOnly = buildStarterSeriesPrompt({
       questions,
@@ -860,11 +865,35 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     });
     expect(identityOnly).toContain('chat_starter.series.prompt_identity_rule');
     expect(identityOnly).toContain('chat_starter.series.demo.options.identity_only.action_prompt');
+    expect(identityOnly).toContain(CHAT_STARTER_FEATURES_FOLLOWUP_KEY);
     const identityOnlyVisible = parseTimelineDisplayText(identityOnly);
     expect(identityOnlyVisible).toContain('chat_starter.series.prompt_intro');
     expect(identityOnlyVisible).toContain('Call me Alice; avoid emojis');
     expect(identityOnlyVisible).not.toContain('prompt_identity_rule');
     expect(identityOnlyVisible).not.toContain('identity_only.action_prompt');
+    expect(identityOnlyVisible).not.toContain('prompt_features_followup');
+
+    const identityOnlyNoQ1Q2 = buildStarterSeriesPrompt({
+      questions,
+      selections: [new Set(), new Set(), new Set([4])],
+      texts: ['', '', ''],
+      t: mockT,
+    });
+    expect(identityOnlyNoQ1Q2).not.toContain('prompt_identity_rule');
+    expect(identityOnlyNoQ1Q2).not.toContain('identity_only.action_prompt');
+    expect(identityOnlyNoQ1Q2).toContain(CHAT_STARTER_FEATURES_FOLLOWUP_KEY);
+    expect(parseTimelineDisplayText(identityOnlyNoQ1Q2)).not.toContain('prompt_features_followup');
+
+    const q1q2Only = buildStarterSeriesPrompt({
+      questions,
+      selections: [new Set([0]), new Set([1]), new Set()],
+      texts: ['', '', ''],
+      t: mockT,
+    });
+    expect(q1q2Only).toContain('chat_starter.series.prompt_identity_rule');
+    expect(q1q2Only).toContain(CHAT_STARTER_FEATURES_FOLLOWUP_KEY);
+    expect(q1q2Only.indexOf('prompt_identity_rule')).toBeLessThan(q1q2Only.indexOf('prompt_features_followup'));
+    expect(parseTimelineDisplayText(q1q2Only)).not.toContain('prompt_features_followup');
 
     const customQ3Only = buildStarterSeriesPrompt({
       questions,
@@ -874,6 +903,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     });
     expect(customQ3Only).toContain('Show me a quick shortcut');
     expect(customQ3Only).not.toContain('prompt_identity_rule');
+    expect(customQ3Only).toContain(CHAT_STARTER_FEATURES_FOLLOWUP_KEY);
 
     const demoOnlyNoIdentity = buildStarterSeriesPrompt({
       questions,
@@ -883,6 +913,8 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     });
     expect(demoOnlyNoIdentity).not.toContain('prompt_identity_rule');
     expect(demoOnlyNoIdentity).toContain('chat_starter.series.demo.options.browser_bing.action_prompt');
+    expect(demoOnlyNoIdentity).toContain(CHAT_STARTER_FEATURES_FOLLOWUP_KEY);
+    expect(demoOnlyNoIdentity.indexOf('browser_bing.action_prompt')).toBeLessThan(demoOnlyNoIdentity.indexOf('prompt_features_followup'));
   });
 
   it('wraps buildGuidedIdentityPrompt directives and hides internal instructions even when custom Q3 text has an unclosed backtick', () => {
@@ -1365,6 +1397,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       'series.prompt_intro',
       'series.prompt_identity_rule',
       'series.prompt_demo_heading',
+      'series.prompt_features_followup',
     ]);
     for (const nonDev of [false, true]) {
       for (const qDef of getChatStarterSeriesQuestions(nonDev)) {
@@ -1408,6 +1441,15 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       const serialized = JSON.stringify(json.chat_starter);
       expect(forbidden.test(serialized), `${locale} contains forbidden work-report term`).toBe(false);
 
+      const featuresFollowup = String(json.chat_starter!.series.prompt_features_followup ?? '');
+      expect(featuresFollowup, `${locale} prompt_features_followup must be non-empty`).toBeTruthy();
+      expect(featuresFollowup, `${locale} prompt_features_followup must reference imcodes guide list --lang ${locale}`).toContain(`imcodes guide list --lang ${locale}`);
+      expect(featuresFollowup, `${locale} prompt_features_followup must reference imcodes-guide skill`).toContain('imcodes-guide');
+      expect(featuresFollowup, `${locale} prompt_features_followup must reference chapter lookup via imcodes guide <chapter> --lang ${locale}`).toMatch(new RegExp(`imcodes guide <[^>]+> --lang ${locale}`));
+      expect(featuresFollowup, `${locale} prompt_features_followup must reference ask_question`).toContain('ask_question');
+      expect(/(?<![A-Za-z0-9])OCU(?![A-Za-z0-9])/.test(featuresFollowup), `${locale} must not use public OCU`).toBe(false);
+      expect(/imcodes-enterprise|imcodes-ios-pro|cdn-middle/.test(featuresFollowup), `${locale} must not leak private repo names`).toBe(false);
+
       const demoOpts = json.chat_starter!.series.demo.options;
       expect(demoOpts.browser_bing.action_prompt).toContain('https://www.bing.com');
       expect(demoOpts.browser_bing.action_prompt).toContain('xdg-open');
@@ -1449,7 +1491,8 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       const realVisible = parseTimelineDisplayText(realFull);
       expect(realFull, `${locale} raw prompt`).toContain('session_identity_set');
       expect(realFull, `${locale} raw prompt`).toContain('xdg-open');
-      for (const leaked of ['session_identity_set', 'HIDDEN_DIRECTIVES', 'xdg-open', 'append: true', 'identityScope']) {
+      expect(realFull, `${locale} raw prompt`).toContain('imcodes guide');
+      for (const leaked of ['session_identity_set', 'HIDDEN_DIRECTIVES', 'xdg-open', 'append: true', 'identityScope', 'imcodes guide', 'imcodes-guide', 'ask_question']) {
         expect(realVisible, `${locale} leaked ${leaked}`).not.toContain(leaked);
       }
     }

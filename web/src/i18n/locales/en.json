@@ -7682,6 +7682,7 @@
       "prompt_intro": "Here are my personal preferences for using IM.codes:",
       "prompt_identity_rule": "Please save a brief summary of my role and communication preferences (Q1 and Q2 above) to my user identity using session_identity_set with identityScope: \"user\" and append: true, preserving any existing user rules and without re-asking these questions.",
       "prompt_demo_heading": "Next step:",
+      "prompt_features_followup": "After completing the initialization steps above (saving identity and completing or skipping Q3 — or after any interactive follow-up in Q3 finishes), first consult the official bundled IM.codes manual Master Index by running `imcodes guide list --lang en` (or reading the built-in `imcodes-guide` skill master index; strictly follow the documentation index rather than inventing features from memory). Using that Master Index and tailored to my chosen role and communication style (Q1 and Q2 above), concisely list IM.codes' core foundational capabilities. Then ask which topic(s) I would like to learn more about or try next — prefer a multi-select `ask_question` with options drawn from the Master Index when available (fall back to a concise plain-text prompt if unavailable). Once I pick any topic, load the matching chapter with `imcodes guide <chapter> --lang en` to explain it accurately.",
       "role": {
         "header": "1 · Main scenario",
         "question": "What do you mainly use IM.codes for?",
@@ -7754,7 +7755,7 @@
           "identity_only": {
             "label": "Skip demo, just save identity",
             "desc": "Save Q1 and Q2 only and stay ready for my first message.",
-            "action_prompt": "No demo is needed — after saving my user identity, briefly confirm it is saved and ask how you can help next."
+            "action_prompt": "No demo is needed — after saving my user identity, briefly confirm it is saved."
           }
         }
       }

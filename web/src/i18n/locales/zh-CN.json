@@ -7682,6 +7682,7 @@
       "prompt_intro": "以下是我使用 IM.codes 的个人偏好：",
       "prompt_identity_rule": "请调用 session_identity_set（identityScope: \"user\", append: true）把上面第 1、2 题的个人角色与沟通偏好精炼写入我的 user 身份，保留已有规则，不要重复追问这些问题。",
       "prompt_demo_heading": "接下来：",
+      "prompt_features_followup": "完成上面的初始化后（保存好身份并完成或跳过第 3 题——若第 3 题本身包含互动追问，则等它完成后再接这一步），请先查阅官方内置使用手册的总索引：运行 `imcodes guide list --lang zh-CN`（或读取内置 `imcodes-guide` 技能总索引；严格以文档总索引为准，不要凭记忆编造功能）。依据这份总索引，并结合我在第 1、2 题选定的场景与沟通偏好，简明清晰地列出 IM.codes 的核心基础功能。随后主动问我最想先了解或体验哪几项——若可用，优先调用多选版 `ask_question`（选项直接取自总索引），不可用时改用简洁的普通文本提问。等我选定后，再运行 `imcodes guide <章节> --lang zh-CN` 读取对应章节并给出准确讲解。",
       "role": {
         "header": "1 · 主要使用场景",
         "question": "你平时主要用 IM.codes 做什么？",
@@ -7754,7 +7755,7 @@
           "identity_only": {
             "label": "先不用，只帮我保存身份就好",
             "desc": "只保存第 1、2 题规则，不执行任何演示动作。",
-            "action_prompt": "不需要演示，保存好我的 user 身份后简短确认并问我接下来想做什么即可。"
+            "action_prompt": "不需要演示，保存好我的 user 身份后简短确认即可。"
           }
         }
       }

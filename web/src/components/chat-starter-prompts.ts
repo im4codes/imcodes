@@ -15,6 +15,7 @@ import { readAuthenticatedDaemonNoticeCode } from '../daemon-user-notice-i18n.js
  */
 
 export const CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY = 'chat_starter.cards.identity.prompt' as const;
+export const CHAT_STARTER_FEATURES_FOLLOWUP_KEY = 'chat_starter.series.prompt_features_followup' as const;
 export const CHAT_STARTER_SKIP_STORAGE_KEY = 'imcodes:chat-starter-skipped:v1' as const;
 const MAX_SKIPPED_SCOPE_KEYS = 100;
 
@@ -265,9 +266,9 @@ export function buildStarterSeriesPrompt({
     }
   }
 
-  return hiddenParts.length > 0
-    ? wrapHiddenPromptDirectives(visibleText, hiddenParts.join('\n\n'))
-    : visibleText;
+  hiddenParts.push(t(CHAT_STARTER_FEATURES_FOLLOWUP_KEY));
+
+  return wrapHiddenPromptDirectives(visibleText, hiddenParts.join('\n\n'));
 }
 
 /**

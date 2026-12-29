@@ -7682,6 +7682,7 @@
       "prompt_intro": "Estas son mis preferencias personales al usar IM.codes:",
       "prompt_identity_rule": "Guarda un resumen breve de mi rol y preferencias de comunicación (preguntas 1 y 2) en mi identidad user llamando a session_identity_set con identityScope: \"user\" y append: true, conservando mis reglas actuales y sin volver a hacer estas preguntas.",
       "prompt_demo_heading": "Siguiente paso:",
+      "prompt_features_followup": "Tras completar la inicialización anterior (guardar la identidad y completar u omitir la pregunta 3 — o cuando termine su pregunta interactiva si la tiene), consulta primero el índice maestro del manual oficial integrado ejecutando `imcodes guide list --lang es` (o leyendo el índice de la habilidad integrada `imcodes-guide`; sigue estrictamente el índice sin inventar funciones de memoria). Con base en ese índice y adaptado a mi rol y estilo de comunicación (preguntas 1 y 2), presenta de forma concisa las capacidades base de IM.codes. Después pregúntame qué tema(s) quiero conocer o probar primero — si está disponible, usa `ask_question` de selección múltiple con opciones del índice (si no, texto plano breve). Cuando elija algún tema, carga el capítulo correspondiente con `imcodes guide <capítulo> --lang es` para explicarlo con precisión.",
       "role": {
         "header": "1 · Escenario principal",
         "question": "¿Para qué sueles usar principalmente IM.codes?",
@@ -7754,7 +7755,7 @@
           "identity_only": {
             "label": "Omitir demo, solo guardar identidad",
             "desc": "Guarda solo las preguntas 1 y 2 sin ejecutar demostraciones.",
-            "action_prompt": "No hace falta demostración: tras guardar mi identidad user, confirma brevemente y pregunta en qué puedes ayudar."
+            "action_prompt": "No hace falta demostración: tras guardar mi identidad user, confirma brevemente que quedó guardada."
           }
         }
       }
