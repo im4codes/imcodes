@@ -1555,7 +1555,7 @@ export class KimiSdkProvider implements TransportProvider {
     });
   }
 
-  async refreshAuthAfterLogin(): Promise<void> {
+  async refreshAuthAfterLogin(_options?: { source?: 'login' | 'retry' }): Promise<void> {
     this.modelCacheEpoch += 1;
     this.cachedModels = null;
     this.cachedDefaultModel = null;
@@ -2850,13 +2850,38 @@ export class KimiSdkProvider implements TransportProvider {
     // subsequent prompts still use the original model — still correct, just
     // not the requested one.
     const connection = this.connectionForState(state);
-    if (state.acpSessionId && state.loaded && connection) {
+    const acpSessionId = state.acpSessionId;
+    if (acpSessionId && state.loaded && connection) {
       const setter = connection.unstable_setSessionModel;
       if (typeof setter === 'function') {
         void setter.call(connection, {
-          sessionId: state.acpSessionId,
+          sessionId: acpSessionId,
           modelId: agentId,
         }).catch((err: unknown) => {
+          const normalized = this.normalizeError(err, state);
+          if (
+            this.profile.perSessionTransport === true
+            && !state.incognito
+            && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+          ) {
+            if (
+              this.isDisconnecting
+              || this.sessions.get(state.routeId) !== state
+              || this.connectionForState(state) !== connection
+              || state.acpSessionId !== acpSessionId
+            ) {
+              return;
+            }
+            if (this.isSessionBusy(state.routeId, state)) {
+              state.pendingAuthRecycle = true;
+            } else {
+              state.pendingAuthRecycle = false;
+              void this.recycleIsolatedSessionForAuth(state).catch((recycleErr) => {
+                logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} isolated model auth recycle failed`);
+              });
+            }
+            return;
+          }
           logger.debug({
             provider: this.id,
             agentId,
@@ -4813,6 +4838,14 @@ export class KimiSdkProvider implements TransportProvider {
                 sessionId: state.acpSessionId,
                 modelId: state.model,
               }).then(() => undefined).catch((err: unknown) => {
+                const normalized = this.normalizeError(err, state);
+                if (
+                  this.profile.perSessionTransport === true
+                  && !state.incognito
+                  && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+                ) {
+                  throw normalized;
+                }
                 logger.debug({ provider: this.id, sessionId, ...this.errorLogFields(err, 'err') },
                   'unstable_setSessionModel pre-turn failed (non-fatal)');
               }),

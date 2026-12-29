@@ -469,4 +469,212 @@ describe('CodeBuddy per-session ACP isolation', () => {
     });
     expect(startSpy).not.toHaveBeenCalled();
   });
+
+  it('R2-P0-1: prevents conflicting session env from overriding pinned region and deferred-dispatch vars across both regions and Windows case variants', async () => {
+    const china = new CodeBuddyChinaProvider();
+    const intl = new CodeBuddyInternationalProvider();
+    await china.connect({ binaryPath: '/opt/codebuddy-cn' });
+    await intl.connect({ binaryPath: '/opt/codebuddy-intl' });
+
+    const cnState = {
+      routeId: 'cn-env',
+      cwd: '/tmp',
+      env: {
+        [CODEBUDDY_ENVIRONMENT_VARIABLE]: CODEBUDDY_REGIONS.INTERNATIONAL,
+        [CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]: 'true',
+        KEEP_SESSION_VAR: 'cn-kept',
+      },
+    };
+    const intlState = {
+      routeId: 'intl-env',
+      cwd: '/tmp',
+      env: {
+        [CODEBUDDY_ENVIRONMENT_VARIABLE]: CODEBUDDY_REGIONS.CHINA,
+        [CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]: 'true',
+        KEEP_SESSION_VAR: 'intl-kept',
+      },
+    };
+
+    const cnEnv = (china as unknown as {
+      resolveEffectiveEnv: (state: unknown, opts: { isolated: boolean }) => Record<string, string | undefined>;
+      applyPinnedEnv: (env: Record<string, string | undefined>, platform?: NodeJS.Platform) => Record<string, string | undefined>;
+    }).resolveEffectiveEnv(cnState, { isolated: true });
+    expect(cnEnv[CODEBUDDY_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_REGIONS.CHINA);
+    expect(cnEnv[CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]).toBe('false');
+    expect(cnEnv.KEEP_SESSION_VAR).toBe('cn-kept');
+
+    const intlEnv = (intl as unknown as {
+      resolveEffectiveEnv: (state: unknown, opts: { isolated: boolean }) => Record<string, string | undefined>;
+    }).resolveEffectiveEnv(intlState, { isolated: true });
+    expect(intlEnv[CODEBUDDY_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_REGIONS.INTERNATIONAL);
+    expect(intlEnv[CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]).toBe('false');
+    expect(intlEnv.KEEP_SESSION_VAR).toBe('intl-kept');
+
+    // Windows case-insensitive collision check
+    const winEnv = (china as unknown as {
+      applyPinnedEnv: (env: Record<string, string | undefined>, platform?: NodeJS.Platform) => Record<string, string | undefined>;
+    }).applyPinnedEnv({
+      codebuddy_internet_environment: 'external',
+      codebuddy_code_message_queue_deferred_dispatch: 'true',
+      KEEP_WIN: '1',
+    }, 'win32');
+    expect(winEnv[CODEBUDDY_ENVIRONMENT_VARIABLE]).toBe(CODEBUDDY_REGIONS.CHINA);
+    expect(winEnv[CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]).toBe('false');
+    expect('codebuddy_internet_environment' in winEnv).toBe(false);
+    expect('codebuddy_code_message_queue_deferred_dispatch' in winEnv).toBe(false);
+    expect(winEnv.KEEP_WIN).toBe('1');
+
+    await china.disconnect();
+    await intl.disconnect();
+  });
+
+  it('R2-P0-2: recycles poisoned isolated transport on AUTH_FAILED during pre-send or immediate unstable_setSessionModel, ignores stale callbacks, and preserves non-auth fallback', async () => {
+    // (a) Pre-send AUTH_FAILED aborts prompt delivery, recycles slot 1, preserves resumeId, and respawns cleanly on next turn.
+    const provider = new CodeBuddyChinaProvider();
+    let rejectModelSet = false;
+    const { slots, tornDown, internals } = installFakePerSessionSpawner(provider);
+    await provider.connect({ binaryPath: '/opt/codebuddy-cn' });
+    const sA = await provider.createSession({ sessionKey: 'cb-model-auth', cwd: '/tmp' });
+    await provider.send(sA, 'turn 1');
+    expect(slots).toHaveLength(1);
+    const resumeId = internals.sessions.get(sA)?.acpSessionId;
+    expect(resumeId).toBe('cb-sess-1');
+
+    // Turn 1 already called unstable_setSessionModel once for default model.
+    const initialModelCalls = slots[0]!.connection.unstable_setSessionModel.mock.calls.length;
+    slots[0]!.connection.unstable_setSessionModel.mockImplementation(async () => {
+      if (rejectModelSet) {
+        throw { code: -32000, message: '401 Authentication required' };
+      }
+      return {};
+    });
+
+    // Trigger pre-send AUTH_FAILED: model switch succeeds immediately, then send() hits pre-send 401.
+    provider.setSessionAgentId(sA, 'hy4.1-flash');
+    await vi.waitFor(() => expect(slots[0]!.connection.unstable_setSessionModel).toHaveBeenCalledTimes(initialModelCalls + 1));
+    rejectModelSet = true;
+    await expect(provider.send(sA, 'turn 2 should abort')).rejects.toMatchObject({
+      code: PROVIDER_ERROR_CODES.AUTH_FAILED,
+    });
+    expect(slots[0]!.connection.prompt).toHaveBeenCalledTimes(1); // prompt was NOT delivered on poisoned child!
+    expect(tornDown).toContain(slots[0]);
+    expect(internals.sessions.get(sA)?.acpSessionId).toBe(resumeId);
+
+    // Next turn spawns fresh slot 2 and resumes history cleanly with hy4.1-flash.
+    rejectModelSet = false;
+    await provider.send(sA, 'turn 3 recovered');
+    expect(slots).toHaveLength(2);
+    expect(slots[1]!.connection.loadSession).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: resumeId,
+    }));
+    expect(slots[1]!.connection.unstable_setSessionModel).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: resumeId,
+      modelId: 'hy4.1-flash',
+    }));
+    expect(slots[1]!.connection.prompt).toHaveBeenCalledTimes(1);
+
+    // (b) Non-AUTH_FAILED error stays best-effort and still delivers prompt.
+    slots[1]!.connection.unstable_setSessionModel.mockRejectedValueOnce(new Error('method not found'));
+    await provider.send(sA, 'turn 4 non-auth fallback');
+    expect(slots[1]!.connection.prompt).toHaveBeenCalledTimes(2);
+    expect(tornDown).not.toContain(slots[1]);
+
+    // (c) Immediate AUTH_FAILED while busy marks pendingAuthRecycle without killing mid-turn,
+    //     and recycles cleanly after turn drains.
+    let resolveBusyPrompt!: (v: { stopReason: string }) => void;
+    slots[1]!.connection.prompt.mockImplementationOnce(
+      () => new Promise<{ stopReason: string }>((res) => { resolveBusyPrompt = res; }),
+    );
+    await provider.send(sA, 'turn 5 busy');
+    slots[1]!.connection.unstable_setSessionModel.mockRejectedValueOnce({ code: -32000, message: '401 Authentication required' });
+    provider.setSessionAgentId(sA, 'hy4std');
+    await vi.waitFor(() => expect(internals.sessions.get(sA)?.pendingAuthRecycle).toBe(true));
+    expect(tornDown).not.toContain(slots[1]);
+    resolveBusyPrompt({ stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(tornDown).toContain(slots[1]));
+
+    // (d) Immediate AUTH_FAILED while idle disposes slot 3 immediately and preserves resumeId.
+    await provider.send(sA, 'turn 6 on slot 3');
+    expect(slots).toHaveLength(3);
+    slots[2]!.connection.unstable_setSessionModel.mockRejectedValueOnce({ code: -32000, message: '401 Authentication required' });
+    provider.setSessionAgentId(sA, 'hy4.1-flash');
+    await vi.waitFor(() => expect(tornDown).toContain(slots[2]));
+    expect(internals.sessions.get(sA)?.acpSessionId).toBe(resumeId);
+
+    // (e) Late stale AUTH_FAILED callback from old connection (slot 4) after recycle to slot 5 MUST NOT kill slot 5.
+    await provider.send(sA, 'turn 7 on slot 4');
+    expect(slots).toHaveLength(4);
+    let rejectStaleSlot4!: (err: unknown) => void;
+    slots[3]!.connection.unstable_setSessionModel.mockImplementationOnce(
+      () => new Promise<void>((_res, rej) => { rejectStaleSlot4 = rej; }),
+    );
+    provider.setSessionAgentId(sA, 'hy4std');
+    await vi.waitFor(() => expect(rejectStaleSlot4).toBeTypeOf('function'));
+    await provider.refreshAuthAfterLogin({ source: 'login' });
+    await vi.waitFor(() => expect(tornDown).toContain(slots[3]));
+    await provider.send(sA, 'turn 8 on slot 5');
+    expect(slots).toHaveLength(5);
+    rejectStaleSlot4({ code: -32000, message: '401 Authentication required' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(tornDown).not.toContain(slots[4]);
+    expect(slots[4]!.child.killed).toBe(false);
+
+    await provider.disconnect();
+  });
+
+  it('R2-P0-3: refreshAuthAfterLogin({ source: "retry" }) leaves idle and busy sibling sessions and model cache untouched, while source: "login" still recycles', async () => {
+    const provider = new CodeBuddyChinaProvider();
+    let releaseBusyC!: (v: { stopReason: string }) => void;
+    const { slots, tornDown, internals } = installFakePerSessionSpawner(provider, {
+      onPrompt: async (slot) => {
+        if (slot.id === 1 && failSlot1) {
+          throw { code: -32000, message: '401 Authentication required' };
+        }
+        if (slot.id === 3) {
+          return await new Promise<{ stopReason: string }>((res) => { releaseBusyC = res; });
+        }
+        return { stopReason: 'end_turn' };
+      },
+    });
+    let failSlot1 = false;
+
+    await provider.connect({ binaryPath: '/opt/codebuddy-cn' });
+    const sA = await provider.createSession({ sessionKey: 'cb-retry-a', cwd: '/tmp' });
+    const sB = await provider.createSession({ sessionKey: 'cb-idle-b', cwd: '/tmp' });
+    const sC = await provider.createSession({ sessionKey: 'cb-busy-c', cwd: '/tmp' });
+
+    await provider.send(sA, 'ok A');
+    await provider.send(sB, 'ok B');
+    await provider.send(sC, 'busy C');
+    expect(slots).toHaveLength(3);
+    expect(provider.getCachedModels()?.models.length).toBeGreaterThan(0);
+
+    // Session A hits AUTH_FAILED -> ONLY slot 1 (A) recycled.
+    failSlot1 = true;
+    await provider.send(sA, '401 A');
+    await vi.waitFor(() => expect(tornDown).toEqual([slots[0]]));
+
+    // Runtime retry calls refreshAuthAfterLogin({ source: 'retry' }):
+    // B (idle) and C (busy) MUST remain untouched and model cache MUST stay intact.
+    await provider.refreshAuthAfterLogin({ source: 'retry' });
+    expect(tornDown).toEqual([slots[0]]);
+    expect(internals.sessions.get(sB)?.loaded).toBe(true);
+    expect(internals.sessions.get(sB)?.pendingAuthRecycle).toBeFalsy();
+    expect(internals.sessions.get(sC)?.pendingAuthRecycle).toBeFalsy();
+    expect(slots[1]!.child.killed).toBe(false);
+    expect(slots[2]!.child.killed).toBe(false);
+    expect(provider.getCachedModels()?.models.length).toBeGreaterThan(0);
+
+    // Confirmed login STILL clears model cache, recycles idle B, and marks busy C for deferred recycle.
+    await provider.refreshAuthAfterLogin({ source: 'login' });
+    expect(provider.getCachedModels()).toBeNull();
+    expect(tornDown).toContain(slots[1]);
+    expect(internals.sessions.get(sB)?.loaded).toBe(false);
+    expect(internals.sessions.get(sC)?.pendingAuthRecycle).toBe(true);
+    expect(tornDown).not.toContain(slots[2]);
+
+    releaseBusyC({ stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(tornDown).toContain(slots[2]));
+    await provider.disconnect();
+  });
 });

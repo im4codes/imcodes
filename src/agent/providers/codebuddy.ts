@@ -707,6 +707,46 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
     this.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
   }
 
+  private applyPinnedEnv(
+    env: Record<string, string | undefined>,
+    platform: NodeJS.Platform = process.platform,
+  ): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = { ...env };
+    if (platform === 'win32') {
+      const regionKeyUpper = CODEBUDDY_ENVIRONMENT_VARIABLE.toUpperCase();
+      const queueKeyUpper = CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE.toUpperCase();
+      for (const key of Object.keys(out)) {
+        const upper = key.toUpperCase();
+        if (upper === regionKeyUpper || upper === queueKeyUpper) {
+          delete out[key];
+        }
+      }
+    }
+    out[CODEBUDDY_ENVIRONMENT_VARIABLE] = this.region;
+    // ACP submits an active-turn append as a second prompt. CodeBuddy's
+    // deferred rich-queue mode accepts that prompt but does not drain it
+    // through the ACP tool-continuation path. Its standard queue keeps the
+    // documented "next" behavior and drains at the next model boundary.
+    out[CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE] = 'false';
+    return out;
+  }
+
+  protected override resolveEffectiveEnv(
+    ...args: Parameters<KimiSdkProvider['resolveEffectiveEnv']>
+  ): Record<string, string | undefined> {
+    return this.applyPinnedEnv(super.resolveEffectiveEnv(...args));
+  }
+
+  override async refreshAuthAfterLogin(options?: { source?: 'login' | 'retry' }): Promise<void> {
+    if (options?.source === 'retry') {
+      // CodeBuddy uses isolated per-session ACP processes and already recycles
+      // the failing session's own child on AUTH_FAILED. A retry from one session
+      // must never clear the shared model cache or recycle/defer healthy siblings.
+      return;
+    }
+    return super.refreshAuthAfterLogin(options);
+  }
+
   override async connect(config: ProviderConfig): Promise<void> {
     const env = config.env && typeof config.env === 'object'
       ? config.env as Record<string, string>
@@ -717,15 +757,7 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
       await super.connect({
         ...config,
         binaryPath: resolveCodeBuddyBinaryPath(this.region, config, effectiveDeps),
-        env: {
-          ...env,
-          [CODEBUDDY_ENVIRONMENT_VARIABLE]: this.region,
-          // ACP submits an active-turn append as a second prompt. CodeBuddy's
-          // deferred rich-queue mode accepts that prompt but does not drain it
-          // through the ACP tool-continuation path. Its standard queue keeps the
-          // documented "next" behavior and drains at the next model boundary.
-          [CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]: 'false',
-        },
+        env: this.applyPinnedEnv(env, effectiveDeps?.platform),
       });
     } catch (error) {
       if (
