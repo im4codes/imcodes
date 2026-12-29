@@ -1088,12 +1088,14 @@ impl EdgeLocalPanelCallbacks {
                         .is_some_and(|lp| lp.remote_control_locked)
             })
         });
+        let bridge_for_commit = Arc::clone(&self.bridge);
         self.proximity_unlock = Some(Arc::new(
             crate::local_proximity_unlock::LocalProximityUnlockService::new(
                 self.state_dir.clone(),
                 computer_use,
             )
-            .with_remote_control_probe(probe),
+            .with_remote_control_probe(probe)
+            .with_remote_desktop_bridge(bridge_for_commit),
         ));
         self
     }

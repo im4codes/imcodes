@@ -1531,8 +1531,24 @@ pub mod win32 {
         inspect_handle_acl(handle, None, true)
     }
 
+    /// Verifies every ancestor directory of `file_path` is a real directory with zero reparse
+    /// points, and checks that `file_path` itself (if present) is not a reparse point.
+    /// Unlike `assert_no_reparse_points_from_root_win(file_path, ...)`, this accepts regular
+    /// files at the leaf while still rejecting junctions/symlinks on both parents and leaf.
+    pub(crate) fn verify_file_no_reparse_win(
+        file_path: &Path,
+        require_parent_exists: bool,
+    ) -> Result<(), &'static str> {
+        let parent = file_path.parent().ok_or("forbidden_path")?;
+        assert_no_reparse_points_from_root_win(parent, require_parent_exists)?;
+        if path_has_reparse_point_win(file_path)? {
+            return Err("forbidden_path");
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_and_verify_protected_file_win(path: &Path) -> Result<fs::File, &'static str> {
-        assert_no_reparse_points_from_root_win(path, true)?;
+        verify_file_no_reparse_win(path, true)?;
         let (file, info) = open_handle_nofollow(
             path,
             GENERIC_READ | READ_CONTROL,
@@ -1555,7 +1571,7 @@ pub mod win32 {
     }
 
     pub(crate) fn create_protected_temp_file_win(path: &Path) -> Result<fs::File, &'static str> {
-        assert_no_reparse_points_from_root_win(path, false)?;
+        verify_file_no_reparse_win(path, true)?;
         let sddl_w = to_wide_str(build_windows_privileged_only_file_sddl())?;
         let mut sd_ptr: LPVOID = ptr::null_mut();
         if unsafe {

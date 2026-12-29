@@ -218,6 +218,7 @@ pub struct LocalProximityUnlockService {
     refresh_in_flight: Arc<AtomicBool>,
     last_refresh_at: Arc<std::sync::Mutex<Option<Instant>>>,
     remote_control_probe: Option<RemoteControlActiveProbe>,
+    remote_desktop_bridge: Option<Arc<dyn crate::extension::RemoteDesktopBridge>>,
     #[cfg(test)]
     support_override: Option<bool>,
 }
@@ -237,6 +238,7 @@ impl LocalProximityUnlockService {
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             last_refresh_at: Arc::new(std::sync::Mutex::new(None)),
             remote_control_probe: None,
+            remote_desktop_bridge: None,
             #[cfg(test)]
             support_override: None,
         }
@@ -244,6 +246,14 @@ impl LocalProximityUnlockService {
 
     pub fn with_remote_control_probe(mut self, probe: RemoteControlActiveProbe) -> Self {
         self.remote_control_probe = Some(probe);
+        self
+    }
+
+    pub fn with_remote_desktop_bridge(
+        mut self,
+        bridge: Arc<dyn crate::extension::RemoteDesktopBridge>,
+    ) -> Self {
+        self.remote_desktop_bridge = Some(bridge);
         self
     }
 
@@ -460,25 +470,77 @@ impl LocalProximityUnlockService {
             Err(err) => return Err(sanitize_proximity_unlock_error(&err).to_string()),
         }
 
-        // Synchronous final guards right after the last awaitable check.
-        if self.generation.load(Ordering::Acquire) != expected_gen {
-            return Err("authority_revoked".to_string());
-        }
-        let _ = read_config(&self.state_dir)?;
+        // Final commit: execute generation check, config integrity check, single-use grant
+        // consumption, token generation, atomic persist, and revocation notification
+        // synchronously inside RemoteDesktopBridge's idle admission fence so no remote-control
+        // session can start between the final probe and config commit.
+        let state_dir = self.state_dir.clone();
+        let grant_owned = authorization_grant.map(str::to_string);
+        let gen_arc = Arc::clone(&self.generation);
+        let rev_tx = self.revocation_tx.clone();
+        let minted_token = Arc::new(std::sync::Mutex::new(None::<String>));
+        let minted_token_out = Arc::clone(&minted_token);
 
-        // Consume the single-use grant right before persisting the new token hash.
-        verify_and_consume_enable_grant(&self.state_dir, authorization_grant)?;
-
-        let token = generate_bearer_token()?;
-        let token_hash_sha256 = hex::encode(sha256_bytes(&token));
-        let cfg = PersistedProximityUnlockConfig {
-            version: LOCAL_PROXIMITY_UNLOCK_CONFIG_VERSION,
-            enabled: true,
-            token_hash_sha256,
-            updated_at_ms: now_unix_ms(),
+        let commit_action = move || -> Result<(), crate::extension::TryRunIdleError> {
+            let map_err = crate::extension::TryRunIdleError::ActionFailed;
+            if gen_arc.load(Ordering::Acquire) != expected_gen {
+                return Err(map_err("authority_revoked".to_string()));
+            }
+            read_config(&state_dir).map_err(map_err)?;
+            verify_and_consume_enable_grant(&state_dir, grant_owned.as_deref()).map_err(map_err)?;
+            let token = generate_bearer_token().map_err(map_err)?;
+            let token_hash_sha256 = hex::encode(sha256_bytes(&token));
+            let cfg = PersistedProximityUnlockConfig {
+                version: LOCAL_PROXIMITY_UNLOCK_CONFIG_VERSION,
+                enabled: true,
+                token_hash_sha256,
+                updated_at_ms: now_unix_ms(),
+            };
+            write_config_atomic(&state_dir, &cfg).map_err(map_err)?;
+            let next = gen_arc.fetch_add(1, Ordering::AcqRel) + 1;
+            let _ = rev_tx.send(next);
+            if let Ok(mut slot) = minted_token_out.lock() {
+                *slot = Some(token);
+            }
+            Ok(())
         };
-        write_config_atomic(&self.state_dir, &cfg)?;
-        self.notify_revocation();
+
+        if let Some(ref bridge) = self.remote_desktop_bridge {
+            match bridge.try_run_when_idle_sync(Box::new(commit_action)).await {
+                Ok(()) => {}
+                Err(crate::extension::TryRunIdleError::ActiveSession) => {
+                    return Err("remote_control_locked".to_string());
+                }
+                Err(crate::extension::TryRunIdleError::Cancelled) => {
+                    return Err("authority_revoked".to_string());
+                }
+                Err(crate::extension::TryRunIdleError::ActionFailed(msg)) => {
+                    return Err(msg);
+                }
+            }
+        } else {
+            if self.is_remote_control_active().await {
+                return Err("remote_control_locked".to_string());
+            }
+            match commit_action() {
+                Ok(()) => {}
+                Err(crate::extension::TryRunIdleError::ActiveSession) => {
+                    return Err("remote_control_locked".to_string());
+                }
+                Err(crate::extension::TryRunIdleError::Cancelled) => {
+                    return Err("authority_revoked".to_string());
+                }
+                Err(crate::extension::TryRunIdleError::ActionFailed(msg)) => {
+                    return Err(msg);
+                }
+            }
+        }
+
+        let token = minted_token
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take())
+            .ok_or_else(|| "unlock_failed".to_string())?;
         Ok(LocalProximityUnlockEnableResult {
             enabled: true,
             token: Some(token),
@@ -657,11 +719,13 @@ fn protected_storage_dir(state_dir: &Path) -> PathBuf {
     }
 }
 
-fn config_path(state_dir: &Path) -> PathBuf {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn config_path(state_dir: &Path) -> PathBuf {
     protected_storage_dir(state_dir).join(LOCAL_PROXIMITY_UNLOCK_FILE)
 }
 
-fn grant_path(state_dir: &Path) -> PathBuf {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn grant_path(state_dir: &Path) -> PathBuf {
     protected_storage_dir(state_dir).join(LOCAL_PROXIMITY_UNLOCK_GRANT_FILE)
 }
 
@@ -778,7 +842,7 @@ fn ensure_protected_storage_dir(state_dir: &Path) -> Result<PathBuf, String> {
 fn check_file_not_symlink(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
     #[cfg(target_os = "windows")]
     {
-        crate::windows_file_transfer::win32::assert_no_reparse_points_from_root_win(path, false)
+        crate::windows_file_transfer::win32::verify_file_no_reparse_win(path, false)
             .map_err(|_| "proximity_config_untrusted".to_string())?;
     }
     match std::fs::symlink_metadata(path) {
