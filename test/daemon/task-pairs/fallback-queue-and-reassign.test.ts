@@ -3,6 +3,7 @@ import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession, getSession, listSessions } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
 import { setTaskPairDeliveryDepsForTests } from '../../../src/daemon/task-pairs/delivery.js';
+import { taskPairService } from '../../../src/daemon/task-pairs/service.js';
 import { TaskPairAutomation, TASK_PAIR_QUEUE_OPERATION_TIMEOUT_ENV } from '../../../src/daemon/task-pairs/scheduler.js';
 import {
   isBrainIdenticalSession,
@@ -1047,5 +1048,172 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
     releaseStop();
     expect(await stopPromise).toBe(true);
     expect(actualAutoProvision.isSessionBeingDiscarded(idleSub.name)).toBe(false);
+  });
+
+  it('blocks backup provisionSupervisionTarget reuse, explicit REASSIGN/DISPATCH bindings, and post-prepareWorkspace queue dispatch while a session is being discarded', async () => {
+    const actualAutoProvision = await vi.importActual<typeof import('../../../src/daemon/supervision-auto-provision.js')>(
+      '../../../src/daemon/supervision-auto-provision.js',
+    );
+    const brain = makeSession({
+      name: BRAIN,
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      providerId: 'anthropic',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    const idleSub = makeSession({
+      name: `deck_sub_${PROJECT}_discard_race`,
+      role: 'worker',
+      parentSession: brain.name,
+      agentType: 'claude-code-sdk',
+      providerId: 'anthropic',
+      runtimeType: 'transport',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    const otherSub = makeSession({
+      name: `deck_sub_${PROJECT}_other_exec`,
+      role: 'worker',
+      parentSession: brain.name,
+      agentType: 'claude-code-sdk',
+      providerId: 'anthropic',
+      runtimeType: 'transport',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    createdSessions.push(brain.name, idleSub.name, otherSub.name);
+    upsertSession(brain);
+    upsertSession(idleSub);
+    upsertSession(otherSub);
+
+    let releaseStop!: () => void;
+    const stopPromise = actualAutoProvision.discardCreatedSessionIfUnassigned(idleSub.name, {
+      getSession: (name) => getSession(name),
+      stopSubSession: () => new Promise<void>((resolve) => { releaseStop = resolve; }),
+    });
+    await vi.waitFor(() => expect(actualAutoProvision.isSessionBeingDiscarded(idleSub.name)).toBe(true));
+
+    // 1) Real provisionSupervisionTarget (transport) MUST NOT reuse idleSub while teardown is active.
+    const cfg = makePoolConfig({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-sonnet-4-6',
+      role: 'both',
+    });
+    let launchedNew = false;
+    const provResult = await actualAutoProvision.provisionSupervisionTarget({
+      parentSessionName: brain.name,
+      pool: 'primary',
+      provenance: 'manual_explicit',
+      requestedExecutionConfig: cfg,
+      excludeSessionNames: [otherSub.name],
+      idempotencyKey: 'backup-must-skip-discarding',
+      taskPairOnDemand: true,
+    }, {
+      now: () => now,
+      listSessions: () => [brain, getSession(idleSub.name)!, otherSub],
+      getSession: (name) => (name === idleSub.name ? getSession(idleSub.name) : [brain, otherSub].find((s) => s.name === name)),
+      startSubSession: async () => {
+        launchedNew = true;
+        throw new Error('stop_after_confirming_no_reuse');
+      },
+      stopSubSession: async () => true,
+      hasActiveSupervisionLease: () => false,
+      countActiveSupervisionAssignments: () => 0,
+      readyTimeoutMs: 500,
+      cooldownMs: 0,
+      idleReapMs: 60_000,
+    });
+    expect(launchedNew).toBe(true);
+    expect(provResult.ok).toBe(false);
+
+    // 2) taskPairService.applyMarker refuses NEW DISPATCH and REASSIGN bindings to the discarding session.
+    const rejectedDispatch = taskPairService.applyMarker({
+      project: PROJECT,
+      writer: brain.name,
+      marker: { verb: 'DISPATCH', knownVerb: 'DISPATCH', taskId: 'tsk_reject_discard_d', attrs: { executor: idleSub.name, auditor: otherSub.name } },
+      source: 'queue',
+      now,
+      eventId: 'evt-reject-discard-d',
+    });
+    expect(rejectedDispatch.unusual).toBe(true);
+    expect(getTaskPairStore().getPair(PROJECT, 'tsk_reject_discard_d')).toBeUndefined();
+
+    putTaskPairFixture(getTaskPairStore(), PROJECT, {
+      taskId: 'tsk_reject_discard_r',
+      brain: brain.name,
+      executor: otherSub.name,
+      status: 'in_audit',
+      flags: [],
+      flagSides: {},
+      round: 1,
+      blocking: ['P0'],
+      previousAuditors: [],
+      capCounts: {},
+      capRound: 1,
+      workspaceKind: 'none',
+      createdAt: now,
+      updatedAt: now,
+    } satisfies TaskPairState);
+    const rejectedReassign = taskPairService.applyMarker({
+      project: PROJECT,
+      writer: brain.name,
+      marker: { verb: 'REASSIGN', knownVerb: 'REASSIGN', taskId: 'tsk_reject_discard_r', attrs: { auditor: idleSub.name } },
+      source: 'heartbeat',
+      now,
+      eventId: 'evt-reject-discard-r',
+    });
+    expect(rejectedReassign.unusual).toBe(true);
+    expect(getTaskPairStore().getPair(PROJECT, 'tsk_reject_discard_r')!.state.auditor).toBeUndefined();
+
+    releaseStop();
+    await stopPromise;
+    expect(actualAutoProvision.isSessionBeingDiscarded(idleSub.name)).toBe(false);
+
+    // 3) Queue admission aborts dispatch if the selected candidate enters discard DURING async prepareWorkspace.
+    putTaskPairFixture(getTaskPairStore(), PROJECT, {
+      taskId: 'tsk_queue_discard_mid_prep',
+      brain: brain.name,
+      status: 'queued',
+      flags: [],
+      flagSides: {},
+      round: 0,
+      blocking: ['P0'],
+      previousAuditors: [],
+      capCounts: {},
+      capRound: 0,
+      brief: '- [ ][ ] 1. Test mid-prepare discard race',
+      createdAt: now,
+      updatedAt: now,
+    } satisfies TaskPairState);
+    let releaseMidStop!: () => void;
+    let midStopPromise: Promise<boolean> | undefined;
+    const prepSpy = vi.spyOn(taskPairService, 'prepareWorkspace').mockImplementationOnce(async () => {
+      midStopPromise = actualAutoProvision.discardCreatedSessionIfUnassigned(idleSub.name, {
+        getSession: (name) => getSession(name),
+        stopSubSession: () => new Promise<void>((resolve) => { releaseMidStop = resolve; }),
+      });
+      await vi.waitFor(() => expect(actualAutoProvision.isSessionBeingDiscarded(idleSub.name)).toBe(true));
+      return { ok: true, workspace: { status: 'active', kind: 'dir', path: `/tmp/${PROJECT}` } } as never;
+    });
+    const reconcileSpy = vi.spyOn(taskPairService, 'reconcileUncommittedWorkspace').mockImplementation(() => undefined);
+    const pickOrder = [otherSub.name, idleSub.name];
+    const automation = new TaskPairAutomation({
+      now: () => now,
+      isBusy: () => false,
+      isRateLimited: () => false,
+      isCapacityLimited: () => false,
+      send: async () => undefined,
+      pickCandidate: () => pickOrder.shift(),
+    });
+    await automation.runQueue(PROJECT, brain.name);
+    expect(prepSpy).toHaveBeenCalledTimes(1);
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+    const queuedAfter = getTaskPairStore().getPair(PROJECT, 'tsk_queue_discard_mid_prep')!.state;
+    expect(queuedAfter.status).toBe('queued');
+    expect(queuedAfter.executor).toBeUndefined();
+    expect(queuedAfter.auditor).toBeUndefined();
+    releaseMidStop!();
+    await midStopPromise;
   });
 });

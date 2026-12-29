@@ -65,6 +65,7 @@ import { resolveDependencyBase } from './dependency-base.js';
 import { queuedWorktreeNeedsBaseReverify, taskPairProjectRoot } from './workspace.js';
 import { taskPairDecisionRevision, isTaskPairMissingExplanation, taskPairMissingExplanationKey } from './decision-context.js';
 import { isPairsEngineProject, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency } from './engine.js';
+import { isSessionBeingDiscarded } from '../supervision-auto-provision.js';
 import { taskPairSessionLabel } from '../../../shared/task-pair-display.js';
 import { buildCreationCandidateConfigs } from './session-creation.js';
 import { runIntegrationDriftPass } from './integration-drift.js';
@@ -2795,6 +2796,15 @@ export class TaskPairAutomation implements TaskPairScheduler {
           taskPairService.reconcileUncommittedWorkspace(project, pair.taskId, prepared, this.#now());
           continue;
         }
+      }
+      if (isSessionBeingDiscarded(executor) || (auditor !== TASK_PAIR_NO_AUDITOR && isSessionBeingDiscarded(auditor))) {
+        if (needsAsyncWorkspace) {
+          taskPairService.reconcileUncommittedWorkspace(project, pair.taskId, prepared, this.#now());
+        }
+        const detail = 'waiting for replacement session (selected candidate is being discarded)';
+        this.#flagQuiet(project, pair.taskId, 'waiting_for_capacity', detail);
+        this.#logQueueSkip(project, pair, detail);
+        continue;
       }
       const result = taskPairService.applyMarker({
         project,

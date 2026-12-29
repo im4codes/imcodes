@@ -264,7 +264,8 @@ function readyChildren(
   );
   return matchingChildren(sessions, parent, config, identityPrompt)
     .filter((session) => (
-      sessionIsReady(session, availability.get(session.name)?.availability)
+      !isSessionBeingDiscarded(session.name)
+      && sessionIsReady(session, availability.get(session.name)?.availability)
       && (!canReuseChild || canReuseChild(session))
     ))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -541,6 +542,7 @@ async function provisionConfig(
     const identity = attemptIdentity(request, config);
     const existing = deps.getSession(identity.sessionName);
     if (existing && (isSubSessionPinned(existing)
+      || isSessionBeingDiscarded(existing.name)
       || !configMatchesSession(config, existing, request.identityPrompt)
       || existing.parentSession !== parent.name || existing.role === 'brain'
       || request.excludeSessionNames?.includes(existing.name))) {
@@ -883,7 +885,7 @@ export async function createPairSubSession(
   // session (a session this call did not create or that was pinned meanwhile is left alone) and reports it.
   const finishLive = async (ready: SessionRecord, created: boolean, expectedInstanceId?: string): Promise<PairSubSessionResult> => {
     const preAnnounce = deps.getSession(sessionName) ?? undefined;
-    if (preAnnounce && isSubSessionPinned(preAnnounce)) {
+    if (preAnnounce && (isSubSessionPinned(preAnnounce) || isSessionBeingDiscarded(sessionName))) {
       return { ok: false, reason: 'identity_collision', detail: sessionName };
     }
     const notLive = pairSessionNotLiveReason(preAnnounce, deps.hasRuntime, deps.hasRuntime);
@@ -893,7 +895,7 @@ export async function createPairSubSession(
     }
     const outcome = await deps.announce(sessionName, subId);
     const postAnnounce = deps.getSession(sessionName) ?? undefined;
-    if (postAnnounce && isSubSessionPinned(postAnnounce)) {
+    if (postAnnounce && (isSubSessionPinned(postAnnounce) || isSessionBeingDiscarded(sessionName))) {
       return { ok: false, reason: 'identity_collision', detail: sessionName };
     }
     if (outcome === 'failed') {
@@ -909,6 +911,7 @@ export async function createPairSubSession(
   if (existing) {
     // A retry of the same create: never adopt, stop, or discard a pinned session.
     if (isSubSessionPinned(existing)
+      || isSessionBeingDiscarded(existing.name)
       || existing.parentSession !== parent.name || existing.role === 'brain'
       || existing.pairCreatedMetadata?.pairTaskId !== request.metadata.pairTaskId) {
       return { ok: false, reason: 'identity_collision', detail: sessionName };

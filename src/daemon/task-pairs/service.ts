@@ -17,6 +17,7 @@ import { COLLAB_LIMITS } from '../../../shared/cross-server-collab.js';
 import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { extractFullTaskPairLiveSummary, toGlobalTaskFleetSnapshotPair } from './fleet-snapshot.js';
 import { refreshPairIdentityForParticipants } from './pair-identity-refresh.js';
+import { isSessionBeingDiscarded } from '../supervision-auto-provision.js';
 import { taskPairBriefRevision } from '../supervision-console-pair-projection.js';
 import { projectPairScheduling, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
 import { isReservedTrustedDelegationAttrKey } from '../../../shared/enterprise-delegation.js';
@@ -1106,6 +1107,26 @@ export class TaskPairService {
       const existingOpen = existing && !isTerminalTaskPairStatus(existing.state.status)
         ? existing.state
         : undefined;
+      const discardingTarget = slotEntries.find(([slotName, session]) => {
+        if (!session || session === TASK_PAIR_NO_AUDITOR) return false;
+        if (!isSessionBeingDiscarded(session)) return false;
+        return existingOpen?.[slotName] !== session;
+      })?.[1];
+      if (discardingTarget) {
+        const rejected: TaskPairTransition = {
+          effect: 'recorded',
+          unusual: true,
+          intents: [{
+            kind: 'policy_notice',
+            to: input.writer,
+            taskId: taskId ?? input.marker.taskId,
+            text: `cannot assign '${discardingTarget}': sub-session is currently being discarded after timeout/cancel; choose another sub-session`,
+          }],
+        };
+        this.#emitEvent(input, taskId ?? input.marker.taskId, taskPairRoleOf(existing?.state, input.writer), rejected, existing?.state);
+        this.#track(this.#executeIntents(input.project, existing?.state, rejected.intents));
+        return rejected;
+      }
       const pinnedTarget = slotEntries.find(([slotName, session]) => {
         if (!session || session === TASK_PAIR_NO_AUDITOR) return false;
         const record = getSession(session);
