@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDatabase } from '../src/db/client.js';
+import { getGlobalTaskSummaryForServerTask, upsertGlobalTaskSummary } from '../src/db/global-task-summaries.js';
 import {
   batchMarkWorkReportsRead,
   createOrUpsertWorkReport,
@@ -19,6 +20,15 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
 const MIGRATION_167_PATH = resolve(__dirname, '../src/db/migrations/167_work_reports.sql');
 const MIGRATION_169_PATH = resolve(__dirname, '../src/db/migrations/169_cleanup_cron_noise_work_reports.sql');
+const MIGRATION_173_PATH = resolve(__dirname, '../src/db/migrations/173_cleanup_task_pair_noise_work_reports.sql');
+const GLOBAL_TASK_SUMMARY_MIGRATIONS = [
+  '111_global_task_pair_summaries.sql',
+  '113_global_task_pair_summary_times.sql',
+  '114_global_task_pair_summary_models.sql',
+  '118_global_task_pair_summary_last_audit.sql',
+  '127_global_task_pair_summary_scheduling.sql',
+  '151_global_task_pair_checklist_items.sql',
+].map((name) => resolve(__dirname, `../src/db/migrations/${name}`));
 
 const pgBinDir = [
   '/usr/lib/postgresql/18/bin',
@@ -104,6 +114,10 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
         psqlExec('test_work_reports', ['-f', MIGRATION_167_PATH]);
         psqlExec('test_work_reports', ['-f', MIGRATION_169_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_173_PATH]);
+        for (const migPath of GLOBAL_TASK_SUMMARY_MIGRATIONS) {
+          psqlExec('test_work_reports', ['-f', migPath]);
+        }
 
         // Verify subject index exists and is valid, and migration 167 recovers cleanly if invalidated
         const validBefore = psqlExec('test_work_reports', ['-c', `
@@ -491,6 +505,21 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         expect(purityList.counts.needsDecision).toBe(2);
         const purityFiltered = await listWorkReports(db, { userId: 'user-purity', needsDecisionOnly: true });
         expect(purityFiltered.items.map((r) => r.id).sort()).toEqual(['wr_p_blocked', 'wr_p_decision']);
+        // Archiving one blocked report removes it from both needsDecision count and filter.
+        await updateWorkReport(db, {
+          userId: 'user-purity',
+          id: 'wr_p_blocked',
+          patch: { reviewStatus: 'archived' },
+        });
+        const purityAfterArchive = await listWorkReports(db, { userId: 'user-purity', needsDecisionOnly: true });
+        expect(purityAfterArchive.counts.needsDecision).toBe(1);
+        expect(purityAfterArchive.items.map((r) => r.id)).toEqual(['wr_p_decision']);
+        // Restore so subsequent purityDigest assertions stay identical.
+        await updateWorkReport(db, {
+          userId: 'user-purity',
+          id: 'wr_p_blocked',
+          patch: { reviewStatus: 'read' },
+        });
         // Legacy raw deck_* / encoded slug rows hydrate to readable labels without raw deck_ prefix
         const byId = new Map(purityList.items.map((r) => [r.id, r]));
         expect(byId.get('wr_p_success_note')?.sessionLabel).toBe('对接总控');
@@ -549,6 +578,98 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           'wr_keep_webhook',
           'wr_keep_x_prefix',
         ]);
+
+        // Migration 173 deletes only historical literal `task_pair:` task_pair rows,
+        // is idempotent, and preserves mcp (including decision_request & work_plan),
+        // cron business, webhook, digest, underscore-wildcard traps, and NULL dedup_key rows.
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-mig173');
+          INSERT INTO servers (id, user_id, name) VALUES ('srv-mig173', 'user-mig173', 'Mig173Box');
+          INSERT INTO work_reports (
+            id, user_id, source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json, dedup_key,
+            reported_at, created_at, updated_at
+          ) VALUES
+            ('wr173_tp_done', 'user-mig173', 'task_pair', 'task_result', 'success', 'Pair Done', '', '{}', '[]', '[]', 'task_pair:srv-mig173:tsk_1:done', ${now}, ${now}, ${now}),
+            ('wr173_tp_attention', 'user-mig173', 'task_pair', 'decision_request', 'blocked', '[Attention] Pair Brain Wait', '', '{}', '[]', '[]', 'task_pair:srv-mig173:tsk_1:attention:r2', ${now}, ${now}, ${now}),
+            ('wr173_keep_tp_dash_prefix', 'user-mig173', 'task_pair', 'task_result', 'success', 'Dash Prefix', '', '{}', '[]', '[]', 'task-pair:manual', ${now}, ${now}, ${now}),
+            ('wr173_keep_tp_x_prefix', 'user-mig173', 'task_pair', 'task_result', 'success', 'X Prefix', '', '{}', '[]', '[]', 'taskXpair:foo', ${now}, ${now}, ${now}),
+            ('wr173_keep_tp_null', 'user-mig173', 'task_pair', 'task_result', 'success', 'Null Dedup', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr173_keep_mcp_decision', 'user-mig173', 'mcp', 'decision_request', 'blocked', 'Owner Decision', '', '{}', '[]', '[]', 'task_pair:not-task-pair-source', ${now}, ${now}, ${now}),
+            ('wr173_keep_mcp_plan', 'user-mig173', 'mcp', 'task_result', 'success', 'Work Plan Done', '', '{}', '[]', '[]', 'work_plan:wp_1:done', ${now}, ${now}, ${now}),
+            ('wr173_keep_cron_biz', 'user-mig173', 'cron_job', 'cron_report', 'success', 'Business Digest Cron', '', '{}', '[]', '[]', 'custom:biz-1', ${now}, ${now}, ${now}),
+            ('wr173_keep_webhook', 'user-mig173', 'webhook', 'incident_alert', 'failed', 'Webhook Alert', '', '{}', '[]', '[]', NULL, ${now}, ${now}, ${now}),
+            ('wr173_keep_digest', 'user-mig173', 'digest', 'digest', 'success', 'Daily Digest', '', '{}', '[]', '[]', 'digest:daily:2', ${now}, ${now}, ${now});
+        `]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_173_PATH]);
+        psqlExec('test_work_reports', ['-f', MIGRATION_173_PATH]);
+        const kept173Ids = psqlExec('test_work_reports', ['-c', `
+          SELECT id FROM work_reports WHERE user_id = 'user-mig173' ORDER BY id;
+        `]).trim().split('\n').filter(Boolean);
+        expect(kept173Ids).toEqual([
+          'wr173_keep_cron_biz',
+          'wr173_keep_digest',
+          'wr173_keep_mcp_decision',
+          'wr173_keep_mcp_plan',
+          'wr173_keep_tp_dash_prefix',
+          'wr173_keep_tp_null',
+          'wr173_keep_tp_x_prefix',
+          'wr173_keep_webhook',
+        ]);
+        const mig173List = await listWorkReports(db, { userId: 'user-mig173' });
+        expect(mig173List.counts.needsDecision).toBe(1);
+
+        // Archiving a decision_request or blocked report excludes it from BOTH
+        // `counts.needsDecision` and `needsDecisionOnly` filter (no zombie pending badge).
+        await updateWorkReport(db, {
+          userId: 'user-mig173',
+          id: 'wr173_keep_mcp_decision',
+          patch: { reviewStatus: 'archived' },
+        });
+        const mig173AfterArchive = await listWorkReports(db, { userId: 'user-mig173' });
+        expect(mig173AfterArchive.counts.needsDecision).toBe(0);
+        const mig173FilteredAfterArchive = await listWorkReports(db, { userId: 'user-mig173', needsDecisionOnly: true });
+        expect(mig173FilteredAfterArchive.total).toBe(0);
+        expect(mig173FilteredAfterArchive.counts.needsDecision).toBe(0);
+
+        // Real Global Task Mode persistence keeps working while emitting 0 work_reports rows
+        psqlExec('test_work_reports', ['-c', `
+          ALTER TABLE servers
+            ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'online',
+            ADD COLUMN IF NOT EXISTS node_role TEXT,
+            ADD COLUMN IF NOT EXISTS revoked_at BIGINT;
+          INSERT INTO users (id) VALUES ('user-gt-noingest');
+          INSERT INTO servers (id, user_id, name, status) VALUES ('srv-gt-noingest', 'user-gt-noingest', 'GlobalTaskBox', 'online');
+        `]);
+        for (const transition of [
+          { status: 'working', round: 1, needsAttention: false, isTerminal: false },
+          { status: 'awaiting_brain_decision', round: 1, needsAttention: true, isTerminal: false },
+          { status: 'blocked', round: 2, needsAttention: true, isTerminal: false },
+          { status: 'done', round: 2, needsAttention: false, isTerminal: true, endedAt: now + 5000 },
+        ]) {
+          await upsertGlobalTaskSummary(db, {
+            serverId: 'srv-gt-noingest',
+            taskId: 'tsk_noingest_1',
+            projectName: 'prod-app',
+            brainSession: 'deck_prod_app_brain',
+            brainLabel: 'Prod Brain',
+            title: 'Ship v2 billing',
+            status: transition.status,
+            flags: transition.needsAttention ? ['needs_input'] : [],
+            round: transition.round,
+            checklist: { total: 2, implemented: 2, audited: 2 },
+            isTerminal: transition.isTerminal,
+            needsAttention: transition.needsAttention,
+            endedAt: transition.endedAt,
+            updatedAt: now + transition.round * 1000,
+          });
+        }
+        const persistedTask = await getGlobalTaskSummaryForServerTask(db, 'srv-gt-noingest', 'tsk_noingest_1');
+        expect(persistedTask?.status).toBe('done');
+        expect(persistedTask?.isTerminal).toBe(true);
+        const gtWorkReports = await listWorkReports(db, { userId: 'user-gt-noingest' });
+        expect(gtWorkReports.total).toBe(0);
+        expect(gtWorkReports.counts.needsDecision).toBe(0);
 
         // Digest grouping preserves distinct session_label values when project_name is empty
         psqlExec('test_work_reports', ['-c', `
