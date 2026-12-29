@@ -114,6 +114,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 
 import { ClaudeCodeSdkProvider } from '../../src/agent/providers/claude-code-sdk.js';
 import { AgySdkProvider } from '../../src/agent/providers/agy-sdk.js';
+import { EXEC_HELPER_FORWARDED_OPTIONS } from '../../shared/exec-helper-protocol.js';
 
 type SpawnReq = {
   command: string;
@@ -346,14 +347,17 @@ describe('ClaudeCodeSdkProvider and AgySdkProvider Windows .cmd/.bat spawn safet
     await provider.createSession({ sessionKey: 'agy-win-cmd', cwd: dir });
     await provider.send('agy-win-cmd', 'hello');
 
+    const allowedExecHelperKeys = new Set<string>(EXEC_HELPER_FORWARDED_OPTIONS);
     expect(mocks.execFileOffMainCalls.length).toBeGreaterThanOrEqual(2);
     for (const call of mocks.execFileOffMainCalls) {
       expect(call.command).toBe(comspec);
       expect(call.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
-      expect(call.options).toMatchObject({
-        shell: false,
-        windowsVerbatimArguments: true,
-      });
+      expect(call.options.shell).not.toBe(true);
+      expect('shell' in call.options).toBe(false);
+      expect(call.options.windowsVerbatimArguments).toBe(true);
+      for (const [k, v] of Object.entries(call.options)) {
+        if (v !== undefined) expect(allowedExecHelperKeys.has(k), `option ${k} not forwardable by exec helper`).toBe(true);
+      }
     }
     expect(mocks.spawnCalls).toHaveLength(1);
     expect(mocks.spawnCalls[0]!.command).toBe(comspec);
@@ -363,5 +367,26 @@ describe('ClaudeCodeSdkProvider and AgySdkProvider Windows .cmd/.bat spawn safet
       windowsVerbatimArguments: true,
       detached: false,
     });
+  });
+
+  it('keeps AgySdkProvider POSIX connect() and listModels() execFileOffMain options strictly inside EXEC_HELPER_FORWARDED_OPTIONS', async () => {
+    setMockPlatform('linux');
+    const provider = new AgySdkProvider();
+    await provider.connect({ binaryPath: '/usr/local/bin/agy' });
+    await provider.listModels(true);
+
+    const allowedExecHelperKeys = new Set<string>(EXEC_HELPER_FORWARDED_OPTIONS);
+    expect(mocks.execFileOffMainCalls).toHaveLength(2);
+    expect(mocks.execFileOffMainCalls[0]!.command).toBe('/usr/local/bin/agy');
+    expect(mocks.execFileOffMainCalls[0]!.args).toEqual(['--help']);
+    expect(mocks.execFileOffMainCalls[1]!.command).toBe('/usr/local/bin/agy');
+    expect(mocks.execFileOffMainCalls[1]!.args).toEqual(['models']);
+    for (const call of mocks.execFileOffMainCalls) {
+      expect('shell' in call.options).toBe(false);
+      expect(call.options.windowsVerbatimArguments).toBeUndefined();
+      for (const [k, v] of Object.entries(call.options)) {
+        if (v !== undefined) expect(allowedExecHelperKeys.has(k), `option ${k} bypasses exec helper`).toBe(true);
+      }
+    }
   });
 });

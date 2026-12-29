@@ -282,7 +282,6 @@ export class AgySdkProvider implements TransportProvider {
       await execFileAsync(prepared.command, prepared.args, {
         timeout: 15_000,
         env,
-        shell: false,
         ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
     } catch (err) {
@@ -607,7 +606,6 @@ export class AgySdkProvider implements TransportProvider {
         timeout: MODEL_PROBE_TIMEOUT_MS,
         env,
         maxBuffer: 1024 * 1024,
-        shell: false,
         ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
       const models = parseAgyModelList(stdout);
