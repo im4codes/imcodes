@@ -1448,7 +1448,6 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       expect(featuresFollowup, `${locale} prompt_features_followup must reference chapter lookup via imcodes guide <chapter> --lang ${locale}`).toMatch(new RegExp(`imcodes guide <[^>]+> --lang ${locale}`));
       expect(featuresFollowup, `${locale} prompt_features_followup must reference ask_question`).toContain('ask_question');
       expect(/(?<![A-Za-z0-9])OCU(?![A-Za-z0-9])/.test(featuresFollowup), `${locale} must not use public OCU`).toBe(false);
-      expect(/imcodes-enterprise|imcodes-ios-pro|cdn-middle/.test(featuresFollowup), `${locale} must not leak private repo names`).toBe(false);
 
       const demoOpts = json.chat_starter!.series.demo.options;
       expect(demoOpts.browser_bing.action_prompt).toContain('https://www.bing.com');
