@@ -352,6 +352,9 @@ jobs:
         uses: ./.github/actions/setup-rust-toolchain
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: Build universal imcodes-local-automation binary
         run: |
           set -euo pipefail
@@ -629,6 +632,11 @@ jobs:
           echo "bundled_artifacts_sha256=$EDGE_BUNDLED_SHA256" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain (Windows x64)
         uses: ./.github/actions/setup-rust-toolchain
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
       - name: Build Windows imcodes-local-automation.exe
         shell: bash
         run: |

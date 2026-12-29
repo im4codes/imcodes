@@ -314,6 +314,8 @@ describe('CI Rust toolchain caching and network retry action', () => {
     const expectedLocations = new Map<string, string[]>([
       ['build-edge-node.yml:test-edge', ['${{ matrix.rust_targets }}']],
       ['build-edge-node.yml:build-edge', ['${{ matrix.rust_target }}']],
+      ['build-pc-app.yml:build-macos', ['aarch64-apple-darwin,x86_64-apple-darwin']],
+      ['build-pc-app.yml:build-windows', ['x86_64-pc-windows-msvc']],
       ['ci.yml:edge-node-tests', ['x86_64-unknown-linux-musl']],
       ['ci.yml:controlled-node-edge-executables', ['${{ matrix.rust_target }}']],
     ]);

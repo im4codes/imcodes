@@ -452,6 +452,7 @@ describe('PC App local-automation packaging & Bluetooth permission contracts', (
 
     expect(macSection).toContain('./.github/actions/setup-rust-toolchain');
     expect(macSection).toContain('targets: aarch64-apple-darwin,x86_64-apple-darwin');
+    expect(macSection).toContain('Swatinem/rust-cache@v2');
     expect(macSection).toContain('cargo build --release -p imcodes-local-automation --target aarch64-apple-darwin');
     expect(macSection).toContain('cargo build --release -p imcodes-local-automation --target x86_64-apple-darwin');
     expect(macSection).toContain('lipo -create');
@@ -460,6 +461,8 @@ describe('PC App local-automation packaging & Bluetooth permission contracts', (
     expect(macSection).toContain('--require-local-automation');
 
     expect(winSection).toContain('./.github/actions/setup-rust-toolchain');
+    expect(winSection).toContain('targets: x86_64-pc-windows-msvc');
+    expect(winSection).toContain('Swatinem/rust-cache@v2');
     expect(winSection).toContain('cargo build --release -p imcodes-local-automation');
     expect(winSection).toContain('--local-automation-bin target/release/imcodes-local-automation.exe');
     expect(winSection).toContain('--require-local-automation');
