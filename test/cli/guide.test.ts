@@ -36,22 +36,36 @@ describe('imcodes guide CLI', () => {
     expect(resolveGuideLocale(undefined, { LANG: 'fr_FR.UTF-8' })).toBe('en');
   });
 
-  it('lists compact 12-chapter TOC for bare invocation, list, and --json', async () => {
+  it('lists complete 12-chapter master TOC with all subsections (no truncation) for bare invocation, list, and --json', async () => {
     const bare = await runGuideCli([], { guideDir, env: { LANG: 'zh_CN.UTF-8' } });
     expect(bare.exitCode).toBe(0);
     expect(bare.stdout).toContain('第 1 章');
     expect(bare.stdout).toContain('第 12 章');
+    expect(bare.stdout).toContain('6.8');
+    expect(bare.stdout).toContain('6.9');
+    expect(bare.stdout).toContain('9.5');
+    expect(bare.stdout).not.toMatch(/\(\+\d+\)/);
     expect(bare.stdout).toContain('imcodes guide <1-12> --lang zh-CN');
 
     const jsonRes = await runGuideCli(['list', '--lang', 'en', '--json'], { guideDir });
     expect(jsonRes.exitCode).toBe(0);
     const payload = JSON.parse(jsonRes.stdout) as {
       locale: string;
-      chapters: Array<{ number: number; slug: string }>;
+      chapters: Array<{ number: number; slug: string; headings: string[] }>;
     };
     expect(payload.locale).toBe('en');
     expect(payload.chapters).toHaveLength(12);
     expect(payload.chapters[5]?.slug).toBe('ch06');
+
+    // Every subsection heading from index.json must appear in plain-text list output.
+    const enList = await runGuideCli(['list', '--lang', 'en'], { guideDir });
+    expect(enList.exitCode).toBe(0);
+    expect(enList.stdout).not.toMatch(/\(\+\d+\)/);
+    for (const ch of payload.chapters) {
+      for (const heading of ch.headings) {
+        expect(enList.stdout, `missing heading in ch${ch.number}: ${heading}`).toContain(heading);
+      }
+    }
   });
 
   it('looks up individual chapters by number, slug, section id, and unambiguous keyword', async () => {

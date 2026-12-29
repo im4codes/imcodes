@@ -350,7 +350,11 @@ describe('ensureDefaultBuiltinSkills', () => {
     expect(guideParsed.metadata.name).toBe(BUILTIN_SKILL_NAMES.IMCODES_GUIDE);
     expect(guideParsed.metadata.description?.length).toBeGreaterThan(20);
     expect(guideRaw.trim().split('\n').length).toBeLessThanOrEqual(40);
-    expect(guideRaw).toContain('imcodes guide list');
+    expect(guideRaw).toContain('imcodes guide list --lang <locale>');
+    expect(guideRaw).toContain('master TOC');
+    expect(guideRaw).toContain('post-onboarding');
+    expect(guideRaw).toContain('never invent features from memory');
+    expect(guideRaw).toContain('1–2 relevant chapters');
     expect(guideRaw).toContain('imcodes guide <1..12>');
     expect(guideRaw).toContain('imcodes guide search');
 

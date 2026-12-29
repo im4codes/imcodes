@@ -409,9 +409,7 @@ export async function runGuideCli(
     for (const ch of data.chapters) {
       lines.push(`${String(ch.number).padStart(2, ' ')}. ${ch.title}`);
       if (ch.headings.length > 0) {
-        const preview = ch.headings.slice(0, 4).join(' | ');
-        const suffix = ch.headings.length > 4 ? ` (+${ch.headings.length - 4})` : '';
-        lines.push(`    ${preview}${suffix}`);
+        lines.push(`    ${ch.headings.join(' | ')}`);
       }
     }
     lines.push('');

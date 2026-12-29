@@ -178,11 +178,11 @@ ${BUILTIN_SKILL_VERSION_KEY}: "1"
 ---
 # IM.codes Offline User Guide
 
-Use this skill ONLY when the user asks how to use, install, configure, or troubleshoot IM.codes. Fetch only the 1–2 relevant chapters in the user's language—never dump the entire manual verbatim.
+Use this skill when introducing IM.codes core capabilities (including post-onboarding overviews) or answering how to use, install, configure, or troubleshoot IM.codes. Run \`imcodes guide list --lang <locale>\` first as the authoritative 12-chapter master TOC to locate topics—never invent features from memory—then read only the 1–2 relevant chapters in the user's language and never dump the entire manual verbatim.
 
 ## Commands (Offline, Zero Network)
 
-- \`imcodes guide list --lang <locale>\` — compact 12-chapter TOC (\`zh-CN\`, \`en\`, \`zh-TW\`, \`ja\`, \`ko\`, \`es\`, \`ru\`)
+- \`imcodes guide list --lang <locale>\` — authoritative 12-chapter master TOC with all subsections (\`zh-CN\`, \`en\`, \`zh-TW\`, \`ja\`, \`ko\`, \`es\`, \`ru\`)
 - \`imcodes guide <1..12> --lang <locale>\` — read one chapter (accepts \`6\`, \`ch06\`, \`ch6-sec\`, or title keyword)
 - \`imcodes guide search "<keyword>" --lang <locale>\` — keyword search with snippets and follow-up commands
 
