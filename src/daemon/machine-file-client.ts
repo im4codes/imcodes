@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { openAsBlob } from 'node:fs';
+import { constants as fsConstants, openAsBlob } from 'node:fs';
 import { link, lstat, open, realpath, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
@@ -244,6 +244,17 @@ export async function resolveReadableRegularFile(sourcePath: string): Promise<{
   const canonical = await realpath(requested).catch(() => null);
   if (!canonical || !isFilePreviewPathAllowed(canonical)) {
     throw new MachineControlPlaneError('malformed', 'source path is forbidden');
+  }
+  // Probe actual read permission (and reject late symlink swaps) before any
+  // control-plane RPC or target lookup can fire on an unreadable file.
+  let probe: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    const flags = (fsConstants.O_RDONLY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+    probe = await open(canonical, flags);
+  } catch {
+    throw new MachineControlPlaneError('malformed', 'source file is unreadable');
+  } finally {
+    await probe?.close().catch(() => {});
   }
   return {
     path: canonical,

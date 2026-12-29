@@ -15,6 +15,7 @@ import { sanitizeUploadFilename } from '../../shared/upload-filename.js';
 import {
   enqueueCollabAsyncAttachmentRelay,
   formatDeferredAttachmentPlaceholder,
+  formatRejectedAttachmentPlaceholder,
 } from './collab-attachment-async-relay.js';
 import {
   applyNonOverlappingReplacements,
@@ -81,6 +82,8 @@ export interface RelayMessageAttachmentsInput {
   deliverAsyncFollowUp?: (message: string, targetServerId: string) => Promise<void>;
   /** Optional shared concurrency gate across multiple target servers for one message. */
   withTransferSlot?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Optional external barrier resolved once all foreground sync phases finish (prevents multi-server starvation). */
+  startAsyncAfter?: Promise<void>;
   /**
    * Validates that a candidate path is a readable local regular file within policy boundaries.
    * Defaults to `resolveReadableRegularFile` from `machine-file-client.ts`.
@@ -657,12 +660,18 @@ export async function relayMessageAttachmentsToServer(
   }> = [];
 
   let cumulativeSyncBytes = 0;
+  const placeholderByCandidateIndex = new Map<number, string>();
+  const prependedLines: string[] = [];
   for (let i = 0; i < acceptedCandidates.length; i += 1) {
     const candidate = acceptedCandidates[i]!;
     if (input.deliverAsyncFollowUp) {
       if (candidate.size > asyncMaxFileBytes) {
-        if (candidate.fromTaggedBody || candidate.fromExplicitFiles) {
-          failed.push({ sourcePath: candidate.displayPath, reason: 'file_too_large' });
+        const displayName = basename(candidate.canonicalPath) || basename(candidate.displayPath);
+        failed.push({ sourcePath: candidate.displayPath, reason: 'file_too_large' });
+        const placeholder = formatRejectedAttachmentPlaceholder(displayName, candidate.size, 'file_too_large');
+        placeholderByCandidateIndex.set(i, placeholder);
+        if (candidate.fromExplicitFiles && !candidate.fromTaggedBody && !candidate.fromImplicitBody) {
+          prependedLines.push(placeholder);
         }
         continue;
       }
@@ -680,8 +689,13 @@ export async function relayMessageAttachmentsToServer(
   }
 
   const deferred: CollabDeferredAttachment[] = [];
-  const placeholderByCandidateIndex = new Map<number, string>();
-  const prependedLines: string[] = [];
+  let releaseSyncBatch!: () => void;
+  const syncBatchDone = new Promise<void>((resolve) => {
+    releaseSyncBatch = resolve;
+  });
+  const asyncStartBarrier = input.startAsyncAfter
+    ? Promise.all([syncBatchDone, input.startAsyncAfter]).then(() => undefined)
+    : syncBatchDone;
 
   if (input.deliverAsyncFollowUp && deferredEntries.length > 0) {
     const deliverFollowUpFn = input.deliverAsyncFollowUp;
@@ -695,18 +709,24 @@ export async function relayMessageAttachmentsToServer(
         size: candidate.size,
         displayName,
         maxInflightJobs: asyncMaxInflightJobs,
-        runTransfer: () => withParenSafeTransferPath(
-          candidate.canonicalPath,
-          useFilesystemAlias,
-          (transferPath) => {
-            const invoke = () => input.sendFile(transferPath, resolvedTargetServerId);
-            return input.withTransferSlot ? input.withTransferSlot(invoke) : invoke();
-          },
-        ),
+        startAfter: asyncStartBarrier,
+        runTransfer: () => {
+          const invokeWithAlias = () => withParenSafeTransferPath(
+            candidate.canonicalPath,
+            useFilesystemAlias,
+            (transferPath) => input.sendFile(transferPath, resolvedTargetServerId),
+          );
+          return input.withTransferSlot ? input.withTransferSlot(invokeWithAlias) : invokeWithAlias();
+        },
         deliverFollowUp: (msg) => deliverFollowUpFn(msg, resolvedTargetServerId),
       });
       if (!enqueueRes.accepted) {
         failed.push({ sourcePath: candidate.displayPath, reason: enqueueRes.reason });
+        const placeholder = formatRejectedAttachmentPlaceholder(displayName, candidate.size, 'async_queue_full');
+        placeholderByCandidateIndex.set(candidateIdx, placeholder);
+        if (candidate.fromExplicitFiles && !candidate.fromTaggedBody && !candidate.fromImplicitBody) {
+          prependedLines.push(placeholder);
+        }
         continue;
       }
       const placeholder = formatDeferredAttachmentPlaceholder(displayName, candidate.size);
@@ -725,60 +745,66 @@ export async function relayMessageAttachmentsToServer(
   }
 
   const sendOutcomes = new Array<{ relayed?: CollabRelayedAttachment; failed?: CollabFailedAttachment }>(syncEntries.length);
-  if (syncEntries.length > 0) {
-    let nextIndex = 0;
-    const workerCount = Math.min(maxConcurrency, syncEntries.length);
-    const workers = Array.from({ length: workerCount }, async () => {
-      for (;;) {
-        const idx = nextIndex++;
-        if (idx >= syncEntries.length) return;
-        const { candidate } = syncEntries[idx]!;
-        try {
-          const invokeSend = (transferPath: string) => input.sendFile(transferPath, resolvedTargetServerId);
-          const res = await withParenSafeTransferPath(
-            candidate.canonicalPath,
-            useFilesystemAlias,
-            (transferPath) => (input.withTransferSlot ? input.withTransferSlot(() => invokeSend(transferPath)) : invokeSend(transferPath)),
-          );
-          const remotePath = res?.remotePath?.trim();
-          if (!remotePath) {
+  try {
+    if (syncEntries.length > 0) {
+      let nextIndex = 0;
+      const workerCount = Math.min(maxConcurrency, syncEntries.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          const idx = nextIndex++;
+          if (idx >= syncEntries.length) return;
+          const { candidate } = syncEntries[idx]!;
+          try {
+            const invokeWithAlias = () => withParenSafeTransferPath(
+              candidate.canonicalPath,
+              useFilesystemAlias,
+              (transferPath) => input.sendFile(transferPath, resolvedTargetServerId),
+            );
+            const res = await (input.withTransferSlot ? input.withTransferSlot(invokeWithAlias) : invokeWithAlias());
+            const remotePath = res?.remotePath?.trim();
+            if (!remotePath) {
+              sendOutcomes[idx] = {
+                failed: {
+                  sourcePath: candidate.displayPath,
+                  reason: 'missing_remote_path',
+                },
+              };
+              continue;
+            }
+            if (UNREPRESENTABLE_TAG_CHARS_RE.test(remotePath)) {
+              sendOutcomes[idx] = {
+                failed: {
+                  sourcePath: candidate.displayPath,
+                  reason: 'remote_path_unrepresentable',
+                },
+              };
+              continue;
+            }
+            sendOutcomes[idx] = {
+              relayed: {
+                sourcePath: candidate.displayPath,
+                remotePath,
+                attachmentId: res.attachmentId,
+                transport: res.transport,
+                size: res.size,
+              },
+            };
+          } catch (err) {
             sendOutcomes[idx] = {
               failed: {
                 sourcePath: candidate.displayPath,
-                reason: 'missing_remote_path',
+                reason: sanitizeFailureReason(err),
               },
             };
-            continue;
           }
-          if (UNREPRESENTABLE_TAG_CHARS_RE.test(remotePath)) {
-            sendOutcomes[idx] = {
-              failed: {
-                sourcePath: candidate.displayPath,
-                reason: 'remote_path_unrepresentable',
-              },
-            };
-            continue;
-          }
-          sendOutcomes[idx] = {
-            relayed: {
-              sourcePath: candidate.displayPath,
-              remotePath,
-              attachmentId: res.attachmentId,
-              transport: res.transport,
-              size: res.size,
-            },
-          };
-        } catch (err) {
-          sendOutcomes[idx] = {
-            failed: {
-              sourcePath: candidate.displayPath,
-              reason: sanitizeFailureReason(err),
-            },
-          };
         }
-      }
-    });
-    await Promise.all(workers);
+      });
+      await Promise.all(workers);
+    }
+  } finally {
+    // Release deferred async jobs only after foreground sync transfers finish
+    // so large async files can never starve small inline files.
+    releaseSyncBatch();
   }
 
   const relayed: CollabRelayedAttachment[] = [];
@@ -867,6 +893,8 @@ export interface RelayCollabSendAttachmentsOptions {
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   allowedFileCheck?: AllowedAttachmentFileCheck;
   withTransferSlot?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Optional external barrier resolved once all foreground sync phases finish. */
+  startAsyncAfter?: Promise<void>;
   /** Optional callback to deliver follow-up messages for deferred large files. */
   deliverAsyncFollowUp?: (message: string, targetServerId: string) => Promise<void>;
   /** Defaults to `false`: cross-machine message attachment relays must never use Server HTTP byte relay. */
@@ -912,6 +940,7 @@ export async function relayCollabSendAttachments(
     targetServerId: options.targetServerId?.trim() || null,
     allowedFileCheck: options.allowedFileCheck,
     withTransferSlot: options.withTransferSlot,
+    startAsyncAfter: options.startAsyncAfter,
     deliverAsyncFollowUp: options.deliverAsyncFollowUp,
     syncInlineMaxBytes: options.syncInlineMaxBytes,
     syncInlineTotalMaxBytes: options.syncInlineTotalMaxBytes,

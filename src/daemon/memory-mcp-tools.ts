@@ -8608,8 +8608,20 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
           let deferredAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['deferred'] = [];
           const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
-          let resolveMainSend: (info: { ok: boolean; correlationId?: string; messageId?: string }) => void = () => {};
-          const mainSendDone = new Promise<{ ok: boolean; correlationId?: string; messageId?: string }>((resolve) => {
+          let resolveMainSend: (info: {
+            ok: boolean;
+            correlationId?: string;
+            messageId?: string;
+            toServerId?: string;
+            toSession?: string;
+          }) => void = () => {};
+          const mainSendDone = new Promise<{
+            ok: boolean;
+            correlationId?: string;
+            messageId?: string;
+            toServerId?: string;
+            toSession?: string;
+          }>((resolve) => {
             resolveMainSend = resolve;
           });
           if (hasPotentialLocalAttachmentRefs(message, files)) {
@@ -8635,11 +8647,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               deliverAsyncFollowUp: async (followUpMessage, resolvedTargetServerId) => {
                 const main = await mainSendDone;
                 if (!main.ok) return;
+                const finalTargetServerId = main.toServerId ?? resolvedTargetServerId;
+                const finalTargetSession = main.toSession ?? targetSession;
                 await sendFn({
                   targetServer,
-                  targetServerId: resolvedTargetServerId,
+                  targetServerId: finalTargetServerId,
                   message: followUpMessage,
-                  ...(targetSession ? { targetSession } : {}),
+                  ...(finalTargetSession ? { targetSession: finalTargetSession } : {}),
                   ...(project ? { project } : {}),
                   ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
                   ...(resolveCallerProjectHint() ? { fromProject: resolveCallerProjectHint() } : {}),
@@ -8700,7 +8714,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             if (res.toServerId?.trim()) {
               knownServerIdsByName.set(nameKey, res.toServerId.trim());
             }
-            resolveMainSend({ ok: true, correlationId: res.correlationId, messageId: res.messageId });
+            resolveMainSend({
+              ok: true,
+              correlationId: res.correlationId,
+              messageId: res.messageId,
+              toServerId: res.toServerId?.trim() || undefined,
+              toSession: res.toSession?.trim() || undefined,
+            });
             return {
               status: 'ok',
               deliveryStatus: res.status,
@@ -9034,47 +9054,57 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               if (remoteServerIds.size > 0) {
                 const nextBodyByServer: Record<string, string> = {};
                 const sharedLimiter = createConcurrencyLimiter(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
-                const perServer = await Promise.all(
-                  [...remoteServerIds].map(async (remoteServerId) => {
-                    const membersOnServer = all
-                      ? (snapshotTargets ?? []).filter((t) => t.serverId === remoteServerId)
-                      : (targetSessionKey ? [{ serverId: remoteServerId, sessionKey: targetSessionKey }] : []);
-                    const relayRes = await relayCollabSendAttachments({
-                      targetServer: remoteServerId,
-                      targetServerId: remoteServerId,
-                      message,
-                      files,
-                      allowHttpRelay: false,
-                      withTransferSlot: sharedLimiter,
-                      loadCredential: loadCred,
-                      sendFileToMachine: deps.quickCollabDeps?.daemonDeps?.sendFileToMachine ?? deps.collabDeps?.sendFileToMachine,
-                      fetchImpl: daemonDeps.fetchImpl,
-                      ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
-                      loadSharedMachineAuthority: daemonDeps.loadSharedMachineAuthority,
-                      refreshSharedMachineAuthority: daemonDeps.refreshSharedMachineAuthority,
-                      allowedFileCheck: daemonDeps.allowedFileCheck,
-                      deliverAsyncFollowUp: async (followUpMessage) => {
-                        const main = await mainSendDone;
-                        if (!main.ok) return;
-                        const effectiveThreadId = main.threadId ?? threadId;
-                        for (const member of membersOnServer) {
-                          await sendFn(
-                            {
-                              hostSessionKey,
-                              targetServerId: remoteServerId,
-                              targetSessionKey: member.sessionKey,
-                              message: followUpMessage,
-                              wakeHostOnReply: false,
-                              ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
-                            },
-                            daemonDeps,
-                          );
-                        }
-                      },
-                    });
-                    return { remoteServerId, relayRes };
-                  }),
-                );
+                let releaseAllSyncPhases: () => void = () => {};
+                const allSyncPhasesDone = new Promise<void>((resolve) => {
+                  releaseAllSyncPhases = resolve;
+                });
+                let perServer;
+                try {
+                  perServer = await Promise.all(
+                    [...remoteServerIds].map(async (remoteServerId) => {
+                      const membersOnServer = all
+                        ? (snapshotTargets ?? []).filter((t) => t.serverId === remoteServerId)
+                        : (targetSessionKey ? [{ serverId: remoteServerId, sessionKey: targetSessionKey }] : []);
+                      const relayRes = await relayCollabSendAttachments({
+                        targetServer: remoteServerId,
+                        targetServerId: remoteServerId,
+                        message,
+                        files,
+                        allowHttpRelay: false,
+                        withTransferSlot: sharedLimiter,
+                        startAsyncAfter: allSyncPhasesDone,
+                        loadCredential: loadCred,
+                        sendFileToMachine: deps.quickCollabDeps?.daemonDeps?.sendFileToMachine ?? deps.collabDeps?.sendFileToMachine,
+                        fetchImpl: daemonDeps.fetchImpl,
+                        ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
+                        loadSharedMachineAuthority: daemonDeps.loadSharedMachineAuthority,
+                        refreshSharedMachineAuthority: daemonDeps.refreshSharedMachineAuthority,
+                        allowedFileCheck: daemonDeps.allowedFileCheck,
+                        deliverAsyncFollowUp: async (followUpMessage) => {
+                          const main = await mainSendDone;
+                          if (!main.ok) return;
+                          const effectiveThreadId = main.threadId ?? threadId;
+                          for (const member of membersOnServer) {
+                            await sendFn(
+                              {
+                                hostSessionKey,
+                                targetServerId: remoteServerId,
+                                targetSessionKey: member.sessionKey,
+                                message: followUpMessage,
+                                wakeHostOnReply: false,
+                                ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
+                              },
+                              daemonDeps,
+                            );
+                          }
+                        },
+                      });
+                      return { remoteServerId, relayRes };
+                    }),
+                  );
+                } finally {
+                  releaseAllSyncPhases();
+                }
                 for (const { remoteServerId, relayRes } of perServer) {
                   if (collabUtf8ByteLength(relayRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
                     resolveMainSend({ ok: false });

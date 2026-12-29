@@ -16,7 +16,9 @@ export interface CollabAsyncRelayJob {
   targetServerId: string;
   size: number;
   displayName?: string;
-  /** Execute the actual Tier 1 P2P / Tier 2 R2 transfer (caller wraps concurrency/alias/authority). */
+  /** Optional barrier resolved after the foreground sync batch completes so async jobs never starve sync small files. */
+  startAfter?: Promise<void>;
+  /** Execute the actual Tier 1 P2P / Tier 2 R2 transfer (including alias creation inside the controlled slot). */
   runTransfer: () => Promise<CollabAsyncRelayTransferResult>;
   /** Deliver the completion or sanitized failure follow-up message to the original target/thread. */
   deliverFollowUp: (message: string) => Promise<void>;
@@ -29,6 +31,43 @@ export type CollabAsyncEnqueueResult =
 
 const UNREPRESENTABLE_TAG_CHARS_RE = /[()\r\n]/;
 const activeAsyncJobIds = new Set<string>();
+
+function createAsyncConcurrencyLimiter(maxConcurrency: number): {
+  run: <T>(fn: () => Promise<T>) => Promise<T>;
+  reset: () => void;
+} {
+  const limit = Math.max(1, Math.trunc(maxConcurrency));
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const release = () => {
+    active = Math.max(0, active - 1);
+    const next = queue.shift();
+    if (next) next();
+  };
+  return {
+    run: async <T>(fn: () => Promise<T>): Promise<T> => {
+      if (active >= limit) {
+        await new Promise<void>((resolve) => { queue.push(resolve); });
+      }
+      active += 1;
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    },
+    reset: () => {
+      active = 0;
+      queue.length = 0;
+    },
+  };
+}
+
+// One shared global concurrency limiter for ALL background async transfers so
+// concurrent messages/broadcasts never exceed COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY.
+const globalAsyncTransferLimiter = createAsyncConcurrencyLimiter(
+  COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY,
+);
 
 export function formatFileSizeLabel(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
@@ -55,6 +94,19 @@ export function sanitizeAsyncRelayFailure(err: unknown): string {
 export function formatDeferredAttachmentPlaceholder(displayName: string, sizeBytes: number): string {
   const safeName = sanitizeDisplayName(displayName);
   return `[background transfer in progress: ${safeName} (${formatFileSizeLabel(sizeBytes)}); new remote path will follow]`;
+}
+
+export function formatRejectedAttachmentPlaceholder(
+  displayName: string,
+  sizeBytes: number,
+  reason: 'file_too_large' | 'async_queue_full',
+): string {
+  const safeName = sanitizeDisplayName(displayName);
+  const sizeLabel = formatFileSizeLabel(sizeBytes);
+  if (reason === 'file_too_large') {
+    return `[attachment rejected: ${safeName} (${sizeLabel}) exceeds maximum transfer size limit]`;
+  }
+  return `[attachment not sent: ${safeName} (${sizeLabel}) — background transfer queue full]`;
 }
 
 function formatMarkdownLinkDestination(remotePath: string): string {
@@ -100,7 +152,10 @@ export function enqueueCollabAsyncAttachmentRelay(job: CollabAsyncRelayJob): Col
   const run = async (): Promise<void> => {
     let followUp: string;
     try {
-      const res = await job.runTransfer();
+      if (job.startAfter) {
+        await job.startAfter;
+      }
+      const res = await globalAsyncTransferLimiter.run(() => job.runTransfer());
       const remotePath = res?.remotePath?.trim();
       if (!remotePath) {
         followUp = formatAsyncFailureFollowUp({
@@ -141,4 +196,5 @@ export function enqueueCollabAsyncAttachmentRelay(job: CollabAsyncRelayJob): Col
 
 export function __resetCollabAsyncRelayStateForTests(): void {
   activeAsyncJobIds.clear();
+  globalAsyncTransferLimiter.reset();
 }

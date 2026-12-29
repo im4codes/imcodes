@@ -1,17 +1,16 @@
 import {
-  ROOTED_FILE_REFERENCE_RE,
   chatPathHasFileExtension,
+  findMarkdownFencedCodeBlockRanges,
   findMarkdownLocalFileLinkSpans,
   findNonLocalReferenceRanges,
   normalizeChatFileReference,
-  resolveDelimitedChatFileReference,
 } from '../../shared/chat-local-path.js';
 
 export type ImplicitAttachmentRefKind = 'markdown' | 'backtick' | 'bare';
 
 export interface ImplicitAttachmentRefSpan {
   kind: ImplicitAttachmentRefKind;
-  /** Full span to replace when swapping a deferred file to a placeholder. */
+  /** Full span to replace when swapping a deferred/rejected file to a placeholder. */
   start: number;
   end: number;
   /** Span to replace when rewriting to a transferred remotePath (destination or inner path). */
@@ -30,6 +29,14 @@ const CLOSING_TO_OPEN = new Map<string, string>([
   [')', '('], [']', '['], ['}', '{'], ['）', '（'], ['】', '【'], ['》', '《'], ['」', '「'], ['』', '『'],
 ]);
 
+// Bare rooted path regex allowing closing wrapper punctuation (`)`, `）`, `]`, `}`, `】`)
+// as boundaries so `(/tmp/图 (1).png)` matches cleanly before trimming unmatched outer wrappers.
+const BARE_ROOTED_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’)\\]}）】》」』\\0]|\\.(?:\\s|$))';
+const BARE_ROOTED_ATTACHMENT_RE = new RegExp(
+  `(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${BARE_ROOTED_BOUNDARY}`,
+  'giu',
+);
+
 /** True only for rooted local paths (`/abs`, `~/`, `C:\`, `file:///...`), never relative paths or UNC/protocol-relative URLs. */
 export function isRootedImplicitLocalPath(rawPath: string): boolean {
   const trimmed = rawPath.trim();
@@ -38,47 +45,6 @@ export function isRootedImplicitLocalPath(rawPath: string): boolean {
     return false;
   }
   return EXPLICIT_ROOTED_PREFIX_RE.test(trimmed) || WINDOWS_DRIVE_PREFIX_RE.test(trimmed);
-}
-
-/** Collect `[start, end)` ranges of fenced code blocks (`` ``` `` or `~~~`, length >= 3). */
-function findFencedCodeBlockRanges(source: string): Array<[number, number]> {
-  const ranges: Array<[number, number]> = [];
-  let cursor = 0;
-  let fence: { char: '`' | '~'; length: number; start: number } | null = null;
-  while (cursor < source.length) {
-    const lineStart = cursor === 0 || source[cursor - 1] === '\n' || source[cursor - 1] === '\r';
-    if (lineStart) {
-      let lineCursor = cursor;
-      while (lineCursor < source.length && (source[lineCursor] === ' ' || source[lineCursor] === '\t') && lineCursor - cursor < 3) {
-        lineCursor += 1;
-      }
-      const ch = source[lineCursor];
-      if (ch === '`' || ch === '~') {
-        let runEnd = lineCursor + 1;
-        while (runEnd < source.length && source[runEnd] === ch) runEnd += 1;
-        const runLen = runEnd - lineCursor;
-        if (fence) {
-          if (fence.char === ch && runLen >= fence.length) {
-            let lineEnd = runEnd;
-            while (lineEnd < source.length && source[lineEnd] !== '\n' && source[lineEnd] !== '\r') lineEnd += 1;
-            ranges.push([fence.start, lineEnd]);
-            fence = null;
-            cursor = lineEnd;
-            continue;
-          }
-        } else if (runLen >= 3) {
-          fence = { char: ch, length: runLen, start: cursor };
-          cursor = runEnd;
-          continue;
-        }
-      }
-    }
-    cursor += 1;
-  }
-  if (fence) {
-    ranges.push([fence.start, source.length]);
-  }
-  return ranges;
 }
 
 function overlapsAny(start: number, end: number, ranges: ReadonlyArray<[number, number]>): boolean {
@@ -120,7 +86,7 @@ function trimTrailingUnmatchedWrappersAndPunct(raw: string): string {
 
 /**
  * Scan inline backtick spans outside fenced code blocks and excluded ranges for
- * standalone rooted local paths (e.g. `` `/abs/file.pdf` ``).
+ * standalone rooted local paths (including extensionless files like `` `/tmp/README` ``).
  * Code examples like `` `[a.png](/abs/a.png)` `` or `` `relative/path.ts` `` are skipped.
  */
 function findInlineBacktickLocalPaths(
@@ -146,10 +112,6 @@ function findInlineBacktickLocalPaths(
     let openEnd = cursor + 1;
     while (openEnd < source.length && source[openEnd] === '`') openEnd += 1;
     const runLen = openEnd - cursor;
-    if (runLen >= 3) {
-      cursor = openEnd;
-      continue;
-    }
     let search = openEnd;
     let matchedClose = -1;
     while (search < source.length) {
@@ -169,9 +131,15 @@ function findInlineBacktickLocalPaths(
               const pathStart = openEnd + leadingWs;
               const pathEnd = openEnd + trailingTrimmed.length;
               const candidateText = source.slice(pathStart, pathEnd);
-              if (isRootedImplicitLocalPath(candidateText)) {
-                const resolved = resolveDelimitedChatFileReference(candidateText, { allowSpaces: true });
-                if (resolved && isRootedImplicitLocalPath(resolved) && chatPathHasFileExtension(resolved)) {
+              if (
+                isRootedImplicitLocalPath(candidateText)
+                && !/[\r\n`]/.test(candidateText)
+                && !candidateText.endsWith('/')
+                && !candidateText.endsWith('\\')
+                && findNonLocalReferenceRanges(candidateText).length === 0
+              ) {
+                const resolved = normalizeChatFileReference(candidateText);
+                if (resolved && isRootedImplicitLocalPath(resolved) && resolved !== '/') {
                   refs.push({
                     kind: 'backtick',
                     start: cursor,
@@ -202,9 +170,9 @@ function findInlineBacktickLocalPaths(
 
 /**
  * Scan cross-machine message text for implicit local file references outside
- * fenced code blocks, URLs, and already-parsed `#N:(...)` spans:
- * 1. Markdown local file links/images (`[label](/abs/path)`, `![alt](<...>)`)
- * 2. Inline backtick rooted paths (`` `/abs/path.png` ``)
+ * fenced code blocks (incl. blockquote containers), URLs, and `#N:(...)` spans:
+ * 1. Markdown local file links/images (incl. extensionless files; real file preflight decides)
+ * 2. Inline backtick rooted paths (incl. extensionless files; real file preflight decides)
  * 3. Bare rooted paths (`/abs/path.png`, `~/path.pdf`, `C:\path.zip`, `file:///...`)
  */
 export function scanImplicitLocalAttachmentReferences(
@@ -215,7 +183,7 @@ export function scanImplicitLocalAttachmentReferences(
     return [];
   }
 
-  const fencedRanges = findFencedCodeBlockRanges(source);
+  const fencedRanges = findMarkdownFencedCodeBlockRanges(source);
   const occupied: Array<[number, number]> = [...fencedRanges, ...excludedRanges];
   const results: ImplicitAttachmentRefSpan[] = [];
 
@@ -227,7 +195,9 @@ export function scanImplicitLocalAttachmentReferences(
     if (!isRootedImplicitLocalPath(span.rawDestination) && !isRootedImplicitLocalPath(span.normalizedPath)) {
       continue;
     }
-    if (!chatPathHasFileExtension(span.normalizedPath)) continue;
+    if (span.normalizedPath === '/' || span.normalizedPath.endsWith('/') || span.normalizedPath.endsWith('\\')) {
+      continue;
+    }
     results.push({
       kind: 'markdown',
       start: span.start,
@@ -249,9 +219,9 @@ export function scanImplicitLocalAttachmentReferences(
   // 3. Bare rooted paths outside fenced blocks, Markdown links, inline code, `#N:(...)`, and URLs/non-local refs.
   const nonLocalRanges = findNonLocalReferenceRanges(source);
   const masked = maskRanges(source, [...occupied, ...nonLocalRanges]);
-  ROOTED_FILE_REFERENCE_RE.lastIndex = 0;
+  BARE_ROOTED_ATTACHMENT_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = ROOTED_FILE_REFERENCE_RE.exec(masked)) !== null) {
+  while ((match = BARE_ROOTED_ATTACHMENT_RE.exec(masked)) !== null) {
     const start = match.index;
     const rawTrimmed = trimTrailingUnmatchedWrappersAndPunct(source.slice(start, start + match[0].length));
     if (!rawTrimmed) continue;

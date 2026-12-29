@@ -1,4 +1,4 @@
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,12 +10,20 @@ import {
   sanitizeAsyncRelayFailure,
 } from '../../src/daemon/collab-attachment-async-relay.js';
 import {
+  createConcurrencyLimiter,
   hasPotentialLocalAttachmentRefs,
   relayCollabSendAttachments,
   relayMessageAttachmentsToServer,
 } from '../../src/daemon/collab-attachment-relay.js';
 import { scanImplicitLocalAttachmentReferences } from '../../src/daemon/collab-implicit-path-scanner.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
+import {
+  __resetQuickCollabDaemonStateForTests,
+  deliverQuickCollabPayload,
+  handleQuickCollabTimelineEvent,
+} from '../../src/daemon/quick-collab.js';
+import { QUICK_COLLAB_LIMITS } from '../../shared/quick-collab-agents.js';
+import type { SessionRecord } from '../../src/store/session-store.js';
 
 describe('collab implicit path scanning and async tiered relay', () => {
   const tempDirs: string[] = [];
@@ -27,6 +35,7 @@ describe('collab implicit path scanning and async tiered relay', () => {
 
   afterEach(() => {
     __resetCollabAsyncRelayStateForTests();
+    __resetQuickCollabDaemonStateForTests();
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
@@ -205,7 +214,7 @@ describe('collab implicit path scanning and async tiered relay', () => {
     expect(r2.deferred).toMatchObject([{ sourcePath: f15, mode: 'async', reason: 'total_size_limit' }]);
     expect(r2.failed).toEqual([{ sourcePath: fHugeExplicit, reason: 'file_too_large' }]);
 
-    // 3. Implicit > MAX_FILE_SIZE is silently skipped.
+    // 3. Verified implicit > MAX_FILE_SIZE is rejected explicitly with placeholder + failed[].
     const r3 = await relayMessageAttachmentsToServer({
       message: `Skip ${fHugeImplicit}`,
       sourceServerId: 'srv-a',
@@ -216,7 +225,9 @@ describe('collab implicit path scanning and async tiered relay', () => {
     });
     expect(r3.relayed).toEqual([]);
     expect(r3.deferred).toEqual([]);
-    expect(r3.failed).toEqual([]);
+    expect(r3.failed).toEqual([{ sourcePath: fHugeImplicit, reason: 'file_too_large' }]);
+    expect(r3.message).toContain('[attachment rejected: huge-implicit.bin');
+    expect(r3.message).not.toContain(fHugeImplicit);
 
     releaseAsync();
     await vi.waitFor(() => expect(followUps).toHaveLength(2));
@@ -257,11 +268,15 @@ describe('collab implicit path scanning and async tiered relay', () => {
     });
     expect(overflow.deferred).toEqual([]);
     expect(overflow.failed).toEqual([{ sourcePath: overflowPath, reason: 'async_queue_full' }]);
-    expect(overflow.message).toBe(`Send ${overflowPath}`);
+    expect(overflow.message).toContain('[attachment not sent: job-overflow.bin');
+    expect(overflow.message).not.toContain(overflowPath);
 
-    for (const r of resolvers) r();
-    await vi.waitFor(() => expect(followUps).toHaveLength(cap));
-    expect(getActiveCollabAsyncRelayJobsCount()).toBe(0);
+    while (followUps.length < cap) {
+      for (const r of resolvers.splice(0)) r();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await vi.waitFor(() => expect(getActiveCollabAsyncRelayJobsCount()).toBe(0));
+    expect(followUps).toHaveLength(cap);
     expect(followUps[0]).toContain('[Attachment transfer failed]');
     expect(followUps[0]).toContain('Bearer [redacted]');
     expect(followUps[0]).not.toContain('secret_token_123');
@@ -364,5 +379,264 @@ describe('collab implicit path scanning and async tiered relay', () => {
       'srv-c', 'deck_c_w1', 'qct_created', false,
     ]);
     expect(String(sentBodies[3]!.message)).toContain('/remote-srv-c/big-video.mp4');
+  });
+
+  it('counterexample (P0 #1): handles extensionless Markdown/backtick paths, outer parens, blockquote fences, and fake closing fences', () => {
+    const msg = [
+      'Extless [task](/tmp/README) and `/tmp/Makefile`',
+      'Parens (/tmp/图 (1).png) and [see /tmp/a (2).pdf]',
+      '> ```bash',
+      '> /tmp/in-quote-fence.png',
+      '> ```',
+      '```sh',
+      '/tmp/real-fenced.png',
+      '```not-a-closing-fence',
+      '/tmp/still-fenced.png',
+      '```',
+      '/tmp/after-fence.png',
+    ].join('\n');
+
+    const refs = scanImplicitLocalAttachmentReferences(msg);
+    expect(refs.map((r) => [r.kind, r.normalizedPath])).toEqual([
+      ['markdown', '/tmp/README'],
+      ['backtick', '/tmp/Makefile'],
+      ['bare', '/tmp/图 (1).png'],
+      ['bare', '/tmp/a (2).pdf'],
+      ['bare', '/tmp/after-fence.png'],
+    ]);
+  });
+
+  it('counterexample (P0 #2): unreadable chmod 000 implicit file fails default preflight silently with zero target lookup or send', async () => {
+    if (process.getuid?.() === 0) return;
+    const dir = makeTempDir('collab-unreadable-');
+    const secret = join(dir, 'locked.txt');
+    writeFileSync(secret, 'hidden');
+    chmodSync(secret, 0o000);
+    try {
+      const resolveTargetServerId = vi.fn(async () => 'srv-b');
+      const sendFile = vi.fn();
+      const res = await relayMessageAttachmentsToServer({
+        message: `See [locked](${secret}) and \`${secret}\` and ${secret}`,
+        sourceServerId: 'srv-a',
+        resolveTargetServerId,
+        sendFile,
+      });
+      expect(res.relayed).toEqual([]);
+      expect(res.failed).toEqual([]);
+      expect(res.deferred).toEqual([]);
+      expect(resolveTargetServerId).not.toHaveBeenCalled();
+      expect(sendFile).not.toHaveBeenCalled();
+      expect(res.message).toBe(`See [locked](${secret}) and \`${secret}\` and ${secret}`);
+    } finally {
+      chmodSync(secret, 0o600);
+    }
+  });
+
+  it('counterexample (P0 #3): enforces global MAX_CONCURRENCY=3 across async jobs and never starves foreground sync small files', async () => {
+    const bigSize = COLLAB_ATTACHMENT_RELAY_LIMITS.SYNC_INLINE_MAX_BYTES + 100;
+    const smallSize = 100;
+    let activeAsync = 0;
+    let peakAsync = 0;
+    const bigReleases: Array<() => void> = [];
+    const followUps: string[] = [];
+
+    const runWithOrWithoutSharedLimiter = async (withShared: boolean) => {
+      activeAsync = 0;
+      peakAsync = 0;
+      bigReleases.length = 0;
+      followUps.length = 0;
+      const sharedLimiter = withShared ? createConcurrencyLimiter(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY) : undefined;
+      const sendFile = vi.fn(async (src: string) => {
+        if (src.includes('big-')) {
+          activeAsync += 1;
+          peakAsync = Math.max(peakAsync, activeAsync);
+          await new Promise<void>((r) => { bigReleases.push(r); });
+          activeAsync -= 1;
+        }
+        return { remotePath: `/remote/${src.split('/').pop()}`, attachmentId: src, size: src.includes('big-') ? bigSize : smallSize, transport: 'direct' };
+      });
+      const res = await relayMessageAttachmentsToServer({
+        message: '/tmp/big-1.bin /tmp/big-2.bin /tmp/big-3.bin /tmp/big-4.bin /tmp/small.txt',
+        sourceServerId: 'srv-a',
+        targetServerId: 'srv-b',
+        withTransferSlot: sharedLimiter,
+        allowedFileCheck: async (p) => ({ path: p, size: p.includes('big-') ? bigSize : smallSize }),
+        sendFile,
+        deliverAsyncFollowUp: async (msg) => { followUps.push(msg); },
+      });
+      // Main message MUST return immediately with small.txt rewritten even though all 4 large files are hung.
+      expect(res.relayed.map((x) => x.sourcePath)).toEqual(['/tmp/small.txt']);
+      expect(res.message).toContain('/remote/small.txt');
+      expect(res.deferred).toHaveLength(4);
+      // Async jobs start right after sync returns, strictly capped at MAX_CONCURRENCY = 3.
+      await vi.waitFor(() => expect(bigReleases.length).toBe(3));
+      expect(peakAsync).toBeLessThanOrEqual(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
+      expect(activeAsync).toBe(3);
+
+      // Drain remaining jobs.
+      while (followUps.length < 4) {
+        const next = bigReleases.splice(0);
+        for (const r of next) r();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(peakAsync).toBeLessThanOrEqual(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
+    };
+
+    await runWithOrWithoutSharedLimiter(false);
+    await runWithOrWithoutSharedLimiter(true);
+  });
+
+  it('counterexample (P0 #4): collab_send binds async follow-up explicitly to main response toSession and toServerId when targetSession is omitted', async () => {
+    const bigSize = COLLAB_ATTACHMENT_RELAY_LIMITS.SYNC_INLINE_MAX_BYTES + 2048;
+    const sendCalls: Array<Record<string, unknown>> = [];
+    let releaseBig!: () => void;
+
+    const handlers = createMemoryMcpToolHandlers(
+      { sessionName: 'deck_src_brain', role: 'brain' },
+      {
+        collabDeps: {
+          listTargets: async () => ({
+            servers: [{ serverId: 'srv-target-real', serverName: 'mini', online: true }],
+          } as never),
+          sendMessage: async (params) => {
+            sendCalls.push(params as unknown as Record<string, unknown>);
+            return {
+              status: 'dispatched',
+              messageId: `m-${sendCalls.length}`,
+              correlationId: 'corr-bound',
+              toServerId: 'srv-target-real',
+              toSession: 'deck_resolved_brain',
+            };
+          },
+          clientDeps: {
+            loadCredential: async () => ({ serverUrl: 'https://app.invalid', serverId: 'srv-src', token: 'tok' }),
+          },
+          sendFileToMachine: async () => {
+            await new Promise<void>((r) => { releaseBig = r; });
+            return { remotePath: '/remote/implicit-target.bin', attachmentId: 'att-b', size: bigSize, transport: 'r2_relay' };
+          },
+        },
+      } as never,
+    );
+
+    const dir = makeTempDir('collab-p04-');
+    const localBig = join(dir, 'implicit-target.bin');
+    writeFileSync(localBig, 'x');
+    // Spy on resolveReadableRegularFile via allowedFileCheck by patching fs? No, use relayCollabSendAttachments path with real size via sendFile stub:
+    // Actually invoke collab_send with files > 25 MiB using truncate (sparse file, 0 disk blocks on APFS/macOS).
+    const { truncateSync } = await import('node:fs');
+    truncateSync(localBig, bigSize);
+
+    const res = await handlers.collab_send({
+      targetServer: 'mini',
+      message: `Check ${localBig}`,
+    }) as { status?: string; deferredAttachments?: unknown[] };
+    expect(res.status).toBe('ok');
+    expect(res.deferredAttachments).toHaveLength(1);
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0]!.targetSession).toBeUndefined();
+
+    await vi.waitFor(() => expect(releaseBig).toBeDefined());
+    releaseBig();
+    await vi.waitFor(() => expect(sendCalls).toHaveLength(2));
+    expect(sendCalls[1]!.targetServerId).toBe('srv-target-real');
+    expect(sendCalls[1]!.targetSession).toBe('deck_resolved_brain');
+    expect(sendCalls[1]!.correlationId).toBe('corr-bound');
+    expect(sendCalls[1]!.replyToMessageId).toBe('m-1');
+  });
+
+  it('counterexample (P0 #5): quick-collab mirror reply async follow-up waits for /mirror-reply success (incl. retry) and aborts on terminal failure', async () => {
+    const bigFile = '/tmp/mirror-big.mp4';
+    const bigSize = COLLAB_ATTACHMENT_RELAY_LIMITS.SYNC_INLINE_MAX_BYTES + 1024;
+    const events: string[] = [];
+    const session: SessionRecord = {
+      name: 'deck_worker',
+      projectName: 'codedeck',
+      role: 'w1',
+      agentType: 'claude-code-sdk',
+      projectDir: '/tmp',
+      state: 'running',
+      restarts: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const runMirrorCase = async (mirrorStatuses: number[]) => {
+      events.length = 0;
+      let postIdx = 0;
+      const deps = {
+        getSession: () => session,
+        dispatchMessage: vi.fn(async () => ({ ok: true })),
+        emitTimeline: vi.fn(),
+        loadCredential: async () => ({ serverUrl: 'https://app.invalid', serverId: 'srv-worker', token: 'tok' }),
+        allowedFileCheck: async (p: string) => (p === bigFile ? { path: bigFile, size: bigSize } : null),
+        mirrorRetryDelaysMs: [15],
+        sendFileToMachine: vi.fn(async () => {
+          events.push('transfer_done');
+          return { remotePath: '/remote/mirror-big.mp4', attachmentId: 'att-m', size: bigSize, transport: 'direct' as const };
+        }),
+        sendCollabFollowUp: vi.fn(async () => {
+          events.push('followup_sent');
+        }),
+        fetchImpl: vi.fn(async (url: string) => {
+          if (url.includes('/mirror-reply')) {
+            const status = mirrorStatuses[Math.min(postIdx++, mirrorStatuses.length - 1)]!;
+            events.push(`mirror_${status}`);
+            return new Response('{}', { status });
+          }
+          return new Response('{}', { status: 200 });
+        }) as unknown as typeof fetch,
+        now: () => 1_000,
+      };
+      const msgId = `msg-mirror-${mirrorStatuses.join('-')}`;
+      const dispId = `disp-${msgId}`;
+      const nowMs = Date.now();
+      const { registerWaitingQuickCollabMirror } = await import('../../src/daemon/quick-collab.js');
+      registerWaitingQuickCollabMirror('deck_worker', dispId, {
+        messageId: msgId,
+        correlationId: 'corr-m',
+        originServerId: 'srv-origin',
+        originSessionKey: 'deck_origin',
+        targetServerId: 'srv-worker',
+        targetSessionKey: 'deck_worker',
+        targetAlias: 'worker',
+        hopCount: 1,
+        expiresAt: nowMs + 60_000,
+      }, nowMs);
+
+      handleQuickCollabTimelineEvent({
+        sessionId: 'deck_worker',
+        type: 'user.message',
+        payload: { clientMessageId: dispId },
+        ts: nowMs,
+      } as never, deps as never);
+      handleQuickCollabTimelineEvent({
+        sessionId: 'deck_worker',
+        type: 'assistant.text',
+        payload: { text: `Done: ${bigFile}`, streaming: false },
+        ts: nowMs + 1,
+      } as never, deps as never);
+      handleQuickCollabTimelineEvent({
+        sessionId: 'deck_worker',
+        type: 'session.state',
+        payload: { state: 'idle' },
+        ts: nowMs + 2,
+      } as never, deps as never);
+      void deliverQuickCollabPayload;
+      void QUICK_COLLAB_LIMITS;
+    };
+
+    // Case 1: retryable 503 then 200 -> transfer finishes fast, follow-up MUST wait until mirror_200!
+    await runMirrorCase([503, 200]);
+    await vi.waitFor(() => expect(events).toContain('followup_sent'));
+    expect(events.indexOf('mirror_200')).toBeLessThan(events.indexOf('followup_sent'));
+    expect(events.indexOf('mirror_503')).toBeLessThan(events.indexOf('mirror_200'));
+
+    // Case 2: terminal 410 -> follow-up MUST NOT be sent!
+    await runMirrorCase([410]);
+    await vi.waitFor(() => expect(events).toContain('mirror_410'));
+    await vi.waitFor(() => expect(events).toContain('transfer_done'));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(events).not.toContain('followup_sent');
   });
 });

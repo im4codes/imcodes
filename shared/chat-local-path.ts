@@ -541,6 +541,95 @@ function matchUnwrappedLocalMarkdownLink(
   return { destinationStart, end: destinationEnd + 1, value: `${source.slice(start, destinationStart)}<${destination}>)` };
 }
 
+/**
+ * Strip zero or more CommonMark blockquote markers (`>` with optional 0-3 leading
+ * spaces and one optional trailing space/tab) from a single line slice.
+ */
+function stripBlockquotePrefix(line: string): { depth: number; contentOffset: number } {
+  let cursor = 0;
+  let depth = 0;
+  while (cursor < line.length) {
+    let spaces = 0;
+    while (cursor + spaces < line.length && spaces < 3 && line[cursor + spaces] === ' ') {
+      spaces += 1;
+    }
+    if (cursor + spaces < line.length && line[cursor + spaces] === '>') {
+      depth += 1;
+      cursor += spaces + 1;
+      if (cursor < line.length && (line[cursor] === ' ' || line[cursor] === '\t')) {
+        cursor += 1;
+      }
+      continue;
+    }
+    break;
+  }
+  return { depth, contentOffset: cursor };
+}
+
+/**
+ * Collect `[start, end)` ranges for CommonMark fenced code blocks (including
+ * blocks inside blockquotes). Enforces:
+ * - Opening fence: 0-3 spaces + >= 3 backticks or tildes; backtick info strings
+ *   must not contain backticks.
+ * - Closing fence: same char, length >= opening length, ONLY optional trailing
+ *   spaces/tabs (pseudo-closing lines with trailing text do NOT close the fence).
+ * - Blockquote fences close automatically when blockquote nesting drops below
+ *   the opening depth.
+ */
+export function findMarkdownFencedCodeBlockRanges(source: string): Array<[number, number]> {
+  if (!source || (!source.includes('`') && !source.includes('~'))) return [];
+  const ranges: Array<[number, number]> = [];
+  let fence: { char: '`' | '~'; length: number; start: number; quoteDepth: number } | null = null;
+  let lineStart = 0;
+
+  while (lineStart < source.length) {
+    let lineEnd = source.indexOf('\n', lineStart);
+    let nextLineStart: number;
+    if (lineEnd < 0) {
+      lineEnd = source.length;
+      nextLineStart = source.length;
+    } else {
+      nextLineStart = lineEnd + 1;
+    }
+    const rawLineEnd = lineEnd > lineStart && source[lineEnd - 1] === '\r' ? lineEnd - 1 : lineEnd;
+    const rawLine = source.slice(lineStart, rawLineEnd);
+    const { depth, contentOffset } = stripBlockquotePrefix(rawLine);
+    const content = rawLine.slice(contentOffset);
+
+    if (fence && depth < fence.quoteDepth) {
+      ranges.push([fence.start, lineStart]);
+      fence = null;
+    }
+
+    let indent = 0;
+    while (indent < content.length && indent < 3 && content[indent] === ' ') indent += 1;
+    const ch = content[indent];
+    if (ch === '`' || ch === '~') {
+      let runEnd = indent + 1;
+      while (runEnd < content.length && content[runEnd] === ch) runEnd += 1;
+      const runLen = runEnd - indent;
+      if (runLen >= 3) {
+        const rest = content.slice(runEnd);
+        if (fence) {
+          if (depth === fence.quoteDepth && fence.char === ch && runLen >= fence.length && /^[ \t]*$/.test(rest)) {
+            ranges.push([fence.start, rawLineEnd]);
+            fence = null;
+          }
+        } else if (ch === '~' || !rest.includes('`')) {
+          fence = { char: ch, length: runLen, start: lineStart, quoteDepth: depth };
+        }
+      }
+    }
+
+    lineStart = nextLineStart;
+  }
+
+  if (fence) {
+    ranges.push([fence.start, source.length]);
+  }
+  return ranges;
+}
+
 function scanOutsideMarkdownCode(
   source: string,
   onCandidate: (start: number) => number,
@@ -554,23 +643,33 @@ function scanOutsideMarkdownCode(
     }
     return;
   }
+  const fencedRanges = findMarkdownFencedCodeBlockRanges(source);
+  let fenceIdx = 0;
   let cursor = 0;
-  let codeDelimiter: { char: '`' | '~'; length: number } | null = null;
+  let inlineCodeLen = 0;
   while (cursor < source.length) {
+    while (fenceIdx < fencedRanges.length && fencedRanges[fenceIdx]![1] <= cursor) {
+      fenceIdx += 1;
+    }
+    if (fenceIdx < fencedRanges.length && cursor >= fencedRanges[fenceIdx]![0] && cursor < fencedRanges[fenceIdx]![1]) {
+      cursor = fencedRanges[fenceIdx]![1];
+      inlineCodeLen = 0;
+      continue;
+    }
     const char = source[cursor];
-    if (char === '`' || char === '~') {
+    if (char === '`') {
       let runEnd = cursor + 1;
-      while (source[runEnd] === char) runEnd += 1;
+      while (runEnd < source.length && source[runEnd] === '`') runEnd += 1;
       const runLength = runEnd - cursor;
-      if (codeDelimiter) {
-        if (codeDelimiter.char === char && runLength >= codeDelimiter.length) codeDelimiter = null;
-      } else if (char === '`' || runLength >= 3) {
-        codeDelimiter = { char, length: runLength };
+      if (inlineCodeLen > 0) {
+        if (runLength === inlineCodeLen) inlineCodeLen = 0;
+      } else {
+        inlineCodeLen = runLength;
       }
       cursor = runEnd;
       continue;
     }
-    if (!codeDelimiter && (char === '[' || (char === '!' && source[cursor + 1] === '['))) {
+    if (inlineCodeLen === 0 && (char === '[' || (char === '!' && source[cursor + 1] === '['))) {
       const nextCursor = onCandidate(cursor);
       if (nextCursor > cursor) {
         cursor = nextCursor;
@@ -776,7 +875,9 @@ export interface MarkdownLocalFileLinkSpan {
  * blocks whose destinations resolve to local file paths, reusing the exact
  * delimiter and spaced-path rules of `rewriteMarkdownLocalFileDestinations`.
  */
-export function findMarkdownLocalFileLinkSpans(source: string): MarkdownLocalFileLinkSpan[] {
+export function findMarkdownLocalFileLinkSpans(
+  source: string,
+): MarkdownLocalFileLinkSpan[] {
   if (!source || !source.includes('](') || (!source.includes(')') && !source.includes('）'))) {
     return [];
   }
