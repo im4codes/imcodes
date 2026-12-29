@@ -65,6 +65,7 @@ function installFakeSharedSpawner(
   const tornDownIds: number[] = [];
   let sessionSeq = 0;
   const internals = provider as unknown as {
+    profile: { multiplexedSessionTransport?: boolean };
     child: FakeSharedSpawn['child'] | null;
     connection: FakeSharedSpawn['connection'] | null;
     initPromise: Promise<void> | null;
@@ -84,6 +85,7 @@ function installFakeSharedSpawner(
     teardownChild: () => Promise<void>;
     waitForAcpWrite: () => Promise<boolean>;
   };
+  internals.profile = { ...internals.profile, multiplexedSessionTransport: false };
 
   vi.spyOn(internals, 'waitForAcpWrite').mockResolvedValue(true);
   vi.spyOn(internals, 'teardownChild').mockImplementation(async () => {

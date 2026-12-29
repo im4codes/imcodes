@@ -20,7 +20,18 @@ import {
   type CodeBuddyRegion,
 } from '../../../shared/codebuddy.js';
 import { getNpmUserBinDir, getWindowsEnvValue, joinSmart } from '../transport-paths.js';
-import { getAcpPosixSearchDirs, KimiSdkProvider, type AcpCliProviderProfile } from './kimi-sdk.js';
+import {
+  applyCaseInsensitiveEnvEntries,
+  CodeBuddyStreamableHttpServer,
+  StreamableHttpUnsupportedError,
+} from './codebuddy-streamable-http.js';
+import {
+  getAcpPosixSearchDirs,
+  KimiSdkProvider,
+  type AcpCliProviderProfile,
+  type AcpExecutableFingerprint,
+  type MultiplexedAcpServerHooks,
+} from './kimi-sdk.js';
 
 const CODEBUDDY_CLI_NAME = 'codebuddy';
 const WORKBUDDY_MACOS_CLI = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
@@ -611,6 +622,7 @@ function profile(providerId: CodeBuddyProviderId, displayName: string, defaultMo
     args: ['--acp'],
     approval: 'auto-allow',
     loadFailure: 'error',
+    multiplexedSessionTransport: true,
     privacySafeErrors: true,
     ...(defaultModel ? { defaultModel } : {}),
     compact: {
@@ -695,6 +707,13 @@ function isCliUnavailableOrConfigError(error: unknown): boolean {
 }
 
 abstract class CodeBuddyProvider extends KimiSdkProvider {
+  private readonly streamableHttpServer: CodeBuddyStreamableHttpServer;
+  private streamableHttpConfig: ProviderConfig | null = null;
+  private streamableHttpFingerprint: AcpExecutableFingerprint | null = null;
+  private fallbackExecutableFingerprint: AcpExecutableFingerprint | null = null;
+  private fallbackStdioActive = false;
+  private readonly multiplexedHooks: MultiplexedAcpServerHooks;
+
   protected constructor(
     providerId: CodeBuddyProviderId,
     displayName: string,
@@ -703,30 +722,92 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
   ) {
     super(profile(providerId, displayName, defaultModel));
     this.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+    this.streamableHttpServer = new CodeBuddyStreamableHttpServer({
+      resolveExecutable: () => {
+        const cfg = this.streamableHttpConfig ?? {};
+        return this.resolveAcpExecutableForHost(cfg, { refresh: true });
+      },
+      resolveEnv: () => {
+        const cfg = this.streamableHttpConfig ?? {};
+        return this.applyPinnedEnv(this.resolveEffectiveEnvForHost(cfg));
+      },
+      resolveCwd: () => this.resolveAcpSpawnCwdForHost(),
+      platform: process.platform,
+      loggerProvider: this.id,
+      loggerDisplayName: displayName,
+    });
+    this.multiplexedHooks = {
+      ensureServer: async (config) => {
+        this.streamableHttpConfig = config;
+        const resolved = this.resolveAcpExecutableForHost(config, { refresh: true });
+        if (
+          this.fallbackStdioActive
+          && (!this.fallbackExecutableFingerprint || !this.hasExecutableFingerprintChangedForHost(this.fallbackExecutableFingerprint))
+        ) {
+          return false;
+        }
+        try {
+          await this.streamableHttpServer.start();
+          this.streamableHttpFingerprint = this.captureExecutableFingerprintForHost(
+            resolved.executable,
+            resolved.prependArgs[0],
+          );
+          this.fallbackExecutableFingerprint = null;
+          this.fallbackStdioActive = false;
+          return true;
+        } catch (err) {
+          await this.streamableHttpServer.dispose().catch(() => {});
+          if (err instanceof StreamableHttpUnsupportedError) {
+            this.fallbackExecutableFingerprint = this.captureExecutableFingerprintForHost(
+              resolved.executable,
+              resolved.prependArgs[0],
+            );
+            this.fallbackStdioActive = true;
+            return false;
+          }
+          throw err;
+        }
+      },
+      openSessionStream: async (config) => {
+        this.streamableHttpConfig = config;
+        return this.streamableHttpServer.openSessionStream();
+      },
+      teardownServer: async () => {
+        await this.streamableHttpServer.dispose();
+      },
+      isServerAlive: () => this.streamableHttpServer.isAlive(),
+      getServerToken: () => this.streamableHttpServer.getServerToken(),
+      getServerChild: () => this.streamableHttpServer.getChild(),
+      getServerStderrTail: () => this.streamableHttpServer.getStderrTail(),
+      hasServerExecutableChanged: () => this.hasExecutableFingerprintChangedForHost(this.streamableHttpFingerprint),
+      getFallbackActive: () => {
+        if (!this.fallbackStdioActive) return false;
+        if (!this.fallbackExecutableFingerprint || !this.streamableHttpConfig) return true;
+        return !this.hasExecutableFingerprintChangedForHost(this.fallbackExecutableFingerprint);
+      },
+    };
+  }
+
+  protected override getMultiplexedTransport(): MultiplexedAcpServerHooks {
+    return this.multiplexedHooks;
   }
 
   private applyPinnedEnv(
     env: Record<string, string | undefined>,
     platform: NodeJS.Platform = process.platform,
   ): Record<string, string | undefined> {
-    const out: Record<string, string | undefined> = { ...env };
-    if (platform === 'win32') {
-      const regionKeyUpper = CODEBUDDY_ENVIRONMENT_VARIABLE.toUpperCase();
-      const queueKeyUpper = CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE.toUpperCase();
-      for (const key of Object.keys(out)) {
-        const upper = key.toUpperCase();
-        if (upper === regionKeyUpper || upper === queueKeyUpper) {
-          delete out[key];
-        }
-      }
-    }
-    out[CODEBUDDY_ENVIRONMENT_VARIABLE] = this.region;
     // ACP submits an active-turn append as a second prompt. CodeBuddy's
     // deferred rich-queue mode accepts that prompt but does not drain it
     // through the ACP tool-continuation path. Its standard queue keeps the
     // documented "next" behavior and drains at the next model boundary.
-    out[CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE] = 'false';
-    return out;
+    return applyCaseInsensitiveEnvEntries(
+      env,
+      {
+        [CODEBUDDY_ENVIRONMENT_VARIABLE]: this.region,
+        [CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]: 'false',
+      },
+      platform,
+    );
   }
 
   protected override resolveEffectiveEnv(
