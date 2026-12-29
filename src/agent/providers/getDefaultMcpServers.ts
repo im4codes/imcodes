@@ -62,7 +62,6 @@ export const IMCODES_MEMORY_MCP_ARGS = ['memory', 'mcp'] as const;
  * snapshot only, and is not narrowed.
  */
 const POSIX_PARENT_PID_WRAPPER_SCRIPT = `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`;
-const BUNDLED_RUNTIME_PATH_RE = /[\\/]daemon-runtime[\\/]/i;
 const NODE_EXECUTABLE_BASENAME_RE = /^node(?:\.exe)?$/i;
 const IMCODES_EXECUTABLE_BASENAME_RE = /^imcodes(?:\.(?:cmd|exe|bat))?$/i;
 const COMPILED_CLI_ENTRY_PATH_RE = /(?:^|[\\/])dist[\\/](?:src[\\/])?index\.js$/i;
@@ -78,6 +77,7 @@ export interface ResolveImcodesMemoryMcpLaunchOptions {
   moduleUrl?: string;
   cliEntryPath?: string;
   existsSync?: (filePath: string) => boolean;
+  /** @deprecated No longer needed: all compiled POSIX and Windows installs use absolute `[execPath, cliEntryPath]`. */
   isBundledRuntime?: boolean;
 }
 
@@ -129,10 +129,11 @@ function defaultCompiledCliEntryPath(moduleUrl: string): string {
  *   directly with `[cliEntryPath, 'memory', 'mcp']` so bundled `daemon-runtime`
  *   installs work with zero PATH dependency and zero `.cmd` shell-escaping issues.
  * - On POSIX (`darwin`/`linux`), always preserve the `exec`-based `sh -c` parent-PID
- *   orphan-protection wrapper. Inside a bundled `daemon-runtime` (where `imcodes` may
- *   not be installed on global PATH), pass `[execPath, cliEntryPath, 'memory', 'mcp']`
- *   as `"$0" "$@"` so spaces in install paths (e.g. `/Applications/IM.codes.app/...`)
- *   stay intact.
+ *   orphan-protection wrapper. Whenever the compiled daemon CLI entry (`dist/src/index.js`)
+ *   exists on disk and `process.execPath` is a usable Node binary (bundled `daemon-runtime`
+ *   AND global `npm i -g imcodes` installs alike), pass `[execPath, cliEntryPath, 'memory', 'mcp']`
+ *   as `"$0" "$@"` so minimal `launchd`/`systemd` PATHs work and spaces in install paths stay intact.
+ *   Uncompiled dev `src/` runs, missing entries, and non-Node binaries fall back to bare `imcodes`.
  */
 export function resolveImcodesMemoryMcpLaunch(
   options: ResolveImcodesMemoryMcpLaunchOptions = {},
@@ -149,8 +150,6 @@ export function resolveImcodesMemoryMcpLaunch(
     && exists(candidateEntry),
   );
   const hasNodeExec = isUsableNodeExecutable(execPath);
-  const isBundled = options.isBundledRuntime
-    ?? (BUNDLED_RUNTIME_PATH_RE.test(candidateEntry) || BUNDLED_RUNTIME_PATH_RE.test(execPath));
 
   if (platform === 'win32') {
     if (hasCompiledEntry && hasNodeExec) {
@@ -165,7 +164,7 @@ export function resolveImcodesMemoryMcpLaunch(
     };
   }
 
-  const inner: string[] = (isBundled && hasCompiledEntry && hasNodeExec)
+  const inner: string[] = (hasCompiledEntry && hasNodeExec)
     ? [execPath, candidateEntry, ...IMCODES_MEMORY_MCP_ARGS]
     : [IMCODES_MEMORY_MCP_COMMAND, ...IMCODES_MEMORY_MCP_ARGS];
   return {

@@ -218,6 +218,12 @@ export interface DaemonRuntimeUpgradeOptions {
   runtimeRootOverride?: string;
   source?: DaemonRuntimeArtifactSource;
   allowLegacyCliFallback?: boolean;
+  /**
+   * Opt-in migration for non-dev, non-npm `legacy_cli` installs (such as standalone/SEA
+   * binaries hitting `legacy_npm_cli_missing`) into the writable user `daemon-runtime` root.
+   * Never bypasses `dev_symlink_exempt`.
+   */
+  allowLegacyMigrationToUserRuntime?: boolean;
   requireFullEntries?: boolean;
   healthCheckTimeoutMs?: number;
   settleMs?: number;
@@ -2170,6 +2176,17 @@ export function resolveLegacyNpmCliFallback(options: {
   };
 }
 
+export function canMigrateLegacyCliToUserRuntime(input: {
+  bundledReason: string;
+  fallback: LegacyNpmCliFallbackResolution;
+}): boolean {
+  return (
+    !input.fallback.eligible
+    && input.fallback.reason === 'legacy_npm_cli_missing'
+    && input.bundledReason === 'not_running_inside_daemon_runtime'
+  );
+}
+
 /**
  * Execute User Daemon runtime self-upgrade for `daemon-runtime/releases/<ver>` + `current`:
  * 1) Dev checkout/symlink exemption -> refuse cleanly
@@ -2214,24 +2231,46 @@ export async function upgradeBundledDaemonRuntime(
     };
   }
 
-  if (inspection.mode !== 'bundled' || !inspection.activeRoot) {
-    return { status: 'fallback_legacy_cli', reason: inspection.reason };
-  }
-
-  const writableResolution = resolveWritableDaemonRuntimeRoot({
-    activeRoot: inspection.activeRoot,
-    env,
-    userHome: options.userHome,
-  });
-  if (!writableResolution) {
-    if (options.allowLegacyCliFallback) {
-      return { status: 'fallback_legacy_cli', reason: 'no_writable_runtime_root' };
+  let writableResolution: WritableDaemonRuntimeResolution | null;
+  if (inspection.mode === 'bundled' && inspection.activeRoot) {
+    writableResolution = resolveWritableDaemonRuntimeRoot({
+      activeRoot: inspection.activeRoot,
+      env,
+      userHome: options.userHome,
+    });
+    if (!writableResolution) {
+      if (options.allowLegacyCliFallback) {
+        return { status: 'fallback_legacy_cli', reason: 'no_writable_runtime_root' };
+      }
+      return {
+        status: 'blocked',
+        reason: 'no_writable_runtime_root',
+        message: `Neither ${inspection.activeRoot} nor user daemon-runtime directory is writable`,
+      };
     }
-    return {
-      status: 'blocked',
-      reason: 'no_writable_runtime_root',
-      message: `Neither ${inspection.activeRoot} nor user daemon-runtime directory is writable`,
+  } else if (options.allowLegacyMigrationToUserRuntime && inspection.mode === 'legacy_cli') {
+    const userRoot = resolve(resolveUserDaemonRuntimeRoot({ env, userHome: options.userHome }));
+    if (isPathInsideGitCheckout(safeRealpath(userRoot))) {
+      return {
+        status: 'blocked',
+        reason: 'dev_symlink_exempt',
+        message: `Refusing to migrate legacy daemon into git checkout: ${userRoot}`,
+      };
+    }
+    if (!isDirectoryWritable(userRoot)) {
+      return {
+        status: 'blocked',
+        reason: 'no_writable_runtime_root',
+        message: `User daemon-runtime directory ${userRoot} is not writable`,
+      };
+    }
+    writableResolution = {
+      activeRoot: userRoot,
+      targetRoot: userRoot,
+      writableRootKind: 'user_fallback',
     };
+  } else {
+    return { status: 'fallback_legacy_cli', reason: inspection.reason };
   }
 
   let source: DaemonRuntimeArtifactSource | undefined = options.source;

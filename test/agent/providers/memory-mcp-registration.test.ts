@@ -452,7 +452,8 @@ x-imcodes-session = "deck_cd_brain"
     })).toEqual({ command: 'imcodes', args: ['memory', 'mcp'] });
   });
 
-  it('preserves POSIX sh -c orphan-protection wrapper with spaces for bundled daemon-runtime installs', () => {
+  it('uses absolute [node, dist/src/index.js] inside POSIX sh -c wrapper for both bundled and global npm installs, while preserving bare fallback', () => {
+    const wrapper = `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`;
     const posixNode = '/Applications/IM.codes.app/Contents/Resources/daemon-runtime/node';
     const posixEntry = '/Applications/IM.codes.app/Contents/Resources/daemon-runtime/package/dist/src/index.js';
     const resolved = resolveImcodesMemoryMcpLaunch({
@@ -463,33 +464,60 @@ x-imcodes-session = "deck_cd_brain"
     });
     expect(resolved).toEqual({
       command: 'sh',
-      args: [
-        '-c',
-        `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`,
-        posixNode,
-        posixEntry,
-        'memory',
-        'mcp',
-      ],
+      args: ['-c', wrapper, posixNode, posixEntry, 'memory', 'mcp'],
     });
     expect(isImcodesMemoryMcpLaunch(resolved.command, resolved.args)).toBe(true);
 
-    // Non-bundled POSIX keeps bare imcodes inside the wrapper.
+    // Global npm installs on POSIX (nvm, Homebrew, custom prefix with spaces, isBundledRuntime: false)
+    // must ALSO resolve to absolute [execPath, entry, 'memory', 'mcp'] so minimal launchd/systemd PATH works.
+    for (const [platform, nodePath, entryPath] of [
+      ['darwin', '/Users/admin/.nvm/versions/node/v22.24.0/bin/node', '/Users/admin/.nvm/versions/node/v22.24.0/lib/node_modules/imcodes/dist/src/index.js'],
+      ['darwin', '/opt/homebrew/bin/node', '/opt/homebrew/lib/node_modules/imcodes/dist/src/index.js'],
+      ['linux', '/usr/bin/node', '/opt/custom path/imcodes/dist/src/index.js'],
+    ] as const) {
+      const globalResolved = resolveImcodesMemoryMcpLaunch({
+        platform,
+        execPath: nodePath,
+        cliEntryPath: entryPath,
+        existsSync: (p) => p === entryPath,
+        isBundledRuntime: false,
+      });
+      expect(globalResolved).toEqual({
+        command: 'sh',
+        args: ['-c', wrapper, nodePath, entryPath, 'memory', 'mcp'],
+      });
+      expect(isImcodesMemoryMcpLaunch(globalResolved.command, globalResolved.args)).toBe(true);
+    }
+
+    // Missing compiled entry, uncompiled dev src/index.js, and non-Node SEA binaries still fall back to bare imcodes.
     expect(resolveImcodesMemoryMcpLaunch({
       platform: 'linux',
       execPath: '/usr/bin/node',
       cliEntryPath: '/opt/custom/dist/src/index.js',
-      existsSync: () => true,
-      isBundledRuntime: false,
+      existsSync: () => false,
     })).toEqual({
       command: 'sh',
-      args: [
-        '-c',
-        `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`,
-        'imcodes',
-        'memory',
-        'mcp',
-      ],
+      args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
+    });
+
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'darwin',
+      execPath: '/opt/homebrew/bin/node',
+      cliEntryPath: '/Users/admin/repo/src/index.js',
+      existsSync: () => true,
+    })).toEqual({
+      command: 'sh',
+      args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
+    });
+
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'darwin',
+      execPath: '/usr/local/bin/imcodes',
+      cliEntryPath: '/usr/local/lib/imcodes/dist/src/index.js',
+      existsSync: () => true,
+    })).toEqual({
+      command: 'sh',
+      args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
     });
   });
 

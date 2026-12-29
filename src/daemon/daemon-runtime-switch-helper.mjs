@@ -1436,6 +1436,7 @@ export function runDetachedSwitchTransaction(cfg) {
     } catch (rbErr) {
       log(`pointer rollback failed: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
     }
+    const hadLaunchBackup = Boolean(launchBackup);
     if (launchBackup) {
       restoreServiceLaunchTarget(launchBackup);
       launchBackup = null;
@@ -1454,7 +1455,7 @@ export function runDetachedSwitchTransaction(cfg) {
       ? candidatePrevEntry
       : (cfg.previousEntryPath ?? candidatePrevEntry ?? undefined);
     const rbOldIdentity = preRbIdentity ?? oldIdentityForRollback;
-    const wasRunningBeforeRollback = cfg.wasRunning !== false || Boolean(rbOldIdentity) || Boolean(launchBackup);
+    const wasRunningBeforeRollback = cfg.wasRunning !== false || Boolean(rbOldIdentity) || hadLaunchBackup;
 
     const rbRestartRes = restartDaemonService({
       platform: cfg.platform,
