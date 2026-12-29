@@ -3149,6 +3149,14 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   onResolveReaderAnchorRef.current = onResolveReaderAnchor;
   const isLocateSmoothActiveRef = useRef(isLocateSmoothActive);
   isLocateSmoothActiveRef.current = isLocateSmoothActive;
+  const canPinWithoutUserControl = () => (
+    (canPassivePinRef.current?.() ?? true)
+    && !touchingRef.current
+    && !touchMomentumRef.current
+    && !isTouchInteractingRef.current?.()
+    && !isTouchMomentumActiveRef.current?.()
+    && !isLocateSmoothActiveRef.current?.()
+  );
   const pendingPrependBiasRef = useRef(false);
   const lastHeadTrimPrevSnapshotRef = useRef<ItemKeySnapshot | null>(null);
   const preCommitClampInfoRef = useRef<{ preTop: number; domTopAfterCommit: number } | null>(null);
@@ -3519,15 +3527,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       // consuming the throttle timestamp until setResumeGeneration actually commits.
       const root = scrollRef.current;
       const effectiveTopOffset = topSpacerBaseRef.current + biasRef.current;
-      const followCanPin = (
-        readEffectiveFollowing()
-        && (canPassivePinRef.current?.() ?? true)
-        && !touchingRef.current
-        && !touchMomentumRef.current
-        && !isTouchInteractingRef.current?.()
-        && !isTouchMomentumActiveRef.current?.()
-        && !isLocateSmoothActiveRef.current?.()
-      );
+      const followCanPin = readEffectiveFollowing() && canPinWithoutUserControl();
       const viewportInTopSpacer = Boolean(
         root
         && root.clientHeight > 0
@@ -3599,7 +3599,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     itemKeysRef.current = snapshotItemKeys(resumeGeneration, items);
     const maxScrollTop = Math.max(0, root.scrollHeight - root.clientHeight);
     const resumeSnapshot = resumeSnapshotRef.current;
-    const allowPassivePin = canPassivePinRef.current?.() ?? true;
+    const allowPassivePin = canPinWithoutUserControl();
     if (scopeChanged || becameMeasurable || root.scrollTop > 0 || resumeSnapshot) {
       suppressBottomProjectionForZeroScrollRef.current = false;
     }
@@ -3613,10 +3613,11 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         onProgrammaticScrollRef.current?.();
         root.scrollTop = root.scrollHeight;
         wasAtBottomRef.current = true;
+        if (isFollowingRef.current?.()) biasRef.current = 0;
       } else {
         wasAtBottomRef.current = computeIsFollowingOrNearBottom(root);
+        scrollTopRef.current = root.scrollTop;
       }
-      if (isFollowingRef.current?.()) biasRef.current = 0;
     } else {
       if (resumeSnapshot) {
         const preferredTop = resumeSnapshot.scrollTop;
@@ -3626,6 +3627,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         } else if (Math.abs(root.scrollTop - preferredTop) > 1 && allowPassivePin) {
           onProgrammaticScrollRef.current?.();
           root.scrollTop = preferredTop;
+        } else if (!allowPassivePin) {
+          scrollTopRef.current = root.scrollTop;
         }
       } else {
         // Only record a real browser clamp observed right after DOM commit (and never during touch/locate).
@@ -3878,7 +3881,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       suppressBottomProjectionForZeroScrollRef.current = false;
     }
     lastCommitClientHeightRef.current = clientHeight;
-    const canPinNow = canPassivePinRef.current?.() ?? true;
+    const canPinNow = canPinWithoutUserControl();
     const effectiveTopOffset = topSpacerBaseRef.current + biasRef.current;
     const isMountedSliceOffscreen = () => {
       if (clientHeight <= 0 || !wasVirtualizedRef.current) return false;
@@ -4177,7 +4180,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         resizeObserverPassCountRef.current = 0;
         roOffscreenRecoveryPassRef.current = 0;
       }
-      const canPinNow = canPassivePinRef.current?.() ?? true;
+      const canPinNow = canPinWithoutUserControl();
       const effectiveTopOffset = topSpacerBaseRef.current + biasRef.current;
       const needsTopRecovery = (
         readEffectiveFollowing()

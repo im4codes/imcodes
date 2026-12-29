@@ -165,8 +165,8 @@ describe('ChatView blank-screen recovery', () => {
         items={items}
         enabled={true}
         scrollRef={scrollRef}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
         resetKey={SESSION}
         renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
       />,
@@ -182,8 +182,8 @@ describe('ChatView blank-screen recovery', () => {
         items={items}
         enabled={true}
         scrollRef={scrollRef}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
         resetKey={SESSION}
         renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
       />,
@@ -199,8 +199,8 @@ describe('ChatView blank-screen recovery', () => {
         items={items}
         enabled={true}
         scrollRef={scrollRef}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
         resetKey={SESSION}
         renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
       />,
@@ -271,8 +271,8 @@ describe('ChatView blank-screen recovery', () => {
         items={items}
         enabled={true}
         scrollRef={scrollRef}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
         resetKey={SESSION}
         renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
       />,
@@ -286,8 +286,8 @@ describe('ChatView blank-screen recovery', () => {
         items={items}
         enabled={true}
         scrollRef={scrollRef}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
         resetKey={SESSION}
         renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
       />,
@@ -397,8 +397,8 @@ describe('ChatView blank-screen recovery', () => {
         items={items}
         enabled={true}
         scrollRef={{ current: root }}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
         onMeasuredLayout={onMeasuredLayout}
         resetKey={SESSION}
         renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
@@ -407,12 +407,15 @@ describe('ChatView blank-screen recovery', () => {
     );
     await act(async () => { await Promise.resolve(); });
 
-    const target = root.querySelector('[data-virtual-key]')!;
-    // Exhaust MAX_VIRTUAL_RESIZE_OBSERVER_PASSES (6) via streaming height changes.
-    for (let i = 0; i < 7; i += 1) {
+    // Re-query the active observed row node each iteration so all 6 normal RO passes
+    // actually fire ResizeObserver on a currently mounted, observed element.
+    const callsBeforeExhaust = onMeasuredLayout.mock.calls.length;
+    for (let i = 0; i < 6; i += 1) {
       rowHeight = 80 + (i + 1) * 5;
-      fireResizeObserverForTarget(target);
+      const activeTarget = root.querySelector('[data-virtual-key]')!;
+      expect(fireResizeObserverForTarget(activeTarget)).toBeGreaterThan(0);
     }
+    expect(onMeasuredLayout.mock.calls.length - callsBeforeExhaust).toBeGreaterThanOrEqual(6);
 
     // Now simulate a fractional 0.5px reset to top with a tall topSpacer.
     scrollTopValue = 0.5;
@@ -424,6 +427,7 @@ describe('ChatView blank-screen recovery', () => {
     // Verify emergency budget is strictly bounded (max 2 emergency RO passes per signature).
     scrollTopValue = 0.5;
     fireResizeObserverForTarget(root); // 2nd emergency pass
+    expect(scrollTopValue).toBe(geom.scrollHeight - geom.clientHeight);
     const callsAfter2nd = onMeasuredLayout.mock.calls.length;
     const writesAfter2nd = scrollWriteCount;
     scrollTopValue = 0.5;
@@ -437,11 +441,72 @@ describe('ChatView blank-screen recovery', () => {
     const geom = { scrollTop: 3400, scrollHeight: 4000, clientHeight: 600 };
     const root = document.createElement('div');
     document.body.appendChild(root);
-    installScrollGeometry(root, geom);
+    const scrollWrites: number[] = [];
+    Object.defineProperty(root, 'scrollTop', {
+      configurable: true,
+      get: () => geom.scrollTop,
+      set: (v: number) => {
+        scrollWrites.push(v);
+        geom.scrollTop = Math.max(0, Math.min(Math.max(0, geom.scrollHeight - geom.clientHeight), v));
+      },
+    });
+    Object.defineProperty(root, 'scrollHeight', { configurable: true, get: () => geom.scrollHeight });
+    Object.defineProperty(root, 'clientHeight', { configurable: true, get: () => geom.clientHeight });
+    Object.defineProperty(root, 'clientWidth', { configurable: true, get: () => 400 });
 
     const items = makeItems(0, 50);
     const isFollowingRef = { current: true };
     const canPassivePinRef = { current: true };
+    let momentumActive = false;
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === root) {
+        return { top: 0, bottom: geom.clientHeight, left: 0, right: 400, width: 400, height: geom.clientHeight, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.hasAttribute('data-virtual-key')) {
+        const key = this.getAttribute('data-virtual-key') || 'k-0';
+        const idx = Number(key.replace('k-', '')) || 0;
+        const spacer = readTopOffset(root).total;
+        const firstEl = root.querySelector('[data-virtual-key]');
+        const firstIdx = firstEl ? (Number((firstEl.getAttribute('data-virtual-key') || 'k-0').replace('k-', '')) || 0) : 0;
+        const top = spacer + (idx - firstIdx) * 80 - geom.scrollTop;
+        return { top, bottom: top + 80, left: 0, right: 400, width: 400, height: 80, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+
+    const view = render(
+      <__VirtualizedViewItemsForTests
+        items={items}
+        enabled={true}
+        scrollRef={{ current: root }}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
+        isTouchMomentumActive={() => momentumActive}
+        resetKey={SESSION}
+        renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
+      />,
+      { container: root },
+    );
+    await act(async () => { await Promise.resolve(); });
+    // Seed bottom-pinned state with a tall topSpacer (> clientHeight) before trapping rAF.
+    geom.scrollTop = 3400;
+    fireEvent.scroll(root);
+    view.rerender(
+      <__VirtualizedViewItemsForTests
+        items={items}
+        enabled={true}
+        scrollRef={{ current: root }}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
+        isTouchMomentumActive={() => momentumActive}
+        resetKey={SESSION}
+        renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
+      />,
+    );
+    await act(async () => { await Promise.resolve(); });
+    expect(readTopOffset(root).total).toBeGreaterThan(geom.clientHeight);
+
     const rafCallbacks: FrameRequestCallback[] = [];
     globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
       rafCallbacks.push(cb);
@@ -449,30 +514,35 @@ describe('ChatView blank-screen recovery', () => {
     }) as typeof requestAnimationFrame;
     globalThis.cancelAnimationFrame = vi.fn();
 
-    render(
-      <__VirtualizedViewItemsForTests
-        items={items}
-        enabled={true}
-        scrollRef={{ current: root }}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
-        resetKey={SESSION}
-        renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
-      />,
-      { container: root },
-    );
-    await act(async () => { await Promise.resolve(); });
-
-    // Hide window, reset scrollTop to 0.5 while topSpacer > 0, then return visible immediately.
+    // 1. During active touch momentum, visibilitychange hidden -> visible (even when viewport sits inside
+    // topSpacer and resumeGeneration bumps) MUST NOT write scrollTop or snap back to bottom.
+    momentumActive = true;
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
     fireEvent(document, new Event('visibilitychange'));
     geom.scrollTop = 0.5;
+    scrollWrites.length = 0;
     rafCallbacks.length = 0;
 
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
-    fireEvent(document, new Event('visibilitychange'));
+    act(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      fireEvent(document, new Event('visibilitychange'));
+    });
+    expect(geom.scrollTop).toBe(0.5);
+    expect(scrollWrites).toEqual([]);
+    expect(rafCallbacks.length).toBe(0);
 
-    // Must pin synchronously BEFORE any rAF fires!
+    // 2. Without active momentum, visibilitychange hidden -> visible pins synchronously BEFORE any rAF fires.
+    momentumActive = false;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    fireEvent(document, new Event('visibilitychange'));
+    geom.scrollTop = 0.5;
+    scrollWrites.length = 0;
+    rafCallbacks.length = 0;
+
+    act(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      fireEvent(document, new Event('visibilitychange'));
+    });
     expect(geom.scrollTop).toBe(3400);
     expect(rafCallbacks.length).toBe(0);
     root.remove();
@@ -681,8 +751,8 @@ describe('ChatView blank-screen recovery', () => {
         items={items}
         enabled={true}
         scrollRef={{ current: root }}
-        isFollowingRef={isFollowingRef}
-        canPassivePinRef={canPassivePinRef}
+        isFollowing={() => isFollowingRef.current}
+        canPassivePin={() => canPassivePinRef.current}
         absorbTopShiftRef={absorbTopShiftRef}
         resetKey={SESSION}
         renderItem={(item) => <div data-test-key={item.key}>{item.key}</div>}
