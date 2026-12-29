@@ -13,12 +13,17 @@ import { UsageFooter } from '../src/components/UsageFooter.js';
 import { useTimeline } from '../src/hooks/useTimeline.js';
 import {
   SESSION_USAGE_NOTIFY_THROTTLE_MS,
+  buildSessionUsageKey,
   clearSessionUsageScope,
   getSessionUsageSnapshot,
   ingestSessionUsageEvent,
   resetSessionUsageStoreForTests,
+  resolveEffectiveSessionUsage,
+  seedSessionUsageFromEvents,
   seedSessionUsageFromHistory,
+  subscribeSessionUsage,
 } from '../src/stores/session-usage-store.js';
+import { mergeUsageUpdate } from '../src/usage-data.js';
 import { runTimelineAccountCleanup } from '../src/timeline-account-cleanup.js';
 import type { TimelineEvent, WsClient } from '../src/ws-client.js';
 
@@ -75,13 +80,24 @@ function makeMockWs(serverId: string, externalRelayOrigin: string | null = null)
 
 describe('session-usage-store & full-mode live context bar', () => {
   beforeEach(() => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({
+      toFake: [
+        'setTimeout',
+        'clearTimeout',
+        'setInterval',
+        'clearInterval',
+        'Date',
+        'requestAnimationFrame',
+        'cancelAnimationFrame',
+      ],
+    });
     resetSessionUsageStoreForTests();
   });
 
   afterEach(() => {
     cleanup();
     resetSessionUsageStoreForTests();
+    vi.clearAllTimers();
     vi.useRealTimers();
   });
 
@@ -329,12 +345,12 @@ describe('session-usage-store & full-mode live context bar', () => {
     seedSessionUsageFromHistory(scope, null, null, 0);
     expect(getSessionUsageSnapshot(scope)?.usage.inputTokens).toBe(180_000);
 
-    // Older history event must NOT clobber newer live entry.
+    // Older history token event (ts=500 < live tokensOrder ts=1000) must NOT clobber newer live tokens.
     seedSessionUsageFromHistory(
       scope,
       { inputTokens: 5_000, cacheTokens: 0, contextWindow: 1_000_000 },
       null,
-      1_500,
+      500,
     );
     expect(getSessionUsageSnapshot(scope)?.usage.inputTokens).toBe(180_000);
   });
@@ -384,5 +400,256 @@ describe('session-usage-store & full-mode live context bar', () => {
       />,
     );
     expect(container.querySelector('.session-usage-tokens')?.textContent).toBe('50k / 200k (25%)');
+  });
+
+  it('counterexample (P0 #1): switching same-name session across servers or relays never leaks old events into new server store', () => {
+    const ws1 = makeMockWs('audit-1', null);
+    const ws2 = makeMockWs('audit-2', null);
+    const wsRelay2 = makeMockWs('audit-2', 'https://relay-2.example');
+
+    let serverId = 'audit-1';
+    let relay: string | null = null;
+    let activeWs: WsClient = ws1;
+    let setTarget!: (s: string, r: string | null, w: WsClient) => void;
+    let latestLen = 0;
+
+    function Host() {
+      const [state, setState] = useState({ serverId, relay, ws: activeWs });
+      setTarget = (s, r, w) => setState({ serverId: s, relay: r, ws: w });
+      const { events } = useTimeline('deck_cd_brain', state.ws, state.serverId, {
+        externalRelayOrigin: state.relay,
+        isActiveSession: true,
+        isVisible: true,
+        subscriptionMode: 'full',
+      });
+      latestLen = events.length;
+      return <div data-len={events.length} />;
+    }
+
+    render(<Host />);
+    act(() => {
+      ws1.emit({
+        type: 'timeline.event',
+        event: makeUsageEvent({
+          eventId: 'u-srv1',
+          sessionId: 'deck_cd_brain',
+          summary: true,
+          ts: 1_000,
+          seq: 1,
+          payload: { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+        }),
+      });
+      vi.advanceTimersByTime(100);
+    });
+    expect(latestLen).toBe(1);
+    expect(getSessionUsageSnapshot({ sessionName: 'deck_cd_brain', serverId: 'audit-1' })?.usage.inputTokens).toBe(160_000);
+
+    // Switch to blank audit-2 with same sessionName (no instance IDs).
+    act(() => {
+      setTarget('audit-2', null, ws2);
+    });
+    expect(latestLen).toBe(0);
+    expect(getSessionUsageSnapshot({ sessionName: 'deck_cd_brain', serverId: 'audit-2' })).toBeNull();
+
+    // Seed audit-2, then switch only externalRelayOrigin -> must NOT leak into relay-2.
+    act(() => {
+      ws2.emit({
+        type: 'timeline.event',
+        event: makeUsageEvent({
+          eventId: 'u-srv2',
+          sessionId: 'deck_cd_brain',
+          summary: true,
+          ts: 2_000,
+          seq: 2,
+          payload: { inputTokens: 80_000, cacheTokens: 20_000, contextWindow: 1_000_000 },
+        }),
+      });
+      vi.advanceTimersByTime(100);
+    });
+    act(() => {
+      setTarget('audit-2', 'https://relay-2.example', wsRelay2);
+    });
+    expect(latestLen).toBe(0);
+    expect(getSessionUsageSnapshot({ sessionName: 'deck_cd_brain', serverId: 'audit-2', externalRelayOrigin: 'https://relay-2.example' })).toBeNull();
+  });
+
+  it('counterexample (P0 #2): late empty history backfills BOTH sessionInstanceId and runtimeEpoch so restarts reset cleanly', () => {
+    const scope = { sessionName: 'deck_late_id', serverId: 'srv-1' };
+    // Untagged live frame arrives first.
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'u-untagged',
+      sessionId: 'deck_late_id',
+      ts: 1_000,
+      payload: { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+    }));
+    // Empty history arrives carrying A/1 -> MUST backfill both fields.
+    seedSessionUsageFromHistory(scope, null, { sessionInstanceId: 'A', runtimeEpoch: '1' }, 0);
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'A', runtimeEpoch: '1' })?.usage.inputTokens).toBe(160_000);
+    // Restarted session B/2 MUST NOT inherit A/1 tokens.
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'B', runtimeEpoch: '2' })).toBeNull();
+    // Epoch-only change A/1 -> A/2 MUST NOT inherit A/1 tokens.
+    expect(getSessionUsageSnapshot(scope, { sessionInstanceId: 'A', runtimeEpoch: '2' })).toBeNull();
+  });
+
+  it('counterexample (P0 #3): separates token and metadata ordering, allows backfill to fill missing tokens, blocks stale rollback', () => {
+    const scope = { sessionName: 'deck_order', serverId: 'srv-1' };
+    // Case A: live tokens (ts=1000) followed by newer model/contextWindow-only history (ts=2000).
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'tok-1',
+      sessionId: 'deck_order',
+      ts: 1_000,
+      seq: 1,
+      payload: { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+    }));
+    seedSessionUsageFromEvents(scope, [{
+      eventId: 'meta-2',
+      sessionId: 'deck_order',
+      ts: 2_000,
+      seq: 2,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'usage.update',
+      payload: { model: 'gemini-3.5-pro', contextWindow: 2_000_000 },
+    } as TimelineEvent]);
+    expect(getSessionUsageSnapshot(scope)?.usage).toMatchObject({
+      inputTokens: 160_000,
+      cacheTokens: 40_000,
+      contextWindow: 2_000_000,
+      model: 'gemini-3.5-pro',
+    });
+
+    // Case B: live model-only (ts=2000) then older history tokens (ts=1000) fills empty token slot cleanly.
+    const scopeB = { sessionName: 'deck_order_b', serverId: 'srv-1' };
+    ingestSessionUsageEvent(scopeB, {
+      eventId: 'live-meta',
+      sessionId: 'deck_order_b',
+      ts: 2_000,
+      seq: 2,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'usage.update',
+      payload: { model: 'gemini-3.5-pro', contextWindow: 1_000_000 },
+    } as TimelineEvent);
+    // Before history arrives, resolveEffectiveSessionUsage preserves non-zero prop tokens.
+    const resolvedBefore = resolveEffectiveSessionUsage(
+      { inputTokens: 50_000, cacheTokens: 10_000, contextWindow: 1_000_000 },
+      getSessionUsageSnapshot(scopeB),
+    );
+    expect(resolvedBefore.inputTokens).toBe(50_000);
+    seedSessionUsageFromEvents(scopeB, [makeUsageEvent({
+      eventId: 'hist-tok',
+      sessionId: 'deck_order_b',
+      ts: 1_000,
+      seq: 1,
+      payload: { inputTokens: 90_000, cacheTokens: 10_000, contextWindow: 1_000_000 },
+    })]);
+    expect(getSessionUsageSnapshot(scopeB)?.usage).toMatchObject({
+      inputTokens: 90_000,
+      cacheTokens: 10_000,
+      model: 'gemini-3.5-pro',
+    });
+
+    // Case C: delayed older live frame MUST NOT roll back newer 220k count to 160k.
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'tok-new',
+      sessionId: 'deck_order',
+      ts: 3_000,
+      seq: 10,
+      payload: { inputTokens: 220_000, cacheTokens: 0, contextWindow: 2_000_000 },
+    }));
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'tok-stale',
+      sessionId: 'deck_order',
+      ts: 1_500,
+      seq: 5,
+      payload: { inputTokens: 160_000, cacheTokens: 0, contextWindow: 2_000_000 },
+    }));
+    expect(getSessionUsageSnapshot(scope)?.usage.inputTokens).toBe(220_000);
+  });
+
+  it('counterexample (P0 #4): rejects frame exceeding 1.05x of its OWN declared contextWindow even after a larger window', () => {
+    const scope = { sessionName: 'deck_own_window', serverId: 'srv-1' };
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'w-big',
+      sessionId: 'deck_own_window',
+      ts: 1_000,
+      payload: { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+    }));
+    // 120k / 100k = 1.2x > 1.05x -> MUST be rejected completely, never validated against 1M!
+    const bogusPayload = {
+      inputTokens: 120_000,
+      cacheTokens: 0,
+      contextWindow: 100_000,
+      contextWindowSource: 'provider',
+    };
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'w-bogus',
+      sessionId: 'deck_own_window',
+      ts: 2_000,
+      payload: bogusPayload,
+    }));
+    expect(getSessionUsageSnapshot(scope)?.usage).toMatchObject({
+      inputTokens: 160_000,
+      cacheTokens: 40_000,
+      contextWindow: 1_000_000,
+    });
+    // Also verify mergeUsageUpdate itself preserves the valid previous snapshot.
+    const merged = mergeUsageUpdate(
+      { inputTokens: 160_000, cacheTokens: 40_000, contextWindow: 1_000_000 },
+      bogusPayload,
+    );
+    expect(merged).toMatchObject({
+      inputTokens: 160_000,
+      cacheTokens: 40_000,
+      contextWindow: 1_000_000,
+    });
+  });
+
+  it('counterexample (P0 #5): equal-value terminal frame flushes dirty throttled state immediately without duplicate notify, and preserves usage reference', () => {
+    const scope = { sessionName: 'deck_term_flush', serverId: 'srv-1' };
+    const key = buildSessionUsageKey(scope);
+    const seenTokens: number[] = [];
+    const unsub = subscribeSessionUsage(key, () => {
+      seenTokens.push(getSessionUsageSnapshot(scope)?.usage.inputTokens ?? -1);
+    });
+
+    // First frame flushes immediately.
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'tf-1',
+      sessionId: 'deck_term_flush',
+      ts: 1_000,
+      seq: 1,
+      payload: { inputTokens: 10_000, cacheTokens: 0, contextWindow: 1_000_000, streaming: true },
+    }));
+    expect(seenTokens).toEqual([10_000]);
+
+    // Second streaming frame within throttle window marks entry dirty.
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'tf-2',
+      sessionId: 'deck_term_flush',
+      ts: 1_010,
+      seq: 2,
+      payload: { inputTokens: 50_000, cacheTokens: 0, contextWindow: 1_000_000, streaming: true },
+    }));
+    expect(seenTokens).toEqual([10_000]);
+    const refBeforeTerminal = getSessionUsageSnapshot(scope)?.usage;
+
+    // Equal-value terminal frame flushes immediately AND keeps exact usage reference.
+    ingestSessionUsageEvent(scope, makeUsageEvent({
+      eventId: 'tf-2',
+      sessionId: 'deck_term_flush',
+      ts: 1_010,
+      seq: 2,
+      payload: { inputTokens: 50_000, cacheTokens: 0, contextWindow: 1_000_000, streaming: false },
+    }));
+    expect(seenTokens).toEqual([10_000, 50_000]);
+    expect(getSessionUsageSnapshot(scope)?.usage).toBe(refBeforeTerminal);
+
+    // Timer must NOT fire a duplicate notification after throttle window elapses.
+    vi.advanceTimersByTime(SESSION_USAGE_NOTIFY_THROTTLE_MS * 2);
+    expect(seenTokens).toEqual([10_000, 50_000]);
+    unsub();
   });
 });

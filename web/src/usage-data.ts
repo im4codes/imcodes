@@ -58,7 +58,16 @@ export function mergeUsageUpdate(
   let changed = false;
 
   const hasTokenSnapshot = typeof payload.inputTokens === 'number';
+  const hasExplicitWindow = typeof payload.contextWindow === 'number'
+    && Number.isFinite(payload.contextWindow)
+    && payload.contextWindow > 0;
   const payloadIsPlausible = hasTokenSnapshot && isPlausibleUsagePayload(payload);
+  // If a frame carries BOTH tokens and its own contextWindow and exceeds 1.05x
+  // of that declared window, reject the entire frame so an oversized token
+  // count can never be validated against a larger previous contextWindow.
+  if (hasTokenSnapshot && hasExplicitWindow && !payloadIsPlausible) {
+    return previous ?? null;
+  }
   const incomingContextSource = isUsageContextWindowSource(payload.contextWindowSource)
     ? payload.contextWindowSource
     : undefined;
@@ -69,13 +78,11 @@ export function mergeUsageUpdate(
     || isAuthoritativeUsageContextWindowSource(incomingContextSource)
     || usageContextWindowSourceRank(incomingContextSource) >= usageContextWindowSourceRank(next.contextWindowSource);
   if (
-    typeof payload.contextWindow === 'number'
-    && Number.isFinite(payload.contextWindow)
-    && payload.contextWindow > 0
+    hasExplicitWindow
     && (!hasTokenSnapshot || payloadIsPlausible)
     && contextSourceIsCurrent
   ) {
-    next.contextWindow = payload.contextWindow;
+    next.contextWindow = payload.contextWindow as number;
     next.contextWindowSource = incomingContextSource;
     changed = true;
   }
@@ -96,7 +103,7 @@ export function mergeUsageUpdate(
     } : {}),
     ...(next.model ? { model: next.model } : {}),
   };
-  if (isPlausibleUsagePayload(candidate)) {
+  if (hasTokenSnapshot && isPlausibleUsagePayload(candidate)) {
     next.inputTokens = payload.inputTokens as number;
     next.cacheTokens = typeof payload.cacheTokens === 'number' ? payload.cacheTokens : 0;
     changed = true;

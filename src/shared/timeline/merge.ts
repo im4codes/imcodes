@@ -396,22 +396,28 @@ function preserveLatestUsageWithinBudget(
   maxNonTextEvents?: number,
 ): TimelineEvent[] {
   if (retained.length === 0 || maxTotalEvents <= 0) return retained;
-  if (retained.some((event) => event.type === 'usage.update')) return retained;
-  const latestUsage = findLatestUsageEventToPreserve(merged);
-  if (!latestUsage) return retained;
+  const targetUsage = findLatestUsageEventToPreserve(merged);
+  if (!targetUsage) return retained;
+  // Match by the selected plausible usage eventId itself so a newer bogus
+  // (>1.05x) or model-only `usage.update` inside the tail never tricks us into
+  // evicting the latest valid token snapshot.
+  if (retained.some((event) => event.eventId === targetUsage.eventId)) return retained;
 
   const nonTextCount = retained.filter((event) => !textTypes.includes(event.type)).length;
   const hasNonTextRoom = maxNonTextEvents === undefined || nonTextCount < maxNonTextEvents;
   if (retained.length < maxTotalEvents && hasNonTextRoom) {
-    return [...retained, latestUsage].sort((left, right) => left.ts - right.ts || left.seq - right.seq);
+    return [...retained, targetUsage].sort((left, right) => left.ts - right.ts || left.seq - right.seq);
   }
 
-  // Displace only the oldest non-text, non-usage row so text history and
-  // totalBudget remain strictly intact across long tool bursts.
-  const dropIdx = retained.findIndex((event) => !textTypes.includes(event.type) && event.type !== 'usage.update');
+  // Displace the oldest ordinary non-text detail row (preferring non-usage
+  // rows so a newer model-only usage.update also survives when possible).
+  let dropIdx = retained.findIndex((event) => !textTypes.includes(event.type) && event.type !== 'usage.update');
+  if (dropIdx === -1) {
+    dropIdx = retained.findIndex((event) => !textTypes.includes(event.type) && event.eventId !== targetUsage.eventId);
+  }
   if (dropIdx === -1) return retained;
   const next = retained.slice();
-  next.splice(dropIdx, 1, latestUsage);
+  next.splice(dropIdx, 1, targetUsage);
   return next.sort((left, right) => left.ts - right.ts || left.seq - right.seq);
 }
 
@@ -421,10 +427,10 @@ function preserveLatestUsageWithinBudget(
  * A normal newest-N trim is unsafe for a tool-heavy turn: a burst of tool
  * results can evict an older assistant/user message before the text-only
  * history request is applied. Keep bounded text rows separately, then retain
- * the requested detail window (plus the single latest `usage.update` row when
- * room exists within the non-text budget so tool bursts cannot reset the
- * context progress bar to 0%). The caller still controls both bounds, and the
- * durable timeline remains authoritative outside them.
+ * the requested detail window (plus the single latest plausible `usage.update`
+ * row when room exists within the non-text budget so tool bursts cannot reset
+ * the context progress bar to 0%). The caller still controls both bounds, and
+ * the durable timeline remains authoritative outside them.
  */
 export function mergeTimelineEventsWithTextPriority(
   existingEvents: TimelineEvent[],
@@ -433,6 +439,8 @@ export function mergeTimelineEventsWithTextPriority(
   maxTextEvents = maxDetailEvents,
   maxTotalEvents = Math.max(maxDetailEvents, maxTextEvents),
 ): TimelineEvent[] {
+  const totalBudget = Math.max(0, maxTotalEvents);
+  if (totalBudget === 0) return [];
   const merged = mergeTimelineEvents(
     existingEvents,
     incomingEvents,
@@ -444,7 +452,6 @@ export function mergeTimelineEventsWithTextPriority(
   // allows, then spend the remaining rows on the newest tool/state details.
   // This preserves the independent class budget without allowing the final
   // cache bound to chronologically trim the text tail away again.
-  const totalBudget = Math.max(0, maxTotalEvents);
   const textLimit = Math.min(maxTextEvents, totalBudget);
   const text = textLimit > 0
     ? merged.filter((event) => textTypes.includes(event.type)).slice(-textLimit)

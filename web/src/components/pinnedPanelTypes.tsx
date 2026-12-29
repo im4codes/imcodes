@@ -16,6 +16,7 @@ import { useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { UsageFooter } from './UsageFooter.js';
 import { extractLatestUsage } from '../usage-data.js';
+import { doesTimelineEventMatchSessionInstance } from '../session-state-updates.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn } from '../timeline-running.js';
 import { useTerminalRawHold } from '../hooks/useTerminalRawHold.js';
@@ -102,7 +103,11 @@ function SubSessionContent({ panel, ctx }: { panel: PinnedPanel; ctx: PanelRende
   useTerminalRawHold(ctx.ws, ctx.connected, isShell && !isTransport, sessionName);
 
   // Derive usage/thinking state from timeline events (same as SubSessionWindow)
-  const lastUsage = useMemo(() => extractLatestUsage(events), [events]);
+  const matchingUsageEvents = useMemo(
+    () => events.filter((e) => e.type === 'usage.update' && doesTimelineEventMatchSessionInstance(e, liveSub)),
+    [events, liveSub],
+  );
+  const lastUsage = useMemo(() => extractLatestUsage(matchingUsageEvents), [matchingUsageEvents]);
   const rawActiveThinkingTs = useMemo(() => getActiveThinkingTs(events), [events]);
   const rawStatusText = useMemo(() => getActiveStatusText(events), [events]);
   const rawActiveToolCall = useMemo(() => hasActiveToolCall(events), [events]);

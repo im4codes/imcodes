@@ -82,7 +82,7 @@ describe('mergeTimelineEventsWithTextPriority usage.update retention', () => {
     }
   });
 
-  it('never exceeds maxTotalEvents or evicts text when budget is exhausted by text rows', () => {
+  it('never exceeds maxTotalEvents or evicts text when budget is exhausted by text rows (including interleaved zero budget)', () => {
     const events: TimelineEvent[] = [
       makeEvent('usage-old', 'usage.update', 1, 1, {
         inputTokens: 50_000,
@@ -98,5 +98,66 @@ describe('mergeTimelineEventsWithTextPriority usage.update retention', () => {
     expect(merged.length).toBe(2);
     expect(merged.map((e) => e.eventId)).toEqual(['text-2', 'text-3']);
     expect(mergeTimelineEventsWithTextPriority(events, [], 0, 0, 0)).toEqual([]);
+
+    // Interleaved history (>2 text/tool transitions) with maxTotalEvents=0 MUST return [].
+    const interleaved: TimelineEvent[] = [
+      makeEvent('i-text-1', 'user.message', 1, 1, { text: 'hi' }),
+      makeEvent('i-tool-1', 'tool.call', 2, 2, { tool: 'a' }),
+      makeEvent('i-text-2', 'assistant.text', 3, 3, { text: 'ok' }),
+      makeEvent('i-tool-2', 'tool.call', 4, 4, { tool: 'b' }),
+      makeEvent('i-text-3', 'assistant.text', 5, 5, { text: 'done' }),
+    ];
+    expect(mergeTimelineEventsWithTextPriority(interleaved, [], 0, 0, 0)).toEqual([]);
+  });
+
+  it('retains the earlier plausible token snapshot even when a newer bogus (>1.05x) or model-only usage.update sits in the tail', () => {
+    const existing: TimelineEvent[] = [
+      makeEvent('user-1', 'user.message', 10, 1, { text: 'Start' }),
+      makeEvent('usage-valid', 'usage.update', 20, 2, {
+        inputTokens: 150_000,
+        cacheTokens: 25_000,
+        contextWindow: 1_000_000,
+        model: 'gemini-3-pro',
+      }),
+    ];
+    const burst: TimelineEvent[] = [];
+    for (let i = 0; i < 350; i += 1) {
+      burst.push(makeEvent(`tool-${i}`, i % 2 === 0 ? 'tool.call' : 'tool.result', 100 + i, 10 + i, { tool: 'read' }));
+    }
+    // Tail contains BOTH a bogus >1.05x token snapshot AND a model-only metadata frame.
+    burst.push(makeEvent('usage-bogus-tail', 'usage.update', 500, 500, {
+      inputTokens: 1_200_000,
+      cacheTokens: 0,
+      contextWindow: 1_000_000,
+    }));
+    burst.push(makeEvent('usage-model-only-tail', 'usage.update', 501, 501, {
+      model: 'gemini-3.5-pro',
+      contextWindow: 1_000_000,
+    }));
+
+    // Grouped branch
+    const grouped = mergeTimelineEventsWithTextPriority(existing, burst, 300, 300, 300);
+    expect(grouped.length).toBeLessThanOrEqual(300);
+    expect(grouped.some((e) => e.eventId === 'usage-valid')).toBe(true);
+    expect(grouped.some((e) => e.eventId === 'usage-model-only-tail')).toBe(true);
+
+    // Interleaved branch (>2 transitions)
+    const interleaved: TimelineEvent[] = [
+      makeEvent('iu-valid', 'usage.update', 10, 1, {
+        inputTokens: 120_000,
+        cacheTokens: 30_000,
+        contextWindow: 1_000_000,
+      }),
+    ];
+    let seq = 2;
+    for (let i = 0; i < 180; i += 1) {
+      interleaved.push(makeEvent(`it-${i}`, 'assistant.text', 20 + i * 2, seq++, { text: `t${i}` }));
+      interleaved.push(makeEvent(`ic-${i}`, 'tool.call', 21 + i * 2, seq++, { tool: 'c' }));
+    }
+    interleaved.push(makeEvent('iu-model-only', 'usage.update', 999, seq++, { model: 'gemini-3.5-pro' }));
+    const interleavedMerged = mergeTimelineEventsWithTextPriority(interleaved, [], 300, 300, 300);
+    expect(interleavedMerged.length).toBeLessThanOrEqual(300);
+    expect(interleavedMerged.some((e) => e.eventId === 'iu-valid')).toBe(true);
+    expect(interleavedMerged.some((e) => e.eventId === 'iu-model-only')).toBe(true);
   });
 });

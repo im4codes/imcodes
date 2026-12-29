@@ -1,9 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import {
+  isAuthoritativeUsageContextWindowSource,
+  isUsageContextWindowSource,
+  usageContextWindowSourceRank,
+} from '@shared/usage-context-window.js';
+import type { CodexStatusSnapshot } from '@shared/codex-status.js';
 import { buildPaneSessionKey } from '../aggregate-ws-pool.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
 import { doesTimelineEventMatchSessionInstance } from '../session-state-updates.js';
 import { registerTimelineAccountCleanup } from '../timeline-account-cleanup.js';
-import { mergeUsageUpdate, type UsageData } from '../usage-data.js';
+import { isPlausibleUsagePayload, type UsageData } from '../usage-data.js';
 import type { TimelineEvent } from '../ws-client.js';
 
 export const SESSION_USAGE_NOTIFY_THROTTLE_MS = 200;
@@ -24,6 +30,7 @@ export type SessionUsageSource = 'live' | 'history';
 export interface SessionUsageSnapshot {
   usage: UsageData;
   source: SessionUsageSource;
+  hasExplicitTokens: boolean;
   instanceKey: string;
   sessionInstanceId: string | null;
   runtimeEpoch: string | null;
@@ -31,7 +38,19 @@ export interface SessionUsageSnapshot {
   updatedAt: number;
 }
 
+interface FieldOrderCursor {
+  ts: number;
+  seq: number;
+  eventId: string | null;
+  source: SessionUsageSource;
+}
+
 interface StoredSessionUsageEntry extends SessionUsageSnapshot {
+  tokensOrder: FieldOrderCursor | null;
+  contextOrder: FieldOrderCursor | null;
+  modelOrder: FieldOrderCursor | null;
+  codexStatusOrder: FieldOrderCursor | null;
+  cachedSnapshot: SessionUsageSnapshot;
   lastNotifiedAt: number;
   pendingTimer: ReturnType<typeof setTimeout> | null;
   dirty: boolean;
@@ -75,6 +94,87 @@ function hasInstanceConflict(
     return true;
   }
   return false;
+}
+
+function isCodexStatusSnapshot(value: unknown): value is CodexStatusSnapshot {
+  return !!value && typeof value === 'object' && 'capturedAt' in value;
+}
+
+function isExplicitTokenValue(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isValidContextWindow(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function compareFieldOrder(incoming: FieldOrderCursor, existing: FieldOrderCursor | null): number {
+  if (!existing) return 1;
+  if (incoming.ts !== existing.ts) return incoming.ts > existing.ts ? 1 : -1;
+  // Same eventId update (e.g. streaming -> final correction) is always accepted.
+  if (incoming.eventId && existing.eventId && incoming.eventId === existing.eventId) {
+    return incoming.source === 'history' && existing.source === 'live' ? 0 : 1;
+  }
+  if (incoming.seq !== existing.seq) return incoming.seq > existing.seq ? 1 : -1;
+  if (incoming.source === 'history' && existing.source === 'live') return -1;
+  return 1;
+}
+
+function makeOrderCursor(event: TimelineEvent, source: SessionUsageSource, fallbackTs = 0): FieldOrderCursor {
+  const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : fallbackTs;
+  const seq = typeof event.seq === 'number' && Number.isFinite(event.seq) ? event.seq : 0;
+  const eventId = typeof event.eventId === 'string' && event.eventId.length > 0 ? event.eventId : null;
+  return { ts, seq, eventId, source };
+}
+
+function buildSnapshot(entry: Pick<StoredSessionUsageEntry, 'usage' | 'source' | 'tokensOrder' | 'instanceKey' | 'sessionInstanceId' | 'runtimeEpoch' | 'lastEventTs' | 'updatedAt'>): SessionUsageSnapshot {
+  return {
+    usage: entry.usage,
+    source: entry.source,
+    hasExplicitTokens: entry.tokensOrder !== null,
+    instanceKey: entry.instanceKey,
+    sessionInstanceId: entry.sessionInstanceId,
+    runtimeEpoch: entry.runtimeEpoch,
+    lastEventTs: entry.lastEventTs,
+    updatedAt: entry.updatedAt,
+  };
+}
+
+function refreshCachedSnapshot(entry: StoredSessionUsageEntry): void {
+  const prev = entry.cachedSnapshot;
+  const hasExplicitTokens = entry.tokensOrder !== null;
+  if (
+    prev.usage === entry.usage
+    && prev.source === entry.source
+    && prev.hasExplicitTokens === hasExplicitTokens
+    && prev.instanceKey === entry.instanceKey
+  ) {
+    return;
+  }
+  entry.cachedSnapshot = buildSnapshot(entry);
+}
+
+function backfillMissingInstanceIdentity(
+  entry: StoredSessionUsageEntry,
+  incoming: { sessionInstanceId: string | null; runtimeEpoch: string | null },
+): boolean {
+  let changed = false;
+  if (!entry.sessionInstanceId && incoming.sessionInstanceId) {
+    entry.sessionInstanceId = incoming.sessionInstanceId;
+    changed = true;
+  }
+  if (!entry.runtimeEpoch && incoming.runtimeEpoch) {
+    entry.runtimeEpoch = incoming.runtimeEpoch;
+    changed = true;
+  }
+  if (changed) {
+    entry.instanceKey = normalizeIdentity({
+      sessionInstanceId: entry.sessionInstanceId,
+      runtimeEpoch: entry.runtimeEpoch,
+    }).instanceKey;
+    refreshCachedSnapshot(entry);
+  }
+  return changed;
 }
 
 export function buildSessionUsageKey(scope: SessionUsageScope): string {
@@ -148,18 +248,6 @@ function scheduleKeyNotification(key: string, entry: StoredSessionUsageEntry, im
   }, delay);
 }
 
-function toSnapshot(entry: StoredSessionUsageEntry): SessionUsageSnapshot {
-  return {
-    usage: entry.usage,
-    source: entry.source,
-    instanceKey: entry.instanceKey,
-    sessionInstanceId: entry.sessionInstanceId,
-    runtimeEpoch: entry.runtimeEpoch,
-    lastEventTs: entry.lastEventTs,
-    updatedAt: entry.updatedAt,
-  };
-}
-
 function cancelEntryTimer(entry: StoredSessionUsageEntry | undefined): void {
   if (!entry || entry.pendingTimer === null) return;
   clearTimeout(entry.pendingTimer);
@@ -188,16 +276,140 @@ function extractEventIdentity(event: TimelineEvent, sessionTarget?: SessionUsage
   });
 }
 
+interface MergeResult {
+  usage: UsageData;
+  changed: boolean;
+  tokensOrder: FieldOrderCursor | null;
+  contextOrder: FieldOrderCursor | null;
+  modelOrder: FieldOrderCursor | null;
+  codexStatusOrder: FieldOrderCursor | null;
+}
+
 /**
- * Ingest a live `usage.update` event into the fine-grained store without adding
- * it to rendered `timelineEvents`. Respects instance fencing, `mergeUsageUpdate`
- * plausibility checks, structural equality short-circuiting, and 200ms throttling
- * (with immediate flush on first non-zero token snapshot, terminal frames, and
- * session-instance resets).
+ * Merge a single `usage.update` payload into per-field state using independent
+ * `(ts, seq, eventId)` cursors for tokens, contextWindow, model, and codexStatus:
+ * - Rejects frames whose own declared contextWindow makes tokens exceed 1.05x
+ *   (preventing bogus counts from being validated against an older larger window).
+ * - Distinguishes missing fields from explicit `0` so metadata-only frames never
+ *   wipe valid tokens and older history can fill an empty token slot without
+ *   rolling back a newer live count.
+ * - Preserves the exact previous `usage` object reference when structurally equal.
  */
-export function ingestSessionUsageEvent(
+function mergeUsageFrameWithFieldCursors(
+  existing: StoredSessionUsageEntry | undefined,
+  payload: Record<string, unknown>,
+  order: FieldOrderCursor,
+): MergeResult | null {
+  const prevUsage: UsageData = existing?.usage ?? { inputTokens: 0, cacheTokens: 0, contextWindow: 0 };
+  let nextTokensOrder = existing?.tokensOrder ?? null;
+  let nextContextOrder = existing?.contextOrder ?? null;
+  let nextModelOrder = existing?.modelOrder ?? null;
+  let nextCodexOrder = existing?.codexStatusOrder ?? null;
+
+  const hasTokenSnapshot = isExplicitTokenValue(payload.inputTokens);
+  const hasExplicitWindow = isValidContextWindow(payload.contextWindow);
+  const payloadIsPlausible = hasTokenSnapshot && isPlausibleUsagePayload(payload);
+
+  // Reject any frame that exceeds 1.05x of its OWN declared contextWindow before
+  // touching tokens, contextWindow, or any ordering cursor.
+  if (hasTokenSnapshot && hasExplicitWindow && !payloadIsPlausible) {
+    return null;
+  }
+
+  let inputTokens = prevUsage.inputTokens;
+  let cacheTokens = prevUsage.cacheTokens;
+  let contextWindow = prevUsage.contextWindow;
+  let contextWindowSource = prevUsage.contextWindowSource;
+  let model = prevUsage.model;
+  let codexStatus = prevUsage.codexStatus;
+  let changed = false;
+
+  if (typeof payload.model === 'string' && payload.model.length > 0 && compareFieldOrder(order, nextModelOrder) > 0) {
+    if (model !== payload.model) {
+      model = payload.model;
+      changed = true;
+    }
+    nextModelOrder = order;
+  }
+
+  const incomingContextSource = isUsageContextWindowSource(payload.contextWindowSource)
+    ? payload.contextWindowSource
+    : undefined;
+  if (hasExplicitWindow && (!hasTokenSnapshot || payloadIsPlausible) && compareFieldOrder(order, nextContextOrder) > 0) {
+    const modelChanged = typeof prevUsage.model === 'string'
+      && typeof payload.model === 'string'
+      && prevUsage.model !== payload.model;
+    const contextSourceIsCurrent = modelChanged
+      || isAuthoritativeUsageContextWindowSource(incomingContextSource)
+      || usageContextWindowSourceRank(incomingContextSource) >= usageContextWindowSourceRank(contextWindowSource);
+    if (contextSourceIsCurrent) {
+      if (contextWindow !== payload.contextWindow || contextWindowSource !== incomingContextSource) {
+        contextWindow = payload.contextWindow as number;
+        contextWindowSource = incomingContextSource;
+        changed = true;
+      }
+      nextContextOrder = order;
+    }
+  }
+
+  if (isCodexStatusSnapshot(payload.codexStatus) && compareFieldOrder(order, nextCodexOrder) > 0) {
+    if (codexStatus?.capturedAt !== payload.codexStatus.capturedAt) {
+      codexStatus = payload.codexStatus;
+      changed = true;
+    }
+    nextCodexOrder = order;
+  }
+
+  if (hasTokenSnapshot && compareFieldOrder(order, nextTokensOrder) > 0) {
+    const candidate = {
+      ...payload,
+      ...(contextWindow > 0 ? {
+        contextWindow,
+        ...(contextWindowSource ? { contextWindowSource } : {}),
+      } : {}),
+      ...(model ? { model } : {}),
+    };
+    if (isPlausibleUsagePayload(candidate)) {
+      const nextIn = payload.inputTokens as number;
+      const nextCache = isExplicitTokenValue(payload.cacheTokens) ? payload.cacheTokens : 0;
+      if (inputTokens !== nextIn || cacheTokens !== nextCache) {
+        inputTokens = nextIn;
+        cacheTokens = nextCache;
+        changed = true;
+      }
+      nextTokensOrder = order;
+    }
+  }
+
+  const nextUsage: UsageData = changed
+    ? {
+        inputTokens,
+        cacheTokens,
+        contextWindow,
+        ...(contextWindowSource !== undefined ? { contextWindowSource } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(codexStatus !== undefined ? { codexStatus } : {}),
+      }
+    : prevUsage;
+
+  if (!existing && !hasNonZeroUsageData(nextUsage) && !hasTokenSnapshot) {
+    return null;
+  }
+
+  return {
+    usage: nextUsage,
+    changed,
+    tokensOrder: nextTokensOrder,
+    contextOrder: nextContextOrder,
+    modelOrder: nextModelOrder,
+    codexStatusOrder: nextCodexOrder,
+  };
+}
+
+function applyUsageFrame(
   scope: SessionUsageScope,
   event: TimelineEvent,
+  source: SessionUsageSource,
   sessionTarget?: SessionUsageInstanceIdentity | null,
 ): void {
   if (event.type !== 'usage.update' || !scope.sessionName) return;
@@ -207,70 +419,150 @@ export function ingestSessionUsageEvent(
   })) {
     return;
   }
-  const payload = (event.payload ?? {}) as Record<string, unknown>;
+
   const key = buildSessionUsageKey(scope);
   const incomingIdentity = extractEventIdentity(event, sessionTarget);
   const existing = entriesByKey.get(key);
   const instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
-  const previousUsage = instanceReset ? undefined : existing?.usage;
-  const merged = mergeUsageUpdate(previousUsage, payload);
-  if (!merged || !hasNonZeroUsageData(merged)) {
-    if (instanceReset && existing) {
-      cancelEntryTimer(existing);
-      entriesByKey.delete(key);
+  if (instanceReset && existing) {
+    cancelEntryTimer(existing);
+    entriesByKey.delete(key);
+  }
+
+  const activeExisting = instanceReset ? undefined : existing;
+  const order = makeOrderCursor(event, source, source === 'live' ? Date.now() : 0);
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  const isTerminal = payload.streaming === false;
+
+  const merged = mergeUsageFrameWithFieldCursors(activeExisting, payload, order);
+  if (!merged) {
+    if (activeExisting) {
+      backfillMissingInstanceIdentity(activeExisting, incomingIdentity);
+      if (source === 'live' && isTerminal && activeExisting.dirty) {
+        notifyKeyListeners(key);
+      }
+    } else if (instanceReset) {
       notifyKeyListeners(key);
     }
     return;
   }
 
-  const eventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : Date.now();
-  const nextInstanceId = instanceReset
-    ? incomingIdentity.sessionInstanceId
-    : (incomingIdentity.sessionInstanceId ?? existing?.sessionInstanceId ?? null);
-  const nextRuntimeEpoch = instanceReset
-    ? incomingIdentity.runtimeEpoch
-    : (incomingIdentity.runtimeEpoch ?? existing?.runtimeEpoch ?? null);
-  const nextIdentity = normalizeIdentity({ sessionInstanceId: nextInstanceId, runtimeEpoch: nextRuntimeEpoch });
-  const usageChanged = instanceReset || !sameUsageData(existing?.usage, merged);
-  const hadTokens = !instanceReset && hasNonZeroTokens(existing?.usage);
-  const nowHasTokens = hasNonZeroTokens(merged);
-  const isTerminal = payload.streaming === false;
-
-  if (existing && !instanceReset) {
-    existing.usage = merged;
-    existing.source = 'live';
-    existing.sessionInstanceId = nextIdentity.sessionInstanceId;
-    existing.runtimeEpoch = nextIdentity.runtimeEpoch;
-    existing.instanceKey = nextIdentity.instanceKey;
-    existing.lastEventTs = Math.max(existing.lastEventTs, eventTs);
-    existing.updatedAt = Date.now();
-    if (!usageChanged) return;
-    scheduleKeyNotification(key, existing, (!hadTokens && nowHasTokens) || isTerminal);
+  if (activeExisting) {
+    const hadTokens = hasNonZeroTokens(activeExisting.usage);
+    const nowHasTokens = hasNonZeroTokens(merged.usage);
+    activeExisting.tokensOrder = merged.tokensOrder;
+    activeExisting.contextOrder = merged.contextOrder;
+    activeExisting.modelOrder = merged.modelOrder;
+    activeExisting.codexStatusOrder = merged.codexStatusOrder;
+    if (source === 'live' && activeExisting.source !== 'live') {
+      activeExisting.source = 'live';
+    }
+    if (order.ts > activeExisting.lastEventTs) {
+      activeExisting.lastEventTs = order.ts;
+    }
+    backfillMissingInstanceIdentity(activeExisting, incomingIdentity);
+    if (merged.changed) {
+      activeExisting.usage = merged.usage;
+      activeExisting.updatedAt = Date.now();
+      refreshCachedSnapshot(activeExisting);
+      if (source === 'live') {
+        scheduleKeyNotification(key, activeExisting, (!hadTokens && nowHasTokens) || isTerminal);
+      } else {
+        notifyKeyListeners(key);
+      }
+      return;
+    }
+    refreshCachedSnapshot(activeExisting);
+    // Structurally equal terminal frame must flush any pending throttled dirty change immediately.
+    if (source === 'live' && isTerminal && activeExisting.dirty) {
+      notifyKeyListeners(key);
+    }
     return;
   }
 
-  cancelEntryTimer(existing);
   const entry: StoredSessionUsageEntry = {
-    usage: merged,
-    source: 'live',
-    sessionInstanceId: nextIdentity.sessionInstanceId,
-    runtimeEpoch: nextIdentity.runtimeEpoch,
-    instanceKey: nextIdentity.instanceKey,
-    lastEventTs: eventTs,
+    usage: merged.usage,
+    source,
+    hasExplicitTokens: merged.tokensOrder !== null,
+    sessionInstanceId: incomingIdentity.sessionInstanceId,
+    runtimeEpoch: incomingIdentity.runtimeEpoch,
+    instanceKey: incomingIdentity.instanceKey,
+    tokensOrder: merged.tokensOrder,
+    contextOrder: merged.contextOrder,
+    modelOrder: merged.modelOrder,
+    codexStatusOrder: merged.codexStatusOrder,
+    lastEventTs: order.ts,
     updatedAt: Date.now(),
+    cachedSnapshot: null as unknown as SessionUsageSnapshot,
     lastNotifiedAt: 0,
     pendingTimer: null,
     dirty: false,
   };
+  entry.cachedSnapshot = buildSnapshot(entry);
   entriesByKey.set(key, entry);
-  scheduleKeyNotification(key, entry, true);
+  if (source === 'live') {
+    scheduleKeyNotification(key, entry, true);
+  } else {
+    notifyKeyListeners(key);
+  }
 }
 
 /**
- * Seed the store from a timeline history/backfill snapshot.
- * - Never clears an existing valid live entry when truncated history has no `usage.update`.
- * - Resets immediately when `instanceIdentity` conflicts with the stored instance.
- * - Does not clobber a newer live entry with an older history event.
+ * Ingest a live `usage.update` event into the fine-grained store without adding
+ * it to rendered `timelineEvents`.
+ */
+export function ingestSessionUsageEvent(
+  scope: SessionUsageScope,
+  event: TimelineEvent,
+  sessionTarget?: SessionUsageInstanceIdentity | null,
+): void {
+  applyUsageFrame(scope, event, 'live', sessionTarget);
+}
+
+/**
+ * Seed the store from matching historical `usage.update` events using exact
+ * per-field `(ts, seq, eventId)` merging so history fills missing token/meta
+ * fields without clobbering newer live counts, and backfills missing instance
+ * metadata even when history has no usage events.
+ */
+export function seedSessionUsageFromEvents(
+  scope: SessionUsageScope,
+  events: readonly TimelineEvent[],
+  instanceIdentity?: SessionUsageInstanceIdentity | null,
+): void {
+  if (!scope.sessionName) return;
+  const key = buildSessionUsageKey(scope);
+  const incomingIdentity = normalizeIdentity(instanceIdentity);
+  const existing = entriesByKey.get(key);
+  const instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
+  if (instanceReset && existing) {
+    cancelEntryTimer(existing);
+    entriesByKey.delete(key);
+  }
+
+  let matchedAny = false;
+  for (let i = 0; i < events.length; i += 1) {
+    const ev = events[i]!;
+    if (ev.type !== 'usage.update') continue;
+    matchedAny = true;
+    applyUsageFrame(scope, ev, 'history', instanceIdentity);
+  }
+
+  if (!matchedAny) {
+    const current = entriesByKey.get(key);
+    if (current) {
+      backfillMissingInstanceIdentity(current, incomingIdentity);
+    } else if (instanceReset) {
+      notifyKeyListeners(key);
+    }
+  }
+}
+
+/**
+ * Legacy helper: seed from a pre-extracted `UsageData` snapshot.
+ * Backfills missing `sessionInstanceId` and `runtimeEpoch` BEFORE any early return,
+ * resets cleanly on instance conflict, and never wipes an existing valid live entry
+ * when truncated history has no usage.
  */
 export function seedSessionUsageFromHistory(
   scope: SessionUsageScope,
@@ -283,66 +575,49 @@ export function seedSessionUsageFromHistory(
   const incomingIdentity = normalizeIdentity(instanceIdentity);
   const existing = entriesByKey.get(key);
   const instanceReset = Boolean(existing && hasInstanceConflict(existing, incomingIdentity));
-
   if (instanceReset && existing) {
     cancelEntryTimer(existing);
     entriesByKey.delete(key);
   }
 
-  if (!usage || !hasNonZeroUsageData(usage)) {
-    if (instanceReset) notifyKeyListeners(key);
-    return;
-  }
-
-  const historyTs = typeof latestEventTs === 'number' && Number.isFinite(latestEventTs) ? latestEventTs : 0;
   const activeExisting = instanceReset ? undefined : existing;
-  if (activeExisting) {
-    if (activeExisting.source === 'live') {
-      if (historyTs === 0 || historyTs <= activeExisting.lastEventTs) {
-        // Still upgrade instance identity if the live entry predated session metadata.
-        if (!activeExisting.sessionInstanceId && incomingIdentity.sessionInstanceId) {
-          activeExisting.sessionInstanceId = incomingIdentity.sessionInstanceId;
-          activeExisting.instanceKey = normalizeIdentity({
-            sessionInstanceId: activeExisting.sessionInstanceId,
-            runtimeEpoch: activeExisting.runtimeEpoch ?? incomingIdentity.runtimeEpoch,
-          }).instanceKey;
-        }
-        return;
-      }
-    } else if (historyTs > 0 && activeExisting.lastEventTs > historyTs) {
-      return;
+  if (!usage || !hasNonZeroUsageData(usage)) {
+    if (activeExisting) {
+      backfillMissingInstanceIdentity(activeExisting, incomingIdentity);
+    } else if (instanceReset) {
+      notifyKeyListeners(key);
     }
-
-    const nextIdentity = normalizeIdentity({
-      sessionInstanceId: incomingIdentity.sessionInstanceId ?? activeExisting.sessionInstanceId,
-      runtimeEpoch: incomingIdentity.runtimeEpoch ?? activeExisting.runtimeEpoch,
-    });
-    const changed = !sameUsageData(activeExisting.usage, usage);
-    activeExisting.usage = usage;
-    activeExisting.source = historyTs > activeExisting.lastEventTs ? 'history' : activeExisting.source;
-    activeExisting.sessionInstanceId = nextIdentity.sessionInstanceId;
-    activeExisting.runtimeEpoch = nextIdentity.runtimeEpoch;
-    activeExisting.instanceKey = nextIdentity.instanceKey;
-    activeExisting.lastEventTs = Math.max(activeExisting.lastEventTs, historyTs);
-    activeExisting.updatedAt = Date.now();
-    if (changed) notifyKeyListeners(key);
     return;
   }
 
-  const entry: StoredSessionUsageEntry = {
-    usage,
-    source: 'history',
-    sessionInstanceId: incomingIdentity.sessionInstanceId,
-    runtimeEpoch: incomingIdentity.runtimeEpoch,
-    instanceKey: incomingIdentity.instanceKey,
-    lastEventTs: historyTs,
-    updatedAt: Date.now(),
-    lastNotifiedAt: Date.now(),
-    pendingTimer: null,
-    dirty: false,
+  const ts = typeof latestEventTs === 'number' && Number.isFinite(latestEventTs) ? latestEventTs : 0;
+  const syntheticPayload: Record<string, unknown> = {
+    ...(usage.inputTokens > 0 || usage.cacheTokens > 0
+      ? { inputTokens: usage.inputTokens, cacheTokens: usage.cacheTokens }
+      : {}),
+    ...(usage.contextWindow > 0 ? { contextWindow: usage.contextWindow } : {}),
+    ...(usage.contextWindowSource !== undefined ? { contextWindowSource: usage.contextWindowSource } : {}),
+    ...(usage.model !== undefined ? { model: usage.model } : {}),
+    ...(usage.codexStatus !== undefined ? { codexStatus: usage.codexStatus } : {}),
   };
-  entriesByKey.set(key, entry);
-  notifyKeyListeners(key);
+  applyUsageFrame(
+    scope,
+    {
+      eventId: '',
+      sessionId: scope.sessionName,
+      ts,
+      seq: 0,
+      epoch: 0,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'usage.update',
+      payload: syntheticPayload,
+    } as TimelineEvent,
+    'history',
+    instanceIdentity,
+  );
+  const after = entriesByKey.get(key);
+  if (after) backfillMissingInstanceIdentity(after, incomingIdentity);
 }
 
 export function getSessionUsageSnapshot(
@@ -355,7 +630,7 @@ export function getSessionUsageSnapshot(
   if (!entry) return null;
   const requested = normalizeIdentity(instanceIdentity);
   if (hasInstanceConflict(entry, requested)) return null;
-  return toSnapshot(entry);
+  return entry.cachedSnapshot;
 }
 
 export function subscribeSessionUsage(key: string, listener: () => void): () => void {
@@ -375,9 +650,6 @@ export function subscribeSessionUsage(key: string, listener: () => void): () => 
   };
 }
 
-/**
- * Clear stored usage entries matching an optional scope filter (all entries when omitted).
- */
 export function clearSessionUsageScope(filter?: {
   serverId?: string | null;
   externalRelayOrigin?: string | null;
@@ -440,21 +712,24 @@ registerTimelineAccountCleanup(() => {
   clearSessionUsageScope();
 });
 
-/**
- * Resolve the effective `UsageData` displayed in `UsageFooter`:
- * - When no matching live store snapshot exists, return `propUsage` unchanged
- *   (preserves prop-only `<UsageFooter usage={...} />` callers and unit tests).
- * - When a live WS snapshot exists for this exact scoped session + instance,
- *   prefer it so evicted/stale `timelineEvents` never reset the bar to 0%.
- * - When only a history-seeded snapshot exists, use it whenever `propUsage`
- *   has no tokens (e.g. tool burst evicted `usage.update` from `timelineEvents`).
- */
 export function resolveEffectiveSessionUsage(
   propUsage: UsageData,
   storeSnapshot: SessionUsageSnapshot | null,
 ): UsageData {
   if (!storeSnapshot) return propUsage;
-  if (storeSnapshot.source === 'live') return storeSnapshot.usage;
+  if (storeSnapshot.source === 'live') {
+    // If live only carries metadata (no token frame yet) and propUsage has valid tokens,
+    // keep propUsage tokens so the bar never drops to 0%. Explicit live 0 tokens win.
+    if (!storeSnapshot.hasExplicitTokens && hasNonZeroTokens(propUsage)) {
+      return {
+        ...storeSnapshot.usage,
+        inputTokens: propUsage.inputTokens,
+        cacheTokens: propUsage.cacheTokens,
+        contextWindow: storeSnapshot.usage.contextWindow || propUsage.contextWindow,
+      };
+    }
+    return storeSnapshot.usage;
+  }
   if (!hasNonZeroTokens(propUsage) && hasNonZeroTokens(storeSnapshot.usage)) {
     return storeSnapshot.usage;
   }
@@ -464,12 +739,6 @@ export function resolveEffectiveSessionUsage(
   return propUsage;
 }
 
-/**
- * Leaf Preact hook subscribing strictly to one scoped session's usage snapshot.
- * When `enabled` is false (hidden pane/window), no listener is registered so
- * live ticks cause zero re-renders. When `enabled` is true, reads synchronously
- * during render so reopening never flashes stale data.
- */
 export function useSessionLiveUsage(
   scope: SessionUsageScope,
   instanceIdentity: SessionUsageInstanceIdentity | null | undefined,
@@ -487,7 +756,7 @@ export function useSessionLiveUsage(
     const entry = entriesByKey.get(key);
     if (!entry) return null;
     if (hasInstanceConflict(entry, { sessionInstanceId: instanceId, runtimeEpoch })) return null;
-    return toSnapshot(entry);
+    return entry.cachedSnapshot;
   };
 
   const snapshot = readCurrent();

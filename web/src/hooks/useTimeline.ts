@@ -85,9 +85,8 @@ import {
 import { createTimelineDisplayProjectionCache } from '../timeline/display-projection-cache.js';
 import { createSignalWriteBatcher } from '../signal-write-batcher.js';
 import { registerTimelineAccountCleanup } from '../timeline-account-cleanup.js';
-import { doesTimelineEventMatchSessionInstance } from '../session-state-updates.js';
-import { ingestSessionUsageEvent, seedSessionUsageFromHistory } from '../stores/session-usage-store.js';
-import { extractLatestUsage } from '../usage-data.js';
+import { ingestSessionUsageEvent } from '../stores/session-usage-store.js';
+import { useSeedSessionUsageFromTimeline } from '../stores/session-usage-history-seed.js';
 import {
   TIMELINE_PREFERENCE_DEPENDENT_TYPES,
   isGuaranteedVisibleTimelineEvent as sharedIsGuaranteedVisibleTimelineEvent,
@@ -4388,7 +4387,7 @@ export function useTimeline(
   sessionInstanceIdRef.current = options?.sessionInstanceId ?? null;
   const runtimeEpochRef = useRef(options?.runtimeEpoch ?? null);
   runtimeEpochRef.current = options?.runtimeEpoch ?? null;
-  const lastSeededUsageSigRef = useRef<string | null>(null);
+  const blockedStaleUsageEventsRef = useRef<TimelineEvent[] | null>(null);
   const cacheKeyRef = useRef(cacheKey);
   const timelineSubscriptionOwnerRef = useRef<symbol>(Symbol('timeline-subscription'));
   const previousSubscriptionModeRef = useRef<typeof subscriptionMode | null>(null);
@@ -4923,7 +4922,10 @@ export function useTimeline(
     // A newer cursor is scoped to one session/cache chain.  Reset it before
     // the next bootstrap request so two sessions with identical epoch/seq
     // cursors cannot suppress the new session's first delta fetch.
-    if (cacheKeyChanged) newerCursorKeyRef.current = null;
+    if (cacheKeyChanged) {
+      newerCursorKeyRef.current = null;
+      blockedStaleUsageEventsRef.current = eventsRef.current;
+    }
     if (!cacheKeyChanged && !activated) return;
     if (!cacheKeyChanged && activated && eventsRef.current.length > 0) return;
 
@@ -7173,51 +7175,16 @@ export function useTimeline(
     flushStreamingIdlePersist();
   }, [flushStreamingIdlePersist]);
 
-  // Seed the fine-grained usage store from timeline history/backfill snapshots
-  // without wiping a newer live entry when a tool burst trims `usage.update`
-  // out of the tail. Also resets immediately when session instance changes.
-  useEffect(() => {
-    if (!sessionId) return;
-    const instanceIdentity = {
-      sessionInstanceId: options?.sessionInstanceId ?? null,
-      runtimeEpoch: options?.runtimeEpoch ?? null,
-    };
-    const instanceKey = `${instanceIdentity.sessionInstanceId ?? ''}\0${instanceIdentity.runtimeEpoch ?? ''}`;
-    const matchingTarget = {
-      sessionInstanceId: instanceIdentity.sessionInstanceId ?? undefined,
-      runtimeEpoch: instanceIdentity.runtimeEpoch != null ? String(instanceIdentity.runtimeEpoch) : undefined,
-    };
-    let latestUsageEventId = '';
-    let latestUsageEventTs = 0;
-    let latestUsagePayloadSig = '';
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const ev = events[i];
-      if (ev.type === 'usage.update' && doesTimelineEventMatchSessionInstance(ev, matchingTarget)) {
-        const p = (ev.payload ?? {}) as Record<string, unknown>;
-        latestUsageEventId = ev.eventId;
-        latestUsageEventTs = typeof ev.ts === 'number' && Number.isFinite(ev.ts) ? ev.ts : 0;
-        latestUsagePayloadSig = `${String(p.inputTokens ?? '')}:${String(p.cacheTokens ?? '')}:${String(p.contextWindow ?? '')}:${String(p.model ?? '')}`;
-        break;
-      }
-    }
-    const sig = `${cacheKey ?? ''}\0${instanceKey}\0${latestUsageEventId}\0${latestUsageEventTs}\0${latestUsagePayloadSig}`;
-    if (lastSeededUsageSigRef.current === sig) return;
-    lastSeededUsageSigRef.current = sig;
-    const matchingUsage = latestUsageEventId
-      ? events.filter((ev) => ev.type === 'usage.update' && doesTimelineEventMatchSessionInstance(ev, matchingTarget))
-      : [];
-    const extracted = matchingUsage.length > 0 ? extractLatestUsage(matchingUsage) : null;
-    seedSessionUsageFromHistory(
-      {
-        sessionName: sessionId,
-        serverId: serverId ?? null,
-        externalRelayOrigin: externalRelayOrigin ?? null,
-      },
-      extracted,
-      instanceIdentity,
-      latestUsageEventTs,
-    );
-  }, [cacheKey, events, externalRelayOrigin, options?.runtimeEpoch, options?.sessionInstanceId, serverId, sessionId]);
+  useSeedSessionUsageFromTimeline({
+    sessionId,
+    serverId,
+    externalRelayOrigin,
+    cacheKey,
+    events,
+    blockedStaleEventsRef: blockedStaleUsageEventsRef,
+    sessionInstanceId: options?.sessionInstanceId,
+    runtimeEpoch: options?.runtimeEpoch,
+  });
 
   /**
    * Defense-in-depth: fire an HTTP "/timeline/history/full" read for this

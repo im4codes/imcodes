@@ -33,6 +33,7 @@ import { useIdleFlashPlayback } from '../hooks/useIdleFlashPlayback.js';
 import { useTerminalRawHold } from '../hooks/useTerminalRawHold.js';
 import { isTransportRuntime, resolveSubSessionRuntimeType } from '../runtime-type.js';
 import { extractLatestUsage } from '../usage-data.js';
+import { doesTimelineEventMatchSessionInstance } from '../session-state-updates.js';
 import { isAuthoritativeUsageContextWindowSource } from '@shared/usage-context-window.js';
 import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { loadLegacyCodexModelPreferenceForModelessSession } from '../codex-model-preference.js';
@@ -224,6 +225,8 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       incognito: sub.incognito,
       authoritativeSessionState: sub.state,
       ...(sub.authoritativeIdleAt !== undefined ? { authoritativeIdleAt: sub.authoritativeIdleAt } : {}),
+      ...(sub.sessionInstanceId !== undefined ? { sessionInstanceId: sub.sessionInstanceId } : {}),
+      ...(sub.runtimeEpoch !== undefined ? { runtimeEpoch: sub.runtimeEpoch } : {}),
     });
   const { events, refreshing } = timeline;
   const addOptimisticUserMessage = 'addOptimisticUserMessage' in timeline ? timeline.addOptimisticUserMessage : undefined;
@@ -464,19 +467,23 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     forceFollowLatest();
   }, [forceFollowLatest]);
 
+  const matchingUsageEvents = useMemo(
+    () => events.filter((e) => e.type === 'usage.update' && doesTimelineEventMatchSessionInstance(e, sub)),
+    [events, sub],
+  );
   const lastUsage = useMemo(() => {
-    return extractLatestUsage(events);
-  }, [events]);
+    return extractLatestUsage(matchingUsageEvents);
+  }, [matchingUsageEvents]);
 
   // Model may appear in any usage.update event — not only ones with inputTokens
   const detectedModel = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].type === 'usage.update' && events[i].payload.model) {
-        return events[i].payload.model as string;
+    for (let i = matchingUsageEvents.length - 1; i >= 0; i--) {
+      if (matchingUsageEvents[i].payload.model) {
+        return matchingUsageEvents[i].payload.model as string;
       }
     }
     return null;
-  }, [events]);
+  }, [matchingUsageEvents]);
 
   const legacyCodexModel = useMemo(() => loadLegacyCodexModelPreferenceForModelessSession(sub, detectedModel, lastUsage?.model), [sub, detectedModel, lastUsage]);
   const effectiveModel = useMemo(() => resolveEffectiveSessionModel(sub, detectedModel, lastUsage?.model, legacyCodexModel), [sub, detectedModel, lastUsage, legacyCodexModel]);
