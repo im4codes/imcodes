@@ -687,6 +687,8 @@ import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import { FS_TRANSPORT_MSG } from '../../shared/fs-transport-messages.js';
 import { FS_WRITE_MAX_BYTES } from '../../shared/fs-write-limits.js';
 import { FILE_TRANSFER_MSG } from '../../shared/transport/file-transfer.js';
+import { MACHINE_DIRECT_FILE_TRANSFER_MSG } from '../../shared/machine-direct-file-transfer.js';
+import { handleMachineDirectUploadCommand } from './machine-direct-command-handler.js';
 import { isDirectFileTransferMessageType } from '../../shared/direct-file-transfer.js';
 import { isRemoteDesktopMessageType } from '../../shared/remote-desktop.js';
 import { REMOTE_DESKTOP_INSTALL_MSG } from '../../shared/remote-desktop-install.js';
@@ -3830,6 +3832,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case 'file.upload_fetch':
       void handleValidatedFileUpload(cmd, serverLink, handleFileUploadFetch);
+      break;
+    case MACHINE_DIRECT_FILE_TRANSFER_MSG.REQUEST:
+      void handleMachineDirectUploadCommand(cmd, serverLink);
       break;
     case 'file.download':
       void handleFileDownload(cmd, serverLink);

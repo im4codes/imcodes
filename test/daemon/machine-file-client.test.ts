@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FILE_TRANSFER_LIMITS, FILE_TRANSFER_RESUMABLE_UPLOAD } from '../../shared/transport/file-transfer.js';
 import { MACHINE_DIRECT_FILE_TRANSFER_MSG } from '../../shared/machine-direct-file-transfer.js';
+import { AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../shared/shared-machine-authority.js';
 import { fetchFileFromMachine, sendFileToMachine } from '../../src/daemon/machine-file-client.js';
 
 const { startMachineDirectSenderMock, startMachineDirectFetchReceiverMock } = vi.hoisted(() => ({
@@ -1036,5 +1037,75 @@ describe('machine file client', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect((fetchMock.mock.calls[2]![1]?.headers as Record<string, string>)?.range).toBe('bytes=6-');
     await expect(readFile(destinationPath, 'utf8')).resolves.toBe('hello-world');
+  });
+
+  it('opt-in fallbackToR2OnDirectTargetForbidden falls back on old server 403 target_forbidden while keeping default and auth denials fail-closed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-machine-fallback-403-'));
+    dirs.push(dir);
+    const sourcePath = join(dir, 'note.txt');
+    await writeFile(sourcePath, 'hello');
+
+    const mockDirect = () => startMachineDirectSenderMock.mockResolvedValueOnce({
+      candidates: [{ host: '192.168.2.145', port: 45123 }],
+      completion: Promise.resolve(),
+      close: vi.fn(),
+    });
+
+    // 1. Default (false/omitted) stays strictly fail-closed 403 target_forbidden (never touches r2-relay).
+    mockDirect();
+    const defaultFetch = vi.fn(async () => new Response(JSON.stringify({ error: 'target_forbidden' }), { status: 403 }));
+    await expect(sendFileToMachine({
+      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'tok',
+      targetServerId: 'full-2', sourcePath, allowHttpRelay: false, fetchImpl: defaultFetch as typeof fetch,
+    })).rejects.toMatchObject({ kind: 'http_status', details: { status: 403, serverError: 'target_forbidden' } });
+    expect(defaultFetch).toHaveBeenCalledTimes(1);
+
+    // 2. Opt-in fallbackToR2OnDirectTargetForbidden: true falls through to Tier 2 R2 on 403 target_forbidden.
+    mockDirect();
+    const r2FallbackFetch = vi.fn(async (url: string | URL | Request) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname.endsWith('/machine-direct-upload')) {
+        return new Response(JSON.stringify({ error: 'target_forbidden' }), { status: 403 });
+      }
+      if (pathname.endsWith('/r2-relay/uploads')) {
+        return new Response(JSON.stringify({
+          id: 'upl_1234567890',
+          url: 'https://r2.example.invalid/put-1',
+        }), { status: 200 });
+      }
+      if (String(url).startsWith('https://r2.example.invalid/put-1')) {
+        return new Response(null, { status: 200 });
+      }
+      if (pathname.endsWith('/r2-relay/uploads/upl_1234567890/commit')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          attachment: { ...attachment('e'.repeat(32), '/remote/note.txt'), serverId: 'full-2', size: 5 },
+        }), { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    await expect(sendFileToMachine({
+      serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'tok',
+      targetServerId: 'full-2', sourcePath, allowHttpRelay: false,
+      fallbackToR2OnDirectTargetForbidden: true, fetchImpl: r2FallbackFetch as typeof fetch,
+    })).resolves.toMatchObject({ transport: 'r2_relay', remotePath: '/remote/note.txt', size: 5 });
+
+    // 3. Authority denials and policy errors ALWAYS fail closed 403 even with fallbackToR2OnDirectTargetForbidden: true.
+    for (const [body, headers] of [
+      [{ error: 'turn_authority_invalidated', reason: 'turn_authority_invalidated' }, {}],
+      [{ error: 'target_forbidden' }, { [AUTHORITY_DENIAL_HEADER]: TURN_AUTHORITY_INVALIDATED_REASON }],
+      [{ error: 'target_forbidden', reason: 'exec_disabled' }, {}],
+      [{ error: 'scoped_auth' }, {}],
+      [{ error: 'exec_disabled' }, {}],
+    ] as const) {
+      mockDirect();
+      const deniedFetch = vi.fn(async () => new Response(JSON.stringify(body), { status: 403, headers }));
+      await expect(sendFileToMachine({
+        serverUrl: 'https://relay.example', sourceServerId: 'full-1', sourceToken: 'tok',
+        targetServerId: 'full-2', sourcePath, allowHttpRelay: false,
+        fallbackToR2OnDirectTargetForbidden: true, fetchImpl: deniedFetch as typeof fetch,
+      })).rejects.toMatchObject({ kind: 'http_status', details: { status: 403 } });
+      expect(deniedFetch).toHaveBeenCalledTimes(1);
+    }
   });
 });

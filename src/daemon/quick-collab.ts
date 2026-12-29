@@ -39,6 +39,7 @@ import { createSendDispatchId, deterministicSendMessageId } from '../../shared/s
 import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
 import { hasPotentialLocalAttachmentRefs, relayCollabSendAttachments } from './collab-attachment-relay.js';
+import { collabSendMessage as clientCollabSendMessage, type CollabSendParams } from './collab-client.js';
 import type { finalizeDirectUploadedFile } from './file-transfer-handler.js';
 import type {
   fetchFileFromMachine as clientFetchFileFromMachine,
@@ -90,6 +91,7 @@ export interface QuickCollabDaemonDeps {
   ) => unknown;
   loadCredential?: () => Promise<DaemonCredential | null>;
   sendFileToMachine?: typeof clientSendFileToMachine;
+  sendCollabFollowUp?: (params: CollabSendParams) => Promise<unknown>;
   fetchFileFromMachine?: typeof clientFetchFileFromMachine;
   finalizeInboundUpload?: typeof finalizeDirectUploadedFile;
   prepareInboundDestination?: (safeName: string, storageId: string) => Promise<string>;
@@ -733,6 +735,13 @@ async function sendMirrorReplyAsync(
     && hasPotentialLocalAttachmentRefs(outboundReplyText)
   ) {
     try {
+      const sendFollowUpFn = deps?.sendCollabFollowUp ?? ((params: CollabSendParams) =>
+        clientCollabSendMessage(params, {
+          loadCredential: deps?.loadCredential ?? loadDaemonCredential,
+          fetchImpl: deps?.fetchImpl,
+          loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
+          refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+        }));
       const relayRes = await relayCollabSendAttachments({
         targetServer: entry.originServerId,
         targetServerId: entry.originServerId,
@@ -744,6 +753,16 @@ async function sendMirrorReplyAsync(
         allowedFileCheck: deps?.allowedFileCheck,
         loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
         refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+        deliverAsyncFollowUp: async (followUpMessage, resolvedTargetServerId) => {
+          await sendFollowUpFn({
+            targetServer: resolvedTargetServerId,
+            targetServerId: resolvedTargetServerId,
+            targetSession: entry.originSessionKey,
+            fromSession: entry.targetSessionKey,
+            correlationId: entry.correlationId,
+            message: followUpMessage,
+          });
+        },
       });
       outboundReplyText = relayRes.message;
       if (relayRes.failed.length > 0) {

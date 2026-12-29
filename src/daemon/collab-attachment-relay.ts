@@ -2,16 +2,27 @@ import { createHash } from 'node:crypto';
 import { copyFile, link, mkdir, mkdtemp, rm, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
-import { rewriteMarkdownLocalFileDestinations } from '../../shared/chat-local-path.js';
 import {
   COLLAB_ATTACHMENT_RELAY_LIMITS,
   scanTaggedAttachmentReferences,
+  type CollabDeferredAttachment,
   type CollabFailedAttachment,
   type CollabRelayedAttachment,
   type CollabTargetServer,
   type TaggedAttachmentReferenceSpan,
 } from '../../shared/cross-server-collab.js';
 import { sanitizeUploadFilename } from '../../shared/upload-filename.js';
+import {
+  enqueueCollabAsyncAttachmentRelay,
+  formatDeferredAttachmentPlaceholder,
+} from './collab-attachment-async-relay.js';
+import {
+  applyNonOverlappingReplacements,
+  hasPotentialImplicitLocalAttachmentRefs,
+  scanImplicitLocalAttachmentReferences,
+  type ImplicitAttachmentRefSpan,
+  type TextSpanReplacement,
+} from './collab-implicit-path-scanner.js';
 import { expandFilePreviewPath } from './file-preview-path-policy.js';
 import {
   createDirectUploadFilename,
@@ -34,6 +45,15 @@ export interface RelayAttachmentSendResult {
   transport: string;
 }
 
+export interface AllowedAttachmentFileInfo {
+  path: string;
+  size?: number;
+}
+
+export type AllowedAttachmentFileCheck = (
+  sourcePath: string,
+) => Promise<AllowedAttachmentFileInfo | string | null>;
+
 export interface ResolveCollabTargetServerIdOptions {
   explicitServerId?: string | null;
   /** Hint only — when `listTargets` is provided and target is not an explicit ID/UUID, a live lookup verifies uniqueness. */
@@ -54,15 +74,24 @@ export interface RelayMessageAttachmentsInput {
   resolveTargetServerId?: () => Promise<string | null>;
   /** Invoked for each unique validated local regular file to transfer it to `targetServerId`. */
   sendFile: (sourcePath: string, targetServerId: string) => Promise<RelayAttachmentSendResult>;
+  /**
+   * Optional callback to deliver completion or sanitized failure messages for files
+   * that exceed the inline size/budget thresholds and are deferred asynchronously.
+   */
+  deliverAsyncFollowUp?: (message: string, targetServerId: string) => Promise<void>;
   /** Optional shared concurrency gate across multiple target servers for one message. */
   withTransferSlot?: <T>(fn: () => Promise<T>) => Promise<T>;
   /**
    * Validates that a candidate path is a readable local regular file within policy boundaries.
    * Defaults to `resolveReadableRegularFile` from `machine-file-client.ts`.
    */
-  allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>;
+  allowedFileCheck?: AllowedAttachmentFileCheck;
   maxFiles?: number;
   maxConcurrency?: number;
+  syncInlineMaxBytes?: number;
+  syncInlineTotalMaxBytes?: number;
+  asyncMaxFileBytes?: number;
+  asyncMaxInflightJobs?: number;
 }
 
 export interface RelayMessageAttachmentsResult {
@@ -70,6 +99,7 @@ export interface RelayMessageAttachmentsResult {
   targetServerId: string | null;
   relayed: CollabRelayedAttachment[];
   failed: CollabFailedAttachment[];
+  deferred: CollabDeferredAttachment[];
 }
 
 const WINDOWS_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
@@ -125,9 +155,21 @@ export function hasPotentialLocalAttachmentRefs(message: string, files?: readonl
   if (Array.isArray(files) && files.some((entry) => typeof entry === 'string' && entry.trim().length > 0)) {
     return true;
   }
+  if (!message || (!message.includes('/') && !message.includes('\\'))) {
+    return false;
+  }
   const scanned = scanTaggedAttachmentReferences(message);
-  return scanned.refs.some((ref) => isLikelyLocalAttachmentPath(ref.rawPath))
-    || scanned.unclosed.some((ref) => isLikelyLocalAttachmentPath(ref.rawPath));
+  if (
+    scanned.refs.some((ref) => isLikelyLocalAttachmentPath(ref.rawPath))
+    || scanned.unclosed.some((ref) => isLikelyLocalAttachmentPath(ref.rawPath))
+  ) {
+    return true;
+  }
+  const excludedRanges: Array<[number, number]> = [
+    ...scanned.refs.map((ref): [number, number] => [ref.start, ref.end]),
+    ...scanned.unclosed.map((ref): [number, number] => [ref.start, ref.end]),
+  ];
+  return hasPotentialImplicitLocalAttachmentRefs(message, excludedRanges);
 }
 
 /**
@@ -139,7 +181,7 @@ export function hasPotentialLocalAttachmentRefs(message: string, files?: readonl
 export async function buildLocalMessageWithFiles(
   message: string,
   files: readonly string[] | undefined,
-  allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>,
+  allowedFileCheck?: AllowedAttachmentFileCheck,
   maxFiles = COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE,
   options?: {
     sessionName?: string;
@@ -355,25 +397,34 @@ async function withParenSafeTransferPath<T>(
 interface CandidateEntry {
   displayPath: string;
   expandedPath: string;
-  canonicalPath: string | null;
-  fromBody: boolean;
+  canonicalPath: string;
+  size: number;
+  fromTaggedBody: boolean;
+  fromExplicitFiles: boolean;
+  fromImplicitBody: boolean;
   refIndices: number[];
+  implicitIndices: number[];
 }
 
-function defaultAllowedFileCheck(expandedPath: string): Promise<{ path: string }> {
+function defaultAllowedFileCheck(expandedPath: string): Promise<{ path: string; size: number }> {
   return resolveReadableRegularFile(expandedPath);
 }
 
-/**
- * Extract `#N:(/abs/path)` body references (balanced parentheses) and merge explicit `files[]`,
- * deduplicate by canonical path, validate regular-file safety, transfer unique files to
- * `targetServerId` with bounded concurrency, rewrite body references to target `remotePath`,
- * and prepend sequential `#K:(<remotePath>)` tags for explicit `files[]` not already referenced.
- */
 function formatMarkdownLinkDestination(remotePath: string): string {
   return /[\s()<>]/.test(remotePath) ? `<${remotePath}>` : remotePath;
 }
 
+/**
+ * Extract explicit `#N:(/abs/path)` body references, explicit `files[]`, and
+ * implicit local references (Markdown links/images, inline backtick rooted paths,
+ * bare rooted paths outside fenced code blocks and URLs). Deduplicates by canonical
+ * path, transfers each unique file once (inline sync for files within size budgets;
+ * bounded non-blocking async relay for larger files when `deliverAsyncFollowUp` is
+ * provided), and rewrites all body occurrences in-place.
+ *
+ * Non-existent, unreadable, directory, or policy-rejected implicit paths are silently
+ * ignored (never reported in `failed[]` and left verbatim in text).
+ */
 export async function relayMessageAttachmentsToServer(
   input: RelayMessageAttachmentsInput,
 ): Promise<RelayMessageAttachmentsResult> {
@@ -385,6 +436,7 @@ export async function relayMessageAttachmentsToServer(
       targetServerId: initialTargetServerId,
       relayed: [],
       failed: [],
+      deferred: [],
     };
   }
 
@@ -407,22 +459,37 @@ export async function relayMessageAttachmentsToServer(
     .filter(({ ref }) => isLikelyLocalAttachmentPath(ref.rawPath));
   const localUnclosed = scanned.unclosed.filter((ref) => isLikelyLocalAttachmentPath(ref.rawPath));
 
-  if (localRefs.length === 0 && localUnclosed.length === 0 && rawFiles.length === 0) {
+  const excludedRanges: Array<[number, number]> = [
+    ...allRefs.map((ref): [number, number] => [ref.start, ref.end]),
+    ...scanned.unclosed.map((ref): [number, number] => [ref.start, ref.end]),
+  ];
+  const implicitRefs: ImplicitAttachmentRefSpan[] = scanImplicitLocalAttachmentReferences(
+    input.message,
+    excludedRanges,
+  );
+
+  if (localRefs.length === 0 && localUnclosed.length === 0 && rawFiles.length === 0 && implicitRefs.length === 0) {
     return {
       message: input.message,
       targetServerId: initialTargetServerId,
       relayed: [],
       failed: [],
+      deferred: [],
     };
   }
 
   const checkFile = input.allowedFileCheck ?? defaultAllowedFileCheck;
   const maxFiles = Math.max(0, input.maxFiles ?? COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE);
   const maxConcurrency = Math.max(1, input.maxConcurrency ?? COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
+  const syncInlineMaxBytes = input.syncInlineMaxBytes ?? COLLAB_ATTACHMENT_RELAY_LIMITS.SYNC_INLINE_MAX_BYTES;
+  const syncInlineTotalMaxBytes = input.syncInlineTotalMaxBytes ?? COLLAB_ATTACHMENT_RELAY_LIMITS.SYNC_INLINE_TOTAL_MAX_BYTES;
+  const asyncMaxFileBytes = input.asyncMaxFileBytes ?? COLLAB_ATTACHMENT_RELAY_LIMITS.ASYNC_MAX_FILE_BYTES;
+  const asyncMaxInflightJobs = input.asyncMaxInflightJobs ?? COLLAB_ATTACHMENT_RELAY_LIMITS.ASYNC_MAX_INFLIGHT_JOBS;
 
   const candidates: CandidateEntry[] = [];
   const candidateIndexByKey = new Map<string, number>();
   const refToCandidateIndex = new Map<number, number>();
+  const implicitToCandidateIndex = new Map<number, number>();
   const preFailedByKey = new Map<string, CollabFailedAttachment>();
 
   for (const badRef of localUnclosed) {
@@ -438,12 +505,16 @@ export async function relayMessageAttachmentsToServer(
     }
   }
 
-  const validateAndRegister = async (rawPath: string, bodyRefIdx: number | null): Promise<void> => {
+  const validateAndRegister = async (
+    rawPath: string,
+    origin: { kind: 'tagged'; refIdx: number } | { kind: 'explicit' } | { kind: 'implicit'; implicitIdx: number },
+  ): Promise<void> => {
     const trimmed = rawPath.trim();
     const expandedPath = expandFilePreviewPath(trimmed);
     const normalizedFallbackKey = `raw:${resolve(expandedPath)}`;
 
     let canonicalPath: string | null = null;
+    let fileSize = 0;
     let checkError: string | null = null;
     try {
       const checked = await checkFile(expandedPath);
@@ -451,6 +522,9 @@ export async function relayMessageAttachmentsToServer(
         canonicalPath = checked.trim();
       } else if (checked && typeof checked === 'object' && typeof checked.path === 'string' && checked.path.trim()) {
         canonicalPath = checked.path.trim();
+        if (typeof checked.size === 'number' && Number.isFinite(checked.size) && checked.size >= 0) {
+          fileSize = checked.size;
+        }
       } else {
         checkError = 'file_not_allowed';
       }
@@ -459,7 +533,9 @@ export async function relayMessageAttachmentsToServer(
     }
 
     if (!canonicalPath) {
-      if (!preFailedByKey.has(normalizedFallbackKey)) {
+      // Implicit paths (Markdown/backtick/bare) that are missing, unreadable,
+      // directories, or policy-rejected are silently skipped (may be remote paths).
+      if (origin.kind !== 'implicit' && !preFailedByKey.has(normalizedFallbackKey)) {
         preFailedByKey.set(normalizedFallbackKey, {
           sourcePath: trimmed,
           reason: checkError ?? 'file_unavailable',
@@ -472,10 +548,16 @@ export async function relayMessageAttachmentsToServer(
     const existingIdx = candidateIndexByKey.get(key);
     if (existingIdx !== undefined) {
       const existing = candidates[existingIdx]!;
-      if (bodyRefIdx !== null) {
-        existing.fromBody = true;
-        existing.refIndices.push(bodyRefIdx);
-        refToCandidateIndex.set(bodyRefIdx, existingIdx);
+      if (origin.kind === 'tagged') {
+        existing.fromTaggedBody = true;
+        existing.refIndices.push(origin.refIdx);
+        refToCandidateIndex.set(origin.refIdx, existingIdx);
+      } else if (origin.kind === 'explicit') {
+        existing.fromExplicitFiles = true;
+      } else {
+        existing.fromImplicitBody = true;
+        existing.implicitIndices.push(origin.implicitIdx);
+        implicitToCandidateIndex.set(origin.implicitIdx, existingIdx);
       }
       return;
     }
@@ -486,19 +568,28 @@ export async function relayMessageAttachmentsToServer(
       displayPath: trimmed,
       expandedPath,
       canonicalPath,
-      fromBody: bodyRefIdx !== null,
-      refIndices: bodyRefIdx !== null ? [bodyRefIdx] : [],
+      size: fileSize,
+      fromTaggedBody: origin.kind === 'tagged',
+      fromExplicitFiles: origin.kind === 'explicit',
+      fromImplicitBody: origin.kind === 'implicit',
+      refIndices: origin.kind === 'tagged' ? [origin.refIdx] : [],
+      implicitIndices: origin.kind === 'implicit' ? [origin.implicitIdx] : [],
     });
-    if (bodyRefIdx !== null) {
-      refToCandidateIndex.set(bodyRefIdx, nextIdx);
+    if (origin.kind === 'tagged') {
+      refToCandidateIndex.set(origin.refIdx, nextIdx);
+    } else if (origin.kind === 'implicit') {
+      implicitToCandidateIndex.set(origin.implicitIdx, nextIdx);
     }
   };
 
   for (const { ref, idx } of localRefs) {
-    await validateAndRegister(ref.rawPath, idx);
+    await validateAndRegister(ref.rawPath, { kind: 'tagged', refIdx: idx });
   }
   for (const filePath of rawFiles) {
-    await validateAndRegister(filePath, null);
+    await validateAndRegister(filePath, { kind: 'explicit' });
+  }
+  for (let i = 0; i < implicitRefs.length; i += 1) {
+    await validateAndRegister(implicitRefs[i]!.normalizedPath, { kind: 'implicit', implicitIdx: i });
   }
 
   const failed: CollabFailedAttachment[] = [...preFailedByKey.values()];
@@ -509,6 +600,7 @@ export async function relayMessageAttachmentsToServer(
       targetServerId: initialTargetServerId,
       relayed: [],
       failed,
+      deferred: [],
     };
   }
 
@@ -517,16 +609,19 @@ export async function relayMessageAttachmentsToServer(
 
   if (!resolvedTargetServerId) {
     for (const candidate of candidates) {
-      failed.push({
-        sourcePath: candidate.displayPath,
-        reason: 'target_server_unresolved',
-      });
+      if (candidate.fromTaggedBody || candidate.fromExplicitFiles) {
+        failed.push({
+          sourcePath: candidate.displayPath,
+          reason: 'target_server_unresolved',
+        });
+      }
     }
     return {
       message: input.message,
       targetServerId: null,
       relayed: [],
       failed,
+      deferred: [],
     };
   }
 
@@ -536,136 +631,216 @@ export async function relayMessageAttachmentsToServer(
       targetServerId: resolvedTargetServerId,
       relayed: [],
       failed: [],
+      deferred: [],
     };
   }
 
-  const toSend = candidates.slice(0, maxFiles);
+  const acceptedCandidates = candidates.slice(0, maxFiles);
   const overflow = candidates.slice(maxFiles);
   for (const skipped of overflow) {
-    failed.push({
-      sourcePath: skipped.displayPath,
-      reason: 'max_files_exceeded',
-    });
+    if (skipped.fromTaggedBody || skipped.fromExplicitFiles) {
+      failed.push({
+        sourcePath: skipped.displayPath,
+        reason: 'max_files_exceeded',
+      });
+    }
   }
 
   // Only create a real filesystem alias when using the default real-file checker
   // (custom unit-test checkers may pass synthetic non-existent paths).
   const useFilesystemAlias = input.allowedFileCheck === undefined;
-  const sendOutcomes = new Array<{ relayed?: CollabRelayedAttachment; failed?: CollabFailedAttachment }>(toSend.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(maxConcurrency, toSend.length);
-  const workers = Array.from({ length: workerCount }, async () => {
-    for (;;) {
-      const idx = nextIndex++;
-      if (idx >= toSend.length) return;
-      const candidate = toSend[idx]!;
-      try {
-        const invokeSend = (transferPath: string) => input.sendFile(transferPath, resolvedTargetServerId);
-        const res = await withParenSafeTransferPath(
-          candidate.canonicalPath!,
-          useFilesystemAlias,
-          (transferPath) => (input.withTransferSlot ? input.withTransferSlot(() => invokeSend(transferPath)) : invokeSend(transferPath)),
-        );
-        const remotePath = res?.remotePath?.trim();
-        if (!remotePath) {
-          sendOutcomes[idx] = {
-            failed: {
-              sourcePath: candidate.displayPath,
-              reason: 'missing_remote_path',
-            },
-          };
-          continue;
+  const syncEntries: Array<{ candidateIdx: number; candidate: CandidateEntry }> = [];
+  const deferredEntries: Array<{
+    candidateIdx: number;
+    candidate: CandidateEntry;
+    reason: 'size_limit' | 'total_size_limit';
+  }> = [];
+
+  let cumulativeSyncBytes = 0;
+  for (let i = 0; i < acceptedCandidates.length; i += 1) {
+    const candidate = acceptedCandidates[i]!;
+    if (input.deliverAsyncFollowUp) {
+      if (candidate.size > asyncMaxFileBytes) {
+        if (candidate.fromTaggedBody || candidate.fromExplicitFiles) {
+          failed.push({ sourcePath: candidate.displayPath, reason: 'file_too_large' });
         }
-        if (UNREPRESENTABLE_TAG_CHARS_RE.test(remotePath)) {
-          sendOutcomes[idx] = {
-            failed: {
-              sourcePath: candidate.displayPath,
-              reason: 'remote_path_unrepresentable',
-            },
-          };
-          continue;
-        }
-        sendOutcomes[idx] = {
-          relayed: {
-            sourcePath: candidate.displayPath,
-            remotePath,
-            attachmentId: res.attachmentId,
-            transport: res.transport,
-            size: res.size,
-          },
-        };
-      } catch (err) {
-        sendOutcomes[idx] = {
-          failed: {
-            sourcePath: candidate.displayPath,
-            reason: sanitizeFailureReason(err),
-          },
-        };
+        continue;
+      }
+      if (candidate.size > syncInlineMaxBytes) {
+        deferredEntries.push({ candidateIdx: i, candidate, reason: 'size_limit' });
+        continue;
+      }
+      if (cumulativeSyncBytes + candidate.size > syncInlineTotalMaxBytes) {
+        deferredEntries.push({ candidateIdx: i, candidate, reason: 'total_size_limit' });
+        continue;
       }
     }
-  });
-  await Promise.all(workers);
+    cumulativeSyncBytes += candidate.size;
+    syncEntries.push({ candidateIdx: i, candidate });
+  }
+
+  const deferred: CollabDeferredAttachment[] = [];
+  const placeholderByCandidateIndex = new Map<number, string>();
+  const prependedLines: string[] = [];
+
+  if (input.deliverAsyncFollowUp && deferredEntries.length > 0) {
+    const deliverFollowUpFn = input.deliverAsyncFollowUp;
+    for (const entry of deferredEntries) {
+      const { candidateIdx, candidate, reason } = entry;
+      const displayName = basename(candidate.canonicalPath) || basename(candidate.displayPath);
+      const enqueueRes = enqueueCollabAsyncAttachmentRelay({
+        sourcePath: candidate.displayPath,
+        canonicalPath: candidate.canonicalPath,
+        targetServerId: resolvedTargetServerId,
+        size: candidate.size,
+        displayName,
+        maxInflightJobs: asyncMaxInflightJobs,
+        runTransfer: () => withParenSafeTransferPath(
+          candidate.canonicalPath,
+          useFilesystemAlias,
+          (transferPath) => {
+            const invoke = () => input.sendFile(transferPath, resolvedTargetServerId);
+            return input.withTransferSlot ? input.withTransferSlot(invoke) : invoke();
+          },
+        ),
+        deliverFollowUp: (msg) => deliverFollowUpFn(msg, resolvedTargetServerId),
+      });
+      if (!enqueueRes.accepted) {
+        failed.push({ sourcePath: candidate.displayPath, reason: enqueueRes.reason });
+        continue;
+      }
+      const placeholder = formatDeferredAttachmentPlaceholder(displayName, candidate.size);
+      placeholderByCandidateIndex.set(candidateIdx, placeholder);
+      deferred.push({
+        sourcePath: candidate.displayPath,
+        size: candidate.size,
+        mode: 'async',
+        displayName,
+        reason,
+      });
+      if (candidate.fromExplicitFiles && !candidate.fromTaggedBody && !candidate.fromImplicitBody) {
+        prependedLines.push(placeholder);
+      }
+    }
+  }
+
+  const sendOutcomes = new Array<{ relayed?: CollabRelayedAttachment; failed?: CollabFailedAttachment }>(syncEntries.length);
+  if (syncEntries.length > 0) {
+    let nextIndex = 0;
+    const workerCount = Math.min(maxConcurrency, syncEntries.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const idx = nextIndex++;
+        if (idx >= syncEntries.length) return;
+        const { candidate } = syncEntries[idx]!;
+        try {
+          const invokeSend = (transferPath: string) => input.sendFile(transferPath, resolvedTargetServerId);
+          const res = await withParenSafeTransferPath(
+            candidate.canonicalPath,
+            useFilesystemAlias,
+            (transferPath) => (input.withTransferSlot ? input.withTransferSlot(() => invokeSend(transferPath)) : invokeSend(transferPath)),
+          );
+          const remotePath = res?.remotePath?.trim();
+          if (!remotePath) {
+            sendOutcomes[idx] = {
+              failed: {
+                sourcePath: candidate.displayPath,
+                reason: 'missing_remote_path',
+              },
+            };
+            continue;
+          }
+          if (UNREPRESENTABLE_TAG_CHARS_RE.test(remotePath)) {
+            sendOutcomes[idx] = {
+              failed: {
+                sourcePath: candidate.displayPath,
+                reason: 'remote_path_unrepresentable',
+              },
+            };
+            continue;
+          }
+          sendOutcomes[idx] = {
+            relayed: {
+              sourcePath: candidate.displayPath,
+              remotePath,
+              attachmentId: res.attachmentId,
+              transport: res.transport,
+              size: res.size,
+            },
+          };
+        } catch (err) {
+          sendOutcomes[idx] = {
+            failed: {
+              sourcePath: candidate.displayPath,
+              reason: sanitizeFailureReason(err),
+            },
+          };
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
 
   const relayed: CollabRelayedAttachment[] = [];
   const remotePathByCandidateIndex = new Map<number, string>();
-  const prependedTags: string[] = [];
 
   for (let i = 0; i < sendOutcomes.length; i += 1) {
     const outcome = sendOutcomes[i];
-    const candidate = toSend[i]!;
+    const { candidateIdx, candidate } = syncEntries[i]!;
     if (outcome?.relayed) {
       relayed.push(outcome.relayed);
-      remotePathByCandidateIndex.set(i, outcome.relayed.remotePath);
-      if (!candidate.fromBody) {
+      remotePathByCandidateIndex.set(candidateIdx, outcome.relayed.remotePath);
+      if (candidate.fromExplicitFiles && !candidate.fromTaggedBody) {
         maxSeq += 1;
-        prependedTags.push(`#${maxSeq}:(${outcome.relayed.remotePath})`);
+        prependedLines.push(`#${maxSeq}:(${outcome.relayed.remotePath})`);
       }
     } else if (outcome?.failed) {
       failed.push(outcome.failed);
     }
   }
 
-  let rewrittenMessage = input.message;
-  if (remotePathByCandidateIndex.size > 0 && allRefs.length > 0) {
-    let rebuilt = '';
-    let cursor = 0;
+  const replacements: TextSpanReplacement[] = [];
+  if (remotePathByCandidateIndex.size > 0 || placeholderByCandidateIndex.size > 0) {
     for (let i = 0; i < allRefs.length; i += 1) {
-      const ref = allRefs[i]!;
-      rebuilt += input.message.slice(cursor, ref.start);
       const candidateIdx = refToCandidateIndex.get(i);
-      const remotePath = candidateIdx !== undefined ? remotePathByCandidateIndex.get(candidateIdx) : undefined;
+      if (candidateIdx === undefined) continue;
+      const ref = allRefs[i]!;
+      const placeholder = placeholderByCandidateIndex.get(candidateIdx);
+      if (placeholder) {
+        replacements.push({ start: ref.start, end: ref.end, value: placeholder });
+        continue;
+      }
+      const remotePath = remotePathByCandidateIndex.get(candidateIdx);
       if (remotePath) {
-        rebuilt += `#${ref.sequence}:(${remotePath})`;
+        replacements.push({ start: ref.start, end: ref.end, value: `#${ref.sequence}:(${remotePath})` });
+      }
+    }
+
+    for (let i = 0; i < implicitRefs.length; i += 1) {
+      const candidateIdx = implicitToCandidateIndex.get(i);
+      if (candidateIdx === undefined) continue;
+      const ref = implicitRefs[i]!;
+      const placeholder = placeholderByCandidateIndex.get(candidateIdx);
+      if (placeholder) {
+        replacements.push({ start: ref.start, end: ref.end, value: placeholder });
+        continue;
+      }
+      const remotePath = remotePathByCandidateIndex.get(candidateIdx);
+      if (!remotePath) continue;
+      if (ref.kind === 'markdown') {
+        const destValue = ref.rawPath.includes(' ') || ref.rawPath.includes('\t') || /[\s()<>]/.test(remotePath)
+          ? `<${remotePath}>`
+          : formatMarkdownLinkDestination(remotePath);
+        replacements.push({ start: ref.pathStart, end: ref.pathEnd, value: destValue });
       } else {
-        rebuilt += ref.fullMatch;
-      }
-      cursor = ref.end;
-    }
-    rebuilt += input.message.slice(cursor);
-    rewrittenMessage = rebuilt;
-  }
-
-  if (remotePathByCandidateIndex.size > 0) {
-    const markdownReplacements = new Map<string, string>();
-    for (const [candidateIdx, remotePath] of remotePathByCandidateIndex) {
-      const candidate = toSend[candidateIdx]!;
-      markdownReplacements.set(candidate.displayPath, remotePath);
-      markdownReplacements.set(candidate.expandedPath, remotePath);
-      if (candidate.canonicalPath) {
-        markdownReplacements.set(candidate.canonicalPath, remotePath);
+        replacements.push({ start: ref.pathStart, end: ref.pathEnd, value: remotePath });
       }
     }
-    rewrittenMessage = rewriteMarkdownLocalFileDestinations(rewrittenMessage, (normalizedPath, rawDest) => {
-      const remote = markdownReplacements.get(normalizedPath) ?? markdownReplacements.get(rawDest.trim());
-      if (!remote) return null;
-      return rawDest.includes(' ') || rawDest.includes('\t') || /[\s()<>]/.test(remote)
-        ? `<${remote}>`
-        : formatMarkdownLinkDestination(remote);
-    });
   }
 
-  if (prependedTags.length > 0) {
-    rewrittenMessage = `${prependedTags.join('\n')}\n\n${rewrittenMessage}`;
+  let rewrittenMessage = applyNonOverlappingReplacements(input.message, replacements);
+  if (prependedLines.length > 0) {
+    rewrittenMessage = `${prependedLines.join('\n')}\n\n${rewrittenMessage}`;
   }
 
   return {
@@ -673,6 +848,7 @@ export async function relayMessageAttachmentsToServer(
     targetServerId: resolvedTargetServerId,
     relayed,
     failed,
+    deferred,
   };
 }
 
@@ -689,17 +865,24 @@ export interface RelayCollabSendAttachmentsOptions {
   initialSharedMachineAuthority?: string | null;
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
-  allowedFileCheck?: (sourcePath: string) => Promise<{ path: string } | string | null>;
+  allowedFileCheck?: AllowedAttachmentFileCheck;
   withTransferSlot?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Optional callback to deliver follow-up messages for deferred large files. */
+  deliverAsyncFollowUp?: (message: string, targetServerId: string) => Promise<void>;
   /** Defaults to `false`: cross-machine message attachment relays must never use Server HTTP byte relay. */
   allowHttpRelay?: boolean;
+  syncInlineMaxBytes?: number;
+  syncInlineTotalMaxBytes?: number;
+  asyncMaxFileBytes?: number;
+  asyncMaxInflightJobs?: number;
 }
 
 /**
- * Convenience wrapper for `collab_send` (and future cross-machine callers):
+ * Convenience wrapper for `collab_send`, `quick_collab_send`, and `sendMirrorReplyAsync`:
  * resolves credentials, lazily verifies `targetServerId` live when files exist,
- * forwards files via `sendFileToMachine` with `sharedMachineAuthority` retry parity,
- * and returns the rewritten message, bound `targetServerId`, and relayed/failed summaries.
+ * forwards files via `sendFileToMachine` with `sharedMachineAuthority` retry parity
+ * and opt-in `403 target_forbidden` -> Tier 2 R2 version-skew fallback,
+ * and returns the rewritten message, bound `targetServerId`, and relayed/failed/deferred summaries.
  */
 export async function relayCollabSendAttachments(
   options: RelayCollabSendAttachmentsOptions,
@@ -710,6 +893,7 @@ export async function relayCollabSendAttachments(
       targetServerId: options.targetServerId?.trim() || null,
       relayed: [],
       failed: [],
+      deferred: [],
     };
   }
 
@@ -728,6 +912,11 @@ export async function relayCollabSendAttachments(
     targetServerId: options.targetServerId?.trim() || null,
     allowedFileCheck: options.allowedFileCheck,
     withTransferSlot: options.withTransferSlot,
+    deliverAsyncFollowUp: options.deliverAsyncFollowUp,
+    syncInlineMaxBytes: options.syncInlineMaxBytes,
+    syncInlineTotalMaxBytes: options.syncInlineTotalMaxBytes,
+    asyncMaxFileBytes: options.asyncMaxFileBytes,
+    asyncMaxInflightJobs: options.asyncMaxInflightJobs,
     resolveTargetServerId: async () => resolveCollabTargetServerId(options.targetServer, {
       explicitServerId: options.targetServerId,
       cachedServerId: options.cachedServerId,
@@ -757,6 +946,7 @@ export async function relayCollabSendAttachments(
               targetServerId,
               sourcePath,
               allowHttpRelay: options.allowHttpRelay === true,
+              fallbackToR2OnDirectTargetForbidden: true,
               ...(authority ? { sharedMachineAuthority: authority } : {}),
               ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
             });

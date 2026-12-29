@@ -8606,6 +8606,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           let boundTargetServerId: string | undefined;
           let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
           let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+          let deferredAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['deferred'] = [];
+          const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
+          let resolveMainSend: (info: { ok: boolean; correlationId?: string; messageId?: string }) => void = () => {};
+          const mainSendDone = new Promise<{ ok: boolean; correlationId?: string; messageId?: string }>((resolve) => {
+            resolveMainSend = resolve;
+          });
           if (hasPotentialLocalAttachmentRefs(message, files)) {
             const listFn = deps.collabDeps?.listTargets ?? clientCollabListTargets;
             const relayRes = await relayCollabSendAttachments({
@@ -8626,14 +8632,33 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
               loadSharedMachineAuthority: deps.collabDeps?.clientDeps?.loadSharedMachineAuthority,
               refreshSharedMachineAuthority: deps.collabDeps?.clientDeps?.refreshSharedMachineAuthority,
+              deliverAsyncFollowUp: async (followUpMessage, resolvedTargetServerId) => {
+                const main = await mainSendDone;
+                if (!main.ok) return;
+                await sendFn({
+                  targetServer,
+                  targetServerId: resolvedTargetServerId,
+                  message: followUpMessage,
+                  ...(targetSession ? { targetSession } : {}),
+                  ...(project ? { project } : {}),
+                  ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
+                  ...(resolveCallerProjectHint() ? { fromProject: resolveCallerProjectHint() } : {}),
+                  ...(resolveCallerProjectRootHint() ? { fromProjectRoot: resolveCallerProjectRootHint() } : {}),
+                  ...(main.correlationId ?? correlationId ? { correlationId: main.correlationId ?? correlationId } : {}),
+                  ...(main.messageId ?? replyToMessageId ? { replyToMessageId: main.messageId ?? replyToMessageId } : {}),
+                  ...authorityOption(),
+                }, deps.collabDeps?.clientDeps);
+              },
             });
             outboundMessage = relayRes.message;
             relayedAttachments = relayRes.relayed;
             failedAttachments = relayRes.failed;
-            if (relayedAttachments.length > 0 && relayRes.targetServerId?.trim()) {
+            deferredAttachments = relayRes.deferred;
+            if ((relayedAttachments.length > 0 || deferredAttachments.length > 0) && relayRes.targetServerId?.trim()) {
               boundTargetServerId = relayRes.targetServerId.trim();
             }
             if (collabUtf8ByteLength(outboundMessage) > COLLAB_LIMITS.MAX_BODY_BYTES) {
+              resolveMainSend({ ok: false });
               return error(
                 MCP_ERROR_REASONS.VALIDATION_FAILED,
                 `message with rewritten attachment paths exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
@@ -8657,7 +8682,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             ...authorityOption(),
           });
           try {
-            const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
             let res;
             try {
               res = await sendFn(buildSendPayload(boundTargetServerId ?? cachedServerId), deps.collabDeps?.clientDeps);
@@ -8676,6 +8700,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             if (res.toServerId?.trim()) {
               knownServerIdsByName.set(nameKey, res.toServerId.trim());
             }
+            resolveMainSend({ ok: true, correlationId: res.correlationId, messageId: res.messageId });
             return {
               status: 'ok',
               deliveryStatus: res.status,
@@ -8686,8 +8711,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(res.deduplicated ? { deduplicated: true } : {}),
               ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
               ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
+              ...(deferredAttachments.length > 0 ? { deferredAttachments } : {}),
             };
           } catch (err) {
+            resolveMainSend({ ok: false });
             return mapCollabError(err);
           }
         },
@@ -8941,13 +8968,20 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           } else if (!targetSessionKey || !message) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey and message are required');
           }
+          const hostSessionKey = caller.sessionName;
+          let resolveMainSend: (info: { ok: boolean; threadId?: string }) => void = () => {};
+          const mainSendDone = new Promise<{ ok: boolean; threadId?: string }>((resolve) => {
+            resolveMainSend = resolve;
+          });
           try {
             const daemonDeps = { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() };
+            const sendFn = deps.quickCollabDeps?.send ?? clientQuickCollabSend;
             let hostMessage = message;
             let bodyByServer: Record<string, string> | undefined;
             let snapshotTargets: Array<{ serverId: string; sessionKey: string; alias?: string }> | undefined;
             let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
             let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+            let deferredAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['deferred'] = [];
             if (!closeThread && message && hasPotentialLocalAttachmentRefs(message, files)) {
               const loadCred = daemonDeps.loadCredential ?? loadDaemonCredential;
               const creds = await loadCred().catch(() => null);
@@ -8958,6 +8992,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 const listed = await listFn({ hostSessionKey: caller.sessionName }, daemonDeps);
                 const liveMembers = listed.agents.filter((a) => !a.missing);
                 if (liveMembers.length === 0) {
+                  resolveMainSend({ ok: false });
                   return error(
                     MCP_ERROR_REASONS.MACHINE_NOT_FOUND,
                     'No active quick-collab members found in this window roster',
@@ -8985,6 +9020,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                   { sessionName: caller.sessionName },
                 );
                 if (collabUtf8ByteLength(localRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                  resolveMainSend({ ok: false });
                   return error(
                     MCP_ERROR_REASONS.VALIDATION_FAILED,
                     `message with attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
@@ -9000,6 +9036,9 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 const sharedLimiter = createConcurrencyLimiter(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
                 const perServer = await Promise.all(
                   [...remoteServerIds].map(async (remoteServerId) => {
+                    const membersOnServer = all
+                      ? (snapshotTargets ?? []).filter((t) => t.serverId === remoteServerId)
+                      : (targetSessionKey ? [{ serverId: remoteServerId, sessionKey: targetSessionKey }] : []);
                     const relayRes = await relayCollabSendAttachments({
                       targetServer: remoteServerId,
                       targetServerId: remoteServerId,
@@ -9014,12 +9053,31 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                       loadSharedMachineAuthority: daemonDeps.loadSharedMachineAuthority,
                       refreshSharedMachineAuthority: daemonDeps.refreshSharedMachineAuthority,
                       allowedFileCheck: daemonDeps.allowedFileCheck,
+                      deliverAsyncFollowUp: async (followUpMessage) => {
+                        const main = await mainSendDone;
+                        if (!main.ok) return;
+                        const effectiveThreadId = main.threadId ?? threadId;
+                        for (const member of membersOnServer) {
+                          await sendFn(
+                            {
+                              hostSessionKey,
+                              targetServerId: remoteServerId,
+                              targetSessionKey: member.sessionKey,
+                              message: followUpMessage,
+                              wakeHostOnReply: false,
+                              ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
+                            },
+                            daemonDeps,
+                          );
+                        }
+                      },
                     });
                     return { remoteServerId, relayRes };
                   }),
                 );
                 for (const { remoteServerId, relayRes } of perServer) {
                   if (collabUtf8ByteLength(relayRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                    resolveMainSend({ ok: false });
                     return error(
                       MCP_ERROR_REASONS.VALIDATION_FAILED,
                       `message with rewritten attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
@@ -9027,6 +9085,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                   }
                   nextBodyByServer[remoteServerId] = relayRes.message;
                   relayedAttachments = relayedAttachments.concat(relayRes.relayed);
+                  deferredAttachments = deferredAttachments.concat(relayRes.deferred);
                   for (const entry of relayRes.failed) {
                     if (!failedAttachments.some((prev) => prev.sourcePath === entry.sourcePath && prev.reason === entry.reason)) {
                       failedAttachments.push(entry);
@@ -9038,7 +9097,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 }
               }
             }
-            const sendFn = deps.quickCollabDeps?.send ?? clientQuickCollabSend;
             const res = await sendFn(
               {
                 hostSessionKey: caller.sessionName,
@@ -9055,6 +9113,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               },
               daemonDeps,
             );
+            resolveMainSend({ ok: true, threadId: res.threadId });
             return {
               status: 'ok',
               ...(res.correlationId ? { correlationId: res.correlationId } : {}),
@@ -9065,8 +9124,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(res.closed ? { closed: true } : {}),
               ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
               ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
+              ...(deferredAttachments.length > 0 ? { deferredAttachments } : {}),
             };
           } catch (err) {
+            resolveMainSend({ ok: false });
             if (err instanceof QuickCollabClientError) {
               const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
                 ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN

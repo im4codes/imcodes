@@ -78,6 +78,7 @@ import {
   DIRECT_FILE_TRANSFER_REQUIRED_CAPABILITIES,
   type DirectConnectivityRuntimeStatus,
 } from '../../shared/direct-file-transfer.js';
+import { MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY } from '../../shared/machine-direct-file-transfer-capabilities.js';
 import { getDirectConnectivityRuntimeStatus, isDirectFileTransferAvailable } from './direct-file-transfer.js';
 import {
   classifyServerSendPlane,
@@ -370,6 +371,7 @@ const DAEMON_STATIC_CAPABILITIES = [
   FILE_TRANSFER_UPLOAD_FETCH_CAPABILITY,
   FILE_TRANSFER_DOWNLOAD_STREAM_CAPABILITY,
   FILE_TRANSFER_SHARED_ACTOR_CAPABILITY,
+  MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY,
   ASK_ANSWER_ACK_CAPABILITY_V1,
   ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
   CRON_EXACT_SEND_CAPABILITY_V1,
