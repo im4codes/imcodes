@@ -19,7 +19,7 @@ import logger from '../util/logger.js';
 import {
   prepareSpawnCommand,
   resolveClaudeCodePathForSdk,
-  resolveExecutableForSpawn,
+  resolveClaudeSdkExecutableForSpawn,
 } from '../agent/transport-paths.js';
 import { spawnWithLinuxOomProtection } from '../util/linux-oom-score.js';
 import {
@@ -1465,14 +1465,16 @@ export function createWindowsSafeSdkSpawner(
 ): ((req: ClaudeSdkSpawnRequest) => SpawnedProcess) | undefined {
   if (platform !== 'win32') return undefined;
   return (req) => {
-    const resolved = resolveExecutableForSpawn(req.command, req.env, platform);
+    const resolved = resolveClaudeSdkExecutableForSpawn(req.command, req.env, platform);
     const prepared = prepareSpawnCommand(resolved, req.args, req.env, platform);
     const child = spawnFn(prepared.command, prepared.args, {
       detached: false,
       cwd: req.cwd,
       env: req.env,
       signal: req.signal,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      // Keep stderr ignored so large stderr output can never fill the OS pipe
+      // buffer and deadlock stdout/exit while the SDK only consumes stdin/stdout.
+      stdio: ['pipe', 'pipe', 'ignore'],
       shell: false,
       ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       windowsHide: true,

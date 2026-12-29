@@ -1690,32 +1690,65 @@ function unwrapNpmCmdShimToJsPath(cmdPath: string): string {
 
 /**
  * Unwrap Windows `.cmd`/`.bat` shims in string-returning Claude SDK path APIs when
- * they resolve cleanly to either:
+ * they resolve cleanly within the original wrapper's canonical boundary to either:
  * - a `.js`/`.mjs`/`.cjs` npm entrypoint, or
- * - a direct native `.exe` target with zero fixed extra args inside the wrapper
- *   boundary (excluding `node.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`).
- * Extensionless npm bins, fixed-arg wrappers, and escaping/rejected shims stay
- * as `.cmd` until `resolveExecutableForSpawn()` / `prepareSpawnCommand()` handle them.
+ * - a direct native `.exe` target with zero fixed extra args (excluding
+ *   `node.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`).
+ * Extensionless npm bins, fixed-arg wrappers, excluded targets, and escaping/symlinked
+ * shims stay as `.cmd` until `resolveClaudeSdkExecutableForSpawn()` / `prepareSpawnCommand()`
+ * handle them.
  */
 function unwrapWindowsCmdShimForSdkPath(
   cmdPath: string,
   checkFile: (filePath: string) => boolean = isRegularFileSync,
 ): string {
   if (!/\.(cmd|bat)$/i.test(cmdPath)) return cmdPath;
+  const boundaryRoot = dirnameSmart(cmdPath);
   const jsTarget = unwrapNpmCmdShimToJsPath(cmdPath);
-  if (jsTarget !== cmdPath) return jsTarget;
-  const wrapped = resolveWindowsCmdWrapper(cmdPath);
+  if (
+    jsTarget !== cmdPath
+    && isWithinCanonicalAllowedWrapperBoundary(boundaryRoot, jsTarget, true)
+  ) {
+    return jsTarget;
+  }
+  const wrapped = resolveWindowsCmdWrapper(cmdPath, 0, new Set(), {
+    strictBoundaryRoot: boundaryRoot,
+    excludedExeTargets: EXCLUDED_DIRECT_EXE_TARGETS,
+  });
   if (
     wrapped
     && wrapped.prependArgs.length === 0
     && /\.exe$/i.test(wrapped.executable)
     && !EXCLUDED_DIRECT_EXE_TARGETS.has(baseNameSmart(wrapped.executable).toLowerCase())
+    && isWithinCanonicalAllowedWrapperBoundary(boundaryRoot, wrapped.executable, true)
     && isRegularFileSync(wrapped.executable)
     && checkFile(wrapped.executable)
   ) {
     return wrapped.executable;
   }
   return cmdPath;
+}
+
+/**
+ * Resolve an executable for Claude Agent SDK `spawnClaudeCodeProcess` on Windows
+ * using the exact same canonical wrapper boundary and excluded-target rules as
+ * `resolveClaudeCodePathForSdk()`. Any rejected, out-of-boundary, symlink-escaping,
+ * or excluded `.cmd`/`.bat` wrapper stays as `.cmd` so `prepareSpawnCommand()`
+ * routes it safely through `ComSpec /d /s /c` instead of unwrapping it directly.
+ */
+export function resolveClaudeSdkExecutableForSpawn(
+  command: string,
+  env?: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): ResolvedExecutable {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(command)) {
+    return resolveExecutableForSpawn(command, env, platform);
+  }
+  const wrapped = resolveWindowsCmdWrapper(command, 0, new Set(), {
+    strictBoundaryRoot: dirnameSmart(command),
+    excludedExeTargets: EXCLUDED_DIRECT_EXE_TARGETS,
+  });
+  return wrapped ?? { executable: command, prependArgs: [] };
 }
 
 function isWithinNormalizedDir(baseDir: string, targetPath: string): boolean {
@@ -1731,6 +1764,37 @@ function isWithinAllowedWrapperBoundary(dp0: string, candidate: string, allowBin
     const parent = dirnameSmart(dp0);
     if (parent && parent !== dp0 && isWithinNormalizedDir(parent, candidate)) {
       return true;
+    }
+  }
+  return false;
+}
+
+function isWithinCanonicalAllowedWrapperBoundary(
+  boundaryRoot: string,
+  candidate: string,
+  allowBinParent: boolean,
+): boolean {
+  if (!isWithinAllowedWrapperBoundary(boundaryRoot, candidate, allowBinParent)) {
+    return false;
+  }
+  let realRoot: string;
+  let realCandidate: string;
+  try {
+    realRoot = realpathSync(boundaryRoot);
+    realCandidate = realpathSync(candidate);
+  } catch {
+    return false;
+  }
+  if (isWithinNormalizedDir(realRoot, realCandidate)) return true;
+  if (allowBinParent && baseNameSmart(boundaryRoot).toLowerCase() === 'bin') {
+    const parent = dirnameSmart(boundaryRoot);
+    if (parent && parent !== boundaryRoot) {
+      try {
+        const realParent = realpathSync(parent);
+        return isWithinNormalizedDir(realParent, realCandidate);
+      } catch {
+        return false;
+      }
     }
   }
   return false;
@@ -1921,6 +1985,16 @@ function detectNpmCmdShimBlockExecutable(lines: readonly string[], dp0: string):
   return null;
 }
 
+export interface ResolveWindowsCmdWrapperOptions {
+  /** When set, every nested `call`, node script, explicit node.exe, and direct
+   *  `.exe` target (including absolute paths and symlink/junction targets) MUST
+   *  resolve canonically within this original wrapper directory (or its parent
+   *  when the directory itself is named `bin`). */
+  strictBoundaryRoot?: string;
+  /** Lowercased executable basenames refused as direct `.exe` unwrap targets. */
+  excludedExeTargets?: ReadonlySet<string>;
+}
+
 /**
  * Unwrap Windows `.cmd`/`.bat` launchers into a direct `(executable, prependArgs)` target:
  * - standard npm `.cmd` shims (including extensionless Node bin scripts)
@@ -1932,6 +2006,7 @@ export function resolveWindowsCmdWrapper(
   cmdPath: string,
   depth = 0,
   visited: Set<string> = new Set(),
+  options?: ResolveWindowsCmdWrapperOptions,
 ): ResolvedExecutable | null {
   if (depth > MAX_CMD_WRAPPER_HOPS) return null;
   const visitKey = cmdPath.trim().replace(/\//g, '\\').toLowerCase();
@@ -1946,11 +2021,29 @@ export function resolveWindowsCmdWrapper(
   }
 
   const dp0 = dirnameSmart(cmdPath);
+  const strictRoot = options?.strictBoundaryRoot;
+  const checkTargetBoundary = (candidate: string, needsLexicalCheck: boolean): boolean => {
+    if (strictRoot) {
+      return isWithinCanonicalAllowedWrapperBoundary(strictRoot, candidate, true);
+    }
+    if (needsLexicalCheck && !isWithinAllowedWrapperBoundary(dp0, candidate, true)) {
+      return false;
+    }
+    return true;
+  };
   const lines = content.split(/\r?\n/);
   const npmResult = parseNpmCmdShimResult(cmdPath);
   if (npmResult.status === 'rejected') return null;
   if (npmResult.status === 'matched') {
     const localNodeExe = detectNpmCmdShimBlockExecutable(lines, dp0);
+    if (strictRoot) {
+      if (!isWithinCanonicalAllowedWrapperBoundary(strictRoot, npmResult.script, true)) {
+        return null;
+      }
+      if (localNodeExe && !isWithinCanonicalAllowedWrapperBoundary(strictRoot, localNodeExe, true)) {
+        return null;
+      }
+    }
     return { executable: localNodeExe ?? process.execPath, prependArgs: [npmResult.script] };
   }
 
@@ -2022,14 +2115,12 @@ export function resolveWindowsCmdWrapper(
       const targetRefVars = collectReferencedBatchVars(targetRawSource);
       if (targetRefVars.some((ref) => taintedVars.has(ref))) return null;
       const nestedCmd = normalizeBatchPath(argTokens[1].value);
-      if (
-        (usesWrapperRelativeOrVar(targetRawSource, targetRefVars, vars) || nestedCmd.includes('..'))
-        && !isWithinAllowedWrapperBoundary(dp0, nestedCmd, true)
-      ) {
+      const needsLexicalCheck = usesWrapperRelativeOrVar(targetRawSource, targetRefVars, vars) || nestedCmd.includes('..');
+      if (!checkTargetBoundary(nestedCmd, needsLexicalCheck)) {
         return null;
       }
       if (isRegularFileSync(nestedCmd)) {
-        const nested = resolveWindowsCmdWrapper(nestedCmd, depth + 1, visited);
+        const nested = resolveWindowsCmdWrapper(nestedCmd, depth + 1, visited, options);
         if (nested) {
           return {
             executable: nested.executable,
@@ -2049,10 +2140,8 @@ export function resolveWindowsCmdWrapper(
         const rawScript = argTokens[scriptIdx]!.value;
         if (/\.(?:exe|com|cmd|bat|ps1|vbs|dll)$/i.test(rawScript)) return null;
         const scriptPath = normalizeBatchPath(rawScript);
-        if (
-          (usesWrapperRelativeOrVar(rawScriptSource, scriptRefVars, vars) || scriptPath.includes('..'))
-          && !isWithinAllowedWrapperBoundary(dp0, scriptPath, true)
-        ) {
+        const scriptNeedsCheck = usesWrapperRelativeOrVar(rawScriptSource, scriptRefVars, vars) || scriptPath.includes('..');
+        if (!checkTargetBoundary(scriptPath, scriptNeedsCheck)) {
           return null;
         }
         if (isRegularFileSync(scriptPath) && !hasDosPeMagicSync(scriptPath)) {
@@ -2060,12 +2149,11 @@ export function resolveWindowsCmdWrapper(
           if (headRefVars.some((ref) => taintedVars.has(ref))) return null;
           const hasExplicitDir = headRaw.includes('/') || headRaw.includes('\\');
           const explicitNode = normalizeBatchPath(headRaw);
-          if (
-            hasExplicitDir
-            && (usesWrapperRelativeOrVar(headRawSource, headRefVars, vars) || explicitNode.includes('..'))
-            && !isWithinAllowedWrapperBoundary(dp0, explicitNode, true)
-          ) {
-            return null;
+          if (hasExplicitDir) {
+            const nodeNeedsCheck = usesWrapperRelativeOrVar(headRawSource, headRefVars, vars) || explicitNode.includes('..');
+            if (!checkTargetBoundary(explicitNode, nodeNeedsCheck)) {
+              return null;
+            }
           }
           if (!hasExplicitDir || isRegularFileSync(explicitNode)) {
             const nodeExe = hasExplicitDir ? explicitNode : process.execPath;
@@ -2078,13 +2166,12 @@ export function resolveWindowsCmdWrapper(
     }
 
     if (/\.exe$/i.test(headRaw) && headBase !== 'cmd.exe' && headBase !== 'powershell.exe') {
+      if (options?.excludedExeTargets?.has(headBase)) return null;
       const headRefVars = collectReferencedBatchVars(headRawSource);
       if (headRefVars.some((ref) => taintedVars.has(ref))) return null;
       const exePath = normalizeBatchPath(headRaw);
-      if (
-        (usesWrapperRelativeOrVar(headRawSource, headRefVars, vars) || exePath.includes('..'))
-        && !isWithinAllowedWrapperBoundary(dp0, exePath, true)
-      ) {
+      const exeNeedsCheck = usesWrapperRelativeOrVar(headRawSource, headRefVars, vars) || exePath.includes('..');
+      if (!checkTargetBoundary(exePath, exeNeedsCheck)) {
         return null;
       }
       if (isRegularFileSync(exePath)) {

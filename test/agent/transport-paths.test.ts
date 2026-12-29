@@ -1418,6 +1418,38 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
       expect(resolveWindowsCmdWrapper(escapeCmd)).toBeNull();
       expect(resolveClaudeCodePathForSdk(escapeCmd, { platform: 'win32', env: {} })).toBe(escapeCmd);
 
+      // 4b. Absolute out-of-boundary path, normalized .., nested cross-dir call, and symlink escapes
+      const outsideInnerCmd = path.join(outsideDir, 'inner.cmd');
+      fs.writeFileSync(outsideInnerCmd, `@ECHO off\r\n"${outsideExe}" %*\r\n`);
+      const outsideJs = path.join(outsideDir, 'cli.js');
+      fs.writeFileSync(outsideJs, 'console.log("outside");\n');
+
+      const absOutsideCmd = path.join(npmDir, 'abs-outside.cmd');
+      fs.writeFileSync(absOutsideCmd, `@ECHO off\r\n"${outsideExe}" %*\r\n`);
+      expect(resolveClaudeCodePathForSdk(absOutsideCmd, { platform: 'win32', env: {} })).toBe(absOutsideCmd);
+
+      const absDotDotCmd = path.join(npmDir, 'abs-dotdot.cmd');
+      fs.writeFileSync(absDotDotCmd, `@ECHO off\r\n"${npmDir}\\..\\outside\\claude.exe" %*\r\n`);
+      expect(resolveClaudeCodePathForSdk(absDotDotCmd, { platform: 'win32', env: {} })).toBe(absDotDotCmd);
+
+      const nestedCrossDirCmd = path.join(npmDir, 'nested-outside.cmd');
+      fs.writeFileSync(nestedCrossDirCmd, `@ECHO off\r\ncall "${outsideInnerCmd}" %*\r\n`);
+      expect(resolveClaudeCodePathForSdk(nestedCrossDirCmd, { platform: 'win32', env: {} })).toBe(nestedCrossDirCmd);
+
+      const linkedDir = path.join(npmDir, 'linked');
+      fs.symlinkSync(outsideDir, linkedDir, 'dir');
+      const symlinkExeCmd = path.join(npmDir, 'symlink-exe.cmd');
+      fs.writeFileSync(symlinkExeCmd, '@ECHO off\r\n"%dp0%\\linked\\claude.exe" %*\r\n');
+      expect(resolveClaudeCodePathForSdk(symlinkExeCmd, { platform: 'win32', env: {} })).toBe(symlinkExeCmd);
+
+      const symlinkCallCmd = path.join(npmDir, 'symlink-call.cmd');
+      fs.writeFileSync(symlinkCallCmd, '@ECHO off\r\ncall "%dp0%\\linked\\inner.cmd" %*\r\n');
+      expect(resolveClaudeCodePathForSdk(symlinkCallCmd, { platform: 'win32', env: {} })).toBe(symlinkCallCmd);
+
+      const symlinkJsCmd = path.join(npmDir, 'symlink-js.cmd');
+      fs.writeFileSync(symlinkJsCmd, '@ECHO off\r\nnode "%dp0%\\linked\\cli.js" %*\r\n');
+      expect(resolveClaudeCodePathForSdk(symlinkJsCmd, { platform: 'win32', env: {} })).toBe(symlinkJsCmd);
+
       // 5. Excluded runtime/shell targets never unwrap for SDK path
       for (const [name, exe] of [
         ['node-wrap.cmd', fakeNodeExe],
