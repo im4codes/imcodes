@@ -4872,8 +4872,13 @@ export class KimiSdkProvider implements TransportProvider {
         this.failTurn(sessionId, state, generation, err, { emitError: false });
         throw err;
       }
+      const wasCancelled = state.cancelled;
       this.failTurn(sessionId, state, generation, err);
-      throw this.normalizeError(err, state);
+      const normalized = this.normalizeError(err, state);
+      if (this.isMultiplexedActive() && wasCancelled && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED) {
+        throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, `${this.profile.displayName} turn cancelled`, true);
+      }
+      throw normalized;
     }
   }
 
@@ -5026,7 +5031,14 @@ export class KimiSdkProvider implements TransportProvider {
       state.sessionSystemTextInjected = undefined;
     }
     this.cancelPendingApprovals(sessionId);
-    const normalizedError = this.normalizeError(error, state);
+    const rawNormalizedError = this.normalizeError(error, state);
+    const normalizedError = (
+      this.isMultiplexedActive()
+      && wasCancelled
+      && rawNormalizedError.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+    )
+      ? this.makeError(PROVIDER_ERROR_CODES.CANCELLED, `${this.profile.displayName} turn cancelled`, true)
+      : rawNormalizedError;
     if (
       !this.isDisconnecting
       && !wasCancelled

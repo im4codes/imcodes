@@ -1016,16 +1016,27 @@ s.listen(0, '127.0.0.1', () => {
         await provider.send('B', 'busy-B');
         await vi.waitFor(() => expect(releaseB).toBeTypeOf('function'));
 
-        const aSend = provider.send('A', 'trigger-A').then(() => undefined, () => undefined);
+        let aSendError: { code?: string } | undefined;
+        const aSend = provider.send('A', 'trigger-A').then(
+          () => undefined,
+          (err: unknown) => { aSendError = err as { code?: string }; },
+        );
         await vi.waitFor(() => expect(rejectCancelledA).toBeTypeOf('function'));
 
         await provider.cancel('A');
         rejectCancelledA!();
         await aSend;
-        await Promise.resolve();
-        await Promise.resolve();
+        await vi.waitFor(() => expect(errors.some((e) => e.sid === 'A')).toBe(true));
 
-        // Cancelled A's late 401 MUST NOT poison the shared server token or block C!
+        // Cancelled A's late 401 MUST settle as CANCELLED (never AUTH_FAILED)
+        // and MUST NOT poison the shared server token or block C!
+        if (phase === 'session/prompt') {
+          expect(aSendError).toBeUndefined();
+        } else {
+          expect(aSendError?.code).toBe(PROVIDER_ERROR_CODES.CANCELLED);
+        }
+        expect(errors.filter((e) => e.sid === 'A')).toEqual([{ sid: 'A', code: PROVIDER_ERROR_CODES.CANCELLED }]);
+        expect(errors.some((e) => e.code === PROVIDER_ERROR_CODES.AUTH_FAILED)).toBe(false);
         const internals = provider as unknown as {
           sharedAuthFailedServerToken: object | null;
           pendingSharedRecycle: boolean;
@@ -1039,6 +1050,8 @@ s.listen(0, '127.0.0.1', () => {
 
         releaseB!();
         await vi.waitFor(() => expect(completes).toContain('B'));
+        expect(errors.filter((e) => e.sid === 'B')).toEqual([]);
+        expect(errors.some((e) => e.code === PROVIDER_ERROR_CODES.AUTH_FAILED)).toBe(false);
       } finally {
         await provider.disconnect();
       }
