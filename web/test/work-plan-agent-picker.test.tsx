@@ -811,4 +811,255 @@ describe('Work Plan shared AgentSessionPicker & project auto-follow', () => {
     expect(ghostDot!.getAttribute('title')).toBe('Status unknown');
     expect(screen.getByTestId('work-plan-editor-target-clear')).toBeTruthy();
   });
+
+  // ── Round 3 REWORK causal counterexamples (late matching projectName & edit unbound host) ──
+
+  it('Round 3 P0-1: late-arriving matching original session follows on rebind and clears on unbind', async () => {
+    const matchingPlan = makePlan({
+      id: 'wp_late_match',
+      serverId: 'srv-1',
+      serverName: 'Alpha',
+      sessionName: 'deck_aip_brain',
+      sessionLabel: 'AIP Brain',
+      projectName: 'aip',
+      title: 'Match Plan',
+    });
+
+    // Rebind path: availableSessions=[] -> [aip, cd], confirm following hint, rebind to cd -> submits projectName='cd'.
+    const rebindView = render(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={matchingPlan}
+        availableSessions={[]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const projectInput = screen.getByTestId('work-plan-editor-project') as HTMLInputElement;
+    expect(projectInput.value).toBe('aip');
+
+    rebindView.rerender(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={matchingPlan}
+        availableSessions={[SAMPLE_SESSIONS[0]!, SAMPLE_SESSIONS[2]!]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-editor-project-following')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('work-plan-editor-project-reset')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('work-plan-editor-target'));
+    await screen.findByTestId('work-plan-editor-picker-modal');
+    fireEvent.click(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_cd_brain'));
+    await waitFor(() => {
+      expect(projectInput.value).toBe('cd');
+    });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(submittedBodies).toHaveLength(1);
+    });
+    expect(submittedBodies[0]).toMatchObject({
+      planId: 'wp_late_match',
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      projectName: 'cd',
+    });
+    rebindView.unmount();
+
+    // Unbind path: availableSessions=[] -> [aip, cd], clear target -> input='' and submits projectName=null.
+    const unbindView = render(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={matchingPlan}
+        availableSessions={[]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    unbindView.rerender(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={matchingPlan}
+        availableSessions={[SAMPLE_SESSIONS[0]!, SAMPLE_SESSIONS[2]!]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('work-plan-editor-project-following')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('work-plan-editor-target-clear'));
+    const unbindProjectInput = screen.getByTestId('work-plan-editor-project') as HTMLInputElement;
+    expect(unbindProjectInput.value).toBe('');
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(submittedBodies).toHaveLength(2);
+    });
+    expect(submittedBodies[1]).toMatchObject({
+      planId: 'wp_late_match',
+      serverId: null,
+      sessionName: null,
+      projectName: null,
+    });
+  });
+
+  it('Round 3 P0-2: editing an unbound plan keeps it unbound while using valid defaultTarget to query API-only candidates and ignoring legacy worker defaultTarget', async () => {
+    const apiUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/quick-collab/candidates')) {
+        apiUrls.push(url);
+        return jsonResponse({
+          currentSubs: [],
+          sameServer: [
+            {
+              serverId: 'srv-1',
+              serverName: 'Alpha',
+              sessionKey: 'deck_cd_brain',
+              sessionId: null,
+              kind: 'main',
+              defaultName: 'Alpha:CodeDeck',
+              online: true,
+              alreadyAdded: false,
+              projectName: 'cd',
+              sessionLabel: 'CodeDeck',
+              subLabel: null,
+              parentSession: null,
+              state: null,
+              agentType: null,
+            },
+          ],
+          remoteServers: [],
+        });
+      }
+      if (url.includes(WORK_PLANS_API_PATH) && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        submittedBodies.push(body);
+        return jsonResponse({
+          plan: makePlan({
+            id: String(body.planId ?? 'wp_unbound_edit'),
+            title: String(body.title ?? 'Unbound Plan'),
+            serverId: (body.serverId as string | null) ?? null,
+            sessionName: (body.sessionName as string | null) ?? null,
+            projectName: (body.projectName as string | null) ?? null,
+          }),
+          created: false,
+          updated: true,
+        });
+      }
+      if (url.includes(WORK_PLANS_API_PATH) && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        patchedCalls.push({ url, body });
+        return jsonResponse({
+          plan: makePlan({
+            id: 'wp_unbound_edit',
+            title: String(body.title ?? 'Unbound Plan'),
+            serverId: null,
+            sessionName: null,
+            projectName: null,
+          }),
+        });
+      }
+      return jsonResponse({});
+    }));
+
+    const unboundPlan = makePlan({
+      id: 'wp_unbound_edit',
+      serverId: null,
+      serverName: null,
+      sessionName: null,
+      sessionLabel: null,
+      projectName: null,
+      title: 'Unbound Plan',
+    });
+
+    // 1. Valid defaultTarget (`aip`): stays unbound on open, queries API with `aip`, keeps local `aip`, picks API-only `cd` and saves.
+    const view1 = render(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={unboundPlan}
+        availableSessions={[{ ...SAMPLE_SESSIONS[0]!, online: true }]}
+        defaultTarget={{ ...SAMPLE_SESSIONS[0]!, online: true }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const trigger = screen.getByTestId('work-plan-editor-target');
+    expect(trigger.classList.contains('has-value')).toBe(false);
+
+    fireEvent.click(trigger);
+    await screen.findByTestId('work-plan-editor-picker-modal');
+    await waitFor(() => {
+      expect(apiUrls.length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_cd_brain')).toBeTruthy();
+      expect(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_aip_brain')).toBeTruthy();
+    });
+    expect(apiUrls[0]).toContain('deck_aip_brain');
+
+    fireEvent.click(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_cd_brain'));
+    await waitFor(() => {
+      expect((screen.getByTestId('work-plan-editor-project') as HTMLInputElement).value).toBe('cd');
+    });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(submittedBodies).toHaveLength(1);
+    });
+    expect(submittedBodies[0]).toMatchObject({
+      planId: 'wp_unbound_edit',
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      projectName: 'cd',
+    });
+    view1.unmount();
+
+    // 2. Saving unbound plan without choosing a target keeps it unbound (PATCH title only, no auto-bind to defaultTarget).
+    const view2 = render(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={unboundPlan}
+        availableSessions={[{ ...SAMPLE_SESSIONS[0]!, online: true }]}
+        defaultTarget={{ ...SAMPLE_SESSIONS[0]!, online: true }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.input(screen.getByTestId('work-plan-editor-title'), { target: { value: 'Still Unbound' } });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(patchedCalls).toHaveLength(1);
+    });
+    expect(patchedCalls[0]!.body).toEqual({ title: 'Still Unbound' });
+    view2.unmount();
+
+    // 3. Legacy worker defaultTarget (`deck_aip_w26`) is excluded as query host (0 API requests, stays unbound).
+    apiUrls.length = 0;
+    render(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={unboundPlan}
+        availableSessions={[{ ...SAMPLE_SESSIONS[0]!, online: true }]}
+        defaultTarget={SAMPLE_SESSIONS[1]!}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const trigger3 = screen.getByTestId('work-plan-editor-target');
+    expect(trigger3.classList.contains('has-value')).toBe(false);
+    fireEvent.click(trigger3);
+    await screen.findByTestId('work-plan-editor-picker-modal');
+    expect(apiUrls).toHaveLength(0);
+    expect(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_aip_brain')).toBeTruthy();
+  });
 });
