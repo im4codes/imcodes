@@ -1,9 +1,13 @@
 import type { DeliverableRecord } from '../../../shared/deliverables.js';
 import { isSubSessionName } from '../../../shared/session-scope.js';
 import { rawSubSessionIdFromDisplayName } from '../../../shared/tab-sharing.js';
-import { resolveServerMembershipRole } from '../security/authorization.js';
+import { isUserStatusActive } from '../../../shared/user-status.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import {
+  isEffectiveTeamMembershipPluginActive,
+  resolveEffectiveTeamIds,
+} from '../security/effective-team-membership.js';
 import type { Database } from './client.js';
-import { resolveEffectiveShareCoverage } from './tab-sharing.js';
 
 const MAX_SUB_SESSION_HOPS = 8;
 const BARE_SUB_SESSION_ID_RE = /^[a-z0-9]{8}$/i;
@@ -30,6 +34,17 @@ interface SessionLookupRow {
   role: string | null;
   state: string | null;
   updated_at: number | string;
+}
+
+interface ServerAccessRow {
+  id: string;
+  user_id: string | null;
+  owner_status: string | null;
+  actor_status: string | null;
+}
+
+interface ServerShareIdRow {
+  server_id: string;
 }
 
 interface SessionShareRow {
@@ -91,15 +106,21 @@ function chooseBetterFallback(
 }
 
 /**
- * Resolve which `(serverId, mainSessionName)` tuples the caller is actually allowed
- * to see. Server owners/members and whole-server share holders see all main sessions
- * on that server; sub-session-only share holders MUST NOT receive unauthorized parent
- * main-session names or labels.
+ * Resolve which `(serverId, mainSessionName)` tuples the caller is currently authorized
+ * to access using constant-query batched lookups (zero per-server / per-record N+1):
+ * 1. Enforce `participant_daemon` restrictions (`restrictServerId`, `restrictSessionName`).
+ * 2. One batched query for all candidate servers' ownership + active owner/actor status.
+ *    Disabled owners or actors deny ALL membership and share paths immediately.
+ * 3. One batched query for team/group membership on remaining active non-owned servers.
+ * 4. Apply share policy plugin hook (when active) before accepting server or direct session
+ *    shares, then one batched `server_shares` query + one batched `session_shares` query
+ *    scoped strictly by `(server_id, session_name)` and verified against `existingSessionKeys`.
  */
 async function resolveAuthorizedMainSessionKeys(
   db: Database,
   viewer: DeliverableMainSessionViewer,
   candidatePairs: ReadonlyArray<{ serverId: string; sessionName: string }>,
+  existingSessionKeys: ReadonlySet<string>,
 ): Promise<Set<string>> {
   const allowed = new Set<string>();
   if (candidatePairs.length === 0) return allowed;
@@ -121,27 +142,104 @@ async function resolveAuthorizedMainSessionKeys(
 
   if (filtered.length === 0) return allowed;
 
-  const serverWideAllowed = new Set<string>();
-  const serverWideDenied = new Set<string>();
+  // Query 1 (batched): server existence, owner, owner status, actor status.
+  const serverRows = await db.query<ServerAccessRow>(`
+    SELECT s.id,
+           s.user_id,
+           o.status AS owner_status,
+           (SELECT a.status FROM users a WHERE a.id = $2) AS actor_status
+    FROM servers s
+    LEFT JOIN users o ON o.id = s.user_id
+    WHERE s.id = ANY($1::text[])
+  `, [[...candidateServers], viewer.userId]);
 
-  for (const serverId of candidateServers) {
-    const membership = await resolveServerMembershipRole(db, serverId, viewer.userId);
-    if (membership !== 'none') {
-      serverWideAllowed.add(serverId);
-      continue;
-    }
-    const serverCoverage = await resolveEffectiveShareCoverage(db, {
-      userId: viewer.userId,
-      target: { kind: 'server', serverId },
-      now,
-    });
-    if (serverCoverage) {
-      serverWideAllowed.add(serverId);
+  const serverWideAllowed = new Set<string>();
+  const activeNonOwnedOwners = new Map<string, string>(); // serverId -> ownerUserId
+
+  for (const row of serverRows) {
+    if (!row.id || !row.user_id) continue;
+    if (!isUserStatusActive(row.owner_status) || !isUserStatusActive(row.actor_status)) continue;
+    if (row.user_id === viewer.userId) {
+      serverWideAllowed.add(row.id);
     } else {
-      serverWideDenied.add(serverId);
+      activeNonOwnedOwners.set(row.id, row.user_id);
     }
   }
 
+  // Query 2 (batched): team/group membership on remaining active non-owned servers.
+  const nonOwnedServerIds = [...activeNonOwnedOwners.keys()];
+  if (nonOwnedServerIds.length > 0) {
+    if (isEffectiveTeamMembershipPluginActive()) {
+      const { membershipByTeamId } = await resolveEffectiveTeamIds(db, viewer.userId);
+      if (membershipByTeamId.size > 0) {
+        const groupRows = await db.query<{ server_id: string; team_id: string }>(`
+          SELECT server_id, team_id
+          FROM machine_groups
+          WHERE server_id = ANY($1::text[])
+        `, [nonOwnedServerIds]);
+        for (const row of groupRows) {
+          if (row.server_id && row.team_id && membershipByTeamId.has(row.team_id)) {
+            serverWideAllowed.add(row.server_id);
+          }
+        }
+      }
+    } else {
+      const memberRows = await db.query<{ server_id: string }>(`
+        SELECT DISTINCT mg.server_id
+        FROM machine_groups mg
+        JOIN team_members tm ON tm.team_id = mg.team_id
+        WHERE mg.server_id = ANY($1::text[])
+          AND tm.user_id = $2
+      `, [nonOwnedServerIds, viewer.userId]);
+      for (const row of memberRows) {
+        if (row.server_id) serverWideAllowed.add(row.server_id);
+      }
+    }
+  }
+
+  // Apply enterprise share policy hook (if configured) to remaining non-member active servers.
+  const shareCheckServerIds = nonOwnedServerIds.filter((sid) => !serverWideAllowed.has(sid));
+  let policyAllowedServerIds = shareCheckServerIds;
+  if (shareCheckServerIds.length > 0) {
+    const plugin = getLoadedEnterpriseServerPlugin();
+    if (plugin?.authorizeServerShareInTx) {
+      const permitted: string[] = [];
+      for (const serverId of shareCheckServerIds) {
+        const ownerUserId = activeNonOwnedOwners.get(serverId);
+        if (!ownerUserId) continue;
+        const decision = await plugin.authorizeServerShareInTx(db, {
+          kind: 'tab_share',
+          stage: 'redeem',
+          actorUserId: viewer.userId,
+          serverId,
+          serverOwnerUserId: ownerUserId,
+          targetUserId: viewer.userId,
+          shareMode: 'user',
+        });
+        if (decision.allowed) permitted.push(serverId);
+      }
+      policyAllowedServerIds = permitted;
+    }
+  }
+
+  const policyAllowedSet = new Set(policyAllowedServerIds);
+
+  // Query 3 (batched): whole-server share grants on policy-allowed active servers.
+  if (policyAllowedServerIds.length > 0) {
+    const serverShareRows = await db.query<ServerShareIdRow>(`
+      SELECT DISTINCT server_id
+      FROM server_shares
+      WHERE revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > $1)
+        AND target_user_id = $2
+        AND server_id = ANY($3::text[])
+    `, [now, viewer.userId, policyAllowedServerIds]);
+    for (const row of serverShareRows) {
+      if (row.server_id) serverWideAllowed.add(row.server_id);
+    }
+  }
+
+  // Collect direct session_shares candidates (only active, policy-allowed, non-server-wide, existing sessions).
   const sessionCheckServerIds = new Set<string>();
   const sessionCheckNames = new Set<string>();
   const sessionCheckPairs: Array<{ serverId: string; sessionName: string; key: string }> = [];
@@ -149,13 +247,16 @@ async function resolveAuthorizedMainSessionKeys(
   for (const item of filtered) {
     if (serverWideAllowed.has(item.serverId)) {
       allowed.add(item.key);
-    } else if (serverWideDenied.has(item.serverId)) {
-      sessionCheckServerIds.add(item.serverId);
-      sessionCheckNames.add(item.sessionName);
-      sessionCheckPairs.push(item);
+      continue;
     }
+    if (!policyAllowedSet.has(item.serverId)) continue;
+    if (!existingSessionKeys.has(item.key)) continue;
+    sessionCheckServerIds.add(item.serverId);
+    sessionCheckNames.add(item.sessionName);
+    sessionCheckPairs.push(item);
   }
 
+  // Query 4 (batched): direct session_shares strictly matched on (server_id, session_name).
   if (sessionCheckPairs.length > 0) {
     const rows = await db.query<SessionShareRow>(`
       SELECT server_id, session_name
@@ -184,19 +285,8 @@ async function resolveAuthorizedMainSessionKeys(
 
 /**
  * Enrich deliverables with canonical owning main-session attribution (`mainSessionName`,
- * `mainSessionLabel`) using batched, server-scoped SQL queries (zero N+1 queries, no DB migration)
- * and caller-scoped authorization filtering.
- *
- * Resolution order per deliverable (strictly scoped to `record.serverId`):
- * 1. Main session name directly -> look up `sessions(server_id, name)` for label.
- * 2. Sub-session (`deck_sub_<id>` or bare 8-char ID) -> follow `sub_sessions.parent_session`
- *    chain (bounded hops, cycle-safe over normalized IDs) to its owning main session, then look
- *    up `sessions(server_id, name)`.
- * 3. Deleted/unparented sub-session or null `sessionName` -> fall back to `sessions` on the same
- *    `server_id` matching `project_dir` (preferring `role = 'brain'`, active `running`/`idle`,
- *    most recently updated), then matching `project_name`.
- * 4. Authorization filter: strip `mainSessionName` and `mainSessionLabel` for any candidate main
- *    session the caller is not authorized to access (e.g. sub-session-only share grants).
+ * `mainSessionLabel`) using batched, server-scoped SQL queries (constant query count regardless
+ * of deliverable/server count, zero DB migration) and caller-scoped authorization filtering.
  */
 export async function enrichDeliverablesMainSession(
   db: Database,
@@ -314,6 +404,7 @@ export async function enrichDeliverablesMainSession(
   }
 
   const sessionByNameKey = new Map<string, SessionLookupRow>();
+  const existingSessionKeys = new Set<string>();
   if (exactNames.size > 0) {
     const exactRows = await db.query<SessionLookupRow>(`
       SELECT server_id, name, project_name, project_dir, label, role, state, updated_at
@@ -323,7 +414,9 @@ export async function enrichDeliverablesMainSession(
     `, [[...exactServerIds], [...exactNames]]);
     for (const row of exactRows) {
       if (!row.server_id || !row.name) continue;
-      sessionByNameKey.set(serverScopedKey(row.server_id, row.name), row);
+      const key = serverScopedKey(row.server_id, row.name);
+      sessionByNameKey.set(key, row);
+      existingSessionKeys.add(key);
     }
   }
 
@@ -347,6 +440,7 @@ export async function enrichDeliverablesMainSession(
 
     for (const row of fallbackRows) {
       if (!row.server_id || !row.name || isSubSessionName(row.name)) continue;
+      existingSessionKeys.add(serverScopedKey(row.server_id, row.name));
       const normDir = normalizeProjectDir(row.project_dir);
       if (normDir) {
         const dirKey = serverScopedKey(row.server_id, normDir);
@@ -394,7 +488,7 @@ export async function enrichDeliverablesMainSession(
       authPairs.push({ serverId: cand.serverId, sessionName: cand.mainSessionName });
     }
   }
-  const authorizedKeys = await resolveAuthorizedMainSessionKeys(db, viewer, authPairs);
+  const authorizedKeys = await resolveAuthorizedMainSessionKeys(db, viewer, authPairs, existingSessionKeys);
 
   return records.map((rec, i) => {
     const cand = candidates[i];

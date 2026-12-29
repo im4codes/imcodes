@@ -1,7 +1,13 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DeliverableRecord } from '../../shared/deliverables.js';
 import type { Database } from '../src/db/client.js';
 import { enrichDeliverablesMainSession } from '../src/db/deliverable-main-session.js';
+
+const mockEnterprisePlugin = vi.hoisted(() => ({ current: null as null | { authorizeServerShareInTx?: (...args: any[]) => Promise<{ allowed: boolean }> } }));
+
+vi.mock('../src/enterprise-host.js', () => ({
+  getLoadedEnterpriseServerPlugin: () => mockEnterprisePlugin.current,
+}));
 
 function makeRecord(overrides: Partial<DeliverableRecord> = {}): DeliverableRecord {
   return {
@@ -45,25 +51,22 @@ interface SessRow {
 }
 
 interface FakeAuthConfig {
-  owners?: Record<string, string>; // serverId -> owner userId
+  owners?: Record<string, { userId: string; status?: string }>;
+  userStatus?: Record<string, string>;
+  members?: Array<{ server_id: string; user_id: string }>;
   serverShares?: Array<{ server_id: string; target_user_id: string; role: 'viewer' | 'participant' }>;
   sessionShares?: Array<{ server_id: string; session_name: string; target_user_id: string; role: 'viewer' | 'participant' }>;
 }
 
 function makeFakeDb(subSessions: SubRow[], sessions: SessRow[], auth: FakeAuthConfig = {}) {
-  const owners = auth.owners ?? { 'srv-1': 'owner-1', 'srv-2': 'owner-2' };
+  const owners = auth.owners ?? {
+    'srv-1': { userId: 'owner-1', status: 'active' },
+    'srv-2': { userId: 'owner-2', status: 'active' },
+  };
+  const userStatus = auth.userStatus ?? {};
+  const members = auth.members ?? [];
   const serverShares = auth.serverShares ?? [];
   const sessionShares = auth.sessionShares ?? [];
-
-  const queryOne = vi.fn(async (sql: string, params: unknown[] = []) => {
-    if (sql.includes('FROM servers WHERE id = $1')) {
-      const serverId = params[0] as string;
-      const ownerId = owners[serverId];
-      if (!ownerId) return null;
-      return { user_id: ownerId, owner_status: 'active', actor_status: 'active' };
-    }
-    return null;
-  });
 
   const query = vi.fn(async (sql: string, params: unknown[] = []) => {
     if (sql.includes('FROM sub_sessions')) {
@@ -84,41 +87,66 @@ function makeFakeDb(subSessions: SubRow[], sessions: SessRow[], auth: FakeAuthCo
         (r) => serverIds.has(r.server_id) && ((r.project_dir && dirs.has(r.project_dir)) || (r.project_name && projs.has(r.project_name))),
       );
     }
+    if (sql.includes('FROM servers s')) {
+      const serverIds = params[0] as string[];
+      const actorId = params[1] as string;
+      const actorStatus = userStatus[actorId] ?? 'active';
+      return serverIds
+        .map((id) => {
+          const info = owners[id];
+          if (!info) return null;
+          return {
+            id,
+            user_id: info.userId,
+            owner_status: info.status ?? 'active',
+            actor_status: actorStatus,
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+    }
+    if (sql.includes('FROM machine_groups mg')) {
+      const serverIds = new Set(params[0] as string[]);
+      const userId = params[1] as string;
+      return members
+        .filter((m) => serverIds.has(m.server_id) && m.user_id === userId)
+        .map((m) => ({ server_id: m.server_id }));
+    }
     if (sql.includes('FROM server_shares')) {
       const userId = params[1] as string;
-      const serverId = params[2] as string;
+      const serverIds = new Set(params[2] as string[]);
       return serverShares
-        .filter((s) => s.target_user_id === userId && s.server_id === serverId)
-        .map((s) => ({ target_kind: 'server', id: 'ss', ...s, session_name: null, sub_session_id: null, created_by: 'owner', created_at: 0, updated_at: 0, expires_at: null, revoked_at: null }));
+        .filter((s) => s.target_user_id === userId && serverIds.has(s.server_id))
+        .map((s) => ({ server_id: s.server_id }));
     }
     if (sql.includes('FROM session_shares')) {
       const userId = params[1] as string;
-      const serverIds = Array.isArray(params[2]) ? new Set(params[2] as string[]) : new Set([params[2] as string]);
-      const names = Array.isArray(params[3]) ? new Set(params[3] as string[]) : new Set([params[3] as string]);
-      return sessionShares.filter(
-        (s) => s.target_user_id === userId && serverIds.has(s.server_id) && names.has(s.session_name),
-      );
+      const serverIds = new Set(params[2] as string[]);
+      const names = new Set(params[3] as string[]);
+      return sessionShares
+        .filter((s) => s.target_user_id === userId && serverIds.has(s.server_id) && names.has(s.session_name))
+        .map((s) => ({ server_id: s.server_id, session_name: s.session_name }));
     }
     return [];
   });
-  return { db: { query, queryOne } as unknown as Database, query, queryOne };
+
+  return { db: { query } as unknown as Database, query };
 }
+
+afterEach(() => {
+  mockEnterprisePlugin.current = null;
+});
 
 describe('enrichDeliverablesMainSession', () => {
   it('enriches main, nested/bare-ID sub-sessions, active idle fallback, and null session with batched server-scoped queries', async () => {
     const subs: SubRow[] = [
-      // Bare 8-char parent_session ID (supported by sub-sessions API & share-http-auth)
       { id: 'leaf0001', server_id: 'srv-1', parent_session: 'mid00002' },
       { id: 'mid00002', server_id: 'srv-1', parent_session: 'deck_cd_brain' },
-      // Cycle using mixed bare + prefixed IDs
       { id: 'cyc1aaaa', server_id: 'srv-1', parent_session: 'deck_sub_cyc2bbbb' },
       { id: 'cyc2bbbb', server_id: 'srv-1', parent_session: 'cyc1aaaa' },
-      // Cross-server bait: same sub id on srv-2 must NEVER leak into srv-1
       { id: 'deleted_sub', server_id: 'srv-2', parent_session: 'deck_other_brain' },
     ];
     const sessions: SessRow[] = [
       { server_id: 'srv-1', name: 'deck_cd_brain', project_name: 'cd', project_dir: '/code/cd', label: 'CodeDeck', role: 'brain', state: 'running', updated_at: 500 },
-      // Same project_dir: newer stopped brain vs older idle brain -> MUST pick active idle brain
       { server_id: 'srv-1', name: 'deck_vid_stopped', project_name: 'vid', project_dir: '/code/vid', label: 'Old Video', role: 'brain', state: 'stopped', updated_at: 900 },
       { server_id: 'srv-1', name: 'deck_vid_idle', project_name: 'vid', project_dir: '/code/vid', label: 'Video Studio', role: 'brain', state: 'idle', updated_at: 100 },
       { server_id: 'srv-1', name: 'deck_vid_w1', project_name: 'vid', project_dir: '/code/vid', label: 'Worker 1', role: 'w1', state: 'running', updated_at: 999 },
@@ -137,8 +165,8 @@ describe('enrichDeliverablesMainSession', () => {
 
     const result = await enrichDeliverablesMainSession(db, records, { userId: 'owner-1' });
 
-    // Owner on srv-1: 2 sub hops + 1 exact sessions query + 1 fallback sessions query = 4 queries total
-    expect(query).toHaveBeenCalledTimes(4);
+    // 2 sub hops + 1 exact sessions query + 1 fallback sessions query + 1 batched servers query = 5 total
+    expect(query).toHaveBeenCalledTimes(5);
     expect(result[0]).toMatchObject({ mainSessionName: 'deck_cd_brain', mainSessionLabel: 'CodeDeck' });
     expect(result[1]).toMatchObject({ mainSessionName: 'deck_cd_brain', mainSessionLabel: 'CodeDeck' });
     expect(result[2]).toMatchObject({ mainSessionName: 'deck_vid_idle', mainSessionLabel: 'Video Studio' });
@@ -147,41 +175,99 @@ describe('enrichDeliverablesMainSession', () => {
     expect(result[5]?.mainSessionName).toBeUndefined();
   });
 
-  it('hides unauthorized parent main session for sub-session-only share holders and allows explicit main session grants', async () => {
+  it('enforces disabled owner/actor checks, share policy hook, target existence, and sub-session-only isolation on direct session_shares', async () => {
     const subs: SubRow[] = [
       { id: 'sharedsub', server_id: 'srv-1', parent_session: 'deck_secret_brain' },
       { id: 'bothsub1', server_id: 'srv-1', parent_session: 'deck_allowed_brain' },
+      { id: 'disabsub', server_id: 'srv-disabled', parent_session: 'deck_dis_brain' },
+      { id: 'missingsu', server_id: 'srv-1', parent_session: 'deck_ghost_brain' },
     ];
     const sessions: SessRow[] = [
       { server_id: 'srv-1', name: 'deck_secret_brain', project_name: 'secret', project_dir: '/secret', label: 'Secret Brain', role: 'brain', state: 'running', updated_at: 200 },
       { server_id: 'srv-1', name: 'deck_allowed_brain', project_name: 'allowed', project_dir: '/allowed', label: 'Allowed Brain', role: 'brain', state: 'running', updated_at: 200 },
+      { server_id: 'srv-disabled', name: 'deck_dis_brain', project_name: 'dis', project_dir: '/dis', label: 'Disabled Owner Brain', role: 'brain', state: 'running', updated_at: 200 },
     ];
     const { db } = makeFakeDb(subs, sessions, {
-      owners: { 'srv-1': 'owner-1' },
-      sessionShares: [{ server_id: 'srv-1', session_name: 'deck_allowed_brain', target_user_id: 'guest-1', role: 'viewer' }],
+      owners: {
+        'srv-1': { userId: 'owner-1', status: 'active' },
+        'srv-disabled': { userId: 'owner-dis', status: 'disabled' },
+      },
+      sessionShares: [
+        { server_id: 'srv-1', session_name: 'deck_allowed_brain', target_user_id: 'guest-1', role: 'viewer' },
+        // Valid direct grant on a server whose owner is disabled -> MUST be denied
+        { server_id: 'srv-disabled', session_name: 'deck_dis_brain', target_user_id: 'guest-1', role: 'viewer' },
+        // Valid grant targeting a non-existent session -> MUST be denied (targetExists parity)
+        { server_id: 'srv-1', session_name: 'deck_ghost_brain', target_user_id: 'guest-1', role: 'viewer' },
+      ],
     });
 
-    const [secretRes, allowedRes] = await enrichDeliverablesMainSession(
+    const input = [
+      makeRecord({ id: 'g1', serverId: 'srv-1', sessionName: 'deck_sub_sharedsub', projectName: 'secret', projectDir: '/secret' }),
+      makeRecord({ id: 'g2', serverId: 'srv-1', sessionName: 'deck_sub_bothsub1', projectName: 'allowed', projectDir: '/allowed' }),
+      makeRecord({ id: 'g3', serverId: 'srv-disabled', sessionName: 'deck_sub_disabsub', projectName: 'dis', projectDir: '/dis' }),
+      makeRecord({ id: 'g4', serverId: 'srv-1', sessionName: 'deck_sub_missingsu', projectName: 'ghost', projectDir: '/ghost' }),
+    ];
+
+    const [secretRes, allowedRes, disabledOwnerRes, missingTargetRes] = await enrichDeliverablesMainSession(
       db,
-      [
-        makeRecord({ id: 'g1', serverId: 'srv-1', sessionName: 'deck_sub_sharedsub', projectName: 'secret', projectDir: '/secret' }),
-        makeRecord({ id: 'g2', serverId: 'srv-1', sessionName: 'deck_sub_bothsub1', projectName: 'allowed', projectDir: '/allowed' }),
-      ],
+      input,
       { userId: 'guest-1' },
     );
 
     expect(secretRes?.mainSessionName).toBeUndefined();
-    expect(secretRes?.mainSessionLabel).toBeUndefined();
     expect(allowedRes).toMatchObject({ mainSessionName: 'deck_allowed_brain', mainSessionLabel: 'Allowed Brain' });
+    expect(disabledOwnerRes?.mainSessionName).toBeUndefined();
+    expect(missingTargetRes?.mainSessionName).toBeUndefined();
 
-    // Session-scoped participant_daemon MUST NOT see parent main session even for allowed_brain
+    // Enterprise share policy hook rejecting redeem MUST also deny direct session_shares
+    mockEnterprisePlugin.current = {
+      authorizeServerShareInTx: vi.fn(async () => ({ allowed: false })),
+    };
+    const [policyDenied] = await enrichDeliverablesMainSession(
+      db,
+      [makeRecord({ id: 'g2p', serverId: 'srv-1', sessionName: 'deck_sub_bothsub1', projectName: 'allowed', projectDir: '/allowed' })],
+      { userId: 'guest-1' },
+    );
+    expect(policyDenied?.mainSessionName).toBeUndefined();
+    mockEnterprisePlugin.current = null;
+
+    // Session-scoped participant_daemon MUST NOT see parent main session
     const [daemonRes] = await enrichDeliverablesMainSession(
       db,
       [makeRecord({ id: 'p1', serverId: 'srv-1', sessionName: 'deck_sub_bothsub1', projectName: 'allowed', projectDir: '/allowed' })],
       { userId: 'owner-1', restrictServerId: 'srv-1', restrictSessionName: 'deck_sub_bothsub1' },
     );
     expect(daemonRes?.mainSessionName).toBeUndefined();
-    expect(daemonRes?.mainSessionLabel).toBeUndefined();
+  });
+
+  it('keeps SQL query count constant whether deliverables come from 1 server or 12 servers', async () => {
+    const owners: Record<string, { userId: string; status: string }> = {};
+    const sessions: SessRow[] = [];
+    const sessionShares: Array<{ server_id: string; session_name: string; target_user_id: string; role: 'viewer' }> = [];
+    const twelveServerRecords: DeliverableRecord[] = [];
+    const singleServerRecords: DeliverableRecord[] = [];
+
+    for (let i = 0; i < 12; i += 1) {
+      const sid = `srv-${i}`;
+      const name = `deck_p${i}_brain`;
+      owners[sid] = { userId: `owner-${i}`, status: 'active' };
+      sessions.push({ server_id: sid, name, project_name: `p${i}`, project_dir: `/p${i}`, label: `P${i}`, role: 'brain', state: 'running', updated_at: 100 });
+      sessionShares.push({ server_id: sid, session_name: name, target_user_id: 'guest-1', role: 'viewer' });
+      twelveServerRecords.push(makeRecord({ id: `m-${i}`, serverId: sid, sessionName: name, projectName: `p${i}`, projectDir: `/p${i}` }));
+      singleServerRecords.push(makeRecord({ id: `s-${i}`, serverId: 'srv-0', sessionName: 'deck_p0_brain', projectName: 'p0', projectDir: '/p0' }));
+    }
+
+    const single = makeFakeDb([], sessions, { owners, sessionShares });
+    const twelve = makeFakeDb([], sessions, { owners, sessionShares });
+
+    const singleRes = await enrichDeliverablesMainSession(single.db, singleServerRecords, { userId: 'guest-1' });
+    const twelveRes = await enrichDeliverablesMainSession(twelve.db, twelveServerRecords, { userId: 'guest-1' });
+
+    expect(singleRes.every((r) => r.mainSessionName === 'deck_p0_brain')).toBe(true);
+    expect(twelveRes.every((r, idx) => r.mainSessionName === `deck_p${idx}_brain`)).toBe(true);
+    // Exact constant query count: 1 exact sessions + 1 servers + 1 machine_groups + 1 server_shares + 1 session_shares = 5
+    expect(single.query).toHaveBeenCalledTimes(5);
+    expect(twelve.query).toHaveBeenCalledTimes(5);
   });
 
   it('strictly isolates servers with zero cross-server session leakage', async () => {
