@@ -14685,6 +14685,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onR2Phase: setPhase,
           signal: abortController.signal,
         });
+        if (
+          isStrictCaptureUpload && (
+            abortController.signal.aborted
+            || options?.signal?.aborted
+            || !mountedRef.current
+            || attachmentDraftKeyRef.current !== uploadAttachmentDraftKey
+            || getFileRelayUser() !== uploadScope.userId
+          )
+        ) {
+          persistAbortController.abort();
+          void deletePendingUpload(clientUploadId);
+          void releaseSharedFilesForFiles([effectiveFile]);
+          composerUploadClientIds.delete(uploadItem.id);
+          removeComposerUploadItems(uploadKey, [uploadItem.id]);
+          settledUploadIds.push(uploadItem.id);
+          return null;
+        }
         const daemonPath = typeof result.attachment?.daemonPath === 'string'
           ? result.attachment.daemonPath.trim()
           : '';

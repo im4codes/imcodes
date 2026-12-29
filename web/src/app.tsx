@@ -436,6 +436,7 @@ import {
   executePendingCaptureRoute,
   matchesPendingCaptureTarget,
   normalizeCaptureRelayOrigin,
+  resolveMatchingAuthorizedSharedEntry,
 } from './pc-screen-capture-delivery.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
@@ -24082,18 +24083,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ))
         : undefined;
       const matchingSharedEntry = !targetRelay
-        ? sharedEntries.find((entry) => (
-            entry.serverId === pendingSharedUpload.serverId
-            && (
-              pendingSharedUpload.isSub
-                ? (entry.target.kind === 'subsession' && (
-                    `deck_sub_${entry.target.subSessionId}` === pendingSharedUpload.sessionName
-                    || entry.target.subSessionId === pendingSharedUpload.subSessionId
-                  ))
-                : (entry.target.kind === 'main' && entry.target.sessionName === pendingSharedUpload.sessionName)
-            )
-            && (!pendingSharedUpload.accountUserId || entry.accountUserId === pendingSharedUpload.accountUserId)
-          ))
+        ? resolveMatchingAuthorizedSharedEntry(sharedEntries, pendingSharedUpload, auth?.userId ?? null)
         : undefined;
       executePendingCaptureRoute({
         upload: pendingSharedUpload,

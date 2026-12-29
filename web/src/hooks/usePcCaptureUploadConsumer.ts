@@ -99,18 +99,26 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
   activeScopeKeyRef.current = currentScopeKey;
   const optsRef = useRef(opts);
   optsRef.current = opts;
-  const activeCleanupsRef = useRef<Set<() => void>>(new Set());
+  const activeCleanupsRef = useRef<Set<{ scopeKey: string; cleanup: (reason?: string) => void }>>(new Set());
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      for (const cleanup of [...activeCleanupsRef.current]) {
-        cleanup();
+      for (const entry of [...activeCleanupsRef.current]) {
+        entry.cleanup('unmounted');
       }
       activeCleanupsRef.current.clear();
     };
   }, []);
+
+  useEffect(() => {
+    for (const entry of [...activeCleanupsRef.current]) {
+      if (entry.scopeKey !== currentScopeKey) {
+        entry.cleanup('session_changed');
+      }
+    }
+  }, [currentScopeKey]);
 
   useEffect(() => {
     const upload = opts.pendingSharedUpload;
@@ -185,7 +193,9 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
     }
 
     // PC Capture attach mode: wait for all file uploads to commit before acking ok,
-    // propagating request AbortSignal, companion account scope, and progress heartbeats.
+    // propagating scoped AbortSignal, companion account scope, and progress heartbeats.
+    // Abort and settle on unmount, scope change, or parent signal abort so stale
+    // completions cannot write back into the composer draft.
     if (!upload.autoSend) {
       if (sharedText) {
         opts.closeQuickSuggestions();
@@ -197,28 +207,54 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
         return;
       }
       opts.closeQuickSuggestions();
+      const attachAbortController = new AbortController();
+      let attachCleaned = false;
+      const cleanupEntry = {
+        scopeKey: startedScopeKey,
+        cleanup: (reason = 'unmounted') => {
+          if (attachCleaned) return;
+          attachCleaned = true;
+          activeCleanupsRef.current.delete(cleanupEntry);
+          upload.signal?.removeEventListener('abort', onAttachParentAbort);
+          if (!settled) {
+            attachAbortController.abort();
+            reportOnce({ ok: false, error: reason });
+          }
+        },
+      };
+      const onAttachParentAbort = () => {
+        attachAbortController.abort();
+        cleanupEntry.cleanup('delivery_aborted');
+      };
+      upload.signal?.addEventListener('abort', onAttachParentAbort, { once: true });
+      activeCleanupsRef.current.add(cleanupEntry);
+
       void opts.uploadAttachmentFiles(files, {
         requireAll: true,
-        signal: upload.signal,
+        signal: attachAbortController.signal,
         ...(companionAccountUserId ? { accountUserId: companionAccountUserId } : {}),
         onProgress: (loaded, total) => upload.onProgress?.('uploading', loaded, total),
       }).then((allOk) => {
-        if (isAborted()) {
-          reportOnce({ ok: false, error: 'delivery_aborted' });
+        if (isAborted() || attachAbortController.signal.aborted) {
+          cleanupEntry.cleanup('delivery_aborted');
           return;
         }
         if (!mountedRef.current || activeScopeKeyRef.current !== startedScopeKey) {
-          reportOnce({ ok: false, error: 'session_changed' });
+          cleanupEntry.cleanup('session_changed');
           return;
         }
         if (!allOk) {
           reportOnce({ ok: false, error: 'upload_failed' });
+          cleanupEntry.cleanup('upload_failed');
           return;
         }
         optsRef.current.focusComposer();
         reportOnce({ ok: true });
+        cleanupEntry.cleanup('completed');
       }).catch(() => {
-        reportOnce({ ok: false, error: isAborted() ? 'delivery_aborted' : 'upload_failed' });
+        const errCode = isAborted() || attachAbortController.signal.aborted ? 'delivery_aborted' : 'upload_failed';
+        reportOnce({ ok: false, error: errCode });
+        cleanupEntry.cleanup(errCode);
       });
       return;
     }
@@ -238,10 +274,10 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
     let uploadedRecords: PcCaptureAttachmentRecord[] = [];
     let currentCommandId: string | null = null;
 
-    const cleanup = () => {
+    const cleanup = (reason = 'unmounted') => {
       if (cleaned) return;
       cleaned = true;
-      activeCleanupsRef.current.delete(cleanup);
+      activeCleanupsRef.current.delete(cleanupEntry);
       upload.signal?.removeEventListener('abort', onParentAbort);
       if (receiptTimer !== null) {
         clearTimeout(receiptTimer);
@@ -251,9 +287,10 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
       unsubWs = null;
       if (!settled) {
         abortController.abort();
-        reportOnce({ ok: false, error: 'unmounted' });
+        reportOnce({ ok: false, error: reason });
       }
     };
+    const cleanupEntry = { scopeKey: startedScopeKey, cleanup };
 
     const preserveFailedCapture = (records: readonly PcCaptureAttachmentRecord[]) => {
       if (!mountedRef.current || activeScopeKeyRef.current !== startedScopeKey) return;
@@ -290,7 +327,7 @@ export function usePcCaptureUploadConsumer(opts: UsePcCaptureUploadConsumerOptio
       }
     };
     upload.signal?.addEventListener('abort', onParentAbort, { once: true });
-    activeCleanupsRef.current.add(cleanup);
+    activeCleanupsRef.current.add(cleanupEntry);
 
     const runIsolatedSend = async () => {
       if (files.length > 0) {

@@ -230,4 +230,84 @@ describe('usePcCaptureUploadConsumer', () => {
     expect(wsMock.sent).toHaveLength(0);
     expect(onDeliveryResult).toHaveBeenCalledWith({ ok: false, error: 'delivery_aborted' });
   });
+
+  it('attach mode aborts and settles once on unmount and scope change without focusing late', async () => {
+    let capturedSignal!: AbortSignal;
+    let resolveUpload!: (ok: boolean) => void;
+    const focusComposer = vi.fn();
+    const onDeliveryResult = vi.fn();
+    const uploadAttachmentFiles = vi.fn((_files: readonly File[], options?: { signal?: AbortSignal }) => {
+      capturedSignal = options!.signal!;
+      return new Promise<boolean>((resolve) => { resolveUpload = resolve; });
+    });
+    const upload: PendingSharedSessionUpload = {
+      id: 'pc-capture:att-unmount',
+      requestId: 'att-unmount',
+      serverId: 'srv-1',
+      sessionName: 'deck_app_brain',
+      files: [new File(['png'], 'shot.png', { type: 'image/png' })],
+      autoSend: false,
+      onDeliveryResult,
+    };
+
+    const view = render(<ConsumerHarness opts={makeOpts({
+      pendingSharedUpload: upload,
+      uploadAttachmentFiles,
+      focusComposer,
+    })} />);
+
+    expect(capturedSignal.aborted).toBe(false);
+    view.unmount();
+    expect(capturedSignal.aborted).toBe(true);
+    expect(onDeliveryResult).toHaveBeenCalledTimes(1);
+    expect(onDeliveryResult).toHaveBeenCalledWith({ ok: false, error: 'unmounted' });
+
+    await act(async () => {
+      resolveUpload(true);
+      await Promise.resolve();
+    });
+    expect(onDeliveryResult).toHaveBeenCalledTimes(1);
+    expect(focusComposer).not.toHaveBeenCalled();
+
+    // Scope change while still mounted also aborts attach upload cleanly.
+    let scopeSignal!: AbortSignal;
+    let resolveScopeUpload!: (ok: boolean) => void;
+    const onScopeResult = vi.fn();
+    const upload2: PendingSharedSessionUpload = {
+      id: 'pc-capture:att-scope',
+      requestId: 'att-scope',
+      serverId: 'srv-1',
+      sessionName: 'deck_app_brain',
+      files: [new File(['png'], 'shot2.png', { type: 'image/png' })],
+      autoSend: false,
+      onDeliveryResult: onScopeResult,
+    };
+    const uploadAttachmentFiles2 = vi.fn((_files: readonly File[], options?: { signal?: AbortSignal }) => {
+      scopeSignal = options!.signal!;
+      return new Promise<boolean>((resolve) => { resolveScopeUpload = resolve; });
+    });
+    const view2 = render(<ConsumerHarness opts={makeOpts({
+      pendingSharedUpload: upload2,
+      uploadAttachmentFiles: uploadAttachmentFiles2,
+      composerUploadKey: 'srv-1:deck_app_brain',
+      focusComposer,
+    })} />);
+    expect(scopeSignal.aborted).toBe(false);
+    view2.rerender(<ConsumerHarness opts={makeOpts({
+      pendingSharedUpload: null,
+      uploadAttachmentFiles: uploadAttachmentFiles2,
+      composerUploadKey: 'srv-1:deck_other_brain',
+      focusComposer,
+    })} />);
+    expect(scopeSignal.aborted).toBe(true);
+    expect(onScopeResult).toHaveBeenCalledTimes(1);
+    expect(onScopeResult).toHaveBeenCalledWith({ ok: false, error: 'session_changed' });
+
+    await act(async () => {
+      resolveScopeUpload(true);
+      await Promise.resolve();
+    });
+    expect(onScopeResult).toHaveBeenCalledTimes(1);
+    expect(focusComposer).not.toHaveBeenCalled();
+  });
 });

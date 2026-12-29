@@ -76,7 +76,7 @@ import {
   setupKeyboardShortcutsBeforeEach,
 } from './helpers/app-shell-harness.js';
 
-const { apiFetchMock, useSubSessionsState } = appShellMocks;
+const { apiFetchMock, discoverSharedEntriesMock, openSharedEntryMock, openSharedEntryOptionsMock, useSubSessionsState } = appShellMocks;
 
 describe('App shell PC screen capture cross-server sub-session routing & ack', () => {
   let deliverListener: ((req: PcCaptureDeliveryRequest) => void) | null = null;
@@ -263,6 +263,209 @@ describe('App shell PC screen capture cross-server sub-session routing & ack', (
         requestId: 'req-app-shell-sub',
         ok: true,
       }));
+    });
+  });
+
+  it('routes unvisited primary (missing accountUserId) and companion shared entries via openSharedEntry, rejecting mismatched account and viewer shares', async () => {
+    const primaryShare = {
+      id: 'share-primary-1',
+      serverId: 'srv-shared-primary',
+      serverName: 'Primary Shared',
+      role: 'participant' as const,
+      status: 'active' as const,
+      target: { kind: 'main' as const, sessionName: 'deck_shared_main' },
+      targetLabel: 'Shared Main',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      statusObservedAt: Date.now(),
+      // Intentionally omit accountUserId to match real web/src/api.ts:2949 primary share records.
+    };
+    const companionShare = {
+      id: 'share-companion-2',
+      serverId: 'srv-shared-companion',
+      serverName: 'Companion Shared',
+      accountUserId: 'user-companion-2',
+      role: 'participant' as const,
+      status: 'active' as const,
+      target: { kind: 'subsession' as const, subSessionId: 'sub-comp-1' },
+      targetLabel: 'Companion Sub',
+      parentSessionName: 'deck_comp_main',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      statusObservedAt: Date.now(),
+    };
+    const viewerShare = {
+      id: 'share-viewer-3',
+      serverId: 'srv-shared-viewer',
+      serverName: 'Viewer Only',
+      role: 'viewer' as const,
+      status: 'active' as const,
+      target: { kind: 'main' as const, sessionName: 'deck_viewer_main' },
+      targetLabel: 'Viewer Main',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      statusObservedAt: Date.now(),
+    };
+
+    discoverSharedEntriesMock.mockResolvedValue([primaryShare, companionShare, viewerShare]);
+    openSharedEntryMock.mockImplementation(async (target: { kind: string; sessionName?: string; subSessionId?: string }) => {
+      const isCompanion = target.kind === 'subsession' && target.subSessionId === 'sub-comp-1';
+      const serverId = isCompanion ? 'srv-shared-companion' : 'srv-shared-primary';
+      const shareId = isCompanion ? 'share-companion-2' : 'share-primary-1';
+      return {
+        server: { id: serverId, name: serverId, status: 'online', lastHeartbeatAt: Date.now() },
+        target: {
+          ...target,
+          serverId,
+        },
+        coverage: {
+          effectiveRole: 'participant',
+          historyCutoffAt: 0,
+          nextCoverageRecheckAt: null,
+          coveringShareIds: [shareId],
+          primaryShareId: shareId,
+          authorizedAt: Date.now(),
+        },
+        sessions: [{ sessionName: target.sessionName ?? 'deck_comp_main', title: 'Shared Session', state: 'idle', agentType: 'claude-code-sdk' }],
+        subSessions: target.kind === 'subsession' && target.subSessionId
+          ? [{
+              subSessionId: target.subSessionId,
+              sessionName: `deck_sub_${target.subSessionId}`,
+              type: 'claude-code-sdk',
+              title: 'Companion Sub',
+              parentSessionName: 'deck_comp_main',
+              state: 'idle',
+            }]
+          : [],
+      };
+    });
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await screen.findByTestId('session-pane-deck_alpha_brain');
+    await waitFor(() => {
+      expect(deliverListener).not.toBeNull();
+      expect(syncTargetSessions).toHaveBeenCalled();
+    });
+
+    // Wait for sharedEntries discovery to populate synced catalog.
+    await waitFor(() => {
+      const latest = syncTargetSessions.mock.calls.at(-1)?.[0] as PcCaptureTargetSession[] | undefined;
+      expect(latest?.some((t) => t.serverId === 'srv-shared-primary' && t.accountUserId === 'user-1')).toBe(true);
+      expect(latest?.some((t) => t.serverId === 'srv-shared-companion' && t.accountUserId === 'user-companion-2')).toBe(true);
+    });
+    const synced = syncTargetSessions.mock.calls.at(-1)![0] as PcCaptureTargetSession[];
+    expect(synced.some((t) => t.serverId === 'srv-shared-viewer')).toBe(false);
+
+    // 1. Viewer share delivery is rejected without opening.
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-share-viewer',
+        kind: 'text',
+        mode: 'send_now',
+        target: {
+          serverId: 'srv-shared-viewer',
+          sessionName: 'deck_viewer_main',
+          label: 'Viewer Main',
+          accountUserId: 'user-1',
+        },
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Must fail',
+      });
+    });
+    await waitFor(() => {
+      expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({
+        requestId: 'req-share-viewer',
+        ok: false,
+      }));
+    });
+    expect(openSharedEntryMock).not.toHaveBeenCalled();
+
+    // 2. Wrong accountUserId targeting companion share is rejected with account_mismatch.
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-share-wrong-acct',
+        kind: 'text',
+        mode: 'send_now',
+        target: {
+          serverId: 'srv-shared-companion',
+          sessionName: 'deck_sub_sub-comp-1',
+          label: 'Companion Sub',
+          isSub: true,
+          parentSessionName: 'deck_comp_main',
+          accountUserId: 'user-wrong',
+        },
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Must fail',
+      });
+    });
+    await waitFor(() => {
+      expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({
+        requestId: 'req-share-wrong-acct',
+        ok: false,
+        error: 'target_server_not_found',
+      }));
+    });
+    expect(openSharedEntryMock).not.toHaveBeenCalled();
+
+    // 3. Unvisited primary-account share (missing raw accountUserId) opens via openSharedEntryMock.
+    const primaryTarget = synced.find((t) => t.serverId === 'srv-shared-primary')!;
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-share-primary-ok',
+        kind: 'text',
+        mode: 'send_now',
+        target: primaryTarget,
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Primary share OCR',
+      });
+    });
+    await waitFor(() => {
+      expect(openSharedEntryMock).toHaveBeenCalledWith({
+        kind: 'main',
+        sessionName: 'deck_shared_main',
+      });
+    });
+
+    // Clear first queued upload by consuming the primary share window, then verify companion share opens too.
+    await waitFor(() => {
+      expect(screen.getByTestId('session-pane-consume-capture-deck_shared_main')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('session-pane-consume-capture-deck_shared_main'));
+    await waitFor(() => {
+      expect(ackDelivery).toHaveBeenCalledWith(expect.objectContaining({
+        requestId: 'req-share-primary-ok',
+        ok: true,
+      }));
+    });
+
+    openSharedEntryMock.mockClear();
+    openSharedEntryOptionsMock.mockClear();
+    const companionTarget = synced.find((t) => t.serverId === 'srv-shared-companion')!;
+    await act(async () => {
+      deliverListener!({
+        requestId: 'req-share-companion-ok',
+        kind: 'text',
+        mode: 'send_now',
+        target: companionTarget,
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'Companion share OCR',
+      });
+    });
+    await waitFor(() => {
+      expect(openSharedEntryMock).toHaveBeenCalledWith({
+        kind: 'subsession',
+        subSessionId: 'sub-comp-1',
+      });
+      expect(openSharedEntryOptionsMock).toHaveBeenCalledWith(
+        { kind: 'subsession', subSessionId: 'sub-comp-1' },
+        expect.objectContaining({ accountUserId: 'user-companion-2' }),
+      );
     });
   });
 });

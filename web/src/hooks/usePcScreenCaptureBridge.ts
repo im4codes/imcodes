@@ -10,7 +10,9 @@ import {
   computeActiveCaptureIdentity,
   computeCaptureTargetsFingerprint,
   createPcCaptureDeliveryCoordinator,
+  isWritableCaptureSharedEntry,
   resolvePrimaryServerAccountUserId,
+  resolveSharedEntryEffectiveAccountUserId,
   type CaptureAggregateTabLike,
   type CaptureDirectoryEntryLike,
   type CaptureServerLike,
@@ -165,8 +167,9 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
     const directoryEntries: CaptureDirectoryEntryLike[] = [...cachedDirEntriesRef.current];
     if (Array.isArray(latest.sharedEntries)) {
       for (const entry of latest.sharedEntries) {
-        if (!entry || entry.status !== 'active' || entry.role !== 'participant') continue;
-        if (entry.target.kind === 'main') {
+        if (!isWritableCaptureSharedEntry(entry)) continue;
+        const entryAccount = resolveSharedEntryEffectiveAccountUserId(entry, latest.authUserId);
+        if (entry.target.kind === 'main' && entry.target.sessionName) {
           directoryEntries.push({
             serverId: entry.serverId,
             serverName: entry.serverName || entry.serverId,
@@ -175,9 +178,9 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
             state: entry.sessionState ?? 'unknown',
             isSub: false,
             relayOrigin: null,
-            accountUserId: entry.accountUserId ?? latest.authUserId ?? null,
+            accountUserId: entryAccount,
           });
-        } else if (entry.target.kind === 'subsession') {
+        } else if (entry.target.kind === 'subsession' && entry.target.subSessionId) {
           directoryEntries.push({
             serverId: entry.serverId,
             serverName: entry.serverName || entry.serverId,
@@ -187,7 +190,7 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
             isSub: true,
             parentSessionName: entry.parentSessionName ?? null,
             relayOrigin: null,
-            accountUserId: entry.accountUserId ?? latest.authUserId ?? null,
+            accountUserId: entryAccount,
           });
         }
       }
@@ -510,6 +513,7 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
           authUserId: latest.authUserId,
           relayOrigin: latest.relayOrigin,
           servers: latest.servers,
+          sharedEntries: latest.sharedEntries,
           knownTargets: lastTargetsRef.current,
         };
       },

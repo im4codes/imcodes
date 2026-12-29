@@ -88,6 +88,22 @@ export interface BuildCaptureTargetsInput {
   directoryEntries?: readonly CaptureDirectoryEntryLike[];
 }
 
+export interface CaptureSharedEntryLike {
+  status?: string | null;
+  role?: string | null;
+  serverId: string;
+  serverName?: string | null;
+  accountUserId?: string | null;
+  sessionState?: string | null;
+  parentSessionName?: string | null;
+  targetLabel?: string | null;
+  target: {
+    kind: string;
+    sessionName?: string;
+    subSessionId?: string;
+  };
+}
+
 export interface CaptureDeliveryScope {
   authenticated: boolean;
   selectedServerId: string | null;
@@ -97,8 +113,68 @@ export interface CaptureDeliveryScope {
   authUserId: string | null;
   relayOrigin: string | null;
   servers: readonly CaptureServerLike[];
+  /** Authorized shared entries (primary + companion accounts) allowed for delivery. */
+  sharedEntries?: readonly CaptureSharedEntryLike[];
   /** Known external-relay origins from active/aggregate tabs allowed for delivery. */
   knownTargets?: readonly PcCaptureTargetSession[];
+}
+
+export function isWritableCaptureSharedEntry<T extends CaptureSharedEntryLike>(
+  entry: T | null | undefined,
+): entry is T {
+  if (!entry || entry.status !== 'active' || entry.role !== 'participant') return false;
+  return entry.target?.kind === 'main' || entry.target?.kind === 'subsession';
+}
+
+export function resolveSharedEntryEffectiveAccountUserId(
+  entry: Pick<CaptureSharedEntryLike, 'accountUserId'>,
+  authUserId: string | null | undefined,
+): string | null {
+  return normalizeCaptureOptionalString(entry.accountUserId)
+    ?? normalizeCaptureOptionalString(authUserId);
+}
+
+/**
+ * Single authoritative lookup for active, writable shared capture targets.
+ * Primary `/api/shares` entries omit `accountUserId` and inherit `authUserId`;
+ * companion-account entries carry their explicit `accountUserId`.
+ */
+export function resolveMatchingAuthorizedSharedEntry<T extends CaptureSharedEntryLike>(
+  sharedEntries: readonly T[] | null | undefined,
+  target: {
+    serverId: string | null | undefined;
+    sessionName: string | null | undefined;
+    isSub?: boolean;
+    subSessionId?: string | null;
+    accountUserId?: string | null;
+  },
+  authUserId: string | null | undefined,
+): T | undefined {
+  if (!Array.isArray(sharedEntries)) return undefined;
+  const targetServerId = normalizeCaptureOptionalString(target.serverId);
+  const targetSessionName = normalizeCaptureOptionalString(target.sessionName);
+  if (!targetServerId || !targetSessionName) return undefined;
+  const isSub = target.isSub === true || isSubSessionName(targetSessionName);
+  const targetSubId = normalizeCaptureOptionalString(target.subSessionId);
+  const hasAccountFilter = target.accountUserId !== undefined;
+  const expectedAccount = hasAccountFilter
+    ? normalizeCaptureOptionalString(target.accountUserId)
+    : null;
+  for (const entry of sharedEntries) {
+    if (!isWritableCaptureSharedEntry(entry)) continue;
+    if (entry.serverId !== targetServerId) continue;
+    const sessionMatches = isSub
+      ? (entry.target.kind === 'subsession' && (
+          `deck_sub_${entry.target.subSessionId}` === targetSessionName
+          || Boolean(targetSubId && entry.target.subSessionId === targetSubId)
+        ))
+      : (entry.target.kind === 'main' && entry.target.sessionName === targetSessionName);
+    if (!sessionMatches) continue;
+    const entryAccount = resolveSharedEntryEffectiveAccountUserId(entry, authUserId);
+    if (hasAccountFilter && entryAccount !== expectedAccount) continue;
+    return entry;
+  }
+  return undefined;
 }
 
 export function normalizeCaptureOptionalString(value: string | null | undefined): string | null {
@@ -408,10 +484,27 @@ export function validateCaptureDeliveryScope(
     return { ok: false, error: 'account_mismatch' };
   }
 
+  const matchedSharedEntry = resolveMatchingAuthorizedSharedEntry(
+    scope.sharedEntries,
+    {
+      serverId: targetServerId,
+      sessionName: targetSessionName,
+      isSub: req.target.isSub,
+      accountUserId: targetAccount,
+    },
+    scope.authUserId,
+  );
+  if (matchedSharedEntry) {
+    return { ok: true };
+  }
+
   const matchedServer = scope.servers.find((srv) => srv.id === targetServerId);
   const isCurrentServer = targetServerId === scope.selectedServerId && !currentRelay;
   if (!isCurrentServer && !matchedServer && !matchedKnown) {
     return { ok: false, error: 'target_server_not_found' };
+  }
+  if (!isCurrentServer && !matchedServer) {
+    return { ok: false, error: 'account_mismatch' };
   }
 
   const expectedAccount = isCurrentServer
@@ -503,7 +596,9 @@ export function resolvePendingSharedUploadRoute(params: {
         upload.serverId === params.selectedServerId ? params.selectedAccountUserId : null,
       );
 
-  if (upload.accountUserId !== undefined && uploadAcct !== expectedAcct) {
+  // Active writable shared entries carry their own authorized account scope (companion
+  // account or primary authUserId when raw /api/shares omits accountUserId).
+  if (!uploadRelay && upload.accountUserId !== undefined && !params.hasMatchingSharedEntry && uploadAcct !== expectedAcct) {
     return { action: 'abort_scope' };
   }
 
@@ -519,6 +614,12 @@ export function resolvePendingSharedUploadRoute(params: {
     || currentRelay !== null
     || params.aggregateViewActive
     || params.showTaskMode
+    || (
+      upload.accountUserId !== undefined
+      && normalizeCaptureOptionalString(
+        upload.serverId === params.selectedServerId ? (params.selectedAccountUserId ?? params.authUserId) : null,
+      ) !== uploadAcct
+    )
   ) {
     if (params.hasMatchingSharedEntry) {
       return {
