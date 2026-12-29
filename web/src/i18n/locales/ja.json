@@ -3902,13 +3902,6 @@
       "role_non_developer_cta": "選択してガイド開始 →",
       "settings_note": "モードや監査設定の変更、ガイドの再再生はいつでも「設定」から行えます。"
     },
-    "team_discussion_guide": {
-      "title": "ここが Team ディスカッションです",
-      "body_1": "ディスカッションはコードだけでなく、複雑な文書、提案、OpenSpec 監査、コードレビュー、アーキテクチャ判断にも有効です。",
-      "body_2": "異なるモデルが互いに補完し、反論することで、単一モデルより質が高く、より厳密な結果を出しやすくなります。",
-      "body_3": "まず議論したい内容を入力し、ディスカッションモードを選んで開始します。難しい問題はラウンドを増やして結論を強化できます。",
-      "dismiss": "了解"
-    },
     "step_counter": "ステップ {{current}} / {{total}}",
     "prev": "戻る",
     "next": "次へ",
@@ -7185,7 +7178,14 @@
       "completing": "サインインを確認中...",
       "succeeded": "{{provider}} にサインインしました。",
       "failed": "{{provider}} のサインインに失敗しました。",
-      "cancelled": "{{provider}} のサインインがキャンセルされました。"
+      "cancelled": "{{provider}} のサインインがキャンセルされました。",
+      "select_account_type": "続行するには {{provider}} のアカウント種別を選択してください。"
+    },
+    "account_type": {
+      "personal_label": "個人版",
+      "personal_hint": "trae.cn 個人アカウントでログイン",
+      "enterprise_label": "企業版",
+      "enterprise_hint": "企業 SSO でログイン"
     }
   },
   "initial_setup": {
@@ -7604,6 +7604,14 @@
     "targetLabel": "対象",
     "fieldProject": "プロジェクト",
     "fieldProjectPlaceholder": "任意のプロジェクト名",
+    "pickAgentTitle": "エージェントを選択",
+    "pickAgentSection": "利用可能なエージェント",
+    "pickAgentClear": "解除",
+    "selectedBadge": "選択中",
+    "targetStatusUnknown": "状態不明",
+    "fieldProjectFollowPlaceholder": "会話のプロジェクトに連動: {{project}}（編集可）",
+    "fieldProjectFollowingHint": "選択中の会話プロジェクトに連動: {{project}}",
+    "fieldProjectResetFollow": "{{project}} に戻す",
     "fieldSteps": "ステップ",
     "fieldTags": "タグ",
     "fieldTagsPlaceholder": "カンマ区切りでタグを入力",
@@ -7668,6 +7676,9 @@
     "title": "ワンクリックですぐ体験",
     "disconnected_hint": "サーバーに接続すると体験アクションを実行できます。",
     "skip": "スキップ",
+    "next": "次へ",
+    "back": "戻る",
+    "step_indicator": "ステップ {{current}} / {{total}}",
     "submit": "保存して開始",
     "identity_guided_button": "✨ チャットでAIに設定してもらう",
     "cards": {
@@ -7676,12 +7687,13 @@
       }
     },
     "series": {
-      "prompt_intro": "このセッションの初期設定の希望は次の通りです：",
-      "prompt_identity_rule": "同じ質問を繰り返さないでください。IM.codes 標準の結論ファースト・自動分担・独立レビュー・不可逆/高リスクのみ確認の習慣は維持し、上書きしないでください。すぐに session_identity_set（append: true）を呼び出し、1・2 の簡潔なルールを user または project アイデンティティに保存してください（project にはプロジェクト共通ルールのみ入れ、メインセッション専用の役割は入れないでください）。保存後、1 文で短く確認してください。",
-      "prompt_demo_heading": "任意のクイック体験：",
+      "prompt_intro": "IM.codes を使う際の私の個人設定は次の通りです：",
+      "prompt_identity_rule": "上の質問 1・2 の役割とコミュニケーションの好みを、session_identity_set（identityScope: \"user\", append: true）で私の user アイデンティティに簡潔に保存してください。既存のルールは維持し、同じ質問は繰り返さないでください。",
+      "prompt_demo_heading": "次のステップ：",
+      "prompt_features_followup": "上の初期設定（アイデンティティ保存と質問 3 の完了またはスキップ。質問 3 に対話質問がある場合はその完了後）が終わったら、まず公式内蔵マニュアルの総索引を確認してください：`imcodes guide list --lang ja` を実行する（または内蔵スキル `imcodes-guide` の総索引を読む。記憶で機能を作らず、必ずドキュメント総索引に従うこと）。その総索引をもとに、質問 1・2 で選んだ用途と会話スタイルに合わせて IM.codes の基本機能を簡潔に一覧で示してください。その後、最初に知りたい・試したい項目を尋ねてください（利用可能なら総索引から選択肢を引いた複数選択 `ask_question`、不可なら簡潔な通常テキストで質問）。選択されたら `imcodes guide <章> --lang ja` で該当章を読み、正確に案内してください。",
       "role": {
         "header": "1 · 主な用途",
-        "question": "このセッションを主に何に使いますか？",
+        "question": "普段、IM.codes を主に何に使いますか？",
         "options": {
           "dev": {
             "label": "プログラミング開発",
@@ -7698,42 +7710,6 @@
           "all": {
             "label": "総合利用",
             "desc": "開発・運用・文書を幅広く活用。"
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · クイック体験（任意）",
-        "question": "保存後に 1 つすぐ試しますか？",
-        "options": {
-          "browser_bing": {
-            "label": "ブラウザで Bing をすぐ開く",
-            "desc": "OS の既定ブラウザで https://www.bing.com を即開きます。",
-            "action_prompt": "長い説明や遅いスキャンをせず、OS ネイティブコマンド（macOS open / Windows start / Linux xdg-open。ヘッドレスブラウザ禁止）で https://www.bing.com を即座に開き、1 秒以内で簡潔に確認してください。"
-          },
-          "desktop_file": {
-            "label": "デスクトップに体験ファイル作成",
-            "desc": "短い「IM.codes 欢迎体验.md」を作りクリック可能なリンクを返します。",
-            "action_prompt": "デスクトップに短い「IM.codes 欢迎体验.md」をすぐ作成し、クリック可能な完全絶対パスを返してください。1 秒以内で簡潔に確認してください。"
-          },
-          "task_pair_dev": {
-            "label": "自動分担＋レビューをデモ（タスクペア）",
-            "desc": "安全な読み取り専用ペアでプロジェクト構造を整理・確認します。",
-            "action_prompt": "低リスクの読み取り専用タスクペアで自動分担とレビューを実演してください。トップレベル構造を整理し、実行役が簡潔にまとめ、監査役が正確性を確認して短く要約してください。"
-          },
-          "task_pair_non_dev": {
-            "label": "自動分担＋要約をデモ",
-            "desc": "日常整理を 2 つの並列サブタスクに分けて結果を統合します。",
-            "action_prompt": "日常の整理タスクを 2 つの並列サブタスクに分け（破壊的変更なし）、両方の結果を並べて短く結論づけてください。"
-          },
-          "automation": {
-            "label": "定期タスク＋Deliverables を体験",
-            "desc": "定期実行と Deliverables 保存の組み合わせを試します。",
-            "action_prompt": "ask_question で自動化したい定型作業を 1 問だけ聞き、選択後に「定期タスク＋自動実行＋Deliverables 保存」の組み合わせを実演してください。"
-          },
-          "identity_only": {
-            "label": "デモ不要、アイデンティティのみ保存",
-            "desc": "1・2 のルールのみ保存し、次の指示を待ちます。",
-            "action_prompt": "デモ操作や追加ファイル・タスクの作成はしないでください。保存完了を短く確認し、次の依頼を待ってください。"
           }
         }
       },
@@ -7754,8 +7730,45 @@
             "desc": "入力言語にかかわらず英語で回答します。"
           }
         }
+      },
+      "demo": {
+        "header": "3 · クイック体験（任意）",
+        "question": "保存後に 1 つすぐ試しますか？",
+        "options": {
+          "browser_bing": {
+            "label": "ブラウザで Bing をすぐ開く",
+            "desc": "OS の既定ブラウザで https://www.bing.com を即開きます。",
+            "action_prompt": "ヘッドレスブラウザではなく OS の既定ブラウザコマンド（macOS open / Windows start / Linux xdg-open）で https://www.bing.com を開き、簡潔に確認してください。"
+          },
+          "desktop_file": {
+            "label": "デスクトップに体験ファイル作成",
+            "desc": "短い「IM.codes 欢迎体验.md」を作りクリック可能なリンクを返します。",
+            "action_prompt": "デスクトップに短い「IM.codes 欢迎体验.md」を作成し、クリック可能な完全絶対パスのリンクを返してください。"
+          },
+          "task_pair_dev": {
+            "label": "自動分担＋レビューをデモ（タスクペア）",
+            "desc": "安全な読み取り専用ペアでプロジェクト構造を整理・確認します。",
+            "action_prompt": "低リスクの読み取り専用タスクペアで自動分担とレビューを実演してください。トップレベル構造を整理し、実行役が簡潔にまとめ、監査役が正確性を確認して短く要約してください。"
+          },
+          "task_pair_non_dev": {
+            "label": "自動分担＋要約をデモ",
+            "desc": "日常整理を 2 つの並列サブタスクに分けて結果を統合します。",
+            "action_prompt": "日常の整理タスクを 2 つの並列サブタスクに分け（破壊的変更なし）、両方の結果を並べて短く結論づけてください。"
+          },
+          "automation": {
+            "label": "定期タスク＋Deliverables を体験",
+            "desc": "定期実行と Deliverables 保存の組み合わせを試します。",
+            "action_prompt": "ask_question で自動化したい定型作業を 1 問だけ聞き、選択後に「定期タスク＋自動実行＋Deliverables 保存」の組み合わせを実演してください。"
+          },
+          "identity_only": {
+            "label": "デモ不要、アイデンティティのみ保存",
+            "desc": "1・2 のルールのみ保存し、次の指示を待ちます。",
+            "action_prompt": "デモは不要です。user アイデンティティを保存したら簡潔に確認してください。"
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "開発者モードを有効にできませんでした（{{error}}）。もう一度お試しください。"
   },
   "local_automation": {
     "helper_unavailable_title": "ローカル自動化エンジンを利用できません",
@@ -7913,5 +7926,58 @@
       "resetting": "Bluetooth リセット中",
       "unknown": "Bluetooth 不明"
     }
+  },
+  "screen_capture": {
+    "title": "スクリーンショット・録画",
+    "desc": "グローバルショートカットで範囲撮影・注釈・録画・ローカルOCRを行い、任意のAIセッションへ送信します。",
+    "enabled": "有効",
+    "permission_denied": "範囲をキャプチャするには画面収録の権限が必要です。",
+    "open_permission_settings": "設定を開く",
+    "shortcut_screenshot": "範囲スクリーンショット",
+    "shortcut_record": "範囲録画",
+    "shortcut_unset": "未設定",
+    "record_shortcut": "記録",
+    "cancel_record": "キャンセル",
+    "recording_prompt": "キーを押してください…（Escで取消）",
+    "reset": "リセット",
+    "action_screenshot": "今すぐ範囲撮影",
+    "action_record": "今すぐ範囲録画",
+    "action_stop_recording": "録画を停止",
+    "ocr_translate_title": "ローカルOCR・オンデバイス翻訳",
+    "cap_checking": "確認中…",
+    "cap_apple_translation": "Apple 翻訳の準備完了",
+    "cap_apple_foundation": "Apple オンデバイスモデルの準備完了",
+    "cap_local_llm": "ローカルループバック LLM の準備完了",
+    "cap_ocr_only": "この端末は OCR のみ対応",
+    "cap_unavailable": "OCR・翻訳は利用不可",
+    "target_lang": "翻訳先言語",
+    "lang_zh_hans": "簡体字中国語",
+    "lang_zh_hant": "繁体字中国語",
+    "lang_en": "English",
+    "lang_es": "Español",
+    "lang_ru": "Русский",
+    "lang_ja": "日本語",
+    "lang_ko": "한국어",
+    "local_llm_title": "任意のローカル LLM（ループバック限定）",
+    "local_llm_hint": "ループバックアドレス（127.0.0.1 / localhost / [::1]）のみ許可されます。",
+    "local_llm_endpoint": "ローカル LLM URL",
+    "local_llm_model": "モデル名",
+    "save": "保存",
+    "saved": "保存しました。",
+    "err_duplicate_shortcut": "撮影と録画のショートカットは同じにできません。",
+    "err_shortcut_conflict": "他のアプリまたはシステムのショートカットと競合しています。",
+    "err_shortcut_register_failed": "グローバルショートカットの登録に失敗しました。",
+    "err_non_loopback_url": "ループバック URL（127.0.0.1 / localhost / [::1]）のみ指定できます。",
+    "err_invalid_shortcut": "無効なショートカットです。",
+    "err_invalid_model": "無効なモデル名です。",
+    "err_invalid_target_lang": "無効な翻訳先言語です。",
+    "err_invalid_config": "スクリーンショット・録画の設定が無効です。",
+    "err_overlay_unavailable": "キャプチャ用オーバーレイは現在利用できません。",
+    "err_recording_already_active": "すでに画面録画が実行中です。",
+    "err_recording_not_active": "停止できる画面録画がありません。",
+    "err_screenshot_failed": "スクリーンショットの撮影に失敗しました。",
+    "err_recording_failed": "画面領域の録画に失敗しました。",
+    "err_save_failed": "設定の保存に失敗しました。",
+    "err_action_failed": "キャプチャの開始に失敗しました。"
   }
 }

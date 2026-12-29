@@ -160,12 +160,16 @@ interface MuseSessionState {
   env?: Record<string, string>;
   model?: string;
   autoApprovePermissions: boolean;
+  sessionConfig?: SessionConfig;
   museSessionId?: string;
   session?: Session;
   activeTurn?: Turn | null;
   activeTurnId?: string | null;
   inFlight: boolean;
   cancelled: boolean;
+  cancelGeneration?: number;
+  sendWaitingForAuth?: boolean;
+  needsRebindAfterAuthRefresh?: boolean;
   currentMessageId: string | null;
   currentText: string;
   reasoningEffort?: TransportEffortLevel;
@@ -421,6 +425,12 @@ export class MuseCodeSdkProvider implements TransportProvider {
   };
 
   private config: ProviderConfig | null = null;
+  private connectionGeneration = 0;
+  private creatingSessionCount = 0;
+  private activeConnectAbort: AbortController | null = null;
+  private pendingAuthRefresh = false;
+  private authRefreshInFlight: Promise<void> | null = null;
+  private static readonly AUTH_REFRESH_WAIT_MS = 15_000;
   private client: MuseClient | null = null;
   private sessionMcpScope: ReturnType<typeof createMuseSessionMcpScope> | null = null;
   private spawned: SpawnedMspConnection | null = null;
@@ -451,12 +461,20 @@ export class MuseCodeSdkProvider implements TransportProvider {
     if (this.client) {
       await this.disconnect();
     }
+    const myGen = ++this.connectionGeneration;
     this.config = config;
+    await this.connectWithGeneration(config, myGen);
+  }
 
-    this.mcpRegistration = await prepareMuseSessionMcp(museMcpEnsureOptionsFromConfig(config)).catch((err) => {
+  private async connectWithGeneration(config: ProviderConfig, myGen: number): Promise<void> {
+    if (this.connectionGeneration !== myGen) return;
+
+    const mcpRegistration = await prepareMuseSessionMcp(museMcpEnsureOptionsFromConfig(config)).catch((err) => {
       logger.warn({ err }, 'Failed to ensure Muse MCP configuration');
       return null;
     });
+    if (this.connectionGeneration !== myGen) return;
+    this.mcpRegistration = mcpRegistration;
 
     const rawPath = typeof config.cliPath === 'string' && config.cliPath.trim()
       ? config.cliPath.trim()
@@ -486,11 +504,15 @@ export class MuseCodeSdkProvider implements TransportProvider {
       : ((config.env as Record<string, string> | undefined)?.META_API_KEY
         || process.env.META_API_KEY);
 
+    const abortController = new AbortController();
+    this.activeConnectAbort = abortController;
+    let candidateSpawned: SpawnedMspConnection | null = null;
     try {
       const handshake = spawnMspConnection({
         command: resolved.executable,
         args: [...resolved.prependArgs, ...args],
         cwd: typeof config.cwd === 'string' ? config.cwd : process.cwd(),
+        signal: abortController.signal,
         env: {
           ...mergeEnvWithoutAmbientHookCredential(
             process.env,
@@ -506,25 +528,45 @@ export class MuseCodeSdkProvider implements TransportProvider {
         )) as typeof import('node:child_process').spawn,
       });
 
-      this.spawned = await handshake.initialize({
+      candidateSpawned = await handshake.initialize({
         clientInfo: { name: 'imcodes', version: '1.0.0' },
         capabilities: { experimentalApi: true, requestedCapabilities: [MUSE_SESSION_MCP_CAPABILITY] },
       });
+      if (this.activeConnectAbort === abortController) {
+        this.activeConnectAbort = null;
+      }
 
-      this.sessionMcpScope = createMuseSessionMcpScope(this.spawned.connection, this.spawned.initializeResult.grantedCapabilities ?? []);
-      this.client = new MuseClient(this.sessionMcpScope.connection, {
-        host: this.spawned,
-        durability: readSessionDurability(this.spawned.initializeResult),
+      if (this.connectionGeneration !== myGen) {
+        // Stale connect finished after disconnect()/newer connect() — close ONLY
+        // the candidate we created without touching the current instance.
+        await candidateSpawned.close().catch(() => {});
+        return;
+      }
+
+      const settledSpawned = candidateSpawned;
+      const candidateScope = createMuseSessionMcpScope(
+        settledSpawned.connection,
+        settledSpawned.initializeResult.grantedCapabilities ?? [],
+      );
+      const candidateClient = new MuseClient(candidateScope.connection, {
+        host: settledSpawned,
+        durability: readSessionDurability(settledSpawned.initializeResult),
       });
+
+      this.spawned = settledSpawned;
+      this.sessionMcpScope = candidateScope;
+      this.client = candidateClient;
 
       // MuseClient owns Connection's single notification handler. Registering a
       // quota observer here replaces its inbound pump, dropping every turn/item/
       // approval notification. Use usage/read below and after completion instead.
       this.unregisterUsageReader?.();
       this.unregisterUsageReader = registerMuseUsageReader(async () => {
-        if (!this.spawned?.connection) return null;
+        if (this.connectionGeneration !== myGen || this.spawned !== settledSpawned || !settledSpawned.connection) {
+          return null;
+        }
         try {
-          const res = await this.spawned.connection.request('usage/read', {});
+          const res = await settledSpawned.connection.request('usage/read', {});
           return (res?.usage as MuseSubscriptionUsage) ?? null;
         } catch {
           return null;
@@ -534,12 +576,21 @@ export class MuseCodeSdkProvider implements TransportProvider {
       logger.info(
         {
           provider: this.id,
-          serverInfo: this.spawned.initializeResult.serverInfo,
-          durability: this.client.durability,
+          serverInfo: settledSpawned.initializeResult.serverInfo,
+          durability: candidateClient.durability,
         },
         'Muse Code SDK connection initialized',
       );
     } catch (err) {
+      if (this.activeConnectAbort === abortController) {
+        this.activeConnectAbort = null;
+      }
+      if (this.connectionGeneration !== myGen) {
+        if (candidateSpawned) {
+          await candidateSpawned.close().catch(() => {});
+        }
+        return;
+      }
       logger.error({ err, provider: this.id }, 'Failed to spawn Muse Code MSP connection');
       this.client = null;
       this.spawned = null;
@@ -551,7 +602,217 @@ export class MuseCodeSdkProvider implements TransportProvider {
     }
   }
 
+  private isMuseAuthErrorMessage(message: string): boolean {
+    return /lack access|not logged in|unauthorized|authentication required|auth(?:entication)? failed|invalid token|login required/i.test(message);
+  }
+
+  private awaitWithTimeout<T>(promise: Promise<T>, label: string, timeoutMs = MuseCodeSdkProvider.AUTH_REFRESH_WAIT_MS): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      promise.finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject({
+            code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            message: `Muse ${label} timed out after ${timeoutMs}ms`,
+            recoverable: true,
+          } satisfies ProviderError);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  }
+
+  private async resumeSessionWithWiring(
+    routeId: string,
+    resumeId: string,
+    config: SessionConfig,
+    requestedModel: string | undefined,
+    posture: ReturnType<typeof resolveMusePermissionPosture>,
+    allowFreshFallback: boolean,
+    expectedGeneration = this.connectionGeneration,
+    expectedClient: MuseClient | null = this.client,
+  ): Promise<{ session: Session; resumed: boolean }> {
+    const assertStillOwned = (): void => {
+      if (
+        this.connectionGeneration !== expectedGeneration
+        || !this.client
+        || (expectedClient !== null && this.client !== expectedClient)
+      ) {
+        throw {
+          code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+          message: 'Muse connection changed during session setup',
+          recoverable: true,
+        } satisfies ProviderError;
+      }
+    };
+    let session: Session;
+    let resumed = false;
+    try {
+      session = await this.withSessionMcp(config, () => this.client!.resumeSession({
+        sessionId: resumeId,
+      }));
+      resumed = true;
+    } catch (err) {
+      assertStillOwned();
+      if (!allowFreshFallback || !isMuseSessionNotFoundError(err)) throw err;
+      logger.info({ routeId }, 'Muse resume session is stale; starting a new session');
+      session = await this.withSessionMcp(config, () => this.client!.startSession({
+        workspaceRoot: canonicalizeTransportCwd(config.cwd) ?? process.cwd(),
+        modelId: requestedModel,
+        providerId: 'meta',
+        ...(posture.approvalMode ? { approvalMode: posture.approvalMode } : {}),
+      }));
+    }
+    assertStillOwned();
+    if (resumed && posture.approvalMode && this.spawned) {
+      // `session/resume` has no approvalMode member; select it explicitly.
+      await this.spawned.connection
+        .command('session/setApprovalMode', {
+          commandId: randomUUID(),
+          sessionId: session.sessionId,
+          mode: posture.approvalMode,
+        })
+        .catch((err) => {
+          logger.warn({ err, mode: posture.approvalMode }, 'Failed to set approval mode on resumed Muse session');
+        });
+    }
+    assertStillOwned();
+    if (resumed && requestedModel && this.spawned) {
+      void this.spawned.connection
+        .command('session/setModel', {
+          commandId: randomUUID(),
+          sessionId: session.sessionId,
+          model: { modelId: requestedModel },
+        })
+        .catch((err) => {
+          logger.debug({ err, requestedModel }, 'Failed to set model on resumed Muse session');
+        });
+    }
+    session.onApproval((request) => this.handleApprovalRequest(routeId, request));
+    return { session, resumed };
+  }
+
+  private async rebindMuseSession(state: MuseSessionState): Promise<void> {
+    if (!state.museSessionId || !this.client) return;
+    const startGen = this.connectionGeneration;
+    const startClient = this.client;
+    const cfg: SessionConfig = state.sessionConfig ?? {
+      sessionKey: state.routeId,
+      cwd: state.cwd,
+      env: state.env,
+      resumeId: state.museSessionId,
+      effort: state.reasoningEffort,
+    };
+    const posture = resolveMusePermissionPosture(
+      this.config as Record<string, unknown> | null,
+      cfg.settings,
+    );
+    const { session } = await this.resumeSessionWithWiring(
+      state.routeId,
+      state.museSessionId,
+      cfg,
+      state.model,
+      posture,
+      false,
+      startGen,
+      startClient,
+    );
+    if (
+      this.connectionGeneration !== startGen
+      || this.client !== startClient
+      || this.sessions.get(state.routeId) !== state
+    ) {
+      return;
+    }
+    state.session = session;
+    state.needsRebindAfterAuthRefresh = false;
+  }
+
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (this.authRefreshInFlight) return this.authRefreshInFlight;
+    const run = this.runAuthRefreshAfterLogin().finally(() => {
+      if (this.authRefreshInFlight === run) {
+        this.authRefreshInFlight = null;
+      }
+    });
+    this.authRefreshInFlight = run;
+    return run;
+  }
+
+  private async runAuthRefreshAfterLogin(): Promise<void> {
+    if (!this.config) return;
+    if (this.creatingSessionCount > 0 || [...this.sessions.values()].some((s) => s.inFlight)) {
+      this.pendingAuthRefresh = true;
+      return;
+    }
+    this.pendingAuthRefresh = false;
+    // Bump generation on every client swap so any in-flight createSession or
+    // rebind tied to the old client is invalidated and cannot publish a closed handle.
+    const startGen = ++this.connectionGeneration;
+    const savedConfig = this.config;
+    const savedSessions = [...this.sessions.values()];
+    // Invalidate old handles synchronously BEFORE awaiting close() so concurrent
+    // sends can never invoke sendUserTurn on a closing client.
+    for (const state of savedSessions) {
+      state.needsRebindAfterAuthRefresh = true;
+      state.session = undefined;
+    }
+    const prevClient = this.client;
+    this.client = null;
+    this.unregisterUsageReader?.();
+    this.unregisterUsageReader = null;
+    this.spawned = null;
+    this.sessionMcpScope = null;
+    if (prevClient) {
+      try {
+        await prevClient.close();
+      } catch (err) {
+        logger.debug({ err, provider: this.id }, 'Error closing Muse client during auth refresh');
+      }
+    }
+    // Check ownership after close(): if disconnect() or a newer connect() ran
+    // while closing, never spawn a zombie client or touch pendingAuthRefresh.
+    if (this.connectionGeneration !== startGen || this.config !== savedConfig) {
+      return;
+    }
+    try {
+      await this.connectWithGeneration(savedConfig, startGen);
+    } catch (err) {
+      if (this.connectionGeneration !== startGen) {
+        return;
+      }
+      this.pendingAuthRefresh = true;
+      throw err;
+    }
+    if (this.connectionGeneration !== startGen || !this.client) return;
+    let firstRebindError: unknown = null;
+    for (const state of savedSessions) {
+      if (this.connectionGeneration !== startGen || !this.client) break;
+      if (this.sessions.get(state.routeId) !== state || state.inFlight || !state.museSessionId) continue;
+      try {
+        await this.rebindMuseSession(state);
+      } catch (err) {
+        if (this.connectionGeneration !== startGen) break;
+        state.session = undefined;
+        state.needsRebindAfterAuthRefresh = true;
+        if (!firstRebindError) firstRebindError = err;
+        logger.warn({ err, provider: this.id, routeId: state.routeId }, 'Muse session rebind after auth refresh failed');
+      }
+    }
+    if (this.connectionGeneration === startGen && firstRebindError) {
+      throw firstRebindError;
+    }
+  }
+
   async disconnect(): Promise<void> {
+    this.connectionGeneration += 1;
+    this.activeConnectAbort?.abort();
+    this.activeConnectAbort = null;
+    this.pendingAuthRefresh = false;
+    this.authRefreshInFlight = null;
     const activeStates = [...this.sessions.values()];
     for (const state of activeStates) {
       if (state.inFlight) {
@@ -561,19 +822,21 @@ export class MuseCodeSdkProvider implements TransportProvider {
     }
     this.sessions.clear();
 
-    if (this.client) {
-      try {
-        await this.client.close();
-      } catch (err) {
-        logger.debug({ err, provider: this.id }, 'Error closing Muse client');
-      }
-      this.client = null;
-    }
+    const closingClient = this.client;
+    this.client = null;
     this.unregisterUsageReader?.();
     this.unregisterUsageReader = null;
     this.spawned = null;
     this.sessionMcpScope = null;
     this.config = null;
+
+    if (closingClient) {
+      try {
+        await closingClient.close();
+      } catch (err) {
+        logger.debug({ err, provider: this.id }, 'Error closing Muse client');
+      }
+    }
   }
 
   async createSession(config: SessionConfig): Promise<string> {
@@ -583,6 +846,10 @@ export class MuseCodeSdkProvider implements TransportProvider {
       return routeId;
     }
 
+    if (this.authRefreshInFlight) {
+      await this.awaitWithTimeout(this.authRefreshInFlight, 'auth refresh wait');
+    }
+
     if (!this.client) {
       throw {
         code: PROVIDER_ERROR_CODES.PROVIDER_NOT_FOUND,
@@ -590,6 +857,10 @@ export class MuseCodeSdkProvider implements TransportProvider {
         recoverable: false,
       } satisfies ProviderError;
     }
+
+    const startGen = this.connectionGeneration;
+    const startClient = this.client;
+    const existingOnEntry = this.sessions.get(routeId);
 
     // Muse's Agent Definitions loader rejects a symlink/reparse-point source
     // root.  Canonicalize existing directories before handing them to the SDK;
@@ -604,102 +875,127 @@ export class MuseCodeSdkProvider implements TransportProvider {
           : 'muse-spark-1.3'),
     );
     let session: Session;
-    let resumedSession = false;
     const posture = resolveMusePermissionPosture(
       this.config as Record<string, unknown> | null,
       config.settings,
     );
 
+    this.creatingSessionCount += 1;
     try {
-      if (config.resumeId) {
-        const resumeId = config.resumeId;
-        try {
-          session = await this.withSessionMcp(config, () => this.client!.resumeSession({
-            sessionId: resumeId,
-          }));
-          resumedSession = true;
-        } catch (err) {
-          if (!isMuseSessionNotFoundError(err)) throw err;
-          logger.info({ routeId }, 'Muse resume session is stale; starting a new session');
-          session = await this.withSessionMcp(config, () => this.client!.startSession({
+      try {
+        if (config.resumeId) {
+          const result = await this.resumeSessionWithWiring(
+            routeId,
+            config.resumeId,
+            config,
+            requestedModel,
+            posture,
+            true,
+            startGen,
+            startClient,
+          );
+          session = result.session;
+        } else {
+          session = await this.withSessionMcp(config, () => startClient.startSession({
             workspaceRoot,
             modelId: requestedModel,
             providerId: 'meta',
             ...(posture.approvalMode ? { approvalMode: posture.approvalMode } : {}),
           }));
+          if (this.connectionGeneration !== startGen || this.client !== startClient) {
+            throw {
+              code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+              message: 'Muse connection changed during session creation',
+              recoverable: true,
+            } satisfies ProviderError;
+          }
+          session.onApproval((request) => this.handleApprovalRequest(routeId, request));
         }
-        if (resumedSession && posture.approvalMode && this.spawned) {
-          // `session/resume` has no approvalMode member; select it explicitly.
-          await this.spawned.connection
-            .command('session/setApprovalMode', {
-              commandId: randomUUID(),
-              sessionId: session.sessionId,
-              mode: posture.approvalMode,
-            })
-            .catch((err) => {
-              logger.warn({ err, mode: posture.approvalMode }, 'Failed to set approval mode on resumed Muse session');
-            });
+      } catch (err) {
+        if (
+          this.client
+          && this.client !== startClient
+          && config.resumeId
+        ) {
+          // A client swap raced ahead of this createSession: rebind the history ID
+          // on the current live client instead of publishing a closed handle.
+          const currentGen = this.connectionGeneration;
+          const currentClient = this.client;
+          const rebound = await this.resumeSessionWithWiring(
+            routeId,
+            config.resumeId,
+            config,
+            requestedModel,
+            posture,
+            false,
+            currentGen,
+            currentClient,
+          );
+          if (this.connectionGeneration !== currentGen || this.client !== currentClient) {
+            throw {
+              code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+              message: 'Muse connection changed during session recovery',
+              recoverable: true,
+            } satisfies ProviderError;
+          }
+          session = rebound.session;
+        } else if (err && typeof err === 'object' && 'code' in err && (err as ProviderError).code === PROVIDER_ERROR_CODES.CONNECTION_LOST) {
+          throw err;
+        } else {
+          logger.error({ err, routeId, resumeId: config.resumeId }, 'Failed to open Muse Code session');
+          throw {
+            code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            message: `Failed to open Muse session: ${err instanceof Error ? err.message : String(err)}`,
+            recoverable: true,
+          } satisfies ProviderError;
         }
-        if (resumedSession && requestedModel && this.spawned) {
-          void this.spawned.connection
-            .command('session/setModel', {
-              commandId: randomUUID(),
-              sessionId: session.sessionId,
-              model: { modelId: requestedModel },
-            })
-            .catch((err) => {
-              logger.debug({ err, requestedModel }, 'Failed to set model on resumed Muse session');
-            });
-        }
-      } else {
-        session = await this.withSessionMcp(config, () => this.client!.startSession({
-          workspaceRoot,
-          modelId: requestedModel,
-          providerId: 'meta',
-          ...(posture.approvalMode ? { approvalMode: posture.approvalMode } : {}),
-        }));
       }
-    } catch (err) {
-      logger.error({ err, routeId, resumeId: config.resumeId }, 'Failed to open Muse Code session');
-      throw {
-        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-        message: `Failed to open Muse session: ${err instanceof Error ? err.message : String(err)}`,
-        recoverable: true,
-      } satisfies ProviderError;
+
+      if (this.sessions.get(routeId) !== existingOnEntry) {
+        return routeId;
+      }
+      if (!this.client) {
+        throw {
+          code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+          message: 'Muse connection closed during session creation',
+          recoverable: true,
+        } satisfies ProviderError;
+      }
+
+      const state: MuseSessionState = {
+        routeId,
+        cwd: workspaceRoot,
+        env: config.env,
+        model: requestedModel || existing?.model,
+        autoApprovePermissions: posture.maxPermissions && posture.approvalMode === 'allowAll',
+        sessionConfig: config,
+        museSessionId: session.sessionId,
+        session,
+        activeTurn: null,
+        activeTurnId: null,
+        inFlight: false,
+        cancelled: false,
+        currentMessageId: null,
+        currentText: '',
+        reasoningEffort: config.effort ?? existing?.reasoningEffort,
+        pendingApprovals: new Map(),
+        sessionSystemTextInjected: undefined,
+        toolCalls: new Map(),
+      };
+
+      this.sessions.set(routeId, state);
+      const cachedQuota = peekMuseUsageQuotaCached();
+      this.emitSessionInfo(routeId, {
+        resumeId: session.sessionId,
+        ...(state.model ? { model: state.model } : {}),
+        ...(cachedQuota?.quotaLabel ? { quotaLabel: cachedQuota.quotaLabel } : {}),
+        ...(cachedQuota?.quotaMeta ? { quotaMeta: cachedQuota.quotaMeta } : {}),
+      });
+
+      return routeId;
+    } finally {
+      this.creatingSessionCount = Math.max(0, this.creatingSessionCount - 1);
     }
-
-    const state: MuseSessionState = {
-      routeId,
-      cwd: workspaceRoot,
-      env: config.env,
-      model: requestedModel || existing?.model,
-      autoApprovePermissions: posture.maxPermissions && posture.approvalMode === 'allowAll',
-      museSessionId: session.sessionId,
-      session,
-      activeTurn: null,
-      activeTurnId: null,
-      inFlight: false,
-      cancelled: false,
-      currentMessageId: null,
-      currentText: '',
-      reasoningEffort: config.effort ?? existing?.reasoningEffort,
-      pendingApprovals: new Map(),
-      sessionSystemTextInjected: undefined,
-      toolCalls: new Map(),
-    };
-
-    session.onApproval((request) => this.handleApprovalRequest(routeId, request));
-
-    this.sessions.set(routeId, state);
-    const cachedQuota = peekMuseUsageQuotaCached();
-    this.emitSessionInfo(routeId, {
-      resumeId: session.sessionId,
-      ...(state.model ? { model: state.model } : {}),
-      ...(cachedQuota?.quotaLabel ? { quotaLabel: cachedQuota.quotaLabel } : {}),
-      ...(cachedQuota?.quotaMeta ? { quotaMeta: cachedQuota.quotaMeta } : {}),
-    });
-
-    return routeId;
   }
 
   private withSessionMcp<T>(config: SessionConfig, operation: () => Promise<T>): Promise<T> {
@@ -741,19 +1037,63 @@ export class MuseCodeSdkProvider implements TransportProvider {
         recoverable: false,
       } satisfies ProviderError;
     }
-    if (!state.session) {
-      throw {
-        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-        message: `Session ${sessionId} has no active Muse session`,
-        recoverable: false,
-      } satisfies ProviderError;
-    }
-
     if (state.inFlight) {
       throw {
         code: PROVIDER_ERROR_CODES.RATE_LIMITED,
         message: `Session ${sessionId} is currently executing a turn`,
         recoverable: true,
+      } satisfies ProviderError;
+    }
+    const startCancelGen = state.cancelGeneration ?? 0;
+    const assertSendStillValid = (): void => {
+      if (this.sessions.get(sessionId) !== state) {
+        throw {
+          code: PROVIDER_ERROR_CODES.SESSION_NOT_FOUND,
+          message: `Session ${sessionId} not found`,
+          recoverable: false,
+        } satisfies ProviderError;
+      }
+      if ((state.cancelGeneration ?? 0) !== startCancelGen) {
+        throw {
+          code: PROVIDER_ERROR_CODES.CANCELLED,
+          message: `Session ${sessionId} send cancelled during auth refresh`,
+          recoverable: true,
+        } satisfies ProviderError;
+      }
+    };
+    state.sendWaitingForAuth = true;
+    try {
+      if (this.authRefreshInFlight) {
+        await this.awaitWithTimeout(this.authRefreshInFlight, 'auth refresh wait');
+        assertSendStillValid();
+      }
+      if (this.pendingAuthRefresh && this.creatingSessionCount === 0 && [...this.sessions.values()].every((s) => !s.inFlight)) {
+        try {
+          await this.awaitWithTimeout(this.refreshAuthAfterLogin(), 'deferred auth refresh');
+        } catch (err) {
+          logger.debug({ err, provider: this.id }, 'Muse deferred auth refresh failed before send');
+        }
+        assertSendStillValid();
+      }
+      if ((state.needsRebindAfterAuthRefresh || !state.session) && state.museSessionId && this.client) {
+        await this.awaitWithTimeout(this.rebindMuseSession(state), 'session rebind');
+        assertSendStillValid();
+      }
+    } finally {
+      state.sendWaitingForAuth = false;
+    }
+    if (state.inFlight) {
+      throw {
+        code: PROVIDER_ERROR_CODES.RATE_LIMITED,
+        message: `Session ${sessionId} is currently executing a turn`,
+        recoverable: true,
+      } satisfies ProviderError;
+    }
+    if (!state.session) {
+      throw {
+        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        message: `Session ${sessionId} has no active Muse session`,
+        recoverable: false,
       } satisfies ProviderError;
     }
 
@@ -783,10 +1123,14 @@ export class MuseCodeSdkProvider implements TransportProvider {
       });
     } catch (err) {
       state.inFlight = false;
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const isAuthError = this.isMuseAuthErrorMessage(rawMessage);
       throw {
-        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-        message: err instanceof Error ? err.message : String(err),
-        recoverable: true,
+        code: isAuthError ? PROVIDER_ERROR_CODES.AUTH_FAILED : PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        message: isAuthError
+          ? `${rawMessage} (Run \`muse login\` in terminal to authenticate your Meta account)`
+          : rawMessage,
+        recoverable: isAuthError ? false : true,
       } satisfies ProviderError;
     }
     if (includeSessionSystemText) state.sessionSystemTextInjected = sessionContractKey;
@@ -1055,14 +1399,14 @@ export class MuseCodeSdkProvider implements TransportProvider {
         if (terminal === 'failed') {
           const err = outcome.params.error;
           const rawMessage = err?.message || outcome.params.reason || 'Muse turn failed';
-          const isAuthError = /lack access|not logged in|unauthorized|not exist/i.test(rawMessage);
+          const isAuthError = this.isMuseAuthErrorMessage(rawMessage);
           const message = isAuthError
             ? `${rawMessage} (Run \`muse login\` in terminal to authenticate your Meta account)`
             : rawMessage;
           this.emitError(sessionId, {
-            code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            code: isAuthError ? PROVIDER_ERROR_CODES.AUTH_FAILED : PROVIDER_ERROR_CODES.PROVIDER_ERROR,
             message,
-            recoverable: err?.retryable ?? true,
+            recoverable: isAuthError ? false : (err?.retryable ?? true),
           });
           return;
         }
@@ -1126,7 +1470,12 @@ export class MuseCodeSdkProvider implements TransportProvider {
 
   async cancel(sessionId: string, _options?: ProviderCancelOptions): Promise<void> {
     const state = this.sessions.get(sessionId);
-    if (!state || !state.inFlight) return;
+    if (!state) return;
+    state.cancelGeneration = (state.cancelGeneration ?? 0) + 1;
+    if (!state.inFlight) {
+      if (state.sendWaitingForAuth) state.cancelled = true;
+      return;
+    }
     state.cancelled = true;
 
     if (state.museSessionId && this.spawned) {

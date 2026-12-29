@@ -19,10 +19,6 @@ export interface NewUserGuidePref {
   disabled: boolean;
 }
 
-export interface TeamDiscussionGuidePref {
-  dismissed: boolean;
-}
-
 export interface NewUserGuideStepDef {
   selector?: string;
   titleKey: string;
@@ -35,10 +31,6 @@ export const DEFAULT_NEW_USER_GUIDE_PREF: NewUserGuidePref = {
   pending: false,
   completed: false,
   disabled: false,
-};
-
-export const DEFAULT_TEAM_DISCUSSION_GUIDE_PREF: TeamDiscussionGuidePref = {
-  dismissed: false,
 };
 
 export function shouldMarkNewUserGuidePending(
@@ -65,18 +57,6 @@ export function shouldShowNewUserGuidePrompt(
     && pref.pending
     && !pref.completed
     && !pref.disabled;
-}
-
-export function shouldShowTeamDiscussionGuide(
-  pref: TeamDiscussionGuidePref,
-  sessionsLoaded: boolean,
-  mainSessionCount: number,
-  blockedByModal: boolean,
-): boolean {
-  return sessionsLoaded
-    && mainSessionCount > 0
-    && !pref.dismissed
-    && !blockedByModal;
 }
 
 export function findVisibleOnboardingElement(

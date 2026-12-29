@@ -2,6 +2,10 @@ import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  reconcileBundledDaemonOnStartup,
+  type BundledDaemonSyncResult,
+} from './bundled-daemon-sync.js';
+import {
   BindCoordinator,
   COOKIE_CSRF,
   COOKIE_SESSION,
@@ -31,6 +35,11 @@ import {
   type PcAppLocalAutomationController,
   type PcAppLocalAutomationControllerDeps,
 } from './local-automation-ipc.js';
+import {
+  createPcAppScreenCaptureController,
+  type ScreenCaptureController,
+  type ScreenCaptureControllerDeps,
+} from './screen-capture.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from './shared-local-automation.js';
 import { createPcAppMicTestController } from './mic-test.js';
 import {
@@ -401,6 +410,7 @@ export interface PcAppShellDeps {
       'resourcesPath' | 'helperBinaryPath' | 'ocrBinaryPath' | 'edgeBinaryPath' | 'localPanelBaseUrl' | 'fetchImpl' | 'spawnImpl' | 'runElevatedGrant' | 'isRoot' | 'autoStart'
     >
   >;
+  screenCaptureDeps?: Partial<ScreenCaptureControllerDeps>;
   webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
   getTotalMemoryBytes?: () => number;
@@ -418,6 +428,7 @@ export interface PcAppShellInstance {
   tcpTunnel: PcAppTcpTunnelController;
   localNode: PcAppLocalNodeController;
   localAutomation: PcAppLocalAutomationController;
+  screenCapture: ScreenCaptureController;
   relayBridge: PcAppRelayBridge;
   webBundle: PcAppWebBundleController;
   getLocale: () => PcAppLocale;
@@ -443,6 +454,7 @@ export interface PcAppShellInstance {
   removeServer: (origin: string) => Promise<boolean>;
   rebuildMenu: () => void;
   checkLaunchAgent: () => Promise<LaunchAgentIssue>;
+  reconcileBundledDaemon: () => Promise<BundledDaemonSyncResult>;
   recoverMainWindowIfNeeded: (trigger: PcAppRecoveryTrigger, reason?: string) => Promise<void>;
   dispose: () => Promise<void>;
 }
@@ -461,9 +473,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   let mainWindow: ShellWindowLike | null = null;
   const controller = new TrustedOriginController(store, () => mainWindow);
   let localNodeControllerRef: PcAppLocalNodeController | null = null;
+  let screenCaptureControllerRef: ScreenCaptureController | null = null;
   let deepLinkControllerRef: PcAppDeepLinkController | null = null;
   let relayBridgeRef: PcAppRelayBridge | null = null;
   let activePrimaryAccountUserId: string | null = null;
+  let captureRendererEpoch = 0;
   let bypassLocalBundleOnce = false;
   let activeTheme: PcAppResolvedTheme = 'dark';
   let voiceRef: ReturnType<typeof createPcAppVoiceController> | null = null;
@@ -556,9 +570,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       return deps.showMessageBox(win, options);
     },
     showNotification: deps.showNotification ?? (() => {}),
-    onStateChanged: () => {
+    onStateChanged: (event) => {
       rebuildMenu();
-      localNodeControllerRef?.notifyChanged();
+      localNodeControllerRef?.notifyChanged(
+        event?.reason === 'bind' ? { changeReason: 'bind' } : undefined,
+      );
     },
   });
 
@@ -688,7 +704,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
+    captureRendererEpoch += 1;
     relayBridgeRef?.onActiveScopeChanged();
+    screenCaptureControllerRef?.onActiveScopeChanged('server_selected');
     try {
       return await controller.selectServer(origin);
     } finally {
@@ -708,7 +726,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
+    captureRendererEpoch += 1;
     relayBridgeRef?.onActiveScopeChanged();
+    screenCaptureControllerRef?.onActiveScopeChanged('welcome');
     controller.clearActiveOrigin();
     await win.loadURL(
       buildWelcomeDataUrl({
@@ -1085,6 +1105,19 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onOpenDocs: () => void openExternalSafely(DOCS_HELP_URL),
       onOpenSettings: deps.onOpenSettings ?? handleOpenSettings,
       onOpenLocalAutomation: handleOpenLocalAutomation,
+      onStartScreenshot: () => void screenCaptureControllerRef?.startScreenshot(),
+      onStartRecording: () => {
+        if (screenCaptureControllerRef?.isRecordingActive()) {
+          void screenCaptureControllerRef.stopRecording();
+        } else {
+          void screenCaptureControllerRef?.startRecording();
+        }
+      },
+      onStopRecording: () => void screenCaptureControllerRef?.stopRecording(),
+      onTogglePauseRecording: () => void screenCaptureControllerRef?.togglePauseRecording(),
+      onAbortRecording: () => void screenCaptureControllerRef?.abortRecording(),
+      recordingActive: screenCaptureControllerRef?.isRecordingActive() ?? false,
+      recordingPaused: screenCaptureControllerRef?.isRecordingPaused() ?? false,
       onCheckForUpdates: deps.onCheckForUpdates,
       settingsEnabled: Boolean(controller.currentTrustedOrigin()),
     });
@@ -1212,7 +1245,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getActivePrimaryAccountUserId: () => activePrimaryAccountUserId,
     onActivePrimaryAccountChanged: (nextUserId) => {
       activePrimaryAccountUserId = nextUserId;
+      captureRendererEpoch += 1;
       clearGlobalVoiceTargetAndPending('account_changed');
+      screenCaptureControllerRef?.onActiveScopeChanged('account_changed');
     },
     safeStorage: deps.safeStorage,
     netFetch: deps.relayFetch,
@@ -1322,6 +1357,31 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     autoStart: true,
     ...(deps.localAutomationDeps ?? {}),
   });
+  const screenCaptureController = createPcAppScreenCaptureController({
+    platform: deps.platform,
+    userDataDir: deps.userDataDir,
+    isTrustedSender: isTrustedMainWindowTopFrameSender,
+    resourcesPath: deps.voiceDeps?.resourcesPath ?? deps.bindDeps?.resourcesPath ?? null,
+    getActiveScope: () => {
+      const origin = controller.currentTrustedOrigin();
+      if (!origin) return null;
+      return {
+        origin,
+        accountUserId: activePrimaryAccountUserId,
+        rendererEpoch: captureRendererEpoch,
+      };
+    },
+    sendToRenderer: (channel, payload) => {
+      if (mainWindow && !mainWindow.isDestroyed() && controller.currentTrustedOrigin()) {
+        mainWindow.webContents.send?.(channel, payload);
+      }
+    },
+    openExternalUrl: (url) => openExternalSafely(url),
+    focusMainWindow: async () => { await focusWindow(); },
+    onRecordingStateChanged: () => rebuildMenu(),
+    ...(deps.screenCaptureDeps ?? {}),
+  });
+  screenCaptureControllerRef = screenCaptureController;
   const deepLinkController = createPcAppDeepLinkController({
     isTrustedSender: isTrustedMainWindowTopFrameSender,
     getTrustedOrigins: () => store.trustedOrigins(),
@@ -1619,6 +1679,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
     localAutomationController.registerIpc(deps.ipcMain);
+    screenCaptureController.registerIpc(deps.ipcMain);
     relayBridge.registerIpc(deps.ipcMain);
     webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
     deps.ipcMain.removeHandler?.(PC_APP_VOICE_CHANNELS.setActiveTarget);
@@ -2157,7 +2218,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       clearGlobalVoiceTargetAndPending('navigation');
       activePrimaryAccountUserId = null;
+      captureRendererEpoch += 1;
       relayBridgeRef?.onActiveScopeChanged();
+      screenCaptureControllerRef?.onActiveScopeChanged('navigation');
       void downloads.cleanupOriginMismatch(controller.currentTrustedOrigin());
       void authController.dispose('navigation');
       void tcpTunnelController.closeAll();
@@ -2175,7 +2238,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deepLinkController.clearRendererReady();
         clearGlobalVoiceTargetAndPending('renderer_gone');
         activePrimaryAccountUserId = null;
+        captureRendererEpoch += 1;
         relayBridgeRef?.onActiveScopeChanged();
+        screenCaptureControllerRef?.onActiveScopeChanged('renderer_gone');
         void voice.stopRemoteSession({ sessionId: '*', abort: true });
         void voice.revokeRendererCaptures?.();
         void authController.dispose('renderer_gone');
@@ -2323,7 +2388,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       deepLinkController.clearRendererReady();
       clearGlobalVoiceTargetAndPending('window_closed');
       activePrimaryAccountUserId = null;
+      captureRendererEpoch += 1;
       relayBridgeRef?.onActiveScopeChanged();
+      screenCaptureControllerRef?.onActiveScopeChanged('window_closed');
       void micTest.dispose();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void voice.revokeRendererCaptures?.();
@@ -2361,10 +2428,13 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const dispose = async (): Promise<void> => {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
+      // Synchronously release global shortcuts, overlay window, and unretained temp recordings first.
+      screenCaptureControllerRef?.disposeSync();
       windowRecovery.dispose();
       deepLinkController.clearPending();
       clearGlobalVoiceTargetAndPending('disposed');
       activePrimaryAccountUserId = null;
+      captureRendererEpoch += 1;
       relayBridgeRef?.onActiveScopeChanged();
       allowedDownloadWebContents.clear();
       mainWindow = null;
@@ -2385,6 +2455,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         tcpTunnelController.unregisterIpc(deps.ipcMain);
         localNodeController.unregisterIpc(deps.ipcMain);
         localAutomationController.unregisterIpc(deps.ipcMain);
+        screenCaptureController.unregisterIpc(deps.ipcMain);
         relayBridge.unregisterIpc(deps.ipcMain);
         webBundle.unregisterIpc(deps.ipcMain);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
@@ -2398,6 +2469,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       resetMenuShortcutSuppression();
       localAutomationController.stop();
+      screenCaptureController.dispose();
       bind.dispose();
       trustedWindowWebContents.clear();
     })();
@@ -2416,6 +2488,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     tcpTunnel: tcpTunnelController,
     localNode: localNodeController,
     localAutomation: localAutomationController,
+    screenCapture: screenCaptureController,
     relayBridge,
     webBundle,
     getLocale: () => activeLocale,
@@ -2447,6 +2520,16 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
     rebuildMenu,
     checkLaunchAgent: () => bind.checkLaunchAgentOnStartup(),
+    reconcileBundledDaemon: () => reconcileBundledDaemonOnStartup({
+      platform: deps.platform,
+      resourcesPath: deps.bindDeps?.resourcesPath ?? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+      imcodesHome: deps.bindDeps?.imcodesHome,
+      plistPath: deps.bindDeps?.plistPath,
+      env: deps.bindDeps?.env,
+      onStateChanged: () => {
+        localNodeControllerRef?.notifyChanged();
+      },
+    }),
     recoverMainWindowIfNeeded: (trigger, reason) => windowRecovery.recoverMainWindowIfNeeded(trigger, reason),
     dispose,
   };

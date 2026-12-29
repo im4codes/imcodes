@@ -1,3 +1,9 @@
+import {
+  extractErrorDataMessage,
+  extractSafeUpstreamRejectionMessage,
+  stripAllUrlsForClassification,
+  UNSAFE_PRIVACY_TEXT_RE,
+} from './acp-safe-error-text.js';
 import { AgyForegroundOwnership, isAgyNativeMessageWakeup } from '../agy-foreground-ownership.js';
 import {
   AgyTranscriptBridge,
@@ -276,6 +282,9 @@ export interface AcpCliProviderProfile {
   resumeWithoutReplay?: boolean;
   /** Spawn one dedicated ACP process per session instead of one shared front server. */
   perSessionTransport?: boolean;
+  /** When perSessionTransport is true, allow listModels() to probe via a one-shot
+   *  isolated ACP process (mcpServers: []) torn down immediately afterward. */
+  perSessionModelProbe?: boolean;
   /** Defer model selection until idle, and fail rather than run a wrong model. */
   strictModelSelection?: boolean;
   /** Preferred default model for brand-new sessions when supported by the catalogue. */
@@ -349,6 +358,13 @@ interface KimiSdkSessionState {
   /** ACP-level session identifier returned by `newSession` or supplied for
    *  resume. Undefined until the first send actually creates/loads a session. */
   acpSessionId?: string;
+  /** True once this session either resumed an established `config.resumeId`
+   *  or completed at least one turn cleanly. Pre-login sessions that never
+   *  succeeded must clear `acpSessionId` on auth recycle so `loadSession`
+   *  (`loadFailure: 'error'`) never blocks post-login recovery. */
+  hasSuccessfulTurn?: boolean;
+  /** Deferred per-session auth recycle for busy isolated transports. */
+  pendingAuthRecycle?: boolean;
   /** True once newSession or loadSession has returned successfully. */
   loaded: boolean;
   /** True once newSession or loadSession for the active child has returned a non-empty availableModels catalog. */
@@ -418,6 +434,7 @@ interface KimiSdkSessionState {
   agyTurnOutputComplete?: boolean;
   agyNativeUsedInTurn?: boolean;
   agyCompactedInTurn?: boolean;
+  agyCompactedOverlapGeneration?: number;
   agyContextUsage?: AgyContextUsage;
   agyCompactionWatermark?: AgyCompactionWatermark;
   agySubagents?: AgySubagentTracker;
@@ -497,6 +514,10 @@ interface IsolatedAcpTransport extends AcpTransportSlot {
   sourceHome?: string;
   executableFingerprint?: AcpExecutableFingerprint | null;
   spawnedCwd?: string;
+  /** Set when an isolated transport observes AUTH_FAILED (e.g. from an
+   *  asynchronous model switch) so no new prompt is dispatched onto the
+   *  poisoned connection before teardown completes. */
+  authFailedError?: ProviderError;
 }
 
 function isExistingDirectory(dir?: string): dir is string {
@@ -1120,12 +1141,24 @@ export class KimiSdkProvider implements TransportProvider {
   private sharedConnectInFlight: Promise<void> | null = null;
   private sharedRecycleInFlight: Promise<void> | null = null;
   private pendingSharedRecycle = false;
+  /** Preserves `'auth_refreshed'` intent across deferred shared recycles so
+   *  never-succeeded pre-login `acpSessionId`s are still cleared once drained. */
+  private pendingSharedAuthReset = false;
+  /** Set when the active shared ACP connection observes AUTH_FAILED (e.g. from
+   *  an asynchronous model switch) so no new prompt or busy append is dispatched
+   *  onto the poisoned connection before login/retry recycles it. */
+  private sharedAuthFailedError: ProviderError | null = null;
+  private sharedAuthFailedConnection: AcpClientConnection | null = null;
   private sharedExecutableFingerprint: AcpExecutableFingerprint | null = null;
   private sharedSpawnedCwd?: string;
   private sharedHasStartedOnce = false;
   private readonly sharedSessionReadyInFlight = new Set<string>();
   private idleHibernateTimer: ReturnType<typeof setTimeout> | null = null;
   private idleSweepInFlight: Promise<void> | null = null;
+  private modelProbeInFlight: Promise<void> | null = null;
+  private activeModelProbeTransport: IsolatedAcpTransport | null = null;
+  private activeModelProbeEpoch = -1;
+  private modelCacheEpoch = 0;
 
   private readonly acpTimeoutOptions: KimiSdkProviderOptions;
 
@@ -1198,6 +1231,21 @@ export class KimiSdkProvider implements TransportProvider {
 
   private connectionForState(state: KimiSdkSessionState): AcpClientConnection | null {
     return this.usesIsolatedTransport(state) ? (state.isolatedTransport?.connection ?? null) : this.connection;
+  }
+
+  private getActiveAuthFailedError(
+    state: KimiSdkSessionState,
+    connection: AcpClientConnection | null,
+  ): ProviderError | null {
+    if (state.incognito || !connection) return null;
+    if (this.usesIsolatedTransport(state)) {
+      return state.isolatedTransport?.connection === connection
+        ? (state.isolatedTransport.authFailedError ?? null)
+        : null;
+    }
+    return this.sharedAuthFailedConnection === connection
+      ? this.sharedAuthFailedError
+      : null;
   }
 
   private initPromiseForState(state: KimiSdkSessionState): Promise<void> | null {
@@ -1444,10 +1492,15 @@ export class KimiSdkProvider implements TransportProvider {
         this.clearCancelGraceTimer(state);
         this.interruptAndCloseAgyBridges(state.routeId, state);
       }
+      const probeTransport = this.activeModelProbeTransport;
+      this.activeModelProbeTransport = null;
+      this.modelCacheEpoch += 1;
       await Promise.all([
         this.teardownChild(),
+        probeTransport ? this.teardownIsolatedTransportSlot(probeTransport) : Promise.resolve(),
         ...states.map((state) => this.disposeIsolatedSession(state, { removeSession: true })),
       ]);
+      await this.modelProbeInFlight?.catch(() => {});
       this.acpToRoute.clear();
       this.acpRouteOrder.clear();
       this.sessions.clear();
@@ -1456,6 +1509,9 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedConnectInFlight = null;
       this.sharedRecycleInFlight = null;
       this.pendingSharedRecycle = false;
+      this.pendingSharedAuthReset = false;
+      this.sharedAuthFailedError = null;
+      this.sharedAuthFailedConnection = null;
       this.sharedExecutableFingerprint = null;
       this.sharedSpawnedCwd = undefined;
       this.sharedHasStartedOnce = false;
@@ -1469,32 +1525,110 @@ export class KimiSdkProvider implements TransportProvider {
     }
   }
 
-  async refreshAuthAfterLogin(): Promise<void> {
+  private async recycleUnsucceededIncognitoTransport(state: KimiSdkSessionState): Promise<void> {
+    if (!state.incognito || state.hasSuccessfulTurn || state.disposed) return;
+    const transport = state.isolatedTransport;
+    if (state.acpSessionId) {
+      this.releaseAcpRoute(state.acpSessionId, state.routeId);
+      state.acpSessionId = undefined;
+    }
+    state.loaded = false;
+    state.sessionModelCatalogLoaded = false;
+    state.lastCatalogLoadInfo = undefined;
+    state.modeApplied = false;
+    state.confirmedModel = undefined;
+    state.modelApplyRequest = undefined;
+    state.sessionSystemTextInjected = undefined;
+    state.sessionSystemTextMetaDelivered = undefined;
+    state.agySlotBIdentityOverride = undefined;
+    state.agyContextUsageMetaSeeded = undefined;
+    if (!transport) return;
+    state.isolatedTransport = {
+      child: null,
+      connection: null,
+      initPromise: null,
+      sessionListSupported: false,
+      systemPromptMetaAppendSupported: false,
+      stderrTail: '',
+      stderrTruncated: false,
+      sourceHome: transport.sourceHome,
+    };
+    await this.teardownIsolatedTransportSlot(transport);
+  }
+
+  private async recycleIsolatedSessionForAuth(state: KimiSdkSessionState): Promise<void> {
+    if (state.incognito) {
+      // Established incognito sessions cannot resume history across isolated
+      // environments; keep their live process untouched. Only never-succeeded
+      // pre-login incognito sessions recycle their transport slot without
+      // setting `disposed = true` so the route remains usable.
+      if (state.hasSuccessfulTurn) return;
+      await this.recycleUnsucceededIncognitoTransport(state);
+      return;
+    }
+    await this.disposeIsolatedSession(state, {
+      preserveResumeId: Boolean(state.hasSuccessfulTurn),
+      removeSession: false,
+    });
+  }
+
+  private maybeDrainPendingAuthRecycle(routeId: string, state: KimiSdkSessionState): void {
+    if (
+      !this.profile.perSessionTransport
+      || !state.pendingAuthRecycle
+      || this.isDisconnecting
+      || this.sessions.get(routeId) !== state
+      || this.isSessionBusy(routeId, state)
+    ) {
+      return;
+    }
+    state.pendingAuthRecycle = false;
+    void this.recycleIsolatedSessionForAuth(state).catch((err) => {
+      logger.warn({ provider: this.id, routeId, ...this.errorLogFields(err) }, `${this.profile.displayName} deferred isolated auth recycle failed`);
+    });
+  }
+
+  async refreshAuthAfterLogin(_options?: { source?: 'login' | 'retry' }): Promise<void> {
+    this.modelCacheEpoch += 1;
     this.cachedModels = null;
     this.cachedDefaultModel = null;
     if (this.isDisconnecting || !this.config) return;
     if (!this.profile.perSessionTransport) {
       if (this.hasActiveSharedSessionWork()) {
         this.pendingSharedRecycle = true;
+        this.pendingSharedAuthReset = true;
         this.scheduleDeferredSharedRecycleIfDrained();
         return;
       }
-      await this.recycleSharedAcpServer('auth_refreshed').catch((err) => {
-        logger.warn({ provider: this.id, ...this.errorLogFields(err) }, `${this.profile.displayName} auth refresh recycle failed`);
-      });
+      await this.recycleSharedAcpServer('auth_refreshed');
       return;
     }
     const idleResets: Array<Promise<void>> = [];
-    for (const state of this.sessions.values()) {
-      if (state.promptInFlight || state.replaying) continue;
-      if (!state.loaded || !state.isolatedTransport?.connection) {
-        idleResets.push(
-          this.disposeIsolatedSession(state, { preserveResumeId: !state.incognito, removeSession: false }).catch(() => {}),
-        );
+    for (const [routeId, state] of this.sessions.entries()) {
+      if (this.isSessionBusy(routeId, state)) {
+        // Never interrupt active turns, background tasks, reactive wakes,
+        // pending approvals, or open tool calls.
+        if (!state.incognito || !state.hasSuccessfulTurn) {
+          state.pendingAuthRecycle = true;
+        }
+        continue;
+      }
+      state.pendingAuthRecycle = false;
+      if (state.incognito && state.hasSuccessfulTurn) {
+        continue;
+      }
+      const hasLiveOrStaleState = state.loaded
+        || Boolean(state.isolatedTransport?.connection)
+        || Boolean(state.isolatedTransport?.child)
+        || Boolean(state.acpSessionId && !state.hasSuccessfulTurn);
+      if (hasLiveOrStaleState) {
+        idleResets.push(this.recycleIsolatedSessionForAuth(state));
       }
     }
     if (idleResets.length > 0) {
-      await Promise.all(idleResets);
+      const results = await Promise.allSettled(idleResets);
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (firstRejected) throw firstRejected.reason;
     }
   }
 
@@ -1559,6 +1693,7 @@ export class KimiSdkProvider implements TransportProvider {
       modelApplyRequest: undefined,
       beforeNativeSessionStart: config.beforeNativeSessionStart ?? existing?.beforeNativeSessionStart,
       acpSessionId: config.resumeId ?? existing?.acpSessionId,
+      hasSuccessfulTurn: Boolean(config.resumeId || existing?.hasSuccessfulTurn),
       loaded: false,
       sessionModelCatalogLoaded: (!config.fresh && existing?.isolatedTransport)
         ? Boolean(existing.sessionModelCatalogLoaded)
@@ -1647,6 +1782,7 @@ export class KimiSdkProvider implements TransportProvider {
     }
     this.interruptAndCloseAgyBridges(state.routeId, state);
     this.sessions.delete(state.routeId);
+    this.sharedSessionReadyInFlight.delete(state.routeId);
     const removedSoleAcpRoute = state.acpSessionId
       ? this.releaseAcpRoute(state.acpSessionId, state.routeId)
       : false;
@@ -1678,6 +1814,7 @@ export class KimiSdkProvider implements TransportProvider {
     }
     this.interruptAndCloseAgyBridges(state.routeId, state);
     this.sessions.delete(state.routeId);
+    this.sharedSessionReadyInFlight.delete(state.routeId);
     if (state.acpSessionId) this.releaseAcpRoute(state.acpSessionId, state.routeId);
     this.scheduleDeferredSharedRecycleIfDrained();
   }
@@ -1970,6 +2107,7 @@ export class KimiSdkProvider implements TransportProvider {
     } else if ((prevSize > 0 || (restarted && wasReactive)) && nextSize === 0) {
       if (this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
+        this.maybeDrainPendingAuthRecycle(state.routeId, state);
       }
     }
   }
@@ -2496,6 +2634,7 @@ export class KimiSdkProvider implements TransportProvider {
       state.agyLatestStepUsage = undefined;
       state.agyNativeUsedInTurn = undefined;
       state.agyCompactedInTurn = true;
+      state.agyCompactedOverlapGeneration = state.promptInFlight ? state.turnGeneration : undefined;
       (state.agyContextUsage ??= new AgyContextUsage()).resetToSummary(countTokensFallback(row.content ?? ''));
       if (state.promptInFlight || state.agyReactive) {
         const now = Date.now();
@@ -2508,27 +2647,45 @@ export class KimiSdkProvider implements TransportProvider {
       state.lastActivityAt = now;
       if (state.agyReactive) state.agyReactiveLastActivityAt = now;
       const belongsToCurrentTurn = claimedByForeground || !state.agyReactive || !state.promptInFlight;
-      if (row.type === 'PLANNER_RESPONSE' && belongsToCurrentTurn) {
+      const recoverCompactedOverlap = (
+        !belongsToCurrentTurn
+        && (Boolean(state.agyCompactedInTurn) || (
+          state.agyCompactedOverlapGeneration !== undefined
+          && state.agyCompactedOverlapGeneration === state.turnGeneration
+        ))
+      );
+      if (row.type === 'PLANNER_RESPONSE') {
         const hasInput = typeof row.input_tokens === 'number' && Number.isFinite(row.input_tokens) && row.input_tokens >= 0;
         const hasCache = typeof row.cache_read_tokens === 'number' && Number.isFinite(row.cache_read_tokens) && row.cache_read_tokens >= 0;
         const hasOutput = typeof row.output_tokens === 'number' && Number.isFinite(row.output_tokens) && row.output_tokens >= 0;
-        if (hasOutput) {
-          state.agyTurnOutputTokens = (state.agyTurnOutputTokens ?? 0) + row.output_tokens!;
-          if (state.agyTurnOutputComplete === undefined) state.agyTurnOutputComplete = true;
-        } else {
-          state.agyTurnOutputComplete = false;
-        }
-        if (hasInput || hasCache) {
-          const stepUsage: Record<string, unknown> = {
-            ...(hasInput ? { input_tokens: row.input_tokens } : {}),
-            ...(hasCache ? { cache_read_tokens: row.cache_read_tokens } : {}),
-            ...(hasOutput ? { output_tokens: row.output_tokens } : {}),
-          };
+        const buildStepUsage = (includeOutput: boolean): Record<string, unknown> => ({
+          ...(hasInput ? { input_tokens: row.input_tokens } : {}),
+          ...(hasCache ? { cache_read_tokens: row.cache_read_tokens } : {}),
+          ...(includeOutput && hasOutput ? { output_tokens: row.output_tokens } : {}),
+        });
+        if (belongsToCurrentTurn) {
+          if (hasOutput) {
+            state.agyTurnOutputTokens = (state.agyTurnOutputTokens ?? 0) + row.output_tokens!;
+            if (state.agyTurnOutputComplete === undefined) state.agyTurnOutputComplete = true;
+          } else {
+            state.agyTurnOutputComplete = false;
+          }
+          if (hasInput || hasCache) {
+            const stepUsage = buildStepUsage(true);
+            state.agyLatestStepUsage = stepUsage;
+            state.agyCompactedInTurn = false;
+            state.agyCompactedOverlapGeneration = undefined;
+            this.emitAgyUsage(sessionId, state, stepUsage);
+          } else {
+            this.emitAgyUsage(sessionId, state);
+          }
+        } else if (recoverCompactedOverlap && (hasInput || hasCache)) {
+          // Keep updating context occupancy across consecutive steps after a reactive-overlap
+          // CHECKPOINT within the same turnGeneration without polluting output billing or later turns.
+          const stepUsage = buildStepUsage(false);
           state.agyLatestStepUsage = stepUsage;
           state.agyCompactedInTurn = false;
           this.emitAgyUsage(sessionId, state, stepUsage);
-        } else {
-          this.emitAgyUsage(sessionId, state);
         }
       } else if (belongsToCurrentTurn && (row.type === 'GENERIC' || row.type === 'SYSTEM_MESSAGE')) {
         this.emitAgyUsage(sessionId, state);
@@ -2556,6 +2713,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (claimedByForeground || row.type !== 'PLANNER_RESPONSE' || row.tool_calls?.length || !state.agyReactive) {
       if ((wasReactive || wasPendingNativeQuestion) && !state.agyReactive && !state.agyPendingNativeQuestion && !state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
+        this.maybeDrainPendingAuthRecycle(state.routeId, state);
       }
       return;
     }
@@ -2564,6 +2722,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (!row.content?.trim()) {
       if (!state.promptInFlight && this.syncAgyStatusAfterTurn(sessionId, state)) {
         this.scheduleDeferredSharedRecycleIfDrained();
+        this.maybeDrainPendingAuthRecycle(state.routeId, state);
       }
       return;
     }
@@ -2745,13 +2904,57 @@ export class KimiSdkProvider implements TransportProvider {
     // subsequent prompts still use the original model — still correct, just
     // not the requested one.
     const connection = this.connectionForState(state);
-    if (state.acpSessionId && state.loaded && connection) {
+    const acpSessionId = state.acpSessionId;
+    const transport = state.isolatedTransport;
+    if (acpSessionId && state.loaded && connection) {
       const setter = connection.unstable_setSessionModel;
       if (typeof setter === 'function') {
         void setter.call(connection, {
-          sessionId: state.acpSessionId,
+          sessionId: acpSessionId,
           modelId: agentId,
         }).catch((err: unknown) => {
+          const normalized = this.normalizeError(err, state);
+          if (
+            !state.incognito
+            && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+          ) {
+            if (
+              this.isDisconnecting
+              || this.sessions.get(state.routeId) !== state
+              || this.connectionForState(state) !== connection
+              || state.acpSessionId !== acpSessionId
+              || (this.profile.perSessionTransport === true && transport && state.isolatedTransport !== transport)
+            ) {
+              return;
+            }
+            if (this.profile.perSessionTransport === true) {
+              if (transport) {
+                transport.authFailedError = normalized;
+              }
+              if (this.isSessionBusy(state.routeId, state)) {
+                state.pendingAuthRecycle = true;
+              } else {
+                state.pendingAuthRecycle = false;
+                void this.recycleIsolatedSessionForAuth(state).catch((recycleErr) => {
+                  logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} isolated model auth recycle failed`);
+                });
+              }
+              return;
+            }
+            this.sharedAuthFailedError = normalized;
+            this.sharedAuthFailedConnection = connection;
+            if (this.hasActiveSharedSessionWork()) {
+              this.pendingSharedRecycle = true;
+              this.pendingSharedAuthReset = true;
+            } else {
+              this.pendingSharedRecycle = false;
+              this.pendingSharedAuthReset = false;
+              void this.recycleSharedAcpServer('auth_refreshed').catch((recycleErr) => {
+                logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} shared model auth recycle failed`);
+              });
+            }
+            return;
+          }
           logger.debug({
             provider: this.id,
             agentId,
@@ -2986,6 +3189,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (state.incognito && state.disposed) {
       throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, 'Incognito session has been terminated; start a fresh session.', false);
     }
+    this.maybeDrainPendingAuthRecycle(sessionId, state);
     if (!this.usesIsolatedTransport(state)) {
       if (this.sharedRecycleInFlight) {
         await this.sharedRecycleInFlight.catch(() => {});
@@ -3012,6 +3216,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
+    state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
@@ -3262,6 +3467,7 @@ export class KimiSdkProvider implements TransportProvider {
         && (opts?.expectedGeneration === undefined || state.turnGeneration === opts.expectedGeneration)
       ) {
         const cleared = this.clearSessionWorkAfterFailure(sessionId);
+        this.scheduleDeferredSharedRecycleIfDrained();
         if ((hadActiveWork || cleared) && !this.isDisconnecting) {
           this.emitError(
             sessionId,
@@ -3295,12 +3501,14 @@ export class KimiSdkProvider implements TransportProvider {
     if (!state) return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
     const existing = state.activePromptAdmissions.get(notification.notificationId);
     if (existing) return existing.promise;
+    const connection = this.connectionForState(state);
     if (!state.promptInFlight
       || state.promptSubmittedGeneration === null
       || state.cancelled
       || !state.loaded
       || !state.acpSessionId
-      || !this.connectionForState(state)) {
+      || !connection
+      || Boolean(this.getActiveAuthFailedError(state, connection))) {
       return AGENT_DELEGATION_NOTIFICATION_RESULTS.STALE;
     }
 
@@ -3477,6 +3685,10 @@ export class KimiSdkProvider implements TransportProvider {
     if (!this.config) {
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, `${this.profile.displayName} ACP server not connected`, false);
     }
+    if (state.isolatedDisposeInFlight) {
+      await state.isolatedDisposeInFlight;
+      assertOwner?.();
+    }
     if (state.isolatedTransport) {
       await this.disposeIsolatedSession(state, { bestEffortCloseSession: true, preserveResumeId: true });
       assertOwner?.();
@@ -3588,7 +3800,13 @@ export class KimiSdkProvider implements TransportProvider {
       const getChild = () => this.child;
       const setChild = (value: ChildProcessWithoutNullStreams | null) => { this.child = value; };
       const getConnection = () => this.connection;
-      const setConnection = (value: AcpClientConnection | null) => { this.connection = value; };
+      const setConnection = (value: AcpClientConnection | null) => {
+        this.connection = value;
+        if (this.sharedAuthFailedConnection !== value) {
+          this.sharedAuthFailedError = null;
+          this.sharedAuthFailedConnection = null;
+        }
+      };
       const getInitPromise = () => this.initPromise;
       const setInitPromise = (value: Promise<void> | null) => { this.initPromise = value; };
       const getSessionListSupported = () => this.sessionListSupported;
@@ -3633,6 +3851,9 @@ export class KimiSdkProvider implements TransportProvider {
       this.sharedExecutableFingerprint = fingerprint;
       this.sharedSpawnedCwd = spawnCwd;
       this.pendingSharedRecycle = false;
+      this.pendingSharedAuthReset = false;
+      this.sharedAuthFailedError = null;
+      this.sharedAuthFailedConnection = null;
     } else {
       isolatedFor.transport.executableFingerprint = fingerprint;
       isolatedFor.transport.spawnedCwd = spawnCwd;
@@ -4154,6 +4375,10 @@ export class KimiSdkProvider implements TransportProvider {
       // before returning from send(), then settle asynchronously.
       const connection = this.connectionForState(state);
       this.assertCurrentSession(sessionId, state, connection, generation);
+      const activeAuthError = this.getActiveAuthFailedError(state, connection);
+      if (activeAuthError) {
+        throw activeAuthError;
+      }
       if (this.id === AGY_SDK_PROVIDER_ID) {
         const promptText = promptBlocks.map(b => b.type === 'text' ? b.text : '').join('');
         const rawAlias = payload.assembledMessage.trim();
@@ -4365,6 +4590,24 @@ export class KimiSdkProvider implements TransportProvider {
       state.sessionSystemTextInjected = undefined;
     }
     this.cancelPendingApprovals(sessionId);
+    const normalizedError = this.normalizeError(error, state);
+    if (
+      !this.isDisconnecting
+      && this.profile.perSessionTransport === true
+      && !state.incognito
+      && normalizedError.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+      && Boolean(state.isolatedTransport || state.isolatedDisposeInFlight)
+    ) {
+      if (this.isSessionBusy(state.routeId, state)) {
+        state.pendingAuthRecycle = true;
+      } else {
+        state.pendingAuthRecycle = false;
+        void this.recycleIsolatedSessionForAuth(state).catch((err) => {
+          logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(err) }, `${this.profile.displayName} isolated auth failure teardown failed`);
+        });
+      }
+    }
+    this.maybeDrainPendingAuthRecycle(state.routeId, state);
     state.lastStatusSignature = null;
     this.clearStatus(sessionId, state);
     run?.complete();
@@ -4372,7 +4615,7 @@ export class KimiSdkProvider implements TransportProvider {
     this.refreshIdleHibernateTimer();
     if (this.isDisconnecting) return;
     if (options?.emitError !== false) {
-      this.emitError(sessionId, this.normalizeError(error, state));
+      this.emitError(sessionId, normalizedError);
     }
     this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
     this.scheduleDeferredSharedRecycleIfDrained();
@@ -4483,11 +4726,20 @@ export class KimiSdkProvider implements TransportProvider {
           await this.startPerSessionAcpServer(sessionId, state, assertReadyOwner);
         }
       } else {
-        if (!state.loaded && (this.pendingSharedRecycle || this.hasSharedExecutableChanged())) {
+        const sharedAuthPoisoned = Boolean(this.getActiveAuthFailedError(state, this.connection));
+        if (!state.loaded && (this.pendingSharedRecycle || sharedAuthPoisoned || this.hasSharedExecutableChanged())) {
           if (this.hasActiveSharedSessionWork(sessionId)) {
             this.pendingSharedRecycle = true;
+            if (sharedAuthPoisoned) this.pendingSharedAuthReset = true;
           } else {
-            await this.recycleSharedAcpServer(this.pendingSharedRecycle ? 'deferred_drain' : 'binary_changed', sessionId);
+            await this.recycleSharedAcpServer(
+              sharedAuthPoisoned
+                ? 'auth_refreshed'
+                : this.pendingSharedRecycle
+                  ? 'deferred_drain'
+                  : 'binary_changed',
+              sessionId,
+            );
           }
         }
         if (!this.connection && this.config) {
@@ -4496,7 +4748,10 @@ export class KimiSdkProvider implements TransportProvider {
       }
       const connection = this.connectionForState(state);
       if (!connection) {
-        if (!state.incognito) this.sharedSessionReadyInFlight.delete(sessionId);
+        if (!state.incognito) {
+          this.sharedSessionReadyInFlight.delete(sessionId);
+          this.scheduleDeferredSharedRecycleIfDrained();
+        }
         throw this.makeError(
           PROVIDER_ERROR_CODES.CONNECTION_LOST,
           `${this.profile.displayName} ACP connection not ready`,
@@ -4678,19 +4933,37 @@ export class KimiSdkProvider implements TransportProvider {
         } else if (state.model && state.acpSessionId && connection) {
           const modelSetter = connection.unstable_setSessionModel;
           if (typeof modelSetter === 'function') {
+            const targetAcpSessionId = state.acpSessionId;
             const modelTimeoutMs = this.resolveModeModelRpcTimeoutMs();
             const modelOutcome = await withTimeoutOutcome(
               modelSetter.call(connection, {
-                sessionId: state.acpSessionId,
+                sessionId: targetAcpSessionId,
                 modelId: state.model,
-              }).then(() => undefined).catch((err: unknown) => {
-                logger.debug({ provider: this.id, sessionId, ...this.errorLogFields(err, 'err') },
-                  'unstable_setSessionModel pre-turn failed (non-fatal)');
-              }),
+              }).then(() => undefined as { err: unknown } | undefined, (err: unknown) => ({ err })),
               modelTimeoutMs,
             );
             if (modelOutcome.timedOut) {
               throw this.makeAcpRpcTimeoutError(`${this.profile.displayName} ACP unstable_setSessionModel`, modelTimeoutMs);
+            }
+            if (modelOutcome.value) {
+              const { err } = modelOutcome.value;
+              const normalized = this.normalizeError(err, state);
+              if (
+                !state.incognito
+                && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+              ) {
+                this.assertCurrentSession(sessionId, state, connection, expectedGeneration);
+                if (this.isDisconnecting || state.acpSessionId !== targetAcpSessionId) {
+                  throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
+                }
+                if (!this.profile.perSessionTransport) {
+                  this.sharedAuthFailedError = normalized;
+                  this.sharedAuthFailedConnection = connection;
+                }
+                throw normalized;
+              }
+              logger.debug({ provider: this.id, sessionId, ...this.errorLogFields(err, 'err') },
+                'unstable_setSessionModel pre-turn failed (non-fatal)');
             }
           }
         }
@@ -4787,12 +5060,32 @@ export class KimiSdkProvider implements TransportProvider {
           }
         }
         if (state.incognito && (!state.loaded || rpcTimedOut) && this.sessions.get(sessionId) === state) {
-          await this.disposeIsolatedSession(state);
+          const isInitialAuthFailure = !state.hasSuccessfulTurn
+            && !rpcTimedOut
+            && this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.AUTH_FAILED;
+          if (isInitialAuthFailure) {
+            // Preserve the route and sourceHome on pre-login AUTH_FAILED so the
+            // user can log in and retry on the same session without hitting
+            // SESSION_NOT_FOUND. Crashes, timeouts, and explicit stops still
+            // permanently dispose the incognito session.
+            await this.recycleUnsucceededIncognitoTransport(state);
+          } else {
+            await this.disposeIsolatedSession(state);
+          }
+        } else if (
+          this.profile.perSessionTransport
+          && !state.incognito
+          && this.sessions.get(sessionId) === state
+          && (state.isolatedTransport || state.isolatedDisposeInFlight)
+          && this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.AUTH_FAILED
+        ) {
+          await this.recycleIsolatedSessionForAuth(state);
         }
         throw err;
       } finally {
         if (!state.incognito && this.sessions.get(sessionId) === state) {
           this.sharedSessionReadyInFlight.delete(sessionId);
+          this.scheduleDeferredSharedRecycleIfDrained();
         }
         if (this.profile.perSessionTransport && !state.incognito) {
           state.lastActivityAt = Date.now();
@@ -5017,31 +5310,141 @@ export class KimiSdkProvider implements TransportProvider {
     });
   }
 
+  private async probeModelsInIsolatedTransport(): Promise<void> {
+    if (!this.config || this.isDisconnecting) return;
+    if (this.modelProbeInFlight) {
+      const priorEpoch = this.activeModelProbeEpoch;
+      await this.modelProbeInFlight;
+      if (this.isDisconnecting || this.cachedModels || priorEpoch === this.modelCacheEpoch) return;
+      if (this.modelProbeInFlight) {
+        await this.modelProbeInFlight;
+        return;
+      }
+    }
+    const epoch = this.modelCacheEpoch;
+    this.activeModelProbeEpoch = epoch;
+    const config = this.config;
+    const probeId = `__model_probe_${randomUUID()}`;
+    const probeState: KimiSdkSessionState = {
+      routeId: probeId,
+      cwd: resolveDefaultAcpCwd(),
+      modelRevision: 0,
+      sessionLoadEpoch: 0,
+      loaded: false,
+      modeApplied: false,
+      promptInFlight: false,
+      promptSubmittedGeneration: null,
+      activePromptAdmissions: new Map(),
+      turnGeneration: 0,
+      settledGeneration: 0,
+      activePromptGenerations: new Set(),
+      replaying: false,
+      cancelled: false,
+      currentMessageId: null,
+      currentText: '',
+      toolCalls: new Map(),
+      emittedToolSignatures: new Map(),
+      lastStatusSignature: null,
+      lastActivityAt: Date.now(),
+    };
+    const transport: IsolatedAcpTransport = {
+      child: null,
+      connection: null,
+      initPromise: null,
+      sessionListSupported: false,
+      systemPromptMetaAppendSupported: false,
+      stderrTail: '',
+      stderrTruncated: false,
+    };
+    this.activeModelProbeTransport = transport;
+    const run = (async () => {
+      try {
+        await this.startAcpServer(config, { sessionId: probeId, state: probeState, transport }, { refreshExecutable: true });
+        if (this.isDisconnecting || epoch !== this.modelCacheEpoch || !transport.connection) return;
+        await transport.initPromise;
+        if (this.isDisconnecting || epoch !== this.modelCacheEpoch || !transport.connection) return;
+        const result: NewSessionResponse = await this.runAcpRpcWithTimeout(
+          `${this.profile.displayName} ACP model probe`,
+          this.resolveSessionRpcTimeoutMs(),
+          ACP_ERROR_PHASE.NEW_SESSION,
+          () => transport.connection!.newSession({
+            cwd: probeState.cwd,
+            mcpServers: [],
+          }),
+        );
+        if (!this.isDisconnecting && epoch === this.modelCacheEpoch) {
+          this.cacheModelsFromSessionResponse(result);
+        }
+        const closer = transport.connection?.closeSession;
+        if (typeof closer === 'function') {
+          void closer.call(transport.connection, { sessionId: result.sessionId }).catch(() => {});
+        }
+      } catch (err) {
+        logger.debug({
+          provider: this.id,
+          ...this.errorLogFields(err, 'err'),
+        }, `${this.profile.displayName} isolated model probe failed (non-fatal)`);
+      } finally {
+        if (this.activeModelProbeTransport === transport) {
+          this.activeModelProbeTransport = null;
+        }
+        await this.teardownIsolatedTransportSlot(transport);
+      }
+    })();
+    this.modelProbeInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.modelProbeInFlight === run) {
+        this.modelProbeInFlight = null;
+      }
+    }
+  }
+
   async listModels(force?: boolean): Promise<ProviderModelList> {
     if (force && this.profile.modelDiscovery !== 'session-metadata-only') {
+      this.modelCacheEpoch += 1;
       this.cachedModels = null;
       this.cachedDefaultModel = null;
     }
-    if (!this.cachedModels && this.profile.modelDiscovery !== 'session-metadata-only' && !this.profile.perSessionTransport) {
-      await this.ensureSharedAcpConnected().catch(() => {});
-      if (this.connection) {
-        await this.initPromise;
-        try {
-          const result: NewSessionResponse = await this.connection.newSession({
-            cwd: resolveDefaultAcpCwd(),
-            mcpServers: [],
-          });
-          this.cacheModelsFromSessionResponse(result);
-          // Close the probe session best-effort so it doesn't accumulate
-          const closer = this.connection.closeSession;
-          if (typeof closer === 'function') {
-            void closer.call(this.connection, { sessionId: result.sessionId }).catch(() => {});
+    if (!this.cachedModels && this.profile.modelDiscovery !== 'session-metadata-only') {
+      if (this.profile.perSessionTransport) {
+        if (this.profile.perSessionModelProbe) {
+          await this.probeModelsInIsolatedTransport();
+        }
+      } else {
+        const epoch = this.modelCacheEpoch;
+        await this.ensureSharedAcpConnected().catch(() => {});
+        const probeConnection = this.connection;
+        const probeInit = this.initPromise;
+        if (probeConnection && !this.isDisconnecting && epoch === this.modelCacheEpoch) {
+          try {
+            await probeInit;
+            if (!this.isDisconnecting && epoch === this.modelCacheEpoch && this.connection === probeConnection) {
+              const result: NewSessionResponse = await this.runAcpRpcWithTimeout(
+                `${this.profile.displayName} ACP model probe`,
+                this.resolveSessionRpcTimeoutMs(),
+                ACP_ERROR_PHASE.NEW_SESSION,
+                () => probeConnection.newSession({
+                  cwd: resolveDefaultAcpCwd(),
+                  mcpServers: [],
+                }),
+              );
+              if (!this.isDisconnecting && epoch === this.modelCacheEpoch && this.connection === probeConnection) {
+                this.cacheModelsFromSessionResponse(result);
+              }
+              // Close the probe session strictly on the connection that created it.
+              const closer = probeConnection.closeSession;
+              if (typeof closer === 'function') {
+                void closer.call(probeConnection, { sessionId: result.sessionId }).catch(() => {});
+              }
+            }
+          } catch (err) {
+            logger.debug({
+              provider: this.id,
+              ...this.errorLogFields(err, 'err'),
+            }, `${this.profile.displayName} model probe failed (non-fatal)`);
           }
-        } catch (err) {
-          logger.debug({
-            provider: this.id,
-            ...this.errorLogFields(err, 'err'),
-          }, `${this.profile.displayName} model probe failed (non-fatal)`);
         }
       }
     }
@@ -5265,6 +5668,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
+    state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
@@ -5308,7 +5712,7 @@ export class KimiSdkProvider implements TransportProvider {
       // OWN token counts (not the previous turn's). Transport-relay's
       // normalizeUsageUpdatePayload reads `metadata.usage` to emit usage.update
       // → recorded in context_turn_usage with the turn's eventId.
-      const preferStepUsage = this.id === AGY_SDK_PROVIDER_ID && agyLatestStepUsage && !agyNativeUsedInTurn;
+      const preferStepUsage = this.id === AGY_SDK_PROVIDER_ID && Boolean(agyLatestStepUsage);
       const rawLastTurnUsage = state.lastTurnUsage;
       const acpOutputTokens = typeof rawLastTurnUsage?.output_tokens === 'number' && Number.isFinite(rawLastTurnUsage.output_tokens) && rawLastTurnUsage.output_tokens >= 0
         ? rawLastTurnUsage.output_tokens
@@ -5334,7 +5738,7 @@ export class KimiSdkProvider implements TransportProvider {
       state.lastTurnUsage = undefined;
       if (this.id === AGY_SDK_PROVIDER_ID) {
         for (const cb of this.usageCallbacks) cb(sessionId, {
-          messageId: state.currentMessageId ?? undefined, finalized: true, usage: turnUsage as NonNullable<ProviderUsageUpdate['usage']>,
+          messageId, finalized: true, usage: turnUsage as NonNullable<ProviderUsageUpdate['usage']>,
           model: this.profile.strictModelSelection ? (state.turnModel ?? state.confirmedModel) : state.model,
         });
       }
@@ -5367,6 +5771,7 @@ export class KimiSdkProvider implements TransportProvider {
         },
       };
       state.turnModel = undefined;
+      state.hasSuccessfulTurn = true;
       for (const cb of this.completeCallbacks) cb(sessionId, msg);
       this.reconcileStrictSessionModelOnIdle(sessionId, state, previousTurnModel);
       if (
@@ -5382,6 +5787,7 @@ export class KimiSdkProvider implements TransportProvider {
       state.hibernatedByImcodes = undefined;
       this.refreshIdleHibernateTimer();
       this.scheduleDeferredSharedRecycleIfDrained();
+      this.maybeDrainPendingAuthRecycle(state.routeId, state);
     }
   }
 
@@ -5636,6 +6042,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
     state.agyCompactedInTurn = undefined;
+    state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
@@ -5912,6 +6319,8 @@ export class KimiSdkProvider implements TransportProvider {
     this.child = null;
     this.connection = null;
     this.initPromise = null;
+    this.sharedAuthFailedError = null;
+    this.sharedAuthFailedConnection = null;
     this.sessionListSupported = false;
     this.systemPromptMetaAppendSupported = false;
     this.sharedSpawnedCwd = undefined;
@@ -6127,12 +6536,21 @@ export class KimiSdkProvider implements TransportProvider {
       if (this.isDisconnecting || !this.config) return;
       if (this.hasActiveSharedSessionWork(excludeSessionId)) {
         this.pendingSharedRecycle = true;
+        if (reason === 'auth_refreshed') {
+          this.pendingSharedAuthReset = true;
+        }
         return;
       }
       this.pendingSharedRecycle = false;
+      const shouldClearUnsucceededSessions = reason === 'auth_refreshed' || this.pendingSharedAuthReset;
+      this.pendingSharedAuthReset = false;
       for (const state of this.sessions.values()) {
         if (state.incognito) continue;
         this.closeAgyBridges(state);
+        if (shouldClearUnsucceededSessions && !state.hasSuccessfulTurn && state.acpSessionId) {
+          this.releaseAcpRoute(state.acpSessionId, state.routeId);
+          state.acpSessionId = undefined;
+        }
         state.loaded = false;
         state.modeApplied = false;
         state.confirmedModel = undefined;
@@ -6316,7 +6734,22 @@ export class KimiSdkProvider implements TransportProvider {
       );
     }
     if (this.profile.privacySafeErrors) {
-      if (/auth|login|credential|unauthorized|forbidden/i.test(message)) {
+      // Surface allowlisted public account/model/entitlement rejections before
+      // auth/rate heuristics so query params like `utm_content=login_blocked`
+      // never misclassify a membership upgrade rejection as AUTH_FAILED.
+      const safeUpstream = extractSafeUpstreamRejectionMessage(err);
+      if (safeUpstream) {
+        return this.makeError(
+          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          `${this.profile.displayName}: ${safeUpstream}`,
+          false,
+        );
+      }
+      const classificationMessage = stripAllUrlsForClassification(message);
+      const dataMessageForAuth = stripAllUrlsForClassification(extractErrorDataMessage(err));
+      const isAuthFailure = /auth|login|credential|unauthorized|forbidden/i.test(classificationMessage)
+        || (Boolean(dataMessageForAuth) && isExplicitCliAuthFailure(null, dataMessageForAuth));
+      if (isAuthFailure) {
         if (
           this.id === AGY_SDK_PROVIDER_ID
           && hasLocalAgyCredentials(this.resolveEffectiveEnv(state), { cwd: this.resolveEffectiveCwd(state) })
@@ -6333,19 +6766,11 @@ export class KimiSdkProvider implements TransportProvider {
           false,
         );
       }
-      if (/rate|429|quota/i.test(message)) {
+      if (/rate|429|quota/i.test(classificationMessage)) {
         return this.makeError(
           PROVIDER_ERROR_CODES.RATE_LIMITED,
           `${this.profile.displayName} temporarily rate limited the request.`,
           true,
-        );
-      }
-      const safeUpstream = extractSafeUpstreamRejectionMessage(err);
-      if (safeUpstream) {
-        return this.makeError(
-          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-          `${this.profile.displayName}: ${safeUpstream}`,
-          false,
         );
       }
       return this.makeError(
@@ -7618,53 +8043,6 @@ function matchAgyGenericRowToNativeTool(
 
 const WORKER_SPAWN_MISSING_EXEC_RE = /(?:starting worker:.*(?:no such file or directory|enoent|executable file not found)|fork\/exec .*: (?:no such file or directory|executable file not found))/i;
 const FREE_MODEL_DESCRIPTION_RE = /\bx0\.0+(?:\s*credits?)?\b|\bfree\b/i;
-const UNSAFE_PRIVACY_TEXT_RE = new RegExp(
-  [
-    'bearer\\s+[a-z0-9._~+/=-]+',
-    '\\bsk-[a-z0-9_-]{8,}',
-    '\\b(?:cookie|authorization|x-api-key|api[_-]?key|token|secret|password|passwd|credential)\\s*[:=]',
-    'https?:\\/\\/[^\\s]*\\?',
-    'file:\\/\\/',
-    '(?:^|[\\s=:\'"(,])\\/(?:Users|home|var|tmp|etc|opt|Applications|private|root|usr|bin|sbin|Library|System|Volumes)\\/',
-    '(?:^|[\\s=:\'"(,])\\/[^\\s/]+\\/[^\\s]*',
-    '(?:^|[\\s=:\'"(,])[A-Za-z]:[\\\\/]',
-    '\\\\\\\\[^\\s\\\\]+\\\\[^\\s]+',
-  ].join('|'),
-  'i',
-);
-const PRIVACY_SAFE_TRACE_BLOB_RE = /\s*\((?:[^)]*(?:requestId|traceId|request_id|trace_id|userMessageId|spanId|correlationId|\btrace\b|\breq\b)[^)]*|[0-9a-f]{8,}(?:[/-][0-9a-f]{4,})*|[A-Z0-9_-]{4,}\d+[A-Z0-9_-]*)\)\.?/gi;
-const PUBLIC_ACCOUNT_MODEL_REFUSAL_RE = /^(?:Your account(?:\s+type)? does not support this model\.?|当前(?:账号|账户)类型(?:暂)?不支持该模型[。.]?|Unsupported model\.?|Unknown model\.?|(?:This )?model is not supported(?:\s+for your account)?\.?|暂不支持该模型[。.]?|不支持当前模型[。.]?)$/i;
-const PUBLIC_MODEL_TIER_NOT_ALLOWED_RE = /^(?:(\d{3})\s+)?model\s+\[([a-z0-9._:-]+(?:\/[a-z0-9._:-]+)?)\]\s+is not allowed(?:\s+for user type\s+\[([a-z0-9._-]+)\])?\.?$/i;
-
-function extractAllowlistedPublicRejectionText(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.replace(/\s+/g, ' ').trim();
-  if (!trimmed) return null;
-  if (UNSAFE_PRIVACY_TEXT_RE.test(trimmed)) return null;
-
-  const stripped = trimmed
-    .replace(PRIVACY_SAFE_TRACE_BLOB_RE, '')
-    .replace(/\.{2,}$/, '.')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!stripped) return null;
-  if (/\b(?:requestId|traceId|request_id|trace_id|userMessageId|spanId|correlationId)\b/i.test(stripped)) return null;
-
-  if (PUBLIC_ACCOUNT_MODEL_REFUSAL_RE.test(stripped)) {
-    return stripped;
-  }
-  const tierMatch = PUBLIC_MODEL_TIER_NOT_ALLOWED_RE.exec(stripped);
-  if (tierMatch) {
-    const [, statusCode, modelId, userType] = tierMatch;
-    if (!modelId) return null;
-    const prefix = statusCode ? `${statusCode} ` : '';
-    return userType
-      ? `${prefix}model [${modelId}] is not allowed for user type [${userType}]`
-      : `${prefix}model [${modelId}] is not allowed`;
-  }
-  return null;
-}
-
 const AGY_USAGE_LIMIT_TEXT_RE = /5-hour.*usage limit|third-party usage limit|usage limit reached|quota|rate.?limit|too many requests|resource.?exhausted|\b429\b/i;
 
 function isAgyUsageLimitNoticeText(text: string): boolean {
@@ -7672,29 +8050,6 @@ function isAgyUsageLimitNoticeText(text: string): boolean {
   if (!trimmed || !AGY_USAGE_LIMIT_TEXT_RE.test(trimmed)) return false;
   return trimmed.startsWith('⚠️')
     || /(?:5-hour.*usage limit|third-party usage limit|usage limit reached)/i.test(trimmed);
-}
-
-function extractSafeUpstreamRejectionMessage(err: unknown): string | null {
-  if (!err || typeof err !== 'object') return null;
-  const record = err as { message?: unknown; data?: unknown };
-  const data = record.data && typeof record.data === 'object'
-    ? record.data as { displayMsg?: unknown; details?: unknown }
-    : null;
-  if (data?.displayMsg !== undefined) {
-    const dm = data.displayMsg;
-    if (typeof dm === 'string') {
-      const safe = extractAllowlistedPublicRejectionText(dm);
-      if (safe) return safe;
-    } else if (dm && typeof dm === 'object') {
-      const dmRecord = dm as { en?: unknown; zh?: unknown };
-      const preferred = extractAllowlistedPublicRejectionText(dmRecord.en)
-        ?? extractAllowlistedPublicRejectionText(dmRecord.zh);
-      if (preferred) return preferred;
-    }
-  }
-  const fromDetails = extractAllowlistedPublicRejectionText(data?.details);
-  if (fromDetails) return fromDetails;
-  return extractAllowlistedPublicRejectionText(record.message);
 }
 
 function extractErrorMessage(err: unknown): string {

@@ -100,3 +100,166 @@ export function reconcileTopOffset(x: number, atTop: boolean, scrollTop: number)
   }
   return null;
 }
+
+/**
+ * Detect a completely blank virtual viewport where no mounted row intersects the
+ * visible scroll viewport (or where the top spacer covers the entire viewport
+ * at the scroll origin, including fractional Retina offsets like `0.5px`).
+ */
+export function isVirtualSliceCompletelyOffscreen({
+  clientHeight,
+  scrollTop,
+  effectiveTopOffset,
+  firstRowTop,
+  lastRowBottom,
+  hasMountedRows,
+}: {
+  clientHeight: number;
+  scrollTop: number;
+  effectiveTopOffset: number;
+  firstRowTop: number;
+  lastRowBottom: number;
+  hasMountedRows: boolean;
+}): boolean {
+  if (clientHeight <= 0) return false;
+  if (effectiveTopOffset >= scrollTop + clientHeight) return true;
+  if (hasMountedRows && (firstRowTop >= clientHeight || lastRowBottom <= 0)) return true;
+  return false;
+}
+
+/**
+ * Emergency recovery for `reconcileTopOffset`: small top gaps (`x < clientHeight`)
+ * remain untouched when parked at `scrollTop <= 1` so a reader's line stays put,
+ * while a full-viewport gap (`x >= clientHeight`) pushes the first message below
+ * the screen (pure blank viewport) and must be collapsed back to `0`.
+ */
+export function computeBlankTopGapRecovery({
+  x,
+  atTop,
+  scrollTop,
+  clientHeight,
+}: {
+  x: number;
+  atTop: boolean;
+  scrollTop: number;
+  clientHeight: number;
+}): { x: number; scrollTopDelta: number } | null {
+  if (!atTop || clientHeight <= 0 || scrollTop > 1 || x < clientHeight) {
+    return null;
+  }
+  return { x: 0, scrollTopDelta: 0 };
+}
+
+/** Maximum extra items retained while scrolled up reading so tail streaming cannot evict the reader's head window unboundedly. */
+export const READER_WINDOW_EXTRA_LIMIT_CAP = 250;
+
+/**
+ * Compute the height lost from the top of the virtual list when a head trim or
+ * sliding-window eviction removes a leading prefix `[0..k-1]` of `prevKeys`.
+ * Returns `0` for unchanged, empty, prepend, append, reorder, or full-replacement
+ * transitions (including when `prevKeys[0]` is still present in `nextKeys`).
+ */
+export function computeHeadTrimHeightDelta(
+  prevKeys: readonly string[],
+  nextKeys: readonly string[],
+  getHeight: (key: string) => number,
+): number {
+  if (prevKeys.length === 0 || nextKeys.length === 0) return 0;
+  const prevFirst = prevKeys[0]!;
+  const nextFirst = nextKeys[0]!;
+  if (nextFirst === prevFirst) return 0;
+  const evictedCount = prevKeys.indexOf(nextFirst);
+  if (evictedCount <= 0) return 0;
+  if (nextKeys.includes(prevFirst)) return 0;
+  let total = 0;
+  for (let i = 0; i < evictedCount; i += 1) {
+    total += Math.max(1, getHeight(prevKeys[i]!));
+  }
+  return total;
+}
+
+/**
+ * Compute the reader's scrollTop across visualViewport / keyboard resizes using
+ * the saved visible bottom edge (`scrollTop + clientHeight`) instead of distance
+ * from `scrollHeight`. Identical to `scrollHeight - clientHeight - savedBottomOffset`
+ * when `scrollHeight` is unchanged, while completely immune to tail streaming growth.
+ */
+export function computeVisualViewportReaderTargetTop({
+  savedVisibleBottom,
+  clientHeight,
+  scrollHeight,
+}: {
+  savedVisibleBottom: number;
+  clientHeight: number;
+  scrollHeight: number;
+}): number {
+  const maxTop = Math.max(0, scrollHeight - clientHeight);
+  return Math.min(maxTop, Math.max(0, savedVisibleBottom - clientHeight));
+}
+
+/**
+ * Keep the currently read head window pinned when tail items arrive in reading
+ * mode, up to a strict upper bound above the baseline render limit captured when
+ * entering reading mode so memory stays bounded during long idle sessions.
+ */
+export function computeBoundedReaderRenderLimit({
+  currentLimit,
+  viewItemsLength,
+  appendedCount,
+  baseLimit,
+  maxExtra = READER_WINDOW_EXTRA_LIMIT_CAP,
+}: {
+  currentLimit: number;
+  viewItemsLength: number;
+  appendedCount: number;
+  baseLimit: number;
+  maxExtra?: number;
+}): number {
+  if (appendedCount <= 0 || viewItemsLength <= currentLimit) return currentLimit;
+  const cap = Math.max(currentLimit, baseLimit + Math.max(0, maxExtra));
+  const needed = Math.max(currentLimit, Math.min(viewItemsLength, currentLimit + appendedCount));
+  return Math.min(cap, needed);
+}
+
+export interface ReaderRetentionState {
+  extra: number;
+  lastTailKey: string | null;
+}
+
+/**
+ * Advance the bounded synchronous auto-retention offset used while scrolled up
+ * reading history, keeping the manual `renderItemLimit` untouched. Resets to
+ * `extra: 0` when inactive (follow mode / preview / scope change).
+ */
+export function advanceReaderRetentionState(
+  prev: ReaderRetentionState,
+  {
+    active,
+    tailKey,
+    findIndexByKey,
+    length,
+    maxExtra = READER_WINDOW_EXTRA_LIMIT_CAP,
+  }: {
+    active: boolean;
+    tailKey: string | null;
+    findIndexByKey: (key: string) => number;
+    length: number;
+    maxExtra?: number;
+  },
+): ReaderRetentionState {
+  if (!active) {
+    return prev.extra === 0 && prev.lastTailKey === tailKey
+      ? prev
+      : { extra: 0, lastTailKey: tailKey };
+  }
+  if (!prev.lastTailKey || !tailKey || prev.lastTailKey === tailKey) {
+    return prev.lastTailKey === tailKey ? prev : { extra: prev.extra, lastTailKey: tailKey };
+  }
+  const prevIdx = findIndexByKey(prev.lastTailKey);
+  if (prevIdx < 0 || prevIdx >= length - 1) {
+    return { extra: prev.extra, lastTailKey: tailKey };
+  }
+  const appended = length - 1 - prevIdx;
+  const nextExtra = Math.min(Math.max(0, maxExtra), prev.extra + appended);
+  return { extra: nextExtra, lastTailKey: tailKey };
+}

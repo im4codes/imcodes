@@ -1240,7 +1240,7 @@ describe('Global Non-Developer UI Mode', () => {
     );
     await waitFor(() => {
       expect(document.querySelector('[data-testid="session-agent-type"]')).toBeNull();
-      expect(document.querySelector('.session-identity-tabs')).toBeNull();
+      expect(document.querySelector('.session-identity-tabs')).toBeTruthy();
       expect(screen.queryByPlaceholderText('session.workingDirPlaceholder')).toBeNull();
       expect(document.querySelector('.session-settings-supervision-panel')).toBeNull();
     });

@@ -41,17 +41,6 @@ html[data-theme="light"] .discussions-progress-segment-index {
   color: var(--light-text);
 }
 
-html[data-theme="light"] .team-discussion-guide-arrow {
-  background: #ffffff;
-  border-color: var(--light-border);
-}
-
-html[data-theme="light"] .team-discussion-guide-close:hover,
-html[data-theme="light"] .team-discussion-guide-action:hover {
-  background: #eef2f6;
-  color: var(--light-text);
-}
-
 html[data-theme="light"] .menu-dropdown-p2p,
 html[data-theme="light"] .menu-dropdown-p2p .p2p-dropdown-rounds {
   background: #ffffff;

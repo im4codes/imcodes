@@ -50,7 +50,7 @@ import { PendingQuestionRegistry, type InteractiveQuestionAnswerer, type Resolve
 import { MEMORY_MCP_STATUS, type MemoryMcpProviderStatusView } from '../../../shared/memory-ws.js';
 import logger from '../../util/logger.js';
 import { CLAUDE_SDK_EFFORT_LEVELS, type TransportEffortLevel } from '../../../shared/effort-levels.js';
-import { normalizeTransportCwd, resolveClaudeCodePathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
+import { normalizeTransportCwd, prepareSpawnCommand, resolveClaudeCodePathForSdk, resolveExecutableForSpawn } from '../transport-paths.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
 import { rematerializeOutboundPayload } from '../transport-runtime-assembly.js';
 import { getDefaultMcpServers } from './getDefaultMcpServers.js';
@@ -583,8 +583,18 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     const resolved = resolveExecutableForSpawn(binaryPath);
     await access(resolved.executable, fsConstants.X_OK).catch(async () => {
       const { execFile } = await import('node:child_process');
+      const prepared = prepareSpawnCommand(resolved, ['--version'], process.env);
       await new Promise<void>((resolve, reject) => {
-        execFile(resolved.executable, [...resolved.prependArgs, '--version'], { windowsHide: true }, (err) => (err ? reject(err) : resolve()));
+        execFile(
+          prepared.command,
+          prepared.args,
+          {
+            windowsHide: true,
+            shell: false,
+            ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+          },
+          (err) => (err ? reject(err) : resolve()),
+        );
       });
     });
     this.config = config;
@@ -615,6 +625,25 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       ...(!(auth.authenticated && auth.reusable) ? { error: `Claude local auth unavailable: ${auth.reason ?? 'unknown reason'}` } : {}),
       ...(cfg.planLabel ? {} : {}), // planLabel lives in session-info, not model list
     };
+  }
+
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (!this.config) return;
+    for (const state of this.sessions.values()) {
+      if (state.currentQuery || state.authRefreshRetryPending) continue;
+      const authEnv = mergeProcessEnv(process.env, state.env ?? {});
+      if (!hasLocalAuthCandidate(this.id, authEnv)) {
+        state.localAuthContext = undefined;
+        continue;
+      }
+      try {
+        const refreshed = await detectLocalAuthContext(this.id, authEnv);
+        state.localAuthContext = refreshed.authenticated && refreshed.reusable ? refreshed : undefined;
+      } catch (err) {
+        state.localAuthContext = undefined;
+        logger.debug({ provider: this.id, routeId: state.routeId, err }, 'Claude SDK auth context re-probe failed after login');
+      }
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -983,6 +1012,15 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
     }
     const payload = normalizeProviderPayload(payloadOrMessage, _attachments, extraSystemPrompt);
     state.runtimeActivityGeneration = payload.activityGeneration;
+    if (!state.localAuthContext) {
+      const authEnv = mergeProcessEnv(process.env, state.env ?? {});
+      if (hasLocalAuthCandidate(this.id, authEnv)) {
+        const refreshed = await detectLocalAuthContext(this.id, authEnv).catch(() => null);
+        if (refreshed?.authenticated && refreshed.reusable) {
+          state.localAuthContext = refreshed;
+        }
+      }
+    }
     await this.startQuery(
       sessionId,
       state,
@@ -1217,7 +1255,9 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
       } : {}),
     };
     options.spawnClaudeCodeProcess = (req: { command: string; args: string[]; cwd?: string; env?: Record<string, string>; signal?: AbortSignal }) => {
-      const child = spawnWithLinuxOomProtection(req.command, req.args, {
+      const resolved = resolveExecutableForSpawn(req.command, req.env);
+      const prepared = prepareSpawnCommand(resolved, req.args, req.env);
+      const child = spawnWithLinuxOomProtection(prepared.command, prepared.args, {
         // Own process group and session on POSIX. A reparented descendant keeps
         // its PGID but loses its PPID, so after the agent parent dies this is the
         // only ownership token teardown still has. Without it the eight vitest
@@ -1227,6 +1267,8 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
         env: req.env,
         signal: req.signal,
         stdio: ['pipe', 'pipe', 'pipe'],
+        shell: false,
+        ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         windowsHide: true,
       });
       state.currentChild = child;
@@ -2056,7 +2098,10 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
             : (sdkDetails || precedingAssistantText || 'Claude execution failed');
         const details = appendClaudeAuthRecoveryGuidance(rawDetails);
         const connectionClosed = this.isConnectionClosedMidResponseError(details);
-        state.pendingError = this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, details, connectionClosed, msg);
+        const errorCode = isClaudeAuthFailureMessage(rawDetails)
+          ? PROVIDER_ERROR_CODES.AUTH_FAILED
+          : PROVIDER_ERROR_CODES.PROVIDER_ERROR;
+        state.pendingError = this.makeError(errorCode, details, connectionClosed, msg);
         if (connectionClosed) {
           // Claude Code can emit a terminal error result while leaving the SDK
           // Query iterator open forever. Interrupt + close the failed query so
@@ -3506,15 +3551,19 @@ export class ClaudeCodeSdkProvider implements TransportProvider, InteractiveQues
   }
 
   private normalizeError(err: unknown): ProviderError {
-    const message = appendClaudeAuthRecoveryGuidance(err instanceof Error ? err.message : String(err));
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = appendClaudeAuthRecoveryGuidance(rawMessage);
     if (/ENOENT|not found|spawn .*claude/i.test(message)) {
       return this.makeError(PROVIDER_ERROR_CODES.PROVIDER_NOT_FOUND, `Claude binary not found: ${message}`, false, err);
     }
     if (/resume|session/i.test(message) && /not found|invalid|unknown/i.test(message)) {
       return this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, message, true, err);
     }
+    const errorCode = isClaudeAuthFailureMessage(rawMessage)
+      ? PROVIDER_ERROR_CODES.AUTH_FAILED
+      : PROVIDER_ERROR_CODES.PROVIDER_ERROR;
     return this.makeError(
-      PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+      errorCode,
       message,
       this.isConnectionClosedMidResponseError(message),
       err,

@@ -2016,6 +2016,7 @@ export class WsClient {
     agentId: AutoLoginCapableAgentType,
     sessionName?: string,
     trigger: 'auto' | 'manual' = 'manual',
+    accountType?: import('@shared/provider-auth.js').TraeAuthAccountType,
   ): boolean {
     if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
@@ -2028,6 +2029,7 @@ export class WsClient {
       agentId,
       ...(sessionName ? { sessionName } : {}),
       trigger,
+      ...(accountType ? { accountType } : {}),
     });
     return true;
   }

@@ -52,6 +52,7 @@ import {
   type InstallOpenCodeOptions,
 } from '../node/install-opencode-cli.js';
 import { killProcessTree } from '../util/kill-process-tree.js';
+import { augmentEnvWithWindowsCrtFallback } from '../util/windows-crt-fallback.js';
 import { DSH_SUPPORTED_PACKAGE } from './providers/deepseek-harness/runtime.js';
 import { PI_SUPPORTED_PACKAGE } from './providers/pi/runtime.js';
 import { getNpmUserPrefixDir, omitWindowsEnvKeys, resolveNodePackageRoot } from './transport-paths.js';
@@ -68,8 +69,8 @@ const CODEBUDDY_UNIX_INSTALL_URL = 'https://copilot.tencent.com/cli/install.sh';
 const CODEBUDDY_WIN_INSTALL_URL = 'https://copilot.tencent.com/cli/install.ps1';
 const QWEN_UNIX_INSTALL_URL = 'https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh';
 const QWEN_WIN_INSTALL_URL = 'https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.ps1';
-const QODER_UNIX_INSTALL_URL = 'https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli/install.sh';
-const QODER_WIN_INSTALL_URL = 'https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli/install.ps1';
+const QODER_UNIX_INSTALL_URL = 'https://qoder.com/install';
+const QODER_WIN_INSTALL_URL = 'https://qoder.com/install.ps1';
 const MUSE_UNIX_INSTALL_URL = 'https://muse.meta.com/install.sh';
 const CURSOR_UNIX_INSTALL_URL = 'https://cursor.com/install';
 const CURSOR_WIN_INSTALL_URL = 'https://cursor.com/install?win32=true';
@@ -414,11 +415,15 @@ async function defaultIsNpmAvailable(env: NodeJS.ProcessEnv, platform: NodeJS.Pl
 }
 
 function buildDefaultDeps(overrides?: Partial<AgentCliInstallerDeps>): AgentCliInstallerDeps {
+  const platform = overrides?.platform ?? process.platform;
+  const rawEnv = overrides?.env ?? process.env;
   return {
-    platform: overrides?.platform ?? process.platform,
+    platform,
     arch: overrides?.arch ?? process.arch,
     ...(overrides?.isMusl !== undefined ? { isMusl: overrides.isMusl } : {}),
-    env: overrides?.env ?? process.env,
+    env: platform === 'win32'
+      ? augmentEnvWithWindowsCrtFallback(rawEnv, { platform })
+      : rawEnv,
     homeDir: overrides?.homeDir ?? homedir(),
     fetchImpl: overrides?.fetchImpl ?? fetch,
     commandTimeoutMs: overrides?.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,

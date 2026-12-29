@@ -289,6 +289,78 @@ describe('conpty backend', () => {
         else process.env.PATH = origPath;
       }
     });
+
+    it('keeps isolated vc-crt strictly last AFTER APPDATA\\npm, daemon-runtime, and nodeDir on Windows ConPTY PATH', async () => {
+      const fs = await import('node:fs');
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const { WINDOWS_CRT_DLL_FILENAMES, WINDOWS_CRT_SUBDIR } = await import('../../shared/windows-crt-dlls.js');
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'imcodes-conpty-wincrt-'));
+      const winRoot = path.join(root, 'Windows');
+      const sys32 = path.join(winRoot, 'System32');
+      const bundleDir = path.join(root, 'daemon-runtime');
+      const npmBinDir = path.join(bundleDir, 'node_modules', 'npm', 'bin');
+      const crtDir = path.join(bundleDir, WINDOWS_CRT_SUBDIR);
+      fs.mkdirSync(sys32, { recursive: true });
+      fs.mkdirSync(npmBinDir, { recursive: true });
+      fs.mkdirSync(crtDir, { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, 'package', 'dist', 'src'), { recursive: true });
+      fs.writeFileSync(path.join(bundleDir, 'package', 'package.json'), JSON.stringify({ name: 'imcodes', version: '1.0.0' }));
+      fs.writeFileSync(path.join(bundleDir, 'package', 'dist', 'src', 'index.js'), 'export {};\n');
+      const fakeNode = path.join(bundleDir, 'node.exe');
+      fs.writeFileSync(fakeNode, 'fake');
+      fs.writeFileSync(path.join(bundleDir, 'npx.cmd'), '@ECHO off\r\n');
+      fs.writeFileSync(path.join(npmBinDir, 'npm-cli.js'), '// npm');
+      fs.writeFileSync(path.join(npmBinDir, 'npx-cli.js'), '// npx');
+      for (const dll of WINDOWS_CRT_DLL_FILENAMES) {
+        fs.writeFileSync(path.join(crtDir, dll), `crt:${dll}`);
+      }
+
+      const origPlatform = process.platform;
+      const origMux = process.env.IMCODES_MUX;
+      const origAppData = process.env.APPDATA;
+      const origNodeBin = process.env.IMCODES_NODE_BIN;
+      const origSysRoot = process.env.SystemRoot;
+      const origPath = process.env.PATH;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      process.env.IMCODES_MUX = 'conpty';
+      process.env.APPDATA = 'C:\\Users\\k\\AppData\\Roaming';
+      process.env.IMCODES_NODE_BIN = fakeNode;
+      process.env.SystemRoot = winRoot;
+      process.env.PATH = `${crtDir}/;${bundleDir};C:\\Windows\\System32`;
+
+      try {
+        await conpty.conptyNewSession('win-crt-last', 'cmd');
+        const spawnedEnv = spawnMock.mock.calls.at(-1)?.[2]?.env as Record<string, string>;
+        const pathKeys = Object.keys(spawnedEnv).filter((k) => k.toUpperCase() === 'PATH');
+        expect(pathKeys).toHaveLength(1);
+        const entries = spawnedEnv[pathKeys[0]!].split(';');
+        const norm = (s: string) => s.replace(/[\\/]+$/, '').toLowerCase();
+        const crtMatches = entries.filter((e) => norm(e) === norm(crtDir));
+        expect(crtMatches).toHaveLength(1);
+        expect(entries.at(-1)).toBe(crtDir);
+        const idxNpm = entries.indexOf('C:\\Users\\k\\AppData\\Roaming\\npm');
+        const idxBundle = entries.indexOf(bundleDir);
+        const idxNodeDir = entries.indexOf(path.dirname(process.execPath));
+        expect(idxNpm).toBeGreaterThanOrEqual(0);
+        expect(idxBundle).toBeGreaterThan(idxNpm);
+        expect(idxNodeDir).toBeGreaterThan(idxBundle);
+        expect(entries.indexOf(crtDir)).toBeGreaterThan(idxNodeDir);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+        Object.defineProperty(process, 'platform', { value: origPlatform });
+        if (origMux === undefined) delete process.env.IMCODES_MUX;
+        else process.env.IMCODES_MUX = origMux;
+        if (origAppData === undefined) delete process.env.APPDATA;
+        else process.env.APPDATA = origAppData;
+        if (origNodeBin === undefined) delete process.env.IMCODES_NODE_BIN;
+        else process.env.IMCODES_NODE_BIN = origNodeBin;
+        if (origSysRoot === undefined) delete process.env.SystemRoot;
+        else process.env.SystemRoot = origSysRoot;
+        if (origPath === undefined) delete process.env.PATH;
+        else process.env.PATH = origPath;
+      }
+    });
   });
 
   describe('conptySessionExists / conptyListSessions', () => {

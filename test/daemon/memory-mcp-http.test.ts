@@ -32,6 +32,7 @@ vi.mock('../../src/util/logger.js', () => ({
 }));
 
 import { closeHookServer, getActiveHookServerPort, startHookServer } from '../../src/daemon/hook-server.js';
+import { registerPendingHookCredential } from '../../src/daemon/hook-session-credential.js';
 import { createMemoryMcpHttpHandler, MEMORY_MCP_HTTP_HEADERS, MEMORY_MCP_HTTP_PATH } from '../../src/daemon/memory-mcp-http.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR, HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import { buildCodexMcpThreadConfig } from '../../src/agent/providers/codex-sdk.js';
@@ -1393,5 +1394,108 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     invalidateSharedMemoryAcl();
     await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: 'memory' } });
     expect((await client.listTools()).tools.some((t) => t.name === 'ext_http_remote_tool')).toBe(false);
+  });
+
+  it('authenticates real /mcp initialize, reuse, commit handoff, and failure revocation with in-memory pending hookCredential', async () => {
+    const authorityHome = tempAuthorityHome();
+    let storedSession = {
+      name: 'deck_pending_w1',
+      projectName: 'pending',
+      role: 'w1',
+      agentType: 'opencode-sdk',
+      runtimeType: 'transport',
+      sessionInstanceId: 'inst-pending-1',
+      runtimeEpoch: 'epoch-pending-1',
+      projectDir: authorityHome,
+      state: 'idle',
+      hookCredential: 'cred-old-1',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    getSessionMock.mockImplementation((name: string) => (name === 'deck_pending_w1' ? storedSession : undefined));
+    listSessionsMock.mockImplementation(() => [storedSession]);
+
+    const { server, port } = await startHookServer(() => {}, {
+      authorityHome,
+      bindListener: listenEphemeral,
+    });
+    cleanups.push(() => closeHookServer(server).catch(() => {}));
+
+    const releaseOk = registerPendingHookCredential('deck_pending_w1', 'cred-new-ok');
+    cleanups.push(async () => { releaseOk(); });
+
+    // Old credential rejected during pending relaunch overlay
+    const oldRes = await rawHttpRequest({
+      port,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_pending_w1',
+        [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-pending-1',
+        [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-old-1',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } }),
+    });
+    expect(oldRes.status).toBe(403);
+    expect(oldRes.body).toContain(HOOK_SESSION_CREDENTIAL_ERROR);
+
+    // New credential completes real MCP initialize + tool listing while overlay is active
+    const okTransport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
+      requestInit: {
+        headers: {
+          [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_pending_w1',
+          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-pending-1',
+          [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-new-ok',
+        },
+      },
+    });
+    const okClient = new Client({ name: 'pending-ok-client', version: '1' });
+    cleanups.unshift(() => okClient.close().catch(() => {}));
+    await okClient.connect(okTransport);
+    expect((await okClient.listTools()).tools.length).toBeGreaterThan(0);
+
+    // Success handoff: persist committed credential, dispose overlay, keep same connection alive
+    storedSession = { ...storedSession, hookCredential: 'cred-new-ok' };
+    releaseOk();
+    expect((await okClient.listTools()).tools.length).toBeGreaterThan(0);
+
+    // Failure revocation: connect with transient credential, dispose without committing -> rejected
+    const releaseFail = registerPendingHookCredential('deck_pending_w1', 'cred-fail-transient');
+    cleanups.push(async () => { releaseFail(); });
+    const failTransport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}${MEMORY_MCP_HTTP_PATH}`), {
+      requestInit: {
+        headers: {
+          [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_pending_w1',
+          [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-pending-1',
+          [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-fail-transient',
+        },
+      },
+    });
+    const failClient = new Client({ name: 'pending-fail-client', version: '1' });
+    cleanups.unshift(() => failClient.close().catch(() => {}));
+    await failClient.connect(failTransport);
+    expect((await failClient.listTools()).tools.length).toBeGreaterThan(0);
+
+    releaseFail();
+    await expect(failClient.listTools()).rejects.toThrow();
+    const afterRevokeRes = await rawHttpRequest({
+      port,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        [MEMORY_MCP_HTTP_HEADERS.SESSION]: 'deck_pending_w1',
+        [MEMORY_MCP_HTTP_HEADERS.SESSION_INSTANCE_ID]: 'inst-pending-1',
+        [HOOK_SESSION_CREDENTIAL_HEADER]: 'cred-fail-transient',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } }),
+    });
+    expect(afterRevokeRes.status).toBe(403);
+    expect(afterRevokeRes.body).toContain(HOOK_SESSION_CREDENTIAL_ERROR);
+    // Committed credential remains healthy
+    expect((await okClient.listTools()).tools.length).toBeGreaterThan(0);
   });
 });

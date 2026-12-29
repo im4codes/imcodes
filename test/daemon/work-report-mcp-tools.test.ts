@@ -581,4 +581,24 @@ describe('work report MCP tools', () => {
       await client.close();
     }
   });
+
+  it('publishes concise human-facing submit_work_report guidance excluding routine Q&A and internal task-pair/Brain states', async () => {
+    const server = createMemoryMcpServer(makeCaller(), {}, { workReportClientOptions: { endpoint: ENDPOINT } });
+    const client = new Client({ name: 'wr-desc-test', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), server.connect(st)]);
+    try {
+      const tools = (await client.listTools()).tools;
+      const submit = tools.find((tool) => tool.name === WORK_REPORT_MCP_TOOLS.SUBMIT);
+      expect(submit?.description).toContain('human-facing');
+      expect(submit?.description).toContain('milestones');
+      expect(submit?.description).toContain('completed plans');
+      expect(submit?.description).toContain('real incidents');
+      expect(submit?.description).toContain('offline owner decisions');
+      expect(submit?.description).toContain('same dedupKey with category="task_result", outcome="success"');
+      expect(submit?.description).toContain('Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts');
+    } finally {
+      await client.close();
+    }
+  });
 });

@@ -53,7 +53,12 @@ import {
   verifyDaemonRuntimeArchive,
   writeDaemonRuntimeJson,
 } from './daemon-runtime-artifacts.mjs';
-import { filterDaemonRuntimeOptionalDependencies, isExcludedDaemonRuntimePlatformSdkPackage } from '../shared/daemon-runtime-packages.ts';
+import {
+  DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS,
+  filterDaemonRuntimeOptionalDependencies,
+  isExcludedDaemonRuntimePlatformSdkPackage,
+  isIncludedDaemonRuntimeOptionalPeerPackage,
+} from '../shared/daemon-runtime-packages.ts';
 import {
   normalizeNodeExeBuildVersion,
   sha256File,
@@ -75,6 +80,12 @@ import {
   resolveOpenCodePlatformPackage,
   verifyBufferIntegrity,
 } from '../shared/opencode-cli.ts';
+import { WINDOWS_CRT_SUBDIR } from '../shared/windows-crt-dlls.ts';
+import {
+  REQUIRED_WIN_CRT_DLLS,
+  collectRequiredWinCrtDlls,
+  resolveWinVcRedistDirs,
+} from './windows-crt-collector.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..');
@@ -111,6 +122,7 @@ function parseArgs(argv) {
     buildVersion: '',
     skipBuild: false,
     keepStaging: false,
+    requireVcCrt: false,
     stageDir: '',
   };
 
@@ -148,12 +160,15 @@ function parseArgs(argv) {
       opts.skipBuild = true;
     } else if (arg === '--keep-staging') {
       opts.keepStaging = true;
+    } else if (arg === '--require-vc-crt') {
+      opts.requireVcCrt = true;
     } else if (arg === '--help' || arg === '-h') {
       console.log(
         'usage: build-daemon-runtime.mjs [--target <os>-<arch>] [--os <os> --arch <arch>] '
         + '[--out-dir <dir>] [--node-version <v24.x.y>] [--node-bin <path>] '
         + '[--opencode-bin <path>] [--opencode-registry <url>] [--skip-opencode] '
-        + '[--source-node-modules <dir>] [--build-version <ver>] [--skip-build] [--keep-staging]',
+        + '[--source-node-modules <dir>] [--build-version <ver>] [--skip-build] [--keep-staging] '
+        + '[--require-vc-crt]',
       );
       process.exit(0);
     } else {
@@ -405,37 +420,75 @@ export function buildRuntimePackageJson(sourcePackageJson, buildVersion) {
   return `${JSON.stringify(pkg, null, 2)}\n`;
 }
 
-export function stageProductionNodeModules(sourceNodeModules, destNodeModules, packageLock, targetInfo) {
+export function stageProductionNodeModules(sourceNodeModules, destNodeModules, packageLock, targetInfo, options = {}) {
   if (!existsSync(sourceNodeModules)) {
     throw new Error(`source node_modules does not exist: ${sourceNodeModules}`);
   }
+  const fallbackNodeModulesDir = options.fallbackNodeModulesDir;
   const lockPackages = packageLock.packages ?? {};
   mkdirSync(destNodeModules, { recursive: true });
 
-  const copyFilter = (src) => {
+  const makeCopyFilter = (rootNmDir, isQoderSdk = false) => (src) => {
     const lst = lstatSync(src);
     if (lst.isSymbolicLink()) return false;
     const base = src.split(/[\\/]/).pop() ?? '';
     if (base === '.bin' || base === '.cache') return false;
 
-    const relFromSourceNm = relative(sourceNodeModules, src).replaceAll('\\', '/');
-    if (!relFromSourceNm) return true;
-    const lockKey = `node_modules/${relFromSourceNm}`;
+    const relFromRootNm = relative(rootNmDir, src).replaceAll('\\', '/');
+    if (!relFromRootNm) return true;
+    if (isQoderSdk && relFromRootNm.startsWith('@qoder-ai/qoder-agent-sdk/')) {
+      const relInQoder = relFromRootNm.slice('@qoder-ai/qoder-agent-sdk/'.length);
+      if (DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS.some((sub) => relInQoder === sub || relInQoder.startsWith(`${sub}/`))) {
+        return false;
+      }
+    }
+    const lockKey = `node_modules/${relFromRootNm}`;
     // Check package boundaries at any depth (both lockfile-tracked and lockless nested trees).
-    const packageTail = relFromSourceNm.includes('/node_modules/')
-      ? relFromSourceNm.slice(relFromSourceNm.lastIndexOf('/node_modules/') + '/node_modules/'.length)
-      : relFromSourceNm;
+    const packageTail = relFromRootNm.includes('/node_modules/')
+      ? relFromRootNm.slice(relFromRootNm.lastIndexOf('/node_modules/') + '/node_modules/'.length)
+      : relFromRootNm;
     const segments = packageTail.split('/');
     const isPkgRoot = segments.length === 1 || (segments[0].startsWith('@') && segments.length === 2);
     if (isPkgRoot) {
       if (isExcludedDaemonRuntimePlatformSdkPackage(packageTail)) {
         return false;
       }
-      if (relFromSourceNm.includes('/node_modules/') && lockPackages[lockKey]) {
+      if (relFromRootNm.includes('/node_modules/') && lockPackages[lockKey]) {
         return shouldKeepPackageLockEntry(lockKey, lockPackages[lockKey], targetInfo);
       }
     }
     return true;
+  };
+
+  const resolveContainedPackageDir = (rootNmDir, relPkg) => {
+    if (!rootNmDir || !existsSync(rootNmDir)) return null;
+    let rootReal;
+    try {
+      rootReal = realpathSync(rootNmDir);
+    } catch {
+      return null;
+    }
+    const rootPrefix = rootReal.endsWith('/') || rootReal.endsWith('\\') ? rootReal : `${rootReal}${rootReal.includes('\\') ? '\\' : '/'}`;
+    let cur = rootNmDir;
+    for (const seg of relPkg.split('/')) {
+      cur = join(cur, seg);
+      let lst;
+      try {
+        lst = lstatSync(cur);
+      } catch {
+        return null;
+      }
+      // Reject symlinks/junctions at scope OR package level below the trusted node_modules root.
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null;
+      let curReal;
+      try {
+        curReal = realpathSync(cur);
+      } catch {
+        return null;
+      }
+      if (curReal !== rootReal && !curReal.startsWith(rootPrefix)) return null;
+    }
+    return cur;
   };
 
   for (const [lockKey, pkgMeta] of Object.entries(lockPackages)) {
@@ -444,11 +497,23 @@ export function stageProductionNodeModules(sourceNodeModules, destNodeModules, p
     if (rel.includes('node_modules/')) continue;
     if (!shouldKeepPackageLockEntry(lockKey, pkgMeta, targetInfo)) continue;
 
-    const srcPkgDir = join(sourceNodeModules, ...rel.split('/'));
-    if (!existsSync(srcPkgDir)) continue;
+    let copyRootNm = sourceNodeModules;
+    let srcPkgDir = resolveContainedPackageDir(sourceNodeModules, rel);
+    if (!srcPkgDir && isIncludedDaemonRuntimeOptionalPeerPackage(rel) && fallbackNodeModulesDir) {
+      const fallbackDir = resolveContainedPackageDir(fallbackNodeModulesDir, rel);
+      if (fallbackDir) {
+        copyRootNm = fallbackNodeModulesDir;
+        srcPkgDir = fallbackDir;
+      }
+    }
+    if (!srcPkgDir) continue;
     const destPkgDir = join(destNodeModules, ...rel.split('/'));
     mkdirSync(dirname(destPkgDir), { recursive: true });
-    cpSync(srcPkgDir, destPkgDir, { recursive: true, dereference: false, filter: copyFilter });
+    cpSync(srcPkgDir, destPkgDir, {
+      recursive: true,
+      dereference: false,
+      filter: makeCopyFilter(copyRootNm, rel === '@qoder-ai/qoder-agent-sdk'),
+    });
   }
 
   return pruneStagedNodeModulesForTarget(destNodeModules, targetInfo);
@@ -730,17 +795,76 @@ export function stageBundledNpmToolchain({
 }
 
 /**
+ * Stage Microsoft-signed MSVC 2015–2022 VC++ CRT redistributable DLLs into
+ * `<stageDir>/vc-crt/` for Windows `daemon-runtime` bundles so clean Windows
+ * machines can resolve them via PATH fallback without touching System32.
+ */
+export function stageBundledWindowsCrtDlls({
+  stageDir,
+  targetInfo,
+  env = process.env,
+  execFn = execFileSync,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
+  requireCrt = false,
+}) {
+  if (!targetInfo?.isWindows) {
+    return { staged: false, dlls: [], missing: [], dir: '' };
+  }
+  const destDir = join(stageDir, WINDOWS_CRT_SUBDIR);
+  mkdirSync(destDir, { recursive: true });
+  const sourceDirs = resolveWinVcRedistDirs({
+    arch: targetInfo.arch,
+    env,
+    execFn,
+    hostPlatform,
+    hostArch,
+  });
+  const copied = collectRequiredWinCrtDlls(sourceDirs, destDir, new Set(), {
+    arch: targetInfo.arch,
+    strictPeDirs: sourceDirs,
+  });
+  const stagedLower = new Set(
+    existsSync(destDir)
+      ? readdirSync(destDir).map((name) => name.toLowerCase())
+      : [],
+  );
+  const missing = REQUIRED_WIN_CRT_DLLS.filter((name) => !stagedLower.has(name.toLowerCase()));
+  if (copied.length === 0) {
+    rmSync(destDir, { recursive: true, force: true });
+  }
+  if (missing.length > 0) {
+    const msg = `[build-daemon-runtime] Missing Windows VC++ CRT DLL(s) for ${targetInfo.target}: ${missing.join(', ')}`;
+    if (requireCrt) {
+      throw new Error(`${msg} (set IMCODES_WIN_VCREDIST_DIR or install MSVC Redistributable)`);
+    }
+    console.warn(`⚠️ ${msg}; continuing without complete ${WINDOWS_CRT_SUBDIR}/`);
+  }
+  return {
+    staged: missing.length === 0,
+    dlls: copied,
+    missing,
+    dir: copied.length > 0 ? destDir : '',
+  };
+}
+
+/**
  * Collect every signable PE binary across a Windows `daemon-runtime` tree
  * (top-level `node.exe`, `node_modules/`, and `package/`), sorted deterministically.
+ * Excludes top-level `vc-crt/` so Microsoft's original Authenticode signatures on
+ * bundled VC++ CRT DLLs are preserved and never re-signed.
  * By default collects `.exe` and `.dll`; PC App assembly opts into `includeNodeAddons`
  * to cover native `.node` PE modules as well.
  */
 export function collectWindowsSignablePeFiles(stageDir, { includeNodeAddons = false } = {}) {
   const nodeExe = join(stageDir, 'node.exe');
   const allowedExts = includeNodeAddons ? new Set(['.exe', '.dll', '.node']) : new Set(['.exe', '.dll']);
+  const crtPrefix = `${WINDOWS_CRT_SUBDIR.toLowerCase()}/`;
   const seen = new Set();
   const extra = [];
   for (const { path } of walkRegularFiles(stageDir)) {
+    const relPosix = relative(stageDir, path).replaceAll('\\', '/').toLowerCase();
+    if (relPosix.startsWith(crtPrefix)) continue;
     const ext = extname(path).toLowerCase();
     if (!allowedExts.has(ext)) continue;
     if (path === nodeExe) continue;
@@ -1057,7 +1181,17 @@ async function main() {
       join(packageDir, 'node_modules'),
       packageLock,
       targetInfo,
+      { fallbackNodeModulesDir: join(repoRoot, 'node_modules') },
     );
+
+    if (targetInfo.os === 'win32') {
+      const requireCrt = opts.requireVcCrt || (process.env.CI === 'true' && process.platform === 'win32');
+      stageBundledWindowsCrtDlls({
+        stageDir,
+        targetInfo,
+        requireCrt,
+      });
+    }
 
     if (targetInfo.os === 'darwin') {
       const cuBase = join(packageDir, 'dist', 'computer-use-helper');

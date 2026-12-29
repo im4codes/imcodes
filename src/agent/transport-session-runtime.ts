@@ -1058,6 +1058,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _sending = false;
   private _lastProviderError: ProviderError | null = null;
   private _lastProviderErrorAt = 0;
+  /** Independent of `_lastProviderError` (which `_dispatchTurn` clears at turn
+   *  entry) so a retry after an external CLI login still invokes
+   *  `provider.refreshAuthAfterLogin({ source: 'retry' })` before sending. */
+  private _needsAuthRefreshBeforeNextSend = false;
   /** Epoch ms of the last sign of life for the active turn — any provider
    *  event (delta / completion / error / tool call / session info) or a turn
    *  dispatch we initiated. Frozen if the provider wedges mid-turn (e.g. a
@@ -1526,6 +1530,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             }
           : null;
         this.commitActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
+        this._needsAuthRefreshBeforeNextSend = false;
         this._activeTurn?.resolve();
         this._activeTurn = null;
         this._activeDispatchEntries = [];
@@ -2319,6 +2324,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
+  get providerId(): string { return this.provider.id; }
   get providerSessionId(): string | null { return this._providerSessionId; }
   get sending(): boolean { return this._sending; }
   get lastProviderError(): { code: string; message: string; recoverable: boolean; at: number } | null {
@@ -6786,6 +6792,29 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
+  /**
+   * Clear a stale `AUTH_FAILED` error state on an idle/error runtime after
+   * login succeeded so the session returns to `idle` without manual restart.
+   * Never interrupts active turns or clears non-auth errors.
+   */
+  clearAuthFailedState(opts?: { providerAuthRefreshed?: boolean }): boolean {
+    if (this._sending || this._activeTurn) return false;
+    let changed = false;
+    if (opts?.providerAuthRefreshed && this._needsAuthRefreshBeforeNextSend) {
+      this._needsAuthRefreshBeforeNextSend = false;
+      changed = true;
+    }
+    if (this._lastProviderError?.code !== PROVIDER_ERROR_CODES.AUTH_FAILED) {
+      return changed;
+    }
+    this._lastProviderError = null;
+    this._lastProviderErrorAt = 0;
+    if (this._status === 'error') {
+      this.setStatus('idle');
+    }
+    return true;
+  }
+
   private recordProviderError(error: ProviderError): void {
     this._lastProviderError = {
       code: error.code,
@@ -6793,6 +6822,9 @@ export class TransportSessionRuntime implements SessionRuntime {
       recoverable: error.recoverable,
     };
     this._lastProviderErrorAt = Date.now();
+    if (error.code === PROVIDER_ERROR_CODES.AUTH_FAILED) {
+      this._needsAuthRefreshBeforeNextSend = true;
+    }
     if (
       error.code === PROVIDER_ERROR_CODES.AUTH_FAILED
       && isAutoLoginCapableAgentType(this.provider.id)
@@ -7861,6 +7893,38 @@ export class TransportSessionRuntime implements SessionRuntime {
       const uiLocaleTransition = !suppressTurnContext
         && this._lastDispatchedUiLocale !== undefined
         && this._lastDispatchedUiLocale !== nextUiLocaleState;
+      if (this._needsAuthRefreshBeforeNextSend && typeof this.provider.refreshAuthAfterLogin === 'function') {
+        const refreshTimeoutMs = 15_000;
+        let refreshSucceeded = false;
+        let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            Promise.resolve(this.provider.refreshAuthAfterLogin({ source: 'retry' })).then(() => {
+              refreshSucceeded = true;
+            }),
+            new Promise<void>((_, reject) => {
+              refreshTimer = setTimeout(() => reject(new Error('auth refresh before retry timed out')), refreshTimeoutMs);
+              refreshTimer.unref?.();
+            }),
+          ]);
+        } catch (err) {
+          logger.warn(
+            { err, sessionKey: this.sessionKey, provider: this.provider.id },
+            'transport runtime: pre-send auth refresh failed; proceeding with send attempt',
+          );
+        } finally {
+          if (refreshTimer) clearTimeout(refreshTimer);
+        }
+        if (refreshSucceeded) {
+          this._needsAuthRefreshBeforeNextSend = false;
+        }
+        if (this.isDispatchLocallyCancelled(dispatchId) || this._activeDispatchCancelled) {
+          rollbackSummarySyncReservation(summarySyncReservation);
+          summarySyncReservation = undefined;
+          this.cancelActiveDispatchLocally(dispatchId);
+          return;
+        }
+      }
       if ((nonDeveloperModeTransition || uiLocaleTransition || auditModeTransition) && this._providerSessionId) {
         this.provider.refreshSessionSystemText?.(this._providerSessionId);
       }

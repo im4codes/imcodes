@@ -89,106 +89,65 @@ describe('work-reports auto-ingest, digest, CloudDoc rollback & neutral plugin h
     });
   });
 
-  it('auto-ingests meaningful task-pair done and attention transitions, skips unchanged heartbeats and test sessions', async () => {
+  it('disables task-pair auto-ingest for all transitions (done, blocked, awaiting_brain_decision, needs_input, needs_attention, and errors)', async () => {
     const db = makeFakeDb({ server: { user_id: 'user-a', name: 'AlphaBox' } });
-
-    // Unchanged heartbeat -> no report
-    const noChange = await maybeAutoIngestTaskPairReport(db, {
-      serverId: 'srv-1',
-      prevRow: makeTaskRow({ status: 'working' }),
-      nextRow: makeTaskRow({ status: 'working', updatedAt: 3000 }),
-    });
-    expect(noChange.ingested).toBe(false);
-    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
-
-    // Test session -> skipped cleanly
-    const testSkip = await maybeAutoIngestTaskPairReport(db, {
-      serverId: 'srv-1',
-      prevRow: makeTaskRow({ brainSession: 'deck_test_preview_123_brain', status: 'working' }),
-      nextRow: makeTaskRow({ brainSession: 'deck_test_preview_123_brain', status: 'done', isTerminal: true }),
-    });
-    expect(testSkip.ingested).toBe(false);
-    expect(testSkip.reason).toBe('test_session');
-
-    // Transition working -> done (complete checklist) => success, NEVER populates risksOrDecisions even if prior REWORK summary exists
-    const doneRes = await maybeAutoIngestTaskPairReport(db, {
-      serverId: 'srv-1',
-      prevRow: makeTaskRow({ status: 'working' }),
-      nextRow: makeTaskRow({
-        status: 'done',
-        isTerminal: true,
-        liveSummary: 'Merged after R1 PASS',
-        lastAudit: { verb: 'REWORK', round: 1, summary: 'Earlier internal rework note', at: 4000 },
-        endedAt: 5000,
-      }),
-    });
-    expect(doneRes.ingested).toBe(true);
-    expect(createOrUpsertWorkReportMock).toHaveBeenLastCalledWith(
-      db,
-      expect.objectContaining({
-        userId: 'user-a',
-        resetUnreadOnChange: false,
-        input: expect.objectContaining({
-          dedupKey: 'task_pair:srv-1:tsk_abc123:done',
-          category: 'task_result',
-          outcome: 'success',
-          sourceKind: 'task_pair',
-        }),
-      }),
-    );
-    const doneBody = createOrUpsertWorkReportMock.mock.calls.at(-1)![1].input.structuredBody;
-    expect(doneBody.risksOrDecisions).toBeUndefined();
-    expect(doneBody.highlights).toEqual(expect.arrayContaining([
-      'Merged after R1 PASS',
-      'Audit R1: Earlier internal rework note',
-    ]));
-
-    // Repeated done replay -> no duplicate call
-    createOrUpsertWorkReportMock.mockClear();
-    const replayDone = await maybeAutoIngestTaskPairReport(db, {
-      serverId: 'srv-1',
-      prevRow: makeTaskRow({ status: 'done', isTerminal: true }),
-      nextRow: makeTaskRow({ status: 'done', isTerminal: true, updatedAt: 9000 }),
-    });
-    expect(replayDone.ingested).toBe(false);
-    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
-
-    // Transition working -> blocked/needs_attention => decision_request / blocked, internal REWORK kept in highlights
-    const attRes = await maybeAutoIngestTaskPairReport(db, {
-      serverId: 'srv-1',
-      prevRow: makeTaskRow({ status: 'working' }),
-      nextRow: makeTaskRow({
-        status: 'awaiting_brain_decision',
-        needsAttention: true,
-        round: 2,
-        flags: ['needs_input'],
-        lastAudit: { verb: 'REWORK', round: 2, summary: 'Internal audit rework only', at: 6000 },
-      }),
-    });
-    expect(attRes.ingested).toBe(true);
-    expect(createOrUpsertWorkReportMock).toHaveBeenLastCalledWith(
-      db,
-      expect.objectContaining({
-        input: expect.objectContaining({
-          dedupKey: 'task_pair:srv-1:tsk_abc123:attention:r2',
-          category: 'decision_request',
-          outcome: 'blocked',
-        }),
-      }),
-    );
-    const attBody = createOrUpsertWorkReportMock.mock.calls.at(-1)![1].input.structuredBody;
-    expect(attBody.highlights).toContain('Audit R2: Internal audit rework only');
-    expect(attBody.risksOrDecisions.join('\n')).not.toContain('Internal audit rework only');
-
-    // DB error must never throw
     const boomDb = {
       queryOne: vi.fn(async () => { throw new Error('db down'); }),
     } as unknown as Database;
-    await expect(maybeAutoIngestTaskPairReport(boomDb, {
-      serverId: 'srv-1',
-      prevRow: null,
-      nextRow: makeTaskRow({ status: 'done', isTerminal: true }),
-    })).resolves.toEqual({ ingested: false, reason: 'error' });
+
+    const cases: Array<{ dbArg: Database; prevRow: GlobalTaskSummaryRow | null; nextRow: GlobalTaskSummaryRow }> = [
+      {
+        dbArg: db,
+        prevRow: makeTaskRow({ status: 'working' }),
+        nextRow: makeTaskRow({ status: 'working', updatedAt: 3000 }),
+      },
+      {
+        dbArg: db,
+        prevRow: makeTaskRow({ brainSession: 'deck_test_preview_123_brain', status: 'working' }),
+        nextRow: makeTaskRow({ brainSession: 'deck_test_preview_123_brain', status: 'done', isTerminal: true }),
+      },
+      {
+        dbArg: db,
+        prevRow: makeTaskRow({ status: 'working' }),
+        nextRow: makeTaskRow({ status: 'done', isTerminal: true, liveSummary: 'Merged after R1 PASS', endedAt: 5000 }),
+      },
+      {
+        dbArg: db,
+        prevRow: makeTaskRow({ status: 'working' }),
+        nextRow: makeTaskRow({ status: 'awaiting_brain_decision', needsAttention: true, round: 2, flags: ['needs_input'] }),
+      },
+      {
+        dbArg: db,
+        prevRow: makeTaskRow({ status: 'working' }),
+        nextRow: makeTaskRow({ status: 'blocked', needsAttention: true }),
+      },
+      {
+        dbArg: db,
+        prevRow: makeTaskRow({ status: 'working' }),
+        nextRow: makeTaskRow({ status: 'needs_input', needsAttention: true }),
+      },
+      {
+        dbArg: db,
+        prevRow: makeTaskRow({ status: 'working' }),
+        nextRow: makeTaskRow({ status: 'needs_attention', needsAttention: true }),
+      },
+      {
+        dbArg: boomDb,
+        prevRow: null,
+        nextRow: makeTaskRow({ status: 'done', isTerminal: true }),
+      },
+    ];
+
+    for (const c of cases) {
+      await expect(maybeAutoIngestTaskPairReport(c.dbArg, {
+        serverId: 'srv-1',
+        prevRow: c.prevRow,
+        nextRow: c.nextRow,
+      })).resolves.toEqual({ ingested: false, reason: 'disabled' });
+    }
+    expect(createOrUpsertWorkReportMock).not.toHaveBeenCalled();
+    expect(db.queryOne).not.toHaveBeenCalled();
+    expect(boomDb.queryOne).not.toHaveBeenCalled();
   });
 
   it('hard-blocks silent skips, cron failures, internal/self-managed/heartbeat/sub-session crons, and infra errors', async () => {

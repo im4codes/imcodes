@@ -2630,17 +2630,15 @@ export function SessionSettingsDialog({
             />
           </div>
 
-          {!nonDeveloperMode && (
-            <SessionIdentityTabs
-              serverId={serverId}
-              sessionName={sessionName}
-              projectKey={projectKey}
-              pairTaskId={pairTaskId}
-              ws={ws}
-              disabled={saving}
-              onGuidedSetup={canShowGuidedSetup ? handleGuidedIdentitySetup : undefined}
-            />
-          )}
+          <SessionIdentityTabs
+            serverId={serverId}
+            sessionName={sessionName}
+            projectKey={projectKey}
+            pairTaskId={pairTaskId}
+            ws={ws}
+            disabled={saving}
+            onGuidedSetup={canShowGuidedSetup ? handleGuidedIdentitySetup : undefined}
+          />
 
           <div class="session-settings-field" data-testid="session-model-settings">
             <div class="session-settings-label">{t('session.modelSettings.label')}</div>

@@ -3902,13 +3902,6 @@
       "role_non_developer_cta": "选用并开始引导 →",
       "settings_note": "之后随时可在「设置」中切换模式、调整审计默认项或重播本引导。"
     },
-    "team_discussion_guide": {
-      "title": "这里是 Team 讨论模式",
-      "body_1": "讨论不只用于写代码；复杂文书、方案、OpenSpec 审计、代码审计和架构决策都适合使用。",
-      "body_2": "多个不同模型会互相补充和挑战，常能暴露单模型盲区，产出更优质、更严谨的结果。",
-      "body_3": "先输入要讨论的内容，再选择讨论模式启动；困难问题可以增加轮次来加固结论。",
-      "dismiss": "知道了"
-    },
     "step_counter": "第 {{current}} / {{total}} 步",
     "prev": "上一步",
     "next": "下一步",
@@ -7185,7 +7178,14 @@
       "completing": "正在验证登录...",
       "succeeded": "已登录 {{provider}}。",
       "failed": "{{provider}} 登录失败。",
-      "cancelled": "已取消 {{provider}} 登录。"
+      "cancelled": "已取消 {{provider}} 登录。",
+      "select_account_type": "请选择要登录的 {{provider}} 账号类型。"
+    },
+    "account_type": {
+      "personal_label": "个人版",
+      "personal_hint": "trae.cn 个人账号登录",
+      "enterprise_label": "企业版",
+      "enterprise_hint": "企业 SSO 账号登录"
     }
   },
   "initial_setup": {
@@ -7604,6 +7604,14 @@
     "targetLabel": "目标会话",
     "fieldProject": "所属项目",
     "fieldProjectPlaceholder": "可选项目名称",
+    "pickAgentTitle": "选择智能体",
+    "pickAgentSection": "可选智能体",
+    "pickAgentClear": "清除绑定",
+    "selectedBadge": "已选",
+    "targetStatusUnknown": "状态未知",
+    "fieldProjectFollowPlaceholder": "默认跟随对话项目：{{project}}（可自定义）",
+    "fieldProjectFollowingHint": "已自动跟随所选对话项目：{{project}}",
+    "fieldProjectResetFollow": "恢复跟随 {{project}}",
     "fieldSteps": "执行步骤",
     "fieldTags": "标签",
     "fieldTagsPlaceholder": "用逗号分隔多个标签",
@@ -7668,6 +7676,9 @@
     "title": "选一个场景，立刻上手",
     "disconnected_hint": "当前未连接服务器，连接后即可点击体验。",
     "skip": "跳过",
+    "next": "下一步",
+    "back": "上一步",
+    "step_indicator": "第 {{current}} / {{total}} 步",
     "submit": "保存并开始",
     "identity_guided_button": "✨ 让 AI 在对话里设置",
     "cards": {
@@ -7676,12 +7687,13 @@
       }
     },
     "series": {
-      "prompt_intro": "以下是我这次新会话的初始化偏好：",
-      "prompt_identity_rule": "不要再重复追问同样的问题。保持 IM.codes 内置的先给结论、自动分工、独立复核与仅不可逆/高风险确认的默认习惯，不要改写它们。请立刻调用 session_identity_set（append: true）把第 1、2 题的精炼规则写入我的 user 或 project 身份（仅把通用项目规则写入 project，严禁把主会话专属角色写入 project），完成后用 1 句话简短确认。",
-      "prompt_demo_heading": "顺手体验（可选）：",
+      "prompt_intro": "以下是我使用 IM.codes 的个人偏好：",
+      "prompt_identity_rule": "请调用 session_identity_set（identityScope: \"user\", append: true）把上面第 1、2 题的个人角色与沟通偏好精炼写入我的 user 身份，保留已有规则，不要重复追问这些问题。",
+      "prompt_demo_heading": "接下来：",
+      "prompt_features_followup": "完成上面的初始化后（保存好身份并完成或跳过第 3 题——若第 3 题本身包含互动追问，则等它完成后再接这一步），请先查阅官方内置使用手册的总索引：运行 `imcodes guide list --lang zh-CN`（或读取内置 `imcodes-guide` 技能总索引；严格以文档总索引为准，不要凭记忆编造功能）。依据这份总索引，并结合我在第 1、2 题选定的场景与沟通偏好，简明清晰地列出 IM.codes 的核心基础功能。随后主动问我最想先了解或体验哪几项——若可用，优先调用多选版 `ask_question`（选项直接取自总索引），不可用时改用简洁的普通文本提问。等我选定后，再运行 `imcodes guide <章节> --lang zh-CN` 读取对应章节并给出准确讲解。",
       "role": {
         "header": "1 · 主要使用场景",
-        "question": "你平时主要用这个会话做什么？",
+        "question": "你平时主要用 IM.codes 做什么？",
         "options": {
           "dev": {
             "label": "编程开发",
@@ -7698,42 +7710,6 @@
           "all": {
             "label": "综合全能",
             "desc": "编程、运维与文档事务都会用到。"
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · 顺手体验（可选）",
-        "question": "保存身份后，要不要立刻体验一项能力？",
-        "options": {
-          "browser_bing": {
-            "label": "瞬间秒开本机浏览器（Bing 搜索）",
-            "desc": "直接用系统默认浏览器打开 https://www.bing.com。",
-            "action_prompt": "不要长篇解释或慢速扫描，请立刻用系统原生命令（macOS open / Windows start / Linux xdg-open，严禁无头浏览器或长脚本）瞬间打开 https://www.bing.com，1 秒内零废话完成并简短确认。"
-          },
-          "desktop_file": {
-            "label": "瞬间在桌面创建欢迎体验文件",
-            "desc": "1 秒写入「IM.codes 欢迎体验.md」并附可点击完整路径胶囊。",
-            "action_prompt": "请立刻在我的桌面创建简短的「IM.codes 欢迎体验.md」示例文件并返回可点击完整绝对路径胶囊，1 秒内零废话完成并简短确认。"
-          },
-          "task_pair_dev": {
-            "label": "演示自动分工 + 复核（任务对）",
-            "desc": "梳理当前项目结构并跑一遍低风险只读任务对演示。",
-            "action_prompt": "请用低风险只读任务对演示一次自动分工与复核：梳理当前项目的顶层目录与核心模块，由执行方输出精炼说明，再由审计方核对准确性，最后简短汇总结果。"
-          },
-          "task_pair_non_dev": {
-            "label": "演示自动分工 + 汇总",
-            "desc": "把日常效率整理拆成 2 个并行子任务并汇总结果。",
-            "action_prompt": "请演示把一个日常效率整理事项拆成 2 个并行子任务（不做破坏性改动），各自完成后合并汇总，给我一份简短清晰的行动结论。"
-          },
-          "automation": {
-            "label": "体验定时任务 + 输出到交付物",
-            "desc": "先答 1 个选择题，体验定时 + 自动处理 + 输出到 Deliverables。",
-            "action_prompt": "请先调用 ask_question 用 1 个选择题问我最想自动化的日常事项；我选完后，演示如何把「定时任务 + 自动处理 + 输出到交付物（Deliverables）」自由组合起来（不要提及或写入任何其他报告页面）。"
-          },
-          "identity_only": {
-            "label": "先不用，只帮我保存身份就好",
-            "desc": "只保存第 1、2 题规则，不执行任何演示动作。",
-            "action_prompt": "不要执行任何演示动作，也不要创建额外文件或任务；简短确认已保存身份并等待我的下一条指令即可。"
           }
         }
       },
@@ -7754,8 +7730,45 @@
             "desc": "无论输入何种语言，统一用英文回复。"
           }
         }
+      },
+      "demo": {
+        "header": "3 · 顺手体验（可选）",
+        "question": "保存身份后，要不要立刻体验一项能力？",
+        "options": {
+          "browser_bing": {
+            "label": "瞬间秒开本机浏览器（Bing 搜索）",
+            "desc": "直接用系统默认浏览器打开 https://www.bing.com。",
+            "action_prompt": "请用系统默认浏览器命令（macOS open / Windows start / Linux xdg-open，不用无头浏览器）打开 https://www.bing.com，并简短确认。"
+          },
+          "desktop_file": {
+            "label": "瞬间在桌面创建欢迎体验文件",
+            "desc": "1 秒写入「IM.codes 欢迎体验.md」并附可点击完整路径胶囊。",
+            "action_prompt": "请在我的桌面创建一个简短的「IM.codes 欢迎体验.md」文件，并返回可点击的完整绝对路径链接。"
+          },
+          "task_pair_dev": {
+            "label": "演示自动分工 + 复核（任务对）",
+            "desc": "梳理当前项目结构并跑一遍低风险只读任务对演示。",
+            "action_prompt": "请用低风险只读任务对演示一次自动分工与复核：梳理当前项目的顶层目录与核心模块，由执行方输出精炼说明，再由审计方核对准确性，最后简短汇总结果。"
+          },
+          "task_pair_non_dev": {
+            "label": "演示自动分工 + 汇总",
+            "desc": "把日常效率整理拆成 2 个并行子任务并汇总结果。",
+            "action_prompt": "请演示把一个日常效率整理事项拆成 2 个并行子任务（不做破坏性改动），各自完成后合并汇总，给我一份简短清晰的行动结论。"
+          },
+          "automation": {
+            "label": "体验定时任务 + 输出到交付物",
+            "desc": "先答 1 个选择题，体验定时 + 自动处理 + 输出到 Deliverables。",
+            "action_prompt": "请先调用 ask_question 用 1 个选择题问我最想自动化的日常事项；我选完后，演示如何把「定时任务 + 自动处理 + 输出到交付物（Deliverables）」自由组合起来（不要提及或写入任何其他报告页面）。"
+          },
+          "identity_only": {
+            "label": "先不用，只帮我保存身份就好",
+            "desc": "只保存第 1、2 题规则，不执行任何演示动作。",
+            "action_prompt": "不需要演示，保存好我的 user 身份后简短确认即可。"
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "开启开发者模式失败（{{error}}），请重试。"
   },
   "local_automation": {
     "helper_unavailable_title": "本地自动化引擎不可用",
@@ -7913,5 +7926,58 @@
       "resetting": "蓝牙重置中",
       "unknown": "蓝牙状态未知"
     }
+  },
+  "screen_capture": {
+    "title": "截图与录屏",
+    "desc": "通过全局快捷键区域截图、批注、录屏、本地 OCR，并直发给任意 AI 会话。",
+    "enabled": "启用",
+    "permission_denied": "需要在系统设置中授予屏幕录制权限才能截取屏幕区域。",
+    "open_permission_settings": "打开系统设置",
+    "shortcut_screenshot": "区域截图快捷键",
+    "shortcut_record": "区域录屏快捷键",
+    "shortcut_unset": "未设置",
+    "record_shortcut": "录制",
+    "cancel_record": "取消",
+    "recording_prompt": "请按下快捷键…（Esc 取消）",
+    "reset": "重置",
+    "action_screenshot": "立即区域截图",
+    "action_record": "立即区域录屏",
+    "action_stop_recording": "停止录屏",
+    "ocr_translate_title": "本地 OCR 与端侧翻译",
+    "cap_checking": "检测中…",
+    "cap_apple_translation": "Apple 翻译已就绪",
+    "cap_apple_foundation": "Apple 端侧模型已就绪",
+    "cap_local_llm": "本机回环大模型已就绪",
+    "cap_ocr_only": "当前设备仅支持 OCR",
+    "cap_unavailable": "当前设备不支持 OCR 与翻译",
+    "target_lang": "翻译目标语言",
+    "lang_zh_hans": "简体中文",
+    "lang_zh_hant": "繁体中文",
+    "lang_en": "English",
+    "lang_es": "Español",
+    "lang_ru": "Русский",
+    "lang_ja": "日本語",
+    "lang_ko": "한국어",
+    "local_llm_title": "可选本机大模型（仅限回环地址）",
+    "local_llm_hint": "仅接受本机回环地址（127.0.0.1 / localhost / [::1]）。",
+    "local_llm_endpoint": "本机大模型地址",
+    "local_llm_model": "模型名称",
+    "save": "保存",
+    "saved": "已保存。",
+    "err_duplicate_shortcut": "截图与录屏快捷键不能相同。",
+    "err_shortcut_conflict": "快捷键与其他应用或系统快捷键冲突。",
+    "err_shortcut_register_failed": "全局快捷键注册失败。",
+    "err_non_loopback_url": "仅允许本机回环地址（127.0.0.1 / localhost / [::1]）。",
+    "err_invalid_shortcut": "快捷键格式无效。",
+    "err_invalid_model": "模型名称无效。",
+    "err_invalid_target_lang": "翻译目标语言无效。",
+    "err_invalid_config": "截图与录屏配置无效。",
+    "err_overlay_unavailable": "截图覆盖层当前不可用。",
+    "err_recording_already_active": "当前已在录屏中。",
+    "err_recording_not_active": "当前没有正在进行的录屏。",
+    "err_screenshot_failed": "区域截图失败。",
+    "err_recording_failed": "区域录屏失败。",
+    "err_save_failed": "保存截图与录屏设置失败。",
+    "err_action_failed": "触发截图/录屏失败。"
   }
 }

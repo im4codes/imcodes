@@ -170,3 +170,57 @@ html[data-theme="light"] .work-plan-modal-head,
 html[data-theme="light"] .work-plan-modal-foot {
   border-color: rgba(15, 23, 42, 0.12);
 }
+
+html[data-theme="light"] .agent-session-picker-trigger {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #64748b;
+}
+
+html[data-theme="light"] .agent-session-picker-trigger.has-value {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .agent-session-picker-trigger:hover:not(:disabled) {
+  border-color: rgba(2, 132, 199, 0.55);
+  background: #f0f9ff;
+}
+
+html[data-theme="light"] .agent-session-picker-clear {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #475569;
+}
+
+html[data-theme="light"] .agent-session-picker-clear:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.42);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .agent-session-picker-row:hover {
+  background: #f0f9ff;
+  border-color: rgba(2, 132, 199, 0.48);
+}
+
+html[data-theme="light"] .agent-session-picker-row.is-selected {
+  background: #e0f2fe;
+  border-color: rgba(2, 132, 199, 0.65);
+}
+
+html[data-theme="light"] .work-plan-project-hint {
+  color: #475569;
+}
+
+html[data-theme="light"] .work-plan-project-reset-btn {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .work-plan-project-reset-btn:hover {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .quick-collab-dot.is-unknown {
+  background: transparent;
+  border-color: #64748b;
+}

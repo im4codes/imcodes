@@ -222,6 +222,10 @@ interface CopilotSessionState {
   sessionSystemTextInjected?: string;
   /** Stable IM.codes context carried by the accepted turn until Copilot reports it durable. */
   sessionSystemTextPending?: string;
+  /** Set when client swap committed during auth refresh and session must rebind on next send. */
+  needsRebindAfterAuthRefresh?: boolean;
+  /** Bumped synchronously on cancel/end/detach so sends awaiting refresh/rebind abort instead of sending late. */
+  cancelGeneration?: number;
   pendingApprovals: Map<string, PendingApproval>;
   unsubscribes: Array<() => void>;
 }
@@ -454,6 +458,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   private sdk: typeof import('@microsoft/copilot-sdk') | null = null;
   private client: CopilotClientLike | null = null;
   private clientGeneration = 0;
+  private pendingAuthRefresh = false;
+  private authRefreshInFlight: Promise<void> | null = null;
   private modelCapabilities = new Map<string, CopilotModelCapability>();
   private sessions = new Map<string, CopilotSessionState>();
   private routeEpochs = new Map<string, number>();
@@ -595,7 +601,120 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     };
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (this.authRefreshInFlight) return this.authRefreshInFlight;
+    const run = this.runAuthRefreshAfterLogin().finally(() => {
+      if (this.authRefreshInFlight === run) {
+        this.authRefreshInFlight = null;
+      }
+    });
+    this.authRefreshInFlight = run;
+    return run;
+  }
+
+  private async runAuthRefreshAfterLogin(): Promise<void> {
+    if (!this.config || !this.sdk || !this.client) return;
+    if (this.hasAnyBusySession()) {
+      this.pendingAuthRefresh = true;
+      return;
+    }
+    const startConfig = this.config;
+    const startClientGen = this.clientGeneration;
+    const startClient = this.client;
+    const resolvedBinary = this.resolveBinaryPath(startConfig);
+    const clientOptions = buildCopilotClientOptions(this.sdk, resolvedBinary);
+    const nextClient = new this.sdk.CopilotClient(clientOptions) as unknown as CopilotClientLike;
+    try {
+      await nextClient.start();
+      const auth = await nextClient.getAuthStatus();
+      if (!auth.isAuthenticated) {
+        throw this.makeError(
+          PROVIDER_ERROR_CODES.AUTH_FAILED,
+          auth.statusMessage || 'Copilot is not authenticated',
+          false,
+          auth,
+        );
+      }
+      try {
+        const rawModels = await nextClient.listModels();
+        if (this.client === startClient && this.clientGeneration === startClientGen) {
+          this.modelCapabilities.clear();
+          this.cacheModelCapabilities(rawModels);
+        }
+      } catch (err) {
+        logger.debug({ provider: this.id, err }, 'Copilot listModels probe failed during auth refresh');
+      }
+    } catch (err) {
+      try { await nextClient.stop(); } catch {}
+      throw err;
+    }
+
+    // Re-check ownership & busy state synchronously BEFORE committing the swap
+    // (no await between check and commit) so concurrent sends/disconnects are
+    // never interrupted mid-turn.
+    if (
+      this.config !== startConfig
+      || this.client !== startClient
+      || this.clientGeneration !== startClientGen
+    ) {
+      try { await nextClient.stop(); } catch {}
+      return;
+    }
+    if (this.hasAnyBusySession()) {
+      this.pendingAuthRefresh = true;
+      try { await nextClient.stop(); } catch {}
+      return;
+    }
+
+    this.pendingAuthRefresh = false;
+    const oldClient = this.client;
+    const oldSessions = [...this.sessions.values()];
+    for (const state of oldSessions) {
+      state.needsRebindAfterAuthRefresh = true;
+      state.unsubscribes.forEach((fn) => fn());
+      state.unsubscribes = [];
+    }
+    this.poisonedSessionIds.clear();
+    this.client = nextClient;
+    this.clientGeneration += 1;
+    if (oldClient) {
+      try { await oldClient.stop(); } catch {}
+    }
+    let firstRebindError: unknown = null;
+    for (const state of oldSessions) {
+      if (this.sessions.get(state.routeId) !== state) continue;
+      if (this.client !== nextClient) break;
+      if (state.busy || state.pendingApprovals.size > 0 || state.rotationInProgress) continue;
+      try {
+        await this.replaceSession(
+          state,
+          state.sessionId,
+          state.sessionSettings,
+          this.getRouteEpoch(state.routeId),
+        );
+        state.needsRebindAfterAuthRefresh = false;
+      } catch (err) {
+        // Keep needsRebindAfterAuthRefresh = true so the next send() retries
+        // rebinding onto the live client instead of writing to a stopped handle.
+        state.needsRebindAfterAuthRefresh = true;
+        if (!firstRebindError) firstRebindError = err;
+        logger.warn({ provider: this.id, routeId: state.routeId, err }, 'Copilot session rebind after auth refresh failed');
+      }
+    }
+    if (firstRebindError) {
+      throw firstRebindError;
+    }
+  }
+
+  private hasAnyBusySession(): boolean {
+    return [...this.sessions.values()].some(
+      (s) => s.busy || s.pendingApprovals.size > 0 || s.rotationInProgress,
+    );
+  }
+
   async disconnect(): Promise<void> {
+    this.pendingAuthRefresh = false;
+    this.authRefreshInFlight = null;
     this.questions.releaseAll();
     this.pendingQuestionChoices.clear();
     for (const state of this.sessions.values()) {
@@ -780,7 +899,28 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     this.detachSessionState(state);
   }
 
+  private static readonly AUTH_REFRESH_WAIT_MS = 15_000;
+  private awaitWithTimeout<T>(promise: Promise<T>, label: string, timeoutMs = CopilotSdkProvider.AUTH_REFRESH_WAIT_MS): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      promise.finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(this.makeError(
+            PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+            `Copilot ${label} timed out after ${timeoutMs}ms`,
+            true,
+          ));
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  }
+
   private detachSessionState(state: CopilotSessionState): void {
+    state.cancelGeneration = (state.cancelGeneration ?? 0) + 1;
     state.resolveDetached();
     this.settleActiveTurnReady(state, false);
     this.questions.release(state.routeId);
@@ -901,11 +1041,49 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
     if (!state) {
       throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, `Unknown Copilot session: ${sessionId}`, false);
     }
+    const startRouteEpoch = this.getRouteEpoch(state.routeId);
+    const startCancelGen = state.cancelGeneration ?? 0;
+    const assertSendStillValid = (): void => {
+      if (this.sessions.get(state.routeId) !== state || this.getRouteEpoch(state.routeId) !== startRouteEpoch) {
+        throw this.makeError(PROVIDER_ERROR_CODES.SESSION_NOT_FOUND, `Copilot session detached: ${sessionId}`, false);
+      }
+      if ((state.cancelGeneration ?? 0) !== startCancelGen || state.cancelRequested) {
+        throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'Copilot send cancelled during auth refresh', true);
+      }
+    };
     if (state.cancelSettlement) {
       await state.cancelSettlement;
     }
     if (state.busy) {
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Copilot session is already busy', true);
+    }
+    if (this.authRefreshInFlight) {
+      await this.awaitWithTimeout(this.authRefreshInFlight, 'auth refresh wait');
+      assertSendStillValid();
+    }
+    if (this.pendingAuthRefresh && !this.hasAnyBusySession()) {
+      try {
+        await this.awaitWithTimeout(this.refreshAuthAfterLogin(), 'deferred auth refresh');
+      } catch (err) {
+        logger.debug({ provider: this.id, err }, 'Copilot deferred auth refresh failed before send');
+      }
+      assertSendStillValid();
+    }
+    if (state.busy) {
+      throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'Copilot session is already busy', true);
+    }
+    if (state.needsRebindAfterAuthRefresh) {
+      await this.awaitWithTimeout(
+        this.replaceSession(
+          state,
+          state.sessionId,
+          state.sessionSettings,
+          this.getRouteEpoch(state.routeId),
+        ),
+        'session rebind',
+      );
+      assertSendStillValid();
+      state.needsRebindAfterAuthRefresh = false;
     }
     const payload = normalizeProviderPayload(payloadOrMessage, attachments, extraSystemPrompt);
     if (isSessionControlCommandText(payload.userMessage, 'compact')) {
@@ -954,6 +1132,11 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       state.sessionSystemTextPending = undefined;
       state.busy = false;
       state.operation = 'idle';
+      if (this.isProviderError(error)) throw error;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (this.isCopilotAuthErrorMessage(msg)) {
+        throw this.makeError(PROVIDER_ERROR_CODES.AUTH_FAILED, msg, false, error);
+      }
       throw error;
     }
   }
@@ -1153,6 +1336,8 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
   async cancel(sessionId: string): Promise<void> {
     const state = this.getSessionState(sessionId);
     if (!state) return;
+    state.cancelGeneration = (state.cancelGeneration ?? 0) + 1;
+    state.cancelRequested = true;
     if (state.cancelSettlement) return state.cancelSettlement;
     const wasCompact = state.operation === 'compact';
     const settlement = (async () => {
@@ -1565,9 +1750,12 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
         state.busy = false;
         state.operation = 'idle';
         state.sessionSystemTextPending = undefined;
+        const message = String(event.data?.message ?? 'Copilot session error');
         const error = this.makeError(
-          PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-          String(event.data?.message ?? 'Copilot session error'),
+          this.isCopilotAuthErrorMessage(message)
+            ? PROVIDER_ERROR_CODES.AUTH_FAILED
+            : PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+          message,
           false,
           event,
         );
@@ -2171,6 +2359,10 @@ export class CopilotSdkProvider implements TransportProvider, InteractiveQuestio
       throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'Copilot SDK provider not connected', false);
     }
     return this.client;
+  }
+
+  private isCopilotAuthErrorMessage(message: string): boolean {
+    return /\b(?:not authenticated|authentication required|unauthenticated|login required|please log ?in|sign ?in required)\b/i.test(message);
   }
 
   private normalizeConnectError(error: unknown): ProviderError {

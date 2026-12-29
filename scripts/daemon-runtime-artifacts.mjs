@@ -18,8 +18,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID, normalizeNodeExeBuildVersion, sha256File } from './node-exe-artifacts.mjs';
 import {
   DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES,
+  DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS,
   filterDaemonRuntimeOptionalDependencies,
   isExcludedDaemonRuntimePlatformSdkPackage,
+  isIncludedDaemonRuntimeOptionalPeerPackage,
 } from '../shared/daemon-runtime-packages.ts';
 import { getOpenCodeBundleRelativePath } from '../shared/opencode-cli.ts';
 
@@ -49,7 +51,14 @@ const SHA256_RE = /^[a-f0-9]{64}$/;
 const NODE_VERSION_RE = /^v\d+\.\d+\.\d+$/;
 const ARCHIVE_FORMATS = new Set(['tar.gz', 'zip']);
 const PERMISSION_RETRY_ERRORS = new Set(['EACCES', 'EPERM', 'ENOTEMPTY']);
+const PRUNED_NON_RUNTIME_FILE_RE = /\.(?:d\.(?:[mc]?ts)|map|tsbuildinfo)$/i;
+const PROTECTED_LICENSE_FILE_RE = /^(?:license|notice)/i;
 export const ARCHIVE_COMMAND_MAX_BUFFER = 64 * 1024 * 1024;
+
+function shouldPruneNonRuntimeNodeModulesFile(fileName) {
+  if (PROTECTED_LICENSE_FILE_RE.test(fileName)) return false;
+  return PRUNED_NON_RUNTIME_FILE_RE.test(fileName);
+}
 
 /**
  * Force-remove a directory tree even if Windows `.zip` extraction or tool caches
@@ -431,11 +440,12 @@ function extractLockPackageName(lockKey) {
 export function shouldKeepPackageLockEntry(lockKey, pkgMeta, target) {
   if (typeof lockKey !== 'string' || !lockKey.startsWith('node_modules/')) return false;
   if (!pkgMeta || typeof pkgMeta !== 'object') return false;
-  if (pkgMeta.dev === true || pkgMeta.devOptional === true) return false;
   if (pkgMeta.link === true) return false;
 
   const pkgName = extractLockPackageName(lockKey);
   if (!pkgName) return false;
+  const isIncludedOptionalPeer = isIncludedDaemonRuntimeOptionalPeerPackage(pkgName);
+  if (!isIncludedOptionalPeer && (pkgMeta.dev === true || pkgMeta.devOptional === true)) return false;
   if (isMuslPackageName(pkgName)) return false;
   if (isExcludedDaemonRuntimePlatformSdkPackage(pkgName)) return false;
 
@@ -597,12 +607,14 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
   }
 
   // 4. Trim onnxruntime-web browser payloads (daemon uses onnxruntime-node only).
+  //    Declaration/map/tsbuildinfo files (including `.map` under dist/) are handled
+  //    by the unified regular-file pass below so directories, symlinks, and
+  //    LICENSE*/NOTICE* files are never removed by suffix alone.
   const ortWebDist = join(nodeModulesDir, 'onnxruntime-web', 'dist');
   if (isContainedRealDir(ortWebDist)) {
     for (const fileName of readdirSync(ortWebDist)) {
       if (
         fileName.endsWith('.wasm')
-        || fileName.endsWith('.map')
         || fileName.startsWith('ort.all.')
         || fileName.startsWith('ort.webgl.')
       ) {
@@ -655,6 +667,40 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
     }
   };
 
+  const pruneNonRuntimeFileIfEligible = (filePath, fileName) => {
+    if (shouldPruneNonRuntimeNodeModulesFile(fileName) && isContainedRealFile(filePath)) {
+      measureAndRemove(filePath);
+    }
+  };
+
+  const pruneNonRuntimeFilesInPackage = (pkgDir) => {
+    if (!isContainedRealDir(pkgDir)) return;
+    const stack = [pkgDir];
+    while (stack.length > 0) {
+      const curDir = stack.pop();
+      for (const name of readdirSync(curDir)) {
+        // Nested node_modules are walked via walkStagedNodeModules so excluded
+        // platform SDK packages and containment checks run consistently.
+        if (curDir === pkgDir && name === 'node_modules') continue;
+        const childPath = join(curDir, name);
+        let lst;
+        try {
+          lst = lstatSync(childPath);
+        } catch {
+          continue;
+        }
+        if (lst.isSymbolicLink()) continue;
+        if (lst.isDirectory()) {
+          if (isContainedRealDir(childPath)) stack.push(childPath);
+          continue;
+        }
+        if (lst.isFile()) {
+          pruneNonRuntimeFileIfEligible(childPath, name);
+        }
+      }
+    }
+  };
+
   const walkStagedNodeModules = (nmDir) => {
     if (!isContainedRealDir(nmDir)) return;
 
@@ -664,17 +710,48 @@ export function pruneStagedNodeModulesForTarget(nodeModulesDir, target, options 
         measureAndRemove(pkgDir);
         return;
       }
+      if (pkgName === '@qoder-ai/qoder-agent-sdk') {
+        for (const relSubdir of DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS) {
+          measureAndRemove(join(pkgDir, ...relSubdir.split('/')));
+        }
+      }
       stripExcludedOptionalDepsFromPackageJson(pkgDir);
+      pruneNonRuntimeFilesInPackage(pkgDir);
       walkStagedNodeModules(join(pkgDir, 'node_modules'));
     };
 
     for (const entry of readdirSync(nmDir)) {
       if (entry === '.bin' || entry === '.cache') continue;
       const entryPath = join(nmDir, entry);
-      if (!isContainedRealDir(entryPath)) continue;
+      let entryLst;
+      try {
+        entryLst = lstatSync(entryPath);
+      } catch {
+        continue;
+      }
+      if (entryLst.isSymbolicLink()) continue;
+      if (entryLst.isFile()) {
+        pruneNonRuntimeFileIfEligible(entryPath, entry);
+        continue;
+      }
+      if (!entryLst.isDirectory() || !isContainedRealDir(entryPath)) continue;
       if (entry.startsWith('@')) {
         for (const subEntry of readdirSync(entryPath)) {
-          visitPackageDir(`${entry}/${subEntry}`, join(entryPath, subEntry));
+          const subPath = join(entryPath, subEntry);
+          let subLst;
+          try {
+            subLst = lstatSync(subPath);
+          } catch {
+            continue;
+          }
+          if (subLst.isSymbolicLink()) continue;
+          if (subLst.isFile()) {
+            pruneNonRuntimeFileIfEligible(subPath, subEntry);
+            continue;
+          }
+          if (subLst.isDirectory()) {
+            visitPackageDir(`${entry}/${subEntry}`, subPath);
+          }
         }
       } else {
         visitPackageDir(entry, entryPath);

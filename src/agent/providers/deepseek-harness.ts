@@ -179,6 +179,10 @@ interface DeepseekHarnessSessionState {
   childNativeAgentFence?: NativeAgentFence;
   /** The fence of a child spawn in flight (overlay written, no child yet). */
   pendingChildNativeAgentFence?: NativeAgentFence;
+  /** Deferred child recycle after login when this session was busy. */
+  pendingAuthRecycle?: boolean;
+  /** Active send/compact admissions (covers ensureChild and model switches before turnActive). */
+  admissionInFlight?: number;
   /** IM.codes memory MCP server mounted into this harness session. */
   memoryMcp?: { command: string; args: readonly string[]; env: Record<string, string> };
 }
@@ -242,6 +246,35 @@ export class DeepseekHarnessProvider implements TransportProvider {
     // same way a broken CLI install behaves for other local-SDK providers.
     this.config = config;
     logger.info({ provider: this.id, binary: resolveDshBinary() }, 'DeepSeek Harness provider connected');
+  }
+
+  private isSessionBusy(state: DeepseekHarnessSessionState): boolean {
+    return state.turnActive || Boolean(state.compacting) || (state.admissionInFlight ?? 0) > 0;
+  }
+
+  private maybeDrainPendingAuthRecycle(state: DeepseekHarnessSessionState): void {
+    if (!state.pendingAuthRecycle || this.isSessionBusy(state) || !state.child) return;
+    state.pendingAuthRecycle = false;
+    void this.stopChild(state).catch(() => {});
+  }
+
+  async refreshAuthAfterLogin(): Promise<void> {
+    const resets: Array<Promise<void>> = [];
+    for (const state of this.sessions.values()) {
+      if (this.isSessionBusy(state)) {
+        state.pendingAuthRecycle = true;
+        continue;
+      }
+      state.pendingAuthRecycle = false;
+      if (state.child) {
+        resets.push(this.stopChild(state));
+      }
+    }
+    if (resets.length > 0) {
+      const results = await Promise.allSettled(resets);
+      const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+      if (firstRejected) throw firstRejected.reason;
+    }
   }
 
   async disconnect(): Promise<void> {
@@ -422,73 +455,85 @@ export class DeepseekHarnessProvider implements TransportProvider {
 
     // Announce work BEFORE the child is up: a first turn pays the harness's
     // own dependency bootstrap, and the session should not look idle for it.
-    this.emitStatus(sessionId, state, { status: 'working', label: null });
-    state.turnGeneration++;
-    await this.ensureChild(state);
-    if (!this.flushPendingModelSelection(state)) {
-      this.clearStatus(sessionId, state);
-      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
-    }
-    let outboundPayload: ProviderContextPayload;
+    state.admissionInFlight = (state.admissionInFlight ?? 0) + 1;
     try {
-      outboundPayload = rematerializeOutboundPayload(payload);
-    } catch (err) {
-      this.clearStatus(sessionId, state);
-      throw err;
+      this.emitStatus(sessionId, state, { status: 'working', label: null });
+      state.turnGeneration++;
+      await this.ensureChild(state);
+      if (!this.flushPendingModelSelection(state)) {
+        this.clearStatus(sessionId, state);
+        throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+      }
+      let outboundPayload: ProviderContextPayload;
+      try {
+        outboundPayload = rematerializeOutboundPayload(payload);
+      } catch (err) {
+        this.clearStatus(sessionId, state);
+        throw err;
+      }
+      const outboundSystemParts = getProviderSystemTextParts(outboundPayload);
+      const outboundSessionSystemText = outboundSystemParts.sessionSystemText;
+      const outboundIncludeSessionSystemText = !!outboundSessionSystemText
+        && state.sessionSystemTextInjected !== outboundSessionSystemText;
+      const outboundText = composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
+      state.currentText = '';
+      state.committedSegments = [];
+      state.currentMessageId = `${state.routeId}:${randomUUID()}`;
+      state.turnActive = true;
+      state.cancelled = false;
+      state.toolNames.clear();
+      // Stale counters would otherwise be stamped onto a turn that reports none.
+      state.lastUsage = undefined;
+      state.lastUsageModel = undefined;
+      if (!this.write(state, { type: DSH_BRIDGE_COMMAND.PROMPT, text: outboundText })) {
+        state.turnActive = false;
+        throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+      }
+      // Only claim the session text landed once the turn actually settles: `write`
+      // is a silent no-op on a closed stdin, and committing here would leave a
+      // retried turn permanently stripped of its session instructions.
+      state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
+    } finally {
+      state.admissionInFlight = Math.max(0, (state.admissionInFlight ?? 1) - 1);
+      this.maybeDrainPendingAuthRecycle(state);
     }
-    const outboundSystemParts = getProviderSystemTextParts(outboundPayload);
-    const outboundSessionSystemText = outboundSystemParts.sessionSystemText;
-    const outboundIncludeSessionSystemText = !!outboundSessionSystemText
-      && state.sessionSystemTextInjected !== outboundSessionSystemText;
-    const outboundText = composeMessageSideProviderPrompt(outboundPayload, { includeSessionSystemText: outboundIncludeSessionSystemText });
-    state.currentText = '';
-    state.committedSegments = [];
-    state.currentMessageId = `${state.routeId}:${randomUUID()}`;
-    state.turnActive = true;
-    state.cancelled = false;
-    state.toolNames.clear();
-    // Stale counters would otherwise be stamped onto a turn that reports none.
-    state.lastUsage = undefined;
-    state.lastUsageModel = undefined;
-    if (!this.write(state, { type: DSH_BRIDGE_COMMAND.PROMPT, text: outboundText })) {
-      state.turnActive = false;
-      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
-    }
-    // Only claim the session text landed once the turn actually settles: `write`
-    // is a silent no-op on a closed stdin, and committing here would leave a
-    // retried turn permanently stripped of its session instructions.
-    state.pendingSessionSystemText = outboundIncludeSessionSystemText ? outboundSessionSystemText : undefined;
   }
 
   private async compactSession(state: DeepseekHarnessSessionState): Promise<void> {
     const sessionId = state.routeId;
-    if (state.turnActive) {
+    if (this.isSessionBusy(state)) {
       throw this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, 'dsh compact failed: session has an active turn', true);
     }
-    this.emitStatus(sessionId, state, { status: 'compacting', label: 'Compacting conversation...' });
-    state.turnGeneration++;
+    state.admissionInFlight = (state.admissionInFlight ?? 0) + 1;
     try {
-      await this.ensureChild(state);
-    } catch (error) {
-      this.clearStatus(sessionId, state);
-      throw error;
-    }
-    if (!this.flushPendingModelSelection(state)) {
-      this.clearStatus(sessionId, state);
-      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
-    }
-    this.resetTurn(state);
-    state.turnActive = true;
-    state.compacting = true;
-    state.manualCompacting = true;
-    state.cancelled = false;
-    if (!this.write(state, { type: DSH_BRIDGE_COMMAND.COMPACT })) {
-      state.turnActive = false;
-      state.compacting = false;
-      state.manualCompacting = false;
-      this.clearStatus(sessionId, state);
+      this.emitStatus(sessionId, state, { status: 'compacting', label: 'Compacting conversation...' });
+      state.turnGeneration++;
+      try {
+        await this.ensureChild(state);
+      } catch (error) {
+        this.clearStatus(sessionId, state);
+        throw error;
+      }
+      if (!this.flushPendingModelSelection(state)) {
+        this.clearStatus(sessionId, state);
+        throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+      }
       this.resetTurn(state);
-      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+      state.turnActive = true;
+      state.compacting = true;
+      state.manualCompacting = true;
+      state.cancelled = false;
+      if (!this.write(state, { type: DSH_BRIDGE_COMMAND.COMPACT })) {
+        state.turnActive = false;
+        state.compacting = false;
+        state.manualCompacting = false;
+        this.clearStatus(sessionId, state);
+        this.resetTurn(state);
+        throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, 'dsh bridge stdin is unavailable', true);
+      }
+    } finally {
+      state.admissionInFlight = Math.max(0, (state.admissionInFlight ?? 1) - 1);
+      this.maybeDrainPendingAuthRecycle(state);
     }
   }
 
@@ -716,7 +761,7 @@ export class DeepseekHarnessProvider implements TransportProvider {
       if (state.child !== child) return;
       const wasActive = state.turnActive;
       const wasStarting = !state.readySettled;
-      this.detachChild(state);
+      this.detachChild(state, reason);
       if (state.disposed) return;
       if (wasStarting) {
         // Exit before ready is a startup failure, not a turn failure: reject so
@@ -767,7 +812,10 @@ export class DeepseekHarnessProvider implements TransportProvider {
   }
 
   /** Drop this session's references to its child without terminating it. */
-  private detachChild(state: DeepseekHarnessSessionState): void {
+  private detachChild(state: DeepseekHarnessSessionState, reason = 'dsh child detached'): void {
+    const reject = state.rejectReady;
+    state.rejectReady = null;
+    state.resolveReady = null;
     state.child = null;
     state.childNativeAgentFence = undefined;
     state.pendingModelSelection = undefined;
@@ -776,6 +824,9 @@ export class DeepseekHarnessProvider implements TransportProvider {
     state.readyPromise = null;
     state.readySettled = false;
     state.manualCompacting = false;
+    if (reject) {
+      reject(new Error(reason));
+    }
   }
 
   /**
@@ -1052,13 +1103,21 @@ export class DeepseekHarnessProvider implements TransportProvider {
     this.clearStatus(sessionId, state);
 
     if (reason === DSH_BRIDGE_TURN_REASON.ERROR) {
+      const errMessage = message || 'DeepSeek Harness turn failed';
+      const isAuthCode = Boolean(code && /\b(?:auth|unauthorized|401)\b/i.test(code));
+      const isAuthMessage = /\b(?:401\s+unauthorized|unauthorized|authentication\s+failed|invalid\s+api\s+key|not\s+authenticated|login\s+required)\b/i.test(errMessage);
+      const isAuthFailure = isAuthCode || isAuthMessage;
       this.resetTurn(state);
       this.emitError(sessionId, {
-        code: PROVIDER_ERROR_CODES.PROVIDER_ERROR,
-        message: message || 'DeepSeek Harness turn failed',
-        recoverable: true,
+        code: isAuthFailure ? PROVIDER_ERROR_CODES.AUTH_FAILED : PROVIDER_ERROR_CODES.PROVIDER_ERROR,
+        message: errMessage,
+        recoverable: !isAuthFailure,
         ...(code ? { details: { code } } : {}),
       });
+      if (state.pendingAuthRecycle && state.child) {
+        state.pendingAuthRecycle = false;
+        void this.stopChild(state).catch(() => {});
+      }
       return;
     }
     if (reason === DSH_BRIDGE_TURN_REASON.CANCELLED) {
@@ -1069,6 +1128,10 @@ export class DeepseekHarnessProvider implements TransportProvider {
         message: 'Turn cancelled',
         recoverable: true,
       });
+      if (state.pendingAuthRecycle && state.child) {
+        state.pendingAuthRecycle = false;
+        void this.stopChild(state).catch(() => {});
+      }
       return;
     }
 
@@ -1102,6 +1165,10 @@ export class DeepseekHarnessProvider implements TransportProvider {
     };
     this.resetTurn(state);
     for (const cb of this.completeCallbacks) cb(sessionId, completion);
+    if (state.pendingAuthRecycle && state.child) {
+      state.pendingAuthRecycle = false;
+      void this.stopChild(state).catch(() => {});
+    }
   }
 
   /** Drop per-turn accumulators so the next turn cannot inherit them. */

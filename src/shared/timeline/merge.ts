@@ -13,6 +13,7 @@ import {
 import { AGENT_DELEGATION_REPLY_TIMELINE_EVENT } from '../../../shared/agent-delegation.js';
 import { isPeerAuditVerdict } from '../../../shared/peer-audit.js';
 import { getTimelineSendId, TIMELINE_OPTIMISTIC_EVENT_ID_PREFIX, TIMELINE_SEND_METADATA_FIELDS } from '../../../shared/timeline-send-identity.js';
+import { isPlausibleUsagePayload } from './usage-plausibility.js';
 
 export const TIMELINE_DETAIL_FIELD_PATHS = Object.values(SHARED_TIMELINE_DETAIL_FIELD_PATHS) as TimelineDetailFieldPath[];
 export type { TimelineDetailFieldPath };
@@ -362,14 +363,64 @@ export function mergeTimelineEvents(
   return bounded;
 }
 
+function isPlausibleUsageEvent(event: TimelineEvent): boolean {
+  return isPlausibleUsagePayload(event.payload as Record<string, unknown> | undefined);
+}
+
+function findLatestUsageEventToPreserve(merged: TimelineEvent[]): TimelineEvent | null {
+  let latestAny: TimelineEvent | null = null;
+  for (let i = merged.length - 1; i >= 0; i -= 1) {
+    const event = merged[i]!;
+    if (event.type !== 'usage.update') continue;
+    if (!latestAny) latestAny = event;
+    if (isPlausibleUsageEvent(event)) return event;
+  }
+  return latestAny;
+}
+
+function preserveLatestUsageWithinBudget(
+  retained: TimelineEvent[],
+  merged: TimelineEvent[],
+  textTypes: readonly string[],
+  maxTotalEvents: number,
+  maxNonTextEvents?: number,
+): TimelineEvent[] {
+  if (retained.length === 0 || maxTotalEvents <= 0) return retained;
+  const targetUsage = findLatestUsageEventToPreserve(merged);
+  if (!targetUsage) return retained;
+  // Match by the selected plausible usage eventId itself so a newer bogus
+  // (>1.05x) or model-only `usage.update` inside the tail never tricks us into
+  // evicting the latest valid token snapshot.
+  if (retained.some((event) => event.eventId === targetUsage.eventId)) return retained;
+
+  const nonTextCount = retained.filter((event) => !textTypes.includes(event.type)).length;
+  const hasNonTextRoom = maxNonTextEvents === undefined || nonTextCount < maxNonTextEvents;
+  if (retained.length < maxTotalEvents && hasNonTextRoom) {
+    return [...retained, targetUsage].sort((left, right) => left.ts - right.ts || left.seq - right.seq);
+  }
+
+  // Displace the oldest ordinary non-text detail row (preferring non-usage
+  // rows so a newer model-only usage.update also survives when possible).
+  let dropIdx = retained.findIndex((event) => !textTypes.includes(event.type) && event.type !== 'usage.update');
+  if (dropIdx === -1) {
+    dropIdx = retained.findIndex((event) => !textTypes.includes(event.type) && event.eventId !== targetUsage.eventId);
+  }
+  if (dropIdx === -1) return retained;
+  const next = retained.slice();
+  next.splice(dropIdx, 1, targetUsage);
+  return next.sort((left, right) => left.ts - right.ts || left.seq - right.seq);
+}
+
 /**
  * Merge a chat window with independent text/detail tails.
  *
  * A normal newest-N trim is unsafe for a tool-heavy turn: a burst of tool
  * results can evict an older assistant/user message before the text-only
  * history request is applied. Keep bounded text rows separately, then retain
- * the requested detail window. The caller still controls both bounds, and the
- * durable timeline remains authoritative outside them.
+ * the requested detail window (plus the single latest plausible `usage.update`
+ * row when room exists within the non-text budget so tool bursts cannot reset
+ * the context progress bar to 0%). The caller still controls both bounds, and
+ * the durable timeline remains authoritative outside them.
  */
 export function mergeTimelineEventsWithTextPriority(
   existingEvents: TimelineEvent[],
@@ -378,6 +429,8 @@ export function mergeTimelineEventsWithTextPriority(
   maxTextEvents = maxDetailEvents,
   maxTotalEvents = Math.max(maxDetailEvents, maxTextEvents),
 ): TimelineEvent[] {
+  const totalBudget = Math.max(0, maxTotalEvents);
+  if (totalBudget === 0) return [];
   const merged = mergeTimelineEvents(
     existingEvents,
     incomingEvents,
@@ -389,14 +442,15 @@ export function mergeTimelineEventsWithTextPriority(
   // allows, then spend the remaining rows on the newest tool/state details.
   // This preserves the independent class budget without allowing the final
   // cache bound to chronologically trim the text tail away again.
-  const totalBudget = Math.max(0, maxTotalEvents);
-  const text = merged
-    .filter((event) => textTypes.includes(event.type))
-    .slice(-Math.min(maxTextEvents, totalBudget));
+  const textLimit = Math.min(maxTextEvents, totalBudget);
+  const text = textLimit > 0
+    ? merged.filter((event) => textTypes.includes(event.type)).slice(-textLimit)
+    : [];
   const detailBudget = Math.max(0, totalBudget - text.length);
-  const detail = merged
-    .filter((event) => !textTypes.includes(event.type))
-    .slice(-Math.min(maxDetailEvents, detailBudget));
+  const detailLimit = Math.min(maxDetailEvents, detailBudget);
+  const detail = detailLimit > 0
+    ? merged.filter((event) => !textTypes.includes(event.type)).slice(-detailLimit)
+    : [];
   // Interleaved history (for example, one text row every few tool rows)
   // needs a contiguous tail: selecting each class independently would punch
   // holes through the visible timeline. Grouped tool bursts still use the
@@ -412,11 +466,17 @@ export function mergeTimelineEventsWithTextPriority(
   if (merged.length > totalBudget && transitions > 2) {
     const chronologicalTail = merged.slice(-totalBudget);
     const floorTarget = Math.min(maxTextEvents, totalBudget, TIMELINE_HISTORY_MIN_TEXT_FLOOR);
-    if (floorTarget <= 0) return chronologicalTail;
+    if (floorTarget <= 0) {
+      return preserveLatestUsageWithinBudget(chronologicalTail, merged, textTypes, totalBudget);
+    }
     const tailTextCount = chronologicalTail.filter((event) => textTypes.includes(event.type)).length;
-    if (tailTextCount >= floorTarget) return chronologicalTail;
+    if (tailTextCount >= floorTarget) {
+      return preserveLatestUsageWithinBudget(chronologicalTail, merged, textTypes, totalBudget);
+    }
     const allText = merged.filter((event) => textTypes.includes(event.type));
-    if (allText.length <= tailTextCount) return chronologicalTail;
+    if (allText.length <= tailTextCount) {
+      return preserveLatestUsageWithinBudget(chronologicalTail, merged, textTypes, totalBudget);
+    }
     const reservedText = allText.slice(-floorTarget);
     const reservedIds = new Set(reservedText.map((event) => event.eventId));
     const nonReservedFromTail = chronologicalTail.filter((event) => !reservedIds.has(event.eventId));
@@ -424,11 +484,13 @@ export function mergeTimelineEventsWithTextPriority(
     const keptTail = remainingBudget > 0
       ? nonReservedFromTail.slice(Math.max(0, nonReservedFromTail.length - remainingBudget))
       : [];
-    return [...reservedText, ...keptTail].sort((left, right) => left.ts - right.ts || left.seq - right.seq);
+    const combined = [...reservedText, ...keptTail].sort((left, right) => left.ts - right.ts || left.seq - right.seq);
+    return preserveLatestUsageWithinBudget(combined, merged, textTypes, totalBudget);
   }
   const retained = [...text, ...detail].sort((left, right) => left.ts - right.ts || left.seq - right.seq);
-  if (retained.length === merged.length && retained.every((event, index) => event === merged[index])) {
+  const withUsage = preserveLatestUsageWithinBudget(retained, merged, textTypes, totalBudget, detailLimit);
+  if (withUsage.length === merged.length && withUsage.every((event, index) => event === merged[index])) {
     return merged;
   }
-  return retained;
+  return withUsage;
 }

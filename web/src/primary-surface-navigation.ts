@@ -1,5 +1,7 @@
 import type { GlobalTaskBrainSummary } from '@shared/global-task-mode.js';
 import type { WorkPlanSessionOption } from './api/work-plans.js';
+import { isLegacyWorkerSessionKey } from './util/agent-session-picker.js';
+import { formatWorkReportReadableSession } from './util/work-report-origin.js';
 
 export const PRIMARY_SURFACES = {
   WORKSPACE: 'workspace',
@@ -215,18 +217,33 @@ export function buildAllOnlineWorkPlanSessions(
     result.push(option);
   };
 
+  const resolveReadableLabel = (
+    sessionName: string,
+    label?: string | null,
+    projectName?: string | null,
+  ): string | null => {
+    const readable = formatWorkReportReadableSession({
+      sessionLabel: label,
+      projectName,
+      sessionName,
+    });
+    return readable || null;
+  };
+
   // 1. Selected server's live sessions first (keeps full projectDir, label, project).
   if (selectedId) {
     const serverName = resolveServerName(selectedId);
+    const selectedServerOnline = serverById.get(selectedId)?.online ?? true;
     for (const s of input.activeSessions) {
-      if (!s || !s.name || s.incognito) continue;
+      if (!s || !s.name || s.incognito || isLegacyWorkerSessionKey(s.name)) continue;
       pushUnique({
         serverId: selectedId,
         serverName,
         sessionName: s.name,
-        sessionLabel: s.label || s.name,
+        sessionLabel: resolveReadableLabel(s.name, s.label, s.project),
         projectName: s.project || null,
         projectDir: s.projectDir || null,
+        online: selectedServerOnline,
       });
     }
   }
@@ -235,7 +252,7 @@ export function buildAllOnlineWorkPlanSessions(
   const brainsByServer = new Map<string, WorkPlanBrainSummaryLike[]>();
   for (const brain of input.brains) {
     if (!brain || !brain.serverId || !brain.sessionName || brain.incognito) continue;
-    if (brain.serverOnline === false) continue;
+    if (brain.serverOnline === false || isLegacyWorkerSessionKey(brain.sessionName)) continue;
     const list = brainsByServer.get(brain.serverId);
     if (list) list.push(brain);
     else brainsByServer.set(brain.serverId, [brain]);
@@ -246,31 +263,36 @@ export function buildAllOnlineWorkPlanSessions(
     const fetchedRows = getFetchedSessionsForServer(input.fetchedSessionsByServer, server.id);
     const fetchedByName = new Map<string, WorkPlanFetchedSessionLike>();
     for (const row of fetchedRows) {
-      if (row?.name && !row.incognito) fetchedByName.set(row.name, row);
+      if (row?.name && !row.incognito && !isLegacyWorkerSessionKey(row.name)) {
+        fetchedByName.set(row.name, row);
+      }
     }
 
     const brains = brainsByServer.get(server.id) ?? [];
     for (const brain of brains) {
       const fetched = fetchedByName.get(brain.sessionName);
+      const projectName = brain.projectName || fetched?.project_name || null;
       pushUnique({
         serverId: server.id,
         serverName: resolveServerName(server.id, brain.serverName),
         sessionName: brain.sessionName,
-        sessionLabel: brain.label || fetched?.label || brain.sessionName,
-        projectName: brain.projectName || fetched?.project_name || null,
+        sessionLabel: resolveReadableLabel(brain.sessionName, brain.label || fetched?.label, projectName),
+        projectName,
         projectDir: fetched?.project_dir || null,
+        online: true,
       });
     }
 
     for (const row of fetchedRows) {
-      if (!row || !row.name || row.incognito) continue;
+      if (!row || !row.name || row.incognito || isLegacyWorkerSessionKey(row.name)) continue;
       pushUnique({
         serverId: server.id,
         serverName: resolveServerName(server.id),
         sessionName: row.name,
-        sessionLabel: row.label || row.name,
+        sessionLabel: resolveReadableLabel(row.name, row.label, row.project_name),
         projectName: row.project_name || null,
         projectDir: row.project_dir || null,
+        online: true,
       });
     }
   }

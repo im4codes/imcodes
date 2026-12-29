@@ -21,6 +21,12 @@ import {
   updateWorkPlan,
   type WorkPlanSessionOption,
 } from '../api/work-plans.js';
+import {
+  AgentSessionPickerModal,
+  AgentSessionPickerTrigger,
+  hasOpenAgentSessionPicker,
+} from './AgentSessionPicker.js';
+import { isLegacyWorkerSessionKey } from '../util/agent-session-picker.js';
 
 export interface WorkPlanEditorModalProps {
   open: boolean;
@@ -87,6 +93,11 @@ function makeLocalStepKey(): string {
   return key;
 }
 
+type ProjectMode =
+  | { kind: 'auto' }
+  | { kind: 'pending_resolve' }
+  | { kind: 'custom'; value: string };
+
 function WorkPlanEditorModalBody({
   mode,
   editingPlan,
@@ -97,13 +108,19 @@ function WorkPlanEditorModalBody({
 }: WorkPlanEditorModalBodyProps) {
   const { t } = useTranslation();
   const isEdit = mode === 'edit' && Boolean(editingPlan);
+  const validDefaultTarget = defaultTarget?.serverId
+    && defaultTarget?.sessionName
+    && !isLegacyWorkerSessionKey(defaultTarget.sessionName)
+    ? defaultTarget
+    : null;
+  const createInitialTarget = !isEdit ? validDefaultTarget : null;
 
   const initialTarget = isEdit
     ? (editingPlan!.serverId && editingPlan!.sessionName
         ? makeTargetValue(editingPlan!.serverId, editingPlan!.sessionName)
         : '')
-    : (defaultTarget?.serverId && defaultTarget?.sessionName
-        ? makeTargetValue(defaultTarget.serverId, defaultTarget.sessionName)
+    : (createInitialTarget
+        ? makeTargetValue(createInitialTarget.serverId, createInitialTarget.sessionName)
         : '');
 
   // Track every step ID that ever existed in this edit session (including deleted ones)
@@ -121,9 +138,52 @@ function WorkPlanEditorModalBody({
     isEdit ? editingPlan!.status : WORK_PLAN_STATUSES.PROPOSED,
   );
   const [targetValue, setTargetValue] = useState(initialTarget);
-  const [projectName, setProjectName] = useState(
-    isEdit ? (editingPlan!.projectName ?? '') : (defaultTarget?.projectName ?? ''),
-  );
+  const [selectedSessionOverride, setSelectedSessionOverride] = useState<WorkPlanSessionOption | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+
+  const realInitialSession = (() => {
+    const parsed = parseTargetValue(initialTarget);
+    if (!parsed) return null;
+    return availableSessions.find(
+      (s) => s.serverId === parsed.serverId && s.sessionName === parsed.sessionName,
+    ) ?? null;
+  })();
+
+  const planInitialProject = (editingPlan?.projectName ?? '').trim();
+
+  const resolveBoundEditProjectMode = (
+    planProject: string,
+    realSession: WorkPlanSessionOption | null,
+  ): ProjectMode => {
+    if (!planProject) return { kind: 'auto' };
+    if (!realSession) return { kind: 'pending_resolve' };
+    const boundProject = (realSession.projectName ?? '').trim();
+    return planProject === boundProject
+      ? { kind: 'auto' }
+      : { kind: 'custom', value: planProject };
+  };
+
+  const [projectMode, setProjectMode] = useState<ProjectMode>(() => {
+    if (!isEdit || !editingPlan) return { kind: 'auto' };
+    if (editingPlan.serverId && editingPlan.sessionName) {
+      return resolveBoundEditProjectMode(planInitialProject, realInitialSession);
+    }
+    return planInitialProject ? { kind: 'custom', value: planInitialProject } : { kind: 'auto' };
+  });
+
+  // Resolve once when the originally bound session's real metadata arrives late so
+  // matching projects follow naturally (and clear/rebind properly), differing non-empty
+  // projects latch as custom, and subsequent disconnects cannot revert the resolved mode.
+  const effectiveProjectMode: ProjectMode = projectMode.kind === 'pending_resolve' && realInitialSession
+    ? resolveBoundEditProjectMode(planInitialProject, realInitialSession)
+    : projectMode;
+
+  useEffect(() => {
+    if (projectMode.kind !== 'pending_resolve' || !realInitialSession) return;
+    if (effectiveProjectMode.kind !== 'pending_resolve') {
+      setProjectMode(effectiveProjectMode);
+    }
+  }, [projectMode.kind, realInitialSession, effectiveProjectMode]);
   const [tagsText, setTagsText] = useState(isEdit ? editingPlan!.tags.join(', ') : '');
   const [steps, setSteps] = useState<EditableStepRow[]>(() => {
     if (!isEdit) return [];
@@ -159,19 +219,73 @@ function WorkPlanEditorModalBody({
         sessionLabel: editingPlan.sessionLabel,
         projectName: editingPlan.projectName,
         projectDir: editingPlan.projectDir,
+        online: null,
       });
-    } else {
-      pushIfMissing(defaultTarget);
     }
+    pushIfMissing(validDefaultTarget);
     return out;
   })();
 
   const findSessionOption = (value: string): WorkPlanSessionOption | undefined => {
     const parsed = parseTargetValue(value);
     if (!parsed) return undefined;
+    if (
+      selectedSessionOverride
+      && selectedSessionOverride.serverId === parsed.serverId
+      && selectedSessionOverride.sessionName === parsed.sessionName
+    ) {
+      return selectedSessionOverride;
+    }
     return mergedSessionOptions.find(
       (opt) => opt.serverId === parsed.serverId && opt.sessionName === parsed.sessionName,
     );
+  };
+
+  const selectedSession = findSessionOption(targetValue) ?? null;
+  const derivedProjectName = (selectedSession?.projectName ?? '').trim();
+  const effectiveProjectValue = effectiveProjectMode.kind === 'custom'
+    ? effectiveProjectMode.value
+    : effectiveProjectMode.kind === 'pending_resolve'
+      ? planInitialProject
+      : derivedProjectName;
+  const effectiveProjectTrimmed = effectiveProjectMode.kind === 'custom'
+    ? (effectiveProjectMode.value.trim() || derivedProjectName)
+    : effectiveProjectMode.kind === 'pending_resolve'
+      ? planInitialProject
+      : derivedProjectName;
+  const isProjectOverridden = effectiveProjectMode.kind === 'custom'
+    || (effectiveProjectMode.kind === 'pending_resolve' && planInitialProject !== derivedProjectName);
+
+  const validEditBindingHost = isEdit
+    && editingPlan?.serverId
+    && editingPlan?.sessionName
+    && !isLegacyWorkerSessionKey(editingPlan.sessionName)
+    ? { serverId: editingPlan.serverId, sessionName: editingPlan.sessionName }
+    : null;
+  const pickerHostServerId = validEditBindingHost?.serverId ?? validDefaultTarget?.serverId ?? null;
+  const pickerHostSessionKey = validEditBindingHost?.sessionName ?? validDefaultTarget?.sessionName ?? null;
+
+  const handleSelectTarget = (session: WorkPlanSessionOption | null) => {
+    if (!session) {
+      setTargetValue('');
+      setSelectedSessionOverride(null);
+      if (effectiveProjectMode.kind === 'pending_resolve') {
+        setProjectMode(planInitialProject ? { kind: 'custom', value: planInitialProject } : { kind: 'auto' });
+      } else if (effectiveProjectMode.kind === 'auto') {
+        setProjectMode({ kind: 'auto' });
+      }
+      return;
+    }
+    const nextValue = makeTargetValue(session.serverId, session.sessionName);
+    if (nextValue !== initialTarget) {
+      if (effectiveProjectMode.kind === 'pending_resolve') {
+        setProjectMode(planInitialProject ? { kind: 'custom', value: planInitialProject } : { kind: 'auto' });
+      } else if (effectiveProjectMode.kind === 'auto') {
+        setProjectMode({ kind: 'auto' });
+      }
+    }
+    setTargetValue(nextValue);
+    setSelectedSessionOverride(session);
   };
 
   const handleAddStep = () => {
@@ -245,9 +359,9 @@ function WorkPlanEditorModalBody({
 
     const tags = parseTagsInput(tagsText);
     const trimmedGoal = goal.trim();
-    const trimmedProjectName = projectName.trim();
+    const trimmedProjectName = effectiveProjectTrimmed;
     const parsedTarget = parseTargetValue(targetValue);
-    const sessionMeta = findSessionOption(targetValue);
+    const sessionMeta = selectedSession;
 
     setSaving(true);
     setError(null);
@@ -428,43 +542,18 @@ function WorkPlanEditorModalBody({
         </div>
 
         <div class="work-plan-field-row">
-          <label class="work-plan-field">
+          <div class="work-plan-field">
             <span class="work-plan-field-label">{t('workPlans.fieldTargetSession')}</span>
-            <select
-              class="work-reports-select"
-              data-testid="work-plan-editor-target"
-              value={targetValue}
-              onInput={(e) => {
-                const next = (e.currentTarget as HTMLSelectElement).value;
-                setTargetValue(next);
-                const meta = findSessionOption(next);
-                if (meta?.projectName && (!isEdit || !projectName.trim())) {
-                  setProjectName(meta.projectName);
-                }
-              }}
-              onChange={(e) => {
-                const next = (e.currentTarget as HTMLSelectElement).value;
-                setTargetValue(next);
-                const meta = findSessionOption(next);
-                if (meta?.projectName && (!isEdit || !projectName.trim())) {
-                  setProjectName(meta.projectName);
-                }
-              }}
-            >
-              <option value="">{t('workPlans.targetUnbound')}</option>
-              {mergedSessionOptions.map((opt) => {
-                const val = makeTargetValue(opt.serverId, opt.sessionName);
-                const labelParts = [
-                  opt.serverName || opt.serverId,
-                  opt.projectName,
-                  opt.sessionLabel || opt.sessionName,
-                ].filter(Boolean);
-                return (
-                  <option key={val} value={val}>{labelParts.join(' · ')}</option>
-                );
-              })}
-            </select>
-          </label>
+            <AgentSessionPickerTrigger
+              selected={selectedSession}
+              placeholder={t('workPlans.targetUnbound')}
+              disabled={saving}
+              testId="work-plan-editor-target"
+              clearTestId="work-plan-editor-target-clear"
+              onOpen={() => setPickerOpen(true)}
+              onClear={() => handleSelectTarget(null)}
+            />
+          </div>
 
           <label class="work-plan-field">
             <span class="work-plan-field-label">{t('workPlans.fieldProject')}</span>
@@ -473,10 +562,35 @@ function WorkPlanEditorModalBody({
               class="work-reports-search"
               data-testid="work-plan-editor-project"
               maxLength={WORK_PLAN_LIMITS.MAX_PROJECT_NAME_CHARS}
-              placeholder={t('workPlans.fieldProjectPlaceholder')}
-              value={projectName}
-              onInput={(e) => setProjectName((e.currentTarget as HTMLInputElement).value)}
+              placeholder={derivedProjectName
+                ? t('workPlans.fieldProjectFollowPlaceholder', { project: derivedProjectName })
+                : t('workPlans.fieldProjectPlaceholder')}
+              value={effectiveProjectValue}
+              onInput={(e) => {
+                const nextVal = (e.currentTarget as HTMLInputElement).value;
+                setProjectMode({ kind: 'custom', value: nextVal });
+              }}
             />
+            {derivedProjectName && (
+              <div class="work-plan-project-hint">
+                {isProjectOverridden ? (
+                  <button
+                    type="button"
+                    class="work-plan-project-reset-btn"
+                    data-testid="work-plan-editor-project-reset"
+                    onClick={() => {
+                      setProjectMode({ kind: 'auto' });
+                    }}
+                  >
+                    {t('workPlans.fieldProjectResetFollow', { project: derivedProjectName })}
+                  </button>
+                ) : (
+                  <span data-testid="work-plan-editor-project-following">
+                    {t('workPlans.fieldProjectFollowingHint', { project: derivedProjectName })}
+                  </span>
+                )}
+              </div>
+            )}
           </label>
         </div>
 
@@ -590,6 +704,16 @@ function WorkPlanEditorModalBody({
           {saving ? t('common.saving') : (isEdit ? t('common.save') : t('workPlans.createAction'))}
         </button>
       </footer>
+      <AgentSessionPickerModal
+        open={pickerOpen}
+        hostServerId={pickerHostServerId}
+        hostSessionKey={pickerHostSessionKey}
+        availableSessions={mergedSessionOptions}
+        selectedTarget={selectedSession ? { serverId: selectedSession.serverId, sessionName: selectedSession.sessionName } : null}
+        testIdPrefix="work-plan-editor-picker"
+        onSelect={handleSelectTarget}
+        onClose={() => setPickerOpen(false)}
+      />
     </form>
   );
 }
@@ -607,6 +731,7 @@ export function WorkPlanEditorModal({
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (hasOpenAgentSessionPicker()) return;
       e.preventDefault();
       e.stopPropagation();
       onClose();

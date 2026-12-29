@@ -85,6 +85,8 @@ import {
 import { createTimelineDisplayProjectionCache } from '../timeline/display-projection-cache.js';
 import { createSignalWriteBatcher } from '../signal-write-batcher.js';
 import { registerTimelineAccountCleanup } from '../timeline-account-cleanup.js';
+import { ingestSessionUsageEvent } from '../stores/session-usage-store.js';
+import { useSeedSessionUsageFromTimeline } from '../stores/session-usage-history-seed.js';
 import {
   TIMELINE_PREFERENCE_DEPENDENT_TYPES,
   isGuaranteedVisibleTimelineEvent as sharedIsGuaranteedVisibleTimelineEvent,
@@ -3924,6 +3926,10 @@ export interface UseTimelineOptions {
   authoritativeIdleAt?: number | null;
   /** Desired live timeline delivery for this presentation. Active/on-screen views use full; hidden cards use summary. */
   subscriptionMode?: import('@shared/timeline-protocol.js').TimelineSubscriptionMode;
+  /** Optional session instance identity for live usage-store fencing across restarts. */
+  sessionInstanceId?: string | null;
+  /** Optional runtime epoch for live usage-store fencing across restarts. */
+  runtimeEpoch?: string | number | null;
 }
 
 export type TimelineHistoryPhase = 'idle' | 'bootstrap' | 'refresh' | 'older';
@@ -4371,6 +4377,19 @@ export function useTimeline(
   authoritativeSessionStateRef.current = authoritativeSessionState;
   const authoritativeIdleAtRef = useRef(authoritativeIdleAt);
   authoritativeIdleAtRef.current = authoritativeIdleAt;
+  const activeWsRef = useRef(ws);
+  activeWsRef.current = ws;
+  const usageSessionIdRef = useRef(sessionId);
+  usageSessionIdRef.current = sessionId;
+  const usageServerIdRef = useRef(serverId);
+  usageServerIdRef.current = serverId;
+  const usageRelayOriginRef = useRef(externalRelayOrigin);
+  usageRelayOriginRef.current = externalRelayOrigin;
+  const sessionInstanceIdRef = useRef(options?.sessionInstanceId ?? null);
+  sessionInstanceIdRef.current = options?.sessionInstanceId ?? null;
+  const runtimeEpochRef = useRef(options?.runtimeEpoch ?? null);
+  runtimeEpochRef.current = options?.runtimeEpoch ?? null;
+  const blockedStaleUsageEventsRef = useRef<TimelineEvent[] | null>(null);
   const cacheKeyRef = useRef(cacheKey);
   const timelineSubscriptionOwnerRef = useRef<symbol>(Symbol('timeline-subscription'));
   const previousSubscriptionModeRef = useRef<typeof subscriptionMode | null>(null);
@@ -4905,7 +4924,10 @@ export function useTimeline(
     // A newer cursor is scoped to one session/cache chain.  Reset it before
     // the next bootstrap request so two sessions with identical epoch/seq
     // cursors cannot suppress the new session's first delta fetch.
-    if (cacheKeyChanged) newerCursorKeyRef.current = null;
+    if (cacheKeyChanged) {
+      newerCursorKeyRef.current = null;
+      blockedStaleUsageEventsRef.current = eventsRef.current;
+    }
     if (!cacheKeyChanged && !activated) return;
     if (!cacheKeyChanged && activated && eventsRef.current.length > 0) return;
 
@@ -7092,9 +7114,26 @@ export function useTimeline(
     // feed cannot rebuild the whole window tree. session.state remains a
     // rendered authoritative signal because queue/session reconciliation and
     // optimistic-send UI depend on it.
-      const isFullModeTelemetry = event.summary !== true
+    const isFullModeTelemetry = event.summary !== true
       && (event.type === 'agent.status' || event.type === 'usage.update');
     if (isFullModeTelemetry) {
+      if (event.type === 'usage.update') {
+        const targetSessionName = usageSessionIdRef.current ?? event.sessionId;
+        if (targetSessionName) {
+          ingestSessionUsageEvent(
+            {
+              sessionName: targetSessionName,
+              serverId: usageServerIdRef.current ?? null,
+              externalRelayOrigin: usageRelayOriginRef.current ?? null,
+            },
+            event,
+            {
+              sessionInstanceId: sessionInstanceIdRef.current,
+              runtimeEpoch: runtimeEpochRef.current,
+            },
+          );
+        }
+      }
       pendingRealtimeEventsRef.current.delete(event.eventId);
       return;
     }
@@ -7137,6 +7176,17 @@ export function useTimeline(
     pendingRealtimeEventsRef.current.clear();
     flushStreamingIdlePersist();
   }, [flushStreamingIdlePersist]);
+
+  useSeedSessionUsageFromTimeline({
+    sessionId,
+    serverId,
+    externalRelayOrigin,
+    cacheKey,
+    events,
+    blockedStaleEventsRef: blockedStaleUsageEventsRef,
+    sessionInstanceId: options?.sessionInstanceId,
+    runtimeEpoch: options?.runtimeEpoch,
+  });
 
   /**
    * Defense-in-depth: fire an HTTP "/timeline/history/full" read for this
@@ -8578,8 +8628,24 @@ export function useTimeline(
   // Listen for WS messages
   useEffect(() => {
     if (disableHistory || !ws || !sessionId) return;
+    const boundWs = ws;
+    const boundSessionId = sessionId;
+    const boundServerId = serverId;
+    const boundRelayOrigin = externalRelayOrigin;
+    const boundCacheKey = cacheKey;
+    let subscriptionActive = true;
+    // Guard against stale callbacks delivered synchronously during commit /
+    // useLayoutEffect before the previous passive effect cleanup unsubscribes.
+    const isSubscriptionCurrent = () =>
+      subscriptionActive
+      && activeWsRef.current === boundWs
+      && usageSessionIdRef.current === boundSessionId
+      && usageServerIdRef.current === boundServerId
+      && usageRelayOriginRef.current === boundRelayOrigin
+      && cacheKeyRef.current === boundCacheKey;
 
     const handler = (msg: ServerMessage) => {
+      if (!isSubscriptionCurrent()) return;
       if (isTransportQueueEvent(msg)) {
         applyTransportQueueEvidence(msg);
         return;
@@ -9362,6 +9428,7 @@ export function useTimeline(
     // only this low-frequency control path on the global bus; high-volume
     // timeline/terminal frames remain exact-session routed.
     const unsubGlobal = hasSessionRouting ? ws.onMessage((msg) => {
+      if (!isSubscriptionCurrent()) return;
       if (msg.type === DAEMON_MSG.RECONNECTED) {
         handler(msg);
       } else if (
@@ -9374,8 +9441,12 @@ export function useTimeline(
         handler(msg);
       }
     }) : () => {};
-    return () => { unsub(); unsubGlobal(); };
-  }, [applyTimelineTransportQueueEvidence, applyTransportQueueEvidence, beginReconnectRefresh, buildForwardHistoryArgs, clearAutoRetryState, clearForwardHistoryTimeout, clearTerminalTailIdleReconcile, disableHistory, isActiveSession, ws, sessionId, appendEvent, clearOptimisticTimer, idbPutEvents, loading, markOptimisticFailed, mergeEvents, reconcileQueuedOptimisticMessages, recordTimelineResponse, rememberSettledCommandId, replaceEvents, resetOlderState, scheduleAutoRetry, scheduleLiveGapCatchup, scheduleReconnectUnackedReplay, scheduleTerminalTailIdleReconcile, sendForwardHistoryRequest, sendNewerHistoryPage, serverId, settleOptimisticByCommandAck, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress, updateHistoryStep]);
+    return () => {
+      subscriptionActive = false;
+      unsub();
+      unsubGlobal();
+    };
+  }, [applyTimelineTransportQueueEvidence, applyTransportQueueEvidence, beginReconnectRefresh, buildForwardHistoryArgs, cacheKey, clearAutoRetryState, clearForwardHistoryTimeout, clearTerminalTailIdleReconcile, disableHistory, externalRelayOrigin, isActiveSession, ws, sessionId, appendEvent, clearOptimisticTimer, idbPutEvents, loading, markOptimisticFailed, mergeEvents, reconcileQueuedOptimisticMessages, recordTimelineResponse, rememberSettledCommandId, replaceEvents, resetOlderState, scheduleAutoRetry, scheduleLiveGapCatchup, scheduleReconnectUnackedReplay, scheduleTerminalTailIdleReconcile, sendForwardHistoryRequest, sendNewerHistoryPage, serverId, settleOptimisticByCommandAck, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress, updateHistoryStep]);
 
   useEffect(() => {
     if (loading || refreshing || httpRefreshing || loadingOlder) return;

@@ -13,9 +13,15 @@
 import type { ContextModelConfig, LocalContextEvent, SharedContextRuntimeBackend } from '../../shared/context-types.js';
 import type { TransportProvider, ProviderError, ProviderModelList } from '../agent/transport-provider.js';
 import type { AgentMessage } from '../../shared/agent-message.js';
+import type { SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import { randomUUID } from 'node:crypto';
 import logger from '../util/logger.js';
-import { resolveClaudeCodePathForSdk } from '../agent/transport-paths.js';
+import {
+  prepareSpawnCommand,
+  resolveClaudeCodePathForSdk,
+  resolveClaudeSdkExecutableForSpawn,
+} from '../agent/transport-paths.js';
+import { spawnWithLinuxOomProtection } from '../util/linux-oom-score.js';
 import {
   resolveProcessingProviderSessionConfig,
   type ProcessingBackendSelection as CompressionBackendSelection,
@@ -1439,6 +1445,47 @@ async function readClaudeSupportedModels(
   }
 }
 
+export interface ClaudeSdkSpawnRequest {
+  command: string;
+  args: string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+}
+
+/**
+ * Build a Windows-safe `spawnClaudeCodeProcess` handler for `@anthropic-ai/claude-agent-sdk`
+ * `query()` so any remaining `.cmd`/`.bat` wrapper (e.g. fixed-arg or extensionless npm shims)
+ * is unwrapped via `resolveExecutableForSpawn()` / `prepareSpawnCommand()` instead of
+ * throwing `spawn EINVAL` under `shell: false`. Returns `undefined` off Windows.
+ */
+export function createWindowsSafeSdkSpawner(
+  platform: NodeJS.Platform = process.platform,
+  spawnFn: typeof spawnWithLinuxOomProtection = spawnWithLinuxOomProtection,
+): ((req: ClaudeSdkSpawnRequest) => SpawnedProcess) | undefined {
+  if (platform !== 'win32') return undefined;
+  return (req) => {
+    const resolved = resolveClaudeSdkExecutableForSpawn(req.command, req.env, platform);
+    const prepared = prepareSpawnCommand(resolved, req.args, req.env, platform);
+    const child = spawnFn(prepared.command, prepared.args, {
+      detached: false,
+      cwd: req.cwd,
+      env: req.env,
+      signal: req.signal,
+      // Keep stderr ignored so large stderr output can never fill the OS pipe
+      // buffer and deadlock stdout/exit while the SDK only consumes stdin/stdout.
+      stdio: ['pipe', 'pipe', 'ignore'],
+      shell: false,
+      ...(prepared.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      windowsHide: true,
+    });
+    child.on?.('error', (err) => {
+      logger.warn({ err }, 'summary-compressor: Claude SDK spawn error');
+    });
+    return child as unknown as SpawnedProcess;
+  };
+}
+
 async function sendViaSdkQuery(
   prompt: string,
   presetEnv?: Record<string, string>,
@@ -1463,12 +1510,14 @@ async function sendViaSdkQuery(
     let assistantError: { code: string; detail: string } | undefined;
     let resultError: { code: string; detail: string } | undefined;
     const pathToClaudeCodeExecutable = resolveClaudeCodePathForSdk();
+    const spawnClaudeCodeProcess = createWindowsSafeSdkSpawner();
     stream = query({
       prompt: systemPrompt + '\n\n' + prompt,
       options: {
         maxTurns: 1,
         pathToClaudeCodeExecutable,
         abortController,
+        ...(spawnClaudeCodeProcess ? { spawnClaudeCodeProcess } : {}),
         // CLAUDECODE is already stripped from process.env above, so the merged
         // env is safe to forward; preset vars override the default endpoint.
         ...(presetEnv && Object.keys(presetEnv).length > 0 ? { env: { ...process.env, ...presetEnv } } : {}),

@@ -1993,6 +1993,29 @@ program
     }
   });
 
+program
+  .command('guide [args...]')
+  .description('Offline IM.codes 7-language user manual lookup (list | <chapter> | search <query>)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runGuideCli } = await import('./cli/guide.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.indexOf('guide');
+      if (idx >= 0) forwarded = rawArgs.slice(idx + 1);
+    }
+    const result = await runGuideCli(forwarded);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.exitCode !== 0) {
+      process.exitCode = result.exitCode;
+    }
+  });
+
 return program;
 }
 

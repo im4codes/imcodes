@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as zlib from 'node:zlib';
 import { deflateRawSync, gzipSync } from 'node:zlib';
+import { WINDOWS_CRT_DLL_FILENAMES } from '../../shared/windows-crt-dlls.js';
 
 const { spawnHook } = vi.hoisted(() => ({
   spawnHook: { impl: null as ((command: string, args: readonly string[], options?: Record<string, unknown>) => unknown) | null },
@@ -97,6 +98,11 @@ describe('agent-cli-installer', () => {
     // Qoder & Copilot depend on their SDK packages resolving; Copilot also checks platform/arch.
     expect(isAgentInstallable('qoder-sdk', { platform: 'linux', resolvePackageRoot: () => '/fake/qoder-sdk' })).toBe(true);
     expect(isAgentInstallable('qoder-sdk', { platform: 'win32', resolvePackageRoot: () => null })).toBe(false);
+    expect(resolveAgentInstallPlan('qoder-sdk', { platform: 'linux', resolvePackageRoot: () => '/fake/qoder-sdk' })).toEqual({
+      kind: 'script',
+      unixUrl: 'https://qoder.com/install',
+      winUrl: 'https://qoder.com/install.ps1',
+    });
     expect(isAgentInstallable('copilot-sdk', { platform: 'win32', arch: 'x64', resolvePackageRoot: () => '/fake/copilot-sdk' })).toBe(true);
     expect(isAgentInstallable('copilot-sdk', { platform: 'linux', arch: 'arm', resolvePackageRoot: () => '/fake/copilot-sdk' })).toBe(false);
     expect(isAgentInstallable('copilot-sdk', { platform: 'linux', arch: 'x64', resolvePackageRoot: () => null })).toBe(false);
@@ -668,7 +674,7 @@ describe('agent-cli-installer', () => {
         },
         {
           agentId: 'qoder-sdk',
-          expectedUrlHost: 'qoder-ide.oss-accelerate.aliyuncs.com',
+          expectedUrlHost: 'qoder.com',
           binRel: path.join('.qoder', 'bin', 'qodercli', 'qodercli.exe'),
           content: 'MZfake',
         },
@@ -718,6 +724,63 @@ describe('agent-cli-installer', () => {
       }
     } finally {
       Object.defineProperty(process, 'platform', { value: origPlatform });
+      await rm(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('follows uppercase HTTPS:// redirects for qoder.com and rejects downgrade redirects to http://', async () => {
+    const tempHome = await mkdtemp(path.join(tmpdir(), 'imcodes-qoder-redirect-'));
+    try {
+      const seenUrls: string[] = [];
+      const okBin = path.join(tempHome, '.local', 'bin', 'qodercli');
+      const okRes = await installAgentCli('qoder-sdk', {
+        deps: {
+          platform: 'linux',
+          homeDir: tempHome,
+          env: { HOME: tempHome, PATH: path.join(tempHome, '.local', 'bin') },
+          resolvePackageRoot: (pkg) => (pkg === '@qoder-ai/qoder-agent-sdk' ? '/fake/qoder-sdk' : null),
+          fetchImpl: async (input) => {
+            const url = String(input);
+            seenUrls.push(url);
+            if (url === 'https://qoder.com/install') {
+              return new Response('', {
+                status: 302,
+                headers: { location: 'HTTPS://download.qoder.com:443/qodercli/install.sh' },
+              });
+            }
+            return new Response('#!/bin/sh\nexit 0\n', { status: 200 });
+          },
+          runCommand: async () => {
+            await mkdir(path.dirname(okBin), { recursive: true });
+            await writeFile(okBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(okRes.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(seenUrls).toEqual([
+        'https://qoder.com/install',
+        'https://download.qoder.com/qodercli/install.sh',
+      ]);
+
+      const downgradeRes = await installAgentCli('qoder-sdk', {
+        deps: {
+          platform: 'linux',
+          homeDir: tempHome,
+          env: { HOME: tempHome, PATH: '/usr/bin' },
+          resolvePackageRoot: (pkg) => (pkg === '@qoder-ai/qoder-agent-sdk' ? '/fake/qoder-sdk' : null),
+          fetchImpl: async () => new Response('', {
+            status: 302,
+            headers: { location: 'http://download.qoder.com/qodercli/install.sh' },
+          }),
+          runCommand: async () => ({ code: 0, stdout: '', stderr: '' }),
+          verifyInstalled: async () => ({ installed: false }),
+        },
+      });
+      expect(downgradeRes.status).toBe(AGENT_INSTALL_STATUS.FAILED);
+      expect(downgradeRes.error).toMatch(/unsafe_tarball_protocol:http:/i);
+    } finally {
       await rm(tempHome, { recursive: true, force: true });
     }
   });
@@ -1039,6 +1102,95 @@ describe('agent-cli-installer', () => {
       });
       expect(realWinRes.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
       expect(existsSync(path.join(winTempRoot, 'AppData', 'Local', 'doubao_cli', 'app', 'current', 'doubao.exe'))).toBe(true);
+    } finally {
+      await rm(winTempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('passes isolated vc-crt directory at END of PATH to Windows install scripts when System32 is missing CRT DLLs', async () => {
+    const winTempRoot = await mkdtemp(path.join(tmpdir(), 'imcodes-win-crt-script-'));
+    try {
+      const winRoot = path.join(winTempRoot, 'Windows');
+      const sys32 = path.join(winRoot, 'System32');
+      const rtDir = path.join(winTempRoot, 'daemon-runtime');
+      const crtDir = path.join(rtDir, 'vc-crt');
+      const homeDir = path.join(winTempRoot, 'home');
+      await mkdir(sys32, { recursive: true });
+      await mkdir(crtDir, { recursive: true });
+      await mkdir(homeDir, { recursive: true });
+      const nodeExe = path.join(rtDir, 'node.exe');
+      await writeFile(nodeExe, 'node');
+      await writeFile(path.join(rtDir, 'daemon-runtime.files.json'), '{}');
+      for (const dll of WINDOWS_CRT_DLL_FILENAMES) {
+        await writeFile(path.join(crtDir, dll), `crt:${dll}`);
+      }
+
+      const observedPaths: string[] = [];
+      const winEnv: NodeJS.ProcessEnv = {
+        SystemRoot: winRoot,
+        IMCODES_NODE_BIN: nodeExe,
+        PATH: 'C:\\Tools;C:\\Windows\\System32',
+      };
+      const resMissing = await installAgentCli('trae-cli', {
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: winEnv,
+          fetchImpl: async () => new Response('Write-Host ok', { status: 200 }),
+          runCommand: async (cmd, _args, opts) => {
+            expect(cmd).toBe('powershell.exe');
+            observedPaths.push(String(opts.env.PATH ?? opts.env.Path ?? ''));
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(resMissing.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(observedPaths[0]).toBe(`C:\\Tools;C:\\Windows\\System32;${crtDir}`);
+
+      // Pre-existing vc-crt before tools across mixed Path/PATH MUST move strictly to END once.
+      const resReordered = await installAgentCli('trae-cli', {
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: {
+            SystemRoot: winRoot,
+            IMCODES_NODE_BIN: nodeExe,
+            Path: `${crtDir}/;C:\\Windows\\System32`,
+            PATH: `C:\\Tools;${crtDir.toUpperCase()}`,
+          },
+          fetchImpl: async () => new Response('Write-Host ok', { status: 200 }),
+          runCommand: async (_cmd, _args, opts) => {
+            observedPaths.push(String(opts.env.PATH ?? opts.env.Path ?? ''));
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(resReordered.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(observedPaths[1]).toBe(`C:\\Windows\\System32;C:\\Tools;${crtDir}`);
+
+      for (const dll of WINDOWS_CRT_DLL_FILENAMES) {
+        await writeFile(path.join(sys32, dll), `sys32:${dll}`);
+      }
+      const resComplete = await installAgentCli('trae-cli', {
+        deps: {
+          platform: 'win32',
+          arch: 'x64',
+          homeDir,
+          env: winEnv,
+          fetchImpl: async () => new Response('Write-Host ok', { status: 200 }),
+          runCommand: async (_cmd, _args, opts) => {
+            observedPaths.push(String(opts.env.PATH ?? opts.env.Path ?? ''));
+            return { code: 0, stdout: 'ok', stderr: '' };
+          },
+          verifyInstalled: async () => ({ installed: true }),
+        },
+      });
+      expect(resComplete.status).toBe(AGENT_INSTALL_STATUS.INSTALLED);
+      expect(observedPaths[2]).toBe('C:\\Tools;C:\\Windows\\System32');
     } finally {
       await rm(winTempRoot, { recursive: true, force: true });
     }

@@ -1,8 +1,5 @@
 import { CRON_COMPLETION_POLICY, CRON_EXECUTION_STATUS_SKIPPED_OK, CRON_RECEIPT_STATES } from '../../../shared/cron-types.js';
-import {
-  isGlobalTaskAttentionNeeded,
-  type GlobalTaskSummaryRow,
-} from '../../../shared/global-task-mode.js';
+import type { GlobalTaskSummaryRow } from '../../../shared/global-task-mode.js';
 import {
   isKnownTestProjectName,
   isKnownTestSessionName,
@@ -14,9 +11,7 @@ import {
   WORK_REPORT_OUTCOMES,
   WORK_REPORT_SOURCE_KINDS,
   buildCronExecReportDedupKey,
-  buildTaskPairReportDedupKey,
   type WorkReportCategory,
-  type WorkReportMetric,
   type WorkReportOutcome,
   type WorkReportStructuredBody,
 } from '../../../shared/work-reports.js';
@@ -55,208 +50,26 @@ const CRON_SUCCESS_STATUSES: ReadonlySet<string> = new Set([
   'manual_trigger',
 ]);
 
-const TASK_ATTENTION_STATUSES: ReadonlySet<string> = new Set([
-  'blocked',
-  'needs_input',
-  'needs_attention',
-  'awaiting_brain_decision',
-]);
-
 function truncate(raw: string, maxLen: number): string {
   const trimmed = raw.trim();
   if (trimmed.length <= maxLen) return trimmed;
   return `${trimmed.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
-function isTaskRowAttention(row: Pick<GlobalTaskSummaryRow, 'status' | 'flags' | 'needsAttention'>): boolean {
-  if (row.needsAttention) return true;
-  if (TASK_ATTENTION_STATUSES.has(row.status)) return true;
-  return isGlobalTaskAttentionNeeded(row.status, row.flags);
-}
-
-function buildTaskPairStructuredBody(
-  row: GlobalTaskSummaryRow,
-  kind: 'done' | 'attention',
-): { body: WorkReportStructuredBody; outcome: WorkReportOutcome; category: WorkReportCategory; summary: string } {
-  const metrics: WorkReportMetric[] = [];
-  const { total, implemented, audited } = row.checklist;
-  if (total > 0) {
-    metrics.push({
-      label: 'Implemented',
-      value: `${implemented}/${total}`,
-      tone: implemented >= total ? WORK_REPORT_METRIC_TONES.POSITIVE : WORK_REPORT_METRIC_TONES.WARNING,
-    });
-    if (audited > 0 || (row.auditor && row.auditor !== 'none' && row.auditor !== '__none__')) {
-      metrics.push({
-        label: 'Audited',
-        value: `${audited}/${total}`,
-        tone: audited >= total ? WORK_REPORT_METRIC_TONES.POSITIVE : WORK_REPORT_METRIC_TONES.WARNING,
-      });
-    }
-  }
-  if (row.round > 0) {
-    metrics.push({
-      label: 'Round',
-      value: `R${row.round}`,
-      tone: WORK_REPORT_METRIC_TONES.NEUTRAL,
-    });
-  }
-  if (row.reworkCount && row.reworkCount > 0) {
-    metrics.push({
-      label: 'Rework',
-      value: String(row.reworkCount),
-      tone: WORK_REPORT_METRIC_TONES.WARNING,
-    });
-  }
-  if (row.lastAudit?.verb) {
-    metrics.push({
-      label: 'Audit',
-      value: row.lastAudit.verb,
-      tone: row.lastAudit.verb === 'PASS' ? WORK_REPORT_METRIC_TONES.POSITIVE : WORK_REPORT_METRIC_TONES.DANGER,
-    });
-  }
-
-  const highlights: string[] = [];
-  const risksOrDecisions: string[] = [];
-  const nextSteps: string[] = [];
-
-  if (row.liveSummary?.trim()) {
-    const clean = truncate(row.liveSummary, WORK_REPORT_LIMITS.MAX_BULLET_CHARS);
-    if (kind === 'attention') {
-      risksOrDecisions.push(clean);
-    } else {
-      highlights.push(clean);
-    }
-  }
-  if (row.lastAudit?.summary?.trim()) {
-    const clean = truncate(`Audit R${row.lastAudit.round}: ${row.lastAudit.summary}`, WORK_REPORT_LIMITS.MAX_BULLET_CHARS);
-    // Keep completed task reports and internal REWORK audit notes out of `risksOrDecisions`.
-    highlights.push(clean);
-  }
-  if (row.flags.length > 0 && kind === 'attention') {
-    risksOrDecisions.push(truncate(`Flags: ${row.flags.join(', ')}`, WORK_REPORT_LIMITS.MAX_BULLET_CHARS));
-  }
-
-  const hasIncompleteChecklist = total > 0 && implemented < total;
-  const isUnintegrated = row.flags.includes('unintegrated') || row.flags.includes('needs_merge');
-  if (kind === 'done' && isUnintegrated) {
-    nextSteps.push('Integrate or merge verified commits into target branch.');
-  }
-  if (kind === 'done' && hasIncompleteChecklist) {
-    nextSteps.push(`Review remaining checklist items (${implemented}/${total} implemented).`);
-  }
-  if (kind === 'attention' && risksOrDecisions.length === 0) {
-    risksOrDecisions.push(`Task status entered "${row.status}" and requires attention or decision.`);
-  }
-
-  const summarySource = row.liveSummary?.trim()
-    || row.lastAudit?.summary?.trim()
-    || (kind === 'done'
-      ? `Task completed${total > 0 ? ` (${implemented}/${total} implemented)` : ''}.`
-      : `Task requires attention (status: ${row.status}).`);
-
-  const outcome: WorkReportOutcome = kind === 'attention'
-    ? WORK_REPORT_OUTCOMES.BLOCKED
-    : (hasIncompleteChecklist ? WORK_REPORT_OUTCOMES.PARTIAL : WORK_REPORT_OUTCOMES.SUCCESS);
-  const category: WorkReportCategory = kind === 'attention'
-    ? WORK_REPORT_CATEGORIES.DECISION_REQUEST
-    : WORK_REPORT_CATEGORIES.TASK_RESULT;
-
-  return {
-    body: {
-      ...(metrics.length > 0 ? { metrics } : {}),
-      ...(highlights.length > 0 ? { highlights } : {}),
-      ...(risksOrDecisions.length > 0 ? { risksOrDecisions } : {}),
-      ...(nextSteps.length > 0 ? { nextSteps } : {}),
-    },
-    outcome,
-    category,
-    summary: truncate(summarySource, WORK_REPORT_LIMITS.MAX_SUMMARY_CHARS),
-  };
-}
-
 /**
- * Best-effort auto-ingest for meaningful task-pair transitions (`done` and
- * `blocked` / `needs_attention` / `needs_input`). Never throws and strictly
- * excludes test sessions/projects covered by `shared/test-session-guard.ts`.
+ * Disabled: task-pair transitions (`done`, `blocked`, `needs_input`, `needs_attention`,
+ * `awaiting_brain_decision`) belong in Global Task Mode and must no longer auto-ingest
+ * plumbing noise into `work_reports`. Retained as a safe no-op for legacy callers.
  */
 export async function maybeAutoIngestTaskPairReport(
-  db: Database,
-  params: {
+  _db: Database,
+  _params: {
     serverId: string;
     prevRow: GlobalTaskSummaryRow | null;
     nextRow: GlobalTaskSummaryRow;
   },
 ): Promise<{ ingested: boolean; reason?: string }> {
-  try {
-    const { serverId, prevRow, nextRow } = params;
-    if (!serverId || !nextRow.taskId) return { ingested: false, reason: 'missing_ids' };
-
-    if (
-      (nextRow.brainSession && isKnownTestSessionName(nextRow.brainSession))
-      || (nextRow.projectName && isKnownTestProjectName(nextRow.projectName))
-    ) {
-      return { ingested: false, reason: 'test_session' };
-    }
-
-    const becameDone = nextRow.status === 'done' && prevRow?.status !== 'done';
-    const isAttentionNow = !becameDone && nextRow.status !== 'done' && nextRow.status !== 'cancelled' && isTaskRowAttention(nextRow);
-    const wasAttentionBefore = prevRow ? isTaskRowAttention(prevRow) : false;
-    const becameAttention = isAttentionNow && (
-      !prevRow
-      || !wasAttentionBefore
-      || prevRow.round !== nextRow.round
-      || prevRow.status !== nextRow.status
-    );
-
-    if (!becameDone && !becameAttention) {
-      return { ingested: false, reason: 'no_meaningful_transition' };
-    }
-
-    const server = await db.queryOne<{ user_id: string | null; name: string | null }>(
-      'SELECT user_id, name FROM servers WHERE id = $1',
-      [serverId],
-    );
-    const ownerUserId = server?.user_id?.trim();
-    if (!ownerUserId) return { ingested: false, reason: 'missing_owner' };
-
-    const kind: 'done' | 'attention' = becameDone ? 'done' : 'attention';
-    const { body, outcome, category, summary } = buildTaskPairStructuredBody(nextRow, kind);
-    const titleBase = nextRow.title?.trim() || nextRow.taskId;
-    const title = truncate(
-      kind === 'attention' ? `[Attention] ${titleBase}` : titleBase,
-      WORK_REPORT_LIMITS.MAX_TITLE_CHARS,
-    );
-
-    const tags = ['task-pair', kind];
-    if (nextRow.projectName?.trim()) tags.push(truncate(nextRow.projectName, WORK_REPORT_LIMITS.MAX_TAG_CHARS));
-
-    await createOrUpsertWorkReport(db, {
-      userId: ownerUserId,
-      resetUnreadOnChange: false,
-      input: {
-        dedupKey: buildTaskPairReportDedupKey(serverId, nextRow.taskId, kind, nextRow.round),
-        serverId,
-        serverName: server?.name ?? nextRow.serverName ?? null,
-        sessionName: nextRow.brainSession || null,
-        sessionLabel: nextRow.brainLabel || null,
-        projectName: nextRow.projectName || null,
-        sourceKind: WORK_REPORT_SOURCE_KINDS.TASK_PAIR,
-        sourceRef: nextRow.taskId,
-        category,
-        outcome,
-        title,
-        summary,
-        structuredBody: body,
-        tags,
-        reportedAt: nextRow.endedAt && nextRow.endedAt > 0 ? nextRow.endedAt : (nextRow.updatedAt || Date.now()),
-      },
-    });
-    return { ingested: true };
-  } catch (err) {
-    logger.warn({ err, serverId: params.serverId, taskId: params.nextRow?.taskId }, 'work-reports task-pair auto-ingest failed');
-    return { ingested: false, reason: 'error' };
-  }
+  return { ingested: false, reason: 'disabled' };
 }
 
 export function classifyCronExecutionForWorkReport(input: {

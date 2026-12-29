@@ -35,6 +35,11 @@ import {
 import { recordPerfRender } from '../perf-render-debug.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
 import { getContainedDurationWidth } from '../util/tool-duration.js';
+import {
+  resolveEffectiveSessionUsage,
+  sameUsageData,
+  useSessionLiveUsage,
+} from '../stores/session-usage-store.js';
 
 interface Props {
   usage: UsageData;
@@ -86,6 +91,10 @@ interface Props {
   externalRelayOrigin?: string | null;
   /** Target explicit account user ID for scoped cost-ledger lookups. */
   accountUserId?: string | null;
+  /** Optional session instance identity for live usage-store fencing across restarts. */
+  sessionInstanceId?: string | null;
+  /** Optional runtime epoch for live usage-store fencing across restarts. */
+  runtimeEpoch?: string | number | null;
 }
 
 // Keep execution-clone plumbing intact while removing only this compact
@@ -151,9 +160,15 @@ const LiveThinkingStatusText = memo(function LiveThinkingStatusText({
   );
 });
 
-function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOverride, planLabel, quotaLabel, quotaUsageLabel, quotaMeta, codexCreditsBalance, codexCreditsUnlimited, showCost, activeThinkingTs, statusText, activeToolCall, activeTimelineTurn, pendingUserSend, transportActivityDetail, sessionError, now, visible = true, onRunExecutionClones, runExecutionClonesBusy, runExecutionClonesDisabled, runExecutionClonesTitle, runExecutionClonesCount, runExecutionClonesFeedback, wsClient, connected, isMobile, serverId, externalRelayOrigin, accountUserId }: Props) {
+function UsageFooterImpl({ usage: propUsage, sessionName, sessionState, agentType, modelOverride, planLabel, quotaLabel, quotaUsageLabel, quotaMeta, codexCreditsBalance, codexCreditsUnlimited, showCost, activeThinkingTs, statusText, activeToolCall, activeTimelineTurn, pendingUserSend, transportActivityDetail, sessionError, now, visible = true, onRunExecutionClones, runExecutionClonesBusy, runExecutionClonesDisabled, runExecutionClonesTitle, runExecutionClonesCount, runExecutionClonesFeedback, wsClient, connected, isMobile, serverId, externalRelayOrigin, accountUserId, sessionInstanceId, runtimeEpoch }: Props) {
   recordPerfRender('UsageFooter');
   const { t } = useTranslation();
+  const liveUsageSnapshot = useSessionLiveUsage(
+    { sessionName, serverId, externalRelayOrigin },
+    { sessionInstanceId, runtimeEpoch },
+    visible !== false,
+  );
+  const usage = resolveEffectiveSessionUsage(propUsage, liveUsageSnapshot);
 
   // Wrench pill: binary toggle for "show developer details in chat timeline"
   // (defaults OFF when unset). Sourced from usePref → SharedResource, so this
@@ -550,18 +565,8 @@ function UsageFooterImpl({ usage, sessionName, sessionState, agentType, modelOve
   );
 }
 
-function sameUsage(a: UsageData, b: UsageData): boolean {
-  return a === b
-    || (a.inputTokens === b.inputTokens
-      && a.cacheTokens === b.cacheTokens
-      && a.contextWindow === b.contextWindow
-      && a.contextWindowSource === b.contextWindowSource
-      && a.model === b.model
-      && a.codexStatus?.capturedAt === b.codexStatus?.capturedAt);
-}
-
 export const UsageFooter = memo(UsageFooterImpl, (prev, next) => (
-  sameUsage(prev.usage, next.usage)
+  sameUsageData(prev.usage, next.usage)
   && prev.sessionName === next.sessionName
   && prev.sessionState === next.sessionState
   && prev.agentType === next.agentType
@@ -592,4 +597,6 @@ export const UsageFooter = memo(UsageFooterImpl, (prev, next) => (
   && prev.serverId === next.serverId
   && prev.externalRelayOrigin === next.externalRelayOrigin
   && prev.accountUserId === next.accountUserId
+  && prev.sessionInstanceId === next.sessionInstanceId
+  && prev.runtimeEpoch === next.runtimeEpoch
 ));

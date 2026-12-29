@@ -1364,4 +1364,112 @@ describe('Windows .cmd unwrapping, prepareSpawnCommand, and Grok/Cursor agent co
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('unwraps Windows npm .cmd shims targeting a direct native .exe with zero extra args while enforcing boundary and exclusion rules', () => {
+    const tmpDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'win-claude-exe-shim-'));
+    try {
+      const npmDir = path.join(tmpDir, 'npm');
+      const exeDir = path.join(npmDir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin');
+      const outsideDir = path.join(tmpDir, 'outside');
+      fs.mkdirSync(exeDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+
+      const claudeExe = path.join(exeDir, 'claude.exe');
+      const outsideExe = path.join(outsideDir, 'claude.exe');
+      const fakeNodeExe = path.join(npmDir, 'node.exe');
+      const fakeCmdExe = path.join(npmDir, 'cmd.exe');
+      const fakePsExe = path.join(npmDir, 'powershell.exe');
+      const fakePwshExe = path.join(npmDir, 'pwsh.exe');
+      for (const f of [claudeExe, outsideExe, fakeNodeExe, fakeCmdExe, fakePsExe, fakePwshExe]) {
+        fs.writeFileSync(f, 'MZfake');
+      }
+
+      // 1. Exact win10 npm claude.cmd body: "%dp0%\node_modules\@anthropic-ai\claude-code\bin\claude.exe" %*
+      const claudeCmd = path.join(npmDir, 'claude.cmd');
+      fs.writeFileSync(
+        claudeCmd,
+        '@ECHO off\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" %*\r\n',
+      );
+      expect(resolveClaudeCodePathForSdk(claudeCmd, { platform: 'win32', env: {} })).toBe(claudeExe);
+      // Non-Windows leaves .cmd paths untouched
+      expect(resolveClaudeCodePathForSdk(claudeCmd, { platform: 'linux', env: {} })).toBe(claudeCmd);
+      expect(resolveClaudeCodePathForSdk(claudeCmd, { platform: 'darwin', env: {} })).toBe(claudeCmd);
+
+      // 2. Nested call wrapper with zero extra args unwraps cleanly
+      const nestedZeroCmd = path.join(npmDir, 'claude-nested.cmd');
+      fs.writeFileSync(nestedZeroCmd, '@ECHO off\r\ncall "%dp0%\\claude.cmd" %*\r\n');
+      expect(resolveClaudeCodePathForSdk(nestedZeroCmd, { platform: 'win32', env: {} })).toBe(claudeExe);
+
+      // 3. Direct or nested wrapper with extra fixed args (prependArgs.length > 0) stays as .cmd
+      const directArgsCmd = path.join(npmDir, 'claude-args.cmd');
+      fs.writeFileSync(
+        directArgsCmd,
+        '@ECHO off\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe" --flag %*\r\n',
+      );
+      expect(resolveClaudeCodePathForSdk(directArgsCmd, { platform: 'win32', env: {} })).toBe(directArgsCmd);
+
+      const nestedArgsCmd = path.join(npmDir, 'claude-nested-args.cmd');
+      fs.writeFileSync(nestedArgsCmd, '@ECHO off\r\ncall "%dp0%\\claude.cmd" --extra %*\r\n');
+      expect(resolveClaudeCodePathForSdk(nestedArgsCmd, { platform: 'win32', env: {} })).toBe(nestedArgsCmd);
+
+      // 4. Out-of-boundary path traversal stays as .cmd
+      const escapeCmd = path.join(npmDir, 'claude-escape.cmd');
+      fs.writeFileSync(escapeCmd, '@ECHO off\r\n"%dp0%\\..\\outside\\claude.exe" %*\r\n');
+      expect(resolveWindowsCmdWrapper(escapeCmd)).toBeNull();
+      expect(resolveClaudeCodePathForSdk(escapeCmd, { platform: 'win32', env: {} })).toBe(escapeCmd);
+
+      // 4b. Absolute out-of-boundary path, normalized .., nested cross-dir call, and symlink escapes
+      const outsideInnerCmd = path.join(outsideDir, 'inner.cmd');
+      fs.writeFileSync(outsideInnerCmd, `@ECHO off\r\n"${outsideExe}" %*\r\n`);
+      const outsideJs = path.join(outsideDir, 'cli.js');
+      fs.writeFileSync(outsideJs, 'console.log("outside");\n');
+
+      const absOutsideCmd = path.join(npmDir, 'abs-outside.cmd');
+      fs.writeFileSync(absOutsideCmd, `@ECHO off\r\n"${outsideExe}" %*\r\n`);
+      expect(resolveClaudeCodePathForSdk(absOutsideCmd, { platform: 'win32', env: {} })).toBe(absOutsideCmd);
+
+      const absDotDotCmd = path.join(npmDir, 'abs-dotdot.cmd');
+      fs.writeFileSync(absDotDotCmd, `@ECHO off\r\n"${npmDir}\\..\\outside\\claude.exe" %*\r\n`);
+      expect(resolveClaudeCodePathForSdk(absDotDotCmd, { platform: 'win32', env: {} })).toBe(absDotDotCmd);
+
+      const nestedCrossDirCmd = path.join(npmDir, 'nested-outside.cmd');
+      fs.writeFileSync(nestedCrossDirCmd, `@ECHO off\r\ncall "${outsideInnerCmd}" %*\r\n`);
+      expect(resolveClaudeCodePathForSdk(nestedCrossDirCmd, { platform: 'win32', env: {} })).toBe(nestedCrossDirCmd);
+
+      const linkedDir = path.join(npmDir, 'linked');
+      fs.symlinkSync(outsideDir, linkedDir, 'dir');
+      const symlinkExeCmd = path.join(npmDir, 'symlink-exe.cmd');
+      fs.writeFileSync(symlinkExeCmd, '@ECHO off\r\n"%dp0%\\linked\\claude.exe" %*\r\n');
+      expect(resolveClaudeCodePathForSdk(symlinkExeCmd, { platform: 'win32', env: {} })).toBe(symlinkExeCmd);
+
+      const symlinkCallCmd = path.join(npmDir, 'symlink-call.cmd');
+      fs.writeFileSync(symlinkCallCmd, '@ECHO off\r\ncall "%dp0%\\linked\\inner.cmd" %*\r\n');
+      expect(resolveClaudeCodePathForSdk(symlinkCallCmd, { platform: 'win32', env: {} })).toBe(symlinkCallCmd);
+
+      const symlinkJsCmd = path.join(npmDir, 'symlink-js.cmd');
+      fs.writeFileSync(symlinkJsCmd, '@ECHO off\r\nnode "%dp0%\\linked\\cli.js" %*\r\n');
+      expect(resolveClaudeCodePathForSdk(symlinkJsCmd, { platform: 'win32', env: {} })).toBe(symlinkJsCmd);
+
+      // 5. Excluded runtime/shell targets never unwrap for SDK path
+      for (const [name, exe] of [
+        ['node-wrap.cmd', fakeNodeExe],
+        ['cmd-wrap.cmd', fakeCmdExe],
+        ['ps-wrap.cmd', fakePsExe],
+        ['pwsh-wrap.cmd', fakePwshExe],
+      ] as const) {
+        const wrapper = path.join(npmDir, name);
+        fs.writeFileSync(wrapper, `@ECHO off\r\n"${exe}" %*\r\n`);
+        expect(resolveClaudeCodePathForSdk(wrapper, { platform: 'win32', env: {} })).toBe(wrapper);
+      }
+
+      // 6. Custom isBinaryFile returning false rejects unwrapping
+      expect(resolveClaudeCodePathForSdk(claudeCmd, {
+        platform: 'win32',
+        env: {},
+        isBinaryFile: () => false,
+      })).toBe(claudeCmd);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -163,6 +163,7 @@ import {
 import { getDefaultTimelineHistoryWorkerPool, shouldUseTimelineHistoryWorkerPool, TimelineHistoryPoolError } from './timeline-history-pool.js';
 import {
   mergeSubstantiveAndStateEvents,
+  resolveLatestUsageFallbackEvent,
   selectSubstantiveWithTextFloor,
 } from './timeline-history-selection.js';
 import { TimelineProjectionBusyError } from './timeline-projection.js';
@@ -10289,7 +10290,29 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
     if (!stateRes.ok) return stateRes.result;
     stateEvents = stateRes.events;
   }
-  const eventsReadCount = substantive.length + selection.extraTextEventsRead + stateEvents.length;
+  const stateCutoffTs = selection.cursorFloorTs ?? selection.contiguousCutoffTs;
+  let usageFallbackError: TimelineHistoryBuildResult | null = null;
+  const usageFallback = await resolveLatestUsageFallbackEvent({
+    preserveTextFloor,
+    afterTs: params.afterTs,
+    beforeTs: params.beforeTs,
+    stateTypes: historyTypes.stateTypes,
+    stateEvents,
+    stateCutoffTs,
+    fetchLatestUsage: async () => {
+      const latestRes = await readTimelineTypesSafe(params.sessionName, ['usage.update'], {
+        limit: 1,
+        ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+      });
+      if (!latestRes.ok) {
+        usageFallbackError = latestRes.result;
+        return [];
+      }
+      return latestRes.events;
+    },
+  });
+  if (usageFallbackError) return usageFallbackError;
+  const eventsReadCount = substantive.length + selection.extraTextEventsRead + stateEvents.length + usageFallback.readCount;
   readMs = Date.now() - tRead0;
 
   // Content-aware limit: session.state events don't count toward the budget.
@@ -10297,8 +10320,9 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
   const merged = mergeSubstantiveAndStateEvents({
     substantive: selection.selectedSubstantive,
     stateEvents,
+    ...(usageFallback.event ? { pinnedStateEvents: [usageFallback.event] } : {}),
     contentTypes: historyTypes.contentTypes,
-    stateCutoffTs: selection.cursorFloorTs ?? selection.contiguousCutoffTs,
+    stateCutoffTs,
   });
   let hasMoreHistory = selection.hasMoreSubstantive || merged.trimmedByTotalCap;
   let trimmed = merged.events;
@@ -10362,6 +10386,7 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
     maxResponseBytes: params.maxResponseBytes,
     detailSink: getDefaultTimelineDetailStore(),
     minTextFloor: preserveTextFloor ? TIMELINE_HISTORY_MIN_TEXT_FLOOR : 0,
+    ...(preserveTextFloor ? { preserveLatestUsage: true } : {}),
   }, resolveTimelineSupervisionTaskProjection);
   const status = timelineStatusFromPayload(sanitized.droppedEvents, sanitized.truncatedEvents);
   const effectiveCursorFloorTs = preserveTextFloor && cursorFloorTs !== undefined && sanitized.contiguousFloorTs !== undefined
@@ -10410,6 +10435,7 @@ async function buildTimelineHistoryWithWorker(params: TimelineHistoryRequestPara
     maxResponseBytes: params.maxResponseBytes,
     detailSink: getDefaultTimelineDetailStore(),
     minTextFloor: preserveTextFloor ? TIMELINE_HISTORY_MIN_TEXT_FLOOR : 0,
+    ...(preserveTextFloor ? { preserveLatestUsage: true } : {}),
   }, resolveTimelineSupervisionTaskProjection);
   const droppedEvents = result.droppedEvents + refreshed.droppedEvents;
   const truncatedEvents = result.truncatedEvents + refreshed.truncatedEvents;
@@ -12881,6 +12907,7 @@ async function handleDaemonUpgrade(
   }
 
   const {
+    canMigrateLegacyCliToUserRuntime,
     inspectDaemonRuntimeMode,
     resolveLegacyNpmCliFallback,
     upgradeBundledDaemonRuntime,
@@ -12952,9 +12979,9 @@ async function handleDaemonUpgrade(
     return false;
   };
 
-  if (runtimeMode.mode !== 'bundled' && await shouldAbortForRegistryLatest()) {
-    return;
-  }
+  // Registry pre-flight runs only on the legacy npm CLI upgrade path (below),
+  // so bundled upgrades and legacy_npm_cli_missing migrations compare against
+  // the published daemon-runtime artifact instead of an unrelated npm query.
 
   // ── Toolchain pre-flight (non-Windows; Windows has its own runner) ─────────
   // Before spawning a detached upgrade script that would otherwise fail
@@ -13151,12 +13178,13 @@ async function handleDaemonUpgrade(
   try {
   let legacyFallbackNodeBin: string | undefined;
   let legacyFallbackPrefix: string | undefined;
-  if (runtimeMode.mode === 'bundled') {
-    const bundledResult = await upgradeBundledDaemonRuntime({
+  const runBundledUpgradeAttempt = (allowLegacyMigrationToUserRuntime: boolean) =>
+    upgradeBundledDaemonRuntime({
       currentVersion: DAEMON_VERSION,
       targetVersion,
       entryScriptPath: process.argv[1],
       allowLegacyCliFallback: true,
+      ...(allowLegacyMigrationToUserRuntime ? { allowLegacyMigrationToUserRuntime: true } : {}),
       detachedHandoff: true,
       wasRunning: true,
       ...(force ? {} : { canHandoff: () => !hasActiveDaemonRemoteDesktopConnections() }),
@@ -13171,32 +13199,35 @@ async function handleDaemonUpgrade(
         releaseUpgradeRdCommitFence();
       },
     });
-    if (bundledResult.status === 'upgraded' || bundledResult.status === 'handoff_uncertain') {
-      if (bundledResult.status === 'handoff_uncertain') {
+  const handleBundledUpgradeOutcome = (
+    result: Awaited<ReturnType<typeof upgradeBundledDaemonRuntime>>,
+  ): boolean => {
+    if (result.status === 'upgraded' || result.status === 'handoff_uncertain') {
+      if (result.status === 'handoff_uncertain') {
         upgradeHandoffUncertain = true;
         logger.warn({
-          targetVersion: bundledResult.targetVersion,
-          runtimeRoot: bundledResult.runtimeRoot,
-          writableRootKind: bundledResult.writableRootKind,
-          scriptDir: bundledResult.detachedScriptDir,
-          handoffState: bundledResult.handoffState,
-          dispatchStage: bundledResult.dispatchStage,
-          errorCode: bundledResult.errorCode,
-          runnerId: bundledResult.runnerId,
-        }, bundledResult.message);
+          targetVersion: result.targetVersion,
+          runtimeRoot: result.runtimeRoot,
+          writableRootKind: result.writableRootKind,
+          scriptDir: result.detachedScriptDir,
+          handoffState: result.handoffState,
+          dispatchStage: result.dispatchStage,
+          errorCode: result.errorCode,
+          runnerId: result.runnerId,
+        }, result.message);
       } else {
         logger.info({
-          targetVersion: bundledResult.targetVersion,
-          runtimeRoot: bundledResult.runtimeRoot,
-          writableRootKind: bundledResult.writableRootKind,
-          scriptDir: bundledResult.detachedScriptDir,
+          targetVersion: result.targetVersion,
+          runtimeRoot: result.runtimeRoot,
+          writableRootKind: result.writableRootKind,
+          scriptDir: result.detachedScriptDir,
         }, 'daemon.upgrade: bundled daemon-runtime detached switch runner spawned');
       }
       const attemptLifecycle = detachAttemptLifecycle();
-      const resultFile = bundledResult.status === 'handoff_uncertain'
-        ? join(bundledResult.detachedScriptDir, 'switch-result.json')
-        : (bundledResult.detachedResultFile ?? (bundledResult.detachedScriptDir
-          ? join(bundledResult.detachedScriptDir, 'switch-result.json')
+      const resultFile = result.status === 'handoff_uncertain'
+        ? join(result.detachedScriptDir, 'switch-result.json')
+        : (result.detachedResultFile ?? (result.detachedScriptDir
+          ? join(result.detachedScriptDir, 'switch-result.json')
           : undefined));
       if (resultFile) {
         watchTerminalUpgradeResultFile(resultFile, attemptLifecycle);
@@ -13204,42 +13235,74 @@ async function handleDaemonUpgrade(
       upgradeScriptSpawned = true;
       announceUpgrading();
       scheduleUpgradeMemoryFreezeRelease();
-      return;
+      return true;
     }
-    if (bundledResult.status === 'up_to_date') {
+    if (result.status === 'up_to_date') {
       logger.info({ daemonVersion: DAEMON_VERSION }, 'daemon.upgrade: bundled daemon-runtime already up to date');
-      return;
+      return true;
     }
-    if (bundledResult.status === 'blocked' || bundledResult.status === 'rolled_back') {
-      logger.warn({ bundledResult }, 'daemon.upgrade: bundled daemon-runtime upgrade stopped cleanly');
-      if (bundledResult.status === 'blocked') {
+    if (result.status === 'blocked' || result.status === 'rolled_back') {
+      logger.warn({ bundledResult: result }, 'daemon.upgrade: bundled daemon-runtime upgrade stopped cleanly');
+      if (result.status === 'blocked') {
         try {
           serverLink?.send({
             type: DAEMON_MSG.UPGRADE_BLOCKED,
-            reason: bundledResult.reason,
-            detail: bundledResult.message,
+            reason: result.reason,
+            detail: result.message,
           });
         } catch { /* ignore */ }
       }
+      return true;
+    }
+    return false;
+  };
+  const sendUpgradeBlockedFallback = (
+    fallback: Exclude<ReturnType<typeof resolveLegacyNpmCliFallback>, { eligible: true }>,
+    detail: string,
+  ): void => {
+    logger.warn({ fallback, detail },
+      'daemon.upgrade: bundled feed unavailable and no writable legacy npm CLI fallback; blocking cleanly');
+    try {
+      serverLink?.send({
+        type: DAEMON_MSG.UPGRADE_BLOCKED,
+        reason: fallback.reason,
+        detail,
+      });
+    } catch { /* ignore */ }
+  };
+
+  if (runtimeMode.mode === 'bundled' || runtimeMode.mode === 'legacy_cli') {
+    const bundledResult = runtimeMode.mode === 'bundled'
+      ? await runBundledUpgradeAttempt(false)
+      : { status: 'fallback_legacy_cli' as const, reason: runtimeMode.reason };
+    if (bundledResult.status !== 'fallback_legacy_cli') {
+      handleBundledUpgradeOutcome(bundledResult);
       return;
     }
     const fallback = resolveLegacyNpmCliFallback({
       platform: process.platform,
       env: process.env,
       execPath: process.execPath,
+      entryScriptPath: process.argv[1],
       userHome: homedir(),
       stateDir: imcodesStateDir(),
     });
     if (!fallback.eligible) {
-      logger.warn({ bundledReason: bundledResult.reason, fallback },
-        'daemon.upgrade: bundled feed unavailable and no writable legacy npm CLI fallback; blocking cleanly');
-      try {
-        serverLink?.send({
-          type: DAEMON_MSG.UPGRADE_BLOCKED,
-          reason: fallback.reason,
-          detail: `${bundledResult.reason}: ${fallback.message}`,
-        });
-      } catch { /* ignore */ }
+      if (canMigrateLegacyCliToUserRuntime({ bundledReason: bundledResult.reason, fallback })) {
+        logger.info({ bundledReason: bundledResult.reason },
+          'daemon.upgrade: legacy_npm_cli_missing detected; attempting migration into user daemon-runtime');
+        const migrationResult = await runBundledUpgradeAttempt(true);
+        if (migrationResult.status === 'fallback_legacy_cli') {
+          sendUpgradeBlockedFallback(
+            fallback,
+            `${bundledResult.reason}: ${migrationResult.reason}: ${fallback.message}`,
+          );
+          return;
+        }
+        handleBundledUpgradeOutcome(migrationResult);
+        return;
+      }
+      sendUpgradeBlockedFallback(fallback, `${bundledResult.reason}: ${fallback.message}`);
       return;
     }
     if (await shouldAbortForRegistryLatest()) {

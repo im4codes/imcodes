@@ -24,7 +24,7 @@ import { getAcpPosixSearchDirs, KimiSdkProvider, type AcpCliProviderProfile } fr
 
 const CODEBUDDY_CLI_NAME = 'codebuddy';
 const WORKBUDDY_MACOS_CLI = '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy';
-const CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE = 'CODEBUDDY_CODE_MESSAGE_QUEUE_DEFERRED_DISPATCH';
+export const CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE = 'CODEBUDDY_CODE_MESSAGE_QUEUE_DEFERRED_DISPATCH';
 const WORKBUDDY_LITE_WB_ENTRYPOINT = 'codebuddy-lite-wb.mjs';
 const SUPPORTED_WIN_BINARY_EXTS = new Set(['.com', '.exe', '.bat', '.cmd']);
 const DEFAULT_WIN_PATHEXT = '.COM;.EXE;.BAT;.CMD';
@@ -705,6 +705,36 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
     this.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
   }
 
+  private applyPinnedEnv(
+    env: Record<string, string | undefined>,
+    platform: NodeJS.Platform = process.platform,
+  ): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = { ...env };
+    if (platform === 'win32') {
+      const regionKeyUpper = CODEBUDDY_ENVIRONMENT_VARIABLE.toUpperCase();
+      const queueKeyUpper = CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE.toUpperCase();
+      for (const key of Object.keys(out)) {
+        const upper = key.toUpperCase();
+        if (upper === regionKeyUpper || upper === queueKeyUpper) {
+          delete out[key];
+        }
+      }
+    }
+    out[CODEBUDDY_ENVIRONMENT_VARIABLE] = this.region;
+    // ACP submits an active-turn append as a second prompt. CodeBuddy's
+    // deferred rich-queue mode accepts that prompt but does not drain it
+    // through the ACP tool-continuation path. Its standard queue keeps the
+    // documented "next" behavior and drains at the next model boundary.
+    out[CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE] = 'false';
+    return out;
+  }
+
+  protected override resolveEffectiveEnv(
+    ...args: Parameters<KimiSdkProvider['resolveEffectiveEnv']>
+  ): Record<string, string | undefined> {
+    return this.applyPinnedEnv(super.resolveEffectiveEnv(...args));
+  }
+
   override async connect(config: ProviderConfig): Promise<void> {
     const env = config.env && typeof config.env === 'object'
       ? config.env as Record<string, string>
@@ -715,15 +745,7 @@ abstract class CodeBuddyProvider extends KimiSdkProvider {
       await super.connect({
         ...config,
         binaryPath: resolveCodeBuddyBinaryPath(this.region, config, effectiveDeps),
-        env: {
-          ...env,
-          [CODEBUDDY_ENVIRONMENT_VARIABLE]: this.region,
-          // ACP submits an active-turn append as a second prompt. CodeBuddy's
-          // deferred rich-queue mode accepts that prompt but does not drain it
-          // through the ACP tool-continuation path. Its standard queue keeps the
-          // documented "next" behavior and drains at the next model boundary.
-          [CODEBUDDY_DEFERRED_QUEUE_ENVIRONMENT_VARIABLE]: 'false',
-        },
+        env: this.applyPinnedEnv(env, effectiveDeps?.platform),
       });
     } catch (error) {
       if (

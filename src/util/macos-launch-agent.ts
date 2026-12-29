@@ -4,7 +4,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, copyFileSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { basename, delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, isAbsolute, join, resolve } from 'node:path';
 import { userInfo } from 'node:os';
 import { resolvePosixDaemonServicePaths } from './posix-daemon-service.js';
 import {
@@ -98,7 +98,12 @@ function stripXmlComments(xml: string): string {
   return xml.replace(/<!--[\s\S]*?-->/gu, '');
 }
 
-function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): boolean {
+function isManagedMacosLaunchAgentXml(
+  xml: string,
+  expectedLabel?: string,
+  expectedExecutable?: string,
+  expectedEntryScript?: string,
+): boolean {
   const uncommented = stripXmlComments(xml);
   const rootDict = inspectRootPlistDict(uncommented);
   if (!rootDict) return false;
@@ -112,9 +117,32 @@ function isManagedMacosLaunchAgentXml(xml: string, expectedLabel?: string): bool
   const disabledValue = rootDict.keys.get('Disabled');
   if (disabledValue !== undefined && /^<true\s*\/>$/u.test(disabledValue)) return false;
   const args = parsePlistProgramArguments(uncommented);
-  if (!args || args.length < 3) return false;
+  if (!args || args.length < 2) return false;
   const configuredProgram = extractPlistStringValue(uncommented, 'Program');
   if (configuredProgram && configuredProgram !== args[0]) return false;
+
+  if (expectedExecutable) {
+    // Migration mode: strictly match BOTH the currently running executable AND
+    // (for Node installs) the exact running entry script realpath. Sharing a Node
+    // binary with another installation MUST NEVER allow hijacking its LaunchAgent.
+    const expectedReal = realOrSelf(expectedExecutable);
+    const arg0Real = realOrSelf(args[0]!);
+    if (arg0Real !== expectedReal) return false;
+    if (expectedEntryScript) {
+      if (args.length < 3) return false;
+      const expectedEntryReal = realOrSelf(expectedEntryScript);
+      const arg1Real = realOrSelf(args[1]!);
+      if (arg1Real !== expectedEntryReal) return false;
+      return args[2] === 'start' && args.includes('--foreground');
+    }
+    if (isAbsolute(args[0]!) && /^imcodes$/u.test(basename(args[0]!))) {
+      return args[1] === 'start' && args.includes('--foreground');
+    }
+    return false;
+  }
+
+  // Non-migration callers keep exact original recognition scope (no standalone binary branch).
+  if (args.length < 3) return false;
   const script = basename(args[0]!) === basename(MACOS_DAEMON_LAUNCH.PREFLIGHT_RELATIVE);
   const node = /^node([0-9._-].*)?$/.test(basename(args[0]!)) && readHead(args[0]!) !== '#!';
   const target = realOrSelf(script ? args[0]! : args[1]!);
@@ -131,6 +159,8 @@ export function selectManagedMacosLaunchAgent(input: {
   home: string;
   stateDir: string;
   labels?: readonly string[];
+  expectedExecutable?: string;
+  expectedEntryScript?: string;
   registered?: (label: string, path: string) => boolean;
 }): string | undefined {
   const { home, stateDir } = input;
@@ -155,7 +185,7 @@ export function selectManagedMacosLaunchAgent(input: {
     const path = join(dir, label + '.plist');
     let xml: string;
     try { if (!lstatSync(path).isFile()) continue; xml = readLaunchAgentXml(path); } catch { continue; }
-    if (!isManagedMacosLaunchAgentXml(xml, label)) continue;
+    if (!isManagedMacosLaunchAgentXml(xml, label, input.expectedExecutable, input.expectedEntryScript)) continue;
     const configuredHome = extractPlistStringValue(xml, 'HOME');
     if (configuredHome && realOrSelf(resolve(configuredHome)) !== realOrSelf(resolve(home))) continue;
     const configuredState = extractPlistStringValue(xml, 'IMCODES_HOME');

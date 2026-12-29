@@ -9,6 +9,8 @@ export type SessionSendClient = Pick<WsClient, 'sendSessionCommand'>
 export interface DispatchSessionSendOptions {
   /** Expected external relay origin (`null` for primary relay). */
   externalRelayOrigin?: string | null;
+  /** Explicit companion account scope for HTTP fallback when `ws` is absent. */
+  accountUserId?: string | null;
 }
 
 /**
@@ -85,7 +87,7 @@ export function dispatchSessionSend(
   void sendSessionViaHttpOptionalScope(
     serverId,
     payload,
-    undefined,
+    options?.accountUserId,
     targetExternalRelayOrigin,
   ).then(
     () => {

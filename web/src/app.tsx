@@ -373,7 +373,7 @@ import {
 import { StartSubSessionDialog } from './components/StartSubSessionDialog.js';
 import { CloneSessionGroupDialog } from './components/CloneSessionGroupDialog.js';
 import { SessionSettingsDialog, type PeerAuditSettingsSession } from './components/SessionSettingsDialog.js';
-import { CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY } from './components/chat-starter-prompts.js';
+import { buildGuidedIdentityPrompt } from './components/chat-starter-prompts.js';
 import { invokeStarterPromptSender } from './stores/starter-sender-store.js';
 import type { SessionSettingsOpenIntent } from './session-settings-open-intent.js';
 import { StartDiscussionDialog, type DiscussionPrefs, type SubSessionOption } from './components/StartDiscussionDialog.js';
@@ -431,6 +431,14 @@ import { InitialCredentialSetupModal } from './components/InitialCredentialSetup
 import { SettingsPage } from './pages/SettingsPage.js';
 import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel.js';
 import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotifySession.js';
+import { usePcScreenCaptureBridge } from './hooks/usePcScreenCaptureBridge.js';
+import {
+  executePendingCaptureRoute,
+  isCaptureSharedTargetCovered,
+  matchesPendingCaptureTarget,
+  normalizeCaptureRelayOrigin,
+  resolveMatchingAuthorizedSharedEntry,
+} from './pc-screen-capture-delivery.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
@@ -505,7 +513,6 @@ import {
 import { ContextDiagnosticsPanel } from './components/ContextDiagnosticsPanel.js';
 import { NewUserGuide, type NewUserGuideStep } from './components/NewUserGuide.js';
 import { NewUserRolePrompt } from './components/NewUserRolePrompt.js';
-import { TeamDiscussionGuide } from './components/TeamDiscussionGuide.js';
 import { FeatureAnnouncementHost } from './components/FeatureAnnouncement.js';
 import { PcAppUpdateBanner } from './components/PcAppUpdateBanner.js';
 import { SecurityAlertBanner } from './components/SecurityAlertBanner.js';
@@ -521,6 +528,7 @@ import {
 } from './hooks/usePrimarySurfaceNavigation.js';
 import { PRIMARY_SURFACES } from './primary-surface-navigation.js';
 import { mergeUsageUpdate } from './usage-data.js';
+import { ingestSessionUsageEvent } from './stores/session-usage-store.js';
 import { FoldedServerToggle } from './components/FoldedServerToggle.js';
 import { ServerIconBar } from './components/ServerIconBar.js';
 import type { DashboardTab } from './pages/DashboardPage.js';
@@ -665,14 +673,11 @@ import { getCurrentAuthScopeKey } from './stores/auth-scope.js';
 import { useProgressiveMount } from './hooks/useProgressiveMount.js';
 import {
   DEFAULT_NEW_USER_GUIDE_PREF,
-  DEFAULT_TEAM_DISCUSSION_GUIDE_PREF,
   applyRoleRecommendedSupervisorDefaults,
   shouldMarkNewUserGuidePending,
   shouldShowNewUserGuidePrompt,
-  shouldShowTeamDiscussionGuide,
   type NewUserGuidePref,
   type OnboardingRole,
-  type TeamDiscussionGuidePref,
 } from './onboarding.js';
 import { NON_DEVELOPER_MODE_PREF_VALUES } from '@shared/non-developer-mode.js';
 // useSwipeBack now handled inside FloatingPanel for discussion/repo pages
@@ -955,6 +960,7 @@ import {
   type DaemonStatsMeta,
 } from './daemon-stats-store.js';
 import { setServerLatencyMs } from './server-latency-store.js';
+import { usePcLocalServerAutoSwitch } from './hooks/usePcLocalServerAutoSwitch.js';
 import { useStableCallback } from './hooks/useStableCallback.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
 import { SHARE_CANCEL_FAILED_EVENT, doesShareCancelFailureMatchScope, notifyShareCancelFailure, setShareCancelActiveContextGetter, shareCancelFailureReasonKey, takeTrackedShareCancelScope, type ShareCancelFailure } from './share-cancel-feedback.js';
@@ -3764,7 +3770,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) => void
   >(() => {});
   const dismissNotificationBlockingViewsRef = useRef<() => void>(() => {});
-  const handleSelectServerRef = useRef<(serverId: string) => Promise<void> | void>(() => {});
+  const handleSelectServerRef = useRef<(
+    serverId: string,
+    serverName?: string,
+    options?: { isPcLocalAutoSwitch?: boolean },
+  ) => Promise<void> | void>(() => {});
+  const notifyManualPcLocalServerSelectRef = useRef<() => void>(() => {});
   const cancelPendingNativeProNavRef = useRef<() => void>(() => {});
 
   const prevProAuthUserIdRef = useRef<string | null>(auth?.userId ?? null);
@@ -5811,6 +5822,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, [auth, clearAuthState, selectedServerId, selectedServerIsOffline, serversLoaded]);
 
+  const { notifyManualServerSelect: notifyManualPcLocalServerSelect } = usePcLocalServerAutoSwitch({
+    auth,
+    servers,
+    serversLoaded,
+    serversSynced,
+    isOwnedServerId: (serverId) => ownedServerIdsRef.current.has(serverId),
+    selectedServerId,
+    selectedServerIsSharedIn: selectedShareTarget !== null,
+    aggregateViewActive,
+    manualDashboard,
+    refreshServers: (options) => loadServersRef.current?.(options),
+    onAutoSwitchServer: (server) => {
+      void handleSelectServerRef.current(server.id, server.name, { isPcLocalAutoSwitch: true });
+    },
+  });
+  notifyManualPcLocalServerSelectRef.current = notifyManualPcLocalServerSelect;
+
   // Periodically refresh server list so lastHeartbeatAt stays current
   const lastSharedAuthUserIdRef = useRef<string | null>(null);
 
@@ -7692,8 +7720,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
   });
   const [newUserGuidePref, setNewUserGuidePref] = useSyncedPreference<NewUserGuidePref>('new_user_guide', DEFAULT_NEW_USER_GUIDE_PREF, 0, undefined, { enabled: syncedPrefEnabled });
-  const [teamDiscussionGuidePref, setTeamDiscussionGuidePref] = useSyncedPreference<TeamDiscussionGuidePref>('team_discussion_guide', DEFAULT_TEAM_DISCUSSION_GUIDE_PREF, 0, undefined, { enabled: syncedPrefEnabled });
-  const [featureAnnouncementsPending, setFeatureAnnouncementsPending] = useState(true);
   const [showNewUserGuidePrompt, setShowNewUserGuidePrompt] = useState(false);
   const [showNewUserGuide, setShowNewUserGuide] = useState(false);
   const [guideReplayActive, setGuideReplayActive] = useState(false);
@@ -12749,6 +12775,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entry: SharedEntrySummary,
     options?: { dismissOverlaysOnOpen?: boolean },
   ) => {
+    notifyManualPcLocalServerSelectRef.current();
     armServerSwitchFocusGuardRef.current({
       exitingDashboard: manualDashboardRef.current,
       serverId: entry.serverId,
@@ -16227,6 +16254,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               }
             }
             // Track usage data for all sub-sessions (ctx bar in collapsed buttons)
+            // and push both main & sub-sessions into the fine-grained live usage store.
+            const liveUsageScope = {
+              sessionName: event.sessionId,
+              serverId: targetServerId,
+              externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            };
             if (event.sessionId.startsWith('deck_sub_')) {
               const sub = subSessionsRef.current.find((candidate) => candidate.sessionName === event.sessionId);
               const detectedModel = detectedModelsRef.current.get(event.sessionId);
@@ -16241,9 +16274,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const displayPayload = effectiveModel && payload.model !== effectiveModel
                 ? { ...payload, model: effectiveModel }
                 : payload;
+              ingestSessionUsageEvent(
+                liveUsageScope,
+                displayPayload === payload ? event : { ...event, payload: displayPayload },
+                currentRawTarget,
+              );
               // Token usage arrives at up to 25 Hz per session; commit it in one
               // batch per interval instead of re-rendering the app per frame.
               subUsageBatcherRef.current?.push(event.sessionId, (current) => mergeUsageUpdate(current, displayPayload as Record<string, unknown>));
+            } else {
+              ingestSessionUsageEvent(liveUsageScope, event, currentRawTarget);
             }
           }
         }
@@ -18734,8 +18774,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       focusGuardAlreadyArmed?: boolean;
       dismissOverlays?: boolean;
       scrollToBottom?: boolean;
+      isPcLocalAutoSwitch?: boolean;
     },
   ) => {
+    if (!options?.isPcLocalAutoSwitch) {
+      notifyManualPcLocalServerSelectRef.current();
+    }
     if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
       armServerSwitchFocusGuardRef.current({
         exitingDashboard: manualDashboard,
@@ -18854,6 +18898,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serverId: string,
     options?: { targetSessionName?: string; preserveAggregateView?: boolean },
   ) => {
+    notifyManualPcLocalServerSelectRef.current();
     if (!serverId || serverId === selectedServerIdRef.current) return;
     const serverName = servers.find((s) => s.id === serverId)?.name ?? null;
     sharedOpenAbortRef.current?.abort();
@@ -19001,6 +19046,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleUnifiedServerSelect = useStableCallback((item: UnifiedServerItem) => {
     if (item.isSharedIn) {
+      notifyManualPcLocalServerSelectRef.current();
       if (item.sharedEntry) {
         void openSharedServerEntryPreferringLast(item.sharedEntry, { dismissOverlaysOnOpen: true });
       }
@@ -24064,6 +24110,67 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       return;
     }
+    if (pendingSharedUpload.requestId) {
+      const targetRelay = normalizeCaptureRelayOrigin(pendingSharedUpload.relayOrigin);
+      const matchingAggTab = targetRelay
+        ? resolvedAggregateTabs.find((t) => (
+            t.isExternalRelay
+            && !t.externalRelayUnsupported
+            && t.serverId === pendingSharedUpload.serverId
+            && t.sessionName === pendingSharedUpload.sessionName
+            && normalizeCaptureRelayOrigin(t.relayUrl) === targetRelay
+          ))
+        : undefined;
+      const matchingSharedEntry = !targetRelay
+        ? resolveMatchingAuthorizedSharedEntry(sharedEntries, pendingSharedUpload, auth?.userId ?? null)
+        : undefined;
+      const currentSharedTargetCovered = matchingSharedEntry
+        ? isCaptureSharedTargetCovered({
+            upload: pendingSharedUpload,
+            selectedShareTarget,
+            activeCoverageRole: selectedShareCoverageRole,
+            authorizedScopedSubIds: scopedAuthorizedSubIds,
+            subSessions,
+          })
+        : true;
+      executePendingCaptureRoute({
+        upload: pendingSharedUpload,
+        launchKey,
+        hasPendingSharedModal,
+        currentLaunchKey: pendingSharedUploadLaunchRef.current,
+        setLaunchKey: (k) => { pendingSharedUploadLaunchRef.current = k; },
+        selectedServerId: selectedServerIdRef.current,
+        selectedAccountUserId: selectedServerAccountUserId,
+        authUserId: auth?.userId ?? null,
+        activeRelayOrigin: activeAggregateRelayUrl ?? null,
+        activeSession,
+        aggregateViewActive,
+        showTaskMode,
+        focusedSubId,
+        openSubIds,
+        subSessions,
+        servers,
+        matchingAggTab,
+        matchingSharedEntry,
+        currentSharedTargetCovered,
+        hideTaskMode: () => setShowTaskMode(false),
+        onSelectAggregateTab: (tab) => selectAggregateTab(tab, { preserveAutoFocusState: true }),
+        onOpenSharedEntry: (entry) => {
+          notifyManualPcLocalServerSelectRef.current();
+          void handleOpenSharedEntry(entry, { source: 'ui' });
+        },
+        onSelectOwnedServer: (serverId, serverName, targetSessionName) => {
+          void handleSelectServer(serverId, serverName, { targetSessionName, preserveAutoFocusState: true });
+        },
+        onSelectMainTab: (sessionName) => selectMainSessionTab(sessionName, { preserveAutoFocusState: true }),
+        onOpenSubSession: openSubSessionWindow,
+        onAbortUpload: (u) => {
+          u.onDeliveryResult?.({ ok: false, error: 'scope_changed' });
+          handlePendingSharedUploadConsumed(u.id);
+        },
+      });
+      return;
+    }
     if (
       pendingSharedUpload.serverId !== selectedServerIdRef.current
       || aggregateViewActive
@@ -24075,9 +24182,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       const serverName = servers.find((s) => s.id === pendingSharedUpload.serverId)?.name;
       void handleSelectServer(pendingSharedUpload.serverId, serverName, {
-        targetSessionName: pendingSharedUpload.sessionName,
+        targetSessionName: pendingSharedUpload.isSub
+          ? pendingSharedUpload.parentSessionName
+          : pendingSharedUpload.sessionName,
         preserveAutoFocusState: true,
       });
+      return;
+    }
+    if (pendingSharedUpload.isSub) {
+      const targetSub = subSessions.find((item) => (
+        item.sessionName === pendingSharedUpload.sessionName
+        || (pendingSharedUpload.subSessionId && item.id === pendingSharedUpload.subSessionId)
+      ));
+      if (!targetSub) return;
+      if (targetSub.parentSession && targetSub.parentSession !== activeSession && !hasPendingSharedModal) {
+        selectMainSessionTab(targetSub.parentSession, { preserveAutoFocusState: true });
+      }
+      if (!openSubIds.has(targetSub.id) || focusedSubId !== targetSub.id) {
+        openSubSessionWindow(targetSub.id);
+      }
       return;
     }
     if (pendingSharedUpload.sessionName !== activeSession) {
@@ -24085,21 +24208,34 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       selectMainSessionTab(pendingSharedUpload.sessionName, { preserveAutoFocusState: true });
     }
   }, [
+    activeAggregateRelayUrl,
     activeSession,
     activeSharedUploadId,
     aggregateViewActive,
+    auth?.userId,
     awaitingInitialServerSync,
     clearPendingSharedUploadLaunch,
+    focusedSubId,
+    handleOpenSharedEntry,
+    handlePendingSharedUploadConsumed,
     handleSelectServer,
     hasPendingSharedModal,
     isWorkspaceTabPendingDiscoveryOrSync,
+    openSubIds,
+    openSubSessionWindow,
     pendingSharedUpload,
     recoverFailedWorkspaceSharedUpload,
     resolvedAggregateTabs,
     selectAggregateTab,
     selectMainSessionTab,
+    scopedAuthorizedSubIds,
+    selectedServerAccountUserId,
+    selectedShareCoverageRole,
+    selectedShareTarget,
     servers,
+    sharedEntries,
     showTaskMode,
+    subSessions,
     workspaceAggregateHydrated,
     workspaceFailedTarget,
   ]);
@@ -26262,15 +26398,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [attemptAutoFocusForTarget, autoFocusTarget, cancelServerSwitchFocusGuard, hasBlockingComposerOverlay, subQuickFocusTick]);
 
-  const showTeamDiscussionGuide = shouldShowTeamDiscussionGuide(
-    teamDiscussionGuidePref,
-    sessionsLoaded,
-    sessions.length,
-    featureAnnouncementsPending
-      || featureAnnouncementBlocked
-      || !activeSession,
-  );
-
   function scheduleResubscribe(items: Array<{ name: string; mode?: ViewMode }>) {
     const target: ActiveBoundTargetSnapshot = { ...activeBoundTargetRef.current };
     const ws = getCurrentBoundWs(target.serverId, target);
@@ -26838,6 +26965,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pcVoiceThrottleTimerRef.current = null;
     }
   }, []);
+
+  usePcScreenCaptureBridge({
+    authenticated: Boolean(auth),
+    selectedServerId,
+    selectedServerName: resolvedSelectedServerName ?? null,
+    selectedAccountUserId: activeAggregateRelayUrl ? null : (selectedServerAccountUserId ?? auth?.userId ?? null),
+    authUserId: auth?.userId ?? null,
+    relayOrigin: activeAggregateRelayUrl ?? null,
+    manualDashboard,
+    activeSession,
+    focusedSubId,
+    openSubIds,
+    sessions,
+    subSessions,
+    servers,
+    resolvedAggregateTabs,
+    sharedEntries,
+    onFocusSubSession: openSubSessionWindow,
+    onEnqueueUpload: (upload) => {
+      setPendingSharedUploads((prev) => (
+        prev.some((item) => item.id === upload.id) ? prev : [...prev, upload]
+      ));
+    },
+    onRemoveUpload: handlePendingSharedUploadConsumed,
+  });
 
   useEffect(() => {
     const voiceBridge = getPcAppBridge()?.voice;
@@ -28145,6 +28297,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 sharedEntriesError={sharedEntriesError}
                 openingSharedEntryId={openingSharedEntryId}
                 onOpenSharedEntry={(entry) => {
+                  notifyManualPcLocalServerSelectRef.current();
                   armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
                   void handleOpenSharedEntry(entry, { dismissOverlaysOnOpen: true });
                 }}
@@ -28938,9 +29091,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onPendingCollapseConsumed={consumePendingTaskPanelCollapse}
                 pendingSharedUpload={
                   isCurrentServerPane
-                  && pendingSharedUpload
-                  && pendingSharedUpload.serverId === paneServerId
-                  && pendingSharedUpload.sessionName === s.name
+                  && matchesPendingCaptureTarget(pendingSharedUpload, {
+                    serverId: paneServerId,
+                    sessionName: s.name,
+                    isSub: false,
+                    relayOrigin: activeAggregateRelayUrl ?? null,
+                    accountUserId: activeAggregateRelayUrl ? null : (selectedServerAccountUserId ?? auth?.userId ?? null),
+                  })
                     ? pendingSharedUpload
                     : null
                 }
@@ -30580,12 +30737,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         sessionsLoaded={sessionsLoaded}
         hasActiveSession={!!activeSessionInfo}
         blockedByModal={featureAnnouncementBlocked}
-        onPendingChange={setFeatureAnnouncementsPending}
-      />
-
-      <TeamDiscussionGuide
-        open={showTeamDiscussionGuide}
-        onDismiss={() => setTeamDiscussionGuidePref((prev) => ({ ...prev, dismissed: true }))}
       />
 
       {showNewSession && (
@@ -30781,6 +30932,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               sharedState={managedSharedSubSessionStateById.get(sub.id) ?? managedSharedSubSessionStateById.get(sub.sessionName)}
               accentColor={visibleSubSessionAccentColors.get(sub.id) ?? DEFAULT_SUBSESSION_ACCENT_COLOR}
               pendingPrefillText={pendingPrefills[buildPaneSessionKey(sub.serverId ?? selectedServerId, sub.sessionName, activeAggregateRelayUrl)] ?? null}
+              pendingSharedUpload={
+                matchesPendingCaptureTarget(pendingSharedUpload, {
+                  serverId: selectedServerId,
+                  sessionName: sub.sessionName,
+                  subSessionId: sub.id,
+                  isSub: true,
+                  relayOrigin: activeAggregateRelayUrl ?? null,
+                  accountUserId: activeAggregateRelayUrl ? null : (selectedServerAccountUserId ?? auth?.userId ?? null),
+                })
+                  ? pendingSharedUpload
+                  : null
+              }
+              onPendingSharedUploadConsumed={handlePendingSharedUploadConsumed}
               onPendingPrefillApplied={() => {
                 const prefillKey = buildPaneSessionKey(sub.serverId ?? selectedServerIdRef.current, sub.sessionName, activeAggregateRelayUrlRef.current);
                 setPendingPrefills((prev) => {
@@ -31081,7 +31245,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           } : undefined}
           guidedSetupPaneKey={settingsPaneKey}
           onGuidedIdentitySetup={settingsPaneKey ? () => {
-            invokeStarterPromptSender(settingsPaneKey, trans(CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY));
+            invokeStarterPromptSender(settingsPaneKey, buildGuidedIdentityPrompt(trans));
           } : undefined}
           openIntent={settingsTarget.openIntent}
           ws={boundRenderWs}
@@ -31372,6 +31536,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           state={providerAuthState}
           onSubmitCode={(flowId, input) => {
             getCurrentBoundWs()?.submitProviderAuthCode(flowId, input);
+          }}
+          onSelectAccountType={(agentId, accountType, sessionName) => {
+            getCurrentBoundWs()?.startProviderAuth(agentId, sessionName, 'manual', accountType);
           }}
           onCancel={(flowId, agentId) => {
             dismissedProviderAuthFlowIdsRef.current.add(flowId);

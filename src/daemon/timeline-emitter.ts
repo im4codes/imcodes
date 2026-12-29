@@ -300,7 +300,7 @@ export class TimelineEmitter {
     // sent right after pressing Stop, flipping their order in the timeline
     // (both live via preferTimelineEvent and on reload from the persisted ts).
     const stableEventId = opts?.eventId;
-    if (stableEventId != null) {
+    if (stableEventId != null && type !== 'usage.update' && type !== 'agent.status') {
       const prior = this.buffer.get(sessionId)?.find((e) => e.eventId === stableEventId);
       if (prior && prior.ts < ts) ts = prior.ts;
     }

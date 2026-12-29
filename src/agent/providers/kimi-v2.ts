@@ -91,6 +91,13 @@ import {
   selectAcpPermissionAllowOption,
   selectAcpPermissionDenyResponse,
 } from './kimi-sdk.js';
+import {
+  applyIsolatedKimiHomeEnv,
+  materializeIsolatedKimiCredentialFile,
+  mirrorKimiResumeViewEntry,
+  readKimiEnvValue,
+  resolveKimiBaseHomeDir,
+} from './kimi-home-env.js';
 import { getDefaultAcpMcpServers, type AcpMcpServerConfig } from './getDefaultMcpServers.js';
 import { mergeEnvWithoutAmbientHookCredential } from '../../../shared/hook-session-credential.js';
 import { composeMessageSideProviderPrompt, getProviderSystemTextParts } from '../provider-context-routing.js';
@@ -209,6 +216,8 @@ interface KimiSessionState {
   env?: Record<string, string>;
   kimiLlm?: KimiLlmConfig;
   dangerouslySkipPermissions?: boolean;
+  /** True once initialized from an established `config.resumeId` or completed a turn cleanly. */
+  hasSuccessfulTurn?: boolean;
 }
 
 interface ExtractedModelCatalog {
@@ -242,6 +251,7 @@ interface KimiConnectionEntry {
   connectingWaiters: number;
   inFlightOps: number;
   teardownWhenIdle: boolean;
+  pendingAuthRecycle?: boolean;
   caps: ConnectionCapabilities;
   stderrTail: string[];
   lastErrorCode: string | null;
@@ -799,8 +809,14 @@ export class KimiV2Provider implements TransportProvider {
     const fingerprint = computeExecutableFingerprint(bin);
     const kimiLlm = sessionConfig?.kimiLlm ?? (this.providerConfig?.kimiLlm as KimiLlmConfig | undefined);
     const presetKey = computeKimiLlmKey(kimiLlm);
-    const baseShareDir = env.KIMI_SHARE_DIR?.trim() || path.join(os.homedir(), '.kimi');
-    const envKey = `${env.KIMI_API_KEY ?? ''}\0${env.KIMI_CODE_HOME ?? ''}\0${env.KIMI_CLI_PATH ?? ''}\0${env.KIMI_SHARE_DIR ?? ''}\0${presetKey}`;
+    const baseShareDir = resolveKimiBaseHomeDir(env, bin);
+    const envKey = [
+      readKimiEnvValue(env, 'KIMI_API_KEY') ?? '',
+      readKimiEnvValue(env, 'KIMI_CODE_HOME') ?? '',
+      readKimiEnvValue(env, 'KIMI_CLI_PATH') ?? '',
+      readKimiEnvValue(env, 'KIMI_SHARE_DIR') ?? '',
+      presetKey,
+    ].join('\0');
 
     let defaultResumeViewCwd: string | undefined;
     if (!kimiLlm && !sessionConfig?.fresh && isNonEmptyString(sessionConfig?.resumeId) && isNonEmptyString(sessionConfig?.cwd)) {
@@ -842,6 +858,7 @@ export class KimiV2Provider implements TransportProvider {
       connectingWaiters: 0,
       inFlightOps: 0,
       teardownWhenIdle: false,
+      pendingAuthRecycle: false,
       caps: defaultConnectionCapabilities(),
       stderrTail: [],
       lastErrorCode: null,
@@ -896,8 +913,70 @@ export class KimiV2Provider implements TransportProvider {
     }
   }
 
+  private async recycleEntryForAuth(entry: KimiConnectionEntry): Promise<void> {
+    entry.cachedModels = null;
+    entry.cachedModelsAt = 0;
+    const isBusy = entry.inFlightOps > 0
+      || entry.connectingWaiters > 0
+      || Boolean(entry.connectingPromise)
+      || this.hasActiveTurnsOnEntry(entry.routeKey, entry.generation);
+    if (isBusy) {
+      entry.pendingAuthRecycle = true;
+      return;
+    }
+    entry.pendingAuthRecycle = false;
+    entry.lastErrorCode = null;
+    for (const state of this.sessions.values()) {
+      if (state.boundEnvKey !== entry.routeKey) continue;
+      state.boundConnectionGeneration = 0;
+      state.systemTextInjected = false;
+      state.lastInjectedSessionSystemKey = undefined;
+      if (!state.hasSuccessfulTurn && state.providerSessionId) {
+        if (this.acpToRoute.get(state.providerSessionId) === state.sessionKey) {
+          this.acpToRoute.delete(state.providerSessionId);
+        }
+        state.providerSessionId = '';
+        state.reportedResumeId = undefined;
+      }
+    }
+    await this.teardownConnectionEntry(entry);
+  }
+
+  private maybeDrainPendingAuthRecycleOnEntry(entry: KimiConnectionEntry | undefined): void {
+    if (!entry || !entry.pendingAuthRecycle) return;
+    if (
+      entry.inFlightOps > 0
+      || entry.connectingWaiters > 0
+      || entry.connectingPromise
+      || this.hasActiveTurnsOnEntry(entry.routeKey, entry.generation)
+    ) {
+      return;
+    }
+    void this.recycleEntryForAuth(entry).catch((err) => {
+      logger.warn({ provider: this.id, generation: entry.generation, err }, 'KimiV2 deferred auth recycle failed');
+    });
+  }
+
+  async refreshAuthAfterLogin(): Promise<void> {
+    const entries = Array.from(this.connections.values());
+    const authFailedEntries = entries.filter(
+      (entry) => entry.lastErrorCode === PROVIDER_ERROR_CODES.AUTH_FAILED || entry.pendingAuthRecycle,
+    );
+    const targets = authFailedEntries.length > 0
+      ? authFailedEntries
+      : entries.filter((entry) => !entry.activePresetShareDir);
+    if (targets.length === 0) return;
+    const results = await Promise.allSettled(targets.map((entry) => this.recycleEntryForAuth(entry)));
+    const firstRejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (firstRejected) throw firstRejected.reason;
+  }
+
   private async releaseConnectionUse(entry: KimiConnectionEntry): Promise<void> {
     entry.inFlightOps = Math.max(0, entry.inFlightOps - 1);
+    if (entry.pendingAuthRecycle) {
+      this.maybeDrainPendingAuthRecycleOnEntry(entry);
+      return;
+    }
     await this.flushIdleTeardownIfReady(entry);
   }
 
@@ -1069,15 +1148,7 @@ export class KimiV2Provider implements TransportProvider {
     try {
       if (existsSync(baseShareDir)) {
         for (const item of readdirSync(baseShareDir)) {
-          if (item === 'kimi.json' || item === 'logs') continue;
-          const srcPath = path.join(baseShareDir, item);
-          const dstPath = path.join(viewDir, item);
-          try {
-            const st = statSync(srcPath);
-            symlinkSync(srcPath, dstPath, st.isDirectory() ? (process.platform === 'win32' ? 'junction' : 'dir') : 'file');
-          } catch {
-            /* ignore dangling or unreadable entries */
-          }
+          mirrorKimiResumeViewEntry(baseShareDir, viewDir, item);
         }
       }
       this.writePresetWorkDirsMetadata(entry, viewDir, baseShareDir, [cwd]);
@@ -1088,8 +1159,7 @@ export class KimiV2Provider implements TransportProvider {
     }
   }
 
-  private preparePresetShareDir(entry: KimiConnectionEntry, llm: KimiLlmConfig, spawnEnv: NodeJS.ProcessEnv, workDirs: string[]): string {
-    const baseShareDir = spawnEnv.KIMI_SHARE_DIR?.trim() || path.join(os.homedir(), '.kimi');
+  private preparePresetShareDir(entry: KimiConnectionEntry, llm: KimiLlmConfig, baseShareDir: string, workDirs: string[]): string {
     const shareDir = this.allocateIsolatedShareDir(entry);
 
     try {
@@ -1108,31 +1178,9 @@ export class KimiV2Provider implements TransportProvider {
       chmodSync(credsDir, 0o700);
       const baseCredPath = path.join(baseShareDir, 'credentials', 'kimi-code.json');
       const targetCredPath = path.join(credsDir, 'kimi-code.json');
-      if (existsSync(baseCredPath)) {
-        try {
-          symlinkSync(baseCredPath, targetCredPath);
-        } catch {
-          writeFileSync(targetCredPath, JSON.stringify({
-            access_token: 'imcodes-preset-local',
-            refresh_token: '',
-            expires_at: 0,
-            scope: '',
-            token_type: 'Bearer',
-            expires_in: 0,
-          }), { mode: 0o600 });
-        }
-      } else {
-        // kimi acp checks credentials/kimi-code.json even when config uses a third-party provider api_key.
-        writeFileSync(targetCredPath, JSON.stringify({
-          access_token: 'imcodes-preset-local',
-          refresh_token: '',
-          expires_at: 0,
-          scope: '',
-          token_type: 'Bearer',
-          expires_in: 0,
-        }), { mode: 0o600 });
-        chmodSync(targetCredPath, 0o600);
-      }
+      // kimi acp checks credentials/kimi-code.json even when config uses a third-party provider api_key;
+      // always write a standalone 0o600 file so presets never symlink/write into the user's real credential.
+      materializeIsolatedKimiCredentialFile(baseCredPath, targetCredPath);
 
       const configPath = path.join(shareDir, 'config.toml');
       writeFileSync(configPath, buildKimiPresetConfigToml(llm), { mode: 0o600 });
@@ -1166,6 +1214,7 @@ export class KimiV2Provider implements TransportProvider {
     entry.connectingPromise = null;
     entry.fingerprint = null;
     entry.teardownWhenIdle = false;
+    entry.pendingAuthRecycle = false;
     entry.caps = defaultConnectionCapabilities();
     entry.activePresetShareDir = null;
     entry.activePresetWorkDirs.clear();
@@ -1256,14 +1305,14 @@ export class KimiV2Provider implements TransportProvider {
         }
 
         const cwd = normalizeTransportCwd(canonicalizeTransportCwd(sessionConfig?.cwd)) || process.cwd();
-        const spawnEnv: NodeJS.ProcessEnv = { ...env };
+        let spawnEnv: NodeJS.ProcessEnv = { ...env };
         if (kimiLlm) {
           const knownCwds = [cwd, ...Array.from(this.sessions.values()).filter((s) => s.boundEnvKey === routeKey || computeKimiLlmKey(s.kimiLlm) === presetKey).map((s) => s.cwd)];
-          createdPresetShareDir = this.preparePresetShareDir(entry, kimiLlm, spawnEnv, knownCwds);
-          spawnEnv.KIMI_SHARE_DIR = createdPresetShareDir;
+          createdPresetShareDir = this.preparePresetShareDir(entry, kimiLlm, baseShareDir, knownCwds);
+          spawnEnv = applyIsolatedKimiHomeEnv(spawnEnv, createdPresetShareDir);
         } else if (defaultResumeViewCwd) {
           createdPresetShareDir = this.prepareDefaultResumeMetadataView(entry, baseShareDir, defaultResumeViewCwd);
-          spawnEnv.KIMI_SHARE_DIR = createdPresetShareDir;
+          spawnEnv = applyIsolatedKimiHomeEnv(spawnEnv, createdPresetShareDir);
         }
 
         entry.stderrTail = [];
@@ -1927,6 +1976,7 @@ export class KimiV2Provider implements TransportProvider {
           const skip = (config as { dangerouslySkipPermissions?: unknown }).dangerouslySkipPermissions;
           return typeof skip === 'boolean' ? skip : existing?.dangerouslySkipPermissions;
         })(),
+        hasSuccessfulTurn: Boolean(config.resumeId || existing?.hasSuccessfulTurn),
       };
       this.sessions.set(routeId, state);
 
@@ -2538,7 +2588,9 @@ export class KimiV2Provider implements TransportProvider {
   ): void {
     if (turn.settled) return;
     turn.settled = true;
+    state.hasSuccessfulTurn = true;
     this.clearTurnTimersAndState(state, turn);
+    this.maybeDrainPendingAuthRecycleOnEntry(this.getSessionConnectionEntry(state));
     this.clearActiveTools(state);
     this.retireActiveCompactionsForTurn(state);
     const didCompact = Boolean(turn.compactedInTurn || (turn.isCompact && !turn.sawCompactionEvent && stopReason === 'end_turn'));
@@ -2594,6 +2646,7 @@ export class KimiV2Provider implements TransportProvider {
       message: err.message,
       recoverable,
     });
+    this.maybeDrainPendingAuthRecycleOnEntry(entry ?? this.getSessionConnectionEntry(state));
   }
 
   private clearTurnTimersAndState(state: KimiSessionState, turn: PendingTurn): void {

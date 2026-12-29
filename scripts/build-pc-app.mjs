@@ -57,6 +57,7 @@ import {
 import {
   injectPreloadGlobalVoiceChannels,
   injectPreloadLocalAutomationChannels,
+  injectPreloadScreenCaptureChannels,
   writeLocaleServersIni,
   writePcAppBuildConfig,
   writeWindowsEdgeInstallPs1,
@@ -78,6 +79,20 @@ import {
   resolvePlatformCommand,
 } from './daemon-runtime-artifacts.mjs';
 import { collectWindowsSignablePeFiles } from './build-daemon-runtime.mjs';
+import {
+  REQUIRED_WIN_CRT_DLLS,
+  collectRequiredWinCrtDlls,
+  inspectRegularFile,
+  isDisallowedWinRuntimeDll,
+  readPeMachine,
+  resolveWinVcRedistDirs,
+} from './windows-crt-collector.mjs';
+export {
+  REQUIRED_WIN_CRT_DLLS,
+  collectRequiredWinCrtDlls,
+  readPeMachine,
+  resolveWinVcRedistDirs,
+};
 import { getOpenCodeBundleRelativePath } from '../shared/opencode-cli.ts';
 import { normalizeNodeExeBuildVersion } from './node-exe-artifacts.mjs';
 import { computeBundledArtifactsHash } from './pc-app-shell-hash.mjs';
@@ -105,6 +120,13 @@ export const DEFAULT_DARWIN_SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 export const DEFAULT_NODE_EXE_DIR = join(REPO_ROOT, 'dist-node-exe');
 export const DEFAULT_TMUX_DIR = join(DEFAULT_NODE_EXE_DIR, 'bundled-tmux-macos');
 export const DEFAULT_SPEECH_SWIFT_SRC = join(PC_APP_DIR, 'native', 'imcodes-speech.swift');
+export const DEFAULT_VISION_OCR_SWIFT_SRC = join(
+  dirname(dirname(PC_APP_DIR)),
+  'crates',
+  'imcodes-local-automation',
+  'native',
+  'imcodes-vision-ocr.swift',
+);
 export const DEFAULT_SPEECH_MLX_PKG_DIR = join(PC_APP_DIR, 'native', 'qwen3-asr');
 export const DEFAULT_SPEECH_BIN_DIR = join(DEFAULT_NODE_EXE_DIR, 'speech-helper-macos');
 export const DEFAULT_WIN_SPEECH_SRC_DIR = join(PC_APP_DIR, 'native', 'win');
@@ -360,13 +382,68 @@ export function buildMacosSpeechHelper({
   }
 }
 
-function inspectRegularFile(filePath) {
-  if (!existsSync(filePath)) {
-    return { exists: false, isFile: false, size: 0 };
+/**
+ * Compile `crates/imcodes-local-automation/native/imcodes-vision-ocr.swift` into a macOS binary
+ * (`universal`, `arm64`, or `x64`) with SDK-aware weak linking for macOS 26+ Translation and
+ * FoundationModels frameworks so older macOS versions still launch cleanly.
+ */
+export function buildMacosVisionOcrHelper({
+  srcPath = DEFAULT_VISION_OCR_SWIFT_SRC,
+  outPath = join(DEFAULT_SPEECH_BIN_DIR, 'imcodes-vision-ocr'),
+  arch = 'universal',
+  execFn = execFileSync,
+} = {}) {
+  if (!existsSync(srcPath)) {
+    throw new Error(`Swift vision OCR helper source missing at ${srcPath}`);
   }
-  const st = statSync(filePath);
-  const isFile = st.isFile();
-  return { exists: true, isFile, size: isFile ? st.size : 0 };
+  const absOut = resolve(outPath);
+  mkdirSync(dirname(absOut), { recursive: true });
+  const targetArchs = arch === 'universal'
+    ? ['arm64', 'x86_64']
+    : [arch === 'x64' ? 'x86_64' : 'arm64'];
+  let sdkPath = '';
+  try {
+    sdkPath = String(execFn('xcrun', ['--show-sdk-path'], { encoding: 'utf8' }) ?? '').trim();
+  } catch {
+    sdkPath = '';
+  }
+  const weakFrameworks = [];
+  for (const fw of ['Translation', 'FoundationModels']) {
+    if (
+      sdkPath
+      && (existsSync(join(sdkPath, 'System', 'Library', 'Frameworks', `${fw}.framework`))
+        || existsSync(join(sdkPath, 'System', 'Library', 'Frameworks', `${fw}.tbd`)))
+    ) {
+      weakFrameworks.push('-Xlinker', '-weak_framework', '-Xlinker', fw);
+    }
+  }
+  const buildOne = (targetArch, dest) => {
+    execFn(
+      'swiftc',
+      ['-O', '-target', `${targetArch}-apple-macosx12.0`, srcPath, '-o', dest, ...weakFrameworks],
+      { stdio: 'inherit' },
+    );
+  };
+  if (targetArchs.length === 1) {
+    buildOne(targetArchs[0], absOut);
+    chmodSync(absOut, 0o755);
+    adHocSignMacosSpeechHelper(execFn, absOut);
+    return absOut;
+  }
+  const workDir = mkdtempSync(join(tmpdir(), 'imcodes-vision-ocr-build-'));
+  try {
+    const thinBins = targetArchs.map((targetArch) => {
+      const binPath = join(workDir, `imcodes-vision-ocr-${targetArch}`);
+      buildOne(targetArch, binPath);
+      return binPath;
+    });
+    execFn('lipo', ['-create', ...thinBins, '-output', absOut], { stdio: 'inherit' });
+    chmodSync(absOut, 0o755);
+    adHocSignMacosSpeechHelper(execFn, absOut);
+    return absOut;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 }
 
 function findReleaseMetallib(rootDir) {
@@ -523,231 +600,11 @@ export function buildMacosSpeechMlxHelper({
   };
 }
 
-export const REQUIRED_WIN_CRT_DLLS = [
-  'vcruntime140.dll',
-  'vcruntime140_1.dll',
-  'msvcp140.dll',
-  'msvcp140_1.dll',
-];
 export const REQUIRED_WIN_ASR_DLLS = [
   'onnxruntime.dll',
   'DirectML.dll',
   ...REQUIRED_WIN_CRT_DLLS,
 ];
-
-const DEBUG_WIN_CRT_DLL_RE = /^(?:vcruntime|msvcp|concrt|vccorlib)\d+(?:d(?=[_.])|_[a-z0-9_]*d(?=[_.])).*\.dll$/i;
-
-function isDisallowedWinRuntimeDll(name) {
-  const lower = String(name || '').toLowerCase();
-  if (lower === 'directml.debug.dll') return true;
-  if (DEBUG_WIN_CRT_DLL_RE.test(lower)) return true;
-  return false;
-}
-
-function listNonDebugCrtSubdirs(archDir) {
-  if (!archDir || !existsSync(archDir)) return [];
-  try {
-    return readdirSync(archDir)
-      .filter((name) => /^microsoft\.vc\d*\.crt$/i.test(name))
-      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
-      .map((name) => join(archDir, name));
-  } catch {
-    return [];
-  }
-}
-
-function listMsvcRedistVersionDirs(msvcRedistRoot) {
-  if (!msvcRedistRoot || !existsSync(msvcRedistRoot)) return [];
-  try {
-    return readdirSync(msvcRedistRoot)
-      .filter((name) => !/debug/i.test(name) && /^\d+(?:\.\d+)*$/.test(name))
-      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
-      .map((name) => join(msvcRedistRoot, name));
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Resolve candidate directories containing MSVC VC++ CRT redistributable DLLs
- * for `arch` (`x64` or `arm64`), preferring:
- *   1. `env.IMCODES_WIN_VCREDIST_DIR`
- *   2. `env.VCToolsRedistDir` (`<arch>/Microsoft.VC*.CRT`)
- *   3. `vswhere.exe` discovery (`VC/Redist/MSVC/<version>/<arch>/Microsoft.VC*.CRT`)
- *   4. Windows `SystemRoot\System32` fallback (for `x64` on `x64` Windows hosts only)
- */
-export function resolveWinVcRedistDirs({
-  arch = 'x64',
-  env = process.env,
-  execFn = execFileSync,
-  hostPlatform = process.platform,
-  hostArch = process.arch,
-} = {}) {
-  const targetArch = arch === 'arm64' ? 'arm64' : 'x64';
-  const candidates = [];
-  const seen = new Set();
-  const pushDir = (dir) => {
-    if (!dir) return;
-    const trimmed = String(dir).trim();
-    if (!trimmed) return;
-    const key = hostPlatform === 'win32' ? trimmed.toLowerCase() : trimmed;
-    if (seen.has(key)) return;
-    seen.add(key);
-    candidates.push(trimmed);
-  };
-
-  const overrideDir = env.IMCODES_WIN_VCREDIST_DIR?.trim();
-  if (overrideDir) {
-    pushDir(overrideDir);
-    for (const crtDir of listNonDebugCrtSubdirs(join(overrideDir, targetArch))) {
-      pushDir(crtDir);
-    }
-    for (const crtDir of listNonDebugCrtSubdirs(overrideDir)) {
-      pushDir(crtDir);
-    }
-  }
-
-  const vcToolsRedistDir = env.VCToolsRedistDir?.trim();
-  if (vcToolsRedistDir) {
-    for (const crtDir of listNonDebugCrtSubdirs(join(vcToolsRedistDir, targetArch))) {
-      pushDir(crtDir);
-    }
-  }
-
-  const programFilesX86 = env['ProgramFiles(x86)']?.trim() || env.ProgramFiles?.trim();
-  if (programFilesX86) {
-    const vswherePath = join(programFilesX86, 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
-    if (existsSync(vswherePath)) {
-      try {
-        const raw = String(
-          execFn(vswherePath, ['-all', '-products', '*', '-property', 'installationPath'], {
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            env,
-          }) ?? '',
-        );
-        for (const line of raw.split(/\r?\n/)) {
-          const installPath = line.trim();
-          if (!installPath) continue;
-          const msvcRedistRoot = join(installPath, 'VC', 'Redist', 'MSVC');
-          for (const versionDir of listMsvcRedistVersionDirs(msvcRedistRoot)) {
-            for (const crtDir of listNonDebugCrtSubdirs(join(versionDir, targetArch))) {
-              pushDir(crtDir);
-            }
-          }
-        }
-      } catch {
-        // Gracefully ignore missing/unreadable/failing vswhere.exe.
-      }
-    }
-  }
-
-  // Never mix host x64 System32 CRT DLLs into an arm64 package.
-  if (hostPlatform === 'win32' && targetArch === 'x64' && hostArch === 'x64') {
-    const systemRoot = env.SystemRoot?.trim() || env.WINDIR?.trim();
-    if (systemRoot) {
-      pushDir(join(systemRoot, 'System32'));
-    }
-  }
-
-  return candidates;
-}
-
-const PE_MACHINE_AMD64 = 0x8664;
-const PE_MACHINE_ARM64 = 0xaa64;
-const PE_MACHINE_ARM64EC = 0xa641;
-
-/**
- * Read the PE COFF header Machine field (uint16 LE) without loading the full binary.
- * Returns `null` when the file is unreadable or not a valid PE image.
- */
-export function readPeMachine(filePath) {
-  let fd;
-  try {
-    fd = openSync(filePath, 'r');
-    const dosHeader = Buffer.alloc(0x40);
-    if (readSync(fd, dosHeader, 0, dosHeader.length, 0) < dosHeader.length) {
-      return null;
-    }
-    if (dosHeader[0] !== 0x4d || dosHeader[1] !== 0x5a) {
-      return null;
-    }
-    const peOffset = dosHeader.readUInt32LE(0x3c);
-    if (peOffset < 0x40) {
-      return null;
-    }
-    const peHeader = Buffer.alloc(6);
-    if (readSync(fd, peHeader, 0, peHeader.length, peOffset) < peHeader.length) {
-      return null;
-    }
-    if (
-      peHeader[0] !== 0x50
-      || peHeader[1] !== 0x45
-      || peHeader[2] !== 0x00
-      || peHeader[3] !== 0x00
-    ) {
-      return null;
-    }
-    return peHeader.readUInt16LE(4);
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close errors on read-only handles.
-      }
-    }
-  }
-}
-
-export function collectRequiredWinCrtDlls(sourceDirs, destDir, existingLower = new Set(), options = {}) {
-  const { arch = null, strictPeDirs = null } = options;
-  const expectedMachines = arch === 'arm64'
-    ? new Set([PE_MACHINE_ARM64, PE_MACHINE_ARM64EC])
-    : arch === 'x64'
-      ? new Set([PE_MACHINE_AMD64])
-      : null;
-  const strictSet = strictPeDirs ? new Set(strictPeDirs.filter(Boolean).map((d) => resolve(d))) : null;
-  const canonicalByLower = new Map(REQUIRED_WIN_CRT_DLLS.map((name) => [name.toLowerCase(), name]));
-  const seen = new Set(existingLower);
-  const copied = [];
-  for (const dir of sourceDirs) {
-    if (!dir || !existsSync(dir)) continue;
-    const requireVerifiedPe = strictSet?.has(resolve(dir)) ?? false;
-    let entries;
-    try {
-      entries = readdirSync(dir).sort((a, b) => a.localeCompare(b, 'en'));
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      const lower = entry.toLowerCase();
-      if (isDisallowedWinRuntimeDll(lower)) continue;
-      const canonical = canonicalByLower.get(lower);
-      if (!canonical || seen.has(lower)) continue;
-      const srcPath = join(dir, entry);
-      const info = inspectRegularFile(srcPath);
-      if (!info.isFile || info.size <= 0) continue;
-      if (expectedMachines) {
-        const machine = readPeMachine(srcPath);
-        if (machine === null) {
-          if (requireVerifiedPe) continue;
-        } else if (!expectedMachines.has(machine)) {
-          continue;
-        }
-      }
-      seen.add(lower);
-      const destDll = join(destDir, canonical);
-      if (resolve(srcPath) !== resolve(destDll)) {
-        cpSync(srcPath, destDll);
-      }
-      copied.push(destDll);
-    }
-  }
-  return copied;
-}
 
 function findFirstRegularFile(candidates) {
   for (const p of candidates) {
@@ -3480,6 +3337,7 @@ export async function runBuildPcApp(opts, deps = {}) {
   const ensureDaemonRuntimeFn = deps.ensureBuiltDaemonRuntimeFn ?? ((buildOpts) => ensureBuiltDaemonRuntime(buildOpts, deps));
   const ensureTmuxFn = deps.ensureBuiltBundledTmuxFn ?? ensureBuiltBundledTmux;
   const buildSpeechFn = deps.buildMacosSpeechHelperFn ?? buildMacosSpeechHelper;
+  const buildVisionOcrFn = deps.buildMacosVisionOcrHelperFn ?? buildMacosVisionOcrHelper;
   const buildSpeechMlxFn = deps.buildMacosSpeechMlxHelperFn ?? buildMacosSpeechMlxHelper;
   const buildWinSpeechFn = deps.buildWindowsSpeechHelperFn ?? buildWindowsSpeechHelper;
   const buildLinuxSpeechFn = deps.buildLinuxSpeechHelperFn ?? buildLinuxSpeechHelper;
@@ -3550,6 +3408,11 @@ export async function runBuildPcApp(opts, deps = {}) {
       preloadJsPath: join(PC_APP_DIR, 'dist', 'src', 'preload.cjs'),
       jsonPath: join(PC_APP_DIR, 'dist', 'src', 'shared-local-automation.json'),
     });
+    const injectScreenCapFn = deps.injectPreloadScreenCaptureChannelsFn ?? injectPreloadScreenCaptureChannels;
+    injectScreenCapFn({
+      preloadJsPath: join(PC_APP_DIR, 'dist', 'src', 'preload.cjs'),
+      jsonPath: join(PC_APP_DIR, 'dist', 'src', 'shared-pc-screen-capture.json'),
+    });
   }
 
   const nodeExePath = ensureNodeExeFn(opts);
@@ -3557,6 +3420,9 @@ export async function runBuildPcApp(opts, deps = {}) {
   const tmuxDir = opts.platform === 'darwin' ? await ensureTmuxFn(opts) : '';
   const speechBinPath = opts.platform === 'darwin'
     ? buildSpeechFn({ arch: opts.arch })
+    : undefined;
+  const visionOcrBinPath = opts.platform === 'darwin'
+    ? (opts.visionOcrBin || (buildVisionOcrFn ? buildVisionOcrFn({ arch: opts.arch }) : undefined))
     : undefined;
   const mlxSpeech = opts.platform === 'darwin'
     ? buildSpeechMlxFn({ arch: opts.arch, requireMlx: requireMlxForBuild })
@@ -3585,7 +3451,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     linuxSpeechBinPath: linuxSpeech?.binPath,
     linuxSpeechRuntimeLibs: linuxSpeech?.runtimeLibs,
     ...(opts.localAutomationBin ? { localAutomationBinPath: opts.localAutomationBin } : {}),
-    ...(opts.visionOcrBin ? { visionOcrBinPath: opts.visionOcrBin } : {}),
+    ...(visionOcrBinPath ? { visionOcrBinPath } : {}),
     requireLinuxAsr: opts.platform === 'linux' ? Boolean(opts.requireLinuxAsr) : false,
     stageDir: opts.stageDir,
     hostPlatform: deps.hostPlatform ?? hostPlatform,
@@ -3735,7 +3601,33 @@ export async function runBuildPcApp(opts, deps = {}) {
   };
 }
 
+export function ensureDevMacosVisionOcrHelper({
+  srcPath = DEFAULT_VISION_OCR_SWIFT_SRC,
+  outPath = join(DEFAULT_SPEECH_BIN_DIR, 'imcodes-vision-ocr'),
+  arch = process.arch === 'x64' ? 'x64' : 'arm64',
+  platform = process.platform,
+  execFn = execFileSync,
+} = {}) {
+  if (platform !== 'darwin') return null;
+  if (!existsSync(srcPath)) return null;
+  if (existsSync(outPath)) {
+    try {
+      if (statSync(outPath).mtimeMs >= statSync(srcPath).mtimeMs) {
+        return outPath;
+      }
+    } catch {
+      // Rebuild below.
+    }
+  }
+  return buildMacosVisionOcrHelper({ srcPath, outPath, arch, execFn });
+}
+
 async function main() {
+  if (process.argv.includes('--ensure-vision-ocr-dev')) {
+    const out = ensureDevMacosVisionOcrHelper();
+    process.stdout.write(`${JSON.stringify({ ok: true, visionOcrBin: out })}\n`);
+    return;
+  }
   const opts = parseBuildPcAppArgs();
   if (opts.fetchEdge) {
     const fetched = await fetchVerifiedEdgeArtifactsForPcApp({

@@ -1,7 +1,13 @@
 import { QODER_PROVIDER_ID, type SessionAgentType } from './agent-types.js';
 import { CODEBUDDY_PROVIDER_IDS } from './codebuddy.js';
 import { DOUBAO_CLI_PROVIDER_ID } from './doubao-cli.js';
-import { TRAE_CLI_PROVIDER_ID } from './trae-cli.js';
+import {
+  TRAE_AUTH_ACCOUNT_TYPES,
+  TRAE_CLI_PROVIDER_ID,
+  isTraeAuthAccountType,
+  type TraeAuthAccountType,
+} from './trae-cli.js';
+export { TRAE_AUTH_ACCOUNT_TYPES, isTraeAuthAccountType, type TraeAuthAccountType };
 
 export const PROVIDER_AUTH_MSG = {
   START: 'provider.auth.start',
@@ -64,6 +70,7 @@ export interface ProviderAuthStartMessage {
   agentId: AutoLoginCapableAgentType;
   sessionName?: string;
   trigger?: 'auto' | 'manual';
+  accountType?: TraeAuthAccountType;
 }
 
 export interface ProviderAuthSubmitCodeMessage {
@@ -87,6 +94,8 @@ export interface ProviderAuthStateMessage {
   qrImageDataUrl?: string;
   userCode?: string;
   needsCodeInput?: boolean;
+  needsAccountType?: boolean;
+  accountType?: TraeAuthAccountType;
   sessionName?: string;
   message?: string;
   error?: string;
@@ -131,11 +140,15 @@ export function validateProviderAuthStartMessage(value: unknown): ProviderAuthSt
   if (!isAutoLoginCapableAgentType(value.agentId)) return null;
   const sessionName = normalizeBoundedString(value.sessionName, MAX_SESSION_NAME_CHARS);
   const trigger = value.trigger === 'auto' || value.trigger === 'manual' ? value.trigger : undefined;
+  const accountType = value.agentId === TRAE_CLI_PROVIDER_ID && isTraeAuthAccountType(value.accountType)
+    ? value.accountType
+    : undefined;
   return {
     type: PROVIDER_AUTH_MSG.START,
     agentId: value.agentId,
     ...(sessionName !== undefined ? { sessionName } : {}),
     ...(trigger !== undefined ? { trigger } : {}),
+    ...(accountType !== undefined ? { accountType } : {}),
   };
 }
 
@@ -185,6 +198,12 @@ export function validateProviderAuthStateMessage(value: unknown): ProviderAuthSt
   const qrImageDataUrl = validateSafePngDataUrl(value.qrImageDataUrl);
   const userCode = normalizeBoundedString(value.userCode, 64);
   const needsCodeInput = typeof value.needsCodeInput === 'boolean' ? value.needsCodeInput : undefined;
+  const needsAccountType = value.agentId === TRAE_CLI_PROVIDER_ID && typeof value.needsAccountType === 'boolean'
+    ? value.needsAccountType
+    : undefined;
+  const accountType = value.agentId === TRAE_CLI_PROVIDER_ID && isTraeAuthAccountType(value.accountType)
+    ? value.accountType
+    : undefined;
   const sessionName = normalizeBoundedString(value.sessionName, MAX_SESSION_NAME_CHARS);
   const message = normalizeBoundedString(value.message, MAX_DETAIL_CHARS);
   const error = normalizeBoundedString(value.error, MAX_DETAIL_CHARS);
@@ -197,6 +216,8 @@ export function validateProviderAuthStateMessage(value: unknown): ProviderAuthSt
     ...(qrImageDataUrl !== undefined ? { qrImageDataUrl } : {}),
     ...(userCode !== undefined ? { userCode } : {}),
     ...(needsCodeInput !== undefined ? { needsCodeInput } : {}),
+    ...(needsAccountType !== undefined ? { needsAccountType } : {}),
+    ...(accountType !== undefined ? { accountType } : {}),
     ...(sessionName !== undefined ? { sessionName } : {}),
     ...(message !== undefined ? { message } : {}),
     ...(error !== undefined ? { error } : {}),

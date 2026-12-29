@@ -3096,6 +3096,14 @@ export class CodexSdkProvider implements TransportProvider {
     };
   }
 
+  async refreshAuthAfterLogin(): Promise<void> {
+    if (!this.config) return;
+    await this.refreshAppServerForLatestAuth('provider-auth-login', this.normalChannel);
+    if (this.incognitoChannel.child) {
+      await this.refreshAppServerForLatestAuth('provider-auth-login', this.incognitoChannel);
+    }
+  }
+
   async disconnect(): Promise<void> {
     this.disconnectGeneration += 1;
     // Synchronously clear active config and capture only the starts already in-flight so
@@ -7956,6 +7964,19 @@ export class CodexSdkProvider implements TransportProvider {
         return payload && typeof payload === 'object' ? payload as Record<string, unknown> : undefined;
       }
       return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async readAccount(): Promise<{ account?: Record<string, unknown> | null; requiresOpenaiAuth?: boolean } | undefined> {
+    if (!this.child || !this.child.stdin.writable) return undefined;
+    try {
+      await this.refreshAppServerForLatestAuth('account-read').catch(() => {});
+      const result = await this.request('account/read', { refreshToken: false });
+      return result && typeof result === 'object'
+        ? result as { account?: Record<string, unknown> | null; requiresOpenaiAuth?: boolean }
+        : undefined;
     } catch {
       return undefined;
     }

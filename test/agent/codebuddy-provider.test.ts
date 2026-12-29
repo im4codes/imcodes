@@ -55,6 +55,20 @@ function makeTrackedConnection(
   };
 }
 
+function attachSharedConnection(
+  provider: CodeBuddyChinaProvider | CodeBuddyInternationalProvider,
+  connection: ReturnType<typeof makeTrackedConnection>['connection'],
+) {
+  const internal = provider as unknown as {
+    child: { killed: boolean; exitCode: number | null; signalCode: NodeJS.Signals | null };
+    connection: ReturnType<typeof makeTrackedConnection>['connection'];
+    initPromise: Promise<void>;
+  };
+  internal.child = { killed: false, exitCode: null, signalCode: null };
+  internal.connection = connection;
+  internal.initPromise = Promise.resolve();
+}
+
 describe('CodeBuddy ACP providers', () => {
   it('exposes China and International as independent streaming providers', () => {
     const china = new CodeBuddyChinaProvider();
@@ -79,10 +93,8 @@ describe('CodeBuddy ACP providers', () => {
     const tracked = makeTrackedConnection(async () => ({ stopReason: 'end_turn' }));
     const { prompt } = tracked;
     const internal = provider as unknown as {
-      connection: typeof tracked.connection;
       sessions: Map<string, Record<string, unknown>>;
     };
-    internal.connection = tracked.connection;
     internal.sessions.set('route-next', {
       routeId: 'route-next',
       cwd: '/tmp',
@@ -94,6 +106,7 @@ describe('CodeBuddy ACP providers', () => {
       cancelled: false,
       acpSessionId: 'acp-next',
     });
+    attachSharedConnection(provider, tracked.connection);
 
     await expect(provider.notifyActiveDelegation('route-next', {
       notificationId: 'append-next',
@@ -124,10 +137,8 @@ describe('CodeBuddy ACP providers', () => {
     let releaseWrite!: () => void;
     tracked.tracker.nextWrite = new Promise<void>((resolve) => { releaseWrite = resolve; });
     const internal = provider as unknown as {
-      connection: typeof tracked.connection;
       sessions: Map<string, Record<string, unknown>>;
     };
-    internal.connection = tracked.connection;
     internal.sessions.set('route-write-failure', {
       routeId: 'route-write-failure',
       cwd: '/tmp',
@@ -139,6 +150,7 @@ describe('CodeBuddy ACP providers', () => {
       cancelled: false,
       acpSessionId: 'acp-write-failure',
     });
+    attachSharedConnection(provider, tracked.connection);
 
     const admission = provider.notifyActiveDelegation('route-write-failure', {
       notificationId: 'append-write-failure',
@@ -161,10 +173,8 @@ describe('CodeBuddy ACP providers', () => {
     let releaseWrite!: () => void;
     tracked.tracker.nextWrite = new Promise<void>((resolve) => { releaseWrite = resolve; });
     const internal = provider as unknown as {
-      connection: typeof tracked.connection;
       sessions: Map<string, Record<string, any>>;
     };
-    internal.connection = tracked.connection;
     internal.sessions.set('route-late-write', {
       routeId: 'route-late-write',
       cwd: '/tmp',
@@ -176,6 +186,7 @@ describe('CodeBuddy ACP providers', () => {
       cancelled: false,
       acpSessionId: 'acp-late-write',
     });
+    attachSharedConnection(provider, tracked.connection);
     const notification = {
       notificationId: 'append-late-write',
       delegationId: 'queue-append:append-late-write',
@@ -212,10 +223,8 @@ describe('CodeBuddy ACP providers', () => {
     }));
     const { prompt } = tracked;
     const internal = provider as unknown as {
-      connection: typeof tracked.connection;
       sessions: Map<string, Record<string, unknown>>;
     };
-    internal.connection = tracked.connection;
     internal.sessions.set('route-next', {
       routeId: 'route-next',
       cwd: '/tmp',
@@ -227,6 +236,7 @@ describe('CodeBuddy ACP providers', () => {
       cancelled: false,
       acpSessionId: 'acp-next',
     });
+    attachSharedConnection(provider, tracked.connection);
 
     const first = provider.notifyActiveDelegation('route-next', {
       notificationId: 'append-B',
@@ -257,10 +267,8 @@ describe('CodeBuddy ACP providers', () => {
     const tracked = makeTrackedConnection(async () => ({ stopReason: 'end_turn' }));
     const { prompt } = tracked;
     const internal = provider as unknown as {
-      connection: typeof tracked.connection;
       sessions: Map<string, Record<string, unknown>>;
     };
-    internal.connection = tracked.connection;
     internal.sessions.set('route-starting', {
       routeId: 'route-starting',
       cwd: '/tmp',
@@ -272,6 +280,7 @@ describe('CodeBuddy ACP providers', () => {
       cancelled: false,
       acpSessionId: 'acp-starting',
     });
+    attachSharedConnection(provider, tracked.connection);
 
     await expect(provider.notifyActiveDelegation('route-starting', {
       notificationId: 'append-too-early',
@@ -292,15 +301,12 @@ describe('CodeBuddy ACP providers', () => {
     const { prompt } = tracked;
     const internal = provider as unknown as {
       config: Record<string, unknown> | null;
-      initPromise: Promise<void> | null;
-      connection: typeof tracked.connection;
       sessions: Map<string, Record<string, unknown>>;
     };
     internal.config = {};
-    internal.initPromise = Promise.resolve();
-    internal.connection = tracked.connection;
     await provider.createSession({ sessionKey: 'route-admission', cwd: '/tmp', resumeId: 'acp-admission' });
     const state = internal.sessions.get('route-admission')!;
+    attachSharedConnection(provider, tracked.connection);
     state.loaded = true;
     state.modeApplied = true;
 

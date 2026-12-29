@@ -370,6 +370,7 @@ import {
   type SessionSettingsOpenIntent,
 } from '../session-settings-open-intent.js';
 import { releaseSharedFilesForFiles, type PendingSharedSessionUpload } from '../services/share-receiver.js';
+import { usePcCaptureUploadConsumer } from '../hooks/usePcCaptureUploadConsumer.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 
 export const COMPOSER_HEIGHT_STORAGE_KEY = 'imcodes_composer_height_v1';
@@ -14524,8 +14525,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       preferRelay?: boolean;
     }>,
     replaceIds: readonly string[] = [],
+    options?: {
+      requireAll?: boolean;
+      signal?: AbortSignal;
+      accountUserId?: string | null;
+      onProgress?: (loaded: number, total: number) => void;
+    },
   ): Promise<boolean> => {
     if (entries.length === 0 || !serverId) return false;
+    const isStrictCaptureUpload = Boolean(options?.signal);
     setBackgroundTransferKeepAliveLabels({
       title: t('upload.bg_notification_title'),
       text: t('upload.bg_notification_text'),
@@ -14597,6 +14605,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       };
       const attemptStartEpoch = getComposerUploadWakeEpoch();
       const abortController = new AbortController();
+      const onExternalAbort = () => abortController.abort();
+      if (options?.signal) {
+        if (options.signal.aborted) abortController.abort();
+        else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
       const persistAbortController = new AbortController();
       const onUploadAbortForPersist = () => persistAbortController.abort();
       abortController.signal.addEventListener('abort', onUploadAbortForPersist, { once: true });
@@ -14605,7 +14618,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         // Stream 4 MiB chunks into IndexedDB (up to 128 MiB total budget) on both
         // web and native before starting transport so the upload survives
         // app-switching, WebView reload, and OS temporary-URI eviction.
-        if (!fromPersistedStore && !activeSessionIncognito && initialFile.size <= PENDING_UPLOAD_MAX_FILE_BYTES) {
+        if (!isStrictCaptureUpload && !fromPersistedStore && !activeSessionIncognito && initialFile.size <= PENDING_UPLOAD_MAX_FILE_BYTES) {
           const persisted = await persistPendingUploadFile({
             clientUploadId,
             serverId,
@@ -14639,6 +14652,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           || isUploadEnvironmentSuspended()
           || getFileRelayUser() !== uploadScope.userId
         ) {
+          if (isStrictCaptureUpload) {
+            persistAbortController.abort();
+            composerUploadClientIds.delete(uploadItem.id);
+            composerUploadRetryFiles.delete(uploadItem.id);
+            removeComposerUploadItems(uploadKey, [uploadItem.id]);
+            settledUploadIds.push(uploadItem.id);
+            return null;
+          }
           updateComposerUploadItem(uploadKey, uploadItem.id, {
             status: 'uploading',
             waitingForConnection: true,
@@ -14649,12 +14670,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         const result = await uploadFileWithDirectFallback({
           ws,
           serverId,
+          ...(options?.accountUserId ? { accountUserId: options.accountUserId } : {}),
           ...(uploadSessionName ? { sessionName: uploadSessionName } : {}),
           file: effectiveFile,
           clientUploadId,
           ...(preferRelay ? { preferRelay: true } : {}),
           onProgress: (pct) => {
             updateComposerUploadProgress(uploadKey, uploadItem.id, pct);
+            options?.onProgress?.(pct, 100);
           },
           onMode: (transport) => {
             updateComposerUploadTransport(uploadKey, uploadItem.id, transport);
@@ -14662,6 +14685,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           onR2Phase: setPhase,
           signal: abortController.signal,
         });
+        if (
+          isStrictCaptureUpload && (
+            abortController.signal.aborted
+            || options?.signal?.aborted
+            || !mountedRef.current
+            || attachmentDraftKeyRef.current !== uploadAttachmentDraftKey
+            || getFileRelayUser() !== uploadScope.userId
+          )
+        ) {
+          persistAbortController.abort();
+          void deletePendingUpload(clientUploadId);
+          void releaseSharedFilesForFiles([effectiveFile]);
+          composerUploadClientIds.delete(uploadItem.id);
+          removeComposerUploadItems(uploadKey, [uploadItem.id]);
+          settledUploadIds.push(uploadItem.id);
+          return null;
+        }
         const daemonPath = typeof result.attachment?.daemonPath === 'string'
           ? result.attachment.daemonPath.trim()
           : '';
@@ -14767,6 +14807,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         } else {
           errorMessage = t('upload.upload_failed');
         }
+        if (isStrictCaptureUpload) {
+          retryable = false;
+          persistAbortController.abort();
+          void deletePendingUpload(clientUploadId);
+          settledUploadIds.push(uploadItem.id);
+        }
         updateComposerUploadItem(uploadKey, uploadItem.id, { status: 'error', retryable, waitingForConnection: false });
         if (!retryable) {
           void releaseSharedFilesForFiles([effectiveFile]);
@@ -14786,6 +14832,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
         return null;
       } finally {
+        options?.signal?.removeEventListener('abort', onExternalAbort);
         abortController.signal.removeEventListener('abort', onUploadAbortForPersist);
         composerUploadAbortControllers.delete(uploadItem.id);
         recoveredPendingUploadIds.delete(clientUploadId);
@@ -14801,14 +14848,33 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadRetryFiles.delete(id);
       composerUploadClientIds.delete(id);
     }
-    return successfulAttachments.length > 0;
+    return options?.requireAll
+      ? successfulAttachments.length === prepared.length
+      : successfulAttachments.length > 0;
   }, [activeSession?.name, activeSessionIncognito, attachmentDraftKey, attachmentPreviewAccountResolved, attachmentPreviewAccountUserId, composerUploadKey, matchedExternalRelayOrigin, serverId, t, ws]);
 
   const uploadAttachmentFiles = useCallback(async (
     files: readonly File[],
-    options?: { preferRelay?: boolean },
+    options?: {
+      preferRelay?: boolean;
+      requireAll?: boolean;
+      signal?: AbortSignal;
+      accountUserId?: string | null;
+      onProgress?: (loaded: number, total: number) => void;
+    },
   ): Promise<boolean> => (
-    startComposerUploads(files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })))
+    startComposerUploads(
+      files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })),
+      [],
+      (options?.requireAll || options?.signal || options?.accountUserId || options?.onProgress)
+        ? {
+            ...(options.requireAll ? { requireAll: true } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.accountUserId ? { accountUserId: options.accountUserId } : {}),
+            ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+          }
+        : undefined,
+    )
   ), [startComposerUploads]);
   const uploadAttachmentFilesRef = useRef(uploadAttachmentFiles);
   uploadAttachmentFilesRef.current = uploadAttachmentFiles;
@@ -15223,51 +15289,52 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const requestOrUploadFilesRef = useRef(requestOrUploadFiles);
   requestOrUploadFilesRef.current = requestOrUploadFiles;
 
-  const consumedSharedUploadIdsRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    if (!pendingSharedUpload || !divRef.current) return;
-    if (consumedSharedUploadIdsRef.current.has(pendingSharedUpload.id)) return;
-    if (!activeSession || activeSession.name !== pendingSharedUpload.sessionName) return;
-    if (!serverId || serverId !== pendingSharedUpload.serverId) return;
-    if (attachmentDraftKey && hydratedAttachmentDraftKey !== attachmentDraftKey) return;
+  const appendSharedTextToComposer = useCallback((sharedText: string) => {
+    if (!divRef.current) return;
+    const currentText = readComposerElementText(divRef.current);
+    const nextText = currentText.trim().length === 0
+      ? sharedText
+      : `${currentText}${currentText.endsWith('\n') || currentText.endsWith(' ') ? '' : '\n'}${sharedText}`;
+    quickPhraseInputSuppressRef.current = true;
+    writeComposerManualText(divRef.current, nextText);
+    setHasText(!!nextText.trim());
+    publishComposerText(nextText);
+    if (draftKey) safeSessionStorageSetItem(draftKey, nextText);
+    divRef.current.dispatchEvent(new Event('input', { bubbles: true }));
+  }, [draftKey, publishComposerText]);
 
-    consumedSharedUploadIdsRef.current.add(pendingSharedUpload.id);
-    onPendingSharedUploadConsumed?.(pendingSharedUpload.id);
+  const appendSharedAttachmentsToComposer = useCallback((records: readonly ComposerAttachmentRecord[]) => {
+    if (records.length === 0) return;
+    setAttachments((prev) => renumberAttachments([
+      ...prev.filter((item) => !records.some((next) => next.path === item.path)),
+      ...records,
+    ]));
+  }, []);
 
-    const sharedText = typeof pendingSharedUpload.text === 'string' ? pendingSharedUpload.text.trim() : '';
-    if (sharedText) {
-      const currentText = readComposerElementText(divRef.current);
-      const nextText = currentText.trim().length === 0
-        ? sharedText
-        : `${currentText}${currentText.endsWith('\n') || currentText.endsWith(' ') ? '' : '\n'}${sharedText}`;
-      quickPhraseInputSuppressRef.current = true;
-      closeQuickSuggestions();
-      writeComposerManualText(divRef.current, nextText);
-      setHasText(!!nextText.trim());
-      publishComposerText(nextText);
-      if (draftKey) safeSessionStorageSetItem(draftKey, nextText);
-      divRef.current.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-
-    if (pendingSharedUpload.files.length > 0) {
-      closeQuickSuggestions();
-      void uploadAttachmentFiles(pendingSharedUpload.files);
-    }
-
-    focusComposerForTyping({ moveCursorToEnd: true });
-  }, [
-    activeSession,
-    attachmentDraftKey,
-    closeQuickSuggestions,
-    draftKey,
-    focusComposerForTyping,
-    hydratedAttachmentDraftKey,
-    onPendingSharedUploadConsumed,
+  usePcCaptureUploadConsumer({
     pendingSharedUpload,
-    publishComposerText,
+    onPendingSharedUploadConsumed,
+    activeSessionName: activeSession?.name ?? null,
     serverId,
+    externalRelayOrigin: matchedExternalRelayOrigin,
+    accountUserId: matchedExternalRelayOrigin ? null : (matchedWs?.getExplicitAccountUserId?.() ?? null),
+    uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
+    composerUploadKey,
+    attachmentDraftKey: attachmentDraftKey ?? null,
+    hydratedAttachmentDraftKey: hydratedAttachmentDraftKey ?? null,
+    inputDisabled,
+    isShellLike,
+    ws: matchedWs,
+    divRef,
     uploadAttachmentFiles,
-  ]);
+    appendTextToComposer: appendSharedTextToComposer,
+    appendAttachmentsToComposer: appendSharedAttachmentsToComposer,
+    focusComposer: () => focusComposerForTyping({ moveCursorToEnd: true }),
+    closeQuickSuggestions,
+    makeCommandId,
+    onSend,
+    onSendFailed,
+  });
 
   const handleFileDragEnter = useCallback((e: DragEvent) => {
     if (inputDisabled || !dataTransferHasFiles(e.dataTransfer)) return;

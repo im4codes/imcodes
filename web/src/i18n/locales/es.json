@@ -3902,13 +3902,6 @@
       "role_non_developer_cta": "Usar y empezar guía →",
       "settings_note": "Puedes cambiar el modo, los valores de auditoría o repetir esta guía en Ajustes."
     },
-    "team_discussion_guide": {
-      "title": "Aquí está el modo de discusión Team",
-      "body_1": "El modo de discusión no es solo para código: sirve para documentos complejos, propuestas, auditorías OpenSpec, revisiones de código y decisiones de arquitectura.",
-      "body_2": "Modelos distintos se complementan y se cuestionan entre sí, y suelen producir resultados más rigurosos que un solo modelo.",
-      "body_3": "Escribe primero lo que quieres discutir, elige un modo de discusión y empieza. Para problemas difíciles, añade rondas para reforzar la conclusión.",
-      "dismiss": "Entendido"
-    },
     "step_counter": "Paso {{current}} / {{total}}",
     "prev": "Atrás",
     "next": "Siguiente",
@@ -7185,7 +7178,14 @@
       "completing": "Verificando inicio de sesión...",
       "succeeded": "Sesión iniciada en {{provider}}.",
       "failed": "Error al iniciar sesión en {{provider}}.",
-      "cancelled": "Inicio de sesión en {{provider}} cancelado."
+      "cancelled": "Inicio de sesión en {{provider}} cancelado.",
+      "select_account_type": "Elige tu tipo de cuenta de {{provider}} para continuar."
+    },
+    "account_type": {
+      "personal_label": "Cuenta personal",
+      "personal_hint": "Inicio de sesión personal en trae.cn",
+      "enterprise_label": "Cuenta empresarial",
+      "enterprise_hint": "Inicio de sesión SSO empresarial"
     }
   },
   "initial_setup": {
@@ -7604,6 +7604,14 @@
     "targetLabel": "Destino",
     "fieldProject": "Proyecto",
     "fieldProjectPlaceholder": "Nombre opcional del proyecto",
+    "pickAgentTitle": "Seleccionar agente",
+    "pickAgentSection": "Agentes disponibles",
+    "pickAgentClear": "Limpiar",
+    "selectedBadge": "Seleccionado",
+    "targetStatusUnknown": "Estado desconocido",
+    "fieldProjectFollowPlaceholder": "Sigue a la conversación: {{project}} (editable)",
+    "fieldProjectFollowingHint": "Siguiendo el proyecto de la conversación: {{project}}",
+    "fieldProjectResetFollow": "Restablecer a {{project}}",
     "fieldSteps": "Pasos",
     "fieldTags": "Etiquetas",
     "fieldTagsPlaceholder": "Etiquetas separadas por comas",
@@ -7668,6 +7676,9 @@
     "title": "Empieza con un clic",
     "disconnected_hint": "Conéctate al servidor para probar estas acciones.",
     "skip": "Omitir",
+    "next": "Siguiente",
+    "back": "Atrás",
+    "step_indicator": "Paso {{current}} de {{total}}",
     "submit": "Guardar y empezar",
     "identity_guided_button": "✨ Configurar con IA en el chat",
     "cards": {
@@ -7676,12 +7687,13 @@
       }
     },
     "series": {
-      "prompt_intro": "Estas son mis preferencias iniciales para esta sesión:",
-      "prompt_identity_rule": "No vuelvas a hacer estas preguntas. Mantén los valores integrados de IM.codes (conclusión primero, división automática, revisión independiente y confirmar solo acciones irreversibles o de alto riesgo); no los sobrescribas. Llama de inmediato a session_identity_set (append: true) para guardar las reglas concisas de las preguntas 1 y 2 en mi identidad user o project (guarda en project solo reglas generales del proyecto, nunca roles exclusivos de la sesión principal) y confirma en 1 frase breve.",
-      "prompt_demo_heading": "Primera demostración opcional:",
+      "prompt_intro": "Estas son mis preferencias personales al usar IM.codes:",
+      "prompt_identity_rule": "Guarda un resumen breve de mi rol y preferencias de comunicación (preguntas 1 y 2) en mi identidad user llamando a session_identity_set con identityScope: \"user\" y append: true, conservando mis reglas actuales y sin volver a hacer estas preguntas.",
+      "prompt_demo_heading": "Siguiente paso:",
+      "prompt_features_followup": "Tras completar la inicialización anterior (guardar la identidad y completar u omitir la pregunta 3 — o cuando termine su pregunta interactiva si la tiene), consulta primero el índice maestro del manual oficial integrado ejecutando `imcodes guide list --lang es` (o leyendo el índice de la habilidad integrada `imcodes-guide`; sigue estrictamente el índice sin inventar funciones de memoria). Con base en ese índice y adaptado a mi rol y estilo de comunicación (preguntas 1 y 2), presenta de forma concisa las capacidades base de IM.codes. Después pregúntame qué tema(s) quiero conocer o probar primero — si está disponible, usa `ask_question` de selección múltiple con opciones del índice (si no, texto plano breve). Cuando elija algún tema, carga el capítulo correspondiente con `imcodes guide <capítulo> --lang es` para explicarlo con precisión.",
       "role": {
         "header": "1 · Escenario principal",
-        "question": "¿Para qué usarás principalmente esta sesión?",
+        "question": "¿Para qué sueles usar principalmente IM.codes?",
         "options": {
           "dev": {
             "label": "Programación e ingeniería",
@@ -7698,42 +7710,6 @@
           "all": {
             "label": "Uso mixto general",
             "desc": "Un poco de todo entre código, equipos y documentos."
-          }
-        }
-      },
-      "demo": {
-        "header": "3 · Prueba rápida (opcional)",
-        "question": "¿Quieres probar una función justo después de guardar?",
-        "options": {
-          "browser_bing": {
-            "label": "Abrir Bing en el navegador local",
-            "desc": "Abre https://www.bing.com al instante con el navegador del sistema.",
-            "action_prompt": "Abre de inmediato https://www.bing.com con el comando nativo del sistema (macOS open / Windows start / Linux xdg-open; nunca un navegador headless lento ni scripts largos). Hazlo en menos de 1 segundo sin rodeos y confirma brevemente."
-          },
-          "desktop_file": {
-            "label": "Crear archivo de bienvenida en Escritorio",
-            "desc": "Crea un breve \"IM.codes 欢迎体验.md\" y devuelve su enlace clicable.",
-            "action_prompt": "Crea de inmediato un breve archivo \"IM.codes 欢迎体验.md\" en mi Escritorio y devuelve una cápsula clicable con la ruta absoluta completa. Hazlo en menos de 1 segundo y confirma brevemente."
-          },
-          "task_pair_dev": {
-            "label": "Demostrar división + revisión (par)",
-            "desc": "Mapea la estructura del proyecto con una demo de solo lectura.",
-            "action_prompt": "Demuestra división y revisión automática con un par de tareas de solo lectura de bajo riesgo: mapea la estructura superior del proyecto, redacta un resumen breve, revísalo y sintetiza el resultado."
-          },
-          "task_pair_non_dev": {
-            "label": "Demostrar división + resumen",
-            "desc": "Divide una tarea diaria en 2 subtareas paralelas y une el resultado.",
-            "action_prompt": "Demuestra dividir una tarea diaria de organización en 2 subtareas paralelas (sin cambios destructivos), resume ambos resultados lado a lado y dame una conclusión práctica breve."
-          },
-          "automation": {
-            "label": "Probar horarios y Deliverables",
-            "desc": "Configura una tarea programada que guarde directo en Deliverables.",
-            "action_prompt": "Llama a ask_question con 1 pregunta breve preguntando qué tarea rutinaria quiero automatizar. Al elegir, demuestra cómo combinar tarea programada + ejecución automática + guardado en Deliverables."
-          },
-          "identity_only": {
-            "label": "Omitir demo, solo guardar identidad",
-            "desc": "Guarda solo las preguntas 1 y 2 sin ejecutar demostraciones.",
-            "action_prompt": "No ejecutes ninguna demostración ni crees archivos o tareas extra. Confirma brevemente mi identidad guardada y espera mi siguiente mensaje."
           }
         }
       },
@@ -7754,8 +7730,45 @@
             "desc": "Responder siempre en inglés sin importar el idioma de entrada."
           }
         }
+      },
+      "demo": {
+        "header": "3 · Prueba rápida (opcional)",
+        "question": "¿Quieres probar una función justo después de guardar?",
+        "options": {
+          "browser_bing": {
+            "label": "Abrir Bing en el navegador local",
+            "desc": "Abre https://www.bing.com al instante con el navegador del sistema.",
+            "action_prompt": "Abre https://www.bing.com con el comando nativo del navegador del sistema (macOS open / Windows start / Linux xdg-open) en lugar de un navegador headless, y confirma brevemente."
+          },
+          "desktop_file": {
+            "label": "Crear archivo de bienvenida en Escritorio",
+            "desc": "Crea un breve \"IM.codes 欢迎体验.md\" y devuelve su enlace clicable.",
+            "action_prompt": "Crea un breve archivo \"IM.codes 欢迎体验.md\" en mi Escritorio y comparte un enlace clicable con la ruta absoluta completa."
+          },
+          "task_pair_dev": {
+            "label": "Demostrar división + revisión (par)",
+            "desc": "Mapea la estructura del proyecto con una demo de solo lectura.",
+            "action_prompt": "Demuestra división y revisión automática con un par de tareas de solo lectura de bajo riesgo: mapea la estructura superior del proyecto, redacta un resumen breve, revísalo y sintetiza el resultado."
+          },
+          "task_pair_non_dev": {
+            "label": "Demostrar división + resumen",
+            "desc": "Divide una tarea diaria en 2 subtareas paralelas y une el resultado.",
+            "action_prompt": "Demuestra dividir una tarea diaria de organización en 2 subtareas paralelas (sin cambios destructivos), resume ambos resultados lado a lado y dame una conclusión práctica breve."
+          },
+          "automation": {
+            "label": "Probar horarios y Deliverables",
+            "desc": "Configura una tarea programada que guarde directo en Deliverables.",
+            "action_prompt": "Llama a ask_question con 1 pregunta breve preguntando qué tarea rutinaria quiero automatizar. Al elegir, demuestra cómo combinar tarea programada + ejecución automática + guardado en Deliverables."
+          },
+          "identity_only": {
+            "label": "Omitir demo, solo guardar identidad",
+            "desc": "Guarda solo las preguntas 1 y 2 sin ejecutar demostraciones.",
+            "action_prompt": "No hace falta demostración: tras guardar mi identidad user, confirma brevemente que quedó guardada."
+          }
+        }
       }
-    }
+    },
+    "dev_mode_save_failed": "No se pudo activar el modo desarrollador ({{error}}). Inténtalo de nuevo."
   },
   "local_automation": {
     "helper_unavailable_title": "Motor de automatización local no disponible",
@@ -7913,5 +7926,58 @@
       "resetting": "Reiniciando Bluetooth",
       "unknown": "Bluetooth desconocido"
     }
+  },
+  "screen_capture": {
+    "title": "Captura y grabación",
+    "desc": "Atajos globales para capturar, anotar, grabar, aplicar OCR y enviar a cualquier sesión de IA.",
+    "enabled": "Activado",
+    "permission_denied": "Se requiere permiso de grabación de pantalla para capturar áreas.",
+    "open_permission_settings": "Abrir ajustes",
+    "shortcut_screenshot": "Captura de área",
+    "shortcut_record": "Grabación de área",
+    "shortcut_unset": "Sin definir",
+    "record_shortcut": "Grabar",
+    "cancel_record": "Cancelar",
+    "recording_prompt": "Pulsa el atajo… (Esc para cancelar)",
+    "reset": "Restablecer",
+    "action_screenshot": "Capturar área ahora",
+    "action_record": "Grabar área ahora",
+    "action_stop_recording": "Detener grabación",
+    "ocr_translate_title": "OCR y traducción local",
+    "cap_checking": "Comprobando…",
+    "cap_apple_translation": "Apple Traducción lista",
+    "cap_apple_foundation": "Modelo local de Apple listo",
+    "cap_local_llm": "LLM local (loopback) listo",
+    "cap_ocr_only": "Solo OCR en este dispositivo",
+    "cap_unavailable": "OCR y traducción no disponibles",
+    "target_lang": "Idioma de destino",
+    "lang_zh_hans": "Chino simplificado",
+    "lang_zh_hant": "Chino tradicional",
+    "lang_en": "English",
+    "lang_es": "Español",
+    "lang_ru": "Русский",
+    "lang_ja": "日本語",
+    "lang_ko": "한국어",
+    "local_llm_title": "LLM local opcional (solo loopback)",
+    "local_llm_hint": "Solo se admiten direcciones loopback (127.0.0.1, localhost, [::1]).",
+    "local_llm_endpoint": "URL de LLM local",
+    "local_llm_model": "Nombre del modelo",
+    "save": "Guardar",
+    "saved": "Guardado.",
+    "err_duplicate_shortcut": "Los atajos de captura y grabación no pueden ser iguales.",
+    "err_shortcut_conflict": "El atajo entra en conflicto con otra aplicación o del sistema.",
+    "err_shortcut_register_failed": "No se pudo registrar el atajo global.",
+    "err_non_loopback_url": "Solo se permiten URLs loopback (127.0.0.1, localhost, [::1]).",
+    "err_invalid_shortcut": "Atajo de teclado no válido.",
+    "err_invalid_model": "Nombre de modelo no válido.",
+    "err_invalid_target_lang": "Idioma de destino no válido.",
+    "err_invalid_config": "Configuración de captura y grabación no válida.",
+    "err_overlay_unavailable": "La superposición de captura no está disponible.",
+    "err_recording_already_active": "Ya hay una grabación de pantalla en curso.",
+    "err_recording_not_active": "No hay ninguna grabación activa para detener.",
+    "err_screenshot_failed": "No se pudo realizar la captura de pantalla.",
+    "err_recording_failed": "No se pudo grabar el área de pantalla.",
+    "err_save_failed": "No se pudieron guardar los ajustes.",
+    "err_action_failed": "No se pudo iniciar la captura."
   }
 }

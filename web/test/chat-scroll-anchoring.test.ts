@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { computeMeasuredScrollCorrection, computeReaderAnchorDelta, pickReaderAnchor, reconcileTopOffset, topOffsetStyle } from '../src/chat-scroll-anchoring.js';
+import {
+  advanceReaderRetentionState,
+  computeBlankTopGapRecovery,
+  computeBoundedReaderRenderLimit,
+  computeHeadTrimHeightDelta,
+  computeMeasuredScrollCorrection,
+  computeReaderAnchorDelta,
+  computeVisualViewportReaderTargetTop,
+  isVirtualSliceCompletelyOffscreen,
+  pickReaderAnchor,
+  READER_WINDOW_EXTRA_LIMIT_CAP,
+  reconcileTopOffset,
+  topOffsetStyle,
+} from '../src/chat-scroll-anchoring.js';
 
 describe('chat scroll anchoring', () => {
   it('pins using the pre-growth bottom state, not the post-growth distance', () => {
@@ -113,5 +126,213 @@ describe('chat scroll anchoring', () => {
     // a positive offset with rows still above the mounted range is a normal spacer
     expect(reconcileTopOffset(200, false, 1_000)).toBeNull();
     expect(reconcileTopOffset(0, true, 1_000)).toBeNull();
+  });
+
+  it('computes evicted prefix height only for real head trims, never for prepend/append/replace/empty', () => {
+    const heights = new Map<string, number>([
+      ['k0', 120],
+      ['k1', 80],
+      ['k2', 200],
+      ['k3', 100],
+    ]);
+    const h = (k: string) => heights.get(k) ?? 72;
+
+    // Head trim removes k0 and k1
+    expect(computeHeadTrimHeightDelta(['k0', 'k1', 'k2', 'k3'], ['k2', 'k3', 'k4'], h)).toBe(200);
+    // Unmeasured key falls back to height getter default (72)
+    expect(computeHeadTrimHeightDelta(['u0', 'k2', 'k3'], ['k2', 'k3'], h)).toBe(72);
+    // Zero-height clamp protection (>= 1px per evicted row)
+    expect(computeHeadTrimHeightDelta(['k0', 'k1'], ['k1'], () => 0)).toBe(1);
+    // Prepend (k0 still in nextKeys) -> 0
+    expect(computeHeadTrimHeightDelta(['k0', 'k1', 'k2'], ['older', 'k0', 'k1', 'k2'], h)).toBe(0);
+    // Reorder (k0 moved after k1) -> 0
+    expect(computeHeadTrimHeightDelta(['k0', 'k1', 'k2'], ['k1', 'k0', 'k2'], h)).toBe(0);
+    // Tail append -> 0
+    expect(computeHeadTrimHeightDelta(['k0', 'k1'], ['k0', 'k1', 'k2'], h)).toBe(0);
+    // Full scope replacement -> 0
+    expect(computeHeadTrimHeightDelta(['k0', 'k1'], ['x0', 'x1'], h)).toBe(0);
+    // Empty inputs -> 0
+    expect(computeHeadTrimHeightDelta([], ['k0'], h)).toBe(0);
+    expect(computeHeadTrimHeightDelta(['k0'], [], h)).toBe(0);
+  });
+
+  it('keeps visualViewport reader target stable under tail streaming growth while matching keyboard open/close math', () => {
+    // Baseline: scrollTop=600, clientHeight=800 -> savedVisibleBottom=1400, scrollHeight=2000
+    // Keyboard opens (clientHeight: 800 -> 500), scrollHeight unchanged -> targetTop=900
+    expect(computeVisualViewportReaderTargetTop({
+      savedVisibleBottom: 1_400,
+      clientHeight: 500,
+      scrollHeight: 2_000,
+    })).toBe(900);
+
+    // Tail streams +600px while keyboard is open -> targetTop stays 900 (0px jump!)
+    expect(computeVisualViewportReaderTargetTop({
+      savedVisibleBottom: 1_400,
+      clientHeight: 500,
+      scrollHeight: 2_600,
+    })).toBe(900);
+
+    // Keyboard closes (clientHeight: 500 -> 800) with +600px streamed -> targetTop restores to 600
+    expect(computeVisualViewportReaderTargetTop({
+      savedVisibleBottom: 1_400,
+      clientHeight: 800,
+      scrollHeight: 2_600,
+    })).toBe(600);
+
+    // Clamps cleanly to [0, maxTop]
+    expect(computeVisualViewportReaderTargetTop({
+      savedVisibleBottom: 300,
+      clientHeight: 500,
+      scrollHeight: 1_000,
+    })).toBe(0);
+    expect(computeVisualViewportReaderTargetTop({
+      savedVisibleBottom: 2_000,
+      clientHeight: 500,
+      scrollHeight: 900,
+    })).toBe(400);
+  });
+
+  it('bounds reading-mode render limit growth when tail items arrive', () => {
+    expect(computeBoundedReaderRenderLimit({
+      currentLimit: 60,
+      viewItemsLength: 63,
+      appendedCount: 3,
+      baseLimit: 60,
+    })).toBe(63);
+
+    // No growth when within current limit or nothing appended
+    expect(computeBoundedReaderRenderLimit({
+      currentLimit: 60,
+      viewItemsLength: 58,
+      appendedCount: 2,
+      baseLimit: 60,
+    })).toBe(60);
+    expect(computeBoundedReaderRenderLimit({
+      currentLimit: 60,
+      viewItemsLength: 65,
+      appendedCount: 0,
+      baseLimit: 60,
+    })).toBe(60);
+
+    // Strictly capped at baseLimit + READER_WINDOW_EXTRA_LIMIT_CAP
+    expect(computeBoundedReaderRenderLimit({
+      currentLimit: 60 + READER_WINDOW_EXTRA_LIMIT_CAP - 2,
+      viewItemsLength: 900,
+      appendedCount: 10,
+      baseLimit: 60,
+    })).toBe(60 + READER_WINDOW_EXTRA_LIMIT_CAP);
+  });
+
+  it('advances synchronous reader auto-retention state with strict cap and resets when following', () => {
+    const s0 = { extra: 0, lastTailKey: 'e59' };
+    const keys = Array.from({ length: 65 }, (_, i) => `e${i}`);
+    const s1 = advanceReaderRetentionState(s0, {
+      active: true,
+      tailKey: 'e64',
+      findIndexByKey: (k) => keys.indexOf(k),
+      length: keys.length,
+    });
+    expect(s1).toEqual({ extra: 5, lastTailKey: 'e64' });
+
+    // Capped at READER_WINDOW_EXTRA_LIMIT_CAP regardless of repeated tail growth
+    const big = Array.from({ length: 400 }, (_, i) => `e${i}`);
+    const s2 = advanceReaderRetentionState({ extra: READER_WINDOW_EXTRA_LIMIT_CAP - 2, lastTailKey: 'e390' }, {
+      active: true,
+      tailKey: 'e399',
+      findIndexByKey: (k) => big.indexOf(k),
+      length: big.length,
+    });
+    expect(s2).toEqual({ extra: READER_WINDOW_EXTRA_LIMIT_CAP, lastTailKey: 'e399' });
+
+    // Returning to follow mode resets extra back to 0 cleanly
+    expect(advanceReaderRetentionState(s2, {
+      active: false,
+      tailKey: 'e399',
+      findIndexByKey: (k) => big.indexOf(k),
+      length: big.length,
+    })).toEqual({ extra: 0, lastTailKey: 'e399' });
+  });
+
+  it('detects completely offscreen virtual slices including fractional scrollTop and full-spacer coverage', () => {
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 0,
+      scrollTop: 0,
+      effectiveTopOffset: 5_000,
+      firstRowTop: 5_000,
+      lastRowBottom: 6_000,
+      hasMountedRows: true,
+    })).toBe(false);
+    // Fractional Retina offset at top with non-zero spacer
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 0.5,
+      effectiveTopOffset: 5_000,
+      firstRowTop: 4_999.5,
+      lastRowBottom: 6_000,
+      hasMountedRows: true,
+    })).toBe(true);
+    // Small non-zero scrollTop where topSpacer covers entire viewport
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 8,
+      effectiveTopOffset: 5_000,
+      firstRowTop: 0,
+      lastRowBottom: 0,
+      hasMountedRows: false,
+    })).toBe(true);
+    // Mounted rows pushed completely below or above viewport
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 500,
+      effectiveTopOffset: 400,
+      firstRowTop: 620,
+      lastRowBottom: 1_200,
+      hasMountedRows: true,
+    })).toBe(true);
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 500,
+      effectiveTopOffset: 400,
+      firstRowTop: -800,
+      lastRowBottom: -10,
+      hasMountedRows: true,
+    })).toBe(true);
+    // Normal visible slice or parked at true top with no spacer
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 500,
+      effectiveTopOffset: 400,
+      firstRowTop: -100,
+      lastRowBottom: 700,
+      hasMountedRows: true,
+    })).toBe(false);
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 0.5,
+      effectiveTopOffset: 0,
+      firstRowTop: -0.5,
+      lastRowBottom: 800,
+      hasMountedRows: true,
+    })).toBe(false);
+    // Small positive reader gap at top (< clientHeight) keeps rows visible on screen -> false
+    expect(isVirtualSliceCompletelyOffscreen({
+      clientHeight: 600,
+      scrollTop: 0,
+      effectiveTopOffset: 15,
+      firstRowTop: 15,
+      lastRowBottom: 800,
+      hasMountedRows: true,
+    })).toBe(false);
+  });
+
+  it('collapses only full-viewport blank top gaps while leaving small reader gaps intact', () => {
+    expect(reconcileTopOffset(15, true, 0)).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 15, atTop: true, scrollTop: 0, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 599, atTop: true, scrollTop: 0, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 600, atTop: true, scrollTop: 0, clientHeight: 600 })).toEqual({ x: 0, scrollTopDelta: 0 });
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 0.5, clientHeight: 600 })).toEqual({ x: 0, scrollTopDelta: 0 });
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 5, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: false, scrollTop: 0, clientHeight: 600 })).toBeNull();
+    expect(computeBlankTopGapRecovery({ x: 900, atTop: true, scrollTop: 0, clientHeight: 0 })).toBeNull();
   });
 });

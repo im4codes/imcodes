@@ -48,6 +48,7 @@ import {
 } from '../../shared/daemon-upgrade.js';
 
 const mocks = vi.hoisted(() => {
+  const upgradeGateTmpDir = `/tmp/imcodes-upgrade-gate-test-${process.pid}`;
   const store = new Map<string, Record<string, any>>();
   const runtimes = new Map<string, { getStatus: () => string; sending: boolean; pendingCount: number }>();
   const spawnCalls: Array<{ command: string; args: readonly string[] }> = [];
@@ -61,6 +62,7 @@ const mocks = vi.hoisted(() => {
   // The other busy gate: P2P runs.
   const p2pRuns: Array<{ id: string; status: string }> = [];
   return {
+    upgradeGateTmpDir,
     p2pRuns,
     store,
     runtimes,
@@ -155,7 +157,7 @@ vi.mock('fs', async (importOriginal) => {
     writeFileSync: vi.fn(captureWriteFileSync),
     // The staged POSIX upgrade copies its installer into the (mocked, never created) script dir.
     copyFileSync: vi.fn(),
-    mkdtempSync: vi.fn(() => '/tmp/imcodes-upgrade-gate-test'),
+    mkdtempSync: vi.fn(() => mocks.upgradeGateTmpDir),
   };
 });
 
@@ -171,7 +173,7 @@ vi.mock('node:fs', async (importOriginal) => {
     }),
     // The staged POSIX upgrade copies its installer into the (mocked, never created) script dir.
     copyFileSync: vi.fn(),
-    mkdtempSync: vi.fn(() => '/tmp/imcodes-upgrade-gate-test'),
+    mkdtempSync: vi.fn(() => mocks.upgradeGateTmpDir),
   };
 });
 
@@ -358,6 +360,22 @@ function getBlockedMessage(serverLink: { send: ReturnType<typeof vi.fn> }) {
     .map((call) => call[0])
     .find((msg) => msg?.type === DAEMON_MSG.UPGRADE_BLOCKED);
 }
+
+function stubLegacyNpmCliEligible() {
+  return vi.spyOn(daemonRuntimeUpgrade, 'resolveLegacyNpmCliFallback').mockReturnValue({
+    eligible: true,
+    pkgDir: '/opt/imcodes/lib/node_modules/imcodes',
+    prefixDir: '/opt/imcodes',
+    nodeBin: process.execPath,
+    cliEntry: '/opt/imcodes/lib/node_modules/imcodes/dist/src/cli.js',
+  });
+}
+
+// Legacy upgrade-gate tests exercise the npm-CLI dispatch path; stub host PATH lookup
+// so dev machines whose `imcodes` symlink points into a git checkout stay hermetic.
+beforeEach(() => {
+  stubLegacyNpmCliEligible();
+});
 
 // ── Tests ────────────────────────────────────────────────────────────────
 
@@ -945,7 +963,7 @@ skipOnWindows('daemon.upgrade — Linux/macOS upgrade.sh contract', () => {
 
   it('reports a final detached npm install failure to the server with bounded diagnostics', async () => {
     const realFs = await vi.importActual<typeof import('node:fs')>('node:fs');
-    const statusDir = '/tmp/imcodes-upgrade-gate-test';
+    const statusDir = mocks.upgradeGateTmpDir;
     const statusPath = `${statusDir}/upgrade-status.json`;
     realFs.mkdirSync(statusDir, { recursive: true });
     try {
@@ -1352,6 +1370,7 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
 
       // 2) Windows legacy upgrade-result.json ('refused' / 'failed') releases fence after launchWindowsUpgrade.
       vi.restoreAllMocks();
+      stubLegacyNpmCliEligible();
       setDaemonRemoteDesktop(rd);
       const winDir = join(realDir, 'win');
       realFs.mkdirSync(winDir, { recursive: true });
@@ -1467,5 +1486,105 @@ describe('daemon.upgrade: a freshly started or crash-recovered daemon takes no a
       setDaemonRemoteDesktop(null);
       realFs.rmSync(realDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('daemon.upgrade legacy_cli routing & migration guards (entry point)', () => {
+  beforeEach(() => {
+    mocks.store.clear();
+    mocks.runtimes.clear();
+    mocks.spawnCalls.length = 0;
+    mocks.spawnedChildren.length = 0;
+    mocks.upgradeBlockedReport.mockClear();
+    mocks.setCompressionState({ active: false, activeCount: 0, queued: 0, idle: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('migrates legacy_cli + legacy_npm_cli_missing via upgradeBundledDaemonRuntime(allowLegacyMigrationToUserRuntime: true) and degrades cleanly on not_published', async () => {
+    vi.spyOn(daemonRuntimeUpgrade, 'inspectDaemonRuntimeMode').mockReturnValue({
+      mode: 'legacy_cli',
+      reason: 'not_running_inside_daemon_runtime',
+    });
+    vi.spyOn(daemonRuntimeUpgrade, 'resolveLegacyNpmCliFallback').mockReturnValue({
+      eligible: false,
+      reason: 'legacy_npm_cli_missing',
+      message: 'No installed legacy npm global imcodes package found',
+    });
+    const upgradeSpy = vi.spyOn(daemonRuntimeUpgrade, 'upgradeBundledDaemonRuntime').mockResolvedValueOnce({
+      status: 'fallback_legacy_cli',
+      reason: 'daemon_runtime_not_published',
+    });
+
+    const serverLink = { send: vi.fn() };
+    handleWebCommand({ type: 'daemon.upgrade', targetVersion: '99.99.99-test' }, serverLink as any);
+    await waitForCondition(() => Boolean(getBlockedMessage(serverLink)));
+
+    expect(upgradeSpy).toHaveBeenCalledTimes(1);
+    expect(upgradeSpy.mock.calls[0]?.[0]).toMatchObject({
+      allowLegacyMigrationToUserRuntime: true,
+      allowLegacyCliFallback: true,
+      detachedHandoff: true,
+    });
+    expect(getBlockedMessage(serverLink)).toMatchObject({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason: 'legacy_npm_cli_missing',
+    });
+    expect(mocks.spawnCalls).toHaveLength(0);
+  });
+
+  it('keeps eligible global npm install on the legacy npm CLI path without invoking migration', async () => {
+    vi.spyOn(daemonRuntimeUpgrade, 'inspectDaemonRuntimeMode').mockReturnValue({
+      mode: 'legacy_cli',
+      reason: 'not_running_inside_daemon_runtime',
+    });
+    const fallbackSpy = vi.spyOn(daemonRuntimeUpgrade, 'resolveLegacyNpmCliFallback').mockReturnValue({
+      eligible: true,
+      pkgDir: '/custom-prefix/lib/node_modules/imcodes',
+      prefixDir: '/custom-prefix',
+      nodeBin: '/isolated/node',
+      cliEntry: '/custom-prefix/lib/node_modules/imcodes/dist/src/cli.js',
+    });
+    const upgradeSpy = vi.spyOn(daemonRuntimeUpgrade, 'upgradeBundledDaemonRuntime');
+
+    const serverLink = { send: vi.fn() };
+    handleWebCommand({ type: 'daemon.upgrade', targetVersion: '99.99.99-test' }, serverLink as any);
+    await waitForCondition(() => mocks.spawnCalls.length > 0, 5000);
+
+    expect(fallbackSpy).toHaveBeenCalledWith(expect.objectContaining({
+      entryScriptPath: process.argv[1],
+    }));
+    expect(upgradeSpy).not.toHaveBeenCalled();
+    expect(getBlockedMessage(serverLink)).toBeUndefined();
+  });
+
+  it.each([
+    { reason: 'legacy_npm_cli_read_only' as const, message: 'read-only prefix' },
+    { reason: 'legacy_npm_cli_is_git_checkout' as const, message: 'git checkout' },
+  ])('blocks $reason without migrating or spawning npm upgrade', async ({ reason, message }) => {
+    vi.spyOn(daemonRuntimeUpgrade, 'inspectDaemonRuntimeMode').mockReturnValue({
+      mode: 'legacy_cli',
+      reason: 'not_running_inside_daemon_runtime',
+    });
+    vi.spyOn(daemonRuntimeUpgrade, 'resolveLegacyNpmCliFallback').mockReturnValue({
+      eligible: false,
+      reason,
+      message,
+      ...(reason === 'legacy_npm_cli_read_only' ? { prefixDir: '/ro/prefix' } : {}),
+    });
+    const upgradeSpy = vi.spyOn(daemonRuntimeUpgrade, 'upgradeBundledDaemonRuntime');
+
+    const serverLink = { send: vi.fn() };
+    handleWebCommand({ type: 'daemon.upgrade', targetVersion: '99.99.99-test' }, serverLink as any);
+    await waitForCondition(() => Boolean(getBlockedMessage(serverLink)));
+
+    expect(upgradeSpy).not.toHaveBeenCalled();
+    expect(mocks.spawnCalls).toHaveLength(0);
+    expect(getBlockedMessage(serverLink)).toMatchObject({
+      type: DAEMON_MSG.UPGRADE_BLOCKED,
+      reason,
+    });
   });
 });

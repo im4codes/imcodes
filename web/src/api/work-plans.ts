@@ -20,6 +20,7 @@ export interface WorkPlanSessionOption {
   sessionLabel?: string | null;
   projectName?: string | null;
   projectDir?: string | null;
+  online?: boolean | null;
 }
 
 export interface MarkWorkPlanExecutedResult {

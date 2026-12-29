@@ -1585,6 +1585,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
         buildMacosSpeechHelperFn: () => macSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: () => builtFull,
         stagePcAppResourcesFn: (args: Record<string, unknown>) => {
           passedStageArgs.push(args);
@@ -1797,6 +1798,10 @@ exit 0
       buildOrder.push('injectLocalAutomation');
       return '';
     });
+    const injectScreenCapSpy = vi.fn(() => {
+      buildOrder.push('injectScreenCapture');
+      return '';
+    });
 
     await runBuildPcApp(
       {
@@ -1830,10 +1835,12 @@ exit 0
         writeBuildConfigFn: writeConfigSpy,
         injectPreloadGlobalVoiceChannelsFn: injectPreloadSpy,
         injectPreloadLocalAutomationChannelsFn: injectLocalAutoSpy,
+        injectPreloadScreenCaptureChannelsFn: injectScreenCapSpy,
         ensureBuiltNodeExeFn: () => macExe,
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => tmuxDir,
         buildMacosSpeechHelperFn: () => macSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: () => null,
         electronBuilderBuildFn: async ({ config }: { config: { mac: { extraResources: Array<{ from: string }> } } }) => {
           const fromDir = config.mac.extraResources[0]!.from;
@@ -1868,7 +1875,12 @@ exit 0
       preloadJsPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/preload\.cjs$/),
       jsonPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/shared-local-automation\.json$/),
     });
-    expect(buildOrder).toEqual(['writeBuildConfig', 'tsc', 'injectPreload', 'injectLocalAutomation']);
+    expect(injectScreenCapSpy).toHaveBeenCalledTimes(1);
+    expect(injectScreenCapSpy).toHaveBeenCalledWith({
+      preloadJsPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/preload\.cjs$/),
+      jsonPath: expect.stringMatching(/apps\/pc-app\/dist\/src\/shared-pc-screen-capture\.json$/),
+    });
+    expect(buildOrder).toEqual(['writeBuildConfig', 'tsc', 'injectPreload', 'injectLocalAutomation', 'injectScreenCapture']);
 
     // Optional local automation and vision OCR binaries are only included when explicitly enabled/staged.
     const cfgWithoutOpt = createPcAppElectronBuilderConfig({
@@ -2131,6 +2143,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => resDir,
         buildMacosSpeechHelperFn: () => bundledSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: (args: { arch: string; requireMlx: boolean }) => {
           buildMlxCalls.push(args);
           return builtGood;
@@ -2200,6 +2213,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => resDir,
         buildMacosSpeechHelperFn: () => bundledSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: (args: { arch: string; requireMlx: boolean }) => {
           expect(args).toEqual({ arch: 'x64', requireMlx: false });
           return null;
@@ -3970,6 +3984,7 @@ exit 0
         ensureBuiltDaemonRuntimeFn: () => null,
         ensureBuiltBundledTmuxFn: async () => darTmux,
         buildMacosSpeechHelperFn: () => darSpeech,
+        buildMacosVisionOcrHelperFn: () => undefined,
         buildMacosSpeechMlxHelperFn: () => null,
         electronBuilderBuildFn: async () => [join(darOut, 'IM.codes-0.1.50-universal.zip')],
         verifyPackagedMacosAppFn: () => ({ ok: true }),
@@ -5601,6 +5616,7 @@ exit 0
           ensureBuiltDaemonRuntimeFn: () => null,
           ensureBuiltBundledTmuxFn: async () => darTmux,
           buildMacosSpeechHelperFn: () => darSpeech,
+          buildMacosVisionOcrHelperFn: () => undefined,
           buildMacosSpeechMlxHelperFn: () => null,
           electronBuilderBuildFn: async () => {
             const firstPathEntry = (process.env.PATH ?? '').split(':')[0] ?? '';

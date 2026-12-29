@@ -98,31 +98,89 @@ function decodeJwtPayload(token: string | undefined): Record<string, unknown> | 
   }
 }
 
-async function readCodexPlanTypeFromAuthFile(codexHome: string = join(homedir(), '.codex')): Promise<string | undefined> {
+interface CodexAuthFileState {
+  planType?: string;
+  hasAuthCredentials: boolean;
+}
+
+interface CodexAccountReadResult {
+  account?: Record<string, unknown> | null;
+  requiresOpenaiAuth?: boolean;
+}
+
+function hasNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function hasRealCodexRateLimits(snapshot: RateLimitSnapshot | null | undefined): boolean {
+  if (!snapshot || typeof snapshot !== 'object') return false;
+  if (hasNonEmptyString(snapshot.planType)) return true;
+  if (snapshot.primary != null || snapshot.secondary != null) return true;
+  if (isMeaningfulCodexCreditsPayload(snapshot.credits)) return true;
+  return false;
+}
+
+async function readCodexAuthFileState(codexHome: string = join(homedir(), '.codex')): Promise<CodexAuthFileState> {
   try {
     const raw = await readFile(join(codexHome, 'auth.json'), 'utf8');
     const parsed = JSON.parse(raw) as {
-      tokens?: { access_token?: string; id_token?: string };
-      access_token?: string;
-      id_token?: string;
+      tokens?: { access_token?: unknown; id_token?: unknown };
+      access_token?: unknown;
+      id_token?: unknown;
+      OPENAI_API_KEY?: unknown;
+      CODEX_API_KEY?: unknown;
     };
-    const candidates = [
+    const tokenCandidates = [
       parsed.tokens?.access_token,
       parsed.tokens?.id_token,
       parsed.access_token,
       parsed.id_token,
     ];
-    for (const token of candidates) {
+    const hasAuthCredentials = tokenCandidates.some(hasNonEmptyString)
+      || hasNonEmptyString(parsed.OPENAI_API_KEY)
+      || hasNonEmptyString(parsed.CODEX_API_KEY);
+    let planType: string | undefined;
+    for (const token of tokenCandidates) {
+      if (!hasNonEmptyString(token)) continue;
       const payload = decodeJwtPayload(token);
       const auth = payload?.['https://api.openai.com/auth'];
       if (!auth || typeof auth !== 'object') continue;
-      const planType = (auth as { chatgpt_plan_type?: unknown }).chatgpt_plan_type;
-      if (typeof planType === 'string' && planType.trim()) return planType.trim();
+      const rawPlan = (auth as { chatgpt_plan_type?: unknown }).chatgpt_plan_type;
+      if (typeof rawPlan === 'string' && rawPlan.trim()) {
+        planType = rawPlan.trim();
+        break;
+      }
     }
+    return { ...(planType ? { planType } : {}), hasAuthCredentials };
   } catch {
-    return undefined;
+    return { hasAuthCredentials: false };
   }
-  return undefined;
+}
+
+export function detectCodexAuthenticated(params: {
+  authFile: CodexAuthFileState;
+  env?: NodeJS.ProcessEnv;
+  rateLimits?: RateLimitSnapshot | null;
+  accountProbe?: CodexAccountReadResult | null;
+}): boolean {
+  const env = params.env ?? process.env;
+  const { authFile, rateLimits, accountProbe } = params;
+  const hasEnvApiKey = hasNonEmptyString(env.OPENAI_API_KEY) || hasNonEmptyString(env.CODEX_API_KEY);
+
+  // Valid local credentials or live account-scoped rate limits must never be
+  // overridden by a stale singleton whose auth refresh is deferred.
+  if (authFile.hasAuthCredentials) return true;
+  if (hasEnvApiKey) return true;
+  if (hasNonEmptyString(authFile.planType)) return true;
+  if (hasRealCodexRateLimits(rateLimits)) return true;
+  if (accountProbe && typeof accountProbe === 'object') {
+    if (accountProbe.account != null) return true;
+    if (accountProbe.requiresOpenaiAuth === false) return true;
+    if (accountProbe.account == null && accountProbe.requiresOpenaiAuth === true) {
+      return false;
+    }
+  }
+  return false;
 }
 
 function buildQuotaDisplay(snapshot: RateLimitSnapshot | null | undefined): Pick<CodexRuntimeConfig, 'quotaLabel' | 'quotaMeta'> {
@@ -273,6 +331,17 @@ async function readCodexRateLimitsViaAppServer(): Promise<RateLimitSnapshot | un
     'account/rateLimits/read',
     undefined,
     (msg) => (msg.result?.rateLimits as RateLimitSnapshot | undefined),
+  );
+}
+
+async function readCodexAccountViaAppServer(): Promise<CodexAccountReadResult | undefined> {
+  return callCodexAppServerMethod(
+    'account/read',
+    { refreshToken: false },
+    (msg) => {
+      if (!msg.result || typeof msg.result !== 'object') return undefined;
+      return msg.result as CodexAccountReadResult;
+    },
   );
 }
 
@@ -571,6 +640,19 @@ async function readCodexRateLimitsViaSingleton(): Promise<RateLimitSnapshot | un
   }
 }
 
+async function readCodexAccountViaSingleton(): Promise<CodexAccountReadResult | undefined> {
+  try {
+    const { getProvider } = await import('./provider-registry.js');
+    const provider = getProvider('codex-sdk');
+    if (!provider) return undefined;
+    const asCodex = provider as unknown as { readAccount?: () => Promise<CodexAccountReadResult | undefined> };
+    if (typeof asCodex.readAccount !== 'function') return undefined;
+    return await asCodex.readAccount();
+  } catch {
+    return undefined;
+  }
+}
+
 async function readCodexModelsViaSingleton(): Promise<CodexModelInfo[] | undefined> {
   try {
     const { getProvider } = await import('./provider-registry.js');
@@ -597,7 +679,8 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
     return cache.value;
   }
 
-  const authPlanType = await readCodexPlanTypeFromAuthFile(useFileCatalogOnCold ? codexHome : undefined).catch(() => undefined);
+  const authFile = await readCodexAuthFileState(codexHome).catch(() => ({ hasAuthCredentials: false } as CodexAuthFileState));
+  const authPlanType = authFile.planType;
   if (!probe) {
     // Never store this cold-start fallback in `cache`: live readers (the model
     // picker via provider.listModels) trust `cache` within its TTL, and the
@@ -653,6 +736,20 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
     }]).catch(() => {});
   }
   const hasLiveCatalog = Boolean(discoveredModels && discoveredModels.length > 0);
+  const hasLocalAuthEvidence = authFile.hasAuthCredentials
+    || hasNonEmptyString(process.env.OPENAI_API_KEY)
+    || hasNonEmptyString(process.env.CODEX_API_KEY)
+    || hasNonEmptyString(authFile.planType)
+    || hasRealCodexRateLimits(rateLimits);
+  const accountProbe = !hasLocalAuthEvidence
+    ? ((await readCodexAccountViaSingleton()) ?? await readCodexAccountViaAppServer().catch(() => undefined))
+    : undefined;
+  const isAuthenticated = detectCodexAuthenticated({
+    authFile,
+    env: process.env,
+    rateLimits,
+    accountProbe,
+  });
   const models = hasLiveCatalog ? discoveredModels! : fallbackCodexModels();
   const defaultModel = models.find((model) => model.isDefault)?.id ?? models[0]?.id;
   const value: CodexRuntimeConfig = {
@@ -663,7 +760,7 @@ export async function getCodexRuntimeConfig(options: CodexRuntimeConfigOptions =
     models,
     ...(defaultModel ? { defaultModel } : {}),
     modelCatalogSource: hasLiveCatalog ? 'live' : 'static-fallback',
-    ...(hasLiveCatalog ? { isAuthenticated: true } : {}),
+    isAuthenticated,
     ...(modelProbeError ? { probeError: modelProbeError } : {}),
   };
   cache = { expiresAt: now + CACHE_TTL_MS, value, hasLiveCatalog, codexHome };

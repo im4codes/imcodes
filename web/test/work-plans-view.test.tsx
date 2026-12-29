@@ -516,10 +516,9 @@ describe('WorkPlans closed-loop UI', () => {
     fireEvent.click(await screen.findByTestId('work-plan-card-wp_bind'));
     fireEvent.click(await screen.findByTestId('work-plan-drawer-edit'));
 
-    // Bind unbound plan to srv-2 / deck_beta_brain.
-    fireEvent.change(screen.getByTestId('work-plan-editor-target'), {
-      target: { value: encodeWorkPlanTarget('srv-2', 'deck_beta_brain') },
-    });
+    // Bind unbound plan to srv-2 / deck_beta_brain via shared AgentSessionPicker.
+    fireEvent.click(screen.getByTestId('work-plan-editor-target'));
+    fireEvent.click(await screen.findByTestId('work-plan-editor-picker-option-srv-2-deck_beta_brain'));
     fireEvent.click(screen.getByTestId('work-plan-editor-save'));
 
     await waitFor(() => {
@@ -542,10 +541,10 @@ describe('WorkPlans closed-loop UI', () => {
       expect(requests.some((r) => r.url.includes('/api/server/srv-2/session/send'))).toBe(true);
     });
 
-    // Re-open edit and explicitly unbind target.
+    // Re-open edit and explicitly unbind target via picker clear button.
     fireEvent.click(await screen.findByTestId('work-plan-card-wp_bind'));
     fireEvent.click(await screen.findByTestId('work-plan-drawer-edit'));
-    fireEvent.change(screen.getByTestId('work-plan-editor-target'), { target: { value: '' } });
+    fireEvent.click(screen.getByTestId('work-plan-editor-target-clear'));
     fireEvent.click(screen.getByTestId('work-plan-editor-save'));
 
     await waitFor(() => {
@@ -1112,9 +1111,9 @@ describe('WorkPlans closed-loop UI', () => {
     });
 
     fireEvent.click(screen.getByTestId('work-plan-drawer-edit'));
-    fireEvent.change(screen.getByTestId('work-plan-editor-target'), {
-      target: { value: encodeWorkPlanTarget('srv-2', 'deck_new_brain') },
-    });
+    fireEvent.click(screen.getByTestId('work-plan-editor-target'));
+    fireEvent.click(await screen.findByTestId('work-plan-editor-picker-tab-remoteServers'));
+    fireEvent.click(await screen.findByTestId('work-plan-editor-picker-option-srv-2-deck_new_brain'));
     fireEvent.click(screen.getByTestId('work-plan-editor-save'));
     await waitFor(() => {
       expect(screen.getByTestId('work-plan-editor-modal').getAttribute('aria-hidden')).toBe('true');
@@ -1195,9 +1194,8 @@ describe('WorkPlans closed-loop UI', () => {
 
     // 1. Ad-hoc dispatch fails -> drawer retry button MUST stay visible with target label & resend to srv-adhoc.
     fireEvent.click(await screen.findByTestId('work-plan-card-wp_adhoc'));
-    fireEvent.change(await screen.findByTestId('work-plan-drawer-target-select'), {
-      target: { value: encodeWorkPlanTarget('srv-adhoc', 'deck_adhoc') },
-    });
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-target-select'));
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-picker-option-srv-adhoc-deck_adhoc'));
     failCount = 1;
     fireEvent.click(screen.getByTestId('work-plan-drawer-execute'));
     await waitFor(() => {
@@ -1242,17 +1240,15 @@ describe('WorkPlans closed-loop UI', () => {
     // 3. Ad-hoc failure followed by binding the plan persistently (null -> srv-bound) MUST invalidate the retry.
     failCount = 1;
     fireEvent.click(await screen.findByTestId('work-plan-card-wp_adhoc'));
-    fireEvent.change(await screen.findByTestId('work-plan-drawer-target-select'), {
-      target: { value: encodeWorkPlanTarget('srv-adhoc', 'deck_adhoc') },
-    });
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-target-select'));
+    fireEvent.click(await screen.findByTestId('work-plan-drawer-picker-option-srv-adhoc-deck_adhoc'));
     fireEvent.click(screen.getByTestId('work-plan-drawer-execute'));
     await waitFor(() => {
       expect(screen.getByTestId('work-plan-drawer-retry-send')).toBeTruthy();
     });
     fireEvent.click(screen.getByTestId('work-plan-drawer-edit'));
-    fireEvent.change(screen.getByTestId('work-plan-editor-target'), {
-      target: { value: encodeWorkPlanTarget('srv-bound', 'deck_bound') },
-    });
+    fireEvent.click(screen.getByTestId('work-plan-editor-target'));
+    fireEvent.click(await screen.findByTestId('work-plan-editor-picker-option-srv-bound-deck_bound'));
     fireEvent.click(screen.getByTestId('work-plan-editor-save'));
     await waitFor(() => {
       expect(screen.getByTestId('work-plan-editor-modal').getAttribute('aria-hidden')).toBe('true');

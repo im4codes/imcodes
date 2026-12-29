@@ -559,6 +559,133 @@
   flex-wrap: wrap;
 }
 
+/* Shared AgentSessionPicker modal & trigger (layered cleanly above Work Plan modals) */
+.quick-collab-modal-backdrop.agent-session-picker-backdrop {
+  z-index: 10040;
+}
+
+.agent-session-picker-trigger-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.agent-session-picker-trigger {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  background: rgba(2, 6, 23, 0.65);
+  color: #94a3b8;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.agent-session-picker-trigger.has-value {
+  color: #f1f5f9;
+}
+
+.agent-session-picker-trigger:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(15, 23, 42, 0.85);
+}
+
+.agent-session-picker-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.agent-session-picker-trigger-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-session-picker-trigger-caret {
+  flex-shrink: 0;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.agent-session-picker-clear {
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.65);
+  color: #cbd5e1;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.agent-session-picker-clear:hover:not(:disabled) {
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fca5a5;
+}
+
+.agent-session-picker-row {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.agent-session-picker-row:hover {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(30, 41, 59, 0.78);
+}
+
+.agent-session-picker-row.is-selected {
+  border-color: rgba(14, 165, 233, 0.72);
+  background: rgba(14, 116, 144, 0.26);
+}
+
+.work-plan-project-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #94a3b8;
+  min-height: 16px;
+}
+
+.work-plan-project-reset-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #38bdf8;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.work-plan-project-reset-btn:hover {
+  color: #7dd3fc;
+}
+
+.quick-collab-dot.is-unknown {
+  background: transparent;
+  border: 1.5px solid #94a3b8;
+  box-sizing: border-box;
+}
+
 @media (max-width: 640px) {
   .work-plan-kpi-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));

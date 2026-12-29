@@ -13,6 +13,9 @@ import { writePcAppSharedApiKeyBindJson } from '../src/shared-api-key-bind.ts';
 import { writePcAppSharedUpdaterJson } from '../src/shared-pc-app-updater.ts';
 import { writePcAppSharedGlobalVoiceJson } from '../src/shared-pc-voice-global.ts';
 import { writePcAppSharedLocalAutomationJson } from '../src/shared-local-automation.ts';
+import { writePcAppSharedScreenCaptureJson } from '../src/shared-pc-screen-capture.ts';
+import { writePcAppSharedImcodesVersionCjs } from '../src/shared-imcodes-version.ts';
+import { writePcAppSharedMacosDaemonLaunchCjs } from '../src/shared-macos-daemon-launch.ts';
 
 const GLOBAL_VOICE_PRELOAD_PLACEHOLDERS = Object.freeze({
   setEnginePreference: '__IMCODES_SHARED_GLOBAL_VOICE_SET_ENGINE_PREFERENCE__',
@@ -34,6 +37,47 @@ const LOCAL_AUTOMATION_PRELOAD_PLACEHOLDERS = Object.freeze({
   changed: '__IMCODES_SHARED_LOCAL_AUTOMATION_CHANGED__',
   notifySession: '__IMCODES_SHARED_LOCAL_AUTOMATION_NOTIFY_SESSION__',
 });
+
+const SCREEN_CAPTURE_PRELOAD_PLACEHOLDERS = Object.freeze({
+  getState: '__IMCODES_SHARED_SCREEN_CAPTURE_GET_STATE__',
+  updateConfig: '__IMCODES_SHARED_SCREEN_CAPTURE_UPDATE_CONFIG__',
+  startScreenshot: '__IMCODES_SHARED_SCREEN_CAPTURE_START_SCREENSHOT__',
+  startRecording: '__IMCODES_SHARED_SCREEN_CAPTURE_START_RECORDING__',
+  stopRecording: '__IMCODES_SHARED_SCREEN_CAPTURE_STOP_RECORDING__',
+  checkPermission: '__IMCODES_SHARED_SCREEN_CAPTURE_CHECK_PERMISSION__',
+  openPermissionSettings: '__IMCODES_SHARED_SCREEN_CAPTURE_OPEN_PERMISSION_SETTINGS__',
+  syncTargetSessions: '__IMCODES_SHARED_SCREEN_CAPTURE_SYNC_TARGET_SESSIONS__',
+  getCapabilities: '__IMCODES_SHARED_SCREEN_CAPTURE_GET_CAPABILITIES__',
+  deliverCapture: '__IMCODES_SHARED_SCREEN_CAPTURE_DELIVER_CAPTURE__',
+  readDeliveryFile: '__IMCODES_SHARED_SCREEN_CAPTURE_READ_DELIVERY_FILE__',
+  deliveryProgress: '__IMCODES_SHARED_SCREEN_CAPTURE_DELIVERY_PROGRESS__',
+  ackDelivery: '__IMCODES_SHARED_SCREEN_CAPTURE_ACK_DELIVERY__',
+  changed: '__IMCODES_SHARED_SCREEN_CAPTURE_CHANGED__',
+});
+
+export function injectPreloadScreenCaptureChannels({
+  preloadJsPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'preload.cjs'),
+  jsonPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'shared-pc-screen-capture.json'),
+} = {}) {
+  const payload = JSON.parse(readFileSync(jsonPath, 'utf8'));
+  const channels = payload?.PC_APP_SCREEN_CAPTURE_CHANNELS;
+  if (!channels || typeof channels !== 'object') {
+    throw new Error(`Missing PC_APP_SCREEN_CAPTURE_CHANNELS in ${jsonPath}`);
+  }
+  let content = readFileSync(preloadJsPath, 'utf8');
+  for (const [key, placeholder] of Object.entries(SCREEN_CAPTURE_PRELOAD_PLACEHOLDERS)) {
+    const channel = channels[key];
+    if (typeof channel !== 'string' || !channel.trim()) {
+      throw new Error(`Missing PC_APP_SCREEN_CAPTURE_CHANNELS.${key} in ${jsonPath}`);
+    }
+    if (!content.includes(placeholder)) {
+      throw new Error(`Missing placeholder ${placeholder} in ${preloadJsPath}`);
+    }
+    content = content.replaceAll(placeholder, channel);
+  }
+  writeFileSync(preloadJsPath, content, 'utf8');
+  return content;
+}
 
 export function injectPreloadLocalAutomationChannels({
   preloadJsPath = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'preload.cjs'),
@@ -424,6 +468,15 @@ export function writePcAppBuildConfig({
   writePcAppSharedLocalAutomationJson({
     outFile: join(dirname(outFile), 'src', 'shared-local-automation.json'),
   });
+  writePcAppSharedScreenCaptureJson({
+    outFile: join(dirname(outFile), 'src', 'shared-pc-screen-capture.json'),
+  });
+  writePcAppSharedImcodesVersionCjs({
+    outFile: join(dirname(outFile), 'src', 'shared-imcodes-version.cjs'),
+  });
+  writePcAppSharedMacosDaemonLaunchCjs({
+    outFile: join(dirname(outFile), 'src', 'shared-macos-daemon-launch.cjs'),
+  });
   return payload;
 }
 
@@ -431,6 +484,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   if (process.argv.includes('--inject-preload')) {
     injectPreloadGlobalVoiceChannels();
     injectPreloadLocalAutomationChannels();
+    injectPreloadScreenCaptureChannels();
+    const rendererSrc = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), '..', 'src', 'capture-overlay-renderer.js');
+    const rendererDest = join(dirname(DEFAULT_PC_APP_BUILD_CONFIG_PATH), 'src', 'capture-overlay-renderer.js');
+    mkdirSync(dirname(rendererDest), { recursive: true });
+    writeFileSync(rendererDest, readFileSync(rendererSrc, 'utf8'), 'utf8');
   } else {
     writePcAppBuildConfig();
   }

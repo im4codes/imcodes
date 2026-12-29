@@ -150,6 +150,25 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('!macro customInstall');
     expect(nsh).toContain('!ifdef BUILD_UNINSTALLER');
     expect(nsh).toContain('!macro customUnInstall');
+    // Expandable "Show details" button override inside the single non-uninstaller customHeader.
+    expect(nsh.match(/!macro customHeader\b/g)).toHaveLength(1);
+    const headerStart = nsh.indexOf('!macro customHeader');
+    const headerElse = nsh.indexOf('!else', headerStart);
+    const headerEnd = nsh.indexOf('!macroend', headerStart);
+    const headerInstallBranch = nsh.slice(headerStart, headerElse);
+    const headerUninstBranch = nsh.slice(headerElse, headerEnd);
+    expect(headerInstallBranch).toContain('ShowInstDetails hide');
+    expect(headerUninstBranch).not.toContain('ShowInstDetails');
+    const customInstallStart = nsh.indexOf('!macro customInstall');
+    const customInstallEnd = nsh.indexOf('!macroend', customInstallStart);
+    const customInstallBody = nsh.slice(customInstallStart, customInstallEnd);
+    expect(customInstallBody).toContain('${IfNot} ${Silent}');
+    expect(customInstallBody).toContain('SetDetailsPrint listonly');
+    expect(customInstallBody).toContain('DetailPrint "Configuring Desktop and Start Menu shortcuts..."');
+    expect(customInstallBody).toContain('DetailPrint "Shortcuts configured (Start Menu=$R4, Desktop=$R5)."');
+    expect(customInstallBody).toContain('DetailPrint "Checking controlled-node installation..."');
+    expect(customInstallBody).toContain('DetailPrint "Installing or verifying controlled-node service..."');
+    expect(customInstallBody).toContain('DetailPrint "Installation steps completed."');
     expect(nsh).toContain('${IfNot} ${isKeepShortcuts}');
     expect(nsh).toContain('GetUserDefaultUILanguage');
     expect(nsh).toContain('IntOp $2 $1 & 0x3FF');
@@ -189,6 +208,27 @@ describe('PC App electron-builder schema validation', () => {
     expect(nsh).toContain('-TimeoutMs 30000');
     expect(nsh).toContain('$2 == "124"');
     expect(nsh).toContain('ClearErrors');
+    expect(nsh).toContain('!macro customCheckAppRunning');
+    expect(nsh).not.toContain('!insertmacro _CHECK_APP_RUNNING');
+    expect(nsh).not.toContain("StartsWith('$INSTDIR'");
+    expect(nsh).toContain('IMCODES_NSIS_APP_EXE');
+    expect(nsh).toContain('IMCODES_NSIS_INSTDIR');
+    expect(nsh).toContain('IMCODES_NSIS_PROFILE');
+    expect(nsh).toContain('IMCODES_NSIS_LOCK_TOKEN');
+    expect(nsh).toContain('daemon-runtime-upgrade.lock.d');
+    expect(nsh).toContain('[IO.FileMode]::CreateNew');
+    expect(nsh).toContain('LOCK_BUSY=1');
+    expect(nsh).toContain('RESTART_ELIGIBLE=1');
+    expect(nsh).toContain('Function .onInstFailed');
+    expect(nsh).toContain('Function .onGUIEnd');
+    expect(nsh).toContain('Call pcAppReleaseOwnedUpgradeLock');
+    expect(nsh).toContain('SetErrorLevel 2');
+    expect(nsh).toContain('pc-app-uninst-close-exact.ps1');
+    expect(nsh).toContain('StartsWith($$rtPrefix');
+    expect(nsh).toContain('Equals($$seaExe');
+    expect(nsh).toContain('nsExec::ExecToStack /TIMEOUT=10000');
+    expect(nsh).toContain('nsExec::ExecToLog /TIMEOUT=5000');
+    expect(nsh).toContain('schtasks.exe');
     expect(nsh).not.toContain('aiDesk.to');
 
     const enStrings = readFileSync(resolve(PC_APP_MAC_LPROJ_DIR, 'en.lproj', 'InfoPlist.strings'), 'utf8');
@@ -224,11 +264,13 @@ describe('PC App electron-builder schema validation', () => {
       const stubIncludePath = join(workDir, 'installer-stub.nsh');
       writeFileSync(stubIncludePath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(stubbedNsh, 'utf8')]));
 
+      const nsisIncludeDir = join(pcAppDir, 'node_modules', 'app-builder-lib', 'templates', 'nsis', 'include');
       const harness = (mode: 'install' | 'install-menu' | 'uninstall') => `
 Unicode true
 Name "IM.codes Test"
 OutFile "${join(workDir, `test-${mode}.exe`)}"
 RequestExecutionLevel user
+!addincludedir "${nsisIncludeDir}"
 !define SHORTCUT_NAME "IM.codes"
 !define APP_EXECUTABLE_FILENAME "IM.codes.exe"
 !define APP_ID "app.imcodes.pc"
@@ -246,11 +288,15 @@ RequestExecutionLevel user
   SetErrorLevel 0
   Quit
 !macroend
+!macro IS_POWERSHELL_AVAILABLE
+!macroend
+!macro _CHECK_APP_RUNNING
+!macroend
 !macro _pcAppStubExecShell OUT TARGET VERB ARGS
   StrCpy \${OUT} ""
 !macroend
 !define StdUtils.ExecShellAsUser '!insertmacro _pcAppStubExecShell'
-${mode !== 'uninstall' ? '!include "MUI2.nsh"' : ''}
+${mode !== 'uninstall' ? '!include "MUI2.nsh"\nShowInstDetails nevershow' : ''}
 ${mode === 'install-menu' ? '!define MENU_FILENAME "IM.codes"' : ''}
 ${mode === 'uninstall' ? '!define BUILD_UNINSTALLER' : ''}
 ; Include installer.nsh in exact electron-builder sharedHeader order (before LogicLib.nsh and link/install Vars).
@@ -280,6 +326,7 @@ Section "Main"
     StrCpy $appExe "$INSTDIR\\\\IM.codes.exe"
     StrCpy $newStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
     StrCpy $newDesktopLink "$DESKTOP\\\\IM.codes.lnk"
+    !insertmacro customCheckAppRunning
     !insertmacro customInstall
   !else
     WriteUninstaller "${join(workDir, 'uninst.exe')}"
@@ -293,6 +340,7 @@ ${
   StrCpy $oldDesktopLink "$DESKTOP\\\\IM.codes.lnk"
   StrCpy $oldStartMenuLink "$SMPROGRAMS\\\\IM.codes.lnk"
   StrCpy $oldMenuDirectory "IM.codes"
+  !insertmacro customCheckAppRunning
   !insertmacro customUnInstall
 SectionEnd`
     : ''

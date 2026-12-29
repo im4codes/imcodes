@@ -1847,7 +1847,7 @@ describe('ChatView — scroll ownership across commits', () => {
     }
   });
 
-  it('does not overwrite scrollTop on two-frame transientTopJump recovery when touch starts between frames, and recovers when untouched', async () => {
+  it('does not overwrite scrollTop on two-frame hydrationGrowthLag recovery when touch starts between frames, and recovers when untouched', async () => {
     const first = await mountPinned(30);
     const writes: number[] = [];
     const spy = vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, v: number) {
@@ -1858,8 +1858,8 @@ describe('ChatView — scroll ownership across commits', () => {
     });
 
     try {
-      // Frame 1: transientTopJump schedules follow recovery frame.
-      geometry.scrollTop = 0;
+      // Frame 1: content growth (hydrationGrowthLag, not spuriousTopReset) schedules two-frame recovery.
+      geometry.scrollHeight += 200;
       fireEvent.scroll(first.scrollEl);
       flushFrames();
       expect(writes).toEqual([]);
@@ -1867,16 +1867,16 @@ describe('ChatView — scroll ownership across commits', () => {
       // User starts touching and dragging before Frame 2 runs.
       fireEvent.touchStart(first.scrollEl, { touches: [{ clientY: 300 }] });
       fireEvent.touchMove(first.scrollEl, { touches: [{ clientY: 285 }] });
-      geometry.scrollTop = 30;
+      geometry.scrollTop = 980;
       flushFrames();
       expect(writes).toEqual([]);
-      expect(geometry.scrollTop).toBe(30);
+      expect(geometry.scrollTop).toBe(980);
     } finally {
       spy.mockRestore();
       cleanup();
     }
 
-    // Positive control: without touch, two-frame transientTopJump recovery restores bottom cleanly.
+    // Positive control: without touch, two-frame hydrationGrowthLag recovery restores bottom cleanly.
     const second = await mountPinned(30);
     const controlWrites: number[] = [];
     const controlSpy = vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, v: number) {
@@ -1887,7 +1887,7 @@ describe('ChatView — scroll ownership across commits', () => {
     });
 
     try {
-      geometry.scrollTop = 0;
+      geometry.scrollHeight += 200;
       fireEvent.scroll(second.scrollEl);
       flushFrames();
       flushFrames();

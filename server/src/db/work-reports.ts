@@ -556,8 +556,9 @@ export function buildWorkReportFilterWhere(
   }
   if (filter.needsDecisionOnly) {
     clauses.push(`(
-      wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
-      OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
+      (wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
+        OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}')
+      AND wr.review_status <> '${WORK_REPORT_REVIEW_STATUSES.ARCHIVED}'
     )`);
   }
   if (filter.failedOrAttentionOnly) {
@@ -686,8 +687,9 @@ export async function listWorkReports(
          COUNT(*) AS total,
          COUNT(*) FILTER (WHERE wr.user_id = $${callerParam} AND wr.review_status = '${WORK_REPORT_REVIEW_STATUSES.UNREAD}') AS unread,
          COUNT(*) FILTER (WHERE
-           wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
-           OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}'
+           (wr.outcome = '${WORK_REPORT_OUTCOMES.BLOCKED}'
+             OR wr.category = '${WORK_REPORT_CATEGORIES.DECISION_REQUEST}')
+           AND wr.review_status <> '${WORK_REPORT_REVIEW_STATUSES.ARCHIVED}'
          ) AS needs_decision,
          COUNT(*) FILTER (WHERE
            wr.outcome IN ('${WORK_REPORT_OUTCOMES.SUCCESS}', '${WORK_REPORT_OUTCOMES.PARTIAL}')

@@ -6,7 +6,9 @@ import {
   type UsageContextWindowSource,
 } from '@shared/usage-context-window.js';
 import type { TimelineEvent } from './ws-client.js';
-import { resolveContextWindow } from './model-context.js';
+import { isPlausibleUsagePayload } from '../../src/shared/timeline/usage-plausibility.js';
+
+export { isPlausibleUsagePayload };
 
 export interface UsageData {
   inputTokens: number;
@@ -17,35 +19,8 @@ export interface UsageData {
   codexStatus?: CodexStatusSnapshot;
 }
 
-const MAX_CONTEXT_USAGE_OVERRUN_RATIO = 1.05;
-
 function isCodexStatusSnapshot(value: unknown): value is CodexStatusSnapshot {
   return !!value && typeof value === 'object' && 'capturedAt' in value;
-}
-
-export function isPlausibleUsagePayload(payload: Record<string, unknown>): boolean {
-  if (typeof payload.inputTokens !== 'number') return false;
-  const inputTokens = payload.inputTokens;
-  const cacheTokens = typeof payload.cacheTokens === 'number' ? payload.cacheTokens : 0;
-  if (!Number.isFinite(inputTokens) || !Number.isFinite(cacheTokens) || inputTokens < 0 || cacheTokens < 0) {
-    return false;
-  }
-  if (typeof payload.contextWindow !== 'number' || !Number.isFinite(payload.contextWindow) || payload.contextWindow <= 0) {
-    return true;
-  }
-  const contextWindow = resolveContextWindow(
-    payload.contextWindow,
-    typeof payload.model === 'string' ? payload.model : undefined,
-    1_000_000,
-    { preferExplicit: isAuthoritativeUsageContextWindowSource(payload.contextWindowSource) },
-  );
-  const total = inputTokens + cacheTokens;
-  // Provider context meters describe current prompt/window occupancy, not
-  // cumulative billing totals. A live context snapshot cannot materially exceed
-  // the window; stale Codex/Cursor builds have emitted cumulative totals that
-  // made the UI show impossible values like "1.3M / 1M". Skip those snapshots
-  // and fall back to the latest plausible usage/model event.
-  return total <= contextWindow * MAX_CONTEXT_USAGE_OVERRUN_RATIO;
 }
 
 export function mergeUsageUpdate(
@@ -58,7 +33,16 @@ export function mergeUsageUpdate(
   let changed = false;
 
   const hasTokenSnapshot = typeof payload.inputTokens === 'number';
+  const hasExplicitWindow = typeof payload.contextWindow === 'number'
+    && Number.isFinite(payload.contextWindow)
+    && payload.contextWindow > 0;
   const payloadIsPlausible = hasTokenSnapshot && isPlausibleUsagePayload(payload);
+  // If a frame carries BOTH tokens and its own contextWindow and exceeds 1.05x
+  // of that declared window, reject the entire frame so an oversized token
+  // count can never be validated against a larger previous contextWindow.
+  if (hasTokenSnapshot && hasExplicitWindow && !payloadIsPlausible) {
+    return previous ?? null;
+  }
   const incomingContextSource = isUsageContextWindowSource(payload.contextWindowSource)
     ? payload.contextWindowSource
     : undefined;
@@ -69,13 +53,11 @@ export function mergeUsageUpdate(
     || isAuthoritativeUsageContextWindowSource(incomingContextSource)
     || usageContextWindowSourceRank(incomingContextSource) >= usageContextWindowSourceRank(next.contextWindowSource);
   if (
-    typeof payload.contextWindow === 'number'
-    && Number.isFinite(payload.contextWindow)
-    && payload.contextWindow > 0
+    hasExplicitWindow
     && (!hasTokenSnapshot || payloadIsPlausible)
     && contextSourceIsCurrent
   ) {
-    next.contextWindow = payload.contextWindow;
+    next.contextWindow = payload.contextWindow as number;
     next.contextWindowSource = incomingContextSource;
     changed = true;
   }
@@ -96,7 +78,7 @@ export function mergeUsageUpdate(
     } : {}),
     ...(next.model ? { model: next.model } : {}),
   };
-  if (isPlausibleUsagePayload(candidate)) {
+  if (hasTokenSnapshot && isPlausibleUsagePayload(candidate)) {
     next.inputTokens = payload.inputTokens as number;
     next.cacheTokens = typeof payload.cacheTokens === 'number' ? payload.cacheTokens : 0;
     changed = true;

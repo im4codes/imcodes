@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +7,10 @@ import {
   autoUpdater as nativeAutoUpdater,
   BrowserWindow,
   clipboard,
+  ClipboardItem,
+  desktopCapturer,
   dialog,
+  globalShortcut,
   ipcMain,
   Menu,
   nativeImage,
@@ -14,8 +18,10 @@ import {
   net,
   Notification,
   powerMonitor,
+  protocol,
   safeStorage,
   screen,
+  session,
   shell,
   systemPreferences,
   Tray,
@@ -35,10 +41,11 @@ import {
 } from './deep-link.js';
 import { createPcAppGlobalVoice, type PcAppGlobalVoiceController } from './global-voice.js';
 import { tPcApp } from './i18n.js';
+import { createPcAppMacosMenuBarTicker, type PcAppMacosMenuBarTickerController } from './macos-menu-bar-ticker.js';
 import {
-  createPcAppMacosMenuBarTicker,
-  type PcAppMacosMenuBarTickerController,
-} from './macos-menu-bar-ticker.js';
+  createElectronCaptureOverlayController,
+  registerCaptureOverlayScheme,
+} from './screen-capture-overlay.js';
 import {
   createPcAppMemoryPressureMonitor,
   type MemoryPressureWindowLike,
@@ -132,6 +139,9 @@ export async function startPcApp(): Promise<void> {
     }
   });
 
+  // Register privileged capture overlay scheme before app.whenReady() so the isolated
+  // overlay window has a secure context for getUserMedia and Range-streamed playback.
+  registerCaptureOverlayScheme(protocol);
   await app.whenReady();
   registerPcAppProtocolClient(app, Boolean(process.defaultApp), process.argv, process.execPath);
 
@@ -160,6 +170,7 @@ export async function startPcApp(): Promise<void> {
     },
   });
   const disposeAuxiliaryControllers = (): void => {
+    shellInstance?.screenCapture.disposeSync();
     detachDisplayGeometryListeners?.();
     memoryPressureMonitor?.dispose();
     statusTicker?.dispose();
@@ -169,6 +180,7 @@ export async function startPcApp(): Promise<void> {
   const teardownAuxiliaryWindowsForQuit = (): void => {
     prepareAuxiliaryWindowsForUpdateQuit({
       disposeControllers: [
+        () => shellInstance?.screenCapture.disposeSync(),
         () => detachDisplayGeometryListeners?.(),
         () => memoryPressureMonitor?.dispose(),
         () => statusTicker?.dispose(),
@@ -358,6 +370,77 @@ export async function startPcApp(): Promise<void> {
     },
     bindDeps: {
       resourcesPath: process.resourcesPath,
+    },
+    screenCaptureDeps: {
+      globalShortcut,
+      getScreenPermissionStatus: () => {
+        if (process.platform !== 'darwin') return 'granted';
+        try {
+          const st = systemPreferences.getMediaAccessStatus('screen');
+          if (st === 'granted' || st === 'denied' || st === 'restricted' || st === 'not-determined') return st;
+          return 'unknown';
+        } catch {
+          return 'unknown';
+        }
+      },
+      openExternalUrl: (url) => shell.openExternal(url),
+      copyTextToClipboard: async (text) => {
+        await clipboard.writeText(text);
+      },
+      copyPngBufferToClipboard: async (buf) => {
+        const img = nativeImage.createFromBuffer(buf);
+        if (img.isEmpty()) {
+          throw new Error('invalid_image');
+        }
+        await clipboard.write([
+          new ClipboardItem({ 'image/png': new Blob([new Uint8Array(buf)], { type: 'image/png' }) }),
+        ]);
+      },
+      copyVideoFileToClipboard: async (filePath) => {
+        try {
+          if (process.platform === 'darwin') {
+            await new Promise<void>((resolve, reject) => {
+              execFile(
+                'osascript',
+                ['-e', 'on run argv', '-e', 'set the clipboard to (POSIX file (item 1 of argv))', '-e', 'end run', '--', filePath],
+                { timeout: 5_000 },
+                (err) => (err ? reject(err) : resolve()),
+              );
+            });
+            return { ok: true };
+          }
+          if (process.platform === 'win32') {
+            await new Promise<void>((resolve, reject) => {
+              execFile(
+                'powershell.exe',
+                ['-NoProfile', '-NonInteractive', '-Command', 'Set-Clipboard -LiteralPath $env:IMCODES_CLIPBOARD_PATH'],
+                { timeout: 5_000, windowsHide: true, env: { ...process.env, IMCODES_CLIPBOARD_PATH: filePath } },
+                (err) => (err ? reject(err) : resolve()),
+              );
+            });
+            return { ok: true };
+          }
+          return { ok: false, error: 'copy_video_unsupported' };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : 'copy_video_failed' };
+        }
+      },
+      showNotification: (title, body) => {
+        if (Notification.isSupported()) {
+          new Notification({ title, body }).show();
+        }
+      },
+      overlayFactory: (host) =>
+        createElectronCaptureOverlayController(host, {
+          BrowserWindow,
+          desktopCapturer,
+          screen,
+          ipcMain,
+          dialog,
+          sessionFromPartition: (partition) => session.fromPartition(partition),
+          preloadPath: join(dirname(fileURLToPath(import.meta.url)), 'capture-overlay-preload.cjs'),
+          rendererScriptPath: join(dirname(fileURLToPath(import.meta.url)), 'capture-overlay-renderer.js'),
+        }),
     },
   });
 
@@ -549,6 +632,7 @@ export async function startPcApp(): Promise<void> {
 
   pcShell.rebuildMenu();
   globalVoice.start();
+  pcShell.screenCapture.start();
   statusTicker?.setLocale(pcShell.getLocale());
   statusTicker?.start();
 
@@ -582,6 +666,11 @@ export async function startPcApp(): Promise<void> {
     console.error('[pc-app startup] window initialization failed:', err);
   }
   await pcShell.checkLaunchAgent();
+  // Non-blocking background sync: upgrades/restarts any older PC App-managed bundled daemon
+  // without ever delaying startup or disturbing global npm/dev daemons.
+  void pcShell.reconcileBundledDaemon().catch((err) => {
+    console.warn('[pc-app startup] bundled daemon sync failed:', err);
+  });
   autoUpdaterController.start();
 
   app.on('before-quit', () => {

@@ -22,6 +22,20 @@ import type {
   GlobalVoiceSendResult,
   PcAppActiveTargetIpcPayload,
 } from '@shared/pc-voice-global.js';
+import type {
+  PcCaptureCapabilitiesQuery,
+  PcCaptureDeliveryAck,
+  PcCaptureDeliveryProgress,
+  PcCaptureDeliveryRequest,
+  PcCapturePermissionStatus,
+  PcCaptureReadDeliveryFileRequest,
+  PcCaptureReadDeliveryFileResult,
+  PcCaptureTargetSession,
+  PcCaptureTranslateCapabilities,
+  PcScreenCaptureCommandResult,
+  PcScreenCaptureConfig,
+  PcScreenCaptureState,
+} from '@shared/pc-screen-capture.js';
 
 type CapacitorRuntime = {
   isNativePlatform?: () => boolean;
@@ -204,6 +218,7 @@ export interface PcAppLocalNodeStatus {
   localBoundServerId: string | null;
   canInstallThisComputer: boolean;
   installing: boolean;
+  changeReason?: 'bind';
 }
 
 export type PcAppLocalNodeInstallResult =
@@ -267,6 +282,23 @@ export interface PcAppShortcutsBridge {
   setRemoteDesktopCapture?: (active: boolean) => Promise<boolean | void> | void;
 }
 
+export interface PcAppScreenCaptureBridge {
+  getState?: () => Promise<PcScreenCaptureState>;
+  updateConfig?: (config: Partial<PcScreenCaptureConfig>) => Promise<PcScreenCaptureCommandResult>;
+  startScreenshot?: () => Promise<PcScreenCaptureCommandResult>;
+  startRecording?: () => Promise<PcScreenCaptureCommandResult>;
+  stopRecording?: () => Promise<PcScreenCaptureCommandResult>;
+  checkPermission?: () => Promise<PcCapturePermissionStatus>;
+  openPermissionSettings?: () => Promise<boolean>;
+  syncTargetSessions?: (sessions: PcCaptureTargetSession[]) => Promise<boolean | void> | void;
+  getCapabilities?: (query?: PcCaptureCapabilitiesQuery) => Promise<PcCaptureTranslateCapabilities>;
+  readDeliveryFile?: (request: PcCaptureReadDeliveryFileRequest) => Promise<PcCaptureReadDeliveryFileResult>;
+  reportDeliveryProgress?: (progress: PcCaptureDeliveryProgress) => Promise<boolean | void> | void;
+  ackDelivery?: (ack: PcCaptureDeliveryAck) => Promise<boolean | void> | void;
+  onDeliverCapture?: (listener: (request: PcCaptureDeliveryRequest) => void) => () => void;
+  onChanged?: (listener: (state: PcScreenCaptureState) => void) => () => void;
+}
+
 export interface PcAppBridge {
   platform?: string;
   statusTickerSupported?: boolean;
@@ -279,6 +311,7 @@ export interface PcAppBridge {
   localTunnel?: PcAppLocalTunnelBridge;
   localNode?: PcAppLocalNodeBridge;
   localAutomation?: PcAppLocalAutomationBridge;
+  screenCapture?: PcAppScreenCaptureBridge;
   webBundle?: PcAppWebBundleBridge;
   deepLink?: PcAppDeepLinkBridge;
   shortcuts?: PcAppShortcutsBridge;
@@ -359,8 +392,26 @@ export function getPcAppBridge(env: NativePlatformEnvironment = readNativePlatfo
     && typeof bridge.updater !== 'object'
     && typeof bridge.clipboard !== 'object'
     && typeof bridge.deepLink !== 'object'
+    && typeof bridge.screenCapture !== 'object'
   ) return null;
   return bridge;
+}
+
+/**
+ * Returns the PC App screen-capture bridge from either `__IMCODES_PC_APP__.screenCapture`
+ * or `window.imcodesPcApp.screenCapture` (null in browsers and mobile WebViews).
+ */
+export function getPcAppScreenCaptureBridge(
+  env: NativePlatformEnvironment = readNativePlatformEnvironment(),
+): PcAppScreenCaptureBridge | null {
+  const fromPcApp = getPcAppBridge(env)?.screenCapture;
+  if (fromPcApp && typeof fromPcApp === 'object') return fromPcApp;
+  if (env.pcApp !== undefined) return null;
+  const runtime = globalThis as typeof globalThis & {
+    imcodesPcApp?: { screenCapture?: PcAppScreenCaptureBridge };
+  };
+  const fallback = runtime.imcodesPcApp?.screenCapture;
+  return fallback && typeof fallback === 'object' ? fallback : null;
 }
 
 /**

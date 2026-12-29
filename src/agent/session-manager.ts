@@ -73,7 +73,7 @@ import {
 import { authorizeClosedSessionRemoval } from '../store/session-removal-auth.js';
 import { markSessionLaunchIdentity } from '../../shared/session-resource-lifecycle.js';
 import { mergeProcessEnv } from '../../shared/hook-session-credential.js';
-import { hookCredentialEnv, mintHookCredential } from '../daemon/hook-session-credential.js';
+import { hookCredentialEnv, mintHookCredential, registerPendingHookCredential } from '../daemon/hook-session-credential.js';
 import logger from '../util/logger.js';
 import { incrementCounter } from '../util/metrics.js';
 import { mapWithConcurrency } from '../util/concurrency.js';
@@ -3868,6 +3868,23 @@ export function scrubTransportRuntimeTurnAuthorities(): void {
   }
 }
 
+/**
+ * Clear stale `AUTH_FAILED` error states on idle/error transport runtimes for
+ * the given provider after login succeeded, returning them to `idle` without
+ * disturbing busy or healthy sessions.
+ */
+export function clearAuthFailedTransportRuntimes(
+  agentId: string,
+  opts?: { providerAuthRefreshed?: boolean },
+): number {
+  let cleared = 0;
+  for (const runtime of transportRuntimes.values()) {
+    if (runtime.providerId !== agentId) continue;
+    if (runtime.clearAuthFailedState(opts)) cleared += 1;
+  }
+  return cleared;
+}
+
 function hasResolverExport(name: string): boolean {
   return Object.keys(identityResolver).includes(name);
 }
@@ -5967,6 +5984,7 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     }
   };
   configurePostSetupHooks(runtime, provider);
+  let releasePendingHookCredential: (() => void) | undefined;
   try {
   let { resolved: resolvedLaunchIdentity, preInitPrompt: preInitIdentityPrompt } = await bindAndResolveLaunchIdentity(runtime);
   if (isLaunchProviderStale()) {
@@ -5981,6 +5999,13 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
   }
   if (opts.beforeLaunchCommit && !opts.beforeLaunchCommit()) {
     throw Object.assign(new Error('Auto-handoff aborted: no owned pending input or session state changed'), { autoHandoffAborted: true });
+  }
+  // Register the rotated hookCredential strictly in memory BEFORE runtime.initialize()
+  // spawns the provider's MCP child so fast /mcp handshakes never fail with
+  // hook_session_credential_invalid AND transient transport credentials never leak
+  // into persisted process records or survive failed credential-less launches.
+  if (!skipStore && hookCredential) {
+    releasePendingHookCredential = registerPendingHookCredential(name, hookCredential);
   }
   await runtime.initialize({
     ...(opts.incognito ? { incognito: true } : {}),
@@ -6299,6 +6324,8 @@ async function launchTransportSessionInner(opts: LaunchOpts, launchState?: Trans
     throw err;
   }
   } finally {
+    releasePendingHookCredential?.();
+    releasePendingHookCredential = undefined;
     clearCurrentLaunchBinding();
   }
 

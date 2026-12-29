@@ -34,6 +34,8 @@ import {
   formatWorkReportOriginLabel,
   formatWorkReportReadableSession,
 } from '../util/work-report-origin.js';
+import { AgentSessionPickerModal, AgentSessionPickerTrigger } from './AgentSessionPicker.js';
+import { isLegacyWorkerSessionKey } from '../util/agent-session-picker.js';
 
 export interface WorkPlanPendingRetry {
   planId: string;
@@ -75,6 +77,7 @@ export interface WorkPlanDetailDrawerProps {
   dispatching?: boolean;
   dispatchFeedback?: WorkPlanDispatchFeedback | null;
   availableSessions?: WorkPlanSessionOption[];
+  defaultTarget?: WorkPlanSessionOption | null;
   pendingRetry?: WorkPlanPendingRetry | null;
   onExecute: (plan: WorkPlanRecord, options?: ExecuteWorkPlanInSessionOptions) => Promise<boolean>;
   onRetrySend: () => Promise<void>;
@@ -110,6 +113,7 @@ interface WorkPlanDetailDrawerBodyProps {
   dispatching: boolean;
   dispatchFeedback: WorkPlanDispatchFeedback | null;
   availableSessions: WorkPlanSessionOption[];
+  defaultTarget?: WorkPlanSessionOption | null;
   pendingRetry: WorkPlanPendingRetry | null;
   onExecute: WorkPlanDetailDrawerProps['onExecute'];
   onRetrySend: WorkPlanDetailDrawerProps['onRetrySend'];
@@ -134,6 +138,7 @@ function WorkPlanDetailDrawerBody({
   dispatching,
   dispatchFeedback,
   availableSessions,
+  defaultTarget = null,
   pendingRetry,
   onExecute,
   onRetrySend,
@@ -153,6 +158,8 @@ function WorkPlanDetailDrawerBody({
 
   const [instruction, setInstruction] = useState('');
   const [selectedTarget, setSelectedTarget] = useState('');
+  const [selectedTargetOption, setSelectedTargetOption] = useState<WorkPlanSessionOption | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [localTargetNotice, setLocalTargetNotice] = useState<string | null>(null);
   const [newStepTitle, setNewStepTitle] = useState('');
   const [newStepDetail, setNewStepDetail] = useState('');
@@ -456,38 +463,38 @@ function WorkPlanDetailDrawerBody({
                 </div>
               ) : (
                 <div class="work-plan-dispatch-row">
-                  {availableSessions.length > 0 ? (
-                    <select
-                      class="work-reports-select work-plan-target-select"
-                      data-testid="work-plan-drawer-target-select"
-                      aria-label={t('workPlans.fieldTargetSession')}
-                      value={selectedTarget}
-                      onInput={(e) => {
-                        setSelectedTarget((e.currentTarget as HTMLSelectElement).value);
-                        setLocalTargetNotice(null);
-                      }}
-                      onChange={(e) => {
-                        setSelectedTarget((e.currentTarget as HTMLSelectElement).value);
-                        setLocalTargetNotice(null);
-                      }}
-                    >
-                      <option value="">{t('workPlans.selectTargetPlaceholder')}</option>
-                      {availableSessions.map((opt) => {
-                        const val = makeTargetValue(opt.serverId, opt.sessionName);
-                        const label = formatWorkReportOriginLabel({
-                          serverName: opt.serverName || opt.serverId,
-                          projectName: opt.projectName,
-                          sessionLabel: opt.sessionLabel,
-                          sessionName: opt.sessionName,
-                        }) || opt.serverName || opt.serverId;
-                        return <option key={val} value={val}>{label}</option>;
-                      })}
-                    </select>
-                  ) : (
+                  <AgentSessionPickerTrigger
+                    selected={selectedTargetOption}
+                    placeholder={t('workPlans.selectTargetPlaceholder')}
+                    disabled={dispatching}
+                    testId="work-plan-drawer-target-select"
+                    clearTestId="work-plan-drawer-target-clear"
+                    onOpen={() => setPickerOpen(true)}
+                    onClear={() => {
+                      setSelectedTarget('');
+                      setSelectedTargetOption(null);
+                      setLocalTargetNotice(null);
+                    }}
+                  />
+                  {availableSessions.length === 0 && !selectedTargetOption && (
                     <p class="work-report-muted" data-testid="work-plan-missing-target-hint">
                       {t('workPlans.missingTargetHint')}
                     </p>
                   )}
+                  <AgentSessionPickerModal
+                    open={pickerOpen}
+                    hostServerId={defaultTarget && !isLegacyWorkerSessionKey(defaultTarget.sessionName) ? defaultTarget.serverId : null}
+                    hostSessionKey={defaultTarget && !isLegacyWorkerSessionKey(defaultTarget.sessionName) ? defaultTarget.sessionName : null}
+                    availableSessions={availableSessions}
+                    selectedTarget={selectedTargetOption ? { serverId: selectedTargetOption.serverId, sessionName: selectedTargetOption.sessionName } : null}
+                    testIdPrefix="work-plan-drawer-picker"
+                    onSelect={(session) => {
+                      setSelectedTarget(session ? makeTargetValue(session.serverId, session.sessionName) : '');
+                      setSelectedTargetOption(session);
+                      setLocalTargetNotice(null);
+                    }}
+                    onClose={() => setPickerOpen(false)}
+                  />
                 </div>
               )}
 
@@ -846,6 +853,7 @@ export function WorkPlanDetailDrawer({
   dispatching = false,
   dispatchFeedback = null,
   availableSessions = [],
+  defaultTarget = null,
   pendingRetry = null,
   onExecute,
   onRetrySend,
@@ -889,6 +897,7 @@ export function WorkPlanDetailDrawer({
             dispatching={dispatching}
             dispatchFeedback={dispatchFeedback}
             availableSessions={availableSessions}
+            defaultTarget={defaultTarget}
             pendingRetry={pendingRetry}
             onExecute={onExecute}
             onRetrySend={onRetrySend}

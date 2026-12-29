@@ -17,6 +17,7 @@ import { TMUX_KEY_TO_ESCAPE } from './key-map.js';
 import { SESSION_RESOURCE_OWNER_ENV } from '../../shared/session-resource-lifecycle.js';
 import { execFileOffMain as execFile } from '../util/exec-helper.js';
 import { augmentEnvWithBundledNodeToolchain } from '../util/bundled-npm.js';
+import { appendWindowsCrtFallbackLast, resolveWindowsCrtFallbackDir } from '../util/windows-crt-fallback.js';
 import { getWindowsEnvValue, mergeWindowsEnv } from './transport-paths.js';
 import {
   materializeWindowsExecutableForConpty,
@@ -142,8 +143,16 @@ function buildWindowsEnv(extraEnv?: Record<string, string>): Record<string, stri
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
   const entries = (env[pathKey] ?? '').split(';').filter(Boolean);
   const nodeDir = dirname(process.execPath);
-  if (nodeDir && !entries.some((entry) => entry.toLowerCase() === nodeDir.toLowerCase())) {
+  const nodeDirAdded = Boolean(
+    nodeDir && !entries.some((entry) => entry.toLowerCase() === nodeDir.toLowerCase()),
+  );
+  if (nodeDirAdded) {
     entries.push(nodeDir);
+  }
+  const crtFallbackDir = resolveWindowsCrtFallbackDir({ platform: 'win32', env });
+  if (crtFallbackDir) {
+    env[pathKey] = appendWindowsCrtFallbackLast(entries, crtFallbackDir).join(';');
+  } else if (nodeDirAdded) {
     env[pathKey] = entries.join(';');
   }
   return env;

@@ -7,7 +7,7 @@ import path, { dirname, join } from 'node:path';
 import type { ProviderConfig, ProviderError, SessionConfig } from './transport-provider.js';
 import { PROVIDER_ERROR_CODES } from './transport-provider.js';
 import { PROVIDER_STATUS_REASON } from '../../shared/provider-status-reasons.js';
-import { joinSmart } from './transport-paths.js';
+import { joinSmart, resolveExecutableForSpawn } from './transport-paths.js';
 import { QODER_PROVIDER_ID } from '../../shared/agent-types.js';
 
 export { QODER_PROVIDER_ID };
@@ -391,14 +391,58 @@ export function getQoderStandaloneCandidates(opts: {
     || (platform === 'win32' ? (env.USERPROFILE?.trim() || env.HOME?.trim()) : env.HOME?.trim())
     || homedir();
   const joinFn = platform === 'win32' ? joinSmart : path.posix.join;
-  const cliName = platform === 'win32' ? 'qodercli.exe' : 'qodercli';
+  const cliNames = platform === 'win32' ? ['qodercli.exe', 'qodercli.cmd'] : ['qodercli'];
+  const primaryCliName = cliNames[0]!;
   const configured = env.QODERCLI_PATH?.trim();
+  const rawPath = platform === 'win32' ? (env.PATH ?? env.Path ?? '') : (env.PATH ?? '');
+  const pathSep = platform === 'win32' ? ';' : ':';
+  const pathCandidates: string[] = [];
+  for (const dir of rawPath.split(pathSep)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.replaceAll('\\', '/').toLowerCase();
+    // Never treat the SDK's internal `_bundled` directory as a standalone PATH install.
+    if (normalized.includes('/node_modules/@qoder-ai/qoder-agent-sdk/dist/_bundled')) continue;
+    for (const cliName of cliNames) {
+      pathCandidates.push(joinFn(trimmed, cliName));
+    }
+  }
   const list = [
     configured || undefined,
-    home ? joinFn(home, '.qoder', 'bin', 'qodercli', cliName) : undefined,
-    home ? joinFn(home, '.local', 'bin', cliName) : undefined,
+    home ? joinFn(home, '.qoder', 'bin', 'qodercli', primaryCliName) : undefined,
+    home ? joinFn(home, '.local', 'bin', primaryCliName) : undefined,
+    ...pathCandidates,
   ].filter((entry): entry is string => Boolean(entry && entry.trim()));
   return [...new Set(list)];
+}
+
+const QODER_SDK_JS_ENTRYPOINT_RE = /\.(js|mjs|tsx?|jsx)$/;
+
+/**
+ * Unwrap a Windows `.cmd`/`.bat` npm shim using the shared transport shim
+ * resolver so `@qoder-ai/qoder-agent-sdk` (`Eo`/`Nt.spawn` with `shell: false`)
+ * only ever receives a directly spawnable `.exe`/`.com` or JS entrypoint.
+ * Returns `undefined` when the wrapper cannot be safely unwrapped or points to
+ * an extension the SDK will not run through Node (e.g. `.cjs`).
+ */
+export function unwrapWindowsQoderCliCandidate(
+  candidate: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (platform !== 'win32') return candidate;
+  if (/\.(?:cmd|bat)$/i.test(candidate)) {
+    const resolved = resolveExecutableForSpawn(candidate, env, platform);
+    if (resolved.prependArgs.length === 1 && QODER_SDK_JS_ENTRYPOINT_RE.test(resolved.prependArgs[0]!)) {
+      return resolved.prependArgs[0]!;
+    }
+    if (resolved.prependArgs.length === 0 && /\.(?:exe|com)$/i.test(resolved.executable)) {
+      return resolved.executable;
+    }
+    return undefined;
+  }
+  if (/\.cjs$/i.test(candidate)) return undefined;
+  return candidate;
 }
 
 export async function resolveQoderStandaloneCliPath(opts: {
@@ -407,9 +451,15 @@ export async function resolveQoderStandaloneCliPath(opts: {
   homeDir?: string;
   isExecutableFile?: (filePath: string) => Promise<boolean>;
 } = {}): Promise<string | undefined> {
-  const checkExec = opts.isExecutableFile ?? pathExistsExecutable;
+  const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
+  const checkExec = opts.isExecutableFile ?? ((filePath: string) => pathExistsExecutable(filePath, platform));
   for (const candidate of getQoderStandaloneCandidates(opts)) {
-    if (await checkExec(candidate)) return candidate;
+    if (!(await checkExec(candidate))) continue;
+    const usable = unwrapWindowsQoderCliCandidate(candidate, env, platform);
+    if (!usable) continue;
+    if (usable !== candidate && !(await checkExec(usable))) continue;
+    return usable;
   }
   return undefined;
 }
@@ -420,11 +470,18 @@ export function resolveQoderStandaloneCliPathSync(opts: {
   homeDir?: string;
 } = {}): string | undefined {
   const platform = opts.platform ?? process.platform;
+  const env = opts.env ?? process.env;
   for (const candidate of getQoderStandaloneCandidates(opts)) {
     try {
       if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
       if (platform !== 'win32') accessSync(candidate, fsConstants.X_OK);
-      return candidate;
+      const usable = unwrapWindowsQoderCliCandidate(candidate, env, platform);
+      if (!usable) continue;
+      if (usable !== candidate) {
+        if (!existsSync(usable) || !statSync(usable).isFile()) continue;
+        if (platform !== 'win32') accessSync(usable, fsConstants.X_OK);
+      }
+      return usable;
     } catch {
       continue;
     }
@@ -551,15 +608,18 @@ export async function resolveDefaultQoderProcessRuntime(opts: {
   return { ready: false };
 }
 
-export async function pathExistsExecutable(path: string | undefined): Promise<boolean> {
-  if (!path) return false;
+export async function pathExistsExecutable(
+  filePath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (!filePath) return false;
   try {
-    await access(path, fsConstants.X_OK);
+    await access(filePath, fsConstants.X_OK);
     return true;
   } catch {
     try {
-      await access(path, fsConstants.F_OK);
-      return process.platform === 'win32';
+      await access(filePath, fsConstants.F_OK);
+      return platform === 'win32';
     } catch {
       return false;
     }

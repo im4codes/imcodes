@@ -86,6 +86,23 @@ const LOCAL_AUTOMATION_CHANNELS = {
   notifySession: '__IMCODES_SHARED_LOCAL_AUTOMATION_NOTIFY_SESSION__',
 } as const;
 
+const SCREEN_CAPTURE_CHANNELS = {
+  getState: '__IMCODES_SHARED_SCREEN_CAPTURE_GET_STATE__',
+  updateConfig: '__IMCODES_SHARED_SCREEN_CAPTURE_UPDATE_CONFIG__',
+  startScreenshot: '__IMCODES_SHARED_SCREEN_CAPTURE_START_SCREENSHOT__',
+  startRecording: '__IMCODES_SHARED_SCREEN_CAPTURE_START_RECORDING__',
+  stopRecording: '__IMCODES_SHARED_SCREEN_CAPTURE_STOP_RECORDING__',
+  checkPermission: '__IMCODES_SHARED_SCREEN_CAPTURE_CHECK_PERMISSION__',
+  openPermissionSettings: '__IMCODES_SHARED_SCREEN_CAPTURE_OPEN_PERMISSION_SETTINGS__',
+  syncTargetSessions: '__IMCODES_SHARED_SCREEN_CAPTURE_SYNC_TARGET_SESSIONS__',
+  getCapabilities: '__IMCODES_SHARED_SCREEN_CAPTURE_GET_CAPABILITIES__',
+  deliverCapture: '__IMCODES_SHARED_SCREEN_CAPTURE_DELIVER_CAPTURE__',
+  readDeliveryFile: '__IMCODES_SHARED_SCREEN_CAPTURE_READ_DELIVERY_FILE__',
+  deliveryProgress: '__IMCODES_SHARED_SCREEN_CAPTURE_DELIVERY_PROGRESS__',
+  ackDelivery: '__IMCODES_SHARED_SCREEN_CAPTURE_ACK_DELIVERY__',
+  changed: '__IMCODES_SHARED_SCREEN_CAPTURE_CHANGED__',
+} as const;
+
 const WEB_BUNDLE_CHANNELS = {
   getStatus: 'imcodes:pc-web-bundle:get-status',
   check: 'imcodes:pc-web-bundle:check',
@@ -481,11 +498,58 @@ if (isHttpContext) {
     },
   });
 
+  const screenCaptureBridge = Object.freeze({
+    getState: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.getState),
+    updateConfig: (config: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.updateConfig, config),
+    startScreenshot: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.startScreenshot),
+    startRecording: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.startRecording),
+    stopRecording: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.stopRecording),
+    checkPermission: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.checkPermission),
+    openPermissionSettings: () => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.openPermissionSettings),
+    syncTargetSessions: (sessions: unknown[]) =>
+      ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.syncTargetSessions, sessions),
+    getCapabilities: (query?: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.getCapabilities, query),
+    readDeliveryFile: (request: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.readDeliveryFile, request),
+    reportDeliveryProgress: (progress: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.deliveryProgress, progress),
+    ackDelivery: (ack: unknown) => ipcRenderer.invoke(SCREEN_CAPTURE_CHANNELS.ackDelivery, ack),
+    onDeliverCapture: (listener: (request: unknown) => void) => {
+      const wrapped = (_event: unknown, request: unknown) => {
+        try {
+          listener(request);
+        } catch {
+          // ignore listener errors
+        }
+      };
+      ipcRenderer.on(SCREEN_CAPTURE_CHANNELS.deliverCapture, wrapped);
+      return () => {
+        ipcRenderer.removeListener(SCREEN_CAPTURE_CHANNELS.deliverCapture, wrapped);
+      };
+    },
+    onChanged: (listener: (state: unknown) => void) => {
+      const wrapped = (_event: unknown, state: unknown) => {
+        try {
+          listener(state);
+        } catch {
+          // ignore listener errors
+        }
+      };
+      ipcRenderer.on(SCREEN_CAPTURE_CHANNELS.changed, wrapped);
+      return () => {
+        ipcRenderer.removeListener(SCREEN_CAPTURE_CHANNELS.changed, wrapped);
+      };
+    },
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
 
   contextBridge.exposeInMainWorld('imcodesPcDeepLink', deepLinkBridge);
+  // Expose the exact same frozen screenCapture bridge under both the acceptance-specified
+  // `window.imcodesPcApp.screenCapture` entrypoint and the repo-wide `__IMCODES_PC_APP__` global.
+  contextBridge.exposeInMainWorld('imcodesPcApp', Object.freeze({
+    screenCapture: screenCaptureBridge,
+  }));
   contextBridge.exposeInMainWorld('__IMCODES_PC_APP__', Object.freeze({
     platform: process.platform,
     statusTickerSupported: process.platform === 'darwin' || process.platform === 'win32',
@@ -499,6 +563,7 @@ if (isHttpContext) {
     localTunnel: localTunnelBridge,
     localNode: localNodeBridge,
     localAutomation: localAutomationBridge,
+    screenCapture: screenCaptureBridge,
     webBundle: webBundleBridge,
     deepLink: deepLinkBridge,
     shortcuts: shortcutsBridge,

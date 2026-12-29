@@ -1,4 +1,5 @@
 import type { ProcessedContextClass, ProcessedContextProjectionStatus } from './context-types.js';
+import { stripNonWhitespaceControlChars } from './text-sanitize.js';
 import {
   CLOUD_SKILL_DOCS_INDEX_FOLD_TOP_DOCS,
   CLOUD_SKILL_DOCS_INDEX_MAX_CHARS,
@@ -41,7 +42,8 @@ const MARKDOWN_HEADING = /^\s{0,3}#{1,6}\s+/;
  * `Problem: uploads fail when the disk is full`.
  */
 export function formatRelatedPastWorkSummary(summary: string, maxLength = 200): string {
-  const lines = summary.split('\n').map((line) => line.trim()).filter(Boolean);
+  const cleaned = stripNonWhitespaceControlChars(summary);
+  const lines = cleaned.split('\n').map((line) => line.trim()).filter(Boolean);
   const firstLine = lines[0];
   if (!firstLine) return '';
   let label = '';

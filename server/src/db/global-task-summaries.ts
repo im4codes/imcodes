@@ -39,7 +39,6 @@ import {
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { filterActiveUsers, isUserActive } from '../security/user-status.js';
 import logger from '../util/logger.js';
-import { maybeAutoIngestTaskPairReport } from '../work-reports/auto-ingest.js';
 import type { Database } from './client.js';
 import { getFullServersByUserId, type DbServer, type DbSession } from './queries.js';
 import { listActiveSharesForUser, shareTargetSessionName } from './tab-sharing.js';
@@ -1005,7 +1004,6 @@ export async function upsertGlobalTaskSummaryWithChange(
 
   const next = await getGlobalTaskSummaryForServerTask(db, serverId, taskId);
   if (!next) return { row: null, changed: false };
-  await maybeAutoIngestTaskPairReport(db, { serverId, prevRow: prev, nextRow: next });
   return { row: next, changed: hasGlobalTaskSummaryChanged(prev, next) };
 }
 

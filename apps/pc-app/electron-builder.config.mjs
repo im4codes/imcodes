@@ -194,6 +194,7 @@ export function createPcAppElectronBuilderConfig({
         CFBundleLocalizations: ['en', 'zh-Hans', 'zh-Hant'],
         NSMicrophoneUsageDescription: 'IM.codes needs microphone access for voice dictation and audio input.',
         NSSpeechRecognitionUsageDescription: 'IM.codes needs speech recognition access to transcribe your voice in chat.',
+        NSScreenCaptureUsageDescription: 'IM.codes needs screen recording access for screenshots, annotations, and area recording.',
       },
       hardenedRuntime: macSigning.hardenedRuntime,
       ...(macSigning.identity !== undefined ? { identity: macSigning.identity } : {}),

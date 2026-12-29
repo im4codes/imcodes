@@ -7,7 +7,9 @@ import {
   AGENT_AVAILABILITY_MSG,
 } from '../../shared/agent-availability.js';
 import {
+  CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE,
   CODEBUDDY_ENVIRONMENT_VARIABLE,
+  CODEBUDDY_NOOP_BROWSER_VALUE,
   CODEBUDDY_PROVIDER_IDS,
   CODEBUDDY_REGIONS,
 } from '../../shared/codebuddy.js';
@@ -31,7 +33,12 @@ import {
   type ProviderAuthStatus,
   type ProviderAuthSubmitCodeMessage,
 } from '../../shared/provider-auth.js';
-import { TRAE_CLI_PROVIDER_ID } from '../../shared/trae-cli.js';
+import {
+  TRAE_AUTH_ACCOUNT_TYPES,
+  TRAE_CLI_PROVIDER_ID,
+  isTraeAuthAccountType,
+  type TraeAuthAccountType,
+} from '../../shared/trae-cli.js';
 import { resolveCodeBuddyBinaryPath } from '../agent/providers/codebuddy.js';
 import { resolveDoubaoCliBinaryPath } from '../agent/providers/doubao-cli.js';
 import { resolveTraeCliBinaryPath } from '../agent/providers/trae-cli.js';
@@ -51,6 +58,7 @@ import { getActiveServerLink } from './active-server-link.js';
 
 const DEFAULT_FLOW_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_AUTO_TRIGGER_COOLDOWN_MS = 15_000;
+const DEFAULT_POST_SUCCESS_AUTO_COOLDOWN_MS = 60_000;
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 // eslint-disable-next-line no-control-regex
 const ANSI_CSI_OSC_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\))/g;
@@ -58,6 +66,8 @@ const URL_IN_TEXT_RE = /https:\/\/[^\s<>"'`)\]]+/gi;
 const QUOTED_PNG_PATH_RE = /["']((?:[A-Za-z]:\\|\/)[^"'\r\n]+\.png)["']/gi;
 const BARE_PNG_PATH_RE = /((?:[A-Za-z]:\\|\/)[^\s"'<>|?*\r\n]+\.png)\b/gi;
 const CODE_PROMPT_RE = /paste\s+authorization\s+code|callback\s+url|verification\s+code|enter\s+(?:the\s+)?code/i;
+const TRAE_CODE_PROMPT_RE = /copy\s+the\s+code|paste\s+it\s+below/i;
+const UNKNOWN_FLAG_RE = /unknown\s+(?:flag|option)|unrecognized\s+(?:argument|option)|unexpected\s+argument/i;
 
 export interface ProviderAuthSpawnChild {
   pid?: number;
@@ -94,12 +104,15 @@ export interface ProviderAuthManagerDeps {
   now?: () => number;
   flowTimeoutMs?: number;
   autoCooldownMs?: number;
+  postSuccessAutoCooldownMs?: number;
   extraSafeTempDirs?: readonly string[];
 }
 
 interface ActiveAuthFlow {
   flowId: string;
   agentId: AutoLoginCapableAgentType;
+  trigger: 'auto' | 'manual';
+  accountType?: TraeAuthAccountType;
   sessionName?: string;
   state: ProviderAuthStateMessage;
   child: ProviderAuthSpawnChild | null;
@@ -250,16 +263,26 @@ export function registerProviderAuthModelCacheInvalidator(fn: (reason: string) =
   modelCacheInvalidator = fn;
 }
 
-async function defaultOnAuthSucceeded(agentId: AutoLoginCapableAgentType): Promise<void> {
+export async function defaultOnAuthSucceeded(agentId: AutoLoginCapableAgentType): Promise<void> {
   if (agentId === QODER_CLI_AUTH_PROVIDER_ID) {
     markQoderCliAuthConfirmed(true);
   }
   const { getProvider } = await import('../agent/provider-registry.js');
   const existingProvider = getProvider(agentId);
+  let refreshSucceeded = false;
   if (existingProvider && typeof existingProvider.refreshAuthAfterLogin === 'function') {
-    await existingProvider.refreshAuthAfterLogin().catch((err) => {
+    try {
+      await existingProvider.refreshAuthAfterLogin({ source: 'login' });
+      refreshSucceeded = true;
+    } catch (err) {
       logger.warn({ err, agentId }, 'provider-auth: in-place auth refresh failed');
-    });
+    }
+  }
+  try {
+    const { clearAuthFailedTransportRuntimes } = await import('../agent/session-manager.js');
+    clearAuthFailedTransportRuntimes(agentId, { providerAuthRefreshed: refreshSucceeded });
+  } catch (err) {
+    logger.debug({ err, agentId }, 'provider-auth: failed clearing stale AUTH_FAILED runtimes');
   }
   try {
     modelCacheInvalidator?.('provider_auth_succeeded');
@@ -285,6 +308,7 @@ export class ProviderAuthManager {
   private readonly flowsById = new Map<string, ActiveAuthFlow>();
   private readonly completedPromises = new Map<string, Promise<ProviderAuthStateMessage>>();
   private readonly lastAutoTriggerAt = new Map<AutoLoginCapableAgentType, number>();
+  private readonly lastAuthSucceededAt = new Map<AutoLoginCapableAgentType, number>();
   private readonly sendState: (msg: ProviderAuthStateMessage) => void;
   private readonly onAuthSucceeded: (agentId: AutoLoginCapableAgentType) => Promise<void> | void;
   private readonly resolveBinary: (agentId: AutoLoginCapableAgentType) => string;
@@ -298,6 +322,7 @@ export class ProviderAuthManager {
   private readonly now: () => number;
   private readonly flowTimeoutMs: number;
   private readonly autoCooldownMs: number;
+  private readonly postSuccessAutoCooldownMs: number;
   private readonly extraSafeTempDirs?: readonly string[];
 
   constructor(deps: ProviderAuthManagerDeps = {}) {
@@ -306,6 +331,7 @@ export class ProviderAuthManager {
     this.now = deps.now ?? (() => Date.now());
     this.flowTimeoutMs = deps.flowTimeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS;
     this.autoCooldownMs = deps.autoCooldownMs ?? DEFAULT_AUTO_TRIGGER_COOLDOWN_MS;
+    this.postSuccessAutoCooldownMs = deps.postSuccessAutoCooldownMs ?? DEFAULT_POST_SUCCESS_AUTO_COOLDOWN_MS;
     this.extraSafeTempDirs = deps.extraSafeTempDirs;
     this.sendState = deps.sendState ?? ((msg) => {
       try {
@@ -333,6 +359,19 @@ export class ProviderAuthManager {
     return this.activeFlows.get(agentId)?.state ?? null;
   }
 
+  private canStartAutoFlow(agentId: AutoLoginCapableAgentType): boolean {
+    const now = this.now();
+    const lastSuccess = this.lastAuthSucceededAt.get(agentId) ?? 0;
+    if (lastSuccess > 0 && now - lastSuccess < this.postSuccessAutoCooldownMs) {
+      return false;
+    }
+    const last = this.lastAutoTriggerAt.get(agentId) ?? 0;
+    if (last > 0 && now - last < this.autoCooldownMs) {
+      return false;
+    }
+    return true;
+  }
+
   maybeStartAutoAuth(
     agentId: string,
     error: { code?: string },
@@ -340,14 +379,6 @@ export class ProviderAuthManager {
   ): ProviderAuthStateMessage | null {
     if (error.code !== PROVIDER_ERROR_CODES.AUTH_FAILED) return null;
     if (!isAutoLoginCapableAgentType(agentId)) return null;
-    if (this.activeFlows.has(agentId)) {
-      return this.activeFlows.get(agentId)!.state;
-    }
-    const last = this.lastAutoTriggerAt.get(agentId) ?? 0;
-    if (last > 0 && this.now() - last < this.autoCooldownMs) {
-      return null;
-    }
-    this.lastAutoTriggerAt.set(agentId, this.now());
     return this.startAuth({
       type: PROVIDER_AUTH_MSG.START,
       agentId,
@@ -356,9 +387,41 @@ export class ProviderAuthManager {
     });
   }
 
-  startAuth(msg: ProviderAuthStartMessage): ProviderAuthStateMessage {
+  startAuth(msg: ProviderAuthStartMessage): ProviderAuthStateMessage | null {
+    const requestedAccountType = msg.agentId === TRAE_CLI_PROVIDER_ID && isTraeAuthAccountType(msg.accountType)
+      ? msg.accountType
+      : undefined;
     const existing = this.activeFlows.get(msg.agentId);
     if (existing) {
+      if (
+        msg.agentId === TRAE_CLI_PROVIDER_ID
+        && msg.trigger !== 'auto'
+        && existing.state.needsAccountType === true
+        && !existing.child
+        && !existing.settled
+        && !existing.cancelled
+        && !existing.terminating
+        && requestedAccountType !== undefined
+      ) {
+        existing.accountType = requestedAccountType;
+        existing.trigger = 'manual';
+        if (msg.sessionName) existing.sessionName = msg.sessionName;
+        if (existing.timer) clearTimeout(existing.timer);
+        existing.timer = setTimeout(() => {
+          if (existing.settled) return;
+          void this.terminateFlow(existing, PROVIDER_AUTH_STATUS.FAILED, {
+            error: 'Authentication timed out',
+          });
+        }, this.flowTimeoutMs);
+        existing.timer.unref?.();
+        const nextState = this.updateFlowState(existing, PROVIDER_AUTH_STATUS.STARTING, {
+          accountType: requestedAccountType,
+          needsAccountType: undefined,
+          needsCodeInput: undefined,
+        });
+        void this.runFlow(existing);
+        return nextState;
+      }
       if (msg.trigger !== 'auto') {
         if (msg.sessionName) {
           existing.sessionName = msg.sessionName;
@@ -372,6 +435,9 @@ export class ProviderAuthManager {
       }
       return existing.state;
     }
+    if (msg.trigger === 'auto' && !this.canStartAutoFlow(msg.agentId)) {
+      return null;
+    }
 
     const flowId = `pauth_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
     let resolveDone!: (finalState: ProviderAuthStateMessage) => void;
@@ -384,6 +450,7 @@ export class ProviderAuthManager {
       flowId,
       agentId: msg.agentId,
       status: PROVIDER_AUTH_STATUS.STARTING,
+      ...(requestedAccountType !== undefined ? { accountType: requestedAccountType } : {}),
       ...(msg.sessionName ? { sessionName: msg.sessionName } : {}),
       updatedAt: this.now(),
     };
@@ -391,6 +458,8 @@ export class ProviderAuthManager {
     const flow: ActiveAuthFlow = {
       flowId,
       agentId: msg.agentId,
+      trigger: msg.trigger === 'auto' ? 'auto' : 'manual',
+      ...(requestedAccountType !== undefined ? { accountType: requestedAccountType } : {}),
       sessionName: msg.sessionName,
       state: initialState,
       child: null,
@@ -470,14 +539,20 @@ export class ProviderAuthManager {
       ...(flow.state.qrImageDataUrl ? { qrImageDataUrl: flow.state.qrImageDataUrl } : {}),
       ...(flow.state.userCode ? { userCode: flow.state.userCode } : {}),
       ...(flow.state.needsCodeInput !== undefined ? { needsCodeInput: flow.state.needsCodeInput } : {}),
+      ...(flow.state.needsAccountType !== undefined ? { needsAccountType: flow.state.needsAccountType } : {}),
+      ...(flow.state.accountType !== undefined ? { accountType: flow.state.accountType } : {}),
       ...(flow.sessionName ? { sessionName: flow.sessionName } : {}),
       ...patch,
       updatedAt: this.now(),
     };
+    if (next.needsAccountType !== true) {
+      delete next.needsAccountType;
+    }
     if (isTerminalProviderAuthStatus(status)) {
       delete next.qrImageDataUrl;
       delete next.authUrl;
       delete next.needsCodeInput;
+      delete next.needsAccountType;
       delete next.userCode;
     }
     flow.state = next;
@@ -492,6 +567,8 @@ export class ProviderAuthManager {
   ): Promise<void> {
     if (flow.settled) return;
     if (status === PROVIDER_AUTH_STATUS.SUCCEEDED) {
+      const prevSuccess = this.lastAuthSucceededAt.get(flow.agentId);
+      this.lastAuthSucceededAt.set(flow.agentId, this.now());
       if (flow.state.status !== PROVIDER_AUTH_STATUS.COMPLETING) {
         this.updateFlowState(flow, PROVIDER_AUTH_STATUS.COMPLETING, patch);
       }
@@ -500,7 +577,12 @@ export class ProviderAuthManager {
       } catch (err) {
         logger.debug({ err, agentId: flow.agentId }, 'provider-auth: post-auth refresh hook failed');
       }
-      if (flow.settled || flow.cancelled || flow.terminating) return;
+      if (flow.settled || flow.cancelled || flow.terminating) {
+        if (prevSuccess === undefined) this.lastAuthSucceededAt.delete(flow.agentId);
+        else this.lastAuthSucceededAt.set(flow.agentId, prevSuccess);
+        return;
+      }
+      this.lastAuthSucceededAt.set(flow.agentId, this.now());
     }
     const finalState = this.updateFlowState(flow, status, patch);
     flow.settled = true;
@@ -542,7 +624,16 @@ export class ProviderAuthManager {
     args: readonly string[],
     extraEnv: Record<string, string> = {},
   ): ProviderAuthSpawnChild {
-    const childEnv: NodeJS.ProcessEnv = { ...this.env, ...extraEnv };
+    const childEnv: NodeJS.ProcessEnv = { ...this.env };
+    if (this.platform === 'win32') {
+      const overrideKeysLower = new Set(Object.keys(extraEnv).map((k) => k.toLowerCase()));
+      for (const existingKey of Object.keys(childEnv)) {
+        if (overrideKeysLower.has(existingKey.toLowerCase())) {
+          delete childEnv[existingKey];
+        }
+      }
+    }
+    Object.assign(childEnv, extraEnv);
     const prepared = this.prepareCommand(binaryPath, args, childEnv, this.platform);
     const spawnOpts: SpawnOptionsWithoutStdio = {
       shell: false,
@@ -596,12 +687,14 @@ export class ProviderAuthManager {
     const binaryPath = this.resolveBinary(agentId);
     const child = this.spawnPrepared(binaryPath, ['--acp'], {
       [CODEBUDDY_ENVIRONMENT_VARIABLE]: region,
+      [CODEBUDDY_BROWSER_ENVIRONMENT_VARIABLE]: CODEBUDDY_NOOP_BROWSER_VALUE,
     });
     flow.child = child;
 
     let stdoutBuffer = '';
     let stderrTail = '';
     let initMethodId = preferredMethodId;
+    let initAlreadyAuthenticated = false;
     let initResolve!: () => void;
     let initReject!: (err: Error) => void;
     let authResolve!: () => void;
@@ -643,6 +736,18 @@ export class ProviderAuthManager {
             initReject(new Error(String(errObj.message ?? 'ACP initialize failed')));
           } else {
             const result = msg.result as Record<string, unknown> | undefined;
+            const authObj = result?.auth && typeof result.auth === 'object'
+              ? (result.auth as Record<string, unknown>)
+              : undefined;
+            if (
+              result?.authenticated === true
+              || result?.isAuthenticated === true
+              || result?.authState === 'authenticated'
+              || authObj?.authenticated === true
+              || authObj?.isAuthenticated === true
+            ) {
+              initAlreadyAuthenticated = true;
+            }
             const authMethods = Array.isArray(result?.authMethods) ? result.authMethods : [];
             const matched = authMethods.find((m) => (
               m && typeof m === 'object' && (m as Record<string, unknown>).id === preferredMethodId
@@ -694,6 +799,17 @@ export class ProviderAuthManager {
 
     await initPromise;
     if (flow.settled || flow.cancelled) return;
+
+    // Avoid calling ACP `authenticate` when initialize already reports an
+    // active authenticated session on an auto-triggered flow — CodeBuddy CLI
+    // logs out and revokes the server session when re-authenticating an
+    // already logged-in session.
+    if (flow.trigger === 'auto' && initAlreadyAuthenticated) {
+      await this.killTree(child, { ownsProcessGroup: this.platform !== 'win32' }).catch(() => {});
+      flow.child = null;
+      await this.settleFlow(flow, PROVIDER_AUTH_STATUS.SUCCEEDED);
+      return;
+    }
 
     sendRpc({
       jsonrpc: '2.0',
@@ -763,35 +879,66 @@ export class ProviderAuthManager {
   }
 
   private async runTraeFlow(flow: ActiveAuthFlow): Promise<void> {
+    if (!flow.accountType) {
+      this.updateFlowState(flow, PROVIDER_AUTH_STATUS.AWAITING_USER, {
+        needsAccountType: true,
+      });
+      return;
+    }
+
     const binaryPath = this.resolveBinary(TRAE_CLI_PROVIDER_ID);
-    const child = this.spawnPrepared(binaryPath, ['login']);
-    flow.child = child;
-    flow.canAcceptCode = true;
-    flow.sendCode = (input: string) => {
-      if (!child.stdin || flow.settled || flow.cancelled) return;
-      child.stdin.write(`${input.trim()}\n`);
+    const accountFlag = flow.accountType === TRAE_AUTH_ACCOUNT_TYPES.ENTERPRISE
+      ? '--enterprise'
+      : '--personal';
+
+    const runAttempt = async (args: readonly string[], allowLegacyFallback: boolean): Promise<boolean> => {
+      const child = this.spawnPrepared(binaryPath, args);
+      flow.child = child;
+      flow.canAcceptCode = true;
+      flow.sendCode = (input: string) => {
+        if (!child.stdin || flow.settled || flow.cancelled) return;
+        child.stdin.write(`${input.trim()}\n`);
+      };
+
+      let combinedTail = '';
+      let sawAuthUrl = false;
+      const handleOutputChunk = (rawChunk: Buffer | string) => {
+        combinedTail = `${combinedTail}${String(rawChunk)}`.slice(-8192);
+        if (flow.settled || flow.cancelled) return;
+        const cleaned = stripAnsiAndNormalizeLineEndings(combinedTail);
+        const urls = extractSafeHttpsUrls(cleaned);
+        const authUrl = urls[urls.length - 1];
+        if (authUrl) sawAuthUrl = true;
+        const promptSeen = CODE_PROMPT_RE.test(cleaned) || TRAE_CODE_PROMPT_RE.test(cleaned);
+        if ((authUrl && authUrl !== flow.state.authUrl) || (promptSeen && !flow.state.needsCodeInput)) {
+          this.updateFlowState(flow, PROVIDER_AUTH_STATUS.AWAITING_USER, {
+            ...(authUrl ? { authUrl } : {}),
+            needsCodeInput: true,
+            needsAccountType: undefined,
+            accountType: flow.accountType,
+          });
+        }
+      };
+
+      child.stdout?.on('data', handleOutputChunk);
+      child.stderr?.on('data', handleOutputChunk);
+
+      return this.awaitCliLoginExit(
+        flow,
+        child,
+        () => combinedTail,
+        'TRAE login failed',
+        undefined,
+        allowLegacyFallback
+          ? (code) => code !== 0 && code !== null && !sawAuthUrl && UNKNOWN_FLAG_RE.test(combinedTail)
+          : undefined,
+      );
     };
 
-    let combinedTail = '';
-    const handleOutputChunk = (rawChunk: Buffer | string) => {
-      combinedTail = `${combinedTail}${String(rawChunk)}`.slice(-8192);
-      if (flow.settled || flow.cancelled) return;
-      const cleaned = stripAnsiAndNormalizeLineEndings(combinedTail);
-      const urls = extractSafeHttpsUrls(cleaned);
-      const authUrl = urls[urls.length - 1];
-      const promptSeen = CODE_PROMPT_RE.test(cleaned);
-      if ((authUrl && authUrl !== flow.state.authUrl) || (promptSeen && !flow.state.needsCodeInput)) {
-        this.updateFlowState(flow, PROVIDER_AUTH_STATUS.AWAITING_USER, {
-          ...(authUrl ? { authUrl } : {}),
-          needsCodeInput: true,
-        });
-      }
-    };
-
-    child.stdout?.on('data', handleOutputChunk);
-    child.stderr?.on('data', handleOutputChunk);
-
-    await this.awaitCliLoginExit(flow, child, () => combinedTail, 'TRAE login failed');
+    const retryLegacy = await runAttempt(['login', accountFlag], true);
+    if (retryLegacy && !flow.settled && !flow.cancelled && !flow.terminating) {
+      await runAttempt(['login'], false);
+    }
   }
 
   private async runQoderFlow(flow: ActiveAuthFlow): Promise<void> {
@@ -840,8 +987,9 @@ export class ProviderAuthManager {
     getTail: () => string,
     defaultError: string,
     beforeSettle?: Promise<void>,
-  ): Promise<void> {
-    await new Promise<void>((resolve) => {
+    shouldRetry?: (code: number | null) => boolean,
+  ): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
       let finished = false;
       const finishError = (err: unknown) => {
         if (finished) return;
@@ -853,7 +1001,7 @@ export class ProviderAuthManager {
               error: sanitizeAuthErrorMessage(err),
             });
           }
-          resolve();
+          resolve(false);
         })();
       };
 
@@ -868,18 +1016,23 @@ export class ProviderAuthManager {
         void (async () => {
           if (beforeSettle) await beforeSettle.catch(() => {});
           if (flow.settled || flow.cancelled || flow.terminating) {
-            resolve();
+            resolve(false);
             return;
           }
           if (code === 0) {
             await this.settleFlow(flow, PROVIDER_AUTH_STATUS.SUCCEEDED);
-          } else {
-            const tail = stripAnsiAndNormalizeLineEndings(getTail()).trim();
-            await this.settleFlow(flow, PROVIDER_AUTH_STATUS.FAILED, {
-              error: sanitizeAuthErrorMessage(tail || `${defaultError} (exit ${String(code ?? 'null')})`),
-            });
+            resolve(false);
+            return;
           }
-          resolve();
+          if (shouldRetry?.(code)) {
+            resolve(true);
+            return;
+          }
+          const tail = stripAnsiAndNormalizeLineEndings(getTail()).trim();
+          await this.settleFlow(flow, PROVIDER_AUTH_STATUS.FAILED, {
+            error: sanitizeAuthErrorMessage(tail || `${defaultError} (exit ${String(code ?? 'null')})`),
+          });
+          resolve(false);
         })();
       });
     });

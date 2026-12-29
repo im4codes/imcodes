@@ -21,6 +21,7 @@ import {
   IMCODES_DAEMON_USER_ID_ENV,
   IMCODES_MCP_TOOL_CATALOG_MODE_ENV,
   isMemoryMcpAllowedEnvKey,
+  WINDOWS_MCP_RUNTIME_BASELINE_ENV_KEYS,
 } from '../../../shared/memory-mcp-env.js';
 import { IMCODES_MEMORY_MCP_SERVER_NAME } from '../../../shared/memory-mcp-server-name.js';
 import {
@@ -35,13 +36,18 @@ import {
 } from '../../../src/agent/providers/getDefaultCodexMcpArgs.js';
 import { buildCodexMcpThreadConfig } from '../../../src/agent/providers/codex-sdk.js';
 import {
+  buildWindowsMcpRuntimeBaselineEnv,
   getDefaultAcpMcpServers,
   getDefaultMcpServers,
+  isImcodesMemoryMcpLaunch,
+  resolveImcodesMemoryMcpLaunch,
   withMemoryMcpSessionEnv,
   IMCODES_MEMORY_MCP_ARGS,
   IMCODES_MEMORY_MCP_COMMAND,
   IMCODES_MEMORY_MCP_LAUNCH_ARGS,
   IMCODES_MEMORY_MCP_LAUNCH_COMMAND,
+  IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL,
+  IMCODES_MEMORY_MCP_POSIX_SHELL,
 } from '../../../src/agent/providers/getDefaultMcpServers.js';
 import { IMCODES_MCP_PARENT_PID_ENV } from '../../../src/daemon/mcp-stdio-lifecycle.js';
 import { MCP_TOOL_CATALOG_MODES } from '../../../shared/mcp-tool-discovery.js';
@@ -362,7 +368,8 @@ describe('production parent-identity injection', () => {
       expect([...IMCODES_MEMORY_MCP_LAUNCH_ARGS]).toEqual([...IMCODES_MEMORY_MCP_ARGS]);
       return;
     }
-    expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND).toBe('sh');
+    expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND).toBe(IMCODES_MEMORY_MCP_POSIX_SHELL);
+    expect(IMCODES_MEMORY_MCP_LAUNCH_COMMAND.startsWith('/')).toBe(true);
     const script = IMCODES_MEMORY_MCP_LAUNCH_ARGS[1] ?? '';
     expect(script, 'the wrapper must declare its own parent').toContain(`${IMCODES_MCP_PARENT_PID_ENV}=$PPID`);
     expect(script, 'exec: no shell survives, so stdio/exit/signals are unchanged').toContain('exec "$0" "$@"');
@@ -417,5 +424,222 @@ x-imcodes-session = "deck_cd_brain"
       'custom-http': { url: 'http://127.0.0.1:51915/mcp' },
       'disabled-http': { url: 'http://127.0.0.1:51915/mcp', enabled: false },
     })).toEqual(['custom-http']);
+  });
+
+  it('resolves bundled Windows daemon-runtime launch to node.exe + dist/src/index.js with spaces intact', () => {
+    const winNode = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\node.exe';
+    const winEntry = 'C:\\Program Files\\IM.codes\\resources\\daemon-runtime\\package\\dist\\src\\index.js';
+    const resolved = resolveImcodesMemoryMcpLaunch({
+      platform: 'win32',
+      execPath: winNode,
+      cliEntryPath: winEntry,
+      existsSync: (p) => p === winEntry,
+    });
+    expect(resolved).toEqual({
+      command: winNode,
+      args: [winEntry, 'memory', 'mcp'],
+    });
+    expect(isImcodesMemoryMcpLaunch(resolved.command, resolved.args)).toBe(true);
+
+    // Falls back to bare command when compiled entry is absent or execPath is not Node.
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'win32',
+      execPath: winNode,
+      cliEntryPath: winEntry,
+      existsSync: () => false,
+    })).toEqual({ command: 'imcodes', args: ['memory', 'mcp'] });
+
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'win32',
+      execPath: 'C:\\Program Files\\IM.codes\\IM.codes.exe',
+      cliEntryPath: winEntry,
+      existsSync: () => true,
+    })).toEqual({ command: 'imcodes', args: ['memory', 'mcp'] });
+  });
+
+  it('uses absolute [node, dist/src/index.js] inside POSIX sh -c wrapper for both bundled and global npm installs, while preserving bare fallback', () => {
+    const wrapper = `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`;
+    const posixNode = '/Applications/IM.codes.app/Contents/Resources/daemon-runtime/node';
+    const posixEntry = '/Applications/IM.codes.app/Contents/Resources/daemon-runtime/package/dist/src/index.js';
+    const resolved = resolveImcodesMemoryMcpLaunch({
+      platform: 'darwin',
+      execPath: posixNode,
+      cliEntryPath: posixEntry,
+      existsSync: (p) => p === posixEntry,
+    });
+    expect(resolved).toEqual({
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
+      args: ['-c', wrapper, posixNode, posixEntry, 'memory', 'mcp'],
+    });
+    expect(isImcodesMemoryMcpLaunch(resolved.command, resolved.args)).toBe(true);
+
+    // Global npm installs on POSIX (nvm, Homebrew, custom prefix with spaces, isBundledRuntime: false)
+    // must ALSO resolve to absolute [execPath, entry, 'memory', 'mcp'] so minimal launchd/systemd PATH works.
+    for (const [platform, nodePath, entryPath] of [
+      ['darwin', '/Users/admin/.nvm/versions/node/v22.24.0/bin/node', '/Users/admin/.nvm/versions/node/v22.24.0/lib/node_modules/imcodes/dist/src/index.js'],
+      ['darwin', '/opt/homebrew/bin/node', '/opt/homebrew/lib/node_modules/imcodes/dist/src/index.js'],
+      ['linux', '/usr/bin/node', '/opt/custom path/imcodes/dist/src/index.js'],
+    ] as const) {
+      const globalResolved = resolveImcodesMemoryMcpLaunch({
+        platform,
+        execPath: nodePath,
+        cliEntryPath: entryPath,
+        existsSync: (p) => p === entryPath,
+        isBundledRuntime: false,
+      });
+      expect(globalResolved).toEqual({
+        command: IMCODES_MEMORY_MCP_POSIX_SHELL,
+        args: ['-c', wrapper, nodePath, entryPath, 'memory', 'mcp'],
+      });
+      expect(isImcodesMemoryMcpLaunch(globalResolved.command, globalResolved.args)).toBe(true);
+    }
+
+    // Missing compiled entry, uncompiled dev src/index.js, and non-Node SEA binaries still fall back to bare imcodes.
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      cliEntryPath: '/opt/custom/dist/src/index.js',
+      existsSync: () => false,
+    })).toEqual({
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
+      args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
+    });
+
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'darwin',
+      execPath: '/opt/homebrew/bin/node',
+      cliEntryPath: '/Users/admin/repo/src/index.js',
+      existsSync: () => true,
+    })).toEqual({
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
+      args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
+    });
+
+    expect(resolveImcodesMemoryMcpLaunch({
+      platform: 'darwin',
+      execPath: '/usr/local/bin/imcodes',
+      cliEntryPath: '/usr/local/lib/imcodes/dist/src/index.js',
+      existsSync: () => true,
+    })).toEqual({
+      command: IMCODES_MEMORY_MCP_POSIX_SHELL,
+      args: ['-c', wrapper, 'imcodes', 'memory', 'mcp'],
+    });
+  });
+
+  it('recognizes legacy/upgraded imcodes-memory launches without matching unrelated node scripts', () => {
+    const wrapper = `${IMCODES_MCP_PARENT_PID_ENV}=$PPID exec "$0" "$@"`;
+    expect(isImcodesMemoryMcpLaunch('imcodes', ['memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch('C:\\Program Files\\IM.codes\\bin\\imcodes.cmd', ['memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch('/opt/daemon-runtime/releases/v1/node', ['/opt/daemon-runtime/releases/v1/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_POSIX_SHELL, ['-c', wrapper, '/opt/daemon-runtime/releases/v2/node', '/opt/daemon-runtime/releases/v2/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL, ['-c', wrapper, '/opt/daemon-runtime/releases/v2/node', '/opt/daemon-runtime/releases/v2/package/dist/src/index.js', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_POSIX_SHELL, ['-c', wrapper, 'imcodes', 'memory', 'mcp'])).toBe(true);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL, ['-c', wrapper, 'imcodes', 'memory', 'mcp'])).toBe(true);
+
+    // Negative cases: unrelated scripts/subcommands/wrappers must never match.
+    expect(isImcodesMemoryMcpLaunch('node', ['/some/other/server.js'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch('node', ['/opt/app/dist/src/index.js', 'serve'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch('node', ['index.js', 'memory', 'mcp'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_POSIX_SHELL, ['-c', 'echo hi', 'imcodes', 'memory', 'mcp'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch(IMCODES_MEMORY_MCP_LEGACY_POSIX_SHELL, ['-c', 'echo hi', 'imcodes', 'memory', 'mcp'])).toBe(false);
+    expect(isImcodesMemoryMcpLaunch('/usr/bin/python3', ['/opt/app/dist/src/index.js', 'memory', 'mcp'])).toBe(false);
+  });
+
+  it('injects canonical non-secret Windows OS runtime baseline env vars on win32 without leaking secrets or touching POSIX / session env', () => {
+    const winProcessEnv: Record<string, string | undefined> = {
+      SystemRoot: '   ',
+      SYSTEMROOT: ' C:\\Windows ',
+      windir: 'C:\\Windows',
+      systemdrive: 'C:',
+      COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
+      Temp: 'C:\\Temp',
+      tmp: '   ',
+      PATH: 'C:\\Secret\\Tools',
+      OPENAI_API_KEY: 'sk-openai-secret',
+      ANTHROPIC_API_KEY: 'sk-anthropic-secret',
+      [HOOK_SESSION_CREDENTIAL_ENV]: 'hook-secret',
+      IMCODES_SERVER_TOKEN: 'server-secret',
+    };
+
+    const winServer = getDefaultMcpServers(sessionConfig, {
+      platform: 'win32',
+      processEnv: winProcessEnv,
+    })[IMCODES_MEMORY_MCP_SERVER_NAME];
+
+    expect(winServer.env.SystemRoot).toBe('C:\\Windows');
+    expect(winServer.env.WINDIR).toBe('C:\\Windows');
+    expect(winServer.env.SystemDrive).toBe('C:');
+    expect(winServer.env.ComSpec).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(winServer.env.TEMP).toBe('C:\\Temp');
+    expect(winServer.env.TMP).toBeUndefined();
+    expect(Object.keys(winServer.env).filter((k) => k.toLowerCase() === 'systemroot')).toEqual(['SystemRoot']);
+    expect(Object.keys(winServer.env).filter((k) => k.toLowerCase() === 'windir')).toEqual(['WINDIR']);
+    expect(Object.keys(winServer.env).filter((k) => k.toLowerCase() === 'comspec')).toEqual(['ComSpec']);
+    expect(Object.keys(winServer.env).every(isMemoryMcpAllowedEnvKey)).toBe(true);
+    expect(winServer.env.OPENAI_API_KEY).toBeUndefined();
+    expect(winServer.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(winServer.env[HOOK_SESSION_CREDENTIAL_ENV]).toBeUndefined();
+    expect(winServer.env.IMCODES_SERVER_TOKEN).toBeUndefined();
+    expect(winServer.env.PATH).not.toBe('C:\\Secret\\Tools');
+
+    const [winAcp] = getDefaultAcpMcpServers(sessionConfig, {
+      platform: 'win32',
+      processEnv: winProcessEnv,
+    });
+    const acpNames = winAcp.env.map((e) => e.name);
+    expect(new Set(acpNames).size).toBe(acpNames.length);
+    expect(winAcp.env).toContainEqual({ name: 'SystemRoot', value: 'C:\\Windows' });
+    expect(winAcp.env).toContainEqual({ name: 'WINDIR', value: 'C:\\Windows' });
+    expect(winAcp.env).toContainEqual({ name: 'SystemDrive', value: 'C:' });
+    expect(winAcp.env).toContainEqual({ name: 'ComSpec', value: 'C:\\Windows\\System32\\cmd.exe' });
+    expect(winAcp.env).toContainEqual({ name: 'TEMP', value: 'C:\\Temp' });
+    expect(acpNames).not.toContain('TMP');
+    expect(acpNames).not.toContain('OPENAI_API_KEY');
+    expect(acpNames).not.toContain('ANTHROPIC_API_KEY');
+    expect(acpNames).not.toContain(HOOK_SESSION_CREDENTIAL_ENV);
+
+    // Cross-fallback: SystemRoot <-> WINDIR, and never invent fake paths when both are absent.
+    expect(buildWindowsMcpRuntimeBaselineEnv('win32', { WINDIR: 'D:\\Win' })).toEqual({
+      WINDIR: 'D:\\Win',
+      SystemRoot: 'D:\\Win',
+    });
+    expect(buildWindowsMcpRuntimeBaselineEnv('win32', { SYSTEMROOT: 'E:\\Windows' })).toEqual({
+      SystemRoot: 'E:\\Windows',
+      WINDIR: 'E:\\Windows',
+    });
+    expect(buildWindowsMcpRuntimeBaselineEnv('win32', { SystemRoot: '  ', WINDIR: '' })).toEqual({});
+
+    // POSIX platforms must emit none of the Windows OS baseline keys.
+    for (const platform of ['linux', 'darwin'] as const) {
+      const posixServer = getDefaultMcpServers(sessionConfig, {
+        platform,
+        processEnv: winProcessEnv,
+      })[IMCODES_MEMORY_MCP_SERVER_NAME];
+      for (const key of WINDOWS_MCP_RUNTIME_BASELINE_ENV_KEYS) {
+        expect(posixServer.env[key]).toBeUndefined();
+      }
+      expect(buildWindowsMcpRuntimeBaselineEnv(platform, winProcessEnv)).toEqual({});
+    }
+
+    // withMemoryMcpSessionEnv must never copy Windows OS baseline keys onto session config.env.
+    const cleanConfig = { ...sessionConfig, env: { ...sessionConfig.env } };
+    const origSystemRoot = process.env.SystemRoot;
+    const origWindir = process.env.WINDIR;
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    process.env.SystemRoot = 'C:\\Windows';
+    process.env.WINDIR = 'C:\\Windows';
+    try {
+      const normalized = withMemoryMcpSessionEnv(cleanConfig);
+      for (const key of WINDOWS_MCP_RUNTIME_BASELINE_ENV_KEYS) {
+        expect(normalized.env?.[key]).toBeUndefined();
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform });
+      if (origSystemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = origSystemRoot;
+      if (origWindir === undefined) delete process.env.WINDIR;
+      else process.env.WINDIR = origWindir;
+    }
   });
 });
