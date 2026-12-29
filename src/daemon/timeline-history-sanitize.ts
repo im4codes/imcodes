@@ -54,6 +54,8 @@ export interface TimelineHistorySanitizeOptions {
   collectDetailRefs?: boolean;
   /** Reserve byte budget for at least N newest readable text events before packing tools/state. */
   minTextFloor?: number;
+  /** Reserve the single latest `usage.update` meter without pulling `contiguousFloorTs` backward. */
+  preserveLatestUsage?: boolean;
 }
 
 export interface TimelineHistoryDetailSink {
@@ -543,6 +545,28 @@ export function sanitizeTimelineHistoryEventsForTransport(
     }
   }
 
+  // Pass 1b: reserve the single latest `usage.update` row on unfiltered tail reads
+  // so tool-heavy bursts cannot drop the rolling context meter or drag the cursor back.
+  let pinnedUsageIndex: number | undefined;
+  if (options.preserveLatestUsage && !pass1StoppedByBudget) {
+    for (let index = inputEvents.length - 1; index >= 0; index -= 1) {
+      const candidate = inputEvents[index]!;
+      if (candidate.type !== 'usage.update') continue;
+      pinnedUsageIndex = index;
+      if (selectedByIndex.has(index)) break;
+      const entry = sanitizeTimelineHistoryEventForTransport(candidate, {
+        ...options,
+        collectDetailRefs: false,
+      });
+      const nextBytes = payloadBytes + entry.bytes + (selectedByIndex.size > 0 ? 1 : 0);
+      if (nextBytes > maxResponseBytes && selectedByIndex.size > 0) break;
+      selectedByIndex.set(index, { ...entry, originalEvent: candidate });
+      payloadBytes = nextBytes;
+      if (entry.truncated) truncatedEvents += 1;
+      break;
+    }
+  }
+
   // Pass 2: pack the newest remaining contiguous tail into the leftover byte budget.
   if (!pass1StoppedByBudget) {
     for (let index = inputEvents.length - 1; index >= 0; index -= 1) {
@@ -564,9 +588,9 @@ export function sanitizeTimelineHistoryEventsForTransport(
     }
   }
 
-  const selectedEntries = Array.from(selectedByIndex.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([, entry]) => entry);
+  const orderedEntries = Array.from(selectedByIndex.entries())
+    .sort((a, b) => a[0] - b[0]);
+  const selectedEntries = orderedEntries.map(([, entry]) => entry);
   const droppedEvents = inputEvents.length - selectedEntries.length;
   const selected = selectedEntries.map((entry) => entry.event);
   const detailRefs = options.detailSink
@@ -577,9 +601,12 @@ export function sanitizeTimelineHistoryEventsForTransport(
     : [];
 
   if (droppedEvents > 0) truncatedEvents += droppedEvents;
+  const firstNonPinned = pinnedUsageIndex !== undefined
+    ? orderedEntries.find(([idx]) => idx !== pinnedUsageIndex)?.[1].event
+    : selected[0];
   const contiguousFloorTs = pass2StoppedByBudget && pass2OldestKeptIndex !== undefined
     ? inputEvents[pass2OldestKeptIndex]?.ts
-    : selected[0]?.ts;
+    : (firstNonPinned?.ts ?? selected[0]?.ts);
   return {
     events: selected,
     payloadBytes,

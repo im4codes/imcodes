@@ -2621,27 +2621,39 @@ export class KimiSdkProvider implements TransportProvider {
       state.lastActivityAt = now;
       if (state.agyReactive) state.agyReactiveLastActivityAt = now;
       const belongsToCurrentTurn = claimedByForeground || !state.agyReactive || !state.promptInFlight;
-      if (row.type === 'PLANNER_RESPONSE' && belongsToCurrentTurn) {
+      if (row.type === 'PLANNER_RESPONSE') {
         const hasInput = typeof row.input_tokens === 'number' && Number.isFinite(row.input_tokens) && row.input_tokens >= 0;
         const hasCache = typeof row.cache_read_tokens === 'number' && Number.isFinite(row.cache_read_tokens) && row.cache_read_tokens >= 0;
         const hasOutput = typeof row.output_tokens === 'number' && Number.isFinite(row.output_tokens) && row.output_tokens >= 0;
-        if (hasOutput) {
-          state.agyTurnOutputTokens = (state.agyTurnOutputTokens ?? 0) + row.output_tokens!;
-          if (state.agyTurnOutputComplete === undefined) state.agyTurnOutputComplete = true;
-        } else {
-          state.agyTurnOutputComplete = false;
-        }
-        if (hasInput || hasCache) {
+        if (belongsToCurrentTurn) {
+          if (hasOutput) {
+            state.agyTurnOutputTokens = (state.agyTurnOutputTokens ?? 0) + row.output_tokens!;
+            if (state.agyTurnOutputComplete === undefined) state.agyTurnOutputComplete = true;
+          } else {
+            state.agyTurnOutputComplete = false;
+          }
+          if (hasInput || hasCache) {
+            const stepUsage: Record<string, unknown> = {
+              ...(hasInput ? { input_tokens: row.input_tokens } : {}),
+              ...(hasCache ? { cache_read_tokens: row.cache_read_tokens } : {}),
+              ...(hasOutput ? { output_tokens: row.output_tokens } : {}),
+            };
+            state.agyLatestStepUsage = stepUsage;
+            state.agyCompactedInTurn = false;
+            this.emitAgyUsage(sessionId, state, stepUsage);
+          } else {
+            this.emitAgyUsage(sessionId, state);
+          }
+        } else if (state.agyCompactedInTurn && (hasInput || hasCache)) {
+          // Recover context occupancy after a reactive-overlap CHECKPOINT reset
+          // without clobbering an active foreground turn's output billing or usage.
           const stepUsage: Record<string, unknown> = {
             ...(hasInput ? { input_tokens: row.input_tokens } : {}),
             ...(hasCache ? { cache_read_tokens: row.cache_read_tokens } : {}),
-            ...(hasOutput ? { output_tokens: row.output_tokens } : {}),
           };
           state.agyLatestStepUsage = stepUsage;
           state.agyCompactedInTurn = false;
           this.emitAgyUsage(sessionId, state, stepUsage);
-        } else {
-          this.emitAgyUsage(sessionId, state);
         }
       } else if (belongsToCurrentTurn && (row.type === 'GENERIC' || row.type === 'SYSTEM_MESSAGE')) {
         this.emitAgyUsage(sessionId, state);
@@ -5610,7 +5622,7 @@ export class KimiSdkProvider implements TransportProvider {
       // OWN token counts (not the previous turn's). Transport-relay's
       // normalizeUsageUpdatePayload reads `metadata.usage` to emit usage.update
       // → recorded in context_turn_usage with the turn's eventId.
-      const preferStepUsage = this.id === AGY_SDK_PROVIDER_ID && agyLatestStepUsage && !agyNativeUsedInTurn;
+      const preferStepUsage = this.id === AGY_SDK_PROVIDER_ID && Boolean(agyLatestStepUsage);
       const rawLastTurnUsage = state.lastTurnUsage;
       const acpOutputTokens = typeof rawLastTurnUsage?.output_tokens === 'number' && Number.isFinite(rawLastTurnUsage.output_tokens) && rawLastTurnUsage.output_tokens >= 0
         ? rawLastTurnUsage.output_tokens
@@ -5636,7 +5648,7 @@ export class KimiSdkProvider implements TransportProvider {
       state.lastTurnUsage = undefined;
       if (this.id === AGY_SDK_PROVIDER_ID) {
         for (const cb of this.usageCallbacks) cb(sessionId, {
-          messageId: state.currentMessageId ?? undefined, finalized: true, usage: turnUsage as NonNullable<ProviderUsageUpdate['usage']>,
+          messageId, finalized: true, usage: turnUsage as NonNullable<ProviderUsageUpdate['usage']>,
           model: this.profile.strictModelSelection ? (state.turnModel ?? state.confirmedModel) : state.model,
         });
       }

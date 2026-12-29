@@ -163,6 +163,7 @@ import {
 import { getDefaultTimelineHistoryWorkerPool, shouldUseTimelineHistoryWorkerPool, TimelineHistoryPoolError } from './timeline-history-pool.js';
 import {
   mergeSubstantiveAndStateEvents,
+  resolveLatestUsageFallbackEvent,
   selectSubstantiveWithTextFloor,
 } from './timeline-history-selection.js';
 import { TimelineProjectionBusyError } from './timeline-projection.js';
@@ -10289,7 +10290,29 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
     if (!stateRes.ok) return stateRes.result;
     stateEvents = stateRes.events;
   }
-  const eventsReadCount = substantive.length + selection.extraTextEventsRead + stateEvents.length;
+  const stateCutoffTs = selection.cursorFloorTs ?? selection.contiguousCutoffTs;
+  let usageFallbackError: TimelineHistoryBuildResult | null = null;
+  const usageFallback = await resolveLatestUsageFallbackEvent({
+    preserveTextFloor,
+    afterTs: params.afterTs,
+    beforeTs: params.beforeTs,
+    stateTypes: historyTypes.stateTypes,
+    stateEvents,
+    stateCutoffTs,
+    fetchLatestUsage: async () => {
+      const latestRes = await readTimelineTypesSafe(params.sessionName, ['usage.update'], {
+        limit: 1,
+        ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+      });
+      if (!latestRes.ok) {
+        usageFallbackError = latestRes.result;
+        return [];
+      }
+      return latestRes.events;
+    },
+  });
+  if (usageFallbackError) return usageFallbackError;
+  const eventsReadCount = substantive.length + selection.extraTextEventsRead + stateEvents.length + usageFallback.readCount;
   readMs = Date.now() - tRead0;
 
   // Content-aware limit: session.state events don't count toward the budget.
@@ -10297,8 +10320,9 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
   const merged = mergeSubstantiveAndStateEvents({
     substantive: selection.selectedSubstantive,
     stateEvents,
+    ...(usageFallback.event ? { pinnedStateEvents: [usageFallback.event] } : {}),
     contentTypes: historyTypes.contentTypes,
-    stateCutoffTs: selection.cursorFloorTs ?? selection.contiguousCutoffTs,
+    stateCutoffTs,
   });
   let hasMoreHistory = selection.hasMoreSubstantive || merged.trimmedByTotalCap;
   let trimmed = merged.events;
@@ -10362,6 +10386,7 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
     maxResponseBytes: params.maxResponseBytes,
     detailSink: getDefaultTimelineDetailStore(),
     minTextFloor: preserveTextFloor ? TIMELINE_HISTORY_MIN_TEXT_FLOOR : 0,
+    ...(preserveTextFloor ? { preserveLatestUsage: true } : {}),
   }, resolveTimelineSupervisionTaskProjection);
   const status = timelineStatusFromPayload(sanitized.droppedEvents, sanitized.truncatedEvents);
   const effectiveCursorFloorTs = preserveTextFloor && cursorFloorTs !== undefined && sanitized.contiguousFloorTs !== undefined
@@ -10410,6 +10435,7 @@ async function buildTimelineHistoryWithWorker(params: TimelineHistoryRequestPara
     maxResponseBytes: params.maxResponseBytes,
     detailSink: getDefaultTimelineDetailStore(),
     minTextFloor: preserveTextFloor ? TIMELINE_HISTORY_MIN_TEXT_FLOOR : 0,
+    ...(preserveTextFloor ? { preserveLatestUsage: true } : {}),
   }, resolveTimelineSupervisionTaskProjection);
   const droppedEvents = result.droppedEvents + refreshed.droppedEvents;
   const truncatedEvents = result.truncatedEvents + refreshed.truncatedEvents;

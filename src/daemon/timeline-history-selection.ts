@@ -112,12 +112,69 @@ export async function selectSubstantiveWithTextFloor(options: {
 }
 
 /**
+ * Return the single latest `usage.update` event for unfiltered tail reads when
+ * the bounded state window contains no visible `usage.update` row.
+ */
+export async function resolveLatestUsageFallbackEvent(options: {
+  preserveTextFloor: boolean;
+  afterTs: number | undefined;
+  beforeTs: number | undefined;
+  stateTypes: readonly TimelineEventType[];
+  stateEvents: readonly TimelineEvent[];
+  stateCutoffTs: number | undefined;
+  fetchLatestUsage: () => Promise<TimelineEvent[]> | TimelineEvent[];
+}): Promise<{ event: TimelineEvent | undefined; readCount: number }> {
+  const {
+    preserveTextFloor,
+    afterTs,
+    beforeTs,
+    stateTypes,
+    stateEvents,
+    stateCutoffTs,
+    fetchLatestUsage,
+  } = options;
+  if (!preserveTextFloor || afterTs !== undefined || beforeTs !== undefined) {
+    return { event: undefined, readCount: 0 };
+  }
+  if (!stateTypes.includes('usage.update')) {
+    return { event: undefined, readCount: 0 };
+  }
+  const hasVisibleUsage = stateEvents.some(
+    (event) => event.type === 'usage.update' && (stateCutoffTs === undefined || event.ts >= stateCutoffTs),
+  );
+  if (hasVisibleUsage) {
+    return { event: undefined, readCount: 0 };
+  }
+  let latestInWindow: TimelineEvent | undefined;
+  for (const event of stateEvents) {
+    if (event.type !== 'usage.update') continue;
+    if (!latestInWindow || compareTimelineEventsForHistory(event, latestInWindow) > 0) {
+      latestInWindow = event;
+    }
+  }
+  if (latestInWindow) {
+    return { event: latestInWindow, readCount: 0 };
+  }
+  const rows = await fetchLatestUsage();
+  let latest: TimelineEvent | undefined;
+  for (const event of rows) {
+    if (event.type !== 'usage.update') continue;
+    if (!latest || compareTimelineEventsForHistory(event, latest) > 0) {
+      latest = event;
+    }
+  }
+  return { event: latest, readCount: rows.length };
+}
+
+/**
  * Interleave relevant `stateEvents` into `substantive` while keeping total
- * page count bounded at `maxTotalEvents` without ever evicting substantive rows.
+ * page count bounded at `maxTotalEvents` without ever evicting substantive rows
+ * or explicitly pinned fallback state events.
  */
 export function mergeSubstantiveAndStateEvents(options: {
   substantive: readonly TimelineEvent[];
   stateEvents: readonly TimelineEvent[];
+  pinnedStateEvents?: readonly TimelineEvent[];
   contentTypes: readonly TimelineEventType[];
   stateCutoffTs: number | undefined;
   maxTotalEvents?: number;
@@ -125,6 +182,7 @@ export function mergeSubstantiveAndStateEvents(options: {
   const {
     substantive,
     stateEvents,
+    pinnedStateEvents = [],
     contentTypes,
     stateCutoffTs,
     maxTotalEvents = TIMELINE_HISTORY_LIMITS.MAX_EVENTS,
@@ -135,17 +193,32 @@ export function mergeSubstantiveAndStateEvents(options: {
   const relevantState = stateCutoffTs === undefined
     ? stateEvents
     : stateEvents.filter((event) => event.ts >= stateCutoffTs);
-  const combined = relevantState.length > 0
-    ? [...substantive, ...relevantState].sort(compareTimelineEventsForHistory)
-    : [...substantive];
+  const byId = new Map<string, TimelineEvent>();
+  for (const event of substantive) {
+    const existing = byId.get(event.eventId);
+    byId.set(event.eventId, existing ? preferTimelineEvent(existing, event) : event);
+  }
+  for (const event of relevantState) {
+    const existing = byId.get(event.eventId);
+    byId.set(event.eventId, existing ? preferTimelineEvent(existing, event) : event);
+  }
+  const pinnedIds = new Set<string>();
+  for (const event of pinnedStateEvents) {
+    pinnedIds.add(event.eventId);
+    const existing = byId.get(event.eventId);
+    byId.set(event.eventId, existing ? preferTimelineEvent(existing, event) : event);
+  }
+  const combined = Array.from(byId.values()).sort(compareTimelineEventsForHistory);
   if (combined.length <= maxTotalEvents) {
     return { events: combined, trimmedByTotalCap: false };
   }
   const contentTypeSet = new Set<string>(contentTypes);
   const content = combined.filter((event) => contentTypeSet.has(event.type));
-  const state = combined.filter((event) => !contentTypeSet.has(event.type));
-  const stateBudget = Math.max(0, maxTotalEvents - content.length);
-  const trimmed = [...content, ...state.slice(Math.max(0, state.length - stateBudget))]
+  const pinned = combined.filter((event) => !contentTypeSet.has(event.type) && pinnedIds.has(event.eventId));
+  const state = combined.filter((event) => !contentTypeSet.has(event.type) && !pinnedIds.has(event.eventId));
+  const stateBudget = Math.max(0, maxTotalEvents - content.length - pinned.length);
+  const keptState = state.slice(Math.max(0, state.length - stateBudget));
+  const trimmed = [...content, ...pinned, ...keptState]
     .sort(compareTimelineEventsForHistory);
-  return { events: trimmed, trimmedByTotalCap: true };
+  return { events: trimmed, trimmedByTotalCap: keptState.length < state.length };
 }

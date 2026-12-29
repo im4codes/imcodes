@@ -8,6 +8,7 @@ import {
 } from './timeline-history-sanitize.js';
 import {
   mergeSubstantiveAndStateEvents,
+  resolveLatestUsageFallbackEvent,
   selectSubstantiveWithTextFloor,
 } from './timeline-history-selection.js';
 import { TIMELINE_HISTORY_MIN_TEXT_FLOOR } from '../../shared/timeline-history-limits.js';
@@ -256,9 +257,27 @@ export async function handleTimelineHistoryWorkerRequest(
 
     const readMs = Date.now() - tRead;
     const stateCutoffTs = selection.cursorFloorTs ?? selection.contiguousCutoffTs;
+    const usageFallback = await resolveLatestUsageFallbackEvent({
+      preserveTextFloor,
+      afterTs: message.afterTs,
+      beforeTs: message.beforeTs,
+      stateTypes: message.stateTypes,
+      stateEvents,
+      stateCutoffTs,
+      fetchLatestUsage: () => queryByTypes(
+        message.sessionName,
+        ['usage.update'],
+        1,
+        undefined,
+        undefined,
+        message.epoch,
+        undefined,
+      ),
+    });
     const merged = mergeSubstantiveAndStateEvents({
       substantive: selection.selectedSubstantive,
       stateEvents,
+      ...(usageFallback.event ? { pinnedStateEvents: [usageFallback.event] } : {}),
       contentTypes: message.contentTypes,
       stateCutoffTs,
     });
@@ -269,6 +288,7 @@ export async function handleTimelineHistoryWorkerRequest(
     const sanitized = shapeTimelineEventsForTransport(trimmed, {
       maxResponseBytes: message.maxResponseBytes,
       minTextFloor: preserveTextFloor ? TIMELINE_HISTORY_MIN_TEXT_FLOOR : 0,
+      ...(preserveTextFloor ? { preserveLatestUsage: true } : {}),
     });
     const detailCandidates = collectSelectedDetailCandidates(trimmed, sanitized.events);
     const sanitizeMs = Date.now() - tSanitize;
@@ -284,7 +304,7 @@ export async function handleTimelineHistoryWorkerRequest(
       source: TIMELINE_RESPONSE_SOURCES.WORKER_SQLITE,
       events: sanitized.events,
       detailCandidates,
-      eventsRead: substantive.length + selection.extraTextEventsRead + stateEvents.length,
+      eventsRead: substantive.length + selection.extraTextEventsRead + stateEvents.length + usageFallback.readCount,
       payloadBytes: sanitized.payloadBytes,
       droppedEvents: sanitized.droppedEvents,
       truncatedEvents: sanitized.truncatedEvents,
