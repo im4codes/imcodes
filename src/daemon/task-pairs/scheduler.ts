@@ -1165,7 +1165,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
       },
     );
     if (!resolved.ok) return undefined;
-    const { createPairSubSession, provisionSupervisionTarget } = await import('../supervision-auto-provision.js');
+    const { createPairSubSession, discardCreatedSessionIfUnassigned, provisionSupervisionTarget } = await import('../supervision-auto-provision.js');
     for (let i = 0; i < resolved.candidates.length; i += 1) {
       const candidate = resolved.candidates[i]!;
       const idempotencyKey = i === 0
@@ -1212,13 +1212,16 @@ export class TaskPairAutomation implements TaskPairScheduler {
           const wasCreated = late.created === true || late.evidence?.origin === 'spawned';
           if (!wasCreated) return;
           const targetName = late.target.name;
-          const latest = getSession(targetName);
-          if (latest && isSubSessionPinned(latest)) return;
-          if (late.target.sessionInstanceId && latest?.sessionInstanceId && latest.sessionInstanceId !== late.target.sessionInstanceId) return;
-          if (getTaskPairStore().findOpenPairParticipantConflict(targetName)) return;
           try {
-            const { stopSubSession } = await import('../subsession-manager.js');
-            await stopSubSession(targetName);
+            const [{ stopSubSession }, { getActiveServerLink }] = await Promise.all([
+              import('../subsession-manager.js'),
+              import('../active-server-link.js'),
+            ]);
+            await discardCreatedSessionIfUnassigned(targetName, {
+              expectedInstanceId: late.target.sessionInstanceId,
+              getSession,
+              stopSubSession: (name) => stopSubSession(name, getActiveServerLink()),
+            });
           } catch (error) {
             logger.warn({ err: error, targetName, taskId: input.taskId }, 'task-pair: failed to clean up late timed-out provision');
           }

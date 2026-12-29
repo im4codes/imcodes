@@ -791,4 +791,261 @@ describe('Round 2 P0 counterexamples: non-blocking contracts, real queue/reassig
     expect(stopped).toHaveLength(1);
     expect(records.size).toBe(1);
   });
+
+  it('preserves newly-created process and transport sessions on abort when already assigned to another open pair or instance changed, and excludes sessions during teardown', async () => {
+    const actualAutoProvision = await vi.importActual<typeof import('../../../src/daemon/supervision-auto-provision.js')>(
+      '../../../src/daemon/supervision-auto-provision.js',
+    );
+    const brain = makeSession({
+      name: BRAIN,
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      providerId: 'anthropic',
+      activeModel: 'claude-sonnet-4-6',
+    });
+
+    // 1) Real createPairSubSession (process): assigned to another open working pair during wait -> MUST NOT be stopped!
+    const procRecords = new Map<string, SessionRecord>([[brain.name, brain]]);
+    const procStopped: string[] = [];
+    const procController = new AbortController();
+    let adoptedProcName = '';
+    const procAssignedResult = await actualAutoProvision.createPairSubSession({
+      parentSessionName: brain.name,
+      config: makePoolConfig({
+        agentType: 'claude-code',
+        providerFamily: 'anthropic',
+        runtimeType: 'process',
+        model: 'claude-opus-4-6',
+      }),
+      label: 'Executor',
+      idempotencyKey: 'abort-proc-assigned',
+      signal: procController.signal,
+      metadata: {
+        createdBy: brain.name,
+        pairTaskId: 'tsk_abort_proc_src',
+        role: 'executor',
+        reason: 'default',
+      },
+    }, {
+      now: () => now,
+      listSessions: () => [...procRecords.values()],
+      getSession: (name) => procRecords.get(name),
+      startSubSession: async (sub) => {
+        adoptedProcName = `deck_sub_${sub.id}`;
+        procRecords.set(adoptedProcName, makeSession({
+          name: adoptedProcName,
+          role: 'worker',
+          parentSession: brain.name,
+          agentType: sub.type,
+          runtimeType: 'process',
+          state: 'starting' as never,
+          activeModel: sub.requestedModel,
+          sessionInstanceId: 'inst_proc_adopted',
+        }));
+      },
+      wait: async () => {
+        // Another pair claims the session before abort fires.
+        putTaskPairFixture(getTaskPairStore(), PROJECT, {
+          taskId: 'tsk_other_owner_proc',
+          brain: BRAIN,
+          executor: adoptedProcName,
+          status: 'working',
+          flags: [],
+          flagSides: {},
+          round: 0,
+          blocking: ['P0'],
+          previousAuditors: [],
+          capCounts: {},
+          capRound: 0,
+          createdAt: now,
+          updatedAt: now,
+        } satisfies TaskPairState);
+        expect(getTaskPairStore().findOpenPairParticipantConflict(adoptedProcName)).toBeTruthy();
+        procController.abort();
+      },
+      stopSubSession: async (name) => {
+        procStopped.push(name);
+        procRecords.delete(name);
+        return true;
+      },
+      hasRuntime: () => false,
+      readyTimeoutMs: 15_000,
+      maxPerProject: 30,
+    });
+    expect(procAssignedResult).toMatchObject({ ok: false, reason: 'readiness_timeout' });
+    expect(procStopped).toEqual([]);
+    expect(procRecords.has(adoptedProcName)).toBe(true);
+
+    // 2) Real createPairSubSession (process): instance id replaced before abort -> MUST NOT be stopped!
+    const instRecords = new Map<string, SessionRecord>([[brain.name, brain]]);
+    const instStopped: string[] = [];
+    const instController = new AbortController();
+    let replacedName = '';
+    const instResult = await actualAutoProvision.createPairSubSession({
+      parentSessionName: brain.name,
+      config: makePoolConfig({
+        agentType: 'claude-code',
+        providerFamily: 'anthropic',
+        runtimeType: 'process',
+        model: 'claude-opus-4-6',
+      }),
+      label: 'Executor',
+      idempotencyKey: 'abort-proc-instance-changed',
+      signal: instController.signal,
+      metadata: {
+        createdBy: brain.name,
+        pairTaskId: 'tsk_abort_inst_src',
+        role: 'executor',
+        reason: 'default',
+      },
+    }, {
+      now: () => now,
+      listSessions: () => [...instRecords.values()],
+      getSession: (name) => instRecords.get(name),
+      startSubSession: async (sub) => {
+        replacedName = `deck_sub_${sub.id}`;
+        instRecords.set(replacedName, makeSession({
+          name: replacedName,
+          role: 'worker',
+          parentSession: brain.name,
+          agentType: sub.type,
+          runtimeType: 'process',
+          state: 'starting' as never,
+          activeModel: sub.requestedModel,
+          sessionInstanceId: 'inst_original',
+        }));
+      },
+      wait: async () => {
+        const cur = instRecords.get(replacedName)!;
+        instRecords.set(replacedName, { ...cur, sessionInstanceId: 'inst_replaced' });
+        instController.abort();
+      },
+      stopSubSession: async (name) => {
+        instStopped.push(name);
+        instRecords.delete(name);
+        return true;
+      },
+      hasRuntime: () => false,
+      readyTimeoutMs: 15_000,
+      maxPerProject: 30,
+    });
+    expect(instResult).toMatchObject({ ok: false, reason: 'readiness_timeout' });
+    expect(instStopped).toEqual([]);
+    expect(instRecords.has(replacedName)).toBe(true);
+
+    // 3) Real provisionSupervisionTarget (transport): unassigned -> discarded; assigned -> preserved!
+    const tCfg = makePoolConfig({
+      agentType: 'claude-code-sdk',
+      providerFamily: 'anthropic',
+      runtimeType: 'transport',
+      model: 'claude-sonnet-4-6',
+      role: 'both',
+    });
+    for (const assignOtherPair of [false, true]) {
+      const tRecords = new Map<string, SessionRecord>([[brain.name, brain]]);
+      const tStopped: string[] = [];
+      const tController = new AbortController();
+      let tCreatedName = '';
+      const tResult = await actualAutoProvision.provisionSupervisionTarget({
+        parentSessionName: brain.name,
+        pool: 'primary',
+        provenance: 'manual_explicit',
+        requestedExecutionConfig: tCfg,
+        pairTaskId: assignOtherPair ? 'tsk_t_assigned' : 'tsk_t_unassigned',
+        idempotencyKey: assignOtherPair ? 'abort-t-assigned' : 'abort-t-unassigned',
+        taskPairOnDemand: true,
+        signal: tController.signal,
+      }, {
+        now: () => now,
+        listSessions: () => [...tRecords.values()],
+        getSession: (name) => tRecords.get(name),
+        startSubSession: async (sub) => {
+          tCreatedName = `deck_sub_${sub.id}`;
+          tRecords.set(tCreatedName, makeSession({
+            name: tCreatedName,
+            role: 'worker',
+            parentSession: brain.name,
+            agentType: sub.type,
+            providerId: 'anthropic',
+            runtimeType: 'transport',
+            state: 'starting' as never,
+            activeModel: sub.requestedModel,
+            sessionInstanceId: `inst_t_${assignOtherPair ? 'assigned' : 'free'}`,
+          }));
+        },
+        wait: async () => {
+          if (assignOtherPair) {
+            putTaskPairFixture(getTaskPairStore(), PROJECT, {
+              taskId: 'tsk_other_owner_transport',
+              brain: BRAIN,
+              auditor: tCreatedName,
+              status: 'in_audit',
+              flags: [],
+              flagSides: {},
+              round: 1,
+              blocking: ['P0'],
+              previousAuditors: [],
+              capCounts: {},
+              capRound: 1,
+              createdAt: now,
+              updatedAt: now,
+            } satisfies TaskPairState);
+          }
+          tController.abort();
+        },
+        stopSubSession: async (name) => {
+          tStopped.push(name);
+          tRecords.delete(name);
+          return true;
+        },
+        hasActiveSupervisionLease: () => false,
+        countActiveSupervisionAssignments: () => 0,
+        readyTimeoutMs: 15_000,
+        cooldownMs: 0,
+        idleReapMs: 60_000,
+      });
+      expect(tResult).toMatchObject({ ok: false, reason: 'readiness_timeout' });
+      if (assignOtherPair) {
+        expect(tStopped).toEqual([]);
+        expect(tRecords.has(tCreatedName)).toBe(true);
+      } else {
+        expect(tStopped).toEqual([tCreatedName]);
+        expect(tRecords.has(tCreatedName)).toBe(false);
+      }
+    }
+
+    // 4) Sessions actively inside discard teardown are excluded from listTaskPairCandidates.
+    const idleSub = makeSession({
+      name: `deck_sub_${PROJECT}_teardown`,
+      role: 'worker',
+      parentSession: brain.name,
+      agentType: 'claude-code-sdk',
+      providerId: 'anthropic',
+      runtimeType: 'transport',
+      activeModel: 'claude-sonnet-4-6',
+    });
+    const allWithSub = [brain, idleSub];
+    let releaseStop!: () => void;
+    const stopPromise = actualAutoProvision.discardCreatedSessionIfUnassigned(idleSub.name, {
+      getSession: (name) => allWithSub.find((s) => s.name === name),
+      stopSubSession: () => new Promise<void>((resolve) => { releaseStop = resolve; }),
+    });
+    await vi.waitFor(() => expect(actualAutoProvision.isSessionBeingDiscarded(idleSub.name)).toBe(true));
+    const whileDiscarding = listTaskPairCandidates({
+      brain: brain.name,
+      role: 'executor',
+      pool: 'primary',
+      exclude: new Set([brain.name]),
+    }, {
+      listSessions: () => allWithSub,
+      getSession: (name) => allWithSub.find((s) => s.name === name),
+      hasPendingMessages: () => false,
+      isWorking: () => false,
+    });
+    expect(whileDiscarding).toEqual([]);
+    releaseStop();
+    expect(await stopPromise).toBe(true);
+    expect(actualAutoProvision.isSessionBeingDiscarded(idleSub.name)).toBe(false);
+  });
 });

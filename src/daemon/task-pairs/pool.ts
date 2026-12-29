@@ -50,7 +50,7 @@ import {
   type SupervisionExecutionPoolKind,
 } from '../../../shared/supervision-execution-pool.js';
 import { delegationTargetInputs } from '../delegation-admission.js';
-import { configMatchesSession, configuredPools, poolDefinition } from '../supervision-auto-provision.js';
+import { configMatchesSession, configuredPools, isSessionBeingDiscarded, poolDefinition } from '../supervision-auto-provision.js';
 import { describeSupervisorDefaultsSyncGap, getCachedNonDeveloperMode } from '../supervisor-defaults-cache.js';
 import { getTransportRuntime } from '../../agent/session-manager.js';
 import { describeSessionWork, isSessionWorking } from '../session-working.js';
@@ -446,6 +446,7 @@ export function listTaskPairCandidates(input: {
       && !session.executionCloneMetadata
       && !isSubSessionPinned(session)
       && !input.exclude.has(session.name)
+      && !isSessionBeingDiscarded(session.name)
       && !SUPERVISION_DEFAULT_EXCLUDED_DEVELOPMENT_SESSIONS.includes(session.name)
       && (!isExcludedDevelopmentModel(resolveEffectiveSessionModel(session) ?? '') || (!anyPoolConfigOf(session) && isBrainIdenticalSession(parent, session)))
       && eligibleForRole(session)

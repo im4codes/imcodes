@@ -435,17 +435,67 @@ async function reapOneIdleAutomaticChild(
   }
 }
 
+const discardingSessions = new Set<string>();
+
+/** True while an abandoned newly-created session is being stopped/removed (excludes it from new pair picks). */
+export function isSessionBeingDiscarded(sessionName: string): boolean {
+  return discardingSessions.has(sessionName);
+}
+
+/**
+ * Shared safety gate for discarding a newly-created session after abort/timeout
+ * or late completion across transport, process, and scheduler paths.
+ *
+ * Re-validates pin, expected instance id, and open-pair assignment synchronously
+ * after any dynamic import and immediately before stopping, while marking the
+ * session in `discardingSessions` so no concurrent pick can adopt it during teardown.
+ */
+export async function discardCreatedSessionIfUnassigned(
+  sessionName: string,
+  options: {
+    expectedInstanceId?: string;
+    getSession: (name: string) => SessionRecord | undefined;
+    stopSubSession: (name: string) => Promise<unknown>;
+  },
+): Promise<boolean> {
+  if (discardingSessions.has(sessionName)) return false;
+  const { getInitializedTaskPairStore } = await import('./task-pairs/store.js');
+  if (discardingSessions.has(sessionName)) return false;
+  const canDiscardNow = (): boolean => {
+    const latest = options.getSession(sessionName);
+    if (latest && isSubSessionPinned(latest)) return false;
+    if (options.expectedInstanceId && latest?.sessionInstanceId && latest.sessionInstanceId !== options.expectedInstanceId) {
+      return false;
+    }
+    const store = getInitializedTaskPairStore();
+    if (store?.findOpenPairParticipantConflict(sessionName)) return false;
+    return true;
+  };
+  if (!canDiscardNow()) return false;
+  discardingSessions.add(sessionName);
+  try {
+    // Re-check synchronously after marking so a pick/save that won the microtask race still protects the session.
+    if (!canDiscardNow()) return false;
+    await options.stopSubSession(sessionName);
+    return true;
+  } catch (error) {
+    logger.warn({ err: error, sessionName }, 'auto-provision: could not discard unassigned session');
+    return false;
+  } finally {
+    discardingSessions.delete(sessionName);
+  }
+}
+
 async function discardHalfMade(
   deps: Required<Pick<SupervisionAutoProvisionDeps, 'getSession' | 'stopSubSession'>>,
   sessionName: string,
   expectedInstanceId?: string,
 ): Promise<void> {
-  const latest = deps.getSession(sessionName);
-  if (latest && isSubSessionPinned(latest)) return;
-  if (expectedInstanceId && latest?.sessionInstanceId && latest.sessionInstanceId !== expectedInstanceId) return;
-  try { await deps.stopSubSession(sessionName); } catch (error) {
-    logger.warn({ err: error, sessionName }, 'forced auto-provision: could not remove a half-made session');
-  }
+  await discardCreatedSessionIfUnassigned(sessionName, {
+    expectedInstanceId,
+    getSession: deps.getSession,
+    stopSubSession: deps.stopSubSession,
+  });
 }
 
 async function provisionConfig(
@@ -823,12 +873,11 @@ export async function createPairSubSession(
   if (!parent || parent.role !== 'brain') return { ok: false, reason: 'parent_unavailable' };
   const { subId, sessionName } = pairSessionIdentity(request);
   const discard = async (expectedInstanceId?: string): Promise<void> => {
-    const latest = deps.getSession(sessionName);
-    if (latest && isSubSessionPinned(latest)) return;
-    if (expectedInstanceId && latest?.sessionInstanceId && latest.sessionInstanceId !== expectedInstanceId) return;
-    try { await deps.stopSubSession(sessionName); } catch (error) {
-      logger.warn({ err: error, sessionName }, 'pair session creation: could not remove a half-made session');
-    }
+    await discardCreatedSessionIfUnassigned(sessionName, {
+      expectedInstanceId,
+      getSession: deps.getSession,
+      stopSubSession: deps.stopSubSession,
+    });
   };
   // The last gate before "created": the record is still in the store and has its runtime, then the server is told. Any miss removes the
   // session (a session this call did not create or that was pinned meanwhile is left alone) and reports it.
