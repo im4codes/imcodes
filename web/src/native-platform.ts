@@ -218,6 +218,7 @@ export interface PcAppLocalNodeStatus {
   localBoundServerId: string | null;
   canInstallThisComputer: boolean;
   installing: boolean;
+  changeReason?: 'bind';
 }
 
 export type PcAppLocalNodeInstallResult =

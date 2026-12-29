@@ -963,6 +963,7 @@ import {
   type DaemonStatsMeta,
 } from './daemon-stats-store.js';
 import { setServerLatencyMs } from './server-latency-store.js';
+import { usePcLocalServerAutoSwitch } from './hooks/usePcLocalServerAutoSwitch.js';
 import { useStableCallback } from './hooks/useStableCallback.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE, MSG_COMMAND_FAILED } from '@shared/ack-protocol.js';
 import { SHARE_CANCEL_FAILED_EVENT, doesShareCancelFailureMatchScope, notifyShareCancelFailure, setShareCancelActiveContextGetter, shareCancelFailureReasonKey, takeTrackedShareCancelScope, type ShareCancelFailure } from './share-cancel-feedback.js';
@@ -3772,7 +3773,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ) => void
   >(() => {});
   const dismissNotificationBlockingViewsRef = useRef<() => void>(() => {});
-  const handleSelectServerRef = useRef<(serverId: string) => Promise<void> | void>(() => {});
+  const handleSelectServerRef = useRef<(
+    serverId: string,
+    serverName?: string,
+    options?: { isPcLocalAutoSwitch?: boolean },
+  ) => Promise<void> | void>(() => {});
+  const notifyManualPcLocalServerSelectRef = useRef<() => void>(() => {});
   const cancelPendingNativeProNavRef = useRef<() => void>(() => {});
 
   const prevProAuthUserIdRef = useRef<string | null>(auth?.userId ?? null);
@@ -5818,6 +5824,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     });
   }, [auth, clearAuthState, selectedServerId, selectedServerIsOffline, serversLoaded]);
+
+  const { notifyManualServerSelect: notifyManualPcLocalServerSelect } = usePcLocalServerAutoSwitch({
+    auth,
+    servers,
+    serversLoaded,
+    serversSynced,
+    isOwnedServerId: (serverId) => ownedServerIdsRef.current.has(serverId),
+    selectedServerId,
+    selectedServerIsSharedIn: selectedShareTarget !== null,
+    aggregateViewActive,
+    manualDashboard,
+    refreshServers: (options) => loadServersRef.current?.(options),
+    onAutoSwitchServer: (server) => {
+      void handleSelectServerRef.current(server.id, server.name, { isPcLocalAutoSwitch: true });
+    },
+  });
+  notifyManualPcLocalServerSelectRef.current = notifyManualPcLocalServerSelect;
 
   // Periodically refresh server list so lastHeartbeatAt stays current
   const lastSharedAuthUserIdRef = useRef<string | null>(null);
@@ -12757,6 +12780,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     entry: SharedEntrySummary,
     options?: { dismissOverlaysOnOpen?: boolean },
   ) => {
+    notifyManualPcLocalServerSelectRef.current();
     armServerSwitchFocusGuardRef.current({
       exitingDashboard: manualDashboardRef.current,
       serverId: entry.serverId,
@@ -18742,8 +18766,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       focusGuardAlreadyArmed?: boolean;
       dismissOverlays?: boolean;
       scrollToBottom?: boolean;
+      isPcLocalAutoSwitch?: boolean;
     },
   ) => {
+    if (!options?.isPcLocalAutoSwitch) {
+      notifyManualPcLocalServerSelectRef.current();
+    }
     if (!options?.preserveAutoFocusState && !options?.focusGuardAlreadyArmed) {
       armServerSwitchFocusGuardRef.current({
         exitingDashboard: manualDashboard,
@@ -18862,6 +18890,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serverId: string,
     options?: { targetSessionName?: string; preserveAggregateView?: boolean },
   ) => {
+    notifyManualPcLocalServerSelectRef.current();
     if (!serverId || serverId === selectedServerIdRef.current) return;
     const serverName = servers.find((s) => s.id === serverId)?.name ?? null;
     sharedOpenAbortRef.current?.abort();
@@ -19009,6 +19038,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const handleUnifiedServerSelect = useStableCallback((item: UnifiedServerItem) => {
     if (item.isSharedIn) {
+      notifyManualPcLocalServerSelectRef.current();
       if (item.sharedEntry) {
         void openSharedServerEntryPreferringLast(item.sharedEntry, { dismissOverlaysOnOpen: true });
       }
@@ -24117,7 +24147,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         currentSharedTargetCovered,
         hideTaskMode: () => setShowTaskMode(false),
         onSelectAggregateTab: (tab) => selectAggregateTab(tab, { preserveAutoFocusState: true }),
-        onOpenSharedEntry: (entry) => { void handleOpenSharedEntry(entry, { source: 'ui' }); },
+        onOpenSharedEntry: (entry) => {
+          notifyManualPcLocalServerSelectRef.current();
+          void handleOpenSharedEntry(entry, { source: 'ui' });
+        },
         onSelectOwnedServer: (serverId, serverName, targetSessionName) => {
           void handleSelectServer(serverId, serverName, { targetSessionName, preserveAutoFocusState: true });
         },
@@ -28265,6 +28298,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 sharedEntriesError={sharedEntriesError}
                 openingSharedEntryId={openingSharedEntryId}
                 onOpenSharedEntry={(entry) => {
+                  notifyManualPcLocalServerSelectRef.current();
                   armServerSwitchFocusGuardRef.current({ exitingDashboard: manualDashboardRef.current, serverId: entry.serverId });
                   void handleOpenSharedEntry(entry, { dismissOverlaysOnOpen: true });
                 }}

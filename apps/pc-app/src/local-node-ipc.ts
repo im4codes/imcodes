@@ -63,6 +63,7 @@ export interface PcAppLocalNodeStatus {
   localBoundServerId: string | null;
   canInstallThisComputer: boolean;
   installing: boolean;
+  changeReason?: 'bind';
 }
 
 export type PcAppLocalNodeInstallResult =
@@ -137,7 +138,7 @@ export interface PcAppLocalNodeController {
   notifyAuthSessionCookieUpdated: (origin?: string | null, sessionValue?: string | null) => void;
   installThisComputer: () => Promise<PcAppLocalNodeInstallResult>;
   invalidateOriginContext: () => void;
-  notifyChanged: () => void;
+  notifyChanged: (options?: { changeReason?: 'bind' }) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
 }
@@ -531,7 +532,10 @@ export function createPcAppLocalNodeController(
     const sameServer = Boolean(currentOrigin && identityServerOrigin && identityServerOrigin === currentOrigin);
     const boundToDifferentServer = Boolean(currentOrigin && identityServerOrigin && identityServerOrigin !== currentOrigin);
     const nodeId = sameServer && identity ? identity.nodeId : null;
-    const localBoundServerId = currentOrigin ? deps.getLocalBoundServerId(currentOrigin) : null;
+    const rawLocalBoundServerId = currentOrigin ? deps.getLocalBoundServerId(currentOrigin) : null;
+    const localBoundServerId = typeof rawLocalBoundServerId === 'string' && rawLocalBoundServerId.trim()
+      ? rawLocalBoundServerId.trim()
+      : null;
     const canInstallThisComputer = Boolean(currentOrigin && resolvePcAppLocalNodeArtifactTarget(platform, arch));
     return {
       currentOrigin,
@@ -546,11 +550,14 @@ export function createPcAppLocalNodeController(
 
   const getStatus = (): PcAppLocalNodeStatus => getStatusForOrigin();
 
-  const notifyChanged = (): void => {
+  const notifyChanged = (options?: { changeReason?: 'bind' }): void => {
     try {
-      const status = getStatus();
+      const baseStatus = getStatus();
+      const status: PcAppLocalNodeStatus = options?.changeReason === 'bind'
+        ? { ...baseStatus, changeReason: 'bind' }
+        : baseStatus;
       deps.onStatusChanged?.(status);
-      if (deps.getCurrentTrustedOrigin()) {
+      if (status.currentOrigin) {
         deps.sendToRenderer?.(PC_APP_LOCAL_NODE_CHANNELS.changed, status);
       }
     } catch {

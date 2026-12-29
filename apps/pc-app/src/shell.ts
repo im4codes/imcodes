@@ -565,9 +565,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       return deps.showMessageBox(win, options);
     },
     showNotification: deps.showNotification ?? (() => {}),
-    onStateChanged: () => {
+    onStateChanged: (event) => {
       rebuildMenu();
-      localNodeControllerRef?.notifyChanged();
+      localNodeControllerRef?.notifyChanged(
+        event?.reason === 'bind' ? { changeReason: 'bind' } : undefined,
+      );
     },
   });
 

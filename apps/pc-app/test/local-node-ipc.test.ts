@@ -12,6 +12,7 @@ import {
   type PcAppLocalNodeControllerDeps,
 } from '../src/local-node-ipc.js';
 import { triggerStandaloneControlledNodePostInstallOnboarding } from '../../../src/node/macos-privacy-settings.js';
+import { BindCoordinator } from '../src/bind.js';
 import { createPcAppShell } from '../src/shell.js';
 import type { PcAppIpcFrameLike, PcAppIpcInvokeEventLike, PcAppIpcMainLike } from '../src/voice-ipc.js';
 
@@ -1448,5 +1449,105 @@ describe('PC App local controlled-node IPC', () => {
     const failedClaim = await runScenario({ platform: 'darwin', confirmStatus: 500 });
     expect(failedClaim.first).toEqual({ outcome: 'failed', nodeId: '1234567890' });
     expect(failedClaim.onboardingCalls).toBe(0);
+  });
+
+  it('emits PC_APP_LOCAL_NODE_CHANNELS.changed with fresh localBoundServerId after bind --skip-controlled-node even when nodeId stays null', async () => {
+    const dir = makeTempDir('pc-app-localnode-bind-');
+    const imcodesHome = join(dir, 'imcodes-home');
+    mkdirSync(imcodesHome, { recursive: true });
+    const fakeBin = join(dir, 'imcodes');
+    writeFileSync(fakeBin, '');
+    const idPath = join(dir, 'public-identity.json');
+    let activeOrigin: string | null = 'https://im.example';
+    const sendToRenderer = vi.fn();
+
+    let localNodeRef: ReturnType<typeof createPcAppLocalNodeController> | null = null;
+    const bind = new BindCoordinator({
+      platform: 'linux',
+      imcodesHome,
+      imcodesBinPath: fakeBin,
+      getCurrentTrustedOrigin: () => activeOrigin,
+      onDidNavigateTrustedOrigin: () => () => {},
+      showMessageBox: async () => ({ response: 0 }),
+      showNotification: () => {},
+      onStateChanged: (event) => {
+        localNodeRef?.notifyChanged(event?.reason === 'bind' ? { changeReason: 'bind' } : undefined);
+      },
+      runCli: async (_cmd, args) => {
+        expect(args).toContain('--skip-controlled-node');
+        writeFileSync(
+          join(imcodesHome, 'server.json'),
+          JSON.stringify({
+            serverId: '  srv-fresh-pc  ',
+            token: 'tok-test',
+            workerUrl: 'HTTPS://IM.EXAMPLE:443/',
+            serverName: 'fresh-pc',
+            boundAt: Date.now(),
+          }),
+        );
+        return { status: 0, signal: null, stdout: '', stderr: '', timedOut: false };
+      },
+    });
+
+    const controller = createPcAppLocalNodeController(makeDeps({
+      platform: 'linux',
+      arch: 'x64',
+      identityPaths: [idPath],
+      getCurrentTrustedOrigin: () => activeOrigin,
+      getLocalBoundServerId: (origin) => bind.getBoundServerIdForOrigin(origin),
+      sendToRenderer,
+    }));
+    localNodeRef = controller;
+
+    // Before bind: both nodeId and localBoundServerId are null.
+    expect(controller.getStatus()).toMatchObject({
+      currentOrigin: 'https://im.example',
+      nodeId: null,
+      localBoundServerId: null,
+    });
+
+    // Simulate successful `imcodes bind ... --skip-controlled-node` writing server.json & firing onStateChanged().
+    const bindResult = await (bind as unknown as {
+      runCli: NonNullable<ConstructorParameters<typeof BindCoordinator>[0]['runCli']>;
+    }).runCli(fakeBin, ['bind', 'https://im.example/bind/key', 'fresh-pc', '--skip-controlled-node'], {
+      env: {},
+      timeoutMs: 5000,
+      platform: 'linux',
+    });
+    expect(bindResult.status).toBe(0);
+    // Invoke onStateChanged with { reason: 'bind' } directly as bind.ts:1766 does after status === 0.
+    (bind as unknown as { deps: { onStateChanged?: (event?: { reason?: 'bind' }) => void } }).deps.onStateChanged?.({ reason: 'bind' });
+
+    expect(sendToRenderer).toHaveBeenCalledTimes(1);
+    expect(sendToRenderer).toHaveBeenCalledWith(
+      PC_APP_LOCAL_NODE_CHANNELS.changed,
+      expect.objectContaining({
+        currentOrigin: 'https://im.example',
+        nodeId: null,
+        localBoundServerId: 'srv-fresh-pc',
+        changeReason: 'bind',
+      }),
+    );
+    // Regular getStatus() snapshots must not carry the one-shot event reason.
+    expect(controller.getStatus().changeReason).toBeUndefined();
+
+    // Different origin must NOT expose the bound serverId from https://im.example.
+    activeOrigin = 'https://other.example';
+    controller.notifyChanged();
+    expect(sendToRenderer).toHaveBeenLastCalledWith(
+      PC_APP_LOCAL_NODE_CHANNELS.changed,
+      expect.objectContaining({
+        currentOrigin: 'https://other.example',
+        nodeId: null,
+        localBoundServerId: null,
+      }),
+    );
+
+    // Whitespace-only bound serverId from deps is normalized to null.
+    const blankCtrl = createPcAppLocalNodeController(makeDeps({
+      getCurrentTrustedOrigin: () => 'https://im.example',
+      getLocalBoundServerId: () => '   ',
+    }));
+    expect(blankCtrl.getStatus().localBoundServerId).toBeNull();
   });
 });

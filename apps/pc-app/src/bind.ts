@@ -161,7 +161,7 @@ export interface BindCoordinatorDeps {
   createPromptWindow?: PromptWindowFactory;
   writeClipboardText?: (text: string) => Promise<void> | void;
   readControlledNodeIdentity?: () => LocalNodePublicIdentity | null;
-  onStateChanged?: () => void;
+  onStateChanged?: (event?: { reason?: 'bind' }) => void;
   hostname?: () => string;
   imcodesHome?: string;
   plistPath?: string;
@@ -1763,7 +1763,7 @@ export class BindCoordinator {
             readFileSync: this.readFile,
           });
           const serverName = updated?.serverName ?? host;
-          this.deps.onStateChanged?.();
+          this.deps.onStateChanged?.({ reason: 'bind' });
           if (!this.disposed && (!isActive || isActive())) {
             this.deps.showNotification({
               title: tPcApp(this.locale, 'bind.success.title'),
