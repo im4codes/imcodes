@@ -151,30 +151,32 @@ function WorkPlanEditorModalBody({
 
   const planInitialProject = (editingPlan?.projectName ?? '').trim();
 
+  const resolveBoundEditProjectMode = (
+    planProject: string,
+    realSession: WorkPlanSessionOption | null,
+  ): ProjectMode => {
+    if (!planProject) return { kind: 'auto' };
+    if (!realSession) return { kind: 'pending_resolve' };
+    const boundProject = (realSession.projectName ?? '').trim();
+    return planProject === boundProject
+      ? { kind: 'auto' }
+      : { kind: 'custom', value: planProject };
+  };
+
   const [projectMode, setProjectMode] = useState<ProjectMode>(() => {
     if (!isEdit || !editingPlan) return { kind: 'auto' };
     if (editingPlan.serverId && editingPlan.sessionName) {
-      if (!realInitialSession) return { kind: 'pending_resolve' };
-      const boundProject = (realInitialSession.projectName ?? '').trim();
-      if (!planInitialProject) return boundProject ? { kind: 'pending_resolve' } : { kind: 'auto' };
-      return planInitialProject === boundProject
-        ? { kind: 'auto' }
-        : { kind: 'custom', value: planInitialProject };
+      return resolveBoundEditProjectMode(planInitialProject, realInitialSession);
     }
     return planInitialProject ? { kind: 'custom', value: planInitialProject } : { kind: 'auto' };
   });
 
   // Resolve once when the originally bound session's real metadata arrives late so
-  // matching projects follow naturally (and clear/rebind properly), differing projects
-  // latch as custom, and subsequent disconnects cannot revert the resolved mode.
-  const effectiveProjectMode: ProjectMode = (() => {
-    if (projectMode.kind !== 'pending_resolve' || !realInitialSession) return projectMode;
-    const boundProject = (realInitialSession.projectName ?? '').trim();
-    if (!planInitialProject) return boundProject ? projectMode : { kind: 'auto' };
-    return planInitialProject === boundProject
-      ? { kind: 'auto' }
-      : { kind: 'custom', value: planInitialProject };
-  })();
+  // matching projects follow naturally (and clear/rebind properly), differing non-empty
+  // projects latch as custom, and subsequent disconnects cannot revert the resolved mode.
+  const effectiveProjectMode: ProjectMode = projectMode.kind === 'pending_resolve' && realInitialSession
+    ? resolveBoundEditProjectMode(planInitialProject, realInitialSession)
+    : projectMode;
 
   useEffect(() => {
     if (projectMode.kind !== 'pending_resolve' || !realInitialSession) return;

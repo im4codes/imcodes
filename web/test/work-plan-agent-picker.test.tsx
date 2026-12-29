@@ -1062,4 +1062,95 @@ describe('Work Plan shared AgentSessionPicker & project auto-follow', () => {
     expect(apiUrls).toHaveLength(0);
     expect(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_aip_brain')).toBeTruthy();
   });
+
+  it('Round 4 P0-1: bound plan with null projectName enters auto mode on immediate and late session load and saves selected conversation project', async () => {
+    const emptyProjectPlan = makePlan({
+      id: 'wp_null_project',
+      serverId: 'srv-1',
+      serverName: 'Alpha',
+      sessionName: 'deck_aip_brain',
+      sessionLabel: 'AIP Brain',
+      projectName: null,
+      title: 'Null Project Plan',
+    });
+
+    // 1. Immediate session load: follows `aip`, no reset button, re-selecting original conversation & editing title saves projectName='aip'.
+    const immediateView = render(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={emptyProjectPlan}
+        availableSessions={[SAMPLE_SESSIONS[0]!]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const immProject = screen.getByTestId('work-plan-editor-project') as HTMLInputElement;
+    expect(immProject.value).toBe('aip');
+    expect(screen.getByTestId('work-plan-editor-project-following')).toBeTruthy();
+    expect(screen.queryByTestId('work-plan-editor-project-reset')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('work-plan-editor-target'));
+    await screen.findByTestId('work-plan-editor-picker-modal');
+    fireEvent.click(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_aip_brain'));
+    fireEvent.input(screen.getByTestId('work-plan-editor-title'), { target: { value: 'Immediate Save' } });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(submittedBodies).toHaveLength(1);
+    });
+    expect(submittedBodies[0]).toMatchObject({
+      planId: 'wp_null_project',
+      serverId: 'srv-1',
+      sessionName: 'deck_aip_brain',
+      projectName: 'aip',
+      title: 'Immediate Save',
+    });
+    immediateView.unmount();
+
+    // 2. Late session load: starts empty while metadata is missing, switches to `aip` once loaded, re-selecting original & editing title saves projectName='aip'.
+    const lateView = render(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={emptyProjectPlan}
+        availableSessions={[]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const lateProject = screen.getByTestId('work-plan-editor-project') as HTMLInputElement;
+    expect(lateProject.value).toBe('');
+
+    lateView.rerender(
+      <WorkPlanEditorModal
+        open
+        mode="edit"
+        editingPlan={emptyProjectPlan}
+        availableSessions={[SAMPLE_SESSIONS[0]!]}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    await waitFor(() => {
+      expect(lateProject.value).toBe('aip');
+    });
+    expect(screen.getByTestId('work-plan-editor-project-following')).toBeTruthy();
+    expect(screen.queryByTestId('work-plan-editor-project-reset')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('work-plan-editor-target'));
+    await screen.findByTestId('work-plan-editor-picker-modal');
+    fireEvent.click(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_aip_brain'));
+    fireEvent.input(screen.getByTestId('work-plan-editor-title'), { target: { value: 'Late Save' } });
+    fireEvent.click(screen.getByTestId('work-plan-editor-save'));
+    await waitFor(() => {
+      expect(submittedBodies).toHaveLength(2);
+    });
+    expect(submittedBodies[1]).toMatchObject({
+      planId: 'wp_null_project',
+      serverId: 'srv-1',
+      sessionName: 'deck_aip_brain',
+      projectName: 'aip',
+      title: 'Late Save',
+    });
+  });
 });
