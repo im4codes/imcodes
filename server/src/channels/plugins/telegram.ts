@@ -244,11 +244,12 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
     let lastId: string | undefined;
     try {
       if (uploadables.length > 0) {
+        const inlineCaption = fullText.length > 0 && fullText.length <= 1024 ? fullText : '';
         for (let i = 0; i < uploadables.length; i++) {
           const file = uploadables[i]!;
           const form = new FormData();
           form.append('chat_id', msg.channelId);
-          if (i === 0 && fullText) form.append('caption', fullText.slice(0, 1024));
+          if (i === 0 && inlineCaption) form.append('caption', inlineCaption);
           if (msg.replyToId && /^\d+$/.test(msg.replyToId)) form.append('reply_to_message_id', msg.replyToId);
           if (msg.threadId && /^\d+$/.test(msg.threadId)) form.append('message_thread_id', msg.threadId);
           form.append('document', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
@@ -260,6 +261,22 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
           if (!res.ok) return { ok: false, error: `telegram_http_${res.status}` };
           const json = await res.json().catch(() => null) as { result?: { message_id?: number } } | null;
           if (json?.result?.message_id !== undefined) lastId = String(json.result.message_id);
+        }
+        if (fullText.length > 1024) {
+          for (const chunk of splitChannelMessage(fullText, 4096)) {
+            const payload: Record<string, unknown> = { chat_id: msg.channelId, text: chunk };
+            if (msg.replyToId && /^\d+$/.test(msg.replyToId)) payload.reply_to_message_id = Number(msg.replyToId);
+            if (msg.threadId && /^\d+$/.test(msg.threadId)) payload.message_thread_id = Number(msg.threadId);
+            const res = await fetchImpl(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (!res.ok) return { ok: false, error: `telegram_http_${res.status}` };
+            const json = await res.json().catch(() => null) as { result?: { message_id?: number } } | null;
+            if (json?.result?.message_id !== undefined) lastId = String(json.result.message_id);
+          }
         }
         return { ok: true, ...(lastId ? { externalMessageId: lastId } : {}) };
       }

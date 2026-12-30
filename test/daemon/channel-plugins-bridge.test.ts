@@ -190,7 +190,7 @@ describe('daemon channel reply-watcher', () => {
     const formatted = formatChannelAttachmentLines(replies[0]!.attachments, { serverUrl: 'https://im.test' });
     expect(formatted).toContain('https://cdn.test/report.pdf');
     expect(formatted).not.toContain('/tmp/out/local.bin');
-    expect(formatted).toContain('https://im.test/cloud-docs/cdoc_abc123');
+    expect(formatted).toContain('https://im.test/api/cloud-docs/cdoc_abc123/download');
     expect(getActiveChannelReplyWatcherCount()).toBe(0);
 
     // Real multipart file upload & fail-closed checks on Telegram & Discord long-conn plugins
@@ -237,7 +237,24 @@ describe('daemon channel reply-watcher', () => {
         attachments: [{ name: 'Spec.docx', cloudDocId: 'cdoc_99' }],
       });
       const tgDocLinkCall = captured.filter((c) => c.url.includes('/sendMessage')).at(-1);
-      expect(String(tgDocLinkCall?.body)).toContain('https://im.test/cloud-docs/cdoc_99');
+      expect(String(tgDocLinkCall?.body)).toContain('https://im.test/api/cloud-docs/cdoc_99/download');
+
+      // Round 6 regression: 2103-char caption+file MUST NOT truncate END on Telegram & Discord long-conn
+      const longText = `${'B'.repeat(2100)}END`;
+      const beforeTgLong = captured.length;
+      const tgLongRes = await tgInst.sendOutbound({
+        pluginId: 'telegram', botId: 'tg-up', channelId: '100', replyToId: '11', threadId: '7',
+        text: longText,
+        attachments: [{ name: 'sample.txt', localPath: samplePath, mimeType: 'text/plain' }],
+      });
+      expect(tgLongRes.ok).toBe(true);
+      const tgSlice = captured.slice(beforeTgLong).filter((c) => !c.url.includes('/getUpdates'));
+      expect(tgSlice.filter((c) => c.url.includes('/sendDocument'))).toHaveLength(1);
+      const tgCombined = tgSlice
+        .map((c) => (c.body instanceof FormData ? String(c.body.get('caption') ?? '') : String(JSON.parse(String(c.body)).text ?? '')))
+        .join('');
+      expect(tgCombined).toContain('END');
+      expect(tgCombined.length).toBeGreaterThanOrEqual(longText.length);
       await tgInst.stop();
 
       const dcInst = await discordLongConnPlugin.start(
@@ -258,6 +275,22 @@ describe('daemon channel reply-watcher', () => {
       expect(dcFormCall).toBeDefined();
       const dcFile = (dcFormCall!.body as FormData).get('files[0]') as Blob;
       expect(await dcFile.text()).toBe('hello-real-file-bytes');
+
+      const beforeDcLong = captured.length;
+      const dcLongRes = await dcInst.sendOutbound({
+        pluginId: 'discord', botId: 'dc-up', channelId: '12345678901234567', replyToId: '12345678901234568',
+        text: longText,
+        attachments: [{ name: 'sample.txt', localPath: samplePath, mimeType: 'text/plain' }],
+      });
+      expect(dcLongRes.ok).toBe(true);
+      const dcSlice = captured.slice(beforeDcLong).filter((c) => c.url.includes('/channels/12345678901234567/messages'));
+      expect(dcSlice.filter((c) => c.body instanceof FormData)).toHaveLength(1);
+      expect(dcSlice.length).toBeGreaterThanOrEqual(2);
+      const dcCombined = dcSlice
+        .map((c) => (c.body instanceof FormData ? String(JSON.parse(String(c.body.get('payload_json'))).content ?? '') : String(JSON.parse(String(c.body)).content ?? '')))
+        .join('');
+      expect(dcCombined).toContain('END');
+      expect(dcCombined.length).toBeGreaterThanOrEqual(longText.length);
 
       const dcMissing = await dcInst.sendOutbound({
         pluginId: 'discord', botId: 'dc-up', channelId: '12345678901234567', text: '',

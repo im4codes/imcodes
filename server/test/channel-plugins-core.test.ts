@@ -38,6 +38,8 @@ import { channelPluginRoutes, channelDaemonRoutes } from '../src/channels/routes
 import { botRoutes } from '../src/routes/bot.js';
 import { webhookRoutes } from '../src/routes/webhook.js';
 import { outboundRoutes } from '../src/routes/outbound.js';
+import { createCloudDocsRoutes } from '../src/routes/cloud-docs.js';
+import type { CloudDocStorage } from '../src/storage/cloud-doc-storage.js';
 import { dispatchWorkReportToChannels, dispatchCronAlertToChannels } from '../src/channels/notifications.js';
 import {
   dispatchAskQuestionToChannels,
@@ -855,7 +857,66 @@ describe('channel webhook, approval atomic claim, and notifications', () => {
       tgCtx,
     );
     expect(tgDocLink.ok).toBe(true);
-    expect(String(fetchSpy.mock.calls.at(-1)?.[1]?.body)).toContain('https://im.test/cloud-docs/cdoc_77');
+    expect(String(fetchSpy.mock.calls.at(-1)?.[1]?.body)).toContain('https://im.test/api/cloud-docs/cdoc_77/download');
+
+    // Verify generated CloudDoc download URL hits the real mounted route handler (401 auth required, NOT 404)
+    const docsApp = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+    docsApp.route('/api', createCloudDocsRoutes({} as CloudDocStorage));
+    const docRouteRes = await docsApp.request('/api/cloud-docs/cdoc_77/download', {}, env);
+    expect(docRouteRes.status).toBe(401);
+
+    // Round 6 regression: 2103-char caption+file MUST NOT truncate END on server Telegram & Discord plugins
+    const longText = `${'A'.repeat(2100)}END`;
+    const tgLongCalls: Array<{ url: string; body: unknown }> = [];
+    fetchSpy.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+      tgLongCalls.push({ url: String(input), body: init?.body });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 90 }, id: 'dc-90' }), { status: 200 });
+    });
+    const tgLongRes = await tg.sendOutbound(
+      {
+        pluginId: 'telegram', botId: 'b-tg', channelId: '42', replyToId: '12', threadId: '7',
+        text: longText,
+        attachments: [{ name: 'relay.txt', contentBase64: b64, mimeType: 'text/plain' }],
+      },
+      tgCtx,
+    );
+    expect(tgLongRes.ok).toBe(true);
+    expect(tgLongCalls.filter((c) => c.url.includes('/sendDocument'))).toHaveLength(1);
+    const tgCombinedText = tgLongCalls
+      .map((c) => (c.body instanceof FormData ? String(c.body.get('caption') ?? '') : String(JSON.parse(String(c.body)).text ?? '')))
+      .join('');
+    expect(tgCombinedText).toContain('END');
+    expect(tgCombinedText.length).toBeGreaterThanOrEqual(longText.length);
+
+    const dcLongCalls: Array<{ url: string; body: unknown }> = [];
+    fetchSpy.mockImplementation(async (input: string | URL | Request, init?: RequestInit) => {
+      dcLongCalls.push({ url: String(input), body: init?.body });
+      return new Response(JSON.stringify({ id: 'dc-91' }), { status: 200 });
+    });
+    const dcLongRes = await dc.sendOutbound(
+      {
+        pluginId: 'discord', botId: 'b-dc', channelId: '99999999999999999', replyToId: '12345678901234567',
+        text: longText,
+        attachments: [{ name: 'relay.txt', contentBase64: b64, mimeType: 'text/plain' }],
+      },
+      {
+        bot: {
+          botId: 'b-dc', userId: 'u1', platform: 'discord',
+          config: { botToken: 'dc-tok' },
+          transport: CHANNEL_TRANSPORTS.WEBHOOK, enabled: true, label: null,
+          defaultServerId: null, defaultSessionName: null, allowedChannels: [], allowedUsers: [], notifyConfig: {},
+        },
+        serverUrl: 'https://im.test',
+      },
+    );
+    expect(dcLongRes.ok).toBe(true);
+    expect(dcLongCalls.filter((c) => c.body instanceof FormData)).toHaveLength(1);
+    expect(dcLongCalls.length).toBeGreaterThanOrEqual(2);
+    const dcCombinedText = dcLongCalls
+      .map((c) => (c.body instanceof FormData ? String(JSON.parse(String(c.body.get('payload_json'))).content ?? '') : String(JSON.parse(String(c.body)).content ?? '')))
+      .join('');
+    expect(dcCombinedText).toContain('END');
+    expect(dcCombinedText.length).toBeGreaterThanOrEqual(longText.length);
   });
 
   it('Round 2 regressions: cross-pod ask RPC, offline token release, scope isolation, multi-group TG dedup, expired dedup reuse, legacy registry, and long_conn bot test', async () => {

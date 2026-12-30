@@ -239,11 +239,12 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
         }
         let lastId: string | undefined;
         if (prepared.uploads.length > 0) {
+          const inlineCaption = fullText.length > 0 && fullText.length <= 1024 ? fullText : '';
           for (let i = 0; i < prepared.uploads.length; i++) {
             const file = prepared.uploads[i]!;
             const form = new FormData();
             form.append('chat_id', msg.channelId);
-            if (i === 0 && fullText) form.append('caption', fullText.slice(0, 1024));
+            if (i === 0 && inlineCaption) form.append('caption', inlineCaption);
             if (msg.replyToId && /^\d+$/.test(msg.replyToId)) form.append('reply_to_message_id', msg.replyToId);
             if (msg.threadId && /^\d+$/.test(msg.threadId)) form.append('message_thread_id', msg.threadId);
             form.append('document', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
@@ -262,6 +263,23 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
               if (data.result?.message_id !== undefined) lastId = String(data.result.message_id);
             } catch (err) {
               return { ok: false, error: redactToken(err, token) };
+            }
+          }
+          if (fullText.length > 1024) {
+            for (const chunk of splitChannelMessage(fullText, 4000)) {
+              try {
+                const data = await callTelegram(token, 'sendMessage', {
+                  chat_id: msg.channelId,
+                  text: chunk,
+                  ...(msg.replyToId && /^\d+$/.test(msg.replyToId) ? { reply_to_message_id: Number(msg.replyToId) } : {}),
+                  ...(msg.threadId && /^\d+$/.test(msg.threadId) ? { message_thread_id: Number(msg.threadId) } : {}),
+                }, fetchImpl);
+                if (!data.ok) return { ok: false, error: redactToken(data.description ?? 'send_failed', token) };
+                const resObj = data.result as { message_id?: number } | undefined;
+                if (resObj?.message_id !== undefined) lastId = String(resObj.message_id);
+              } catch (err) {
+                return { ok: false, error: redactToken(err, token) };
+              }
             }
           }
           return { ok: true, externalMessageId: lastId };

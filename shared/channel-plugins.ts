@@ -394,7 +394,7 @@ export function sanitizeChannelInboundTagValue(value: string | undefined, maxLen
 export function resolveChannelCloudDocUrl(cloudDocId: string, serverUrl?: string): string | null {
   const base = (serverUrl ?? '').trim().replace(/\/+$/, '');
   if (!base || (!base.startsWith('http://') && !base.startsWith('https://'))) return null;
-  return `${base}/cloud-docs/${encodeURIComponent(cloudDocId)}`;
+  return `${base}/api/cloud-docs/${encodeURIComponent(cloudDocId)}/download`;
 }
 
 export function formatChannelAttachmentLines(

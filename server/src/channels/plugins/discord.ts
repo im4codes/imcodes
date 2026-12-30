@@ -282,9 +282,10 @@ export const discordChannelPlugin: ServerChannelPlugin = {
     const validReplyTo = msg.replyToId && /^\d{15,25}$/.test(msg.replyToId) ? msg.replyToId : undefined;
     try {
       if (uploadables.length > 0) {
+        const chunks = fullText ? splitChannelMessage(fullText, 2000) : [];
         const form = new FormData();
         form.append('payload_json', JSON.stringify({
-          ...(fullText ? { content: fullText.slice(0, 2000) } : {}),
+          ...(chunks[0] ? { content: chunks[0] } : {}),
           ...(validReplyTo ? { message_reference: { message_id: validReplyTo } } : {}),
           attachments: uploadables.map((f, i) => ({ id: i, filename: f.name })),
         }));
@@ -299,7 +300,24 @@ export const discordChannelPlugin: ServerChannelPlugin = {
         });
         if (!res.ok) return { ok: false, error: `discord_http_${res.status}` };
         const data = await res.json().catch(() => null) as { id?: string } | null;
-        return { ok: true, ...(typeof data?.id === 'string' ? { externalMessageId: data.id } : {}) };
+        let lastId = typeof data?.id === 'string' ? data.id : undefined;
+        for (const chunk of chunks.slice(1)) {
+          const nextPayload: Record<string, unknown> = { content: chunk };
+          if (validReplyTo) nextPayload.message_reference = { message_id: validReplyTo };
+          const nextRes = await fetchImpl(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bot ${botToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(nextPayload),
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (!nextRes.ok) return { ok: false, error: `discord_http_${nextRes.status}` };
+          const nextData = await nextRes.json().catch(() => null) as { id?: string } | null;
+          if (typeof nextData?.id === 'string') lastId = nextData.id;
+        }
+        return { ok: true, ...(lastId ? { externalMessageId: lastId } : {}) };
       }
       const chunks = splitChannelMessage(fullText, 2000);
       let lastId: string | undefined;

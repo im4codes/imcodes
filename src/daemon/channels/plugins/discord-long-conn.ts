@@ -263,15 +263,17 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
         const targetChannel = msg.threadId && /^\d{15,25}$/.test(msg.threadId) ? msg.threadId : msg.channelId;
         const validReplyTo = msg.replyToId && /^\d{15,25}$/.test(msg.replyToId) ? msg.replyToId : undefined;
         if (prepared.uploads.length > 0) {
+          const chunks = fullText ? splitChannelMessage(fullText, 1950) : [];
           const form = new FormData();
           form.append('payload_json', JSON.stringify({
-            ...(fullText ? { content: fullText.slice(0, 2000) } : {}),
+            ...(chunks[0] ? { content: chunks[0] } : {}),
             ...(validReplyTo ? { message_reference: { message_id: validReplyTo } } : {}),
             attachments: prepared.uploads.map((f, i) => ({ id: i, filename: f.name })),
           }));
           prepared.uploads.forEach((f, i) => {
             form.append(`files[${i}]`, new Blob([new Uint8Array(f.bytes)], { type: f.mimeType }), f.name);
           });
+          let lastId: string | undefined;
           try {
             const res = await fetchImpl(`${DISCORD_API}/channels/${targetChannel}/messages`, {
               method: 'POST',
@@ -281,10 +283,19 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
             });
             const json = (await res.json().catch(() => ({}))) as { id?: string; message?: string };
             if (!res.ok) return { ok: false, error: redactBotToken(json.message ?? `http_${res.status}`, token) };
-            return { ok: true, externalMessageId: json.id };
+            lastId = json.id;
           } catch (err) {
             return { ok: false, error: redactBotToken(err, token) };
           }
+          for (const chunk of chunks.slice(1)) {
+            const res = await postMessage(targetChannel, {
+              content: chunk,
+              ...(validReplyTo ? { message_reference: { message_id: validReplyTo } } : {}),
+            });
+            if (!res.ok) return res;
+            lastId = res.externalMessageId;
+          }
+          return { ok: true, externalMessageId: lastId };
         }
         const chunks = splitChannelMessage(fullText, 1950);
         let lastId: string | undefined;
