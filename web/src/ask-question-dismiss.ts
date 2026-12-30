@@ -722,13 +722,7 @@ export function persistAskQuestionDismissal(
   return safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(bounded));
 }
 
-export interface PendingLegacyToolResolution {
-  sessionName: string;
-  toolUseId: string;
-  answer?: string;
-  disposition: AskQuestionDisposition;
-  resolvedAt?: number;
-}
+export { type PendingLegacyToolResolution } from './ask-question-legacy-staging.js';
 
 /**
  * Strip pre-existing legacy bare `session\0toolUseId` and `session\0tool:toolUseId`
