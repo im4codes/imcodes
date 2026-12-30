@@ -310,14 +310,14 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     this.activeJobControllers.delete(scope.jobController);
   }
 
-  private isAccountAlive(scope: CancelScope): boolean {
-    return scope.accountEpoch === liveControlFleetRegistry.getAccountEpoch();
+  private isSessionAlive(scope: CancelScope): boolean {
+    return scope.accountEpoch === liveControlFleetRegistry.getAccountEpoch()
+      && scope.globalEpoch === this.globalCancelEpoch;
   }
 
   private isCancelled(scope: CancelScope, hostKey: string): boolean {
-    if (!this.isAccountAlive(scope)) return true;
+    if (!this.isSessionAlive(scope)) return true;
     if (scope.jobController.signal.aborted) return true;
-    if (scope.globalEpoch !== this.globalCancelEpoch) return true;
     const expectedTargetEpoch = scope.targetEpochs.get(hostKey);
     if (expectedTargetEpoch !== undefined && expectedTargetEpoch !== this.getTargetEpoch(hostKey)) {
       return true;
@@ -541,7 +541,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       };
     } finally {
       this.unregisterController(target.hostKey, controller);
-      if (this.isAccountAlive(scope)) {
+      if (!this.isCancelled(scope, target.hostKey)) {
         const isFocused = liveControlFleetRegistry.getState().focusedTargetId === target.hostKey
           && liveControlFleetRegistry.getState().viewMode !== 'wall_grid';
         liveControlFleetRegistry.setTargetHighlight(target.hostKey, isFocused ? 'viewing' : 'idle');
@@ -612,7 +612,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       };
     } finally {
       this.unregisterController(target.hostKey, controller);
-      if (this.isAccountAlive(scope)) {
+      if (!this.isCancelled(scope, target.hostKey)) {
         const isFocused = liveControlFleetRegistry.getState().focusedTargetId === target.hostKey
           && liveControlFleetRegistry.getState().viewMode !== 'wall_grid';
         liveControlFleetRegistry.setTargetHighlight(target.hostKey, isFocused ? 'viewing' : 'idle');
@@ -665,7 +665,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
 
     const succeeded = results.filter((r) => r.ok).length;
     const failed = results.length - succeeded;
-    if (this.isAccountAlive(scope)) {
+    if (this.isSessionAlive(scope)) {
       liveControlFleetRegistry.appendActionLog({
         tool: LIVE_CONTROL_TOOLS.OPERATE_FLEET,
         summaryKey: 'live_control.log_fleet_result',
@@ -880,7 +880,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
         } finally {
           this.releaseCancelScope(scope);
         }
-        if (this.isAccountAlive(scope)) {
+        if (!this.isCancelled(scope, target.hostKey)) {
           liveControlFleetRegistry.appendActionLog({
             tool,
             targetId: target.hostKey,

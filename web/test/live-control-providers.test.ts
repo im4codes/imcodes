@@ -93,7 +93,7 @@ describe('Live Control provider registry & drivers', () => {
     expect(createLiveControlProvider('custom')).toBe(customStub);
   });
 
-  it('implements MiniCPM-o 5.5 single audio-unit clock with placeholder frame, no video-triggered pad, and tool_call_id loop', async () => {
+  it('implements MiniCPM-o 5.5 single audio-unit clock with valid placeholder JPEG, source invalidation, TTL expiry, and tool_call_id loop', async () => {
     vi.useFakeTimers();
     try {
       let ws!: FakeWebSocket;
@@ -121,19 +121,44 @@ describe('Live Control provider registry & drivers', () => {
       expect(ws.sent[0]?.type).toBe('session.init');
       expect((ws.sent[0]?.payload as Record<string, unknown>)?.fc_duplex).toBe(true);
 
-      // sendVisionFrame alone must NOT emit an extra audio-padded unit.
-      await provider.sendVisionFrame({
-        targetId: 'host-1', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'SlBFRw==', capturedAt: 1,
-      });
-      expect(ws.sent).toHaveLength(1);
-
-      // Single clock tick emits exactly one unit carrying audio + latest frame.
+      // 1. Before ANY frame arrives, first tick emits a complete, valid JPEG (SOI 0xFFD8 .. EOI 0xFFD9).
       vi.advanceTimersByTime(1_000);
       expect(ws.sent).toHaveLength(2);
-      expect(ws.sent[1]?.type).toBe('input.append');
-      const inp = ws.sent[1]?.input as Record<string, unknown>;
-      expect(inp.video_frames).toEqual(['SlBFRw==']);
-      expect(typeof inp.audio).toBe('string');
+      const firstInp = ws.sent[1]?.input as Record<string, unknown>;
+      const placeholderB64 = (firstInp.video_frames as string[])[0]!;
+      const placeholderBytes = Uint8Array.from(atob(placeholderB64), (c) => c.charCodeAt(0));
+      expect(placeholderBytes.length).toBeGreaterThan(200);
+      expect(placeholderBytes[0]).toBe(0xff);
+      expect(placeholderBytes[1]).toBe(0xd8);
+      expect(placeholderBytes.at(-2)).toBe(0xff);
+      expect(placeholderBytes.at(-1)).toBe(0xd9);
+
+      // 2. sendVisionFrame alone must NOT emit an extra audio-padded unit.
+      await provider.sendVisionFrame({
+        targetId: 'host-a', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'ZnJhbWUtQQ==', capturedAt: Date.now(),
+      });
+      expect(ws.sent).toHaveLength(2);
+
+      // 3. Single clock tick emits exactly one unit carrying audio + host-a frame.
+      vi.advanceTimersByTime(1_000);
+      expect(ws.sent).toHaveLength(3);
+      expect((ws.sent[2]?.input as Record<string, unknown>).video_frames).toEqual(['ZnJhbWUtQQ==']);
+      expect(typeof (ws.sent[2]?.input as Record<string, unknown>).audio).toBe('string');
+
+      // 4. Switching source / ending share invalidates cached host-a frame -> reverts immediately to placeholder.
+      provider.invalidateVisionFrame();
+      vi.advanceTimersByTime(1_000);
+      expect(ws.sent).toHaveLength(4);
+      expect((ws.sent[3]?.input as Record<string, unknown>).video_frames).toEqual([placeholderB64]);
+
+      // 5. Receiving host-b frame resumes it, then TTL (>4s without new frame) reverts to placeholder.
+      await provider.sendVisionFrame({
+        targetId: 'host-b', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'ZnJhbWUtQg==', capturedAt: Date.now(),
+      });
+      vi.advanceTimersByTime(1_000);
+      expect((ws.sent[4]?.input as Record<string, unknown>).video_frames).toEqual(['ZnJhbWUtQg==']);
+      vi.advanceTimersByTime(4_000);
+      expect((ws.sent.at(-1)?.input as Record<string, unknown>).video_frames).toEqual([placeholderB64]);
 
       ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta.audio', audio: 'QVVESU8=', sample_rate: 24000 }) });
       expect(onAudioChunk).toHaveBeenCalledWith('QVVESU8=', 24000);
@@ -209,7 +234,7 @@ describe('Live Control provider registry & drivers', () => {
 
     let resolved = false;
     const connectPromise = provider.connect({
-      config: { ...baseConfig('gemini-live', 'wss://example.com/live'), model: 'gemini-2.5-flash-native-audio-preview-12-25' },
+      config: { ...baseConfig('gemini-live', 'wss://example.com/live'), model: '' },
       apiKey: 'gem-key',
       visionSource: dummyVision,
       executor: dummyExecutor,
@@ -223,7 +248,7 @@ describe('Live Control provider registry & drivers', () => {
     expect(ws.sent).toHaveLength(1);
 
     const setup = ws.sent[0]?.setup as Record<string, unknown>;
-    expect(setup.model).toBe('models/gemini-2.5-flash-native-audio-preview-12-25');
+    expect(setup.model).toBe('models/gemini-2.5-flash-native-audio-preview-12-2025');
     const serializedSetup = JSON.stringify(setup);
     expect(serializedSetup).not.toContain('"oneOf"');
     expect(serializedSetup).not.toContain('"additionalProperties"');

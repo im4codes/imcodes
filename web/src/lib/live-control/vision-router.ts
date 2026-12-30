@@ -193,6 +193,7 @@ export class VisionSourceRouter implements LiveVisionSource {
   private readonly quality: number;
   private readonly captureScreenshotFn: NonNullable<VisionRouterOptions['captureScreenshot']>;
   private readonly frameListeners = new Set<(frame: LiveVisionFrame) => void>();
+  private readonly sourceChangeListeners = new Set<() => void>();
 
   private canvas: HTMLCanvasElement | null = null;
   private localStream: MediaStream | null = null;
@@ -295,6 +296,19 @@ export class VisionSourceRouter implements LiveVisionSource {
     };
   }
 
+  onSourceChange(listener: () => void): () => void {
+    this.sourceChangeListeners.add(listener);
+    return () => {
+      this.sourceChangeListeners.delete(listener);
+    };
+  }
+
+  private emitSourceChange(): void {
+    for (const listener of this.sourceChangeListeners) {
+      listener();
+    }
+  }
+
   private emitFrame(frame: LiveVisionFrame): void {
     for (const listener of this.frameListeners) {
       listener(frame);
@@ -311,6 +325,7 @@ export class VisionSourceRouter implements LiveVisionSource {
   private bumpCaptureEpoch(): number {
     this.captureEpoch += 1;
     this.abortPendingScreenshot();
+    this.emitSourceChange();
     return this.captureEpoch;
   }
 
@@ -399,6 +414,7 @@ export class VisionSourceRouter implements LiveVisionSource {
           videoTrack.addEventListener('ended', () => {
             if (this.localStream === stream) {
               this.releaseLocalStream();
+              this.bumpCaptureEpoch();
               liveControlFleetRegistry.patchState({ lastFallbackReason: 'display_share_ended' });
             }
           });

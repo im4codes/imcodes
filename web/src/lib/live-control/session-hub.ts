@@ -44,6 +44,7 @@ export class LiveControlSessionHub {
   private audioIo: LiveAudioIo | null = null;
   private provider: LiveControlProvider | null = null;
   private frameUnsub: (() => void) | null = null;
+  private sourceChangeUnsub: (() => void) | null = null;
   private topologyUnsub: (() => void) | null = null;
   private configLoaded = false;
   private lastTopologyFingerprint = '';
@@ -186,6 +187,10 @@ export class LiveControlSessionHub {
         this.frameUnsub();
         this.frameUnsub = null;
       }
+      if (this.sourceChangeUnsub) {
+        this.sourceChangeUnsub();
+        this.sourceChangeUnsub = null;
+      }
       if (this.topologyUnsub) {
         this.topologyUnsub();
         this.topologyUnsub = null;
@@ -293,7 +298,10 @@ export class LiveControlSessionHub {
             if ((nextState === 'disconnected' || nextState === 'error') && this.provider === provider) {
               // Remote close / fatal error tears down timers, mic, vision, and queued actions.
               this.sessionEpoch += 1;
-              void this.cleanupSession(nextState, nextState === 'error' ? (detail ?? 'connection_failed') : null, detail ?? null);
+              void this.cleanupSession(nextState, nextState === 'error' ? (detail ?? 'connection_failed') : null, detail ?? null, {
+                releaseLocalStream: true,
+                clearTransient: true,
+              });
               return;
             }
             liveControlFleetRegistry.patchState({
@@ -341,7 +349,10 @@ export class LiveControlSessionHub {
     } catch (err) {
       if (!isCurrentEpoch()) return;
       this.sessionEpoch += 1;
-      await this.cleanupSession('error', err instanceof Error ? err.message : 'connection_failed');
+      await this.cleanupSession('error', err instanceof Error ? err.message : 'connection_failed', null, {
+        releaseLocalStream: true,
+        clearTransient: true,
+      });
       return;
     }
 
@@ -351,6 +362,11 @@ export class LiveControlSessionHub {
       return;
     }
 
+    this.sourceChangeUnsub = this.visionRouter.onSourceChange(() => {
+      if (isCurrentEpoch() && this.provider === provider) {
+        (provider as { invalidateVisionFrame?: () => void }).invalidateVisionFrame?.();
+      }
+    });
     this.frameUnsub = this.visionRouter.subscribeFrames((frame) => {
       if (isCurrentEpoch() && this.provider === provider) {
         void provider.sendVisionFrame(frame).catch(() => {});

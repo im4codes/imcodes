@@ -2,7 +2,7 @@
  * Gemini Multimodal Live WebSocket adapter for Live Control.
  *
  * - Normalizes model resource name (`models/<id>`) using a current supported
- *   native-audio default (`gemini-2.5-flash-native-audio-preview-12-25`).
+ *   native-audio default (`gemini-2.5-flash-native-audio-preview-12-2025`).
  * - Sanitizes JSON Schema parameters (`const`, `oneOf`, `not`, `additionalProperties`)
  *   while PRESERVING every property of `operate_fleet` (root `oneOf` dropped,
  *   nested `targets` `oneOf` converted to `anyOf` + `enum`).
@@ -25,7 +25,7 @@ export interface GeminiLiveProviderOptions {
   createWebSocket?: (url: string) => WebSocket;
 }
 
-export const DEFAULT_GEMINI_LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-25';
+export const DEFAULT_GEMINI_LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-2025';
 
 const DEFAULT_SYSTEM_INSTRUCTION = [
   'You are a concise realtime voice assistant controlling one or more computers.',

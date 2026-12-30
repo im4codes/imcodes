@@ -280,4 +280,40 @@ describe('VisionSourceRouter', () => {
     expect(await p).toBeNull();
     slowRouter.stop();
   });
+
+  it('notifies source-change listeners on view switch, local rebind, and screen share end', async () => {
+    const onChange = vi.fn();
+    const unsub = router.onSourceChange(onChange);
+    let endedHandler: (() => void) | undefined;
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getDisplayMedia: vi.fn(async () => ({
+          active: true,
+          getTracks: () => [{ stop: vi.fn() }],
+          getVideoTracks: () => [{
+            addEventListener: (ev: string, fn: () => void) => {
+              if (ev === 'ended') endedHandler = fn;
+            },
+            stop: vi.fn(),
+          }],
+        }) as unknown as MediaStream),
+      },
+    });
+
+    liveControlFleetRegistry.setManualLocalNodeId('node_x');
+    router.setViewMode('local');
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    expect(await router.requestLocalScreenShare()).toBe(true);
+    endedHandler?.();
+    expect(onChange).toHaveBeenCalledTimes(2);
+
+    liveControlFleetRegistry.setManualLocalNodeId('node_y');
+    expect(onChange).toHaveBeenCalledTimes(3);
+
+    router.setViewMode('wall_grid');
+    expect(onChange).toHaveBeenCalledTimes(4);
+    unsub();
+  });
 });

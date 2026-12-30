@@ -362,4 +362,43 @@ describe('LiveControlActionExecutor', () => {
     expect(liveControlFleetRegistry.getState().actionLog).toHaveLength(0);
     expect(liveControlFleetRegistry.getTargetHighlightState('host-win').highlight).toBe('idle');
   });
+
+  it('does not write late action logs or clobber highlights after same-account disconnect/stop', async () => {
+    let resolvePrior!: (env: ComputerUseHttpEnvelope) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { resolvePrior = resolve; }));
+
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+    const actionPromise = executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'type_text',
+      text: 'prior-session',
+    });
+
+    // Simulate same-account disconnect cleanup + subsequent reconnect highlight before prior RPC settles.
+    await executor.stopActions(undefined, { recordLog: false });
+    liveControlFleetRegistry.patchState({ actionLog: [] });
+    liveControlFleetRegistry.clearAllHighlights();
+
+    resolvePrior(okEnvelope('type_text'));
+    await actionPromise;
+
+    expect(liveControlFleetRegistry.getState().actionLog).toHaveLength(0);
+    expect(liveControlFleetRegistry.getTargetHighlightState('host-win').highlight).toBe('idle');
+
+    // Also verify a reconnected session's highlight is not clobbered by a prior cancelled request.
+    let resolveStale!: (env: ComputerUseHttpEnvelope) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }));
+    const stalePromise = executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'press_key',
+      key: 'Escape',
+    });
+    await executor.stopActions(undefined, { recordLog: false });
+    liveControlFleetRegistry.patchState({ actionLog: [] });
+    liveControlFleetRegistry.setTargetHighlight('host-win', 'acting');
+    resolveStale(okEnvelope('press_key'));
+    await stalePromise;
+    expect(liveControlFleetRegistry.getState().actionLog).toHaveLength(0);
+    expect(liveControlFleetRegistry.getTargetHighlightState('host-win').highlight).toBe('acting');
+  });
 });
