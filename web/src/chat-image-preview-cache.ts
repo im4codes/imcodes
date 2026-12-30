@@ -65,6 +65,7 @@ interface MemoryCacheEntry {
   generation: number;
   inFlight: boolean;
   pendingWrite: boolean;
+  persistedMeta?: StoredChatImageMetaRecord;
   invalidated?: boolean;
   superseded?: boolean;
 }
@@ -497,12 +498,16 @@ async function ensureIdbOpen(now: number = Date.now()): Promise<IDBDatabase | nu
   return idbOpenPromise;
 }
 
-async function readRecordFromIdb(key: string, now: number): Promise<StoredChatImageRecord | null> {
+async function readRecordFromIdb(
+  key: string,
+  now: number,
+  options?: { shouldAbortRepair?: () => boolean },
+): Promise<StoredChatImageRecord | null> {
   const db = await ensureIdbOpen(now);
   if (!db) return null;
   try {
+    const hasMetaStore = db.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME);
     const result = await runIdbTx<{ record?: StoredChatImageRecord; meta?: StoredChatImageMetaRecord }>((resolve, reject) => {
-      const hasMetaStore = db.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME);
       const stores = hasMetaStore
         ? [CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME]
         : [CHAT_IMAGE_IDB_STORE_NAME];
@@ -543,6 +548,32 @@ async function readRecordFromIdb(key: string, now: number): Promise<StoredChatIm
       void deleteRecordFromIdb(key, now);
       return null;
     }
+    if (hasMetaStore && !meta) {
+      const repairedMeta = toImageMetaRecord(merged);
+      void enqueueIdbMutation(async () => {
+        if (options?.shouldAbortRepair?.()) return;
+        const db = await ensureIdbOpen(now);
+        if (!db || options?.shouldAbortRepair?.()) return;
+        try {
+          await runIdbTx<void>((resolve, reject) => {
+            const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
+            const store = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
+            const existingReq = store.get(key);
+            existingReq.onsuccess = () => {
+              if (!existingReq.result) {
+                store.put(repairedMeta);
+              }
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error ?? new Error('idb_meta_repair_aborted'));
+            return tx;
+          });
+        } catch {
+          // Non-fatal
+        }
+      });
+    }
     return merged;
   } catch {
     return null;
@@ -559,15 +590,17 @@ function writeRecordAtomicInIdb(
   record: StoredChatImageRecord,
   now: number,
   forceFraction = 0,
-): Promise<void> {
-  return runIdbTx<void>((resolve, reject) => {
+): Promise<{ wrote: boolean; evictedKeys: string[] }> {
+  return runIdbTx<{ wrote: boolean; evictedKeys: string[] }>((resolve, reject) => {
     const tx = db.transaction([CHAT_IMAGE_IDB_META_STORE_NAME, CHAT_IMAGE_IDB_STORE_NAME], 'readwrite');
     const metaStore = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
     const imagesStore = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
     const live: Array<{ key: string; byteSize: number; lastAccessedAt: number }> = [];
+    const evictedKeys: string[] = [];
     let totalBytes = 0;
+    let wrote = false;
 
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => resolve({ wrote, evictedKeys });
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error ?? new Error('idb_write_aborted'));
 
@@ -583,6 +616,7 @@ function writeRecordAtomicInIdb(
           } else if (now > val.expiresAt) {
             cursor.delete();
             imagesStore.delete(val.key);
+            evictedKeys.push(val.key);
           } else {
             const size = typeof val.byteSize === 'number' && Number.isFinite(val.byteSize) ? val.byteSize : 0;
             live.push({
@@ -605,6 +639,7 @@ function writeRecordAtomicInIdb(
             totalBytes -= victim.byteSize;
             metaStore.delete(victim.key);
             imagesStore.delete(victim.key);
+            evictedKeys.push(victim.key);
           }
         }
 
@@ -618,12 +653,14 @@ function writeRecordAtomicInIdb(
           totalBytes -= victim.byteSize;
           metaStore.delete(victim.key);
           imagesStore.delete(victim.key);
+          evictedKeys.push(victim.key);
         }
 
         // If a single entry somehow exceeds total cap (shouldn't happen due to 20 MiB single cap), guard cleanly
         if (totalBytes + record.byteSize <= maxIdbBytes) {
           imagesStore.put(record);
           metaStore.put(toImageMetaRecord(record));
+          wrote = true;
         }
       } catch (err) {
         reject(err);
@@ -635,10 +672,20 @@ function writeRecordAtomicInIdb(
   });
 }
 
+function clearPersistedMetaForKeys(keys: readonly string[]): void {
+  for (const key of keys) {
+    const live = memoryCache.get(key);
+    if (live) live.persistedMeta = undefined;
+    const active = activeLoadByKey.get(key);
+    if (active) active.persistedMeta = undefined;
+  }
+}
+
 async function writeRecordToIdb(
   record: StoredChatImageRecord,
   now: number,
   shouldAbort?: () => boolean,
+  onPersisted?: (meta: StoredChatImageMetaRecord) => void,
 ): Promise<void> {
   if (record.byteSize > CHAT_IMAGE_IDB_MAX_SINGLE_BYTES || record.byteSize > getChatImageIdbMaxBytes()) return;
   return enqueueIdbMutation(async () => {
@@ -648,7 +695,9 @@ async function writeRecordToIdb(
 
     let currentRecord = record;
     try {
-      await writeRecordAtomicInIdb(db, currentRecord, now, 0);
+      const outcome = await writeRecordAtomicInIdb(db, currentRecord, now, 0);
+      clearPersistedMetaForKeys(outcome.evictedKeys);
+      if (outcome.wrote) onPersisted?.(toImageMetaRecord(currentRecord));
     } catch (err) {
       if (shouldAbort?.()) return;
       if (isDataCloneError(err) && currentRecord.blob && typeof currentRecord.blob.arrayBuffer === 'function') {
@@ -667,7 +716,9 @@ async function writeRecordToIdb(
             ...(currentRecord.fileVersion ? { fileVersion: currentRecord.fileVersion } : {}),
             ...(currentRecord.lastRevalidatedAt !== undefined ? { lastRevalidatedAt: currentRecord.lastRevalidatedAt } : {}),
           };
-          await writeRecordAtomicInIdb(db, currentRecord, now, 0);
+          const outcome = await writeRecordAtomicInIdb(db, currentRecord, now, 0);
+          clearPersistedMetaForKeys(outcome.evictedKeys);
+          if (outcome.wrote) onPersisted?.(toImageMetaRecord(currentRecord));
           return;
         } catch (cloneRetryErr) {
           if (!isQuotaExceededError(cloneRetryErr)) return;
@@ -676,7 +727,9 @@ async function writeRecordToIdb(
       }
       if (isQuotaExceededError(err) && !shouldAbort?.()) {
         try {
-          await writeRecordAtomicInIdb(db, currentRecord, now, 0.25);
+          const outcome = await writeRecordAtomicInIdb(db, currentRecord, now, 0.25);
+          clearPersistedMetaForKeys(outcome.evictedKeys);
+          if (outcome.wrote) onPersisted?.(toImageMetaRecord(currentRecord));
         } catch {
           // Degrade gracefully when IndexedDB storage stays full
         }
@@ -685,37 +738,13 @@ async function writeRecordToIdb(
   });
 }
 
-async function repairMissingImageMetaFromStore(
-  db: IDBDatabase,
-  key: string,
+function buildRepairedMeta(
+  fallbackMeta: StoredChatImageMetaRecord | undefined,
   now: number,
   patch: { lastAccessedAt?: number; lastRevalidatedAt?: number; fileVersion?: string },
-  shouldAbort?: () => boolean,
-): Promise<void> {
-  if (shouldAbort?.()) return;
-  const record = await runIdbTx<StoredChatImageRecord | undefined>((resolve, reject) => {
-    const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readonly');
-    const req = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).get(key);
-    req.onsuccess = () => resolve(req.result as StoredChatImageRecord | undefined);
-    req.onerror = () => reject(req.error);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error('idb_meta_repair_read_aborted'));
-    return tx;
-  });
-  if (!record || shouldAbort?.()) return;
-  if (now > record.expiresAt) {
-    await runIdbTx<void>((resolve, reject) => {
-      const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
-      tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).delete(key);
-      tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error ?? new Error('idb_meta_repair_delete_aborted'));
-      return tx;
-    });
-    return;
-  }
-  const repaired = toImageMetaRecord(record);
+): StoredChatImageMetaRecord | null {
+  if (!fallbackMeta || now > fallbackMeta.expiresAt) return null;
+  const repaired: StoredChatImageMetaRecord = { ...fallbackMeta };
   if (patch.lastAccessedAt !== undefined) {
     repaired.lastAccessedAt = Math.max(repaired.lastAccessedAt, patch.lastAccessedAt);
   }
@@ -727,44 +756,39 @@ async function repairMissingImageMetaFromStore(
   if (patch.fileVersion && !repaired.fileVersion) {
     repaired.fileVersion = patch.fileVersion;
   }
-  await runIdbTx<void>((resolve, reject) => {
-    const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
-    tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).put(repaired);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error('idb_meta_repair_write_aborted'));
-    return tx;
-  });
+  return repaired;
 }
 
-async function touchIdbAccess(key: string, now: number, shouldAbort?: () => boolean): Promise<void> {
+async function touchIdbAccess(
+  key: string,
+  now: number,
+  shouldAbort?: () => boolean,
+  getFallbackMeta?: () => StoredChatImageMetaRecord | undefined,
+): Promise<void> {
   return enqueueIdbMutation(async () => {
     if (shouldAbort?.()) return;
     const db = await ensureIdbOpen(now);
     if (!db || shouldAbort?.()) return;
     try {
-      const missingMeta = await runIdbTx<boolean>((resolve, reject) => {
+      await runIdbTx<void>((resolve, reject) => {
         const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
         const store = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
-        let missing = false;
         const req = store.get(key);
         req.onsuccess = () => {
           const rec = req.result as StoredChatImageMetaRecord | undefined;
           if (!rec) {
-            missing = true;
+            const repaired = buildRepairedMeta(getFallbackMeta?.(), now, { lastAccessedAt: now });
+            if (repaired) store.put(repaired);
           } else if (now <= rec.expiresAt) {
             rec.lastAccessedAt = now;
             store.put(rec);
           }
         };
-        tx.oncomplete = () => resolve(missing);
+        tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error('idb_touch_aborted'));
         return tx;
       });
-      if (missingMeta) {
-        await repairMissingImageMetaFromStore(db, key, now, { lastAccessedAt: now }, shouldAbort);
-      }
     } catch {
       // Non-fatal
     }
@@ -772,6 +796,7 @@ async function touchIdbAccess(key: string, now: number, shouldAbort?: () => bool
 }
 
 async function deleteRecordFromIdb(key: string, now: number = Date.now()): Promise<void> {
+  clearPersistedMetaForKeys([key]);
   return enqueueIdbMutation(async () => {
     const db = await ensureIdbOpen(now);
     if (!db) return;
@@ -902,6 +927,7 @@ export function peekCachedChatLocalImagePreview(
       cacheKey,
       now,
       () => isEntryInvalidated(existing) || isEntrySuperseded(existing),
+      () => existing.persistedMeta,
     );
   }
 
@@ -973,41 +999,36 @@ function persistIdbRevalidationMeta(
   lastRevalidatedAt: number,
   fileVersion: string | undefined,
   shouldAbort: () => boolean,
+  getFallbackMeta?: () => StoredChatImageMetaRecord | undefined,
 ): void {
   void enqueueIdbMutation(async () => {
     if (shouldAbort()) return;
     const db = await ensureIdbOpen(lastRevalidatedAt);
     if (!db || shouldAbort()) return;
     try {
-      const missingMeta = await runIdbTx<boolean>((resolve, reject) => {
+      await runIdbTx<void>((resolve, reject) => {
         const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
         const store = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
-        let missing = false;
         const req = store.get(key);
         req.onsuccess = () => {
           const rec = req.result as StoredChatImageMetaRecord | undefined;
           if (!rec) {
-            missing = true;
+            const repaired = buildRepairedMeta(getFallbackMeta?.(), lastRevalidatedAt, {
+              lastRevalidatedAt,
+              ...(fileVersion ? { fileVersion } : {}),
+            });
+            if (repaired) store.put(repaired);
           } else if (lastRevalidatedAt <= rec.expiresAt) {
             rec.lastRevalidatedAt = lastRevalidatedAt;
             if (fileVersion && !rec.fileVersion) rec.fileVersion = fileVersion;
             store.put(rec);
           }
         };
-        tx.oncomplete = () => resolve(missing);
+        tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error('idb_revalidate_touch_aborted'));
         return tx;
       });
-      if (missingMeta) {
-        await repairMissingImageMetaFromStore(
-          db,
-          key,
-          lastRevalidatedAt,
-          { lastRevalidatedAt, ...(fileVersion ? { fileVersion } : {}) },
-          shouldAbort,
-        );
-      }
     } catch {
       // Non-fatal
     }
@@ -1070,6 +1091,7 @@ function startRevalidateCachedChatLocalImagePreview(
               now,
               liveEntry.fileVersion,
               () => isEntryInvalidated(liveEntry) || isEntrySuperseded(liveEntry) || getKeyGen(cacheKey) !== targetGen,
+              () => liveEntry.persistedMeta,
             );
           }
         }
@@ -1207,6 +1229,7 @@ function startRevalidateCachedChatLocalImagePreview(
           },
           now,
           () => isEntryInvalidated(nextEntry) || isEntrySuperseded(nextEntry) || getKeyGen(cacheKey) !== nextGen,
+          (meta) => { nextEntry.persistedMeta = meta; },
         ).finally(() => {
           nextEntry.pendingWrite = false;
           if (pendingWrites.get(cacheKey) === writePromise) {
@@ -1445,7 +1468,9 @@ export function getCachedChatLocalImagePreview(
       }
 
       if (persist && !isEntryInvalidated(entry) && !isEntrySuperseded(entry)) {
-        const stored = await readRecordFromIdb(cacheKey, now);
+        const stored = await readRecordFromIdb(cacheKey, now, {
+          shouldAbortRepair: () => isEntryInvalidated(entry) || isEntrySuperseded(entry) || getKeyGen(cacheKey) !== entryGen,
+        });
         if (stored && !isEntryInvalidated(entry) && !isEntrySuperseded(entry)) {
           let restoredDataUrl: string | undefined;
           let restoredObjectUrl: string | undefined;
@@ -1481,6 +1506,7 @@ export function getCachedChatLocalImagePreview(
             entry.createdAt = stored.createdAt;
             entry.expiresAt = stored.expiresAt;
             entry.lastIdbTouchAt = now;
+            entry.persistedMeta = toImageMetaRecord(stored);
             if (stored.fileVersion) entry.fileVersion = stored.fileVersion;
             if (stored.lastRevalidatedAt !== undefined) entry.lastRevalidatedAt = stored.lastRevalidatedAt;
             if (!evictedDuringRead && now - stored.lastAccessedAt >= IDB_ACCESS_TOUCH_MIN_INTERVAL_MS) {
@@ -1488,6 +1514,7 @@ export function getCachedChatLocalImagePreview(
                 cacheKey,
                 now,
                 () => isEntryInvalidated(entry) || isEntrySuperseded(entry),
+                () => entry.persistedMeta,
               );
             }
             return result;
@@ -1594,6 +1621,7 @@ export function getCachedChatLocalImagePreview(
           },
           now,
           () => isEntryInvalidated(entry) || getKeyGen(cacheKey) !== entryGen,
+          (meta) => { entry.persistedMeta = meta; },
         ).finally(() => {
           entry.pendingWrite = false;
           if (pendingWrites.get(cacheKey) === writePromise) {

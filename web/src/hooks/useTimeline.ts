@@ -953,9 +953,12 @@ function reschedulePendingTimelineSnapshotPersist(cacheKey: string): void {
   const timer = pendingTimelineSnapshotTimers.get(cacheKey);
   if (!timer || !pendingTimelineSnapshotTails.has(cacheKey)) return;
   clearTimeout(timer);
+  const queuedAt = pendingTimelineSnapshotQueuedAt.get(cacheKey) ?? Date.now();
+  const elapsedMs = Math.max(0, Date.now() - queuedAt);
+  const remainingMs = Math.max(0, getTimelineSnapshotPersistDelayMs(cacheKey) - elapsedMs);
   pendingTimelineSnapshotTimers.set(cacheKey, setTimeout(() => {
     flushTimelineSnapshotPersist(cacheKey);
-  }, getTimelineSnapshotPersistDelayMs(cacheKey)));
+  }, remainingMs));
 }
 // Streaming assistant.text deltas are NOT written to IDB per-tick (too frequent —
 // see shouldPersistTimelineEvent). Instead, persist the LATEST streaming text to
@@ -1500,6 +1503,7 @@ const CLIENT_RETRY_DELAYS_MS = [800, 2000, 3200] as const;
 const CLIENT_RETRY_MAX_ATTEMPTS = CLIENT_RETRY_DELAYS_MS.length; // 3 WS attempts before HTTP fallback
 const pendingTimelineSnapshotTails = new Map<string, TimelineEvent[]>();
 const pendingTimelineSnapshotTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingTimelineSnapshotQueuedAt = new Map<string, number>();
 const lastWrittenTimelineSnapshotFingerprints = new Map<string, string>();
 let prewarmGeneration = 0;
 let timelineCacheEpoch = 0;
@@ -2607,6 +2611,7 @@ function persistTimelineSnapshotTail(cacheKey: string, tail: TimelineEvent[]): v
 
 function discardPendingTimelineSnapshotPersist(cacheKey: string): void {
   pendingTimelineSnapshotTails.delete(cacheKey);
+  pendingTimelineSnapshotQueuedAt.delete(cacheKey);
   const timer = pendingTimelineSnapshotTimers.get(cacheKey);
   if (timer) clearTimeout(timer);
   pendingTimelineSnapshotTimers.delete(cacheKey);
@@ -2649,6 +2654,7 @@ function clearPendingTimelineSnapshotWrites(): void {
   for (const timer of pendingTimelineSnapshotTimers.values()) clearTimeout(timer);
   pendingTimelineSnapshotTimers.clear();
   pendingTimelineSnapshotTails.clear();
+  pendingTimelineSnapshotQueuedAt.clear();
   lastWrittenTimelineSnapshotFingerprints.clear();
 }
 
@@ -2689,6 +2695,7 @@ function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent
   }
   pendingTimelineSnapshotTails.set(cacheKey, tail);
   if (pendingTimelineSnapshotTimers.has(cacheKey)) return;
+  pendingTimelineSnapshotQueuedAt.set(cacheKey, Date.now());
   pendingTimelineSnapshotTimers.set(cacheKey, setTimeout(() => {
     flushTimelineSnapshotPersist(cacheKey);
   }, getTimelineSnapshotPersistDelayMs(cacheKey)));
@@ -4937,10 +4944,9 @@ export function useTimeline(
     cacheKey: cacheKey ?? null,
     active: isActiveSession || isVisible,
   });
+  const isActiveOrVisible = isActiveSession || isVisible;
   useEffect(() => {
-    if (!cacheKey) return;
-    const isActiveOrVisible = isActiveSession || isVisible;
-    if (!isActiveOrVisible) return;
+    if (!cacheKey || !isActiveOrVisible) return;
     const prevActive = activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 0;
     activeVisiblePresentationCountByCacheKey.set(cacheKey, prevActive + 1);
     if (prevActive === 0) {
@@ -4955,7 +4961,7 @@ export function useTimeline(
         activeVisiblePresentationCountByCacheKey.set(cacheKey, nextActive);
       }
     };
-  }, [cacheKey, isActiveSession, isVisible]);
+  }, [cacheKey, isActiveOrVisible]);
   useLayoutEffect(() => {
     const nextKey = cacheKey ?? null;
     const previous = synchronousSeedTriggerRef.current;
