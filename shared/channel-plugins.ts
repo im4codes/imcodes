@@ -59,6 +59,8 @@ export const CHANNEL_WS_TYPES = {
   STATUS: 'channel.status',
   ASK_CARD: 'channel.ask_card',
   APPROVAL_ACTION: 'channel.approval_action',
+  TEST_BOT: 'channel.bot.test',
+  TEST_RESULT: 'channel.bot.test_result',
 } as const;
 
 export type ChannelWsType = (typeof CHANNEL_WS_TYPES)[keyof typeof CHANNEL_WS_TYPES];
@@ -77,6 +79,8 @@ export const CHANNEL_LIMITS = {
   MAX_REPLY_WATCHERS: 64,
   REPLY_WATCHER_TIMEOUT_MS: 10 * 60_000,
   MAX_PLUGIN_ID_CHARS: 64,
+  CLEANUP_INTERVAL_MS: 60 * 60_000,
+  RPC_TIMEOUT_MS: 12_000,
 } as const;
 
 export const CHANNEL_FIELD_TYPES = {
@@ -187,6 +191,7 @@ export interface ChannelApprovalAction {
   senderName?: string;
   messageId?: string;
   replyToId?: string;
+  threadId?: string;
   token?: string;
   optionIndex?: number;
   answerText?: string;

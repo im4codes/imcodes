@@ -38,6 +38,7 @@ import {
   sanitizeChannelError,
   validateBotConfigAgainstManifest,
 } from './security.js';
+import { dispatchDaemonBotTestCluster } from './cluster.js';
 import type { ServerChannelPluginContext } from './types.js';
 
 export const channelPluginRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -273,6 +274,15 @@ channelPluginRoutes.post('/bots/:botId/test', async (c) => {
   if (!row) return c.json({ error: 'not_found' }, 404);
   const plugin = getChannelPlugin(row.platform);
   if (!plugin) return c.json({ error: 'unknown_plugin' }, 400);
+
+  if (normalizeBotTransport(row.transport) === CHANNEL_TRANSPORTS.LONG_CONN) {
+    if (!row.default_server_id) {
+      return c.json({ ok: false, message: 'no_target_server' }, 400);
+    }
+    const res = await dispatchDaemonBotTestCluster(row.default_server_id, row.id);
+    return c.json(res, res.ok ? 200 : 502);
+  }
+
   if (!plugin.testConnection) {
     return c.json({ ok: true, message: 'Plugin does not define a remote connectivity test.' });
   }
@@ -424,7 +434,10 @@ channelDaemonRoutes.post(`/:id${CHANNEL_DAEMON_BOTS_SUBPATH}/:botId/outbound`, a
   const body = await c.req.json().catch(() => null);
   const channelId = typeof body?.channelId === 'string' ? body.channelId.trim() : '';
   const text = typeof body?.text === 'string' ? body.text : '';
-  if (!channelId || !text) return c.json({ error: 'invalid_payload' }, 400);
+  const attachments = Array.isArray(body?.attachments) ? body.attachments : undefined;
+  if (!channelId || (!text && (!attachments || attachments.length === 0))) {
+    return c.json({ error: 'invalid_payload' }, 400);
+  }
 
   let config: Record<string, string>;
   try {
@@ -460,6 +473,7 @@ channelDaemonRoutes.post(`/:id${CHANNEL_DAEMON_BOTS_SUBPATH}/:botId/outbound`, a
       markdown: typeof body?.markdown === 'string' ? body.markdown : undefined,
       threadId: typeof body?.threadId === 'string' ? body.threadId : undefined,
       replyToId: typeof body?.replyToId === 'string' ? body.replyToId : undefined,
+      ...(attachments ? { attachments } : {}),
     }, ctx);
     return c.json(res, res.ok ? 200 : 502);
   } catch (err) {

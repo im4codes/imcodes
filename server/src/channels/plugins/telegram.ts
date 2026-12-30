@@ -8,6 +8,7 @@ import {
   splitChannelMessage,
   type ChannelApprovalAction,
   type ChannelApprovalCard,
+  type ChannelAttachment,
   type ChannelInboundEvent,
   type ChannelOutboundMessage,
 } from '../../../../shared/channel-plugins.js';
@@ -19,6 +20,13 @@ import type {
 } from '../types.js';
 import { sanitizeChannelError, timingSafeStringEqual } from '../security.js';
 
+interface TelegramFileRef {
+  file_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
 interface TelegramMessage {
   message_id: number;
   message_thread_id?: number;
@@ -26,6 +34,11 @@ interface TelegramMessage {
   chat: { id: number; title?: string; type: string };
   text?: string;
   caption?: string;
+  document?: TelegramFileRef;
+  photo?: TelegramFileRef[];
+  audio?: TelegramFileRef;
+  voice?: TelegramFileRef;
+  video?: TelegramFileRef;
 }
 
 interface TelegramCallbackQuery {
@@ -136,6 +149,46 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
     if (!message) return null;
     const text = message.text ?? message.caption ?? '';
     const cmd = parseChannelCommand(text);
+    const attachments: ChannelAttachment[] = [];
+    const botToken = (ctx.bot.config.botToken ?? '').trim();
+    const fetchImpl = ctx.fetchImpl ?? fetch;
+    const resolveTgFile = async (ref: TelegramFileRef, fallbackName: string, fallbackMime?: string) => {
+      let url: string | undefined;
+      if (botToken) {
+        try {
+          const infoRes = await fetchImpl(`https://api.telegram.org/bot${botToken}/getFile`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ file_id: ref.file_id }),
+            signal: AbortSignal.timeout(5_000),
+          });
+          const info = await infoRes.json().catch(() => null) as { ok?: boolean; result?: { file_path?: string } } | null;
+          if (info?.ok && info.result?.file_path) {
+            url = `https://api.telegram.org/file/bot${botToken}/${info.result.file_path}`;
+          }
+        } catch { /* ignore media resolve failure */ }
+      }
+      attachments.push({
+        name: ref.file_name || fallbackName,
+        ...(url ? { url } : {}),
+        ...(ref.mime_type || fallbackMime ? { mimeType: ref.mime_type || fallbackMime } : {}),
+        ...(typeof ref.file_size === 'number' ? { sizeBytes: ref.file_size } : {}),
+      });
+    };
+    if (message.document?.file_id) await resolveTgFile(message.document, 'document');
+    if (Array.isArray(message.photo) && message.photo.length > 0) {
+      const largest = message.photo[message.photo.length - 1]!;
+      if (largest.file_id) await resolveTgFile(largest, 'photo.jpg', 'image/jpeg');
+    }
+    if (message.audio?.file_id) await resolveTgFile(message.audio, 'audio.mp3', 'audio/mpeg');
+    if (message.voice?.file_id) await resolveTgFile(message.voice, 'voice.ogg', 'audio/ogg');
+    if (message.video?.file_id) await resolveTgFile(message.video, 'video.mp4', 'video/mp4');
+    if (!text.trim() && attachments.length === 0) return null;
+
+    // Update-scoped or channel-scoped dedup key so identical message_id values across different groups never collide.
+    const messageId = typeof body?.update_id === 'number'
+      ? `tg:upd:${body.update_id}`
+      : `tg:${message.chat.id}:${message.message_id}`;
     return {
       pluginId: CHANNEL_BUILTIN_IDS.TELEGRAM,
       botId: ctx.bot.botId,
@@ -145,10 +198,11 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
       ...(message.from?.username || message.from?.first_name
         ? { senderName: message.from.username ?? message.from.first_name }
         : {}),
-      messageId: String(message.message_id),
+      messageId,
       ...(message.message_thread_id ? { threadId: String(message.message_thread_id) } : {}),
       replyToId: String(message.message_id),
       text: cmd.isCommand ? cmd.rest : text,
+      ...(attachments.length > 0 ? { attachments } : {}),
       isCommand: cmd.isCommand,
       ...(cmd.command ? { command: cmd.command } : {}),
       ...(cmd.args ? { args: cmd.args } : {}),
@@ -160,7 +214,11 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
     const botToken = (ctx.bot.config.botToken ?? '').trim();
     if (!botToken) return { ok: false, error: 'missing_bot_token' };
     const fetchImpl = ctx.fetchImpl ?? fetch;
-    const chunks = splitChannelMessage(msg.text, 4096);
+    const attachmentLines = (msg.attachments ?? [])
+      .map((a) => (a.url ? `- ${a.name}: ${a.url}` : `- ${a.name}`))
+      .join('\n');
+    const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : msg.text;
+    const chunks = splitChannelMessage(fullText, 4096);
     let lastId: string | undefined;
     try {
       for (const chunk of chunks) {
@@ -168,8 +226,8 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
           chat_id: msg.channelId,
           text: chunk,
         };
-        if (msg.replyToId) payload.reply_to_message_id = msg.replyToId;
-        if (msg.threadId) payload.message_thread_id = msg.threadId;
+        if (msg.replyToId && /^\d+$/.test(msg.replyToId)) payload.reply_to_message_id = Number(msg.replyToId);
+        if (msg.threadId && /^\d+$/.test(msg.threadId)) payload.message_thread_id = Number(msg.threadId);
         const res = await fetchImpl(`https://api.telegram.org/bot${botToken}/sendMessage`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

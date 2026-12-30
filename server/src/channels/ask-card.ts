@@ -10,9 +10,10 @@ import {
   type ChannelRuntimeStatus,
   isChannelRuntimeStatus,
 } from '../../../shared/channel-plugins.js';
-import { decryptBotConfig, randomHex } from '../security/crypto.js';
+import { decryptBotConfig } from '../security/crypto.js';
 import { WsBridge } from '../ws/bridge.js';
 import logger from '../util/logger.js';
+import { dispatchAskAnswerCluster, resolveDaemonBotTestResult } from './cluster.js';
 import {
   claimApprovalToken,
   createApprovalToken,
@@ -21,6 +22,7 @@ import {
   listBindingsForBot,
   listBotsForNotification,
   normalizeBotTransport,
+  releaseApprovalTokenClaim,
   updateChannelBotRuntimeStatus,
   type ChannelApprovalTokenRow,
   type PlatformBotRow,
@@ -122,11 +124,9 @@ async function resolveTargetChannelId(
   const notify = parseNotifyConfig(botRow.notify_config_json);
   if (notify.targetChannelId) return notify.targetChannelId;
   const bindings = await listBindingsForBot(db, botRow.id);
+  // Strictly match exact (serverId, sessionName) binding — never leak session B cards to session A's channel.
   const exact = bindings.find((b) => b.server_id === serverId && b.target === sessionName);
-  if (exact) return exact.channel_id;
-  const sameServer = bindings.find((b) => b.server_id === serverId);
-  if (sameServer) return sameServer.channel_id;
-  return bindings[0]?.channel_id ?? null;
+  return exact?.channel_id ?? null;
 }
 
 export async function dispatchAskQuestionToChannels(
@@ -214,20 +214,18 @@ export async function dispatchAskQuestionToChannels(
 export async function dispatchChannelAskAnswer(
   row: ChannelApprovalTokenRow,
   answerText: string,
-): Promise<{ status: string; error?: string }> {
-  const bridge = WsBridge.find(row.server_id);
-  if (!bridge || !bridge.isDaemonConnected()) {
-    return { status: 'offline' };
-  }
-  const commandId = `chan_${randomHex(8)}`;
+): Promise<{ status: string; error?: string; delivery?: string }> {
+  const commandId = `chan_${row.token.slice(0, 24)}`;
+  const toolUseId = row.tool_use_id || row.ask_question_event_id || '';
   const payload: Record<string, unknown> = {
     type: 'ask.answer',
     sessionName: row.session_name,
     commandId,
     answer: answerText,
-    ...(row.tool_use_id ? { toolUseId: row.tool_use_id } : {}),
+    ...(toolUseId ? { toolUseId } : {}),
+    ...(row.ask_question_event_id ? { questionEventId: row.ask_question_event_id } : {}),
   };
-  return bridge.dispatchAskAnswerAndAwaitAck(payload, { actorUserId: row.user_id });
+  return dispatchAskAnswerCluster(row.server_id, payload, { actorUserId: row.user_id });
 }
 
 function parseTokenOptions(raw: string): string[] {
@@ -286,12 +284,14 @@ export async function handleChannelApprovalAction(
   }
   if (!answerText) return { handled: true, ok: false, reason: 'empty_answer' };
 
+  const claimedAt = Date.now();
   const claimed = await claimApprovalToken(db, {
     token: candidateToken,
     botId: botRow.id,
     channelId: action.channelId,
     answeredBy: action.senderName || action.senderId,
     answerText,
+    now: claimedAt,
   });
 
   const plugin = getChannelPlugin(botRow.platform);
@@ -307,6 +307,14 @@ export async function handleChannelApprovalAction(
   }
 
   const dispatchRes = await dispatchChannelAskAnswer(claimed, answerText);
+  if (
+    dispatchRes.status === 'offline'
+    || dispatchRes.status === 'timeout'
+    || dispatchRes.status === 'send_failed'
+  ) {
+    // Release claim so a transient offline/timeout failure does not permanently burn the approval token.
+    await releaseApprovalTokenClaim(db, claimed.token, claimedAt).catch(() => {});
+  }
   const ackMsg = dispatchRes.status === 'accepted'
     ? `已确认：${answerText}`
     : `已记录，但回传状态为：${dispatchRes.status}`;
@@ -322,7 +330,7 @@ export async function handleChannelApprovalAction(
 }
 
 /**
- * Thin WsBridge daemon-frame handler for `channel.status` and `channel.approval_action`.
+ * Thin WsBridge daemon-frame handler for `channel.status`, `channel.approval_action`, and `channel.bot.test_result`.
  * Returns true if the message belonged to the channel-plugins protocol.
  */
 export function handleDaemonChannelWsMessage(
@@ -333,7 +341,11 @@ export function handleDaemonChannelWsMessage(
   msg: Record<string, unknown>,
 ): boolean {
   const type = msg.type;
-  if (type !== CHANNEL_WS_TYPES.STATUS && type !== CHANNEL_WS_TYPES.APPROVAL_ACTION) {
+  if (
+    type !== CHANNEL_WS_TYPES.STATUS
+    && type !== CHANNEL_WS_TYPES.APPROVAL_ACTION
+    && type !== CHANNEL_WS_TYPES.TEST_RESULT
+  ) {
     return false;
   }
   const botId = typeof msg.botId === 'string' ? msg.botId.trim() : '';
@@ -342,6 +354,19 @@ export function handleDaemonChannelWsMessage(
   void (async () => {
     const botRow = await getChannelBotById(db, botId);
     if (!botRow || botRow.user_id !== ownerUserId) return;
+
+    if (type === CHANNEL_WS_TYPES.TEST_RESULT) {
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId.trim() : '';
+      if (!requestId) return;
+      resolveDaemonBotTestResult(botId, requestId, {
+        ok: msg.ok === true,
+        ...(typeof msg.message === 'string' ? { message: sanitizeChannelError(msg.message) } : {}),
+        ...(msg.detail && typeof msg.detail === 'object' && !Array.isArray(msg.detail)
+          ? { detail: msg.detail as Record<string, unknown> }
+          : {}),
+      });
+      return;
+    }
 
     if (type === CHANNEL_WS_TYPES.STATUS) {
       const rawStatus = typeof msg.status === 'string' ? msg.status : '';

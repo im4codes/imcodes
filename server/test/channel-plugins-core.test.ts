@@ -39,8 +39,17 @@ import { dispatchWorkReportToChannels, dispatchCronAlertToChannels } from '../sr
 import {
   dispatchAskQuestionToChannels,
   extractAskQuestionOptions,
+  handleChannelApprovalAction,
   handleDaemonChannelWsMessage,
 } from '../src/channels/ask-card.js';
+import {
+  dispatchAskAnswerCluster,
+  dispatchDaemonBotTestCluster,
+  setChannelClusterBusForTest,
+  startChannelClusterListener,
+} from '../src/channels/cluster.js';
+import { claimInboundDedup, cleanupExpiredChannelRows } from '../src/channels/db.js';
+import { getHandler, listPlatforms } from '../src/platform/registry.js';
 import { encryptBotConfig } from '../src/security/crypto.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import type { Env } from '../src/env.js';
@@ -60,7 +69,7 @@ function createFakeDb() {
   ]);
   const bindings = new Map<string, Record<string, unknown>>();
   const tokens = new Map<string, Record<string, unknown>>();
-  const dedup = new Set<string>();
+  const dedup = new Map<string, number>();
 
   const query = async (sql: string, params: unknown[] = []) => {
     const s = sql.replace(/\s+/g, ' ').trim();
@@ -108,9 +117,19 @@ function createFakeDb() {
     }
     if (s.startsWith('INSERT INTO channel_inbound_dedup')) {
       const key = `${params[0]}:${params[1]}`;
-      if (dedup.has(key)) return null;
-      dedup.add(key);
+      const existingExp = dedup.get(key);
+      const now = Number(params[3] ?? Date.now());
+      if (existingExp !== undefined && existingExp > now) return null;
+      dedup.set(key, Number(params[2]));
       return { message_id: params[1] };
+    }
+    if (s.startsWith('UPDATE channel_approval_tokens SET answered_at = NULL')) {
+      const tok = tokens.get(String(params[0]));
+      if (!tok || Number(tok.answered_at) !== Number(params[1])) return null;
+      tok.answered_at = null;
+      tok.answered_by = null;
+      tok.answer_text = null;
+      return { token: tok.token };
     }
     if (s.startsWith('UPDATE channel_approval_tokens SET answered_at = $1')) {
       const tok = tokens.get(String(params[3]));
@@ -220,6 +239,36 @@ function createFakeDb() {
       for (const [k, v] of [...bindings.entries()]) {
         if (v.id === params[0] && v.bot_id === params[1]) bindings.delete(k);
       }
+      return { changes: 1 };
+    }
+    if (s.startsWith('DELETE FROM channel_inbound_dedup WHERE expires_at <= $1')) {
+      const cutoff = Number(params[0]);
+      let changes = 0;
+      for (const [k, exp] of [...dedup.entries()]) {
+        if (exp <= cutoff) {
+          dedup.delete(k);
+          changes += 1;
+        }
+      }
+      return { changes };
+    }
+    if (s.startsWith('DELETE FROM channel_approval_tokens WHERE expires_at <= $1')) {
+      const cutoff = Number(params[0]);
+      let changes = 0;
+      for (const [k, t] of [...tokens.entries()]) {
+        if (Number(t.expires_at) <= cutoff) {
+          tokens.delete(k);
+          changes += 1;
+        }
+      }
+      return { changes };
+    }
+    if (s.startsWith('UPDATE channel_approval_tokens SET answered_at = NULL')) {
+      const tok = tokens.get(String(params[0]));
+      if (!tok || Number(tok.answered_at) !== Number(params[1])) return { changes: 0 };
+      tok.answered_at = null;
+      tok.answered_by = null;
+      tok.answer_text = null;
       return { changes: 1 };
     }
     if (s.startsWith('INSERT INTO channel_approval_tokens')) {
@@ -711,5 +760,200 @@ describe('channel webhook, approval atomic claim, and notifications', () => {
       serverUrl: 'https://im.test',
     });
     expect(dcAction).toMatchObject({ token: 'tok-dc', optionIndex: 0, channelId: 'ch-9', senderId: 'u9' });
+
+    // Round 2 counterexample: Discord inbound extracts attachments & threadId and outbound targets threadId
+    const dcIn = await dc.normalizeInbound!(new Request('https://im.test', { method: 'POST', body: '{}' }), JSON.stringify({
+      type: 0, id: 'm-99', channel_id: '99999999999999999', thread_id: '88888888888888888',
+      user: { id: 'u9', username: 'carol' },
+      message: {
+        content: '',
+        attachments: [{ id: 'a1', filename: 'shot.png', url: 'https://cdn.test/shot.png', content_type: 'image/png', size: 123 }],
+      },
+    }), {
+      bot: {
+        botId: 'b-dc', userId: 'u1', platform: 'discord',
+        config: { botToken: 'dc-tok' },
+        transport: CHANNEL_TRANSPORTS.WEBHOOK, enabled: true, label: null,
+        defaultServerId: null, defaultSessionName: null, allowedChannels: [], allowedUsers: [], notifyConfig: {},
+      },
+      serverUrl: 'https://im.test',
+    });
+    expect(dcIn?.threadId).toBe('88888888888888888');
+    expect(dcIn?.attachments).toHaveLength(1);
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'out-1' }), { status: 200 }));
+    await dc.sendOutbound({
+      pluginId: 'discord', botId: 'b-dc', channelId: '99999999999999999',
+      threadId: '88888888888888888', text: 'reply in thread',
+    }, {
+      bot: {
+        botId: 'b-dc', userId: 'u1', platform: 'discord',
+        config: { botToken: 'dc-tok' },
+        transport: CHANNEL_TRANSPORTS.WEBHOOK, enabled: true, label: null,
+        defaultServerId: null, defaultSessionName: null, allowedChannels: [], allowedUsers: [], notifyConfig: {},
+      },
+      serverUrl: 'https://im.test',
+    });
+    expect(String(fetchSpy.mock.calls.at(-1)?.[0])).toContain('/channels/88888888888888888/messages');
+  });
+
+  it('Round 2 regressions: cross-pod ask RPC, offline token release, scope isolation, multi-group TG dedup, expired dedup reuse, legacy registry, and long_conn bot test', async () => {
+    const fake = createFakeDb();
+    const env = { DB: fake.db, BOT_ENCRYPTION_KEY: ENC_KEY, SERVER_URL: 'https://im.test' } as unknown as Env;
+
+    // 1. Legacy platform registry delegates dynamically to unified registry
+    expect(listPlatforms()).toEqual(expect.arrayContaining(['telegram', 'discord', 'feishu', 'custom_bridge', 'generic_webhook']));
+    expect(getHandler('custom_bridge')).toBeDefined();
+
+    // 2. Telegram multi-group dedup (same message_id in different groups must NOT collide) + attachments + threadId
+    const tg = getChannelPlugin(CHANNEL_BUILTIN_IDS.TELEGRAM)!;
+    const tgCtx = {
+      bot: {
+        botId: 'b-tg', userId: 'u1', platform: 'telegram',
+        config: { botToken: '12345:TG_TOK', webhookSecret: 'tg-sec' },
+        transport: CHANNEL_TRANSPORTS.WEBHOOK, enabled: true, label: null,
+        defaultServerId: null, defaultSessionName: null, allowedChannels: [], allowedUsers: [], notifyConfig: {},
+      },
+      serverUrl: 'https://im.test',
+      fetchImpl: vi.fn(async () => new Response(JSON.stringify({ ok: true, result: { file_path: 'docs/a.pdf' } }), { status: 200 })) as unknown as typeof fetch,
+    };
+    const tgA = await tg.normalizeInbound!(new Request('https://im.test', { method: 'POST', body: '{}' }), JSON.stringify({
+      message: { message_id: 42, message_thread_id: 777, chat: { id: -1001, type: 'group' }, from: { id: 1 }, document: { file_id: 'f1', file_name: 'a.pdf', file_size: 10 } },
+    }), tgCtx);
+    const tgB = await tg.normalizeInbound!(new Request('https://im.test', { method: 'POST', body: '{}' }), JSON.stringify({
+      message: { message_id: 42, chat: { id: -1002, type: 'group' }, from: { id: 2 }, text: 'hi group B' },
+    }), tgCtx);
+    expect(tgA?.messageId).not.toBe(tgB?.messageId);
+    expect(tgA?.threadId).toBe('777');
+    expect(tgA?.attachments).toHaveLength(1);
+
+    // 3. Dedup key reuse after expiry + cleanupExpiredChannelRows
+    const t0 = 1_000_000;
+    expect(await claimInboundDedup(fake.db, 'b-tg', 'dup-k', 100, t0)).toBe(true);
+    expect(await claimInboundDedup(fake.db, 'b-tg', 'dup-k', 100, t0 + 50)).toBe(false);
+    expect(await claimInboundDedup(fake.db, 'b-tg', 'dup-k', 100, t0 + 200)).toBe(true);
+    await cleanupExpiredChannelRows(fake.db, t0 + 500);
+    expect(fake.dedup.size).toBe(0);
+
+    // 4. Approval card scope isolation: binding only for session A must NOT receive session B or cross-server cards
+    const botId = 'bot-scope';
+    fake.bots.set(botId, {
+      id: botId,
+      user_id: 'u1',
+      platform: CHANNEL_BUILTIN_IDS.CUSTOM_BRIDGE,
+      label: 'Scoped',
+      config_encrypted: encryptBotConfig({ outboundUrl: 'https://out.test/hook' }, ENC_KEY),
+      transport: CHANNEL_TRANSPORTS.WEBHOOK,
+      enabled: true,
+      default_server_id: 'srv-1',
+      default_session_name: 'deck_app_A',
+      allowed_channels_json: '[]',
+      allowed_users_json: '[]',
+      notify_config_json: JSON.stringify({ askQuestion: true, workReports: false, cronAlerts: false }),
+      runtime_status: 'idle',
+      runtime_error: null,
+      last_event_at: null,
+      created_at: Date.now(),
+      updated_at: Date.now(),
+    });
+    fake.bindings.set('custom_bridge:ch-A:bot-scope', {
+      id: 'bind-A', server_id: 'srv-1', platform: 'custom_bridge', channel_id: 'ch-A',
+      binding_type: 'session', target: 'deck_app_A', bot_id: botId, created_at: Date.now(),
+    });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"ok":true}', { status: 200 }));
+    expect(await dispatchAskQuestionToChannels(fake.db, env, {
+      serverId: 'srv-1', sessionName: 'deck_app_B', payload: { question: 'Leak?', options: ['Yes'] },
+    })).toBe(0);
+    expect(await dispatchAskQuestionToChannels(fake.db, env, {
+      serverId: 'srv-1', sessionName: 'deck_app_A', payload: { question: 'Match?', options: ['Yes'] },
+    })).toBe(1);
+    expect(await dispatchWorkReportToChannels(fake.db, env, { userId: 'u1', serverId: 'srv-1', title: 'Muted' })).toBe(0);
+    expect(await dispatchCronAlertToChannels(fake.db, env, { userId: 'u1', serverId: 'srv-1', jobName: 'Muted', status: 'error' })).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 5. Approval token released on transient offline failure so retry succeeds
+    fake.tokens.set('tok-retry', {
+      token: 'tok-retry', user_id: 'u1', bot_id: botId, server_id: 'srv-1', session_name: 'deck_app_A',
+      tool_use_id: 'tu-r', ask_question_event_id: 'ev-r', channel_id: 'ch-A', reply_to_id: null,
+      options_json: JSON.stringify(['Go', 'Stop']), expires_at: Date.now() + 60_000,
+      answered_at: null, answered_by: null, answer_text: null, created_at: Date.now(),
+    });
+    const findSpy = vi.spyOn(WsBridge, 'find').mockReturnValue(undefined);
+    const botRow = fake.bots.get(botId) as never;
+    const offRes = await handleChannelApprovalAction(fake.db, env, botRow, {
+      pluginId: 'custom_bridge', botId, channelId: 'ch-A', senderId: 'u1', token: 'tok-retry', optionIndex: 0,
+    });
+    expect(offRes.ok).toBe(false);
+    expect(fake.tokens.get('tok-retry')?.answered_at).toBeNull();
+
+    // 6. Cross-pod ask.answer & daemon bot test via mock cluster pubsub bus
+    const subscribers = new Map<string, Array<(msg: string) => void>>();
+    const bus = {
+      subscribe: async (ch: string, fn: (msg: string) => void) => {
+        const arr = subscribers.get(ch) ?? [];
+        arr.push(fn);
+        subscribers.set(ch, arr);
+        return () => { subscribers.set(ch, (subscribers.get(ch) ?? []).filter((f) => f !== fn)); };
+      },
+      publish: async (ch: string, msg: string) => {
+        for (const fn of [...(subscribers.get(ch) ?? [])]) fn(msg);
+      },
+    };
+    setChannelClusterBusForTest(bus, 'pod-a');
+    await startChannelClusterListener();
+
+    let capturedPayload: Record<string, unknown> | null = null;
+    bus.subscribe('channel_plugins.rpc', (raw) => {
+      const parsed = JSON.parse(raw) as { kind: string; requestId: string; originPodId: string; payload?: Record<string, unknown> };
+      if (parsed.kind === 'ask_answer') {
+        capturedPayload = parsed.payload ?? null;
+        void bus.publish('channel_plugins.rpc_ack', JSON.stringify({
+          kind: 'ask_answer', originPodId: parsed.originPodId, requestId: parsed.requestId, result: { status: 'accepted' },
+        }));
+      }
+      if (parsed.kind === 'bot_test') {
+        void bus.publish('channel_plugins.rpc_ack', JSON.stringify({
+          kind: 'bot_test', originPodId: parsed.originPodId, requestId: parsed.requestId, result: { ok: true, message: '@mock_daemon_bot' },
+        }));
+      }
+    });
+
+    const clusterAsk = await dispatchAskAnswerCluster('srv-1', {
+      type: 'ask.answer', sessionName: 'deck_app_A', commandId: 'chan_tok-retry', answer: 'Go', toolUseId: 'tu-r', questionEventId: 'ev-r',
+    }, { actorUserId: 'u1', timeoutMs: 1000 });
+    expect(clusterAsk.status).toBe('accepted');
+    expect(capturedPayload?.questionEventId).toBe('ev-r');
+
+    // Retry succeeds after daemon becomes reachable via cluster
+    const retryRes = await Promise.all([
+      handleChannelApprovalAction(fake.db, env, botRow, { pluginId: 'custom_bridge', botId, channelId: 'ch-A', senderId: 'u1', token: 'tok-retry', optionIndex: 0 }),
+      handleChannelApprovalAction(fake.db, env, botRow, { pluginId: 'custom_bridge', botId, channelId: 'ch-A', senderId: 'u1', token: 'tok-retry', optionIndex: 0 }),
+    ]);
+    expect(retryRes.filter((r) => r.ok)).toHaveLength(1);
+    expect(retryRes.filter((r) => r.reason === 'already_answered_or_expired')).toHaveLength(1);
+
+    const testRes = await dispatchDaemonBotTestCluster('srv-1', botId, 1000);
+    expect(testRes).toEqual({ ok: true, message: '@mock_daemon_bot' });
+
+    // Local daemon test result resolution via handleDaemonChannelWsMessage
+    let localTestSent: Record<string, unknown> | null = null;
+    findSpy.mockReturnValue({
+      isDaemonConnected: () => true,
+      sendToDaemon: (raw: string) => {
+        localTestSent = JSON.parse(raw) as Record<string, unknown>;
+        setTimeout(() => {
+          handleDaemonChannelWsMessage(fake.db, env, 'srv-1', 'u1', {
+            type: CHANNEL_WS_TYPES.TEST_RESULT,
+            botId,
+            requestId: localTestSent!.requestId,
+            ok: true,
+            message: '@local_live',
+          });
+        }, 5);
+        return true;
+      },
+    } as unknown as WsBridge);
+    const localTestRes = await dispatchDaemonBotTestCluster('srv-1', botId, 1000);
+    expect(localTestRes).toEqual({ ok: true, message: '@local_live' });
+    setChannelClusterBusForTest(null, null);
   });
 });

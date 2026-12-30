@@ -478,20 +478,38 @@ export async function findLatestActiveApprovalToken(
   );
 }
 
-/** Atomically claim an inbound webhook messageId for multi-pod dedup. Returns true if first sight. */
+/** Atomically release a claimed approval token if delivery to daemon was definitively offline/failed. */
+export async function releaseApprovalTokenClaim(
+  db: Database,
+  token: string,
+  claimedAt: number,
+): Promise<boolean> {
+  const res = await db.execute(
+    `UPDATE channel_approval_tokens
+        SET answered_at = NULL, answered_by = NULL, answer_text = NULL
+      WHERE token = $1
+        AND answered_at = $2`,
+    [token, claimedAt],
+  );
+  return (res?.changes ?? 0) > 0;
+}
+
+/** Atomically claim an inbound webhook messageId for multi-pod dedup, reusing expired keys. */
 export async function claimInboundDedup(
   db: Database,
   botId: string,
   messageId: string,
   ttlMs = CHANNEL_LIMITS.DEDUP_TTL_MS,
+  now = Date.now(),
 ): Promise<boolean> {
-  const now = Date.now();
   const row = await db.queryOne<{ message_id: string }>(
     `INSERT INTO channel_inbound_dedup (bot_id, message_id, expires_at)
      VALUES ($1, $2, $3)
-     ON CONFLICT (bot_id, message_id) DO NOTHING
+     ON CONFLICT (bot_id, message_id) DO UPDATE
+       SET expires_at = EXCLUDED.expires_at
+       WHERE channel_inbound_dedup.expires_at <= $4
      RETURNING message_id`,
-    [botId, messageId, now + ttlMs],
+    [botId, messageId, now + ttlMs, now],
   );
   return Boolean(row);
 }
@@ -499,4 +517,27 @@ export async function claimInboundDedup(
 export async function cleanupExpiredChannelRows(db: Database, now = Date.now()): Promise<void> {
   await db.execute('DELETE FROM channel_inbound_dedup WHERE expires_at <= $1', [now]);
   await db.execute('DELETE FROM channel_approval_tokens WHERE expires_at <= $1', [now]);
+}
+
+let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+
+export function startChannelCleanupTimer(db: Database, intervalMs = CHANNEL_LIMITS.CLEANUP_INTERVAL_MS): () => void {
+  if (cleanupTimer) {
+    return () => {
+      if (cleanupTimer) {
+        clearInterval(cleanupTimer);
+        cleanupTimer = null;
+      }
+    };
+  }
+  cleanupTimer = setInterval(() => {
+    void cleanupExpiredChannelRows(db).catch(() => {});
+  }, intervalMs);
+  cleanupTimer.unref?.();
+  return () => {
+    if (cleanupTimer) {
+      clearInterval(cleanupTimer);
+      cleanupTimer = null;
+    }
+  };
 }

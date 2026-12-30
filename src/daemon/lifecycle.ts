@@ -68,7 +68,7 @@ import { isP2pParticipantMemoryNoise } from './p2p-memory-filter.js';
 import { handleTcpTunnelBinaryFrame } from './tcp-tunnel-relay.js';
 import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv, resolveAuthoritativeSessionListState } from './session-list.js';
 import { timelineEmitter } from './timeline-emitter.js';
-import { ChannelPluginManager, getActiveChannelPluginManager, setActiveChannelPluginManager } from './channels/manager.js';
+import { getActiveChannelPluginManager, setActiveChannelPluginManager, startLifecycleChannelPluginManager } from './channels/manager.js';
 import {
   cleanupSessionSharedMachineAuthorityOnRemoval,
   clearAllDaemonTurnAuthoritiesOnDisconnect,
@@ -1829,20 +1829,17 @@ export async function startup(): Promise<DaemonContext> {
     timelineEmitter.on(forwardTimelineEvent, { includeUserDeleted: true });
   }
 
-  let channelPluginManager: ChannelPluginManager | null = null;
   if (serverLink) {
-    channelPluginManager = new ChannelPluginManager({
+    startLifecycleChannelPluginManager({
       workerUrl: workerUrl!,
       serverId,
       token,
       sendWs: (m) => { try { serverLink?.send(m); } catch { /* ignore */ } },
-      sendToSession: (sessionName, text) => sendExternalMessageToSession(sessionName, text),
+      fallbackSendToSession: (sessionName, text) => sendExternalMessageToSession(sessionName, text),
       listSessions: () => listSessions().map((s) => ({ name: s.name, label: s.label, state: s.state })),
-      persistBinding: async (platform, channelId, target, botId) => { await persistBinding(platform, channelId, botId, 'session', target); },
-      removeBinding: async (platform, channelId, botId) => { await removeBinding(platform, channelId, botId); },
+      persistBinding,
+      removeBinding,
     });
-    setActiveChannelPluginManager(channelPluginManager);
-    void channelPluginManager.start().catch(() => {});
   }
   // Set up router context so inbound chat messages can be dispatched to routeMessage
   if (serverLink) {

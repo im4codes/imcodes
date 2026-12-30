@@ -10,12 +10,16 @@ import {
   type DaemonChannelBotRecord,
 } from '../../../shared/channel-plugins.js';
 import { daemonServerAuthHeaders } from '../../../shared/daemon-server-auth.js';
+import { getSession as getStoredSession } from '../../store/session-store.js';
+import { createSendDispatchId, type SendMessageId } from '../../../shared/send-message-id.js';
+import { buildSessionDispatchMessage, dispatchSessionMessage } from '../session-dispatch.js';
 import logger from '../../util/logger.js';
 import {
   formatApprovalCardFallback,
   handleChannelInboundEvent,
   rememberChannelApprovalCard,
   type ChannelBridgeDeps,
+  type ChannelSendToSessionOptions,
 } from './bridge.js';
 import { getDaemonChannelPlugin, loadExternalDaemonChannelPlugins } from './loader.js';
 import type { DaemonChannelInstance, DaemonChannelPluginDeps } from './types.js';
@@ -25,11 +29,15 @@ export interface ChannelPluginManagerConfig {
   serverId: string;
   token: string;
   sendWs(msg: Record<string, unknown>): void;
-  sendToSession(sessionName: string, text: string): Promise<void>;
-  stopSession?(sessionName: string): Promise<void>;
+  sendToSession(
+    sessionName: string,
+    text: string,
+    opts?: ChannelSendToSessionOptions,
+  ): Promise<'sent' | 'queued' | 'aborted' | 'capacity_exhausted' | void>;
+  stopSession?(sessionName: string): Promise<boolean | void>;
   listSessions?(): Array<{ name: string; label?: string; state?: string }>;
-  persistBinding?(platform: string, channelId: string, target: string, botId: string): Promise<void>;
-  removeBinding?(platform: string, channelId: string, botId: string): Promise<void>;
+  persistBinding?(platform: string, channelId: string, target: string, botId: string): Promise<boolean | void>;
+  removeBinding?(platform: string, channelId: string, botId: string): Promise<boolean | void>;
   fetchImpl?: typeof fetch;
   pluginDeps?: DaemonChannelPluginDeps;
 }
@@ -57,13 +65,15 @@ export class ChannelPluginManager {
       persistBinding: cfg.persistBinding,
       removeBinding: cfg.removeBinding,
       fetchImpl: this.fetchImpl,
-      sendOutbound: async (botId, channelId, text, replyToId) => {
+      sendOutbound: async (botId, channelId, text, replyToId, threadId, attachments) => {
         await this.sendOutbound({
           pluginId: this.running.get(botId)?.record.pluginId ?? '',
           botId,
           channelId,
           text,
           replyToId,
+          threadId,
+          attachments,
         });
       },
       sendApprovalAction: (botId, action) => {
@@ -139,6 +149,8 @@ export class ChannelPluginManager {
     for (const bot of desired) {
       const boundSessions = new Map<string, string>();
       for (const binding of bot.bindings) {
+        // Strictly ignore bindings belonging to a different server.
+        if (binding.serverId !== this.cfg.serverId) continue;
         boundSessions.set(binding.channelId, binding.target);
       }
 
@@ -214,6 +226,7 @@ export class ChannelPluginManager {
         markdown: msg.markdown,
         threadId: msg.threadId,
         replyToId: msg.replyToId,
+        ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
       }),
       signal: AbortSignal.timeout(15_000),
     }).catch((err) => {
@@ -230,10 +243,12 @@ export class ChannelPluginManager {
     if (type === CHANNEL_WS_TYPES.INBOUND) {
       const event = cmd.event as ChannelInboundEvent | undefined;
       if (!event) return true;
+      const live = this.running.get(event.botId);
       void handleChannelInboundEvent(event, {
         defaultSessionName: typeof cmd.defaultSessionName === 'string' ? cmd.defaultSessionName : null,
         allowedChannels: Array.isArray(cmd.allowedChannels) ? cmd.allowedChannels as string[] : [],
         allowedUsers: Array.isArray(cmd.allowedUsers) ? cmd.allowedUsers as string[] : [],
+        boundSessions: live?.boundSessions,
       }, this.bridgeDeps).catch((err) => {
         logger.warn({ botId: event.botId, err: err instanceof Error ? err.message : String(err) }, 'Channel inbound handling failed');
       });
@@ -265,6 +280,46 @@ export class ChannelPluginManager {
       void this.sendOutbound(msg);
       return true;
     }
+    if (type === CHANNEL_WS_TYPES.TEST_BOT) {
+      const botId = typeof cmd.botId === 'string' ? cmd.botId : '';
+      const requestId = typeof cmd.requestId === 'string' ? cmd.requestId : '';
+      if (!botId || !requestId) return true;
+      const live = this.running.get(botId);
+      if (!live) {
+        this.cfg.sendWs({
+          type: CHANNEL_WS_TYPES.TEST_RESULT,
+          botId,
+          requestId,
+          ok: false,
+          message: 'bot_not_running_on_daemon',
+        });
+        return true;
+      }
+      void (async () => {
+        try {
+          const res = live.instance.testConnection
+            ? await live.instance.testConnection()
+            : { ok: true, message: 'running' };
+          this.cfg.sendWs({
+            type: CHANNEL_WS_TYPES.TEST_RESULT,
+            botId,
+            requestId,
+            ok: res.ok,
+            ...(res.message ? { message: res.message } : {}),
+            ...(res.detail ? { detail: res.detail } : {}),
+          });
+        } catch (err) {
+          this.cfg.sendWs({
+            type: CHANNEL_WS_TYPES.TEST_RESULT,
+            botId,
+            requestId,
+            ok: false,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })();
+      return true;
+    }
     return false;
   }
 
@@ -288,4 +343,44 @@ export function setActiveChannelPluginManager(mgr: ChannelPluginManager | null):
 
 export function getActiveChannelPluginManager(): ChannelPluginManager | null {
   return activeChannelManager;
+}
+
+export function startLifecycleChannelPluginManager(deps: {
+  workerUrl: string;
+  serverId: string;
+  token: string;
+  sendWs(msg: Record<string, unknown>): void;
+  fallbackSendToSession(sessionName: string, text: string): Promise<void>;
+  listSessions(): Array<{ name: string; label?: string; state?: string }>;
+  persistBinding(platform: string, channelId: string, botId: string, bindingType: string, target: string): Promise<boolean>;
+  removeBinding(platform: string, channelId: string, botId: string): Promise<boolean>;
+}): ChannelPluginManager {
+  const mgr = new ChannelPluginManager({
+    workerUrl: deps.workerUrl,
+    serverId: deps.serverId,
+    token: deps.token,
+    sendWs: deps.sendWs,
+    sendToSession: (sessionName, text, opts) => {
+      const body = opts?.files?.length ? buildSessionDispatchMessage(text, { files: opts.files }) : text;
+      const target = getStoredSession(sessionName);
+      if (target && opts?.clientMessageId) {
+        return dispatchSessionMessage(target, body, {
+          dispatchId: createSendDispatchId(),
+          messageId: opts.clientMessageId as SendMessageId,
+          deliveryMode: opts.deliveryMode ?? 'queue',
+        });
+      }
+      return deps.fallbackSendToSession(sessionName, body);
+    },
+    stopSession: async (sessionName) => {
+      const { stopSessionNow } = await import('../command-handler.js');
+      return stopSessionNow(sessionName);
+    },
+    listSessions: deps.listSessions,
+    persistBinding: (platform, channelId, target, botId) => deps.persistBinding(platform, channelId, botId, 'session', target),
+    removeBinding: (platform, channelId, botId) => deps.removeBinding(platform, channelId, botId),
+  });
+  setActiveChannelPluginManager(mgr);
+  void mgr.start().catch(() => {});
+  return mgr;
 }

@@ -91,7 +91,7 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
       if (stopped) return;
       callbacks.onStatus(CHANNEL_RUNTIME_STATUSES.CONNECTING);
       try {
-        ws = new WebSocket(DISCORD_GATEWAY);
+        ws = new WebSocket(deps?.gatewayUrl ?? DISCORD_GATEWAY);
       } catch (err) {
         callbacks.onStatus(CHANNEL_RUNTIME_STATUSES.ERROR, redactBotToken(err, token));
         scheduleReconnect();
@@ -162,7 +162,8 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
             channelId,
             senderId,
             senderName: typeof author.username === 'string' ? author.username : undefined,
-            messageId: typeof d.id === 'string' ? d.id : undefined,
+            messageId: typeof d.id === 'string' ? `dc:${d.id}` : undefined,
+            threadId: typeof d.thread_id === 'string' ? d.thread_id : undefined,
             text: rawText,
             attachments: attachments.length > 0 ? attachments : undefined,
             isCommand: cmd.isCommand,
@@ -245,10 +246,15 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
 
     return {
       async sendOutbound(msg: ChannelOutboundMessage): Promise<DaemonChannelSendResult> {
-        const chunks = splitChannelMessage(msg.text || '', 1950);
+        const attachmentLines = (msg.attachments ?? [])
+          .map((a) => (a.url ? `- ${a.name}: ${a.url}` : `- ${a.name}`))
+          .join('\n');
+        const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '');
+        const chunks = splitChannelMessage(fullText, 1950);
+        const targetChannel = msg.threadId && /^\d{15,25}$/.test(msg.threadId) ? msg.threadId : msg.channelId;
         let lastId: string | undefined;
         for (const chunk of chunks) {
-          const res = await postMessage(msg.channelId, {
+          const res = await postMessage(targetChannel, {
             content: chunk,
             ...(msg.replyToId ? { message_reference: { message_id: msg.replyToId } } : {}),
           });
@@ -275,6 +281,19 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
           content: text.slice(0, 1950),
           ...(components.length > 0 ? { components } : {}),
         });
+      },
+
+      async testConnection() {
+        try {
+          const res = await fetchImpl(`${DISCORD_API}/users/@me`, {
+            headers: { Authorization: `Bot ${token}` },
+          });
+          if (!res.ok) return { ok: false, message: `discord_http_${res.status}` };
+          const data = (await res.json().catch(() => ({}))) as { username?: string };
+          return { ok: true, message: data.username ? `@${data.username}` : 'ok' };
+        } catch (err) {
+          return { ok: false, message: redactBotToken(err, token) };
+        }
       },
 
       async stop(): Promise<void> {

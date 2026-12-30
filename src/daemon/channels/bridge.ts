@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { homedir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import {
   CHANNEL_LIMITS,
   buildChannelInboundEnvelope,
@@ -22,20 +23,37 @@ export interface ActiveApprovalMemo {
   expiresAt: number;
 }
 
+export interface ChannelSendToSessionOptions {
+  files?: string[];
+  clientMessageId?: string;
+  deliveryMode?: 'append' | 'queue';
+}
+
 export interface ChannelBridgeDeps {
-  sendToSession(sessionName: string, text: string): Promise<void>;
-  stopSession?(sessionName: string): Promise<void>;
+  sendToSession(
+    sessionName: string,
+    text: string,
+    opts?: ChannelSendToSessionOptions,
+  ): Promise<'sent' | 'queued' | 'aborted' | 'capacity_exhausted' | void>;
+  stopSession?(sessionName: string): Promise<boolean | void>;
   listSessions?(): Array<{ name: string; label?: string; state?: string }>;
-  sendOutbound(botId: string, channelId: string, text: string, replyToId?: string): Promise<void>;
+  sendOutbound(
+    botId: string,
+    channelId: string,
+    text: string,
+    replyToId?: string,
+    threadId?: string,
+    attachments?: ChannelAttachment[],
+  ): Promise<void>;
   sendApprovalAction(botId: string, action: ChannelApprovalAction): void;
-  persistBinding?(platform: string, channelId: string, target: string, botId: string): Promise<void>;
-  removeBinding?(platform: string, channelId: string, botId: string): Promise<void>;
+  persistBinding?(platform: string, channelId: string, target: string, botId: string): Promise<boolean | void>;
+  removeBinding?(platform: string, channelId: string, botId: string): Promise<boolean | void>;
   fetchImpl?: typeof fetch;
   uploadsBaseDir?: string;
 }
 
 const activeApprovalsByKey = new Map<string, ActiveApprovalMemo>();
-const localBindingsByKey = new Map<string, string>();
+const sessionQueues = new Map<string, Promise<void>>();
 
 function approvalKey(botId: string, channelId: string): string {
   return `${botId}:${channelId}`;
@@ -53,7 +71,26 @@ export function rememberChannelApprovalCard(card: ChannelApprovalCard): void {
 
 export function clearChannelBridgeState(): void {
   activeApprovalsByKey.clear();
-  localBindingsByKey.clear();
+  sessionQueues.clear();
+}
+
+function enqueueForSession<T>(sessionName: string, task: () => Promise<T>): Promise<T> {
+  const prev = sessionQueues.get(sessionName) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const next = prev.then(() => gate, () => gate);
+  sessionQueues.set(sessionName, next);
+  return prev
+    .catch(() => {})
+    .then(task)
+    .finally(() => {
+      release();
+      if (sessionQueues.get(sessionName) === next) {
+        sessionQueues.delete(sessionName);
+      }
+    });
 }
 
 function isAllowed(list: readonly string[], candidate: string): boolean {
@@ -118,7 +155,7 @@ export async function handleChannelInboundEvent(
     defaultSessionName?: string | null;
     allowedChannels?: readonly string[];
     allowedUsers?: readonly string[];
-    boundSessions?: ReadonlyMap<string, string>;
+    boundSessions?: Map<string, string>;
   },
   deps: ChannelBridgeDeps,
 ): Promise<void> {
@@ -126,9 +163,9 @@ export async function handleChannelInboundEvent(
   if (!isAllowed(opts.allowedUsers ?? [], event.senderId)) return;
 
   const bKey = approvalKey(event.botId, event.channelId);
+  // Single authoritative binding source: server-synced (and persistence-confirmed) boundSessions map.
   const resolvedSession =
-    localBindingsByKey.get(bKey)
-    ?? opts.boundSessions?.get(event.channelId)
+    opts.boundSessions?.get(event.channelId)
     ?? opts.defaultSessionName
     ?? null;
 
@@ -150,6 +187,7 @@ export async function handleChannelInboundEvent(
           '/help — 查看帮助',
         ].join('\n'),
         event.messageId,
+        event.threadId,
       );
       return;
     }
@@ -158,33 +196,41 @@ export async function handleChannelInboundEvent(
       const lines = sessions.length > 0
         ? sessions.slice(0, 30).map((s) => `- ${s.name}${s.label ? ` (${s.label})` : ''} [${s.state ?? 'unknown'}]`)
         : ['（暂无运行中会话）'];
-      await deps.sendOutbound(event.botId, event.channelId, lines.join('\n'), event.messageId);
+      await deps.sendOutbound(event.botId, event.channelId, lines.join('\n'), event.messageId, event.threadId);
       return;
     }
     if (cmd === 'bind') {
       const target = args[0]?.trim();
       if (!target) {
-        await deps.sendOutbound(event.botId, event.channelId, '用法：/bind <sessionName>', event.messageId);
+        await deps.sendOutbound(event.botId, event.channelId, '用法：/bind <sessionName>', event.messageId, event.threadId);
         return;
       }
-      localBindingsByKey.set(bKey, target);
       if (deps.persistBinding) {
-        await deps.persistBinding(event.pluginId, event.channelId, target, event.botId).catch(() => {});
+        const persisted = await deps.persistBinding(event.pluginId, event.channelId, target, event.botId).catch(() => false);
+        if (persisted === false) {
+          await deps.sendOutbound(event.botId, event.channelId, `绑定失败：无法持久化 ${target}`, event.messageId, event.threadId);
+          return;
+        }
       }
-      await deps.sendOutbound(event.botId, event.channelId, `已绑定到会话：${target}`, event.messageId);
+      opts.boundSessions?.set(event.channelId, target);
+      await deps.sendOutbound(event.botId, event.channelId, `已绑定到会话：${target}`, event.messageId, event.threadId);
       return;
     }
     if (cmd === 'unbind') {
-      localBindingsByKey.delete(bKey);
       if (deps.removeBinding) {
-        await deps.removeBinding(event.pluginId, event.channelId, event.botId).catch(() => {});
+        const removed = await deps.removeBinding(event.pluginId, event.channelId, event.botId).catch(() => false);
+        if (removed === false) {
+          await deps.sendOutbound(event.botId, event.channelId, '解绑失败：无法移除服务端绑定。', event.messageId, event.threadId);
+          return;
+        }
       }
-      await deps.sendOutbound(event.botId, event.channelId, '已解除当前频道绑定。', event.messageId);
+      opts.boundSessions?.delete(event.channelId);
+      await deps.sendOutbound(event.botId, event.channelId, '已解除当前频道绑定。', event.messageId, event.threadId);
       return;
     }
     if (cmd === 'status') {
       if (!resolvedSession) {
-        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定会话。请使用 /bind <sessionName>。', event.messageId);
+        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定会话。请使用 /bind <sessionName>。', event.messageId, event.threadId);
         return;
       }
       const match = deps.listSessions?.().find((s) => s.name === resolvedSession);
@@ -193,16 +239,17 @@ export async function handleChannelInboundEvent(
         event.channelId,
         `当前绑定：${resolvedSession}（状态：${match?.state ?? 'unknown'}）`,
         event.messageId,
+        event.threadId,
       );
       return;
     }
     if (cmd === 'stop') {
       if (!resolvedSession || !deps.stopSession) {
-        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定可停止的会话。', event.messageId);
+        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定可停止的会话。', event.messageId, event.threadId);
         return;
       }
       await deps.stopSession(resolvedSession);
-      await deps.sendOutbound(event.botId, event.channelId, `已向 ${resolvedSession} 发送停止指令。`, event.messageId);
+      await deps.sendOutbound(event.botId, event.channelId, `已向 ${resolvedSession} 发送停止指令。`, event.messageId, event.threadId);
       return;
     }
   }
@@ -221,6 +268,7 @@ export async function handleChannelInboundEvent(
         senderName: event.senderName,
         messageId: event.messageId,
         replyToId: event.replyToId,
+        threadId: event.threadId,
         token: memo.token,
         optionIndex: idx,
       });
@@ -234,31 +282,79 @@ export async function handleChannelInboundEvent(
       event.channelId,
       '当前频道尚未绑定会话，请先发送 /bind <sessionName> 或在后台配置默认会话。',
       event.messageId,
+      event.threadId,
     );
     return;
   }
 
   const savedPaths = await downloadInboundAttachments(event.botId, event.attachments, deps);
-  const bodyText = savedPaths.length > 0
-    ? `${event.text || ''}\n\n[附件]\n${savedPaths.map((p) => `- ${p}`).join('\n')}`.trim()
-    : event.text;
+  const bodyText = event.text.trim()
+    ? event.text
+    : (savedPaths.length > 0 ? '用户发送了附件。' : '');
+  if (!bodyText && savedPaths.length === 0) return;
 
   const envelope = buildChannelInboundEnvelope({ ...event, text: bodyText });
-  const startTs = Date.now();
-  // Register non-blocking reply watcher BEFORE dispatching to the session so fast replies are never missed.
-  watchChannelReply({
-    sessionName: resolvedSession,
-    startTs,
-    onReply: async (replyText, timedOut) => {
-      if (replyText) {
-        await deps.sendOutbound(event.botId, event.channelId, replyText, event.messageId);
-      } else if (timedOut) {
-        await deps.sendOutbound(event.botId, event.channelId, '等待会话回复超时。', event.messageId);
+  const clientMessageId = `chan_${randomUUID()}`;
+
+  // Serialize per session so two concurrent channel requests never receive the same turn reply,
+  // while returning once this message has been dispatched (or queued behind the active turn).
+  let dispatchStartedResolve!: () => void;
+  let dispatchStartedReject!: (err: unknown) => void;
+  const dispatchDone = new Promise<void>((resolve, reject) => {
+    dispatchStartedResolve = resolve;
+    dispatchStartedReject = reject;
+  });
+  let startedSettled = false;
+
+  // Check BEFORE enqueueForSession because enqueueForSession synchronously records this entry in sessionQueues.
+  const hasQueuedPrior = sessionQueues.has(resolvedSession);
+  void enqueueForSession(resolvedSession, async () => {
+    const startTs = Date.now();
+    const watcher = watchChannelReply({
+      sessionName: resolvedSession,
+      clientMessageId,
+      initialStatus: 'delivered',
+      startTs,
+      onReply: async (replyText, timedOut) => {
+        if (replyText) {
+          await deps.sendOutbound(event.botId, event.channelId, replyText, event.messageId, event.threadId);
+        } else if (timedOut) {
+          await deps.sendOutbound(event.botId, event.channelId, '等待会话回复超时。', event.messageId, event.threadId);
+        }
+      },
+    });
+    try {
+      const dispatchRes = await deps.sendToSession(resolvedSession, envelope, {
+        files: savedPaths.length > 0 ? savedPaths : undefined,
+        clientMessageId,
+        deliveryMode: 'queue',
+      });
+      if (!startedSettled) {
+        startedSettled = true;
+        dispatchStartedResolve();
       }
-    },
+      if (dispatchRes === 'aborted' || dispatchRes === 'capacity_exhausted') {
+        watcher?.cancel();
+        return;
+      }
+      if (watcher) {
+        await watcher.done;
+      }
+    } catch (err) {
+      watcher?.cancel();
+      if (!startedSettled) {
+        startedSettled = true;
+        dispatchStartedReject(err);
+      }
+    }
   });
 
-  await deps.sendToSession(resolvedSession, envelope);
+  // If this session already had an active turn queued, do not block the bot poll loop indefinitely.
+  if (!hasQueuedPrior) {
+    await dispatchDone;
+  } else {
+    void dispatchDone.catch(() => {});
+  }
 }
 
 export function formatApprovalCardFallback(card: ChannelApprovalCard): string {

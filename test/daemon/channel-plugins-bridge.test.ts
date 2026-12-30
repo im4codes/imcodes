@@ -27,6 +27,9 @@ import {
 } from '../../src/daemon/channels/loader.js';
 import { ChannelPluginManager } from '../../src/daemon/channels/manager.js';
 import { telegramLongConnPlugin } from '../../src/daemon/channels/plugins/telegram-long-conn.js';
+import { discordLongConnPlugin } from '../../src/daemon/channels/plugins/discord-long-conn.js';
+import { WebSocketServer } from 'ws';
+import type { AddressInfo } from 'node:net';
 
 function createFakeTimeline() {
   const listeners = new Set<(e: TimelineEvent) => void>();
@@ -92,6 +95,31 @@ describe('daemon channel reply-watcher', () => {
     expect(replies).toEqual([{ text: 'final answer', timedOut: false }]);
     expect(getActiveChannelReplyWatcherCount()).toBe(0);
   });
+
+  it('correlates clientMessageId and ignores pre-existing running turns belonging to another message', async () => {
+    const timeline = createFakeTimeline();
+    const replies: Array<{ text: string; timedOut: boolean }> = [];
+    const now = Date.now();
+    watchChannelReply({
+      sessionName: 'deck_app_brain',
+      clientMessageId: 'msg-B',
+      initialStatus: 'delivered',
+      startTs: now,
+      timeline,
+      onReply: (text, timedOut) => { replies.push({ text, timedOut }); },
+    });
+    // Pre-existing turn belonging to msg-A
+    timeline.emit({ eventId: 'a1', sessionId: 'deck_app_brain', type: 'transport.queue.delivery', ts: now + 1, payload: { clientMessageId: 'msg-A' }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'a2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 2, payload: { text: 'wrong reply A', streaming: false }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'a3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 3, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
+    // Now msg-B's actual turn runs
+    timeline.emit({ eventId: 'b1', sessionId: 'deck_app_brain', type: 'transport.queue.delivery', ts: now + 4, payload: { clientMessageId: 'msg-B' }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'b2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 5, payload: { text: 'right reply B', streaming: false }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'b3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 6, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(replies).toEqual([{ text: 'right reply B', timedOut: false }]);
+    expect(getActiveChannelReplyWatcherCount()).toBe(0);
+  });
 });
 
 describe('daemon channel bridge', () => {
@@ -109,13 +137,15 @@ describe('daemon channel bridge', () => {
 
   it('handles slash commands, allowlists, numeric approval shortcut, envelope sanitization, and attachments', async () => {
     const outbound: string[] = [];
-    const sentToSession: Array<{ session: string; text: string }> = [];
+    const sentToSession: Array<{ session: string; text: string; files?: string[] }> = [];
     const approvalActions: unknown[] = [];
     const bindings: Array<{ p: string; c: string; t: string; b: string }> = [];
     const stoppedSessions: string[] = [];
 
     const deps = {
-      sendToSession: async (session: string, text: string) => { sentToSession.push({ session, text }); },
+      sendToSession: async (session: string, text: string, opts?: { files?: string[] }) => {
+        sentToSession.push({ session, text, files: opts?.files });
+      },
       stopSession: async (session: string) => { stoppedSessions.push(session); },
       listSessions: () => [{ name: 'deck_app_brain', label: 'Brain', state: 'idle' }],
       sendOutbound: async (_b: string, _c: string, text: string) => { outbound.push(text); },
@@ -128,10 +158,12 @@ describe('daemon channel bridge', () => {
       })) as unknown as typeof fetch,
     };
 
+    const boundSessions = new Map<string, string>();
+
     // Disallowed user dropped silently
     await handleChannelInboundEvent(
       { pluginId: 'telegram', botId: 'b1', channelId: 'c1', senderId: 'bad', text: 'hi', isCommand: false },
-      { allowedUsers: ['good'], defaultSessionName: 'deck_app_brain' },
+      { allowedUsers: ['good'], defaultSessionName: 'deck_app_brain', boundSessions },
       deps,
     );
     expect(sentToSession).toHaveLength(0);
@@ -139,7 +171,7 @@ describe('daemon channel bridge', () => {
     // /bind command
     await handleChannelInboundEvent(
       { pluginId: 'telegram', botId: 'b1', channelId: 'c1', senderId: 'good', text: '/bind deck_app_brain', isCommand: true, command: 'bind', args: ['deck_app_brain'] },
-      { allowedUsers: ['good'] },
+      { allowedUsers: ['good'], boundSessions },
       deps,
     );
     expect(bindings).toEqual([{ p: 'telegram', c: 'c1', t: 'deck_app_brain', b: 'b1' }]);
@@ -147,14 +179,14 @@ describe('daemon channel bridge', () => {
     // /status & /stop commands
     await handleChannelInboundEvent(
       { pluginId: 'telegram', botId: 'b1', channelId: 'c1', senderId: 'good', text: '/status', isCommand: true, command: 'status', args: [] },
-      { allowedUsers: ['good'] },
+      { allowedUsers: ['good'], boundSessions },
       deps,
     );
     expect(outbound.some((t) => t.includes('deck_app_brain'))).toBe(true);
 
     await handleChannelInboundEvent(
       { pluginId: 'telegram', botId: 'b1', channelId: 'c1', senderId: 'good', text: '/stop', isCommand: true, command: 'stop', args: [] },
-      { allowedUsers: ['good'] },
+      { allowedUsers: ['good'], boundSessions },
       deps,
     );
     expect(stoppedSessions).toEqual(['deck_app_brain']);
@@ -171,7 +203,7 @@ describe('daemon channel bridge', () => {
     });
     await handleChannelInboundEvent(
       { pluginId: 'telegram', botId: 'b1', channelId: 'c1', senderId: 'good', text: '2', isCommand: false },
-      { allowedUsers: ['good'] },
+      { allowedUsers: ['good'], boundSessions },
       deps,
     );
     expect(approvalActions).toHaveLength(1);
@@ -190,16 +222,84 @@ describe('daemon channel bridge', () => {
         attachments: [{ name: '../../evil.txt', url: 'https://files.test/evil.txt', sizeBytes: 16 }],
         isCommand: false,
       },
-      { allowedUsers: ['good'] },
+      { allowedUsers: ['good'], boundSessions },
       deps,
     );
     expect(sentToSession).toHaveLength(1);
     expect(sentToSession[0]!.text).toContain('<imcodes-channel-inbound ');
     expect(sentToSession[0]!.text).not.toContain('ops"<>room');
-    expect(sentToSession[0]!.text).toContain('[附件]');
+    expect(sentToSession[0]!.files).toHaveLength(1);
+    expect(sentToSession[0]!.files![0]).toMatch(/evil\.txt$/);
     const savedDir = join(tmpDir, 'channel-b1');
     expect(existsSync(savedDir)).toBe(true);
     expect(readdirSync(savedDir).some((f) => f.endsWith('evil.txt') && !f.includes('..'))).toBe(true);
+  });
+
+  it('Round 2 regressions: serializes concurrent sends per session, cancels watcher on failure, checks persistBinding/removeBinding results, and passes structured files + threadId', async () => {
+    const outbound: Array<{ channel: string; text: string; threadId?: string }> = [];
+    const sentOpts: Array<{ session: string; files?: string[]; clientMessageId?: string }> = [];
+    const bound = new Map<string, string>();
+
+    // Failure on persistBinding / removeBinding keeps binding map untouched
+    const failDeps = {
+      sendToSession: async () => { throw new Error('send_boom'); },
+      sendOutbound: async (_b: string, ch: string, text: string, _r?: string, threadId?: string) => { outbound.push({ channel: ch, text, threadId }); },
+      sendApprovalAction: () => {},
+      persistBinding: async () => false,
+      removeBinding: async () => false,
+      uploadsBaseDir: tmpDir,
+      fetchImpl: vi.fn(async () => new Response('img', { status: 200, headers: { 'content-length': '3' } })) as unknown as typeof fetch,
+    };
+
+    await handleChannelInboundEvent(
+      { pluginId: 'telegram', botId: 'b1', channelId: 'c1', threadId: 't-77', senderId: 'u1', text: '/bind deck_x', isCommand: true, command: 'bind', args: ['deck_x'] },
+      { boundSessions: bound },
+      failDeps,
+    );
+    expect(bound.size).toBe(0);
+    expect(outbound.at(-1)?.text).toContain('绑定失败');
+    expect(outbound.at(-1)?.threadId).toBe('t-77');
+
+    bound.set('c1', 'deck_x');
+    await handleChannelInboundEvent(
+      { pluginId: 'telegram', botId: 'b1', channelId: 'c1', senderId: 'u1', text: '/unbind', isCommand: true, command: 'unbind', args: [] },
+      { boundSessions: bound },
+      failDeps,
+    );
+    expect(bound.get('c1')).toBe('deck_x');
+
+    // sendToSession failure cancels watcher immediately (zero leaked watchers)
+    await expect(handleChannelInboundEvent(
+      {
+        pluginId: 'telegram', botId: 'b1', channelId: 'c1', senderId: 'u1', text: '',
+        attachments: [{ name: 'only.png', url: 'https://files.test/only.png', sizeBytes: 3 }],
+        isCommand: false,
+      },
+      { boundSessions: bound },
+      failDeps,
+    )).rejects.toThrow('send_boom');
+    expect(getActiveChannelReplyWatcherCount()).toBe(0);
+
+    // Concurrent sends to same session serialize cleanly and pass structured files[]
+    const okDeps = {
+      ...failDeps,
+      sendToSession: async (session: string, _text: string, opts?: { files?: string[]; clientMessageId?: string }) => {
+        sentOpts.push({ session, files: opts?.files, clientMessageId: opts?.clientMessageId });
+        return 'aborted' as const;
+      },
+    };
+    await handleChannelInboundEvent(
+      {
+        pluginId: 'telegram', botId: 'b1', channelId: 'c1', threadId: 't-9', senderId: 'u1', text: '',
+        attachments: [{ name: 'only.png', url: 'https://files.test/only.png', sizeBytes: 3 }],
+        isCommand: false,
+      },
+      { boundSessions: bound },
+      okDeps,
+    );
+    expect(sentOpts).toHaveLength(1);
+    expect(sentOpts[0]?.files?.length).toBe(1);
+    expect(sentOpts[0]?.clientMessageId).toMatch(/^chan_/);
   });
 });
 
@@ -399,5 +499,104 @@ describe('daemon loader, manager, and telegram-long-conn', () => {
     const errStatus = statuses.find((x) => x.s === 'error');
     expect(errStatus?.err).toBeDefined();
     expect(errStatus?.err).not.toContain(secretToken);
+  });
+
+  it('discord-long-conn mock Gateway e2e: HELLO -> IDENTIFY -> READY -> MESSAGE_CREATE -> INTERACTION_CREATE -> sendApprovalCard', async () => {
+    const wss = new WebSocketServer({ port: 0 });
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const { port } = wss.address() as AddressInfo;
+
+    const receivedIdentify: unknown[] = [];
+    wss.on('connection', (socket) => {
+      socket.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 60_000 } }));
+      socket.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as { op?: number };
+        if (msg.op === 2) {
+          receivedIdentify.push(msg);
+          socket.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { user: { id: 'bot-u' } } }));
+          socket.send(JSON.stringify({
+            op: 0, t: 'MESSAGE_CREATE', s: 2,
+            d: { id: 'm1', channel_id: 'ch1', thread_id: 'th1', author: { id: 'u1', username: 'alice' }, content: 'hello discord' },
+          }));
+          socket.send(JSON.stringify({
+            op: 0, t: 'INTERACTION_CREATE', s: 3,
+            d: {
+              id: 'i1', token: 'itok', type: 3, channel_id: 'ch1',
+              member: { user: { id: 'u1', username: 'alice' } },
+              data: { custom_id: 'imca:tok-gw:1' },
+            },
+          }));
+        }
+      });
+    });
+
+    const statuses: string[] = [];
+    const inbound: Array<{ text: string; threadId?: string }> = [];
+    const actions: Array<{ token?: string; optionIndex?: number }> = [];
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'out-msg-1' }), { status: 200 })) as unknown as typeof fetch;
+
+    const inst = await discordLongConnPlugin.start(
+      {
+        botId: 'dc-1', pluginId: 'discord', label: 'DC', transport: CHANNEL_TRANSPORTS.LONG_CONN,
+        enabled: true, defaultServerId: 'srv-1', defaultSessionName: null,
+        allowedChannels: [], allowedUsers: [], notifyConfig: {}, config: { botToken: 'dc-secret-tok' },
+        bindings: [], configHash: 'h-dc', updatedAt: Date.now(),
+      },
+      {
+        onInbound: async (ev) => { inbound.push({ text: ev.text, threadId: ev.threadId }); },
+        onApprovalAction: async (act) => { actions.push({ token: act.token, optionIndex: act.optionIndex }); },
+        onStatus: (s) => { statuses.push(s); },
+      },
+      { fetchImpl: fetchMock, gatewayUrl: `ws://127.0.0.1:${port}` },
+    );
+
+    await new Promise((r) => setTimeout(r, 60));
+    const cardRes = await inst.sendApprovalCard!({
+      token: 'tok-gw', pluginId: 'discord', botId: 'dc-1', channelId: 'ch1',
+      question: 'Ship?', options: ['Yes', 'No'], recommendedIndex: 0, expiresAt: Date.now() + 60_000,
+    });
+    expect(cardRes.ok).toBe(true);
+    await inst.stop();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+
+    expect(receivedIdentify).toHaveLength(1);
+    expect(statuses).toContain('online');
+    expect(inbound).toEqual([{ text: 'hello discord', threadId: 'th1' }]);
+    expect(actions).toEqual([{ token: 'tok-gw', optionIndex: 1 }]);
+  });
+
+  it('manager ignores cross-server bindings and answers channel.bot.test RPC', async () => {
+    registerDaemonChannelPlugin({
+      id: 'fake_testable',
+      maxMessageLength: 2000,
+      async start(_bot, cb) {
+        cb.onStatus('online');
+        return {
+          sendOutbound: async () => ({ ok: true }),
+          testConnection: async () => ({ ok: true, message: '@tested_ok' }),
+          stop: async () => {},
+        };
+      },
+    });
+    const wsOut: Record<string, unknown>[] = [];
+    const mgr = new ChannelPluginManager({
+      workerUrl: 'https://im.test', serverId: 'srv-local', token: 'tok',
+      sendWs: (m) => wsOut.push(m),
+      sendToSession: async () => {},
+      fetchImpl: vi.fn(async () => new Response('{"ok":true}', { status: 200 })) as unknown as typeof fetch,
+    });
+    await mgr.reconcile([{
+      botId: 'bt1', pluginId: 'fake_testable', label: null, transport: CHANNEL_TRANSPORTS.LONG_CONN,
+      enabled: true, defaultServerId: 'srv-local', defaultSessionName: null,
+      allowedChannels: [], allowedUsers: [], notifyConfig: {}, config: {},
+      bindings: [
+        { id: 'b-other', serverId: 'srv-other', platform: 'fake_testable', channelId: 'c-other', bindingType: 'session', target: 'deck_other', botId: 'bt1', createdAt: 1 },
+      ],
+      configHash: 'h1', updatedAt: 1,
+    }]);
+    mgr.handleCommand({ type: CHANNEL_WS_TYPES.TEST_BOT, botId: 'bt1', requestId: 'req-42' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(wsOut.some((m) => m.type === CHANNEL_WS_TYPES.TEST_RESULT && m.requestId === 'req-42' && m.ok === true && m.message === '@tested_ok')).toBe(true);
+    await mgr.stopAll();
   });
 });

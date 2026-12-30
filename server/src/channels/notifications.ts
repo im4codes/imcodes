@@ -28,7 +28,7 @@ async function resolveNotifyChannelId(
   const bindings = await listBindingsForBot(db, botRow.id);
   if (serverId) {
     const match = bindings.find((b) => b.server_id === serverId);
-    if (match) return match.channel_id;
+    return match?.channel_id ?? null;
   }
   return bindings[0]?.channel_id ?? null;
 }

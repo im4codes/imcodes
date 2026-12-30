@@ -197,10 +197,9 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
               channelName: typeof chat.title === 'string' ? chat.title : undefined,
               senderId: String(from.id),
               senderName: typeof from.username === 'string' ? from.username : (typeof from.first_name === 'string' ? from.first_name : undefined),
-              messageId: message.message_id !== undefined ? String(message.message_id) : undefined,
-              replyToId: (message.reply_to_message as Record<string, unknown> | undefined)?.message_id !== undefined
-                ? String((message.reply_to_message as Record<string, unknown>).message_id)
-                : undefined,
+              messageId: updateId !== undefined ? `tg:upd:${updateId}` : (message.message_id !== undefined ? `tg:${chat.id}:${message.message_id}` : undefined),
+              threadId: typeof message.message_thread_id === 'number' ? String(message.message_thread_id) : undefined,
+              replyToId: message.message_id !== undefined ? String(message.message_id) : undefined,
               text: rawText,
               attachments: attachments.length > 0 ? attachments : undefined,
               isCommand: cmd.isCommand,
@@ -222,7 +221,11 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
 
     return {
       async sendOutbound(msg: ChannelOutboundMessage): Promise<DaemonChannelSendResult> {
-        const chunks = splitChannelMessage(msg.text || '', 4000);
+        const attachmentLines = (msg.attachments ?? [])
+          .map((a) => (a.url ? `- ${a.name}: ${a.url}` : `- ${a.name}`))
+          .join('\n');
+        const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '');
+        const chunks = splitChannelMessage(fullText, 4000);
         let lastId: string | undefined;
         for (const chunk of chunks) {
           try {
@@ -230,6 +233,7 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
               chat_id: msg.channelId,
               text: chunk,
               ...(msg.replyToId && /^\d+$/.test(msg.replyToId) ? { reply_to_message_id: Number(msg.replyToId) } : {}),
+              ...(msg.threadId && /^\d+$/.test(msg.threadId) ? { message_thread_id: Number(msg.threadId) } : {}),
             }, fetchImpl);
             if (!data.ok) return { ok: false, error: redactToken(data.description ?? 'send_failed', token) };
             const resObj = data.result as { message_id?: number } | undefined;
@@ -267,6 +271,17 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
           callback_query_id: action.messageId,
           text: text.slice(0, 180),
         }, fetchImpl).catch(() => {});
+      },
+
+      async testConnection() {
+        try {
+          const data = await callTelegram(token, 'getMe', {}, fetchImpl);
+          if (!data.ok) return { ok: false, message: redactToken(data.description ?? 'getMe_failed', token) };
+          const username = (data.result as { username?: string } | undefined)?.username;
+          return { ok: true, message: username ? `@${username}` : 'ok' };
+        } catch (err) {
+          return { ok: false, message: redactToken(err, token) };
+        }
       },
 
       async stop(): Promise<void> {

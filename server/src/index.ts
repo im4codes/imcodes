@@ -135,6 +135,8 @@ import { webhookRoutes } from './routes/webhook.js';
 import { channelPluginRoutes, channelDaemonRoutes } from './channels/routes.js';
 import { channelWebhookRoutes } from './channels/webhook.js';
 import { loadExternalChannelPlugins } from './channels/loader.js';
+import { startChannelClusterListener } from './channels/cluster.js';
+import { startChannelCleanupTimer } from './channels/db.js';
 import { CHANNEL_PLUGINS_API_PATH } from '../../shared/channel-plugins.js';
 import { automationWebhookApiRoutes } from './routes/automation-webhooks.js';
 import { AUTOMATION_WEBHOOK_API_PATH } from '../../shared/automation-webhooks.js';
@@ -1120,6 +1122,8 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(CHANNEL_PLUGINS_API_PATH, channelPluginRoutes);
   app.route('/api/server', channelDaemonRoutes);
   void loadExternalChannelPlugins().catch(() => {});
+  void startChannelClusterListener().catch(() => {});
+  startChannelCleanupTimer(env.DB);
   app.route(AUTOMATION_WEBHOOK_API_PATH, automationWebhookApiRoutes);
   app.route('/api/outbound', outboundRoutes);
   app.route('/api/bot', botRoutes);

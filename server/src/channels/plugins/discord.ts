@@ -7,6 +7,7 @@ import {
   splitChannelMessage,
   type ChannelApprovalAction,
   type ChannelApprovalCard,
+  type ChannelAttachment,
   type ChannelInboundEvent,
   type ChannelOutboundMessage,
 } from '../../../../shared/channel-plugins.js';
@@ -23,19 +24,29 @@ const DISCORD_PING = 1;
 const DISCORD_APPLICATION_COMMAND = 2;
 const DISCORD_MESSAGE_COMPONENT = 3;
 
+interface DiscordRawAttachment {
+  id?: string;
+  filename?: string;
+  url?: string;
+  content_type?: string;
+  size?: number;
+}
+
 interface DiscordInteraction {
   id: string;
   type: number;
   guild_id?: string;
   channel_id?: string;
-  channel?: { id: string; name?: string };
+  thread_id?: string;
+  channel?: { id: string; name?: string; type?: number };
   member?: { user?: { id: string; username?: string } };
   user?: { id: string; username?: string };
-  message?: { id?: string; content: string };
+  message?: { id?: string; content: string; attachments?: DiscordRawAttachment[] };
   data?: {
     name?: string;
     custom_id?: string;
     options?: Array<{ name: string; value: unknown }>;
+    resolved?: { attachments?: Record<string, DiscordRawAttachment> };
   };
 }
 
@@ -183,6 +194,20 @@ export const discordChannelPlugin: ServerChannelPlugin = {
     const senderId = body.member?.user?.id ?? body.user?.id ?? '';
     if (!rawChannel || !senderId) return null;
     const channelId = body.guild_id ? `${body.guild_id}:${rawChannel}` : rawChannel;
+    const isThreadChannel = body.channel?.type === 10 || body.channel?.type === 11 || body.channel?.type === 12;
+    const threadId = body.thread_id || (isThreadChannel ? rawChannel : undefined);
+    const rawAttachments: DiscordRawAttachment[] = [
+      ...(Array.isArray(body.message?.attachments) ? body.message.attachments : []),
+      ...(body.data?.resolved?.attachments ? Object.values(body.data.resolved.attachments) : []),
+    ];
+    const attachments: ChannelAttachment[] = rawAttachments
+      .filter((a) => typeof a.url === 'string' && a.url.length > 0)
+      .map((a) => ({
+        name: a.filename || 'attachment',
+        url: a.url,
+        ...(a.content_type ? { mimeType: a.content_type } : {}),
+        ...(typeof a.size === 'number' ? { sizeBytes: a.size } : {}),
+      }));
     if (body.type === DISCORD_APPLICATION_COMMAND) {
       const cmdName = (body.data?.name ?? '').toLowerCase();
       const args = (body.data?.options ?? []).map((o) => String(o.value));
@@ -193,14 +218,18 @@ export const discordChannelPlugin: ServerChannelPlugin = {
         ...(body.channel?.name ? { channelName: body.channel.name } : {}),
         senderId,
         senderName: body.member?.user?.username ?? body.user?.username,
-        messageId: body.id,
+        messageId: `dc:${body.id}`,
+        ...(threadId ? { threadId } : {}),
         text: args.join(' '),
+        ...(attachments.length > 0 ? { attachments } : {}),
         isCommand: true,
         command: cmdName,
         args,
         raw: body,
       };
     }
+    const text = body.message?.content ?? '';
+    if (!text.trim() && attachments.length === 0) return null;
     return {
       pluginId: CHANNEL_BUILTIN_IDS.DISCORD,
       botId: ctx.bot.botId,
@@ -208,8 +237,10 @@ export const discordChannelPlugin: ServerChannelPlugin = {
       ...(body.channel?.name ? { channelName: body.channel.name } : {}),
       senderId,
       senderName: body.member?.user?.username ?? body.user?.username,
-      messageId: body.id,
-      text: body.message?.content ?? '',
+      messageId: `dc:${body.id}`,
+      ...(threadId ? { threadId } : {}),
+      text,
+      ...(attachments.length > 0 ? { attachments } : {}),
       isCommand: false,
       raw: body,
     };
@@ -217,11 +248,16 @@ export const discordChannelPlugin: ServerChannelPlugin = {
 
   async sendOutbound(msg: ChannelOutboundMessage, ctx: ServerChannelPluginContext): Promise<ChannelSendResult> {
     const botToken = (ctx.bot.config.botToken ?? '').trim();
-    const channelId = extractSnowflakeChannelId(msg.channelId);
+    const targetRaw = msg.threadId && /^\d{15,25}$/.test(msg.threadId) ? msg.threadId : msg.channelId;
+    const channelId = extractSnowflakeChannelId(targetRaw);
     if (!botToken) return { ok: false, error: 'missing_bot_token' };
     if (!channelId) return { ok: false, error: 'invalid_discord_channel_id' };
     const fetchImpl = ctx.fetchImpl ?? fetch;
-    const chunks = splitChannelMessage(msg.text, 2000);
+    const attachmentLines = (msg.attachments ?? [])
+      .map((a) => (a.url ? `- ${a.name}: ${a.url}` : `- ${a.name}`))
+      .join('\n');
+    const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : msg.text;
+    const chunks = splitChannelMessage(fullText, 2000);
     let lastId: string | undefined;
     try {
       for (const chunk of chunks) {

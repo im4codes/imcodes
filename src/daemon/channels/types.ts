@@ -19,15 +19,24 @@ export interface DaemonChannelRuntimeCallbacks {
   onStatus(status: ChannelRuntimeStatus, error?: string | null): void;
 }
 
+export interface DaemonChannelTestResult {
+  ok: boolean;
+  message?: string;
+  detail?: Record<string, unknown>;
+}
+
 export interface DaemonChannelInstance {
   sendOutbound(msg: ChannelOutboundMessage): Promise<DaemonChannelSendResult>;
   sendApprovalCard?(card: ChannelApprovalCard): Promise<DaemonChannelSendResult>;
   acknowledgeAction?(action: ChannelApprovalAction, text: string): Promise<void>;
+  testConnection?(): Promise<DaemonChannelTestResult>;
   stop(): Promise<void>;
 }
 
 export interface DaemonChannelPluginDeps {
   fetchImpl?: typeof fetch;
+  /** Optional gateway override for deterministic local mock Gateway tests. */
+  gatewayUrl?: string;
 }
 
 export interface DaemonChannelPlugin {
