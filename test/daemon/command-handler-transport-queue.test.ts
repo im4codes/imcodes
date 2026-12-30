@@ -2261,16 +2261,20 @@ describe('handleWebCommand transport queue behavior', () => {
       ...getSessionMock(), contextNamespace: { scope: 'personal', userId, projectId: 'github.com/acme/repo' },
     });
     try {
+      const tenPrefLines = Array.from({ length: 10 }, (_, i) => `@pref: 规则${i + 1}：值${i + 1}`).join('\n');
       handleWebCommand({
         type: 'session.send', session: 'deck_transport_brain',
-        text: '@pref: 语言：中文回复\nRun tests',
+        text: `${tenPrefLines}\nRun tests`,
         commandId: 'pref-same-turn-1', origin: 'user_keyboard', userId,
       }, link as any);
       await waitForAsync(() => transportSend.mock.calls.some((call) => call[1] === 'pref-same-turn-1'));
-      expect(transportSend.mock.calls[0]?.[3]).toContain('语言：中文回复');
+      const firstPreamble = transportSend.mock.calls[0]?.[3] ?? '';
+      for (let i = 1; i <= 10; i++) {
+        expect(firstPreamble).toContain(`规则${i}：值${i}`);
+      }
       await waitForAsync(async () => {
         const profile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, 'github.com/acme/repo');
-        return Boolean(profile && extractProjectPreferencesBlock(profile.content).items.includes('语言：中文回复'));
+        return Boolean(profile && extractProjectPreferencesBlock(profile.content).items.length === 10);
       });
       expect(writeContextObservationMock).not.toHaveBeenCalled();
 
@@ -2281,7 +2285,7 @@ describe('handleWebCommand transport queue behavior', () => {
         commandId: 'pref-same-turn-2', origin: 'user_keyboard', userId,
       }, link as any);
       await waitForAsync(() => transportSend.mock.calls.some((call) => call[1] === 'pref-same-turn-2'));
-      expect(transportSend.mock.calls.find((call) => call[1] === 'pref-same-turn-2')?.[3] ?? '').not.toContain('语言：中文回复');
+      expect(transportSend.mock.calls.find((call) => call[1] === 'pref-same-turn-2')?.[3] ?? '').not.toContain('规则10：值10');
     } finally {
       resetIdentityStoreCacheForTests();
       if (prevDb === undefined) delete process.env.IMCODES_SESSION_IDENTITIES_DB_PATH;

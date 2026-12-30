@@ -21,6 +21,13 @@
  *   succeed (safe to retry on partial failure).
  */
 import { computeMemoryFingerprint } from '../../shared/memory-fingerprint.js';
+import {
+  MEMORY_FEATURE_FLAGS,
+  MEMORY_FEATURE_FLAGS_BY_NAME,
+  memoryFeatureFlagEnvKey,
+  resolveEffectiveMemoryFeatureFlags,
+  type MemoryFeatureFlagValues,
+} from '../../shared/feature-flags.js';
 import { MEMORY_MCP_CAPS } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import {
@@ -34,9 +41,9 @@ import {
   isSyntheticIdentityPreferenceId,
   mergePreferenceIntoList,
   normalizePreferenceItemText,
+  normalizePreferenceTextForCompare,
   removePreferenceFromList,
   syntheticIdentityPreferenceId,
-  updatePreferenceInList,
   upsertProjectPreferencesBlock,
   type PreferenceMergeAction,
 } from '../../shared/preference-identity-sync.js';
@@ -49,9 +56,15 @@ import {
   type SessionIdentityScope,
 } from '../../shared/session-identity.js';
 import { getContextStoreClient } from '../store/context-store-worker-client.js';
+import {
+  getMemoryFeatureConfigStoreDiagnostics,
+  getPersistedMemoryFeatureFlagValues,
+  getRuntimeMemoryFeatureFlagValues,
+} from '../store/memory-feature-config-store.js';
 import type { ContextObservationInput } from '../../shared/memory-observation.js';
 import type { ContextNamespaceRow, ContextObservationRow } from '../store/context-store.js';
 import { listSessions, type SessionRecord } from '../store/session-store.js';
+import { loadCredentials } from '../bind/bind-flow.js';
 import { isDaemonHostConfirmedShared } from './cli-control-state.js';
 import { getSessionIdentityMeta, setSessionIdentityMeta } from './session-identity-local-store.js';
 import {
@@ -121,8 +134,9 @@ export interface PreferenceIdentityBridgeDeps {
   identityClear?: (
     scope: SessionIdentityScope,
     scopeKey: string,
-    expectedRevision?: number,
+    expectedRevision?: number | null,
     options?: SessionIdentityClientOptions,
+    expectedContentHash?: string | null,
   ) => Promise<IdentityDeleteResult>;
   refreshProjectIdentities?: (projectKey: string) => Promise<unknown>;
   listObservations?: () => Promise<ContextObservationRow[]>;
@@ -131,6 +145,8 @@ export interface PreferenceIdentityBridgeDeps {
   archiveObservation?: (obs: ContextObservationRow, now: number) => Promise<boolean>;
   getMeta?: (key: string) => Promise<string | null>;
   setMeta?: (key: string, value: string) => Promise<void>;
+  isFeatureEnabled?: () => boolean;
+  resolveBoundServerId?: () => Promise<string | undefined>;
 }
 
 export interface SyncedPreferenceRecord {
@@ -150,13 +166,45 @@ export interface SyncedPreferenceRecord {
 }
 
 export interface LegacyPreferenceMigrationResult {
-  status: 'already_migrated' | 'migrated' | 'partial_failure' | 'error';
+  status: 'already_migrated' | 'disabled' | 'deferred' | 'migrated' | 'partial_failure' | 'error';
   migratedProjects: number;
   migratedRows: number;
   archivedRows: number;
   orphanRows: number;
   failedProjects: string[];
   reason?: string;
+}
+
+function defaultIsPreferencesFeatureEnabled(): boolean {
+  const envDefaults: MemoryFeatureFlagValues = {};
+  for (const flag of MEMORY_FEATURE_FLAGS) {
+    const raw = process.env[memoryFeatureFlagEnvKey(flag)];
+    if (raw != null) envDefaults[flag] = raw === 'true' || raw === '1';
+  }
+  return resolveEffectiveMemoryFeatureFlags({
+    runtimeConfigOverride: getRuntimeMemoryFeatureFlagValues(),
+    persistedConfig: getPersistedMemoryFeatureFlagValues(),
+    environmentStartupDefault: envDefaults,
+    readFailed: Boolean(getMemoryFeatureConfigStoreDiagnostics().lastLoadIssue),
+  })[MEMORY_FEATURE_FLAGS_BY_NAME.preferences];
+}
+
+async function defaultResolveBoundServerId(): Promise<string | undefined> {
+  try {
+    const id = (await loadCredentials())?.serverId?.trim();
+    return id || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const MALFORMED_BLOCK_REASON = 'malformed project preferences marker block; refusing to overwrite manual identity content';
+const BUDGET_EXCEEDED_REASON = 'preference exceeds project identity budget';
+
+function isItemRetained(keptItems: readonly string[], candidate: string): boolean {
+  const targetNorm = normalizePreferenceTextForCompare(candidate);
+  if (!targetNorm) return false;
+  return keptItems.some((item) => normalizePreferenceTextForCompare(item) === targetNorm);
 }
 
 const writeChains = new Map<string, Promise<void>>();
@@ -190,10 +238,32 @@ export function resolveEffectiveProjectPreferenceScopeKey(input: {
   const baseKey = (input.projectKey ?? '').trim();
   if (!baseKey) return { scopeKey: '', localOverride: false };
   if (input.isSharedHost && isCanonicalProjectIdentityKey(baseKey)) {
-    const overrideKey = sessionIdentityLocalProjectOverrideKey(input.serverId ?? 'local', baseKey);
+    const serverId = (input.serverId ?? '').trim();
+    if (!serverId) return { scopeKey: '', localOverride: true };
+    const overrideKey = sessionIdentityLocalProjectOverrideKey(serverId, baseKey);
     if (overrideKey) return { scopeKey: overrideKey, localOverride: true };
+    return { scopeKey: '', localOverride: true };
   }
   return { scopeKey: baseKey, localOverride: false };
+}
+
+async function resolveScopeKeyWithBoundServer(
+  projectKey: string,
+  input: { serverId?: string; isSharedHost?: boolean },
+  deps: PreferenceIdentityBridgeDeps,
+): Promise<{ scopeKey: string; localOverride: boolean }> {
+  const isSharedHost = input.isSharedHost ?? isDaemonHostConfirmedShared();
+  const explicitServerId = input.serverId?.trim();
+  const resolvedServerId = explicitServerId || (
+    isSharedHost && isCanonicalProjectIdentityKey(projectKey)
+      ? (await (deps.resolveBoundServerId ?? defaultResolveBoundServerId)())?.trim()
+      : undefined
+  );
+  return resolveEffectiveProjectPreferenceScopeKey({
+    projectKey,
+    serverId: resolvedServerId,
+    isSharedHost,
+  });
 }
 
 function defaultListObservations(): Promise<ContextObservationRow[]> {
@@ -339,7 +409,13 @@ async function mutateProjectPreferencesBlockCas(
 
     if (!decision.nextContent.trim()) {
       const identityClear = deps.identityClear ?? clearSessionIdentityProfile;
-      const clearRes = await identityClear(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey, profile?.revision, options);
+      const clearRes = await identityClear(
+        SESSION_IDENTITY_SCOPES.PROJECT,
+        scopeKey,
+        profile?.revision ?? null,
+        options,
+        profile?.contentHash ?? null,
+      );
       if (clearRes.status === 'ok') {
         const refresh = deps.refreshProjectIdentities ?? defaultRefreshProjectIdentities;
         await Promise.resolve(refresh(projectKey)).catch(() => {});
@@ -348,6 +424,9 @@ async function mutateProjectPreferencesBlockCas(
           synced: true,
           localOverride,
         };
+      }
+      if (clearRes.reason === MCP_ERROR_REASONS.REVISION_CONFLICT && attempt < MAX_CAS_ATTEMPTS) {
+        continue;
       }
       return {
         ...decision.meta,
@@ -432,17 +511,15 @@ export async function appendPreferenceToProjectIdentity(input: {
   }
 
   const projectKey = (input.projectKey ?? '').trim();
-  const { scopeKey, localOverride } = resolveEffectiveProjectPreferenceScopeKey({
-    projectKey,
-    serverId: input.serverId,
-    isSharedHost: input.isSharedHost,
-  });
+  const { scopeKey, localOverride } = await resolveScopeKeyWithBoundServer(projectKey, input, deps);
 
   if (!scopeKey) {
     return {
       status: 'error',
       reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
-      message: 'project scope is required to save a project preference; for global cross-project rules use session_identity_set(identityScope="user", append=true)',
+      message: localOverride
+        ? 'shared host bound serverId unavailable; refusing to write fallback local override key'
+        : 'project scope is required to save a project preference; for global cross-project rules use session_identity_set(identityScope="user", append=true)',
     };
   }
 
@@ -454,11 +531,42 @@ export async function appendPreferenceToProjectIdentity(input: {
       deps,
       (_profile, currentContent) => {
         const parsed = extractProjectPreferencesBlock(currentContent);
+        if (parsed.malformed) {
+          return {
+            nextContent: currentContent,
+            changed: false,
+            meta: {
+              synced: false,
+              action: 'error',
+              deduplicated: false,
+              coveredByProjectIdentity: false,
+              totalPreferences: 0,
+              localOverride,
+              reason: MALFORMED_BLOCK_REASON,
+            },
+          };
+        }
         const merged = mergePreferenceIntoList(parsed.items, cleaned, {
           manualContent: parsed.manualContent,
         });
         const upserted = upsertProjectPreferencesBlock(currentContent, merged.items);
-        if (upserted.skippedBudget) {
+        if (upserted.malformed) {
+          return {
+            nextContent: currentContent,
+            changed: false,
+            meta: {
+              synced: false,
+              action: 'error',
+              deduplicated: false,
+              coveredByProjectIdentity: false,
+              totalPreferences: 0,
+              localOverride,
+              reason: MALFORMED_BLOCK_REASON,
+            },
+          };
+        }
+        const retained = merged.action === 'covered_by_identity' || isItemRetained(upserted.keptItems, cleaned);
+        if (upserted.skippedBudget || !retained) {
           return {
             nextContent: currentContent,
             changed: false,
@@ -470,6 +578,7 @@ export async function appendPreferenceToProjectIdentity(input: {
               totalPreferences: upserted.keptItems.length,
               localOverride,
               droppedCount: upserted.droppedCount,
+              reason: BUDGET_EXCEEDED_REASON,
               ...(merged.replacedText ? { replacedText: merged.replacedText } : {}),
             },
           };
@@ -491,6 +600,13 @@ export async function appendPreferenceToProjectIdentity(input: {
       },
     );
 
+    if (meta.action === 'skipped_budget') {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.WRITE_QUOTA_EXCEEDED,
+        message: meta.reason || BUDGET_EXCEEDED_REASON,
+      };
+    }
     if (meta.action === 'error' || meta.action === 'skipped_no_project') {
       return {
         status: 'error',
@@ -538,12 +654,24 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
   now?: number;
 } = {}): Promise<LegacyPreferenceMigrationResult> {
   const deps = input.deps ?? {};
+  const isFeatureEnabled = deps.isFeatureEnabled ?? defaultIsPreferencesFeatureEnabled;
+  if (!isFeatureEnabled()) {
+    return {
+      status: 'disabled',
+      migratedProjects: 0,
+      migratedRows: 0,
+      archivedRows: 0,
+      orphanRows: 0,
+      failedProjects: [],
+    };
+  }
   const getMeta = deps.getMeta ?? getSessionIdentityMeta;
   const setMeta = deps.setMeta ?? setSessionIdentityMeta;
   const listObs = deps.listObservations ?? defaultListObservations;
   const listNs = deps.listNamespaces ?? defaultListNamespaces;
   const getSessions = deps.listSessions ?? listSessions;
   const archiveObs = deps.archiveObservation ?? defaultArchiveObservation;
+  const resolveServerId = deps.resolveBoundServerId ?? defaultResolveBoundServerId;
   const now = input.now ?? Date.now();
 
   try {
@@ -559,9 +687,23 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
       };
     }
 
+    const isSharedHost = input.isSharedHost ?? isDaemonHostConfirmedShared();
+    const resolvedServerId = input.serverId?.trim() || (await resolveServerId())?.trim() || undefined;
+    if (isSharedHost && !resolvedServerId) {
+      return {
+        status: 'deferred',
+        migratedProjects: 0,
+        migratedRows: 0,
+        archivedRows: 0,
+        orphanRows: 0,
+        failedProjects: [],
+        reason: 'shared host bound serverId unavailable; deferring legacy preference migration',
+      };
+    }
+
     const [rows, namespaces] = await Promise.all([
       listObs(),
-      listNs().catch(() => [] as ContextNamespaceRow[]),
+      listNs(),
     ]);
 
     const activeRows = rows
@@ -581,12 +723,7 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
     }
 
     const nsMap = new Map(namespaces.map((ns) => [ns.id, ns]));
-    let sessions: SessionRecord[] = [];
-    try {
-      sessions = getSessions();
-    } catch {
-      sessions = [];
-    }
+    const sessions = getSessions();
 
     const byProject = new Map<string, ContextObservationRow[]>();
     let orphanRows = 0;
@@ -603,7 +740,6 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
       byProject.set(projectKey, list);
     }
 
-    const isSharedHost = input.isSharedHost ?? isDaemonHostConfirmedShared();
     let migratedProjects = 0;
     let migratedRows = 0;
     let archivedRows = 0;
@@ -612,7 +748,7 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
     for (const [projectKey, group] of byProject.entries()) {
       const { scopeKey, localOverride } = resolveEffectiveProjectPreferenceScopeKey({
         projectKey,
-        serverId: input.serverId,
+        serverId: resolvedServerId,
         isSharedHost,
       });
       if (!scopeKey) {
@@ -628,22 +764,55 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
           deps,
           (_profile, currentContent) => {
             const parsed = extractProjectPreferencesBlock(currentContent);
-            let items = [...parsed.items];
-            let lastAction: PreferenceMergeAction = 'unchanged';
-            let anyAddedOrUpdated = false;
+            if (parsed.malformed) {
+              return {
+                nextContent: currentContent,
+                changed: false,
+                meta: {
+                  synced: false,
+                  action: 'error',
+                  deduplicated: false,
+                  coveredByProjectIdentity: false,
+                  totalPreferences: 0,
+                  localOverride,
+                  reason: MALFORMED_BLOCK_REASON,
+                },
+              };
+            }
+            // Replay legacy rows (oldest -> newest) as LOW-PRIORITY seed, then merge
+            // existing live project-identity items LAST so newer live preferences always win.
+            let items: string[] = [];
             for (const obs of group) {
               const cleaned = normalizePreferenceItemText(observationText(obs));
               if (!cleaned) continue;
-              const merged = mergePreferenceIntoList(items, cleaned, {
+              items = mergePreferenceIntoList(items, cleaned, {
+                manualContent: parsed.manualContent,
+              }).items;
+            }
+            let liveChangedSeed = false;
+            for (const liveItem of parsed.items) {
+              const merged = mergePreferenceIntoList(items, liveItem, {
                 manualContent: parsed.manualContent,
               });
               items = merged.items;
-              lastAction = merged.action;
-              if (merged.action === 'added' || merged.action === 'updated' || merged.action === 'merged') {
-                anyAddedOrUpdated = true;
-              }
+              if (merged.action !== 'unchanged') liveChangedSeed = true;
             }
             const upserted = upsertProjectPreferencesBlock(currentContent, items);
+            if (upserted.malformed) {
+              return {
+                nextContent: currentContent,
+                changed: false,
+                meta: {
+                  synced: false,
+                  action: 'error',
+                  deduplicated: false,
+                  coveredByProjectIdentity: false,
+                  totalPreferences: 0,
+                  localOverride,
+                  reason: MALFORMED_BLOCK_REASON,
+                },
+              };
+            }
             if (upserted.skippedBudget) {
               return {
                 nextContent: currentContent,
@@ -656,6 +825,7 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
                   totalPreferences: upserted.keptItems.length,
                   localOverride,
                   droppedCount: upserted.droppedCount,
+                  reason: BUDGET_EXCEEDED_REASON,
                 },
               };
             }
@@ -664,9 +834,9 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
               changed: upserted.changed,
               meta: {
                 synced: true,
-                action: anyAddedOrUpdated ? lastAction : 'unchanged',
-                deduplicated: !anyAddedOrUpdated,
-                coveredByProjectIdentity: lastAction === 'covered_by_identity',
+                action: upserted.changed ? (liveChangedSeed ? 'merged' : 'added') : 'unchanged',
+                deduplicated: !upserted.changed,
+                coveredByProjectIdentity: false,
                 totalPreferences: upserted.keptItems.length,
                 localOverride,
                 ...(upserted.droppedCount > 0 ? { droppedCount: upserted.droppedCount } : {}),
@@ -679,6 +849,8 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
           return { ok: false, archived: 0 };
         }
 
+        // Archive oldest-first and STOP IMMEDIATELY on first failure so a failed
+        // older row can never survive alone after a newer row is archived.
         let archived = 0;
         let archiveOk = true;
         for (const obs of group) {
@@ -687,7 +859,8 @@ export async function migrateLegacyPreferencesToProjectIdentitiesOnce(input: {
             archived += 1;
           } catch (err) {
             archiveOk = false;
-            logger.warn({ err, observationId: obs.id, projectKey }, 'failed to archive migrated legacy preference row');
+            logger.warn({ err, observationId: obs.id, projectKey }, 'failed to archive migrated legacy preference row; stopping group archive to preserve newer rows');
+            break;
           }
         }
         return { ok: archiveOk, archived };
@@ -771,11 +944,10 @@ export async function listProjectIdentityPreferencesForManagement(input: {
     return { records: [], localOverride: false };
   }
 
-  const { scopeKey, localOverride } = resolveEffectiveProjectPreferenceScopeKey({
-    projectKey,
-    serverId: input.serverId,
-    isSharedHost: input.isSharedHost,
-  });
+  const { scopeKey, localOverride } = await resolveScopeKeyWithBoundServer(projectKey, input, deps);
+  if (!scopeKey) {
+    return { records: [], projectKey, localOverride };
+  }
   const identityGet = deps.identityGet ?? getSessionIdentityProfile;
   const readRes = await identityGet(SESSION_IDENTITY_SCOPES.PROJECT, scopeKey, deps.identityOptions ?? {});
   if (readRes.status !== 'ok') {
@@ -824,12 +996,8 @@ export async function updateProjectIdentityPreferenceForManagement(input: {
   }
 
   const projectKey = (input.projectKey ?? '').trim();
-  const { scopeKey, localOverride } = resolveEffectiveProjectPreferenceScopeKey({
-    projectKey,
-    serverId: input.serverId,
-    isSharedHost: input.isSharedHost,
-  });
-  if (!scopeKey) return { status: 'not_found' };
+  const { scopeKey, localOverride } = await resolveScopeKeyWithBoundServer(projectKey, input, deps);
+  if (!scopeKey) return localOverride ? { status: 'error', reason: 'shared host bound serverId unavailable' } : { status: 'not_found' };
 
   return runSerializedForProject(scopeKey, async () => {
     let matched = false;
@@ -840,6 +1008,21 @@ export async function updateProjectIdentityPreferenceForManagement(input: {
       deps,
       (_profile, currentContent) => {
         const parsed = extractProjectPreferencesBlock(currentContent);
+        if (parsed.malformed) {
+          return {
+            nextContent: currentContent,
+            changed: false,
+            meta: {
+              synced: false,
+              action: 'error',
+              deduplicated: false,
+              coveredByProjectIdentity: false,
+              totalPreferences: 0,
+              localOverride,
+              reason: MALFORMED_BLOCK_REASON,
+            },
+          };
+        }
         if (!parsed.hasBlock) {
           return {
             nextContent: currentContent,
@@ -855,13 +1038,9 @@ export async function updateProjectIdentityPreferenceForManagement(input: {
           };
         }
 
-        const updated = updatePreferenceInList(
-          parsed.items,
-          (item) => syntheticIdentityPreferenceId(projectKey, item) === input.id,
-          nextText,
-        );
-        matched = updated.updated;
-        if (!updated.updated) {
+        const idx = parsed.items.findIndex((item) => syntheticIdentityPreferenceId(projectKey, item) === input.id);
+        matched = idx !== -1;
+        if (idx === -1) {
           return {
             nextContent: currentContent,
             changed: false,
@@ -876,24 +1055,64 @@ export async function updateProjectIdentityPreferenceForManagement(input: {
           };
         }
 
-        const upserted = upsertProjectPreferencesBlock(currentContent, updated.items);
+        const replacedText = parsed.items[idx];
+        const remaining = parsed.items.filter((_item, i) => i !== idx);
+        const merged = mergePreferenceIntoList(remaining, nextText, {
+          manualContent: parsed.manualContent,
+        });
+        const upserted = upsertProjectPreferencesBlock(currentContent, merged.items);
+        if (upserted.malformed) {
+          return {
+            nextContent: currentContent,
+            changed: false,
+            meta: {
+              synced: false,
+              action: 'error',
+              deduplicated: false,
+              coveredByProjectIdentity: false,
+              totalPreferences: parsed.items.length,
+              localOverride,
+              reason: MALFORMED_BLOCK_REASON,
+            },
+          };
+        }
+        const retained = merged.action === 'covered_by_identity' || isItemRetained(upserted.keptItems, nextText);
+        if (upserted.skippedBudget || !retained) {
+          return {
+            nextContent: currentContent,
+            changed: false,
+            meta: {
+              synced: false,
+              action: 'skipped_budget',
+              deduplicated: merged.deduplicated,
+              coveredByProjectIdentity: merged.action === 'covered_by_identity',
+              totalPreferences: upserted.keptItems.length,
+              localOverride,
+              droppedCount: upserted.droppedCount,
+              reason: BUDGET_EXCEEDED_REASON,
+              ...(replacedText ? { replacedText } : {}),
+            },
+          };
+        }
         return {
           nextContent: upserted.content,
           changed: upserted.changed,
           meta: {
-            synced: !upserted.skippedBudget,
-            action: upserted.skippedBudget ? 'skipped_budget' : 'updated',
-            deduplicated: false,
-            coveredByProjectIdentity: false,
+            synced: true,
+            action: merged.action === 'added' ? 'updated' : merged.action,
+            deduplicated: merged.deduplicated,
+            coveredByProjectIdentity: merged.action === 'covered_by_identity',
             totalPreferences: upserted.keptItems.length,
             localOverride,
-            ...(updated.replacedText ? { replacedText: updated.replacedText } : {}),
+            ...(replacedText ? { replacedText } : {}),
           },
         };
       },
     );
 
-    if (meta.action === 'error') return { status: 'error', reason: meta.reason };
+    if (meta.action === 'error' || meta.action === 'skipped_budget') {
+      return { status: 'error', reason: meta.reason || BUDGET_EXCEEDED_REASON };
+    }
     if (!matched) return { status: 'not_found' };
     return { status: 'ok', id: syntheticIdentityPreferenceId(projectKey, nextText), identitySync: meta };
   });
@@ -912,12 +1131,8 @@ export async function deleteProjectIdentityPreferenceForManagement(input: {
   }
 
   const projectKey = (input.projectKey ?? '').trim();
-  const { scopeKey, localOverride } = resolveEffectiveProjectPreferenceScopeKey({
-    projectKey,
-    serverId: input.serverId,
-    isSharedHost: input.isSharedHost,
-  });
-  if (!scopeKey) return { status: 'not_found' };
+  const { scopeKey, localOverride } = await resolveScopeKeyWithBoundServer(projectKey, input, deps);
+  if (!scopeKey) return localOverride ? { status: 'error', reason: 'shared host bound serverId unavailable' } : { status: 'not_found' };
 
   return runSerializedForProject(scopeKey, async () => {
     let removedMatched = false;
@@ -928,6 +1143,21 @@ export async function deleteProjectIdentityPreferenceForManagement(input: {
       deps,
       (_profile, currentContent) => {
         const parsed = extractProjectPreferencesBlock(currentContent);
+        if (parsed.malformed) {
+          return {
+            nextContent: currentContent,
+            changed: false,
+            meta: {
+              synced: false,
+              action: 'error',
+              deduplicated: false,
+              coveredByProjectIdentity: false,
+              totalPreferences: 0,
+              localOverride,
+              reason: MALFORMED_BLOCK_REASON,
+            },
+          };
+        }
         if (!parsed.hasBlock) {
           return {
             nextContent: currentContent,

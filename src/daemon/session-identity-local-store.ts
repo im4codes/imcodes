@@ -1148,30 +1148,68 @@ function maybeBoundedIncrementalVacuum(db: DatabaseSyncInstance): void {
   }
 }
 
+export interface LocalIdentityDeleteExpected {
+  expectedRevision?: number | null;
+  expectedContentHash?: string | null;
+}
+
 export async function removeLocalSessionIdentityProfileQuiet(
   scope: SessionIdentityScope,
   scopeKey: string,
+  expected?: LocalIdentityDeleteExpected,
 ): Promise<boolean> {
   return enqueueMutation(async () => {
     const db = getDb();
-    const result = db.prepare(`
-      DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
-    `).run(scope, scopeKey);
-    const existed = Number(result.changes) > 0;
-    if (existed) {
-      maybeBoundedIncrementalVacuum(db);
-      checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+    const hasExpectation = expected && (expected.expectedRevision !== undefined || expected.expectedContentHash !== undefined);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (hasExpectation) {
+        const previous = db.prepare(`
+          SELECT revision, content_hash FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+        `).get(scope, scopeKey) as { revision: number; content_hash: string } | undefined;
+        if (expected.expectedRevision !== undefined) {
+          const actualRevision = previous?.revision ?? null;
+          if (actualRevision !== expected.expectedRevision) {
+            throw new SessionIdentityRevisionConflictError(
+              `identity revision conflict (${scope}:${scopeKey}: expected=${String(expected.expectedRevision)}, actual=${String(actualRevision)})`,
+            );
+          }
+        }
+        if (expected.expectedContentHash !== undefined) {
+          const actualHash = previous?.content_hash ?? null;
+          if (actualHash !== expected.expectedContentHash) {
+            throw new SessionIdentityRevisionConflictError(
+              `identity content conflict (${scope}:${scopeKey})`,
+            );
+          }
+        }
+      }
+      const result = db.prepare(`
+        DELETE FROM session_identity_profiles WHERE scope = ? AND scope_key = ?
+      `).run(scope, scopeKey);
+      db.exec('COMMIT');
+      const existed = Number(result.changes) > 0;
+      if (existed) {
+        maybeBoundedIncrementalVacuum(db);
+        checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+      }
+      return existed;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
     }
-    return existed;
   });
 }
 
 export async function removeLocalSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
-  opts?: { skipReport?: boolean },
+  opts?: { skipReport?: boolean } & LocalIdentityDeleteExpected,
 ): Promise<boolean> {
-  const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey);
+  const existed = await removeLocalSessionIdentityProfileQuiet(scope, scopeKey, {
+    expectedRevision: opts?.expectedRevision,
+    expectedContentHash: opts?.expectedContentHash,
+  });
   if (existed && !opts?.skipReport) {
     if (scope === 'user') {
       if (!isDaemonHostConfirmedShared()) {

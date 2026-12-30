@@ -5207,14 +5207,14 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const hasInjectedIdentityDeps = Boolean(deps.getIdentityProfile || deps.setIdentityProfile || deps.identityClientOptions);
       if (!hasInjectedIdentityDeps) {
         void ensureLegacyPreferencesMigratedInBackground({
-          serverId: caller.serverId ?? 'local',
+          serverId: caller.serverId ?? undefined,
           isSharedHost,
         }).catch(() => {});
       }
       const result = await appendPreferenceToProjectIdentity({
         projectKey,
         text: prefText,
-        serverId: caller.serverId ?? 'local',
+        serverId: caller.serverId ?? undefined,
         isSharedHost,
         deps: {
           identityOptions,

@@ -1375,7 +1375,7 @@ function loadPreferenceProviderContext(input: {
   return renderPreferenceProviderContext(input.currentRecords.map((record) => ({
     text: record.text,
     fingerprint: record.fingerprint,
-  })));
+  })), { maxItems: Number.POSITIVE_INFINITY });
 }
 
 function schedulePreferencePersistence(input: {

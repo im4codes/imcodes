@@ -171,4 +171,36 @@ describe('shared/preference-identity-sync (project-scoped)', () => {
     expect(removed.removedText).toBe('A');
     expect(removed.items).toEqual(['B']);
   });
+
+  it('refuses writes on malformed standalone markers and preserves trailing blank lines byte-for-byte', () => {
+    const malformed = [
+      '# Manual Spec',
+      PROJECT_PREFERENCES_BLOCK_START,
+      'Important manual content',
+      'Delivery requirements',
+    ].join('\n');
+    const parsedMalformed = extractProjectPreferencesBlock(malformed);
+    expect(parsedMalformed.malformed).toBe(true);
+    expect(parsedMalformed.hasBlock).toBe(false);
+    const first = upsertProjectPreferencesBlock(malformed, ['New pref 1']);
+    expect(first.malformed).toBe(true);
+    expect(first.changed).toBe(false);
+    expect(first.content).toBe(malformed);
+    const second = upsertProjectPreferencesBlock(first.content, ['New pref 2']);
+    expect(second.malformed).toBe(true);
+    expect(second.content).toBe(malformed);
+
+    // Inline mention of START is NOT treated as a standalone block marker
+    const inlineMention = `Note: do not touch ${PROJECT_PREFERENCES_BLOCK_START} inline`;
+    expect(extractProjectPreferencesBlock(inlineMention).malformed).toBe(false);
+    expect(extractProjectPreferencesBlock(inlineMention).hasBlock).toBe(false);
+
+    // Exact trailing newlines preserved across add -> update -> delete-last (0, 1, 2, 3 newlines)
+    for (const manualSample of ['# Header', '# Header\n', '# Header\n\n', '# Header\n\n\n']) {
+      const added = upsertProjectPreferencesBlock(manualSample, ['Rule 1']);
+      const updated = upsertProjectPreferencesBlock(added.content, ['Rule 2']);
+      const deleted = upsertProjectPreferencesBlock(updated.content, []);
+      expect(deleted.content).toBe(manualSample);
+    }
+  });
 });

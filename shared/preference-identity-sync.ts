@@ -18,6 +18,7 @@ export const IDENTITY_PREFERENCE_SYNTHETIC_ID_PREFIX = 'identity-pref:' as const
 
 export interface ParsedProjectPreferencesBlock {
   hasBlock: boolean;
+  malformed?: boolean;
   items: string[];
   /** Content outside the marker block (prefix + suffix concatenated cleanly). */
   manualContent: string;
@@ -49,6 +50,7 @@ export interface UpsertProjectPreferencesBlockResult {
   keptItems: string[];
   droppedCount: number;
   skippedBudget: boolean;
+  malformed?: boolean;
 }
 
 const FULLWIDTH_PUNCT_MAP: Record<string, string> = {
@@ -231,24 +233,29 @@ function isTokenizedCharSimMatch(a: string, b: string): boolean {
   return union > 0 && intersect / union >= 0.88;
 }
 
-function findMarkerOutsideCodeFences(content: string, marker: string, fromIndex = 0): number {
-  let pos = fromIndex;
+function findStandaloneMarkerLinesOutsideCodeFences(
+  content: string,
+  marker: string,
+): Array<{ start: number; end: number; afterLine: number }> {
+  const hits: Array<{ start: number; end: number; afterLine: number }> = [];
+  let pos = 0;
   let inFence = false;
   while (pos <= content.length) {
     const nextNl = content.indexOf('\n', pos);
     const lineEnd = nextNl === -1 ? content.length : nextNl;
-    const line = content.slice(pos, lineEnd);
-    const trimmed = line.trimStart();
+    const rawLine = content.slice(pos, lineEnd);
+    const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const trimmed = lineNoCr.trim();
     if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
       inFence = !inFence;
-    } else if (!inFence) {
-      const idx = line.indexOf(marker);
-      if (idx !== -1) return pos + idx;
+    } else if (!inFence && trimmed === marker) {
+      const afterLine = nextNl === -1 ? content.length : nextNl + 1;
+      hits.push({ start: pos, end: lineEnd, afterLine });
     }
     if (nextNl === -1) break;
     pos = nextNl + 1;
   }
-  return -1;
+  return hits;
 }
 
 function parseBlockItems(blockBody: string): string[] {
@@ -304,22 +311,29 @@ function renderBlock(items: readonly string[]): string {
 }
 
 function joinOutsideContent(prefix: string, suffix: string): string {
-  if (!prefix) return suffix.replace(/^\r?\n+/, '');
-  if (!suffix) return prefix.replace(/\r?\n+$/, '');
-  const left = prefix.replace(/[ \t]*$/, '');
-  const right = suffix.replace(/^[ \t]*/, '');
-  if (/^\r?\n/.test(right) && /\r?\n$/.test(left)) {
-    return `${left}${right.replace(/^\r?\n+/, '\n')}`;
+  // Exact inverse of the `\n\n` separator spliced when creating a new block:
+  // removes only the single block-boundary separator, never compressing or
+  // stripping user-authored blank lines (preserves 0, 1, 2, 3, ... trailing newlines verbatim).
+  if (!suffix) {
+    if (prefix.endsWith('\r\n\r\n')) return prefix.slice(0, -4);
+    if (prefix.endsWith('\n\n')) return prefix.slice(0, -2);
+    if (prefix.endsWith('\r\n')) return prefix.slice(0, -2);
+    if (prefix.endsWith('\n')) return prefix.slice(0, -1);
+    return prefix;
   }
-  return `${left}${right}`;
+  const rest = suffix.startsWith('\r\n') ? suffix.slice(2) : suffix.startsWith('\n') ? suffix.slice(1) : suffix;
+  if (!prefix) return rest;
+  return `${prefix}${rest}`;
 }
 
 export function extractProjectPreferencesBlock(content: string | null | undefined): ParsedProjectPreferencesBlock {
   const raw = typeof content === 'string' ? content : '';
-  const startIdx = findMarkerOutsideCodeFences(raw, PROJECT_PREFERENCES_BLOCK_START, 0);
-  if (startIdx === -1) {
+  const starts = findStandaloneMarkerLinesOutsideCodeFences(raw, PROJECT_PREFERENCES_BLOCK_START);
+  const ends = findStandaloneMarkerLinesOutsideCodeFences(raw, PROJECT_PREFERENCES_BLOCK_END);
+  if (starts.length === 0 && ends.length === 0) {
     return {
       hasBlock: false,
+      malformed: false,
       items: [],
       manualContent: raw,
       prefix: raw,
@@ -328,11 +342,10 @@ export function extractProjectPreferencesBlock(content: string | null | undefine
       blockEndIndex: -1,
     };
   }
-  const afterStart = startIdx + PROJECT_PREFERENCES_BLOCK_START.length;
-  const endIdx = findMarkerOutsideCodeFences(raw, PROJECT_PREFERENCES_BLOCK_END, afterStart);
-  if (endIdx === -1) {
+  if (starts.length !== 1 || ends.length !== 1 || ends[0]!.start < starts[0]!.afterLine) {
     return {
       hasBlock: false,
+      malformed: true,
       items: [],
       manualContent: raw,
       prefix: raw,
@@ -341,17 +354,20 @@ export function extractProjectPreferencesBlock(content: string | null | undefine
       blockEndIndex: -1,
     };
   }
-  const prefix = raw.slice(0, startIdx);
-  const suffix = raw.slice(endIdx + PROJECT_PREFERENCES_BLOCK_END.length);
-  const body = raw.slice(afterStart, endIdx);
+  const startHit = starts[0]!;
+  const endHit = ends[0]!;
+  const prefix = raw.slice(0, startHit.start);
+  const suffix = raw.slice(endHit.end);
+  const body = raw.slice(startHit.afterLine, endHit.start);
   return {
     hasBlock: true,
+    malformed: false,
     items: parseBlockItems(body),
     manualContent: joinOutsideContent(prefix, suffix),
     prefix,
     suffix,
-    blockStartIndex: startIdx,
-    blockEndIndex: endIdx + PROJECT_PREFERENCES_BLOCK_END.length,
+    blockStartIndex: startHit.start,
+    blockEndIndex: endHit.end,
   };
 }
 
@@ -439,6 +455,16 @@ export function upsertProjectPreferencesBlock(
 ): UpsertProjectPreferencesBlockResult {
   const existing = typeof existingIdentityContent === 'string' ? existingIdentityContent : '';
   const parsed = extractProjectPreferencesBlock(existing);
+  if (parsed.malformed) {
+    return {
+      content: existing,
+      changed: false,
+      keptItems: [],
+      droppedCount: 0,
+      skippedBudget: false,
+      malformed: true,
+    };
+  }
   const cleaned = items.map(normalizePreferenceItemText).filter(Boolean);
 
   if (cleaned.length === 0) {
@@ -463,8 +489,7 @@ export function upsertProjectPreferencesBlock(
       return `${parsed.prefix}${block}${parsed.suffix}`;
     }
     if (!existing.trim()) return block;
-    const sep = existing.endsWith('\n\n') ? '' : existing.endsWith('\n') ? '\n' : '\n\n';
-    return `${existing}${sep}${block}`;
+    return `${existing}\n\n${block}`;
   };
 
   let kept = [...cleaned];

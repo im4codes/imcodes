@@ -177,11 +177,19 @@ function createIdentityHarness(initial: Record<string, string> = {}, initialUser
       store.set(fullKey, next);
       return { status: 'ok', profile: next };
     },
-    identityClear: async (scope, scopeKey) => {
+    identityClear: async (scope, scopeKey, expectedRevision, _options, expectedContentHash) => {
       const fullKey = `${scope}:${scopeKey}`;
+      const cur = store.get(fullKey);
+      if (expectedRevision !== undefined && (cur?.revision ?? null) !== expectedRevision) {
+        return { status: 'error', reason: MCP_ERROR_REASONS.REVISION_CONFLICT, message: 'clear revision conflict' };
+      }
+      if (expectedContentHash !== undefined && (cur?.contentHash ?? null) !== expectedContentHash) {
+        return { status: 'error', reason: MCP_ERROR_REASONS.REVISION_CONFLICT, message: 'clear hash conflict' };
+      }
       const existed = store.delete(fullKey);
       return { status: 'ok', deleted: existed };
     },
+    isFeatureEnabled: () => true,
     getMeta: async (key) => meta.get(key) ?? null,
     setMeta: async (key, value) => { meta.set(key, value); },
     refreshProjectIdentities: async () => {},
@@ -530,5 +538,243 @@ describe('daemon/preference-identity-bridge (thin project-identity wrapper + one
     expect(await disabledHandlers[MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE]({ text: 'x' })).toMatchObject({
       status: 'disabled',
     });
+  });
+
+  it('enforces CAS when deleting the last preference and preserves concurrently added manual rules (real SQLite)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-pref-cas-del-'));
+    tempDirs.push(dir);
+    process.env.IMCODES_HOME = dir;
+    process.env.IMCODES_SESSION_IDENTITIES_DB_PATH = join(dir, 'identities.sqlite');
+    resetIdentityStoreCacheForTests();
+
+    const { getLocalSessionIdentityProfile, putLocalSessionIdentityProfile, removeLocalSessionIdentityProfile, SessionIdentityRevisionConflictError } = await import('../../src/daemon/session-identity-local-store.js');
+    const created = await appendPreferenceToProjectIdentity({ projectKey: PROJ_A, text: 'Sole pref' });
+    expect(created.status).toBe('ok');
+    const snap = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, PROJ_A);
+    expect(snap).not.toBeNull();
+
+    // Concurrent manual edit bumps revision and adds a hand-written rule
+    await putLocalSessionIdentityProfile({
+      scope: SESSION_IDENTITY_SCOPES.PROJECT,
+      scopeKey: PROJ_A,
+      content: `# Concurrent Manual Spec\n\n${snap!.content}`,
+      expectedRevision: snap!.revision,
+      expectedContentHash: snap!.contentHash,
+      source: 'local',
+    });
+
+    // Raw remove with stale expectedRevision MUST throw REVISION_CONFLICT and keep the row intact
+    await expect(removeLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, PROJ_A, {
+      expectedRevision: snap!.revision,
+      expectedContentHash: snap!.contentHash,
+    })).rejects.toBeInstanceOf(SessionIdentityRevisionConflictError);
+
+    // Bridge delete retries on conflict, removes ONLY the preference block, and keeps the manual spec
+    const deleted = await deleteProjectIdentityPreferenceForManagement({
+      id: syntheticIdentityPreferenceId(PROJ_A, 'Sole pref'),
+      projectKey: PROJ_A,
+    });
+    expect(deleted).toMatchObject({ status: 'ok', deleted: true });
+    const after = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, PROJ_A);
+    expect(after?.content).toContain('# Concurrent Manual Spec');
+    expect(extractProjectPreferencesBlock(after?.content).hasBlock).toBe(false);
+  });
+
+  it('keeps newer live preferences on migration, stops archiving on older-row failure, and rejects namespace read errors', async () => {
+    const legacyOld = makeObs('old_zh', '语言：中文', { projectId: PROJ_A, updatedAt: 100 });
+    const legacyNew = makeObs('new_en', '语言：英文', { projectId: PROJ_A, updatedAt: 200 });
+    const harness = createIdentityHarness({
+      [PROJ_A]: [PROJECT_PREFERENCES_BLOCK_START, '- 语言：日文', PROJECT_PREFERENCES_BLOCK_END].join('\n'),
+    });
+
+    // Live preference always wins over stale legacy rows
+    const liveRes = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: false,
+      deps: {
+        ...harness.deps,
+        listObservations: async () => [legacyOld, legacyNew],
+        listNamespaces: async () => [],
+        listSessions: () => [],
+        archiveObservation: async () => true,
+      },
+    });
+    expect(liveRes.status).toBe('migrated');
+    expect(extractProjectPreferencesBlock(harness.getProfile(PROJ_A)!.content).items).toEqual(['语言：日文']);
+
+    // Partial archive failure on older row MUST stop group archive immediately so newer row stays active
+    const harness2 = createIdentityHarness();
+    const archivedIds: string[] = [];
+    let failOld = true;
+    const rows = [legacyOld, legacyNew];
+    const partRes = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: false,
+      deps: {
+        ...harness2.deps,
+        listObservations: async () => rows.filter((r) => !archivedIds.includes(r.id)),
+        listNamespaces: async () => [],
+        listSessions: () => [],
+        archiveObservation: async (obs) => {
+          if (obs.id === 'old_zh' && failOld) throw new Error('sqlite busy on old_zh');
+          archivedIds.push(obs.id);
+          return true;
+        },
+      },
+    });
+    expect(partRes.status).toBe('partial_failure');
+    expect(archivedIds).toEqual([]); // stopped before archiving new_en!
+    expect(harness2.meta.get(LEGACY_PREFERENCES_MIGRATED_META_KEY)).toBeUndefined();
+
+    // Retry converges to newer English (never rolls back to older Chinese)
+    failOld = false;
+    const retryRes = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: false,
+      deps: {
+        ...harness2.deps,
+        listObservations: async () => rows.filter((r) => !archivedIds.includes(r.id)),
+        listNamespaces: async () => [],
+        listSessions: () => [],
+        archiveObservation: async (obs) => {
+          archivedIds.push(obs.id);
+          return true;
+        },
+      },
+    });
+    expect(retryRes.status).toBe('migrated');
+    expect(extractProjectPreferencesBlock(harness2.getProfile(PROJ_A)!.content).items).toEqual(['语言：英文']);
+
+    // listNamespaces failure MUST NOT mark migration complete
+    const harness3 = createIdentityHarness();
+    const nsErrRes = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: false,
+      deps: {
+        ...harness3.deps,
+        listObservations: async () => [legacyNew],
+        listNamespaces: async () => { throw new Error('namespace query failed'); },
+        listSessions: () => [],
+      },
+    });
+    expect(nsErrRes.status).toBe('error');
+    expect(harness3.meta.get(LEGACY_PREFERENCES_MIGRATED_META_KEY)).toBeUndefined();
+  });
+
+  it('defers shared-host startup migration when unbound, uses real bound serverId when bound, and respects feature flag', async () => {
+    const legacy = makeObs('sh_1', '共享机偏好：开启', { projectId: PROJ_A, updatedAt: 100 });
+    const harness = createIdentityHarness();
+    const archivedIds: string[] = [];
+
+    // Disabled feature flag -> zero migration, zero archive, zero completion meta
+    const disabled = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: false,
+      deps: {
+        ...harness.deps,
+        isFeatureEnabled: () => false,
+        listObservations: async () => [legacy],
+        listNamespaces: async () => [],
+        listSessions: () => [],
+        archiveObservation: async (obs) => { archivedIds.push(obs.id); return true; },
+      },
+    });
+    expect(disabled.status).toBe('disabled');
+    expect(archivedIds).toEqual([]);
+    expect(harness.meta.get(LEGACY_PREFERENCES_MIGRATED_META_KEY)).toBeUndefined();
+
+    // Confirmed shared host with NO bound serverId -> defers without writing local:local:<key> or archiving
+    const deferred = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: true,
+      deps: {
+        ...harness.deps,
+        resolveBoundServerId: async () => undefined,
+        listObservations: async () => [legacy],
+        listNamespaces: async () => [],
+        listSessions: () => [],
+        archiveObservation: async (obs) => { archivedIds.push(obs.id); return true; },
+      },
+    });
+    expect(deferred.status).toBe('deferred');
+    expect(archivedIds).toEqual([]);
+    expect(harness.meta.get(LEGACY_PREFERENCES_MIGRATED_META_KEY)).toBeUndefined();
+
+    // Bound shared host writes to real local:<srv_bound>:<projectKey>, readable via CRUD
+    const bound = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: true,
+      deps: {
+        ...harness.deps,
+        resolveBoundServerId: async () => 'srv_bound_99',
+        listObservations: async () => [legacy],
+        listNamespaces: async () => [],
+        listSessions: () => [],
+        archiveObservation: async (obs) => { archivedIds.push(obs.id); return true; },
+      },
+    });
+    expect(bound.status).toBe('migrated');
+    const overrideKey = sessionIdentityLocalProjectOverrideKey('srv_bound_99', PROJ_A);
+    expect(extractProjectPreferencesBlock(harness.getProfile(overrideKey)!.content).items).toEqual(['共享机偏好：开启']);
+    expect(harness.getProfile(sessionIdentityLocalProjectOverrideKey('local', PROJ_A))).toBeNull();
+    const listed = await listProjectIdentityPreferencesForManagement({
+      userId: 'u1',
+      projectKey: PROJ_A,
+      serverId: 'srv_bound_99',
+      isSharedHost: true,
+      deps: harness.deps,
+    });
+    expect(listed.records.map((r) => r.text)).toEqual(['共享机偏好：开启']);
+  });
+
+  it('reuses topic merge & manual-content dedup on Web edit and returns error on budget exhaustion', async () => {
+    const initial = [
+      '- Manual rule already covered',
+      '',
+      PROJECT_PREFERENCES_BLOCK_START,
+      '- 语气：简短',
+      '- 语言：中文',
+      PROJECT_PREFERENCES_BLOCK_END,
+    ].join('\n');
+    const harness = createIdentityHarness({ [PROJ_A]: initial });
+
+    // Changing 语气：简短 -> 语言：英文 merges with existing 语言：中文 in place!
+    const mergedEdit = await updateProjectIdentityPreferenceForManagement({
+      id: syntheticIdentityPreferenceId(PROJ_A, '语气：简短'),
+      text: '语言：英文',
+      projectKey: PROJ_A,
+      deps: harness.deps,
+    });
+    expect(mergedEdit.status).toBe('ok');
+    expect(extractProjectPreferencesBlock(harness.getProfile(PROJ_A)!.content).items).toEqual(['语言：英文']);
+
+    // Editing to text already covered by manual content removes duplicate from block cleanly
+    const coveredEdit = await updateProjectIdentityPreferenceForManagement({
+      id: syntheticIdentityPreferenceId(PROJ_A, '语言：英文'),
+      text: 'Manual rule already covered',
+      projectKey: PROJ_A,
+      deps: harness.deps,
+    });
+    expect(coveredEdit.status).toBe('ok');
+    expect(extractProjectPreferencesBlock(harness.getProfile(PROJ_A)!.content).hasBlock).toBe(false);
+    expect(harness.getProfile(PROJ_A)!.content).toContain('- Manual rule already covered');
+
+    // Budget exhausted: BOTH create and update MUST return status: 'error' (never ok/success:true)
+    const fullHarness = createIdentityHarness({
+      [PROJ_A]: 'M'.repeat(99_990),
+    });
+    const overCreate = await appendPreferenceToProjectIdentity({
+      projectKey: PROJ_A,
+      text: 'Cannot fit into full manual identity',
+      deps: fullHarness.deps,
+    });
+    expect(overCreate.status).toBe('error');
+    if (overCreate.status === 'error') {
+      expect(overCreate.reason).toBe(MCP_ERROR_REASONS.WRITE_QUOTA_EXCEEDED);
+    }
+
+    const fullWithBlock = createIdentityHarness({
+      [PROJ_A]: `${'M'.repeat(99_880)}\n\n${PROJECT_PREFERENCES_BLOCK_START}\n- tiny\n${PROJECT_PREFERENCES_BLOCK_END}`,
+    });
+    const overUpdate = await updateProjectIdentityPreferenceForManagement({
+      id: syntheticIdentityPreferenceId(PROJ_A, 'tiny'),
+      text: 'X'.repeat(500),
+      projectKey: PROJ_A,
+      deps: fullWithBlock.deps,
+    });
+    expect(overUpdate.status).toBe('error');
   });
 });

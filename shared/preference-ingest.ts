@@ -102,7 +102,9 @@ function normalizePreferenceContextText(text: string): string {
 
 export function renderPreferenceProviderContext(
   records: readonly PreferenceProviderContextRecord[],
+  options?: { maxItems?: number },
 ): string {
+  const maxItems = options?.maxItems ?? PREFERENCE_CONTEXT_MAX_ITEMS;
   const rendered: string[] = [];
   const seenFingerprints = new Set<string>();
   const seenTexts = new Set<string>();
@@ -112,7 +114,7 @@ export function renderPreferenceProviderContext(
     return rightTime - leftTime;
   });
   for (const record of ordered) {
-    if (rendered.length >= PREFERENCE_CONTEXT_MAX_ITEMS) break;
+    if (rendered.length >= maxItems) break;
     const fingerprint = record.fingerprint?.trim();
     const textKey = normalizePreferenceContextText(record.text);
     if (!textKey || seenTexts.has(textKey) || (fingerprint && seenFingerprints.has(fingerprint))) continue;

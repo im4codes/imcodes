@@ -121,13 +121,24 @@ export async function setSessionIdentityProfile(
 export async function clearSessionIdentityProfile(
   scope: SessionIdentityScope,
   scopeKey: string,
-  _expectedRevision: number | undefined,
+  expectedRevision?: number | null,
   _options: SessionIdentityClientOptions = {},
+  expectedContentHash?: string | null,
 ): Promise<IdentityDeleteResult> {
   try {
-    return { status: 'ok', deleted: await removeLocalSessionIdentityProfile(scope, scopeKey) };
+    return {
+      status: 'ok',
+      deleted: await removeLocalSessionIdentityProfile(scope, scopeKey, {
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+        ...(expectedContentHash !== undefined ? { expectedContentHash } : {}),
+      }),
+    };
   } catch (err) {
-    return failure(MCP_ERROR_REASONS.INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
+    const message = err instanceof Error ? err.message : String(err);
+    const reason = err instanceof SessionIdentityRevisionConflictError
+      ? MCP_ERROR_REASONS.REVISION_CONFLICT
+      : MCP_ERROR_REASONS.INTERNAL_ERROR;
+    return failure(reason, message);
   }
 }
 
