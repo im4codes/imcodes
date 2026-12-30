@@ -87,23 +87,120 @@ afterEach(() => {
 });
 
 describe('external MCP discovery matching, generic listing, and static_full refresh', () => {
-  it('matches remote tools/groups by group.summary and targetMachines fields', async () => {
+  it('matches remote tools/groups by declared groups[].summary and targetMachines both before and after activation', async () => {
+    const toolWithoutGroupSummary = makeRemoteTool({ groupSummary: undefined, groupAliases: undefined });
     const { client, server } = await connectWithExtensions({
       list: async () => ({
-        groups: [{ id: 'sensor_hub', summary: 'Hardware telemetry and thermal probes', aliases: ['sensors'] }],
-        tools: [makeRemoteTool()],
+        groups: [{ id: 'sensor_hub', summary: 'UniqueSummary thermal probes', aliases: ['sensors'] }],
+        tools: [toolWithoutGroupSummary],
       }),
       invoke: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
     });
     try {
-      for (const query of ['telemetry', '4455667788', 'lab-rack-01', 'hw-probe-src', 'srv-node-1']) {
+      const queries = ['uniquesummary', '4455667788', 'lab-rack-01', 'hw-probe-src', 'srv-node-1'];
+      for (const query of queries) {
         const res = await client.callTool({
           name: MCP_TOOL_DISCOVERY_NAME,
           arguments: { query, activate: false },
         }) as { structuredContent?: { matches?: Array<{ name: string }>; groups?: Array<{ id: string }> } };
-        expect(res.structuredContent?.matches?.some((m) => m.name === 'ext_sensor_read'), `match query=${query}`).toBe(true);
-        expect(res.structuredContent?.groups?.some((g) => g.id === 'sensor_hub'), `group query=${query}`).toBe(true);
+        expect(res.structuredContent?.matches?.some((m) => m.name === 'ext_sensor_read'), `pre-activate match query=${query}`).toBe(true);
+        expect(res.structuredContent?.groups?.some((g) => g.id === 'sensor_hub'), `pre-activate group query=${query}`).toBe(true);
       }
+
+      // Activate group:sensor_hub and verify already-registered tool stays searchable by all 4 target fields + group summary
+      await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'group:sensor_hub' },
+      });
+      for (const query of queries) {
+        const res = await client.callTool({
+          name: MCP_TOOL_DISCOVERY_NAME,
+          arguments: { query, activate: false },
+        }) as { structuredContent?: { matches?: Array<{ name: string }>; groups?: Array<{ id: string }> } };
+        expect(res.structuredContent?.matches?.some((m) => m.name === 'ext_sensor_read'), `post-activate match query=${query}`).toBe(true);
+        expect(res.structuredContent?.groups?.some((g) => g.id === 'sensor_hub'), `post-activate group query=${query}`).toBe(true);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('activates ungrouped group:remote-extensions selector and allows exact tool named remote with fallbackCall', async () => {
+    const invokeMock = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'remote-ok' }] }));
+    const { client, server } = await connectWithExtensions({
+      list: async () => ({
+        groups: [],
+        tools: [
+          makeRemoteTool({ name: 'ungrouped_ping', groupId: '', groupSummary: undefined }),
+          makeRemoteTool({
+            name: 'remote',
+            groupId: 'generic_names',
+            groupSummary: 'Exact generic name tool',
+            inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+          }),
+        ],
+      }),
+      invoke: invokeMock,
+    });
+    try {
+      const ungroupedAct = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'group:remote-extensions' },
+      }) as { isError?: boolean; structuredContent?: { published?: string[] } };
+      expect(ungroupedAct.isError).not.toBe(true);
+      expect(ungroupedAct.structuredContent?.published).toContain('ungrouped_ping');
+
+      // Publish & invoke exact tool literally named "remote"
+      const callRes = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'remote', fallbackCall: { name: 'remote', arguments: {} } },
+      }) as { isError?: boolean; content?: Array<{ text?: string }> };
+      expect(callRes.isError).not.toBe(true);
+      expect(callRes.content?.[0]?.text).toBe('remote-ok');
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('bounds generic preview tools per group, total groups, matches, and omits schemas', async () => {
+    const bigTools: RemoteMcpToolDescriptor[] = [];
+    for (let i = 0; i < 50; i += 1) {
+      bigTools.push(makeRemoteTool({ name: `bulk_tool_${String(i).padStart(2, '0')}`, groupId: 'grp_00', groupSummary: 'Big group' }));
+    }
+    for (let g = 1; g < 20; g += 1) {
+      bigTools.push(makeRemoteTool({ name: `other_tool_${g}`, groupId: `grp_${String(g).padStart(2, '0')}`, groupSummary: `Group ${g}` }));
+    }
+    const { client, server } = await connectWithExtensions({
+      list: async () => ({ groups: [], tools: bigTools }),
+      invoke: async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    });
+    try {
+      const listing = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'extensions' },
+      }) as {
+        structuredContent?: {
+          matches?: unknown[];
+          groups?: Array<{ id: string; toolCount: number; tools: string[]; truncated?: boolean; inputSchema?: unknown }>;
+          totalGroups?: number;
+          truncated?: boolean;
+          published?: string[];
+        };
+      };
+      expect(listing.structuredContent?.published).toEqual([]);
+      expect(listing.structuredContent?.matches).toEqual([]);
+      expect(listing.structuredContent?.groups).toHaveLength(16);
+      expect(listing.structuredContent?.totalGroups).toBe(20);
+      expect(listing.structuredContent?.truncated).toBe(true);
+      const grp0 = listing.structuredContent?.groups?.find((g) => g.id === 'grp_00')!;
+      expect(grp0.toolCount).toBe(50);
+      expect(grp0.tools).toHaveLength(8);
+      expect(grp0.truncated).toBe(true);
+      expect(grp0).not.toHaveProperty('inputSchema');
+      expect(JSON.stringify(listing.structuredContent).length).toBeLessThan(8_000);
     } finally {
       await client.close();
       await server.close();

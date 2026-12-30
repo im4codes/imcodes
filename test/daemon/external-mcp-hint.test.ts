@@ -36,6 +36,7 @@ import {
 import { buildTransportStartupMemory } from '../../src/agent/runtime-context-bootstrap.js';
 import {
   buildProviderContextPayload,
+  composeStartupMemoryArtifact,
   dispatchSharedContextSend,
   stripUnauthorizedCloudSkillDocs,
   stripUnauthorizedExternalMcpExtensions,
@@ -173,11 +174,15 @@ describe('shared/external-mcp-hint', () => {
     expect(revoked).toContain(`</${EXTERNAL_MCP_EXTENSIONS_TAG}>`);
   });
 
-  it('strips <external-mcp-extensions> cleanly in voice preview and AGY foreground matching', () => {
+  it('strips full <external-mcp-extensions> block including header in voice preview and AGY foreground matching', () => {
     const hintText = buildExternalMcpExtensionsHintText(buildExternalMcpExtensionsHintCatalog(sampleRawCatalog));
-    const tagOnly = hintText.slice(hintText.indexOf(`<${EXTERNAL_MCP_EXTENSIONS_TAG}`));
-    const preview = extractCleanMessagePreviewText(`${tagOnly}\n\nCheck status please`);
+    const preview = extractCleanMessagePreviewText(`${hintText}\n\nCheck status please`);
     expect(preview).toBe('Check status please');
+
+    // Standalone literal header text without adjacent tag must be preserved.
+    const standalone = extractCleanMessagePreviewText(`${STARTUP_EXTERNAL_MCP_EXTENSIONS_HEADER}\nUser note`);
+    expect(standalone).toContain('External MCP extensions');
+    expect(standalone).toContain('User note');
 
     const truncated = extractCleanMessagePreviewText('<external-mcp-extensions advisory="true">\n- group:alpha');
     expect(truncated).toBe('');
@@ -434,10 +439,30 @@ describe('external-mcp-catalog-hint fetch & reconciliation', () => {
       };
       const noCloud = stripUnauthorizedCloudSkillDocs(combined);
       expect(noCloud?.externalMcpExtensionsCatalog).toBeDefined();
+      expect(noCloud?.startupBaseText).toBe('');
       expect(noCloud?.injectedText).toContain(`<${EXTERNAL_MCP_EXTENSIONS_TAG} advisory="true">`);
+
+      // Re-composing refreshed cloud docs after stripping must never bake old external MCP text into startupBaseText.
+      const recomposedWithNewCloud = composeStartupMemoryArtifact({
+        ...noCloud!,
+        cloudSkillDocsIndex: {
+          docs: [{ id: 'cdoc_2', name: 'Doc 2', summary: 'Fresh doc', shared: false }],
+          foldedFolders: [],
+          totalMatched: 1,
+          truncated: false,
+        },
+        cloudSkillDocsBinding: { actorKind: 'owner' as const, authorityDigest: 'digest-owner' },
+      });
+      expect(recomposedWithNewCloud.startupBaseText).toBe('');
+      const afterRevokeExt = stripUnauthorizedExternalMcpExtensions(recomposedWithNewCloud);
+      expect(afterRevokeExt?.startupBaseText).toBe('');
+      expect(afterRevokeExt?.injectedText).toContain('Doc 2');
+      expect(afterRevokeExt?.injectedText).not.toContain(`<${EXTERNAL_MCP_EXTENSIONS_TAG}`);
+      expect(afterRevokeExt?.injectedText).not.toContain('group:alpha_ops');
 
       const noExt = stripUnauthorizedExternalMcpExtensions(combined);
       expect(noExt?.cloudSkillDocsIndex).toBeDefined();
+      expect(noExt?.startupBaseText).toBe('');
       expect(noExt?.injectedText).toContain('<cloud-skill-docs');
       expect(noExt?.injectedText).not.toContain(`<${EXTERNAL_MCP_EXTENSIONS_TAG}`);
 

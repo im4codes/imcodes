@@ -43,7 +43,13 @@ import {
   canonicalJsonStringify,
   sortTargetMachines,
 } from '../../shared/external-mcp.js';
-import { EXTERNAL_MCP_HINT_MAX_GROUPS } from '../../shared/external-mcp-hint.js';
+import {
+  EXTERNAL_MCP_HINT_MAX_GROUPS,
+  EXTERNAL_MCP_HINT_MAX_SUMMARY_CHARS,
+  EXTERNAL_MCP_PREVIEW_MAX_TOOLS_PER_GROUP,
+  normalizeExternalMcpGroupId,
+  sanitizeExternalMcpHintText,
+} from '../../shared/external-mcp-hint.js';
 import {
   createCrossProcessAclTracker,
   type RemoteMcpExtensionInvokeBinding,
@@ -856,9 +862,10 @@ export function registerMcpToolDiscovery(
     // Sequence ALL selection-changing queries on this connection (including local-first
     // built-in selections) BEFORE any async await so an older in-flight remote lookup
     // can never overwrite a newer built-in selection or invoke a stale fallbackCall.
-    // Generic extension listing queries are preview-only and must never disturb the
-    // currently published dynamic toolset.
-    const mySelectionSeq = (activate !== false && !isGenericExtensionListingQuery) ? ++latestSelectionSeq : 0;
+    // Generic extension listing queries without fallbackCall are preview-only and must
+    // not disturb the currently published dynamic toolset unless an exact tool collides.
+    const mayBePurePreview = isGenericExtensionListingQuery && !fallbackCall && !isBuiltinExactTool;
+    const mySelectionSeq = (activate !== false && !mayBePurePreview) ? ++latestSelectionSeq : 0;
     const myCatalogSeq = requiresRemoteCatalog ? ++latestCatalogSeq : 0;
 
     if (requiresRemoteCatalog && options.remoteExtensions) {
@@ -934,8 +941,8 @@ export function registerMcpToolDiscovery(
               continue;
             }
             remoteDescriptors.set(name, { ...desc, name });
-            const gid = typeof desc.groupId === 'string' ? desc.groupId.trim() : '';
-            if (gid && !builtinGroupIds.has(gid)) {
+            const gid = normalizeExternalMcpGroupId(desc.groupId);
+            if (!builtinGroupIds.has(gid)) {
               const declaredGroup = groupMetaMap.get(gid);
               const existingGroup = remoteGroupsById.get(gid) ?? {
                 id: gid,
@@ -1018,37 +1025,49 @@ export function registerMcpToolDiscovery(
     const groupTargetTextById = new Map<string, string[]>();
     for (const [name, desc] of remoteDescriptors) {
       const targetText = remoteTargetSearchText(desc.targetMachines);
-      const gid = typeof desc.groupId === 'string' ? desc.groupId.trim() : '';
-      if (gid && targetText) {
+      const gid = normalizeExternalMcpGroupId(desc.groupId);
+      const groupMeta = remoteGroupsById.get(gid);
+      if (targetText) {
         const list = groupTargetTextById.get(gid) ?? [];
         list.push(targetText);
         groupTargetTextById.set(gid, list);
       }
-      if (!previewCatalog.has(name)) {
-        const description = desc.description ?? '';
-        const searchText = [description, desc.groupSummary ?? '', targetText].filter(Boolean).join(' ');
-        previewCatalog.set(name, { description, searchText });
-        canonicalNameByLower.set(name.toLowerCase(), name);
-      }
+      // Refresh searchText even for already-registered remote tools so node IDs,
+      // host names, source IDs, server IDs, and declared groups[].summary remain
+      // searchable both before and after activation (built-ins stay excluded above).
+      const description = desc.description ?? previewCatalog.get(name)?.description ?? '';
+      const searchText = [
+        description,
+        groupMeta?.summary ?? desc.groupSummary ?? '',
+        (groupMeta?.aliases ?? desc.groupAliases ?? []).join(' '),
+        targetText,
+      ].filter(Boolean).join(' ');
+      previewCatalog.set(name, { description, searchText });
+      canonicalNameByLower.set(name.toLowerCase(), name);
     }
 
     const exactPreviewName = canonicalNameByLower.get(normalizedQuery);
+    const isPureGenericPreview = isGenericExtensionListingQuery && !exactPreviewName && !fallbackCall;
     const candidates = exactPreviewName
       ? [[exactPreviewName, previewCatalog.get(exactPreviewName)!] as const]
       : [...previewCatalog.entries()];
-    const matches = candidates
-      .map(([name, entry]) => ({
-        name,
-        description: compactDescription(entry.description),
-        score: matchScore(normalizedQuery, name, entry.searchText),
-      }))
-      .filter((match) => match.score > 0)
-      .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name))
-      .slice(0, MCP_TOOL_DISCOVERY_LIMITS.RESULTS);
+    const matches = isPureGenericPreview
+      ? []
+      : candidates
+          .map(([name, entry]) => ({
+            name,
+            description: compactDescription(entry.description),
+            score: matchScore(normalizedQuery, name, entry.searchText),
+          }))
+          .filter((match) => match.score > 0)
+          .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name))
+          .slice(0, MCP_TOOL_DISCOVERY_LIMITS.RESULTS);
 
-    const groupMatches = isGenericExtensionListingQuery
-      ? [...remoteGroupsById.values()]
-          .sort((left, right) => left.id.localeCompare(right.id))
+    const allRemoteGroupsSorted = isPureGenericPreview
+      ? [...remoteGroupsById.values()].sort((left, right) => left.id.localeCompare(right.id))
+      : [];
+    const groupMatches = isPureGenericPreview
+      ? allRemoteGroupsSorted
           .slice(0, EXTERNAL_MCP_HINT_MAX_GROUPS)
           .map((group) => ({ group, score: 100 }))
       : allGroups
@@ -1068,7 +1087,7 @@ export function registerMcpToolDiscovery(
           .sort((left, right) => right.score - left.score || left.group.id.localeCompare(right.group.id));
 
     const shouldPublish = activate !== false
-      && !isGenericExtensionListingQuery
+      && !isPureGenericPreview
       && !discoverySuperseded
       && (!discoveryAclAborted || !fallbackCall);
     // Free-text discovery is preview-only except for an exact, predeclared
@@ -1339,13 +1358,20 @@ export function registerMcpToolDiscovery(
       })),
       groups: groupMatches.map(({ group }) => {
         const registeredTools = group.tools.filter((name) => previewCatalog.has(name));
+        const previewTools = isPureGenericPreview
+          ? registeredTools.slice(0, EXTERNAL_MCP_PREVIEW_MAX_TOOLS_PER_GROUP)
+          : registeredTools;
+        const toolsTruncated = isPureGenericPreview && registeredTools.length > EXTERNAL_MCP_PREVIEW_MAX_TOOLS_PER_GROUP;
         return {
           id: group.id,
           name: group.id,
           selector: `${MCP_TOOL_GROUP_QUERY_PREFIX}${group.id}`,
-          summary: group.summary,
+          summary: isPureGenericPreview
+            ? sanitizeExternalMcpHintText(group.summary, EXTERNAL_MCP_HINT_MAX_SUMMARY_CHARS)
+            : group.summary,
           toolCount: registeredTools.length,
-          tools: registeredTools,
+          tools: previewTools,
+          ...(toolsTruncated ? { truncated: true } : {}),
           active: registeredTools.length > 0,
           published: registeredTools.length > 0
             && registeredTools.every((name) => tools.get(name)?.enabled === true),
@@ -1353,6 +1379,11 @@ export function registerMcpToolDiscovery(
             && registeredTools.every((name) => tools.get(name)?.enabled === true),
         };
       }),
+      ...(isPureGenericPreview && allRemoteGroupsSorted.length > EXTERNAL_MCP_HINT_MAX_GROUPS
+        ? { totalGroups: allRemoteGroupsSorted.length, truncated: true }
+        : isPureGenericPreview
+          ? { totalGroups: allRemoteGroupsSorted.length }
+          : {}),
       activatedGroups: shouldPublish ? publishedGroupIds : [],
       activated: shouldPublish ? publishedNames : [],
       publishedGroups: shouldPublish ? publishedGroupIds : [],

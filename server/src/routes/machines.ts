@@ -262,7 +262,7 @@ export async function listControlledMachines(
   nowMs: number,
   /** A shared-session participant driving the owner's agent: only machines they can operate themselves are listed. */
   delegatedActorUserId?: string,
-  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy; maxItems?: number },
+  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy; maxItems?: number; includeExternalMcp?: boolean },
 ): Promise<{ machines: (MachineSummary & {
   nodeId: string;
   refName: string;
@@ -559,7 +559,12 @@ export async function listControlledMachines(
         }
         : {}),
       ...(capabilities.ok && capabilities.value.length > 0 ? { capabilities: capabilities.value } : {}),
-      ...(online && canExecute && typeof r.external_mcp_catalog_owner === 'string' && r.external_mcp_catalog_owner.length > 0 && r.external_mcp_catalog != null
+      ...(options?.includeExternalMcp === true
+        && online
+        && canExecute
+        && typeof r.external_mcp_catalog_owner === 'string'
+        && r.external_mcp_catalog_owner.length > 0
+        && r.external_mcp_catalog != null
         ? (() => {
             const externalMcpGroups = summarizeExternalMcpGroupsForMachine(r.external_mcp_catalog);
             return externalMcpGroups.length > 0 ? { externalMcpGroups } : {};
@@ -683,20 +688,21 @@ machinesRoutes.get('/', requireAuth({ allowBindOnlyKey: true }), async (c) => {
       now,
     });
   }
+  const includeCapabilities = authenticatedDaemon
+    && c.req.query(MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY) === MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE;
+  const includeExternalMcp = c.req.query(MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY) === MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE;
   const { machines, overLimit } = await listControlledMachines(
     c.env.DB,
     userId,
     now,
     delegatedActorUserId,
-    authenticatedDaemon ? { sourceServerId, hostCliPolicy, maxItems } : { maxItems },
+    authenticatedDaemon
+      ? { sourceServerId, hostCliPolicy, maxItems, includeExternalMcp }
+      : { maxItems, includeExternalMcp },
   );
   // Never fail-closed with HTTP 413 when an account exceeds maxItems: always
   // return HTTP 200 with the online-prioritized slice. Only non-daemon (UI)
   // callers receive truncation metadata so strict daemon envelopes stay { machines }.
-  const includeCapabilities = authenticatedDaemon
-    && c.req.query(MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY) === MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE;
-  const includeExternalMcp = authenticatedDaemon
-    && c.req.query(MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY) === MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE;
   const responseMachines = authenticatedDaemon
     ? machines.map((machine) => pickDaemonMachineListItem(machine, { includeCapabilities, includeExternalMcp }))
     : machines;

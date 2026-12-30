@@ -10,6 +10,7 @@ export const EXTERNAL_MCP_UNGROUPED_GROUP_ID = 'remote-extensions';
 
 export const EXTERNAL_MCP_HINT_MAX_GROUPS = 16;
 export const EXTERNAL_MCP_HINT_MAX_MACHINES_PER_GROUP = 8;
+export const EXTERNAL_MCP_PREVIEW_MAX_TOOLS_PER_GROUP = 8;
 export const EXTERNAL_MCP_HINT_MAX_SUMMARY_CHARS = 120;
 export const EXTERNAL_MCP_HINT_MAX_LABEL_CHARS = 64;
 export const EXTERNAL_MCP_HINT_MAX_CHARS = 3_200;
@@ -57,6 +58,11 @@ const EXTERNAL_MCP_HINT_REVOCATION_TEXT =
 
 const EXTERNAL_MCP_HINT_SUPERSEDE_TEXT =
   'Catalog update: this list supersedes any earlier <external-mcp-extensions> catalog in prior turns.';
+
+export function normalizeExternalMcpGroupId(rawGroupId?: string | null): string {
+  const trimmed = typeof rawGroupId === 'string' ? rawGroupId.trim() : '';
+  return trimmed || EXTERNAL_MCP_UNGROUPED_GROUP_ID;
+}
 
 export function sanitizeExternalMcpHintText(raw: string | undefined, maxChars: number): string {
   if (!raw || maxChars <= 0) return '';
@@ -117,8 +123,7 @@ export function buildExternalMcpExtensionsHintCatalog(
     if (!toolName) continue;
     allToolNames.add(toolName);
 
-    const rawGroupId = typeof tool.groupId === 'string' ? tool.groupId.trim() : '';
-    const groupId = rawGroupId || EXTERNAL_MCP_UNGROUPED_GROUP_ID;
+    const groupId = normalizeExternalMcpGroupId(tool.groupId);
     const declared = groupsMeta.get(groupId);
     let acc = accById.get(groupId);
     if (!acc) {

@@ -231,6 +231,7 @@ export interface DispatchSharedContextSendOptions {
   resolveExternalMcpExtensionsBeforeSend?: () => {
     valid: boolean;
     expectedBinding?: ExternalMcpExtensionsHintBinding | null;
+    historyInvalidated?: boolean;
   };
 }
 
@@ -357,6 +358,13 @@ export function dispatchSharedContextSend(
           throw new SharedContextDispatchError({
             code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
             message: 'Cloud Skill Docs persistent thread history invalidated before provider dispatch',
+            recoverable: true,
+          }, targetPayload);
+        }
+        if (latestExternalMcp && !latestExternalMcp.valid && latestExternalMcp.historyInvalidated) {
+          throw new SharedContextDispatchError({
+            code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+            message: 'External MCP extensions persistent thread history invalidated before provider dispatch',
             recoverable: true,
           }, targetPayload);
         }
@@ -717,6 +725,50 @@ function isExternalMcpExtensionsAuthorizedForTurn(
   return true;
 }
 
+function renderStartupBaseText(
+  artifact: Pick<
+    TransportMemoryRecallArtifact,
+    'items' | 'managedSkills' | 'startupBaseText' | 'injectedText' | 'cloudSkillDocsIndex' | 'cloudSkillDocsReplacePrevious' | 'externalMcpExtensionsCatalog' | 'externalMcpExtensionsReplacePrevious'
+  >,
+): string {
+  const hasSkills = Boolean(artifact.managedSkills && artifact.managedSkills.length > 0);
+  const managedText = hasSkills ? renderStartupManagedSkillsText(artifact.managedSkills!) : '';
+  const hasStructuredBase = artifact.items.length > 0 || hasSkills;
+  if (artifact.startupBaseText !== undefined) {
+    const baseText = artifact.startupBaseText;
+    if (!hasSkills || containsManagedSkillsText(baseText, managedText, artifact.managedSkills)) {
+      return baseText;
+    }
+    return [baseText, managedText].filter(Boolean).join('\n\n');
+  }
+  if (hasStructuredBase) {
+    const memText = artifact.items.length > 0
+      ? buildStartupProjectMemoryText(attachMemoryShortRefs(artifact.items))
+      : '';
+    return [memText, managedText].filter(Boolean).join('\n\n');
+  }
+  const hasAnyCatalog = Boolean(
+    artifact.cloudSkillDocsIndex
+    || artifact.cloudSkillDocsReplacePrevious
+    || artifact.externalMcpExtensionsCatalog
+    || artifact.externalMcpExtensionsReplacePrevious,
+  );
+  return hasAnyCatalog ? '' : (artifact.injectedText || '');
+}
+
+export function composeStartupMemoryArtifact(
+  artifact: TransportMemoryRecallArtifact,
+): TransportMemoryRecallArtifact {
+  const baseText = renderStartupBaseText(artifact);
+  const catalogSections = renderStartupCatalogSections(artifact);
+  const injectedText = [baseText, ...catalogSections].filter(Boolean).join('\n\n');
+  return {
+    ...artifact,
+    startupBaseText: baseText,
+    injectedText,
+  };
+}
+
 export function stripUnauthorizedExternalMcpExtensions(
   startupMemory: TransportMemoryRecallArtifact,
 ): TransportMemoryRecallArtifact | undefined {
@@ -731,32 +783,12 @@ export function stripUnauthorizedExternalMcpExtensions(
   delete rest.externalMcpExtensionsCatalog;
   delete rest.externalMcpExtensionsBinding;
   delete rest.externalMcpExtensionsReplacePrevious;
+  const composed = composeStartupMemoryArtifact(rest);
   const hasSkills = Boolean(rest.managedSkills && rest.managedSkills.length > 0);
-  const managedText = hasSkills ? renderStartupManagedSkillsText(rest.managedSkills!) : '';
-  const memText = rest.items.length > 0 && rest.startupBaseText === undefined
-    ? buildStartupProjectMemoryText(attachMemoryShortRefs(rest.items))
-    : '';
-  const baseText = rest.startupBaseText !== undefined
-    ? rest.startupBaseText
-    : [memText, managedText].filter(Boolean).join('\n\n');
-  const alreadyHasSkills = !hasSkills || containsManagedSkillsText(baseText, managedText, rest.managedSkills);
-  const normalizedBase = alreadyHasSkills
-    ? baseText
-    : [baseText, managedText].filter(Boolean).join('\n\n');
-  const cloudDocsText = rest.cloudSkillDocsIndex
-    ? buildStartupCloudSkillDocsText(rest.cloudSkillDocsIndex, {
-        replacePrevious: rest.cloudSkillDocsReplacePrevious,
-      })
-    : '';
-  const nextText = [normalizedBase, cloudDocsText].filter(Boolean).join('\n\n');
-  if (!nextText && rest.items.length === 0 && !hasSkills && !rest.cloudSkillDocsIndex) {
+  if (!composed.injectedText && rest.items.length === 0 && !hasSkills && !rest.cloudSkillDocsIndex) {
     return undefined;
   }
-  return {
-    ...rest,
-    startupBaseText: normalizedBase || undefined,
-    injectedText: nextText,
-  };
+  return composed;
 }
 
 function containsManagedSkillsText(
@@ -783,64 +815,29 @@ export function stripUnauthorizedCloudSkillDocs(
   delete rest.cloudSkillDocsIndex;
   delete rest.cloudSkillDocsBinding;
   delete rest.cloudSkillDocsReplacePrevious;
+  const composed = composeStartupMemoryArtifact(rest);
   const hasSkills = Boolean(rest.managedSkills && rest.managedSkills.length > 0);
-  const managedText = hasSkills ? renderStartupManagedSkillsText(rest.managedSkills!) : '';
-  const memText = rest.items.length > 0 && rest.startupBaseText === undefined
-    ? buildStartupProjectMemoryText(attachMemoryShortRefs(rest.items))
-    : '';
-  const baseText = rest.startupBaseText !== undefined
-    ? rest.startupBaseText
-    : [memText, managedText].filter(Boolean).join('\n\n');
-  const alreadyHasSkills = !hasSkills || containsManagedSkillsText(baseText, managedText, rest.managedSkills);
-  const normalizedBase = alreadyHasSkills
-    ? baseText
-    : [baseText, managedText].filter(Boolean).join('\n\n');
-  const externalMcpText = rest.externalMcpExtensionsCatalog
-    ? buildExternalMcpExtensionsHintText(rest.externalMcpExtensionsCatalog, {
-        replacePrevious: rest.externalMcpExtensionsReplacePrevious,
-      })
-    : '';
-  const nextText = [normalizedBase, externalMcpText].filter(Boolean).join('\n\n');
-  if (!nextText && rest.items.length === 0 && !hasSkills && !rest.externalMcpExtensionsCatalog) {
+  if (!composed.injectedText && rest.items.length === 0 && !hasSkills && !rest.externalMcpExtensionsCatalog) {
     return undefined;
   }
-  return {
-    ...rest,
-    startupBaseText: normalizedBase || undefined,
-    injectedText: nextText,
-  };
+  return composed;
 }
 
 export function stripParticipantRestrictedStartupMemory(
   startupMemory: TransportMemoryRecallArtifact,
 ): TransportMemoryRecallArtifact | undefined {
   const allowedItems = startupMemory.items.filter((item) => item.scope !== 'user_private');
-  const managedText = startupMemory.managedSkills?.length ? renderStartupManagedSkillsText(startupMemory.managedSkills) : '';
-  const memText = allowedItems.length > 0
-    ? buildStartupProjectMemoryText(attachMemoryShortRefs(allowedItems))
-    : '';
-  const cloudDocsText = startupMemory.cloudSkillDocsIndex
-    ? buildStartupCloudSkillDocsText(startupMemory.cloudSkillDocsIndex, {
-        replacePrevious: startupMemory.cloudSkillDocsReplacePrevious,
-      })
-    : '';
-  const externalMcpText = startupMemory.externalMcpExtensionsCatalog
-    ? buildExternalMcpExtensionsHintText(startupMemory.externalMcpExtensionsCatalog, {
-        replacePrevious: startupMemory.externalMcpExtensionsReplacePrevious,
-      })
-    : '';
-  const baseText = [memText, managedText].filter(Boolean).join('\n\n');
-  const nextText = [baseText, cloudDocsText, externalMcpText].filter(Boolean).join('\n\n');
-  if (!nextText && allowedItems.length === 0 && !(startupMemory.managedSkills?.length)) {
-    return undefined;
-  }
-  return {
+  const nextArtifact: TransportMemoryRecallArtifact = {
     ...startupMemory,
     items: allowedItems,
-    startupBaseText: baseText || undefined,
-    injectedText: nextText,
+    startupBaseText: undefined,
     sourceKind: resolveRecallSourceKind(allowedItems),
   };
+  const composed = composeStartupMemoryArtifact(nextArtifact);
+  if (!composed.injectedText && allowedItems.length === 0 && !(startupMemory.managedSkills?.length)) {
+    return undefined;
+  }
+  return composed;
 }
 
 function filterStartupMemoryForAuthority(
@@ -884,12 +881,11 @@ function filterStartupMemoryForAuthority(
   if (authority.authoritySource === 'processed_local') return effectiveStartup;
   if (authority.authoritySource !== 'processed_remote') {
     if (catalogSections.length > 0) {
-      return {
+      return composeStartupMemoryArtifact({
         ...effectiveStartup,
         items: [],
-        startupBaseText: managedText || undefined,
-        injectedText: catalogSections.join('\n\n'),
-      };
+        startupBaseText: managedText,
+      });
     }
     return undefined;
   }
@@ -900,27 +896,23 @@ function filterStartupMemoryForAuthority(
   ));
   if (remoteItems.length === 0) {
     if (catalogSections.length > 0) {
-      return {
+      return composeStartupMemoryArtifact({
         ...effectiveStartup,
         authoritySource: 'processed_remote',
         sourceKind: 'remote_processed',
         items: [],
-        startupBaseText: managedText || undefined,
-        injectedText: catalogSections.join('\n\n'),
-      };
+        startupBaseText: managedText,
+      });
     }
     return authority.namespace.scope === 'personal' ? effectiveStartup : undefined;
   }
-  const memText = buildStartupProjectMemoryText(attachMemoryShortRefs(remoteItems));
-  const baseText = [memText, managedText].filter(Boolean).join('\n\n');
-  return {
+  return composeStartupMemoryArtifact({
     ...effectiveStartup,
     authoritySource: 'processed_remote',
     sourceKind: resolveRecallSourceKind(remoteItems),
     items: remoteItems,
-    startupBaseText: baseText || undefined,
-    injectedText: [memText, ...catalogSections].filter(Boolean).join('\n\n'),
-  };
+    startupBaseText: undefined,
+  });
 }
 
 function resolveRecallSourceKind(items: readonly TransportMemoryRecallItem[]): MemoryRecallSourceKind {

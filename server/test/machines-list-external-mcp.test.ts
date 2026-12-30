@@ -14,7 +14,7 @@ import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { KVM_CAPABILITY } from '../../shared/kvm.js';
 import type { Env } from '../src/env.js';
 import { buildApp } from '../src/index.js';
-import { sha256Hex } from '../src/security/crypto.js';
+import { sha256Hex, signJwt } from '../src/security/crypto.js';
 
 const validCatalog = {
   type: DAEMON_MSG.EXTERNAL_MCP_CATALOG,
@@ -198,5 +198,32 @@ describe('GET /api/machines externalMcpGroups opt-in', () => {
     expect(byId.get('srv-bad-catalog')).not.toHaveProperty('externalMcpGroups');
 
     expect(capturedSql.some((sql) => sql.includes('s.external_mcp_catalog, s.external_mcp_catalog_owner'))).toBe(true);
+
+    // Non-daemon (JWT web user) callers must also opt in explicitly via includeExternalMcp=1
+    const uiHeaders = { Authorization: `Bearer ${signJwt({ sub: 'user-1', type: 'web' }, 'fixture-jwt-signing-key-padding-32', 3600)}` };
+    const uiLegacy = await app.request('/api/machines', { headers: uiHeaders });
+    expect(uiLegacy.status).toBe(200);
+    const uiLegacyJson = await uiLegacy.json() as { machines: Array<Record<string, unknown>> };
+    expect(uiLegacyJson.machines.find((m) => m.serverId === 'srv-ok')).not.toHaveProperty('externalMcpGroups');
+
+    const uiCapsOnly = await app.request(
+      `/api/machines?${MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY}=${MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE}`,
+      { headers: uiHeaders },
+    );
+    expect(uiCapsOnly.status).toBe(200);
+    const uiCapsJson = await uiCapsOnly.json() as { machines: Array<Record<string, unknown>> };
+    expect(uiCapsJson.machines.find((m) => m.serverId === 'srv-ok')).not.toHaveProperty('externalMcpGroups');
+
+    const uiOptIn = await app.request(
+      `/api/machines?${MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY}=${MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE}`,
+      { headers: uiHeaders },
+    );
+    expect(uiOptIn.status).toBe(200);
+    const uiOptInJson = await uiOptIn.json() as { machines: Array<Record<string, unknown>> };
+    expect(uiOptInJson.machines.find((m) => m.serverId === 'srv-ok')?.externalMcpGroups).toEqual([
+      { id: 'ext_alpha', summary: 'Alpha tools', toolCount: 2 },
+    ]);
+    expect(uiOptInJson.machines.find((m) => m.serverId === 'srv-offline')).not.toHaveProperty('externalMcpGroups');
+    expect(uiOptInJson.machines.find((m) => m.serverId === 'srv-no-exec')).not.toHaveProperty('externalMcpGroups');
   });
 });

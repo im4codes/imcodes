@@ -91,6 +91,7 @@ import {
 } from '../../shared/session-activity-types.js';
 import {
   SharedContextDispatchError,
+  composeStartupMemoryArtifact,
   dispatchSharedContextSend,
   resolveTransportDispatchAuthority,
   stripUnauthorizedCloudSkillDocs,
@@ -1162,6 +1163,8 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _deliveredCloudSkillDocsHadNonEmpty = false;
   private _deliveredCloudSkillDocsByActor = new Map<string, CloudSkillDocsActorDeliveryState>();
   private _deliveredExternalMcpHintByActor = new Map<string, ExternalMcpHintActorDeliveryState>();
+  private _deliveredExternalMcpActorKey: string | null = null;
+  private _deliveredExternalMcpHadNonEmpty = false;
   private _deliveredCloudSkillDocsLegacyFallback: CloudSkillDocsActorDeliveryState | null = null;
   private _hasNonOwnerTurnInThread = false;
   private _deliveredPrivateCloudSkillDocsInThread = false;
@@ -7747,11 +7750,30 @@ export class TransportSessionRuntime implements SessionRuntime {
         pendingCloudSkillDocsCommit = postRotate.pendingCloudSkillDocsCommit;
         cloudDocsServerId = postRotate.cloudDocsServerId;
       }
-      const externalMcpReconciled = await this.reconcileStartupExternalMcpHintForTurn(
+      let externalMcpReconciled = await this.reconcileStartupExternalMcpHintForTurn(
         startupMemory,
         rawStartupMemory,
         { suppressMemoryContext },
       );
+      if (externalMcpReconciled.requiresThreadRotation) {
+        await this.rotateProviderThreadForAudienceIsolation({ markSharedHistory: externalMcpReconciled.rotateAsShared === true });
+        const rotatedRawStartup = suppressMemoryContext
+          ? null
+          : this._startupMemory
+            ?? (!this._startupMemoryInjected && authority.authoritySource === 'processed_local' && this._contextNamespace
+              ? (await this.buildExactStartupMemory(this._contextNamespace)) ?? null
+              : null);
+        const postRotateCloud = await this.reconcileStartupCloudSkillDocsForTurn(rotatedRawStartup, { suppressMemoryContext });
+        startupMemory = postRotateCloud.startupMemory;
+        expectedCloudSkillDocsBinding = postRotateCloud.expectedCloudSkillDocsBinding;
+        pendingCloudSkillDocsCommit = postRotateCloud.pendingCloudSkillDocsCommit;
+        cloudDocsServerId = postRotateCloud.cloudDocsServerId;
+        externalMcpReconciled = await this.reconcileStartupExternalMcpHintForTurn(
+          startupMemory,
+          rotatedRawStartup,
+          { suppressMemoryContext },
+        );
+      }
       startupMemory = externalMcpReconciled.startupMemory;
       const expectedExternalMcpExtensionsBinding = externalMcpReconciled.expectedBinding;
       const pendingExternalMcpHintCommit = externalMcpReconciled.pendingCommit;
@@ -7764,16 +7786,29 @@ export class TransportSessionRuntime implements SessionRuntime {
       const checkExternalMcpBeforeSend = (): {
         valid: boolean;
         expectedBinding?: typeof expectedExternalMcpExtensionsBinding;
+        historyInvalidated?: boolean;
       } => {
         if (suppressTurnContext || isPrivateControlDispatch || this.incognito) {
           return { valid: true, ...(expectedExternalMcpExtensionsBinding !== undefined ? { expectedBinding: expectedExternalMcpExtensionsBinding } : {}) };
         }
+        const liveOrigin = this.getTurnOriginSummary();
+        const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, externalMcpServerId);
+        const threadHasExternalMcp = !this.providerIsolatesCloudDocsHistory() && this._deliveredExternalMcpHadNonEmpty;
+        if (
+          threadHasExternalMcp
+          && (
+            liveOrigin.state === 'mixed'
+            || (this._deliveredExternalMcpActorKey !== null && liveActorKey !== this._deliveredExternalMcpActorKey)
+          )
+        ) {
+          externalMcpInvalidatedBeforeSend = true;
+          this._skipIdleSilenceWaitOnRetry = true;
+          return { valid: false, expectedBinding: null, historyInvalidated: true };
+        }
         if (!startupMemory?.externalMcpExtensionsCatalog) {
           return { valid: true };
         }
-        const liveOrigin = this.getTurnOriginSummary();
         const liveBinding = buildExpectedExternalMcpExtensionsBinding(liveOrigin);
-        const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, externalMcpServerId);
         const liveEpoch = externalMcpServerId ? readExternalMcpHintCacheEpoch(externalMcpServerId) : undefined;
         const actorMatches = Boolean(
           expectedExternalMcpExtensionsBinding
@@ -8085,6 +8120,15 @@ export class TransportSessionRuntime implements SessionRuntime {
               recoverable: true,
             } satisfies ProviderError;
           }
+          const externalMcpGate = checkExternalMcpBeforeSend();
+          if (!externalMcpGate.valid && externalMcpGate.historyInvalidated) {
+            this._skipIdleSilenceWaitOnRetry = true;
+            throw {
+              code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
+              message: 'External MCP extensions persistent thread history invalidated before provider dispatch',
+              recoverable: true,
+            } satisfies ProviderError;
+          }
           // Context assembly/recall can await after FIFO admission. Invalidate
           // pre-pause automation at the actual provider boundary, preserving
           // ordinary entries of a mixed batch under their original ids.
@@ -8276,6 +8320,8 @@ export class TransportSessionRuntime implements SessionRuntime {
             lastVerifiedAt: pendingExternalMcpHintCommit.verifiedAt,
             hadNonEmpty: pendingExternalMcpHintCommit.hadNonEmpty,
           });
+          this._deliveredExternalMcpActorKey = pendingExternalMcpHintCommit.actorKey;
+          this._deliveredExternalMcpHadNonEmpty = pendingExternalMcpHintCommit.hadNonEmpty;
         }
         if (isSkillsOnlyStartupArtifact(acceptedStartup) || (acceptedStartup.items.length === 0 && hasExternalMcpHintInStartupArtifact(acceptedStartup))) {
           // Delivering Managed Skills / Cloud Skill Docs while memory
@@ -8743,6 +8789,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._deliveredCloudSkillDocsHadNonEmpty = false;
     this._deliveredCloudSkillDocsByActor.clear();
     this._deliveredExternalMcpHintByActor.clear();
+    this._deliveredExternalMcpActorKey = null;
+    this._deliveredExternalMcpHadNonEmpty = false;
     this._deliveredCloudSkillDocsLegacyFallback = null;
     if (this._startupMemory && (this._startupMemory.cloudSkillDocsIndex || this._startupMemory.cloudSkillDocsBinding)) {
       this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
@@ -9944,6 +9992,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._deliveredCloudSkillDocsHadNonEmpty = false;
     this._deliveredCloudSkillDocsByActor.clear();
     this._deliveredExternalMcpHintByActor.clear();
+    this._deliveredExternalMcpActorKey = null;
+    this._deliveredExternalMcpHadNonEmpty = false;
     this._deliveredCloudSkillDocsLegacyFallback = null;
     this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
     this._startupMemory = this._startupMemory ? (stripUnauthorizedExternalMcpExtensions(this._startupMemory) ?? null) : null;
@@ -9974,15 +10024,38 @@ export class TransportSessionRuntime implements SessionRuntime {
     expectedBinding: ReturnType<typeof buildExpectedExternalMcpExtensionsBinding>;
     pendingCommit: PendingExternalMcpHintCommit | null;
     serverId: string;
+    requiresThreadRotation?: boolean;
+    rotateAsShared?: boolean;
   }> {
     const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
     const turnOrigin = this.getTurnOriginSummary();
     const expectedBinding = buildExpectedExternalMcpExtensionsBinding(turnOrigin);
     const cleaned = startupMemory ? (stripUnauthorizedExternalMcpExtensions(startupMemory) ?? null) : null;
+    const providerIsolatesHistory = this.providerIsolatesCloudDocsHistory();
+    const actorKey = this.resolveCanonicalCloudSkillActorKey(turnOrigin, serverId);
+    const rotateAsShared = this._hasNonOwnerTurnInThread
+      || turnOrigin.state === 'participant'
+      || turnOrigin.state === 'mixed';
+    if (
+      !providerIsolatesHistory
+      && this._deliveredExternalMcpHadNonEmpty
+      && (
+        turnOrigin.state === 'mixed'
+        || (this._deliveredExternalMcpActorKey !== null && actorKey !== this._deliveredExternalMcpActorKey)
+      )
+    ) {
+      return {
+        startupMemory: cleaned,
+        expectedBinding,
+        pendingCommit: null,
+        serverId,
+        requiresThreadRotation: true,
+        rotateAsShared,
+      };
+    }
     if (options.suppressMemoryContext || this._pendingThreadRotation || turnOrigin.state === 'mixed') {
       return { startupMemory: cleaned, expectedBinding, pendingCommit: null, serverId };
     }
-    const actorKey = this.resolveCanonicalCloudSkillActorKey(turnOrigin, serverId);
     const bootstrapCatalog = startupMemory?.externalMcpExtensionsCatalog ?? rawStartupMemory?.externalMcpExtensionsCatalog ?? null;
     const bootstrapBinding = startupMemory?.externalMcpExtensionsBinding ?? rawStartupMemory?.externalMcpExtensionsBinding;
     const decision = await reconcileExternalMcpHintDecision({
@@ -10009,7 +10082,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     if (!cleaned) {
       return {
-        startupMemory: {
+        startupMemory: composeStartupMemoryArtifact({
           reason: 'startup',
           runtimeFamily: 'transport',
           authoritySource: 'processed_local',
@@ -10017,25 +10090,24 @@ export class TransportSessionRuntime implements SessionRuntime {
           injectionSurface: 'message-preamble',
           items: [],
           startupBaseText: '',
-          injectedText: decision.renderedText,
+          injectedText: '',
           managedSkillsOnly: true,
           externalMcpExtensionsCatalog: decision.catalog,
           ...(decision.binding ? { externalMcpExtensionsBinding: decision.binding } : {}),
           ...(decision.replacePrevious ? { externalMcpExtensionsReplacePrevious: true } : {}),
-        },
+        }),
         expectedBinding,
         pendingCommit: decision.pendingCommit,
         serverId,
       };
     }
     return {
-      startupMemory: {
+      startupMemory: composeStartupMemoryArtifact({
         ...cleaned,
         externalMcpExtensionsCatalog: decision.catalog,
         ...(decision.binding ? { externalMcpExtensionsBinding: decision.binding } : {}),
         ...(decision.replacePrevious ? { externalMcpExtensionsReplacePrevious: true } : {}),
-        injectedText: [cleaned.injectedText, decision.renderedText].filter(Boolean).join('\n\n'),
-      },
+      }),
       expectedBinding,
       pendingCommit: decision.pendingCommit,
       serverId,
@@ -10365,16 +10437,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       };
     }
 
-    const baseText = baseArtifact.startupBaseText ?? baseArtifact.injectedText;
     return {
-      startupMemory: {
+      startupMemory: composeStartupMemoryArtifact({
         ...baseArtifact,
-        startupBaseText: baseText,
         cloudSkillDocsIndex: effectiveIndex,
         ...(replacePrevious ? { cloudSkillDocsReplacePrevious: true } : {}),
         ...(fresh.binding ? { cloudSkillDocsBinding: fresh.binding } : {}),
-        injectedText: [baseText, freshText].filter(Boolean).join('\n\n'),
-      },
+      }),
       expectedCloudSkillDocsBinding: expectedBinding,
       pendingCloudSkillDocsCommit: pendingCommit,
       cloudDocsServerId: currentServerId,
