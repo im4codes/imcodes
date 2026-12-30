@@ -1215,4 +1215,84 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('promotes unbound primary capture targets on first null->userId bind without stamping external relays, and fails closed on conflicts', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-cap-first-bind-'));
+    let hostApi!: CaptureOverlayHostApi;
+    let activeAccount: string | null = null;
+    const ctrl = createPcAppScreenCaptureController({
+      platform: 'darwin',
+      userDataDir: tmpDir,
+      isTrustedSender: () => true,
+      getActiveScope: () => ({
+        origin: 'https://relay-a.example',
+        accountUserId: activeAccount,
+        rendererEpoch: 1,
+      }),
+      sendToRenderer: () => {},
+      overlayFactory: (api) => {
+        hostApi = api;
+        return {
+          openScreenshotOverlay: async () => {},
+          openRecordingOverlay: async () => {},
+          stopActiveRecording: () => false,
+          isRecordingActive: () => false,
+          isOverlayOpen: () => false,
+          close: () => {},
+        };
+      },
+    });
+    try {
+      await ctrl.startScreenshot();
+      ctrl.syncTargetSessions([
+        {
+          serverId: 'srv-primary',
+          serverName: 'Primary',
+          sessionName: 'deck_p',
+          label: 'P',
+          isSub: false,
+          isActive: true,
+          state: 'idle',
+        },
+        {
+          serverId: 'srv-ext',
+          serverName: 'Ext',
+          sessionName: 'deck_e',
+          label: 'E',
+          isSub: false,
+          isActive: false,
+          state: 'idle',
+          relayOrigin: 'https://relay-b.example',
+        },
+      ]);
+      activeAccount = 'u1';
+      ctrl.onPrimaryAccountBound?.('u1');
+      expect(hostApi.getTargetSessions()).toEqual([
+        expect.objectContaining({ serverId: 'srv-primary', accountUserId: 'u1' }),
+        expect.objectContaining({ serverId: 'srv-ext', relayOrigin: 'https://relay-b.example', accountUserId: null }),
+      ]);
+
+      // Reset to null scope and seed conflicting explicit primary accountUserId -> MUST fail closed.
+      activeAccount = null;
+      ctrl.onActiveScopeChanged('account_changed');
+      ctrl.syncTargetSessions([
+        {
+          serverId: 'srv-primary',
+          serverName: 'Primary',
+          sessionName: 'deck_stale',
+          label: 'Stale',
+          isSub: false,
+          isActive: true,
+          state: 'idle',
+          accountUserId: 'u-other',
+        },
+      ]);
+      activeAccount = 'u1';
+      ctrl.onPrimaryAccountBound?.('u1');
+      expect(hostApi.getTargetSessions()).toEqual([]);
+    } finally {
+      ctrl.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

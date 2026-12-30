@@ -38,6 +38,15 @@ vi.mock('../src/remote-voice-provider.js', () => ({
   getLocalPcAppRemoteDeviceId: () => 'local-pc-1',
 }));
 
+const mockPrimaryAccountSynced = new Set<(userId: string | null) => void>();
+
+vi.mock('../src/multi-relay.js', () => ({
+  subscribePcPrimaryAccountSynced: (cb: (userId: string | null) => void) => {
+    mockPrimaryAccountSynced.add(cb);
+    return () => { mockPrimaryAccountSynced.delete(cb); };
+  },
+}));
+
 vi.mock('../src/components/VoiceInput.js', () => mockVoiceInput);
 
 const { mountPcGlobalVoiceBridge } = await import('../src/pc-global-voice-bridge.js');
@@ -292,5 +301,40 @@ describe('mountPcGlobalVoiceBridge', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(mockVoiceInput.startListening).not.toHaveBeenCalled();
+  });
+
+  it('forces remote preference re-push on primary account sync for older Electron shells and respects auth/unmount', () => {
+    const { bridge, prefs } = makeVoiceBridge();
+    let authed = true;
+    mockRemoteState.value = {
+      providers: [{ deviceId: 'asr_official', displayName: '官方', modelLabel: 'Qwen3-ASR 1.7B', online: true }],
+      primaryDeviceId: 'asr_official',
+    };
+    const unmount = mountPcGlobalVoiceBridge({
+      voiceBridge: bridge,
+      isAuthenticated: () => authed,
+    });
+    expect(prefs).toEqual([{ mode: 'remote', providerId: 'asr_official' }]);
+
+    // Older shell silently clears main-process preference to local after setActiveAccount.
+    // Verified non-null sync MUST bypass lastSentPref dedup and force re-push.
+    for (const cb of mockPrimaryAccountSynced) cb('user-1');
+    expect(prefs).toEqual([
+      { mode: 'remote', providerId: 'asr_official' },
+      { mode: 'remote', providerId: 'asr_official' },
+    ]);
+
+    // null userId or unauthenticated state MUST NOT re-push remote.
+    for (const cb of mockPrimaryAccountSynced) cb(null);
+    authed = false;
+    for (const cb of mockPrimaryAccountSynced) cb('user-1');
+    expect(prefs).toHaveLength(2);
+
+    // Unmount unsubscribes cleanly.
+    authed = true;
+    unmount();
+    const afterUnmountCount = prefs.length;
+    for (const cb of mockPrimaryAccountSynced) cb('user-1');
+    expect(prefs).toHaveLength(afterUnmountCount);
   });
 });

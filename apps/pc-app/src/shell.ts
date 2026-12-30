@@ -1244,10 +1244,23 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getActivePrimaryOrigin: () => controller.getActiveOrigin(),
     getActivePrimaryAccountUserId: () => activePrimaryAccountUserId,
     onActivePrimaryAccountChanged: (nextUserId) => {
+      const prevUserId = activePrimaryAccountUserId;
+      const isFirstPrimaryBind = prevUserId === null && nextUserId !== null;
+      if (
+        !isFirstPrimaryBind
+        || hasConflictingPrimaryAccountUserId(lastRawGlobalVoiceTarget, controller.getActiveOrigin(), nextUserId)
+      ) {
+        activePrimaryAccountUserId = nextUserId;
+        captureRendererEpoch += 1;
+        clearGlobalVoiceTargetAndPending('account_changed');
+        screenCaptureControllerRef?.onActiveScopeChanged('account_changed');
+        return;
+      }
       activePrimaryAccountUserId = nextUserId;
-      captureRendererEpoch += 1;
-      clearGlobalVoiceTargetAndPending('account_changed');
-      screenCaptureControllerRef?.onActiveScopeChanged('account_changed');
+      if (lastRawGlobalVoiceTarget !== undefined) {
+        applyGlobalVoiceActiveTarget(lastRawGlobalVoiceTarget);
+      }
+      screenCaptureControllerRef?.onPrimaryAccountBound?.(nextUserId);
     },
     safeStorage: deps.safeStorage,
     netFetch: deps.relayFetch,
@@ -1439,6 +1452,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const GLOBAL_DICTATION_STOP_ACK_TIMEOUT_MS = 8_000;
   const GLOBAL_DICTATION_ABORT_ACK_TIMEOUT_MS = 1_500;
   let preferredVoiceEngine: GlobalVoiceEnginePreference = { mode: 'local' };
+  let lastRawGlobalVoiceTarget: unknown = undefined;
   const pendingGlobalDictationAcks = new Map<
     string,
     { action: 'start' | 'stop'; timer: ReturnType<typeof setTimeout>; resolve: (ack: GlobalVoiceDictationAck) => void }
@@ -1492,6 +1506,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       deps.onDesktopStatusSnapshot?.({ target: null, activeTasks: [] });
     }
     preferredVoiceEngine = { mode: 'local' };
+    lastRawGlobalVoiceTarget = undefined;
     for (const [key, entry] of pendingGlobalDictationAcks) {
       clearTimeout(entry.timer);
       entry.resolve({
@@ -1512,6 +1527,68 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error });
       pendingGlobalVoiceSends.delete(reqId);
+    }
+  };
+
+  const isNonPrimaryTargetOrigin = (rec: Record<string, unknown>, activeOrigin: string | null): boolean => {
+    const rawRelay = typeof rec.relayOrigin === 'string' && rec.relayOrigin.trim()
+      ? rec.relayOrigin.trim()
+      : null;
+    if (!rawRelay) return false;
+    let normalizedRelay: string | null = null;
+    try {
+      normalizedRelay = normalizeServerOrigin(rawRelay);
+    } catch {
+      normalizedRelay = null;
+    }
+    return Boolean(!normalizedRelay || !activeOrigin || normalizedRelay !== activeOrigin);
+  };
+
+  const hasConflictingPrimaryAccountUserId = (
+    value: unknown,
+    activeOrigin: string | null,
+    accountUserId: string,
+  ): boolean => {
+    if (!value || typeof value !== 'object') return false;
+    const rec = value as Record<string, unknown>;
+    if (
+      !isNonPrimaryTargetOrigin(rec, activeOrigin)
+      && typeof rec.accountUserId === 'string'
+      && rec.accountUserId.trim()
+      && rec.accountUserId.trim() !== accountUserId
+    ) {
+      return true;
+    }
+    if (rec.statusTarget && typeof rec.statusTarget === 'object') {
+      return hasConflictingPrimaryAccountUserId(rec.statusTarget, activeOrigin, accountUserId);
+    }
+    return false;
+  };
+
+  const stampTargetScope = (value: unknown, activeOrigin: string | null): unknown => {
+    if (!value || typeof value !== 'object') return value;
+    const rec = value as Record<string, unknown>;
+    const isNonPrimary = isNonPrimaryTargetOrigin(rec, activeOrigin);
+    const stamped: Record<string, unknown> = {
+      ...rec,
+      ...(rec.relayOrigin == null && activeOrigin ? { relayOrigin: activeOrigin } : {}),
+      ...(!isNonPrimary && rec.accountUserId == null && activePrimaryAccountUserId ? { accountUserId: activePrimaryAccountUserId } : {}),
+    };
+    if (rec.statusTarget && typeof rec.statusTarget === 'object') {
+      stamped.statusTarget = stampTargetScope(rec.statusTarget, activeOrigin);
+    }
+    return stamped;
+  };
+
+  const applyGlobalVoiceActiveTarget = (rawTarget: unknown): void => {
+    const scopedRawTarget = stampTargetScope(rawTarget, controller.getActiveOrigin());
+    const normalizedTarget = normalizeGlobalVoiceActiveTarget(scopedRawTarget);
+    deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
+    if (statusTickerSupported) {
+      const activeTasks = normalizePcAppActiveTasks(scopedRawTarget);
+      const taskCounts = normalizePcAppTaskCounts(scopedRawTarget, activeTasks);
+      const statusTarget = resolvePcAppDesktopStatusTarget(scopedRawTarget, normalizedTarget);
+      deps.onDesktopStatusSnapshot?.({ target: statusTarget, activeTasks, taskCounts });
     }
   };
 
@@ -1689,41 +1766,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         if (!isTrustedMainWindowTopFrameSender(event)) {
           return false;
         }
-        const activeOrigin = controller.getActiveOrigin();
-        const stampTargetScope = (value: unknown): unknown => {
-          if (!value || typeof value !== 'object') return value;
-          const rec = value as Record<string, unknown>;
-          const rawRelay = typeof rec.relayOrigin === 'string' && rec.relayOrigin.trim()
-            ? rec.relayOrigin.trim()
-            : null;
-          let normalizedRelay: string | null = null;
-          if (rawRelay) {
-            try {
-              normalizedRelay = normalizeServerOrigin(rawRelay);
-            } catch {
-              normalizedRelay = null;
-            }
-          }
-          const isNonPrimary = Boolean(rawRelay && (!normalizedRelay || !activeOrigin || normalizedRelay !== activeOrigin));
-          const stamped: Record<string, unknown> = {
-            ...rec,
-            ...(rec.relayOrigin == null && activeOrigin ? { relayOrigin: activeOrigin } : {}),
-            ...(!isNonPrimary && rec.accountUserId == null && activePrimaryAccountUserId ? { accountUserId: activePrimaryAccountUserId } : {}),
-          };
-          if (rec.statusTarget && typeof rec.statusTarget === 'object') {
-            stamped.statusTarget = stampTargetScope(rec.statusTarget);
-          }
-          return stamped;
-        };
-        const scopedRawTarget = stampTargetScope(rawTarget);
-        const normalizedTarget = normalizeGlobalVoiceActiveTarget(scopedRawTarget);
-        deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
-        if (statusTickerSupported) {
-          const activeTasks = normalizePcAppActiveTasks(scopedRawTarget);
-          const taskCounts = normalizePcAppTaskCounts(scopedRawTarget, activeTasks);
-          const statusTarget = resolvePcAppDesktopStatusTarget(scopedRawTarget, normalizedTarget);
-          deps.onDesktopStatusSnapshot?.({ target: statusTarget, activeTasks, taskCounts });
-        }
+        lastRawGlobalVoiceTarget = rawTarget;
+        applyGlobalVoiceActiveTarget(rawTarget);
         return true;
       },
     );

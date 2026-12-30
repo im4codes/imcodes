@@ -164,6 +164,30 @@ let _inFlightPrimaryAccountSync: {
 } | null = null;
 let _primaryAccountSyncEpoch = 0;
 let _unsubscribeAuthIdentityForPcRelays: (() => void) | null = null;
+const _pcPrimaryAccountSyncedListeners = new Set<(userId: string | null) => void>();
+
+/**
+ * Subscribe to verified PC App primary-account sync completions (`setActiveAccount`
+ * returning `{ ok: true }` while matching the current epoch and expected user).
+ */
+export function subscribePcPrimaryAccountSynced(
+  listener: (userId: string | null) => void,
+): () => void {
+  _pcPrimaryAccountSyncedListeners.add(listener);
+  return () => {
+    _pcPrimaryAccountSyncedListeners.delete(listener);
+  };
+}
+
+function notifyPcPrimaryAccountSynced(userId: string | null): void {
+  for (const listener of [..._pcPrimaryAccountSyncedListeners]) {
+    try {
+      listener(userId);
+    } catch {
+      // Isolate listener errors from primary account sync.
+    }
+  }
+}
 
 function readCurrentExpectedPrimaryUserId(): string | null {
   try {
@@ -230,6 +254,9 @@ function startOrReusePrimaryAccountSync(
         && readCurrentExpectedPrimaryUserId() === userId
       ) {
         _verifiedPrimaryAccountUserId = normalizedRes.ok ? userId : undefined;
+        if (normalizedRes.ok) {
+          notifyPcPrimaryAccountSynced(userId);
+        }
       }
       return normalizedRes;
     },

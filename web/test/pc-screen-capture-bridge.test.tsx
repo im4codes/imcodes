@@ -24,6 +24,19 @@ import {
   type UsePcScreenCaptureBridgeOptions,
 } from '../src/hooks/usePcScreenCaptureBridge.js';
 
+const mockPrimaryAccountSynced = new Set<(userId: string | null) => void>();
+
+vi.mock('../src/multi-relay.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/multi-relay.js')>();
+  return {
+    ...actual,
+    subscribePcPrimaryAccountSynced: (cb: (userId: string | null) => void) => {
+      mockPrimaryAccountSynced.add(cb);
+      return () => { mockPrimaryAccountSynced.delete(cb); };
+    },
+  };
+});
+
 function readFileBytes(blob: Blob): Promise<Uint8Array> {
   if (typeof blob.arrayBuffer === 'function') {
     return blob.arrayBuffer().then((buf) => new Uint8Array(buf));
@@ -459,5 +472,38 @@ describe('usePcScreenCaptureBridge lifecycle & cross-server integration', () => 
 
     rerender(<Harness opts={{ ...initial, focusedSubId: 'sub-1', openSubIds: new Set(['sub-1']) }} />);
     expect(mock.syncTargetSessions).toHaveBeenCalledTimes(3);
+  });
+
+  it('re-pushes target sessions immediately on verified primary account sync and unsubscribes on unmount', () => {
+    const mock = makeBridgeMock();
+    const initial = baseOpts({ bridgeOverride: mock.bridge });
+    const { rerender, unmount } = render(<Harness opts={initial} />);
+    expect(mock.syncTargetSessions).toHaveBeenCalledTimes(1);
+
+    // Same fingerprint would normally be suppressed; non-null account sync forces immediate re-push.
+    act(() => {
+      for (const cb of mockPrimaryAccountSynced) cb('user-1');
+    });
+    expect(mock.syncTargetSessions).toHaveBeenCalledTimes(2);
+
+    // null userId or unauthenticated state MUST NOT re-push.
+    act(() => {
+      for (const cb of mockPrimaryAccountSynced) cb(null);
+    });
+    expect(mock.syncTargetSessions).toHaveBeenCalledTimes(2);
+
+    rerender(<Harness opts={{ ...initial, authenticated: false }} />);
+    const countWhileUnauth = mock.syncTargetSessions.mock.calls.length;
+    act(() => {
+      for (const cb of mockPrimaryAccountSynced) cb('user-1');
+    });
+    expect(mock.syncTargetSessions).toHaveBeenCalledTimes(countWhileUnauth);
+
+    // Unmount removes subscription cleanly.
+    unmount();
+    act(() => {
+      for (const cb of mockPrimaryAccountSynced) cb('user-1');
+    });
+    expect(mock.syncTargetSessions).toHaveBeenCalledTimes(countWhileUnauth);
   });
 });

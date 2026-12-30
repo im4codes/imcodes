@@ -21,6 +21,7 @@ import {
 } from '../pc-screen-capture-delivery.js';
 import type { ResolvedWorkspaceAggregateTab } from '../workspace-aggregate.js';
 import { isSubSessionName } from '@shared/session-scope.js';
+import { subscribePcPrimaryAccountSynced } from '../multi-relay.js';
 
 export {
   PC_SCREEN_CAPTURE_SYNC_THROTTLE_MS,
@@ -486,6 +487,15 @@ export function usePcScreenCaptureBridge(options: UsePcScreenCaptureBridgeOption
       if (next.brains === prevBrains) return;
       prevBrains = next.brains;
       scheduleSyncRef.current(false);
+    });
+  }, [bridge]);
+
+  useEffect(() => {
+    if (!bridge?.syncTargetSessions) return undefined;
+    return subscribePcPrimaryAccountSynced((userId) => {
+      if (!userId || !optionsRef.current.authenticated) return;
+      lastFingerprintRef.current = null;
+      scheduleSyncRef.current(true);
     });
   }, [bridge]);
 

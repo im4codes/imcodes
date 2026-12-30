@@ -127,6 +127,7 @@ import {
   fetchExternalRelayServers,
   isMultiRelayClientSupported,
   listExternalRelays,
+  subscribePcPrimaryAccountSynced,
   type ExternalRelayProfile,
 } from './multi-relay.js';
 import { doesWsMatchTarget } from './ws-target-guard.js';
@@ -27220,6 +27221,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const pcVoiceAuthActiveRef = useRef<boolean>(Boolean(auth));
   pcVoiceAuthActiveRef.current = Boolean(auth);
   const pcVoiceHotwordProjectKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!getPcAppBridge()?.voice?.setActiveTarget) return;
+    return subscribePcPrimaryAccountSynced((userId) => {
+      if (!userId || !pcVoiceAuthActiveRef.current) return;
+      lastPcVoicePushKeyRef.current = '';
+      syncPcVoiceTarget(true);
+    });
+  }, [syncPcVoiceTarget]);
   useEffect(() => {
     const voiceBridge = getPcAppBridge()?.voice;
     if (!voiceBridge) return;

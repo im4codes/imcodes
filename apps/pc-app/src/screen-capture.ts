@@ -125,6 +125,7 @@ export interface ScreenCaptureController {
   disposeSync: () => void;
   dispose: () => void;
   onActiveScopeChanged: (reason?: string) => void;
+  onPrimaryAccountBound?: (accountUserId: string) => void;
   getState: () => Promise<PcScreenCaptureState>;
   updateConfig: (rawConfig: unknown) => Promise<PcScreenCaptureCommandResult>;
   startScreenshot: () => Promise<PcScreenCaptureCommandResult>;
@@ -475,6 +476,49 @@ export function createPcAppScreenCaptureController(
       }
       pending.resolve({ requestId: id, ok: false, error });
     }
+  }
+
+  function isExternalCaptureTarget(session: PcCaptureTargetSession, primaryOrigin: string): boolean {
+    if (!session.relayOrigin) return false;
+    try {
+      return new URL(session.relayOrigin).origin !== new URL(primaryOrigin).origin;
+    } catch {
+      return true;
+    }
+  }
+
+  function onPrimaryAccountBound(accountUserId: string): void {
+    const normalizedUserId = typeof accountUserId === 'string' ? accountUserId.trim() : '';
+    const curScope = getCurrentScope();
+    if (
+      !normalizedUserId
+      || !curScope
+      || !targetSessionsScope
+      || targetSessionsScope.origin !== curScope.origin
+      || targetSessionsScope.rendererEpoch !== curScope.rendererEpoch
+      || targetSessionsScope.accountUserId !== null
+    ) {
+      onActiveScopeChanged('account_changed');
+      return;
+    }
+    const hasConflict = targetSessions.some((session) => (
+      !isExternalCaptureTarget(session, curScope.origin)
+      && typeof session.accountUserId === 'string'
+      && session.accountUserId.trim() !== ''
+      && session.accountUserId.trim() !== normalizedUserId
+    ));
+    if (hasConflict) {
+      onActiveScopeChanged('account_changed');
+      return;
+    }
+    targetSessions = targetSessions.map((session) => {
+      if (isExternalCaptureTarget(session, curScope.origin) || session.accountUserId != null) {
+        return session;
+      }
+      return { ...session, accountUserId: normalizedUserId };
+    });
+    targetSessionsScope = { ...curScope, accountUserId: normalizedUserId };
+    emitChanged();
   }
 
   function onActiveScopeChanged(reason = 'scope_changed'): void {
@@ -1143,6 +1187,7 @@ export function createPcAppScreenCaptureController(
     disposeSync,
     dispose: disposeSync,
     onActiveScopeChanged,
+    onPrimaryAccountBound,
     getState,
     updateConfig,
     startScreenshot,

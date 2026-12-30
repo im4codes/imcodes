@@ -11,6 +11,7 @@ import {
 } from './remote-voice-client.js';
 import { getLocalPcAppRemoteDeviceId } from './remote-voice-provider.js';
 import { resolveRemoteVoiceEngineOptions } from './voice-engine-options.js';
+import { subscribePcPrimaryAccountSynced } from './multi-relay.js';
 import * as VoiceInput from './components/VoiceInput.js';
 
 export interface PcGlobalVoiceBridgeDeps {
@@ -345,6 +346,10 @@ export function mountPcGlobalVoiceBridge(deps: PcGlobalVoiceBridgeDeps): () => v
   const unsubscribeRemoteState = subscribeRemoteVoiceState(() => {
     pushPreference(false);
   });
+  const unsubscribePrimaryAccountSynced = subscribePcPrimaryAccountSynced((userId) => {
+    if (disposed || !userId || !isAuthenticated()) return;
+    pushPreference(true);
+  });
   const unsubscribeCommands = voiceBridge.subscribeGlobalDictationCommand((cmd) => {
     if (disposed || !cmd || typeof cmd !== 'object') return;
     if (cmd.action === 'start') {
@@ -372,6 +377,7 @@ export function mountPcGlobalVoiceBridge(deps: PcGlobalVoiceBridgeDeps): () => v
     disposed = true;
     startRequestSeq += 1;
     unsubscribeRemoteState();
+    unsubscribePrimaryAccountSynced();
     unsubscribeCommands();
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('beforeunload', handleBeforeUnload);
