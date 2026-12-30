@@ -12,6 +12,7 @@ import {
   CLOUD_DOC_SEARCH_MAX_CHUNKS_PER_DOC,
   CLOUD_DOC_SEARCH_MAX_LIMIT,
   CLOUD_DOC_SEARCH_MODE_VALUES,
+  CLOUD_DOC_WIKI_ACTIONS,
   type CloudDocSearchMode,
 } from '../../shared/cloud-doc-search.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
@@ -237,7 +238,7 @@ export function registerCloudDocSearchCommands(deps: CloudDocSearchCommandsDeps)
         ...(opts.name ? { name: opts.name } : {}),
       });
       await finishClientResult(res, ctx.flags.json, (ok) => {
-        const text = `${ok.action === 'created' ? 'Created' : 'Updated'} Wiki index ${ok.citation} (folder=${ok.folderName}, docs=${ok.docCount}, subfolders=${ok.folderCount})`;
+        const text = `${ok.action === CLOUD_DOC_WIKI_ACTIONS.CREATED ? 'Created' : 'Updated'} Wiki index ${ok.citation} (folder=${ok.folderName}, docs=${ok.docCount}, subfolders=${ok.folderCount})`;
         succeed(ok, text, ctx.flags.json);
       });
     });

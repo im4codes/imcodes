@@ -1,3 +1,5 @@
+import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
+import { IMCODES_DAEMON_SESSION_NAME_ENV } from '../../shared/memory-mcp-env.js';
 import { MCP_ERROR_REASONS, type MCPErrorReason } from '../../shared/memory-mcp-errors.js';
 import type { CloudDocsHttpCredentials } from './cloud-docs-mcp-client.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
@@ -14,6 +16,8 @@ export interface CloudDocsCredentialResolutionOptions {
   serverId?: string;
   token?: string;
   home?: string;
+  sessionName?: string;
+  actorHistoryIsolated?: boolean;
   env?: Record<string, string | undefined>;
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
@@ -89,12 +93,19 @@ export async function resolveCloudDocsCredentials(
     };
   }
 
+  const sessionName = options.sessionName?.trim()
+    || env[IMCODES_SESSION_ENV]?.trim()
+    || env[IMCODES_DAEMON_SESSION_NAME_ENV]?.trim()
+    || undefined;
+
   return {
     status: 'ok',
     credentials: {
       serverUrl,
       serverId,
       token,
+      ...(sessionName ? { sessionName } : {}),
+      ...(options.actorHistoryIsolated !== undefined ? { actorHistoryIsolated: options.actorHistoryIsolated } : {}),
       ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
       refreshSharedMachineAuthority: authorityRefresher,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
@@ -121,6 +132,8 @@ export interface DaemonCloudDocsToolDepsOverrides {
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
+  sessionName?: string;
+  actorHistoryIsolated?: boolean;
 }
 
 export function createDaemonCloudDocsToolDeps(
@@ -131,6 +144,8 @@ export function createDaemonCloudDocsToolDeps(
       const { runCloudDocsCli } = await import('../cli/cloud-docs.js');
       return runCloudDocsCli(argv, {
         ...(overrides.env ? { env: overrides.env } : {}),
+        ...(overrides.sessionName ? { sessionName: overrides.sessionName } : {}),
+        ...(overrides.actorHistoryIsolated !== undefined ? { actorHistoryIsolated: overrides.actorHistoryIsolated } : {}),
         ...(overrides.fetchImpl ? { fetchImpl: overrides.fetchImpl } : {}),
         ...(overrides.loadCredential ? { loadCredential: overrides.loadCredential } : {}),
         ...(overrides.loadSharedMachineAuthority ? { loadSharedMachineAuthority: overrides.loadSharedMachineAuthority } : {}),

@@ -9,11 +9,14 @@ import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
   CLOUD_DOC_DEFAULT_WIKI_NAME,
   CLOUD_DOC_INDEX_STATUS_API_PATH,
   CLOUD_DOC_MAX_CHUNKS_PER_DOC,
   CLOUD_DOC_SEARCH_API_PATH,
+  CLOUD_DOC_SEARCH_ERROR_CODES,
   CLOUD_DOC_VECTOR_INDEX_STATUSES,
+  CLOUD_DOC_WIKI_ACTIONS,
   buildCloudDocFolderReindexPath,
   buildCloudDocFolderWikiIndexPath,
   buildCloudDocReindexPath,
@@ -28,6 +31,8 @@ import type { Database } from '../src/db/client.js';
 import { lintMigrationSql } from '../src/db/migration-lint.js';
 import type { Env } from '../src/env.js';
 import type { CloudDocStorage } from '../src/storage/cloud-doc-storage.js';
+import { extractCloudDocContent } from '../src/services/cloud-doc-content.js';
+import { buildZipArchive } from '../src/services/ooxml-zip.js';
 import { chunkCloudDocContent } from '../src/cloud-docs/chunker.js';
 
 // ── Mocks ────────────────────────────────────────────────────────────────────
@@ -65,12 +70,13 @@ const {
   buildHighlightedExcerpt,
   getCloudDocIndexStatus,
   indexCloudDocBytes,
+  resolveEffectiveCloudDocVectorState,
   scheduleCloudDocVectorIndex,
   searchCloudDocChunks,
   tokenizeCloudDocQuery,
   waitForPendingCloudDocVectorIndexesForTests,
 } = await import('../src/cloud-docs/vector-index.js');
-const { generateFolderWikiIndex } = await import('../src/cloud-docs/wiki-index.js');
+const { generateFolderWikiIndex, normalizeWikiDocName } = await import('../src/cloud-docs/wiki-index.js');
 const { createCloudDocSearchRoutes } = await import('../src/routes/cloud-doc-search.js');
 
 // ── Deterministic pseudo-embedding helper ────────────────────────────────────
@@ -118,6 +124,7 @@ interface FakeDoc {
   content_sha256: string;
   storage_key: string;
   doc_version: number;
+  save_seq: number;
   ai_index_mode: string;
   ai_summary: string;
   ai_summary_source: string;
@@ -177,6 +184,7 @@ function createFakeEnv() {
   const chunks = new Map<string, FakeChunk>();
   const shares = new Map<string, FakeShare>();
   const blobs = new Map<string, Buffer>();
+  const pinnedKeys = new Set<string>();
 
   const storage: CloudDocStorage = {
     async write(key, bytes) {
@@ -223,6 +231,7 @@ function createFakeEnv() {
       content_sha256: sha256(bytes),
       storage_key: key,
       doc_version: 1,
+      save_seq: 0,
       ai_index_mode: 'auto',
       ai_summary: input.aiSummary ?? '',
       ai_summary_source: input.aiSummarySource ?? 'auto',
@@ -311,9 +320,14 @@ function createFakeEnv() {
       const ids = new Set((params[0] as string[]) ?? []);
       return Array.from(folders.values()).filter((f) => ids.has(f.id));
     }
+    if (s.includes('FROM cloud_doc_live_ops op') && s.includes('AS pinned')) {
+      const docId = String(params[0]);
+      const storageKey = String(params[1]);
+      return pinnedKeys.has(`${docId}:${storageKey}`) ? [{ pinned: 1 }] : [];
+    }
     if (s.includes('FROM cloud_docs WHERE id = $1 FOR UPDATE')) {
       const d = docs.get(String(params[0]));
-      return d ? [{ content_sha256: d.content_sha256 }] : [];
+      return d ? [{ ...d }] : [];
     }
     if (s.includes('FROM cloud_docs WHERE id = $1')) {
       const d = docs.get(String(params[0]));
@@ -336,19 +350,29 @@ function createFakeEnv() {
     if (s.includes('FROM cloud_docs WHERE user_id = $1')) {
       return Array.from(docs.values()).filter((d) => d.user_id === params[0]).map((d) => ({ ...d }));
     }
-    // Backfill query
+    // Backfill query (offline excludes current-SHA lexical_only & same-SHA failed; online prioritizes Tier 0 before Tier 1)
     if (s.includes('FROM cloud_docs WHERE vector_index_sha256 IS DISTINCT FROM content_sha256')) {
       const limit = Number(params[0] ?? 20);
-      return Array.from(docs.values())
-        .filter((d) => d.vector_index_sha256 !== d.content_sha256 || d.vector_index_status === 'pending' || d.vector_index_status === 'lexical_only')
-        .sort((a, b) => a.updated_at - b.updated_at || a.id.localeCompare(b.id))
-        .slice(0, limit)
-        .map((d) => ({
-          id: d.id,
-          content_sha256: d.content_sha256,
-          vector_index_sha256: d.vector_index_sha256,
-          vector_index_status: d.vector_index_status,
-        }));
+      const isOnline = s.includes('IN ($2, $3)');
+      const filtered = Array.from(docs.values()).filter((d) => {
+        const staleOrPending = d.vector_index_sha256 !== d.content_sha256 || d.vector_index_status === CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING;
+        if (staleOrPending) return true;
+        return isOnline && d.vector_index_status === CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY;
+      });
+      filtered.sort((a, b) => {
+        if (isOnline) {
+          const tierA = (a.vector_index_sha256 !== a.content_sha256 || a.vector_index_status === CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING) ? 0 : 1;
+          const tierB = (b.vector_index_sha256 !== b.content_sha256 || b.vector_index_status === CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING) ? 0 : 1;
+          if (tierA !== tierB) return tierA - tierB;
+        }
+        return a.updated_at - b.updated_at || a.id.localeCompare(b.id);
+      });
+      return filtered.slice(0, limit).map((d) => ({
+        id: d.id,
+        content_sha256: d.content_sha256,
+        vector_index_sha256: d.vector_index_sha256,
+        vector_index_status: d.vector_index_status,
+      }));
     }
     // Vector search query
     if (s.includes('FROM cloud_doc_chunks c JOIN cloud_docs d ON d.id = c.doc_id') && s.includes('<=>')) {
@@ -371,25 +395,47 @@ function createFakeEnv() {
         .sort((a, b) => b.vector_score - a.vector_score)
         .slice(0, limit);
     }
-    // Lexical search query
+    // Lexical search query (evaluates SQL lex_rank ordering before LIMIT)
     if (s.includes('FROM cloud_doc_chunks c JOIN cloud_docs d ON d.id = c.doc_id') && s.includes('ILIKE')) {
       const allowedIds = new Set((params[0] as string[]) ?? []);
       const limit = Number(params[params.length - 1] ?? 40);
-      const patterns = params.slice(1, params.length - 1).map(String);
-      return Array.from(chunks.values())
+      const hasFullPhraseScore = s.includes('THEN 100 ELSE 0 END');
+      const fullPattern = hasFullPhraseScore ? String(params[1]) : null;
+      const tokenPatterns = params.slice(hasFullPhraseScore ? 2 : 1, params.length - 1).map(String);
+      const allPatterns = fullPattern ? [fullPattern, ...tokenPatterns] : tokenPatterns;
+
+      const matched = Array.from(chunks.values())
         .filter((c) => {
           const d = docs.get(c.doc_id);
           if (!d || !allowedIds.has(c.doc_id) || c.content_sha256 !== d.content_sha256) return false;
-          return patterns.some((p) => matchIlike(c.chunk_text, p) || matchIlike(c.heading_path, p));
+          return allPatterns.some((p) => matchIlike(c.chunk_text, p) || matchIlike(c.heading_path, p));
         })
-        .slice(0, limit)
-        .map((c) => ({
-          doc_id: c.doc_id,
-          chunk_index: c.chunk_index,
-          heading_path: c.heading_path,
-          location_label: c.location_label,
-          chunk_text: c.chunk_text,
-        }));
+        .map((c) => {
+          let lexRank = 0;
+          if (fullPattern) {
+            if (matchIlike(c.chunk_text, fullPattern)) lexRank += 100;
+            if (matchIlike(c.heading_path, fullPattern)) lexRank += 50;
+          }
+          for (const p of tokenPatterns) {
+            if (matchIlike(c.heading_path, p)) lexRank += 3;
+            if (matchIlike(c.chunk_text, p)) lexRank += 2;
+          }
+          return {
+            doc_id: c.doc_id,
+            chunk_index: c.chunk_index,
+            heading_path: c.heading_path,
+            location_label: c.location_label,
+            chunk_text: c.chunk_text,
+            lex_rank: lexRank,
+          };
+        });
+
+      matched.sort((a, b) => (
+        (b.lex_rank - a.lex_rank)
+        || a.doc_id.localeCompare(b.doc_id)
+        || (a.chunk_index - b.chunk_index)
+      ));
+      return matched.slice(0, limit);
     }
     // Wiki headings query
     if (s.includes('FROM cloud_doc_chunks c JOIN cloud_docs d ON d.id = c.doc_id') && s.includes('heading_path <>')) {
@@ -420,6 +466,7 @@ function createFakeEnv() {
         content_sha256: String(content_sha256),
         storage_key: String(storage_key),
         doc_version: Number(doc_version ?? 1),
+        save_seq: 0,
         ai_index_mode: String(ai_index_mode ?? 'auto'),
         ai_summary: String(ai_summary ?? ''),
         ai_summary_source: String(ai_summary_source ?? 'auto'),
@@ -525,7 +572,7 @@ function createFakeEnv() {
     transaction: vi.fn(async (fn: (tx: Database) => Promise<unknown>) => fn(db as unknown as Database)),
   } as unknown as Database;
 
-  return { db, storage, folders, docs, chunks, shares, blobs, addDoc, deleteDocCascade };
+  return { db, storage, folders, docs, chunks, shares, blobs, pinnedKeys, addDoc, deleteDocCascade };
 }
 
 describe('migration 176 lint', () => {
@@ -997,5 +1044,382 @@ describe('incremental vector indexing, backfill, hybrid search, ACL & wiki index
     expect((await app.request(buildCloudDocFolderWikiIndexPath('fld_missing'), { method: 'POST' }, appEnv)).status).toBe(404);
     const status = await getCloudDocIndexStatus(env.db, { userId: 'u_alice', folderId: 'fld_kb' });
     expect(status.totalDocs).toBe(2); // original doc + generated wiki index doc
+  });
+});
+
+describe('Round 2 P0 counterexample regressions', () => {
+  beforeEach(() => {
+    mockEmbeddingAvailable = true;
+    mockGenerateEmbedding.mockReset();
+    mockGenerateEmbedding.mockImplementation(async (text) => (
+      mockEmbeddingAvailable ? makeNormalizedVector(text) : null
+    ));
+    mockResolveAuth.mockReset();
+    mockListAudience.mockReset();
+  });
+
+  it('P0 #1: requires owner for single/folder reindex while keeping editor allowed for wiki-index, and enforces shared audience fail-closed', async () => {
+    const env = createFakeEnv();
+    env.folders.set('fld_team', {
+      id: 'fld_team',
+      user_id: 'u_alice',
+      parent_id: null,
+      name: '团队知识库',
+      ai_index_mode: 'auto',
+      ai_summary: '',
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    const dAlice = env.addDoc({
+      id: 'cdoc_team_alice',
+      userId: 'u_alice',
+      folderId: 'fld_team',
+      name: '私有方案.md',
+      content: '# 内部方案\n仅所有者可重建索引。',
+    });
+    const dBob = env.addDoc({
+      id: 'cdoc_team_bob',
+      userId: 'u_bob',
+      folderId: 'fld_team',
+      name: '协作草稿.md',
+      content: '# 草稿\n协作者上传。',
+    });
+    env.shares.set('sh_team_editor', {
+      id: 'sh_team_editor',
+      target_kind: 'folder',
+      target_id: 'fld_team',
+      share_mode: 'user',
+      target_user_id: 'u_bob',
+      target_team_id: null,
+      role: 'editor',
+      allow_download: true,
+      created_by: 'u_alice',
+      created_at: 1000,
+      updated_at: 1000,
+      revoked_at: null,
+    });
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.route('/api', createCloudDocSearchRoutes(env.storage));
+    const appEnv = { DB: env.db } as unknown as Env;
+
+    // Non-owner editor gets 403 on single doc reindex & folder reindex.
+    mockResolveAuth.mockResolvedValue({ userId: 'u_bob' });
+    expect((await app.request(buildCloudDocReindexPath(dAlice.doc.id), { method: 'POST' }, appEnv)).status).toBe(403);
+    expect((await app.request(buildCloudDocFolderReindexPath('fld_team'), { method: 'POST' }, appEnv)).status).toBe(403);
+
+    // Non-owner editor is STILL allowed to generate folder wiki-index.
+    const editorWiki = await app.request(buildCloudDocFolderWikiIndexPath('fld_team'), { method: 'POST' }, appEnv);
+    expect(editorWiki.status).toBe(201);
+
+    // Owner folder reindex skips non-owned doc inside the folder (dBob).
+    mockResolveAuth.mockResolvedValue({ userId: 'u_alice' });
+    const ownerFolderReindex = await app.request(buildCloudDocFolderReindexPath('fld_team'), { method: 'POST' }, appEnv);
+    expect(ownerFolderReindex.status).toBe(200);
+    const reindexBody = await ownerFolderReindex.json() as { results: Array<{ docId: string }> };
+    expect(reindexBody.results.some((r) => r.docId === dAlice.doc.id)).toBe(true);
+    expect(reindexBody.results.some((r) => r.docId === dBob.doc.id)).toBe(false);
+
+    // Shared session with missing owner fails closed (403, no writes) on single reindex, folder reindex, and wiki-index.
+    mockResolveAuth.mockResolvedValue({ userId: 'u_alice', serverId: 'srv-1' });
+    mockListAudience.mockResolvedValue({ ownerUserId: null, collaboratorUserIds: ['u_bob'] });
+    const hdrs = { [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_shared_brain' };
+    const docCountBefore = env.docs.size;
+
+    const r1 = await app.request(buildCloudDocReindexPath(dAlice.doc.id), { method: 'POST', headers: hdrs }, appEnv);
+    expect(r1.status).toBe(403);
+    expect(await r1.json()).toEqual({ error: CLOUD_DOC_SEARCH_ERROR_CODES.SHARED_AUDIENCE_UNAVAILABLE });
+
+    const r2 = await app.request(buildCloudDocFolderReindexPath('fld_team'), { method: 'POST', headers: hdrs }, appEnv);
+    expect(r2.status).toBe(403);
+
+    const r3 = await app.request(
+      buildCloudDocFolderWikiIndexPath('fld_team'),
+      { method: 'POST', headers: { ...hdrs, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'ShouldNotExist.md' }) },
+      appEnv,
+    );
+    expect(r3.status).toBe(403);
+    expect(env.docs.size).toBe(docCountBefore);
+
+    // Shared session with valid audience only includes commonly visible docs (Carol lacks access to dAlice).
+    mockListAudience.mockResolvedValue({ ownerUserId: 'u_alice', collaboratorUserIds: ['u_bob', 'u_carol'] });
+    const singleHidden = await app.request(buildCloudDocReindexPath(dAlice.doc.id), { method: 'POST', headers: hdrs }, appEnv);
+    expect(singleHidden.status).toBe(403);
+    const batchHidden = await app.request(buildCloudDocFolderReindexPath('fld_team'), { method: 'POST', headers: hdrs }, appEnv);
+    expect(batchHidden.status).toBe(200);
+    expect(((await batchHidden.json()) as { results: unknown[] }).results).toEqual([]);
+  });
+
+  it('P0 #2: serializes concurrent first-time wiki-index creation, returns 409 on mid-generation edit, and preserves pinned blobs', async () => {
+    const env = createFakeEnv();
+    env.folders.set('fld_conc', {
+      id: 'fld_conc',
+      user_id: 'u_alice',
+      parent_id: null,
+      name: '并发目录',
+      ai_index_mode: 'auto',
+      ai_summary: '',
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    env.addDoc({
+      id: 'cdoc_conc_src',
+      userId: 'u_alice',
+      folderId: 'fld_conc',
+      name: '笔记.md',
+      content: '# 主题\n并发测试。',
+    });
+
+    // Two concurrent first-time wiki-index calls produce exactly ONE doc (one created, one updated).
+    const [resA, resB] = await Promise.all([
+      generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: 'fld_conc' }),
+      generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: 'fld_conc' }),
+    ]);
+    expect(resA.ok && resB.ok).toBe(true);
+    if (!resA.ok || !resB.ok) return;
+    const wikiDocs = Array.from(env.docs.values()).filter((d) => d.name === CLOUD_DOC_DEFAULT_WIKI_NAME);
+    expect(wikiDocs).toHaveLength(1);
+    const actions = [resA.action, resB.action].sort();
+    expect(actions).toEqual([CLOUD_DOC_WIKI_ACTIONS.CREATED, CLOUD_DOC_WIKI_ACTIONS.UPDATED]);
+
+    // Pin previous storage key and simulate collaborative edit bumping save_seq during storage.write.
+    const wikiDoc = wikiDocs[0]!;
+    const pinnedOldKey = wikiDoc.storage_key;
+    env.pinnedKeys.add(`${wikiDoc.id}:${pinnedOldKey}`);
+    const origWrite = env.storage.write.bind(env.storage);
+    let injectedConflict = false;
+    const conflictStorage: CloudDocStorage = {
+      ...env.storage,
+      async write(key, bytes) {
+        const res = await origWrite(key, bytes);
+        if (!injectedConflict) {
+          injectedConflict = true;
+          wikiDoc.save_seq += 1;
+        }
+        return res;
+      },
+    };
+    const conflictRes = await generateFolderWikiIndex(env.db, conflictStorage, { userId: 'u_alice', folderId: 'fld_conc' });
+    expect(conflictRes).toEqual({ ok: false, status: 409, error: CLOUD_DOC_SEARCH_ERROR_CODES.VERSION_CONFLICT });
+    expect(env.blobs.has(pinnedOldKey)).toBe(true);
+
+    // Normal update keeps pinned old storage key untouched!
+    const updatedRes = await generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: 'fld_conc' });
+    expect(updatedRes.ok).toBe(true);
+    expect(env.blobs.has(pinnedOldKey)).toBe(true);
+  });
+
+  it('P0 #3: validates 120-char wiki names without stripping .md and refuses non-Markdown targets with 409', async () => {
+    const base117 = 'a'.repeat(117);
+    expect(normalizeWikiDocName(base117)).toEqual({ ok: true, name: `${base117}.md` });
+    expect(normalizeWikiDocName(`${base117}.md`)).toEqual({ ok: true, name: `${base117}.md` });
+    expect(normalizeWikiDocName('a'.repeat(118))).toEqual({ ok: false, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_NAME_TOO_LONG });
+    expect(normalizeWikiDocName(`${'a'.repeat(118)}.md`)).toEqual({ ok: false, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_NAME_TOO_LONG });
+    const txt120 = `${'a'.repeat(116)}.txt`;
+    expect(normalizeWikiDocName(txt120)).toEqual({ ok: false, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_NAME_TOO_LONG });
+
+    const env = createFakeEnv();
+    env.folders.set('fld_names', {
+      id: 'fld_names',
+      user_id: 'u_alice',
+      parent_id: null,
+      name: '命名目录',
+      ai_index_mode: 'auto',
+      ai_summary: '',
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    const txtDoc = env.addDoc({
+      id: 'cdoc_txt120',
+      userId: 'u_alice',
+      folderId: 'fld_names',
+      name: txt120,
+      ext: '.txt',
+      content: 'DO NOT OVERWRITE',
+    });
+    const nonMdSameName = env.addDoc({
+      id: 'cdoc_weird_ext',
+      userId: 'u_alice',
+      folderId: 'fld_names',
+      name: '报告.md',
+      ext: '.txt',
+      content: 'KEEP ME',
+    });
+
+    const tooLong = await generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: 'fld_names', name: txt120 });
+    expect(tooLong).toEqual({ ok: false, status: 400, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_NAME_TOO_LONG });
+    expect((await env.storage.read(txtDoc.doc.storage_key)).toString('utf8')).toBe('DO NOT OVERWRITE');
+
+    const conflictNonMd = await generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: 'fld_names', name: '报告.md' });
+    expect(conflictNonMd).toEqual({ ok: false, status: 409, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_TARGET_NOT_MARKDOWN });
+    expect((await env.storage.read(nonMdSameName.doc.storage_key)).toString('utf8')).toBe('KEEP ME');
+  });
+
+  it('P0 #4: reports pending/0 chunks while V2 revision awaits indexing and wires all 3 missed disk-write paths', async () => {
+    expect(resolveEffectiveCloudDocVectorState({
+      content_sha256: 'sha_v2',
+      vector_index_sha256: 'sha_v1',
+      vector_index_status: CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED,
+      vector_indexed_chunks: 9,
+    })).toEqual({ status: CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING, indexedChunks: 0 });
+
+    const env = createFakeEnv();
+    env.folders.set('fld_v2', {
+      id: 'fld_v2',
+      user_id: 'u_alice',
+      parent_id: null,
+      name: '版本目录',
+      ai_index_mode: 'auto',
+      ai_summary: '',
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    const d1 = env.addDoc({ id: 'cdoc_v2', userId: 'u_alice', folderId: 'fld_v2', name: '文档.md', content: '# V1\n第一版。' });
+    await indexCloudDocBytes(env.db, { docId: d1.doc.id, ext: '.md', contentSha256: d1.doc.content_sha256, bytes: d1.bytes });
+    // Simulate V2 write updating content_sha256 while vector_index_sha256 is still V1.
+    d1.doc.content_sha256 = sha256(Buffer.from('# V2\n第二版。', 'utf8'));
+
+    const status = await getCloudDocIndexStatus(env.db, { userId: 'u_alice', folderId: 'fld_v2' });
+    expect(status.totalChunks).toBe(0);
+    expect(status.counts.pending).toBe(1);
+    expect(status.counts.indexed).toBe(0);
+
+    const wiki = await generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: 'fld_v2' });
+    expect(wiki.ok).toBe(true);
+    if (wiki.ok) {
+      const md = (await env.storage.read(env.docs.get(wiki.doc.id)!.storage_key)).toString('utf8');
+      expect(md).toContain('| 待索引 | 1 |');
+      expect(md).toContain('| 已建向量索引 | 0 |');
+    }
+
+    // Verify the 3 previously missed disk-write paths invoke scheduleCloudDocVectorIndex.
+    const wopiSrc = await readFile(resolve(import.meta.dirname, '../src/routes/wopi.ts'), 'utf8');
+    const cloudDocsSrc = await readFile(resolve(import.meta.dirname, '../src/routes/cloud-docs.ts'), 'utf8');
+    const digestSrc = await readFile(resolve(import.meta.dirname, '../src/work-reports/digest.ts'), 'utf8');
+    expect(wopiSrc).toContain('scheduleCloudDocVectorIndex(');
+    expect(digestSrc).toContain('scheduleCloudDocVectorIndex(');
+    const extFlushIdx = cloudDocsSrc.indexOf('if (externalFlush)');
+    expect(extFlushIdx).toBeGreaterThan(-1);
+    const extFlushEnd = cloudDocsSrc.indexOf('return lockCloudDocCommit(claims.cloudDocId', extFlushIdx);
+    expect(extFlushEnd).toBeGreaterThan(extFlushIdx);
+    const extFlushSlice = cloudDocsSrc.slice(extFlushIdx, extFlushEnd);
+    expect(extFlushSlice).toContain('scheduleCloudDocVectorIndex(');
+  });
+
+  it('P0 #5: offline backfill avoids lexical_only starvation and online recovery prioritizes Tier 0 over Tier 1', async () => {
+    const env = createFakeEnv();
+    const dA = env.addDoc({ id: 'cdoc_bf_a', userId: 'u_alice', name: 'A.md', content: '# Alpha\n关键词甲。', updatedAt: 100 });
+    const dB = env.addDoc({ id: 'cdoc_bf_b', userId: 'u_alice', name: 'B.md', content: '# Beta\n关键词乙。', updatedAt: 200 });
+    const dBroken = env.addDoc({ id: 'cdoc_bf_fail', userId: 'u_alice', name: 'Fail.md', content: '# Broken', updatedAt: 50 });
+    dBroken.doc.vector_index_sha256 = dBroken.doc.content_sha256;
+    dBroken.doc.vector_index_status = CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED;
+
+    mockEmbeddingAvailable = false;
+    const r1 = await backfillCloudDocVectorIndexes(env.db, env.storage, { limit: 1 });
+    expect(r1).toMatchObject({ processed: 1, lexicalOnly: 1 });
+    expect(dA.doc.vector_index_status).toBe(CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY);
+
+    // Second offline run MUST advance to dB instead of starving on dA (or dBroken).
+    const r2 = await backfillCloudDocVectorIndexes(env.db, env.storage, { limit: 1 });
+    expect(r2).toMatchObject({ processed: 1, lexicalOnly: 1 });
+    expect(dB.doc.vector_index_status).toBe(CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY);
+
+    const bSearch = await searchCloudDocChunks(env.db, { userId: 'u_alice', query: '关键词乙' });
+    expect(bSearch.hits[0]?.docId).toBe(dB.doc.id);
+
+    // When embeddings recover, a newly added pending doc C (Tier 0) runs BEFORE lexical_only A (Tier 1).
+    const dC = env.addDoc({ id: 'cdoc_bf_c', userId: 'u_alice', name: 'C.md', content: '# Gamma\n关键词丙。', updatedAt: 999 });
+    mockEmbeddingAvailable = true;
+    const online1 = await backfillCloudDocVectorIndexes(env.db, env.storage, { limit: 1 });
+    expect(online1).toMatchObject({ processed: 1, indexed: 1 });
+    expect(dC.doc.vector_index_status).toBe(CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED);
+    expect(dA.doc.vector_index_status).toBe(CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY);
+
+    await backfillCloudDocVectorIndexes(env.db, env.storage, { limit: 2 });
+    expect(dA.doc.vector_index_status).toBe(CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED);
+    expect(dB.doc.vector_index_status).toBe(CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED);
+    expect(dBroken.doc.vector_index_status).toBe(CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED);
+  });
+
+  it('P0 #6: SQL ranks exact phrase before LIMIT and excerpt matchedTerms strictly reflect returned window', async () => {
+    const env = createFakeEnv();
+    for (let i = 0; i < 45; i++) {
+      const d = env.addDoc({
+        id: `cdoc_dist_${String(i).padStart(2, '0')}`,
+        userId: 'u_alice',
+        name: `干扰_${i}.md`,
+        content: `常规合同说明与通用条款第 ${i} 号。`,
+      });
+      await indexCloudDocBytes(env.db, { docId: d.doc.id, ext: '.md', contentSha256: d.doc.content_sha256, bytes: d.bytes });
+    }
+    const target = env.addDoc({
+      id: 'cdoc_zz_exact',
+      userId: 'u_alice',
+      name: '精确目标.md',
+      content: `${'无关背景文字。'.repeat(20)}此处规定合同违约金上限为百分之二十。${'尾部备注内容。'.repeat(20)}`,
+    });
+    await indexCloudDocBytes(env.db, { docId: target.doc.id, ext: '.md', contentSha256: target.doc.content_sha256, bytes: target.bytes });
+
+    mockEmbeddingAvailable = false;
+    const res = await searchCloudDocChunks(env.db, {
+      userId: 'u_alice',
+      query: '合同违约金上限',
+      limit: 5,
+    });
+    expect(res.effectiveMode).toBe('lexical_fallback');
+    expect(res.hits[0]?.docId).toBe(target.doc.id);
+    expect(res.hits[0]?.excerpt).toContain('合同违约金上限');
+    for (const term of res.hits[0]!.matchedTerms) {
+      expect(res.hits[0]!.excerpt.toLowerCase()).toContain(term.toLowerCase());
+    }
+
+    // Direct excerpt test: short distracting token far before exact phrase must not anchor or leak into matchedTerms.
+    const longText = `短词先出现${'甲'.repeat(160)}这里才是完整的目标精确短语命中${'乙'.repeat(80)}`;
+    const ex = buildHighlightedExcerpt(longText, ['短词', '目标精确短语'], 50, '目标精确短语');
+    expect(ex.excerpt).toContain('目标精确短语');
+    expect(ex.matchedTerms).toContain('目标精确短语');
+    expect(ex.matchedTerms).not.toContain('短词');
+  });
+
+  it('P0 #7: preserves real sparse XLSX row numbers from XML <row r="..."> through extraction and chunking', async () => {
+    const workbookXml = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+      '<sheets><sheet name="预算" sheetId="1" r:id="rId1"/></sheets>',
+      '</workbook>',
+    ].join('');
+    const relsXml = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>',
+      '</Relationships>',
+    ].join('');
+    const longNote = '预算明细备注'.repeat(130);
+    const sheetXml = [
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+      '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+      '<sheetData>',
+      '<row r="1"><c r="A1" t="inlineStr"><is><t>部门</t></is></c><c r="B1" t="inlineStr"><is><t>金额</t></is></c></row>',
+      `<row r="100"><c r="A100" t="inlineStr"><is><t>研发部-${longNote}</t></is></c><c r="B100"><v>880000</v></c></row>`,
+      '<row r="200"><c r="A200" t="inlineStr"><is><t>市场部</t></is></c><c r="B200"><v>420000</v></c></row>',
+      '</sheetData>',
+      '</worksheet>',
+    ].join('');
+    const xlsxBytes = await buildZipArchive([
+      { name: 'xl/workbook.xml', content: workbookXml },
+      { name: 'xl/_rels/workbook.xml.rels', content: relsXml },
+      { name: 'xl/worksheets/sheet1.xml', content: sheetXml },
+    ]);
+
+    const extracted = await extractCloudDocContent('.xlsx', xlsxBytes, 50_000);
+    expect(extracted.sheets?.[0]?.rowNumbers).toEqual([1, 100, 200]);
+    const chunked = chunkCloudDocContent('.xlsx', extracted);
+    expect(chunked.chunks.length).toBeGreaterThanOrEqual(3);
+    expect(chunked.chunks[0]!.locationLabel).toBe('Sheet:预算 R1');
+    // Repeated header on subsequent chunks must NOT reset row labels back to R1 or R2.
+    expect(chunked.chunks[1]!.locationLabel).toBe('Sheet:预算 R100');
+    expect(chunked.chunks[1]!.text).toContain('部门\t金额');
+    expect(chunked.chunks[chunked.chunks.length - 1]!.locationLabel).toBe('Sheet:预算 R200');
+    expect(chunked.chunks[chunked.chunks.length - 1]!.text).toContain('部门\t金额');
   });
 });

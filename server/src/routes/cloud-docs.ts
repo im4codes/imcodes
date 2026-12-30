@@ -3674,6 +3674,13 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         docId: committed.id, docVersion: claims.docVersion, saveSeq: externalFlush.saveSeq + 1,
         contentSha256: written.sha256, originEditorSessionKey: claims.documentKey,
       }).catch(() => {});
+      scheduleCloudDocVectorIndex({
+        db: c.env.DB,
+        docId: committed.id,
+        ext: committed.ext,
+        contentSha256: written.sha256,
+        bytes,
+      });
       return c.json({ error: 0 });
     }
 

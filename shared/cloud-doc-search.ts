@@ -70,6 +70,32 @@ export const CLOUD_DOC_SEARCH_VISIBILITY = {
 export type CloudDocSearchVisibility =
   (typeof CLOUD_DOC_SEARCH_VISIBILITY)[keyof typeof CLOUD_DOC_SEARCH_VISIBILITY];
 
+export const CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED = 'fail_closed' as const;
+
+export const CLOUD_DOC_WIKI_ACTIONS = {
+  CREATED: 'created',
+  UPDATED: 'updated',
+} as const;
+
+export type CloudDocWikiAction =
+  (typeof CLOUD_DOC_WIKI_ACTIONS)[keyof typeof CLOUD_DOC_WIKI_ACTIONS];
+
+export const CLOUD_DOC_SEARCH_ERROR_CODES = {
+  QUERY_REQUIRED: 'query_required',
+  INVALID_MODE: 'invalid_mode',
+  INVALID_JSON: 'invalid_json',
+  INVALID_PAYLOAD: 'invalid_payload',
+  FORBIDDEN: 'forbidden',
+  CLOUD_DOC_NOT_FOUND: 'cloud_doc_not_found',
+  FOLDER_NOT_FOUND: 'folder_not_found',
+  SHARED_AUDIENCE_UNAVAILABLE: 'shared_audience_unavailable',
+  WIKI_NAME_TOO_LONG: 'wiki_name_too_long',
+  WIKI_TARGET_NOT_MARKDOWN: 'wiki_target_not_markdown',
+  VERSION_CONFLICT: 'version_conflict',
+  WIKI_INDEX_COMMIT_FAILED: 'wiki_index_commit_failed',
+  WIKI_INDEX_CREATE_FAILED: 'wiki_index_create_failed',
+} as const;
+
 export const CLOUD_DOC_SEARCH_HIT_SOURCES = {
   CHUNK: 'chunk',
   METADATA: 'metadata',
@@ -96,6 +122,7 @@ export const CLOUD_DOC_BACKFILL_MAX_LIMIT = 100;
 export const CLOUD_DOC_VECTOR_INDEX_CONCURRENCY = 2;
 
 export const CLOUD_DOC_DEFAULT_WIKI_NAME = '_Wiki索引.md';
+export const CLOUD_DOC_WIKI_MAX_NAME_CHARS = 120;
 export const CLOUD_DOC_MAX_WIKI_OUTLINE_HEADINGS = 6;
 
 export function buildCloudDocReindexPath(docId: string): string {
@@ -188,7 +215,7 @@ export interface CloudDocWikiIndexRequest {
 
 export interface CloudDocWikiIndexResponse {
   ok: true;
-  action: 'created' | 'updated';
+  action: CloudDocWikiAction;
   doc: CloudDocItem;
   citation: string;
   folderId: string | null;

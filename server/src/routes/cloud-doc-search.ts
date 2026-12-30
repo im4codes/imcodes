@@ -8,20 +8,25 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
+  CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
   CLOUD_DOC_BACKFILL_DEFAULT_LIMIT,
   CLOUD_DOC_BACKFILL_MAX_LIMIT,
+  CLOUD_DOC_EFFECTIVE_SEARCH_MODES,
   CLOUD_DOC_INDEX_STATUS_SUBPATH,
   CLOUD_DOC_REINDEX_SUBPATH,
   CLOUD_DOC_ROOT_FOLDER_KEY,
   CLOUD_DOC_SEARCH_DEFAULT_LIMIT,
   CLOUD_DOC_SEARCH_DEFAULT_MAX_CHUNKS_PER_DOC,
+  CLOUD_DOC_SEARCH_ERROR_CODES,
   CLOUD_DOC_SEARCH_MAX_CHUNKS_PER_DOC,
   CLOUD_DOC_SEARCH_MAX_LIMIT,
   CLOUD_DOC_SEARCH_MAX_QUERY_CHARS,
+  CLOUD_DOC_SEARCH_MODES,
   CLOUD_DOC_SEARCH_MODE_VALUES,
   CLOUD_DOC_SEARCH_SUBPATH,
   CLOUD_DOC_SEARCH_VISIBILITY,
   CLOUD_DOC_VECTOR_INDEX_STATUSES,
+  CLOUD_DOC_WIKI_ACTIONS,
   CLOUD_DOC_WIKI_INDEX_SUBPATH,
   type CloudDocReindexResponse,
   type CloudDocReindexResult,
@@ -61,7 +66,7 @@ const reindexBodySchema = z.object({
 }).strict();
 
 const wikiIndexBodySchema = z.object({
-  name: z.string().trim().min(1).max(120).optional(),
+  name: z.string().trim().min(1).max(512).optional(),
 }).strict();
 
 function parseOptionalInt(raw: string | undefined, min: number, max: number, fallback: number): number {
@@ -124,14 +129,14 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
 
     const rawQuery = (c.req.query('q') ?? c.req.query('query') ?? '').trim();
     if (!rawQuery) {
-      return c.json({ error: 'query_required' }, 400);
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.QUERY_REQUIRED }, 400);
     }
     const modeParam = c.req.query('mode')?.trim();
     const mode = modeParam && (CLOUD_DOC_SEARCH_MODE_VALUES as readonly string[]).includes(modeParam)
       ? modeParam as (typeof CLOUD_DOC_SEARCH_MODE_VALUES)[number]
       : undefined;
     if (modeParam && !mode) {
-      return c.json({ error: 'invalid_mode' }, 400);
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_MODE }, 400);
     }
 
     const folderId = c.req.query('folderId')?.trim() || undefined;
@@ -147,11 +152,11 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
     if (!audRes.ok) {
       return c.json({
         query: rawQuery.slice(0, CLOUD_DOC_SEARCH_MAX_QUERY_CHARS),
-        requestedMode: mode ?? 'hybrid',
-        effectiveMode: 'lexical_fallback',
+        requestedMode: mode ?? CLOUD_DOC_SEARCH_MODES.HYBRID,
+        effectiveMode: CLOUD_DOC_EFFECTIVE_SEARCH_MODES.LEXICAL_FALLBACK,
         embeddingAvailable: false,
         visibility: CLOUD_DOC_SEARCH_VISIBILITY.SHARED_COMMON,
-        audienceDigest: 'fail_closed',
+        audienceDigest: CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
         totalAccessibleDocs: 0,
         hits: [],
       });
@@ -178,22 +183,22 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
     try {
       body = await c.req.json();
     } catch {
-      return c.json({ error: 'invalid_json' }, 400);
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_JSON }, 400);
     }
     const parsed = searchBodySchema.safeParse(body);
     if (!parsed.success) {
-      return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_PAYLOAD, details: parsed.error.flatten() }, 400);
     }
 
     const audRes = await resolveSharedAudience(c.env, auth, c.req.raw.headers);
     if (!audRes.ok) {
       return c.json({
         query: parsed.data.query,
-        requestedMode: parsed.data.mode ?? 'hybrid',
-        effectiveMode: 'lexical_fallback',
+        requestedMode: parsed.data.mode ?? CLOUD_DOC_SEARCH_MODES.HYBRID,
+        effectiveMode: CLOUD_DOC_EFFECTIVE_SEARCH_MODES.LEXICAL_FALLBACK,
         embeddingAvailable: false,
         visibility: CLOUD_DOC_SEARCH_VISIBILITY.SHARED_COMMON,
-        audienceDigest: 'fail_closed',
+        audienceDigest: CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
         totalAccessibleDocs: 0,
         hits: [],
       });
@@ -222,10 +227,17 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
       return c.json({
         totalDocs: 0,
         totalChunks: 0,
-        counts: { pending: 0, indexed: 0, lexical_only: 0, unsupported: 0, empty: 0, failed: 0 },
+        counts: {
+          [CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING]: 0,
+          [CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED]: 0,
+          [CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY]: 0,
+          [CLOUD_DOC_VECTOR_INDEX_STATUSES.UNSUPPORTED]: 0,
+          [CLOUD_DOC_VECTOR_INDEX_STATUSES.EMPTY]: 0,
+          [CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED]: 0,
+        },
         embeddingAvailable: false,
         visibility: CLOUD_DOC_SEARCH_VISIBILITY.SHARED_COMMON,
-        audienceDigest: 'fail_closed',
+        audienceDigest: CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
         folderId: folderId && folderId !== CLOUD_DOC_ROOT_FOLDER_KEY ? folderId : null,
       });
     }
@@ -247,12 +259,30 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
     const access = await resolveCloudDocAccess(c.env.DB, docId, auth.userId);
     if (!access.allowed) {
       return c.json(
-        { error: access.reason === 'not_found' ? 'cloud_doc_not_found' : 'forbidden' },
+        {
+          error: access.reason === 'not_found'
+            ? CLOUD_DOC_SEARCH_ERROR_CODES.CLOUD_DOC_NOT_FOUND
+            : CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN,
+        },
         access.reason === 'not_found' ? 404 : 403,
       );
     }
-    if (!access.isOwner && access.role !== 'editor') {
-      return c.json({ error: 'forbidden' }, 403);
+    if (!access.isOwner) {
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN }, 403);
+    }
+
+    const audRes = await resolveSharedAudience(c.env, auth, c.req.raw.headers);
+    if (!audRes.ok) {
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.SHARED_AUDIENCE_UNAVAILABLE }, 403);
+    }
+    if (audRes.audience) {
+      const accessible = await resolveAccessibleCloudDocsForSearch(c.env.DB, {
+        userId: auth.userId,
+        sharedAudience: audRes.audience,
+      });
+      if (!accessible.docs.some((d) => d.id === docId)) {
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN }, 403);
+      }
     }
 
     let force = false;
@@ -262,11 +292,11 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
       try {
         body = JSON.parse(rawText);
       } catch {
-        return c.json({ error: 'invalid_json' }, 400);
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_JSON }, 400);
       }
       const parsed = reindexBodySchema.safeParse(body);
       if (!parsed.success) {
-        return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_PAYLOAD, details: parsed.error.flatten() }, 400);
       }
       force = parsed.data.force ?? false;
     }
@@ -286,13 +316,22 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
       const access = await resolveCloudDocFolderAccess(c.env.DB, folderParam, auth.userId);
       if (!access.allowed) {
         return c.json(
-          { error: access.reason === 'not_found' ? 'folder_not_found' : 'forbidden' },
+          {
+            error: access.reason === 'not_found'
+              ? CLOUD_DOC_SEARCH_ERROR_CODES.FOLDER_NOT_FOUND
+              : CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN,
+          },
           access.reason === 'not_found' ? 404 : 403,
         );
       }
-      if (!access.isOwner && access.role !== 'editor') {
-        return c.json({ error: 'forbidden' }, 403);
+      if (!access.isOwner) {
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN }, 403);
       }
+    }
+
+    const audRes = await resolveSharedAudience(c.env, auth, c.req.raw.headers);
+    if (!audRes.ok) {
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.SHARED_AUDIENCE_UNAVAILABLE }, 403);
     }
 
     let force = false;
@@ -303,11 +342,11 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
       try {
         body = JSON.parse(rawText);
       } catch {
-        return c.json({ error: 'invalid_json' }, 400);
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_JSON }, 400);
       }
       const parsed = reindexBodySchema.safeParse(body);
       if (!parsed.success) {
-        return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_PAYLOAD, details: parsed.error.flatten() }, 400);
       }
       force = parsed.data.force ?? false;
       limit = parsed.data.limit ?? CLOUD_DOC_BACKFILL_DEFAULT_LIMIT;
@@ -316,13 +355,14 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
     const accessible = await resolveAccessibleCloudDocsForSearch(c.env.DB, {
       userId: auth.userId,
       folderId: isRoot ? CLOUD_DOC_ROOT_FOLDER_KEY : folderParam,
+      sharedAudience: audRes.audience,
     });
-    const candidates = (isRoot ? accessible.docs.filter((d) => !d.shared) : accessible.docs).slice(0, limit);
+    const candidates = (isRoot && !audRes.audience ? accessible.docs.filter((d) => !d.shared) : accessible.docs).slice(0, limit);
 
     const results: CloudDocReindexResult[] = [];
     for (const doc of candidates) {
       const docAccess = await resolveCloudDocAccess(c.env.DB, doc.id, auth.userId);
-      if (!docAccess.allowed || (!docAccess.isOwner && docAccess.role !== 'editor')) {
+      if (!docAccess.allowed || !docAccess.isOwner) {
         continue;
       }
       results.push(await indexCloudDocById(c.env.DB, storage, doc.id, { force }));
@@ -338,6 +378,11 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
     const folderParam = c.req.param('id').trim();
     const isRoot = folderParam === CLOUD_DOC_ROOT_FOLDER_KEY;
 
+    const audRes = await resolveSharedAudience(c.env, auth, c.req.raw.headers);
+    if (!audRes.ok) {
+      return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.SHARED_AUDIENCE_UNAVAILABLE }, 403);
+    }
+
     let name: string | undefined;
     const rawText = await c.req.text();
     if (rawText.trim()) {
@@ -345,11 +390,11 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
       try {
         body = JSON.parse(rawText);
       } catch {
-        return c.json({ error: 'invalid_json' }, 400);
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_JSON }, 400);
       }
       const parsed = wikiIndexBodySchema.safeParse(body);
       if (!parsed.success) {
-        return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
+        return c.json({ error: CLOUD_DOC_SEARCH_ERROR_CODES.INVALID_PAYLOAD, details: parsed.error.flatten() }, 400);
       }
       name = parsed.data.name;
     }
@@ -358,11 +403,12 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
       userId: auth.userId,
       folderId: isRoot ? null : folderParam,
       name,
+      sharedAudience: audRes.audience,
     });
     if (!outcome.ok) {
       return c.json({ error: outcome.error }, outcome.status);
     }
-    return c.json(outcome, outcome.action === 'created' ? 201 : 200);
+    return c.json(outcome, outcome.action === CLOUD_DOC_WIKI_ACTIONS.CREATED ? 201 : 200);
   });
 
   return routes;

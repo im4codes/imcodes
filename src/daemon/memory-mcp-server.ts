@@ -1256,6 +1256,7 @@ export function mergeDefaultToolDeps(
     }),
     cloudDocsDeps: toolDeps.cloudDocsDeps ?? createDaemonCloudDocsToolDeps({
       ...(bridgeDeps.env || bridgeDeps.hookCredential ? { env: initialBridgeEnv } : {}),
+      ...(caller.sessionName ? { sessionName: caller.sessionName } : {}),
       loadSharedMachineAuthority,
       ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
     }),

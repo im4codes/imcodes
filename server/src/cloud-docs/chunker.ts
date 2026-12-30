@@ -295,7 +295,7 @@ function chunkMarkdown(
 }
 
 function chunkXlsx(
-  sheets: Array<{ name: string; rows: string[][] }>,
+  sheets: Array<{ name: string; rows: string[][]; rowNumbers?: number[] }>,
   targetChars: number,
   maxChunks: number,
 ): ChunkCloudDocResult {
@@ -313,20 +313,28 @@ function chunkXlsx(
     const rows = sheet.rows ?? [];
     if (rows.length === 0) continue;
 
+    const getRowNum = (idx: number): number => {
+      const explicit = sheet.rowNumbers?.[idx];
+      return typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0
+        ? explicit
+        : idx + 1;
+    };
+
     const headerCells = rows[0] ?? [];
     const headerLine = headerCells.map((c) => String(c ?? '')).join('\t').trim();
 
-    let rowStartIdx = 0;
+    let firstDataRowNum: number | null = null;
+    let lastDataRowNum: number | null = null;
     let buf: string[] = [];
     let bufChars = 0;
     let chunkStart = globalOffset;
 
-    const flushRows = (endRowExclusive: number) => {
-      if (buf.length === 0) return;
+    const flushRows = () => {
+      if (buf.length === 0 || firstDataRowNum === null || lastDataRowNum === null) return;
       const body = buf.join('\n');
-      const startRow1 = rowStartIdx + 1;
-      const endRow1 = Math.max(startRow1, endRowExclusive);
-      const locationLabel = `Sheet:${sheetName} R${startRow1}-${endRow1}`;
+      const locationLabel = firstDataRowNum === lastDataRowNum
+        ? `Sheet:${sheetName} R${firstDataRowNum}`
+        : `Sheet:${sheetName} R${firstDataRowNum}-${lastDataRowNum}`;
       const ok = pushChunkWithCap(out, maxChunks, {
         headingPath,
         locationLabel,
@@ -339,40 +347,43 @@ function chunkXlsx(
       chunkStart = globalOffset;
       buf = [];
       bufChars = 0;
+      firstDataRowNum = null;
+      lastDataRowNum = null;
     };
 
     for (let r = 0; r < rows.length; r++) {
       const cells = rows[r] ?? [];
       const rowText = cells.map((c) => String(c ?? '')).join('\t').trim();
       if (!rowText) continue;
+      const actualRowNum = getRowNum(r);
 
       if (buf.length === 0) {
-        rowStartIdx = r;
         if (r > 0 && headerLine) {
           buf.push(headerLine);
           bufChars = headerLine.length + 1;
         }
       }
 
-      if (buf.length > 0 && bufChars + rowText.length + 1 > targetChars) {
-        flushRows(r);
+      if (buf.length > 0 && firstDataRowNum !== null && bufChars + rowText.length + 1 > targetChars) {
+        flushRows();
         if (out.length >= maxChunks) {
           truncated = true;
           break;
         }
-        rowStartIdx = r;
         if (r > 0 && headerLine) {
           buf.push(headerLine);
           bufChars = headerLine.length + 1;
         }
       }
 
+      if (firstDataRowNum === null) firstDataRowNum = actualRowNum;
+      lastDataRowNum = actualRowNum;
       buf.push(rowText);
       bufChars += rowText.length + 1;
     }
 
     if (out.length < maxChunks) {
-      flushRows(rows.length);
+      flushRows();
     }
   }
 

@@ -27,6 +27,7 @@ import {
   withWorkReportReadSnapshot,
 } from '../db/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
+import { scheduleCloudDocVectorIndex } from '../cloud-docs/vector-index.js';
 import { buildCloudDocStorageKey, type CloudDocStorage } from '../storage/cloud-doc-storage.js';
 import { resolveReadableProjectLabel } from './session-origin.js';
 
@@ -358,6 +359,13 @@ export async function exportWorkReportsToCloudDoc(
       storageKey,
       aiSummary: summaryText,
       aiSummarySource: 'auto',
+    });
+    scheduleCloudDocVectorIndex({
+      db,
+      docId,
+      ext: '.md',
+      contentSha256: writeResult.sha256,
+      bytes,
     });
     return {
       status: 'ok',

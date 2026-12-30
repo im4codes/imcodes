@@ -4,7 +4,14 @@ import {
   CLOUD_DOC_INDEX_STATUS_API_PATH,
   CLOUD_DOC_SEARCH_API_PATH,
 } from '../../shared/cloud-doc-search.js';
-import { formatCloudDocCitation } from '../../shared/cloud-docs.js';
+import {
+  CLOUD_DOCS_HISTORY_ISOLATED_HEADER,
+  CLOUD_DOCS_SESSION_NAME_HEADER,
+  formatCloudDocCitation,
+} from '../../shared/cloud-docs.js';
+import { IMCODES_SESSION_ENV } from '../../shared/imcodes-send.js';
+import { IMCODES_DAEMON_SESSION_NAME_ENV } from '../../shared/memory-mcp-env.js';
+import { createDaemonCloudDocsToolDeps, resolveCloudDocsCredentials } from '../../src/daemon/cloud-docs-mcp-deps.js';
 import { getCloudDocsGuideText } from '../../src/cli/cloud-docs-guide.js';
 import { runCloudDocsCli } from '../../src/cli/cloud-docs.js';
 
@@ -168,6 +175,89 @@ describe('cloud-docs search, index-status, reindex, and wiki-index CLI', () => {
     if (qs.ok) {
       expect(qs.text).toContain('imcodes cloud-docs search');
       expect(qs.text).toContain('imcodes cloud-docs wiki-index');
+    }
+  });
+
+  it('propagates session scope and explicit actorHistoryIsolated headers without defaulting to isolated', async () => {
+    const seenHeaders: Array<Record<string, string>> = [];
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      const flat: Record<string, string> = {};
+      h.forEach((v, k) => {
+        flat[k] = v;
+      });
+      seenHeaders.push(flat);
+      return makeJsonResponse({
+        totalDocs: 0,
+        totalChunks: 0,
+        counts: { pending: 0, indexed: 0, lexical_only: 0, unsupported: 0, empty: 0, failed: 0 },
+        embeddingAvailable: false,
+        visibility: 'actor_private',
+        folderId: null,
+      });
+    });
+
+    // 1. Daemon MCP deps propagate explicit sessionName & omit unconfirmed history-isolated header.
+    const deps = createDaemonCloudDocsToolDeps({
+      sessionName: 'deck_shared_brain',
+      loadSharedMachineAuthority: async () => null,
+      loadCredential: async () => ({ serverUrl: 'https://im.example.test', serverId: 'srv_1', token: 'tok_1' }),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      env: {},
+    });
+    const r1 = await deps.runCli(['index-status', '--json']);
+    expect(r1.exitCode, r1.stderr).toBe(0);
+    expect(seenHeaders[0]?.[CLOUD_DOCS_SESSION_NAME_HEADER]).toBe('deck_shared_brain');
+    expect(seenHeaders[0]?.[CLOUD_DOCS_HISTORY_ISOLATED_HEADER]).toBeUndefined();
+
+    // 2. Explicit actorHistoryIsolated=true sends "1"; false sends "0".
+    const isolatedDeps = createDaemonCloudDocsToolDeps({
+      sessionName: 'deck_iso_brain',
+      actorHistoryIsolated: true,
+      loadSharedMachineAuthority: async () => null,
+      loadCredential: async () => ({ serverUrl: 'https://im.example.test', serverId: 'srv_1', token: 'tok_1' }),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      env: {},
+    });
+    await isolatedDeps.runCli(['index-status', '--json']);
+    expect(seenHeaders[1]?.[CLOUD_DOCS_SESSION_NAME_HEADER]).toBe('deck_iso_brain');
+    expect(seenHeaders[1]?.[CLOUD_DOCS_HISTORY_ISOLATED_HEADER]).toBe('1');
+
+    const sharedDeps = createDaemonCloudDocsToolDeps({
+      sessionName: 'deck_shared_w1',
+      actorHistoryIsolated: false,
+      loadSharedMachineAuthority: async () => null,
+      loadCredential: async () => ({ serverUrl: 'https://im.example.test', serverId: 'srv_1', token: 'tok_1' }),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      env: {},
+    });
+    await sharedDeps.runCli(['index-status', '--json']);
+    expect(seenHeaders[2]?.[CLOUD_DOCS_HISTORY_ISOLATED_HEADER]).toBe('0');
+
+    // 3. Env fallbacks resolve IMCODES_SESSION then IMCODES_DAEMON_SESSION_NAME.
+    const fromEnv = await resolveCloudDocsCredentials({
+      serverUrl: 'https://im.example.test',
+      serverId: 'srv_1',
+      token: 'tok_1',
+      env: { [IMCODES_SESSION_ENV]: 'deck_env_sess' },
+      loadSharedMachineAuthority: async () => null,
+    });
+    expect(fromEnv.status).toBe('ok');
+    if (fromEnv.status === 'ok') {
+      expect(fromEnv.credentials.sessionName).toBe('deck_env_sess');
+      expect(fromEnv.credentials.actorHistoryIsolated).toBeUndefined();
+    }
+
+    const fromDaemonEnv = await resolveCloudDocsCredentials({
+      serverUrl: 'https://im.example.test',
+      serverId: 'srv_1',
+      token: 'tok_1',
+      env: { [IMCODES_DAEMON_SESSION_NAME_ENV]: 'deck_daemon_sess' },
+      loadSharedMachineAuthority: async () => null,
+    });
+    expect(fromDaemonEnv.status).toBe('ok');
+    if (fromDaemonEnv.status === 'ok') {
+      expect(fromDaemonEnv.credentials.sessionName).toBe('deck_daemon_sess');
     }
   });
 });

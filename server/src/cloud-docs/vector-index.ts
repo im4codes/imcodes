@@ -16,8 +16,10 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
   CLOUD_DOC_BACKFILL_DEFAULT_LIMIT,
   CLOUD_DOC_BACKFILL_MAX_LIMIT,
+  CLOUD_DOC_EFFECTIVE_SEARCH_MODES,
   CLOUD_DOC_MAX_CHUNKS_PER_DOC,
   CLOUD_DOC_MAX_INDEX_CHARS,
   CLOUD_DOC_ROOT_FOLDER_KEY,
@@ -31,7 +33,6 @@ import {
   CLOUD_DOC_SEARCH_MAX_QUERY_CHARS,
   CLOUD_DOC_SEARCH_MODES,
   CLOUD_DOC_SEARCH_VISIBILITY,
-  CLOUD_DOC_EFFECTIVE_SEARCH_MODES,
   CLOUD_DOC_VECTOR_INDEX_CONCURRENCY,
   CLOUD_DOC_VECTOR_INDEX_STATUSES,
   type CloudDocEffectiveSearchMode,
@@ -39,6 +40,7 @@ import {
   type CloudDocReindexOutcomeStatus,
   type CloudDocReindexResult,
   type CloudDocSearchHit,
+  type CloudDocSearchHitSource,
   type CloudDocSearchMode,
   type CloudDocSearchResponse,
   type CloudDocSearchVisibility,
@@ -99,6 +101,26 @@ function isValidVectorIndexStatus(raw: unknown): raw is CloudDocVectorIndexStatu
   );
 }
 
+/**
+ * Derive the effective vector index status for a document's current content revision.
+ * When `vector_index_sha256` does not match `content_sha256`, the stored V1 status/chunks
+ * are stale and must be reported as `pending` with `0` chunks until re-indexing completes.
+ */
+export function resolveEffectiveCloudDocVectorState(row: {
+  content_sha256?: string | null;
+  vector_index_sha256?: string | null;
+  vector_index_status?: string | null;
+  vector_indexed_chunks?: number | string | null;
+}): { status: CloudDocVectorIndexStatus; indexedChunks: number } {
+  if (!row.vector_index_sha256 || row.vector_index_sha256 !== row.content_sha256) {
+    return { status: CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING, indexedChunks: 0 };
+  }
+  const status = isValidVectorIndexStatus(row.vector_index_status)
+    ? row.vector_index_status
+    : CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING;
+  return { status, indexedChunks: Number(row.vector_indexed_chunks ?? 0) };
+}
+
 // ── Query tokenization & highlighted excerpts ────────────────────────────────
 
 const LATIN_TOKEN_RE = /[a-z0-9][a-z0-9_./-]*/gi;
@@ -151,50 +173,60 @@ export function buildHighlightedExcerpt(
   text: string,
   tokens: readonly string[],
   maxChars = CLOUD_DOC_SEARCH_MAX_EXCERPT_CHARS,
+  fullQuery?: string,
 ): { excerpt: string; matchedTerms: string[] } {
   const collapsed = text.replace(/\s+/g, ' ').trim();
   if (!collapsed) return { excerpt: '', matchedTerms: [] };
 
   const lower = collapsed.toLowerCase();
-  const matchedTerms: string[] = [];
-  let earliestIdx = -1;
+  const fullLower = fullQuery?.trim().toLowerCase() ?? '';
+  let anchorIdx = fullLower.length >= 2 ? lower.indexOf(fullLower) : -1;
 
-  for (const token of tokens) {
-    const idx = lower.indexOf(token.toLowerCase());
-    if (idx !== -1) {
-      matchedTerms.push(token);
-      if (earliestIdx === -1 || idx < earliestIdx) {
-        earliestIdx = idx;
+  if (anchorIdx === -1) {
+    let bestLen = -1;
+    for (const token of tokens) {
+      const tLower = token.toLowerCase();
+      if (!tLower) continue;
+      const idx = lower.indexOf(tLower);
+      if (idx === -1) continue;
+      if (tLower.length > bestLen || (tLower.length === bestLen && idx < anchorIdx)) {
+        bestLen = tLower.length;
+        anchorIdx = idx;
       }
     }
   }
 
+  let excerpt: string;
   if (collapsed.length <= maxChars) {
-    return { excerpt: collapsed, matchedTerms };
-  }
-
-  let start = 0;
-  if (earliestIdx > 0) {
-    const lead = Math.floor(maxChars * 0.3);
-    start = Math.max(0, earliestIdx - lead);
-    if (start + maxChars > collapsed.length) {
-      start = Math.max(0, collapsed.length - maxChars);
+    excerpt = collapsed;
+  } else {
+    let start = 0;
+    if (anchorIdx > 0) {
+      const lead = Math.floor(maxChars * 0.3);
+      start = Math.max(0, anchorIdx - lead);
+      if (start + maxChars > collapsed.length) {
+        start = Math.max(0, collapsed.length - maxChars);
+      }
     }
-  }
-  start = safeUtf16Start(collapsed, start);
-  let end = safeUtf16End(collapsed, Math.min(collapsed.length, start + maxChars));
-  if (end <= start) {
-    end = safeUtf16End(collapsed, Math.min(collapsed.length, start + Math.max(2, maxChars)));
+    start = safeUtf16Start(collapsed, start);
+    let end = safeUtf16End(collapsed, Math.min(collapsed.length, start + maxChars));
+    if (end <= start) {
+      end = safeUtf16End(collapsed, Math.min(collapsed.length, start + Math.max(2, maxChars)));
+    }
+
+    const prefix = start > 0 ? '...' : '';
+    const suffix = end < collapsed.length ? '...' : '';
+    const innerBudget = Math.max(1, maxChars - prefix.length - suffix.length);
+    const adjustedEnd = safeUtf16End(collapsed, Math.min(end, start + innerBudget));
+    excerpt = `${prefix}${collapsed.slice(start, adjustedEnd).trim()}${suffix}`;
   }
 
-  const prefix = start > 0 ? '...' : '';
-  const suffix = end < collapsed.length ? '...' : '';
-  const innerBudget = Math.max(1, maxChars - prefix.length - suffix.length);
-  const adjustedEnd = safeUtf16End(collapsed, Math.min(end, start + innerBudget));
-  return {
-    excerpt: `${prefix}${collapsed.slice(start, adjustedEnd).trim()}${suffix}`,
-    matchedTerms,
-  };
+  const excerptLower = excerpt.toLowerCase();
+  const matchedTerms = tokens.filter((token) => {
+    const tLower = token.toLowerCase();
+    return tLower.length > 0 && excerptLower.includes(tLower);
+  });
+  return { excerpt, matchedTerms };
 }
 
 // ── Incremental vector indexer ───────────────────────────────────────────────
@@ -668,19 +700,35 @@ export async function backfillCloudDocVectorIndexes(
   options?: { limit?: number },
 ): Promise<{ processed: number; indexed: number; lexicalOnly: number; skipped: number; failed: number }> {
   const limit = Math.max(1, Math.min(options?.limit ?? CLOUD_DOC_BACKFILL_DEFAULT_LIMIT, CLOUD_DOC_BACKFILL_MAX_LIMIT));
+  const embeddingAvailable = isEmbeddingPoolAvailable();
   const candidates = await db.query<{
     id: string;
     content_sha256: string;
     vector_index_sha256: string | null;
     vector_index_status: string | null;
   }>(
-    `SELECT id, content_sha256, vector_index_sha256, vector_index_status
-       FROM cloud_docs
-      WHERE vector_index_sha256 IS DISTINCT FROM content_sha256
-         OR vector_index_status IN ('pending', 'lexical_only')
-      ORDER BY updated_at ASC, id ASC
-      LIMIT $1`,
-    [limit],
+    embeddingAvailable
+      ? `SELECT id, content_sha256, vector_index_sha256, vector_index_status
+           FROM cloud_docs
+          WHERE vector_index_sha256 IS DISTINCT FROM content_sha256
+             OR vector_index_status IN ($2, $3)
+          ORDER BY CASE
+                     WHEN vector_index_sha256 IS DISTINCT FROM content_sha256
+                       OR vector_index_status = $2 THEN 0
+                     ELSE 1
+                   END ASC,
+                   updated_at ASC,
+                   id ASC
+          LIMIT $1`
+      : `SELECT id, content_sha256, vector_index_sha256, vector_index_status
+           FROM cloud_docs
+          WHERE vector_index_sha256 IS DISTINCT FROM content_sha256
+             OR vector_index_status = $2
+          ORDER BY updated_at ASC, id ASC
+          LIMIT $1`,
+    embeddingAvailable
+      ? [limit, CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING, CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY]
+      : [limit, CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING],
   );
 
   let processed = 0;
@@ -811,21 +859,19 @@ async function fetchDocIndexMetadataMap(
   if (docIds.length === 0) return map;
   const rows = await db.query<{
     id: string;
+    content_sha256: string | null;
+    vector_index_sha256: string | null;
     vector_index_status: string | null;
     vector_indexed_chunks: number | string | null;
   }>(
-    `SELECT id, vector_index_status, vector_indexed_chunks
+    `SELECT id, content_sha256, vector_index_sha256, vector_index_status, vector_indexed_chunks
        FROM cloud_docs
       WHERE id = ANY($1::text[])`,
     [docIds],
   );
   for (const row of rows) {
-    map.set(row.id, {
-      status: isValidVectorIndexStatus(row.vector_index_status)
-        ? row.vector_index_status
-        : CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING,
-      chunks: Number(row.vector_indexed_chunks ?? 0),
-    });
+    const eff = resolveEffectiveCloudDocVectorState(row);
+    map.set(row.id, { status: eff.status, chunks: eff.indexedChunks });
   }
   return map;
 }
@@ -912,7 +958,7 @@ export async function resolveAccessibleCloudDocsForSearch(
       return {
         docs: [],
         visibility: CLOUD_DOC_SEARCH_VISIBILITY.SHARED_COMMON,
-        audienceDigest: 'fail_closed',
+        audienceDigest: CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
       };
     }
     const audience = [...new Set(
@@ -928,7 +974,7 @@ export async function resolveAccessibleCloudDocsForSearch(
       return {
         docs: [],
         visibility: CLOUD_DOC_SEARCH_VISIBILITY.SHARED_COMMON,
-        audienceDigest: 'fail_closed',
+        audienceDigest: CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
       };
     }
 
@@ -1103,7 +1149,7 @@ export async function searchCloudDocChunks(
     headingPath: string;
     locationLabel: string;
     text: string;
-    source: 'chunk' | 'metadata';
+    source: CloudDocSearchHitSource;
     vectorScore: number | null;
     lexicalScore: number | null;
     rrfScore: number;
@@ -1117,7 +1163,7 @@ export async function searchCloudDocChunks(
     headingPath: string;
     locationLabel: string;
     text: string;
-    source: 'chunk' | 'metadata';
+    source: CloudDocSearchHitSource;
     vectorScore?: number | null;
     lexicalScore?: number | null;
     rrfDelta: number;
@@ -1184,25 +1230,39 @@ export async function searchCloudDocChunks(
     }
   }
 
-  // Lexical recall (CJK-friendly token ILIKE + metadata fallback for unindexed/unsupported docs).
+  // Lexical recall (SQL-ranked CJK-friendly token ILIKE + metadata fallback for unindexed/unsupported docs).
   if (runLexical && tokens.length > 0) {
     const whereParts: string[] = [];
+    const scoreParts: string[] = [];
     const paramsArr: unknown[] = [docIds];
+
+    if (queryLower.length >= 2) {
+      const fullIdx = paramsArr.length + 1;
+      paramsArr.push(`%${escapeLikePattern(queryLower)}%`);
+      whereParts.push(`(c.chunk_text ILIKE $${fullIdx} ESCAPE '\\' OR c.heading_path ILIKE $${fullIdx} ESCAPE '\\')`);
+      scoreParts.push(`CASE WHEN c.chunk_text ILIKE $${fullIdx} ESCAPE '\\' THEN 100 ELSE 0 END`);
+      scoreParts.push(`CASE WHEN c.heading_path ILIKE $${fullIdx} ESCAPE '\\' THEN 50 ELSE 0 END`);
+    }
+
     for (const token of tokens) {
       const pIdx = paramsArr.length + 1;
       paramsArr.push(`%${escapeLikePattern(token)}%`);
       whereParts.push(`(c.chunk_text ILIKE $${pIdx} ESCAPE '\\' OR c.heading_path ILIKE $${pIdx} ESCAPE '\\')`);
+      scoreParts.push(`CASE WHEN c.heading_path ILIKE $${pIdx} ESCAPE '\\' THEN 3 ELSE 0 END`);
+      scoreParts.push(`CASE WHEN c.chunk_text ILIKE $${pIdx} ESCAPE '\\' THEN 2 ELSE 0 END`);
     }
     const limitParamIdx = paramsArr.length + 1;
     paramsArr.push(candidateLimit);
 
     const lexRows = await db.query<ChunkCandidateRow>(
-      `SELECT c.doc_id, c.chunk_index, c.heading_path, c.location_label, c.chunk_text
+      `SELECT c.doc_id, c.chunk_index, c.heading_path, c.location_label, c.chunk_text,
+              (${scoreParts.join(' + ')}) AS lex_rank
          FROM cloud_doc_chunks c
          JOIN cloud_docs d ON d.id = c.doc_id
         WHERE c.doc_id = ANY($1::text[])
           AND c.content_sha256 = d.content_sha256
           AND (${whereParts.join(' OR ')})
+        ORDER BY lex_rank DESC, c.doc_id ASC, c.chunk_index ASC
         LIMIT $${limitParamIdx}`,
       paramsArr,
     );
@@ -1214,7 +1274,7 @@ export async function searchCloudDocChunks(
       headingPath: string;
       locationLabel: string;
       text: string;
-      source: 'chunk' | 'metadata';
+      source: CloudDocSearchHitSource;
       lexicalScore: number;
     }> = [];
 
@@ -1281,6 +1341,7 @@ export async function searchCloudDocChunks(
       item.text,
       tokens,
       CLOUD_DOC_SEARCH_MAX_EXCERPT_CHARS,
+      queryLower,
     );
 
     hits.push({

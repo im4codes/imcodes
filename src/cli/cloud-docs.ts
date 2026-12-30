@@ -64,6 +64,8 @@ export type CloudDocsCliResult = CloudDocsCliExecutionResult;
 
 export interface RunCloudDocsCliOptions {
   env?: Record<string, string | undefined>;
+  sessionName?: string;
+  actorHistoryIsolated?: boolean;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
@@ -478,6 +480,8 @@ export async function runCloudDocsCli(
       serverId: flags.serverId,
       token: flags.token,
       home: flags.home,
+      sessionName: options.sessionName,
+      actorHistoryIsolated: options.actorHistoryIsolated,
       env,
       loadCredential: options.loadCredential,
       loadSharedMachineAuthority: options.loadSharedMachineAuthority,
