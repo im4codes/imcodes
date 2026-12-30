@@ -119,7 +119,8 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('historical_events_debug_facts_decision_rationale_in_save_observation_search_memory_on_demand');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('active_rules_always_injected_in_session_identity');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('proactively_explain_on_repeated_prefs_or_cross_machine_collab');
-    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('append_true');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('no_append');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).not.toContain('append_true');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('save_observation');
 
     const contract = JSON.parse(buildBrainSupervisedWorkDelegationContract()) as {
@@ -768,18 +769,17 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(refreshedTargets.filter((c) => c.target === EXEC && c.prompt.includes('<pair>\nRun tests against isolated 127.0.0.1 stack only.\n</pair>'))).toHaveLength(1);
     expect(refreshedTargets.filter((c) => c.target === EXEC2 && c.prompt.includes('<pair>\nRun tests against isolated 127.0.0.1 stack only.\n</pair>'))).toHaveLength(1);
 
-    // 2. Subsequent participant append + idempotent pair_create replay must NOT overwrite appended content
+    // 2. Subsequent participant overwrite + idempotent pair_create replay must NOT overwrite updated content
     const execHandlers = createMemoryMcpToolHandlers({ ...makeCaller('srv-a', '/srv-a/repo'), sessionName: EXEC }, {
       sendDeps: { listSessions: () => baseSessions },
       applyEffectiveIdentity: applyIdentitySpy,
     });
-    const appended = await execHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+    const updated = await execHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'pair',
       taskId: 'tsk_pair_id_ok',
-      content: 'Executor handoff: DB port 55432',
-      append: true,
+      content: 'Run tests against isolated 127.0.0.1 stack only.\n\nExecutor handoff: DB port 55432',
     });
-    expect(appended.status).toBe('ok');
+    expect(updated.status).toBe('ok');
 
     const replay = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
       taskId: 'tsk_pair_id_ok',

@@ -1121,7 +1121,10 @@ describe('pair contract consistency regressions', () => {
     expect(TASK_PAIR_SCOPE_DECISION_RULE).not.toContain('<imcodes-agent-identity>');
     expect(buildTaskPairMarkerContract()).not.toContain('<imcodes-agent-identity>');
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toContain('pair_create.pairIdentity');
-    expect(TASK_PAIR_SCOPE_DECISION_RULE).toContain('session_identity_set(identityScope="pair", append=true)');
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).toContain('session_identity_set(identityScope="pair")');
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).toContain('with no append');
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/deduplicate, drop superseded\/conflicting old rules/);
+    expect(TASK_PAIR_SCOPE_DECISION_RULE).not.toMatch(/append\s*[:=]\s*true/i);
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/pair_reassign \/ session_close/);
     expect(TASK_PAIR_SCOPE_DECISION_RULE).toMatch(/never override platform security policies, tool\/authorization gates, or execution-pool rules/);
     for (const rule of [TASK_PAIR_AUDITOR_AUTHORITY_RULE, TASK_PAIR_SCOPE_DECISION_RULE]) {
@@ -1214,7 +1217,11 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).toContain('sevenDayUsedPercent');
     expect(contract).toContain('collab_send');
     expect(contract).toContain('send_im_message');
-    expect(contract).toContain('append: true');
+    expect(contract).toContain('`append` is FORBIDDEN');
+    expect(contract).not.toMatch(/append\s*[:=]\s*true/i);
+    expect(contract).toMatch(/do NOT call `session_identity_get` redundantly/);
+    expect(contract).toMatch(/deduplicate semantically overlapping items, drop\/replace outdated or conflicting old rules/);
+    expect(contract).toMatch(/IMCODES_COLLAB_TOPOLOGY_START/);
     expect(contract).toContain('save_observation');
     expect(contract).toContain('search_memory');
     expect(contract).toContain('identityScope="pair"');
@@ -1224,7 +1231,7 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).not.toMatch(/Prefer `project` or `user` scope/);
     expect(contract).toMatch(/BOTH the main Brain AND EVERY child executor\/auditor sub-session/);
     expect(contract).toMatch(/THIS single window ONLY — NOT inherited by child sub-sessions/);
-    expect(contract).toMatch(/smart-scope identity saving \(`user`\/`project`\/`session`\/`pair` via `append: true`/);
+    expect(contract).toMatch(/smart-scope identity saving \(`user`\/`project`\/`session`\/`pair` via direct deduplicated, conflict-pruned compact overwrite with no append/);
     expect(contract).toMatch(/brief one-line post-save notice/);
     expect(contract).toMatch(/authorizes ONLY that machine by default/);
     expect(contract).toMatch(/request user confirmation once first/);

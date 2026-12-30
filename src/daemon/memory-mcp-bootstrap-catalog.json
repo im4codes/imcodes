@@ -2757,7 +2757,7 @@
     },
     {
       "name": "session_identity_set",
-      "description": "Set identity (user/project: Brain; pair: executor/auditor/Brain). One of content/filePath (only content syncs).",
+      "description": "Overwrite identity (user/project: Brain; pair: executor/auditor/Brain). No append: dedup, drop conflicts & compact from active identity. One of content/filePath.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2791,10 +2791,6 @@
           },
           "all": {
             "description": "session: true->children; omit/false->window only.",
-            "type": "boolean"
-          },
-          "append": {
-            "description": "Append vs overwrite.",
             "type": "boolean"
           },
           "localOverride": {

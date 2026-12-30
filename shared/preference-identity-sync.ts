@@ -5,7 +5,8 @@
  *
  * NOTE: `save_preference` is strictly PROJECT-scoped (`SESSION_IDENTITY_SCOPES.PROJECT`).
  * Global cross-project preferences/rules belong in user identity via
- * `session_identity_set(identityScope="user", append=true)`.
+ * `session_identity_set(identityScope="user", content=...)` using direct deduplicated,
+ * conflict-pruned compact overwrite (no append).
  */
 import { SESSION_IDENTITY_PROJECT_MAX_CHARS } from './session-identity.js';
 import type { PreferenceProviderContextRecord } from './preference-ingest.js';

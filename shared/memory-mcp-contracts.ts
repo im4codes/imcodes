@@ -844,7 +844,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
-    description: 'Set identity (user/project: Brain; pair: executor/auditor/Brain). One of content/filePath (only content syncs).',
+    description: 'Overwrite identity (user/project: Brain; pair: executor/auditor/Brain). No append: dedup, drop conflicts & compact from active identity. One of content/filePath.',
     inputSchema: objectSchema({
       identityScope: { type: 'string', enum: [...SESSION_IDENTITY_SCOPE_LIST], description: SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION },
       target: stringSchema('Exact session name or taskId; omit for current.'),
@@ -853,7 +853,6 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       filePath: stringSchema('Identity file path (project-relative for user/project; absolute allowed for session/pair). Uploads content.'),
       expectedRevision: numberSchema('Deprecated compat field; ignored.', { minimum: 0 }),
       all: { type: 'boolean', description: SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION },
-      append: { type: 'boolean', description: 'Append content (newline-separated) instead of overwriting.' },
       localOverride: { type: 'boolean', description: 'Project scope only: store on this machine without syncing.' },
     }, ['identityScope']),
     outputSchema: statusSchema,

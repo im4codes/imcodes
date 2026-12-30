@@ -8,7 +8,8 @@
  *   `save_preference`, `@pref:`, and Web `PREF_*` CRUD read/write the current
  *   project's `IMCODES_PROJECT_PREFERENCES_START/END` block directly.
  * - Strictly PROJECT-scoped: never writes to `SESSION_IDENTITY_SCOPES.USER`.
- *   Global cross-project rules belong in `session_identity_set(identityScope="user", append=true)`.
+ *   Global cross-project rules belong in `session_identity_set(identityScope="user", content=...)`
+ *   via direct deduplicated, conflict-pruned compact overwrite (no append).
  * - Confirmed shared hosts downgrade canonical repo writes to `localOverride`
  *   (`local:<serverId>:<projectKey>`) so they never overwrite the owner's
  *   synced project identity.
@@ -519,7 +520,7 @@ export async function appendPreferenceToProjectIdentity(input: {
       reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
       message: localOverride
         ? 'shared host bound serverId unavailable; refusing to write fallback local override key'
-        : 'project scope is required to save a project preference; for global cross-project rules use session_identity_set(identityScope="user", append=true)',
+        : 'project scope is required to save a project preference; for global cross-project rules use session_identity_set(identityScope="user", content=...) with deduplicated, conflict-pruned compact overwrite (no append)',
     };
   }
 

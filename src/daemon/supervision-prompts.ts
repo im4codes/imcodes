@@ -323,7 +323,7 @@ export const BRAIN_PAIRS_SUPERVISED_WORK = {
   notices: 'resolve_with_pair_mcp_tools_pair_reassign_pair_close_done_force_cancel',
   userFacingNames: TASK_PAIR_USER_FACING_TITLE_TOKEN,
   multiMachineQuotaBalance: 'auto_scan_7d_quota_first_require_user_authorization_for_cross_machine_or_cross_account_scope_if_unrecorded_in_project_identity_then_auto_balance_via_collab_send_or_send_im_message',
-  identityGuidance: 'historical_events_debug_facts_decision_rationale_in_save_observation_search_memory_on_demand_vs_active_rules_always_injected_in_session_identity_auto_save_append_true_post_notice_proactively_explain_on_repeated_prefs_or_cross_machine_collab',
+  identityGuidance: 'historical_events_debug_facts_decision_rationale_in_save_observation_search_memory_on_demand_vs_active_rules_always_injected_in_session_identity_auto_save_dedup_drop_conflicts_compact_overwrite_no_append_from_active_identity_post_notice_proactively_explain_on_repeated_prefs_or_cross_machine_collab',
   heartbeat: 'daemon_pair_heartbeat',
 } as const;
 
@@ -531,11 +531,11 @@ function buildBrainSupervisedWorkDelegationContractObject() {
       contentQuality: 'concise_high_signal_shared_knowledge_and_rules',
       forbid: ['verbose_debug_logs', 'transient_execution_history'],
       tool: 'session_identity_set',
-      appendSupport: true,
-      appendOrMarkedUpdateOnly: 'use_append_true_or_bounded_markers_never_clobber_user_rules',
-      complementaryMemoryLoop: 'keep_historical_events_debug_facts_and_decision_rationale_in_save_observation_search_memory_on_demand_keep_active_rules_always_injected_in_session_identity_promote_stable_rules_via_append_true',
+      appendSupport: false,
+      updatePolicy: 'no_append_dedup_drop_conflicts_compact_overwrite_from_active_identity_preserve_unrelated_rules_and_marked_blocks_skip_redundant_get_when_visible',
+      complementaryMemoryLoop: 'keep_historical_events_debug_facts_and_decision_rationale_in_save_observation_search_memory_on_demand_keep_active_rules_always_injected_in_session_identity_promote_stable_rules_via_dedup_conflict_pruned_overwrite',
       autoCollabTopologySync: 'pair_create_idempotent_marked_block_preserves_user_rules',
-      pairSharedWhiteboard: 'session_identity_set_identityScope_pair_append_true_syncs_shared_constraints_env_handoffs_to_executor_auditor_and_reassigned_replacements',
+      pairSharedWhiteboard: 'session_identity_set_identityScope_pair_dedup_conflict_pruned_overwrite_syncs_shared_constraints_env_handoffs_to_executor_auditor_and_reassigned_replacements',
       multiMachineQuotaPolicy: 'single_machine_authorized_by_default_confirm_cross_machine_or_account_scope_once_and_record_in_project_identity_then_auto_balance_7d_quota_via_collab_send_or_send_im_message',
       userGuidance: 'auto_save_rules_with_brief_post_notice_only_never_ask_where_to_save_and_proactively_explain_4_scope_identities_when_user_repeats_preferences_or_uses_cross_machine_collab',
       externalScriptRulePlacement: 'put_static_handling_rules_format_and_sop_once_in_session_project_or_user_identity_single_window_session_without_all_true_send_only_dynamic_payload_per_message_never_repeat_static_rules',
@@ -544,7 +544,7 @@ function buildBrainSupervisedWorkDelegationContractObject() {
       purpose: 'persist_task_parameters_across_model_switches_or_resets',
       targetScope: 'session',
       tool: 'session_identity_set',
-      appendSupport: true,
+      appendSupport: false,
     },
     observationLifecycle: {
       storage: 'save_observation_automatically_activates_for_startup_load',

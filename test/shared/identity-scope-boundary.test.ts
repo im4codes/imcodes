@@ -52,6 +52,10 @@ describe('project vs session identity inheritance boundary', () => {
     expect(brainPrompt).toMatch(/NEVER write Brain-only lead\/owner\/coordinator\/approver roles into `project`/i);
     expect(brainPrompt).toMatch(/applies ONLY to that single window and is NOT inherited by child sub-sessions/i);
     expect(brainPrompt).toMatch(/never `all: true`/i);
+    expect(brainPrompt).toMatch(/\*\*No append\*\*/i);
+    expect(brainPrompt).toMatch(/deduplicate, drop superseded\/conflicting old rules/i);
+    expect(brainPrompt).toMatch(/skip redundant `session_identity_get`/i);
+    expect(brainPrompt).not.toMatch(/append\s*[:=]\s*true/i);
   });
 
   it('propagates the shared scope/all descriptions to both contracts and the static_full wire catalog', () => {
@@ -59,6 +63,9 @@ describe('project vs session identity inheritance boundary', () => {
     const contractProps = contract.inputSchema.properties as Record<string, { description?: string }>;
     expect(contractProps.identityScope?.description).toBe(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION);
     expect(contractProps.all?.description).toBe(SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION);
+    expect(contractProps.append).toBeUndefined();
+    expect(contract.description).toMatch(/no append/i);
+    expect(contract.description).toMatch(/dedup/i);
     expect(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION).toContain('Brain+ALL sub-sessions+peers');
     expect(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION).toContain('this window only');
     expect(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION).toContain('not inherited');
@@ -69,6 +76,7 @@ describe('project vs session identity inheritance boundary', () => {
     ) as { inputSchema?: { properties?: Record<string, { description?: string }> } } | undefined;
     expect(wireTool?.inputSchema?.properties?.identityScope?.description).toBe(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION);
     expect(wireTool?.inputSchema?.properties?.all?.description).toBe(SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION);
+    expect(wireTool?.inputSchema?.properties?.append).toBeUndefined();
   });
 
   it('keeps identityHelp_project and identityHelp_session localized with inheritance warnings across all 7 locales', () => {

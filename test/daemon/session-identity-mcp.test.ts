@@ -667,15 +667,118 @@ describe('pair identity in MCP tools', () => {
     });
   });
 
-  it('supports append: true to concatenate onto existing pair identity', async () => {
-    let storedContent = 'initial pair facts';
-    const setIdentityProfile = vi.fn(async (input: { content: string }) => {
-      storedContent = input.content;
-      return { status: 'ok' as const, profile: identity('pair', 'task-pair-1', input.content) };
+  it('rejects append: true and non-false append across all 4 scopes with actionable guidance', async () => {
+    const setIdentityProfile = vi.fn(async (input: { scope: string; scopeKey: string; content: string }) => ({
+      status: 'ok' as const,
+      profile: identity(input.scope as 'user' | 'project' | 'pair' | 'session', input.scopeKey, input.content),
+    }));
+    const brainHandlers = createMemoryMcpToolHandlers(caller, {
+      sendDeps: { listSessions: () => [session()] },
+      setIdentityProfile,
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
     });
+    const execHandlers = createMemoryMcpToolHandlers(pairCaller(EXEC), {
+      sendDeps: { listSessions: () => pairSessions },
+      setIdentityProfile,
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+    });
+
+    for (const [label, handler, args] of [
+      ['user', brainHandlers, { identityScope: 'user', content: 'rule', append: true }],
+      ['project', brainHandlers, { identityScope: 'project', content: 'rule', append: true }],
+      ['session', brainHandlers, { identityScope: 'session', content: 'rule', append: true }],
+      ['pair', execHandlers, { identityScope: 'pair', content: 'rule', append: true }],
+      ['non-boolean truthy', brainHandlers, { identityScope: 'session', content: 'rule', append: 'true' }],
+      ['null append', brainHandlers, { identityScope: 'session', content: 'rule', append: null }],
+    ] as const) {
+      const res = await handler[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET](args);
+      expect(res, label).toMatchObject({
+        status: 'error',
+        reason: 'validation_failed',
+      });
+      expect(String((res as { message?: string }).message), label).toMatch(/append is disabled/i);
+      expect(String((res as { message?: string }).message), label).toMatch(/deduplicate/i);
+      expect(String((res as { message?: string }).message), label).toMatch(/overwrite/i);
+    }
+    expect(setIdentityProfile).not.toHaveBeenCalled();
+
+    // Direct handler call with explicit append: false behaves like normal overwrite.
+    const falseAppendRes = await brainHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      content: 'clean compact rule',
+      append: false,
+    });
+    expect(falseAppendRes).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain' });
+    expect(setIdentityProfile).toHaveBeenCalledTimes(1);
+    expect(setIdentityProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: 'session',
+        scopeKey: 'srv-1:deck_proj_brain',
+        content: 'clean compact rule',
+      }),
+      {},
+    );
+  });
+
+  it('excludes append from the published MCP schema and rejects append: true/false at the strict Zod firewall', async () => {
+    const [{ Client }, { InMemoryTransport }, { createMemoryMcpServer }] = await Promise.all([
+      import('@modelcontextprotocol/sdk/client/index.js'),
+      import('@modelcontextprotocol/sdk/inMemory.js'),
+      import('../../src/daemon/memory-mcp-server.js'),
+    ]);
+    const setIdentityProfile = vi.fn(async (input: { scope: string; scopeKey: string; content: string }) => ({
+      status: 'ok' as const,
+      profile: identity(input.scope as 'user' | 'project' | 'pair' | 'session', input.scopeKey, input.content),
+    }));
+    const server = createMemoryMcpServer(
+      caller,
+      {
+        sendDeps: { listSessions: () => [session()] },
+        setIdentityProfile,
+        applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+      },
+      {},
+      {},
+      { toolCatalogMode: 'static_full' },
+    );
+    const client = new Client({ name: 'identity-no-append-firewall', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+    try {
+      const listed = await client.listTools();
+      const tool = listed.tools.find((t) => t.name === MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET);
+      expect(tool).toBeDefined();
+      expect((tool?.inputSchema?.properties as Record<string, unknown> | undefined)?.append).toBeUndefined();
+
+      for (const append of [true, false]) {
+        const res = await client.callTool({
+          name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
+          arguments: { identityScope: 'session', content: 'rule', append },
+        });
+        expect(res.isError, `append=${String(append)}`).toBe(true);
+      }
+      expect(setIdentityProfile).not.toHaveBeenCalled();
+
+      const ok = await client.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
+        arguments: { identityScope: 'session', content: 'clean overwrite rule' },
+      });
+      expect(ok.isError).not.toBe(true);
+      expect(setIdentityProfile).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('overwrites pair identity cleanly without reading or concatenating prior content', async () => {
+    const setIdentityProfile = vi.fn(async (input: { content: string }) => ({
+      status: 'ok' as const,
+      profile: identity('pair', 'task-pair-1', input.content),
+    }));
     const getIdentityProfile = vi.fn(async () => ({
       status: 'ok' as const,
-      profile: identity('pair', 'task-pair-1', storedContent),
+      profile: identity('pair', 'task-pair-1', 'old conflicting rule'),
     }));
 
     const execHandlers = createMemoryMcpToolHandlers(pairCaller(EXEC), {
@@ -687,34 +790,34 @@ describe('pair identity in MCP tools', () => {
 
     const res = await execHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'pair',
-      content: 'appended facts',
-      append: true,
+      content: 'deduplicated pair facts',
     });
 
     expect(res).toMatchObject({ status: 'ok', saved: true, taskId: 'task-pair-1' });
+    expect(getIdentityProfile).not.toHaveBeenCalled();
     expect(setIdentityProfile).toHaveBeenCalledWith(
       expect.objectContaining({
         scope: 'pair',
         scopeKey: 'task-pair-1',
-        content: 'initial pair facts\n\nappended facts',
+        content: 'deduplicated pair facts',
       }),
       {},
     );
   });
 
-  it('supports append: true on session identity to avoid read-modify-write race', async () => {
-    const existingSessionIdentity = 'deployment role: worker\nport: 8080';
-    const setIdentityProfile = vi.fn(async (input: { content: string }) => ({
+  it('overwrites session identity cleanly including all: true fanout without appending', async () => {
+    const subSession = session({ name: 'deck_proj_w1', role: 'w1', parentSession: 'deck_proj_brain', userCreated: true });
+    const setIdentityProfile = vi.fn(async (input: { scopeKey: string; content: string }) => ({
       status: 'ok' as const,
-      profile: identity('session', 'srv-1:deck_proj_brain', input.content),
+      profile: identity('session', input.scopeKey, input.content),
     }));
     const getIdentityProfile = vi.fn(async () => ({
       status: 'ok' as const,
-      profile: identity('session', 'srv-1:deck_proj_brain', existingSessionIdentity),
+      profile: identity('session', 'srv-1:deck_proj_brain', 'stale rule'),
     }));
 
     const brainHandlers = createMemoryMcpToolHandlers(caller, {
-      sendDeps: { listSessions: () => [session()] },
+      sendDeps: { listSessions: () => [session(), subSession] },
       setIdentityProfile,
       getIdentityProfile,
       applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
@@ -722,17 +825,18 @@ describe('pair identity in MCP tools', () => {
 
     const res = await brainHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'session',
-      content: 'status: deployed successfully',
-      append: true,
+      content: 'compact shared session rule',
+      all: true,
     });
 
-    expect(res).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain' });
+    expect(res).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain', all: true });
+    expect(getIdentityProfile).not.toHaveBeenCalled();
     expect(setIdentityProfile).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scope: 'session',
-        scopeKey: 'srv-1:deck_proj_brain',
-        content: 'deployment role: worker\nport: 8080\n\nstatus: deployed successfully',
-      }),
+      expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_brain', content: 'compact shared session rule' }),
+      {},
+    );
+    expect(setIdentityProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_w1', content: 'compact shared session rule' }),
       {},
     );
   });
