@@ -1245,6 +1245,7 @@ describe('Work Reports Center', () => {
     const batchBodies: Array<Record<string, unknown>> = [];
     const digestBodies: Array<Record<string, unknown>> = [];
     const exportUrls: string[] = [];
+    const cloudDocBodies: Array<Record<string, unknown>> = [];
     let omitByServer = false;
     let dropSrv2FromCounts = false;
 
@@ -1258,6 +1259,10 @@ describe('Work Reports Center', () => {
       if (url.includes('/digest') && method === 'POST') {
         digestBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
         return jsonResponse({ report: r2, sourceCount: 1 });
+      }
+      if (url.includes('/export-cloud-doc') && method === 'POST') {
+        cloudDocBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({ docId: 'cdoc_srv2', name: 'out.md', mimeType: 'text/markdown', sizeBytes: 12, reportCount: 1 }, 201);
       }
       if (url.includes('/export')) {
         exportUrls.push(url);
@@ -1315,29 +1320,55 @@ describe('Work Reports Center', () => {
     });
     expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('4');
 
+    // While todayDoneOnly stays ON with all 4 filters active:
+    // 1. batch-read splits into two requests (success + partial), both keeping serverId/projectName/category/fromTs.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    fireEvent.click(await screen.findByTestId('work-reports-batch-read'));
+    await waitFor(() => {
+      expect(batchBodies).toHaveLength(2);
+    });
+    expect(batchBodies.map((b) => (b.filter as Record<string, unknown>).outcome).sort()).toEqual(['partial', 'success']);
+    for (const b of batchBodies) {
+      expect(b.filter).toMatchObject({
+        serverId: 'srv-2',
+        projectName: 'Alpha',
+        category: WORK_REPORT_CATEGORIES.TASK_RESULT,
+        fromTs: expect.any(Number),
+      });
+    }
+
+    // 2. Markdown export keeps full filter alongside resolved ids.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    fireEvent.click(await screen.findByTestId('work-reports-export-md'));
+    await waitFor(() => {
+      expect(exportUrls).toHaveLength(1);
+    });
+    expect(exportUrls[0]).toContain('ids=');
+    expect(exportUrls[0]).toContain('serverId=srv-2');
+    expect(exportUrls[0]).toContain('projectName=Alpha');
+    expect(exportUrls[0]).toContain('category=task_result');
+    expect(exportUrls[0]).toContain('fromTs=');
+
+    // 3. Cloud Doc export keeps full filter alongside resolved reportIds.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    fireEvent.click(await screen.findByTestId('work-reports-export-cloud-doc'));
+    await waitFor(() => {
+      expect(cloudDocBodies).toHaveLength(1);
+    });
+    expect(Array.isArray(cloudDocBodies[0]!.reportIds) && (cloudDocBodies[0]!.reportIds as unknown[]).length > 0).toBe(true);
+    expect(cloudDocBodies[0]!.filter).toMatchObject({
+      serverId: 'srv-2',
+      projectName: 'Alpha',
+      category: WORK_REPORT_CATEGORIES.TASK_RESULT,
+      fromTs: expect.any(Number),
+    });
+
     // If srv-2 disappears from subsequent counts.byServer, keep a fallback <option>.
     dropSrv2FromCounts = true;
     fireEvent.click(screen.getByTestId('work-reports-kpi-todayDone')); // back to normal list mode
     await waitFor(() => {
       expect(serverSelect.value).toBe('srv-2');
       expect([...serverSelect.options].some((o) => o.value === 'srv-2' && o.textContent === 'srv-2')).toBe(true);
-    });
-
-    // Batch mark-read carries serverId + projectName + category.
-    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
-    fireEvent.click(await screen.findByTestId('work-reports-batch-read'));
-    await waitFor(() => {
-      expect(batchBodies).toHaveLength(1);
-      expect(batchBodies[0]).toMatchObject({
-        filter: { serverId: 'srv-2', projectName: 'Alpha', category: WORK_REPORT_CATEGORIES.TASK_RESULT },
-      });
-    });
-
-    // Export Markdown carries serverId.
-    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
-    fireEvent.click(await screen.findByTestId('work-reports-export-md'));
-    await waitFor(() => {
-      expect(exportUrls.some((u) => u.includes('serverId=srv-2'))).toBe(true);
     });
 
     // Generate Digest carries serverId + projectName.

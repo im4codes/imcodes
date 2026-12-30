@@ -3,11 +3,13 @@ import {
   WORK_REPORTS_SUBPATH,
   WORK_REPORT_ERRORS,
   WORK_REPORT_EXPORT_FORMATS,
+  WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX,
   WORK_REPORT_LIMITS,
   WORK_REPORT_SOURCE_KINDS,
   clampTzOffsetMinutes,
   formatWorkReportsMarkdown,
   hasUnsafeJsonbCodeUnit,
+  isValidWorkReportServerFilterKey,
   isWorkReportCategory,
   isWorkReportDigestPeriod,
   isWorkReportOutcome,
@@ -17,6 +19,7 @@ import {
   normalizeDeliverableIds,
   normalizeWorkReportStructuredBody,
   normalizeWorkReportTags,
+  parseHistoricalServerFilterKey,
   sanitizeWorkReportExportFilename,
   type BatchMarkWorkReportsReadInput,
   type ExportWorkReportsCloudDocInput,
@@ -82,6 +85,17 @@ function readId(raw: string | undefined): string | null {
   return id && id.length <= WORK_REPORT_LIMITS.MAX_ID_CHARS ? id : null;
 }
 
+const MAX_SERVER_FILTER_KEY_CHARS =
+  WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX.length + WORK_REPORT_LIMITS.MAX_SERVER_NAME_CHARS;
+
+function isParticipantServerFilterForbidden(
+  authority: Extract<DaemonCallerAuthority, { ok: true }>,
+  serverId: string | undefined,
+): boolean {
+  if (!serverId || authority.kind !== 'participant_daemon') return false;
+  return serverId !== authority.sourceServerId;
+}
+
 async function authorizeReferencedServers(
   db: Env['DB'],
   authority: Extract<DaemonCallerAuthority, { ok: true }>,
@@ -131,8 +145,10 @@ function parseFilterFromObject(
 ): { ok: true; filter: Omit<WorkReportListFilter, 'page' | 'pageSize' | 'starredFirst'> } | { ok: false; detail: string } {
   const qRes = readOptionalBoundedString(raw.q, WORK_REPORT_LIMITS.MAX_QUERY_CHARS);
   if (!qRes.ok) return { ok: false, detail: 'invalid q' };
-  const serverIdRes = readOptionalBoundedString(raw.serverId, WORK_REPORT_LIMITS.MAX_ID_CHARS);
-  if (!serverIdRes.ok) return { ok: false, detail: 'invalid serverId' };
+  const serverIdRes = readOptionalBoundedString(raw.serverId, MAX_SERVER_FILTER_KEY_CHARS);
+  if (!serverIdRes.ok || (serverIdRes.value && !isValidWorkReportServerFilterKey(serverIdRes.value))) {
+    return { ok: false, detail: 'invalid serverId' };
+  }
   const projectNameRes = readOptionalBoundedString(raw.projectName, WORK_REPORT_LIMITS.MAX_PROJECT_NAME_CHARS);
   if (!projectNameRes.ok) return { ok: false, detail: 'invalid projectName' };
   const groupIdRes = readOptionalBoundedString(raw.groupId, WORK_REPORT_LIMITS.MAX_GROUP_ID_CHARS);
@@ -238,7 +254,7 @@ function parseListQueryParams(
   const sourceKind = rawSourceKind && isWorkReportSourceKind(rawSourceKind) ? rawSourceKind : undefined;
 
   const serverId = query('serverId')?.trim() || undefined;
-  if (serverId && serverId.length > WORK_REPORT_LIMITS.MAX_ID_CHARS) return { ok: false, detail: 'invalid serverId' };
+  if (serverId && !isValidWorkReportServerFilterKey(serverId)) return { ok: false, detail: 'invalid serverId' };
   const projectName = query('projectName')?.trim() || undefined;
   if (projectName && projectName.length > WORK_REPORT_LIMITS.MAX_PROJECT_NAME_CHARS) {
     return { ok: false, detail: 'invalid projectName' };
@@ -336,7 +352,7 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
     });
     if (!authority.ok) return daemonScopeFailure(c, authority);
 
-    if (parsed.filter.serverId && !await authorizeReferencedServers(c.env.DB, authority, [parsed.filter.serverId])) {
+    if (isParticipantServerFilterForbidden(authority, parsed.filter.serverId)) {
       return c.json({ error: WORK_REPORT_ERRORS.FORBIDDEN }, 403);
     }
 
@@ -371,7 +387,7 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
     });
     if (!authority.ok) return daemonScopeFailure(c, authority);
 
-    if (parsed.filter.serverId && !await authorizeReferencedServers(c.env.DB, authority, [parsed.filter.serverId])) {
+    if (isParticipantServerFilterForbidden(authority, parsed.filter.serverId)) {
       return c.json({ error: WORK_REPORT_ERRORS.FORBIDDEN }, 403);
     }
 
@@ -634,7 +650,7 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
       filter = parsed.filter;
     }
 
-    if (filter?.serverId && !await authorizeReferencedServers(c.env.DB, authority, [filter.serverId])) {
+    if (isParticipantServerFilterForbidden(authority, filter?.serverId)) {
       return c.json({ error: WORK_REPORT_ERRORS.FORBIDDEN }, 403);
     }
 
@@ -656,8 +672,10 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD }, 400);
     }
-    const serverIdRes = readOptionalBoundedString(body.serverId, WORK_REPORT_LIMITS.MAX_ID_CHARS);
-    if (!serverIdRes.ok) return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD, detail: 'invalid serverId' }, 400);
+    const serverIdRes = readOptionalBoundedString(body.serverId, MAX_SERVER_FILTER_KEY_CHARS);
+    if (!serverIdRes.ok || (serverIdRes.value && !isValidWorkReportServerFilterKey(serverIdRes.value))) {
+      return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD, detail: 'invalid serverId' }, 400);
+    }
     const projectNameRes = readOptionalBoundedString(body.projectName, WORK_REPORT_LIMITS.MAX_PROJECT_NAME_CHARS);
     if (!projectNameRes.ok) return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD, detail: 'invalid projectName' }, 400);
     const groupIdRes = readOptionalBoundedString(body.groupId, WORK_REPORT_LIMITS.MAX_GROUP_ID_CHARS);
@@ -689,9 +707,11 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
     if (authority.kind === 'participant_daemon') {
       return c.json({ error: WORK_REPORT_ERRORS.FORBIDDEN }, 403);
     }
-    if (serverIdRes.value && !await authorizeReferencedServers(c.env.DB, authority, [serverIdRes.value])) {
-      return c.json({ error: WORK_REPORT_ERRORS.FORBIDDEN }, 403);
-    }
+    const serverFilterId = serverIdRes.value || undefined;
+    const isHistoricalServer = Boolean(parseHistoricalServerFilterKey(serverFilterId));
+    const bindServerId = serverFilterId && !isHistoricalServer
+      ? (await resolveServerRole(c.env.DB, serverFilterId, authority.actorUserId)) !== 'none'
+      : false;
 
     const input: GenerateWorkReportDigestInput = {
       ...(body.period !== undefined ? { period: body.period as GenerateWorkReportDigestInput['period'] } : {}),
@@ -702,7 +722,7 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
       ...(toRes.value !== undefined ? { toTs: toRes.value } : {}),
       ...(typeof body.tzOffsetMinutes === 'number' ? { tzOffsetMinutes: clampTzOffsetMinutes(body.tzOffsetMinutes) } : {}),
       ...(projectNameRes.value ? { projectName: projectNameRes.value } : {}),
-      ...(serverIdRes.value ? { serverId: serverIdRes.value } : {}),
+      ...(serverFilterId ? { serverId: serverFilterId } : {}),
       ...(titleRes.value ? { title: titleRes.value } : {}),
       ...(body.forceNew !== undefined ? { forceNew: body.forceNew } : {}),
     };
@@ -712,6 +732,7 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
       userId: authority.actorUserId,
       input,
       extraAccess,
+      bindServerId,
     });
     if (res.status === 'invalid') {
       return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD, detail: res.message }, 400);
@@ -761,7 +782,7 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
     const folderIdRes = readOptionalBoundedString(body.folderId, WORK_REPORT_LIMITS.MAX_ID_CHARS, true);
     if (!folderIdRes.ok) return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD, detail: 'invalid folderId' }, 400);
 
-    if (filter?.serverId && !await authorizeReferencedServers(c.env.DB, authority, [filter.serverId])) {
+    if (isParticipantServerFilterForbidden(authority, filter?.serverId)) {
       return c.json({ error: WORK_REPORT_ERRORS.FORBIDDEN }, 403);
     }
 

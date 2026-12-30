@@ -287,6 +287,29 @@ export interface WorkReportServerCount {
   count: number;
 }
 
+export const WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX = '__historical_name__:' as const;
+
+export function makeHistoricalServerFilterKey(serverName: string): string {
+  return `${WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX}${serverName.trim()}`;
+}
+
+export function parseHistoricalServerFilterKey(raw: string | null | undefined): string | null {
+  if (!raw || !raw.startsWith(WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX)) return null;
+  const name = raw.slice(WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX.length).trim();
+  return name || null;
+}
+
+export function isValidWorkReportServerFilterKey(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith(WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX)) {
+    const name = parseHistoricalServerFilterKey(trimmed);
+    return Boolean(name && name.length <= WORK_REPORT_LIMITS.MAX_SERVER_NAME_CHARS);
+  }
+  return trimmed.length <= WORK_REPORT_LIMITS.MAX_ID_CHARS;
+}
+
 export interface WorkReportCounts {
   total: number;
   unread: number;

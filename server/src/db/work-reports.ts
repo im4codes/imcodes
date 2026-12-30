@@ -42,7 +42,7 @@ import {
 } from '../../../shared/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import { notifyEnterpriseWorkReportSaved } from '../enterprise-host.js';
-import { queryWorkReportServerCounts } from '../work-reports/server-counts.js';
+import { appendWorkReportServerFilterClause, queryWorkReportServerCounts } from '../work-reports/server-counts.js';
 import {
   buildUpsertOriginInput,
   resolveSessionOrigin,
@@ -575,7 +575,7 @@ export function buildWorkReportFilterWhere(
     );
   }
   if (filter.serverId && !filter.restrictServerId) {
-    clauses.push(`wr.server_id = ${push(filter.serverId)}`);
+    appendWorkReportServerFilterClause(clauses, filter.serverId, push);
   }
   if (filter.projectName) {
     clauses.push(`wr.project_name = ${push(filter.projectName)}`);

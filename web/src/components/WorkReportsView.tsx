@@ -635,7 +635,7 @@ export function WorkReportsView({
     }
     const ids = await listTodayDoneWorkReportIdsForExport(filter, WORK_REPORT_LIMITS.MAX_EXPORT_REPORTS);
     return {
-      filter: { scope: filter.scope, ...(filter.groupId ? { groupId: filter.groupId } : {}) },
+      filter,
       ids,
     };
   };

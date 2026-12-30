@@ -16,6 +16,7 @@ import {
   updateWorkReport,
 } from '../src/db/work-reports.js';
 import { generateWorkReportDigest } from '../src/work-reports/digest.js';
+import { makeHistoricalServerFilterKey } from '../../shared/work-reports.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIGRATION_161_PATH = resolve(__dirname, '../src/db/migrations/161_deliverables.sql');
@@ -930,7 +931,7 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         );
         expect(raceRows).toHaveLength(1);
 
-        // Server filter aggregation (byServer), renamed/blank-name fallback, restrictServerId, export, batch-read & digest
+        // Server filter aggregation (byServer), renamed/blank-name/deleted fallback, restrictServerId, export, batch-read & digest
         psqlExec('test_work_reports', ['-c', `
           INSERT INTO users (id) VALUES ('user-srv-filter'), ('user-srv-other');
           INSERT INTO servers (id, user_id, name) VALUES
@@ -938,6 +939,8 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
             ('srv-sf-b', 'user-srv-filter', 'Server B'),
             ('srv-sf-snap', 'user-srv-filter', '   '),
             ('srv-sf-blank', 'user-srv-filter', ''),
+            ('srv-sf-to-delete', 'user-srv-filter', 'Retired Server'),
+            ('srv-sf-live-dup', 'user-srv-filter', 'Retired Server'),
             ('srv-sf-other', 'user-srv-other', 'Other User Server');
           INSERT INTO work_reports (
             id, user_id, server_id, server_name, project_name,
@@ -950,23 +953,80 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
             ('wr_sf_3', 'user-srv-filter', 'srv-sf-b', 'Server B', 'proj-a', 'mcp', 'task_result', 'success', 'R3', '', '{}', '[]', '[]', 'unread', ${now - 2000}, ${now}, ${now}),
             ('wr_sf_4', 'user-srv-filter', 'srv-sf-snap', 'Snapshot Box', 'proj-c', 'mcp', 'task_result', 'success', 'R4', '', '{}', '[]', '[]', 'unread', ${now - 3000}, ${now}, ${now}),
             ('wr_sf_5', 'user-srv-filter', 'srv-sf-blank', '', 'proj-d', 'mcp', 'task_result', 'success', 'R5', '', '{}', '[]', '[]', 'unread', ${now - 4000}, ${now}, ${now}),
+            ('wr_sf_del', 'user-srv-filter', 'srv-sf-to-delete', 'Retired Server', 'proj-r', 'mcp', 'task_result', 'success', 'RD', '', '{}', '[]', '[]', 'unread', ${now - 4500}, ${now}, ${now}),
+            ('wr_sf_dup', 'user-srv-filter', 'srv-sf-live-dup', 'Retired Server', 'proj-r', 'mcp', 'task_result', 'success', 'RL', '', '{}', '[]', '[]', 'unread', ${now - 4600}, ${now}, ${now}),
             ('wr_sf_null', 'user-srv-filter', NULL, NULL, 'proj-e', 'mcp', 'task_result', 'success', 'RN', '', '{}', '[]', '[]', 'unread', ${now - 5000}, ${now}, ${now}),
             ('wr_sf_other', 'user-srv-other', 'srv-sf-other', 'Other User Server', 'proj-x', 'mcp', 'task_result', 'success', 'RO', '', '{}', '[]', '[]', 'unread', ${now}, ${now}, ${now});
+          DELETE FROM servers WHERE id = 'srv-sf-to-delete';
         `]);
 
+        const historicalRetiredKey = makeHistoricalServerFilterKey('Retired Server');
         const sfAll = await listWorkReports(db, { userId: 'user-srv-filter' });
         expect(sfAll.counts.byServer).toEqual([
           { serverId: 'srv-sf-renamed', serverName: 'Renamed Server', count: 2 },
+          { serverId: 'srv-sf-live-dup', serverName: 'Retired Server', count: 1 },
+          { serverId: historicalRetiredKey, serverName: 'Retired Server', count: 1 },
           { serverId: 'srv-sf-b', serverName: 'Server B', count: 1 },
           { serverId: 'srv-sf-snap', serverName: 'Snapshot Box', count: 1 },
           { serverId: 'srv-sf-blank', serverName: 'srv-sf-blank', count: 1 },
         ]);
 
+        // Historical key isolates deleted server from a live server sharing the same display name.
+        const sfHistorical = await listWorkReports(db, { userId: 'user-srv-filter', serverId: historicalRetiredKey });
+        expect(sfHistorical.items.map((it) => it.id)).toEqual(['wr_sf_del']);
+        const sfLiveDup = await listWorkReports(db, { userId: 'user-srv-filter', serverId: 'srv-sf-live-dup' });
+        expect(sfLiveDup.items.map((it) => it.id)).toEqual(['wr_sf_dup']);
+
+        const sfHistoricalRestricted = await listWorkReports(db, {
+          userId: 'user-srv-filter',
+          serverId: historicalRetiredKey,
+          restrictServerId: 'srv-sf-renamed',
+        });
+        expect(sfHistoricalRestricted.items.every((it) => it.serverId === 'srv-sf-renamed')).toBe(true);
+        expect(sfHistoricalRestricted.counts.byServer).toEqual([
+          { serverId: 'srv-sf-renamed', serverName: 'Renamed Server', count: 2 },
+        ]);
+
+        const sfHistoricalExport = await listWorkReportsForExport(db, {
+          userId: 'user-srv-filter',
+          filter: { serverId: historicalRetiredKey },
+        });
+        expect(sfHistoricalExport.map((r) => r.id)).toEqual(['wr_sf_del']);
+
+        const sfHistoricalBatch = await batchMarkWorkReportsRead(db, {
+          userId: 'user-srv-filter',
+          input: { filter: { serverId: historicalRetiredKey } },
+        });
+        expect(sfHistoricalBatch.updatedCount).toBe(1);
+        expect((await getWorkReport(db, { id: 'wr_sf_del', userId: 'user-srv-filter' }))?.reviewStatus).toBe('read');
+        expect((await getWorkReport(db, { id: 'wr_sf_dup', userId: 'user-srv-filter' }))?.reviewStatus).toBe('unread');
+
+        const sfHistDigest = await generateWorkReportDigest(db, {
+          userId: 'user-srv-filter',
+          input: { period: 'daily', serverId: historicalRetiredKey },
+          nowMs: now,
+        });
+        const sfLiveDupDigest = await generateWorkReportDigest(db, {
+          userId: 'user-srv-filter',
+          input: { period: 'daily', serverId: 'srv-sf-live-dup' },
+          nowMs: now,
+        });
+        expect(sfHistDigest.status).toBe('ok');
+        expect(sfLiveDupDigest.status).toBe('ok');
+        if (sfHistDigest.status === 'ok' && sfLiveDupDigest.status === 'ok') {
+          expect(sfHistDigest.sourceCount).toBe(1);
+          expect(sfHistDigest.report.serverId).toBeNull();
+          expect(sfHistDigest.report.serverName).toBe('Retired Server');
+          expect(sfLiveDupDigest.sourceCount).toBe(1);
+          expect(sfLiveDupDigest.report.serverId).toBe('srv-sf-live-dup');
+          expect(sfHistDigest.report.id).not.toBe(sfLiveDupDigest.report.id);
+        }
+
         const sfFiltered = await listWorkReports(db, { userId: 'user-srv-filter', serverId: 'srv-sf-renamed' });
         expect(sfFiltered.total).toBe(2);
         expect(sfFiltered.items.every((it) => it.serverId === 'srv-sf-renamed')).toBe(true);
         // Dropdown counts stay scoped to visibility rather than collapsing to the selected server.
-        expect(sfFiltered.counts.byServer).toHaveLength(4);
+        expect(sfFiltered.counts.byServer).toHaveLength(6);
 
         // restrictServerId cannot be bypassed by passing another serverId.
         const sfRestricted = await listWorkReports(db, {
@@ -980,8 +1040,10 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           { serverId: 'srv-sf-renamed', serverName: 'Renamed Server', count: 2 },
         ]);
 
+        // Export intersects reportIds with filter so a report moved to another server after ID selection is excluded.
         const sfExported = await listWorkReportsForExport(db, {
           userId: 'user-srv-filter',
+          reportIds: ['wr_sf_1', 'wr_sf_3'],
           filter: { serverId: 'srv-sf-b', projectName: 'proj-a' },
         });
         expect(sfExported.map((r) => r.id)).toEqual(['wr_sf_3']);
