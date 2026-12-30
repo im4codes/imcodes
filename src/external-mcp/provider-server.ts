@@ -205,6 +205,11 @@ function formatSuccessPayload(id: string, result: unknown): string {
   return line;
 }
 
+/** Max UTF-8 bytes allowed in a Unix domain socket path (excluding trailing NUL byte). */
+export function getMaxUnixSocketPathBytes(platform: NodeJS.Platform = process.platform): number {
+  return platform === 'linux' ? 107 : 103;
+}
+
 /**
  * Start a reusable local External MCP v1 IPC provider server.
  *
@@ -258,16 +263,24 @@ export async function createExternalMcpProvider(
   }
   const lockKey = `${dir}::${descriptor.sourceId}`;
   const lockPath = path.join(dir, `.${descriptor.sourceId}.lock`);
-  const MAX_UNIX_SUN_PATH_BYTES = 103;
+  const maxUnixSunPathBytes = getMaxUnixSocketPathBytes(process.platform);
+
+  // Enforce platform sun_path UTF-8 byte limit on the public endpoint BEFORE creating any lock,
+  // socket, or descriptor so callers never receive an unconnectable socket path.
+  if (process.platform !== 'win32' && Buffer.byteLength(endpoint, 'utf8') > maxUnixSunPathBytes) {
+    throw new Error('external_mcp_socket_path_too_long');
+  }
 
   const pickPrivateSocketPath = (): string => {
+    // `.abcd` (5 bytes) is always strictly shorter than the shortest valid `<sourceId>.sock` (6 bytes),
+    // so whenever the public endpoint fits `maxUnixSunPathBytes`, a private socket path also fits.
     const candidates = [
       path.join(dir, `.${randomBytes(4).toString('hex')}.s`),
       path.join(dir, `.${randomBytes(2).toString('hex')}.s`),
-      path.join(dir, `.${randomBytes(1).toString('hex')}s`),
+      path.join(dir, `.${randomBytes(2).toString('hex')}`),
     ];
     for (const candidate of candidates) {
-      if (Buffer.byteLength(candidate, 'utf8') <= MAX_UNIX_SUN_PATH_BYTES) {
+      if (Buffer.byteLength(candidate, 'utf8') <= maxUnixSunPathBytes) {
         return candidate;
       }
     }

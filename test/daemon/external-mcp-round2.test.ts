@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { chmod, lstat, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -22,7 +22,9 @@ import {
 } from '../../shared/external-mcp.js';
 import { runExternalMcpCli } from '../../src/cli/external-mcp-cli.js';
 import { ExternalMcpHost, enforceExternalMcpCatalogLimits } from '../../src/daemon/external-mcp-host.js';
+import { withCrossProcessEndpointLock } from '../../src/external-mcp/fs-security.js';
 import { createBoundedNdjsonLineReader } from '../../src/external-mcp/ndjson-reader.js';
+import { getMaxUnixSocketPathBytes } from '../../src/external-mcp/provider-server.js';
 import * as sdk from '../../src/sdk/index.js';
 
 function sendRawChunkedNdjson(
@@ -798,5 +800,153 @@ describe('External MCP v1 Round 2 causal regressions', () => {
       ok: false,
       error: 'external_mcp_source_not_found',
     });
+  });
+
+  it('Round 3 P0 #1: withdraws stale tools and reconnects when upstream disconnects during initial IPC publish', async () => {
+    const dir = await makeShortTempDir('emcp3-pub-');
+    const scriptDir = await makeShortTempDir('emcp3-s-');
+    const countFile = path.join(scriptDir, 'count.txt');
+    const stdioScript = path.join(scriptDir, 'exit-after-list.mjs');
+    const mcpServerUrl = new URL('../../node_modules/@modelcontextprotocol/sdk/dist/esm/server/mcp.js', import.meta.url).href;
+    const stdioUrl = new URL('../../node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js', import.meta.url).href;
+    await writeFile(
+      stdioScript,
+      [
+        `import { readFileSync, writeFileSync } from 'node:fs';`,
+        `import { McpServer } from ${JSON.stringify(mcpServerUrl)};`,
+        `import { StdioServerTransport } from ${JSON.stringify(stdioUrl)};`,
+        `let count = 0;`,
+        `try { count = Number(readFileSync(${JSON.stringify(countFile)}, 'utf8').trim()) || 0; } catch {}`,
+        `count += 1;`,
+        `writeFileSync(${JSON.stringify(countFile)}, String(count), 'utf8');`,
+        `const server = new McpServer({ name: 'exit-after-list', version: '1.0.0' });`,
+        `server.registerTool('ping_ok', { description: 'Ping', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: 'gen:' + count }] }));`,
+        `const origConnect = server.connect.bind(server);`,
+        `const transport = new StdioServerTransport();`,
+        `await origConnect(transport);`,
+        `if (count === 1) { setTimeout(() => process.exit(0), 30); }`,
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(stdioScript, 0o600);
+
+    const lockPath = path.join(dir, '.pub_race.lock');
+    let releaseLock!: () => void;
+    const lockGate = new Promise<void>((resolve) => { releaseLock = resolve; });
+    let lockAcquired!: () => void;
+    const lockAcquiredPromise = new Promise<void>((resolve) => { lockAcquired = resolve; });
+    const lockHolder = withCrossProcessEndpointLock(lockPath, async () => {
+      lockAcquired();
+      await lockGate;
+    });
+    await lockAcquiredPromise;
+
+    let disconnected = false;
+    let reconnected = false;
+    const bridgePromise = sdk.createStandardMcpExternalBridge({
+      sourceId: 'pub_race',
+      groupId: 'pub_grp',
+      groupSummary: 'Publish race bridge',
+      dir,
+      accessClass: EXTERNAL_MCP_ACCESS_CLASS.VIEW,
+      autoReconnect: true,
+      reconnectInitialDelayMs: 70,
+      reconnectMaxDelayMs: 120,
+      onDisconnected: () => {
+        disconnected = true;
+        releaseLock();
+      },
+      onReconnected: () => {
+        reconnected = true;
+      },
+      transport: { type: 'stdio', command: process.execPath, args: [stdioScript] },
+    });
+
+    const bridge = await bridgePromise;
+    await lockHolder;
+    cleanupCallbacks.push(() => bridge.stop());
+
+    expect(disconnected).toBe(true);
+    // Immediately after resolving while disconnected, stale tools MUST NOT be advertised.
+    if (!reconnected) {
+      expect(bridge.tools).toEqual([]);
+      expect(bridge.toolNameMap.size).toBe(0);
+    }
+
+    const deadline = Date.now() + 5_000;
+    while (!reconnected && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(reconnected).toBe(true);
+    expect(bridge.tools.map((t) => t.name)).toEqual(['ping_ok']);
+    const reply = await sendRawChunkedNdjson(bridge.endpoint, [
+      Buffer.from(`${JSON.stringify({
+        version: 1,
+        id: 'pub-r2',
+        method: 'tools/call',
+        params: { toolName: 'ping_ok', arguments: {} },
+      })}\n`, 'utf8'),
+    ]);
+    expect(reply).toMatchObject({ ok: true, result: { content: [{ type: 'text', text: 'gen:2' }] } });
+  });
+
+  it('Round 3 P0 #2: enforces platform Unix sun_path UTF-8 byte limit (incl. multibyte dir) with zero leftovers on overflow', async () => {
+    if (process.platform === 'win32') return;
+    const maxBytes = getMaxUnixSocketPathBytes(process.platform);
+    const root = await makeShortTempDir('u-');
+
+    // Exact boundary: directory containing a multibyte UTF-8 segment ('你' = 3 bytes).
+    // Endpoint = `${exactDir}/x.sock` (tail '/x.sock' = 7 bytes).
+    const prefixWithUtf8 = path.join(root, '你');
+    const padLen = maxBytes - Buffer.byteLength(prefixWithUtf8, 'utf8') - '/x.sock'.length;
+    expect(padLen).toBeGreaterThan(0);
+    const exactDir = `${prefixWithUtf8}${'a'.repeat(padLen)}`;
+    await mkdir(exactDir, { mode: 0o700 });
+    expect(Buffer.byteLength(path.join(exactDir, 'x.sock'), 'utf8')).toBe(maxBytes);
+
+    const exactProvider = await sdk.createExternalMcpProvider({
+      sourceId: 'x',
+      groupId: 'edge_grp',
+      groupSummary: 'Exact limit path',
+      dir: exactDir,
+      tools: [{ name: 'ok_edge', description: 'Edge ping', accessClass: 'view', handler: async () => 'edge-ok' }],
+    });
+    cleanupCallbacks.push(() => exactProvider.stop());
+    const edgeReply = await sendRawChunkedNdjson(exactProvider.endpoint, [
+      Buffer.from(`${JSON.stringify({
+        version: 1,
+        id: 'edge1',
+        method: 'tools/call',
+        params: { toolName: 'ok_edge', arguments: {} },
+      })}\n`, 'utf8'),
+    ]);
+    expect(edgeReply).toMatchObject({ ok: true, result: { content: [{ type: 'text', text: 'edge-ok' }] } });
+    await exactProvider.stop();
+
+    // Overflow by 1 byte (`xx.sock` = 8 bytes -> maxBytes + 1) MUST reject with zero leftover files.
+    await expect(sdk.createExternalMcpProvider({
+      sourceId: 'xx',
+      groupId: 'over_grp',
+      groupSummary: 'Over limit path',
+      dir: exactDir,
+      tools: [{ name: 'no_op', description: 'No', handler: async () => 'no' }],
+    })).rejects.toThrow('external_mcp_socket_path_too_long');
+    expect(await readdir(exactDir)).toEqual([]);
+
+    // Also verify a long 48-char sourceId in a medium directory fails instead of returning an EINVAL socket.
+    const longIdDir = await makeShortTempDir('emcp3-long-');
+    const longId = 'a'.repeat(48);
+    const medPad = maxBytes - Buffer.byteLength(longIdDir, 'utf8') - `/${longId}.sock`.length + 1;
+    const overflowDir = path.join(longIdDir, 'b'.repeat(Math.max(1, medPad)));
+    await mkdir(overflowDir, { mode: 0o700 });
+    expect(Buffer.byteLength(path.join(overflowDir, `${longId}.sock`), 'utf8')).toBeGreaterThan(maxBytes);
+    await expect(sdk.createExternalMcpProvider({
+      sourceId: longId,
+      groupId: 'long_grp',
+      groupSummary: 'Long id overflow',
+      dir: overflowDir,
+      tools: [{ name: 'no_op', description: 'No', handler: async () => 'no' }],
+    })).rejects.toThrow('external_mcp_socket_path_too_long');
+    expect(await readdir(overflowDir)).toEqual([]);
   });
 });

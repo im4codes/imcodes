@@ -367,16 +367,27 @@ export async function createStandardMcpExternalBridge(
 
   try {
     const initialTools = await connectUpstream(true);
+    const initialEpoch = connectionEpoch;
+    const toolsToPublish = connected && connectionEpoch === initialEpoch && activeClient
+      ? initialTools
+      : [];
     provider = await createExternalMcpProvider({
       sourceId: options.sourceId,
       groupId: options.groupId,
       groupSummary: options.groupSummary,
       groupAliases: options.groupAliases,
-      tools: initialTools,
+      tools: toolsToPublish,
       timeoutMs: defaultTimeoutMs,
       dir: options.dir,
     });
     initialized = true;
+    // If upstream disconnected while publishing IPC resources, withdraw stale tools synchronously
+    // and now (with a valid closable handle in hand) start the single reconnect timer.
+    if (!closed && (!connected || connectionEpoch !== initialEpoch || !activeClient)) {
+      toolNameMap.clear();
+      provider.updateTools([]);
+      scheduleReconnect();
+    }
   } catch (err) {
     closed = true;
     connectionEpoch += 1;
