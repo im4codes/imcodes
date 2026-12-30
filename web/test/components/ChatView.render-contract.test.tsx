@@ -19,6 +19,9 @@ import {
   hasRenderableQuickCollabVotePayload,
 } from '../../../shared/quick-collab-votes.js';
 import {
+  QUICK_COLLAB_ADD_APPROVAL_STATUS,
+} from '../../../shared/quick-collab-approvals.js';
+import {
   SUPERVISION_EXECUTION_STATES,
   SUPERVISION_EXECUTION_STATUS_MARKERS,
   parseSupervisionExecutionStateDetailsFromText,
@@ -100,6 +103,28 @@ function ev(type: string, hidden = false): TimelineEvent {
         createdAt: 1,
         closedAt: null,
         tally: computeQuickCollabVoteTally(['Yes', 'No'], [], [], QUICK_COLLAB_VOTE_STATUS.OPEN),
+      },
+      approval: {
+        id: 'approval-contract-1',
+        hostServerId: 'srv-1',
+        hostServerName: 'Server 1',
+        hostSessionKey: 'deck_proj_brain',
+        hostLabel: 'Main',
+        targetServerId: 'srv-2',
+        targetServerName: 'Server 2',
+        targetSessionKey: 'deck_other_brain',
+        targetKind: 'main',
+        targetProjectName: 'other',
+        targetLabel: 'Other',
+        customAlias: null,
+        reason: 'Cross-check',
+        status: QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING,
+        version: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        expiresAt: 1_800_001,
+        decidedAt: null,
+        decidedBy: null,
       },
     },
   } as unknown as TimelineEvent;

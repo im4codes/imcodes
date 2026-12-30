@@ -30,18 +30,27 @@ export function spyOnStorageMethods<M extends 'getItem' | 'setItem'>(
   spies: StorageMethodSpy<M>[];
   restore: () => void;
 } {
-  const hasRealStorageProto =
-    typeof Storage !== 'undefined' && typeof Storage.prototype?.[method] === 'function';
-
   const recorders = storages.map(() => vi.fn<(...args: Parameters<Storage[M]>) => unknown>());
-  const protoIndices = new Map<Storage, number>();
+  const protoGroups = new Map<object, Map<Storage, number>>();
   const restoreFns: Array<() => void> = [];
 
   for (let i = 0; i < storages.length; i += 1) {
     const storage = storages[i]!;
     const recorder = recorders[i]!;
-    if (hasRealStorageProto && Object.getPrototypeOf(storage) === Storage.prototype) {
-      protoIndices.set(storage, i);
+    const proto = Object.getPrototypeOf(storage) as Record<string, unknown> | null;
+    const isInheritedProtoMethod = Boolean(
+      proto
+      && proto !== Object.prototype
+      && typeof proto[method] === 'function'
+      && !Object.prototype.hasOwnProperty.call(storage, method),
+    );
+    if (isInheritedProtoMethod && proto) {
+      let group = protoGroups.get(proto);
+      if (!group) {
+        group = new Map<Storage, number>();
+        protoGroups.set(proto, group);
+      }
+      group.set(storage, i);
     } else {
       const orig = storage[method];
       const origFn = (...args: Parameters<Storage[M]>): ReturnType<Storage[M]> =>
@@ -60,9 +69,10 @@ export function spyOnStorageMethods<M extends 'getItem' | 'setItem'>(
     }
   }
 
-  if (protoIndices.size > 0) {
-    const protoOrig = Storage.prototype[method];
-    const protoSpy = vi.spyOn(Storage.prototype, method as 'getItem').mockImplementation(
+  for (const [proto, protoIndices] of protoGroups.entries()) {
+    const protoRecord = proto as unknown as Storage;
+    const protoOrig = protoRecord[method];
+    const protoSpy = vi.spyOn(protoRecord, method as 'getItem').mockImplementation(
       function (this: Storage, ...args: unknown[]): string | null {
         const typedArgs = args as Parameters<Storage[M]>;
         const origFn = (...callArgs: Parameters<Storage[M]>): ReturnType<Storage[M]> =>
