@@ -412,6 +412,83 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
     expect(crossTabRows.img).toBeUndefined();
     expect(crossTabRows.meta).toBeUndefined();
     expect(crossTabRows.presence).toBeUndefined();
+
+    // 4e. Cold read interleaved with cross-window eviction between readonly fetch and queued repair
+    // MUST check images.getKey inside the repair tx and MUST NOT resurrect image_meta or presence.
+    const interleaveKey = 'server:s1\0/repo/interleave-evicted.png';
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
+      tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).put({
+        key: interleaveKey,
+        dataUrl: 'data:image/png;base64,SU5U',
+        mimeType: 'image/png',
+        alt: 'int.png',
+        byteSize: 3,
+        createdAt: t0,
+        expiresAt: t0 + CHAT_IMAGE_CACHE_TTL_MS,
+        lastAccessedAt: t0 + 50 * 60 * 1000,
+        fileVersion: '3:int',
+        lastRevalidatedAt: t0,
+      });
+      // Seed presence marker only (missing main image_meta row so cold read schedules repair).
+      tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).put({
+        key: `${CHAT_IMAGE_IDB_META_PRESENCE_PREFIX}${interleaveKey}`,
+        byteSize: 0,
+        createdAt: t0,
+        expiresAt: t0 + CHAT_IMAGE_CACHE_TTL_MS,
+        lastAccessedAt: 0,
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    const evictConn = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(CHAT_IMAGE_IDB_DB_NAME, CHAT_IMAGE_IDB_DB_VERSION);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    let injectedEviction = false;
+    const prevMockImpl = IDBDatabase.prototype.transaction;
+    vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, storeNames, mode, options) {
+      const names = Array.isArray(storeNames) ? [...storeNames] : [storeNames];
+      const tx = prevMockImpl.call(this, storeNames, mode, options);
+      if (
+        !injectedEviction
+        && this !== evictConn
+        && mode === 'readonly'
+        && names.includes(CHAT_IMAGE_IDB_STORE_NAME)
+        && names.includes(CHAT_IMAGE_IDB_META_STORE_NAME)
+      ) {
+        injectedEviction = true;
+        // Queue atomic cross-window deletion immediately after the readonly tx starts so it commits
+        // strictly before the asynchronously queued repair tx executes.
+        const delTx = prevMockImpl.call(evictConn, [CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
+        delTx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).delete(interleaveKey);
+        const delMeta = delTx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
+        delMeta.delete(interleaveKey);
+        delMeta.delete(`${CHAT_IMAGE_IDB_META_PRESENCE_PREFIX}${interleaveKey}`);
+      }
+      return tx;
+    });
+    __clearChatLocalImagePreviewMemoryForTests();
+    await getCachedChatLocalImagePreview(
+      interleaveKey,
+      async () => { throw new Error('must_read_pre_eviction_snapshot'); },
+      t0 + 51 * 60 * 1000,
+    );
+    await __flushChatImageCacheWritesForTests();
+    expect(injectedEviction).toBe(true);
+    const interleaveRows = await new Promise<{ img: unknown; meta: unknown; presence: unknown }>((resolve, reject) => {
+      const tx = prevMockImpl.call(evictConn, [CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readonly');
+      const imgReq = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).get(interleaveKey);
+      const metaReq = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(interleaveKey);
+      const presenceReq = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(`${CHAT_IMAGE_IDB_META_PRESENCE_PREFIX}${interleaveKey}`);
+      tx.oncomplete = () => resolve({ img: imgReq.result, meta: metaReq.result, presence: presenceReq.result });
+      tx.onerror = () => reject(tx.error);
+    });
+    evictConn.close();
+    expect(interleaveRows.img).toBeUndefined();
+    expect(interleaveRows.meta).toBeUndefined();
+    expect(interleaveRows.presence).toBeUndefined();
     db.close();
   });
 

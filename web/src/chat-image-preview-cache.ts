@@ -577,16 +577,25 @@ async function readRecordFromIdb(
         if (!db || options?.shouldAbortRepair?.()) return;
         try {
           await runIdbTx<void>((resolve, reject) => {
-            const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
-            const store = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
-            const existingReq = store.get(key);
-            existingReq.onsuccess = () => {
-              if (!existingReq.result) {
-                store.put(repairedMeta);
-                store.put(presenceRecord);
-              }
+            const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
+            const imagesStore = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+            const metaStore = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
+            // Re-check blob key presence inside the same transaction so a concurrent
+            // cross-window eviction between the readonly fetch and this repair cannot
+            // resurrect orphan metadata or presence markers (no blob deserialization).
+            const keyReq = imagesStore.getKey(key);
+            keyReq.onerror = () => reject(keyReq.error);
+            keyReq.onsuccess = () => {
+              if (keyReq.result === undefined) return;
+              const existingReq = metaStore.get(key);
+              existingReq.onerror = () => reject(existingReq.error);
+              existingReq.onsuccess = () => {
+                if (!existingReq.result) {
+                  metaStore.put(repairedMeta);
+                  metaStore.put(presenceRecord);
+                }
+              };
             };
-            existingReq.onerror = () => reject(existingReq.error);
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
             tx.onabort = () => reject(tx.error ?? new Error('idb_meta_repair_aborted'));
