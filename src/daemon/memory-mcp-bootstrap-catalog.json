@@ -5389,7 +5389,7 @@
     },
     {
       "name": "list_machines",
-      "description": "Discover controlled-node nodeIds, controlMode, kvmFeatures; skip if nodeId known. CLI: `imcodes machines --json`. FULL only.",
+      "description": "Discover nodeIds, availability, controlMode, kvmFeatures; do not call it as a preflight if nodeId known. `imcodes machines --json`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {

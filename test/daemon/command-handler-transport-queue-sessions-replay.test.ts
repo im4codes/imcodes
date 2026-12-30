@@ -1049,6 +1049,10 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
         const profile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, 'github.com/acme/repo');
         return Boolean(profile && extractProjectPreferencesBlock(profile.content).items.includes('Use pnpm'));
       });
+      const persistedProfile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, 'github.com/acme/repo');
+      expect(extractProjectPreferencesBlock(persistedProfile?.content ?? '').items).toContain('Use pnpm');
+      expect(extractProjectPreferencesBlock(persistedProfile?.content ?? '').items).not.toContain('Use nonexistent-pref');
+      await expect(waitForAsync(async () => false, 2)).rejects.toThrow('Timed out waiting for async condition');
       expect(ensureContextNamespaceMock).not.toHaveBeenCalled();
       expect(writeContextObservationMock).not.toHaveBeenCalled();
       const ackOrder = firstInvocationOrder((call) =>

@@ -2276,6 +2276,8 @@ describe('handleWebCommand transport queue behavior', () => {
         const profile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, 'github.com/acme/repo');
         return Boolean(profile && extractProjectPreferencesBlock(profile.content).items.length === 10);
       });
+      const persistedProfile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, 'github.com/acme/repo');
+      expect(extractProjectPreferencesBlock(persistedProfile?.content ?? '').items).toHaveLength(10);
       expect(writeContextObservationMock).not.toHaveBeenCalled();
 
       // Next turn does NOT duplicate <imcodes-user-preferences>

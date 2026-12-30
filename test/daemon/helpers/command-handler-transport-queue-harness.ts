@@ -303,12 +303,12 @@ export const createSupervisionAutomationMock = () => ({
 export const flushAsync = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-export async function waitForAsync(predicate: () => boolean, attempts = 25): Promise<void> {
+export async function waitForAsync(predicate: () => boolean | Promise<boolean>, attempts = 25): Promise<void> {
   for (let i = 0; i < attempts; i += 1) {
-    if (predicate()) return;
+    if (await predicate()) return;
     await flushAsync();
   }
-  if (!predicate()) throw new Error('Timed out waiting for async condition');
+  if (!(await predicate())) throw new Error('Timed out waiting for async condition');
 }
 
 export function timelineEvent(overrides: Record<string, unknown> = {}) {
