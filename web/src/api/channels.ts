@@ -11,10 +11,10 @@ import {
   type AutomationWebhookDto,
   type AutomationWebhookFilters,
   type AutomationWebhookProvider,
+  type AutomationWebhookProviderCatalogEntry,
   type CreateAutomationWebhookResponse,
   type RotateAutomationWebhookSecretResponse,
-} from '@shared/automation-webhooks.js';
-import type { AutomationWebhookProviderCatalogEntry } from '@shared/automation-webhook-providers.js';
+} from '@shared/automation-webhook-providers.js';
 import { apiFetch } from '../api.js';
 import type { WorkPlanSessionOption } from './work-plans.js';
 

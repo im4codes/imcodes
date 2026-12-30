@@ -6,8 +6,8 @@ import {
   type AutomationWebhookDto,
   type AutomationWebhookFilters,
   type AutomationWebhookProvider,
-} from '@shared/automation-webhooks.js';
-import type { AutomationWebhookProviderCatalogEntry } from '@shared/automation-webhook-providers.js';
+  type AutomationWebhookProviderCatalogEntry,
+} from '@shared/automation-webhook-providers.js';
 import {
   createAutomationWebhook,
   deleteAutomationWebhook,

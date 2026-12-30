@@ -42,6 +42,7 @@ import { QUICK_COLLAB_API_PATH } from './quick-collab-agents.js';
 import { QUICK_COLLAB_VOTE_API_PATH } from './quick-collab-votes.js';
 import { R2_RELAY_API } from './r2-relay.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
+import { CHANNEL_DAEMON_BOTS_SUBPATH } from './channel-plugins.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -178,6 +179,9 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('PUT', `${server}/supervision/user-defaults/daemon`),
   full('GET', `${server}/${CLI_CONTROL_DAEMON_SUBPATH}`),
   full('GET', `${server}/repo-callbacks/daemon`),
+  full('GET', `${server}${CHANNEL_DAEMON_BOTS_SUBPATH}`),
+  full('POST', `${server}${CHANNEL_DAEMON_BOTS_SUBPATH}/:botId/status`),
+  full('POST', `${server}${CHANNEL_DAEMON_BOTS_SUBPATH}/:botId/outbound`),
   full('POST', `${server}/${USAGE_INGEST_ROUTE_SUFFIX}`),
   full('POST', '/api/outbound'),
   full('GET', CLOUD_DOCS_API_PATH),

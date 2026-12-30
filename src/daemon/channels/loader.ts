@@ -1,7 +1,7 @@
 import { readdirSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
 import { CHANNEL_BUILTIN_IDS, isValidChannelPluginId } from '../../../shared/channel-plugins.js';
 import type { DaemonChannelPlugin } from './types.js';
 import { telegramLongConnPlugin } from './plugins/telegram-long-conn.js';
@@ -66,7 +66,7 @@ export function resetExternalDaemonChannelPlugins(): void {
 
 export async function loadExternalDaemonChannelPlugins(customDir?: string): Promise<{ loaded: string[]; skipped: string[] }> {
   ensureBuiltins();
-  const dir = customDir ?? process.env.IMCODES_CHANNEL_PLUGINS_DIR ?? join(homedir(), '.imcodes', 'plugins', 'channels');
+  const dir = customDir ?? process.env.IMCODES_CHANNEL_PLUGINS_DIR ?? join(imcodesStateDir(), 'plugins', 'channels');
   const loaded: string[] = [];
   const skipped: string[] = [];
   if (!dir || !existsSync(dir)) return { loaded, skipped };

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { imcodesStateDir } from '../../../util/imcodes-state-dir.js';
 import {
   CHANNEL_BUILTIN_IDS,
   CHANNEL_RUNTIME_STATUSES,
@@ -163,7 +163,7 @@ export const emailLongConnPlugin: DaemonChannelPlugin = {
     }
 
     const safeBotId = bot.botId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
-    const stateDir = process.env.IMCODES_CHANNEL_STATE_DIR || join(homedir(), '.imcodes', 'channel-state');
+    const stateDir = process.env.IMCODES_CHANNEL_STATE_DIR || join(imcodesStateDir(), 'channel-state');
     const cursorPath = join(stateDir, `email-${safeBotId}.json`);
     const mailboxKey = buildMailboxKey(imapHost, imapPort, username);
     let cursorState: EmailCursorState | null = readCursorFile(cursorPath);

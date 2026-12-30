@@ -17,9 +17,9 @@ import {
 } from '@shared/channel-plugins.js';
 import {
   AUTOMATION_WEBHOOK_PROVIDER_VALUES,
+  listAutomationWebhookProviderCatalog,
   type AutomationWebhookDto,
-} from '@shared/automation-webhooks.js';
-import { listAutomationWebhookProviderCatalog } from '@shared/automation-webhook-providers.js';
+} from '@shared/automation-webhook-providers.js';
 import enLocale from '../src/i18n/locales/en.json';
 import zhCNLocale from '../src/i18n/locales/zh-CN.json';
 import { ChannelPluginsSettings } from '../src/components/ChannelPluginsSettings.js';

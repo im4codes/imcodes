@@ -6,7 +6,7 @@
  * `shared/automation-webhooks.ts`.
  */
 
-import type { AutomationWebhookEventData } from './automation-webhooks.js';
+export const AUTOMATION_WEBHOOK_API_PATH = '/api/automation-webhooks' as const;
 
 export const AUTOMATION_WEBHOOK_PROVIDERS = {
   GITHUB: 'github',
@@ -20,6 +20,61 @@ export const AUTOMATION_WEBHOOK_PROVIDERS = {
 
 export type AutomationWebhookProvider =
   (typeof AUTOMATION_WEBHOOK_PROVIDERS)[keyof typeof AUTOMATION_WEBHOOK_PROVIDERS];
+
+export interface AutomationWebhookFilters {
+  events?: string[];
+  branches?: string[];
+  conclusions?: string[];
+  actions?: string[];
+  labels?: string[];
+}
+
+export interface AutomationWebhookEventData {
+  event: string;
+  action?: string;
+  conclusion?: string;
+  repository?: string;
+  branch?: string;
+  commitSha?: string;
+  workflowName?: string;
+  runUrl?: string;
+  issueOrPrNumber?: number;
+  title?: string;
+  author?: string;
+  labels?: string[];
+  summary?: string;
+  excerpt?: string;
+}
+
+export interface AutomationWebhookDto {
+  id: string;
+  serverId: string;
+  sessionName: string;
+  name: string;
+  provider: AutomationWebhookProvider;
+  filters: AutomationWebhookFilters;
+  promptTemplate: string;
+  enabled: boolean;
+  webhookPath: string;
+  triggerCount: number;
+  lastTriggeredAt: number | null;
+  lastStatus: string | null;
+  lastDeliveryId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CreateAutomationWebhookResponse {
+  trigger: AutomationWebhookDto;
+  secret: string;
+  webhookPath: string;
+}
+
+export interface RotateAutomationWebhookSecretResponse {
+  id: string;
+  secret: string;
+  updatedAt: number;
+}
 
 export const AUTOMATION_WEBHOOK_PROVIDER_VALUES = [
   AUTOMATION_WEBHOOK_PROVIDERS.GITHUB,

@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, basename } from 'node:path';
-import { homedir } from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { imcodesStateDir } from '../../util/imcodes-state-dir.js';
 import {
   CHANNEL_LIMITS,
   buildChannelInboundEnvelope,
@@ -112,7 +112,7 @@ async function downloadInboundAttachments(
   if (!attachments || attachments.length === 0) return [];
   const fetchImpl = deps.fetchImpl ?? fetch;
   const safeBotId = botId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
-  const dir = join(deps.uploadsBaseDir ?? join(homedir(), '.imcodes', 'uploads'), `channel-${safeBotId}`);
+  const dir = join(deps.uploadsBaseDir ?? join(imcodesStateDir(), 'uploads'), `channel-${safeBotId}`);
   const saved: string[] = [];
 
   for (const att of attachments.slice(0, CHANNEL_LIMITS.MAX_ATTACHMENTS)) {

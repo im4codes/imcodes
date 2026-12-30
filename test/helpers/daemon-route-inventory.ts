@@ -5,6 +5,7 @@ import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from '../../shared/worker-sessi
 import { USAGE_INGEST_ROUTE_SUFFIX } from '../../shared/usage-analytics.js';
 import { CONTROLLED_NODE_INSTALL_PAYLOAD_SUBPATH } from '../../shared/controlled-node-install.js';
 import { R2_RELAY_API } from '../../shared/r2-relay.js';
+import { CHANNEL_DAEMON_BOTS_SUBPATH } from '../../shared/channel-plugins.js';
 
 const sharedSources = new Map<string, ts.SourceFile | null>();
 
@@ -44,7 +45,8 @@ export function scanApiPaths(file: string, text: string): ApiPathUse[] {
               : symbol === 'R2_RELAY_API.ROOT' ? R2_RELAY_API.ROOT
                 : symbol === 'R2_RELAY_API.UPLOADS' ? R2_RELAY_API.UPLOADS
                   : symbol === 'R2_RELAY_API.DOWNLOADS' ? R2_RELAY_API.DOWNLOADS
-                    : undefined;
+                    : symbol === 'CHANNEL_DAEMON_BOTS_SUBPATH' ? CHANNEL_DAEMON_BOTS_SUBPATH
+                      : undefined;
         // A suffix helper can select several routes. Check its base here; the
         // real method+suffix combinations are checked by client flow tests.
         value += staticValue ?? (symbol === 'suffix' ? '' : ':param');
@@ -103,6 +105,7 @@ export function isNonDaemonApiUse(use: ApiPathUse): boolean {
     'src/node/runtime.ts': ['/api/server/:param/ws'], // controlled-node WS handshake
     'src/ops/verify-watch-sticky.ts': ['/api/server/:param/timeline/history', '/api/server/:param/session/send'], // operator CLI JWT
     'src/tracker/gitlab.ts': ['/api/v4'], // external GitLab API token
+    'src/daemon/channels/plugins/mattermost.ts': ['/api/v4/websocket', '/api/v4/users/me', '/api/v4/files', '/api/v4/files/:param', '/api/v4/posts'], // external Mattermost server API
     'src/repo/detector.ts': ['/api/v3', '/api/v4'], // repository metadata, not a server call
     'src/agent/providers/codebuddy-streamable-http.ts': ['/api/v1/acp', '/api/v1/acp/connect'], // local loopback CodeBuddy CLI streamable-http ACP gateway, not IM.codes server
   };

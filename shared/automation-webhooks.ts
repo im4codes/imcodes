@@ -17,10 +17,13 @@ import {
   getAutomationWebhookProviderSpec,
   normalizeBranchRef,
   truncateText,
+  type AutomationWebhookEventData,
+  type AutomationWebhookFilters,
   type AutomationWebhookProvider,
 } from './automation-webhook-providers.js';
 
 export {
+  AUTOMATION_WEBHOOK_API_PATH,
   AUTOMATION_WEBHOOK_AUTH_MODES,
   AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES,
   AUTOMATION_WEBHOOK_GITEE_EVENT_NAMES,
@@ -48,15 +51,19 @@ export {
   normalizeBranchRef,
   truncateText,
   type AutomationWebhookAuthMode,
+  type AutomationWebhookDto,
+  type AutomationWebhookEventData,
   type AutomationWebhookExtractContext,
+  type AutomationWebhookFilters,
   type AutomationWebhookGitHubEvent,
   type AutomationWebhookProvider,
   type AutomationWebhookProviderCatalogEntry,
   type AutomationWebhookProviderCategory,
   type AutomationWebhookProviderSpec,
+  type CreateAutomationWebhookResponse,
+  type RotateAutomationWebhookSecretResponse,
 } from './automation-webhook-providers.js';
 
-export const AUTOMATION_WEBHOOK_API_PATH = '/api/automation-webhooks' as const;
 export const AUTOMATION_WEBHOOK_INBOUND_SUBPATH = '/automation' as const;
 export const AUTOMATION_WEBHOOK_INBOUND_PREFIX = '/webhook/automation' as const;
 export const AUTOMATION_WEBHOOK_SOURCE = 'automation_webhook' as const;
@@ -94,61 +101,6 @@ export const AUTOMATION_WEBHOOK_AUDIT_ACTIONS = {
   ROTATE_SECRET: 'automation_webhook.rotate_secret',
   DELETE: 'automation_webhook.delete',
 } as const;
-
-export interface AutomationWebhookFilters {
-  events?: string[];
-  branches?: string[];
-  conclusions?: string[];
-  actions?: string[];
-  labels?: string[];
-}
-
-export interface AutomationWebhookEventData {
-  event: string;
-  action?: string;
-  conclusion?: string;
-  repository?: string;
-  branch?: string;
-  commitSha?: string;
-  workflowName?: string;
-  runUrl?: string;
-  issueOrPrNumber?: number;
-  title?: string;
-  author?: string;
-  labels?: string[];
-  summary?: string;
-  excerpt?: string;
-}
-
-export interface AutomationWebhookDto {
-  id: string;
-  serverId: string;
-  sessionName: string;
-  name: string;
-  provider: AutomationWebhookProvider;
-  filters: AutomationWebhookFilters;
-  promptTemplate: string;
-  enabled: boolean;
-  webhookPath: string;
-  triggerCount: number;
-  lastTriggeredAt: number | null;
-  lastStatus: string | null;
-  lastDeliveryId: string | null;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface CreateAutomationWebhookResponse {
-  trigger: AutomationWebhookDto;
-  secret: string;
-  webhookPath: string;
-}
-
-export interface RotateAutomationWebhookSecretResponse {
-  id: string;
-  secret: string;
-  updatedAt: number;
-}
 
 export function buildAutomationWebhookPath(triggerId: string): string {
   return `${AUTOMATION_WEBHOOK_INBOUND_PREFIX}/${encodeURIComponent(triggerId)}`;

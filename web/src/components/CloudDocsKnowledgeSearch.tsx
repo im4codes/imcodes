@@ -365,10 +365,25 @@ export function CloudDocsKnowledgeSearch({
     });
   };
 
-  const indexedCount = status?.counts[CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED] ?? 0;
-  const pendingCount = status?.counts[CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING] ?? 0;
-  const lexicalOnlyCount = status?.counts[CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY] ?? 0;
-  const failedCount = status?.counts[CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED] ?? 0;
+  const statusCounts = status?.counts && typeof status.counts === 'object' && !Array.isArray(status.counts)
+    ? status.counts
+    : null;
+  const hasValidStatus = Boolean(
+    status
+    && statusCounts
+    && typeof status.totalDocs === 'number'
+    && Number.isFinite(status.totalDocs)
+    && typeof status.totalChunks === 'number'
+    && Number.isFinite(status.totalChunks),
+  );
+  const readStatusCount = (key: keyof CloudDocIndexStatusSummary['counts']): number => {
+    const val = statusCounts?.[key];
+    return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  };
+  const indexedCount = readStatusCount(CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED);
+  const pendingCount = readStatusCount(CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING);
+  const lexicalOnlyCount = readStatusCount(CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY);
+  const failedCount = readStatusCount(CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED);
 
   return (
     <section class="cdoc-ksearch" data-testid="cloud-docs-knowledge-search">
@@ -395,7 +410,7 @@ export function CloudDocsKnowledgeSearch({
         </div>
 
         <div class="cdoc-ksearch-status" data-testid="cdoc-index-status-bar">
-          {status ? (
+          {hasValidStatus && status ? (
             <>
               <span class="cdoc-ksearch-status-summary">
                 {t('cloud_docs.knowledge_search.status_summary', 'Indexed {{indexed}}/{{total}} · {{chunks}} chunks', {

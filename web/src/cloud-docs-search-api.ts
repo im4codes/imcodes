@@ -119,14 +119,29 @@ export async function searchCloudDocs(params: SearchCloudDocsParams): Promise<Cl
   });
 }
 
+function isValidCloudDocIndexStatus(value: unknown): value is CloudDocIndexStatusSummary {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Partial<CloudDocIndexStatusSummary>;
+  return (
+    typeof obj.totalDocs === 'number'
+    && Number.isFinite(obj.totalDocs)
+    && typeof obj.totalChunks === 'number'
+    && Number.isFinite(obj.totalChunks)
+    && typeof obj.counts === 'object'
+    && obj.counts !== null
+    && !Array.isArray(obj.counts)
+  );
+}
+
 export async function getCloudDocIndexStatus(
   params: GetCloudDocIndexStatusParams = {},
-): Promise<CloudDocIndexStatusSummary> {
+): Promise<CloudDocIndexStatusSummary | null> {
   const qs = params.folderId ? `?folderId=${encodeURIComponent(params.folderId)}` : '';
-  return apiFetch<CloudDocIndexStatusSummary>(`${CLOUD_DOC_INDEX_STATUS_API_PATH}${qs}`, {
+  const res = await apiFetch<unknown>(`${CLOUD_DOC_INDEX_STATUS_API_PATH}${qs}`, {
     method: 'GET',
     ...(params.signal ? { signal: params.signal } : {}),
   });
+  return isValidCloudDocIndexStatus(res) ? res : null;
 }
 
 export async function reindexCloudDoc(

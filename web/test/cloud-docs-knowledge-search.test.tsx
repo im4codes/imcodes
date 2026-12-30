@@ -517,4 +517,29 @@ describe('CloudDocsKnowledgeSearch component', () => {
     expect(await runCloudDocReindexWithNotice('doc-lock', tMock, onNotice, vi.fn(), 'acct-A')).toBe(true);
     expect(docReindexCalls).toBe(2);
   });
+
+  it('safely falls back to unavailable status when index-status returns {}, null, undefined, or missing counts', async () => {
+    for (const malformed of [{}, null, undefined, { totalDocs: 3, totalChunks: 5 }]) {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path.startsWith(CLOUD_DOC_INDEX_STATUS_API_PATH)) return malformed;
+        throw new Error(`Unexpected path: ${path}`);
+      });
+
+      const direct = await getCloudDocIndexStatus({ folderId: 'fld-old' });
+      expect(direct).toBeNull();
+
+      const { getByTestId, unmount } = render(
+        <CloudDocsKnowledgeSearch
+          folderId="fld-old"
+          canWrite={false}
+          onOpenDoc={vi.fn()}
+          onRefreshDocs={vi.fn()}
+        />,
+      );
+      await waitFor(() => {
+        expect(getByTestId('cdoc-index-status-bar').textContent).toContain('Index status unavailable');
+      });
+      unmount();
+    }
+  });
 });
