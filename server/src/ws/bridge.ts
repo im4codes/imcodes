@@ -193,6 +193,13 @@ import {
   resolvePendingExternalMcp,
 } from './external-mcp-registry.js';
 import {
+  allocateExternalMcpCatalogEpochDb,
+  claimExternalMcpCatalogOwnershipDb,
+  clearExternalMcpCatalogDb,
+  isExternalMcpHostRole,
+  persistExternalMcpCatalogDb,
+} from './external-mcp-bridge.js';
+import {
   canonicalJsonStringify,
   resolveExternalMcpAccessClass,
   validateExternalMcpCatalogFrame,
@@ -9238,7 +9245,7 @@ export class WsBridge {
         }
         this.resetLegacyUpgradeRescueForGeneration(connectionGeneration);
         this.clearAutoBootstrapVerifyRetryTimer();
-        if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+        if (isExternalMcpHostRole(this.daemonNodeRole)) {
           const claimEpoch = await this.allocateExternalMcpCatalogEpoch(db);
           if (this.daemonWs !== ws || this.daemonGeneration !== connectionGeneration) {
             return;
@@ -10018,6 +10025,36 @@ export class WsBridge {
         return;
       }
 
+      // Admitted for both CONTROLLED nodes and FULL daemons (unclaimed connections already returned above).
+      if (isExternalMcpHostRole(this.daemonNodeRole)) {
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_RESULT) {
+          if (!this.resolveValidatedExternalMcpResult(msg)) {
+            WsBridge.controlledInboundDropped++;
+          }
+          return;
+        }
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG) {
+          const validated = validateExternalMcpCatalogFrame(msg);
+          const db = this.db;
+          const ownerToken = this.externalMcpCatalogOwnerToken;
+          const claimEpoch = this.externalMcpCatalogEpoch;
+          if (!validated.ok || !db || !ownerToken || !claimEpoch) {
+            if (!validated.ok) {
+              logger.warn({ serverId: this.serverId, error: validated.error }, 'Dropped invalid external_mcp.catalog frame');
+            }
+            WsBridge.controlledInboundDropped++;
+            return;
+          }
+          const isEmpty = validated.value.sources.length === 0;
+          const canonicalJson = isEmpty ? null : canonicalJsonStringify(validated.value);
+          const digest = canonicalJson ? createHash('sha256').update(canonicalJson).digest('hex') : null;
+          this.externalMcpCatalogSnapshot = isEmpty ? null : validated.value;
+          this.externalMcpCatalogDigest = digest;
+          this.enqueueExternalMcpCatalogPersist(db, ownerToken, claimEpoch, canonicalJson, connectionGeneration);
+          return;
+        }
+      }
+
       // 10.2 — a CONTROLLED node's WS is a strict allowlist surface: it may ONLY
       // deliver validated remote-desktop signaling, bounded session-readiness
       // metadata, exec/file results, and heartbeats. Every other inbound frame is dropped
@@ -10125,32 +10162,6 @@ export class WsBridge {
           if (!this.resolveValidatedComputerUseResult(msg)) {
             WsBridge.controlledInboundDropped++;
           }
-          return;
-        }
-        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_RESULT) {
-          if (!this.resolveValidatedExternalMcpResult(msg)) {
-            WsBridge.controlledInboundDropped++;
-          }
-          return;
-        }
-        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG) {
-          const validated = validateExternalMcpCatalogFrame(msg);
-          const db = this.db;
-          const ownerToken = this.externalMcpCatalogOwnerToken;
-          const claimEpoch = this.externalMcpCatalogEpoch;
-          if (!validated.ok || !db || !ownerToken || !claimEpoch) {
-            if (!validated.ok) {
-              logger.warn({ serverId: this.serverId, error: validated.error }, 'Dropped invalid external_mcp.catalog frame');
-            }
-            WsBridge.controlledInboundDropped++;
-            return;
-          }
-          const isEmpty = validated.value.sources.length === 0;
-          const canonicalJson = isEmpty ? null : canonicalJsonStringify(validated.value);
-          const digest = canonicalJson ? createHash('sha256').update(canonicalJson).digest('hex') : null;
-          this.externalMcpCatalogSnapshot = isEmpty ? null : validated.value;
-          this.externalMcpCatalogDigest = digest;
-          this.enqueueExternalMcpCatalogPersist(db, ownerToken, claimEpoch, canonicalJson, connectionGeneration);
           return;
         }
         if (msg.type === DAEMON_MSG.CONTROLLED_NODE_AUTO_UNLOCK_RESULT) {
@@ -10584,9 +10595,9 @@ export class WsBridge {
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
-        const closingExternalMcpOwnerToken = wasControlled ? this.externalMcpCatalogOwnerToken : null;
-        const closingExternalMcpEpoch = wasControlled ? this.externalMcpCatalogEpoch : null;
-        if (wasControlled) {
+        const closingExternalMcpOwnerToken = this.externalMcpCatalogOwnerToken;
+        const closingExternalMcpEpoch = this.externalMcpCatalogEpoch;
+        if (closingExternalMcpOwnerToken || this.externalMcpCatalogSnapshot || wasControlled) {
           this.externalMcpCatalogOwnerToken = null;
           this.externalMcpCatalogEpoch = null;
           this.externalMcpCatalogDigest = null;
@@ -10691,7 +10702,7 @@ export class WsBridge {
         // daemon never reconnects anywhere, health-check marks it offline.
         if (!isRebalanceClose) {
           void clearProviderStatus(db, this.serverId).catch(() => {});
-          if (wasControlled && closingExternalMcpOwnerToken && closingExternalMcpEpoch) {
+          if (closingExternalMcpOwnerToken && closingExternalMcpEpoch) {
             this.enqueueExternalMcpCatalogClear(db, closingExternalMcpOwnerToken, closingExternalMcpEpoch);
           }
           updateServerStatus(db, this.serverId, 'offline').catch((err) =>
@@ -20626,10 +20637,10 @@ export class WsBridge {
       }
       const closingWs = this.daemonWs;
       const closingGeneration = this.daemonGeneration;
-      const closingWasControlled = this.daemonNodeRole === NODE_ROLE.CONTROLLED;
-      const closingExternalMcpOwnerToken = closingWasControlled ? this.externalMcpCatalogOwnerToken : null;
-      const closingExternalMcpEpoch = closingWasControlled ? this.externalMcpCatalogEpoch : null;
-      if (closingWasControlled) {
+      const closingWasExternalMcpHost = isExternalMcpHostRole(this.daemonNodeRole);
+      const closingExternalMcpOwnerToken = closingWasExternalMcpHost ? this.externalMcpCatalogOwnerToken : null;
+      const closingExternalMcpEpoch = closingWasExternalMcpHost ? this.externalMcpCatalogEpoch : null;
+      if (closingWasExternalMcpHost) {
         this.externalMcpCatalogOwnerToken = null;
         this.externalMcpCatalogEpoch = null;
         this.externalMcpCatalogDigest = null;
@@ -20786,7 +20797,7 @@ export class WsBridge {
     // refused the request from a macOS node that had just advertised it could
     // install -- the browser showed the button, the node was ready to act, and
     // the relay in between dropped it.
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (!isExternalMcpHostRole(this.daemonNodeRole)) return 'offline';
     if (!(this.hasDaemonCapability(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
       || this.hasDaemonCapability(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY))) {
       if (this.hasDaemonCapability(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)
@@ -21423,7 +21434,7 @@ export class WsBridge {
   tryRequestControlledNodeRemoteDesktopPermissions(expectedGeneration: number): 'sent' | 'offline' | 'generation_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (!isExternalMcpHostRole(this.daemonNodeRole)) return 'offline';
     try {
       this.daemonWs.send(JSON.stringify({ type: REMOTE_DESKTOP_PERMISSION_MSG.REQUEST }));
       return 'sent';
@@ -21459,7 +21470,7 @@ export class WsBridge {
   ): 'sent' | 'offline' | 'generation_changed' | 'catalog_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (!isExternalMcpHostRole(this.daemonNodeRole)) return 'offline';
     if (binding) {
       if (
         this.externalMcpCatalogOwnerToken !== binding.expectedOwnerToken
@@ -23221,13 +23232,7 @@ export class WsBridge {
 
   private async allocateExternalMcpCatalogEpoch(db: Database): Promise<string | null> {
     try {
-      const row = await db.queryOne<{ epoch?: string | number | null }>(
-        `SELECT nextval('external_mcp_catalog_epoch_seq')::text AS epoch`,
-      );
-      const raw = row?.epoch;
-      if (raw === undefined || raw === null) return null;
-      const normalized = String(raw).trim();
-      return /^\d+$/.test(normalized) ? normalized : null;
+      return await allocateExternalMcpCatalogEpochDb(db);
     } catch (err) {
       logger.warn({ err, serverId: this.serverId }, 'Failed to allocate external_mcp_catalog epoch');
       return null;
@@ -23251,24 +23256,13 @@ export class WsBridge {
           this.daemonGeneration !== expectedGeneration
           || this.externalMcpCatalogOwnerToken !== ownerToken
           || this.externalMcpCatalogEpoch !== claimEpoch
-          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          || !isExternalMcpHostRole(this.daemonNodeRole)
         ) {
           return;
         }
-        const rows = await db.query<{ external_mcp_catalog_owner?: string | null }>(
-          `UPDATE servers
-              SET external_mcp_catalog = NULL,
-                  external_mcp_catalog_owner = $2,
-                  external_mcp_catalog_epoch = $3::bigint
-            WHERE id = $1
-              AND node_role = $4
-              AND revoked_at IS NULL
-              AND $3::bigint > COALESCE(external_mcp_catalog_epoch, 0)
-            RETURNING external_mcp_catalog_owner`,
-          [this.serverId, ownerToken, claimEpoch, NODE_ROLE.CONTROLLED],
-        );
+        const claimed = await claimExternalMcpCatalogOwnershipDb(db, this.serverId, ownerToken, claimEpoch);
         if (
-          rows.length === 0
+          !claimed
           && this.daemonGeneration === expectedGeneration
           && this.externalMcpCatalogOwnerToken === ownerToken
         ) {
@@ -23303,33 +23297,11 @@ export class WsBridge {
           || this.externalMcpCatalogOwnerToken !== ownerToken
           || this.externalMcpCatalogEpoch !== claimEpoch
           || !this.authenticated
-          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          || !isExternalMcpHostRole(this.daemonNodeRole)
         ) {
           return;
         }
-        if (catalogJson === null) {
-          await db.query(
-            `UPDATE servers
-                SET external_mcp_catalog = NULL
-              WHERE id = $1
-                AND node_role = $2
-                AND revoked_at IS NULL
-                AND external_mcp_catalog_owner = $3
-                AND external_mcp_catalog_epoch = $4::bigint`,
-            [this.serverId, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
-          );
-        } else {
-          await db.query(
-            `UPDATE servers
-                SET external_mcp_catalog = $2::jsonb
-              WHERE id = $1
-                AND node_role = $3
-                AND revoked_at IS NULL
-                AND external_mcp_catalog_owner = $4
-                AND external_mcp_catalog_epoch = $5::bigint`,
-            [this.serverId, catalogJson, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
-          );
-        }
+        await persistExternalMcpCatalogDb(db, this.serverId, ownerToken, claimEpoch, catalogJson);
       })
       .catch((err) => {
         logger.warn({ err, serverId: this.serverId }, 'Failed to persist external_mcp_catalog');
@@ -23350,16 +23322,7 @@ export class WsBridge {
     this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
       .then(async () => {
         if (this.externalMcpCatalogSeq !== seq) return;
-        await db.query(
-          `UPDATE servers
-              SET external_mcp_catalog = NULL,
-                  external_mcp_catalog_owner = NULL
-            WHERE id = $1
-              AND node_role = $2
-              AND external_mcp_catalog_owner = $3
-              AND external_mcp_catalog_epoch = $4::bigint`,
-          [this.serverId, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
-        );
+        await clearExternalMcpCatalogDb(db, this.serverId, ownerToken, claimEpoch);
       })
       .catch((err) => {
         logger.warn({ err, serverId: this.serverId }, 'Failed to clear external_mcp_catalog');

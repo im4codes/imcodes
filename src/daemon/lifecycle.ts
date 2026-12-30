@@ -71,6 +71,9 @@ import { handleTcpTunnelBinaryFrame } from './tcp-tunnel-relay.js';
 import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv, resolveAuthoritativeSessionListState } from './session-list.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import { getActiveChannelPluginManager, setActiveChannelPluginManager, startLifecycleChannelPluginManager } from './channels/manager.js';
+import { ExternalMcpHost, getActiveExternalMcpHost, setActiveExternalMcpHost } from './external-mcp-host.js';
+import { EXTERNAL_MCP_ENV_DIR_OVERRIDE } from '../../shared/external-mcp-local.js';
+import { isUnderTestRunner } from '../util/test-home-guard.js';
 import {
   cleanupSessionSharedMachineAuthorityOnRemoval,
   clearAllDaemonTurnAuthoritiesOnDisconnect,
@@ -1278,6 +1281,7 @@ export async function startup(): Promise<DaemonContext> {
         },
       });
       closeDaemonPortForwards('server_link_disconnected');
+      getActiveExternalMcpHost()?.cancelInflight();
       cancelPendingCollabDrainRetry();
     });
     const capabilitySyncServiceForOwner = (ownerId: string): CapabilitySyncService => {
@@ -1340,6 +1344,17 @@ export async function startup(): Promise<DaemonContext> {
         logger.warn({ error }, 'Capability operation outbox replay failed');
       });
     });
+    if (!isUnderTestRunner() || process.env[EXTERNAL_MCP_ENV_DIR_OVERRIDE] !== undefined) {
+      void getActiveExternalMcpHost()?.stop().catch(() => {});
+      const externalMcpHost = new ExternalMcpHost({
+        send: (frame) => serverLink!.trySend(frame),
+      });
+      setActiveExternalMcpHost(externalMcpHost);
+      externalMcpHost.start();
+      serverLink.onOpen(() => {
+        externalMcpHost.publishCatalogNow();
+      });
+    }
     const capabilitySyncHandler = new CapabilitySyncFrameHandler({
       serviceForOwner: capabilitySyncServiceForOwner,
       requestFullSnapshot: () => serverLink!.send({ type: CAPABILITY_SYNC_MSG.REQUEST }),
@@ -2593,6 +2608,8 @@ async function performShutdown(exitCode: number): Promise<void> {
       stopCronPreCheckCallbackSweeper();
       await getActiveChannelPluginManager()?.stopAll().catch(() => {});
       setActiveChannelPluginManager(null);
+      await getActiveExternalMcpHost()?.stop().catch(() => {});
+      setActiveExternalMcpHost(null);
       await cgroupValidationProbes?.stopPhase('mcp');
       logger.info({ shutdownPhase: 'mcp' }, 'Daemon shutdown phase MCP completed');
     },

@@ -472,6 +472,7 @@ import {
 } from '../../shared/openspec-auto-deliver.js';
 import { capFsGitStatusFiles, FS_SESSION_ROOT_PATH, FS_WRITE_ERROR, mergeFsGitStatusWithIgnored, type FsReadResponse } from '../shared/transport/fs.js';
 import { hasFsReadRangeParams, isExactDotEnvPath, parseFsReadRangeParams, readFileRangeUtf8 } from './fs-read-range.js';
+import { getActiveExternalMcpHost } from './external-mcp-host.js';
 import { P2P_CONFIG_ERROR, P2P_CONFIG_MSG, MAX_P2P_PARTICIPANTS } from '../../shared/p2p-config-events.js';
 import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { SESSION_GROUP_CLONE_MSG } from '../../shared/session-group-clone.js';
@@ -3646,6 +3647,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       setDaemonCliControlEnabled(cmd.enabled === true, {
         ...(typeof cmd.sharedHost === 'boolean' ? { sharedHost: cmd.sharedHost } : {}),
       });
+      break;
+    case DAEMON_COMMAND_TYPES.EXTERNAL_MCP_INVOKE:
+      void getActiveExternalMcpHost()?.handleInvoke(cmd);
       break;
     case DAEMON_COMMAND_TYPES.DAEMON_UPGRADE:
       try {

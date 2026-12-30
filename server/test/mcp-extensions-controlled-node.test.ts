@@ -127,7 +127,7 @@ function makeDb(auditInserts: Array<unknown[]> = []): Database {
         auditInserts.push(params ?? []);
         return [];
       }
-      if (sql.includes('external_mcp_catalog IS NOT NULL')) {
+      if (sql.includes('external_mcp_catalog IS NOT NULL') && sql.includes('ANY($1::text[])')) {
         const ids = (params?.[0] as string[] | undefined) ?? [];
         return ids
           .map((id) => mockState.serverRowsById.get(id))
@@ -139,6 +139,16 @@ function makeDb(auditInserts: Array<unknown[]> = []): Database {
             && row.external_mcp_catalog != null
             && row.external_mcp_catalog_owner != null,
           ));
+      }
+      if (sql.includes('external_mcp_catalog IS NOT NULL') && sql.includes('user_id = $1')) {
+        const [userId, role, status] = params ?? [];
+        return [...mockState.serverRowsById.values()].filter((row) =>
+          row.user_id === userId
+          && row.node_role === role
+          && row.status === status
+          && row.revoked_at == null
+          && row.external_mcp_catalog != null
+          && row.external_mcp_catalog_owner != null);
       }
       return [];
     }),

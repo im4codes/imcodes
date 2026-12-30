@@ -100,12 +100,18 @@ interface NodeCatalogRow {
 
 interface TargetCatalogServerRow {
   id: string;
+  user_id?: string | null;
   node_role: string | null;
   status: string | null;
   last_heartbeat_at: number | null;
   revoked_at: number | null;
   external_mcp_catalog: unknown;
   external_mcp_catalog_owner: string | null;
+}
+
+interface FullCatalogRow extends NodeCatalogRow {
+  status: string | null;
+  last_heartbeat_at: number | null;
 }
 
 async function defaultDispatcher(
@@ -243,35 +249,76 @@ async function loadAccessibleOnlineNodeCatalogs(
         });
 
   const eligible = candidates.filter((row) => row.revoked_at == null && row.exec_enabled === true);
-  if (eligible.length === 0) return [];
+  const catalogRows: NodeCatalogRow[] = [];
 
-  const presence = await resolveEffectivePresenceBatch(
-    eligible.map((row) => ({
-      serverId: row.id,
-      dbNodeId: row.node_id,
-      dbStatus: row.status,
-      dbLastHeartbeatAt: row.last_heartbeat_at,
-    })),
-    now,
-    MACHINE_PRESENCE_STALENESS_MS,
-    presenceStore,
-  );
-  const onlineIds = eligible
-    .filter((row) => presence.get(row.id)?.online === true)
-    .map((row) => row.id);
-  if (onlineIds.length === 0) return [];
+  if (eligible.length > 0) {
+    const presence = await resolveEffectivePresenceBatch(
+      eligible.map((row) => ({
+        serverId: row.id,
+        dbNodeId: row.node_id,
+        dbStatus: row.status,
+        dbLastHeartbeatAt: row.last_heartbeat_at,
+      })),
+      now,
+      MACHINE_PRESENCE_STALENESS_MS,
+      presenceStore,
+    );
+    const onlineIds = eligible
+      .filter((row) => presence.get(row.id)?.online === true)
+      .map((row) => row.id);
+    if (onlineIds.length > 0) {
+      const controlledRows = await db.query<NodeCatalogRow>(
+        `SELECT id, node_id, display_name, ref_name, external_mcp_catalog
+           FROM servers
+          WHERE id = ANY($1::text[])
+            AND node_role = $2
+            AND status = $3
+            AND revoked_at IS NULL
+            AND external_mcp_catalog IS NOT NULL
+            AND external_mcp_catalog_owner IS NOT NULL`,
+        [onlineIds, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STATUS.ONLINE],
+      );
+      catalogRows.push(...controlledRows);
+    }
+  }
 
-  const catalogRows = await db.query<NodeCatalogRow>(
-    `SELECT id, node_id, display_name, ref_name, external_mcp_catalog
-       FROM servers
-      WHERE id = ANY($1::text[])
-        AND node_role = $2
-        AND status = $3
-        AND revoked_at IS NULL
-        AND external_mcp_catalog IS NOT NULL
-        AND external_mcp_catalog_owner IS NOT NULL`,
-    [onlineIds, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STATUS.ONLINE],
-  );
+  // Owner-authorized FULL daemons (including the calling daemon itself) may also advertise
+  // local External MCP v1 catalogs. Shared-session participants MUST NEVER see owner FULL daemons.
+  if (authority.kind !== 'participant_daemon') {
+    const fullCandidates = await db.query<FullCatalogRow>(
+      `SELECT id, node_id, display_name, ref_name, status, last_heartbeat_at, external_mcp_catalog
+         FROM servers
+        WHERE user_id = $1
+          AND node_role = $2
+          AND status = $3
+          AND revoked_at IS NULL
+          AND external_mcp_catalog IS NOT NULL
+          AND external_mcp_catalog_owner IS NOT NULL`,
+      [authority.userId, NODE_ROLE.FULL, MACHINE_PRESENCE_STATUS.ONLINE],
+    );
+    const seenIds = new Set(catalogRows.map((row) => row.id));
+    const uniqueFull = fullCandidates.filter((row) => !seenIds.has(row.id));
+    if (uniqueFull.length > 0) {
+      const fullPresence = await resolveEffectivePresenceBatch(
+        uniqueFull.map((row) => ({
+          serverId: row.id,
+          dbNodeId: row.node_id,
+          dbStatus: row.status,
+          dbLastHeartbeatAt: row.last_heartbeat_at,
+        })),
+        now,
+        MACHINE_PRESENCE_STALENESS_MS,
+        presenceStore,
+      );
+      for (const row of uniqueFull) {
+        if (fullPresence.get(row.id)?.online === true) {
+          catalogRows.push(row);
+        }
+      }
+    }
+  }
+
+  if (catalogRows.length === 0) return [];
 
   const results: Array<{ row: NodeCatalogRow; catalog: ExternalMcpCatalogFrame }> = [];
   for (const row of catalogRows) {
@@ -469,10 +516,12 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       return c.json({ error: 'extension_tool_not_found' }, 404);
     }
 
-    if (!authority.isDaemon || c.get('nodeRole') !== NODE_ROLE.FULL) {
+    const isFullDaemonCaller = authority.isDaemon && c.get('nodeRole') === NODE_ROLE.FULL;
+    const isInteractiveOwner = authority.kind === 'interactive_user';
+    if (!isFullDaemonCaller && !isInteractiveOwner) {
       return c.json({ error: 'scoped_auth' }, 403);
     }
-    const sourceServerId = authority.sourceServerId;
+    const sourceServerId = authority.isDaemon ? authority.sourceServerId : null;
     const now = Date.now();
 
     let targetId: string | null = null;
@@ -492,6 +541,9 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
         return c.json({ error: 'target_forbidden' }, 403);
       }
     } else {
+      if (!isFullDaemonCaller && !isInteractiveOwner) {
+        return c.json({ error: 'extension_tool_not_found' }, 404);
+      }
       const nodeCatalogs = await loadAccessibleOnlineNodeCatalogs(c.env.DB, authority, now);
       const matches = nodeCatalogs
         .filter(({ catalog }) => catalog.sources.some((src) => src.tools.some((tool) => tool.name === toolName)))
@@ -511,15 +563,11 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       targetId = matches[0]!.serverId;
     }
 
-    if (targetId === sourceServerId) {
-      return c.json({ error: 'scoped_auth' }, 403);
-    }
-
     // Read target metadata AND presence internally BEFORE admission, keeping ZERO async gaps
     // between `gateMachineAction` returning `{ ok: true }` and dispatch, and NEVER revealing
-    // 404/503 until `gateMachineAction` succeeds.
+    // 404/503 until admission succeeds.
     const targetRow = await c.env.DB.queryOne<TargetCatalogServerRow>(
-      `SELECT id, node_role, status, last_heartbeat_at, revoked_at, external_mcp_catalog, external_mcp_catalog_owner
+      `SELECT id, user_id, node_role, status, last_heartbeat_at, revoked_at, external_mcp_catalog, external_mcp_catalog_owner
          FROM servers
         WHERE id = $1`,
       [targetId],
@@ -534,50 +582,91 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
           presenceStore: getPresenceRouteStore(),
         })
       : { online: false, lastHeartbeatAt: null, lease: null, storeError: false };
-    const declared = (
-      targetRow
-      && targetRow.revoked_at == null
-      && targetRow.node_role === NODE_ROLE.CONTROLLED
-    )
-      ? findToolInCatalog(targetRow.external_mcp_catalog, toolName)
-      : null;
 
-    const cleanArgs: Record<string, unknown> = { ...(args as Record<string, unknown>) };
-    if (declared && !providerSchemaDeclaresTargetMachineArg(declared.tool.inputSchema)) {
-      delete cleanArgs[EXTERNAL_MCP_TARGET_MACHINE_ARG];
-    }
+    let declared: ReturnType<typeof findToolInCatalog> = null;
+    let action: (typeof MACHINE_ACTION)[keyof typeof MACHINE_ACTION] = MACHINE_ACTION.EXEC;
+    let expectedAccessClass: (typeof EXTERNAL_MCP_ACCESS_CLASS)[keyof typeof EXTERNAL_MCP_ACCESS_CLASS] = EXTERNAL_MCP_ACCESS_CLASS.EXECUTE;
+    let cleanArgs: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+    let payloadSummary = describeActionPayload(JSON.stringify({ tool: toolName, sourceId: null, arguments: cleanArgs }));
+    let auditSourceServerId = sourceServerId ?? targetId;
+    let delegatedActorUserId: string | undefined;
+    let accessSource: string | null = 'owner';
 
-    const expectedAccessClass = declared
-      ? resolveExternalMcpAccessClass(declared.tool.accessClass)
-      : EXTERNAL_MCP_ACCESS_CLASS.EXECUTE;
-    const action = expectedAccessClass === EXTERNAL_MCP_ACCESS_CLASS.VIEW
-      ? MACHINE_ACTION.VIEW
-      : MACHINE_ACTION.EXEC;
-    const payloadSummary = describeActionPayload(
-      JSON.stringify({ tool: toolName, sourceId: declared?.sourceId ?? null, arguments: cleanArgs }),
-    );
-    const gate = await gateMachineAction(c.env.DB, {
-      token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
-      signingKey: c.env.JWT_SIGNING_KEY,
-      authenticatedSourceServerId: sourceServerId,
-      sourceOwnerUserId: authority.userId,
-      targetServerId: targetId,
-      action,
-      now,
-      payload: payloadSummary,
-    });
-    if (!gate.ok) {
-      if (gate.status === 429) c.header('Retry-After', String(MACHINE_ACTION_RATE_LIMIT.WINDOW_MS / 1000));
-      if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
-        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+    if (targetRow?.node_role === NODE_ROLE.FULL) {
+      // Strict owner-only isolation for FULL daemons: cross-tenant and shared-session
+      // participant callers MUST fail closed with 403.
+      if (
+        authority.kind === 'participant_daemon'
+        || !targetRow.user_id
+        || targetRow.user_id !== authority.userId
+      ) {
+        return c.json({ error: 'target_forbidden' }, 403);
       }
-      return c.json({ error: gate.wireReason }, gate.status);
-    }
-
-    // Admission passed: synchronously verify target/presence/frame and immediately dispatch
-    // with ZERO async waits between admission approval and dispatch registration.
-    if (!targetRow || targetRow.revoked_at != null || targetRow.node_role !== NODE_ROLE.CONTROLLED || !declared) {
-      return c.json({ error: 'extension_tool_not_found' }, 404);
+      if (targetRow.revoked_at != null) {
+        return c.json({ error: 'extension_tool_not_found' }, 404);
+      }
+      declared = findToolInCatalog(targetRow.external_mcp_catalog, toolName);
+      if (declared && !providerSchemaDeclaresTargetMachineArg(declared.tool.inputSchema)) {
+        delete cleanArgs[EXTERNAL_MCP_TARGET_MACHINE_ARG];
+      }
+      expectedAccessClass = declared
+        ? resolveExternalMcpAccessClass(declared.tool.accessClass)
+        : EXTERNAL_MCP_ACCESS_CLASS.EXECUTE;
+      action = expectedAccessClass === EXTERNAL_MCP_ACCESS_CLASS.VIEW
+        ? MACHINE_ACTION.VIEW
+        : MACHINE_ACTION.EXEC;
+      payloadSummary = describeActionPayload(
+        JSON.stringify({ tool: toolName, sourceId: declared?.sourceId ?? null, arguments: cleanArgs }),
+      );
+      if (!declared) {
+        return c.json({ error: 'extension_tool_not_found' }, 404);
+      }
+    } else {
+      if (!isFullDaemonCaller || !sourceServerId || targetId === sourceServerId) {
+        return c.json({ error: 'scoped_auth' }, 403);
+      }
+      declared = (
+        targetRow
+        && targetRow.revoked_at == null
+        && targetRow.node_role === NODE_ROLE.CONTROLLED
+      )
+        ? findToolInCatalog(targetRow.external_mcp_catalog, toolName)
+        : null;
+      if (declared && !providerSchemaDeclaresTargetMachineArg(declared.tool.inputSchema)) {
+        delete cleanArgs[EXTERNAL_MCP_TARGET_MACHINE_ARG];
+      }
+      expectedAccessClass = declared
+        ? resolveExternalMcpAccessClass(declared.tool.accessClass)
+        : EXTERNAL_MCP_ACCESS_CLASS.EXECUTE;
+      action = expectedAccessClass === EXTERNAL_MCP_ACCESS_CLASS.VIEW
+        ? MACHINE_ACTION.VIEW
+        : MACHINE_ACTION.EXEC;
+      payloadSummary = describeActionPayload(
+        JSON.stringify({ tool: toolName, sourceId: declared?.sourceId ?? null, arguments: cleanArgs }),
+      );
+      const gate = await gateMachineAction(c.env.DB, {
+        token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
+        signingKey: c.env.JWT_SIGNING_KEY,
+        authenticatedSourceServerId: sourceServerId,
+        sourceOwnerUserId: authority.userId,
+        targetServerId: targetId,
+        action,
+        now,
+        payload: payloadSummary,
+      });
+      if (!gate.ok) {
+        if (gate.status === 429) c.header('Retry-After', String(MACHINE_ACTION_RATE_LIMIT.WINDOW_MS / 1000));
+        if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+          c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+        }
+        return c.json({ error: gate.wireReason }, gate.status);
+      }
+      if (!targetRow || targetRow.revoked_at != null || targetRow.node_role !== NODE_ROLE.CONTROLLED || !declared) {
+        return c.json({ error: 'extension_tool_not_found' }, 404);
+      }
+      auditSourceServerId = sourceServerId;
+      delegatedActorUserId = gate.admission.delegatedActorUserId;
+      accessSource = gate.admission.target.access_source;
     }
 
     const ownerToken = typeof targetRow.external_mcp_catalog_owner === 'string'
@@ -608,14 +697,14 @@ export function createMcpExtensionsRoutes(dispatcher?: ExternalMcpDispatcher) {
       ? stageMachineExecAuditIntent(c.env.DB, {
           correlationId,
           userId: authority.userId,
-          sourceServerId,
+          sourceServerId: auditSourceServerId,
           targetServerId: targetId,
           ...payloadSummary,
           shell: action,
           now,
           action,
-          ...(gate.admission.delegatedActorUserId ? { delegatedActorUserId: gate.admission.delegatedActorUserId } : {}),
-          accessSource: gate.admission.target.access_source,
+          ...(delegatedActorUserId ? { delegatedActorUserId } : {}),
+          accessSource,
         })
       : undefined;
 

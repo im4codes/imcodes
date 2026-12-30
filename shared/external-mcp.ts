@@ -6,54 +6,41 @@ import {
   type RemoteMcpToolTargetMachine,
 } from './mcp-extensions.js';
 
-export const EXTERNAL_MCP_PROTOCOL_VERSION = 1;
-export const EXTERNAL_MCP_MAX_SOURCES_PER_NODE = 4;
-export const EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE = 64;
-export const EXTERNAL_MCP_MAX_TOOLS_PER_NODE = 128;
-export const EXTERNAL_MCP_MAX_ALIASES_PER_GROUP = 12;
-export const EXTERNAL_MCP_MAX_ALIAS_LENGTH = 64;
-export const EXTERNAL_MCP_MAX_SUMMARY_LENGTH = 240;
-export const EXTERNAL_MCP_MAX_DESCRIPTION_LENGTH = 1024;
-export const EXTERNAL_MCP_MAX_ERROR_LENGTH = 512;
+import {
+  EXTERNAL_MCP_ACCESS_CLASS,
+  EXTERNAL_MCP_CORRELATION_ID_PATTERN,
+  EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
+  EXTERNAL_MCP_GROUP_ID_PATTERN,
+  EXTERNAL_MCP_MAX_ALIAS_LENGTH,
+  EXTERNAL_MCP_MAX_ALIASES_PER_GROUP,
+  EXTERNAL_MCP_MAX_ARGUMENT_BYTES,
+  EXTERNAL_MCP_MAX_CATALOG_BYTES,
+  EXTERNAL_MCP_MAX_DESCRIPTION_LENGTH,
+  EXTERNAL_MCP_MAX_ERROR_LENGTH,
+  EXTERNAL_MCP_MAX_RESULT_BYTES,
+  EXTERNAL_MCP_MAX_SOURCES_PER_NODE,
+  EXTERNAL_MCP_MAX_SUMMARY_LENGTH,
+  EXTERNAL_MCP_MAX_TIMEOUT_MS,
+  EXTERNAL_MCP_MAX_TOOLS_PER_NODE,
+  EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE,
+  EXTERNAL_MCP_MIN_TIMEOUT_MS,
+  EXTERNAL_MCP_PROTOCOL_VERSION,
+  EXTERNAL_MCP_SOURCE_ID_PATTERN,
+  EXTERNAL_MCP_TOOL_NAME_PATTERN,
+  type ExternalMcpAccessClass,
+  type ExternalMcpGroupMeta,
+  type ExternalMcpToolEntry,
+  type ExternalMcpValidationResult,
+} from './external-mcp-local.js';
+
 export const EXTERNAL_MCP_MAX_SCHEMA_DEPTH = 16;
 export const EXTERNAL_MCP_MAX_SCHEMA_NODES = 512;
 
-export const EXTERNAL_MCP_SOURCE_ID_PATTERN = /^[a-z0-9_-]{1,48}$/;
-export const EXTERNAL_MCP_GROUP_ID_PATTERN = /^[a-z0-9_-]{1,48}$/;
-export const EXTERNAL_MCP_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]{1,63}$/;
-export const EXTERNAL_MCP_CORRELATION_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,128}$/;
 const LOCAL_SCHEMA_REF_PATTERN = /^#\/(\$defs|definitions)\/[A-Za-z0-9_.-]+$/;
 
-export const EXTERNAL_MCP_DEFAULT_TIMEOUT_MS = 30_000;
-export const EXTERNAL_MCP_MIN_TIMEOUT_MS = 1_000;
-export const EXTERNAL_MCP_MAX_TIMEOUT_MS = 120_000;
 export const EXTERNAL_MCP_RELAY_DEADLINE_BUFFER_MS = 30_000;
 
-export const EXTERNAL_MCP_MAX_CATALOG_BYTES = 256 * 1024;
-export const EXTERNAL_MCP_MAX_ARGUMENT_BYTES = 256 * 1024;
-export const EXTERNAL_MCP_MAX_RESULT_BYTES = 4 * 1024 * 1024;
-
-export const EXTERNAL_MCP_ACCESS_CLASS = {
-  VIEW: 'view',
-  EXECUTE: 'execute',
-} as const;
-export type ExternalMcpAccessClass =
-  typeof EXTERNAL_MCP_ACCESS_CLASS[keyof typeof EXTERNAL_MCP_ACCESS_CLASS];
-
 export const EXTERNAL_MCP_TARGET_MACHINE_ARG = 'machine';
-
-export interface ExternalMcpGroupMeta {
-  id: string;
-  summary: string;
-  aliases?: string[];
-}
-
-export interface ExternalMcpToolEntry {
-  name: string;
-  description: string;
-  inputSchema: Record<string, unknown>;
-  accessClass?: ExternalMcpAccessClass;
-}
 
 export interface ExternalMcpSourceCatalog {
   sourceId: string;
@@ -94,10 +81,6 @@ export type ExternalMcpResultPayload =
 export type ExternalMcpResultFrame = ExternalMcpResultPayload & {
   type: typeof DAEMON_MSG.EXTERNAL_MCP_RESULT;
 };
-
-export type ExternalMcpValidationResult<T> =
-  | { ok: true; value: T }
-  | { ok: false; error: string };
 
 const utf8Encoder = new TextEncoder();
 const VALID_JSON_SCHEMA_TYPES = new Set([
@@ -764,3 +747,5 @@ export function buildHeterogeneousExternalMcpSchema(
     oneOf: branches,
   };
 }
+
+export * from './external-mcp-local.js';
