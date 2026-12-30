@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 #[test]
 fn classifies_wifi_device_status_for_ready_pairing_required_and_unreachable() {
@@ -9,6 +9,7 @@ fn classifies_wifi_device_status_for_ready_pairing_required_and_unreachable() {
         has_hid_indigo: true,
         has_display_service: true,
         has_orientation_service: true,
+        has_device_info: true,
     };
     let (conn, status, caps) = classify_wifi_device_status(Some(&full_caps), true, true, true);
     assert!(conn);
@@ -44,6 +45,29 @@ fn classifies_wifi_device_status_for_ready_pairing_required_and_unreachable() {
     assert!(!conn);
     assert_eq!(status, "wifi_unreachable");
     assert_eq!(caps, vec!["wifi".to_string()]);
+}
+
+#[test]
+fn classifies_macos_local_network_permission_error_distinctly() {
+    let mapped = classify_macos_native_probe_error(
+        "macos_local_network_permission_required: Operation not permitted (os error 1)",
+    );
+    assert_eq!(
+        mapped,
+        Some((
+            false,
+            "local_network_permission_required",
+            vec!["wifi".to_string()]
+        ))
+    );
+    assert_eq!(
+        classify_macos_native_probe_error("ios_macos_native_device_not_found: abc"),
+        None
+    );
+    assert_eq!(
+        classify_macos_native_probe_error("ios_wifi_remote_pairing_rejected: bad key"),
+        None
+    );
 }
 
 #[test]

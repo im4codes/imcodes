@@ -15,6 +15,9 @@
 //! [`crate::phone::orientation::map_visual_norm_to_portrait_digitizer`].
 
 use crate::config::PhoneGestureKind;
+use crate::phone::ios_macos_native_tunnel::{
+    connect_macos_native_rsd, MacosNativeTunnelHandle, MACOS_LOCAL_NETWORK_PERMISSION_ERR,
+};
 use crate::phone::ios_remote_pairing::connect_wifi_rsd_tunnel;
 use crate::phone::orientation::{
     directional_gesture_norm, infer_ios_logical_portrait_size,
@@ -38,11 +41,11 @@ use idevice::services::core_device::{
 };
 use idevice::services::core_device_proxy::CoreDeviceProxy;
 use idevice::services::rsd::RsdHandshake;
-use idevice::tcp::handle::AdapterHandle;
+use idevice::tcp::handle::{AdapterHandle, UdpSocketHandle};
 use idevice::{Idevice, IdeviceError, IdeviceService, ReadWrite, RemoteXpcClient, RsdService};
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -52,10 +55,14 @@ use uuid::Uuid;
 
 /// Transport used to establish a CoreDevice RSD session:
 /// - `Usb`: `CoreDeviceProxy` over `usbmuxd` (USB cable)
+/// - `MacosNativeWiFi`: macOS zero-pairing native `remotepairingd` / `remoted` kernel `utun`
 /// - `WifiRemotePairing`: pure-Rust TLS-PSK `CdTunnel` over `_remotepairing._tcp` (no USB)
 #[derive(Debug, Clone)]
 pub enum CoreDeviceTransport {
     Usb(UsbmuxdProvider),
+    MacosNativeWiFi {
+        udid: String,
+    },
     WifiRemotePairing {
         addr: SocketAddr,
         pairing_file: RpPairingFile,
@@ -67,12 +74,16 @@ impl CoreDeviceTransport {
     pub fn endpoint_key(&self) -> String {
         match self {
             Self::Usb(p) => format!("usb:{}", p.device_id),
+            Self::MacosNativeWiFi { udid } => format!("macos-native:{udid}"),
             Self::WifiRemotePairing { addr, .. } => format!("wifi-rp:{addr}"),
         }
     }
 
     pub fn is_wifi(&self) -> bool {
-        matches!(self, Self::WifiRemotePairing { .. })
+        matches!(
+            self,
+            Self::MacosNativeWiFi { .. } | Self::WifiRemotePairing { .. }
+        )
     }
 }
 
@@ -140,6 +151,7 @@ impl IdeviceProvider for IosProvider {
 
 const RSD_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const RSD_OP_TIMEOUT: Duration = Duration::from_secs(12);
+const DEVICEINFO_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_SESSION_TTL: Duration = Duration::from_secs(60);
 const ORIENTATION_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -151,6 +163,8 @@ const SVC_HID_UNIVERSAL: &str = "com.apple.coredevice.hid.universalhidservice";
 const SVC_HID_INDIGO: &str = "com.apple.coredevice.hid.indigo";
 const SVC_DISPLAY: &str = "com.apple.coredevice.displayservice";
 const SVC_DEVICECONTROL: &str = "com.apple.coredevice.devicecontrol";
+const SVC_DEVICEINFO: &str = "com.apple.coredevice.deviceinfo";
+const FEATURE_GET_DISPLAY_INFO: &str = "com.apple.coredevice.feature.getdisplayinfo";
 
 /// Consumer Page Home/Menu button usage for `IndigoHidClient::send_button`.
 const HID_USAGE_PAGE_CONSUMER: u64 = 0x0C;
@@ -160,8 +174,101 @@ const HID_USAGE_CONSUMER_POWER: u64 = 0x30;
 
 type RsdStream = Box<dyn ReadWrite + 'static>;
 
+enum RtpUdpSocket {
+    Userspace(UdpSocketHandle),
+    Native(tokio::net::UdpSocket),
+}
+
+enum CoreDeviceTunnelLink {
+    Userspace(AdapterHandle),
+    NativeKernel {
+        tunnel_ip: IpAddr,
+        local_ip: IpAddr,
+        handle: Option<MacosNativeTunnelHandle>,
+    },
+}
+
+impl CoreDeviceTunnelLink {
+    fn host_ip(&self) -> IpAddr {
+        match self {
+            Self::Userspace(adapter) => adapter.host_ip(),
+            Self::NativeKernel { local_ip, .. } => *local_ip,
+        }
+    }
+
+    fn peer_ip(&self) -> IpAddr {
+        match self {
+            Self::Userspace(adapter) => adapter.peer_ip(),
+            Self::NativeKernel { tunnel_ip, .. } => *tunnel_ip,
+        }
+    }
+
+    async fn connect(&mut self, port: u16) -> Result<RsdStream, String> {
+        match self {
+            Self::Userspace(adapter) => {
+                let stream = adapter
+                    .connect(port)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(Box::new(stream))
+            }
+            Self::NativeKernel { tunnel_ip, .. } => {
+                let addr = SocketAddr::new(*tunnel_ip, port);
+                let stream = tokio::net::TcpStream::connect(addr)
+                    .await
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(1)
+                        {
+                            format!("{MACOS_LOCAL_NETWORK_PERMISSION_ERR}: {e} ({addr})")
+                        } else {
+                            e.to_string()
+                        }
+                    })?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
+
+    async fn bind_udp(&mut self) -> Result<(RtpUdpSocket, u16), String> {
+        match self {
+            Self::Userspace(adapter) => {
+                let udp = adapter
+                    .bind_udp(0)
+                    .await
+                    .map_err(|e| format!("ios_coredevice_udp_bind_failed: {e}"))?;
+                let port = udp.local_port();
+                Ok((RtpUdpSocket::Userspace(udp), port))
+            }
+            Self::NativeKernel { local_ip, .. } => {
+                let udp = tokio::net::UdpSocket::bind(SocketAddr::new(*local_ip, 0))
+                    .await
+                    .map_err(|e| format!("ios_coredevice_udp_bind_failed: {e}"))?;
+                let port = udp
+                    .local_addr()
+                    .map_err(|e| format!("ios_coredevice_udp_addr_failed: {e}"))?
+                    .port();
+                Ok((RtpUdpSocket::Native(udp), port))
+            }
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Userspace(mut adapter) => {
+                let _ = adapter.close().await;
+            }
+            Self::NativeKernel { handle, .. } => {
+                if let Some(h) = handle {
+                    h.close().await;
+                }
+            }
+        }
+    }
+}
+
 async fn open_service_stream(
-    adapter: &mut AdapterHandle,
+    link: &mut CoreDeviceTunnelLink,
     handshake: &RsdHandshake,
     service_name: &str,
 ) -> Result<RsdStream, String> {
@@ -170,19 +277,24 @@ async fn open_service_stream(
         .get(service_name)
         .map(|s| s.port)
         .ok_or_else(|| format!("ios_coredevice_service_not_found: {service_name}"))?;
-    let stream = tokio::time::timeout(RSD_OP_TIMEOUT, adapter.connect(port))
+    tokio::time::timeout(RSD_OP_TIMEOUT, link.connect(port))
         .await
         .map_err(|_| format!("ios_coredevice_connect_timeout: {service_name}"))?
-        .map_err(|e| format!("ios_coredevice_connect_failed ({service_name}): {e}"))?;
-    Ok(Box::new(stream))
+        .map_err(|e| {
+            if e.starts_with(MACOS_LOCAL_NETWORK_PERMISSION_ERR) {
+                e
+            } else {
+                format!("ios_coredevice_connect_failed ({service_name}): {e}")
+            }
+        })
 }
 
 async fn connect_xpc(
-    adapter: &mut AdapterHandle,
+    link: &mut CoreDeviceTunnelLink,
     handshake: &RsdHandshake,
     service_name: &str,
 ) -> Result<RemoteXpcClient<RsdStream>, String> {
-    let stream = open_service_stream(adapter, handshake, service_name).await?;
+    let stream = open_service_stream(link, handshake, service_name).await?;
     let mut xpc = RemoteXpcClient::new(stream)
         .await
         .map_err(|e| format!("ios_coredevice_xpc_init_failed ({service_name}): {e}"))?;
@@ -193,6 +305,46 @@ async fn connect_xpc(
     Ok(xpc)
 }
 
+fn parse_rotation_token(token: &str) -> Option<ScreenOrientation> {
+    match token {
+        "rot0" | "portrait" => Some(ScreenOrientation::Portrait),
+        "rot90" | "landscapeRight" => Some(ScreenOrientation::LandscapeRight),
+        "rot180" | "portraitUpsideDown" => Some(ScreenOrientation::PortraitUpsideDown),
+        "rot270" | "landscapeLeft" => Some(ScreenOrientation::LandscapeLeft),
+        _ => None,
+    }
+}
+
+/// Extract exact 4-way UI orientation from CoreDevice `getdisplayinfo` JSON payload.
+pub fn parse_deviceinfo_orientation_json(val: &serde_json::Value) -> Option<ScreenOrientation> {
+    let displays = val.get("displays").and_then(serde_json::Value::as_array);
+    let chosen = displays
+        .and_then(|arr| {
+            arr.iter()
+                .find(|d| d.get("primary").and_then(serde_json::Value::as_bool) == Some(true))
+                .or_else(|| arr.first())
+        })
+        .filter(|d| d.is_object());
+    if let Some(token) = chosen
+        .and_then(|d| d.get("currentOrientation"))
+        .and_then(serde_json::Value::as_str)
+    {
+        if let Some(orient) = parse_rotation_token(token) {
+            return Some(orient);
+        }
+    }
+    if let Some(orient_obj) = val.get("orientation").and_then(serde_json::Value::as_object) {
+        for key in ["currentDeviceNonFlatOrientation", "currentDeviceOrientation"] {
+            if let Some(token) = orient_obj.get(key).and_then(serde_json::Value::as_str) {
+                if let Some(orient) = parse_rotation_token(token) {
+                    return Some(orient);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Services advertised by an iOS device's RSD handshake.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoreDeviceCaps {
@@ -201,6 +353,7 @@ pub struct CoreDeviceCaps {
     pub has_hid_indigo: bool,
     pub has_display_service: bool,
     pub has_orientation_service: bool,
+    pub has_device_info: bool,
 }
 
 impl CoreDeviceCaps {
@@ -211,6 +364,7 @@ impl CoreDeviceCaps {
             has_hid_indigo: handshake.services.contains_key(SVC_HID_INDIGO),
             has_display_service: handshake.services.contains_key(SVC_DISPLAY),
             has_orientation_service: handshake.services.contains_key(SVC_DEVICECONTROL),
+            has_device_info: handshake.services.contains_key(SVC_DEVICEINFO),
         }
     }
 
@@ -247,18 +401,18 @@ struct DisplayAuthGate {
 
 impl DisplayAuthGate {
     async fn start(
-        adapter: &mut AdapterHandle,
+        link: &mut CoreDeviceTunnelLink,
         handshake: &RsdHandshake,
     ) -> Result<Self, String> {
-        let stream = open_service_stream(adapter, handshake, SVC_DISPLAY).await?;
+        let stream = open_service_stream(link, handshake, SVC_DISPLAY).await?;
         let core = tokio::time::timeout(RSD_OP_TIMEOUT, CoreDeviceServiceClient::new(stream))
             .await
             .map_err(|_| "ios_coredevice_display_connect_timeout".to_string())?
             .map_err(|e| format!("ios_coredevice_display_connect_failed: {e}"))?;
         let mut client = DisplayServiceClient::new(core);
 
-        let receiver_ip = adapter.host_ip().to_string();
-        let sender_ip = adapter.peer_ip().to_string();
+        let receiver_ip = link.host_ip().to_string();
+        let sender_ip = link.peer_ip().to_string();
         let client_session_id = Uuid::new_v4();
         let call_id = Uuid::new_v4().to_string();
         let call_info = CallInfoBlob {
@@ -272,11 +426,7 @@ impl DisplayAuthGate {
         };
 
         let mut drain_tasks: Vec<JoinHandle<()>> = Vec::new();
-        let video_udp = adapter
-            .bind_udp(0)
-            .await
-            .map_err(|e| format!("ios_coredevice_udp_bind_failed: {e}"))?;
-        let video_port = video_udp.local_port();
+        let (video_udp, video_port) = link.bind_udp().await?;
         drain_tasks.push(spawn_rtp_drain(video_udp));
 
         let ssrc = (Uuid::new_v4().as_u128() as u32) | 1;
@@ -308,8 +458,7 @@ impl DisplayAuthGate {
 
         // DeviceHub establishes an audio screen-sharing session first on some iOS versions
         // before accepting the video stream under the same `client_session_id`.
-        if let Ok(audio_udp) = adapter.bind_udp(0).await {
-            let audio_port = audio_udp.local_port();
+        if let Ok((audio_udp, audio_port)) = link.bind_udp().await {
             drain_tasks.push(spawn_rtp_drain(audio_udp));
             if let Ok(audio_offer) = build_screen_audio_offer(&call_id, &call_info) {
                 let audio_params = build_start_audio_parameters(
@@ -366,18 +515,22 @@ impl Drop for DisplayAuthGate {
     }
 }
 
-fn spawn_rtp_drain(udp: idevice::tcp::handle::UdpSocketHandle) -> JoinHandle<()> {
+fn spawn_rtp_drain(udp: RtpUdpSocket) -> JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            if udp.recv().await.is_err() {
-                break;
+        match udp {
+            RtpUdpSocket::Userspace(socket) => {
+                while socket.recv().await.is_ok() {}
+            }
+            RtpUdpSocket::Native(socket) => {
+                let mut buf = [0u8; 2048];
+                while socket.recv(&mut buf).await.is_ok() {}
             }
         }
     })
 }
 
 struct CoreDeviceSession {
-    adapter: AdapterHandle,
+    link: CoreDeviceTunnelLink,
     handshake: RsdHandshake,
     caps: CoreDeviceCaps,
     endpoint_key: String,
@@ -389,7 +542,7 @@ struct CoreDeviceSession {
 impl CoreDeviceSession {
     async fn connect(transport: CoreDeviceTransport) -> Result<Self, String> {
         let endpoint_key = transport.endpoint_key();
-        let (mut adapter, rsd_port) = match transport {
+        let (link, handshake) = match transport {
             CoreDeviceTransport::Usb(provider) => {
                 let proxy =
                     tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, CoreDeviceProxy::connect(&provider))
@@ -400,25 +553,54 @@ impl CoreDeviceSession {
                 let software_tunnel = proxy
                     .create_software_tunnel()
                     .map_err(|e| format!("ios_coredevice_tunnel_failed: {e}"))?;
-                (software_tunnel.to_async_handle(), rsd_port)
+                let mut adapter = software_tunnel.to_async_handle();
+                let rsd_stream =
+                    tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, adapter.connect(rsd_port))
+                        .await
+                        .map_err(|_| "ios_coredevice_rsd_connect_timeout".to_string())?
+                        .map_err(|e| format!("ios_coredevice_rsd_connect_failed: {e}"))?;
+                let handshake =
+                    tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, RsdHandshake::new(rsd_stream))
+                        .await
+                        .map_err(|_| "ios_coredevice_rsd_handshake_timeout".to_string())?
+                        .map_err(|e| format!("ios_coredevice_rsd_handshake_failed: {e}"))?;
+                (CoreDeviceTunnelLink::Userspace(adapter), handshake)
+            }
+            CoreDeviceTransport::MacosNativeWiFi { udid } => {
+                let conn = connect_macos_native_rsd(&udid).await?;
+                let tunnel_ip = conn.handle.tunnel_ip;
+                (
+                    CoreDeviceTunnelLink::NativeKernel {
+                        tunnel_ip,
+                        local_ip: conn.local_ip,
+                        handle: Some(conn.handle),
+                    },
+                    conn.handshake,
+                )
             }
             CoreDeviceTransport::WifiRemotePairing {
                 addr,
                 mut pairing_file,
                 sending_host,
-            } => connect_wifi_rsd_tunnel(addr, &mut pairing_file, &sending_host).await?,
+            } => {
+                let (mut adapter, rsd_port) =
+                    connect_wifi_rsd_tunnel(addr, &mut pairing_file, &sending_host).await?;
+                let rsd_stream =
+                    tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, adapter.connect(rsd_port))
+                        .await
+                        .map_err(|_| "ios_coredevice_rsd_connect_timeout".to_string())?
+                        .map_err(|e| format!("ios_coredevice_rsd_connect_failed: {e}"))?;
+                let handshake =
+                    tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, RsdHandshake::new(rsd_stream))
+                        .await
+                        .map_err(|_| "ios_coredevice_rsd_handshake_timeout".to_string())?
+                        .map_err(|e| format!("ios_coredevice_rsd_handshake_failed: {e}"))?;
+                (CoreDeviceTunnelLink::Userspace(adapter), handshake)
+            }
         };
-        let rsd_stream = tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, adapter.connect(rsd_port))
-            .await
-            .map_err(|_| "ios_coredevice_rsd_connect_timeout".to_string())?
-            .map_err(|e| format!("ios_coredevice_rsd_connect_failed: {e}"))?;
-        let handshake = tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, RsdHandshake::new(rsd_stream))
-            .await
-            .map_err(|_| "ios_coredevice_rsd_handshake_timeout".to_string())?
-            .map_err(|e| format!("ios_coredevice_rsd_handshake_failed: {e}"))?;
         let caps = CoreDeviceCaps::from_handshake(&handshake);
         Ok(Self {
-            adapter,
+            link,
             handshake,
             caps,
             endpoint_key,
@@ -436,7 +618,7 @@ impl CoreDeviceSession {
         if self.auth_gate.is_some() || !self.caps.has_display_service {
             return Ok(());
         }
-        let gate = DisplayAuthGate::start(&mut self.adapter, &self.handshake).await?;
+        let gate = DisplayAuthGate::start(&mut self.link, &self.handshake).await?;
         self.auth_gate = Some(gate);
         Ok(())
     }
@@ -445,7 +627,7 @@ impl CoreDeviceSession {
         if !self.caps.has_screencapture {
             return Err("ios_coredevice_screencapture_unavailable".to_string());
         }
-        let stream = open_service_stream(&mut self.adapter, &self.handshake, SVC_SCREENCAPTURE).await?;
+        let stream = open_service_stream(&mut self.link, &self.handshake, SVC_SCREENCAPTURE).await?;
         let mut client = tokio::time::timeout(
             RSD_OP_TIMEOUT,
             <ScreenCaptureServiceClient<RsdStream> as RsdService>::from_stream(stream),
@@ -466,12 +648,48 @@ impl CoreDeviceSession {
             return Err("ios_coredevice_screenshot_empty".to_string());
         }
         if let Some((w, h)) = parse_png_dimensions(&png) {
-            let orient = orientation_from_dimensions(w, h);
+            let inferred = orientation_from_dimensions(w, h);
             let portrait = infer_ios_logical_portrait_size(w, h);
+            let orient = match self.cached_orientation {
+                Some((prev, _, ts))
+                    if ts.elapsed() < ORIENTATION_CACHE_TTL
+                        && prev.is_landscape() == inferred.is_landscape() =>
+                {
+                    prev
+                }
+                _ => inferred,
+            };
             self.cached_orientation = Some((orient, portrait, Instant::now()));
         }
         self.touch();
         Ok(png)
+    }
+
+    async fn query_deviceinfo_orientation(&mut self) -> Option<ScreenOrientation> {
+        if !self.caps.has_device_info {
+            return None;
+        }
+        let stream = tokio::time::timeout(
+            DEVICEINFO_TIMEOUT,
+            open_service_stream(&mut self.link, &self.handshake, SVC_DEVICEINFO),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut client =
+            tokio::time::timeout(DEVICEINFO_TIMEOUT, CoreDeviceServiceClient::new(stream))
+                .await
+                .ok()?
+                .ok()?;
+        let plist_val = tokio::time::timeout(
+            DEVICEINFO_TIMEOUT,
+            client.invoke(FEATURE_GET_DISPLAY_INFO, Some(Default::default())),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let json = serde_json::to_value(&plist_val).ok()?;
+        parse_deviceinfo_orientation_json(&json)
     }
 
     async fn resolve_orientation(&mut self) -> (ScreenOrientation, (u32, u32)) {
@@ -479,6 +697,14 @@ impl CoreDeviceSession {
             if ts.elapsed() < ORIENTATION_CACHE_TTL {
                 return (orient, portrait);
             }
+        }
+        let prev_portrait = self
+            .cached_orientation
+            .map(|(_, p, _)| p)
+            .unwrap_or((390, 844));
+        if let Some(orient) = self.query_deviceinfo_orientation().await {
+            self.cached_orientation = Some((orient, prev_portrait, Instant::now()));
+            return (orient, prev_portrait);
         }
         if self.caps.has_screencapture {
             if let Ok(png) = self.capture_screenshot().await {
@@ -490,7 +716,7 @@ impl CoreDeviceSession {
                 }
             }
         }
-        (ScreenOrientation::Portrait, (390, 844))
+        (ScreenOrientation::Portrait, prev_portrait)
     }
 
     async fn perform_gesture(
@@ -507,7 +733,7 @@ impl CoreDeviceSession {
 
         if gesture == PhoneGestureKind::KeyHome {
             if self.caps.has_hid_indigo {
-                if let Ok(xpc) = connect_xpc(&mut self.adapter, &self.handshake, SVC_HID_INDIGO).await
+                if let Ok(xpc) = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await
                 {
                     let mut indigo = IndigoHidClient::new(xpc);
                     let down = indigo
@@ -566,7 +792,7 @@ impl CoreDeviceSession {
         let (px2, py2) = map_visual_norm_to_portrait_digitizer(vx2, vy2, orientation);
 
         if self.caps.has_hid_universal {
-            let xpc = connect_xpc(&mut self.adapter, &self.handshake, SVC_HID_UNIVERSAL).await?;
+            let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_UNIVERSAL).await?;
             let mut hid = UniversalHidServiceClient::new(xpc);
             let x1 = norm_to_u16_digitizer(px1);
             let y1 = norm_to_u16_digitizer(py1);
@@ -582,7 +808,7 @@ impl CoreDeviceSession {
             return Ok(());
         }
 
-        let xpc = connect_xpc(&mut self.adapter, &self.handshake, SVC_HID_INDIGO).await?;
+        let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await?;
         let mut indigo = IndigoHidClient::new(xpc);
 
         let (pw, ph) = (portrait_size.0 as f64, portrait_size.1 as f64);
@@ -639,7 +865,7 @@ impl CoreDeviceSession {
     ) -> Result<(), String> {
         let (px, py) = map_visual_norm_to_portrait_digitizer(vx, vy, orientation);
         if self.caps.has_hid_universal {
-            let xpc = connect_xpc(&mut self.adapter, &self.handshake, SVC_HID_UNIVERSAL).await?;
+            let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_UNIVERSAL).await?;
             let mut hid = UniversalHidServiceClient::new(xpc);
             tokio::time::timeout(
                 RSD_OP_TIMEOUT,
@@ -651,7 +877,7 @@ impl CoreDeviceSession {
             return Ok(());
         }
 
-        let xpc = connect_xpc(&mut self.adapter, &self.handshake, SVC_HID_INDIGO).await?;
+        let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await?;
         let mut indigo = IndigoHidClient::new(xpc);
         let pt = (px as f64 * portrait_size.0 as f64, py as f64 * portrait_size.1 as f64);
         indigo
@@ -683,7 +909,7 @@ impl CoreDeviceSession {
             return Err("ios_coredevice_indigo_unavailable".to_string());
         }
         self.ensure_auth_gate().await?;
-        let xpc = connect_xpc(&mut self.adapter, &self.handshake, SVC_HID_INDIGO).await?;
+        let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await?;
         let mut indigo = IndigoHidClient::new(xpc);
         indigo
             .send_button(
@@ -710,7 +936,7 @@ impl CoreDeviceSession {
         if let Some(gate) = self.auth_gate.take() {
             gate.shutdown().await;
         }
-        let _ = self.adapter.close().await;
+        self.link.shutdown().await;
     }
 }
 
@@ -859,7 +1085,8 @@ impl CoreDeviceSessionManager {
                 Err(err)
                     if attempt == 0
                         && !err.contains("unavailable")
-                        && !err.starts_with("ios_wifi_remote_pairing_rejected") =>
+                        && !err.starts_with("ios_wifi_remote_pairing_rejected")
+                        && !err.starts_with(MACOS_LOCAL_NETWORK_PERMISSION_ERR) =>
                 {
                     session.shutdown().await;
                     continue;
@@ -892,7 +1119,8 @@ impl CoreDeviceSessionManager {
                 Err(err)
                     if attempt == 0
                         && !err.starts_with("ios_wda_or_rsd_required")
-                        && !err.starts_with("ios_wifi_remote_pairing_rejected") =>
+                        && !err.starts_with("ios_wifi_remote_pairing_rejected")
+                        && !err.starts_with(MACOS_LOCAL_NETWORK_PERMISSION_ERR) =>
                 {
                     session.shutdown().await;
                     continue;
@@ -950,6 +1178,7 @@ mod tests {
             has_hid_indigo: true,
             has_display_service: true,
             has_orientation_service: true,
+            has_device_info: true,
         };
         let list = full.to_capability_strings();
         assert!(list.contains(&"ocr".to_string()));
@@ -971,5 +1200,55 @@ mod tests {
         let empty = CoreDeviceCaps::default();
         assert!(!empty.has_hid());
         assert!(empty.to_capability_strings().is_empty());
+    }
+
+    #[test]
+    fn parses_four_way_deviceinfo_orientation_tokens() {
+        let cases = [
+            ("rot0", ScreenOrientation::Portrait),
+            ("portrait", ScreenOrientation::Portrait),
+            ("rot90", ScreenOrientation::LandscapeRight),
+            ("landscapeRight", ScreenOrientation::LandscapeRight),
+            ("rot180", ScreenOrientation::PortraitUpsideDown),
+            ("portraitUpsideDown", ScreenOrientation::PortraitUpsideDown),
+            ("rot270", ScreenOrientation::LandscapeLeft),
+            ("landscapeLeft", ScreenOrientation::LandscapeLeft),
+        ];
+        for (token, expected) in cases {
+            let payload = serde_json::json!({
+                "displays": [
+                    { "primary": false, "currentOrientation": "rot0" },
+                    { "primary": true, "currentOrientation": token }
+                ]
+            });
+            assert_eq!(
+                parse_deviceinfo_orientation_json(&payload),
+                Some(expected),
+                "token={token}"
+            );
+        }
+
+        let fallback = serde_json::json!({
+            "displays": [],
+            "orientation": {
+                "currentDeviceNonFlatOrientation": "landscapeRight",
+                "currentDeviceOrientation": "portrait"
+            }
+        });
+        assert_eq!(
+            parse_deviceinfo_orientation_json(&fallback),
+            Some(ScreenOrientation::LandscapeRight)
+        );
+        let fallback_second = serde_json::json!({
+            "orientation": {
+                "currentDeviceNonFlatOrientation": "faceUp",
+                "currentDeviceOrientation": "portraitUpsideDown"
+            }
+        });
+        assert_eq!(
+            parse_deviceinfo_orientation_json(&fallback_second),
+            Some(ScreenOrientation::PortraitUpsideDown)
+        );
+        assert_eq!(parse_deviceinfo_orientation_json(&serde_json::json!({})), None);
     }
 }
